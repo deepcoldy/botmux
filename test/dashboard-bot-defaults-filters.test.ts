@@ -5,6 +5,7 @@ import {
   botDefaultsSectionDomId, botEffectiveSummary, botModifiedSectionIds, type BotDefaultsRow,
 } from '../src/dashboard/web/bot-defaults.js';
 import { BdTabGrid, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
@@ -258,6 +259,37 @@ describe('BotDefaultsPage summary and filters', () => {
     });
   }
 
+  it('does not call an enabled but unread oncall schedule paused', async () => {
+    const enabled: BotDefaultsRow = {
+      ...cedar,
+      defaultOncall: { enabled: true },
+      oncallSelfImprovement: {
+        enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+        playbookSkillName: 'oncall-playbook', skillPaths: [],
+        analyzer: { kind: 'openai-compatible', endpoint: 'https://example.test/v1', model: 'fixture' },
+      },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path === '/api/bots') return Response.json({ bots: [enabled] });
+      if (path === '/api/agents') return Response.json({ agents: [], links: {} });
+      return Response.json({ ok: true });
+    }));
+    await mount();
+
+    const summary = renderer.root.findByProps({ 'data-bd-summary': 'oncall-self-improve' });
+    expect(summary.props.title).toBe(t('botDefaults.oncallImproveStatusLoading'));
+    expect(summary.props.title).not.toBe(t('botDefaults.oncallImprovePausedPill'));
+    expect(vi.mocked(globalThis.fetch).mock.calls.some(([url]) => String(url).includes('/oncall-self-improvement'))).toBe(false);
+  });
+
+  it('defers oncall reads until the first tab visit', async () => {
+    await mount();
+    const request = vi.mocked(globalThis.fetch);
+    expect(request.mock.calls.some(([url]) => String(url).includes('/oncall-self-improvement'))).toBe(false);
+    await click({ id: 'bd-tab-oncall' });
+    expect(request.mock.calls.some(([url]) => String(url).includes('/oncall-self-improvement'))).toBe(true);
+  });
+
   it('shows automation, feedback and traces only on their respective Oncall pages', async () => {
     await mount();
     await click({ id: 'bd-tab-oncall' });
@@ -301,7 +333,10 @@ describe('BotDefaultsPage summary and filters', () => {
     });
     vi.stubGlobal('document', { getElementById, querySelector: () => null });
     await mount();
-    expect(renderer.root.findByProps({ id: 'bd-tab-oncall' }).props['aria-selected']).toBe(true);
+    // Oncall 已是导航末端的工作台入口（非 role="tab"），激活态用 aria-current 表达。
+    const oncallEntry = renderer.root.findByProps({ id: 'bd-tab-oncall' });
+    expect(oncallEntry.props.role).toBeUndefined();
+    expect(oncallEntry.props['aria-current']).toBe('page');
     await act(async () => { for (const frame of frames) frame(0); });
     expect(tabButton.classList.add).toHaveBeenCalledWith('palette-target-flash');
     expect(scrollIntoView).not.toHaveBeenCalled();
@@ -328,10 +363,12 @@ describe('BotDefaultsPage summary and filters', () => {
 
   it('keeps mounted drafts and reapplies the modified filter to the selected Bot', async () => {
     await mount();
+    await click({ id: 'bd-tab-oncall' });
     const titleInput = { 'data-input': 'ownerGroupFollowRulePattern' };
     const pattern = () => renderer.root.findAllByProps(titleInput)[0]!;
     expect(pattern().props.value).toBe('Studio');
     await act(async () => { pattern().props.onChange({ currentTarget: { value: 'Studio Draft' } }); });
+    await click({ id: 'bd-tab-common' });
     await input('missing query');
     expect(tile('working-dir').props.hidden).toBe(true);
     await click({ 'data-action': 'bot-defaults-clear-filter' });
@@ -339,7 +376,7 @@ describe('BotDefaultsPage summary and filters', () => {
     await click({ 'data-action': 'bot-defaults-modified-only' });
     expect(tile('working-dir').props.hidden).toBe(false);
     await act(async () => {
-      renderer.root.find(node => node.props.role === 'button' && node.props['data-appid'] === maple.larkAppId).props.onClick();
+      renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!.props.onChange(`lark:${maple.larkAppId}`);
     });
     expect(tile('working-dir').props.hidden).toBe(true);
     expect(renderer.root.findByProps({ 'data-action': 'bot-defaults-modified-only' }).props['aria-pressed']).toBe(true);

@@ -18,7 +18,7 @@ afterEach(() => {
 
 function build(options: {
   folded?: boolean;
-  cli?: 'onlyloops' | 'codex' | 'claude-code' | 'traex' | 'mojo';
+  cli?: 'codex-app' | 'antigravity' | 'onlyloops' | 'codex' | 'claude-code' | 'traex' | 'mojo';
   mode?: 'hidden' | 'screenshot';
   status?: 'working' | 'idle' | 'limited';
   adopt?: boolean;
@@ -184,6 +184,19 @@ describe('streaming-card folded layout', () => {
     expect(reasoningSelect(card).placeholder.content).toContain('默认');
     expect(reasoningSelect(card).initial_option).toBeUndefined();
     expect(walk(card).filter(e => e.value?.action === 'session_model_pick')).toHaveLength(1);
+  });
+
+  it.each(['codex-app', 'antigravity'] as const)('omits the separate %s effort row in both layouts', cli => {
+    for (const folded of [true, false]) {
+      const usage = reasoningUsage({ selected: 'low', inline: { cli, model: 'm' } });
+      usage.model = 'provider/m';
+      usage.modelDisplayName = 'Alias';
+      usage.modelDisplayNameModel = usage.model;
+      const card = build({ cli, folded, usage });
+      expect(card.elements.some((e: any) => e.content?.includes('Alias'))).toBe(false);
+      expect(walk(card).filter(e => e.value?.action === 'set_reasoning_effort')).toHaveLength(0);
+      expect(reasoningSelect(build({ cli, folded, usage, adopt: true }))).toBeUndefined();
+    }
   });
 
   it('nests the reasoning selector and its scope note inside More Actions using native panel elements', () => {

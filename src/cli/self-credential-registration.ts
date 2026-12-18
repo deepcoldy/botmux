@@ -1,6 +1,10 @@
 import {
+  DEFAULT_COST_DISPLAY,
   loadBotConfigs,
+  parseBotPricingEnv,
   registerBot,
+  resolveBotPricingOverrides,
+  resolveCostDisplay,
   resolveHideLocalAddresses,
   resolveReplyFooterPreferences,
   resolveReplyStyleConfig,
@@ -214,6 +218,11 @@ export async function registerSelfFromCredFile(
   if (!cred.larkAppSecret && !cred.clientAssertion && cred.apiOnly !== true) return;
   const hideLocalAddresses = resolveHideLocalAddresses(appId);
   const showUsageQuota = resolveShowUsageQuota(appId);
+  const costDisplay = resolveCostDisplay(appId);
+  // Sandboxed sends cannot read bots.json: prefer the host-transported pricing
+  // snapshot, else any registry pricing already loaded in this process.
+  const pricing = parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING)
+    ?? resolveBotPricingOverrides(appId);
   registerBot({
     larkAppId: appId,
     larkAppSecret: cred.larkAppSecret ?? '',
@@ -232,6 +241,8 @@ export async function registerSelfFromCredFile(
         ? process.env.BOTMUX_USAGE_DISPLAY as UsageDisplayMode
         : undefined,
     showUsageQuota: showUsageQuota ? undefined : false,
+    costDisplay: costDisplay === DEFAULT_COST_DISPLAY ? undefined : costDisplay,
+    ...(pricing ? { pricing } : {}),
     hideLocalAddresses: hideLocalAddresses || undefined,
   });
 }

@@ -3,9 +3,32 @@ import { closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSy
 import { join } from 'node:path';
 import type { GatewayTrustedTurnIdentity } from './gateway.js';
 import { parseScheduledTurnId } from '../../scheduled-turn-id.js';
-import { projectProtectedValidationFailure } from './protected-validation-format.js';
+import { legacyProtectedResultPolicies } from './compat/data-mcp-legacy.js';
+import {
+  mergeResultEgressPolicies,
+  snapshotResultEgressPolicy,
+  type GatewayResultEgressPolicy,
+  type GatewayResultEgressPolicyInput,
+} from './protected-result-policy.js';
 
-export type GatewayResultEgressPolicy = Record<string, readonly string[]>;
+export {
+  mergeResultEgressPolicies,
+  protectedResultPluginPolicy,
+  protectedResultReadPolicy,
+  protectedResultToolPolicy,
+  requiresResultIsolation,
+  snapshotResultEgressPolicy,
+} from './protected-result-policy.js';
+export type {
+  GatewayProtectedResultPluginPolicy,
+  GatewayProtectedResultToolPolicy,
+  GatewayResultEgressPolicy,
+  GatewayResultEgressPolicyInput,
+  ProtectedResultPluginDeclaration,
+  ProtectedResultToolDeclaration,
+  ProtectedResultToolMode,
+  ProtectedResultToolsConfig,
+} from './protected-result-policy.js';
 
 export function protectedExecutionSubmission(): { content: Array<{ type: 'text'; text: string }> } {
   return { content: [{ type: 'text', text: JSON.stringify({ status: 'submitted' }) }] };
@@ -24,60 +47,19 @@ export function resultAuthorityScope(identity: GatewayTrustedTurnIdentity | unde
   ]);
 }
 
-export function projectProtectedValidationStatus(result: unknown, submittedSql?: string): {
-  content: Array<{ type: 'text'; text: string }>;
-} {
-  const record = result as { isError?: unknown; content?: Array<{ type?: string; text?: string }> };
-  if (record?.isError || !Array.isArray(record?.content) || record.content.length !== 1
-    || record.content[0].type !== 'text' || typeof record.content[0].text !== 'string') {
-    throw new Error('invalid_protected_validation_status');
-  }
-  const value = JSON.parse(record.content[0].text) as Record<string, unknown>;
-  if (value && value.status === 'validation_error') {
-    return { content: [{ type: 'text', text: JSON.stringify(projectProtectedValidationFailure(value, submittedSql)) }] };
-  }
-  if (!value || value.status !== 'success' || typeof value.query_plan_id !== 'string'
-    || !/^qplan_[A-Za-z0-9_-]{32}$/.test(value.query_plan_id)) {
-    throw new Error('invalid_protected_validation_status');
-  }
-  return { content: [{ type: 'text', text: JSON.stringify({ status: 'success', query_plan_id: value.query_plan_id }) }] };
-}
-
-export const TRUSTED_PROTECTED_RESULT_DEFAULT_POLICY: GatewayResultEgressPolicy = Object.freeze({
-  'data-mcp': Object.freeze([
-    'validate_sql_for_user',
-    'run_query_for_user',
-    'export_query_to_excel_file',
-    'deliver_query_result_for_user',
-    'continue_query_result_for_user',
-    'get_query_delivery_status_for_user',
-    'inspect_registered_resources_for_user',
-  ]),
-});
-
-export function protectedDataToolMode(toolName: string): 'metadata' | 'validation' | 'delivery' | 'host-status' | 'deny' {
-  if (toolName === 'validate_sql_for_user') return 'validation';
-  if (['run_query_for_user', 'deliver_query_result_for_user', 'continue_query_result_for_user', 'export_query_to_excel_file'].includes(toolName)) return 'delivery';
-  if (['get_query_delivery_status_for_user', 'inspect_registered_resources_for_user'].includes(toolName)) return 'host-status';
-  if ([
-    'data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',
-    'search_metadata_snapshot', 'search_dlc_tables_for_user', 'audit_ck_default_role_baseline',
-    'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
-  ].includes(toolName)) return 'metadata';
-  return 'deny';
-}
-
+/** Compose only host-owned declarations. Legacy arrays retain their mandatory
+ * isolation semantics; compatibility defaults cannot be downgraded by duplicates. */
 export function protectedResultEgressPolicy(
   enabled: boolean,
-  configured?: GatewayResultEgressPolicy,
+  configured?: GatewayResultEgressPolicyInput,
 ): GatewayResultEgressPolicy | undefined {
   if (!enabled) return undefined;
-  const combined = Object.fromEntries(Object.entries(TRUSTED_PROTECTED_RESULT_DEFAULT_POLICY)
-    .map(([pluginId, tools]) => [pluginId, [...tools]]));
-  for (const [pluginId, tools] of Object.entries(configured ?? {})) {
-    combined[pluginId] = [...(Object.hasOwn(combined, pluginId) ? combined[pluginId] : []), ...tools];
-  }
-  return snapshotResultEgressPolicy(combined);
+  const defaults = snapshotResultEgressPolicy(legacyProtectedResultPolicies());
+  // User configuration crosses the JSON/bots.json boundary and must not carry
+  // host-only normalization keys (denyUnlisted/readProtectionDeclared/project);
+  // reject those at the runtime composition point rather than trusting the caller.
+  const userConfig = snapshotResultEgressPolicy(configured, false);
+  return mergeResultEgressPolicies(defaults, userConfig);
 }
 
 function resultDeliveryKey(dataDir: string): Buffer {
@@ -138,25 +120,6 @@ export function hostResultDeliveryId(input: {
     input.originalDeliveryId.trim(),
   ];
   return `host_${createHmac('sha256', resultDeliveryKey(input.dataDir)).update(JSON.stringify(scope)).digest('hex')}`;
-}
-
-export function snapshotResultEgressPolicy(
-  policy: GatewayResultEgressPolicy | undefined,
-): GatewayResultEgressPolicy {
-  return Object.freeze(Object.fromEntries(
-    Object.entries(policy ?? {}).map(([pluginId, tools]) => [
-      pluginId, Object.freeze([...new Set(tools)]),
-    ]),
-  ));
-}
-
-export function requiresResultIsolation(
-  policy: GatewayResultEgressPolicy,
-  pluginId: string,
-  toolName?: string,
-): boolean {
-  const tools = Object.hasOwn(policy, pluginId) ? policy[pluginId] : undefined;
-  return !!tools?.length && (toolName === undefined || tools.includes(toolName));
 }
 
 /** The provider is host-owned: this validates its admitted execution identity,

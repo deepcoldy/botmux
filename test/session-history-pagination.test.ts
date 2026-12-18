@@ -17,6 +17,8 @@ import {
   listSessionMessagesPage,
 } from '../src/im/lark/client.js';
 
+import { clearSessionHistoryThreadIdCache } from '../src/im/lark/session-history-thread-cache.js';
+
 const MESSAGE_LIST_URL = '/open-apis/im/v1/messages';
 
 function textMessage(messageId: string, rootId?: string) {
@@ -32,6 +34,7 @@ function textMessage(messageId: string, rootId?: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  clearSessionHistoryThreadIdCache();
 });
 
 describe('session history cursor binding', () => {
@@ -204,5 +207,51 @@ describe('session history cursor binding', () => {
     const second = await listSessionMessagesPage('cli_test', { ...options, pageToken: first.pageToken });
     expect(second.messages.map(m => m.message_id)).toEqual(['om_old']);
     expect(listParams.map(p => p.container_id_type)).toEqual(['chat', 'chat']);
+  });
+
+  it('uses one provider page for limit=25 and reuses the successful root mapping on another first-page open', async () => {
+    let rootLookups = 0;
+    const listParams: any[] = [];
+    mocks.request.mockImplementation(async ({ url, params }: any) => {
+      if (url === `${MESSAGE_LIST_URL}/om_root`) {
+        rootLookups += 1;
+        return { code: 0, data: { items: [{ thread_id: 'omt_topic_a' }] } };
+      }
+      if (url !== MESSAGE_LIST_URL) throw new Error(`unexpected request ${url}`);
+      listParams.push(params);
+      return {
+        code: 0,
+        data: { items: [textMessage('om_new')], has_more: false },
+      };
+    });
+    const options = { scope: 'thread' as const, chatId: 'oc_chat_a', rootMessageId: 'om_root', limit: 25 };
+    await listSessionMessagesPage('cli_test', options);
+    await listSessionMessagesPage('cli_test', options);
+    expect(rootLookups).toBe(1);
+    expect(listParams).toHaveLength(2);
+    expect(listParams.every(params => params.page_size === 25 && params.container_id === 'omt_topic_a')).toBe(true);
+  });
+
+  it('retries a failed root lookup instead of caching the chat fallback', async () => {
+    let rootLookups = 0;
+    const containers: string[] = [];
+    mocks.request.mockImplementation(async ({ url, params }: any) => {
+      if (url === `${MESSAGE_LIST_URL}/om_root`) {
+        rootLookups += 1;
+        if (rootLookups === 1) throw new Error('temporary');
+        return { code: 0, data: { items: [{ thread_id: 'omt_recovered' }] } };
+      }
+      if (url !== MESSAGE_LIST_URL) throw new Error(`unexpected request ${url}`);
+      containers.push(params.container_id_type);
+      return {
+        code: 0,
+        data: { items: [textMessage('om_new', 'om_root')], has_more: false },
+      };
+    });
+    const options = { scope: 'thread' as const, chatId: 'oc_chat_a', rootMessageId: 'om_root', limit: 25 };
+    await listSessionMessagesPage('cli_test', options);
+    await listSessionMessagesPage('cli_test', options);
+    expect(rootLookups).toBe(2);
+    expect(containers).toEqual(['chat', 'thread']);
   });
 });

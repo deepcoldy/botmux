@@ -51,11 +51,12 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFile
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { getBot, getBotClient } from '../../bot-registry.js';
-import { boundSubjectForTitle, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
+import { boundSubjectForTitle, isCodemodeToolName, pathSubjectFromArgsString, pathSubjectFromInputObject, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
 import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from '../../services/bridge-fallback-gate.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
 import { isSilentMessageListenerSession } from '../../core/message-listener-silence.js';
+import { isGroupJoinStatusTurn } from '../../core/group-join-status-turn.js';
 import { pendingStartingCardPublication } from '../../core/starting-card-publication.js';
 import { TopicSendError } from '../../cli/topic-send-guard.js';
 import { privateReplyEnabled } from '../../core/private-reply.js';
@@ -124,6 +125,16 @@ interface CotState {
   /** toolCallId → highlight language, resolved when the CALL is seen (a
    *  tool_result entry has no tool name) and consumed by its result. */
   resultLanguages?: Map<string, string>;
+  /** toolCallId → parentMessageId captured when TOOL_CALL_START is emitted,
+   *  reused by TOOL_CALL_ARGS / TOOL_CALL_END / TOOL_CALL_RESULT so a tool
+   *  stays attached to its originating parent across batches and restarts. */
+  toolParentIds?: Map<string, string>;
+  /** toolCallId → extracted codemode script, captured on tool_call and
+   *  consumed on tool_result so TOOL_CALL_RESULT renders script + output. */
+  toolCallScripts?: Map<string, string>;
+  /** Last AG-UI event timestamp (ms) emitted for this CoT stream; guarantees
+   *  strictly monotonic timestamps within a batch and across restarts. */
+  lastEventTimestamp?: number;
   pumping: boolean;
   /** Unified replies publish this bubble before their answer card. */
   beforeReply?: boolean;
@@ -133,6 +144,9 @@ interface CotState {
   releasePublication?: () => void;
   /** Set when turn_terminal arrives; consumed by the pump's final flush. */
   finishStatus?: 'done' | 'interrupted';
+  /** True once an interrupted notice PUT succeeded; prevents retry sweeps from
+   *  re-appending duplicate notices or stray REASONING_END events. */
+  noticeSent?: boolean;
   /** Worker loss is not evidence that an external adopted CLI stopped. */
   workerDisconnected?: boolean;
   /** A surviving native CLI owns the task; transport loss is not its terminal. */
@@ -294,8 +308,12 @@ function recordCotOrphanMarker(ds: DaemonSession, state: CotState): boolean {
       lastParentId: state.lastParentId,
       reasoningOpenId: state.reasoningOpenId ?? null,
       resultLanguages: [...(state.resultLanguages ?? [])],
+      toolParentIds: [...(state.toolParentIds ?? [])],
+      toolCallScripts: [...(state.toolCallScripts ?? [])],
+      ...(validMarkerTimestamp(state.lastEventTimestamp) !== undefined ? { lastEventTimestamp: state.lastEventTimestamp } : {}),
       retiredKeys: retiredKeys.get(ds) ?? [],
       ...(state.finishStatus ? { finishStatus: state.finishStatus } : {}),
+      ...(state.noticeSent ? { noticeSent: true } : {}),
     }), { mode: 0o600 });
     renameSync(tmp, path);
     clearCreateIntent(ds, state);
@@ -452,6 +470,7 @@ function retireSupersededCotMarkers(ds: DaemonSession, binding: { turnId: string
       turnId: rec.turnId, turnKey: rec.turnKey, cotId: rec.cotId, messageId: rec.messageId,
       disabled: true, settled: true, pumping: false, sentCount: 0,
       nodeOffset: rec.nextNodeIndex, finishStatus: 'done',
+      lastEventTimestamp: validMarkerTimestamp(rec.lastEventTimestamp),
       recovery: { larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
         nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey },
     };
@@ -462,6 +481,17 @@ function retireSupersededCotMarkers(ds: DaemonSession, binding: { turnId: string
     rememberRecentState(ds, state);
     void completeAndClear(ds, state, 'done');
   }
+}
+
+function parseMarkerStringMap(raw: unknown): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!Array.isArray(raw)) return map;
+  for (const pair of raw) {
+    if (Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string' && pair[0] && pair[1]) {
+      map.set(pair[0], pair[1]);
+    }
+  }
+  return map;
 }
 
 function recoveredCotState(rec: any): CotState {
@@ -475,7 +505,13 @@ function recoveredCotState(rec: any): CotState {
     lastReasoningId,
     lastParentId,
     reasoningOpenId,
-    resultLanguages: new Map(Array.isArray(rec.resultLanguages) ? rec.resultLanguages : []),
+    resultLanguages: parseMarkerStringMap(rec.resultLanguages),
+    toolParentIds: parseMarkerStringMap(rec.toolParentIds),
+    toolCallScripts: parseMarkerStringMap(rec.toolCallScripts),
+    lastEventTimestamp: validMarkerTimestamp(rec.lastEventTimestamp),
+    // Carry the delivered-notice flag across resume so re-recording the marker
+    // (and a later sweep) does not duplicate an already-sent interruption notice.
+    noticeSent: rec.noticeSent === true,
     recovery: { larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
       nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey },
   };
@@ -537,6 +573,37 @@ function checkpointCotTerminal(ds: DaemonSession, state: CotState): boolean {
 }
 
 /**
+ * Mandatory pre-PUT checkpoint for a terminal batch whose clock has already
+ * advanced. Unlike {@link checkpointCotTerminal}, a failed write blocks the
+ * send for EVERY session (not just recovery): emitting terminal events with a
+ * non-durable clock would let a crash reuse the terminal timestamps. On failure
+ * arm the same bounded 1s retry and return false; the caller must not PUT.
+ */
+function persistTerminalClockOrRetry(ds: DaemonSession, state: CotState): boolean {
+  if (recordCotOrphanMarker(ds, state)) {
+    if (state.terminalCheckpointRetry) clearTimeout(state.terminalCheckpointRetry);
+    state.terminalCheckpointRetry = undefined;
+    return true;
+  }
+  // Identity changed: this state no longer owns the marker. Do not arm a retry
+  // or let the pump re-enter; the finally condition also excludes mismatch.
+  if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
+  if (!state.terminalCheckpointRetry) {
+    state.terminalCheckpointRetry = setTimeout(() => {
+      state.terminalCheckpointRetry = undefined;
+      if (state.settled) return;
+      // Re-check ownership before re-entering the pump (identity may have changed).
+      if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
+      state.pausedForRestore = false;
+      if (state.disabled) closeDisabledCot(ds, state);
+      else void pump(ds, state);
+    }, 1000);
+    state.terminalCheckpointRetry.unref?.();
+  }
+  return false;
+}
+
+/**
  * Close CoT bubbles orphaned by a previous daemon generation. Call once at
  * startup after this daemon's bot is registered (needs its client).
  *
@@ -564,6 +631,7 @@ export async function sweepOrphanCotMessages(
         resumable?: boolean; sessionId?: string; chatId?: string; turnId?: string; finishStatus?: string;
         createPending?: boolean; nativeSessionId?: string; targetKey?: string;
         prologueStarted?: boolean; lastReasoningId?: string; reasoningOpenId?: string | null;
+        lastEventTimestamp?: unknown; noticeSent?: boolean;
       };
       parsedMarker = true;
       if (rec.createPending) continue; // unresolved POST: never create/complete speculatively
@@ -574,7 +642,7 @@ export async function sweepOrphanCotMessages(
           && canResume?.({ larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
             turnId: rec.turnId, nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey })) continue;
         const c = getBotClient(rec.larkAppId);
-        if (rec.finishStatus !== 'done') {
+        if (rec.finishStatus !== 'done' && rec.noticeSent !== true) {
           // Annotate BEFORE terminating. Order is forced by the API, not a
           // preference: once a CoT is completed every later append is rejected
           // with "COT already in terminal state" (verified against the live
@@ -594,16 +662,40 @@ export async function sweepOrphanCotMessages(
             const orphanLastReasoningId = typeof rec.lastReasoningId === 'string' && rec.lastReasoningId.length > 0
               ? rec.lastReasoningId
               : undefined;
+            const orphanClock: EventClock = {
+              lastEventTimestamp: validMarkerTimestamp(rec.lastEventTimestamp),
+            };
+            const noticeEvents = prepareCotEvents(
+              bracketedInterruptedNoticeEvents(
+                rec.larkAppId,
+                markerReasoningOpenId(rec),
+                orphanLastReasoningId,
+                'cot.interrupted',
+                orphanClock,
+              ),
+              rec.larkAppId,
+            );
+            // Durably advance the clock BEFORE the PUT. This checkpoint is a
+            // precondition for sending: if it cannot be written we must not PUT
+            // unchecked events (otherwise an ACK loss would make the retry reuse
+            // timestamps). A write/rename failure propagates to the outer catch,
+            // which skips the PUT and still runs completion below. If the server
+            // accepts the notice but the ACK is lost (or complete later fails),
+            // the persisted clock makes the retry strictly monotonic. The span
+            // stays open and noticeSent stays unset until explicit code===0.
+            const advancedTimestamp = validMarkerTimestamp(orphanClock.lastEventTimestamp);
+            if (advancedTimestamp !== undefined) {
+              const preTmp = `${p}.${process.pid}.pretmp`;
+              writeFileSync(preTmp, JSON.stringify({ ...rec, lastEventTimestamp: advancedTimestamp }), { mode: 0o600 });
+              renameSync(preTmp, p);
+            }
             const noticeResponse = await c.request({
               method: 'PUT',
               url: '/open-apis/im/v1/message_cot',
               data: {
                 cot_id: rec.cotId,
                 message_id: rec.messageId,
-                events: prepareCotEvents(
-                  bracketedInterruptedNoticeEvents(rec.larkAppId, markerReasoningOpenId(rec), orphanLastReasoningId),
-                  rec.larkAppId,
-                ),
+                events: noticeEvents,
               },
               timeout: COT_REQUEST_TIMEOUT_MS,
             } as any);
@@ -612,6 +704,27 @@ export async function sweepOrphanCotMessages(
               continue;
             }
             assertCotResponse(rec.larkAppId, noticeResponse);
+            // Legacy mode tolerates non-zero business codes in assertCotResponse;
+            // a notice that was not accepted must not be recorded as delivered,
+            // otherwise a failed completion would make every later sweep skip it.
+            if (noticeResponse?.code !== 0) {
+              logger.warn(`[cot] orphan notice ${rec.cotId} not accepted (code=${noticeResponse?.code}); will retry`);
+            } else {
+            // Persist notice delivery + closed span after explicit acceptance.
+            // The advanced clock was already checkpointed before the PUT.
+            try {
+              const tmp = `${p}.${process.pid}.tmp`;
+              writeFileSync(tmp, JSON.stringify({
+                ...rec,
+                reasoningOpenId: null,
+                noticeSent: true,
+                ...(advancedTimestamp !== undefined
+                  ? { lastEventTimestamp: advancedTimestamp }
+                  : {}),
+              }), { mode: 0o600 });
+              renameSync(tmp, p);
+            } catch { /* best-effort */ }
+            }
           } catch (err) {
             if (err instanceof TopicSendError) throw err;
             logger.warn(`[cot] orphan notice ${rec.cotId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -757,8 +870,57 @@ function hasVisibleCotEntries(entries: readonly CotEntry[], showThinking: boolea
   });
 }
 
-function ev(eventType: string, content: unknown): CotEvent {
-  return { event_type: eventType, content: JSON.stringify(content), timestamp: Date.now() };
+type EventClock = Pick<CotState, 'lastEventTimestamp'>;
+
+function validMarkerTimestamp(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function nextEventTimestamp(clock: EventClock): number {
+  const now = Date.now();
+  const prev = validMarkerTimestamp(clock.lastEventTimestamp) ?? 0;
+  const ts = Math.max(now, prev + 1);
+  clock.lastEventTimestamp = ts;
+  return ts;
+}
+
+function ev(eventType: string, content: unknown, clock: EventClock): CotEvent {
+  return { event_type: eventType, content: JSON.stringify(content), timestamp: nextEventTimestamp(clock) };
+}
+
+function splitDeltaByUtf8Budget(text: string, budget: number): string[] {
+  const chunks: string[] = [];
+  let chunk = '';
+  let chunkBytes = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(JSON.stringify(ch), 'utf8') - 2;
+    if (chunk.length > 0 && chunkBytes + chBytes > budget) {
+      chunks.push(chunk);
+      chunk = '';
+      chunkBytes = 0;
+    }
+    chunk += ch;
+    chunkBytes += chBytes;
+  }
+  if (chunk.length > 0) chunks.push(chunk);
+  return chunks;
+}
+
+function chunkedDeltaEvents(
+  eventType: 'REASONING_MESSAGE_CONTENT' | 'TEXT_MESSAGE_CONTENT' | 'TOOL_CALL_ARGS',
+  baseFields: Record<string, unknown>,
+  text: string,
+  clock: EventClock,
+): CotEvent[] {
+  const whole = JSON.stringify({ ...baseFields, delta: text });
+  if (Buffer.byteLength(whole, 'utf8') <= COT_EVENT_CONTENT_MAX_BYTES) {
+    return [{ event_type: eventType, content: whole, timestamp: nextEventTimestamp(clock) }];
+  }
+  const baseBytes = Buffer.byteLength(JSON.stringify({ ...baseFields, delta: '' }), 'utf8');
+  const budget = Math.max(64, COT_EVENT_CONTENT_MAX_BYTES - baseBytes);
+  return splitDeltaByUtf8Budget(text, budget).map(delta =>
+    ev(eventType, { ...baseFields, delta }, clock),
+  );
 }
 
 /** Split a delta string into one or more *_CONTENT events so every serialized
@@ -768,30 +930,24 @@ function contentDeltaEvents(
   eventType: 'REASONING_MESSAGE_CONTENT' | 'TEXT_MESSAGE_CONTENT',
   messageId: string,
   text: string,
+  clock: EventClock,
 ): CotEvent[] {
-  const whole = JSON.stringify({ messageId, delta: text });
-  if (Buffer.byteLength(whole, 'utf8') <= COT_EVENT_CONTENT_MAX_BYTES) {
-    return [{ event_type: eventType, content: whole, timestamp: Date.now() }];
-  }
-  const baseBytes = Buffer.byteLength(JSON.stringify({ messageId, delta: '' }), 'utf8');
-  const budget = Math.max(64, COT_EVENT_CONTENT_MAX_BYTES - baseBytes);
-  const events: CotEvent[] = [];
-  let chunk = '';
-  let chunkBytes = 0;
-  for (const ch of text) {
-    const chBytes = Buffer.byteLength(JSON.stringify(ch), 'utf8') - 2;
-    if (chunk.length > 0 && chunkBytes + chBytes > budget) {
-      events.push(ev(eventType, { messageId, delta: chunk }));
-      chunk = '';
-      chunkBytes = 0;
-    }
-    chunk += ch;
-    chunkBytes += chBytes;
-  }
-  if (chunk.length > 0) {
-    events.push(ev(eventType, { messageId, delta: chunk }));
-  }
-  return events;
+  return chunkedDeltaEvents(eventType, { messageId }, text, clock);
+}
+
+function toolCallArgsEvents(
+  toolCallId: string,
+  args: string,
+  parentMessageId: string | undefined,
+  clock: EventClock,
+): CotEvent[] {
+  if (args.length === 0) return [];
+  return chunkedDeltaEvents(
+    'TOOL_CALL_ARGS',
+    { toolCallId, ...(parentMessageId ? { parentMessageId } : {}) },
+    args,
+    clock,
+  );
 }
 
 /**
@@ -811,14 +967,16 @@ function contentDeltaEvents(
  * never appear.
  */
 function interruptedNoticeEvents(
-  larkAppId: string, lastReasoningId?: string,
-  noticeKey: 'cot.interrupted' | 'cot.worker_disconnected' = 'cot.interrupted',
+  larkAppId: string,
+  lastReasoningId: string | undefined,
+  noticeKey: 'cot.interrupted' | 'cot.worker_disconnected',
+  clock: EventClock,
 ): CotEvent[] {
   const mid = `reasoning-interrupted-${lastReasoningId ?? 'orphan'}`;
   return [
-    ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }),
-    ev('REASONING_MESSAGE_CONTENT', { messageId: mid, delta: t(noticeKey, {}, localeForBot(larkAppId)) }),
-    ev('REASONING_MESSAGE_END', { messageId: mid }),
+    ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }, clock),
+    ev('REASONING_MESSAGE_CONTENT', { messageId: mid, delta: t(noticeKey, {}, localeForBot(larkAppId)) }, clock),
+    ev('REASONING_MESSAGE_END', { messageId: mid }, clock),
   ];
 }
 
@@ -849,14 +1007,15 @@ function markerReasoningOpenId(rec: {
 function bracketedInterruptedNoticeEvents(
   larkAppId: string,
   reasoningOpenId: string | undefined,
-  lastReasoningId?: string,
-  noticeKey: 'cot.interrupted' | 'cot.worker_disconnected' = 'cot.interrupted',
+  lastReasoningId: string | undefined,
+  noticeKey: 'cot.interrupted' | 'cot.worker_disconnected',
+  clock: EventClock,
 ): CotEvent[] {
   const openId = reasoningOpenId ?? `reasoning-interrupted-${lastReasoningId ?? 'orphan'}`;
   return [
-    ...(!reasoningOpenId ? [ev('REASONING_START', { messageId: openId })] : []),
-    ...interruptedNoticeEvents(larkAppId, lastReasoningId, noticeKey),
-    ev('REASONING_END', { messageId: openId }),
+    ...(!reasoningOpenId ? [ev('REASONING_START', { messageId: openId }, clock)] : []),
+    ...interruptedNoticeEvents(larkAppId, lastReasoningId, noticeKey, clock),
+    ev('REASONING_END', { messageId: openId }, clock),
   ];
 }
 
@@ -970,17 +1129,22 @@ async function apiCreate(ds: DaemonSession, state: CotState): Promise<void> {
   state.messageId = messageId;
 }
 
-async function apiAppend(ds: DaemonSession, state: CotState, events: CotEvent[]): Promise<void> {
+async function apiAppend(
+  ds: DaemonSession,
+  state: CotState,
+  events: CotEvent[],
+  allowSettled = false,
+): Promise<void> {
   if (events.length === 0) return;
   events = prepareCotEvents(events, ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
   const c = getBotClient(ds.larkAppId);
   // PUT body caps events at 50 per call.
   for (let i = 0; i < events.length; i += 50) {
-    if (state.owns?.() === false) return;
+    if (state.owns?.() === false || (!allowSettled && state.settled)) return;
     if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
       await assertCotWriteAllowed(ds, state, state.messageId);
     }
-    if (state.pausedForRestore || state.owns?.() === false) return;
+    if (state.pausedForRestore || state.owns?.() === false || (!allowSettled && state.settled)) return;
     const response = await c.request({
       method: 'PUT',
       url: '/open-apis/im/v1/message_cot',
@@ -989,6 +1153,39 @@ async function apiAppend(ds: DaemonSession, state: CotState, events: CotEvent[])
     } as any);
     assertCotResponse(ds.larkAppId, response, state);
   }
+}
+
+/**
+ * Strict delivery for a terminal interrupted-notice bracket (always a handful
+ * of events, so a single PUT). Unlike {@link apiAppend}, which keeps the
+ * legacy best-effort chunk semantics for ordinary batches, this returns true
+ * only when the endpoint explicitly accepted the notice (`code === 0`) or the
+ * CoT is already terminal. A legacy-tolerated non-zero business code, an
+ * ownership/paused short-circuit, or a network failure resolves/rejects as not
+ * delivered so callers must not persist `noticeSent` or close the open span.
+ */
+async function deliverNoticeEvents(
+  ds: DaemonSession,
+  state: CotState,
+  events: CotEvent[],
+): Promise<boolean> {
+  if (events.length === 0) return true;
+  if (state.owns?.() === false || state.pausedForRestore) return false;
+  const prepared = prepareCotEvents(events, ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
+  if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
+    await assertCotWriteAllowed(ds, state, state.messageId);
+  }
+  if (state.owns?.() === false || state.pausedForRestore) return false;
+  const c = getBotClient(ds.larkAppId);
+  const response = await c.request({
+    method: 'PUT',
+    url: '/open-apis/im/v1/message_cot',
+    data: { cot_id: state.cotId, message_id: state.messageId, events: prepared.slice(0, 50) },
+    timeout: COT_REQUEST_TIMEOUT_MS,
+  } as any);
+  if (cotAlreadyTerminal(response)) return true;
+  assertCotResponse(ds.larkAppId, response, state);
+  return response?.code === 0;
 }
 
 /** Explicit completion when the normal event stream cannot close the bubble. */
@@ -1081,7 +1278,11 @@ function toolTitleSubject(entry: { args: string; subject?: string }): ToolSubjec
 }
 
 /** Category label plus the concrete subject when one can be extracted. */
-function toolTitle(ds: DaemonSession, entry: { name: string; args: string }, labelKey: string, subject: string): string {
+function toolTitle(ds: DaemonSession, entry: Extract<CotEntry, { kind: 'tool_call' }>, labelKey: string, subject: string): string {
+  if (entry.compact && entry.name !== 'apply_patch') {
+    if (entry.name === 'shell' && subject) return subject;
+    if (entry.name !== 'shell') return subject ? `${entry.name} ${subject}` : entry.name;
+  }
   const label = t(labelKey, { name: entry.name }, localeForBot(ds.larkAppId));
   return subject.length > 0 ? `${label} · ${subject}` : label;
 }
@@ -1106,9 +1307,210 @@ const COT_EXT_LANGUAGES: Record<string, string> = {
   html: 'html', css: 'css', scss: 'scss', sql: 'sql', md: 'markdown',
 };
 
-function resultLanguage(toolName: string | undefined, subject: string | undefined): string | undefined {
+/** Extract the JS script body from a codemode tool call's JSON `args`,
+ *  supporting both complete JSON and mid-string truncated JSON from older
+ *  workers without ever leaking raw `{"code":` fragments. */
+function extractCodemodeScript(args: string): string | undefined {
+  const raw = args.trim();
+  if (!raw.startsWith('{')) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const code = (parsed as Record<string, unknown>).code;
+      if (typeof code === 'string' && code.trim().length > 0) {
+        return code.replace(/^\n+|\s+$/g, '');
+      }
+      return undefined;
+    }
+  } catch { /* truncated JSON — try recovering `"code":"..."` below */ }
+  const complete = raw.match(/"code"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (complete) {
+    try {
+      const decoded = JSON.parse(`"${complete[1]}"`);
+      if (typeof decoded === 'string' && decoded.trim().length > 0) {
+        return decoded.replace(/^\n+|\s+$/g, '');
+      }
+    } catch { /* invalid escape */ }
+    return undefined;
+  }
+  const partial = raw.match(/"code"\s*:\s*"([\s\S]+)$/);
+  if (!partial) return undefined;
+  const rawBody = partial[1].endsWith('…') ? partial[1].slice(0, -1) : partial[1];
+  // Single forward scan over JSON string tokens: stops cleanly before an
+  // unescaped quote or an incomplete trailing escape (`\`, `\u12`), while
+  // preserving valid escaped backslashes (`\\`) and literal `\\u12` sequences.
+  let end = 0;
+  while (end < rawBody.length) {
+    const ch = rawBody[end];
+    if (ch === '"') break;
+    if (ch === '\\') {
+      if (end + 1 >= rawBody.length) break;
+      if (rawBody[end + 1] === 'u') {
+        if (end + 6 > rawBody.length || !/^[0-9a-fA-F]{4}$/.test(rawBody.slice(end + 2, end + 6))) break;
+        end += 6;
+        continue;
+      }
+      end += 2;
+      continue;
+    }
+    end += 1;
+  }
+  const body = rawBody.slice(0, end);
+  if (!body) return undefined;
+  try {
+    let decoded = JSON.parse(`"${body}"`) as string;
+    if (/[\uD800-\uDBFF]$/.test(decoded)) decoded = decoded.slice(0, -1);
+    const cleaned = decoded.replace(/^\n+|\s+$/g, '');
+    return cleaned.length > 0 ? `${cleaned}…` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function doubleJsonUtf8Bytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(JSON.stringify(text)), 'utf8') - 6;
+}
+
+/** Truncate `text` by UTF-8 bytes of its double-JSON-encoded representation
+ *  (TOOL_CALL_RESULT.content is a JSON string embedded inside event.content)
+ *  without splitting UTF-16 surrogate pairs. */
+function truncateForDoubleJsonBytes(text: string, maxBytes: number): string {
+  if (doubleJsonUtf8Bytes(text) <= maxBytes) return text;
+  const ellipsisBytes = doubleJsonUtf8Bytes('…');
+  if (maxBytes <= ellipsisBytes) return '…';
+  const budget = maxBytes - ellipsisBytes;
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const chBytes = doubleJsonUtf8Bytes(ch);
+    if (used + chBytes > budget) break;
+    out += ch;
+    used += chBytes;
+  }
+  return out.length > 0 ? `${out}…` : '…';
+}
+
+/** Truncate `text` to `maxBytes` while re-checking local-address sanitization
+ *  so cutting a remote Markdown reference-link definition cannot trigger a
+ *  post-truncation expansion past Feishu's 4096-byte ceiling in `prepareCotEvents`. */
+function truncateSanitizedForDoubleJsonBytes(
+  text: string,
+  maxBytes: number,
+  localCtx: ReturnType<typeof localAddressContextForBot>,
+): string {
+  let current = text;
+  for (let pass = 0; pass < 3; pass++) {
+    const cut = truncateForDoubleJsonBytes(current, maxBytes);
+    if (cut === current) return cut;
+    const rechecked = sanitizeLocalAddressText(cut, localCtx);
+    if (rechecked === cut) return cut;
+    current = rechecked;
+  }
+  return truncateForDoubleJsonBytes(current, maxBytes);
+}
+
+function buildToolCallResultContent(
+  ds: DaemonSession,
+  basePayload: Record<string, unknown>,
+  script: string | undefined,
+  entry: Extract<CotEntry, { kind: 'tool_result' }>,
+  language: string | undefined,
+  showToolResult: boolean,
+): string {
+  const resultText = entry.failed
+    ? [t('cot.compact.failed', undefined, localeForBot(ds.larkAppId)), entry.result].filter(Boolean).join('\n')
+    : entry.result;
+  if (!showToolResult || (!script && resultText.length === 0)) {
+    const marker = entry.failed || entry.compactStatus === 'failed' ? 'cot.compact.failed'
+      : entry.compactStatus === 'unknown' ? 'cot.compact.unknown' : 'cot.tool.result_done';
+    return JSON.stringify({ type: 'text', text: t(marker, undefined, localeForBot(ds.larkAppId)) });
+  }
+  const localCtx = localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
+  const safeScript = script ? sanitizeLocalAddressText(script, localCtx) : undefined;
+  const safeResult = resultText.length > 0 ? sanitizeLocalAddressText(resultText, localCtx) : '';
+  const budgetFor = (emptyBody: unknown): number => {
+    const overhead = Buffer.byteLength(
+      JSON.stringify({ ...basePayload, content: JSON.stringify(emptyBody) }),
+      'utf8',
+    );
+    return Math.max(64, COT_EVENT_CONTENT_MAX_BYTES - overhead);
+  };
+  if (safeScript && safeResult.length > 0) {
+    const totalBudget = budgetFor([
+      { type: 'code', language: 'javascript', code: '' },
+      { type: 'code', code: '' },
+    ]);
+    const scriptBytes = doubleJsonUtf8Bytes(safeScript);
+    const resultBytes = doubleJsonUtf8Bytes(safeResult);
+    let scriptBudget = scriptBytes;
+    let resultBudget = resultBytes;
+    if (scriptBytes + resultBytes > totalBudget) {
+      const scriptShare = Math.floor(totalBudget * 0.65);
+      if (scriptBytes <= scriptShare) {
+        resultBudget = totalBudget - scriptBytes;
+      } else if (resultBytes <= totalBudget - scriptShare) {
+        scriptBudget = totalBudget - resultBytes;
+      } else {
+        scriptBudget = scriptShare;
+        resultBudget = totalBudget - scriptShare;
+      }
+    }
+    return JSON.stringify([
+      { type: 'code', language: 'javascript', code: truncateSanitizedForDoubleJsonBytes(safeScript, scriptBudget, localCtx) },
+      { type: 'code', code: truncateSanitizedForDoubleJsonBytes(safeResult, resultBudget, localCtx) },
+    ]);
+  }
+  if (safeScript) {
+    const budget = budgetFor({ type: 'code', language: 'javascript', code: '' });
+    return JSON.stringify({
+      type: 'code',
+      language: 'javascript',
+      code: truncateSanitizedForDoubleJsonBytes(safeScript, budget, localCtx),
+    });
+  }
+  const emptyCode = { type: 'code', ...(language ? { language } : {}), code: '' };
+  const budget = budgetFor(emptyCode);
+  return JSON.stringify({
+    type: 'code',
+    ...(language ? { language } : {}),
+    code: truncateSanitizedForDoubleJsonBytes(safeResult, budget, localCtx),
+  });
+}
+
+/**
+ * Path value used for syntax-highlight language. For structured JSON args the
+ * source is known, so only path-like fields qualify — a `code`/`description`
+ * value ending in `agent.py` must not tag stdout as python. For empty or
+ * non-JSON args (legacy bare-string tools, or a transcript that supplied the
+ * untruncated subject separately) fall back to that full subject so a long
+ * path whose extension survives only in the full input is still highlighted.
+ */
+function languagePathForEntry(entry: { args: string; subject?: string }): string | undefined {
+  const raw = (entry.args ?? '').trim();
+  if (raw.startsWith('{')) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { parsed = undefined; }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      // Complete structured input: source is known, only path fields qualify.
+      return pathSubjectFromInputObject(parsed) || undefined;
+    }
+    // Truncated JSON: recover a closed path field; if that fails (the path is
+    // cut mid-value) fall back to the transcript's full-input subject so a long
+    // path whose extension survives only in the full subject stays highlighted.
+    return pathSubjectFromArgsString(raw) || (entry.subject ? toolTitleSubject(entry).full : undefined);
+  }
+  // Empty or bare (non-JSON) args: legacy behavior uses the args text itself
+  // (e.g. a bare `/repo/bare.py`) or the transcript-provided full subject.
+  if (entry.subject) return toolTitleSubject(entry).full;
+  return raw ? subjectFromArgsString(raw) : undefined;
+}
+
+function resultLanguage(toolName: string | undefined, pathSubject: string | undefined): string | undefined {
   if (!toolName) return undefined;
   const n = toolName.toLowerCase();
+  // Codemode output is execution stdout/JSON, never shell or the file extension
+  // that happens to appear in the script (even if the tool name includes `exec`).
+  if (isCodemodeToolName(n)) return undefined;
   // Shell output is shell-shaped regardless of what the command touched.
   // `exec` is matched as a WHOLE word, not a substring: `execute_sql` /
   // `execute_python` are ordinary tools whose output is not shell.
@@ -1118,8 +1520,11 @@ function resultLanguage(toolName: string | undefined, subject: string | undefine
   // would label prose or match-lists as that language. Mirrors the same family
   // that toolMeta groups under the search icon.
   if (n.includes('fetch') || n.includes('search') || n.includes('grep') || n.includes('glob')) return undefined;
-  // File tools: the subject is the path, so the extension names the language.
-  const ext = subject?.match(/\.([A-Za-z0-9]+)\s*$/)?.[1]?.toLowerCase();
+  // File tools: the language is derived only from a path-like argument field
+  // (never from the generic title subject, which may be a `code`/comment text
+  // ending in e.g. `agent.py`). Paths may contain spaces (`my file.py`).
+  const lastSegment = pathSubject?.split(/[/\\]/).pop() ?? '';
+  const ext = /\.([A-Za-z0-9]+)$/.exec(lastSegment)?.[1]?.toLowerCase();
   return ext ? COT_EXT_LANGUAGES[ext] : undefined;
 }
 
@@ -1143,14 +1548,14 @@ function thinkingPlaceholderEvents(ds: DaemonSession, state: CotState): CotEvent
   const events: CotEvent[] = [];
   if (!state.reasoningOpenId) {
     state.reasoningOpenId = mid;
-    events.push(ev('REASONING_START', { messageId: mid }));
+    events.push(ev('REASONING_START', { messageId: mid }, state));
   }
   state.lastReasoningId = mid;
   state.lastParentId = mid;
   events.push(
-    ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }),
-    ...contentDeltaEvents('REASONING_MESSAGE_CONTENT', mid, t('cot.thinking_placeholder', undefined, localeForBot(ds.larkAppId))),
-    ev('REASONING_MESSAGE_END', { messageId: mid }),
+    ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }, state),
+    ...contentDeltaEvents('REASONING_MESSAGE_CONTENT', mid, t('cot.thinking_placeholder', undefined, localeForBot(ds.larkAppId)), state),
+    ev('REASONING_MESSAGE_END', { messageId: mid }, state),
   );
   return events;
 }
@@ -1171,7 +1576,7 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     const events: CotEvent[] = [];
     if (!state.reasoningOpenId) {
       state.reasoningOpenId = mid;
-      events.push(ev('REASONING_START', { messageId: mid }));
+      events.push(ev('REASONING_START', { messageId: mid }, state));
     }
     state.lastReasoningId = mid;
     state.lastParentId = mid;
@@ -1183,9 +1588,9 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
     );
     events.push(
-      ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }),
-      ...contentDeltaEvents('REASONING_MESSAGE_CONTENT', mid, safeText),
-      ev('REASONING_MESSAGE_END', { messageId: mid }),
+      ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }, state),
+      ...contentDeltaEvents('REASONING_MESSAGE_CONTENT', mid, safeText, state),
+      ev('REASONING_MESSAGE_END', { messageId: mid }, state),
     );
     return events;
   }
@@ -1195,7 +1600,7 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     const mid = textId(state, index);
     const events: CotEvent[] = [];
     if (state.reasoningOpenId) {
-      events.push(ev('REASONING_END', { messageId: state.reasoningOpenId }));
+      events.push(ev('REASONING_END', { messageId: state.reasoningOpenId }, state));
       state.reasoningOpenId = undefined;
     }
     state.lastParentId = mid;
@@ -1204,9 +1609,9 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
     );
     events.push(
-      ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }),
-      ...contentDeltaEvents('TEXT_MESSAGE_CONTENT', mid, safeText),
-      ev('TEXT_MESSAGE_END', { messageId: mid }),
+      ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }, state),
+      ...contentDeltaEvents('TEXT_MESSAGE_CONTENT', mid, safeText, state),
+      ev('TEXT_MESSAGE_END', { messageId: mid }, state),
     );
     return events;
   }
@@ -1216,18 +1621,36 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     const placeholder = !state.lastParentId && cotThinkingEnabled(ds)
       ? thinkingPlaceholderEvents(ds, state)
       : [];
+    const parentMessageId = state.lastParentId;
+    if (parentMessageId) {
+      if (!state.toolParentIds) state.toolParentIds = new Map();
+      state.toolParentIds.set(entry.id, parentMessageId);
+    } else {
+      state.toolParentIds?.delete(entry.id);
+    }
     const meta = toolMeta(entry.name);
     const subject = toolTitleSubject(entry);
     // A tool_result entry carries only {id, result} — no tool name — so the
-    // language has to be resolved here, while the call's name and subject are
-    // in hand, and remembered for the matching result. Detection uses the
-    // UNTRUNCATED subject: a path longer than the title cap still ends in its
-    // extension, which the display string has already lost to the ellipsis.
-    const lang = resultLanguage(entry.name, subject.full);
+    // language has to be resolved here, while the call's name is in hand, and
+    // remembered for the matching result. Extension detection is source-aware:
+    // structured args only contribute path-like fields (never `code`/comment
+    // text); empty/non-JSON args (legacy bare strings or a transcript-provided
+    // full subject) keep the full-subject extension behaviour.
+    const lang = resultLanguage(entry.name, languagePathForEntry(entry));
     if (lang) {
       if (!state.resultLanguages) state.resultLanguages = new Map();
       state.resultLanguages.set(entry.id, lang);
+    } else {
+      state.resultLanguages?.delete(entry.id);
     }
+    const script = isCodemodeToolName(entry.name) ? extractCodemodeScript(entry.args) : undefined;
+    if (script) {
+      if (!state.toolCallScripts) state.toolCallScripts = new Map();
+      state.toolCallScripts.set(entry.id, script);
+    } else {
+      state.toolCallScripts?.delete(entry.id);
+    }
+    const parentField = parentMessageId ? { parentMessageId } : {};
     return [
       ...placeholder,
       ev('TOOL_CALL_START', {
@@ -1235,25 +1658,33 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
         icon: meta.icon,
         title: toolTitle(ds, entry, meta.labelKey, subject.display),
         toolCallName: entry.name,
-        ...(state.lastParentId ? { parentMessageId: state.lastParentId } : {}),
-      }),
-      ...(entry.args.length > 0 ? [ev('TOOL_CALL_ARGS', { toolCallId: entry.id, delta: entry.args })] : []),
-      ev('TOOL_CALL_END', { toolCallId: entry.id }),
+        ...parentField,
+      }, state),
+      ...toolCallArgsEvents(entry.id, entry.args, parentMessageId, state),
+      ev('TOOL_CALL_END', { toolCallId: entry.id, ...parentField }, state),
     ];
   }
   // TOOL_CALL_RESULT settles the tool node. Empty results still need a compact
   // completion marker so the Feishu renderer does not leave the node spinning.
-  const omitResult = !cotToolResultEnabled(ds) || entry.result.length === 0;
-  const language = omitResult ? undefined : state.resultLanguages?.get(entry.id);
+  const showToolResult = cotToolResultEnabled(ds);
+  const language = showToolResult && entry.result.length > 0 ? state.resultLanguages?.get(entry.id) : undefined;
+  state.resultLanguages?.delete(entry.id);
+  const script = showToolResult ? state.toolCallScripts?.get(entry.id) : undefined;
+  state.toolCallScripts?.delete(entry.id);
+  const parentMessageId = state.toolParentIds?.get(entry.id);
+  state.toolParentIds?.delete(entry.id);
+  const basePayload = {
+    messageId: `tr-${entry.id}`,
+    toolCallId: entry.id,
+    role: 'tool',
+    status: 'done',
+    ...(parentMessageId ? { parentMessageId } : {}),
+  };
   return [
     ev('TOOL_CALL_RESULT', {
-      messageId: `tr-${entry.id}`,
-      toolCallId: entry.id,
-      role: 'tool',
-      content: JSON.stringify(omitResult
-        ? { type: 'text', text: t('cot.tool.result_done', undefined, localeForBot(ds.larkAppId)) }
-        : { type: 'code', ...(language ? { language } : {}), code: entry.result }),
-    }),
+      ...basePayload,
+      content: buildToolCallResultContent(ds, basePayload, script, entry, language, showToolResult),
+    }, state),
   ];
 }
 
@@ -1330,11 +1761,12 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         if (state.pausedForRestore) break;
       }
       if (!state.prologueStarted) {
+        const prologue = [
+          ev('RUN_STARTED', { threadId: ds.session.sessionId, runId: state.turnId }, state),
+        ];
         state.prologueStarted = true;
         if (!recordCotOrphanMarker(ds, state) && state.recovery) throw new Error('CoT recovery checkpoint unavailable');
-        await apiAppend(ds, state, [
-          ev('RUN_STARTED', { threadId: ds.session.sessionId, runId: state.turnId }),
-        ]);
+        await apiAppend(ds, state, prologue);
         const abandoned = stopUnownedCot(ds, state);
         if (abandoned) { await abandoned; break; }
         if (state.pausedForRestore) break;
@@ -1365,23 +1797,41 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         if (!checkpointCotTerminal(ds, state)) break;
         const terminalEvents: CotEvent[] = [];
         if (state.workerDisconnected) {
-          terminalEvents.push(
-            ...bracketedInterruptedNoticeEvents(
-              ds.larkAppId,
-              state.reasoningOpenId,
-              state.lastReasoningId,
-              'cot.worker_disconnected',
-            ),
+          // Strict confirmation: only close the span / record noticeSent when
+          // the bracket is accepted. A legacy business reject resolves false
+          // (so the marker stays retryable); a transport/TopicSendError rejects
+          // and is handled by the pump outer catch exactly as before.
+          const noticeEvents = bracketedInterruptedNoticeEvents(
+            ds.larkAppId,
+            state.reasoningOpenId,
+            state.lastReasoningId,
+            'cot.worker_disconnected',
+            state,
           );
-          state.reasoningOpenId = undefined;
+          state.noticeSent = false;
+          // The advanced clock must be durable before the notice PUT; a failed
+          // checkpoint blocks the send and arms the bounded retry (break).
+          if (!persistTerminalClockOrRetry(ds, state)) break;
+          const delivered = await deliverNoticeEvents(ds, state, noticeEvents);
+          if (delivered) {
+            state.reasoningOpenId = undefined;
+            state.noticeSent = true;
+          }
+          recordCotOrphanMarker(ds, state);
         } else if (state.reasoningOpenId) {
-          terminalEvents.push(ev('REASONING_END', { messageId: state.reasoningOpenId }));
-          state.reasoningOpenId = undefined;
+          terminalEvents.push(ev('REASONING_END', { messageId: state.reasoningOpenId }, state));
         }
         if (state.finishStatus === 'done') {
-          terminalEvents.push(ev('RUN_FINISHED', { threadId: ds.session.sessionId, runId: state.turnId, status: 'done' }));
+          terminalEvents.push(ev('RUN_FINISHED', { threadId: ds.session.sessionId, runId: state.turnId, status: 'done' }, state));
         }
-        await apiAppend(ds, state, terminalEvents);
+        if (terminalEvents.length > 0) {
+          // Checkpoint the advanced terminal clock BEFORE the PUT. If the write
+          // fails, do not send unchecked terminal events; the helper arms a
+          // bounded retry and this break lets the timer re-run the pump.
+          if (!persistTerminalClockOrRetry(ds, state)) break;
+          await apiAppend(ds, state, terminalEvents);
+        }
+        if (!state.workerDisconnected && state.reasoningOpenId) state.reasoningOpenId = undefined;
         const abandoned = stopUnownedCot(ds, state);
         if (abandoned) { await abandoned; break; }
         if (state.finishStatus === 'interrupted') await apiComplete(ds, state, 'error');
@@ -1409,8 +1859,11 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
       state.resumeRequested = false;
       resumeCotMessage(ds);
     }
-    // Work queued while we were failing/finishing a batch above.
-    if (!state.disabled && !state.pausedForRestore && !state.terminalCheckpointRetry && (state.pendingEntries !== undefined || (state.finishStatus && !state.settled))) {
+    // Work queued while we were failing/finishing a batch above. Do not re-enter
+    // a state whose recovery identity has changed (the checkpoint helper also
+    // refuses to arm a retry in that case); re-entering would recurse synchronously.
+    const recoveryOwned = !state.recovery || recoveryIdentityMatches(ds, state.recovery);
+    if (recoveryOwned && !state.disabled && !state.pausedForRestore && !state.terminalCheckpointRetry && (state.pendingEntries !== undefined || (state.finishStatus && !state.settled))) {
       void pump(ds, state);
     }
   }
@@ -1430,7 +1883,8 @@ export function handleCotThinkingUpdate(
 ): boolean {
   // Thinking bubbles are outbound messages too. Keep silent fires quiet even
   // when /cot show is armed, without suppressing another turn in this session.
-  if (isSilentScheduledTurn(ds, msg.turnId) || ds.session.hiddenThinkingTurns?.includes(msg.turnId)) return false;
+  if (isGroupJoinStatusTurn(ds, msg.turnId)
+    || isSilentScheduledTurn(ds, msg.turnId) || ds.session.hiddenThinkingTurns?.includes(msg.turnId)) return false;
   retireSupersededCotMarkers(ds, msg);
   if (!cotEnabled(ds, mode)) return false;
   const key = turnKeyOf(msg);
@@ -1497,6 +1951,15 @@ export function handleCotThinkingUpdate(
     };
     states.set(ds, state);
     rememberRecentState(ds, state);
+  }
+  // A recovered marker may carry noticeSent=true for the PREVIOUS closure. That
+  // dedup must only cover a resume with no new work. Invalidate it only when the
+  // update actually carries entries beyond what the pump has processed — an
+  // empty unified barrier update (entries: []) or a duplicate cumulative
+  // snapshot must preserve the old dedup state.
+  if (state.noticeSent === true && msg.entries.length > state.sentCount) {
+    state.noticeSent = false;
+    recordCotOrphanMarker(ds, state);
   }
   state.pendingEntries = msg.entries;
   state.owns ??= owns;
@@ -1602,21 +2065,41 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
   }
   if (!state.cotId) return;
   state.finishStatus = 'interrupted';
-  recordCotOrphanMarker(ds, state);
   state.settled = true; // claim it: a concurrent abort/finalize must not double-send
-  try {
-    if (!state.disabled) {
-      const events = bracketedInterruptedNoticeEvents(ds.larkAppId, state.reasoningOpenId, state.lastReasoningId);
-      state.reasoningOpenId = undefined;
-      await apiAppend(ds, state, events);
+  if (!state.disabled) {
+    const events = bracketedInterruptedNoticeEvents(
+      ds.larkAppId,
+      state.reasoningOpenId,
+      state.lastReasoningId,
+      'cot.interrupted',
+      state,
+    );
+    // Persist finishStatus + advanced lastEventTimestamp before touching the wire,
+    // while keeping reasoningOpenId unchanged until notice PUT actually succeeds.
+    // A prior-generation noticeSent is invalidated for this new closure attempt so
+    // a failed send is retried instead of being suppressed as already delivered.
+    state.noticeSent = false;
+    // The advanced clock must be durable before the notice PUT; if the
+    // checkpoint fails, do not send unchecked events (the marker keeps the old
+    // clock/open span for a later sweep).
+    const clockCheckpointed = recordCotOrphanMarker(ds, state);
+    try {
+      const delivered = clockCheckpointed && await deliverNoticeEvents(ds, state, events);
+      if (delivered) {
+        state.reasoningOpenId = undefined;
+        state.noticeSent = true;
+      }
+      recordCotOrphanMarker(ds, state);
+    } catch {
+      // Notice failed — fall through to explicit completion below while keeping
+      // the open reasoningOpenId intact for any later orphan sweep retry.
+      state.noticeSent = false;
+      recordCotOrphanMarker(ds, state);
     }
-    await apiComplete(ds, state, 'error');
-    clearCotOrphanMarker(state);
-  } catch {
-    // Notice failed — still terminate, for the same reason the sweep does:
-    // an unannotated closed bubble beats one that spins forever.
-    await completeAndClear(ds, state, 'error');
+  } else {
+    recordCotOrphanMarker(ds, state);
   }
+  await completeAndClear(ds, state, 'error');
 }
 
 /**

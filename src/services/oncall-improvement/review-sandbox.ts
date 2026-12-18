@@ -3,6 +3,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { compileToBwrap, baselineDeniedHostPaths, mergeFsRules, type FsRule } from '../../adapters/cli/fs-policy.js';
 import { buildCliExecutableReadCarveOuts } from '../../adapters/cli/read-isolation.js';
+import { linuxIsolationSeccompLaunch } from '../../core/linux-isolation.js';
+import { bwrapUsernsSeal } from '../../core/system-bwrap.js';
 
 function canonical(path: string): string {
   try { return realpathSync(path); } catch { return path; }
@@ -57,7 +59,7 @@ function protectedReviewPaths(home: string, botmuxRoot: string): string[] {
     .map(canonicalReviewPath);
 }
 
-export async function reviewSandboxArgs(input: ReviewSandboxInput): Promise<string[]> {
+export async function reviewSandboxArgs(input: ReviewSandboxInput, disableUserns = true, unshareUser = true): Promise<string[]> {
   const { home, profile, profileCopy, catalog, work, isolated } = input;
   const rules: FsRule[] = [];
   const symlinks: Array<{ path: string; target: string }> = [];
@@ -158,7 +160,9 @@ export async function reviewSandboxArgs(input: ReviewSandboxInput): Promise<stri
   const emptiesDir = join(input.scratch, 'masks');
   await mkdir(emptyDir, { mode: 0o700, recursive: true });
   await mkdir(emptiesDir, { mode: 0o700, recursive: true });
-  const spec = compileToBwrap({ rules: mergeFsRules(rules), net: true, writeRegexes: [] }, { symlinks, emptyDir, emptiesDir, filePaths, chdir: isolated ? '/work' : work });
+  const spec = compileToBwrap({ rules: mergeFsRules(rules), net: true, writeRegexes: [] }, {
+    symlinks, emptyDir, emptiesDir, filePaths, chdir: isolated ? '/work' : work, disableUserns, unshareUser,
+  });
   for (const empty of spec.emptyFiles) {
     try { await writeFile(empty.path, '', { mode: 0, flag: 'wx' }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
@@ -169,7 +173,7 @@ export async function reviewSandboxArgs(input: ReviewSandboxInput): Promise<stri
       ...['settings.json', 'config.toml', 'traecli.toml', 'api-key'].flatMap(file =>
         ['--ro-bind-try', join(profileCopy, file), join(profile, file)]),
       ...executableCarveOuts.flatMap(path => ['--ro-bind', path, path]), ...mounts,
-      ...(isolated.stdinFile ? ['--perms', '0600', '--file', '3', isolated.stdinFile] : []),
+      ...(isolated.stdinFile ? ['--perms', '0600', '--file', '5', isolated.stdinFile] : []),
       '--setenv', 'TMPDIR', '/tmp', '--'];
   }
   return [...spec.args, '--bind', profileCopy, profile,
@@ -178,4 +182,28 @@ export async function reviewSandboxArgs(input: ReviewSandboxInput): Promise<stri
     // after the profile copy so it cannot hide the standalone executable tree.
     ...executableCarveOuts.flatMap(path => ['--ro-bind', path, path]),
     '--setenv', 'TMPDIR', '/tmp', '--'];
+}
+
+export interface ReviewSandboxLaunch {
+  bin: string;
+  args: string[];
+  /** Seccomp BPF filter to hand to bwrap on fd 3 (Linux only). */
+  seccompFilter?: Buffer;
+}
+
+/** Capture one capability decision for every launch in a review. Old bwrap
+ * keeps the same nested-userns seal through the inherited seccomp filter; a
+ * failed/empty capability probe keeps the native option and fails closed.
+ * Setuid-root bwrap is forced onto the seccomp fallback because `--unshare-user`
+ * can make its uid-map setup fail. The launch is a direct bwrap child (no
+ * intermediate shell) so `--die-with-parent` tracks the botmux process. */
+export function createReviewSandboxLauncher(sandbox: string) {
+  const decision = bwrapUsernsSeal(sandbox);
+  const native = decision.seal === 'native';
+  return {
+    async launch(input: ReviewSandboxInput, command: readonly string[]): Promise<ReviewSandboxLaunch> {
+      const args = await reviewSandboxArgs(input, native, !decision.setuid);
+      return linuxIsolationSeccompLaunch(sandbox, [...args, ...command], { blockUserns: !native });
+    },
+  };
 }

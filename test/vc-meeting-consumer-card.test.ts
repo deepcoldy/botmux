@@ -351,6 +351,41 @@ describe('VC meeting consumer card builder', () => {
     });
   });
 
+  it('shows both retirement and activation reasons for a removal-pending profile', () => {
+    const card = JSON.parse(buildVcMeetingConsumerCard({
+      selectionMode: 'profiles',
+      status: 'pending',
+      meeting: { id: 'm_pending_retire', topic: 'Late disable' },
+      nonce: 'nonce_retire',
+      defaultMode: 'agents',
+      profiles: [{
+        id: 'late_off',
+        agentAppId: 'cli_off',
+        label: 'Late off',
+        role: 'late_off',
+        responseMode: 'silent',
+        capabilities: ['meeting.read'],
+        activationStatus: 'failed',
+        activationError: 'profile 的 App 在激活后被停用',
+        removalPending: true,
+        retirementError: 'hub removal rejected: boom',
+      }],
+    })) as any;
+    const panelMarkdown = card.body.elements
+      .filter((element: any) => element.tag === 'collapsible_panel')
+      .flatMap((panel: any) => panel.elements ?? [])
+      .filter((element: any) => element.tag === 'markdown')
+      .map((element: any) => element.content)
+      .join('\n');
+    // Assert the two fixture-provided error values are both rendered on the
+    // status line; do not pin the fixed labels or punctuation (copy may change).
+    const statusLine = panelMarkdown.split('\n').find(line =>
+      line.includes('hub removal rejected: boom'),
+    ) ?? '';
+    expect(statusLine).toContain('hub removal rejected: boom');
+    expect(statusLine).toContain('profile 的 App 在激活后被停用');
+  });
+
   it('wraps an odd toggle count into bisect rows with a short tail row', () => {
     const card = JSON.parse(buildVcMeetingConsumerCard({
       selectionMode: 'profiles',

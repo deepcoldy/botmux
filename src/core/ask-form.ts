@@ -2,6 +2,10 @@ import type { AskQuestion } from './ask-types.js';
 
 export const hasAskForm = (questions: ReadonlyArray<AskQuestion>): boolean => questions.some(q => !!q.input);
 
+export function supportsDropdownAskForm(questions: ReadonlyArray<AskQuestion>): boolean {
+  return hasAskForm(questions) && questions.some(q => q.options.length > 0);
+}
+
 /** Count CHARACTERS (Unicode code points), matching the Feishu client's
  *  `max_length` accounting. `string.length` counts UTF-16 code units, so a
  *  surrogate-pair character (emoji / rare CJK) counts double and the daemon

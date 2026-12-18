@@ -2,63 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-
-const hoisted = vi.hoisted(() => {
-  const state = {
-    dataDir: '',
-    listBotsApiEnabled: false,
-    listBotsApiTimeoutMs: 3000,
-    listBotsApiItems: undefined as Array<{ bot_id: string; bot_name: string }> | undefined,
-    listBotsApiError: undefined as Error | undefined,
-    listBotsApiCode: 0,
-    listBotsApiCalls: 0,
-    botConfigs: [
-      { larkAppId: 'cli_self', larkAppSecret: 's1', cliId: 'codex' },
-      { larkAppId: 'cli_peer', larkAppSecret: 's2', cliId: 'codex' },
-    ],
-    inChatByAppId: {} as Record<string, boolean>,
-    inChatErrorByAppId: {} as Record<string, Error>,
-    inChatCodeByAppId: {} as Record<string, number>,
-    inChatCalls: [] as string[],
-  };
-
-  class MockClient {
-    appId: string;
-    im: any;
-
-    constructor(opts: { appId: string }) {
-      this.appId = opts.appId;
-      this.im = { v1: {} };
-    }
-
-    // isInChat and members/bots now route through client.request().
-    async request({ url }: { url: string }) {
-      if (url.includes('/members/bots')) {
-        state.listBotsApiCalls++;
-        if (state.listBotsApiError) throw state.listBotsApiError;
-        return {
-          code: state.listBotsApiCode,
-          msg: state.listBotsApiCode === 0 ? 'success' : 'business error',
-          data: { items: state.listBotsApiItems ?? [] },
-        };
-      }
-      if (url.includes('/members/is_in_chat')) {
-        state.inChatCalls.push(this.appId);
-        if (state.inChatErrorByAppId[this.appId]) throw state.inChatErrorByAppId[this.appId];
-        const code = state.inChatCodeByAppId[this.appId] ?? 0;
-        return {
-          code,
-          msg: code === 0 ? 'success' : 'business error',
-          data: { is_in_chat: state.inChatByAppId[this.appId] ?? true },
-        };
-      }
-      throw new Error(`unexpected GET url in mock: ${url}`);
-    }
-  }
-
-  return { state, MockClient };
-});
-const { state, MockClient } = hoisted;
+import { state, MockClient } from './helpers/list-chat-bot-members-client.js';
 
 vi.mock('../src/config.js', () => ({
   config: {
@@ -78,13 +22,19 @@ vi.mock('../src/utils/logger.js', () => ({
 
 vi.mock('../src/utils/user-token.js', () => ({
   resolveUserToken: vi.fn(),
+  resolveUserTokenWithScopes: vi.fn(),
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
   loadBotConfigs: vi.fn(() => state.botConfigs),
+  LARK_REQUEST_TIMEOUT_MS: 15_000,
   getBotClient: vi.fn((appId: string) => new MockClient({ appId })),
+  getBotUploadClient: vi.fn((appId: string) => new MockClient({ appId })),
   createDetachedLarkClient: vi.fn((cfg: { larkAppId: string }) => new MockClient({ appId: cfg.larkAppId })),
+  getAllBots: vi.fn(() => []),
+  getBot: vi.fn(),
   formatLarkError: vi.fn(() => ''),
+  LarkTransportDisabledError: class LarkTransportDisabledError extends Error {},
 }));
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({

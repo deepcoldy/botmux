@@ -2,6 +2,12 @@
 import { useSyncExternalStore } from 'react';
 import { providerDescriptor } from './providers/registry.js';
 import type { ProviderDeploymentCapabilities, ProviderId } from './providers/types.js';
+import type { PluginDashboardPluginSummary } from '../../core/plugins/dashboard-summary-contract.js';
+
+export interface PluginProviderRosterEntry {
+  displayName?: string;
+  count: number;
+}
 
 export interface ProviderRosterSnapshot {
   /** 已知飞书与至少一个外接平台的数量，兼容旧的双平台发布者。 */
@@ -16,9 +22,16 @@ export interface ProviderRosterSnapshot {
   dingtalkKnown?: boolean;
   hasDingtalkBots?: boolean;
   onlyDingtalk?: boolean;
+  /** Read-only plugin summaries, keyed by the host-owned pluginId. */
+  pluginsKnown: boolean;
+  hasPluginBots: boolean;
+  pluginProviders: Readonly<Record<string, PluginProviderRosterEntry>>;
 }
 
 const counts: Partial<Record<ProviderId, number>> = {};
+let pluginProviders: Readonly<Record<string, PluginProviderRosterEntry>> = {};
+let pluginProvidersSignature = '';
+let pluginsKnown = false;
 let snapshot: ProviderRosterSnapshot = {
   loaded: false,
   wecomKnown: false,
@@ -28,8 +41,38 @@ let snapshot: ProviderRosterSnapshot = {
   dingtalkKnown: false,
   hasDingtalkBots: false,
   onlyDingtalk: false,
+  pluginsKnown: false,
+  hasPluginBots: false,
+  pluginProviders,
 };
 const listeners = new Set<() => void>();
+
+function recompute(): void {
+  const larkCount = counts.lark;
+  const wecomCount = counts.wecom;
+  const dingtalkCount = counts.dingtalk;
+  const hasPluginBots = Object.values(pluginProviders).some(provider => provider.count > 0);
+  const loaded = larkCount !== undefined
+    && (wecomCount !== undefined || dingtalkCount !== undefined || pluginsKnown);
+  const next: ProviderRosterSnapshot = {
+    loaded,
+    wecomKnown: wecomCount !== undefined,
+    hasLarkBots: !!larkCount,
+    hasWecomBots: !!wecomCount,
+    onlyWecom: loaded && larkCount === 0 && !!wecomCount && !dingtalkCount && !hasPluginBots,
+    dingtalkKnown: dingtalkCount !== undefined,
+    hasDingtalkBots: !!dingtalkCount,
+    onlyDingtalk: loaded && larkCount === 0 && !wecomCount && !!dingtalkCount && !hasPluginBots,
+    pluginsKnown,
+    hasPluginBots,
+    pluginProviders,
+  };
+  const unchanged = (Object.keys(next) as Array<keyof ProviderRosterSnapshot>)
+    .every(key => next[key] === snapshot[key]);
+  if (unchanged) return;
+  snapshot = next;
+  for (const listener of listeners) listener();
+}
 
 /**
  * 发布某个平台的机器人数量。数量只来自完整的名册来源：飞书 `/api/bots` 与名称快照，
@@ -45,25 +88,34 @@ export function publishProviderRosters(nextCounts: Partial<Record<ProviderId, nu
     const count = nextCounts[provider];
     if (count !== undefined && Number.isSafeInteger(count) && count >= 0) counts[provider] = count;
   }
-  const larkCount = counts.lark;
-  const wecomCount = counts.wecom;
-  const dingtalkCount = counts.dingtalk;
-  const loaded = larkCount !== undefined && (wecomCount !== undefined || dingtalkCount !== undefined);
-  const next: ProviderRosterSnapshot = {
-    loaded,
-    wecomKnown: wecomCount !== undefined,
-    hasLarkBots: !!larkCount,
-    hasWecomBots: !!wecomCount,
-    onlyWecom: loaded && larkCount === 0 && !!wecomCount && !dingtalkCount,
-    dingtalkKnown: dingtalkCount !== undefined,
-    hasDingtalkBots: !!dingtalkCount,
-    onlyDingtalk: loaded && larkCount === 0 && !wecomCount && !!dingtalkCount,
-  };
-  const unchanged = (Object.keys(next) as Array<keyof ProviderRosterSnapshot>)
-    .every(key => next[key] === snapshot[key]);
-  if (unchanged) return;
-  snapshot = next;
-  for (const listener of listeners) listener();
+  recompute();
+}
+
+/** Replace all plugin summary counts atomically. IDs and display names come from
+ * the host registry; only the already-validated item count comes from a plugin. */
+export function publishPluginProviderRoster(summaries: readonly PluginDashboardPluginSummary[]): void {
+  const next: Record<string, PluginProviderRosterEntry> = {};
+  for (const summary of [...summaries].sort((a, b) => a.pluginId.localeCompare(b.pluginId))) {
+    next[summary.pluginId] = {
+      count: summary.items.length,
+      ...(summary.displayName ? { displayName: summary.displayName } : {}),
+    };
+  }
+  const signature = JSON.stringify(next);
+  pluginsKnown = true;
+  if (signature === pluginProvidersSignature) { recompute(); return; }
+  pluginProvidersSignature = signature;
+  pluginProviders = next;
+  recompute();
+}
+
+/** Logout and loss of host-admin authority must drop private plugin counts too. */
+export function clearPluginProviderRoster(): void {
+  if (!pluginsKnown && pluginProvidersSignature === '') return;
+  pluginProviders = {};
+  pluginProvidersSignature = '';
+  pluginsKnown = false;
+  recompute();
 }
 
 /**
@@ -95,11 +147,14 @@ export function useProviderRoster(): ProviderRosterSnapshot {
 
 /**
  * 已知无飞书时按现有外接平台的能力；含飞书或尚未加载时保持飞书入口。
+ * 一个纯插件部署返回 host-owned pluginId；registry 对未知插件默认全关。
  */
 export function deploymentProvider(state = providerRosterSnapshot()): ProviderId {
   if (state.loaded && !state.hasLarkBots) {
     if (state.hasWecomBots) return 'wecom';
     if (state.hasDingtalkBots) return 'dingtalk';
+    const plugin = Object.entries(state.pluginProviders)[0];
+    if (plugin) return plugin[0];
   }
   return 'lark';
 }
@@ -114,12 +169,17 @@ export function deploymentAdditionalProviders(state = providerRosterSnapshot()):
   if (state.hasLarkBots) present.push('lark');
   if (state.hasWecomBots) present.push('wecom');
   if (state.hasDingtalkBots) present.push('dingtalk');
+  for (const [id, provider] of Object.entries(state.pluginProviders)) {
+    if (provider.count > 0) present.push(id);
+  }
   return present.filter(provider => provider !== primary);
 }
 
 /** 名册已经确认部署里没有这个平台的机器人（数量已知且为 0）；还不知道时为 false。 */
 export function deploymentLacksProvider(provider: ProviderId): boolean {
-  return counts[provider] === 0;
+  if (Object.hasOwn(counts, provider)) return counts[provider] === 0;
+  return Object.hasOwn(providerRosterSnapshot().pluginProviders, provider)
+    && providerRosterSnapshot().pluginProviders[provider]?.count === 0;
 }
 
 export function deploymentSupports(

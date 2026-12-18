@@ -120,6 +120,22 @@ describe('preflightRequesterAuth warnings', () => {
     expect(String(notify.mock.calls[1]![2])).toContain('lark-cli');
   });
 
+  it('keeps the opening thread-reply turn current before beginNewTurn', async () => {
+    const { ds } = session('ou_opening_1', 'om_opening');
+    // First @ inside an existing thread: currentTurnId is unset until the turn
+    // starts and the session root is the thread root, not the reply message.
+    ds.currentTurnId = undefined;
+    ds.currentReplyTarget = undefined;
+    ds.openingDisplayTurnId = 'om_opening';
+    ds.session.rootMessageId = 'om_root';
+    const query = vi.fn(async () => toolStatus());
+    const claim = vi.fn(() => true);
+    const notify = vi.fn(async () => 'msg');
+    await preflightRequesterAuth(ds, { config: localConfig(), query, claim, notify, now: () => NOW });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
   it('does not notify when the notice claim is deduplicated', async () => {
     const { ds } = session('ou_claim_1');
     const notify = vi.fn(async () => 'msg');

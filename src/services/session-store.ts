@@ -15,6 +15,7 @@ import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import {
   withChatSessionCreationFenceSync,
   withChatSessionCreationTransactionSync,
@@ -55,7 +56,9 @@ import type {
   PrincipalLaneWorktreeProof,
   Session,
   SessionEntryAgentHit,
+  SubstituteTrigger,
 } from '../types.js';
+import { freezeSubstituteSessionPolicy } from '../core/substitute-mode-policy.js';
 import {
   decideLegacySourceMigration,
   lanePrincipalKey,
@@ -85,6 +88,7 @@ import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.j
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
 import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
+import { reapplySilentNextStepRevocation, retireSilentNextStep } from '../core/silent-schedule-turns.js';
 export type { HolderReason } from './session-store-copy.js';
 
 let sessions: Map<string, Session> = new Map();
@@ -93,7 +97,7 @@ let currentAppId: string | undefined;
 let migratedCodexInstanceConfig: string | undefined;
 let repairedLegacyCodexBindings = false;
 let resolveGroupDefaultModels: ((chatId: string) => Session['groupDefaultModels']) | undefined;
-// Only the store-owning daemon process may create/import the SQLite store.
+// Only the store-owning daemon process may bootstrap or mutate the SQLite store.
 // Workers spawned from a NEWER dist by a still-running OLDER daemon must not
 // bootstrap a .db while that daemon keeps writing JSON — the mixed upgrade
 // window would fork the two representations.
@@ -508,7 +512,7 @@ export function assertSqliteSupported(): void {
   requireSqliteEngine('botmux 会话存储（SQLite 引擎）');
 }
 
-/** Open the store the daemon/worker owns for read-write use (WAL + NORMAL +
+/** Open the store the daemon owns for read-write use (WAL + NORMAL +
  *  busy_timeout, schema ensured). Durability matches the previous JSON
  *  tmp+rename (no fsync) — deliberately not upgraded in this step. */
 function openDbForOwnStore(path: string): SqliteDatabaseLike {
@@ -575,11 +579,11 @@ function ensureMessageProvenanceTrustFenceIdentityColumns(db: SqliteDatabaseLike
   addIfMissing('attempt_id', 'TEXT');
 }
 
-/** Open somebody's store for reading. Read-write first so a stale WAL left by
- *  a crashed daemon can be recovered; fall back to read-only for sandboxed
- *  readers whose grant on the .db is read-only (a live daemon maintains the
- *  -shm they piggyback on). Callers must only SELECT. */
-function openDbForRead(path: string): SqliteDatabaseLike {
+/** Open a store for reading. Workers use a read-only handle on their daemon's
+ *  store. Other readers start with a read-write handle for WAL recovery after
+ *  a crash and fall back to a read-only handle for sandbox mounts. Callers
+ *  must only SELECT. */
+function openDbForRead(path: string, readOnly = false): SqliteDatabaseLike {
   requireSqliteEngine(`会话存储 ${basename(path)} `);
   // A read-write open CREATES a missing file. An empty store planted here
   // would make the owning daemon's `existsSync(db)` import gate skip the
@@ -588,8 +592,9 @@ function openDbForRead(path: string): SqliteDatabaseLike {
   if (!existsSync(path)) throw new Error(`session store ${path} does not exist`);
   let db: SqliteDatabaseLike;
   try {
-    db = openDatabaseSyncOrThrow(path);
-  } catch {
+    db = openDatabaseSyncOrThrow(path, { readOnly });
+  } catch (error) {
+    if (readOnly) throw error;
     db = openDatabaseSyncOrThrow(path, { readOnly: true });
   }
   // NOT a validation point: `busy_timeout` is connection-level and touches no
@@ -615,6 +620,29 @@ let ownStore: OwnSqliteStore | undefined;
 function isTransientStoreContentionError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   return /database is locked|SQLITE_BUSY|SQLITE_LOCKED|file-lock timeout/i.test(message);
+}
+
+function isMissingSessionsTableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such table: sessions\b/i.test(message);
+}
+
+/** Whether a `sessions.db` missing the `sessions` table is the recognized
+ *  contract-only shape that SessionContractStore creates first (controller-first
+ *  startup). A renamed/backed-up `sessions` table (half-finished migration), an
+ *  extra user object, or any unknown schema is NOT contract-only: the worker
+ *  must keep failing closed instead of reading a possibly non-empty store as
+ *  empty. Classification failure also fails closed. */
+function isRecognizedContractOnlyStore(path: string): boolean {
+  let db: SqliteDatabaseLike | undefined;
+  try {
+    db = openDbForRead(path, true);
+    return isContractOnlyDatabase(db);
+  } catch {
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* connection already gone */ }
+  }
 }
 
 /** Run one owned-row write transaction, optionally borrowing busy_timeout=0.
@@ -857,6 +885,7 @@ export function __testOnly_setAfterPrincipalLaneWorktreeCommit(
 type StoreFileRef = {
   appId: string;
   path: string;
+  readOnly?: true;
 };
 
 export type StorePresence = 'ready' | 'unmigrated' | 'absent';
@@ -900,6 +929,27 @@ function resolveStoreFile(appId: string, dataDir: string): StoreFileRef | undefi
   const dbPath = storeDbPath(appId, dataDir);
   if (existsSync(dbPath)) return { appId, path: dbPath };
   return undefined;
+}
+
+function resolveWorkerStore(appId: string): StoreFileRef | undefined {
+  const dataDir = config.session.dataDir;
+  const ref = resolveStoreFile(appId, dataDir);
+  if (!ref) {
+    if (classifyStorePresence(appId, dataDir) === 'unmigrated') {
+      throw new SessionStoreUnmigratedError(
+        `会话库尚未迁移到 SQLite（${storeJsonFileName(appId)} 仍在，sessions.db 不存在）`,
+      );
+    }
+    return undefined;
+  }
+  const orphaned = orphanedImportSidecars(ref.path);
+  if (orphaned.length > 0) {
+    throw new Error(
+      `session store ${ref.path} has orphaned import sidecars (${orphaned.join(', ')}); `
+      + 'a non-owning process may not recover it',
+    );
+  }
+  return { ...ref, readOnly: true };
 }
 
 /** App ids whose `sessions-<id>.json` exists and whose `.db` does not.
@@ -957,7 +1007,7 @@ function listStoreRefs(dataDir: string, opts: { strict?: boolean } = {}): StoreF
 /** All [key, value] entries of one store. Throws on an unreadable store;
  *  callers decide skip-vs-propagate (capability errors always propagate). */
 function readStoreEntries(ref: StoreFileRef, strict = false): [string, Session][] {
-  const db = openDbForRead(ref.path);
+  const db = openDbForRead(ref.path, ref.readOnly);
   try {
     const rows = db.prepare('SELECT session_id, row FROM sessions').all() as { session_id: string; row: string }[];
     const entries: [string, Session][] = [];
@@ -979,7 +1029,7 @@ function readStoreRowByKey(ref: StoreFileRef, sessionId: string): Session | unde
     const hit = ownStore.selectRow.get(sessionId) as { row: string } | undefined;
     return hit ? JSON.parse(hit.row) as Session : undefined;
   }
-  const db = openDbForRead(ref.path);
+  const db = openDbForRead(ref.path, ref.readOnly);
   try {
     const hit = db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(sessionId) as { row: string } | undefined;
     return hit ? JSON.parse(hit.row) as Session : undefined;
@@ -1163,9 +1213,8 @@ function remoteOwnersEqual(left: RemoteDurableOwner, right: RemoteDurableOwner):
  * Initialise session store for a specific bot.
  * Sessions are stored in `session-stores/{appId}/sessions.db`.
  *
- * `owner: false` marks a non-owning process (worker): it never bootstraps or
- * imports the SQLite store. Only the owning daemon may create the on-disk
- * engine.
+ * `owner: false` marks a non-owning process (worker). It reads committed rows
+ * from the daemon's SQLite store. Only the owner may bootstrap or mutate it.
  */
 export function init(appId: string, opts: {
   owner?: boolean;
@@ -1202,6 +1251,42 @@ function getImportJsonPath(): string {
 
 function getDbPath(): string {
   return storeDbPath(requireCurrentAppId(), config.session.dataDir);
+}
+
+// Direct terminal submissions have no delivery marker. If SQLite rejects a
+// revocation, retain the bounded reply IDs independently of SQLite readback.
+function nextStepRevocationPath(sessionId: string): string {
+  return join(dirname(getDbPath()), `next-step-${createHash('sha256').update(sessionId).digest('hex')}.revoked`);
+}
+
+export function saveNextStepRevocations(session: Session): void {
+  if (!session.nextStepRevocations || session.status !== 'active' || !sqliteBootstrapAllowed || !currentAppId
+    || (session.larkAppId && session.larkAppId !== currentAppId)) return;
+  try {
+    // A second failed write may carry a snapshot older than the first failure.
+    // During load failure there is no in-memory store to merge it with.
+    recoverNextStepRevocation(session);
+    atomicWriteFileSync(nextStepRevocationPath(session.sessionId), JSON.stringify(session.nextStepRevocations),
+      { durable: true, followTargetSymlink: false, mode: 0o600 });
+  } catch (error) {
+    logger.warn(`Failed to save next step revocation: ${String(error)}`);
+  }
+}
+
+function recoverNextStepRevocation(session: Session): void {
+  if (session.status !== 'active') return;
+  try {
+    const path = nextStepRevocationPath(session.sessionId);
+    if (!existsSync(path)) return;
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    if (!Number.isSafeInteger(saved?.revision) || !Array.isArray(saved.replyIds)
+      || !saved.replyIds.every((id: unknown) => typeof id === 'string')) throw new Error('invalid next step revocations');
+    reapplySilentNextStepRevocation(session, saved);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      retireSilentNextStep(session, session.silentScheduleNextStep?.replyTurnId ?? session.lastTurn?.turnId);
+    }
+  }
 }
 
 function ensureDir(): void {
@@ -1793,6 +1878,28 @@ function load(): void {
     loaded = true;
     return;
   }
+  if (!sqliteBootstrapAllowed) {
+    // A worker only needs a read snapshot. The daemon's BEGIN IMMEDIATE below
+    // also claims occupancy, and would serialize concurrent worker launches.
+    let workerRef: StoreFileRef | undefined;
+    try {
+      workerRef = resolveWorkerStore(currentAppId);
+      sessions = new Map(workerRef ? readStoreEntries(workerRef) : []);
+    } catch (error) {
+      if (isTransientStoreContentionError(error)) throw error;
+      if (isMissingSessionsTableError(error) && workerRef && isRecognizedContractOnlyStore(workerRef.path)) {
+        // Recognized contract-only db: zero session rows for now. Leave loaded
+        // false so a later load retries once the owner creates the sessions table.
+        sessions = new Map();
+        return;
+      }
+      loadFailure = error instanceof Error ? error : new Error(String(error));
+      logger.error(`Failed to read session store for ${currentAppId}: ${loadFailure.message}`);
+      sessions = new Map();
+    }
+    loaded = true;
+    return;
+  }
   ensureDir();
   const dbFp = getDbPath();
   const jsonFp = getImportJsonPath();
@@ -1801,18 +1908,6 @@ function load(): void {
   // anything reads it, or fail closed so listSessionsStrict() throws instead of
   // answering "there are no durable sessions".
   if (existsSync(dbFp) && orphanedImportSidecars(dbFp).length > 0) {
-    if (!sqliteBootstrapAllowed) {
-      // A worker must not repair a store its still-running daemon owns. Report
-      // unavailable rather than serve the truncated view.
-      loadFailure = new Error(
-        `session store ${dbFp} has orphaned import sidecars (${orphanedImportSidecars(dbFp).join(', ')}); `
-        + 'a non-owning process may not recover it',
-      );
-      logger.error(`Refusing to load poisoned session store as a non-owner: ${loadFailure.message}`);
-      sessions = new Map();
-      loaded = true;
-      return;
-    }
     try {
       withFileLockSync(jsonFp, () => {
         // Re-check under the lock: another owning process may have just fixed it.
@@ -1848,19 +1943,6 @@ function load(): void {
   }
 
   if (!existsSync(dbFp)) {
-    if (!sqliteBootstrapAllowed) {
-      // `owner: false` (a worker) must not create a .db or parse frozen JSON.
-      // A leftover sessions-*.json without a .db is unmigrated — fail closed.
-      const appId = requireCurrentAppId();
-      if (classifyStorePresence(appId, config.session.dataDir) === 'unmigrated') {
-        loadFailure = new SessionStoreUnmigratedError(
-          `会话库尚未迁移到 SQLite（${storeJsonFileName(appId)} 仍在，sessions.db 不存在）`,
-        );
-      }
-      sessions = new Map();
-      loaded = true;
-      return;
-    }
     // First start on the SQLite engine: import this store's pre-SQLite JSON
     // rows (or create an empty store).
     //
@@ -1939,6 +2021,7 @@ function load(): void {
     sessions = new Map();
     throw err;
   }
+  for (const session of sessions.values()) recoverNextStepRevocation(session);
   logger.info(`Loaded ${sessions.size} sessions from ${dbFp}`);
   loaded = true;
 }
@@ -1951,6 +2034,9 @@ function load(): void {
  * selected store, matching listSessionsStrict().
  */
 function loadForWrite(): void {
+  if (!sqliteBootstrapAllowed) {
+    throw new SessionStoreUnavailableError(new Error('session store writes require the owning process'));
+  }
   load();
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   migrateCodexInstanceBindings();
@@ -2065,10 +2151,9 @@ function duplicateIds(ids: readonly string[]): string[] {
   return [...duplicates];
 }
 
-/** The connection `load()` attached for this process's own store. Going
- *  through load() is what keeps the import gate and the `owner: false`
- *  contract in one place instead of opening a second connection here (a
- *  read-write open would CREATE the store and poison the import gate). */
+/** Reuse the owner's connection after loadForWrite() has enforced the import
+ *  and ownership gates. Opening a new connection can create an empty store
+ *  and bypass the import gate. */
 function withOwnStoreDb<T>(fn: (db: SqliteDatabaseLike) => T): T {
   loadForWrite();
   return fn(ownStore!.db);
@@ -2195,7 +2280,7 @@ export function persistActiveRemoteLineagesExactBatch(
             ...fresh.session,
             riffParentTaskId: u.targetTaskId ?? undefined,
           };
-          const json = JSON.stringify(next);
+          const json = serializeOwnedSessionUpdate(next);
           if (json !== fresh.raw) {
             update.run(sessionStatusText(next), json, u.sessionId);
             changed = true;
@@ -2255,6 +2340,12 @@ export function persistActiveRemoteLineagesExactBatch(
   }
 }
 
+// Exact metadata writers bypass persistRow but still rewrite the entire row.
+function serializeOwnedSessionUpdate(row: Session): string {
+  reapplySilentNextStepRevocation(row, sessions.get(row.sessionId)?.nextStepRevocations);
+  return JSON.stringify(row);
+}
+
 /** Persist ONE changed row: a dirty-row upsert. A redundant update that leaves
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
@@ -2267,7 +2358,7 @@ function persistRow(session: Session, options: {
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
   legacyCodexInstanceBindingRepair?: true;
-} = {}): void {
+} = {}): string {
   const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
@@ -2278,11 +2369,15 @@ function persistRow(session: Session, options: {
   // Retirement is a terminal invariant even when the durable row has no marker yet.
   if (session.workspaceRetirement && session.status !== 'closed') throw new Error('workspace_retired');
   testOnlyBeforeRowPersist?.(session.sessionId);
+  // A fresh transaction row can predate a failed revocation. Strip the held
+  // reply before either the durable write or the post-commit cache refresh.
+  reapplySilentNextStepRevocation(session, sessions.get(session.sessionId)?.nextStepRevocations);
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
   let durableWasActive = false;
   let durableChatId: string | undefined;
   if (existing) {
     const durable = JSON.parse(existing.row) as Session;
+    reapplySilentNextStepRevocation(session, durable.nextStepRevocations);
     durableWasActive = durable.status === 'active';
     durableChatId = durable.chatId;
     // Attribution belongs to the first insert. Keep the in-memory row canonical
@@ -2424,8 +2519,8 @@ function persistRow(session: Session, options: {
     }
   }
   const store = ownStore;
+  const json = JSON.stringify(session);
   const writeRow = (): void => {
-    const json = JSON.stringify(session);
     if (existing?.row === json) return;
     // Compare-and-set across the read/merge/write boundary. An offline writer
     // must not install a binding between our SELECT and an unconditional UPSERT.
@@ -2443,9 +2538,8 @@ function persistRow(session: Session, options: {
     );
     // Test hook: after the fenced row write, but still inside any outer transaction.
     testOnlyAfterChatCreationFence?.(session.sessionId);
-    return;
-  }
-  writeRow();
+  } else writeRow();
+  return json;
 }
 
 interface SessionCreationIntent {
@@ -2478,6 +2572,9 @@ function initialEntryAgentHit(
 
 export interface SessionBirthIntent extends SessionCreationIntent {
   triggerEnvDigest?: string;
+  /** Substitute launch/delivery authority frozen in the same transaction as the
+   * initial row; a later updateSession is not part of the safety boundary. */
+  substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner'>;
   /** Internal receiving component only; public ingress bodies never map these fields. */
   freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
 }
@@ -2735,6 +2832,7 @@ function buildNewSession(
     const models = resolveGroupDefaultModels?.(chatId);
     if (models && Object.keys(models).length) session.groupDefaultModels = structuredClone(models);
   }
+  freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
   return session;
 }
 
@@ -2920,6 +3018,7 @@ export function createDispatchLaunchSession(input: {
 }
 
 export function getSession(sessionId: string): Session | undefined {
+  if (!sqliteBootstrapAllowed) return getSessionFresh(sessionId) ?? findInOtherFiles(sessionId);
   load();
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   return sessions.get(sessionId) ?? findInOtherFiles(sessionId);
@@ -2957,8 +3056,23 @@ export function getOwnedSession(sessionId: string): Session | undefined {
 }
 
 /** Cross-process fresh read. SQLite: a point SELECT observes the last committed
- *  write (WAL orders the daemon against offline CLI writers). */
+ *  write. Workers read one row without attaching an owned store or populating
+ *  the snapshot used by listSessions(). */
 export function getSessionFresh(sessionId: string): Session | undefined {
+  if (currentAppId && !sqliteBootstrapAllowed) {
+    if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
+    let workerRef: StoreFileRef | undefined;
+    try {
+      workerRef = resolveWorkerStore(currentAppId);
+      return workerRef ? readStoreRowByKey(workerRef, sessionId) : undefined;
+    } catch (error) {
+      if (isMissingSessionsTableError(error) && workerRef && isRecognizedContractOnlyStore(workerRef.path)) {
+        return undefined;
+      }
+      if (error instanceof SessionStoreSqliteUnavailableError || isTransientStoreContentionError(error)) throw error;
+      throw new SessionStoreUnavailableError(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
   load();
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   // Same rule as load(): a process that never called init() (a workflow worker
@@ -3423,6 +3537,7 @@ export function closeSession(
     // user-visible, so workerless/forced closes must apply the same cleanup;
     // otherwise closed sessions retain private reply text indefinitely.
     if (opts.cleanupBridgeMarkers !== false) cleanupSessionBridgeSendMarkers(sessionId);
+    try { unlinkSync(nextStepRevocationPath(sessionId)); } catch { /* absent/best effort */ }
     try {
       cleanupSessionTurns(config.session.dataDir, sessionId);
     } catch {
@@ -3552,13 +3667,21 @@ export function clearSessionPidsIfUnchanged(
 }
 
 export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
-  loadForWrite();
-  try { persistRow(session, options); }
+  try { loadForWrite(); }
   catch (error) {
+    saveNextStepRevocations(session);
+    throw error;
+  }
+  let committed: string;
+  try { committed = persistRow(session, options); }
+  catch (error) {
+    const cached = sessions.get(session.sessionId);
+    reapplySilentNextStepRevocation(session, cached?.nextStepRevocations);
+    saveNextStepRevocations(session);
     const row = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
     if (row) {
       const durable = JSON.parse(row.row) as Session;
-      const cached = sessions.get(session.sessionId);
+      reapplySilentNextStepRevocation(durable, session.nextStepRevocations);
       for (const target of new Set([session, cached].filter((s): s is Session => !!s))) {
         for (const key of Object.keys(target)) delete (target as unknown as Record<string, unknown>)[key];
         Object.assign(target, durable);
@@ -3566,18 +3689,14 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
     }
     throw error;
   }
-  const durable = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
-  if (durable) {
-    const row = JSON.parse(durable.row) as Session;
-    Object.assign(session, row);
-    // Object.assign does not remove a key the durable row lacks; drop an
-    // in-memory pin explicitly instead of leaving a lingering own `undefined`.
-    if (row.modelPin === undefined) delete session.modelPin;
-    else session.modelPin = row.modelPin;
-    if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
-    if (row.sessionTag === undefined) delete session.sessionTag;
-    else session.sessionTag = row.sessionTag;
-  }
+  // Use the exact CAS payload. A failed SELECT after commit would report a
+  // successful replay write as failed, releasing an already updated target.
+  const row = JSON.parse(committed) as Session;
+  Object.assign(session, row);
+  // Object.assign does not remove a key the durable row lacks.
+  if (row.modelPin === undefined) delete session.modelPin;
+  if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
+  if (row.sessionTag === undefined) delete session.sessionTag;
   sessions.set(session.sessionId, session);
 }
 
@@ -3606,7 +3725,7 @@ export function recordNativeStatusRelayWitness(
 
   if (!isDeepStrictEqual(witness, durable.nativeStatusRelayWitness)) {
     durable.nativeStatusRelayWitness = witness;
-    const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+    const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
     if (Number(result.changes) !== 1) return false;
   }
   session.nativeStatusRelayWitness = structuredClone(witness);
@@ -3638,7 +3757,7 @@ export function replaceRetiredNativeStatusRelayTarget(
 
   delete durable.nativeStatusRelayWitness;
   durable.persistentBackendTarget = target;
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) return false;
   delete session.nativeStatusRelayWitness;
   session.persistentBackendTarget = structuredClone(target);
@@ -3666,7 +3785,7 @@ export function updateDeploymentContinuation(
     throw new Error('continuation authority changed');
   }
   durable.deploymentContinuation = structuredClone(session.deploymentContinuation);
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) throw new Error('continuation session changed concurrently');
   const cached = sessions.get(session.sessionId);
   if (cached) cached.deploymentContinuation = structuredClone(durable.deploymentContinuation);
@@ -4308,6 +4427,7 @@ export function ensurePrincipalLaneSource(args: {
     const hit = store.selectRow.get(args.sourceSessionId) as { row: string } | undefined;
     if (!hit) throw new Error(`principal-lane source session not found: ${args.sourceSessionId}`);
     const sourceSession = JSON.parse(hit.row) as Session;
+    reapplySilentNextStepRevocation(sourceSession, sessions.get(args.sourceSessionId)?.nextStepRevocations);
     if (sourceSession.status !== 'active') throw new Error('principal-lane source session is not active');
     if (sourceSession.principalLaneDisabledReason) {
       return { status: 'disabled', reason: sourceSession.principalLaneDisabledReason };
@@ -5533,6 +5653,8 @@ export function ensureShadowPrincipalLane(args: {
         'UPDATE principal_lane_aliases SET canonical_principal_key = ?, updated_at = ? '
         + 'WHERE source_session_id = ? AND lane_id = ?',
       ).run(binding.principalKey, now, args.sourceSessionId, laneId);
+      // Re-entering an unchanged lane also replaces its cached session.
+      if (reapplySilentNextStepRevocation(child, sessions.get(child.sessionId)?.nextStepRevocations)) persistRow(child);
       return { status: 'ready', created: false, lane: binding, session: child, worktree };
     }
 
@@ -6542,7 +6664,7 @@ export function persistActiveRemoteLineageExact(
       inTxn = true;
       const hit = select.get(sessionId) as { row: string } | undefined;
       const next = applyChecksAndBuildNext(hit ? JSON.parse(hit.row) as Session : undefined);
-      const json = JSON.stringify(next);
+      const json = serializeOwnedSessionUpdate(next);
       if (json !== hit!.row) {
         testOnlyBeforeRowPersist?.(sessionId);
         db.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')

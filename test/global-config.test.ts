@@ -481,6 +481,13 @@ describe('global dashboard config', () => {
       .toThrow('durable_config_coordinator_required');
   });
 
+  it('round-trips the shared title mode and drops invalid values without resetting other settings', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ dashboard: { sessionTitleMode: 'invalid', enableLocalCliOpen: true } }));
+    expect(readGlobalConfig().dashboard).toEqual({ enableLocalCliOpen: true });
+    mergeDashboardConfig({ sessionTitleMode: 'summary' });
+    expect(readGlobalConfig({ fresh: true }).dashboard).toEqual({ enableLocalCliOpen: true, sessionTitleMode: 'summary' });
+  });
+
   it('drops invalid dashboard.localCliOpenMode values', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
       dashboard: {
@@ -553,16 +560,40 @@ describe('global dashboard config', () => {
     expect(readGlobalConfig().dashboard?.pinnedPlugins).toEqual(['agent-chrome']);
   });
 
-  it('reads dashboard.herdrTraexPlugin opt-in with trimmed source/ref', () => {
+  it('silently ignores a retired dashboard.herdrTraexPlugin residue on load and keeps it on save', () => {
+    // Backward compatibility for configs written by the removed opt-in feature:
+    // the residue may carry arbitrary (even malformed) shapes and must never
+    // break loading or saving the rest of the config.
+    const residue = { enabled: true, source: ' owner/repo ', ref: 'sha', note: 'retired' };
     writeFileSync(globalConfigPath(), JSON.stringify({
-      dashboard: { herdrTraexPlugin: { enabled: true, source: ' owner/repo/subdir ', ref: ' reviewed-sha ' } },
+      dashboard: { herdrTraexPlugin: residue, chatBotDiscovery: false },
     }));
+    invalidateGlobalConfigCache();
 
-    expect(readGlobalConfig().dashboard?.herdrTraexPlugin).toEqual({
-      enabled: true,
-      source: 'owner/repo/subdir',
-      ref: 'reviewed-sha',
-    });
+    const loaded = readGlobalConfig();
+    expect(loaded.dashboard).not.toHaveProperty('herdrTraexPlugin');
+    expect(loaded.dashboard?.chatBotDiscovery).toBe(false);
+    expect(() => normalizeGlobalConfig(JSON.parse(readFileSync(globalConfigPath(), 'utf8')))).not.toThrow();
+
+    // Saving another dashboard field merges over the raw file: the retired key
+    // is preserved losslessly (unknown-key merge) while the new value lands.
+    mergeDashboardConfig({ chatBotDiscovery: true });
+    const rawAfterSave = JSON.parse(readFileSync(globalConfigPath(), 'utf8')) as {
+      dashboard: Record<string, unknown>;
+    };
+    expect(rawAfterSave.dashboard.herdrTraexPlugin).toEqual(residue);
+    expect(rawAfterSave.dashboard.chatBotDiscovery).toBe(true);
+    expect(readGlobalConfig().dashboard?.chatBotDiscovery).toBe(true);
+    expect(readGlobalConfig().dashboard).not.toHaveProperty('herdrTraexPlugin');
+  });
+
+  it('tolerates a malformed retired herdrTraexPlugin residue without throwing', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: { herdrTraexPlugin: 'not-an-object' },
+    }));
+    invalidateGlobalConfigCache();
+    expect(() => readGlobalConfig()).not.toThrow();
+    expect(readGlobalConfig().dashboard?.herdrTraexPlugin).toBeUndefined();
   });
 
   it('reads repoPickerMode as a top-level global enum', () => {
@@ -1036,6 +1067,44 @@ describe('global dashboard config', () => {
       childOneShotMaxDelayMinutes: 24 * 60,
       childOneShotMaxTasksPerTurn: 1,
     });
+  });
+
+  it('keeps only well-formed, unambiguous bot-turn follow-up grants and bounds their limits', () => {
+    const grant = { id: 'workers', appIds: ['cli_worker', 'cli_worker'], controllerUnionId: 'on_admin' };
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      scheduleDelegation: {
+        botTurnFollowUpGrants: [
+          grant,
+          { id: 'dup', appIds: ['cli_a'], controllerUnionId: 'on_admin' },
+          { id: 'dup', appIds: ['cli_b'], controllerUnionId: 'on_admin' },
+          { id: 'bad-controller', appIds: ['cli_c'], controllerUnionId: 'ou_copied_open_id' },
+          { id: 'no-apps', appIds: [], controllerUnionId: 'on_admin' },
+          'not-a-grant',
+        ],
+        botTurnFollowUpMaxDelayMinutes: 99_999,
+        botTurnFollowUpMaxTasksPerTurn: 99,
+      },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().scheduleDelegation).toEqual({
+      botTurnFollowUpGrants: [{ id: 'workers', appIds: ['cli_worker'], controllerUnionId: 'on_admin' }],
+      botTurnFollowUpMaxDelayMinutes: 7 * 24 * 60,
+      botTurnFollowUpMaxTasksPerTurn: 16,
+    });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({ scheduleDelegation: { botTurnFollowUpGrants: [grant] } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().scheduleDelegation).toMatchObject({
+      botTurnFollowUpMaxDelayMinutes: 24 * 60,
+      botTurnFollowUpMaxTasksPerTurn: 1,
+    });
+
+    // Limits alone, or only unusable grants, enable nothing.
+    writeFileSync(globalConfigPath(), JSON.stringify({ scheduleDelegation: {
+      botTurnFollowUpGrants: [{ id: 'x', appIds: ['bad'], controllerUnionId: 'on_admin' }],
+      botTurnFollowUpMaxDelayMinutes: 60 } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().scheduleDelegation).toBeUndefined();
   });
 
   it('ignores a non-string / blank httpProxy', () => {

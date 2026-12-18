@@ -16,6 +16,8 @@ import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
 import { resolveAllowedUsersWithMap } from '../src/im/lark/client.js';
 import type { FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
+import type { AgentBotSnapshot, AgentSectionsConfig } from '../src/dashboard/agent-profiles-model.js';
+import { syncAgentToBot } from '../src/dashboard/web/agents-api.js';
 
 vi.mock('../src/im/lark/client.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/im/lark/client.js')>(),
@@ -382,6 +384,31 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(live.allowArbitraryMention).toBeUndefined();
   });
 
+  it('uses global-only ACP from the real defaults snapshot during Agent sync', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'doubao', promptInjection: 'default',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(c => registerBot(c));
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({
+      sessionEnv: { set: { DOUBAO_BOTMUX_TRANSPORT: 'acp' } },
+    }));
+
+    const response = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(response.status).toBe(200);
+    const snapshot = await response.json() as AgentBotSnapshot;
+    expect(snapshot.doubaoTransport).toBe('acp');
+
+    const agent: AgentSectionsConfig = {
+      sandbox: { mode: 'scratch' }, promptInjection: { mode: 'none' },
+    };
+    const send = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const result = await syncAgentToBot(agent, snapshot, send as any);
+    expect(result.failures).toEqual([]);
+    expect(result.pushed).toEqual(['sandbox', 'promptInjection']);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
   it('saves and echoes automatic worktree notices, preserves missing fields, and rejects invalid values without writes', async () => {
     const path = '/api/bot-working-dir-mode';
     const save = (extra: object) => put(path, JSON.stringify({ mode: 'default', workingDir: dir, autoWorktree: true, ...extra }));
@@ -451,6 +478,23 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(cleared.defaultOncall).not.toHaveProperty('traceDir');
     expect(persistedBot().defaultOncall).not.toHaveProperty('traceDir');
     expect(existsSync(traceDir)).toBe(true);
+  });
+
+  it('persists, reloads and clears the owner-send signature through the steward route', async () => {
+    const save = (steward: unknown) => put('/api/bot-steward', JSON.stringify({ steward }));
+    const response = await save({ enabled: true, ownerSendSignature: '  -- Owner\r\n第二行  ' });
+    expect(response.status).toBe(200);
+    const configured = { enabled: true, ownerSendSignature: '-- Owner\n第二行' };
+    expect(await response.json()).toEqual({ ok: true, steward: configured });
+    expect(persistedBot().steward).toEqual(configured);
+    expect(loadBotConfigs()[0]!.steward).toEqual(configured);
+
+    expect((await save({ ...configured, ownerSendSignature: 1 })).status).toBe(400);
+    expect(persistedBot().steward).toEqual(configured);
+    const cleared = await save({ enabled: true, ownerSendSignature: '  ' });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ ok: true, steward: { enabled: true } });
+    expect(loadBotConfigs()[0]!.steward).toEqual({ enabled: true });
   });
 
   it('reconciles Antigravity board hooks immediately after a steward PUT', async () => {

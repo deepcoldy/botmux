@@ -13,8 +13,12 @@ import {
 } from '../src/services/antigravity-background-reply.js';
 import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { LocalPassthroughTurnTracker } from '../src/core/local-passthrough-turn.js';
 import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
-import { shouldDeferAntigravityQuietFinalForProgramStatus } from '../src/core/program-status-gate.js';
+import {
+  shouldDeferAntigravityQuietFinalForProgramStatus,
+  shouldFireIdleAfterAntigravityQuietFlush,
+} from '../src/core/program-status-gate.js';
 import { STALE_PROGRAM_STATUS_QUIET_MS } from '../src/utils/stale-program-status.js';
 import {
   antigravitySupersededHostDeferIndex,
@@ -1621,6 +1625,150 @@ describe('Antigravity replies while background work is still running', () => {
       h.tick();
       expect(h.queue.drainEmittable()).toEqual([]);
     } finally { h.close(); }
+  });
+
+  it('fires idle when antigravity_interrupted settles a cancelled turn whose OSC 7501 idle report was lost', () => {
+    const h = rig();
+    try {
+      const fireIdle = vi.fn();
+      h.scope.shouldFireIdleAfterAntigravityQuietFlush = shouldFireIdleAfterAntigravityQuietFlush;
+      h.scope.noteAntigravityWorkingOwner = loadWorkerFunction('noteAntigravityWorkingOwner', h.scope);
+      h.scope.idleDetector = {
+        programStatusBlock: () => null,
+        programStatusHeldWorking: () => true,
+        programStatusQuietMs: () => 500,
+        fireIdle,
+      };
+      h.queue.mark('om_cancel', 'Cancel me', Date.now());
+      h.append(user('Cancel me'));
+      // First tick observes live working screen so the interrupted screen is
+      // attributable to this exact owner.
+      h.scope.screen = 'Working...\r\nesc to cancel\r\n';
+      h.tick();
+      expect(fireIdle).not.toHaveBeenCalled();
+
+      // User cancels -> interrupted screen renders, but OSC `idle` was lost.
+      h.scope.screen = '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+      h.tick();
+      expect(h.scope.emitReadyCodexTurns).toHaveBeenCalledTimes(1);
+      expect(fireIdle).toHaveBeenCalledTimes(1);
+    } finally { h.close(); }
+  });
+
+  it.each([
+    ['blocked', { blocked: true, heldWorking: false, successorStarted: false, footerTasks: false }],
+    ['not heldWorking', { blocked: false, heldWorking: false, successorStarted: false, footerTasks: false }],
+    ['successor already started', { blocked: false, heldWorking: true, successorStarted: true, footerTasks: false }],
+    ['surviving footer background task', { blocked: false, heldWorking: true, successorStarted: false, footerTasks: true }],
+  ])('does not fire idle after antigravity_interrupted when OSC/queue state is %s', (_label, mode) => {
+    const h = rig();
+    try {
+      const fireIdle = vi.fn();
+      h.scope.shouldFireIdleAfterAntigravityQuietFlush = shouldFireIdleAfterAntigravityQuietFlush;
+      h.scope.noteAntigravityWorkingOwner = loadWorkerFunction('noteAntigravityWorkingOwner', h.scope);
+      h.scope.idleDetector = {
+        programStatusBlock: () => (mode.blocked ? { kind: 'permission', msg: 'Approve' } : null),
+        programStatusHeldWorking: () => mode.heldWorking,
+        programStatusQuietMs: () => 500,
+        fireIdle,
+      };
+      h.queue.mark('om_cancel', 'Cancel me', Date.now());
+      h.append(user('Cancel me'));
+      h.scope.screen = 'Working...\r\nesc to cancel\r\n';
+      h.tick();
+
+      if (mode.successorStarted) {
+        h.queue.mark('om_next', 'Next turn', Date.now() + 10);
+        const nextTurn = h.queue.peek().find((t: any) => t.turnId === 'om_next');
+        if (nextTurn) nextTurn.started = true;
+      }
+
+      h.scope.screen = mode.footerTasks
+        ? '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts · 1 task(s)\r\n'
+        : '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+      h.tick();
+      expect(h.scope.emitReadyCodexTurns).toHaveBeenCalledTimes(1);
+      expect(fireIdle).not.toHaveBeenCalled();
+    } finally { h.close(); }
+  });
+
+  it('does not release the OSC working hold on interrupt when a type-ahead successor is still unstarted', () => {
+    // Regression: the interrupted settle must not drop a global working hold
+    // that may already belong to an admitted/type-ahead successor whose
+    // transcript turn has not started yet (the same early-OSC window).
+    const h = rig();
+    try {
+      const fireIdle = vi.fn();
+      h.scope.noteAntigravityWorkingOwner = loadWorkerFunction('noteAntigravityWorkingOwner', h.scope);
+      h.scope.idleDetector = {
+        programStatusBlock: () => null,
+        programStatusHeldWorking: () => true,
+        programStatusQuietMs: () => 500,
+        fireIdle,
+      };
+      h.queue.mark('om_cancel', 'Cancel me', Date.now());
+      h.append(user('Cancel me'));
+      h.scope.screen = 'Working...\r\nesc to cancel\r\n';
+      h.tick();
+
+      h.queue.mark('om_next', 'Next real task', Date.now() + 10);
+      const nextTurn = h.queue.peek().find((t: any) => t.turnId === 'om_next');
+      expect(nextTurn?.started).toBe(false);
+      expect(nextTurn?.finalText).toBeUndefined();
+
+      h.scope.screen = '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+      h.tick();
+      expect(h.scope.emitReadyCodexTurns).toHaveBeenCalledTimes(1);
+      expect(fireIdle).not.toHaveBeenCalled();
+    } finally { h.close(); }
+  });
+
+  it('does not release the OSC working hold when a raw /clear successor is armed in the local passthrough tracker', () => {
+    // P1 regression: raw `/clear` successors are absent from codexBridgeQueue
+    // but held by LocalPassthroughTurnTracker / the current capture identity.
+    // Releasing the global working hold would let markPromptReady settle them
+    // early as completed/nothing_to_send while they are still running.
+    const queue = new CodexBridgeQueue();
+    const now = Date.now();
+    queue.mark('om_cancel', 'Cancel me', now);
+    queue.ingest([{ uuid: 'old-user', timestampMs: now, kind: 'user', text: 'Cancel me', sourceTurnId: 'native-old' }]);
+    const owner = (queue as any).queue[0];
+    owner.started = true;
+    owner.sourceTurnId = 'native-old';
+    owner.sourceSessionId = 'sess-1';
+
+    const tracker = new LocalPassthroughTurnTracker();
+    tracker.arm({ turnId: 'raw-clear-successor', cliSpawnGeneration: 1, command: '/clear' });
+    const fireIdle = vi.fn();
+    const interruptedScreen = '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+
+    const scope: Record<string, any> = {
+      structuredBridgeIs: () => true,
+      antigravityPendingRebind: false,
+      antigravityBridgeState: () => ({ sourceTurnId: 'native-old' }),
+      structuredBridgeDriverState: {},
+      codexBridgeQueue: queue,
+      localPassthroughTurnTracker: tracker,
+      cliSpawnGeneration: 1,
+      // Intentionally leave currentBotmuxTurnId/authority at the owner so this
+      // case isolates the local-tracker signal itself.
+      backend: {},
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      cliAdapter: createAntigravityAdapter('/bin/agy'),
+      captureAntigravityFooterScreen: () => interruptedScreen,
+      busyProbeRegion: (text: string) => text,
+      isAntigravityInterruptedScreen,
+      antigravityInterruptedFallbackWatchdog: { observe: vi.fn() },
+      antigravityObservedWorkingOwner: owner,
+      antigravityFooterSubagents: 0,
+      antigravityHeldForFooterSubagents: false,
+      idleDetector: { programStatusBlock: () => null, programStatusHeldWorking: () => true, fireIdle },
+      emitReadyCodexTurns: vi.fn(),
+      log: vi.fn(),
+    };
+    const tick = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
+    tick();
+    expect(fireIdle).not.toHaveBeenCalled();
   });
 
   it('emits an Antigravity predecessor confirmed by a successor USER_INPUT without waiting for prompt_ready', () => {

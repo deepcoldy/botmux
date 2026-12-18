@@ -7,6 +7,7 @@ import { codexRpcEligible } from '../src/codex-rpc-lifecycle.js';
 import { larkUserNative } from '../src/services/trigger-user-auth.js';
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
+import { WEBHOOK_WORKING_DIR_HEADER } from '../src/services/trigger-types.js';
 
 vi.mock('../src/services/codex-service-tier-catalog.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/services/codex-service-tier-catalog.js')>(),
@@ -5233,6 +5234,52 @@ describe('PUT + GET /api/bot-auto-avoid-approval — 卡审批自动避开开关
         const refreshed = await readDefaults();
         expect(refreshed).toHaveProperty('autoAvoidApproval', enabled);
         expect(botDefaultsPayload({ larkAppId: appId }, refreshed).autoAvoidApproval).toBe(enabled);
+      }
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (previousConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('PUT + GET /api/bot-session-key-proof — 会话密钥证明默认关，开关即时回显', () => {
+  it.each([undefined, false, true] as const)('persists and echoes sessionKeyProof (initial=%s)', async initial => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-session-key-proof-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'cli_session_key_proof';
+    const previousConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId, larkAppSecret: 'fixture-secret', cliId: 'claude-code',
+        ...(initial === undefined ? {} : { sessionKeyProof: initial }),
+      }]));
+      loadBotConfigs().forEach((entry: any) => registerBot(entry));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const readDefaults = async () => {
+        const response = await fetch(`${base}/api/bot-default-oncall`);
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      expect(!!botDefaultsPayload({ larkAppId: appId }, await readDefaults()).sessionKeyProof).toBe(initial === true);
+
+      for (const enabled of [true, false]) {
+        const saved = await fetch(`${base}/api/bot-session-key-proof`, {
+          method: 'PUT', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled }),
+        });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, sessionKeyProof: enabled });
+        const persisted = JSON.parse(readFileSync(configPath, 'utf8'))[0];
+        expect(persisted.sessionKeyProof === true).toBe(enabled);
+        expect(getBot(appId).config.sessionKeyProof === true).toBe(enabled);
+        const refreshed = await readDefaults();
+        expect(!!botDefaultsPayload({ larkAppId: appId }, refreshed).sessionKeyProof).toBe(enabled);
       }
     } finally {
       if (handle) await handle.close();
@@ -10558,7 +10605,7 @@ describe('PUT /api/bot-substitute-mode', () => {
       writeFileSync(configPath, JSON.stringify([{
         larkAppId: appId,
         larkAppSecret: 'secret',
-        cliId: 'codex',
+        cliId: 'claude-code',
       }], null, 2));
       loadBotConfigs().forEach((c: any) => registerBot(c));
       setLarkAppId(appId);
@@ -10574,6 +10621,9 @@ describe('PUT /api/bot-substitute-mode', () => {
           targets: [{ userId: 'u_alice', name: 'Alice' }],
           disclosure: 'prefix',
           replyMode: 'quote',
+          replyAsOwner: true,
+          readOnlyTools: true,
+          ownerSendSignature: '— owner',
           excludedChats: ['oc_x', ' oc_y ', '', 'oc_x'],
           keywords: [' incident ', 'Oncall', '', 'incident'],
         }),
@@ -10582,12 +10632,18 @@ describe('PUT /api/bot-substitute-mode', () => {
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({
         ok: true,
-        substituteMode: { replyMode: 'quote', excludedChats: ['oc_x', 'oc_y'], keywords: ['incident', 'Oncall'] },
+        substituteMode: {
+          replyMode: 'quote', replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— owner',
+          excludedChats: ['oc_x', 'oc_y'], keywords: ['incident', 'Oncall'],
+        },
       });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).toMatchObject({
         ignoreMentionsBetweenTargets: true,
         ignoredSenderOpenIds: ['ou_colleague'],
         replyMode: 'quote',
+        replyAsOwner: true,
+        readOnlyTools: true,
+        ownerSendSignature: '— owner',
         excludedChats: ['oc_x', 'oc_y'],
         keywords: ['incident', 'Oncall'],
       });
@@ -15601,6 +15657,169 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     }
   });
 
+  it.each([
+    { header: '1', admitted: true },
+    { header: undefined, admitted: false },
+  ])('admits options.workingDir on the connector-agent route only with the webhook working-directory header ($header)', async ({ header, admitted }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/webhook-agent`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', '/api/trigger/webhook-agent', handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          trigger: { ...JSON.parse(workingDirTriggerBody), source: { type: 'webhook', connectorId: 'conn_workdir' } },
+          agent: { kind: 'cli', selectionKey: 'codex' },
+        }),
+      });
+      if (admitted) {
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({ errorCode: 'trigger_failed', error: 'Bot not registered: local_smoke' });
+      } else {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+      }
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', admitted: true },
+    { header: undefined, admitted: false },
+  ])('admits the versioned webhook working-directory route only with its trusted marker ($header)', async ({ header, admitted }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const path = '/api/trigger/webhook-working-dir';
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', path, handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          trigger: JSON.parse(workingDirTriggerBody),
+          webhookWorkingDir: { deferred: true, root: '/tmp' },
+        }),
+      });
+      if (admitted) {
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({ errorCode: 'trigger_failed', error: 'Bot not registered: local_smoke' });
+      } else {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+      }
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', expected: 400 },
+    { header: undefined, expected: 403 },
+  ])('requires the trusted marker and never treats an explicit null deferred candidate as absent ($header)', async ({ header, expected }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    registerBot({ larkAppId: 'local_smoke', larkAppSecret: 'fixture', cliId: 'codex', workingDir: process.cwd() });
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const path = '/api/trigger/webhook-working-dir';
+    const trigger = JSON.parse(workingDirTriggerBody);
+    delete trigger.options.workingDir;
+    trigger.source = { type: 'webhook', connectorId: 'conn_workdir' };
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', path, handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          trigger,
+          agent: { kind: 'cli', selectionKey: 'codex' },
+          webhookWorkingDir: { deferred: true, root: '/tmp', candidate: null },
+        }),
+      });
+      expect(response.status).toBe(expected);
+      expect(await response.json()).toMatchObject(expected === 400
+        ? { errorCode: 'bad_request', error: 'workingDir must be an absolute path' }
+        : { errorCode: 'working_dir_not_allowed' });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', admitted: true },
+    { header: undefined, admitted: false },
+  ])('admits options.workingDir on the verified-user route only with the webhook working-directory header ($header)', async ({ header, admitted }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const path = '/api/trigger/webhook-user';
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', path, handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          ...JSON.parse(workingDirTriggerBody),
+          runAs: 'person@example.com',
+          source: { type: 'webhook', connectorId: 'conn_workdir' },
+          envelope: { format: 'botmux.webhook.v1', sourceName: 'fixture', trusted: false },
+        }),
+      });
+      if (admitted) {
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({ errorCode: 'trigger_failed', error: 'Bot not registered: local_smoke' });
+      } else {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+      }
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it('ignores the webhook working-directory header on the unauthenticated core-only trigger route', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });
+    setCoreOnlyReady();
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/trigger`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [WEBHOOK_WORKING_DIR_HEADER]: '1' },
+        body: workingDirTriggerBody,
+      });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
   const runAsTriggerBody = JSON.stringify({
     runAs: 'ou_person',
     source: { type: 'webhook' },
@@ -16288,9 +16507,11 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const base = `http://127.0.0.1:${handle.port}`;
       const save = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      expect((await save({ replyFooterSession: 'true' })).status).toBe(400);
+      expect((await save({ replyFooterSession: true })).status).toBe(200);
       const disabled = await save({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(disabled.status).toBe(200);
-      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterSession: true, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect((await save({ replyFooterConsole: 'false' })).status).toBe(400);
       expect((await save({ replyFooterEffortSource: 'false' })).status).toBe(400);
       const invalid = await save({ replyFooterEnabled: 'true', replyFooterModel: true });
@@ -16299,8 +16520,10 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       const enabled = await save({ replyFooterEnabled: true });
       expect(enabled.status).toBe(200);
       const readback = await (await fetch(`${base}/api/bot-default-oncall`)).json();
-      expect(readback).toMatchObject({ replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(readback).toMatchObject({ replyFooterSession: true, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterConsole: false, replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect((await save({ replyFooterSession: false })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterSession');
       expect((await save({ replyFooterConsole: true })).status).toBe(200);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterConsole');
       expect((await save({ replyFooterEffortSource: true })).status).toBe(200);

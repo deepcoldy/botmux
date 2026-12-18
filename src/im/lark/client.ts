@@ -8,6 +8,7 @@ import { Readable } from 'node:stream';
 import type { Client } from '@larksuiteoapi/node-sdk';
 import { createDetachedLarkClient, getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError, type BotConfig } from '../../bot-registry.js';
 import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
+import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { config } from '../../config.js';
 import { emitHookEvent, type ManagedHookOrigin } from '../../services/hook-runner.js';
 import { logger } from '../../utils/logger.js';
@@ -27,16 +28,19 @@ import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-ad
 import { prepareLarkMentionContent, prepareLarkMentionNode } from './mention-policy.js';
 import { linkFieldContext } from './local-address-context.js';
 import { executeWithLarkGate } from './api-gate.js';
+import { getHostedProxyError } from './hosted/hosted-axios-adapter.js';
 import { readMessageWithinContext } from './message-read-context.js';
 import { ProtectedResultStore } from '../../services/protected-result-store.js';
 import {
   LARK_CODE_APP_SCOPE_MISSING,
+  LARK_CODE_CHAT_RATE_LIMITED,
   LARK_CODE_CONTACT_INVALID_PARAM,
   LARK_CODE_CONTACT_NO_SUCH_USER,
   LARK_CODE_CONTACT_NOT_VISIBLE,
   LARK_CODE_CROSS_APP_OPEN_ID,
   LARK_CODE_EPHEMERAL_DELETED,
   LARK_CODE_EPHEMERAL_NOT_GROUP,
+  LARK_CODE_FREQUENCY_LIMITED,
   LARK_CODE_MESSAGE_DELETED,
   LARK_CODE_MESSAGE_INVISIBLE,
   LARK_CODE_MESSAGE_RECALL_EXPIRED,
@@ -69,6 +73,7 @@ import {
 // without importing this whole client graph. Re-exported for existing callers.
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
 import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
+import { sessionHistoryThreadIdCache } from './session-history-thread-cache.js';
 import { assertExistingAncestorWithinRoot, assertWithinRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { assertDownloadDirUnchanged, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { larkGet, type LarkRequestOptions };
@@ -84,6 +89,22 @@ export async function getLatestThreadPosition(larkAppId: string, threadId: strin
   return parseThreadMessagePosition(res.data?.items?.[0]?.thread_message_position);
 }
 
+/** Resolve a native topic id to its root message without scanning later replies.
+ * The first ascending item is the root; any incomplete or contradictory shape
+ * stays unresolved instead of guessing from another message in the topic. */
+export async function getThreadRootMessageId(larkAppId: string, threadId: string, options?: LarkRequestOptions): Promise<string | undefined> {
+  if (!/^omt_[\w-]+$/.test(threadId)) return undefined;
+  const res = await larkGet(getBotClient(larkAppId), '/open-apis/im/v1/messages', {
+    container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeAsc', page_size: 1,
+  }, options);
+  if (res?.code !== 0) throw larkApiError('get thread root message', res);
+  const item = res.data?.items?.[0];
+  if (typeof item?.message_id !== 'string' || !/^om_[\w-]+$/.test(item.message_id)
+    || item.thread_id !== threadId
+    || (item.root_id !== undefined && item.root_id !== null && item.root_id !== '' && item.root_id !== item.message_id)) return undefined;
+  return item.message_id;
+}
+
 // Cached lightweight Lark clients for all configured bots (for isInChat checks).
 // Detached clients retain the redacting debug logger: probe misses are expected
 // for other-tenant bots and must not splash Axios config into daemon logs.
@@ -94,21 +115,18 @@ type AllBotProbeConfig = Pick<BotConfig,
   'larkAppId' | 'larkAppSecret' | 'cliId' | 'brand' | 'openApiBaseUrl' | 'clientAssertion' | 'larkTransport'
 >;
 
-function loadAllBotClientConfigs(): AllBotProbeConfig[] {
-  // Exclude apiOnly (core-only) bots from every Lark-client consumer: they have
-  // a synthetic appId + (possibly empty) secret and never connect to Feishu, so
-  // instantiating a Client for them is useless AND actively harmful — a NORMAL
-  // bot's roster probe (getAvailableBots → is_in_chat over getAllBotClients)
-  // would otherwise auth-fail against the synthetic app, adding latency+noise to
-  // the healthy bot path. Filtering here covers both discovery and the strict
-  // stable-App resolver from one place.
-  const notApiOnly = (c: { apiOnly?: boolean }) => c.apiOnly !== true;
+export function loadAllBotClientConfigs(): AllBotProbeConfig[] {
+  // Exclude apiOnly (core-only) and disabled slots from every Lark-client
+  // consumer: neither owns a live Feishu connection. A disabled stub may also
+  // carry an empty secret that makes detached client construction throw.
+  const clientEligible = (c: { apiOnly?: boolean; disabled?: unknown }) =>
+    c.apiOnly !== true && !isBotEntryDisabled(c);
   try {
-    return loadBotConfigs().filter(notApiOnly);
+    return loadBotConfigs().filter(clientEligible);
   } catch {
     // riff sandbox：没有 bots.json，只有经 env 合成注册进 registry 的 bot——
     // 降级用注册表里的配置，`botmux bots list` 等只读探测照常可用。
-    return getAllBots().map((b) => b.config).filter(notApiOnly);
+    return getAllBots().map((b) => b.config).filter(clientEligible);
   }
 }
 
@@ -2491,10 +2509,16 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
       // retry it with another message id or borrow a historical user's token.
       options?.signal?.throwIfAborted();
       if (appErr instanceof ResourceTooLargeError) throw appErr;
-      // SDK errors can contain a one-shot JSON stream. Decode it once for both
-      // ownership and size classification.
+      // Decode the SDK's one-shot error stream once for all classifications.
       const errorCode = await getResourceErrorCode(appErr);
       options?.signal?.throwIfAborted();
+      // Proxy refusals are not upstream Lark responses. Rate limits and gone
+      // messages cannot be resolved by asking the sender to authorize access.
+      if (getHostedProxyError(appErr)
+        || errorCode === LARK_CODE_FREQUENCY_LIMITED || errorCode === LARK_CODE_CHAT_RATE_LIMITED
+        || errorCode === LARK_CODE_MESSAGE_WITHDRAWN || errorCode === LARK_CODE_MESSAGE_DELETED) {
+        throw appErr;
+      }
       if (errorCode === 234003) {
         if (index + 1 < messageIds.length) continue;
         // "File not in msg." is not evidence that a personal token is missing.
@@ -2520,12 +2544,10 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
       // Passive history is only entitled to the observing app's visibility.
       // It must never borrow a historical sender's OAuth credentials.
       if (options?.allowUserTokenFallback === false) throw appErr;
-      // AxiosError status can be at various paths depending on SDK version
-      const status = appErr?.response?.status ?? appErr?.response?.statusCode
-        ?? appErr?.status ?? appErr?.statusCode;
-      // Only fall through to User Token for 400/403; other errors (network, etc.) re-throw
-      if (status && status !== 400 && status !== 403) throw appErr;
-      logger.debug(`App Token download failed (${status ?? 'unknown'}), trying User Token fallback...`);
+      // A missing status (e.g. timeout or local write failure) is not a refusal.
+      const status = resourceHttpStatus(appErr);
+      if (status !== 400 && status !== 403) throw appErr;
+      logger.debug(`App Token download failed (status=${status}, code=${errorCode ?? 'unknown'}), trying User Token fallback...`);
       break;
     }
   }
@@ -2579,19 +2601,34 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via User Token)`);
 }
 
+// Axios and SDK versions expose the HTTP status on different objects.
+function resourceHttpStatus(error: any): number | undefined {
+  return error?.response?.status ?? error?.response?.statusCode ?? error?.status ?? error?.statusCode;
+}
+
 async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {
   const c = getBotClient(larkAppId);
   // Route through client.request() (empty-GET-body guard) instead of the
   // generated messageResource.get, which sends `{}` as a GET body and trips
   // gateway 411s. responseType:'stream' makes the interceptor resolve to the
   // raw readable stream; writeResourceToDisk drains it chunk-by-chunk.
-  const res = await (c as any).request({
+  const request = () => (c as any).request({
     method: 'GET',
     url: `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}`,
     params: { type },
     responseType: 'stream',
     signal,
   });
+  // Retry the same app GET once on an Axios timeout, before consuming any bytes.
+  let res;
+  try {
+    res = await request();
+  } catch (err: any) {
+    signal?.throwIfAborted();
+    if (resourceHttpStatus(err) != null || (err?.code !== 'ECONNABORTED' && err?.code !== 'ETIMEDOUT')) throw err;
+    logger.debug(`App Token ${type} download timed out (code=${err.code}), retrying once...`);
+    res = await request();
+  }
   await writeResourceToDisk(res, savePath, guard, maxBytes, signal);
 }
 
@@ -3679,7 +3716,11 @@ export async function listSessionMessagesPage(
       // Fail closed: never widen a thread-scoped session missing rootMessageId to the full chat.
       return { messages: [], hasMore: false };
     }
-    const resolvedThreadId = await resolveThreadId(c, options.rootMessageId);
+    const resolvedThreadId = await sessionHistoryThreadIdCache.resolve({
+      larkAppId,
+      chatId: options.chatId,
+      rootMessageId: options.rootMessageId,
+    }, () => resolveThreadId(c, options.rootMessageId!));
     if (resolvedThreadId) {
       containerType = 'thread';
       containerId = resolvedThreadId;
@@ -4547,16 +4588,23 @@ export async function listChatBotMembers(
 /** Current application only. Throws on missing scope/unknown membership. */
 /** Strict chat facts for an authorization gate: throws on any provider failure
  *  or an unclassifiable chat, never guesses a default. */
-export async function getChatRoutingFacts(
-  larkAppId: string,
+export async function getChatRoutingFactsWithClient(
+  client: ReturnType<typeof getBotClient>,
   chatId: string,
 ): Promise<{ external: boolean; mode: 'group' | 'p2p' }> {
-  const res: any = await larkGet(getBotClient(larkAppId), `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+  const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
   if (res.code !== 0) throw larkApiError('get chat', res);
   const rawMode = String(res.data?.chat_mode ?? '').toLowerCase();
   const mode = rawMode === 'p2p' ? 'p2p' : rawMode === 'group' || rawMode === 'topic' ? 'group' : null;
   if (!mode || typeof res.data?.external !== 'boolean') throw new Error('chat_facts_unknown');
   return { external: res.data.external, mode };
+}
+
+export async function getChatRoutingFacts(
+  larkAppId: string,
+  chatId: string,
+): Promise<{ external: boolean; mode: 'group' | 'p2p' }> {
+  return getChatRoutingFactsWithClient(getBotClient(larkAppId), chatId);
 }
 
 /** Native invite links let non-members join without BotMux user authorization. */

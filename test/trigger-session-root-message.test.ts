@@ -944,6 +944,59 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(mockSendMessage).not.toHaveBeenCalled();
     });
 
+    const webhookRequest = (person: boolean, target: Partial<TriggerRequest['target']>, options: TriggerRequest['options']): TriggerRequest => {
+      const req = runAsRequest(target, options);
+      if (!person) delete req.runAs;
+      return req;
+    };
+    const webhookDeps = (person: boolean, activeSessions: Map<string, DaemonSession>) => person
+      ? { ...deps(activeSessions), verifiedUserWebhook: true, webhookChatScope: [CHAT], webhookWorkingDir: true }
+      : { larkAppId: APP, activeSessions, webhookWorkingDir: true };
+
+    it.each([
+      { target: {}, key: 'om_new_topic' },
+      { target: { rootMessageId: ROOT }, key: ROOT },
+    ])('opens a webhook session in its requested directory with and without a person ($key)', async ({ target, key }) => {
+      const dir = mkdtempSync(join(tmpdir(), 'trigger-webhook-wd-'));
+      try {
+        for (const person of [true, false]) {
+          const activeSessions = new Map<string, DaemonSession>();
+          const res = await triggerSessionTurn(webhookRequest(person, target, { workingDir: dir }), webhookDeps(person, activeSessions));
+          expect(res).toMatchObject({ ok: true });
+          expect(activeSessions.get(sessionKey(key, APP))!.session.workingDir).toBe(dir);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([true, false])('delivers a webhook into an existing session only when the requested directory matches (person: %s)', async person => {
+      const current = mkdtempSync(join(tmpdir(), 'trigger-webhook-current-'));
+      const other = mkdtempSync(join(tmpdir(), 'trigger-webhook-other-'));
+      try {
+        const send = vi.fn();
+        const ds = existingDs({ worker: { send } as any, workingDir: current });
+        const services = webhookDeps(person, new Map([[sessionKey(ROOT, APP), ds]]));
+        for (const target of [{ rootMessageId: ROOT }, { chatId: undefined, sessionId: 'sess_existing' }]) {
+          for (const dryRun of [false, true]) {
+            expect(await triggerSessionTurn(webhookRequest(person, target, { workingDir: other, dryRun }), services))
+              .toMatchObject({ ok: false, errorCode: 'bad_request', error: expect.stringContaining('existing session sess_existing') });
+          }
+        }
+        expect(send).not.toHaveBeenCalled();
+        expect(await triggerSessionTurn(webhookRequest(person, { rootMessageId: ROOT }, { workingDir: current }), services))
+          .toMatchObject({ ok: true });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(await triggerSessionTurn(webhookRequest(person, { rootMessageId: ROOT }, { workingDir: other }),
+          { ...services, webhookWorkingDir: false })).toMatchObject({ ok: true });
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(ds.workingDir).toBe(current);
+      } finally {
+        rmSync(current, { recursive: true, force: true });
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+
     it.each([{ scope: [CHAT] }, { scope: [] }])('admits an existing session inside the trusted connector scope $scope', async ({ scope }) => {
       const send = vi.fn();
       const ds = existingDs({ worker: { send } as any });

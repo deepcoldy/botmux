@@ -14,8 +14,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { feedbackMaintenanceActive } from '../services/feedback-maintenance.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
-import { closeSync, mkdirSync } from 'node:fs';
+import { closeSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { resolveBotStartSlot, type BotStartSlotResolution } from './bot-entry-disabled.js';
+import { botProcessName } from '../setup/bot-config-editor.js';
 import { openRotatedAppendLog } from '../utils/log-rotate.js';
 import { isStandaloneBinary, resolveEntrySpawn, type BotmuxEntry } from './self-spawn.js';
 import { scrubExternalMemberEnv } from '../utils/child-env.js';
@@ -1033,6 +1035,26 @@ export class FleetSupervisor {
     await this.stopOne(name, child);
   }
 
+  /**
+   * Re-read the raw `bots.json` next to fleet-state.json and decide whether a
+   * queued start-bot targets a slot that is currently `disabled: true`. A
+   * durable command can outlive the disabling edit. An unreadable/absent config
+   * fails open here so a transient read issue never blocks a healthy start; the
+   * exact-index daemon loader remains fail-closed for a genuinely disabled slot.
+   */
+  private resolveStartCommandSlot(spec: FleetBotSpec, cmd: FleetCommand): BotStartSlotResolution | undefined {
+    const botsPath = join(dirname(this.opts.statePath), 'bots.json');
+    let entries: unknown;
+    try {
+      entries = JSON.parse(readFileSync(botsPath, 'utf-8'));
+    } catch {
+      return undefined;
+    }
+    if (!Array.isArray(entries)) return undefined;
+    const botIndex = Number.isInteger(spec.botIndex) ? spec.botIndex : cmd.botIndex;
+    return resolveBotStartSlot(entries, { appId: spec.appId || cmd.appId, botIndex });
+  }
+
   /** Drain + execute queued single-bot commands (SIGHUP handler). Each command is
    *  resolved to a spec (queue carries name/appId/botIndex, so no config re-read
    *  is required) and applied via startOneBot/stopOneBot.
@@ -1072,8 +1094,30 @@ export class FleetSupervisor {
       // member in knownSpecs, so use that and fall back to the payload only for
       // a name we have never seen.
       const known = this.knownSpecs.get(cmd.name);
-      const spec: FleetBotSpec = known?.appId === cmd.appId ? known : { name: cmd.name, appId: cmd.appId, botIndex: cmd.botIndex };
+      let spec: FleetBotSpec = known?.appId === cmd.appId ? known : { name: cmd.name, appId: cmd.appId, botIndex: cmd.botIndex };
       if (cmd.op === 'start-bot') {
+        const slot = this.resolveStartCommandSlot(spec, cmd);
+        if (slot?.action === 'discard') {
+          // The start intent was enqueued before the slot was disabled/removed.
+          // Spawning it would make the exact-slot loader refuse the row (or a
+          // different App) and could crash-restart forever.
+          this.log(`start-bot ${spec.name}: target is ${slot.reason} in bots.json; discarding queued start`);
+          this.acknowledgeCommandSafely(cmd.id);
+          continue;
+        }
+        if (slot?.action === 'defer') {
+          // Index drift plus duplicate App IDs cannot be resolved safely. Keep
+          // the command durable instead of spawning under a stale index.
+          this.log(`start-bot ${spec.name}: cannot resolve a unique current bots.json slot; keeping queued start`);
+          continue;
+        }
+        if (slot?.action === 'start') {
+          spec = {
+            ...spec,
+            botIndex: slot.botIndex,
+            name: botProcessName(slot.entry, slot.botIndex),
+          };
+        }
         try {
           this.startOneBot(spec, cmd.startCommandId);
         } catch (error) {

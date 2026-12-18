@@ -270,8 +270,10 @@ describe('isForkCapableSession', () => {
     expect(isForkCapableSession(ds)).toBe(false);
   });
 
-  it('refuses codex-app (app-server live session, no local rollout)', () => {
+  it('allows local Codex App but never forks an unconfirmed child', () => {
     const ds = makeSourceDs({ cliId: 'codex-app' });
+    expect(isForkCapableSession(ds)).toBe(true);
+    ds.session.pendingForkSession = true;
     expect(isForkCapableSession(ds)).toBe(false);
   });
 
@@ -845,8 +847,8 @@ describe('forkSession — refusals', () => {
     expect(forkWorkerSpy).not.toHaveBeenCalled();
   });
 
-  it('fork_unsupported_backend for a codex-app source', async () => {
-    const src = makeSourceDs({ cliId: 'codex-app' });
+  it('fork_unsupported_backend for an externally adopted codex-app source', async () => {
+    const src = makeSourceDs({ cliId: 'codex-app', projectImportSource: 'adopt' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
     const r = await callFork(src);
     expect(r.ok).toBe(false);

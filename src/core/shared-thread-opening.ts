@@ -141,6 +141,10 @@ export async function openSharedThread(
       }
       current.threadId = receivedId;
       current.phase = 'created';
+      // Keep the creation snapshot through failed launches, until a real TUI prompt.
+      if (!opening.sourceThreadId && (opening.model || opening.reasoningEffort)) {
+        current.pendingDefaults = { model: opening.model, reasoningEffort: opening.reasoningEffort };
+      }
     });
   }
   // Naming persists a pre-turn rollout so the existing remote TUI can resume it.

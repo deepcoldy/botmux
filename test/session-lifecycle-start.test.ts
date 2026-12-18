@@ -134,7 +134,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   })),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   durableImRepliesEnabled: vi.fn(() => false),
   getBot: vi.fn(() => ({
     config: {
@@ -323,6 +323,7 @@ import {
   __testOnly_resetTurnTerminalReportingClis,
   __testOnly_resetRestartCoordinator,
   requestSessionRestart,
+  isSessionRestartInFlight,
   manualSuspendWaits,
   queueManualSuspend,
   streamCardLabel,
@@ -490,8 +491,105 @@ describe('new topics on the existing shared server', () => {
       config: { model_reasoning_effort: 'medium' },
     });
     expect(ds.initConfig).toMatchObject({
+      sharedThreadDefaults: { model: 'gpt-5.4', reasoningEffort: 'medium' },
       cliSessionId: 'agent-default-thread', existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
     });
+  });
+
+  it('retries an unacknowledged first attach and never replays defaults after a confirmed prompt', () => {
+    const ds = setup();
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
+    const threadId = 'retry-thread';
+    ds.session.cliSessionId = threadId;
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    Object.assign(ds.session.sharedThreadOpening!, { threadId, phase: 'created', pendingDefaults });
+    forkWorker(ds, 'retry', true);
+    expect(ds.initConfig?.sharedThreadDefaults).toEqual(pendingDefaults);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    worker.emit('message', { type: 'prompt_ready' });
+    worker.emit('message', { type: 'prompt_ready', sharedThreadAttached: 'other-thread' });
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toEqual(pendingDefaults);
+    worker.emit('message', { type: 'prompt_ready', sharedThreadAttached: threadId });
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toBeUndefined();
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+    ds.worker = null;
+    ds.session.model = 'gpt-5.4';
+    forkWorker(ds, '', true);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+  });
+
+  it('accepts a late shared-thread attach receipt without publishing another ready transition', () => {
+    const ds = setup();
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
+    const threadId = 'late-attach-thread';
+    ds.session.cliSessionId = threadId;
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    Object.assign(ds.session.sharedThreadOpening!, { threadId, phase: 'created', pendingDefaults });
+    forkWorker(ds, 'retry', true);
+    const worker = forkMock.mock.results.at(-1)!.value;
+
+    worker.emit('message', { type: 'prompt_ready' });
+    expect(ds.cliReady).toBe(true);
+    const readyGeneration = ds.cliReadyGeneration;
+    worker.emit('message', { type: 'shared_thread_attached', threadId: 'other-thread', cliGeneration: 7 });
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toEqual(pendingDefaults);
+    worker.emit('message', { type: 'shared_thread_attached', threadId, cliGeneration: 7 });
+
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toBeUndefined();
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+    expect(ds.cliReadyGeneration).toBe(readyGeneration);
+    expect(worker.send).toHaveBeenCalledWith({ type: 'shared_thread_attached_ack', threadId, cliGeneration: 7 });
+    // A duplicate confirmation is an ACK retry, not another readiness edge.
+    worker.emit('message', { type: 'shared_thread_attached', threadId, cliGeneration: 7 });
+    expect(ds.cliReadyGeneration).toBe(readyGeneration);
+    expect(worker.send.mock.calls.filter(([message]) => message.type === 'shared_thread_attached_ack')).toHaveLength(2);
+    ds.worker = null;
+    ds.session.model = 'gpt-5.4';
+    forkWorker(ds, '', true);
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+  });
+
+  it('still commits the ready latch when the durable defaults cleanup throws', async () => {
+    const ds = setup();
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
+    const threadId = 'retry-thread';
+    ds.session.cliSessionId = threadId;
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    Object.assign(ds.session.sharedThreadOpening!, { threadId, phase: 'created', pendingDefaults });
+    forkWorker(ds, 'retry', true);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    vi.mocked(sessionStore.mutateOwnedSessionsAtomically).mockImplementationOnce(() => {
+      throw new Error('shared-store busy');
+    });
+    worker.emit('message', { type: 'prompt_ready', sharedThreadAttached: threadId, cliGeneration: 7 });
+    // A cleanup persistence failure must not abort the authoritative ready edge.
+    await vi.waitFor(() => expect(ds.cliReady).toBe(true));
+    // No ACK: the worker retains its snapshot and can retry the durable cleanup.
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toEqual(pendingDefaults);
+    expect(ds.initConfig?.sharedThreadDefaults).toEqual(pendingDefaults);
+    expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'shared_thread_attached_ack' }));
+
+    worker.emit('message', { type: 'shared_thread_attached', threadId, cliGeneration: 7 });
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toBeUndefined();
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+    expect(worker.send).toHaveBeenCalledWith({ type: 'shared_thread_attached_ack', threadId, cliGeneration: 7 });
+    ds.worker = null;
+    ds.session.model = 'gpt-5.4';
+    forkWorker(ds, '', true);
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+  });
+
+  it('does not attach pending defaults when the opening and bound thread ids differ', () => {
+    const ds = setup();
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
+    ds.session.cliSessionId = 'bound-thread';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    Object.assign(ds.session.sharedThreadOpening!, {
+      threadId: 'opening-thread', phase: 'created', pendingDefaults,
+    });
+    forkWorker(ds, 'retry', true);
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
   });
 
   it('passes effective group effort and a one-turn model override before worker launch', async () => {
@@ -819,7 +917,9 @@ describe('new topics on the existing shared server', () => {
     const ds = setup();
     ds.initialStartClaimToken = 'opening-claim';
     const generationBefore = ds.session.workerGeneration;
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
     sharedOpenMock.mockImplementation(async () => {
+      Object.assign(ds.session.sharedThreadOpening!, { threadId: 'native-test', phase: 'created', pendingDefaults });
       ds.session.cliSessionId = 'native-test';
       ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
       return 'native-test';
@@ -835,13 +935,14 @@ describe('new topics on the existing shared server', () => {
     expect(ds.initialStartPending).toBe(false);
     expect(ds.initialStartClaimToken).toBeUndefined();
 
+    ds.session.model = 'changed-while-retrying';
     forkMock.mockImplementation(() => makeFakeWorker());
     forkWorker(ds, ds.session.queuedActivationInput!, { resume: true, turnId: 'first-turn' });
     await vi.waitFor(() => expect(forkMock).toHaveBeenCalledTimes(2), { timeout: 5000 });
     expect(sharedOpenMock).toHaveBeenCalledOnce();
     expect(ds.initConfig).toMatchObject({
       cliSessionId: 'native-test', existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
-      prompt: 'first', resume: true,
+      prompt: 'first', resume: true, sharedThreadDefaults: pendingDefaults,
     });
   });
 
@@ -1190,6 +1291,64 @@ describe('worker start operation', () => {
       expect(controller.operation(stop.operationId)).toMatchObject({ phase: 'uncertain', error: 'superseded_by_restart' });
     } finally {
       contractController.value = undefined; store.close(); rmSync(data, { recursive: true, force: true });
+    }
+  });
+  it.each(['normal', 'adopt'])('resumes a %s worker over a timed-out requested restart and starts the next restart afresh', async mode => {
+    vi.useFakeTimers();
+    __testOnly_resetRestartCoordinator();
+    const data = mkdtempSync(join(tmpdir(), 'botmux-resume-supersedes-restart-'));
+    const store = new SessionContractStore(data, 'app_test');
+    try {
+      const ds = makeDs(mode === 'adopt' ? {
+        adoptedFrom: { tmuxTarget: 'bmx-resume-restart:0.0', originalCliPid: 23456, sessionId: 'fixture-adopted', cliId: 'codex', cwd: REPO },
+      } : undefined);
+      ds.workerGeneration = 1; ds.session.workerGeneration = 1; ds.hasHistory = true;
+      const initialWorker = makeFakeWorker(); ds.worker = initialWorker;
+      const controller = new SessionController(ds, store); const oldWorker = controller.bindWorker(1).worker;
+      controller.reserveBinding('binding-before-restart', oldWorker);
+      controller.bindRuntime('binding-before-restart', oldWorker, { backend: 'tmux', physicalId: '111:start', nativeSessionId: 'native-old', proof: 'process_start' });
+      const suspend = controller.beginControl('suspend').operation; controller.controlStarted(suspend.operationId);
+      controller.controlResult(suspend.operationId, 'confirmed');
+      contractController.value = controller;
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      const firstNotify = vi.fn();
+      const first = requestSessionRestart(ds, { source: 'cli_crash', notify: firstNotify })!;
+      await vi.advanceTimersByTimeAsync(40_001);
+      expect(controller.operation(first.attemptId)).toMatchObject({ kind: 'restart', phase: 'uncertain' });
+
+      ds.worker = null;
+      const child = makeFakeWorker(); const send = child.send; forkMock.mockImplementationOnce(() => child);
+      if (mode === 'adopt') expect(forkAdoptWorker(ds, { prompt: '' })).toBe('accepted');
+      else expect(forkWorker(ds, '', { resume: true, restartAttemptId: first.attemptId })).toBe(true);
+      const init = send.mock.calls[0][0];
+      const resumeId = init.restartAttemptId as string;
+      expect(init.type).toBe('init');
+      expect(resumeId).not.toBe(first.attemptId);
+      expect(controller.operation()).toMatchObject({ kind: 'resume', operationId: resumeId });
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      expect(firstNotify.mock.calls.map(([status]) => status)).toEqual(['in_progress', 'timed_out', 'cancelled']);
+      expect(isSessionRestartInFlight(ds)).toBe(false);
+
+      controller.reserveBinding('binding-resumed-worker', init.sessionContract.worker);
+      const bound = controller.bindRuntime('binding-resumed-worker', init.sessionContract.worker, {
+        backend: 'tmux', physicalId: '222:start', nativeSessionId: mode === 'adopt' ? 'fixture-adopted' : 'native-resume', proof: 'process_start',
+      }, resumeId);
+      expect(bound.phase).toBe('starting');
+      controller.controlResult(resumeId, 'confirmed');
+      expect(store.read(controller.ref)?.lifecycle).toBe('active');
+
+      const second = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+      expect(second.joined).toBe(false);
+      expect(second.attemptId).not.toBe(first.attemptId);
+      expect(second.attemptId).not.toBe(resumeId);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'restart', attemptId: second.attemptId }));
+      expect(controller.operation(second.attemptId)).toMatchObject({ kind: 'restart', phase: 'applying' });
+    } finally {
+      __testOnly_resetRestartCoordinator();
+      contractController.value = undefined;
+      setActiveSessionsRegistry(undefined);
+      store.close(); rmSync(data, { recursive: true, force: true });
+      vi.useRealTimers();
     }
   });
 });
@@ -7521,6 +7680,10 @@ describe('Codex App clean-input feature gate', () => {
     ds.session.queuedActivationPending = true; // gate: force admit path
     ds.session.queuedActivationInput = { content: 'opening' };
 
+    ds.session.turnReplyContexts = {
+      'turn-steer-tail': { target: { mode: 'thread', rootMessageId: 'om_root' },
+        requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
+    };
     // Admit a plain-human steerable follow-up into the tail.
     expect(sendWorkerInput(ds, { content: 'follow', codexAppSteerable: true }, 'turn-steer-tail', {
       codexAppSteerable: true,
@@ -7536,7 +7699,9 @@ describe('Codex App clean-input feature gate', () => {
     // The promoted queuedActivationInput and the fresh accept-ledger entry must
     // both still carry the flag (promote exactInput + acceptCodexAppDispatch COPY).
     expect(ds.session.queuedActivationInput?.codexAppSteerable).toBe(true);
-    expect(ds.session.codexAppDispatchLedger?.some(e => e.codexAppSteerable === true)).toBe(true);
+    expect(ds.session.codexAppDispatchLedger?.find(e => e.codexAppSteerable)).toMatchObject({
+      requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+    });
   });
 
   // The promote IPC must take the caller from the FROZEN promote record. A tail
@@ -7733,6 +7898,20 @@ describe('Codex App clean-input feature gate', () => {
     ]);
   });
 
+  it('freezes the opening requester independently of the quoted author on fork', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex-app' }));
+    const ds = makeDs();
+    ds.session.cliId = 'codex-app';
+    ds.session.turnReplyContexts = {
+      om_root: { target: { mode: 'thread', rootMessageId: 'om_root' },
+        requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
+    };
+    forkWorker(ds, 'opening', { turnId: 'om_root' });
+    expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({
+      turnId: 'om_root', requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+    });
+  });
+
   it('copies the inbound turn registry into the durable ledger after mutable reply state advances', () => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex-app' }));
     const worker = makeFakeWorker();
@@ -7749,6 +7928,7 @@ describe('Codex App clean-input feature gate', () => {
     ds.session.turnReplyContexts = {
       'turn-a': {
         target: { mode: 'thread', rootMessageId: 'om_topic_a' },
+        requesterOpenId: 'ou_requester', requesterIsBot: false,
         quoteTargetId: 'turn-a',
         replyTargetSenderOpenId: 'ou_a',
       },
@@ -7759,6 +7939,7 @@ describe('Codex App clean-input feature gate', () => {
     expect(ds.session.codexAppDispatchLedger?.[0]?.replyTarget)
       .toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
     expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({
+      requesterOpenId: 'ou_requester', requesterIsBot: false,
       quoteTargetId: 'turn-a', replyTargetSenderOpenId: 'ou_a',
     });
   });
@@ -8120,6 +8301,16 @@ describe('Codex App clean-input feature gate', () => {
       expect(codexAppCleanInputAcceptedForSession(ds)).toBe(true);
       // follower 的 arrival-time 冻结决定也走同一判定（reserve → admit 把它固化进 durable tail）。
       expect(reserveQueuedActivationTailAdmission(ds).codexAppInputAccepted).toBe(true);
+    });
+
+    it('clean-input gate follows a selected Codex RPC transport without requiring Codex App clean-input', () => {
+      vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', codexRpcInput: true }));
+      const ds = preForkSelectedDs('codex');
+      expect(codexAppCleanInputAcceptedForSession(ds)).toBe(true);
+      expect(reserveQueuedActivationTailAdmission(ds).codexAppInputAccepted).toBe(true);
+
+      ds.initConfig = { codexRpcInput: false } as any;
+      expect(codexAppCleanInputAcceptedForSession(ds)).toBe(false);
     });
 
     it('clean-input gate rejects a selected non-Codex-App CLI even when the bot default is codex-app', () => {

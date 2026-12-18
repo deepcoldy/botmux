@@ -10,12 +10,13 @@ import { mkdtempSync, existsSync, readFileSync, writeFileSync, statSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { clearRoleCache } from '../src/core/role-resolver.js';
 
 let dataDir: string;
 
-/** Re-import role-resolver (and config) fresh so SESSION_DATA_DIR is honored. */
+/** config.session.dataDir is live; only the mtime cache needs clearing per case. */
 async function fresh() {
-  vi.resetModules();
+  clearRoleCache();
   return import('../src/core/role-resolver.js');
 }
 
@@ -23,7 +24,7 @@ beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'botmux-role-'));
   process.env.SESSION_DATA_DIR = dataDir;
 });
-afterEach(() => { delete process.env.SESSION_DATA_DIR; vi.restoreAllMocks(); });
+afterEach(() => { delete process.env.SESSION_DATA_DIR; clearRoleCache(); vi.restoreAllMocks(); });
 
 describe('role-resolver storage', () => {
   it('writes under {dataDir}/roles/{larkAppId}/{chatId}.md and reads it back', async () => {
@@ -389,7 +390,8 @@ describe('buildFollowUpContent role injection', () => {
   it('does not apply RPC budget to a frozen non-RPC TraeX refork under a true global default', async () => {
     const { writeRoleFile } = await fresh();
     const { config } = await import('../src/config.js');
-    const globalDefault = vi.spyOn(config, 'codexRpcInputDefault', 'get').mockReturnValue(true);
+    const rpcDefault = Object.getOwnPropertyDescriptor(config, 'codexRpcInputDefault')!;
+    Object.defineProperty(config, 'codexRpcInputDefault', { ...rpcDefault, get: () => true });
     try {
       const role = 'R8_EXACT_ROLE\n' + 'r'.repeat(26_000);
       writeRoleFile('app1', 'oc_r8', role);
@@ -403,7 +405,7 @@ describe('buildFollowUpContent role injection', () => {
       expect(built.content).toContain(role);
       expect(built.content).toContain('R8_USER');
     } finally {
-      globalDefault.mockRestore();
+      Object.defineProperty(config, 'codexRpcInputDefault', rpcDefault);
     }
   });
   it.each(['codex', 'opencode'] as const)('shares stable role context before session ids across %s openings and follow-ups', async (cliId) => {
@@ -500,12 +502,10 @@ describe('buildFollowUpContent role injection', () => {
     expect(first.content).toContain('AUTHORIZATION_BOUNDARY');
     expect(first.content).toContain('<sender type="user" open_id="ou_sender" name="Sender" />');
     const firstAtEdge = prepareTraexNativeContext(first.content, 'native-thread-1');
-    expect(firstAtEdge).toMatchObject({
-      nativeThreadId: 'native-thread-1',
-      roleDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
-      includedRole: true,
-      budgetBytes: 24 * 1024,
-    });
+    expect(firstAtEdge.nativeThreadId).toBe('native-thread-1');
+    expect(firstAtEdge.roleDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(firstAtEdge.includedRole).toBe(true);
+    expect(firstAtEdge.budgetBytes).toBe(24 * 1024);
     expect(firstAtEdge.fixedContextBytes).toBeLessThanOrEqual(24 * 1024);
 
     const { buildNewTopicCliInput } = await import('../src/core/session-manager.js');
@@ -724,10 +724,8 @@ describe('buildFollowUpContent role injection', () => {
 
     const first = buildFollowUpCliInput('first', 'sid-role-markup', opts);
     const firstAtEdge = prepareTraexNativeContext(first.content, 'native-role-markup-thread');
-    expect(firstAtEdge).toMatchObject({
-      includedRole: true,
-      roleDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
-    });
+    expect(firstAtEdge.includedRole).toBe(true);
+    expect(firstAtEdge.roleDigest).toMatch(/^[a-f0-9]{64}$/);
     expect(first.content).toContain('&lt;user_message&gt;literal sample&lt;/user_message&gt;');
     expect(first.content).not.toContain('<user_message>literal sample</user_message>');
     expect(first.content).toContain('&lt;attachments&gt;literal attachment&lt;/attachments&gt;');

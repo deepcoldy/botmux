@@ -136,6 +136,8 @@ export interface DecisionBoardServiceDeps {
   dashboardOrigin(): string | undefined;
   ownerOpenId(): string | undefined;
   ownerName(): Promise<string | undefined>;
+  /** 每次生成 guide 都重新发现；缺省按无用户桥处理，保持旧调用方输出不变。 */
+  ownerSendMcpPluginIds?(): readonly string[];
   timeZone(): string | undefined;
   /** 批次附图拷到这里再随回合送出（沙箱会话能读的 attachments/<app>/ 下）。 */
   batchAttachmentsDir(batchId: number): string;
@@ -488,7 +490,11 @@ export class DecisionBoardService {
   guide(): { effective: string; preset: string } {
     const locale = this.deps.locale();
     const steward = this.deps.steward();
-    return { effective: composeStewardGuide(steward, locale, this.deps.ownerOpenId()), preset: stewardGuidePreset(locale, steward) };
+    const options = { ownerSendMcpPluginIds: this.deps.ownerSendMcpPluginIds?.() ?? [] };
+    return {
+      effective: composeStewardGuide(steward, locale, this.deps.ownerOpenId(), options),
+      preset: stewardGuidePreset(locale, steward, options),
+    };
   }
 
   // ─── CLI ─────────────────────────────────────────────────────────────────

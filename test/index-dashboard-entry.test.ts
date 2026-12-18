@@ -232,6 +232,25 @@ describe('loadDashboardEnvFile() — allowlisted .env load', () => {
     expect(DASHBOARD_ENV_ALLOWLIST).toEqual(expect.arrayContaining([...DAEMON_ENV_KEYS]));
   });
 
+  it('loads the terminal queue retention GC knobs, including the kill switch, from .env', () => {
+    // dashboard.ts resolves these at module top level for the primary cluster GC.
+    // If the allowlist omits them, an operator's ~/.botmux/.env tuning (and the
+    // documented BOTMUX_DURABLE_QUEUE_GC_ENABLED=false rollback) is silently dropped.
+    const keys = [
+      'BOTMUX_DURABLE_QUEUE_GC_ENABLED',
+      'BOTMUX_DURABLE_INBOX_RETENTION_DAYS',
+      'BOTMUX_DURABLE_QUEUE_GC_INTERVAL_MINUTES',
+      'BOTMUX_DURABLE_QUEUE_GC_BATCH_LIMIT',
+    ];
+    const env: NodeJS.ProcessEnv = {};
+    loadDashboardEnvFile(envFile(keys.map((k, i) => `${k}=${i === 0 ? 'false' : '7'}`).join('\n')), env);
+    for (const key of keys) {
+      expect(isDashboardEnvKey(key), `${key} must be dashboard-loadable`).toBe(true);
+      expect(env[key], `${key} must reach process.env from .env`).toBeDefined();
+    }
+    expect(env.BOTMUX_DURABLE_QUEUE_GC_ENABLED).toBe('false');
+  });
+
   it('covers every H5 var the dashboard actually reads (drift guard)', () => {
     for (const key of DASHBOARD_H5_ENV_KEYS) {
       expect(isDashboardEnvKey(key), `${key} would never reach resolveDashboardH5AuthConfig`).toBe(true);

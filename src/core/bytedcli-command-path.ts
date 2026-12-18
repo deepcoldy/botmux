@@ -27,6 +27,10 @@ export function bytedcliPolicyArray(raw: unknown, max: number): readonly unknown
 
 export function parseBytedcliCommandPath(raw: unknown): readonly string[] {
   const words = bytedcliPolicyArray(raw, 8);
+  if (words.length === 2 && words[0] === 'skill-api' && typeof words[1] === 'string'
+    && /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*){1,7}$/.test(words[1]) && words[1].length <= 128) {
+    return Object.freeze([...words]) as readonly string[];
+  }
   if (!words.length || words.some(word => typeof word !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(word)
     || isBytedcliControlWord(word) || word === 'bytedcli') || words[0] === 'config') throw new Error('invalid_custom_command');
   const path = words as readonly string[];
@@ -64,16 +68,16 @@ export interface BytedcliFlagArity {
 export function tokenizeBytedcliContent(
   canonicalArgv: readonly string[],
   arity: BytedcliFlagArity = {},
-): { readonly words: readonly string[]; readonly ambiguousAtWordCount: number | null } {
+): { readonly words: readonly string[]; readonly wordIndices: readonly number[]; readonly ambiguousAtWordCount: number | null } {
   const rootOffset = canonicalArgv[0] === '--json' ? 1 : 0;
   if (canonicalArgv[rootOffset] !== '--site' || canonicalArgv[rootOffset + 1] !== 'cn') {
-    return { words: Object.freeze([]), ambiguousAtWordCount: null };
+    return { words: Object.freeze([]), wordIndices: Object.freeze([]), ambiguousAtWordCount: null };
   }
-  const words: string[] = [];
+  const words: string[] = []; const wordIndices: number[] = [];
   let ambiguousAtWordCount: number | null = null;
   for (let index = bytedcliContentOffset(canonicalArgv); index < canonicalArgv.length; index++) {
     const token = canonicalArgv[index]!;
-    if (!token.startsWith('-')) { words.push(token); continue; }
+    if (!token.startsWith('-')) { words.push(token); wordIndices.push(index); continue; }
     // Self-contained --flag=value never exposes a separate value token.
     if (token.includes('=')) continue;
     const next = canonicalArgv[index + 1];
@@ -91,7 +95,7 @@ export function tokenizeBytedcliContent(
       if (ambiguousAtWordCount === null || words.length < ambiguousAtWordCount) ambiguousAtWordCount = words.length;
     }
   }
-  return { words: Object.freeze(words), ambiguousAtWordCount };
+  return { words: Object.freeze(words), wordIndices: Object.freeze(wordIndices), ambiguousAtWordCount };
 }
 
 /** Consumes fallback's canonical argv, not a caller-supplied operation label.

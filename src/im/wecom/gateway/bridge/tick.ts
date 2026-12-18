@@ -340,7 +340,9 @@ function joinRouteSession(bridge: WecomBridge, task: Task): 'ready' | 'wait' {
     // 前序任务已 quota-fallback 转交 peer 且仍在执行：route 还指向被中断的旧
     // 本地 SID，此时派发会在本地会话上与 peer 并行。排队等它终结（同一 tick
     // 仍会轮询 peer，不会死锁），而不是加入旧本地 turn。
-    if (other.peer) {
+    // A peer's request must return its own answer. Steering a later human
+    // input into it can swallow the return or forward that person's text.
+    if (other.peer || (other.relay && other.result === undefined)) {
       return 'wait';
     }
     if (!other.sessionId) {
@@ -512,7 +514,10 @@ async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches):
   // 落盘，收尾（关掉受理时打开的流式卡片、贴 DONE）交给 deliverAnswer。
   // 没有完成（被停止、失败）的不折叠：发这条消息的人要看到它的终态，哪怕
   // 宿主轮是别人发起的。
+  // A folded input can already have posted its own explicit final. Keep that
+  // answer (including any hand-over) without posting the merged text again.
   if (response.state === 'completed' && response.absorbedIntoTurnId
+    && !(task.modelSends?.final === 'delivered' && task.modelSends.finalText)
     && response.absorbedIntoTurnId !== task.triggerId) {
     task.absorbedIntoTurnId = response.absorbedIntoTurnId;
     // 保留宿主合并答复：正常由宿主轮投递；宿主随后被撤销/失权/消失时，

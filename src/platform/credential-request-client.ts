@@ -13,13 +13,7 @@
  */
 import { postJson } from './platform-http.js';
 import { readPlatformBinding, readPlatformBindingByUrl } from './binding.js';
-import {
-  parseHostedTurnConsent,
-  validHostedTurnGrantSource,
-  withHardTimeout,
-  type HostedTurnConsent,
-  type HostedTurnGrantSource,
-} from './credential-grant-client.js';
+import { parseHostedTurnConsent, withHardTimeout, type HostedTurnConsent } from './credential-grant-client.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 
@@ -48,7 +42,6 @@ export interface CredentialRequest {
   sessionId?: string;
   turnId?: string;
   platformUrl?: string;
-  hostedTurn?: HostedTurnGrantSource;
   /** Optional inbound-message position for a platform-delivered conversation card. */
   replyAnchor?: CredentialRequestReplyAnchor;
 }
@@ -142,12 +135,8 @@ export async function requestCredentialAuthorization(
   }
 }
 
-function responseMetadata(
-  rec: Record<string, unknown>,
-  platformUrl: string,
-  expectedTurnGrantId?: string,
-): CredentialRequestMetadata | null {
-  const hostedTurn = parseHostedTurnConsent(platformUrl, rec.hostedTurn, expectedTurnGrantId);
+function responseMetadata(rec: Record<string, unknown>, platformUrl: string): CredentialRequestMetadata | null {
+  const hostedTurn = parseHostedTurnConsent(platformUrl, rec.hostedTurn);
   if (hostedTurn === null) return null;
   if (rec.requestId !== undefined
     && (typeof rec.requestId !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(rec.requestId))) return null;
@@ -156,7 +145,6 @@ function responseMetadata(
   if (rec.turnGrantId !== undefined
     && (typeof rec.turnGrantId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(rec.turnGrantId))) return null;
   if (hostedTurn && rec.turnGrantId !== undefined && rec.turnGrantId !== hostedTurn.turnGrantId) return null;
-  if (expectedTurnGrantId !== undefined && rec.turnGrantId !== undefined && rec.turnGrantId !== expectedTurnGrantId) return null;
   return {
     ...(rec.requestId !== undefined ? { requestId: rec.requestId as string } : {}),
     ...(rec.expiresAt !== undefined ? { expiresAt: rec.expiresAt as number } : {}),
@@ -169,9 +157,6 @@ function responseMetadata(
 async function requestInner(req: CredentialRequest, opts: CredentialRequestClientOptions): Promise<CredentialRequestResult> {
   const binding = resolveBinding(opts, req.platformUrl);
   if (!binding) return { ok: false, reason: 'unbound' };
-  if (!validHostedTurnGrantSource(req.hostedTurn)) {
-    return { ok: false, reason: 'failed', detail: 'invalid_hosted_turn' };
-  }
   const http = opts.http ?? { post: postJson };
   const url = `${binding.platformUrl.replace(/\/+$/, '')}${CREDENTIAL_REQUEST_PATH}`;
   const validMessageId = (value: unknown): value is string =>
@@ -191,11 +176,6 @@ async function requestInner(req: CredentialRequest, opts: CredentialRequestClien
     ...(rootMessageId ? { rootMessageId } : {}),
     ...((replyToMessageId ?? rootMessageId) && typeof req.replyAnchor?.replyInThread === 'boolean'
       ? { replyInThread: req.replyAnchor.replyInThread } : {}),
-    ...(req.hostedTurn ? {
-      ...(req.hostedTurn.turnProof !== undefined ? { turnProof: req.hostedTurn.turnProof } : {}),
-      turnGrantId: req.hostedTurn.turnGrantId,
-      requestDigest: req.hostedTurn.requestDigest,
-    } : {}),
     machineId: binding.machineId,
   };
   const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -213,7 +193,7 @@ async function requestInner(req: CredentialRequest, opts: CredentialRequestClien
   if (status < 200 || status >= 300) return classify(status, json);
   const rec = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
   if (rec.ok !== true) return { ok: false, reason: 'failed', detail: 'ok flag missing',writeOutcomeUnknown:true };
-  const metadata = responseMetadata(rec, binding.platformUrl, req.hostedTurn?.turnGrantId);
+  const metadata = responseMetadata(rec, binding.platformUrl);
   if (!metadata) return { ok: false, reason: 'failed', detail: 'invalid response metadata',writeOutcomeUnknown:true };
   switch (rec.status) {
     case 'ready': return { ok: true, status: 'ready', ...metadata };

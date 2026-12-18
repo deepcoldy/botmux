@@ -23,6 +23,7 @@ import {
   fallbackTurnId,
   frozenReplyContextForTurn,
   inheritTurnReplyRouting,
+  substituteOwnerDeliveryDecision,
   isSubstituteTurn,
   pickTurnReplyRequester,
   pickTurnReplyTarget,
@@ -350,20 +351,18 @@ describe('per-turn replyTargets — queued/concurrent turns keep their own ancho
     expect(resolveSessionReplyTarget(ds, 'turn-a')).toEqual({ mode: 'thread', rootMessageId: 'om_thread_root' });
   });
 
-  it('a thread-scope substitute turn keeps its card (substitute flag NOT persisted, sender still bound)', () => {
-    // Topic-group substitute sessions (#475) are thread-scope and MUST keep
-    // their normal streaming card + owner-addressed footer. The per-turn record
-    // still needs the sender for --mention-back, but must NOT carry the
-    // chat-scope-only substitute/quoteOnly flags — otherwise isSubstituteTurn
-    // (card suppression) and the cli.ts footer isSubstitute both flip to true
-    // and the topic-group substitute turn loses its card / gets re-addressed.
+  it('a thread-scope substitute keeps its card/footer and records owner-delivery identity separately', () => {
+    // Topic-group substitute sessions (#475) keep their normal streaming card +
+    // owner-addressed footer. A separate owner-delivery-only marker lets the
+    // automatic final transport recognize the turn without flipping either UI path.
     const ds = makeDs({ scope: 'thread' }) as DaemonSession;
     ds.session.rootMessageId = 'om_thread_root';
-    beginReplyTargetTurn(ds, 'om_thread_root', 'turn-sub', NOW, { substitute: true, quoteOnly: true, senderOpenId: 'ou_bot_a' });
+    beginReplyTargetTurn(ds, 'om_thread_root', 'turn-sub', NOW, { substitute: true, substituteReplyAsOwner: true, quoteOnly: true, senderOpenId: 'ou_bot_a' });
 
     const entry = ds.session.replyTargets?.['turn-sub'];
     expect(entry?.senderOpenId).toBe('ou_bot_a');       // sender bound for --mention-back
-    expect(entry?.substitute).toBeUndefined();          // chat-scope-only flag not persisted
+    expect(entry?.substitute).toBeUndefined();          // legacy chat-scope-only flag not persisted
+    expect(entry?.substituteOwnerDelivery).toBe(true); // owner bridge can still recognize this exact turn
     expect(entry?.quoteOnly).toBeUndefined();
     expect(entry?.rootMessageId).toBeUndefined();        // thread routes off session.rootMessageId, no per-turn root
     // Card-suppression read-point: never card-off in thread scope.
@@ -371,8 +370,26 @@ describe('per-turn replyTargets — queued/concurrent turns keep their own ancho
     // Footer read-point (cli.ts:7897 reads pickTurnReplyTarget().substitute):
     // stays falsy so footer addressing is unchanged.
     expect(pickTurnReplyTarget(ds.session, 'turn-sub')?.substitute).toBeUndefined();
+    expect(substituteOwnerDeliveryDecision(ds, 'turn-sub')).toBe('required');
+    expect(entry?.substituteOwnerQuote).toBe(true);
     // Thread routing still resolves off the session root, unaffected.
     expect(resolveSessionReplyTarget(ds, 'turn-sub')).toEqual({ mode: 'thread', rootMessageId: 'om_thread_root' });
+    inheritTurnReplyRouting(ds, 'turn-sub', 'turn-retry');
+    expect(substituteOwnerDeliveryDecision(ds, 'turn-retry')).toBe('required');
+    expect(ds.session.replyTargets?.['turn-retry']?.substituteOwnerQuote).toBe(true);
+  });
+
+  it('fails closed only when owner-session policy evidence is missing', () => {
+    const ordinary = makeDs({ scope: 'chat' }) as DaemonSession;
+    beginReplyTargetTurn(ordinary, 'om_a', 'turn-normal', NOW, { substitute: true, senderOpenId: 'ou_a' });
+    expect(substituteOwnerDeliveryDecision(ordinary, 'turn-normal')).toBe('not_requested');
+    inheritTurnReplyRouting(ordinary, 'turn-normal', 'turn-normal-retry');
+    expect(substituteOwnerDeliveryDecision(ordinary, 'turn-normal-retry')).toBe('not_requested');
+    expect(substituteOwnerDeliveryDecision(ordinary, 'turn-pruned')).toBe('not_requested');
+    ordinary.session.substituteOwnerSession = true;
+    expect(substituteOwnerDeliveryDecision(ordinary, 'turn-pruned')).toBe('unknown');
+    // A later live-config change cannot promote this already admitted ordinary turn.
+    expect(substituteOwnerDeliveryDecision(ordinary, 'turn-normal')).toBe('not_requested');
   });
 
   it('isSubstituteTurn is scope-gated: a non-chat scope is never a substitute turn (defense-in-depth)', () => {

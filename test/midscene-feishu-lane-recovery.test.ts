@@ -2,6 +2,7 @@
 // data-dir fence (same requirement as midscene-session-leak.test.ts).
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MessengerNavigationError } from './e2e-browser/helpers.js';
 
 // Fakes node:fs so the storage-state prerequisite passes without a real login state.
 vi.mock('node:fs', async (importOriginal) => {
@@ -18,6 +19,9 @@ const fake = vi.hoisted(() => ({
   // First navigation fails (as after the bounded context-close recovery); the
   // second succeeds so the test can inspect which lane it reused.
   navigate: vi.fn(async () => {}),
+  // When true the lane context reports closed even though the mock close event
+  // never fires, exercising the isClosed() race conjunct.
+  contextClosed: false,
 }));
 
 vi.mock('./e2e-browser/e2e-video.js', () => ({
@@ -35,6 +39,7 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
       // 'close' event, so the lane cannot be retired by the event listener.
       once: () => {},
       close: async () => {},
+      isClosed: () => fake.contextClosed,
     };
     fake.contexts.push(context);
     return context;
@@ -67,6 +72,7 @@ afterEach(async () => {
   fake.contexts.length = 0;
   fake.pages.length = 0;
   fake.navigate.mockReset();
+  fake.contextClosed = false;
 });
 
 describe('Feishu lane recovery after a failed navigation', () => {
@@ -81,6 +87,55 @@ describe('Feishu lane recovery after a failed navigation', () => {
     const second = await openFeishuSession(undefined, { laneKey: 'lane-recovery' });
     // The failed first attempt must have retired its lane; the second open builds
     // a fresh browser/context rather than reusing the poisoned one.
+    expect(fake.browsers).toHaveLength(2);
+    expect(fake.contexts).toHaveLength(2);
+    expect(second.context).not.toBe(fake.contexts[0]);
+  });
+
+  it('keeps and reuses the lane when navigation reports a slow-but-alive context', async () => {
+    // The avalanche fix: a terminal load failure with contextDiscarded=false
+    // (skeleton/slow sync) must NOT retire the lane. The next case reuses the
+    // same BrowserContext so its cookies/IndexedDB cache stay warm.
+    fake.navigate.mockImplementationOnce(async () => {
+      throw new MessengerNavigationError('still syncing', { contextDiscarded: false });
+    });
+
+    await expect(openFeishuSession(undefined, { laneKey: 'lane-warm' }))
+      .rejects.toMatchObject({ contextDiscarded: false });
+
+    const second = await openFeishuSession(undefined, { laneKey: 'lane-warm' });
+    expect(fake.browsers).toHaveLength(1);
+    expect(fake.contexts).toHaveLength(1);
+    expect(second.context).toBe(fake.contexts[0]);
+  });
+
+  it('retires the lane when navigation explicitly discards the context', async () => {
+    fake.navigate.mockImplementationOnce(async () => {
+      throw new MessengerNavigationError('white screen', { contextDiscarded: true });
+    });
+
+    await expect(openFeishuSession(undefined, { laneKey: 'lane-discarded' }))
+      .rejects.toMatchObject({ contextDiscarded: true });
+
+    const second = await openFeishuSession(undefined, { laneKey: 'lane-discarded' });
+    expect(fake.browsers).toHaveLength(2);
+    expect(fake.contexts).toHaveLength(2);
+    expect(second.context).not.toBe(fake.contexts[0]);
+  });
+
+  it('retires a lane whose context is already closed even on a non-discarded error', async () => {
+    // Race: the navigation classified the load as slow-but-alive
+    // (contextDiscarded=false), but the context itself reports closed. The
+    // isClosed() conjunct must still force retirement/rebuild.
+    fake.contextClosed = true;
+    fake.navigate.mockImplementationOnce(async () => {
+      throw new MessengerNavigationError('still syncing', { contextDiscarded: false });
+    });
+
+    await expect(openFeishuSession(undefined, { laneKey: 'lane-closed-race' }))
+      .rejects.toMatchObject({ contextDiscarded: false });
+
+    const second = await openFeishuSession(undefined, { laneKey: 'lane-closed-race' });
     expect(fake.browsers).toHaveLength(2);
     expect(fake.contexts).toHaveLength(2);
     expect(second.context).not.toBe(fake.contexts[0]);

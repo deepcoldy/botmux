@@ -415,7 +415,7 @@ export class CodexBridgeQueue {
   /** Cosmetic observer for 'cot' events attributed to the collecting turn —
    *  feeds the native CoT (thinking process) message. Never affects
    *  attribution or lifecycle; exceptions are swallowed at the call site. */
-  private cotObserver?: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn) => void;
+  private cotObserver?: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn, exitCode?: CodexBridgeEvent['cotExitCode']) => void;
   /** A steer can retire a collecting turn without producing its terminal or
    * any CoT on the successor. Let the UI close that exact abandoned timeline;
    * this notification is not evidence that the work completed. */
@@ -1101,6 +1101,16 @@ export class CodexBridgeQueue {
     return dropped;
   }
 
+  /** Drop every buffered event from an outgoing native session before dropping
+   *  its unstarted marks. At the detach boundary no event from the incoming
+   *  session has been attached yet, so every buffered item belongs to the old
+   *  path — even when its record timestamp is late or ahead of the worker clock.
+   *  Keeping a time-filtered subset would let dropPendingTurn replay old records
+   *  against a newer mark immediately. */
+  discardUnmatched(): void {
+    this.bufferedUnmatched = [];
+  }
+
   /** Remove one exact worker delivery attempt. Submit-confirmation cleanup is
    *  pre-start-only by default: once the transcript has started a turn, only a
    *  structured terminal may retire it. An authoritative failed/ambiguous
@@ -1565,7 +1575,7 @@ export class CodexBridgeQueue {
   }
 
   /** Register the CoT observer (see field doc). */
-  setCotObserver(fn: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn) => void): void {
+  setCotObserver(fn: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn, exitCode?: CodexBridgeEvent['cotExitCode']) => void): void {
     this.cotObserver = fn;
   }
 
@@ -1986,7 +1996,7 @@ export class CodexBridgeQueue {
       }
       if (this.cotObserver && ev.cotEntries && ev.cotEntries.length > 0) {
         if (!target.sourceTurnId && ev.sourceTurnId) target.sourceTurnId = ev.sourceTurnId;
-        try { this.cotObserver(ev.cotEntries, target); } catch { /* cosmetic channel — never break attribution */ }
+        try { this.cotObserver(ev.cotEntries, target, ev.cotExitCode); } catch { /* cosmetic channel — never break attribution */ }
       }
       return;
     }

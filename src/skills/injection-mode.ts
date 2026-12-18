@@ -322,8 +322,8 @@ const COMPACT_CATALOG_DESCRIPTIONS: Record<string, { zh: string; en: string }> =
     en: 'Long-running multi-bot/multi-topic coordination and acceptance; use workflow for a bounded DAG, handoff for one bot.',
   },
   'botmux-ask': {
-    zh: '向用户发选择题或输入表单并等待机器可解析的回答；支持多题、预选和整卡提交。',
-    en: 'Ask choices or an input form and wait for a structured answer; supports multiple questions and defaults.',
+    zh: '向用户发选择题或输入表单并等待机器可解析的回答；默认选择题带跳过和选填输入，支持多题、预选和整卡提交。',
+    en: 'Ask choices or an input form and wait for a structured answer; offer skip and optional text for choices, with multiple questions and defaults.',
   },
   'botmux-whiteboard': {
     zh: '读写本地项目白板，保存摘要、决策、阻塞和交接上下文。',

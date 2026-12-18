@@ -46,7 +46,7 @@ import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
-import { buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { buildTaskProgressElements, codexProgressSummary, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
@@ -193,7 +193,7 @@ export function buildTurnTerminalFooterPatch(
   locale?: Locale,
   /** A newer turn is already running: the card's turn ended, but the session
    * is not awaiting input. */
-  opts: { superseded?: boolean } = {},
+  opts: { superseded?: boolean; compact?: boolean } = {},
 ): { content: string; alreadyApplied: boolean } | undefined {
   let card: any;
   try { card = JSON.parse(cardJson); } catch { return undefined; }
@@ -201,6 +201,11 @@ export function buildTurnTerminalFooterPatch(
   const footer = findCardElementById(card.body.elements, REPLY_CARD_FOOTER_ELEMENT_ID);
   if (footer?.tag !== 'markdown' || typeof footer.content !== 'string' || !footer.content.trim()) {
     return undefined;
+  }
+  // Compact replies already convey normal completion. Never leave an
+  // authorization wait on the card when the final event closes it.
+  if (opts.compact && kind === 'completed' && !carriesAwaitingAuthorizationReceipt(footer.content)) {
+    return { content: footer.content, alreadyApplied: true };
   }
   // A waiting authorization receipt is deliberately replaceable by its final
   // authorized/ordinary completion. Every other terminal receipt remains the
@@ -500,6 +505,28 @@ export function buildConfigTextCard(data: ConfigCardData, locale?: Locale): stri
 
 export function getCliDisplayName(cliId: CliId): string {
   return CLI_DISPLAY_NAMES[cliId] ?? cliId;
+}
+
+export function buildGroupJoinStatusCard(
+  botName: string,
+  status: 'working' | 'completed' | 'incomplete',
+  locale?: Locale,
+  customBody?: string,
+): string {
+  const body = customBody || t(status === 'working' ? 'card.group_join.body_working' : 'card.group_join.body',
+    undefined, locale);
+  return JSON.stringify(wideCard({
+    header: cardHeader(t(`card.group_join.${status}`, undefined, locale),
+      status === 'working' ? 'blue' : status === 'completed' ? 'green' : 'grey'),
+    elements: [{
+      tag: 'div',
+      text: {
+        tag: 'plain_text',
+        content: body.replaceAll('{botName}', () => botName),
+      },
+    }],
+    extraConfig: { update_multi: true },
+  }));
 }
 
 /** Escape Lark markdown special characters in user-controlled strings.
@@ -1126,6 +1153,7 @@ export interface ActivityCardLabel {
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
+  queuedMessages?: number;
   workerAlive?: true;
   /** Cross-cutting Remote Runner TODO snapshot may ride the same rebuild label. */
   todos?: RemoteRunnerTurnTodos;
@@ -1356,12 +1384,15 @@ const MODEL_FALLBACK_NOTICE_TEXT_SIZE = 'x-small';
 
 function pushStreamBody(
   elements: any[],
-  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
+  opts: { hideRuntime?: boolean; cliId?: CliId; status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
 ): void {
-  const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
+  const { cliId, status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
   const waiting = waitingCardLabel(status, activity);
-  if (waiting) {
+  // The header already shows tool execution. Inserting a second row on every
+  // call shifts all subsequent progress content until the tool returns.
+  const hasActivity = status === 'working' && activity && typeof activity === 'object' && 'activity' in activity;
+  if (waiting && !(waiting.reason === 'tool' && hasActivity && activity.activity === 'tool')) {
     // The first observation of a wait can land on elapsedSeconds === 0; never
     // render the translationese "已等待 0 秒 ·" prefix — the hint alone is the
     // useful content until at least one second has elapsed.
@@ -1372,13 +1403,19 @@ function pushStreamBody(
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
       content: elapsed ? `${elapsed} · ${hint}` : hint });
   }
-  if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
+  if (hasActivity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
+    const hint = (cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity')
+      && (activity.progressAgeSeconds ?? activity.elapsedSeconds) >= 90
+      ? ' · ' + t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale)
+      : '';
     const progress = activity.progressAgeSeconds === undefined ? ''
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
+    const queue = activity.queuedMessages === undefined || activity.queuedMessages <= 0 ? ''
+      : ` · ${t('card.status.queued_messages', { count: activity.queuedMessages }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
-      content: `<font color='grey'>${elapsed}${worker}${progress}</font>` });
+      content: `<font color='grey'>${elapsed}${worker}${progress}${queue}${hint}</font>` });
   }
   const todos = remoteTurnTodos(activity);
   if (todos) {
@@ -1413,11 +1450,35 @@ function pushStreamBody(
     }
     elements.push({ tag: 'hr' });
   }
+  const notes = usage?.commentary;
+  if (notes?.length && (status === 'working' || status === 'stalled' || status === 'analyzing')) {
+    // Render model prose as literal text. Never resolve mentions, images or actions.
+    const note = (content: string) => ({
+      tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
+    });
+    const summary = (cliId === 'codex' || cliId === 'codex-app') && !usage?.taskProgress?.todos && notes.length > 1
+      ? codexProgressSummary(null, notes, locale === 'en') : undefined;
+    const showSummary = summary && summary.split('\n').length > 2;
+    if (showSummary) elements.push({ ...note(summary), element_id: `${TASK_PROGRESS_STREAM_ELEMENT_ID}_summary` });
+    else elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+      note(notes[notes.length - 1]));
+    if (notes.length > 1) elements.push({
+      tag: 'collapsible_panel', expanded: false,
+      header: {
+        title: { tag: 'plain_text', content: showSummary ? (locale === 'en' ? 'All updates' : '完整进展')
+          : locale === 'en' ? 'Earlier progress' : '此前进展' },
+        icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
+        icon_position: 'right', icon_expanded_angle: -180,
+      },
+      elements: (showSummary ? notes.slice() : notes.slice(0, -1)).reverse().map(note),
+    });
+  }
   if (usage?.taskProgress) {
     const settledIdle = status === 'idle' && isTaskProgressSettled(usage.taskProgress);
     const planElements = buildTaskProgressElements(usage.taskProgress, {
       elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
       collapsed: settledIdle,
+      codexSummary: (cliId === 'codex' || cliId === 'codex-app') && status !== 'idle',
       locale: locale === 'en' ? 'en' : 'zh',
       schemaVersion: '1.0',
     });
@@ -1431,7 +1492,7 @@ function pushStreamBody(
   const usageSeg = usage
     ? cardUsageFooterSegment(usage, locale, 'streaming', { compactHintThreshold: contextCompactThreshold() })
     : null;
-  const runtimeSeg = usage ? cardUsageRuntimeSegment(usage, locale, { showEffortSource: resolveReplyFooterPolicy(opts.footerPreferences).effortSource }) : null;
+  const runtimeSeg = usage && !opts.hideRuntime ? cardUsageRuntimeSegment(usage, locale, { showEffortSource: resolveReplyFooterPolicy(opts.footerPreferences).effortSource }) : null;
   if (usageSeg || runtimeSeg) {
     // Usage metrics + runtime identity render as ONE single-line text run in a
     // single markdown element, joined by ` · ` — not a two-column split. This
@@ -1530,6 +1591,7 @@ export function buildStreamingCard(
     ...(cardNonce ? { card_nonce: cardNonce } : {}),
   };
   const displayStatus = status === 'limited' && usageLimit?.retryReady ? 'retry_ready' : status;
+  const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
   const backgroundWait = backgroundWaitCount(status, silentIdle) !== undefined;
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
 
@@ -1538,7 +1600,9 @@ export function buildStreamingCard(
   if (startupFailureReason) elements.push({ tag: 'markdown', content: startupFailureReason });
 
   // ── Output body (shared with the private snapshot card) ──────────────────
-  pushStreamBody(elements, { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
+  const effortControl = !adoptMode && usage?.reasoningControl;
+  const hideRuntime = !!(effortControl && effortControl.inline && effortControl.choices.length);
+  pushStreamBody(elements, { hideRuntime, cliId, status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
 
   // ── 上下文余量：**不再单独渲染一行** ────────────────────────────────────
   // 曾经这里 push 过一行 `📊 上下文 N%`，但卡片下方本来就有 usage footer
@@ -1567,10 +1631,10 @@ export function buildStreamingCard(
   }
   // 「压缩」显示判据必须调谓词，不能手写 cliId 字面量：Builder 与 handler 共用
   // cliSupportsCompactAction——remote CLI（riff/mojo）无本地终端；无 raw passthrough 面
-  // 的 CLI（codex-app/mira/mir/dsh/ebsd）发 /compact 会被帧协议丢弃或当成普通消息白烧
+  // 的 CLI（mira/mir/dsh/ebsd）发 /compact 会被帧协议丢弃或当成普通消息白烧
   // 一个 turn；MiniMax 经帧协议把 /compact 交给 ACP，同样由该谓词放行，但不开放任意 TUI
   // passthrough。dshRuntime='tui' 的真交互 TUI 照常显示。handler 侧另有同谓词拒绝兜底。
-  if (!hidden.has('compact') && !isRemoteCliId(cliId) && cliSupportsCompactAction(effectiveCliId, { dshRuntime })) {
+  if (!hidden.has('compact') && (effectiveCliId !== 'codex-app' || status === 'idle') && !isRemoteCliId(cliId) && cliSupportsCompactAction(effectiveCliId, { dshRuntime })) {
     primaryActions.push(callbackButton(t('card.btn.compact', undefined, locale), 'default', { action: 'compact_session', ...actionBase }));
   }
   // 「停止」仅在有 turn 可停时显示（working/analyzing/stalled）：idle 无 turn 可停，
@@ -1712,8 +1776,7 @@ export function buildStreamingCard(
       { action: 'toggle_substitute', desired: substituteControl.enabled ? 'off' : 'on', ...actionBase },
     ));
   }
-  const effortControl = !adoptMode && usage?.reasoningControl;
-  const hasEffortControl = !!effortControl && effortControl.choices.length > 0;
+  const hasEffortControl = !!effortControl && !effortControl.inline && effortControl.choices.length > 0;
   const advisorControl = !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
@@ -1788,7 +1851,7 @@ export function buildStreamingCard(
       elements: foldedMorePanelElements,
     });
   }
-  if (effortControl && effortControl.choices.length > 0) {
+  if (effortControl && !effortControl.inline && effortControl.choices.length > 0) {
     const onlyloops = effortControl.onlyloops;
     if (onlyloops?.modelPicker) {
       const current = onlyloops.currentModel;
@@ -2002,10 +2065,10 @@ export function buildStreamingCard(
     // are group-visible mutable UI, so this is part of their wire contract.
     extraConfig: { update_multi: true },
     header: cardHeader(
-      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
+      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${quietApp ? t('card.status.waiting_progress', undefined, locale) : streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
       backgroundWait ? BACKGROUND_WAIT_TEMPLATE
         : recoveryWait ? RECOVERY_WAIT_TEMPLATE
-          : STREAM_STATUS_TEMPLATE_MAP[displayStatus],
+          : STREAM_STATUS_TEMPLATE_MAP[quietApp ? 'working' : displayStatus],
     ),
     elements,
   });

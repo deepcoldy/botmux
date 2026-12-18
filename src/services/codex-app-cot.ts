@@ -1,3 +1,4 @@
+import { containsMemoryCitationOpenTag, stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from './bridge-fallback-gate.js';
 import type { CotEntry } from '../types.js';
 import { CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES } from '../utils/codex-app-control.js';
 
@@ -158,16 +159,33 @@ interface TextStreamState {
   emitted: number;
 }
 
-function readyTextBoundary(text: string): number {
+function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
   const paragraph = text.lastIndexOf('\n');
   if (paragraph >= 0) return paragraph + 1;
   for (let index = text.length - 1; index >= 0; index--) {
     if ('。！？!?'.includes(text[index])) return index + 1;
-    if (text[index] === '.' && (index + 1 === text.length || /\s/.test(text[index + 1]))) return index + 1;
+    if (text[index] !== '.') continue;
+    // A delta ending in "3." may continue with "79.0". Wait for more text
+    // or item completion, unless the delta already supplied a word break.
+    if (index + 1 === text.length && !trailingWhitespace && /\d/.test(text[index - 1])) continue;
+    if (index + 1 === text.length || /\s/.test(text[index + 1])) return index + 1;
   }
   if (text.length < STREAM_CHUNK_TARGET_CHARS) return 0;
   const space = text.lastIndexOf(' ', STREAM_CHUNK_TARGET_CHARS);
-  return space > STREAM_CHUNK_TARGET_CHARS / 2 ? space + 1 : STREAM_CHUNK_TARGET_CHARS;
+  if (space > STREAM_CHUNK_TARGET_CHARS / 2) return space + 1;
+  // At a delta boundary the same character can start a version or end a
+  // token such as 120V or C++. Keep the whole token when it fits.
+  const chunk = text.slice(0, STREAM_CHUNK_TARGET_CHARS);
+  const tokenStart = chunk.search(/[\w.+-]+$/);
+  if (tokenStart > 0) return tokenStart;
+  // For an overlong identifier, confirm a possible numeric prefix before
+  // splitting it off. Otherwise keep advancing even on a run of digits.
+  if (tokenStart === 0 && /[vV+-]$/.test(chunk)) {
+    if (text.length === chunk.length && !trailingWhitespace) return 0;
+    if (/\d/.test(text.charAt(chunk.length))) return chunk.length - 1;
+  }
+  const numberStart = chunk.search(/[vV+-]?\d[\d.]*$/);
+  return numberStart > 0 ? numberStart : STREAM_CHUNK_TARGET_CHARS;
 }
 
 /**
@@ -206,7 +224,7 @@ export class CodexAppCotCollector {
   private streamReady(key: string, kind: 'thinking' | 'text', delta: string): CotEntry[] {
     const state = this.appendStream(key, delta);
     const pending = state.full.slice(state.emitted);
-    const boundary = readyTextBoundary(pending);
+    const boundary = readyTextBoundary(pending, /\s$/.test(delta));
     if (boundary === 0) return [];
     const text = pending.slice(0, boundary).trim();
     state.emitted += boundary;
@@ -261,6 +279,28 @@ export class CodexAppCotCollector {
     const result = toolResult(record);
     return result ? [result] : [];
   }
+}
+
+// Only the authoritative completed item is a card update. The CoT stream can
+// contain partial sentences, tool data, summaries and asynchronous notices.
+export function prepareCodexCommentaryMarker(turnId: string, method: string, item: unknown): CodexAppCotMarker | undefined {
+  if (method !== 'item/completed' || !item || typeof item !== 'object') return;
+  const message = item as Record<string, unknown>;
+  if (message.type !== 'agentMessage' || message.phase !== 'commentary' || message.delivery === 'async'
+    || message.questions != null || typeof message.text !== 'string') return;
+  const text = boundedPublicCommentary(message.text);
+  if (text) return prepareCodexAppCotMarker(turnId, [{ kind: 'text', text }]);
+}
+
+export function boundedPublicCommentary(input: string): string | undefined {
+  const prose = stripTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.trim()));
+  // Residual envelope (inline/malformed/cross-family) must never reach the
+  // public CoT card. Covers both Codex <oai-mem-citation> and TRAE 0.223.0+
+  // <trae-mem-citation>.
+  if (containsMemoryCitationOpenTag(prose)) return;
+  // Cap by code point before the byte budget so a surrogate pair stays intact.
+  const prefix = Array.from(prose.trim().slice(0, 802));
+  return boundedUtf8(prefix.length > 400 ? prefix.slice(0, 399).join('') + '…' : prefix.join(''), 800, 1200);
 }
 
 export interface CodexAppCotMarker {

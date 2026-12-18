@@ -62,6 +62,14 @@ function rmTmpRoot(dir: string): void {
     }
     for (const e of entries) {
       const full = join(cur, e.name);
+      // Never chmod through a symlink: chmod(2) follows it and would rewrite
+      // the mode of the external target. The bytedcli identity wrapper links
+      // the machine HOME's dependency tree into this root, so a link here can
+      // point at a real directory inside the same temp root; stripping its
+      // execute bit makes the later recursive rm fail EACCES for the non-root
+      // CI user. rm removes the link itself. Mirrors
+      // makeSessionTempTreeWritable in src/core/session-temp.ts.
+      if (e.isSymbolicLink()) continue;
       try {
         if (e.isDirectory()) {
           chmodSync(full, 0o700);

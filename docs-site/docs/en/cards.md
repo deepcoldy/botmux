@@ -279,8 +279,13 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
+| `replyFooterSession` | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available | Off |
 | `replyFooterVoice` | Voice summary button | On |
 | `showReplyTiming` | Waiting and execution time | Off |
+
+When `replyFooterSession` is on, the short ID appears before the recipients. Side answers, progress updates and folded replies also respect the footer settings. A report delivered directly to the original thread uses that thread's session ID. Public reports and reports posted after a failed relay use the publishing session's ID.
+
+Listener prechecks have no session and omit the footer. Custom cards sent as non-final replies only add recipient mentions when needed. In unified mode (`replyCardMode: "unified"`), a failed or empty turn has no reply footer if it produces no final reply card.
 
 ### Where usage is shown
 

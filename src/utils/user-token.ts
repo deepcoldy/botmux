@@ -59,13 +59,24 @@ export class HostedDeviceFlowUnsupportedError extends Error {
 
 // ─── Token paths ──────────────────────────────────────────────────────────────
 
-const TOKEN_DIR = join(homedir(), '.botmux', 'data');
-const PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
-const CLAIM_DIR = join(TOKEN_DIR, 'oauth-claims');
-const CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
-const FAILURE_DIR = join(TOKEN_DIR, 'oauth-failed');
+const DEFAULT_TOKEN_HOME = homedir();
+let TOKEN_DIR = join(DEFAULT_TOKEN_HOME, '.botmux', 'data');
+let PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
+let CLAIM_DIR = join(TOKEN_DIR, 'oauth-claims');
+let CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
+let FAILURE_DIR = join(TOKEN_DIR, 'oauth-failed');
 /** 旧版单文件（升级前都是单 feishu bot）。仅作向后兼容读取，不再写入。 */
-const LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
+let LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
+
+/** Bind every token/pending/claim/cancel/failure path to one test HOME; null restores import-time defaults. */
+export function __testOnly_setUserTokenHome(home: string | null): void {
+  TOKEN_DIR = join(home ?? DEFAULT_TOKEN_HOME, '.botmux', 'data');
+  PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
+  CLAIM_DIR = join(TOKEN_DIR, 'oauth-claims');
+  CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
+  FAILURE_DIR = join(TOKEN_DIR, 'oauth-failed');
+  LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
+}
 const BUFFER_MS = 60_000; // 60s safety margin before expiry
 
 // open_id 形状校验的实现移至零依赖叶子 ./open-id.js，以切断
@@ -220,6 +231,11 @@ interface PendingLogin {
 }
 
 const pendingLogins = new Map<string, PendingLogin>(); // keyed by state
+
+/** Emulate a daemon with no in-memory pending state; disk state is untouched. */
+export function __testOnly_forgetPendingUserTokenLogins(): void {
+  pendingLogins.clear();
+}
 
 function pendingPath(state: string): string | null {
   return /^[a-f0-9]{64}$/.test(state) ? join(PENDING_DIR, `${state}.json`) : null;
@@ -1506,13 +1522,18 @@ export function trackAuthorizationCodeRequest(input: {
   openId: string;
   state: string;
   authUrl: string;
+  /** Durable card recovery can outlive the five-minute pending file. */
+  scopes?: string[];
+  expiresAt?: number;
   isCurrent?: () => boolean;
   openApiBaseUrl?: string;
   clientAssertion?: LarkClientAssertionConfig;
 }): UserAuthorizationRequest {
   const pending = readValidPendingLogin(input.state);
-  const scopes = pending?.scopes ?? [];
-  const expiresAt = (pending?.createdAt ?? Date.now()) + 300_000;
+  const scopes = pending?.scopes ?? input.scopes ?? [];
+  const expiresAt = pending
+    ? pending.createdAt + 300_000
+    : input.expiresAt ?? Date.now() + 300_000;
   const expiresIn = Math.max(1, Math.ceil((expiresAt - Date.now()) / 1_000));
   const isCurrent = input.isCurrent ?? (() => true);
   authorizationOriginChecks.set(input.state, isCurrent);
@@ -1527,17 +1548,19 @@ export function trackAuthorizationCodeRequest(input: {
     }
     if (terminal) return Promise.resolve(terminal);
     if (inFlight) return inFlight;
-    if (Date.now() >= expiresAt) {
-      authorizationOriginChecks.delete(input.state);
-      return Promise.resolve({ status: 'failed', error: 'expired_token' });
-    }
     const loaded = loadTokenForApp(input.appId, input.brand, input.openId);
     if (!loaded || loaded.token.authorizationState !== input.state) {
       const failure = readAuthorizationCodeFailure(input.state);
-      if (!failure) return Promise.resolve({ status: 'pending' });
-      authorizationOriginChecks.delete(input.state);
-      terminal = { status: 'failed', error: failure };
-      return Promise.resolve(terminal);
+      if (failure) {
+        authorizationOriginChecks.delete(input.state);
+        terminal = { status: 'failed', error: failure };
+        return Promise.resolve(terminal);
+      }
+      if (Date.now() >= expiresAt) {
+        authorizationOriginChecks.delete(input.state);
+        return Promise.resolve({ status: 'failed', error: 'expired_token' });
+      }
+      return Promise.resolve({ status: 'pending' });
     }
     if (loaded.token.openId !== input.openId || !loaded.token.access_token) {
       return Promise.resolve({ status: 'failed', error: 'authorization_user_mismatch' });
@@ -1547,7 +1570,9 @@ export function trackAuthorizationCodeRequest(input: {
         cancelAuthorizationCodeState(input.state);
         return { status: 'failed', error: 'authorization_origin_changed' };
       }
-      if (Date.now() >= expiresAt) return { status: 'failed', error: 'expired_token' };
+      // A matching token proves this exact state completed through the original
+      // pending request. Recognize it even when a daemon restart delayed this
+      // poll past the deadline; callback exchange itself still enforces that deadline.
       const granted = new Set(splitScopes(loaded.token.scope));
       const missingScopes = scopes.filter(scope => !granted.has(scope));
       if (missingScopes.length > 0) {

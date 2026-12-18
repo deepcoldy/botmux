@@ -5,10 +5,18 @@ import type { PluginBytedcliOperationPresetsContribution } from './bytedcli-oper
 export type PluginRuntime = 'cli' | 'service';
 export type PluginServiceMode = 'manual' | 'auto';
 
+export interface PluginDashboardSummaryDeclaration {
+  schemaVersion: 1;
+  /** Fixed host-only endpoint; the Dashboard never accepts an arbitrary plugin URL. */
+  endpoint: '/botmux/dashboard-summary';
+}
+
 export interface PluginDashboardEntry {
   id: string;
   route: string;
   entry: string;
+  /** Opt-in read-only summary fetched by the host through the plugin Service token. */
+  summary?: PluginDashboardSummaryDeclaration;
 }
 
 export interface PluginSkillEntry {
@@ -45,6 +53,12 @@ export interface PluginMcpContribution {
 
 export interface PluginServiceConfig {
   mode: PluginServiceMode;
+  /** Require the legacy host administrator, not a platform co-manager or Workbench identity. */
+  hostAdminOnly?: true;
+  /** Per-plugin upload cap; the proxy still applies the lower configured/global limit. */
+  maxBodyBytes?: number;
+  /** Opt in to the versioned, host-owned direct core-only launch descriptor. */
+  nativeGateway?: 1;
 }
 
 export interface PluginRuntimeEntrypoint {
@@ -70,6 +84,8 @@ export interface PluginCardActionsContribution {
   schemaVersion: 1;
   actions?: string[];
   actionPrefixes?: string[];
+  /** Opt in to provenance-bound `botmux.micro_feedback.*` callback routing. */
+  microFeedback?: true;
   endpoint: string;
 }
 
@@ -172,6 +188,8 @@ export interface BotmuxPluginManifest {
     plugins?: string[];
   };
   service?: PluginServiceConfig;
+  /** Explicitly opt in to the host-owned dashboard summary convention. */
+  dashboard?: { summary: 1 };
   /** Opt in to install-time preparation and a live check before enabling. */
   prerequisites?: true;
 }
