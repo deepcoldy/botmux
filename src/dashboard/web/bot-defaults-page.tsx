@@ -6015,7 +6015,7 @@ export function BotAgentSection(props: {
   const effectiveQoderPermissionModeValue = qoderBypassDisabled && qoderPermissionMode === 'yolo'
     ? ''
     : qoderPermissionMode;
-  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops';
+  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops' || selectedCliId === 'linbo';
   const reasoningEffortOptions = useMemo(
     () => {
       const capability = isTraex ? detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase()) : undefined;
