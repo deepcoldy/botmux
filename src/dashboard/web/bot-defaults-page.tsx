@@ -6124,7 +6124,7 @@ export function BotAgentSection(props: {
         onChange={key => {
           if (key === 'custom-local-cli') {
             const currentCommand = launcherCommand;
-            updateCli(supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? selectedCliId : 'codex');
+            updateCli(supportsLocalLauncher(selectedCliId, bot.antigravityTransport, bot.doubaoTransport) && !option?.cliLaunchMode ? selectedCliId : 'codex');
             setCustomLauncherMode(true);
             setLauncherCommand(currentCommand);
             setLauncherTouched(true);
@@ -6141,7 +6141,7 @@ export function BotAgentSection(props: {
             <FieldTitle help={tr('botDefaults.launcherCompatibilityHelp')}>{tr('botDefaults.launcherCompatibility')}</FieldTitle>
             <DropdownField dataInput="agentLauncherCompatibility" ariaLabel={tr('botDefaults.launcherCompatibility')}
               value={cliKey} disabled={agentBusy}
-              options={cliOptions.filter(entry => entry.value === selectedAgentCliId(entry.value) && supportsLocalLauncher(entry.value, bot.antigravityTransport))}
+              options={cliOptions.filter(entry => entry.value === selectedAgentCliId(entry.value) && supportsLocalLauncher(entry.value, bot.antigravityTransport, bot.doubaoTransport))}
               onChange={key => {
                 const command = launcherCommand;
                 updateCli(key);
@@ -6152,7 +6152,7 @@ export function BotAgentSection(props: {
           </div>
         </div>
       ) : null}
-      {customLauncherMode && bot.localLauncherConfigSupported && supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? (
+      {customLauncherMode && bot.localLauncherConfigSupported && supportsLocalLauncher(selectedCliId, bot.antigravityTransport, bot.doubaoTransport) && !option?.cliLaunchMode ? (
         <div className="bd-row" data-local-launcher="">
           <label>
             <FieldTitle help={tr('botDefaults.launcherHelp')}>{tr('botDefaults.launcherTitle')}</FieldTitle>
@@ -11795,19 +11795,19 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
 
 /** 按 Bot 当前行的 CLI / 后端 / 沙盒实时判断（与 daemon 写入时的校验同一个函数），
  *  本页改了沙盒、后端或 CLI 后立即反映，不依赖加载时的快照。 */
-export function zeroPromptSupportedFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode'>): boolean {
+export function zeroPromptSupportedFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode' | 'doubaoTransport'>): boolean {
   return zeroPromptUnsupportedReasonFor(bot) === null;
 }
 
 /** 不支持零注入的具体原因（null = 支持），与 {@link zeroPromptSupportedFor} 同一口径。 */
-export function zeroPromptUnsupportedReasonFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode'>): ZeroPromptUnsupportedReason | null {
+export function zeroPromptUnsupportedReasonFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode' | 'doubaoTransport'>): ZeroPromptUnsupportedReason | null {
   const sandbox = bot.sandboxMode === 'off' || bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch'
     ? bot.sandboxMode
     : bot.sandbox ? 'oncall' : 'off';
   // 后端按新会话 spawn 时的生效值（覆盖值，否则 daemon 默认，再按 CLI 配对），与 daemon
   // 写入校验、spawn 时的强制校验一致。
   const backendType = resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType);
-  return zeroPromptInjectionUnsupportedReason(bot.cliId, { backendType, sandbox });
+  return zeroPromptInjectionUnsupportedReason(bot.cliId, { backendType, sandbox, doubaoTransport: bot.doubaoTransport });
 }
 
 const ZERO_PROMPT_UNSUPPORTED_COPY: Record<ZeroPromptUnsupportedReason, string> = {

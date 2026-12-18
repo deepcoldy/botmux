@@ -15813,6 +15813,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     replyDeliveryDefault = defaultReplyDeliveryFor(cfg.cliId);
     replyDeliverySupported = supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
       sandbox: cfg.sandbox,
+      env: cfg.env,
       ...openCodeTranscriptEnvironmentForBot(cfg),
     });
   } catch { /* default send */ }
@@ -16026,6 +16027,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     wrapperCli,
     localLauncherConfigSupported: true,
     antigravityTransport: currentBotConfig.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
+    doubaoTransport: currentBotConfig.env?.DOUBAO_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
     cliLaunchMode,
     model,
     modelBackendVariant,
@@ -16303,9 +16305,11 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
       cachedLarkAppId,
       undefined,
       false,
-      // The Dashboard defaults list must match the adapter capability set for
-      // the bot's configured Antigravity transport (ACP has no TUI modal lists).
-      getBot(cachedLarkAppId).config.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
+      // The Dashboard defaults list must match the configured CLI's transport
+      // (ACP has no TUI modal lists).
+      currentBotConfig.cliId === 'antigravity' && currentBotConfig.env?.AGY_BOTMUX_TRANSPORT === 'acp'
+        || currentBotConfig.cliId === 'doubao' && currentBotConfig.env?.DOUBAO_BOTMUX_TRANSPORT === 'acp'
+        ? 'acp' : 'terminal',
     )],
     customPassthroughCommands,
     disabledPassthroughCommands,

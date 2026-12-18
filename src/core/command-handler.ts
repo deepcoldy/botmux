@@ -258,6 +258,7 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, narrowFramedPassthroughCommands, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
 import { antigravityTransport } from '../services/antigravity-transport.js';
+import { doubaoTransport } from '../services/doubao-transport.js';
 
 const LOCAL_LOGIN_CARD_RECOVERY_KIND = 'local-login-v1';
 
@@ -354,6 +355,14 @@ function guardTransportFromEnv(env?: Readonly<Record<string, string>>): 'termina
   }
 }
 
+function guardDoubaoTransportFromEnv(env?: Readonly<Record<string, string>>): 'terminal' | 'acp' {
+  try {
+    return doubaoTransport(env);
+  } catch {
+    return 'terminal';
+  }
+}
+
 /**
  * Daemon commands that act on the chat itself rather than opening a
  * conversation. `/group` (`/g`) just creates a Lark group and replies once —
@@ -444,7 +453,8 @@ function getAdapterPassthroughCapabilities(cliId: CliId, transport?: 'terminal' 
     undefined,
     // Antigravity's ACP adapter is runner-framed and declares no TUI modal
     // lists; the transport selects the terminal vs ACP capability set.
-    cliId === 'antigravity' && transport ? { antigravityTransport: transport } : undefined,
+    cliId === 'antigravity' && transport ? { antigravityTransport: transport }
+      : cliId === 'doubao' && transport ? { doubaoTransport: transport } : undefined,
   );
   const caps: AdapterPassthroughCapabilities = {
     defaults: normalizeCapabilityList(adapter.defaultPassthroughCommands),
@@ -9729,7 +9739,9 @@ export async function handleCommand(
         // config): an Antigravity ACP session has no TUI modal lists to show.
         const listTransport = effectiveCliId === 'antigravity'
           ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
-          : undefined;
+          : effectiveCliId === 'doubao'
+            ? guardDoubaoTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+            : undefined;
         const adapterExcluded = noPassthrough ? new Set<string>() : new Set(resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, listTransport));
         const botDisabled = noPassthrough && narrowFramed.length === 0
           ? new Set<string>()
@@ -9778,6 +9790,7 @@ export async function handleCommand(
               {
                 ...(adapterConfigDir ? { configDir: adapterConfigDir } : {}),
                 ...(effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : {}),
+                ...(effectiveCliId === 'doubao' && listTransport ? { doubaoTransport: listTransport } : {}),
               },
             );
           } catch (err) {
@@ -9810,7 +9823,9 @@ export async function handleCommand(
         const helpCliIdForPassthrough = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId;
         const helpTransport = helpCliIdForPassthrough === 'antigravity'
           ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
-          : undefined;
+          : helpCliIdForPassthrough === 'doubao'
+            ? guardDoubaoTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+            : undefined;
         const passthroughCommands = [...resolvePassthroughCommands(helpAppId, helpCliIdForPassthrough, true, helpTransport)];
         const delegatedCommands = sessionDelegatedSlashCommands(botCfg, ds, config.daemon.backendType);
         const helpCliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg?.cliId ?? '';

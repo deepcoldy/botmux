@@ -876,6 +876,7 @@ async function applyConfigFieldInternal(
       ),
       codexRpcInput: spec.configKey === 'codexRpcInput' ? effective === true : entry.codexRpcInput === true,
       sandbox: spec.configKey === 'sandbox' ? effective as (boolean | 'off' | 'oncall' | 'scratch') : entry.sandbox,
+      env: entry.env,
     })) {
       return { write: false, result: 'zero_prompt_unsupported' };
     }
@@ -1043,6 +1044,7 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'replyDelivery' && effective === 'transcript'
         && !supportsTranscriptReplyDeliveryForBot(nextCliId, {
           sandbox: entry.sandbox,
+          env: entry.env,
           ...openCodeTranscriptEnvironmentForBot(entry),
         })) {
       return { write: false, result: 'reply_delivery_unsupported' };

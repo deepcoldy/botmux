@@ -34,7 +34,7 @@ function sandboxEngaged(entry: any): boolean {
  * legacy pair editable. Machine-level defaults may also change after saving;
  * the worker still checks the actual backend on every launch. */
 export function zeroPromptBackendChangeError(
-  entry: { cliId?: string; backendType?: string; promptInjection?: string },
+  entry: { cliId?: string; backendType?: string; promptInjection?: string; env?: Record<string, string> },
   nextCliId: string | undefined,
   nextOverride: string | null | undefined,
   daemonDefault: string,
@@ -45,7 +45,9 @@ export function zeroPromptBackendChangeError(
   const currentBackend = resolvePairedBackendId(entry.cliId, entry.backendType, daemonDefault);
   if (nextCliId === entry.cliId && nextBackend === currentBackend) return undefined;
   if (isRemoteBackendId(nextBackend)) return 'zero_prompt_remote_unsupported';
-  if (zeroPromptInjectionUnsupportedReason(nextCliId, { backendType: nextBackend }) === 'zmx_unsupported_for_antigravity') {
+  const zeroPromptReason = zeroPromptInjectionUnsupportedReason(nextCliId, { backendType: nextBackend, env: entry.env });
+  if (zeroPromptReason === 'zmx_unsupported_for_antigravity'
+    || (nextBackend === 'zmx' && zeroPromptReason === 'backend_unsupported')) {
     return 'zero_prompt_zmx_unsupported';
   }
   return undefined;
@@ -93,7 +95,7 @@ export function botConfigInvariantError(entry: any): BotConfigInvariantError | u
   if (entry.replyDelivery === 'transcript'
       && entry.sandbox === 'scratch'
       && supportsTranscriptReplyDelivery(entry.cliId)
-      && scratchRefusesExplicitTranscript(entry.cliId)) {
+      && scratchRefusesExplicitTranscript(entry.cliId, { env: entry.env })) {
     return 'reply_delivery_unsupported';
   }
   // promptInjection=none × scratch × 「scratch 使零注入失效」的 CLI（cursor/doubao/antigravity）：
@@ -104,7 +106,7 @@ export function botConfigInvariantError(entry: any): BotConfigInvariantError | u
   // lock, with the daemon default that this raw-file invariant cannot know.
   if (entry.promptInjection === 'none'
       && entry.sandbox === 'scratch'
-      && zeroPromptInjectionUnsupportedReason(entry.cliId, { sandbox: 'scratch' }) === 'scratch_unsupported_for_cli') {
+      && zeroPromptInjectionUnsupportedReason(entry.cliId, { sandbox: 'scratch', env: entry.env }) === 'scratch_unsupported_for_cli') {
     return 'zero_prompt_unsupported';
   }
   return undefined;

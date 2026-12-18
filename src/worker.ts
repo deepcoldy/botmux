@@ -744,6 +744,7 @@ import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota, type AntigravityNativeQuotaRefusal } from './services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from './services/antigravity-quota-state.js';
 import { antigravityPersistentCliVersion, antigravityTransport, invalidateAntigravityPersistentCliVersion, verifyAntigravityTransport } from './services/antigravity-transport.js';
+import { doubaoTransport, verifyDoubaoTransport } from './services/doubao-transport.js';
 import {
   antigravitySessionStateDir,
   antigravityTerminalStateName,
@@ -827,6 +828,7 @@ import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
 import { normalizeQoderCotMarker } from './services/qoder-cot.js';
 import { OnlyLoopsRename } from './core/onlyloops-rename.js';
 import { normalizeOnlyLoopsCotMarker } from './services/onlyloops-cot.js';
+import { normalizeDoubaoCotMarker } from './services/doubao-cot.js';
 import { t, setDefaultLocale } from './i18n/index.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { TerminalRenderer } from './utils/terminal-renderer.js';
@@ -5219,7 +5221,8 @@ function shouldEnableProgramStatus(
   if (!declared && cfg.cliId) {
     try {
       const agyTransport = cfg.cliId === 'antigravity' ? antigravityTransport(cfg.env) : undefined;
-      declared = createCliAdapterSync(cfg.cliId as CliId, undefined, { antigravityTransport: agyTransport });
+      const dbTransport = cfg.cliId === 'doubao' ? doubaoTransport(cfg.env) : undefined;
+      declared = createCliAdapterSync(cfg.cliId as CliId, undefined, { antigravityTransport: agyTransport, doubaoTransport: dbTransport });
     } catch { return false; }
   }
   const effectiveEnv = effectiveProgramStatusEnv(process.env, {
@@ -10587,7 +10590,7 @@ function setCaptureIdentity(
     currentPromotedFromDispatchAttempt = currentBotmuxDispatchAttempt;
     currentPromotedAbsorbedTurn = false;
   }
-  if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops')) {
+  if (changed && hasMinimaxFinalControl(lastInitConfig?.cliId, cliAdapter)) {
     minimaxFinalReceiver.reset({
       preserveDeferred: lastInitConfig?.cliId === 'qodercli' && turnId !== undefined,
     });
@@ -17864,6 +17867,7 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   // leave this signal; terminal spinners and process heartbeats never count.
   if (lastInitConfig?.cliId === 'traex'
     || isCodexAppCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'antigravity'
+    || (lastInitConfig?.cliId === 'doubao' && cliAdapter?.runnerFramedInput === true)
     || ((lastInitConfig?.cliId === 'codex' || lastInitConfig?.cliId === 'onlyloops') && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
     const last = wellFormed[wellFormed.length - 1];
     send({ type: 'turn_progress', turnId: turn.turnId,
@@ -24435,6 +24439,10 @@ type StructuredBridgeCliId =
   | (typeof STRUCTURED_BRIDGE_ZERO_PROMPT_CLI_IDS)[number];
 
 function structuredBridgeIs(cliId: StructuredBridgeCliId): boolean {
+  if (cliId === 'doubao' && lastInitConfig?.cliId === 'doubao') {
+    if (cliAdapter?.runnerFramedInput === true) return false;
+    try { if (doubaoTransport(lastInitConfig.env) === 'acp') return false; } catch { /* Invalid values fail safe to terminal. */ }
+  }
   return lastInitConfig?.cliId === cliId;
 }
 
@@ -35777,6 +35785,11 @@ function handleVisibleStartupInteraction(data: string): boolean {
 
 // Codex App deliberately does not use terminal OSC (PR #597): its signed
 // Unix-socket channel is independent of terminal/backend rendering.
+function hasMinimaxFinalControl(cliId: string | undefined, adapter?: Pick<CliAdapter, 'runnerFramedInput'> | null): boolean {
+  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops'
+    || (cliId === 'doubao' && adapter?.runnerFramedInput === true);
+}
+
 const appRunnerControlDecoder = new RunnerControlDecoder();
 const minimaxFinalReceiver = new MinimaxFinalReceiver(
   payload => {
@@ -36658,12 +36671,15 @@ async function handleTrustedCodexAppMarker(
   }
 
   if (kind === 'cot') {
-    if (lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') {
+    if (lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops'
+      || (lastInitConfig?.cliId === 'doubao' && cliAdapter?.runnerFramedInput === true)) {
       const marker = lastInitConfig.cliId === 'qodercli'
         ? normalizeQoderCotMarker(lastInitConfig.cliId, payload)
         : lastInitConfig.cliId === 'onlyloops'
           ? normalizeOnlyLoopsCotMarker(lastInitConfig.cliId, payload)
-          : normalizeAtomcodeCotMarker(lastInitConfig.cliId, payload);
+          : lastInitConfig.cliId === 'doubao'
+            ? normalizeDoubaoCotMarker(lastInitConfig.cliId, payload)
+            : normalizeAtomcodeCotMarker(lastInitConfig.cliId, payload);
       if (!marker) {
         log(`${cliName()} dropped untrusted or malformed cot control marker`);
         return true;
@@ -37693,7 +37709,7 @@ function handleAppRunnerOscMarker(body: string): void {
       if (matched) owner = { turnId: matched.turnId, dispatchAttempt: matched.dispatchAttempt };
     }
   }
-  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') && minimaxFinalReceiver.accept(kind,
+  if (hasMinimaxFinalControl(lastInitConfig?.cliId, cliAdapter) && minimaxFinalReceiver.accept(kind,
       payload && typeof payload === 'object' ? payload : undefined,
       owner)) return;
   if (!payload || typeof payload !== 'object') return;
@@ -48361,11 +48377,18 @@ async function spawnCliBody(
     cliLaunchMode: cfg.cliLaunchMode,
   };
   const agyTransport = effectiveCliId === 'antigravity' ? antigravityTransport(harnessEnv) : undefined;
+  const dbTransport = effectiveCliId === 'doubao' ? doubaoTransport(harnessEnv) : undefined;
   if (agyTransport === 'acp' && (cfg.wrapperCli || cfg.promptInjection === 'none' || cfg.startupCommands?.length)) {
     throw new Error('Antigravity ACP does not support wrapperCli, startupCommands or zero-injection terminal sessions.');
   }
   if (agyTransport === 'acp' && ['riff', 'mojo', 'remote-runner', 'orca'].includes(cfg.backendType)) {
     throw new Error('Antigravity ACP requires a local process backend.');
+  }
+  if (dbTransport === 'acp' && (cfg.wrapperCli || cfg.startupCommands?.length)) {
+    throw new Error('Doubao ACP does not support wrapperCli or startupCommands.');
+  }
+  if (dbTransport === 'acp' && ['riff', 'mojo', 'remote-runner', 'orca'].includes(cfg.backendType)) {
+    throw new Error('Doubao ACP requires a local process backend.');
   }
   // Keep launch-local executable overrides (e.g. a frozen TraeX snapshot/viewer
   // binary) in this local variable instead of cloning `cfg`: replacing `cfg`
@@ -48373,7 +48396,7 @@ async function spawnCliBody(
   // and made `codexRpcEligible(cfg)` misread the snapshot as a legacy path.
   let effectiveCliPathOverride = cfg.cliPathOverride;
   const createAdapter = () => createCliAdapterSync(effectiveCliId, effectiveCliPathOverride, {
-    configDir: cfg.cliConfigDir, antigravityTransport: agyTransport,
+    configDir: cfg.cliConfigDir, antigravityTransport: agyTransport, doubaoTransport: dbTransport,
   });
   cliAdapter = createAdapter();
   let waitedForMissingCli = false;
@@ -49139,6 +49162,7 @@ async function spawnCliBody(
   if (cfg.replyDelivery === 'transcript'
       && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
         sandbox: sandboxMode,
+        env: cfg.env,
         ...openCodeTranscriptEnvironment(process.env, cfg),
       })) {
     const warnKey = `${cfg.larkAppId}:${cfg.cliId ?? ''}`;
@@ -49168,6 +49192,7 @@ async function spawnCliBody(
   if (cfg.promptInjection === 'none' && !supportsZeroPromptInjection(cfg.cliId, {
     backendType: effectiveBackendType,
     sandbox: sandboxMode,
+    env: cfg.env,
     readIsolation: cfg.readIsolation === true,
     codexRpcInput: cfg.codexRpcInput === true,
   })) {
@@ -51232,6 +51257,11 @@ async function spawnCliBody(
     transport: agyTransport, reattach: willReattachPersistent,
     nativeSessionId: effectiveCliSessionId,
   });
+  if (dbTransport === 'terminal') verifyDoubaoTransport({
+    dataDir: config.session.dataDir, sessionId: cfg.sessionId,
+    transport: dbTransport, reattach: willReattachPersistent,
+    nativeSessionId: effectiveCliSessionId,
+  });
   let antigravityStateName: string | undefined;
   let antigravityStateDir: string | undefined;
   let antigravityStateHome: string | undefined;
@@ -51538,6 +51568,11 @@ async function spawnCliBody(
   if (agyTransport === 'acp') verifyAntigravityTransport({
     dataDir: config.session.dataDir, sessionId: cfg.sessionId,
     transport: agyTransport, reattach: willReattachPersistent,
+    nativeSessionId: effectiveCliSessionId,
+  });
+  if (dbTransport === 'acp') verifyDoubaoTransport({
+    dataDir: config.session.dataDir, sessionId: cfg.sessionId,
+    transport: dbTransport, reattach: willReattachPersistent,
     nativeSessionId: effectiveCliSessionId,
   });
   // Pi's deferred long-first-prompt command is implemented by a session-scoped
@@ -56338,7 +56373,7 @@ async function spawnCliBody(
     if (source.observedSessionId) persistCliSessionId(source.observedSessionId);
     codexBridgeAttach(source.eventsPath, source.mode);
     codexBridgeStartTimer();
-  } else if (cfg.cliId === 'doubao') {
+  } else if (cfg.cliId === 'doubao' && dbTransport === 'terminal') {
     // Doubao's native snowflake session id is unknown until the first submit
     // (writeInput discovers it from assignment.md). A resumed spawn already
     // has the id: bind its trajectory now; a fresh spawn arms the 1s late-
@@ -57248,7 +57283,7 @@ async function spawnCliBody(
       log(`Ignored stale backend exit (code: ${code}, signal: ${signal})`);
       return;
     }
-    if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') {
+    if (hasMinimaxFinalControl(lastInitConfig?.cliId, cliAdapter)) {
       minimaxFinalReceiver.reset();
       if (typeof clearRunnerIdleRecovery === 'function') clearRunnerIdleRecovery();
     }
@@ -58006,7 +58041,7 @@ function killCli(opts: {
    * record of the turn it is executing) for the worker that reattaches it. */
   preserveCliPidMarker?: boolean;
 } = {}): void {
-  if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') {
+  if (hasMinimaxFinalControl(lastInitConfig?.cliId, cliAdapter)) {
     minimaxFinalReceiver.reset();
     if (typeof clearRunnerIdleRecovery === 'function') clearRunnerIdleRecovery();
   }

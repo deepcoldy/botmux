@@ -351,6 +351,7 @@ import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
 import { antigravityTransport } from '../services/antigravity-transport.js';
+import { doubaoTransport } from '../services/doubao-transport.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
@@ -18414,6 +18415,7 @@ function promptInjectionUpdater(appId: string): SessionPromptInjectionUpdater {
         backendType,
         sandbox: ds?.initConfig?.sandbox ?? row.sandbox ?? bot.sandbox,
         readIsolation: ds?.initConfig?.readIsolation ?? bot.readIsolation,
+        env: ds?.initConfig?.env ?? bot.env,
       }) ?? undefined;
     },
     idle: ds => ds.cliReady === true && ds.lastScreenStatus === 'idle'
@@ -45122,7 +45124,10 @@ export function sessionUsesTurnTerminal(ds: DaemonSession, botCfg?: BotConfig): 
     const fallbackCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.initConfig?.cliId ?? ds.session.cliId;
     if (!fallbackCliId) return true;
     let fallbackAdapter: ReturnType<typeof createCliAdapterSync> | undefined;
-    try { fallbackAdapter = createCliAdapterSync(fallbackCliId as CliId); } catch { /* unknown cliId */ }
+    try {
+      const dbTransport = fallbackCliId === 'doubao' ? doubaoTransport(ds.initConfig?.env) : undefined;
+      fallbackAdapter = createCliAdapterSync(fallbackCliId as CliId, undefined, { doubaoTransport: dbTransport });
+    } catch { /* unknown cliId */ }
     return hasTurnTerminalCapability({
       cliId: fallbackCliId,
       adapter: fallbackAdapter,
@@ -45136,9 +45141,11 @@ export function sessionUsesTurnTerminal(ds: DaemonSession, botCfg?: BotConfig): 
   const cliId = sessionCliId(ds, resolvedBotCfg);
   const dshRuntime = dshRuntimeForSession(ds);
   const agyTransport = cliId === 'antigravity' ? antigravityTransport(resolvedBotCfg.env) : undefined;
+  const dbTransport = cliId === 'doubao' ? doubaoTransport(ds.initConfig?.env ?? resolvedBotCfg.env) : undefined;
   const adapter = createCliAdapterSync(cliId, resolvedBotCfg.cliPathOverride, {
     configDir: resolvedBotCfg.cliConfigDir,
     ...(agyTransport ? { antigravityTransport: agyTransport } : {}),
+    ...(dbTransport ? { doubaoTransport: dbTransport } : {}),
   });
   return hasTurnTerminalCapability({
     cliId,
