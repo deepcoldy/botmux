@@ -41,6 +41,32 @@ describe('current actor client contract', () => {
     });
   });
 
+  it.skipIf(process.platform !== 'linux')('routes to the port the bot daemon is online on after a fleet restart moved it', () => {
+    const root = mkdtempSync(join(tmpdir(), 'actor-env-'));
+    const env = {
+      BOTMUX: '1', BOTMUX_SESSION_ID: 's1', BOTMUX_LARK_APP_ID: 'cli_app',
+      BOTMUX_DAEMON_IPC_PORT: '7956',
+    };
+    writeProcEnv(root, 20, 10, env);
+    writeProcEnv(root, 10, 1, env);
+    const dataDir = mkdtempSync(join(tmpdir(), 'actor-data-'));
+    mkdirSync(join(dataDir, 'dashboard-daemons'));
+    const descriptor = (larkAppId: string, ipcPort: number) => JSON.stringify({
+      larkAppId, ipcPort, pid: 1, lastHeartbeat: Date.now(),
+    });
+    writeFileSync(join(dataDir, 'dashboard-daemons', 'other.json'), descriptor('cli_other', 7956));
+    writeFileSync(join(dataDir, 'dashboard-daemons', 'app.json'), descriptor('cli_app', 7959));
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    try {
+      expect(resolveBotmuxAncestorContext(20, root)).toEqual({
+        sessionId: 's1', larkAppId: 'cli_app', ipcPort: 7959,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('rejects conflicting routing for the same BotMux session', () => {
     const root = mkdtempSync(join(tmpdir(), 'actor-env-'));
     writeProcEnv(root, 20, 10, {

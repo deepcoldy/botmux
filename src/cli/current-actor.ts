@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
+import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import {
   darwinReadLiveProcessBsdInfo,
   darwinReadProcessArgsAndEnv,
@@ -162,7 +163,9 @@ function isTmuxServerProcess(pid: number, procRoot: string): boolean {
 }
 
 /** Read routing only from an already-running BotMux CLI ancestor. A child can
- * mutate its own env but cannot rewrite its parent's kernel-held environment. */
+ * mutate its own env but cannot rewrite its parent's kernel-held environment.
+ * The port in that environment is the one the daemon held when the CLI
+ * started; when the bot's daemon is online, its descriptor port is used. */
 export function resolveBotmuxAncestorContext(
   startPid = process.ppid,
   procRoot = '/proc',
@@ -209,7 +212,8 @@ export function resolveBotmuxAncestorContext(
   // A daemon restarted from another managed session can legitimately retain
   // that outer session id above the current worker. Select the nearest complete
   // session; resolveCurrentActor then binds it to the live process marker.
-  return nearest;
+  const livePort = findOnlineDaemon(nearest.larkAppId)?.ipcPort;
+  return livePort === undefined ? nearest : { ...nearest, ipcPort: livePort };
 }
 
 function isCurrentActorDocument(value: unknown): value is CurrentActorDocument {
