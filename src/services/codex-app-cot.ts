@@ -173,8 +173,8 @@ function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
   if (text.length < STREAM_CHUNK_TARGET_CHARS) return 0;
   const space = text.lastIndexOf(' ', STREAM_CHUNK_TARGET_CHARS);
   if (space > STREAM_CHUNK_TARGET_CHARS / 2) return space + 1;
-  // In unspaced prose, move the cut before a number that could still grow.
-  const numberStart = text.slice(0, STREAM_CHUNK_TARGET_CHARS).search(/\d[\d.]*$/);
+  // A version prefix or sign can itself be the last character of this delta.
+  const numberStart = text.slice(0, STREAM_CHUNK_TARGET_CHARS).search(/[vV+\d-][\d.]*$/);
   return numberStart > 0 ? numberStart : STREAM_CHUNK_TARGET_CHARS;
 }
 

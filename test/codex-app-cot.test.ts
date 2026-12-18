@@ -65,6 +65,26 @@ describe('CodexAppCotCollector', () => {
     }
   });
 
+  it.each(['v3.79.0', 'V3.79.0', '-0.25', '+0.25'])('keeps the prefix of %s with its digits at a hard cut', value => {
+    for (let offset = value.length; offset >= 1; offset--) {
+      const collector = new CodexAppCotCollector();
+      const prefix = '长'.repeat(120 - offset);
+      const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+      const entries = [
+        ...send(prefix + value.slice(0, offset)),
+        ...send(value.slice(offset) + '已安装。'),
+        ...collector.observe('item/completed', {
+          item: { type: 'reasoning', id: 'r', summary: [prefix + value + '已安装。结束'] },
+        }),
+      ];
+      expect(entries).toEqual([
+        { kind: 'thinking', text: prefix },
+        { kind: 'thinking', text: value + '已安装。' },
+        { kind: 'thinking', text: '结束' },
+      ]);
+    }
+  });
+
   it('streams complete sentences and flushes a final numeric period exactly once', () => {
     const collector = new CodexAppCotCollector();
     const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
