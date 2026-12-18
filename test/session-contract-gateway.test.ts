@@ -15,6 +15,7 @@ import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { beginDelivery, deliveryRows } from '../src/core/message-delivery.js';
 import { dropTypeAheadPromptTurn, noteTypeAheadDelivery, noteTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns } from '../src/core/type-ahead-prompt-queue.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import type { RuntimeEventBinding } from '../src/services/session-event-scope.js';
@@ -1852,6 +1853,30 @@ describe('contract gateway and real worker boundaries', () => {
     expect(s.store.executions(s.ref)).toHaveLength(0);
     expect(s.store.read(s.ref)?.revision).toBe(revision);
   });
+  it('routes a steer observation without starting its queued execution', async () => {
+    const s = fixture();
+    const execution = s.controller.admitInput('om_queued');
+    const scope = new WorkerSessionEventScope(s.ref, s.worker);
+    const binding = scope.beginRuntime(); scope.assign(binding.bindingId, s.runtime);
+    scope.noteAdmission({ ref: execution, phase: 'queued' });
+    s.ds.workerGeneration = s.ds.session.workerGeneration = 1;
+    s.ds.lastScreenStatus = 'working';
+    s.ds.session.cliId = 'codex-app';
+    s.ds.streamCardReplyTargetKey = 'plain:oc_test';
+    const { env, wires } = nativeSessionWorker(scope);
+    const { handle } = nativeSessionHandler(s);
+    beginDelivery(s.ds, { type: 'message', turnId: 'om_queued', content: 'example',
+      codexAppSteerable: true, codexAppDispatchId: 'dispatch-1' }, 'plain:oc_test');
+    scope.enterTurn('om_queued');
+    env.send({ type: 'steer_progress', turnId: 'om_queued', phase: 'attempt', dispatchId: 'dispatch-1', appTurnId: 'native' });
+    const event = wires.shift() as any;
+    expect(event.sessionContract.scope).toEqual({});
+    await handle(event);
+    expect(deliveryRows(s.ds)?.[0].state).toBe('steering');
+    expect(s.store.execution(s.ref, execution.executionId)?.phase).toBe('queued');
+    expect(s.store.execution(s.ref, execution.executionId)?.runtime).toBeUndefined();
+  });
+
   it('admits type-ahead queue observations through the full contract handler before execution starts', async () => {
     const s = fixture();
     const execution = s.controller.admitInput('om_queued');

@@ -105,6 +105,7 @@ vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
 });
 
 import { initWorkerPool, interruptExactWorkerTurn, cancelQueuedWorkerTurn, syncGatewayAbsorptions, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
+import { beginDelivery, deliveryRows, observeDelivery } from '../src/core/message-delivery.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { absorbedHostForTurn, recordTurnAbsorption } from '../src/core/turn-absorption-state.js';
 import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
@@ -152,6 +153,34 @@ function makeDs(): DaemonSession {
 }
 
 describe('interruptExactWorkerTurn', () => {
+  it.each(['queued_removed', 'restart_required', 'not_found', 'timeout', 'replaced', 'retry', 'writing'] as const)(
+    'projects cancellation only on exact queue removal (%s)', async outcome => {
+      const ds = makeDs();
+      ds.session.cliId = 'codex-app';
+      ds.workerGeneration = ds.session.workerGeneration = 1;
+      ds.lastScreenStatus = 'working';
+      ds.streamCardReplyTargetKey = 'plain:oc_chat';
+      const admit = (id: string) => beginDelivery(ds, { type: 'message', turnId: 'om_pending',
+        content: 'queued', codexAppDispatchId: id }, 'plain:oc_chat');
+      admit('first');
+      const worker = ds.worker as any;
+      const pending = cancelQueuedWorkerTurn(ds, 'om_pending', outcome === 'timeout' ? 10 : 1000);
+      const { requestId, turnId } = worker.send.mock.calls[0][0];
+      const ack = { type: 'queued_turn_cancel_result', requestId, turnId, status: 'queued_removed' };
+      worker.emit('message', { ...ack, requestId: 'wrong' });
+      worker.emit('message', { ...ack, turnId: 'other' });
+      expect(deliveryRows(ds)?.[0].state).toBe('pending');
+      if (outcome === 'replaced') ds.worker = makeDs().worker;
+      if (outcome === 'retry') admit('retry');
+      if (outcome === 'writing') observeDelivery(ds, { type: 'type_ahead_queued', turnId, writeId: 'w' });
+      if (outcome !== 'timeout') worker.emit('message', { ...ack, status:
+        outcome === 'replaced' || outcome === 'retry' || outcome === 'writing' ? 'queued_removed' : outcome });
+      await expect(pending).resolves.toBe(outcome === 'replaced' ? 'no_worker'
+        : outcome === 'retry' || outcome === 'writing' ? 'queued_removed' : outcome);
+      worker.emit('message', ack);
+      expect(deliveryRows(ds)?.[0].state).toBe(outcome === 'queued_removed' ? 'cancelled' : 'pending');
+    });
+
   it('waits for the worker acknowledgement rather than treating IPC send as success', async () => {
     const ds = makeDs();
     const pending = interruptExactWorkerTurn(ds, 'turn-exact', 1_000);

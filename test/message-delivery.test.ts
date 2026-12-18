@@ -1,0 +1,205 @@
+import { describe, expect, it } from 'vitest';
+import type { DaemonSession } from '../src/core/types.js';
+import { beginDelivery, deliveryRows, observeDelivery } from '../src/core/message-delivery.js';
+import { noteTypeAheadDelivery, noteTypeAheadPromptTurn } from '../src/core/type-ahead-prompt-queue.js';
+
+function session(cliId = 'codex-app'): DaemonSession {
+  return {
+    session: { cliId, sessionId: 's', workerGeneration: 1 }, chatId: 'oc_chat', chatType: 'p2p',
+    lastScreenStatus: 'working', workerGeneration: 1, streamCardReplyTargetKey: 'plain:oc_chat',
+    captureIdentity: { workerGeneration: 1, revision: 1, turnId: 'om_root' },
+  } as DaemonSession;
+}
+
+function begin(ds: DaemonSession, turnId = 'om_a', serial = false, attempt?: number) {
+  beginDelivery(ds, { type: 'message', turnId, content: 'private prompt',
+    dispatchAttempt: attempt, codexAppDispatchId: 'dispatch-' + turnId,
+    codexAppSteerable: serial ? undefined : true }, 'plain:oc_chat', 'hello');
+}
+function write(ds: DaemonSession, writeId: string, delivered = false) {
+  const turnId = 'om_a';
+  if (!delivered) {
+    noteTypeAheadPromptTurn(ds, turnId, writeId);
+    observeDelivery(ds, { type: 'type_ahead_queued', turnId, writeId });
+  } else {
+    const delivery = { channel: 'adapter-write' } as const;
+    noteTypeAheadDelivery(ds, turnId, writeId, delivery);
+    observeDelivery(ds, { type: 'type_ahead_delivered', turnId, writeId, delivery });
+  }
+}
+const native = { turnId: 'om_a', dispatchId: 'dispatch-om_a', appTurnId: 'native-1' };
+const state = (ds: DaemonSession) => deliveryRows(ds)?.[0]?.state;
+
+describe('follow-up delivery evidence', () => {
+  it.each([['codex', 'written'], ['codex-app', 'written'], ['traex', 'queued']])(
+    'shows only the current physical write on %s', (cli, expected) => {
+      const ds = session(cli);
+      begin(ds);
+      expect(state(ds)).toBe('pending');
+      write(ds, 'w1');
+      write(ds, 'w1', true);
+      expect(state(ds)).toBe(expected);
+      write(ds, 'w2');
+      write(ds, 'w1', true);
+      expect(state(ds)).toBe('pending');
+      write(ds, 'w2', true);
+      expect(state(ds)).toBe(expected);
+    });
+
+  it('keeps serial intent distinct from a steer-capable adapter and follows promotion', () => {
+    const ds = session();
+    begin(ds, 'om_a', true);
+    write(ds, 'w');
+    write(ds, 'w', true);
+    expect(state(ds)).toBe('queued');
+    observeDelivery(ds, { type: 'promoted', turnId: 'om_a' });
+    expect(state(ds)).toBe('startedSeparately');
+  });
+
+  it('uses the actual RPC receipt for TraeX', () => {
+    const ds = session('traex');
+    begin(ds);
+    write(ds, 'rpc');
+    const delivery = { channel: 'rpc', steer: true } as const;
+    noteTypeAheadDelivery(ds, 'om_a', 'rpc', delivery);
+    observeDelivery(ds, { type: 'type_ahead_delivered', turnId: 'om_a', writeId: 'rpc', delivery });
+    expect(state(ds)).toBe('written');
+  });
+
+  it('does not report a new turn from the pre-write capture marker', () => {
+    const ds = session();
+    begin(ds, 'om_a', true);
+    observeDelivery(ds, { type: 'promoted', turnId: 'om_a' });
+    expect(state(ds)).toBe('pending');
+    observeDelivery(ds, { type: 'failed', turnId: 'om_a' });
+    expect(state(ds)).toBe('failed');
+  });
+
+  it('waits for real progress on legacy runner promotion without a routed outcome', () => {
+    const ds = session();
+    begin(ds);
+    observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt' });
+    observeDelivery(ds, { type: 'promoted', turnId: 'om_a' });
+    expect(state(ds)).toBe('unknown');
+    observeDelivery(ds, { type: 'turn_progress', turnId: 'om_a', stage: 'tool_started' });
+    expect(state(ds)).toBe('startedSeparately');
+  });
+
+  it.each(['codex_rpc_turn_start', 'codex_rpc_turn_steer'] as const)(
+    'uses exact native %s evidence, including when it beats the completed write', proofKind => {
+      const ds = session('codex');
+      begin(ds);
+      write(ds, 'w');
+      observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a', proofKind, dispatchAttempt: 2 });
+      expect(state(ds)).toBe('pending');
+      observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a', proofKind });
+      write(ds, 'w', true);
+      expect(state(ds)).toBe(proofKind === 'codex_rpc_turn_start' ? 'startedSeparately' : 'acceptedInTurn');
+    });
+
+  it('keeps visible successors when promotion advances a head outside the history limit', () => {
+    const ds = session();
+    for (let i = 1; i <= 6; i++) begin(ds, 'om_' + i, true);
+    observeDelivery(ds, { type: 'promoted', turnId: 'om_1' });
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([2, 3, 4, 5, 6]);
+  });
+
+  it('keeps the visible history scoped to each card across a topic switch', () => {
+    const ds = session();
+    begin(ds);
+    beginDelivery(ds, { type: 'message', turnId: 'om_other', content: 'other' }, 'thread:om_t', 'other');
+    expect(deliveryRows(ds)?.map(row => row.preview)).toEqual(['hello']);
+    ds.streamCardReplyTargetKey = 'thread:om_t';
+    expect(deliveryRows(ds)?.map(row => row.preview)).toEqual(['other']);
+  });
+
+  it.each(['drop', 'snapshot'])('does not keep a stale queued label after %s', kind => {
+    const ds = session('traex');
+    begin(ds);
+    write(ds, 'w');
+    write(ds, 'w', true);
+    expect(state(ds)).toBe('queued');
+    observeDelivery(ds, kind === 'drop' ? { type: 'type_ahead_turn_dropped', turnId: 'om_a' }
+      : { type: 'type_ahead_queue_snapshot', turnIds: [] });
+    write(ds, 'w', true);
+    expect(state(ds)).toBe('unknown');
+  });
+
+  it.each(['acceptedInTurn', 'fallback', 'unknown'] as const)('never downgrades %s on late writes', phase => {
+    const ds = session();
+    begin(ds);
+    write(ds, 'w');
+    observeDelivery(ds, { ...native, type: 'steer_accepted' });
+    expect(state(ds)).toBe('pending');
+    observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt' });
+    expect(state(ds)).toBe('steering');
+    observeDelivery(ds, { ...native, type: 'steer_accepted', appTurnId: 'other' });
+    observeDelivery(ds, { ...native, type: 'steer_accepted', dispatchId: 'other' });
+    expect(state(ds)).toBe('steering');
+    if (phase === 'acceptedInTurn') observeDelivery(ds, { ...native, type: 'steer_accepted' });
+    else observeDelivery(ds, { ...native, type: 'steer_progress', phase });
+    write(ds, 'w', true);
+    expect(state(ds)).toBe(phase);
+    observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt' });
+    expect(state(ds)).toBe(phase);
+  });
+
+  it('rejects retired attempts, foreign targets, and old generations', () => {
+    const ds = session();
+    begin(ds, 'om_a', false, 1);
+    observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt', dispatchAttempt: 1 });
+    begin(ds, 'om_a', false, 2);
+    observeDelivery(ds, { ...native, type: 'steer_accepted', dispatchAttempt: 1 });
+    expect(state(ds)).toBe('pending');
+    ds.streamCardReplyTargetKey = 'thread:om_other';
+    expect(deliveryRows(ds)).toBeUndefined();
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.workerGeneration = ds.session.workerGeneration = 2;
+    expect(deliveryRows(ds)).toBeUndefined();
+    write(ds, 'stale', true);
+    expect(deliveryRows(ds)).toBeUndefined();
+  });
+
+  it('keeps the last five visible items, never exposes the prompt or group preview', () => {
+    const ds = session();
+    for (let n = 1; n <= 6; n++) begin(ds, 'om_' + n);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([2, 3, 4, 5, 6]);
+    expect(deliveryRows(ds)?.[0].preview).toBe('hello');
+    expect(JSON.stringify(deliveryRows(ds))).not.toContain('private prompt');
+    ds.chatType = 'group';
+    expect(JSON.stringify(deliveryRows(ds))).not.toContain('hello');
+    ds.lastScreenStatus = 'idle';
+    expect(deliveryRows(ds)).toBeUndefined();
+  });
+
+  it('leaves unrelated CLIs unchanged', () => {
+    const ds = session('claude-code');
+    begin(ds);
+    write(ds, 'w');
+    write(ds, 'w', true);
+    expect(deliveryRows(ds)).toBeUndefined();
+  });
+
+  it('a definite rejection cannot be revived by a late write or promotion', () => {
+    const ds = session();
+    begin(ds);
+    observeDelivery(ds, { type: 'failed', turnId: 'om_a' });
+    write(ds, 'late');
+    write(ds, 'late', true);
+    observeDelivery(ds, { type: 'promoted', turnId: 'om_a' });
+    expect(state(ds)).toBe('failed');
+  });
+
+  it('retires the previous turn history without discarding pending successors', () => {
+    const ds = session();
+    begin(ds);
+    begin(ds, 'om_b', true);
+    observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt' });
+    observeDelivery(ds, { ...native, type: 'steer_accepted' });
+    observeDelivery(ds, { type: 'promoted', turnId: 'om_b' });
+    observeDelivery(ds, { type: 'turn_progress', turnId: 'om_b', stage: 'model_output' });
+    expect(deliveryRows(ds)?.map(row => row.state)).toEqual(['startedSeparately']);
+    observeDelivery(ds, { type: 'promoted', turnId: 'om_unrelated' });
+    expect(deliveryRows(ds)).toBeUndefined();
+  });
+});
