@@ -51,7 +51,7 @@ import { republishResolvedAllowedUsersDescriptor, scheduleAllowedUsersResolveRet
 import { config } from '../config.js';
 import { resolvePairedBackendId } from '../core/remote-cli-ids.js';
 import { readAllowedUsersResolveCache, writeAllowedUsersResolveCache } from '../utils/allowed-users-cache.js';
-import { rmwBotEntry } from './config-store.js';
+import { currentBotConfigInvariantContext, rmwBotEntry } from './config-store.js';
 import { resolveReplyCardRecap } from './reply-card-recap-policy.js';
 import { resolveAllowedUsersWithMap } from '../im/lark/client.js';
 import { detectUnusableOwnerEntries } from '../setup/owner-identity.js';
@@ -69,7 +69,7 @@ import { parseCustomPassthroughInput, parseCanTalkDaemonCommandsInput } from '..
 import { parseStartupCommandsInput } from '../core/startup-commands.js';
 import { isReservedPerBotEnvKey, nextPerBotEnv, parsePerBotEnvText, sanitizePerBotEnv, sessionEnvLock } from '../core/per-bot-env.js';
 import { applyEnvOps, botEnvLayer, envLayerWithinBudget, isSessionEnvName, parseEnvOps, type EnvLayer, type EnvOp, type EnvOpsError } from '../core/session-env.js';
-import { sessionEnvLockContextForBot } from '../core/session-env-resolve.js';
+import { botOneShotEnv, sessionEnvLockContextForBot } from '../core/session-env-resolve.js';
 import { normalizeEnvPolicy } from '../core/env-policy.js';
 import { normalizeFeedbackPolicy } from './feedback-policy.js';
 import { normalizeFeedbackPresentation } from './feedback-presentation.js';
@@ -106,7 +106,6 @@ import {
 import { loadBotCodexReasoningCatalog } from './codex-bot-reasoning-catalog.js';
 import { isCodexServiceTier, isCodexServiceTierCliId } from './codex-service-tier.js';
 import { validateCodexServiceTier } from './codex-service-tier-catalog.js';
-import { botOneShotEnv } from '../core/session-env-resolve.js';
 import { checkCliAvailability } from '../setup/cli-availability.js';
 import {
   MAX_CARD_ACTION_ACK_TIMEOUT_MS,
@@ -116,7 +115,12 @@ import { MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS } from './settled-reply-card-pr
 import { normalizeClaudeAdvisorButtonModel, parseHiddenStreamingCardButtonsInput, parseStreamingCardCommandButtonsConfig } from '../im/lark/streaming-card-buttons.js';
 import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
 import { defaultReplyDeliveryFor, openCodeTranscriptEnvironmentForBot, supportsTranscriptReplyDeliveryForBot } from '../core/reply-delivery.js';
-import { supportsZeroPromptInjection } from '../core/prompt-injection.js';
+import {
+  doubaoTransportForEntry,
+  zeroPromptCandidateError,
+  type BotConfigInvariantContext,
+  type ZeroPromptCandidateEntry,
+} from './bot-config-invariants.js';
 import { normalizeBotActorOwnerBindings } from '../core/bot-actor-owner-binding.js';
 import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.js';
 
@@ -262,6 +266,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'disableCliBypass', configKey: 'disableCliBypass', kind: 'boolean', effect: 'next-session', clearable: false, hint: '不加 CLI 审批/sandbox 绕过参数 on|off' },
   { key: 'autoApprovePermissionRequests', configKey: 'autoApprovePermissionRequests', kind: 'boolean', effect: 'immediate', clearable: false, hint: '自动允许 Claude 终端权限确认 on|off（默认 off）：仅在 bypassPermissions 模式下生效，开启后跳过飞书确认卡直接放行；即时生效，无需重启' },
   { key: 'codexAppCleanInput', configKey: 'codexAppCleanInput', kind: 'boolean', effect: 'immediate', clearable: false, hint: '实验性：Codex App 用户气泡只保留真实输入，Botmux 元数据走隐藏上下文；默认 off，从下一次 turn 派发生效，不改已有历史' },
+  { key: 'codexAppProgress', configKey: 'codexAppProgress', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['compact', 'detailed'], enumDefault: 'compact', hint: 'Codex CLI、Codex App 和 TraeX 的飞书执行过程 compact|detailed，默认精简，调试可切换为详细。下次启动 worker 时生效，沿用原有工具和结果显示开关。' },
   { key: 'codexCapacityRecovery', configKey: 'codexCapacityRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 模型容量不足时自动续跑 on|off（默认 off）：仅明确 server_overloaded；每个任务最多注入两条续跑输入，可能留在原生上下文；非普通限流重试' },
   { key: 'codexTransientRecovery', configKey: 'codexTransientRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 网关/上游 5xx（如 503）或连接中断时自动续跑 on|off（默认 off）：15/30/60/120/240 秒后最多 5 次；每个任务最多注入五条续跑输入，可能留在原生上下文；鉴权、限流、额度错误不续跑' },
   { key: 'suppressDeliveredFinalFailureNotice', configKey: 'suppressDeliveredFinalFailureNotice', kind: 'boolean', effect: 'next-session', clearable: true, hint: '实验性：已送达 final 后不再补发失败通知 on|off（默认 off）：同一轮同一次尝试已带回执送达显式 final 后，结构化转写（Codex 等）收尾失败只记日志、不再发「模型连接失败」；信任该 final，不比对事后续写文本；执行状态仍为失败；下个 worker 启动生效' },
@@ -512,6 +517,27 @@ export function setDisplayNameRefresher(fn: (() => void) | null): void {
   displayNameRefresher = fn;
 }
 
+/** Judge the complete candidate, never the pre-write env layer. */
+function supportsZeroPromptCandidate(
+  entry: ZeroPromptCandidateEntry,
+  context: BotConfigInvariantContext = currentBotConfigInvariantContext(),
+): boolean {
+  return zeroPromptCandidateError(entry, {
+    ...context,
+    daemonBackendType: config.daemon.backendType,
+  }) === undefined;
+}
+
+/** Env-only writers must not start rejecting unrelated edits to legacy entries. */
+function doubaoTransportChanged(
+  before: ZeroPromptCandidateEntry,
+  next: ZeroPromptCandidateEntry,
+  context: BotConfigInvariantContext,
+): boolean {
+  if (before.cliId !== 'doubao' || next.cliId !== 'doubao') return false;
+  return doubaoTransportForEntry(before, context) !== doubaoTransportForEntry(next, context);
+}
+
 /**
  * Dashboard env save. Unlike {@link applyConfigField}, the merged map is
  * computed INSIDE the bots.json file lock from the on-disk `env`, so two
@@ -526,7 +552,9 @@ export async function applyPerBotEnvChange(
 ): Promise<{ ok: true; envKeys: string[] } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
-  const r = await rmwBotEntry<Record<string, string> | null | 'layer_too_large'>(larkAppId, (entry) => {
+  let committedEnv: Record<string, string> | undefined;
+  const previousEnv = bot.config.env;
+  const r = await rmwBotEntry<Record<string, string> | null | 'layer_too_large' | 'zero_prompt_unsupported'>(larkAppId, (entry) => {
     const prevLayer = botEnvLayer(entry);
     const prev = sanitizePerBotEnv(entry.env);
     const next = nextPerBotEnv({ prev, ...change });
@@ -535,17 +563,30 @@ export async function applyPerBotEnvChange(
     // the old deterministic tmux start-command failure, but shrinking stays
     // allowed so an already-oversized layer stays fixable.
     if (!envLayerWithinBudget(prevLayer, botEnvLayer({ env: next ?? undefined, envUnset: entry.envUnset }))) {
-      return { write: false, result: 'layer_too_large' };
+      return { write: false, result: 'layer_too_large' as const };
+    }
+    const candidate = { ...entry, env: next ?? undefined };
+    const context = currentBotConfigInvariantContext();
+    if (doubaoTransportChanged(entry, candidate, context) && !supportsZeroPromptCandidate(candidate, context)) {
+      return { write: false, result: 'zero_prompt_unsupported' as const };
     }
     if (next) entry.env = next;
     else delete entry.env;
+    committedEnv = next ?? undefined;
     return { write: true, result: next };
+  }, {
+    onCommitted: () => {
+      // Publish the actual committed generation to the CURRENT registry object,
+      // before releasing the file lock; a delayed older caller has no post-lock
+      // assignment left that could overwrite a newer transport.
+      getBot(larkAppId).config.env = committedEnv;
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
-  if (r.result === 'layer_too_large') return { ok: false, reason: 'layer_too_large' };
+  if (r.result === 'layer_too_large' || r.result === 'zero_prompt_unsupported') return { ok: false, reason: r.result };
   const spec = findConfigField('env')!;
-  const oldText = formatFieldValue(spec, bot.config.env, bot.config);
-  bot.config.env = r.result ?? undefined;
+  const oldText = formatFieldValue(spec, previousEnv, bot.config);
+  bot = getBot(larkAppId);
   logger.info(`[config:${larkAppId}] set env (${change.mode}): ${oldText} -> ${formatFieldValue(spec, bot.config.env, bot.config)}`);
   return { ok: true, envKeys: r.result ? Object.keys(r.result).sort() : [] };
 }
@@ -587,22 +628,35 @@ export async function applyBotSessionEnvOps(
   larkAppId: string,
   ops: readonly EnvOp[],
 ): Promise<{ ok: true; layer: EnvLayer } | { ok: false; reason: string }> {
-  let bot;
-  try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
-  const r = await rmwBotEntry<EnvLayer | 'layer_too_large'>(larkAppId, (entry) => {
+  try { getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
+  let committedLayer: EnvLayer | undefined;
+  const r = await rmwBotEntry<EnvLayer | 'layer_too_large' | 'zero_prompt_unsupported'>(larkAppId, (entry) => {
     const prev = botEnvLayer(entry);
     const next = applyEnvOps(prev, ops);
-    if (!envLayerWithinBudget(prev, next)) return { write: false, result: 'layer_too_large' };
+    if (!envLayerWithinBudget(prev, next)) return { write: false, result: 'layer_too_large' as const };
+    const candidate = { ...entry, env: next.set, envUnset: next.unset };
+    const context = currentBotConfigInvariantContext();
+    if (doubaoTransportChanged(entry, candidate, context) && !supportsZeroPromptCandidate(candidate, context)) {
+      return { write: false, result: 'zero_prompt_unsupported' as const };
+    }
     if (Object.keys(next.set).length) entry.env = next.set;
     else delete entry.env;
     if (next.unset.length) entry.envUnset = next.unset;
     else delete entry.envUnset;
+    committedLayer = next;
     return { write: true, result: next };
+  }, {
+    onCommitted: () => {
+      const current = getBot(larkAppId).config;
+      const committed = committedLayer!;
+      if (Object.keys(committed.set).length) current.env = committed.set;
+      else delete current.env;
+      if (committed.unset.length) current.envUnset = committed.unset;
+      else delete current.envUnset;
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
-  if (r.result === 'layer_too_large') return { ok: false, reason: 'layer_too_large' };
-  bot.config.env = Object.keys(r.result.set).length ? r.result.set : undefined;
-  bot.config.envUnset = r.result.unset.length ? r.result.unset : undefined;
+  if (r.result === 'layer_too_large' || r.result === 'zero_prompt_unsupported') return { ok: false, reason: r.result };
   // Names only — values may be credentials.
   logger.info(`[config:${larkAppId}] session env: ${ops.map(op => `${op.op} ${op.key}`).join(', ')}`);
   return { ok: true, layer: r.result };
@@ -870,16 +924,19 @@ async function applyConfigFieldInternal(
     // 后端按新会话 spawn 时的**生效值**判断：覆盖值，否则 daemon 默认后端，再按 CLI 配对
     // （与 resolvePairedSpawnBackendType 同一规则）——spawnCli 按它强制校验，这里放过的
     // 组合新会话会全部起不来，拦下的组合则是 spawn 本来能跑的。
-    const nextBackendOverride = spec.configKey === 'backendType' ? effective : entry.backendType;
-    if (zeroPrompt && !supportsZeroPromptInjection(nextCliId, {
-      backendType: resolvePairedBackendId(
-        nextCliId,
-        typeof nextBackendOverride === 'string' ? nextBackendOverride : undefined,
-        config.daemon.backendType,
-      ),
-      codexRpcInput: spec.configKey === 'codexRpcInput' ? effective === true : entry.codexRpcInput === true,
-      sandbox: spec.configKey === 'sandbox' ? effective as (boolean | 'off' | 'oncall' | 'scratch') : entry.sandbox,
-    })) {
+    const candidate = {
+      ...entry,
+      cliId: nextCliId,
+      promptInjection: zeroPrompt ? 'none' : entry.promptInjection,
+      backendType: spec.configKey === 'backendType' ? effective ?? undefined : entry.backendType,
+      sandbox: spec.configKey === 'sandbox'
+        ? effective as (boolean | 'off' | 'oncall' | 'scratch' | null) ?? undefined
+        : entry.sandbox,
+      codexRpcInput: spec.configKey === 'codexRpcInput' ? effective === true : entry.codexRpcInput,
+      env: spec.configKey === 'env' ? effective ?? undefined : entry.env,
+      envUnset: spec.configKey === 'envUnset' ? effective ?? undefined : entry.envUnset,
+    };
+    if (zeroPrompt && !supportsZeroPromptCandidate(candidate)) {
       return { write: false, result: 'zero_prompt_unsupported' };
     }
     const nextModel = spec.configKey === 'model'
@@ -1046,6 +1103,7 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'replyDelivery' && effective === 'transcript'
         && !supportsTranscriptReplyDeliveryForBot(nextCliId, {
           sandbox: entry.sandbox,
+          env: entry.env,
           ...openCodeTranscriptEnvironmentForBot(entry),
         })) {
       return { write: false, result: 'reply_delivery_unsupported' };
@@ -1166,6 +1224,11 @@ async function applyConfigFieldInternal(
     return { write: true, result: null };
   }, {
     onCommitted: () => {
+      if (spec.configKey === 'env' || spec.configKey === 'envUnset') {
+        const current = getBot(larkAppId).config;
+        if (spec.configKey === 'env') current.env = (effective ?? undefined) as Record<string, string> | undefined;
+        else current.envUnset = (effective ?? undefined) as string[] | undefined;
+      }
       if (cliSelection) {
         // Publish the complete committed selection to the CURRENT registry
         // object. A reload may have replaced the caller's captured bot, and a
@@ -1212,6 +1275,9 @@ async function applyConfigFieldInternal(
   } else if (cliSelection) {
     // Complete selection and dependent cleanup were published onCommitted to
     // the current registry object; never repeat them on a captured stale bot.
+  } else if (spec.configKey === 'env' || spec.configKey === 'envUnset') {
+    // Published to the current registry object in onCommitted, in commit order.
+    // A delayed older call must not assign its captured value after unlocking.
   } else if (effective === null && spec.configKey !== 'qoderPermissionMode') {
     // qoderPermissionMode memory is published in commit order via onCommitted.
     (bot.config as any)[spec.configKey] = undefined;

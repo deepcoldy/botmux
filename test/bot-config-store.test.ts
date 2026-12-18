@@ -2024,6 +2024,21 @@ describe('bot-config store', () => {
     expect(readConfig().cotEnabled).toBeUndefined();
   });
 
+  it('switches Codex App progress detail without changing existing tool visibility preferences', async () => {
+    const { registry, store } = await loaded({ thinkingCardToolResult: false, replyCardShowTools: false });
+    const spec = store.findConfigField('codexAppProgress')!;
+    expect(store.coerceConfigValue(spec, 'verbose').ok).toBe(false);
+    expect(store.coerceConfigValue(spec, 'compact')).toMatchObject({ ok: true, value: 'compact' });
+    expect(await store.applyConfigField('app_default', spec, 'detailed')).toMatchObject({ ok: true, oldText: 'compact' });
+    expect(readConfig()).toMatchObject({ codexAppProgress: 'detailed', thinkingCardToolResult: false, replyCardShowTools: false });
+    expect(registry.getBot('app_default').config.codexAppProgress).toBe('detailed');
+    expect(registry.loadBotConfigs()[0].codexAppProgress).toBe('detailed');
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true, newText: 'compact' });
+    expect(readConfig().codexAppProgress).toBeUndefined();
+    writeConfig({ codexAppProgress: 'invalid' });
+    expect(registry.loadBotConfigs()[0].codexAppProgress).toBeUndefined();
+  });
+
   it('defaultOn boolean (replyCardShowTools): inverted persistence — only explicit false is written', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('replyCardShowTools')!;
@@ -2756,6 +2771,24 @@ describe('bot-config store', () => {
     // oncall keeps zero injection working
     expect((await sandboxStore.updateBotSandboxMode('app_default', 'oncall')).ok).toBe(true);
     expect(readConfig()).toMatchObject({ promptInjection: 'none', sandbox: 'oncall' });
+  });
+
+  it('accepts scratch for a zero-injection Doubao Bot using global ACP', async () => {
+    const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({
+      sessionEnv: { set: { DOUBAO_BOTMUX_TRANSPORT: 'acp' } },
+    }));
+    try {
+      const { registry } = await loaded({ cliId: 'doubao', promptInjection: 'none' });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      expect(await sandboxStore.updateBotSandboxMode('app_default', 'scratch')).toMatchObject({ ok: true, sandbox: 'scratch' });
+      expect(readConfig().sandbox).toBe('scratch');
+      expect(registry.getBot('app_default').config.sandbox).toBe('scratch');
+    } finally {
+      if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
+    }
   });
 
   it('repair exit: a stored zero-injection cursor+scratch entry can leave scratch', async () => {

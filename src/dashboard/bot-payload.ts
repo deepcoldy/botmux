@@ -93,6 +93,8 @@ export interface DashboardBotDescriptor {
   /** Saved zero-injection mode from bots.json; offline recovery rows rely on it
    *  because the daemon oncall payload (`j`) is unavailable. */
   promptInjection?: 'none' | 'default';
+  /** Resolved opt-in transport for the configured Doubao CLI. */
+  doubaoTransport?: 'terminal' | 'acp';
   /** Saved Compiled Wiki L1 index configuration from bots.json (private admin
    *  Bot Defaults payload only — never emitted on summary/status projections). */
   compiledWiki?: CompiledWikiConfig;
@@ -221,6 +223,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
     localLauncherConfigSupported: j?.localLauncherConfigSupported === true,
     antigravityTransport: j?.antigravityTransport === 'acp' ? 'acp' : 'terminal',
+    doubaoTransport: j?.doubaoTransport === 'acp' || (!j && bot.doubaoTransport === 'acp') ? 'acp' : 'terminal',
     ...(bot.cliLaunchMode ? { cliLaunchMode: bot.cliLaunchMode } : {}),
     ...(bot.model ? { model: bot.model } : {}),
     ...(bot.traexAutoModel ? { traexAutoModel: bot.traexAutoModel } : {}),

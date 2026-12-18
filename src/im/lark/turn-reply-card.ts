@@ -48,11 +48,14 @@ export function publicReplyCardTools(entries: readonly CotEntry[], showResults: 
       tools.set(entry.id, {
         id: entry.id, name: entry.name,
         subject: entry.subject || subjectFromArgsString(entry.args),
+        ...(entry.compact ? { compactStatus: 'pending' } : {}),
       });
     } else if (entry.kind === 'tool_result') {
       const tool = tools.get(entry.id);
       if (tool) {
         tool.completed = true;
+        if (tool.compactStatus) tool.compactStatus = entry.compactStatus ?? 'done';
+        else if (entry.failed) tool.failed = true;
         if (showResults) tool.result = entry.result;
       }
     }
@@ -127,8 +130,16 @@ function toolIcon(name: string): string {
   return '🔧';
 }
 
-function toolLine(tool: ReplyCardTool, subjectLimit = Infinity): string {
-  return `${toolIcon(tool.name)} **${bounded(publicText(tool.name), 120)}**${tool.completed ? ' ✓' : ''}`
+function toolLine(tool: ReplyCardTool, subjectLimit = Infinity, locale?: 'zh' | 'en'): string {
+  if (tool.compactStatus) {
+    const label = tool.name === 'apply_patch' ? t('cot.tool.write', {}, locale) : tool.name;
+    const title = tool.name === 'shell' && tool.subject ? tool.subject : label;
+    const subject = tool.name !== 'shell' && tool.subject ? (tool.name === 'apply_patch' ? ' · ' : ' ') + publicText(tool.subject) : '';
+    const status = tool.compactStatus === 'failed' ? ' ✗' : tool.compactStatus === 'succeeded' ? ' ✓'
+      : tool.compactStatus === 'unknown' ? ' · ' + t('cot.compact.unknown', {}, locale) : '';
+    return `${toolIcon(tool.name)} **${publicText(title)}**${status}${subject}`;
+  }
+  return `${toolIcon(tool.name)} **${bounded(publicText(tool.name), 120)}**${tool.failed ? ' ✗' : tool.completed ? ' ✓' : ''}`
     + (tool.subject ? ` · ${publicText(bounded(tool.subject, subjectLimit))}` : '');
 }
 
@@ -383,7 +394,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     }
     if (!terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_tools', content: stripCardMarkdownImages(record.tools.slice(-2).map(tool =>
-        toolLine(tool, 300),
+        toolLine(tool, 300, presentation.locale),
       ).join('\n')) });
     }
   }
@@ -404,8 +415,14 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       process.push({ kind: 'text', content: `💭 ${narrationText(item.text)}` });
     } else if (presentation.showProcess && presentation.showTools !== false && item.kind === 'tool') {
       const tool = record.tools.find(tool => tool.id === item.id);
-      if (tool) process.push({ kind: 'tool', label: toolLine({ ...tool, subject: '' }), content: toolLine(tool)
-        + (presentation.showToolResults && tool.result ? `\n${publicText(tool.result)}` : '') });
+      if (tool) {
+        const line = toolLine(tool, Infinity, presentation.locale);
+        const result = presentation.showToolResults && tool.result ? publicText(tool.result) : '';
+        process.push({
+          kind: 'tool', label: tool.compactStatus ? line : toolLine({ ...tool, subject: '' }),
+          content: line + (tool.compactStatus ? result.replace(/^[✓✗]/, '') : result ? '\n' + result : ''),
+        });
+      }
     }
   }
   // settledReplyCardProcess=strip/recall 处理过的卡：到点后整块「执行过程」去掉，之后重绘也保持去掉。
@@ -427,9 +444,13 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       elements: [{ tag: 'markdown', content: '' }],
     };
     setProcessPreview = preview => {
+      const compact = record.tools.some(tool => tool.compactStatus);
+      const unit = compact ? '条工具记录' : '次工具调用';
+      const noun = compact ? 'entry' : 'call';
+      const tools = `${toolCount} tool ${toolCount === 1 ? noun : compact ? 'entries' : 'calls'}`;
       const toolCountLabel = preview.shownTools < toolCount
-        ? (en ? `${preview.shownTools} of ${toolCount} tool ${toolCount === 1 ? 'call' : 'calls'} shown` : `已展示 ${preview.shownTools} / ${toolCount} 次工具调用`)
-        : (en ? `${toolCount} tool ${toolCount === 1 ? 'call' : 'calls'}` : `${toolCount} 次工具调用`);
+        ? (en ? `${preview.shownTools} of ${tools} shown` : `已展示 ${preview.shownTools} / ${toolCount} ${unit}`)
+        : (en ? tools : `${toolCount} ${unit}`);
       panel.header.title.content = toolCount
         ? (en ? `📋 Activity (${toolCountLabel})` : `📋 执行过程（${toolCountLabel}）`)
         : presentation.showProcess ? (en ? '📋 Activity' : '📋 执行过程') : (en ? '📋 Turn record' : '📋 本轮记录');

@@ -307,6 +307,26 @@ describe('Agents sync & Bot Defaults config-invariant i18n coverage (#4652)', ()
     expect(summary.text).not.toContain(code);
   });
 
+  it('syncs Doubao scratch zero injection only to an ACP target bot', async () => {
+    const agent: AgentSectionsConfig = {
+      sandbox: { mode: 'scratch' }, promptInjection: { mode: 'none' },
+    };
+    const doubao: AgentBotSnapshot = {
+      ...BASE_BOT, cliId: 'doubao', agentSelectionKey: 'doubao', doubaoTransport: 'acp',
+    };
+    const send = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const accepted = await syncAgentToBot(agent, doubao, send as any);
+    expect(accepted.failures).toEqual([]);
+    expect(accepted.pushed).toEqual(['sandbox', 'promptInjection']);
+    expect(send).toHaveBeenCalledTimes(2);
+
+    const terminalSend = vi.fn();
+    const rejected = await syncAgentToBot(agent, { ...doubao, doubaoTransport: 'terminal' }, terminalSend as any);
+    expect(rejected.pushed).toEqual([]);
+    expect(rejected.failures).toEqual([{ section: 'promptInjection', error: 'zero_prompt_unsupported' }]);
+    expect(terminalSend).not.toHaveBeenCalled();
+  });
+
   it.each(['zh', 'en'] as const)('uses location-neutral Bot-settings guidance for network policy errors on Agents page (%s)', (locale) => {
     const tr = createDashboardTranslator(locale);
     for (const key of ['agents.syncNetworkPolicyBlocksChange', 'agents.syncNetworkPolicyStoredInvalid'] as const) {

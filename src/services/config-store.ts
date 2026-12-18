@@ -14,7 +14,10 @@ import { assertChangedBotsCodexProfile } from './codex-profiles.js';
 import {
   assertChangedBotConfigInvariants,
   botConfigInvariantError,
+  type BotConfigInvariantContext,
 } from './bot-config-invariants.js';
+import { globalEnvLayer } from '../core/session-env.js';
+import { readRawGlobalSessionEnv } from '../global-config.js';
 import {
   assertDurableConfigMutationAllowed,
   runDurableConfigMutation,
@@ -40,6 +43,11 @@ export function assertNextBotsGenerationContent(previous: any[], next: any[]): v
   assertChangedBotsCodexProfile(previous, next);
 }
 
+/** Read the global layer once so every changed-entry invariant sees one context. */
+export function currentBotConfigInvariantContext(): BotConfigInvariantContext {
+  return { globalSessionEnv: globalEnvLayer(readRawGlobalSessionEnv()) };
+}
+
 export async function writeRawConfigAtomic(
   path: string,
   raw: any[],
@@ -50,7 +58,7 @@ export async function writeRawConfigAtomic(
   let previous: any[] = [];
   try { previous = await readRawConfig(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   assertCodexInstanceConfigWrite(previous, raw);
-  assertChangedBotConfigInvariants(previous, raw);
+  assertChangedBotConfigInvariants(previous, raw, currentBotConfigInvariantContext());
   // Validate the complete next generation, not the currently loaded registry.
   // Callers invoke this while holding the cross-process lock.
   assertQuotaFallbackGraphAcyclic(raw);
@@ -169,14 +177,14 @@ export async function rmwBotEntry<T>(
       if (out && typeof out === 'object' && 'write' in (out as any)) {
         const wrap = out as { write: boolean; result: T };
         if (wrap.write) {
-          const invariantError = botConfigInvariantError(entry);
+          const invariantError = botConfigInvariantError(entry, currentBotConfigInvariantContext());
           if (invariantError) return { ok: false as const, reason: invariantError };
           const w = await persist();
           if (!w.ok) return { ok: false as const, reason: w.reason };
         }
         return { ok: true as const, result: wrap.result };
       }
-      const invariantError = botConfigInvariantError(entry);
+      const invariantError = botConfigInvariantError(entry, currentBotConfigInvariantContext());
       if (invariantError) return { ok: false as const, reason: invariantError };
       const w = await persist();
       if (!w.ok) return { ok: false as const, reason: w.reason };
