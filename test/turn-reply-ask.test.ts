@@ -26,7 +26,7 @@ vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '' } } }));
 vi.mock('../src/im/lark/ask-grant-request.js', () => ({ requestGrantForAskClicker: vi.fn(async () => 'unavailable') }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: { larkAppId: 'app', cliId: 'claude-code' } }), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: () => ({ config: { larkAppId: 'app', cliId: 'claude-code' } }), normalizeUsageDisplay: () => 'off' }));
 vi.mock('../src/im/lark/client.js', () => ({ replyMessage: vi.fn(), sendMessage: vi.fn(), sendUserMessage: vi.fn(), updateMessage: vi.fn(), uploadFile: vi.fn(async () => 'file_key_overflow'), MessageWithdrawnError: class extends Error {} }));
 vi.mock('../src/services/group-context-runtime.js', () => ({ observePublishedGroupMessage: vi.fn() }));
 
@@ -398,10 +398,15 @@ describe('Ask inside the running reply card', () => {
       session: { sessionId: 'sid', rootMessageId: 'om_root' } } as DaemonSession;
     const origin = { originTurnId: 'om_turn' };
     expect(replyCardAskTarget(ds, input, origin)).toEqual(input.replyCardTarget);
+    expect(replyCardAskTarget(ds, { ...input, questions: [{ ...input.questions[0]!, diff: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b' }] }, origin)).toBeUndefined();
     expect(replyCardAskTarget(ds, input, { originTurnId: 'om_other' })).toBeUndefined();
     expect(replyCardAskTarget(ds, { ...input, chatId: 'oc_other' }, origin)).toBeUndefined();
     expect(replyCardAskTarget(ds, input, { ...origin, originDispatchAttempt: 2 })).toBeUndefined();
     expect(replyCardAskTarget(ds, { ...input, mentionedOpenId: 'ou_human' }, origin)).toBeUndefined();
+    // A caller-chosen card shell exists only on the standalone card.
+    for (const shell of [{ title: '待确认' }, { template: 'orange' as const }, { bodyMarkdown: '正文' }, { layout: 'row' as const }, { timeoutDefaultKey: 'yes' }]) {
+      expect(replyCardAskTarget(ds, { ...input, ...shell }, origin)).toBeUndefined();
+    }
     expect(replyCardAskTarget(ds, { ...input, questions: [{ ...input.questions[0], prompt: '文'.repeat(2000) }] }, origin)).toBeUndefined();
     expect(replyCardAskTarget(ds, { ...input, questions: [{ prompt: 'Details', options: [], multiSelect: false, input: { type: 'text' } }] }, origin)).toBeUndefined();
     const group = { ...ds, scope: 'chat' as const };

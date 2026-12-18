@@ -241,7 +241,10 @@ function contextPointFromTokenCount(turnIndex: number, payload: any, model: stri
 }
 
 export function parseCodexInsight(path: string, opts: InsightReaderOptions = {}): InsightParseResult {
-  const read = readCompleteJsonlObjects(path, opts.maxTranscriptBytes);
+  const read = readCompleteJsonlObjects(path, {
+    maxBytes: opts.maxTranscriptBytes,
+    writableTreeRoot: opts.writableTreeRoot,
+  });
   const spans: RawInsightSpan[] = [];
   const byCall = new Map<string, RawInsightSpan>();
   let firstEventMs: number | undefined;
@@ -284,7 +287,7 @@ export function parseCodexInsight(path: string, opts: InsightReaderOptions = {})
     }
     currentTurn++;
     turnActivityMs[currentTurn] = ms;
-    const preview = safePromptPreview(raw, opts.promptMax);
+    const preview = safePromptPreview(raw, opts);
     if (preview) turnPrompts[currentTurn] = preview;
     pendingPromptMirror = { text, ms, dialect, turnId: id };
   };

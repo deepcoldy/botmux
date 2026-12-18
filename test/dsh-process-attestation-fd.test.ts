@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDshProcessAttestationFd } from '../src/services/dsh-process-attestation.js';
 
-vi.mock('node:fs', async original => {
-  const actual = await original<typeof import('node:fs')>();
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   return { ...actual, closeSync: vi.fn(actual.closeSync), unlinkSync: vi.fn(actual.unlinkSync) };
 });
 const roots: string[] = [];

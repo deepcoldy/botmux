@@ -183,6 +183,10 @@ export interface DaemonSession {
     /** A held start-up input on its way to the worker; its owner clears it. */
     holding?: true;
   };
+  /** Daemon→worker queue ownership transfer awaiting a correlated worker
+   *  queue report. Until the id matches, cached reports are stale and observe
+   *  must remain unknown. In-memory only; never exposed on observe payloads. */
+  queueHandoff?: { id: string; worker: ChildProcess };
   /** In-turn controls the live Remote Runner provider negotiated, as reported
    * by that worker's `active_turn_controls`. Bound to the worker object so a
    * respawned worker never inherits the previous generation's answer. */
@@ -322,6 +326,14 @@ export interface DaemonSession {
    *  across parked prompt_ready recovery; only an untouched receipt may restore
    *  the previous state. A worker exit/refork makes this generation stale. */
   inPlaceRestartTurnTerminalPending?: { workerGeneration: number | undefined; attemptId: string };
+  /** Last confirmed TraeX home of the running CLI generation (memory-only,
+   *  never persisted). Updated only on confirmed spawn (`ready`) or correlated
+   *  `restart_result: succeeded`, never optimistically on restart IPC send. */
+  confirmedTraeHome?: string;
+  /** True when this live worker reattached to a pre-existing persistent CLI
+   *  without a prior confirmed home or worker attestation, so optimistic
+   *  `initConfig` env must not be projected as the surviving CLI's TRAE_HOME. */
+  persistentReattachUnconfirmedTraeHome?: boolean;
   /**
    * Unprovable launcher-env keys this worker generation was ever HANDED, kept as
    * a monotonically growing set for the life of the generation.
@@ -381,6 +393,14 @@ export interface DaemonSession {
   codexCapacityOverride?: { model: string; previousSpawnModelOverride?: string };
   /** Formerly pinned workers must also clear their effort launch snapshot. */
   modelPinCleared?: boolean;
+  /** In-memory only. Set when a respawn patch explicitly cleared the worker's
+   *  Antigravity effort because the final model was a `-thinking` id that rejects
+   *  --effort. The next patch for a model that supports effort again must
+   *  re-assert the durable row value once instead of returning the usual empty
+   *  patch (which would retain the cleared worker snapshot). Cleared on that
+   *  re-assertion. Antigravity has no terminal effort writeback, so the row is
+   *  the canonical value. */
+  antigravityEffortClearedForRespawn?: boolean;
   /** True while this session's worker sits in the crash-loop park state: its CLI
    *  is dead, a diagnostic shell is parked, and the NEXT message makes the worker
    *  respawn the CLI itself from its own `lastInitConfig` snapshot — a launch with
@@ -455,6 +475,9 @@ export interface DaemonSession {
   };
   worktreeCreating?: boolean;    // a worktree-open is in flight — dedups repeated card clicks / `/repo wt`
   pendingPrompt?: string;        // original user message to send after repo is selected
+  /** First admission time of the pending opening/coalesced follow-up batch.
+   *  In-memory only; restored legacy buffers without a stamp report null oldest. */
+  pendingPromptEnqueuedAt?: number;
   /** Exact structured scheduled input (content + trustedCaller/linkRefs) built
    *  for a fresh scheduled fire. A refused durable admission keeps it here so
    *  the same run/turn retry re-sends the ORIGINAL payload instead of only its
@@ -489,6 +512,8 @@ export interface DaemonSession {
    *  botmux-wrapped `<user_message>`. In-memory only to avoid replaying after
    *  daemon restart. */
   pendingRawInput?: string;
+  /** Admission time of the daemon-owned raw input, retained until prompt_ready. */
+  pendingRawInputEnqueuedAt?: number;
   /** Exact accepted turn for pendingRawInput. Kept until prompt_ready delivers
    *  the literal command. Raw cold-start workers deliberately spawn without
    *  human turn authority; the worker rotates this turn immediately before
@@ -501,10 +526,14 @@ export interface DaemonSession {
    *  the next turn instead of being dropped. In-memory only, like
    *  pendingRawInput. */
   pendingFollowUpInput?: {
+    displayText?: string;
     userPrompt: string;
     cliInput: string;
+    /** Earliest admission time of the opening/follow-up batch folded here. */
+    enqueuedAt?: number;
     turnId?: string;
     codexAppInput?: CodexAppTurnInput;
+    localImages?: string[];
     /** The clean-input feature gate was evaluated when this follow-up was
      * staged; prompt_ready must not re-read a later config value. */
     codexAppInputGateFrozen?: true;
@@ -540,6 +569,14 @@ export interface DaemonSession {
    *  not the current-turn sender. Absent for ownerless/foreign-bot sessions. */
   ownerOpenId?: string;          // receives owner-only links and controls write-enabled access
   streamCardId?: string;         // message_id of the streaming card in group (PATCHed with live output)
+  replyEffortTarget?: {
+    messageId: string;
+    nonce: string;
+    workerGeneration?: number;
+    nativeId?: string;
+    /** First-attempt delivery order; retries inherit it via the message object. */
+    sequence?: number;
+  };
   streamCardNonce?: string;       // unique nonce for the current streaming card — embedded in button values to distinguish old vs current card
   /** Whether the streaming card's terminal-key grid is expanded. Daemon-owned
    *  and carried through every card PATCH so streaming refreshes keep it open. */
@@ -671,7 +708,7 @@ export interface DaemonSession {
   lastThinkingUpdate?: { entries: CotEntry[]; turnId: string; dispatchAttempt?: number; workerGeneration?: number };
   /** Ephemeral native gateway projection; never promotes an old worker/turn snapshot. */
   lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
-  /** Bounded per-turn admission times for optional reply timing; not restored or guessed. */
+  /** Bounded per-turn admission times for reply timing and Codex task progress. */
   turnReceivedAtMs?: Map<string, number>;
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
@@ -684,6 +721,8 @@ export interface DaemonSession {
     completedByTerminal?: boolean;
     stage?: 'model_output' | 'tool_started' | 'tool_returned';
     lastProgressAtMs?: number;
+    /** Display only, scoped to the live worker and exact attempt. */
+    commentary?: { chatId: string; anchor: string; notes: string[] };
     /** Ephemeral Dashboard publication throttle, scoped to this exact turn. */
     lastDashboardPublishedAtMs?: number;
   }>;
@@ -778,6 +817,13 @@ export interface DaemonSession {
   backgroundTaskCount?: number;
   /** 主回合已结束且无新托管回合或终端直连/自唤醒续跑，仅剩后台任务维持忙碌态（内存态，随 SSE 补丁同步）。 */
   backgroundOnly?: boolean;
+  /** In-memory timestamp (ms) of the latest meaningful execution activity
+   *  (screen content/status change, tool/input/reply/terminal event). Used by
+   *  the level-triggered capacity reconciler without adding SQLite writes. */
+  lastExecutionActivityAt?: number;
+  /** Short digest/length signature of the last observed screen content to tell
+   *  real viewport progress apart from unchanged heartbeat frames. */
+  lastScreenContentSignature?: string;
   /** A completed turn whose CoT message is left open while background tasks
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
@@ -938,6 +984,9 @@ export interface DaemonSession {
    *  the live card. Left undefined for sessions driven only by HTTP/async
    *  triggers, where an unknown-lineage turn stays trusted. In-memory only. */
   currentTurnId?: string;
+  /** Display only. The opening @ may be a reply inside an existing thread.
+   * Unlike pendingTurnId this survives dequeue, without changing reply routing. */
+  openingDisplayTurnId?: string;
   /** Exact user-typed terminal turn reported by this worker generation. Unlike
    *  currentTurnId, local-* turns advance this identity; permission cards use
    *  it to prevent a previous terminal turn's approval reaching the next one. */
@@ -1057,6 +1106,16 @@ export interface DaemonSession {
    *  generation publishes a fresh live `activeModel`, so statusline model
    *  checks compare against the new launch model instead of a pre-restart `activeModel`. */
   statuslineActiveModelStale?: boolean;
+  /** Worker generation + CLI spawn generation of the latest NON-seeded live
+   *  model proof. A late attestation for the same spawn must not re-raise the
+   *  stale fence after that proof already cleared it (attestation/proof
+   *  reordering on delayed native-relay / zellij PID discovery). */
+  modelLiveProofWorkerGeneration?: number;
+  modelLiveProofSpawnGeneration?: number;
+  /** Native Claude session id of the latest non-seeded live model proof. A
+   *  proof for one native episode must not exempt a late attestation after a
+   *  /clear or /resume moved the session to another id. */
+  modelLiveProofClaudeSessionId?: string;
   /** State captured before a speculative launch generation is assigned. A real
    * fresh-spawn attestation discards it; a folded restart or warm reattach
    * restores the last attested generation and time/model fences instead of
@@ -1069,6 +1128,12 @@ export interface DaemonSession {
   };
   /** Latest reasoning effort reported by the live executor. */
   activeReasoningEffort?: string;
+  /** Antigravity non-seeded runtime observations, including same-value edges.
+   * Used to fence an in-place restart's older active-effort snapshot. */
+  activeRuntimeObservationRevision?: number;
+  /** Whether the current Antigravity effort came from a historical seed.
+   * A same-value live event clears this marker even when nothing else changes. */
+  activeReasoningEffortFromSeed?: boolean;
   /** Latest runtime permission/execution mode reported by the live executor (e.g. Qoder ACP `currentModeId`). */
   activeRuntimeMode?: string;
   /** Latest live usage observation pushed by Qoder ACP `usage_update` notifications. */
@@ -1077,6 +1142,8 @@ export interface DaemonSession {
   qoderAvailableCommands?: import('../services/qoder-live-notifications.js').QoderAvailableCommandSummary[];
   /** Native current selection, separate from the last executed turn_context. */
   nativeReasoningObservation?: import('../services/native-reasoning-observation.js').NativeReasoningObservation & { workerGeneration: number };
+  /** Accepted thread settings can differ from the currently executing step. */
+  codexAppEffortConfirmed?: { effort: string; workerGeneration?: number; nativeId?: string; model?: string };
   /** A confirmed native-menu preference awaiting its first new turn. */
   codexCliEffortConfirmed?: { effort: string; workerGeneration?: number };
   /** Undefined means no observation; null means native/default context. */
@@ -1345,8 +1412,8 @@ export interface DaemonSession {
     resolve: (text: string) => void;
     reject?: (err: Error) => void;
     createdAt?: number;
-    /** Duty turns arm their response budget when the worker actually starts
-     *  them, not while they sit behind another turn in the queue. */
+    /** Mark a duty turn active when its worker starts. Only synchronous callers
+     *  with a deadline also start a response timer. */
     start?: () => void;
     started?: boolean;
     /** The synchronous caller timed out, but the exact duty turn is still live;

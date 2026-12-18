@@ -1,10 +1,11 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   exchangeHostedEnrollmentCode,
+  HostedEnrollmentError,
   HostedEnrollmentService,
   requestHostedMachineClaim,
   type HostedBotEnrollmentRequest,
@@ -12,12 +13,18 @@ import {
 import type { PlatformBinding } from '../src/platform/binding.js';
 
 const PLATFORM_URL = 'https://platform.example.com';
+const PREVIOUS_PLATFORM_URL = 'https://previous-platform.example.com';
 const APP_ID = 'cli_enrollment';
 const binding: PlatformBinding = {
   platformUrl: PLATFORM_URL,
   machineId: 'machine_enrollment',
   machineToken: 'machine-token-canary',
   name: 'test-machine',
+};
+const previousBinding: PlatformBinding = {
+  platformUrl: PREVIOUS_PLATFORM_URL,
+  machineId: 'machine_previous',
+  machineToken: 'previous-machine-token-canary',
 };
 
 function request(patch: Partial<HostedBotEnrollmentRequest> = {}): HostedBotEnrollmentRequest {
@@ -52,24 +59,68 @@ describe('hosted enrollment service', () => {
 
   function service(overrides: {
     exchange?: (request: HostedBotEnrollmentRequest) => Promise<{ hbt: string }>;
+    unbindPost?: ReturnType<typeof vi.fn>;
+    readBinding?: (platformUrl: string) => PlatformBinding | null;
+    log?: ReturnType<typeof vi.fn>;
     isRunning?: boolean;
     stopBot?: ReturnType<typeof vi.fn>;
     startBot?: ReturnType<typeof vi.fn>;
   } = {}) {
     const stopBot = overrides.stopBot ?? vi.fn(async () => ({ ok: true }));
     const startBot = overrides.startBot ?? vi.fn(async () => ({ ok: true }));
+    const unbindPost = overrides.unbindPost ?? vi.fn(async () => ({ status: 204, json: {} }));
     const instance = new HostedEnrollmentService({
       botsJsonPath,
-      readBinding: url => url === PLATFORM_URL ? binding : null,
+      readBinding: overrides.readBinding ?? (url => url === PLATFORM_URL
+        ? binding
+        : url === PREVIOUS_PLATFORM_URL ? previousBinding : null),
       exchange: async (_binding, enrollmentRequest) => overrides.exchange
         ? overrides.exchange(enrollmentRequest)
         : { hbt: 'hbt-runtime-canary' },
+      unbindPost,
+      log: overrides.log,
       runConfigMutation: async mutation => mutation(),
       isRunning: () => overrides.isRunning ?? true,
       stopBot,
       startBot,
     });
-    return { instance, stopBot, startBot };
+    return { instance, stopBot, startBot, unbindPost };
+  }
+
+  function writeExistingHosted(options: {
+    platformUrl?: string;
+    hostedBotId?: string;
+    generation?: number;
+    incarnation?: number;
+    omitTransportHostedBotId?: boolean;
+    omitCredentialHostedBotId?: boolean;
+  } = {}) {
+    const hostedBotId = options.hostedBotId ?? 'hb_previous';
+    const generation = options.generation ?? 1;
+    const incarnation = options.incarnation ?? 1;
+    mkdirSync(join(root, 'hosted-creds'), { mode: 0o700 });
+    writeFileSync(botsJsonPath, `${JSON.stringify([{
+      larkAppId: APP_ID,
+      cliId: 'claude-code',
+      workingDir: '~',
+      allowedUsers: ['owner@example.com'],
+      larkTransport: {
+        mode: 'hosted',
+        platformUrl: options.platformUrl ?? PREVIOUS_PLATFORM_URL,
+        ...(options.omitTransportHostedBotId ? {} : { hostedBotId }),
+        credentialRef,
+      },
+    }])}\n`, { mode: 0o600 });
+    writeFileSync(credentialRef, `${JSON.stringify({
+      hbt: 'hbt-previous-canary',
+      ...(options.omitCredentialHostedBotId ? {} : { hostedBotId }),
+      generation,
+      incarnation,
+    })}\n`, { mode: 0o600 });
+    return {
+      bots: readFileSync(botsJsonPath, 'utf8'),
+      credential: readFileSync(credentialRef, 'utf8'),
+    };
   }
 
   it('atomically writes only runtime credentials and preserves existing owner/CLI/model settings', async () => {
@@ -214,6 +265,420 @@ describe('hosted enrollment service', () => {
     expect(startBot).toHaveBeenCalledTimes(2);
   });
 
+  it('rejects a cross-platform override by default before exchange or any local write', async () => {
+    const previous = writeExistingHosted();
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance, stopBot, startBot, unbindPost } = service({ exchange });
+
+    await expect(instance.apply(request())).rejects.toMatchObject({
+      code: 'hosted_on_other_platform',
+      statusCode: 409,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(exchange).not.toHaveBeenCalled();
+    expect(unbindPost).not.toHaveBeenCalled();
+    expect(stopBot).not.toHaveBeenCalled();
+    expect(startBot).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(previous.credential);
+  });
+
+  it.each([
+    {
+      name: 'default request',
+      override: {},
+      code: 'hosted_on_other_platform',
+    },
+    {
+      name: 'request with a stale override allowance',
+      override: { allowCrossPlatformOverride: true },
+      code: 'enrollment_conflict',
+    },
+  ])('rechecks hosted ownership inside the config lock for a $name', async testCase => {
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: ['owner@example.com'],
+    }]), { mode: 0o600 });
+    let markExchangeEntered!: () => void;
+    const exchangeEntered = new Promise<void>(resolve => { markExchangeEntered = resolve; });
+    let releaseExchange!: () => void;
+    const exchangeGate = new Promise<void>(resolve => { releaseExchange = resolve; });
+    const exchangeB = vi.fn(async () => {
+      markExchangeEntered();
+      await exchangeGate;
+      return { hbt: 'hbt-platform-b' };
+    });
+    const first = service({ exchange: exchangeB, isRunning: false });
+
+    const applyingB = first.instance.apply(request(testCase.override));
+    await exchangeEntered;
+    // A non-cooperating writer does not take the new per-app operation lock;
+    // the durable config callback must still reject its hosted ownership drift.
+    mkdirSync(join(root, 'hosted-creds'), { recursive: true, mode: 0o700 });
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: ['owner@example.com'],
+      larkTransport: {
+        mode: 'hosted', platformUrl: PREVIOUS_PLATFORM_URL, hostedBotId: 'hb_platform_a', credentialRef,
+      },
+    }]), { mode: 0o600 });
+    writeFileSync(credentialRef, JSON.stringify({
+      hbt: 'hbt-platform-a', hostedBotId: 'hb_platform_a', generation: 7, incarnation: 3,
+    }), { mode: 0o600 });
+    const committedByA = readFileSync(botsJsonPath, 'utf8');
+    const credentialA = readFileSync(credentialRef, 'utf8');
+    releaseExchange();
+
+    await expect(applyingB).rejects.toMatchObject({
+      code: testCase.code,
+      statusCode: 409,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(first.unbindPost).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(committedByA);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(credentialA);
+    expect(JSON.parse(committedByA)[0].larkTransport).toMatchObject({
+      platformUrl: PREVIOUS_PLATFORM_URL, hostedBotId: 'hb_platform_a',
+    });
+  });
+
+  it('reports an incomplete handoff after exchange failure and retries with the same operationId', async () => {
+    const previous = writeExistingHosted();
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-after-exchange-retry' }));
+    exchange.mockRejectedValueOnce(new HostedEnrollmentError(
+      'invalid_enrollment_code', 'controlled exchange failure', 400,
+    ));
+    const { instance, unbindPost, stopBot, startBot } = service({ exchange, isRunning: false });
+
+    await expect(instance.apply(request({ allowCrossPlatformOverride: true }))).rejects.toMatchObject({
+      code: 'cross_platform_handoff_incomplete',
+      statusCode: 409,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(previous.credential);
+    expect(stopBot).not.toHaveBeenCalled();
+    expect(startBot).not.toHaveBeenCalled();
+
+    await expect(instance.apply(request({ allowCrossPlatformOverride: true }))).resolves.toMatchObject({
+      ok: true, transportMode: 'hosted',
+    });
+    expect(exchange).toHaveBeenCalledTimes(2);
+    expect(unbindPost).toHaveBeenCalledTimes(2);
+    expect(unbindPost.mock.calls[0]![1].operationId).toBe(unbindPost.mock.calls[1]![1].operationId);
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkTransport.platformUrl).toBe(PLATFORM_URL);
+    expect(JSON.parse(readFileSync(credentialRef, 'utf8')).hbt).toBe('hbt-after-exchange-retry');
+  });
+
+  it('keeps the new committed transport instead of rolling back to a released old platform', async () => {
+    writeExistingHosted();
+    const startBot = vi.fn(async () => ({ ok: false }));
+    const stopBot = vi.fn(async () => ({ ok: true }));
+    const { instance, unbindPost } = service({ startBot, stopBot, isRunning: true });
+
+    await expect(instance.apply(request({ allowCrossPlatformOverride: true }))).rejects.toMatchObject({
+      code: 'cross_platform_handoff_incomplete',
+      statusCode: 500,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(unbindPost).toHaveBeenCalledTimes(1);
+    expect(startBot).toHaveBeenCalledTimes(1);
+    expect(stopBot).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkTransport).toMatchObject({
+      platformUrl: PLATFORM_URL, hostedBotId: 'hb_enrollment', credentialRef,
+    });
+    expect(JSON.parse(readFileSync(credentialRef, 'utf8'))).toMatchObject({
+      hbt: 'hbt-runtime-canary', hostedBotId: 'hb_enrollment',
+    });
+  });
+
+  it('honors cancellation before touching the previous platform', async () => {
+    const previous = writeExistingHosted();
+    const cancellation = Object.assign(new Error('cancelled before release'), { name: 'OnboardingCancelledError' });
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance, unbindPost } = service({ exchange });
+
+    await expect(instance.apply(request({ allowCrossPlatformOverride: true }), {
+      beforeCommit: () => { throw cancellation; },
+    })).rejects.toBe(cancellation);
+    expect(unbindPost).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(previous.credential);
+  });
+
+  it('reports an incomplete handoff rather than a clean cancel when cancellation lands during unbind', async () => {
+    const previous = writeExistingHosted();
+    let cancelled = false;
+    const cancellation = Object.assign(new Error('cancelled during release'), { name: 'OnboardingCancelledError' });
+    const unbindPost = vi.fn(async () => {
+      cancelled = true;
+      return { status: 204, json: {} };
+    });
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance } = service({ exchange, unbindPost });
+
+    await expect(instance.apply(request({ allowCrossPlatformOverride: true }), {
+      beforeCommit: () => { if (cancelled) throw cancellation; },
+    })).rejects.toMatchObject({
+      code: 'cross_platform_handoff_incomplete',
+      statusCode: 409,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(unbindPost).toHaveBeenCalledTimes(1);
+    expect(exchange).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(previous.credential);
+  });
+
+  it('fills a missing transport hostedBotId from the old secure credential', async () => {
+    writeExistingHosted({ omitTransportHostedBotId: true });
+    const { instance, unbindPost } = service({ isRunning: false });
+
+    await expect(instance.apply(request({ allowCrossPlatformOverride: true }))).resolves.toMatchObject({
+      ok: true, transportMode: 'hosted',
+    });
+    expect(unbindPost).toHaveBeenCalledTimes(1);
+    expect(unbindPost.mock.calls[0]![1]).toEqual({
+      appId: APP_ID,
+      hostedBotId: 'hb_previous',
+      operationId: expect.any(String),
+    });
+  });
+
+  it('fails closed before POST when neither old config nor credential supplies hostedBotId', async () => {
+    const previous = writeExistingHosted({
+      omitTransportHostedBotId: true,
+      omitCredentialHostedBotId: true,
+    });
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance, unbindPost } = service({ exchange });
+
+    await expect(instance.apply(request({ allowCrossPlatformOverride: true }))).rejects.toMatchObject({
+      code: 'previous_platform_unbind_failed',
+      statusCode: 409,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(unbindPost).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(previous.credential);
+  });
+
+  it('preflights an unsafe credential path before releasing the previous platform', async () => {
+    const previous = writeExistingHosted();
+    const destination = join(root, 'credential-destination.json');
+    writeFileSync(destination, 'do-not-overwrite', { mode: 0o600 });
+    rmSync(credentialRef);
+    symlinkSync(destination, credentialRef);
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance, unbindPost } = service({ exchange });
+
+    const error: any = await instance.apply(request({ allowCrossPlatformOverride: true }))
+      .then(() => null, e => e);
+    expect(error).toMatchObject({ code: 'credential_write_failed', statusCode: 500 });
+    expect(error.previousPlatformUrl).toBeUndefined();
+    expect(unbindPost).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(destination, 'utf8')).toBe('do-not-overwrite');
+  });
+
+  it('keeps the default cross-platform 409 before any credential preflight side effect', async () => {
+    const previous = writeExistingHosted();
+    const destination = join(root, 'credential-destination.json');
+    writeFileSync(destination, 'do-not-overwrite', { mode: 0o600 });
+    rmSync(credentialRef);
+    symlinkSync(destination, credentialRef);
+    // The preflight would chmod this directory to 0700; a denied request must not.
+    const credentialDir = join(root, 'hosted-creds');
+    chmodSync(credentialDir, 0o755);
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance, unbindPost } = service({ exchange });
+
+    const error: any = await instance.apply(request())
+      .then(() => null, e => e);
+    expect(error).toMatchObject({
+      code: 'hosted_on_other_platform',
+      statusCode: 409,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(unbindPost).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(destination, 'utf8')).toBe('do-not-overwrite');
+    expect(lstatSync(credentialDir).mode & 0o777).toBe(0o755);
+  });
+
+  it('reports handoff incomplete when the credential path becomes unsafe after unbind', async () => {
+    const previous = writeExistingHosted();
+    const destination = join(root, 'credential-destination.json');
+    writeFileSync(destination, JSON.stringify({
+      hbt: 'hbt-previous-canary', hostedBotId: 'hb_previous', generation: 1, incarnation: 1,
+    }), { mode: 0o600 });
+    const exchange = vi.fn(async () => {
+      // Simulate a TOCTOU swap after the preflight and the old-platform release.
+      rmSync(credentialRef);
+      symlinkSync(destination, credentialRef);
+      return { hbt: 'hbt-new-platform' };
+    });
+    const { instance, unbindPost } = service({ exchange });
+
+    const error: any = await instance.apply(request({ allowCrossPlatformOverride: true }))
+      .then(() => null, e => e);
+    expect(error).toMatchObject({
+      code: 'cross_platform_handoff_incomplete',
+      statusCode: 500,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(unbindPost).toHaveBeenCalledTimes(1);
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(destination, 'utf8')).toContain('hbt-previous-canary');
+  });
+
+  it('unbinds the previous platform before exchanging and restarting on an allowed override', async () => {
+    writeExistingHosted();
+    const events: string[] = [];
+    const unbindPost = vi.fn(async () => {
+      events.push('unbind');
+      return { status: 204, json: {} };
+    });
+    const exchange = vi.fn(async () => {
+      events.push('exchange');
+      return { hbt: 'hbt-new-platform' };
+    });
+    const stopBot = vi.fn(async () => {
+      events.push('stop');
+      return { ok: true };
+    });
+    const startBot = vi.fn(async () => {
+      events.push('start');
+      return { ok: true };
+    });
+    const { instance } = service({ exchange, unbindPost, stopBot, startBot, isRunning: true });
+
+    await expect(instance.apply(request({ allowCrossPlatformOverride: true }))).resolves.toMatchObject({
+      ok: true, appId: APP_ID, transportMode: 'hosted', restarted: true,
+    });
+    expect(events).toEqual(['unbind', 'exchange', 'stop', 'start']);
+    expect(unbindPost).toHaveBeenCalledTimes(1);
+    const [url, body, options] = unbindPost.mock.calls[0]!;
+    expect(url).toBe(`${PREVIOUS_PLATFORM_URL}/v1/hosted-bot/machine-unbind`);
+    expect(body).toEqual({
+      appId: APP_ID,
+      hostedBotId: 'hb_previous',
+      operationId: expect.any(String),
+    });
+    expect(options).toEqual({
+      headers: { authorization: 'Bearer previous-machine-token-canary' },
+      timeoutMs: 10_000,
+      freshConnection: true,
+    });
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkTransport).toMatchObject({
+      mode: 'hosted', platformUrl: PLATFORM_URL, hostedBotId: 'hb_enrollment', credentialRef,
+    });
+    expect(JSON.parse(readFileSync(credentialRef, 'utf8'))).toEqual({
+      hbt: 'hbt-new-platform', hostedBotId: 'hb_enrollment', generation: 7, incarnation: 3,
+    });
+  });
+
+  it.each([
+    {
+      name: 'previous platform is not bound',
+      code: 'previous_platform_not_bound',
+      statusCode: 409,
+      bindPrevious: false,
+      response: { status: 204, json: {} },
+    },
+    {
+      name: 'previous platform does not support machine unbind',
+      code: 'previous_platform_unbind_unsupported',
+      statusCode: 409,
+      bindPrevious: true,
+      response: { status: 404, json: {} },
+    },
+    {
+      name: 'previous platform returns 502',
+      code: 'previous_platform_unbind_failed',
+      statusCode: 502,
+      bindPrevious: true,
+      response: { status: 502, json: {} },
+    },
+    {
+      name: 'previous platform request times out',
+      code: 'previous_platform_unbind_failed',
+      statusCode: 502,
+      bindPrevious: true,
+      networkFailure: true,
+    },
+  ])('keeps bots.json and credentials intact when $name', async testCase => {
+    const previous = writeExistingHosted();
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const unbindPost = vi.fn(async () => {
+      if (testCase.networkFailure) throw new Error('simulated timeout with secret material');
+      return testCase.response!;
+    });
+    const readBinding = (url: string) => url === PLATFORM_URL
+      ? binding
+      : testCase.bindPrevious && url === PREVIOUS_PLATFORM_URL ? previousBinding : null;
+    const { instance, stopBot, startBot } = service({ exchange, unbindPost, readBinding });
+
+    await expect(instance.apply(request({ allowCrossPlatformOverride: true }))).rejects.toMatchObject({
+      code: testCase.code,
+      statusCode: testCase.statusCode,
+      previousPlatformUrl: PREVIOUS_PLATFORM_URL,
+    });
+    expect(exchange).not.toHaveBeenCalled();
+    expect(unbindPost).toHaveBeenCalledTimes(testCase.bindPrevious ? 1 : 0);
+    expect(stopBot).not.toHaveBeenCalled();
+    expect(startBot).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(previous.credential);
+  });
+
+  it('allows a forced override after unbind failure and logs only sanitized public identity', async () => {
+    writeExistingHosted();
+    const unbindPost = vi.fn(async () => ({ status: 502, json: {
+      debug: 'previous-machine-token-canary one-time-code-canary',
+    } }));
+    const log = vi.fn();
+    const { instance } = service({ unbindPost, log, isRunning: true });
+
+    await expect(instance.apply(request({
+      forceCrossPlatformOverride: true,
+    }))).resolves.toMatchObject({ ok: true, transportMode: 'hosted', restarted: true });
+    expect(unbindPost).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(log.mock.calls)).toContain(PREVIOUS_PLATFORM_URL);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('previous-machine-token-canary');
+    expect(JSON.stringify(log.mock.calls)).not.toContain('one-time-code-canary');
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkTransport.platformUrl).toBe(PLATFORM_URL);
+    expect(JSON.parse(readFileSync(credentialRef, 'utf8')).hbt).toBe('hbt-runtime-canary');
+  });
+
+  it('does not unbind for same-platform idempotent resynchronization even when override flags are present', async () => {
+    const previous = writeExistingHosted({
+      platformUrl: PLATFORM_URL,
+      hostedBotId: 'hb_enrollment',
+      generation: 7,
+      incarnation: 3,
+    });
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance, stopBot, startBot, unbindPost } = service({
+      exchange, isRunning: true,
+    });
+
+    await expect(instance.apply(request({
+      allowCrossPlatformOverride: true,
+      forceCrossPlatformOverride: true,
+    }))).resolves.toMatchObject({ ok: true, restarted: false });
+    expect(unbindPost).not.toHaveBeenCalled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect(stopBot).not.toHaveBeenCalled();
+    expect(startBot).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(previous.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(previous.credential);
+  });
+
   it('preserves the cooperative-cancel identity when cancel lands in the coordinator pre-commit wait', async () => {
     writeFileSync(botsJsonPath, JSON.stringify([{
       larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: ['owner@example.com'],
@@ -316,6 +781,80 @@ describe('hosted enrollment service', () => {
     expect(thrown).toMatchObject({ code: 'rollback_failed' });
     expect(JSON.stringify(thrown)).not.toContain('hbt-new-canary');
     expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkTransport.hostedBotId).toBe('hb_enrollment');
+  });
+
+  it('preserves a newer credential generation instead of restoring over it after a config failure', async () => {
+    mkdirSync(join(root, 'hosted-creds'), { mode: 0o700 });
+    writeFileSync(credentialRef, JSON.stringify({
+      hbt: 'hbt-old', hostedBotId: 'hb_enrollment', generation: 1, incarnation: 1,
+    }), { mode: 0o600 });
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: ['owner@example.com'],
+      larkTransport: { mode: 'hosted', platformUrl: PLATFORM_URL, hostedBotId: 'hb_enrollment', credentialRef },
+    }]), { mode: 0o600 });
+    const instance = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => binding,
+      exchange: async () => ({ hbt: 'hbt-this-operation' }),
+      runConfigMutation: async () => {
+        // The staged write has finished. Another generation wins before the
+        // config coordinator reports failure; rollback must not overwrite it.
+        writeFileSync(credentialRef, JSON.stringify({
+          hbt: 'hbt-newer-other-operation', hostedBotId: 'hb_enrollment', generation: 99, incarnation: 1,
+        }), { mode: 0o600 });
+        throw new Error('simulated coordinator failure');
+      },
+      isRunning: () => true,
+      stopBot: vi.fn(async () => ({ ok: true })),
+      startBot: vi.fn(async () => ({ ok: true })),
+    });
+
+    let thrown: unknown;
+    await instance.apply(request({ generation: 2 })).catch(error => { thrown = error; });
+    expect(JSON.parse(readFileSync(credentialRef, 'utf8'))).toMatchObject({
+      hbt: 'hbt-newer-other-operation', generation: 99, incarnation: 1,
+    });
+    expect(thrown).toMatchObject({ code: 'rollback_failed', statusCode: 500 });
+    expect(lstatSync(credentialRef).mode & 0o777).toBe(0o600);
+  });
+
+  it('keeps the credential committed by a successful duplicate apply when its peer fails', async () => {
+    writeExistingHosted({
+      platformUrl: PLATFORM_URL, hostedBotId: 'hb_enrollment', generation: 1, incarnation: 1,
+    });
+    let firstAtConfig!: () => void;
+    const atConfig = new Promise<void>(resolve => { firstAtConfig = resolve; });
+    const first = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => binding,
+      exchange: async () => ({ hbt: 'hbt-duplicate-generation' }),
+      runConfigMutation: async () => {
+        firstAtConfig();
+        // Give the competing instance a deterministic opportunity to run when
+        // the outer transaction lock is removed by mutation testing.
+        await new Promise(resolve => setTimeout(resolve, 25));
+        throw new Error('first coordinator failed');
+      },
+      isRunning: () => false,
+      stopBot: vi.fn(async () => ({ ok: true })),
+      startBot: vi.fn(async () => ({ ok: true })),
+    });
+    const second = service({
+      exchange: async () => ({ hbt: 'hbt-duplicate-generation' }),
+      isRunning: false,
+    });
+
+    const firstResultPromise = first.apply(request({ generation: 2 })).then(() => null, error => error);
+    await atConfig;
+    const secondResultPromise = second.instance.apply(request({ generation: 2 }));
+    const [firstResult, secondResult] = await Promise.all([firstResultPromise, secondResultPromise]);
+
+    expect(firstResult).toMatchObject({ code: 'config_write_failed' });
+    expect(secondResult).toMatchObject({ ok: true, transportMode: 'hosted' });
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].larkTransport.mode).toBe('hosted');
+    expect(JSON.parse(readFileSync(credentialRef, 'utf8'))).toMatchObject({
+      hbt: 'hbt-duplicate-generation', generation: 2, incarnation: 3,
+    });
   });
 
   it('rolls back bots.json and the new credential when lifecycle startup fails', async () => {

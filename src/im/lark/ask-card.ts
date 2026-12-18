@@ -1,4 +1,6 @@
 import { checkAskFormValues, hasAskForm, type AskFormProblem } from '../../core/ask-form.js';
+import { buildDiffCard, parseUnifiedDiff } from './md-card.js';
+import { capChars } from './ask-option-descriptions.js';
 import { renderAskFormBody } from './ask-form-elements.js';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,14 +12,16 @@ import type {
   AskResult,
   PendingAsk,
 } from '../../core/ask-types.js';
-import { AskDispatchError, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
+import { AskDispatchError, hasAskCardShell, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
 import { applyAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
+import { sanitizeAskAnswererLabel } from '../../core/ask-args.js';
 import { askChoiceProblem } from '../../core/ask-choice.js';
 import { logger } from '../../utils/logger.js';
 import { t, localeForBot, type Locale } from '../../i18n/index.js';
 import {
   ASK_CARD_ELEMENT_LIMIT, ASK_DENSITIES, askCardConfig, askFooter, askPresentation, askReplyHint, buildAskChoiceBody, buildAskListBody,
   buildAskSettledBody, countCardElements, deadlineLine, escapeAnswerText, escapeMd, escapeQuestion, pendingHeader, settledHeader, submittedByLine,
+  askActorName, askActorText, askRowLayoutApplies, shellPendingFooterLine, shellSettledFooterLine,
   type AskDensity,
 } from './ask-card-look.js';
 import { formValueTypes, parseAskChoiceFormValue } from './ask-choice-form.js';
@@ -26,6 +30,7 @@ import { TRANSIENT_LARK_CODES } from './api-gate.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import { larkCodeFromMessage, structuredLarkCode } from './lark-errors.js';
 import { requestGrantForAskClicker } from './ask-grant-request.js';
+import { getIdentity } from './identity-cache.js';
 import { isBotAdmin } from './grant-owner.js';
 import { publishReplyCardAsk, replyCardAskCanAct } from '../../core/turn-reply-ask.js';
 import {
@@ -95,6 +100,9 @@ export interface AskCardActionDeps {
   requestGrant?: typeof requestGrantForAskClicker;
   larkAppId?: string;
   isBotAdmin?: (larkAppId: string, openId: string | undefined) => boolean;
+  /** Optional display-name lookup for the designated responder in unauthorized-click toasts.
+   *  Defaults to the local identity cache (`getIdentity(larkAppId, openId)?.name`). */
+  resolveAnswererName?: (larkAppId: string, openId: string) => string | undefined;
   setAutoApprovePermissionRequests?: (
     larkAppId: string,
     enabled: boolean,
@@ -112,8 +120,31 @@ export function createLarkAskCardDispatcher(
   // 惰性取用：只有超预算的卡才需要上传附件。
   const upload: typeof uploadFile = (...args) => (deps.uploadFile ?? uploadFile)(...args);
 
+  const resolveReplyRoot = (a: PendingAsk): string | undefined =>
+    typeof a.cardRootMessageId === 'string' && a.cardRootMessageId.startsWith('om_')
+      ? a.cardRootMessageId
+      : typeof a.rootMessageId === 'string' && a.rootMessageId.startsWith('om_')
+        ? a.rootMessageId
+        : undefined;
+
+  // Deliver the full question + diff attachment to the same recipient/thread as
+  // the card. The attachment uuid is derived from the stable dispatchUuid, so a
+  // retry or a settle-time make-up send is idempotent (Feishu dedupes the uuid).
+  const deliverFullAttachment = async (a: PendingAsk, beforeDeliver?: () => void): Promise<void> => {
+    const replyRoot = resolveReplyRoot(a);
+    const canReplyToRoot = !a.deliveryTarget && replyRoot !== undefined;
+    await sendPromptAttachment(a, upload, (content, fileUuid) => {
+      beforeDeliver?.();
+      return canReplyToRoot
+        ? reply(a.larkAppId, replyRoot!, content, 'file', true, fileUuid)
+        : a.deliveryTarget
+          ? sendUser(a.larkAppId, a.deliveryTarget.openId, content, 'file', fileUuid)
+          : send(a.larkAppId, a.chatId, content, 'file', fileUuid);
+    });
+  };
+
   return {
-    async send(ask) {
+    async send(ask, isLive) {
       if (ask.chatId.startsWith('doc:') && !ask.deliveryTarget) {
         throw new AskDispatchError('Confirmation card cannot be delivered: document session has no verified recipient', false);
       }
@@ -131,7 +162,37 @@ export function createLarkAskCardDispatcher(
           throw new AskDispatchError(detail, retryable);
         }
       }
-      const { json: cardJson, promptTruncated, descriptionsTruncated, fits } = renderAskCard(ask);
+      const { json: cardJson, promptTruncated, descriptionsTruncated, diffTruncated, fits } = renderAskCard(ask);
+      // Authoritative dead-card guard: a click-only ask (thread text is rejected)
+      // must ship with real answer controls. At the size limit the renderer falls
+      // back to a markdown-only list; sending that would leave a card nobody can
+      // answer. Check the ACTUAL rendered card here (not a synthetic pre-render —
+      // the wire budget depends on chat id / uuid / mention / envelope and flips
+      // borderline cases). Throw before any attachment or send so no dead card is
+      // posted; the broker invalidates the ask and the CLI reports the reason.
+      if (ask.allowTextReply === false && !askCardBodyHasControls(cardJson)) {
+        throw new AskDispatchError(
+          'this click-only confirmation is too large to render clickable options; reduce the questions/options or allow text replies (remove --no-text-reply)',
+          false,
+          { code: CLICK_ONLY_CARD_NOT_INTERACTIVE },
+        );
+      }
+      // The empty-submit confirm arms a DIFFERENT card variant (extra red
+      // confirm button + warning). Adding those elements can push a borderline
+      // card into the control-free list even though the initial card has controls.
+      // For all-multiSelect asks the broker can reach needs_empty_confirm, so
+      // verify that variant too before sending; otherwise the first empty submit
+      // would synchronously replace the working card with a dead one.
+      if (ask.allowTextReply === false && emptyConfirmArmedReachable(ask)) {
+        const armedJson = renderAskCard(ask, undefined, { confirmEmptyArmed: true }).json;
+        if (!askCardBodyHasControls(armedJson)) {
+          throw new AskDispatchError(
+            'this click-only confirmation is too large to render the empty-submit confirm controls; reduce the questions/options or allow text replies (remove --no-text-reply)',
+            false,
+            { code: CLICK_ONLY_CARD_NOT_INTERACTIVE },
+          );
+        }
+      }
       if (ask.literalPrompt && (promptTruncated || descriptionsTruncated || !fits)) {
         throw new AskDispatchError('Exact-intent confirmation cannot be shortened', false);
       }
@@ -152,7 +213,9 @@ export function createLarkAskCardDispatcher(
       // re-send after a daemon restart (restart-resume) dedupes server-side and
       // returns the ORIGINAL message_id instead of posting a second card.
       const uuid = ask.dispatchUuid;
-      const truncated = promptTruncated || descriptionsTruncated;
+      const review = ask.questions[0]?.diff !== undefined;
+      const truncated = promptTruncated || descriptionsTruncated || diffTruncated;
+      if (review && !fits) throw new AskDispatchError('Diff confirmation exceeds the card limit', false);
       // 权限确认卡（hook 权限请求与 Codex App native-permission）批准的是真实
       // 操作：审批人看不到完整内容时不能发出「允许」按钮。isPermissionApprovalAsk
       // 是 isHookPermissionAsk 的超集（后者保留 daemon 派生 permissionRequest=false
@@ -162,33 +225,40 @@ export function createLarkAskCardDispatcher(
       if (permissionApproval && truncated && !fits) {
         throw new AskDispatchError('Permission approval card cannot show the full operation', false);
       }
-      const sendAttachment = () => sendPromptAttachment(ask, upload, (content, fileUuid) => canReplyToRoot
-        ? reply(ask.larkAppId, replyRoot!, content, 'file', true, fileUuid)
-        : sendToRecipient(content, 'file', fileUuid));
+      const ensureLiveReview = () => {
+        if (review && isLive && !isLive()) throw new AskDispatchError('Review no longer pending', false, { releasedBySettle: true });
+      };
+      const sendAttachment = () => deliverFullAttachment(ask, ensureLiveReview);
       const attachmentFailed = (err: unknown) => logger.warn(`[ask:${ask.askId}] failed to send full-question attachment; sending truncated card only: ${
         err instanceof Error ? err.message : String(err)}`);
       try {
         // 问题正文或选项说明超出整卡预算时卡片内只展示截断版，全文先作为附件发出，
         // 让审批人始终能看到完整信息（对齐 turn reply card 的 sendOverflow）。
+        // Diff 评审统一在首发就送完整附件：终态卡为压进 30KB 可能进一步截断
+        // prompt/选项说明/diff，任何「见附件」提示都必须已有同收件人的真实文件兜底。
         // 附件先于卡片发送：瞬时失败整体按同一分类重试，附件 uuid 由 dispatchUuid
         // 派生，重试/重启重发都会被飞书去重；普通提问卡的确定性附件失败不阻断发卡
         // （宁可只看到截断版，也不能让提问整张发不出）。权限确认卡（hook 与
         // native-permission）例外：附件失败或全文不可见就整张不发，由 broker 以
         // 投递失败结束、bridge 回绝操作。
-        if (truncated && fits) {
+        const attachBeforeCard = review || (truncated && fits);
+        if (attachBeforeCard) {
           try { await sendAttachment(); } catch (err) {
-            if (permissionApproval || classifyAskDispatchError(err).retryable) throw err;
+            if (permissionApproval || review || classifyAskDispatchError(err).retryable) throw err;
             attachmentFailed(err);
           }
         }
+        ensureLiveReview();
         const messageId = canReplyToRoot
           ? await reply(ask.larkAppId, replyRoot!, cardJson, 'interactive', true, uuid)
           : await sendToRecipient(cardJson, 'interactive', uuid);
         // 截到最小仍超预算的卡大概率被飞书拒收：附件改在卡片送达后发，避免话题里只留下一个孤立文件；
         // 此时卡片已送达，附件失败只记日志。
         if (truncated && !fits) await sendAttachment().catch(attachmentFailed);
+        if (review && !messageId) throw new AskDispatchError('Missing diff card receipt', false);
         return { messageId };
       } catch (err) {
+        if (err instanceof AskDispatchError) throw err;
         // Re-throw as a typed AskDispatchError so the broker's bounded retry can
         // decide transient-vs-deterministic without importing HTTP types
         // (codex P1-3). The same uuid is reused on retry → server-side dedupe.
@@ -208,6 +278,9 @@ export function createLarkAskCardDispatcher(
         return;
       }
       try {
+        // The full question/options/diff attachment was already delivered at
+        // first send for every diff review (stable uuid), so any truncation the
+        // terminal card introduces here — prompt, descriptions or diff — is backed.
         await update(ask.larkAppId, ask.cardMessageId, buildAskCard(ask, result));
       } catch (err) {
         logger.warn(
@@ -347,12 +420,18 @@ export async function handleAskCardAction(
   if (deps.larkAppId && pending && pending.larkAppId !== deps.larkAppId) return staleToast(locale);
   if (pending?.replyCardTarget && !replyCardAskCanAct(pending, data.context?.open_message_id ?? data.open_message_id)) return staleToast(locale);
 
-  /** unauthorized 不再是死胡同：复用对话路径的授权卡向 owner 申请，toast 告诉点击者
-   *  「已申请、通过后再点一次」。其余 outcome 原样交给 toastForOutcome。 */
-  const outcomeResponse = (outcome: AskClickOutcome) =>
-    outcome === 'unauthorized' && (!pending?.answererOpenId || pending.answererOpenId === by)
-      ? escalateUnauthorized(askId, nonce, by, locale, deps)
-      : toastForOutcome(outcome, locale);
+  /** unauthorized 不再是死胡同：
+   *  - 若因指定答复人锁（`answererOpenId !== by` 且非允许代答的任务主人）被拒，不向 owner 弹授权卡，
+   *    直接返回指名提示「仅 {who} 可提交此确认」（优先 `answererLabel`，其次本地身份缓存，找不到则回落通用无权限文案）。
+   *  - 其余 unauthorized（一般 canTalk 拒绝）复用对话路径的授权卡向 owner 申请。
+   *  - 其余 outcome 原样交给 toastForOutcome。 */
+  const outcomeResponse = (outcome: AskClickOutcome) => {
+    if (outcome !== 'unauthorized') return toastForOutcome(outcome, locale);
+    if (pending?.answererOpenId && pending.answererOpenId !== by && pending.ownerAnswererOpenId !== by) {
+      return answererLockedToast(pending, locale, deps);
+    }
+    return escalateUnauthorized(askId, nonce, by, locale, deps);
+  };
 
   if (action === ASK_FORM_ACTION) {
     const read = pending && hasAskForm(pending.questions) ? inputFormValues(pending, data.action?.form_value) : undefined;
@@ -462,7 +541,11 @@ export async function handleAskCardAction(
     const updated = getAskSnapshot(askId);
     if (!updated) return staleToast(locale);
     if (updated.replyCardTarget) return inlineAskResponse(updated);
-    return JSON.parse(buildAskCard(updated)) as Record<string, unknown>;
+    const toggleJson = buildAskCard(updated);
+    if (updated.allowTextReply === false && !askCardBodyHasControls(toggleJson)) {
+      return { toast: cardVariantTooLargeToast(locale) };
+    }
+    return JSON.parse(toggleJson) as Record<string, unknown>;
   }
 
   // 新 Submit 路径：优先从按钮累积态提交；兼容旧 form_value 回调。
@@ -543,16 +626,23 @@ export async function handleAskCardAction(
 function armEmptyConfirmResponse(askId: string, locale?: Locale): Record<string, unknown> | undefined {
   const ask = getAskSnapshot(askId);
   if (!ask) return staleToast(locale);
+  const emptyConfirmToast = { type: 'warning' as const, content: t('card.ask.toast.empty_confirm_needed', undefined, locale) };
   if (ask.replyCardTarget) return {
     ...inlineAskResponse(ask, undefined, true),
-    toast: { type: 'warning', content: t('card.ask.toast.empty_confirm_needed', undefined, locale) },
+    toast: emptyConfirmToast,
   };
+  const armedJson = buildAskCard(ask, undefined, { confirmEmptyArmed: true });
+  // Never synchronously replace a controllable card with a control-free size
+  // fallback. Return a toast only so Lark keeps the previous answerable card.
+  if (ask.allowTextReply === false && !askCardBodyHasControls(armedJson)) {
+    return { toast: cardVariantTooLargeToast(locale) };
+  }
   return {
     card: {
       type: 'raw',
-      data: JSON.parse(buildAskCard(ask, undefined, { confirmEmptyArmed: true })) as Record<string, unknown>,
+      data: JSON.parse(armedJson) as Record<string, unknown>,
     },
-    toast: { type: 'warning', content: t('card.ask.toast.empty_confirm_needed', undefined, locale) },
+    toast: emptyConfirmToast,
   };
 }
 
@@ -574,8 +664,18 @@ function settledCardResponse(askId: string, result: AskResult): Record<string, u
 }
 
 function refreshedDraftResponse(ask: PendingAsk, locale: Locale, conflict = false): Record<string, unknown> {
-  const response = ask.replyCardTarget ? inlineAskResponse(ask)
-    : { card: { type: 'raw', data: JSON.parse(buildAskCard(ask)) } };
+  if (ask.replyCardTarget) return { ...inlineAskResponse(ask), ...(conflict ? { toast: {
+    type: 'warning', content: t('card.ask.toast.draft_conflict', undefined, locale),
+  } } : {}) };
+  const json = buildAskCard(ask);
+  // Defense-in-depth: a draft/toggle re-render must never patch in a control-free
+  // list for a click-only ask. Keep the previous card and surface a toast.
+  if (ask.allowTextReply === false && !askCardBodyHasControls(json)) {
+    return { toast: conflict
+      ? { type: 'warning', content: t('card.ask.toast.draft_conflict', undefined, locale) }
+      : cardVariantTooLargeToast(locale) };
+  }
+  const response = { card: { type: 'raw' as const, data: JSON.parse(json) as Record<string, unknown> } };
   return { ...response, ...(conflict ? { toast: {
     type: 'warning', content: t('card.ask.toast.draft_conflict', undefined, locale),
   } } : {}) };
@@ -596,6 +696,32 @@ export function buildAskCard(ask: PendingAsk, result?: AskResult, opts?: { confi
   return renderAskCard(ask, result, opts).json;
 }
 
+// Build once, outside the binary search for a fitting prompt. The panel rows
+// share send --diff's escaping, line limits and preview budget. `budgetBytes`
+// shrinks the panel preview (used when a settled card also carries a long answer);
+// `summaryOnly` drops every panel and keeps just the localized summary line.
+function askDiffPreview(ask: PendingAsk, opts: { budgetBytes?: number; summaryOnly?: boolean } = {}) {
+  const diff = ask.questions[0]?.diff;
+  if (diff === undefined) return undefined;
+  try {
+    const files = parseUnifiedDiff(diff);
+    if (!files.some(f => f.added || f.removed || f.notes.length)) throw new Error('Empty diff');
+    const { card, stats, preview } = buildDiffCard(files, opts.budgetBytes !== undefined
+      ? { previewBudgetBytes: opts.budgetBytes } : {});
+    const truncated = preview.truncated || files.some(f => f.binary);
+    const locale = localeForBot(ask.larkAppId);
+    const summary = t('card.ask.diff_summary', { files: files.length, added: stats.added!, removed: stats.removed! }, locale);
+    // A reduced/summary preview can never show the whole patch; point at the attachment.
+    const content = (truncated || opts.summaryOnly || opts.budgetBytes !== undefined)
+      ? summary + ' ' + t('card.ask.diff_attachment', undefined, locale)
+      : summary;
+    if (opts.summaryOnly) return { truncated: true, elements: [{ tag: 'markdown', content }] };
+    return { truncated, elements: [{ tag: 'markdown', content }, ...card.body.elements.slice(1)] };
+  } catch {
+    throw new AskDispatchError('Cannot render this unified diff', false);
+  }
+}
+
 /**
  * 按飞书卡片请求体 30KB 上限（与 turn reply card 同一把尺子）与 Card 2.0 每卡 200 个元素的上限渲染 ask 卡：
  * 先选能放进元素上限的最密排布（每选项一行 → 裸勾选框 → 每问一个下拉框 → 去掉分区与题型小字），
@@ -604,11 +730,20 @@ export function buildAskCard(ask: PendingAsk, result?: AskResult, opts?: { confi
  * 放不下的说明）都由发送方把全文作为文件发出。`fits` 为 false 表示截到最小仍超预算。纯函数、只依赖
  * ask 本身，首发 / 重绘 / settle PATCH 得到一致的结果。
  */
+export interface AskCardRenderResult {
+  json: string;
+  promptTruncated: boolean;
+  descriptionsTruncated: boolean;
+  fits: boolean;
+  diffTruncated?: boolean;
+}
+
 export function renderAskCard(
   ask: PendingAsk,
   result?: AskResult,
   opts?: { confirmEmptyArmed?: boolean },
-): { json: string; promptTruncated: boolean; descriptionsTruncated: boolean; fits: boolean } {
+): AskCardRenderResult {
+  const preview = askDiffPreview(ask);
   const measureUuid = ask.dispatchUuid ?? ASK_DISPATCH_UUID_WORST_CASE;
   const receiveId = ask.deliveryTarget?.openId ?? ask.chatId;
   const fits = (json: string) => turnReplyCardRequestBytes(json, receiveId, measureUuid) <= TURN_REPLY_CARD_MAX_BYTES;
@@ -618,7 +753,7 @@ export function renderAskCard(
   const withinElements = (json: string) => countCardElements(JSON.parse(json)) <= ASK_CARD_ELEMENT_LIMIT;
   let last: Rendered | undefined;
   for (const density of ASK_DENSITIES) {
-    const render = (promptCap: number, descriptionCap: number) => renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density);
+    const render = (promptCap: number, descriptionCap: number) => renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density, preview?.elements);
     const fitBytes = (): Rendered => {
       const full = render(Infinity, Infinity);
       if (fits(full.json)) return { json: full.json, promptTruncated: false, descriptionsTruncated: full.descriptionsTruncated, fits: true };
@@ -634,9 +769,137 @@ export function renderAskCard(
     // uncut render over the element limit rules this density out before any byte fitting.
     if (density !== ASK_DENSITIES.at(-1) && !withinElements(render(Infinity, Infinity).json)) continue;
     last = fitBytes();
-    if (density === ASK_DENSITIES.at(-1) || (last.fits && withinElements(last.json))) return last;
+    if (density === ASK_DENSITIES.at(-1) || (last.fits && withinElements(last.json))) break;
   }
-  return last!;
+  const base: AskCardRenderResult = { ...last!, fits: last!.fits && (!preview || withinElements(last!.json)), diffTruncated: !!preview?.truncated };
+  // A settled card must always PATCH into its terminal state: the answer is already
+  // accepted, so an over-budget card (large diff preview + long answer text) must be
+  // degraded here rather than rejected by Feishu and left showing controls.
+  if (result && !base.fits) return fitSettledOverflow(ask, result, opts, fits, withinElements, preview);
+  return base;
+}
+
+/** Bound the answer text shown on a settled card. The full answer remains in the
+ *  broker result / transcript; the card only needs a readable excerpt. */
+const SETTLED_VALUE_CAP_LADDER = [12_000, 5_000, 2_000, 700, 240, 80] as const;
+/** Progressively smaller diff previews before collapsing to the summary line. */
+const SETTLED_DIFF_BUDGET_LADDER = [9_000, 3_500, 1_200] as const;
+
+/** Guaranteed-fitting terminal-card fitter for the overflow case. Tries richer
+ *  densities first, then smaller diff previews, then shorter answer excerpts;
+ *  the last rung drops the diff panels and caps the answer to a few dozen chars,
+ *  which is far below the wire limit regardless of prompt/answer length. */
+function fitSettledOverflow(
+  ask: PendingAsk,
+  result: AskResult,
+  opts: { confirmEmptyArmed?: boolean } | undefined,
+  fits: (json: string) => boolean,
+  withinElements: (json: string) => boolean,
+  fullPreview: { truncated: boolean; elements: Record<string, unknown>[] } | undefined,
+): AskCardRenderResult {
+  const longestDescription = Math.max(0, ...ask.questions.flatMap(q => q.options.map(o => o.description?.length ?? 0)));
+  const longestPrompt = Math.max(0, ...ask.questions.map(q => q.prompt.length));
+  const hasDiff = ask.questions[0]?.diff !== undefined;
+  type DiffVariant = { elements?: Record<string, unknown>[]; truncated: boolean };
+  // Richest first so the settled card keeps as much of the patch as the budget allows.
+  const diffVariants: DiffVariant[] = [];
+  if (hasDiff) {
+    if (fullPreview) diffVariants.push({ elements: fullPreview.elements, truncated: fullPreview.truncated });
+    for (const budget of SETTLED_DIFF_BUDGET_LADDER) {
+      try { const p = askDiffPreview(ask, { budgetBytes: budget }); if (p) diffVariants.push({ elements: p.elements, truncated: true }); } catch { /* skip unrenderable variant */ }
+    }
+    try { const summary = askDiffPreview(ask, { summaryOnly: true }); if (summary) diffVariants.push({ elements: summary.elements, truncated: true }); } catch { /* fall through */ }
+    diffVariants.push({ elements: [], truncated: true });
+  } else {
+    diffVariants.push({ elements: undefined, truncated: false });
+  }
+  for (const density of ASK_DENSITIES) {
+    for (const diff of diffVariants) {
+      for (const valueCap of SETTLED_VALUE_CAP_LADDER) {
+        const render = (promptCap: number, descriptionCap: number) =>
+          renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density, diff.elements, valueCap);
+        const full = render(Infinity, Infinity);
+        if (fits(full.json) && withinElements(full.json)) {
+          return { json: full.json, promptTruncated: false, descriptionsTruncated: full.descriptionsTruncated, fits: true, diffTruncated: diff.truncated };
+        }
+        // Fit option descriptions, then the prompt, with the answer/diff caps fixed.
+        let candidate: string | undefined;
+        if (longestDescription > 0) {
+          candidate = largestFitting(0, longestDescription - 1, cap => render(Infinity, cap).json, fits);
+        }
+        const promptJson = largestFitting(0, longestPrompt - 1, cap => render(cap, 0).json, fits);
+        candidate = promptJson ?? candidate;
+        if (candidate && fits(candidate) && withinElements(candidate)) {
+          return { json: candidate, promptTruncated: promptJson !== undefined, descriptionsTruncated: longestDescription > 0, fits: true, diffTruncated: diff.truncated };
+        }
+      }
+    }
+  }
+  // Last-resort minimal terminal card: independent of the rich renderer's caps.
+  return { json: buildMinimalSettledCard(ask, result), promptTruncated: true, descriptionsTruncated: true, fits: true, diffTruncated: true };
+}
+
+/** Tiny terminal card used only if every bounded rich render still overflowed. */
+function buildMinimalSettledCard(ask: PendingAsk, result: AskResult): string {
+  const locale = localeForBot(ask.larkAppId);
+  const raw = result.kind === 'answered'
+    ? (result.comment || result.customAnswers?.find(Boolean) || result.inputs?.find(Boolean) || '')
+    : result.kind === 'invalidated' ? (result.reason || '') : '';
+  const excerpt = raw ? escapeAnswerText(capChars(raw, 120)) : '';
+  const elements: Record<string, unknown>[] = [];
+  if (excerpt) elements.push({ tag: 'markdown', content: excerpt });
+  if (ask.questions[0]?.diff !== undefined) {
+    try { const summary = askDiffPreview(ask, { summaryOnly: true }); if (summary) elements.push(...summary.elements); } catch { /* ignore */ }
+  }
+  elements.push(askFooter(result.kind === 'answered' ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale)));
+  return JSON.stringify({ schema: '2.0', config: askCardConfig(), header: settledHeader(ask, result, locale), body: { vertical_spacing: '12px', elements } });
+}
+
+const ASK_CONTROL_TAGS = new Set([
+  'button', 'form', 'select_static', 'multi_select_static', 'checkbox', 'checker',
+  'picker', 'date_picker', 'time_picker', 'datetime_picker', 'select_person', 'multi_select_person',
+]);
+
+/** Count answer controls inside a rendered card JSON body. Quick one-click rows
+ *  are `interactive_container` nodes carrying ask_select `behaviors`; ordinary
+ *  densities use button/form/select/checkbox tags. */
+function countAskInteractiveNodes(node: unknown): number {
+  if (!node || typeof node !== 'object') return 0;
+  if (Array.isArray(node)) return node.reduce<number>((sum, child) => sum + countAskInteractiveNodes(child), 0);
+  const rec = node as Record<string, unknown>;
+  let count = ASK_CONTROL_TAGS.has(typeof rec.tag === 'string' ? rec.tag : '') ? 1 : 0;
+  if (rec.tag === 'interactive_container' && Array.isArray(rec.behaviors) && rec.behaviors.length > 0) count += 1;
+  for (const value of Object.values(rec)) count += countAskInteractiveNodes(value);
+  return count;
+}
+
+/** Whether a rendered card JSON still contains at least one answer control.
+ *  The size fallback (`density === 'list'`) renders markdown only, so this is
+ *  the ground-truth test that a click-only ask can actually be answered. It is
+ *  applied to the REAL rendered card in the dispatcher — a synthetic pre-render
+ *  cannot reproduce the wire byte budget (chat id / uuid / mention / envelope),
+ *  which flips borderline cases in both directions. */
+export function askCardBodyHasControls(json: string): boolean {
+  let card: { body?: { elements?: unknown } } | undefined;
+  try { card = JSON.parse(json) as typeof card; } catch { return false; }
+  return countAskInteractiveNodes(card?.body?.elements) > 0;
+}
+
+/** Stable failure code for a click-only ask whose real card lost all controls
+ *  to the size fallback. Surfaced via AskResult.failureCode to the CLI. */
+export const CLICK_ONLY_CARD_NOT_INTERACTIVE = 'click_only_card_not_interactive';
+
+/** Whether the broker can reach the `needs_empty_confirm` armed re-render for a
+ *  choice-only ask: its accumulation path only arms when EVERY question is
+ *  multiSelect and the submitted set is empty (see submitAskWith). */
+function emptyConfirmArmedReachable(ask: PendingAsk): boolean {
+  return ask.questions.length > 0 && ask.questions.every(q => q.multiSelect);
+}
+
+/** Warning toast shown when a synchronous re-render variant cannot keep
+ *  controls for a click-only ask; the previous card is left in place. */
+function cardVariantTooLargeToast(locale?: Locale): { type: 'warning'; content: string } {
+  return { type: 'warning', content: t('card.ask.toast.card_variant_too_large', undefined, locale) };
 }
 
 /** 二分出 `renderAt(cap)` 仍放得进预算的最大 cap（渲染体积随 cap 单调不减）。 */
@@ -668,12 +931,14 @@ function capPrompt(prompt: string, cap: number, locale?: Locale): string {
 export function askPromptAttachmentText(ask: PendingAsk): string {
   const locale = localeForBot(ask.larkAppId);
   const separator = locale === 'en' ? ': ' : '：';
-  return ask.questions.map((q, i) => {
+  const questions = ask.questions.map((q, i) => {
     const lines = [`## ${t('card.ask.question_n', { n: i + 1 }, locale)}`, '', q.prompt];
     if (q.options.length) lines.push('', ...q.options.map(o => o.description
       ? `- ${o.label}${separator}${o.description.replace(/\n/g, '\n  ')}` : `- ${o.label}`));
     return lines.join('\n');
   }).join('\n\n') + '\n';
+  const diff = ask.questions[0]?.diff;
+  return diff === undefined ? questions : questions + '\n## Diff\n\n' + diff;
 }
 
 async function sendPromptAttachment(
@@ -686,10 +951,12 @@ async function sendPromptAttachment(
     const path = join(dir, `ask-${ask.askId.replace(/[^\w-]/g, '_').slice(0, 40)}-question.md`);
     writeFileSync(path, askPromptAttachmentText(ask), { mode: 0o600 });
     const fileKey = await upload(ask.larkAppId, path);
+    if (ask.questions[0]?.diff !== undefined && !fileKey) throw new Error('Missing diff attachment key');
     const uuid = ask.dispatchUuid
       ? `askf_${createHash('sha256').update(ask.dispatchUuid).digest('hex').slice(0, 32)}`
       : undefined;
-    await deliver(JSON.stringify({ file_key: fileKey }), uuid);
+    const receipt = await deliver(JSON.stringify({ file_key: fileKey }), uuid);
+    if (ask.questions[0]?.diff !== undefined && !receipt) throw new Error('Missing diff attachment receipt');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -702,6 +969,8 @@ function renderAskCardWithCap(
   promptCap: number,
   descriptionCap: number,
   density: AskDensity,
+  diffElements?: Record<string, unknown>[],
+  valueCap?: number,
 ): { json: string; descriptionsTruncated: boolean } {
   const locale = localeForBot(ask.larkAppId);
   const mention = askMention(ask, result);
@@ -715,50 +984,91 @@ function renderAskCardWithCap(
       document: ask.deliveryTarget.fileToken, comment: ask.deliveryTarget.commentId,
     }, locale) });
   }
+  if (diffElements) elements.push(...diffElements);
+  // Caller Markdown (`--body-file`) above the question; mentions were removed on admission.
+  // It is never shortened: the byte fitter cuts option descriptions and the question first.
+  if (ask.bodyMarkdown) elements.push({ tag: 'markdown', content: ask.bodyMarkdown });
+  const afterBody = elements.length;
+  // Any card shell field switches to the shell look: compact footers, a status tag next to a
+  // caller title, plain-language endings. Without one the card is exactly what it always was.
+  const shell = hasAskCardShell(ask);
+  const boldQuestion = ask.bodyMarkdown !== undefined;
   let header: Record<string, unknown>;
   let descriptionsTruncated: boolean;
   if (!result && density === 'list') {
     // Too large for any control within the element limit: list it, answer by chat reply.
-    const body = buildAskListBody(ask, { locale, prompt, descriptionCap });
+    const body = buildAskListBody(ask, { locale, prompt, descriptionCap, boldQuestion });
     header = pendingHeader(ask, locale, 'text_reply');
     if (mention) elements.push({ tag: 'markdown', content: mention });
-    elements.push(...body.elements, askFooter(deadlineLine(ask, locale), [
-      ask.deliveryTarget || isNativeAsyncAskOrigin(ask.originKind) ? askReplyHint(ask, locale) ?? ''
-        : t('card.ask.list_reply_hint', undefined, locale),
-      body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
-    ]));
+    // A click-only ask that reached the list fallback has no controls and text
+    // replies are rejected: never tell the reader to answer in chat. The
+    // dispatcher's post-render control gate rejects this card before send.
+    const listHint = ask.allowTextReply === false
+      ? ''
+      : ask.deliveryTarget || isNativeAsyncAskOrigin(ask.originKind)
+        ? askReplyHint(ask, locale) ?? ''
+        : t('card.ask.list_reply_hint', undefined, locale);
+    elements.push(...body.elements, shell
+      ? askFooter(shellPendingFooterLine(ask, locale, listHint), [
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ])
+      : askFooter(deadlineLine(ask, locale), [
+        listHint,
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ]));
     descriptionsTruncated = body.descriptionsTruncated;
   } else if (presentation === 'input_form') {
     const capped = { ...ask, questions: ask.questions.map(q => ({ ...q, prompt: capPrompt(q.prompt, promptCap, locale) })) };
-    const body = renderAskFormBody(capped, locale, result, Math.min(300, promptCap), { mention, descriptionCap, density });
+    const body = renderAskFormBody(capped, locale, result, Math.min(300, promptCap),
+      { mention, descriptionCap, density, boldQuestion, shell });
     header = result ? settledHeader(ask, result, locale) : pendingHeader(ask, locale, presentation);
     elements.push(...body.elements);
     descriptionsTruncated = body.descriptionsTruncated;
   } else if (result) {
     const permission = permissionAskSettleStatus(ask, result, locale);
-    const detail = permission?.detail ?? (result.kind !== 'invalidated' ? undefined
+    // A long invalidation reason is terminal text too: bound it by the same
+    // budget-aware cap as the answer so it cannot force the diff preview to shrink.
+    const rawReason = result.kind === 'invalidated' ? (result.reason ?? '') : '';
+    const reasonText = valueCap !== undefined && rawReason.length > valueCap
+      ? escapeMd(capChars(rawReason, valueCap)) + t('card.ask.value_truncated', undefined, locale)
+      : escapeMd(rawReason);
+    // A shell card says how it ended in its footer (see shellSettledFooterLine), not in the body.
+    const detail = permission?.detail ?? (shell || result.kind !== 'invalidated' ? undefined
       : result.failureCode === 'claimant_gone' ? t('card.ask.invalidated_claimant_gone', undefined, locale)
         : result.failureCode === 'answer_undelivered' ? t('card.ask.invalidated_answer_undelivered', undefined, locale)
-          : escapeMd(result.reason));
-    const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density });
+          : reasonText);
+    // A button-row card settles flat (question, then 「✓ option」) like it was drawn.
+    const settledDensity = askRowLayoutApplies(ask) && (density === 'rows' || density === 'compact') ? 'bare' : density;
+    const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density: settledDensity, valueCap, boldQuestion });
     header = settledHeader(ask, result, locale, permission?.headline);
     elements.push(...body.elements);
     if (permission?.autoApproveEnabled) {
       elements.push(buildDisablePermissionAutoApproveElement(ask.larkAppId, locale));
     }
-    elements.push(askFooter(result.kind === 'answered'
+    elements.push(askFooter(shell ? shellSettledFooterLine(ask, result, locale) : result.kind === 'answered'
       ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale)));
     descriptionsTruncated = body.descriptionsTruncated;
   } else {
     const confirmEmptyArmed = !!opts?.confirmEmptyArmed;
-    const body = buildAskChoiceBody(ask, { locale, density, prompt, descriptionCap, confirmEmptyArmed });
+    const body = buildAskChoiceBody(ask, { locale, density, prompt, descriptionCap, confirmEmptyArmed, boldQuestion });
     header = pendingHeader(ask, locale, presentation);
     if (mention) elements.push({ tag: 'markdown', content: mention });
-    elements.push(...body.elements, askFooter(deadlineLine(ask, locale), [
-      askReplyHint(ask, locale) ?? '',
-      body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
-    ]));
+    elements.push(...body.elements, shell
+      ? askFooter(shellPendingFooterLine(ask, locale, askReplyHint(ask, locale)), [
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ])
+      : askFooter(deadlineLine(ask, locale), [
+        askReplyHint(ask, locale) ?? '',
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ]));
     descriptionsTruncated = body.descriptionsTruncated;
+  }
+  // A rule between the caller Markdown and a question drawn without its grey block (a question
+  // in a grey block is already set apart).
+  if (ask.bodyMarkdown) {
+    const next = elements.slice(afterBody).find(e => !(e.tag === 'markdown' && e.content === mention));
+    const first = next?.tag === 'form' ? (next.elements as Array<Record<string, unknown>> | undefined)?.[0] : next;
+    if (!(first?.tag === 'column_set' && first.background_style === 'qblock')) elements.splice(afterBody, 0, { tag: 'hr' });
   }
   return { descriptionsTruncated, json: JSON.stringify({
     schema: '2.0', config: askCardConfig(), header, body: { vertical_spacing: '12px', elements },
@@ -895,6 +1205,33 @@ function toastForOutcome(outcome: AskClickOutcome, locale?: Locale): { toast: { 
       // 兜底给个 warning toast，避免静默。
       return { toast: { type: 'warning', content: t('card.ask.toast.empty_confirm_needed', undefined, locale) } };
   }
+}
+
+function answererLockedToast(
+  pending: PendingAsk,
+  locale: Locale | undefined,
+  deps: AskCardActionDeps,
+): { toast: { type: string; content: string } } {
+  const answererOpenId = pending.answererOpenId;
+  let rawWho = pending.answererLabel;
+  if (!rawWho && answererOpenId) {
+    try {
+      rawWho = deps.resolveAnswererName
+        ? deps.resolveAnswererName(pending.larkAppId, answererOpenId)
+        : getIdentity(pending.larkAppId, answererOpenId)?.name;
+    } catch {
+      rawWho = undefined;
+    }
+  }
+  const who = rawWho ? sanitizeAskAnswererLabel(rawWho) : undefined;
+  return {
+    toast: {
+      type: 'warning',
+      content: who
+        ? t('card.ask.toast.unauthorized_only_answerer', { who }, locale)
+        : t('card.ask.toast.unauthorized', undefined, locale),
+    },
+  };
 }
 
 function staleToast(locale?: Locale): { toast: { type: string; content: string } } {
@@ -1034,23 +1371,27 @@ function buildDisablePermissionAutoApproveElement(larkAppId: string, locale: Loc
   };
 }
 
-function disabledByLine(by: string, locale: Locale): string {
+/** 「由 <who> 关闭」: a known name as text; an unknown `ou_` keeps the native `<person>`
+ *  tag (the historical behaviour) so a cold local cache never hides the admin's name. */
+function disabledByLine(by: string, locale: Locale, larkAppId?: string): string {
   const grey = (text: string) => `<font color='grey'>${text}</font>`;
   if (/^ou_[A-Za-z0-9_-]+$/.test(by)) {
+    const name = askActorName(by, { larkAppId });
+    if (name) return grey(t('card.ask.footer.disabled_by', { by: askActorText(name) }, locale));
     const [before = '', after = ''] = t('card.ask.footer.disabled_by', { by: '\u0000' }, locale).split('\u0000');
-    return `${before ? grey(before) : ''}<person id='${by}' show_name=true show_avatar=false style='normal'></person>${after ? grey(after) : ''}`;
+    const person = `<person id='${by}' show_name=true show_avatar=false style='normal'></person>`;
+    return `${before ? grey(before) : ''}${person}${after ? grey(after) : ''}`;
   }
-  const who = escapeAnswerText(by.length > 28 ? `${by.slice(0, 28)}…` : by);
-  return grey(t('card.ask.footer.disabled_by', { by: who }, locale));
+  return grey(t('card.ask.footer.disabled_by', { by: askActorText(by) }, locale));
 }
 
 /** Terminal Card 2.0 rendered in-place after an admin clicks 「关闭自动允许」. */
-export function buildPermissionAutoApproveDisabledCard(locale: Locale, by?: string): string {
+export function buildPermissionAutoApproveDisabledCard(locale: Locale, by?: string, larkAppId?: string): string {
   const elements: Array<Record<string, unknown>> = [
     { tag: 'markdown', content: t('card.ask.permission_auto_approve_disabled_detail', undefined, locale) },
   ];
   if (by) {
-    elements.push(askFooter(disabledByLine(by, locale)));
+    elements.push(askFooter(disabledByLine(by, locale, larkAppId)));
   }
   return JSON.stringify({
     schema: '2.0',
@@ -1120,5 +1461,5 @@ async function handleDisablePermissionAutoApproveAction(
   if (cardMsgId) {
     disabledPermissionCards.set(`${appId}:${cardMsgId}`, Date.now());
   }
-  return JSON.parse(buildPermissionAutoApproveDisabledCard(locale, by)) as Record<string, unknown>;
+  return JSON.parse(buildPermissionAutoApproveDisabledCard(locale, by, appId)) as Record<string, unknown>;
 }

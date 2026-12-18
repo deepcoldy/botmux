@@ -23,10 +23,12 @@ if (process.env.BOTMUX_TEST_REQUIRE_LARK_CLI === '1' && !canIsolateNetwork) {
   throw new Error('required lark-cli contract needs working bwrap network isolation');
 }
 describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials)', () => {
-  type IdentityRequest = { mode: string; policyOnly?: boolean; machineCredential?: boolean };
+  type IdentityRequest = { mode: string; policyOnly?: boolean; machineCredential?: boolean;
+    botRequest?: { method: string; path: string; headers: Record<string, string>; body: string } };
   let root: string, binding: LarkToolBinding, server: ReturnType<typeof createServer>, port: number, requests: IdentityRequest[];
   let credentialTypeOverride: string | undefined;
   let machineMode: boolean;
+  let hostedMode: boolean;
   beforeEach(async () => {
     verifyCli();
     // Canonicalize the temp root: a symlinked TMPDIR (e.g. the managed session
@@ -35,6 +37,7 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
     root = realpathSync(mkdtempSync(join(tmpdir(), 'real-lark-contract-'))); requests = [];
     credentialTypeOverride = undefined;
     machineMode = false;
+    hostedMode = false;
     // Build the normal isolated binding without resolving the host's business wrapper.
     binding = prepareLarkToolEnv({ env: { PATH: process.env.PATH }, effectivePath: '', dataDir: root, sessionId: 'contract', appId: 'cli_contract' });
     binding.realBinary = realCli!;
@@ -48,6 +51,12 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
         return;
       }
       const { mode } = parsed;
+      if (hostedMode && mode === 'bot') {
+        res.end(JSON.stringify({ ok: true, appId: binding.appId, mode, hosted: true,
+          ...(parsed.botRequest ? { botResponse: { status: 200, headers: { 'content-type': 'application/json' },
+            body: Buffer.from(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_hosted' }] } })).toString('base64') } } : {}) }));
+        return;
+      }
       if (machineMode && mode === 'user') {
         res.end(JSON.stringify(parsed.machineCredential
           ? { ok: true, mode, issuer: 'machine', credentialType: 'user_access_token', ...await resolveMachineLarkUserCredential() }
@@ -97,6 +106,31 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
       child.on('error', reject); child.on('close', code => resolveResult({ code, out, err }));
     });
   }
+  it.each(['feishu', 'lark'] as const)('runs a real %s bot API read through hosted session transport without a native tenant token', async brand => {
+    binding.brand = brand;
+    writeFileSync(join(binding.configDir, 'config.json'), JSON.stringify({ apps: [{ appId: binding.appId, brand, users: [] }] }));
+    writeFileSync(larkToolBindingPath(root, 'contract'), JSON.stringify(binding), { mode: 0o600 });
+    hostedMode = true;
+    const result = await run(['api', 'GET', '/open-apis/im/v1/messages', '--as', 'bot', '--params', '{"container_id":"oc_chat","container_id_type":"chat","page_size":2}']);
+    expect(result.code, result.err).toBe(0);
+    expect(JSON.parse(result.out)).toMatchObject({ data: { items: [{ message_id: 'om_hosted' }] } });
+    expect(requests[0]).toEqual({ mode: 'bot' });
+    expect(requests[1]?.botRequest?.method).toBe('GET');
+    expect(requests[1]?.botRequest?.path).toContain('/open-apis/im/v1/messages?');
+    expect(requests[1]?.botRequest?.path).toContain('container_id=oc_chat');
+    expect(JSON.stringify(requests)).not.toMatch(/tenant_access_token|fake-not-a-live-credential/);
+  });
+  it('preserves a hosted bot write body and sends it once through the native CLI', async () => {
+    hostedMode = true;
+    const data = { receive_id: 'oc_chat', msg_type: 'text', content: JSON.stringify({ text: '原样保留 --as=user' }) };
+    const result = await run(['api', 'POST', '/open-apis/im/v1/messages', '--as', 'bot',
+      '--params', '{"receive_id_type":"chat_id"}', '--data', JSON.stringify(data)]);
+    expect(result.code, result.err).toBe(0);
+    const writes = requests.filter(r => r.botRequest);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].botRequest?.method).toBe('POST');
+    expect(JSON.parse(Buffer.from(writes[0].botRequest!.body, 'base64').toString())).toEqual(data);
+  });
   it.skipIf(!canIsolateNetwork)('uses the host-selected user inside a sandbox that cannot read the native config or master key', async () => {
     const fixture = machineLarkFixture(root);
     vi.stubEnv('LARKSUITE_CLI_CONFIG_DIR', fixture.configDir); vi.stubEnv('LARKSUITE_CLI_DATA_DIR', fixture.dataDir);

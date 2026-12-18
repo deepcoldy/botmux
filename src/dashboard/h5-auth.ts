@@ -9,6 +9,16 @@ import {
 } from './control-audit.js';
 import { logger } from '../utils/logger.js';
 import { parseWorkflowSidebarEntryPath } from '../core/workflow-sidebar-link.js';
+import {
+  hostedOAuthAppMarked,
+  hostedOAuthTransportFor,
+  hostedOAuthUnavailableError,
+} from '../utils/hosted-oauth-transport.js';
+import type { HostedOAuthConfig } from '../im/lark/hosted/hosted-oauth-client.js';
+import {
+  reconcileDashboardH5OAuthAuthority,
+  type DashboardH5OAuthAuthority,
+} from './h5-oauth-authority.js';
 
 export const DASHBOARD_SESSION_COOKIE = 'botmux_dashboard_session';
 export const DEFAULT_DASHBOARD_SESSION_TTL_MS = 30 * 60_000;
@@ -62,10 +72,18 @@ export interface DashboardAuthIdentity {
   expiresAt: number;
 }
 
-/** H5 login works only with an app, its secret and an allowlist; the
- *  controller answers 404 / 503 otherwise. */
+/** H5 accepts either direct AppSecret credentials or a fully registered hosted
+ * transport. A hosted-but-unavailable marker never falls back to residual env secrets. */
+function dashboardH5CredentialUsable(config: Pick<DashboardH5AuthConfig, 'appId' | 'appSecret'>): boolean {
+  if (!config.appId) return false;
+  if (hostedOAuthAppMarked(config.appId)) {
+    return typeof hostedOAuthTransportFor(config.appId)?.exchangeH5Code === 'function';
+  }
+  return !!config.appSecret;
+}
+
 export function dashboardH5LoginUsable(config: Pick<DashboardH5AuthConfig, 'enabled' | 'appId' | 'appSecret' | 'allowedOpenIds'>): boolean {
-  return config.enabled && !!config.appId && !!config.appSecret && config.allowedOpenIds.length > 0;
+  return config.enabled && dashboardH5CredentialUsable(config) && config.allowedOpenIds.length > 0;
 }
 
 /** Re-apply the current process policy wherever a persisted session is used.
@@ -431,6 +449,22 @@ export function resolveDashboardH5AuthConfig(env: NodeJS.ProcessEnv = process.en
 export interface FeishuH5CodeExchangerOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** Current bots.json authority. Supplied by Dashboard; standalone direct
+   * exchangers without a config loader retain the legacy behavior. */
+  loadConfigs?: () => readonly HostedOAuthConfig[];
+  /** Persistent hosted-tombstone root; tests use an isolated directory. */
+  authorityDataDir?: string;
+}
+
+const LEGACY_H5_AUTHORITY: DashboardH5OAuthAuthority = { ok: true, key: 'legacy-direct' };
+
+function reconcileH5OAuthConfigs(opts: Pick<FeishuH5CodeExchangerOptions, 'loadConfigs' | 'authorityDataDir'>, appId: string): DashboardH5OAuthAuthority {
+  if (!opts.loadConfigs) return LEGACY_H5_AUTHORITY;
+  return reconcileDashboardH5OAuthAuthority({
+    appId,
+    loadConfigs: opts.loadConfigs,
+    ...(opts.authorityDataDir ? { dataDir: opts.authorityDataDir } : {}),
+  });
 }
 
 interface FeishuEnvelope {
@@ -452,7 +486,17 @@ export function createFeishuH5CodeExchanger(
   const timeoutMs = opts.timeoutMs ?? DEFAULT_EXCHANGE_TIMEOUT_MS;
   return {
     async exchange(code: string, outerSignal?: AbortSignal): Promise<{ openId: string; unionId?: string }> {
-      if (!config.appId || !config.appSecret) throw new Error('auth_not_configured');
+      // Reconcile immediately before selecting the credential authority. Startup
+      // registration alone is stale after bot removal or a hosted→direct edit.
+      const authority = reconcileH5OAuthConfigs(opts, config.appId);
+      if (!authority.ok) throw hostedOAuthUnavailableError();
+      const assertAuthorityCurrent = (): void => {
+        const current = reconcileH5OAuthConfigs(opts, config.appId);
+        if (!current.ok || current.key !== authority.key) throw hostedOAuthUnavailableError();
+      };
+      const hosted = hostedOAuthAppMarked(config.appId);
+      if (!config.appId || (!hosted && !config.appSecret)) throw new Error('auth_not_configured');
+      if (hosted && !hostedOAuthTransportFor(config.appId)?.exchangeH5Code) throw hostedOAuthUnavailableError();
       // 每次交换都重新解析 effective origin：全局/config/平台基址热切后，
       // 下一次 H5 登录的授权码交换必须走新域，而不是控制器创建时冻结的旧域。
       const base = larkHosts(config.brand).openApi;
@@ -462,6 +506,29 @@ export function createFeishuH5CodeExchanger(
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       timer.unref?.();
       try {
+        if (hosted) {
+          // Re-read the live registration so unbind/credential loss after the
+          // controller was created cannot fall through to direct token exchange.
+          const transport = hostedOAuthTransportFor(config.appId);
+          if (!transport?.exchangeH5Code) throw hostedOAuthUnavailableError();
+          const result = await transport.exchangeH5Code({
+            appId: config.appId,
+            brand: config.brand,
+            code,
+            signal: controller.signal,
+          });
+          if (!result.ok || result.body.error) throw new Error('provider_rejected');
+          const openId = result.body.openId;
+          const unionId = result.body.unionId;
+          if (typeof openId !== 'string' || !validOpenId(openId)) throw new Error('provider_identity_missing');
+          assertAuthorityCurrent();
+          return {
+            openId,
+            ...(typeof unionId === 'string' && /^on_[A-Za-z0-9_-]{6,128}$/.test(unionId)
+              ? { unionId }
+              : {}),
+          };
+        }
         const appResponse = await fetchImpl(`${base}/open-apis/auth/v3/app_access_token/internal`, {
           method: 'POST',
           headers: { 'content-type': 'application/json; charset=utf-8' },
@@ -487,12 +554,15 @@ export function createFeishuH5CodeExchanger(
         if (!userResponse.ok || userBody?.code !== 0 || !userBody.data) throw new Error('provider_rejected');
         const directOpenId = userBody.data.open_id;
         const directUnionId = userBody.data.union_id;
-        if (typeof directOpenId === 'string' && validOpenId(directOpenId)) return {
-          openId: directOpenId,
-          ...(typeof directUnionId === 'string' && /^on_[A-Za-z0-9_-]{6,128}$/.test(directUnionId)
-            ? { unionId: directUnionId }
-            : {}),
-        };
+        if (typeof directOpenId === 'string' && validOpenId(directOpenId)) {
+          assertAuthorityCurrent();
+          return {
+            openId: directOpenId,
+            ...(typeof directUnionId === 'string' && /^on_[A-Za-z0-9_-]{6,128}$/.test(directUnionId)
+              ? { unionId: directUnionId }
+              : {}),
+          };
+        }
 
         // Some compatible responses only return user_access_token. Resolve the
         // identity and immediately discard that token as well.
@@ -511,6 +581,7 @@ export function createFeishuH5CodeExchanger(
         if (!infoResponse.ok || infoBody?.code !== 0 || typeof openId !== 'string' || !validOpenId(openId)) {
           throw new Error('provider_identity_missing');
         }
+        assertAuthorityCurrent();
         return {
           openId,
           ...(typeof unionId === 'string' && /^on_[A-Za-z0-9_-]{6,128}$/.test(unionId)
@@ -802,6 +873,10 @@ export interface DashboardH5AuthControllerOptions {
   exchangeGate?: DashboardH5ExchangeGate;
   audit: ControlAuditSink;
   sessionSync?: DashboardH5SessionSync | (() => DashboardH5SessionSync | undefined);
+  /** Reload the credential authority before the route-level usability gate as
+   * well as immediately before the default exchanger's upstream request. */
+  loadConfigs?: () => readonly HostedOAuthConfig[];
+  authorityDataDir?: string;
 }
 
 export interface DashboardH5AuthController {
@@ -928,7 +1003,15 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
   const resolveSessionSync = (): DashboardH5SessionSync | undefined => (
     typeof opts.sessionSync === 'function' ? opts.sessionSync() : opts.sessionSync
   );
-  const exchanger = opts.exchanger ?? createFeishuH5CodeExchanger(config);
+  const reconcileAuthority = () => reconcileH5OAuthConfigs(opts, config.appId);
+  const assertAuthorityCurrent = (expectedKey: string): void => {
+    const current = reconcileAuthority();
+    if (!current.ok || current.key !== expectedKey) throw hostedOAuthUnavailableError();
+  };
+  const exchanger = opts.exchanger ?? createFeishuH5CodeExchanger(config, {
+    loadConfigs: opts.loadConfigs,
+    authorityDataDir: opts.authorityDataDir,
+  });
   const exchangeGate = opts.exchangeGate ?? new DashboardH5ExchangeGate();
   const allowed = new Set(config.allowedOpenIds);
   const entryPath = config.entryPath;
@@ -962,11 +1045,17 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
    * audit record. Everything lives inside so that N concurrent replays produce
    * ONE upstream call, ONE session and ONE audit line — not N of each.
    */
-  const exchangeOnce = async (codeKey: string, code: string, scope: DashboardSessionScope | undefined): Promise<H5ExchangeOutcome> => {
+  const exchangeOnce = async (
+    codeKey: string,
+    code: string,
+    scope: DashboardSessionScope | undefined,
+    expectedAuthorityKey: string,
+  ): Promise<H5ExchangeOutcome> => {
     let openId: string;
     let unionId: string | undefined;
     try {
       ({ openId, unionId } = await exchanger.exchange(code));
+      assertAuthorityCurrent(expectedAuthorityKey);
     } catch (error) {
       // 上游的错因优先：审计再写不进去也不能把它盖掉，否则日志里只剩本地错误、
       // 看不出飞书那边到底怎么了。这条路径本来就要抛，没有任何状态要 fail closed。
@@ -1005,6 +1094,26 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
         throw new DashboardH5LocalFailure('session persist', error);
       }
     }
+    try {
+      // durable persistence is another await boundary: a config transition may
+      // have completed while the session was being written. Never return its
+      // cookie to a caller under that newer authority.
+      assertAuthorityCurrent(expectedAuthorityKey);
+    } catch (error) {
+      sessions.revokeAuthSession(created.identity.authSessionId, 'logout');
+      if (sync) {
+        try {
+          await sync.revokeSession(
+            hashDashboardSessionToken(created.token), created.identity.authSessionId, 'logout',
+          );
+        } catch (revokeError) {
+          // The raw token was never returned, so even an orphaned durable row is
+          // unusable. Keep the original authority-change failure as the result.
+          logger.warn(`[dashboard-h5] 配置变更后的会话撤销失败：${describeForLog(revokeError)}`);
+        }
+      }
+      throw error;
+    }
     // Burn the code the moment it becomes a session: a later, non-concurrent
     // replay must not mint a second one even if the provider would answer
     // again. Only the digest is retained — never the code, never the token.
@@ -1020,7 +1129,15 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
       json(res, 404, { ok: false, error: 'h5_auth_disabled' });
       return true;
     }
-    if (!config.appId || !config.appSecret || allowed.size === 0) {
+    // The route gate must observe the same fresh authority as the exchanger;
+    // otherwise a repaired direct config could stay blocked by an old null
+    // marker, or a removed hosted app could pass the gate on a stale transport.
+    const authority = reconcileAuthority();
+    if (!authority.ok) {
+      json(res, 503, { ok: false, error: 'h5_auth_not_configured' });
+      return true;
+    }
+    if (!dashboardH5CredentialUsable(config) || allowed.size === 0) {
       json(res, 503, { ok: false, error: 'h5_auth_not_configured' });
       return true;
     }
@@ -1071,11 +1188,12 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
         json(res, 409, { ok: false, error: 'authorization_code_already_used' });
         return true;
       }
-      // Concurrent duplicates of one code share a single upstream flight AND
-      // its single session; distinct codes beyond the global cap 429
-      // immediately (never queue, so spam cannot stack pending exchanges on
-      // the event loop).
-      const flight = exchangeGate.share(codeKey, () => exchangeOnce(codeKey, code, scope));
+      // Concurrent duplicates share only within one authority generation. A
+      // request that observes a new hosted/direct config must never join an
+      // older flight and inherit its session; the older flight is also fenced
+      // by post-exchange and post-persist generation checks.
+      const flightKey = `${codeKey}:${authority.key}`;
+      const flight = exchangeGate.share(flightKey, () => exchangeOnce(codeKey, code, scope, authority.key));
       if (!flight.ok) {
         rateLimited(res, 'exchange_busy', flight.retryAfterMs);
         return true;

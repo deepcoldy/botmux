@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, realpathSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import type { BotConfig } from '../bot-registry.js';
 import type { Session } from '../types.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
+import { reverseTraceEvents } from './oncall-trace-events.js';
 import { maxArtifactBytes, traceLabel } from './oncall-trace-artifact.js';
 import { parseBytedcliTrace } from './oncall-trace-bytedcli.js';
 import { hasManualSessionTitle } from '../core/session-title-content.js';
@@ -48,6 +49,7 @@ type Stored = Parameters<typeof withStoredOncallTrace>[1] & Pick<Session, 'larkA
 type Location = { dir: string; path: string };
 
 const managed = {
+  followups: /^[a-f0-9]{64}\.json$/,
   changes: /^[a-f0-9]{64}\.json$/,
   bytedcli: /^[a-f0-9]{32}-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/,
   inputs: /^[\w-]{1,80}\.json$/,
@@ -245,7 +247,7 @@ function isTraceArtifact(files: Location, name: string): boolean {
     if (!bytes) return false;
     const [group, leaf] = name.split('/');
     const digest = createHash('sha256').update(bytes).digest('hex');
-    if (group === 'skills' || group === 'changes') return leaf === digest + '.json';
+    if (group === 'skills' || group === 'changes' || group === 'followups') return leaf === digest + '.json';
     if (group === 'versions' && leaf === digest.slice(0, 32) + '.json') return true;
     let data;
     try { data = JSON.parse(bytes.toString()); } catch { return false; }
@@ -267,12 +269,11 @@ function isTraceArtifact(files: Location, name: string): boolean {
 function matchingClose(files: Location, closedAt: string) {
   const fd = openFile(files, 'events.jsonl');
   try {
-    const size = fstatSync(fd).size;
-    const tail = Buffer.alloc(Math.min(size, 64 * 1024 + 1));
-    if (!size || readSync(fd, tail, 0, tail.length, size - tail.length) !== tail.length || tail.at(-1) !== 10) return false;
-    const line = tail.lastIndexOf(10, tail.length - 2) + 1;
-    const event = JSON.parse(tail.subarray(line).toString());
-    return event?.type === 'session_closed' && event.at === closedAt;
+    for (const event of reverseTraceEvents(fd)) {
+      if (event?.type === 'feedback' || event?.type === 'thread_followup' || event?.type === 'chat_followup') continue;
+      return event?.type === 'session_closed' && event.at === closedAt;
+    }
+    return false;
   } finally { closeSync(fd); }
 }
 

@@ -28,6 +28,7 @@ import { authorizeSessionScopedIpc } from '../src/core/daemon-ipc-session-auth.j
 import { readJsonBody, JsonBodyTooLargeError } from '../src/core/dashboard-ipc-server.js';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
+import { narrowFramedPassthroughCommands } from '../src/core/passthrough-commands.js';
 import { buildDispatchKickoffDelivery } from '../src/core/dispatch.js';
 
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
@@ -172,6 +173,9 @@ function deliverPassthrough(h: ReturnType<typeof harness>, messageId: string, tu
     passthroughRequiresArgsReply: () => undefined,
     // The accepted passthrough fences its raw input (card command queue).
     rawInputFenceFor: loadWorkerPoolFunction('rawInputFenceFor', {}),
+    // The delivery fence resolves narrow framed /compact support from the same
+    // table as production; this harness session has no cliId, so it returns [].
+    narrowFramedPassthroughCommands,
 
     logger: { info: vi.fn(), warn: vi.fn() },
   });
@@ -214,6 +218,11 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
     // it at the top of markPromptReady; undefined keeps the `hold && ...` guard
     // false and short-circuits before the retain helper is referenced.
     antigravityFoldedBackgroundHold: undefined,
+    // Shared-thread attach ACK/retry state (worker.ts module-level let).
+    // markPromptReady reads it unconditionally at the top; this fixture never
+    // sets sharedThreadDefaults, so the retry block stays inert, but the
+    // identifier must exist in the bare `with(scope)` sandbox.
+    sharedThreadAttachConfirmationPending: undefined,
     stopBusyPatternIdleProbe: vi.fn(), readyGate: { shouldHold: () => false },
     // markPromptReady consults the Pi submit-ready gate; this harness drives
     // TRAE/Codex lifecycle boundaries and never arms the Pi gate, so the hold

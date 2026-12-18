@@ -91,11 +91,6 @@ export async function deliverPublishedReport(input: {
   syncProject(messageId: string): Promise<{ projectSynced: boolean; projectSyncError?: string }>;
 }): Promise<ReportDeliveryResponse> {
   if (!/^[a-f0-9]{64}$/.test(input.key)) throw new Error('invalid_report_delivery_key');
-  const requestBytes = turnReplyCardRequestBytes(input.cardJson, input.chatId);
-  if (requestBytes > TURN_REPLY_CARD_MAX_BYTES) {
-    return { status: 413, body: { ok: false, error: 'report_publication_too_large',
-      requestBytes, maxBytes: TURN_REPLY_CARD_MAX_BYTES, deliveryKey: input.key } };
-  }
   const dir = join(input.dataDir, 'report-deliveries');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, `${input.key}.json`);
@@ -121,6 +116,17 @@ export async function deliverPublishedReport(input: {
       return { status: 409, body: { ok: false, error: 'report_publication_unknown', deliveryKey: input.key } };
     }
     if (!saved) {
+      // The size gate guards only a genuine first publication. A settled
+      // receipt or a pending journal already returned above; callers rebuild
+      // the card from live preferences on every replay, so checking size
+      // before reading the journal could turn an idempotent replay into 413
+      // after a footer preference grew the card (and leave a pending tombstone
+      // if it were written first).
+      const requestBytes = turnReplyCardRequestBytes(input.cardJson, input.chatId);
+      if (requestBytes > TURN_REPLY_CARD_MAX_BYTES) {
+        return { status: 413, body: { ok: false, error: 'report_publication_too_large',
+          requestBytes, maxBytes: TURN_REPLY_CARD_MAX_BYTES, deliveryKey: input.key } };
+      }
       input.validate();
       input.beforeFirstPublication?.();
       saved = { version: 1, key: input.key, receivedAt: new Date().toISOString(), publication: 'pending' };

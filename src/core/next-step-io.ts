@@ -26,7 +26,8 @@ export const NEXT_STEP_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
 export const nextStepIo: NextStepIo = {
   enabled(ds) {
-    try { return getBot(ds.larkAppId).config.replyCardNextStep === true; } catch { return false; }
+    // Default ON: only an explicit false (persisted) disables the row.
+    try { return getBot(ds.larkAppId).config.replyCardNextStep !== false; } catch { return false; }
   },
   locale: ds => localeForBot(ds.larkAppId) === 'en' ? 'en' : 'zh',
   issue: (ds, prompt, responseToTurnId) => issueSessionCardClickTurn({

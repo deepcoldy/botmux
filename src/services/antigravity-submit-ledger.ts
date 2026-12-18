@@ -75,11 +75,16 @@ export function snapshotAntigravityConversations(brainDir: string): ReadonlySet<
 }
 
 export interface AntigravitySubmitEntry {
+  /** Raw CRLF-only text identity. */
   readonly sha: string;
+  /** Optional Co-stripped weak comparison key; never an identity by itself. */
+  readonly weakSha?: string;
+  /** Exact BotMux envelope identity required before a weak match can be owned. */
+  readonly messageLocationId?: string;
   readonly baseline: AntigravitySubmitBaseline;
   /** Write order within this pane. */
   readonly seq: number;
-  claim?: { conversationId: string; key: string };
+  claim?: { conversationId: string; key: string; kind: 'raw' | 'weak' };
   /** Incremental scan state of this entry's own transcript suffix. */
   scan?: { path: string; nextOffset: number; matches: AntigravityUserInputMatch[] };
   /** Ledger seq at which the worker reported this input's turn finished.
@@ -105,8 +110,12 @@ export class AntigravitySubmitLedger {
   constructor(private readonly brainDir?: string) {}
 
   /** Record an input written to the pane (call before its Enter can land). */
-  register(sha: string, baseline: AntigravitySubmitBaseline): AntigravitySubmitEntry {
-    const entry: AntigravitySubmitEntry = { sha, baseline, seq: ++this.seq };
+  register(
+    sha: string,
+    baseline: AntigravitySubmitBaseline,
+    weakIdentity: { weakSha?: string; messageLocationId?: string } = {},
+  ): AntigravitySubmitEntry {
+    const entry: AntigravitySubmitEntry = { sha, baseline, ...weakIdentity, seq: ++this.seq };
     this.entries.push(entry);
     this.prune();
     return entry;
@@ -118,7 +127,10 @@ export class AntigravitySubmitLedger {
     if (entry.settledAtSeq === undefined) entry.settledAtSeq = this.seq;
   }
 
-  /** Claim this entry's USER_INPUT in `conversationId`, if it is provably its. */
+  /** Claim this entry's USER_INPUT in `conversationId`, if it is provably its.
+   *  Raw matches are considered before weak ones. A weak match additionally
+   *  needs the exact BotMux envelope id and must have neither a weak ambiguity
+   *  nor a live raw competitor. */
   tryClaim(entry: AntigravitySubmitEntry, conversationId: string | undefined): boolean {
     if (entry.claim) return entry.claim.conversationId === conversationId;
     if (!conversationId || entry.settledAtSeq !== undefined) return false;
@@ -132,18 +144,25 @@ export class AntigravitySubmitLedger {
       if (minOffset === undefined) return false;
       entry.scan = { path, nextOffset: minOffset, matches: [] };
     }
-    // Only the bytes appended since the last probe are read.
-    const scanned = scanAntigravityUserInputMatches(path, entry.sha, entry.scan.nextOffset);
+    // Only the bytes appended since the last probe are read. The scanner keeps
+    // raw and weak evidence separate even when this entry cannot use the latter.
+    const scanned = scanAntigravityUserInputMatches(path, entry.sha, entry.scan.nextOffset, entry.weakSha);
     if (!scanned) return false;
     entry.scan.matches.push(...scanned.matches);
     entry.scan.nextOffset = scanned.nextOffset;
     const claimed = this.claims.get(conversationId) ?? new Set<string>();
-    const match = entry.scan.matches.find(candidate => !claimed.has(recordKey(path, candidate)));
+    const available = entry.scan.matches.filter(candidate => !claimed.has(recordKey(path, candidate)));
+    const rawMatch = available.find(candidate => candidate.kind === 'raw');
+    const weakMatch = available.find(candidate => candidate.kind === 'weak'
+      && !!entry.messageLocationId
+      && candidate.messageLocationId === entry.messageLocationId
+      && !this.weakAmbiguous(entry, candidate));
+    const match = rawMatch ?? weakMatch;
     if (!match) return false;
     const key = recordKey(path, match);
     claimed.add(key);
     this.claims.set(conversationId, claimed);
-    entry.claim = { conversationId, key };
+    entry.claim = { conversationId, key, kind: match.kind };
     entry.scan = undefined;
     return true;
   }
@@ -154,6 +173,14 @@ export class AntigravitySubmitLedger {
   private ambiguous(entry: AntigravitySubmitEntry): boolean {
     return this.entries.some(other => other !== entry && other.sha === entry.sha && !other.claim
       && (other.seq > entry.seq || other.settledAtSeq === undefined || other.settledAtSeq >= entry.seq));
+  }
+
+  /** Weak text equality is not ownership. Refuse it whenever another live
+   *  submit shares the stripped key, or its raw identity matches this record. */
+  private weakAmbiguous(entry: AntigravitySubmitEntry, match: AntigravityUserInputMatch): boolean {
+    return this.entries.some(other => other !== entry && !other.claim
+      && (other.seq > entry.seq || other.settledAtSeq === undefined || other.settledAtSeq >= entry.seq)
+      && ((!!entry.weakSha && other.weakSha === entry.weakSha) || other.sha === match.rawSha256));
   }
 
   private prune(): void {
@@ -167,8 +194,18 @@ export class AntigravitySubmitLedger {
     this.entries = this.entries.filter(entry => {
       if (excess <= 0 || entry.settledAtSeq === undefined) return true;
       const settledAt = entry.settledAtSeq;
-      const stillRelevant = this.entries.some(other => other !== entry && other.sha === entry.sha
-        && !other.claim && other.settledAtSeq === undefined && other.seq <= settledAt);
+      const stillRelevant = this.entries.some(other => {
+        if (other === entry || other.claim || other.settledAtSeq !== undefined || other.seq > settledAt) return false;
+        if (other.sha === entry.sha) return true;
+        // A settled raw/weak competitor must remain while an earlier weak
+        // submit is unresolved: its already-written record still blocks that
+        // weak claim. Looking only at raw sha would let capacity pressure turn
+        // a previous refusal into ownership on the next recheck.
+        if (entry.weakSha !== undefined && other.weakSha === entry.weakSha) return true;
+        // Raw-only legacy entries carry no weak key from which to disprove
+        // competition with a weak submit. Keep them conservatively instead.
+        return entry.weakSha === undefined && other.weakSha !== undefined;
+      });
       if (stillRelevant) return true;
       excess -= 1;
       return false;

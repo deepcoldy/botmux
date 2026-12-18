@@ -95,6 +95,41 @@ describe('applyRespawnConfigPatch', () => {
     expect(cfg.replyDelivery).toBe('transcript');
   });
 
+  it('qoderPermissionMode follows the tri-state contract so /restart picks up the latest mode', () => {
+    // Fork-time snapshot carried the old yolo; a /botconfig change to acceptEdits
+    // must ride the restart patch and replace it.
+    const cfg: Cfg = { ...forkSnapshot(), cliId: 'qodercli', qoderPermissionMode: 'yolo' };
+    applyRespawnConfigPatch(cfg, { qoderPermissionMode: 'acceptEdits' });
+    expect(cfg.qoderPermissionMode).toBe('acceptEdits');
+    // null explicitly clears the snapshot back to legacy resolution.
+    applyRespawnConfigPatch(cfg, { qoderPermissionMode: null });
+    expect(cfg.qoderPermissionMode).toBeUndefined();
+    // undefined (older daemon / lookup failure) keeps the existing snapshot.
+    cfg.qoderPermissionMode = 'auto';
+    applyRespawnConfigPatch(cfg, {});
+    expect(cfg.qoderPermissionMode).toBe('auto');
+  });
+
+  it('refreshes disableCliBypass and composes with a cleared qoder mode (both directions)', () => {
+    // Fork snapshot: bypass false + yolo. Clearing the mode must not re-emit yolo
+    // against a stale false bypass; the restart patch carries fresh bypass=true.
+    const secured: Cfg = { ...forkSnapshot(), cliId: 'qodercli', qoderPermissionMode: 'yolo', disableCliBypass: false };
+    applyRespawnConfigPatch(secured, { qoderPermissionMode: null, disableCliBypass: true });
+    expect(secured.qoderPermissionMode).toBeUndefined();
+    expect(secured.disableCliBypass).toBe(true);
+
+    // Reverse switch: stale true must not block a newly selected yolo.
+    const opened: Cfg = { ...forkSnapshot(), cliId: 'qodercli', qoderPermissionMode: 'default', disableCliBypass: true };
+    applyRespawnConfigPatch(opened, { qoderPermissionMode: 'yolo', disableCliBypass: false });
+    expect(opened.qoderPermissionMode).toBe('yolo');
+    expect(opened.disableCliBypass).toBe(false);
+
+    // undefined keeps the snapshot.
+    const untouched: Cfg = { ...forkSnapshot(), disableCliBypass: true };
+    applyRespawnConfigPatch(untouched, {});
+    expect(untouched.disableCliBypass).toBe(true);
+  });
+
   it('an empty workingDir is ignored; traex reconfigure follows traexAutoModel or codexRpcInput', () => {
     const cfg = forkSnapshot();
     expect(applyRespawnConfigPatch(cfg, { workingDir: '' }).traexReconfigure).toBe(false);
@@ -114,6 +149,24 @@ describe('respawnConfigPatchFromMessage', () => {
     expect(cfg).toMatchObject({
       model: 'sonnet', startupCommands: ['/effort low'], launchShell: 'bash', replyDelivery: 'transcript',
     });
+  });
+
+  it('crash-park 消息转发最新 Qoder 模式与 bypass；普通消息不转发这两个启动字段', () => {
+    const parked = respawnConfigPatchFromMessage({
+      qoderPermissionMode: 'acceptEdits', disableCliBypass: true,
+    }, true);
+    expect(parked.qoderPermissionMode).toBe('acceptEdits');
+    expect(parked.disableCliBypass).toBe(true);
+    const cfg: Cfg = { ...forkSnapshot(), cliId: 'qodercli', qoderPermissionMode: 'yolo', disableCliBypass: false };
+    applyRespawnConfigPatch(cfg, parked);
+    expect(cfg.qoderPermissionMode).toBe('acceptEdits');
+    expect(cfg.disableCliBypass).toBe(true);
+
+    const normal = respawnConfigPatchFromMessage({
+      qoderPermissionMode: 'acceptEdits', disableCliBypass: true,
+    }, false);
+    expect(normal.qoderPermissionMode).toBeUndefined();
+    expect(normal.disableCliBypass).toBeUndefined();
   });
 
   it('普通消息不得改变在跑 pane 的投递门控或启动配置', () => {

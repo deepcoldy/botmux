@@ -16,6 +16,7 @@ import { dashboardEventBus } from './dashboard-events.js';
 import { gateHumanDecisionAttempt } from './human-decision-store.js';
 import {
   askKeyFor,
+  askPersistVersionForQuestions,
   dispatchUuidForAsk,
   HANDOFF_RETENTION_MS,
   type AskPersistStore,
@@ -29,7 +30,7 @@ import type {
   CreateAskInput,
   PendingAsk,
 } from './ask-types.js';
-import { AskDispatchError, nativeGatewayExecutionEndedResult } from './ask-types.js';
+import { AskDispatchError, nativeGatewayExecutionEndedResult, pickAskCardShell } from './ask-types.js';
 import type { NativeGatewayAnswerAction } from './native-gateway-contract.js';
 import { supportsAskCustomInput, parseAskCustomFields } from './ask-custom-input.js';
 import { askChoiceProblem, splitAskTexts } from './ask-choice.js';
@@ -336,8 +337,23 @@ function expireAskAtDeadline(ask: InternalPending | undefined): void {
   if (ask && !ask.settled && ask.timeoutMs !== 0
     && (!ask.timeoutStartsAfterDelivery || ask.timeoutStartedAt !== undefined)
     && Date.now() >= ask.deadlineAt) {
-    settle(ask.askId, { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true });
+    settle(ask.askId, timedOutResult(ask));
   }
+}
+
+/** The terminal result for a deadline that passed with no answer. With a caller-preset
+ *  `timeoutDefaultKey` the result still says `timedOut` (nobody chose it) but carries the
+ *  key as `answers` and `defaultApplied: true`, so the caller can proceed on its own preset
+ *  instead of reading the timeout as a refusal. A key the question no longer offers (a
+ *  hand-edited record) falls back to the plain timeout. */
+function timedOutResult(ask: Pick<PendingAsk, 'timeoutDefaultKey' | 'questions'>): AskResult {
+  const key = ask.timeoutDefaultKey;
+  const [only] = ask.questions;
+  if (key !== undefined && ask.questions.length === 1 && !only!.multiSelect
+    && Array.isArray(only?.options) && only!.options.some(option => option.key === key)) {
+    return { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true, defaultApplied: true, answers: [[key]] };
+  }
+  return { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true };
 }
 
 function permissionOriginChanged(ask: InternalPending): boolean {
@@ -536,6 +552,9 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       sessionId: input.sessionId,
       chatType: input.chatType,
       answererOpenId: input.answererOpenId,
+      ...(input.answererLabel !== undefined ? { answererLabel: input.answererLabel } : {}),
+      ...(input.allowTextReply !== undefined ? { allowTextReply: input.allowTextReply } : {}),
+      ...pickAskCardShell(input),
       mentionedOpenId: input.mentionedOpenId,
       deliveryTarget: input.deliveryTarget ? { ...input.deliveryTarget } : undefined,
       literalPrompt: input.literalPrompt,
@@ -619,6 +638,9 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     (ask.timeoutMs === 0) === (input.timeoutMs === 0) &&
     ask.literalPrompt === input.literalPrompt &&
     ask.answererOpenId === input.answererOpenId &&
+    ask.answererLabel === input.answererLabel &&
+    (ask.allowTextReply !== false) === (input.allowTextReply !== false) &&
+    JSON.stringify(pickAskCardShell(ask)) === JSON.stringify(pickAskCardShell(input)) &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
     JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&
     isHookPermissionAsk(ask) === isHookPermissionAsk(input) &&
@@ -642,6 +664,7 @@ function questionsShape(qs: PendingAsk['questions']): string {
   return JSON.stringify(
     qs.map((q) => ({
       p: q.prompt,
+      diff: q.diff,
       m: !!q.multiSelect,
       d: q.defaultSelectedKeys,
       input: q.inputMode,
@@ -686,7 +709,7 @@ function sendCardForAsk(ask: InternalPending): void {
         if (live.timeoutMs !== 0 && live.timeoutStartsAfterDelivery && live.timeoutStartedAt === undefined) {
           live.deadlineAt = Date.now() + live.timeoutMs;
         }
-        const { messageId } = await dispatcher!.send(snapshot(ask));
+        const { messageId } = await dispatcher!.send(snapshot(ask), () => pending.get(ask.askId) === live && !live.settled);
         const cur = pending.get(ask.askId);
         if (cur) {
           cur.cardMessageId = messageId;
@@ -726,9 +749,12 @@ function sendCardForAsk(ask: InternalPending): void {
         logger.warn?.(
           `ask-broker: ${ask.askId} card dispatch failed (${retryable ? 'transient, retries exhausted' : 'not retryable'}): ${msg}`,
         );
+        const dispatchCode = err instanceof AskDispatchError && err.code === 'click_only_card_not_interactive'
+          ? 'click_only_card_not_interactive'
+          : 'card_delivery_failed';
         settle(ask.askId, {
           kind: 'invalidated', reason: `card dispatch failed: ${msg}`,
-          failureCode: 'card_delivery_failed',
+          failureCode: dispatchCode,
           selected: null, by: null, comment: null, timedOut: false,
         });
         return;
@@ -743,7 +769,7 @@ function armAskTimeout(ask: InternalPending, timeoutMs: number, startedAt: numbe
   ask.timeoutStartedAt = startedAt;
   ask.deadlineAt = startedAt + timeoutMs;
   ask.timeoutHandle = setTimeout(() => {
-    settle(ask.askId, { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true });
+    settle(ask.askId, timedOutResult(ask));
   }, timeoutMs);
   ask.timeoutHandle.unref?.();
 }
@@ -841,7 +867,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
   // until claimed; a settled ask without one has nothing left to resume.
   if (ask.settled && !ask.answeredResult) return;
   const persisted: PersistedAsk = {
-    v: 2,
+    v: askPersistVersionForQuestions(ask.questions, ask),
     askKey: ask.askKey,
     requestId: ask.requestId,
     originKind: ask.originKind,
@@ -856,6 +882,9 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
     sessionId: ask.sessionId,
     chatType: ask.chatType,
     answererOpenId: ask.answererOpenId,
+    ...(ask.answererLabel !== undefined ? { answererLabel: ask.answererLabel } : {}),
+    ...(ask.allowTextReply !== undefined ? { allowTextReply: ask.allowTextReply } : {}),
+    ...pickAskCardShell(ask),
     mentionedOpenId: ask.mentionedOpenId,
     deliveryTarget: ask.deliveryTarget,
     questions: ask.questions,
@@ -1209,6 +1238,12 @@ export function submitCustomReply(args: {
   return submitCustomReplyWith(args, { kind: 'talk', actor: args.actor });
 }
 
+// A patch may still be uploading or fail to reach the recipient. A message
+// in that thread must not count as an answer before the review card arrives.
+function canAcceptTextReply(ask: InternalPending): boolean {
+  return ask.allowTextReply !== false && (ask.questions[0]?.diff === undefined || ask.cardDeliveredAt !== undefined);
+}
+
 function submitCustomReplyWith(
   args: { askId: string; by: string; text: string; actor?: AskAnswerActor },
   authority: AnswerAuthority,
@@ -1217,7 +1252,7 @@ function submitCustomReplyWith(
   const ask = pending.get(args.askId);
   const gate = gateAskDecision(ask, { by: args.by }, authority);
   if (gate !== 'ready') return gate;
-  if (!ask || isUnclaimedHookAsk(ask)) return 'stale';
+  if (!ask || isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) return 'stale';
   const text = args.text.trim();
   if (!text) return 'stale';
 
@@ -1260,7 +1295,7 @@ export interface AskMessageAnchor {
 
 export function findPendingAskByAnchor(args: AskMessageAnchor): PendingAsk | undefined {
   for (const ask of pending.values()) {
-    if (!exactAnchorMatches(ask, args)) continue;
+    if (!exactAnchorMatches(ask, args) || !canAcceptTextReply(ask)) continue;
     if (isUnclaimedHookAsk(ask)) {
       logger.info?.(
         `ask-broker: ask ${ask.askId} has no hook attached (dormant) — text is not taken as its answer`,
@@ -1270,7 +1305,7 @@ export function findPendingAskByAnchor(args: AskMessageAnchor): PendingAsk | und
     return snapshot(ask);
   }
   for (const ask of pending.values()) {
-    if (!legacyFallbackMatches(ask, args)) continue;
+    if (!legacyFallbackMatches(ask, args) || !canAcceptTextReply(ask)) continue;
     if (isUnclaimedHookAsk(ask)) {
       logger.info?.(
         `ask-broker: ask ${ask.askId} has no hook attached (dormant) — text is not taken as its answer`,
@@ -1294,7 +1329,7 @@ export function listPendingHostChoicesByAnchor(args: AskMessageAnchor & {
   const matches: PendingAsk[] = [];
   for (const ask of pending.values()) {
     expireAskAtDeadline(ask);
-    if (!hostChoiceFallbackMatches(ask, args) || isUnclaimedHookAsk(ask)) continue;
+    if (!hostChoiceFallbackMatches(ask, args) || isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) continue;
     if (args.sessionId !== undefined && ask.sessionId !== args.sessionId) continue;
     if (!isAuthorizedToAnswer(ask, args.by, { kind: 'talk', actor: args.actor })) continue;
     matches.push(snapshot(ask));
@@ -1309,7 +1344,7 @@ export function listPendingAsksByAnchor(args: AskMessageAnchor): PendingAsk[] {
   const exact: PendingAsk[] = [];
   const fallback: PendingAsk[] = [];
   for (const ask of pending.values()) {
-    if (isUnclaimedHookAsk(ask)) continue;
+    if (isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) continue;
     if (exactAnchorMatches(ask, args)) exact.push(snapshot(ask));
     else if (legacyFallbackMatches(ask, args)) fallback.push(snapshot(ask));
   }
@@ -1352,7 +1387,7 @@ export function findPendingLegacyAskByCard(args: {
   cardMessageId: string;
 }): PendingAsk | undefined {
   for (const ask of pending.values()) {
-    if (isUnclaimedHookAsk(ask)) continue;
+    if (isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) continue;
     if (ask.settled || ask.larkAppId !== args.larkAppId || ask.chatId !== args.chatId
       || ask.cardMessageId !== args.cardMessageId) continue;
     if (ask.legacyUnscopedChatText === true || isRootlessHostChoiceAsk(ask)) return snapshot(ask);
@@ -1434,7 +1469,7 @@ export function submitDocumentAskReply(args: {
   if (args.chatType !== 'p2p' || !args.parentMessageId?.startsWith('om_')
     || !args.text.trim() || args.text.trimStart().startsWith('/')) return false;
   for (const ask of pending.values()) {
-    if (ask.settled || !ask.deliveryTarget || ask.larkAppId !== args.larkAppId
+    if (ask.settled || !ask.deliveryTarget || !canAcceptTextReply(ask) || ask.larkAppId !== args.larkAppId
       || ask.cardMessageId !== args.parentMessageId || ask.deliveryTarget.openId !== args.by) continue;
     return submitCustomReply({ askId: ask.askId, by: args.by, text: args.text }) === 'accepted';
   }
@@ -1639,9 +1674,7 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
     const timeoutHandle = hasStashedAnswer || awaitsDelivery || noDeadline
       ? undefined
       : setTimeout(() => {
-          settle(p.askId, {
-            kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true,
-          });
+          settle(p.askId, timedOutResult(p));
         }, remaining);
     timeoutHandle?.unref?.();
 
@@ -1664,6 +1697,9 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       sessionId: p.sessionId,
       chatType: p.chatType,
       answererOpenId: p.answererOpenId,
+      ...(p.answererLabel !== undefined ? { answererLabel: p.answererLabel } : {}),
+      ...(p.allowTextReply !== undefined ? { allowTextReply: p.allowTextReply } : {}),
+      ...pickAskCardShell(p),
       mentionedOpenId: p.mentionedOpenId,
       deliveryTarget: p.deliveryTarget,
       questions: p.questions,
@@ -2102,7 +2138,8 @@ export function submitAskFromDesktop(args: {
   if (!ask) return 'stale';
   if (ask.settled) return 'already_settled';
 
-  if (hasAskForm(ask.questions)) return 'invalid_form';
+  // The desktop selections-only UI does not render a diff.
+  if (ask.questions[0]?.diff !== undefined || hasAskForm(ask.questions)) return 'invalid_form';
   // A per-question custom form may hold answerer text drafts this selections-only
   // API cannot express. Once such a draft exists, desktop must not settle the ask
   // with options and silently drop the typed answers.

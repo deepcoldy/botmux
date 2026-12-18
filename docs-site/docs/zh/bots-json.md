@@ -86,6 +86,7 @@
 | 会话一直等人处理时提醒 owner | `sessionOwnerReminder`（见[等待提醒与无进展提醒](#reminders)） |
 | 用国际版 Lark | `brand: "lark"` |
 | 只让当前 Bot 走自定义 OpenAPI 网关 | `openApiBaseUrl` |
+| 暂时停用某个 Bot，但保留它在数组中的位置 | `disabled: true`（见下方[停用单个 Bot](#停用单个-bot)） |
 
 ## 必填
 
@@ -99,6 +100,14 @@
 可选的 `brand` 说明这个应用属于哪个平台：`feishu`（默认，中国版飞书）或 `lark`（国际版 Lark）。接口地址、授权链接都按它来。`botmux setup` 会自动识别并写入；一个 bot 绑定一个租户，要换平台就重新配一个 bot。
 
 可选的 `openApiBaseUrl` 只覆盖当前 Bot 的 OpenAPI 与 WS 长连握手基址，例如 `"openApiBaseUrl": "https://open-api.example.com"`。它优先于品牌环境变量、用户全局配置和平台下发默认值，不影响其它 Bot，也不改官方控制台域名。可通过 `/botconfig set openApiBaseUrl https://open-api.example.com` 设置、`/botconfig unset openApiBaseUrl` 清除；保存后立即热切 Client/WSClient，无需重启或中断会话。手改 `bots.json` 由 daemon 的 30 秒周期核对自动接入。完整优先级和 URL 校验规则见[全局设置](/global-settings#自定义-openapi-基址)。
+
+## 停用单个 Bot
+
+在要停用的条目里写 `"disabled": true`，然后执行 `botmux restart`。supervisor 的启动、重启和 watchdog 都不会拉起这个 Bot，`botmux start-bot` 也不能覆盖该状态；要恢复时删掉这个字段或改为 `false`，再重启。
+
+停用只影响进程启动，不会删除条目或凭据。该条目仍占着原来的数组下标，因此后面 Bot 的 `BOTMUX_BOT_INDEX`、默认进程名（`botmux-<序号>`）和日志文件名都不会前移。停用行即使缺少旧凭据或 CLI 已失效，也不会阻塞其它 Bot 的启动预检。
+
+它和 `apiOnly` 不同：`apiOnly: true` 仍会启动一个 core-only daemon，只是不连接飞书并提供 HTTP 控制 API；`disabled: true` 不启动任何 Bot daemon。
 
 ## CLI 与模型
 
@@ -630,10 +639,13 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | --- | --- | --- |
 | `replyFooterEnabled` | 开 | 整个页脚（含分隔线和语音按钮）的总开关 |
 | `replyFooterBrand` | 开 | 品牌签名，仍受 `brandLabel` 和全局签名开关约束 |
+| `replyFooterConsole` | 开 | 页脚的平台控制台入口；仅远程访问开启、绑定中心平台且品牌签名显示时出现，关闭不影响远程访问终端能力 |
 | `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
 | `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
+| `replyFooterSession` | 关 | 会话 ID 前 8 位，如 `sid: a1b2c3d4`。没有会话 ID 时省略 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
+| `replyFooterCompact` | 关 | 精简页脚：缩短品牌和耗时写法、保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
 | `showReplyTiming` | 关 | 等待和执行耗时；缺少可靠计时时不显示 |
 
 - 关掉总开关不会清空各项设置，重新打开后恢复原样。所有块都关了或没内容时，整个页脚和分隔线都会省略。
@@ -770,7 +782,14 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 1. Dashboard：「Bot 配置 → 高级」里开启「零注入」。
 2. `bots.json`：在对应 bot 上写 `"promptInjection": "none"`；改回 `"default"` 或删掉字段就恢复。
 
-存量会话可在 Dashboard「Bot 配置」页的「批量更新存量会话的提示词模式」中统一切换。默认覆盖所有 Bot，也可选择多个 Bot。运行中的会话在任务和回复完成后冷更新并续接原生会话；休眠和关闭的会话保存新模式，人工暂停保持暂停。结果按会话显示，启动失败自动重试，daemon 重启后继续处理。切换影响后续输入，原生会话历史仍保留；新会话使用 Bot 默认配置。
+存量会话有两种更新入口，目标模式都在提交前的确认窗里列出：
+
+- **单个 Bot**：在「Bot 配置 → 高级 → 零注入」里点「应用到存量会话」，目标模式取该 Bot 已保存的模式。
+- **Agent 范围**：由 Agent 统一管理零注入时，在「Agent 配置 → 零注入」保存并同步后，点同一按钮一次性更新该 Agent 关联且已同步的所有 Bot。
+
+提交前有确认窗列出范围与目标模式。单个 Bot / Agent 入口由服务端按最新保存配置重新解析范围并与确认快照核对，模式或关联范围变化时要求重新确认。运行中的会话在任务和回复完成后冷更新并续接原生会话；休眠和关闭的会话保存新模式，人工暂停保持暂停。结果按 Bot 和会话展示，单个 Bot 离线或在更新期间被移除只标记该 Bot 失败、不影响其他 Bot 的进度；更新请求持久保存，daemon 重启后继续处理。切换影响后续输入，原生会话历史仍保留；新会话使用 Bot 默认配置。
+
+> **升级迁移**：「Bot 配置」页顶部原有的全局 / 多选批量入口（可在操作时临时选择模式、不改新会话默认）及其 `{mode}` / `{mode,botIds}` 请求形态已移除，旧 Dashboard 标签页或自定义调用方发送这类请求会收到 400。需要批量更新存量会话时，先在各 Bot（或统一管理零注入的 Agent）上保存目标模式，再用上面的单个 Bot / Agent 入口「应用到存量会话」；该目标模式同时是这些 Bot 新会话的默认模式，不再支持只对存量会话生效的一次性临时模式。
 
 开启后：
 

@@ -90,7 +90,8 @@ vi.mock('../src/services/traex-transcript.js', () => ({
   findTraexSessionIdByBotmuxSessionId: vi.fn(() => undefined),
 }));
 
-vi.mock('../src/services/pi-transcript.js', () => ({
+vi.mock('../src/services/pi-transcript.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/services/pi-transcript.js')>()),
   findPiTranscriptBySessionId: vi.fn(() => undefined),
   piPreviousTranscriptDir: vi.fn(() => undefined),
 }));
@@ -754,6 +755,7 @@ describe('getSessionTokenUsage', () => {
       cacheCreateTokens: 0,
       turns: 0,
       model: '',
+      modelAttributionIncomplete: true,
     });
     expect(findCodexSessionIdByBotmuxSessionId).toHaveBeenCalledWith(
       'botmux-sid',
@@ -820,6 +822,7 @@ describe('getSessionTokenUsage', () => {
         cacheCreateTokens: 0,
         turns: 0,
         model: '',
+        modelAttributionIncomplete: true,
       },
       // Codex folds to a cumulative-only snapshot; no per-turn tracking.
       turnTokens: null,
@@ -1033,7 +1036,7 @@ describe('getSessionTokenUsage', () => {
       turns: 1,
       model: 'claude-sonnet-4-20250514',
     });
-    expect(findPiTranscriptBySessionId).toHaveBeenCalledWith('pi-sid', '/tmp', undefined, undefined);
+    expect(findPiTranscriptBySessionId).toHaveBeenCalledWith('pi-sid', '/tmp', undefined, undefined, 'botmux-sid');
   });
 
   it('reports Pi context usage without window when models.json is unavailable', () => {

@@ -395,6 +395,132 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(readSessionTaskProgress(session).children).toMatchObject([{ id: threadId, state: "done" }]);
   });
 
+  it("keeps completed Codex children on their own turn while allowing a later follow-up", () => {
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "12", "14");
+    const cliSessionId = "01234567-89ab-4def-8123-456789abce00";
+    const review = "01234567-89ab-4def-8123-456789abce01";
+    const waiting = "01234567-89ab-4def-8123-456789abce02";
+    const rollout = join(day, `rollout-2026-12-14T12-00-00-${cliSessionId}.jsonl`);
+    const first = Date.parse("2026-12-14T12:00:00Z");
+    const second = first + 60_000;
+    const event = (timestamp: number, payload: unknown) => ({
+      timestamp: new Date(timestamp).toISOString(), type: "event_msg", payload,
+    });
+    const call = (name: string, id: string) => ({
+      type: "response_item",
+      payload: { type: "function_call", name, call_id: id, arguments: JSON.stringify({ task_name: id }) },
+    });
+    const agent = (timestamp: number, thread: string, kind: string, id: string) => event(timestamp, {
+      type: "item_completed", item: { type: "SubAgentActivity", kind, id, agent_thread_id: thread },
+    });
+    const append = (...entries: unknown[]) =>
+      writeFileSync(rollout, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
+    mkdirSync(day, { recursive: true });
+    append(
+      { type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } },
+      event(first, { type: "task_started", turn_id: "first" }),
+      call("spawn_agent", "independent_review"),
+      agent(first + 1_000, review, "started", "independent_review"),
+      agent(first + 2_000, review, "completed", "review-complete"),
+      call("spawn_agent", "background"),
+      agent(first + 3_000, waiting, "started", "background"),
+    );
+    const session = { sessionId: "botmux-turn-scope", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: review, title: "independent_review", state: "done" },
+      { id: waiting, state: "running" },
+    ]);
+
+    // The live card can render before the provider appends a new native turn.
+    expect(readSessionTaskProgress({ ...session, turnReceivedAtMs: second }).children)
+      .toMatchObject([{ id: waiting, state: "running" }]);
+    append(
+      event(second + 1_000, { type: "task_started", turn_id: "second" }),
+      agent(second + 2_000, review, "completed", "review-complete"),
+    );
+    expect(readSessionTaskProgress(session).children).toMatchObject([{ id: waiting, state: "running" }]);
+
+    append(
+      call("followup_task", "review-followup"),
+      agent(second + 3_000, review, "interacted", "review-followup"),
+      agent(second + 4_000, review, "completed", "review-second-complete"),
+    );
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: review, state: "done" },
+      { id: waiting, state: "running" },
+    ]);
+    __resetTaskProgressCacheForTest();
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: review, state: "done" },
+      { id: waiting, state: "running" },
+    ]);
+    append(
+      agent(second + 5_000, waiting, "completed", "background-complete"),
+      event(second + 60_000, { type: "task_started", turn_id: "third" }),
+    );
+    expect(readSessionTaskProgress(session).children).toEqual([]);
+    expect(shouldRenderTaskProgress(readSessionTaskProgress(session))).toBe(false);
+  });
+
+  it("does not re-stamp an already-settled Codex child from a repeated status map in a later turn", () => {
+    // The wait/status tool result can be delivered again for the same agent in a
+    // later turn. Settlement turn/time must stay bound to the first transition,
+    // otherwise the repeated terminal map reopens the previous turn's row.
+    process.env.SESSION_DATA_DIR = join(root, "data");
+    process.env.CODEX_HOME = join(root, "codex-home");
+    const day = join(process.env.CODEX_HOME, "sessions", "2026", "12", "14");
+    const cliSessionId = "01234567-89ab-4def-8123-456789abce10";
+    const oldAgent = "01234567-89ab-4def-8123-456789abce11";
+    const newAgent = "01234567-89ab-4def-8123-456789abce12";
+    const rollout = join(day, `rollout-2026-12-14T13-00-00-${cliSessionId}.jsonl`);
+    const first = Date.parse("2026-12-14T13:00:00Z");
+    const second = first + 60_000;
+    const event = (timestamp: number, payload: unknown) => ({
+      timestamp: new Date(timestamp).toISOString(), type: "event_msg", payload,
+    });
+    const item = (payload: unknown) => ({ type: "response_item", payload });
+    const spawn = (callId: string, agentId: string) => [
+      item({ type: "function_call", name: "spawn_agent", call_id: callId, arguments: JSON.stringify({ task_name: callId }) }),
+      item({ type: "function_call_output", call_id: callId, output: JSON.stringify({ agent_id: agentId }) }),
+    ];
+    const statusMap = (callId: string, status: Record<string, unknown>) => item({
+      type: "function_call_output", call_id: callId, output: JSON.stringify({ status }),
+    });
+    const append = (...entries: unknown[]) =>
+      writeFileSync(rollout, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
+    mkdirSync(day, { recursive: true });
+    append(
+      { type: "session_meta", payload: { id: cliSessionId, cwd: "/repo" } },
+      event(first, { type: "task_started", turn_id: "first" }),
+      ...spawn("sp-old", oldAgent),
+      statusMap("wait-1", { [oldAgent]: { completed: "done" } }),
+    );
+    const session = { sessionId: "botmux-turn-scope-status", cliId: "codex-app" as const, cliSessionId, cwd: "/repo" };
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: oldAgent, state: "done" },
+    ]);
+
+    append(
+      event(second, { type: "task_started", turn_id: "second" }),
+      // Re-delivered terminal map for the OLD agent after the turn boundary.
+      statusMap("wait-2", { [oldAgent]: { completed: "done" } }),
+    );
+    expect(readSessionTaskProgress(session).children).toEqual([]);
+    __resetTaskProgressCacheForTest();
+    expect(readSessionTaskProgress(session).children).toEqual([]);
+
+    // Positive control: a genuinely new child settled in the current turn shows.
+    append(
+      ...spawn("sp-new", newAgent),
+      statusMap("wait-3", { [newAgent]: { completed: "done" } }),
+    );
+    expect(readSessionTaskProgress(session).children).toMatchObject([
+      { id: newAgent, state: "done" },
+    ]);
+  });
+
   it("reopens a completed Codex row across incremental appends for a followup second turn", () => {
     process.env.SESSION_DATA_DIR = join(root, "data");
     process.env.CODEX_HOME = join(root, "codex-home");
@@ -579,6 +705,41 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(isTaskProgressSettled(finished)).toBe(true);
   });
 
+  it("scopes Antigravity reports to user turns while carrying live children through cached reads", () => {
+    const oldHome = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const session = { sessionId: "agy-turns", cliId: "antigravity" as const, cliSessionId: "01234567-89ab-4def-8123-456789abce00" };
+      const logs = join(root, ".gemini", "antigravity-cli", "brain", session.cliSessionId, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      const append = (...entries: unknown[]) => writeFileSync(join(logs, "transcript_full.jsonl"),
+        entries.map(entry => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
+      const ids = ["11111111-2222-3333-4444-555555555555", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"];
+      const report = (sender: string, created_at: string) => ({
+        type: "USER_INPUT", source: "SYSTEM", created_at,
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${sender} content=Done\n</SYSTEM_MESSAGE>`,
+      });
+      append(
+        { type: "PLANNER_RESPONSE", tool_calls: ids.map(Role => ({ name: "invoke_subagent", args: { Role } })) },
+        ...ids.map(conversationId => ({ type: "GENERIC", content: JSON.stringify({ conversationId }) })),
+        report(ids[0], "2026-12-16T07:11:13Z"),
+      );
+      expect(readSessionTaskProgress(session).children).toMatchObject([{ state: "reported" }, { state: "running" }]);
+      const next = { ...session, turnReceivedAtMs: Date.parse("2026-12-16T07:36:14.500Z") };
+      // The first card can precede the native USER_INPUT.
+      expect(readSessionTaskProgress(next).children).toMatchObject([{ id: ids[1], state: "running" }]);
+      append({ type: "USER_INPUT", source: "USER_EXPLICIT" }, report(ids[1], "2026-12-16T07:36:14Z"));
+      expect(readSessionTaskProgress(next).children).toMatchObject([{ id: ids[1], state: "reported" }]);
+      expect(readSessionTaskProgress(session).children).toEqual(readSessionTaskProgress(next).children);
+      append({ type: "USER_INPUT" });
+      expect(readSessionTaskProgress(session).children).toEqual([]);
+      expect(readSessionTaskProgress({ ...session, fresh: true }).children).toEqual([]);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+    }
+  });
+
   it("extracts Antigravity invoke_subagent lifecycle including message completion and kill", () => {
     const conv1 = "11111111-2222-3333-4444-555555555555";
     const conv2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -620,6 +781,7 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
       { kind: "subagent", id: conv1, title: "Codebase Researcher", assignee: "research", state: "reported" },
       { kind: "subagent", id: conv2, title: "Test Runner", assignee: "self", state: "closed" },
     ]);
+    expect(parseNativeSubagents([...entries, { type: "USER_INPUT", source: "USER_EXPLICIT" }], "antigravity")).toEqual([]);
   });
 
   it("tracks Antigravity child reports from system messages without treating the reported result as success", () => {

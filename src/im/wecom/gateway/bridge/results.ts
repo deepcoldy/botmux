@@ -88,7 +88,9 @@ async function markTopicDone(bridge: WecomBridge, task: Task): Promise<void> {
         const summary = latestWithResult?.result || task.result || '';
         const terminalState = latestTerminal.turnTerminalState ?? task.turnTerminalState;
         const revoked = latestTerminal.revoked === true;
-        const stopped = latestTerminal.stopRequested === true;
+        // Only a lane-confirmed/authoritative stop marks the ticket waiting; a
+        // speculative pending stop that is later denied must not flip it.
+        const stopped = bridge.isTaskStopAuthoritative(latestTerminal);
         // 只有真正 completed 才记 done；core/本地 failed 或 ACL 撤销记 closed；
         // 被停止/中断记 waiting。
         const status = revoked || terminalState === 'failed'

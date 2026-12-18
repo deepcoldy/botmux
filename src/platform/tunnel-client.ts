@@ -9,6 +9,12 @@ import { registerPlatformTunnelBridge } from './tunnel-peers.js';
 import { registerWebhookUserKey, clearWebhookUserKey } from './webhook-user.js';
 import { clearHostedLarkIdentityKey, registerHostedLarkIdentityKey } from './hosted-lark-identity.js';
 import { applyPlatformClientDefaults } from './client-defaults.js';
+import {
+  hostedLoopbackHttpAllowed,
+  normalizeHostedPlatformUrl,
+} from '../im/lark/hosted/transport-config.js';
+import { TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
+import { capabilityOfTool, policyFromConfig } from '../core/identity-policy.js';
 
 /** 本机一个 botmux bot 的概要（上报给平台，供团队页「人→机器→bot」展示 + 拉群）。 */
 export interface PlatformBotInfo {
@@ -31,6 +37,14 @@ export interface PlatformBotInfo {
   /** Non-secret hosted state for the platform's one-click enrollment page. */
   transportMode?: 'direct' | 'hosted';
   hostedBotId?: string;
+  /** Non-secret hosted platform origin, used to make cross-platform ownership visible. */
+  hostedPlatformUrl?: string;
+  /** Whether this bot opted into per-speaker CLI execution identity. */
+  triggerUserAuthEnabled?: boolean;
+  /** Effective ByteCloud execution mode; present only while the policy is enabled. */
+  triggerUserAuthMode?: 'trigger-user' | 'read-machine-write-actor';
+  /** Stable platform tool names whose enabled credentials may come from the platform. */
+  triggerUserAuthTools?: string[];
 }
 
 /** 平台 team-sync 下发的原始负载（校验/落盘在 platform-team-store）。 */
@@ -42,10 +56,37 @@ export interface PlatformTeamSyncMessage {
 /** Exact non-secret transport projection sent in register/heartbeat bots[]. */
 export function platformBotTransportInfo(
   transport: import('../im/lark/hosted/transport-config.js').LarkTransportConfig | undefined,
-): Pick<PlatformBotInfo, 'transportMode' | 'hostedBotId'> {
+): Pick<PlatformBotInfo, 'transportMode' | 'hostedBotId' | 'hostedPlatformUrl'> {
+  let hostedPlatformUrl: string | undefined;
+  if (transport?.mode === 'hosted') {
+    try {
+      hostedPlatformUrl = normalizeHostedPlatformUrl(transport.platformUrl, {
+        allowLoopbackHttp: hostedLoopbackHttpAllowed(),
+      });
+    } catch {
+      // A malformed legacy row must not leak paths, query strings, or tokens in heartbeats.
+    }
+  }
   return {
     transportMode: transport?.mode ?? 'direct',
     ...(transport?.mode === 'hosted' && transport.hostedBotId ? { hostedBotId: transport.hostedBotId } : {}),
+    ...(hostedPlatformUrl ? { hostedPlatformUrl } : {}),
+  };
+}
+
+/** Exact non-secret trigger-user policy projection sent in register/heartbeat bots[]. */
+export function platformBotTriggerUserAuthInfo(
+  config: TriggerUserAuthConfig | undefined,
+): Pick<PlatformBotInfo, 'triggerUserAuthEnabled' | 'triggerUserAuthMode' | 'triggerUserAuthTools'> {
+  if (config?.enabled !== true) return { triggerUserAuthEnabled: false };
+  const { capabilities, credentialSources } = policyFromConfig(config);
+  return {
+    triggerUserAuthEnabled: true,
+    triggerUserAuthMode: config.bytecloudExecution ?? 'trigger-user',
+    triggerUserAuthTools: TRIGGER_USER_AUTH_TOOLS.filter(tool => {
+      const capability = capabilityOfTool(tool);
+      return capabilities.has(capability) && credentialSources[capability] !== 'local';
+    }),
   };
 }
 
@@ -367,6 +408,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       webhookIdentityV1: true,
       webhookToolCredentialV1: true,
       hostedLarkV1: true,
+      turnProofV1: true,
       name: opts.binding.name || hostname(),
       botmuxVersion: opts.getVersion(),
       dashboardToken: opts.getDashboardToken() || '',

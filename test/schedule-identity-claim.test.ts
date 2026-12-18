@@ -1,10 +1,15 @@
 /**
- * Claim card for scheduled tasks without a usable run-as identity.
+ * Claim cards that earlier releases posted for scheduled tasks without a usable
+ * run-as identity. A scheduled fire without an identity posts nothing; the
+ * cards already in chats still work: their buttons record a claimant, rerun the
+ * task or register it with the hosting platform, and a later fire that has an
+ * identity settles a card that is out of date.
  *
  * Runs against the real host authority store and scheduler (so the claim is
  * proven to land in the authority record and its projection, and the
  * compare-and-set is the real transaction); only Lark I/O and the access check
- * are scripted.
+ * are scripted. The harness' `postCard` stands in for a card an earlier
+ * release posted.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -16,12 +21,18 @@ import * as scheduleStore from '../src/services/schedule-store.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import {
   backfillOwnerUnionId,
-  claimCardLocation,
   createScheduleIdentityClaims,
   resolveScheduledRunIdentity,
+  type ScheduledRunIdentity,
   type ScheduleIdentityClaimDeps,
 } from '../src/core/schedule-identity-claim.js';
+import { buildScheduleIdentityClaimCard } from '../src/im/lark/schedule-identity-claim-card.js';
+import { parseScheduleRunAsClaim } from '../src/core/schedule-run-as.js';
 import { assertScheduledAuthorityCurrent, trustedCallerForScheduledTask } from '../src/core/scheduled-turn-provenance.js';
+import {
+  scheduleTaskAuthorizationFingerprint,
+  scheduleTaskAuthorizationRevision,
+} from '../src/core/schedule-task-generation.js';
 import type { ScheduledTask } from '../src/types.js';
 
 const APP = 'cli_claim';
@@ -53,8 +64,6 @@ afterEach(() => {
   rmSync(join(dataDir, '..'), { recursive: true, force: true });
 });
 
-class CardGoneError extends Error {}
-
 function addTask(extra: Partial<Parameters<typeof scheduler.addTask>[0]> = {}): ScheduledTask {
   return scheduler.addTask({
     id: 'a1b2c3d4', name: '告警日报', schedule: 'every 30m', prompt: PROMPT,
@@ -69,18 +78,20 @@ function authorityTask(id = 'a1b2c3d4'): ScheduledTask {
 
 function harness(options: { tools?: string[] } = {}) {
   const allowed = new Set([ALICE.open, BOB.open]);
-  const sent: Array<{ via: 'chat' | 'thread'; target: string; card: any; messageId: string }> = [];
+  const sent: Array<{ card: any; messageId: string }> = [];
   const updates: Array<{ messageId: string; card: any }> = [];
   const logs: string[] = [];
   let seq = 0;
   let now = Date.parse('2026-10-26T02:00:00.000Z');
-  let updateFailure: Error | undefined;
   const deps: ScheduleIdentityClaimDeps = {
     getAuthority: (appId, taskId) => store.getRecord(appId, taskId),
     getCard: (appId, taskId) => store.getClaimCard(appId, taskId),
     putCard: record => store.putClaimCard(record),
-    claimRunAs: (appId, taskId, claim, expected) => scheduler.claimTaskRunAs(taskId, appId, claim, expected),
-    runTaskNow: vi.fn((_appId: string, taskId: string) => scheduler.runTaskNow(taskId)),
+    claimRunAs: (appId, taskId, claim, expected, expectedFingerprint) =>
+      scheduler.claimTaskRunAs(taskId, appId, claim, expected, expectedFingerprint),
+    runTaskNow: vi.fn((_appId: string, taskId: string, expectedFingerprint: string) =>
+      scheduler.runTaskNow(taskId, expectedFingerprint)),
+    registerHostedSchedule: vi.fn(async (): Promise<'registered' | 'not_required' | 'failed'> => 'not_required'),
     canOperate: vi.fn((_appId: string, _chatId: string, openId: string) => allowed.has(openId)),
     // Production passes resolveCardOperatorUnionId; what matters here is that
     // only `operator` is ever consulted.
@@ -89,21 +100,10 @@ function harness(options: { tools?: string[] } = {}) {
       unionId: typeof data.operator?.union_id === 'string' && data.operator.union_id.startsWith('on_')
         ? data.operator.union_id : undefined,
     })),
-    sendCard: vi.fn(async (_appId: string, chatId: string, card: string) => {
-      const messageId = `om_card_${++seq}`;
-      sent.push({ via: 'chat', target: chatId, card: JSON.parse(card), messageId });
-      return messageId;
-    }),
-    replyCard: vi.fn(async (_appId: string, root: string, card: string) => {
-      const messageId = `om_card_${++seq}`;
-      sent.push({ via: 'thread', target: root, card: JSON.parse(card), messageId });
-      return messageId;
-    }),
     updateCard: vi.fn(async (_appId: string, messageId: string, card: string) => {
-      if (updateFailure) throw updateFailure;
       updates.push({ messageId, card: JSON.parse(card) });
     }),
-    isCardGone: error => error instanceof CardGoneError,
+    isCardGone: () => false,
     governedTools: () => options.tools ?? ['bytedcli', 'lark-cli'],
     locale: () => 'zh',
     timeZone: () => 'Asia/Shanghai',
@@ -115,30 +115,55 @@ function harness(options: { tools?: string[] } = {}) {
   return {
     deps, claims, sent, updates, logs, allowed,
     tick(ms = 60_000) { now += ms; },
-    failUpdates(error?: Error) { updateFailure = error; },
-    /** What the daemon does at a fire: decide the identity, report a gap. */
+    /** What the daemon does at a fire: decide the identity; a gap posts nothing,
+     *  an identity settles a card that is out of date. */
     async fire(taskId = 'a1b2c3d4', turnId = `schedule:${taskId}:0000000${++turn}-0000-4000-8000-000000000000`) {
       const task = authorityTask(taskId);
       const identity = resolveScheduledRunIdentity(task, APP,
         (openId, unionId) => deps.canOperate(APP, CHAT, openId, unionId));
-      if (!identity.ok) {
-        await claims.noteIdentityGap({
-          appId: APP, task, turnId, fireChatId: CHAT, location: { kind: 'chat', chatId: CHAT }, gap: identity,
-        });
-      } else {
-        await claims.noteIdentityRestored({ appId: APP, task, turnId, identity });
-      }
+      if (identity.ok) await claims.noteIdentityRestored({ appId: APP, task, turnId, identity });
       return { identity, turnId };
     },
+    /** A pending card an earlier release posted when a fire found no identity
+     *  (by default the gap the task has now), with its record in the store. */
+    postCard(taskId = 'a1b2c3d4', gap?: Extract<ScheduledRunIdentity, { ok: false }>) {
+      const task = authorityTask(taskId);
+      const found = gap ?? resolveScheduledRunIdentity(task, APP,
+        (openId, unionId) => deps.canOperate(APP, CHAT, openId, unionId));
+      if (found.ok) throw new Error(`task ${taskId} has an identity, so it has no pending card`);
+      const claim = parseScheduleRunAsClaim(task.runAsClaim);
+      const lastFiredAt = new Date(now).toISOString();
+      const lastTurnId = `schedule:${taskId}:0000000${++turn}-0000-4000-8000-000000000000`;
+      const card = buildScheduleIdentityClaimCard({
+        state: 'pending',
+        task: {
+          id: task.id, name: task.name, schedule: task.parsed?.display ?? task.schedule, prompt: task.prompt,
+          authorizationRev: scheduleTaskAuthorizationRevision(task),
+        },
+        tools: deps.governedTools(APP),
+        timeZone: deps.timeZone(),
+        locale: deps.locale(APP),
+        reason: found.reason,
+        ...(found.lapsedOpenId ? { lapsedOpenId: found.lapsedOpenId } : {}),
+        ...(claim ? { currentClaimedAt: claim.claimedAt } : {}),
+        lastFiredAt,
+      });
+      const messageId = `om_card_${++seq}`;
+      sent.push({ card, messageId });
+      store.putClaimCard({
+        appId: APP, taskId, messageId, chatId: CHAT, status: 'pending', reason: found.reason, lastTurnId, lastFiredAt,
+      });
+      return { card, messageId };
+    },
     click(action: string, card: any, who: { open: string; union?: string } | undefined, messageId: string,
-      extraValue: Record<string, string> = {}) {
+      extraValue: Record<string, string> = {}, sourceRef?: string) {
       const value = buttons(card).find(b => b.value.action === action)?.value;
       if (!value) throw new Error(`card has no ${action} button`);
       return claims.handleCardAction({
         ...(who ? { operator: { open_id: who.open, ...(who.union ? { union_id: who.union } : {}) } } : {}),
         action: { value: { ...value, ...extraValue } },
         context: { open_message_id: messageId, open_chat_id: CHAT },
-      }, APP);
+      }, APP, sourceRef);
     },
   };
 }
@@ -200,19 +225,6 @@ describe('resolveScheduledRunIdentity', () => {
   });
 });
 
-describe('claimCardLocation', () => {
-  it.each([
-    ['topic', { chatId: CHAT, rootMessageId: 'om_topic' }, CHAT, { kind: 'thread', rootMessageId: 'om_topic' }],
-    ['new-topic', { chatId: CHAT, rootMessageId: 'om_topic' }, CHAT, { kind: 'chat', chatId: CHAT }],
-    ['top-level', { chatId: CHAT }, CHAT, { kind: 'chat', chatId: CHAT }],
-    ['topic', { chatId: CHAT, rootMessageId: 'om_topic', followActive: true }, CHAT, { kind: 'chat', chatId: CHAT }],
-    ['topic', { chatId: CHAT, rootMessageId: 'om_topic' }, 'oc_second', { kind: 'chat', chatId: 'oc_second' }],
-    ['topic', { chatId: CHAT, rootMessageId: 'schedule-task:a1' }, CHAT, { kind: 'chat', chatId: CHAT }],
-  ] as const)('%s %o fired in %s → %o', (position, task, fireChatId, expected) => {
-    expect(claimCardLocation({ position, task, fireChatId })).toEqual(expected);
-  });
-});
-
 describe('claimTaskRunAs', () => {
   it('compares against the claim the card was rendered for, inside the authority write', () => {
     addTask();
@@ -230,120 +242,50 @@ describe('claimTaskRunAs', () => {
     expect(scheduler.claimTaskRunAs('missing1', APP, claim(BOB, T2), null)).toEqual({ ok: false, error: 'not_found' });
     expect(authorityTask().runAsClaim).toEqual(claim(BOB, T2));
   });
+
+  it('rejects a changed creator inside the authority write even when claimedAt stays null', () => {
+    addTask({ owner: ALICE_OWNER });
+    const expectedFingerprint = scheduleTaskAuthorizationFingerprint(authorityTask());
+    expect(scheduler.updateTask('a1b2c3d4', {
+      prompt: 'edited before the old claim landed', creator: { openId: BOB.open, unionId: BOB.union },
+    }).ok).toBe(true);
+    const result = scheduler.claimTaskRunAs('a1b2c3d4', APP, {
+      openId: CAROL.open, unionId: CAROL.union, larkAppId: APP, claimedAt: '2026-10-26T04:00:00.000Z',
+    }, null, expectedFingerprint);
+    expect(result).toEqual({ ok: false, error: 'stale' });
+    expect(authorityTask()).toMatchObject({ ownerOpenId: BOB.open, ownerUnionId: BOB.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+  });
 });
 
-describe('claim card on a fire without identity', () => {
-  it('posts one card that says which task, why, and what would run as the claimant', async () => {
+describe('a scheduled fire', () => {
+  it('posts no claim card when the task has no usable identity', async () => {
     const h = harness();
     addTask();
-    await h.fire();
-    expect(h.sent).toHaveLength(1);
-    const { card, target, via } = h.sent[0]!;
-    expect({ via, target }).toEqual({ via: 'chat', target: CHAT });
-    const body = text(card);
-    expect(body).toContain('告警日报');
-    expect(body).toContain('a1b2c3d4');
-    expect(body).toContain('没有记录可用的创建人身份');
-    expect(body).toContain('bytedcli、lark-cli --as user');
-    expect(body).toContain('每天早上汇总昨天的线上告警');
-    expect(buttons(card)).toEqual([{
-      label: '认领，以我的身份执行',
-      value: { action: 'schedule_identity_claim', task_id: 'a1b2c3d4', claim_rev: '' },
-    }]);
-    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ messageId: 'om_card_1', status: 'pending', reason: 'no_creator' });
-  });
-
-  it('refreshes the same card on later fires instead of posting again; a replay of one turn is not a fire', async () => {
-    const h = harness();
-    addTask();
-    await h.fire();
-    h.tick();
-    const second = await h.fire();
-    // Restore / identity-model replay re-publishes the same turn.
-    await h.claims.noteIdentityGap({
-      appId: APP, task: authorityTask(), turnId: second.turnId, fireChatId: CHAT,
-      location: { kind: 'chat', chatId: CHAT }, gap: { ok: false, reason: 'no_creator' },
-    });
-    h.tick();
-    await h.fire();
-    expect(h.sent).toHaveLength(1);
-    expect(h.updates.map(u => u.messageId)).toEqual(['om_card_1', 'om_card_1']);
-    expect(text(h.updates[1]!.card)).toContain('2026/10/26 10:02:00');
-  });
-
-  it('replies into the topic a task is bound to', async () => {
-    const h = harness();
-    const task = addTask({ executionPosition: 'topic', rootMessageId: 'om_topic' });
-    await h.claims.noteIdentityGap({
-      appId: APP, task, turnId: 'schedule:a1b2c3d4:00000001-0000-4000-8000-000000000000', fireChatId: CHAT,
-      location: claimCardLocation({ position: 'topic', task, fireChatId: CHAT }), gap: { ok: false, reason: 'no_creator' },
-    });
-    expect(h.sent.map(s => [s.via, s.target])).toEqual([['thread', 'om_topic']]);
-  });
-
-  it('never posts for a task that has a usable identity, or a bot that governs no tool', async () => {
-    const h = harness();
-    addTask({ owner: ALICE_OWNER });
-    expect((await h.fire()).identity.ok).toBe(true);
-    const inert = harness({ tools: [] });
-    addTask({ id: 'b1b2c3d4' });
-    await inert.fire('b1b2c3d4');
-    expect([...h.sent, ...inert.sent]).toEqual([]);
-  });
-
-  it('posts a fresh card only when the old one can no longer be edited', async () => {
-    const h = harness();
-    addTask();
-    await h.fire();
-    h.failUpdates(new Error('rate limited'));
-    await h.fire();
-    expect(h.sent).toHaveLength(1);
-    h.failUpdates(new CardGoneError('past the edit window'));
-    await h.fire();
-    expect(h.sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
-    expect(store.getClaimCard(APP, 'a1b2c3d4')?.messageId).toBe('om_card_2');
+    expect((await h.fire()).identity).toMatchObject({ ok: false, reason: 'no_creator' });
+    expect(h.sent).toEqual([]);
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toBeUndefined();
   });
 
   it('reports a broken card store as a rejection, never by throwing into the turn being prepared', async () => {
     const h = harness();
     addTask({ owner: ALICE_OWNER });
     h.deps.getCard = () => { throw new Error('database is not open'); };
-    const task = authorityTask();
     let restored!: Promise<void>;
-    let gap!: Promise<void>;
     expect(() => {
       restored = h.claims.noteIdentityRestored({
-        appId: APP, task, turnId: 'schedule:a1b2c3d4:00000001-0000-4000-8000-000000000000',
+        appId: APP, task: authorityTask(), turnId: 'schedule:a1b2c3d4:00000001-0000-4000-8000-000000000000',
         identity: { ok: true, openId: ALICE.open, unionId: ALICE.union, source: 'creator' },
-      });
-      gap = h.claims.noteIdentityGap({
-        appId: APP, task, turnId: 'schedule:a1b2c3d4:00000002-0000-4000-8000-000000000000', fireChatId: CHAT,
-        location: { kind: 'chat', chatId: CHAT }, gap: { ok: false, reason: 'no_creator' },
       });
     }).not.toThrow();
     await expect(restored).rejects.toThrow('database is not open');
-    await expect(gap).rejects.toThrow('database is not open');
-  });
-
-  it('keeps one card per task across a daemon restart', async () => {
-    const h = harness();
-    addTask();
-    await h.fire();
-    store.close();
-    store = ScheduleAuthorityStore.open(dataDir);
-    scheduler.setScheduleAuthorityStore(store);
-    const restarted = harness();
-    await restarted.fire('a1b2c3d4', 'schedule:a1b2c3d4:99999999-0000-4000-8000-000000000000');
-    expect(restarted.sent).toEqual([]);
-    expect(restarted.updates.map(u => u.messageId)).toEqual(['om_card_1']);
   });
 });
 
 describe('claim card buttons', () => {
   async function pending(h: ReturnType<typeof harness>, extra = {}) {
     addTask(extra);
-    await h.fire();
-    return h.sent.at(-1)!;
+    return h.postCard();
   }
 
   it('records the clicking operator as the run-as identity, never identity fields in the button value', async () => {
@@ -455,7 +397,8 @@ describe('claim card buttons', () => {
     h.tick();
     const queued = await h.click('schedule_identity_rerun', claimed, BOB, card.messageId);
     expect(queued).toEqual({ toast: { type: 'success', content: expect.stringContaining('立即执行') } });
-    expect(h.deps.runTaskNow).toHaveBeenCalledWith(APP, 'a1b2c3d4');
+    expect(h.deps.runTaskNow).toHaveBeenCalledWith(
+      APP, 'a1b2c3d4', scheduleTaskAuthorizationFingerprint(authorityTask()));
     expect(Date.parse(authorityTask().nextRunAt!)).toBeLessThan(Date.parse(before!));
     expect(h.logs.some(l => l.includes('action=schedule_identity_rerun outcome=queued')
       && l.includes('operator_union=on_bob') && l.includes('run_as_union=on_alice'))).toBe(true);
@@ -491,21 +434,6 @@ describe('claim card buttons', () => {
     expect(h.deps.runTaskNow).not.toHaveBeenCalled();
   });
 
-  it('a claimant who loses access gets a new card that can hand the task to someone else', async () => {
-    const h = harness();
-    const card = await pending(h);
-    await h.click('schedule_identity_claim', card.card, ALICE, card.messageId);
-    h.allowed.delete(ALICE.open);
-    h.tick();
-    await h.fire();
-    expect(h.sent).toHaveLength(2);
-    const lapsed = h.sent[1]!;
-    expect(text(lapsed.card)).toContain(`认领人 <at id=${ALICE.open}></at> 已无权操作本 Bot`);
-    const result = await h.click('schedule_identity_claim', lapsed.card, BOB, lapsed.messageId);
-    expect(result.toast.type).toBe('success');
-    expect(authorityTask().runAsClaim).toMatchObject({ openId: BOB.open });
-  });
-
   it('does not hand over a task whose creator has meanwhile regained access', async () => {
     const h = harness();
     h.allowed.delete(ALICE.open);
@@ -536,11 +464,6 @@ describe('claim card buttons', () => {
     h.tick();
     await h.fire();
     expect(h.updates).toHaveLength(1);
-    // Losing access again is news: a fresh card, the settled one stays as history.
-    h.allowed.delete(ALICE.open);
-    h.tick();
-    await h.fire();
-    expect(h.sent.map(x => x.messageId)).toEqual(['om_card_1', 'om_card_2']);
   });
 
   it('settles a claimed card at the next fire once a recorded creator has replaced the claim', async () => {
@@ -568,9 +491,7 @@ describe('claim card buttons', () => {
     const card = await pending(h);
     await h.click('schedule_identity_claim', card.card, ALICE, card.messageId);
     h.allowed.delete(ALICE.open);
-    h.tick();
-    await h.fire();
-    const lapsed = h.sent[1]!;
+    const lapsed = h.postCard();
     h.allowed.add(ALICE.open);
     // Before the next fire, someone else answers the "claimant lost access" card.
     const result = await h.click('schedule_identity_claim', lapsed.card, BOB, lapsed.messageId);
@@ -587,8 +508,7 @@ describe('claim card buttons', () => {
     const first = await pending(h);
     await h.click('schedule_identity_claim', first.card, ALICE, first.messageId);
     h.allowed.delete(ALICE.open);
-    h.tick();
-    await h.fire();
+    h.postCard();
     expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ messageId: 'om_card_2', status: 'pending' });
     h.allowed.add(ALICE.open);
     // Someone still looking at the very first (unclaimed) copy clicks it.
@@ -606,8 +526,7 @@ describe('claim card buttons', () => {
     const card = await pending(h);
     await h.click('schedule_identity_claim', card.card, ALICE, card.messageId);
     h.allowed.delete(ALICE.open);
-    h.tick();
-    await h.fire();
+    h.postCard();
     h.allowed.add(ALICE.open);
     h.tick();
     await h.fire();
@@ -616,12 +535,31 @@ describe('claim card buttons', () => {
     expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('claimed');
   });
 
+  it('refreshes a pre-auth_rev card before registering or claiming anyone', async () => {
+    const h = harness();
+    const card = await pending(h);
+    const result = await h.claims.handleCardAction({
+      operator: { open_id: ALICE.open, union_id: ALICE.union },
+      action: { value: { action: 'schedule_identity_claim', task_id: 'a1b2c3d4', claim_rev: '' } },
+      context: { open_message_id: card.messageId, open_chat_id: CHAT },
+    }, APP);
+    expect(result.toast.content).toContain('已刷新');
+    expect(h.deps.registerHostedSchedule).not.toHaveBeenCalled();
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    expect(buttons(result.card.data)[0]?.value.auth_rev).toEqual(expect.any(String));
+  });
+
   it('a hand-made "take over" click cannot claim a task that still has its creator', async () => {
     const h = harness();
     addTask({ owner: ALICE_OWNER });
     const result = await h.claims.handleCardAction({
       operator: { open_id: BOB.open, union_id: BOB.union },
-      action: { value: { action: 'schedule_identity_reclaim', task_id: 'a1b2c3d4', claim_rev: '' } },
+      action: {
+        value: {
+          action: 'schedule_identity_reclaim', task_id: 'a1b2c3d4', claim_rev: '',
+          auth_rev: scheduleTaskAuthorizationRevision(authorityTask()),
+        },
+      },
       context: { open_message_id: 'om_any', open_chat_id: CHAT },
     }, APP);
     expect(result.toast.content).toContain('无需认领');
@@ -652,9 +590,7 @@ describe('claim card buttons', () => {
   it('patches the task’s current card too when an older copy is clicked', async () => {
     const h = harness();
     const card = await pending(h);
-    h.failUpdates(new CardGoneError('expired'));
-    await h.fire();
-    h.failUpdates();
+    h.postCard();
     const result = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId);
     expect(typeof result.afterAck).toBe('function');
     await result.afterAck();
@@ -714,14 +650,14 @@ describe('creator union_id backfill', () => {
     });
   });
 
-  it('leaves the task alone when the union_id cannot be resolved, so the claim card applies', async () => {
+  it('leaves the task alone when the union_id cannot be resolved', async () => {
     const h = harness();
     addTask(legacy);
     const before = authorityTask();
     expect(await backfill(async () => undefined)).toEqual(before);
     expect(authorityTask().ownerUnionId).toBeUndefined();
     expect((await h.fire()).identity).toMatchObject({ ok: false, reason: 'no_creator' });
-    expect(h.sent).toHaveLength(1);
+    expect(h.sent).toEqual([]);
   });
 
   it('does not guess for a creator recorded under another app', async () => {
@@ -732,7 +668,7 @@ describe('creator union_id backfill', () => {
     expect(authorityTask().ownerUnionId).toBeUndefined();
   });
 
-  it('leaves a dashboard token-login task (open_id only, no creator app) to the claim card', async () => {
+  it('leaves a dashboard token-login task (open_id only, no creator app) without an identity', async () => {
     const h = harness();
     addTask({ owner: { kind: 'human', openId: ALICE.open } });
     const lookup = vi.fn(async () => ALICE.union);
@@ -741,7 +677,7 @@ describe('creator union_id backfill', () => {
     expect(lookup).not.toHaveBeenCalled();
     expect(authorityTask().ownerUnionId).toBeUndefined();
     expect((await h.fire()).identity).toMatchObject({ ok: false, reason: 'no_creator' });
-    expect(h.sent).toHaveLength(1);
+    expect(h.sent).toEqual([]);
   });
 
   it('continues with a claim that lands while the union_id is being looked up', async () => {
@@ -801,28 +737,263 @@ describe('fire admission around the union_id backfill', () => {
   });
 });
 
-describe('claim card for a one-shot task', () => {
-  it('is not sent: the task already fired and cannot be re-run', async () => {
+describe('claim card for a task the hosting platform has no registration for', () => {
+  async function unregisteredFire(h: ReturnType<typeof harness>) {
+    vi.mocked(h.deps.registerHostedSchedule).mockResolvedValue('registered');
+    addTask({ owner: ALICE_OWNER });
+    return h.postCard('a1b2c3d4', { ok: false, reason: 'hosted_unregistered', lapsedOpenId: ALICE.open });
+  }
+
+  function holdNextRegistration(h: ReturnType<typeof harness>) {
+    let markStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const registered: string[] = [];
+    vi.mocked(h.deps.registerHostedSchedule).mockImplementationOnce(async (_appId, _task, unionId) => {
+      registered.push(unionId);
+      markStarted();
+      await gate;
+      return 'registered';
+    });
+    return { started, release, registered };
+  }
+
+  it('says the platform has no registration for the person the task runs as', async () => {
     const h = harness();
-    addTask({ schedule: '30m' });
-    expect(authorityTask().parsed.kind).toBe('once');
-    await h.fire();
-    expect(h.sent).toEqual([]);
-    expect(store.getClaimCard(APP, 'a1b2c3d4')).toBeUndefined();
+    const card = await unregisteredFire(h);
+    expect(text(card.card)).toContain(`平台上没有这个任务以 <at id=${ALICE.open}></at> 身份运行的登记`);
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
   });
 
-  it('is still sent for a one-shot that keeps retrying until done', async () => {
+  it('registers the creator from their own click, and keeps the card when the platform refuses', async () => {
     const h = harness();
-    addTask({ schedule: '30m', untilDone: { retryMinutes: 5 } });
-    expect(authorityTask().parsed.kind).toBe('once');
+    const card = await unregisteredFire(h);
+    const register = vi.mocked(h.deps.registerHostedSchedule);
+    register.mockResolvedValueOnce('failed');
+    const refused = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    expect(refused).toEqual({ toast: { type: 'error', content: '平台登记失败，请稍后重试' } });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('pending');
+
+    const result = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    expect(register).toHaveBeenLastCalledWith(APP, expect.objectContaining({ id: 'a1b2c3d4' }), ALICE.union, 'src_alice');
+    expect(result.toast.type).toBe('success');
+    expect(text(result.card.data)).toContain(`按创建人 <at id=${ALICE.open}></at> 的身份执行`);
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('resolved');
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    // A fire that finds the registration in place leaves the card alone.
+    h.tick();
     await h.fire();
-    expect(h.sent).toHaveLength(1);
+    expect(h.updates).toEqual([]);
   });
 
-  it('is still sent for a recurring task', async () => {
+  it('lets another operator take the task only once the platform has registered them', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const register = vi.mocked(h.deps.registerHostedSchedule);
+    register.mockResolvedValueOnce('failed');
+    const refused = await h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    expect(refused.toast.type).toBe('error');
+    expect(authorityTask().runAsClaim).toBeUndefined();
+
+    const result = await h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    expect(register).toHaveBeenLastCalledWith(APP, expect.objectContaining({ id: 'a1b2c3d4' }), BOB.union, 'src_bob');
+    expect(result.toast.type).toBe('success');
+    expect(authorityTask().runAsClaim).toMatchObject({ openId: BOB.open, unionId: BOB.union });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('claimed');
+  });
+
+  it('refreshes an out-of-date card without registering anyone', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const stale = await h.click('schedule_identity_claim', card.card, ALICE, card.messageId,
+      { claim_rev: '2026-10-25T00:00:00.000Z' }, 'src_alice');
+    expect(stale.toast.content).toContain('已刷新');
+    expect(text(stale.card.data)).toContain('平台上没有这个任务以');
+    expect(h.deps.registerHostedSchedule).not.toHaveBeenCalled();
+  });
+
+  it('refuses to queue a rerun while the platform registration is missing', async () => {
+    const h = harness();
+    // A claimed task whose claimed card carries a working rerun button.
+    addTask();
+    const first = h.postCard();
+    const claimed = (await h.click('schedule_identity_claim', first.card, ALICE, first.messageId)).card.data;
+    expect(buttons(claimed).map(b => b.value.action)).toContain('schedule_identity_rerun');
+    // The platform registration is revoked: a pending card was posted and the
+    // old claimed card stays in the chat with its rerun button.
+    h.postCard('a1b2c3d4', { ok: false, reason: 'hosted_unregistered', lapsedOpenId: ALICE.open });
+    const result = await h.click('schedule_identity_rerun', claimed, ALICE, h.sent[0]!.messageId);
+    expect(result.toast).toMatchObject({ type: 'error', content: expect.stringContaining('请先在卡片上完成登记') });
+    expect(h.deps.runTaskNow).not.toHaveBeenCalled();
+    expect(h.logs.some(l => l.includes('action=schedule_identity_rerun outcome=hosted_unregistered'))).toBe(true);
+  });
+
+  it('does not let a registration in flight overwrite a later Dashboard creator edit', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const oldRevision = buttons(card.card)[0]!.value.auth_rev;
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    await held.started;
+
+    h.allowed.add(CAROL.open);
+    const edit = scheduler.updateTask('a1b2c3d4', {
+      prompt: 'edited while the old card registration was pending',
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    });
+    expect(edit).toMatchObject({ ok: true, previousRunAs: { ownerUnionId: ALICE.union } });
+    expect(authorityTask()).toMatchObject({ ownerOpenId: CAROL.open, ownerUnionId: CAROL.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    held.release();
+    const result = await click;
+
+    expect(held.registered).toEqual([BOB.union]);
+    expect(result.toast.content).toContain('已刷新');
+    expect(authorityTask()).toMatchObject({ ownerOpenId: CAROL.open, ownerUnionId: CAROL.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    expect(text(result.card.data)).toContain(`平台上没有这个任务以 <at id=${CAROL.open}></at> 身份运行的登记`);
+    const retry = buttons(result.card.data)[0]!;
+    expect(retry.value.auth_rev).toEqual(expect.any(String));
+    expect(retry.value.auth_rev).not.toBe(oldRevision);
+  });
+
+  it('does not let a queued stale fire overwrite post-registration reconciliation', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const oldTask = authorityTask();
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    await held.started;
+    const staleFire = h.claims.noteIdentityRestored({
+      appId: APP, task: oldTask, turnId: 'schedule:a1b2c3d4:00000002-0000-4000-8000-000000000000',
+      identity: { ok: true, openId: ALICE.open, unionId: ALICE.union, source: 'creator' },
+    });
+    h.allowed.add(CAROL.open);
+    expect(scheduler.updateTask('a1b2c3d4', {
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    }).ok).toBe(true);
+    held.release();
+    await click;
+    await staleFire;
+
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    expect(h.updates).toEqual([]);
+    const currentTask = authorityTask();
+    await h.claims.noteIdentityRestored({
+      appId: APP, task: currentTask, turnId: 'schedule:a1b2c3d4:00000003-0000-4000-8000-000000000000',
+      identity: { ok: true, openId: CAROL.open, unionId: CAROL.union, source: 'creator' },
+    });
+    expect(h.updates).toHaveLength(1);
+    expect(text(h.updates[0]!.card)).toContain(CAROL.open);
+    expect(text(h.updates[0]!.card)).not.toContain(`<at id=${ALICE.open}></at>`);
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('resolved');
+  });
+
+  it('revalidates a restored fire after the card network update resolves', async () => {
+    const h = harness();
+    await unregisteredFire(h);
+    const oldTask = authorityTask();
+    let markStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(h.deps.updateCard).mockImplementationOnce(async (_appId, messageId, card) => {
+      markStarted();
+      await gate;
+      h.updates.push({ messageId, card: JSON.parse(card) });
+    });
+    const restored = h.claims.noteIdentityRestored({
+      appId: APP, task: oldTask, turnId: 'schedule:a1b2c3d4:00000005-0000-4000-8000-000000000000',
+      identity: { ok: true, openId: ALICE.open, unionId: ALICE.union, source: 'creator' },
+    });
+    await started;
+    h.allowed.add(CAROL.open);
+    expect(scheduler.updateTask('a1b2c3d4', {
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    }).ok).toBe(true);
+    release();
+    await restored;
+
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    const currentTask = authorityTask();
+    await h.claims.noteIdentityRestored({
+      appId: APP, task: currentTask, turnId: 'schedule:a1b2c3d4:00000006-0000-4000-8000-000000000000',
+      identity: { ok: true, openId: CAROL.open, unionId: CAROL.union, source: 'creator' },
+    });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')?.status).toBe('resolved');
+    expect(text(h.updates.at(-1)!.card)).toContain(`<at id=${CAROL.open}></at>`);
+  });
+
+  it('revalidates the creator self-registration branch after the platform wait', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    await held.started;
+    h.allowed.add(CAROL.open);
+    expect(scheduler.updateTask('a1b2c3d4', {
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    }).ok).toBe(true);
+    held.release();
+    const result = await click;
+
+    expect(result.toast.content).toContain('已刷新');
+    expect(authorityTask()).toMatchObject({ ownerOpenId: CAROL.open, ownerUnionId: CAROL.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    expect(text(result.card.data)).toContain(`<at id=${CAROL.open}></at>`);
+  });
+
+  it('rechecks the self-registration generation even when the person is unchanged', async () => {
+    const h = harness();
+    const card = await unregisteredFire(h);
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, ALICE, card.messageId, {}, 'src_alice');
+    await held.started;
+    store.updateTask(APP, 'a1b2c3d4', current => ({ ...current, ownerAccess: 'talk' as const }));
+    held.release();
+    const result = await click;
+
+    expect(result.toast.content).toContain('已刷新');
+    expect(authorityTask()).toMatchObject({ ownerOpenId: ALICE.open, ownerUnionId: ALICE.union, ownerAccess: 'talk' });
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+  });
+
+  it('rechecks live access when the creator recovers during platform registration', async () => {
+    const h = harness();
+    addTask({ owner: ALICE_OWNER });
+    h.allowed.delete(ALICE.open);
+    const card = h.postCard();
+    const held = holdNextRegistration(h);
+    const click = h.click('schedule_identity_claim', card.card, BOB, card.messageId, {}, 'src_bob');
+    await held.started;
+    h.allowed.add(ALICE.open);
+    held.release();
+    const result = await click;
+
+    expect(result.toast.content).toContain('已刷新');
+    expect(authorityTask()).toMatchObject({ ownerOpenId: ALICE.open, ownerUnionId: ALICE.union });
+    expect(authorityTask().runAsClaim).toBeUndefined();
+    expect(store.getClaimCard(APP, 'a1b2c3d4')).toMatchObject({ status: 'pending', reason: 'hosted_unregistered' });
+    expect(text(result.card.data)).toContain(`平台上没有这个任务以 <at id=${ALICE.open}></at> 身份运行的登记`);
+  });
+
+  it('does not queue a rerun from a card rendered before a creator edit', async () => {
     const h = harness();
     addTask();
-    await h.fire();
-    expect(h.sent).toHaveLength(1);
+    const pendingCard = h.postCard();
+    const claimed = (await h.click('schedule_identity_claim', pendingCard.card, ALICE, pendingCard.messageId)).card.data;
+    h.allowed.add(CAROL.open);
+    expect(scheduler.updateTask('a1b2c3d4', {
+      creator: { openId: CAROL.open, unionId: CAROL.union },
+    }).ok).toBe(true);
+
+    const result = await h.click('schedule_identity_rerun', claimed, ALICE, pendingCard.messageId);
+    expect(result.toast.content).toContain('已刷新');
+    expect(h.deps.runTaskNow).not.toHaveBeenCalled();
+    expect(buttons(result.card.data)).toEqual([]);
+    expect(authorityTask()).toMatchObject({ ownerOpenId: CAROL.open, ownerUnionId: CAROL.union });
   });
 });

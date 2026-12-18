@@ -10,15 +10,15 @@ import { isOwnerActorTurnId, isWebhookCredentialTurn } from './workflow-event-tu
 import { currentLarkToolDelegation } from './lark-tool-delegation.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { personOf } from '../services/person-directory.js';
-import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
+import { activePlatformCredentialBindingKey, platformBindingUrlForTransport } from './platform-credential-source.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, parseScheduledTurnId,
   trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import type { BytedcliFrozenAuthority } from './bytedcli-executor.js';
-import { isBytedcliWriteLike, applyBytedcliOperationDeclarations, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
+import { isBytedcliWriteLike, reparseBytedcliOperation, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
 import type { DaemonSession } from './types.js';
-import {effectiveScheduleChatIds} from '../services/schedule-store.js';
+import { scheduledTaskExecutionChatMatches } from './schedule-execution-target.js';
 import {isAutoCompletedSchedule} from '../services/schedule-until-done.js';
 import {isManualScheduledTurn} from './scheduled-turn-provenance.js';
 import type { RequestOwnedIdentityQueryOptions } from '../im/lark/identity-cache.js';
@@ -28,12 +28,14 @@ import type { BytedcliHostOperationPolicySnapshot } from './bytedcli-host-operat
 import { bytedcliSafeFingerprint } from './bytedcli-broker-credentials.js';
 import { validGitPushHost } from './git-push-operation.js';
 import { messageListenerExecutionForTurn, resolveMessageListenerExecution } from '../services/message-listener-identity.js';
-import type { MessageListenerConfig } from '../bot-registry.js';
+import type { BotConfig, MessageListenerConfig } from '../bot-registry.js';
 export interface BytedcliAuthorityDependencies {
   readonly daemonBootId: string; readonly dataDir: string;
   readonly findSession: CurrentTurnPeerAttestationInput['findSession'];
   /** Return the registry's stable normalized object; configuration writes replace it. */
   readonly policy: (ds: DaemonSession) => TriggerUserAuthConfig | undefined;
+  /** Daemon registry lookup used to select the same hosted binding as the lease. */
+  readonly botConfig?: (appId: string) => Pick<BotConfig, 'larkAppId' | 'larkTransport'>;
   readonly contains: (ds: DaemonSession) => boolean;
   readonly canTalk: (ds: DaemonSession, openId?: string, memberUnionId?: string) => boolean;
   readonly canOperate?: (ds: DaemonSession, openId: string, memberUnionId?: string) => boolean;
@@ -106,7 +108,7 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     const botPolicy = parseBytedcliOperationPolicy(policy?.bytedcliOperationPolicy);
     operationPolicy = Object.freeze({ globalRevision: globalSnapshot.revision,
       ...(globalPolicy ? { globalPolicy } : {}), ...(botPolicy ? { botPolicy } : {}) });
-    operation = applyBytedcliOperationDeclarations(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
+    operation = reparseBytedcliOperation(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
     if (operation.effect === 'read' || isBytedcliWriteLike(operation.effect)) {
       const selected = resolveBytedcliOperationRule(operation.id, globalPolicy, botPolicy, operation.argv);
       if (!selected.enabled) return fail('operation_disabled');
@@ -153,12 +155,12 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     catch { return false; }
     if(operation.effect==='read' && !needsActor){
       if(!current || current.task.id!==taskId || (current.task.larkAppId && current.task.larkAppId!==ds.larkAppId))return false;
-      try{if(!effectiveScheduleChatIds(current.task).includes(ds.chatId))return false;}catch{return false;}
+      if(!scheduledTaskExecutionChatMatches(current.task,ds.chatId,identityTurn,ds.session))return false;
       if(current.task.enabled===false && !((current.state==='completed'&&isAutoCompletedSchedule(current.task))
         ||(current.state==='paused'&&isManualScheduledTurn(current.task,identityTurn))))return false;
       return true;
     }
-    const admission = authorizeScheduledTurn({turnId:identityTurn, sessionLarkAppId:ds.larkAppId,sessionChatId:ds.chatId,
+    const admission = authorizeScheduledTurn({turnId:identityTurn, sessionLarkAppId:ds.larkAppId,sessionChatId:ds.chatId,executionSession:ds.session,
       loadTask:()=>current?.task,isOwnerAllowed:(_app,id)=>deps.canTalk(ds,id),
       isScheduledTurnLive:()=>currentTurnPeerAttestationStable(proof,input)});
     return !('error' in admission);
@@ -174,10 +176,19 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     : caller?.requestUserOpenId);
   const epochReader = deps.authEpoch ?? readCliAuthEpoch;
   const bindingReader = deps.bindingKey ?? activePlatformCredentialBindingKey;
+  const selectedBindingKey = () => {
+    // Production supplies the daemon registry; legacy isolated callers retain
+    // their primary-only fence. Never accept a transport from the worker.
+    if (!deps.botConfig) return bindingReader();
+    const bot = deps.botConfig(ds.larkAppId);
+    if (bot.larkAppId !== ds.larkAppId) throw new Error('bot registry identity mismatch');
+    return bindingReader(platformBindingUrlForTransport(bot.larkTransport));
+  };
   const epoch = needsActor && credentialOpenId ? epochReader(credentialOpenId) : undefined;
   const personKey = internalOrigin?.userUnionId ?? listenerCreator?.unionId ?? delegated?.unionId ?? scheduledCaller?.requestUserUnionId ?? caller?.requestUserUnionId ?? (credentialOpenId ? personOf(credentialOpenId)?.unionId : undefined);
   const personEpoch = needsActor && personKey ? epochReader(personKey) : undefined;
-  const binding = bindingReader();
+  let binding: string | undefined;
+  try { binding = selectedBindingKey(); } catch { return fail('execution_unverified'); }
   const synchronousCheck = ():BytedcliExecErrorCode | undefined => {
     if (!internalCurrent()) return 'delegation_revoked';
     if (!listenerGate()) return 'delegation_revoked';
@@ -199,7 +210,10 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
       || currentDelegation?.taskAuthorized !== delegated?.taskAuthorized) return 'delegation_revoked';
     if (needsActor && credentialOpenId && epochReader(credentialOpenId) !== epoch) return 'authorization_revoked';
     if (needsActor && personKey && epochReader(personKey) !== personEpoch) return 'authorization_revoked';
-    if (needsActor && bindingReader() !== binding) return 'binding_changed';
+    if (needsActor) {
+      try { if (selectedBindingKey() !== binding) return 'binding_changed'; }
+      catch { return 'execution_unverified'; }
+    }
   };
   const recheck = async ():Promise<BytedcliExecErrorCode | undefined> => {
     const error = synchronousCheck(); if (error) return error;

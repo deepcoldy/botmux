@@ -1,7 +1,7 @@
 import type { DaemonSession } from '../core/types.js';
 import { isManualScheduledTurn, parseScheduledTurnId } from '../core/scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from './schedule-authority-store.js';
-import { effectiveScheduleChatIds } from './schedule-store.js';
+import { scheduledTaskExecutionChatMatches } from '../core/schedule-execution-target.js';
 import type { DurableSessionRecord } from './durable-coordination.js';
 import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
 import {
@@ -116,7 +116,7 @@ export function resolveDurablePrimaryOutputClaim(input: {
       || (input.daemonSession.managedTurnOrigin?.turnId !== input.turnId
         && input.frozenScheduledTurnId !== input.turnId)
       || (task.larkAppId !== undefined && task.larkAppId !== input.daemonSession.larkAppId)
-      || !effectiveScheduleChatIds(task).includes(input.daemonSession.chatId)) {
+      || !scheduledTaskExecutionChatMatches(task, input.daemonSession.chatId, input.turnId, input.daemonSession.session)) {
     throw new DurableScheduledOutputUnauthorizedError(
       `durable scheduled output authority is not committed for turn ${input.turnId}`,
     );

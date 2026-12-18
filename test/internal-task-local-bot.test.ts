@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { findInternalTaskLocalBot, localSignalPeer, requireInternalTaskLocalBot } from '../src/services/internal-task-local-bot.js';
-import type { BotConfig } from '../src/bot-registry.js';
+import { loadBotConfigsCached, type BotConfig } from '../src/bot-registry.js';
 
-const inventory = vi.hoisted(() => vi.fn());
-vi.mock('../src/bot-registry.js', () => ({ loadBotConfigsCached: inventory }));
+vi.mock('../src/bot-registry.js', () => ({ loadBotConfigsCached: vi.fn() }));
+
+const inventory = vi.mocked(loadBotConfigsCached);
 
 describe('host inventory in one-daemon-per-bot deployments', () => {
   const sibling = { larkAppId: 'child', internalTaskExecution: { enabled: true, hostId: 'host' } };
@@ -18,6 +19,9 @@ describe('host inventory in one-daemon-per-bot deployments', () => {
     const resolve = () => localSignalPeer(running,'child');
     inventory.mockReturnValue([parent, child]);
     expect(resolve()?.appId).toBe('child');
+    parent.larkAppSecret = 'rotated-parent';
+    expect(resolve()).toBeUndefined();
+    parent.larkAppSecret = 'test-parent';
     parent.internalTaskExecution.agents[0].enabled = false;
     expect(resolve()).toBeUndefined();
     parent.internalTaskExecution.agents[0].enabled = true;

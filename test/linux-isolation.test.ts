@@ -9,6 +9,7 @@ import {
   linuxIsolationDetected,
   linuxIsolationLaunch,
   linuxIsolationLaunchViaArgsFile,
+  pinnedLauncherRequiresFd5,
 } from '../src/core/linux-isolation.js';
 import { prepareCredentialOnlySandbox } from '../src/adapters/backend/sandbox.js';
 import { tsEvalArgs, tsRunnerPrefix } from './helpers/ts-runner.js';
@@ -148,6 +149,59 @@ describe.skipIf(!supported)('Linux isolation filter', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('recognizes pinned-directory inline and args-file launchers with strict argv', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-isolation-pinned-shape-'));
+    const pin = { source: root, device: '123', inode: '456', fd: 6 as const };
+    const pinnedLauncher = { command: '/node', args: ['/repo/dist/sandbox-mount-launcher.js'] };
+    let file: ReturnType<typeof linuxIsolationLaunchViaArgsFile> | undefined;
+    try {
+      const inline = linuxIsolationLaunch('bwrap', ['--ro-bind-fd', '6', root, '--', 'true'], {
+        pinnedDirectory: pin,
+        pinnedLauncher,
+      });
+      file = linuxIsolationLaunchViaArgsFile('bwrap', ['--ro-bind-fd', '6', root], ['true'], root, {
+        pinnedDirectory: pin,
+        pinnedLauncher,
+      });
+      for (const launch of [inline, file]) {
+        const argv = [launch.bin, ...launch.args];
+        expect(isLinuxIsolationLauncher(argv)).toBe(true);
+        for (let index = 0; index < (launch === file ? 17 : 12); index += 1) {
+          const altered = [...argv];
+          altered[index] = index === 2 ? argv[index] + ' ' : '';
+          expect(isLinuxIsolationLauncher(altered), `index ${index}`).toBe(false);
+        }
+      }
+      expect(filterBytes(inline)).toEqual(filterBytes(file));
+    } finally {
+      file?.cleanup();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('recognizes which bwrap argv consumes descriptor 5 for the mount helper', () => {
+    // tmux/hc args-file form.
+    expect(pinnedLauncherRequiresFd5(['--seccomp', '3', '--args', '5', '--', 'bwrap'])).toBe(true);
+    // network policy stacks a second seccomp filter on fd 5.
+    expect(pinnedLauncherRequiresFd5(['--add-seccomp-fd', '3', '--add-seccomp-fd', '5', '--', 'bwrap'])).toBe(true);
+    // Ordinary inline pin only uses fd 3 for seccomp; fd 5 is unused.
+    expect(pinnedLauncherRequiresFd5(['--seccomp', '3', '--ro-bind-fd', '6', '/x', '/x', '--', 'true'])).toBe(false);
+    // A value other than 5 does not reserve fd 5.
+    expect(pinnedLauncherRequiresFd5(['--add-seccomp-fd', '7', '--', 'bwrap'])).toBe(false);
+  });
+
+  it('does not let CLI arguments after the -- separator reserve fd 5', () => {
+    // A CLI business argument must never be mistaken for a bwrap option;
+    // otherwise the helper pins an unrelated runtime descriptor (eventfd) on fd 5.
+    const cli = ['/bin/sh', '-c', 'probe', 'sh'];
+    expect(pinnedLauncherRequiresFd5(['--seccomp', '3', '--', ...cli, '--seccomp', '5'])).toBe(false);
+    expect(pinnedLauncherRequiresFd5(['--args', '5', '--', ...cli, '--args', '5'])).toBe(true);
+    expect(pinnedLauncherRequiresFd5(['--args', '5', '--', ...cli, '--add-seccomp-fd', '5'])).toBe(true);
+    expect(pinnedLauncherRequiresFd5(['--seccomp', '3', '--', ...cli, '--add-seccomp-fd', '5'])).toBe(false);
+    // The genuine pre-separator role still wins even if the CLI mimics it.
+    expect(pinnedLauncherRequiresFd5(['--add-seccomp-fd', '5', '--', ...cli, '--seccomp', '5'])).toBe(true);
   });
 
   it('creates the args file with mode 0600 even under a restrictive process umask', () => {

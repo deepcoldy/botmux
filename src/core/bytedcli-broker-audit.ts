@@ -1,7 +1,8 @@
 import { constants, lstatSync, mkdirSync, openSync, fstatSync, fsyncSync, closeSync, writeSync, renameSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
-import type { BytedcliExecErrorCode, BytedcliExecOutcome } from '../cli/bytedcli-exec-protocol.js';
+import { BYTEDCLI_EXEC_ERROR_CODES, parseBytedcliUpstreamDiagnostics,
+  type BytedcliExecErrorCode, type BytedcliExecOutcome, type BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
 import { GIT_PUSH_OPERATION_ID, validGitPushBranch, validGitPushRepo } from './git-push-operation.js';
 
 export interface BytedcliAuditRecord {
@@ -14,6 +15,7 @@ export interface BytedcliAuditRecord {
   readonly inputDigest: string; readonly timestamp: string;
   readonly outcome?: BytedcliExecOutcome; readonly errorCode?: BytedcliExecErrorCode;
   readonly durationMs?: number; readonly exitCode?: number; readonly upstreamRequestId?: string;
+  readonly failureCode?: BytedcliExecErrorCode; readonly upstream?: BytedcliUpstreamDiagnostics;
 }
 export interface BytedcliAuditSink { append(record: BytedcliAuditRecord): Promise<void> }
 
@@ -45,10 +47,12 @@ export function ensureBytedcliPrivateDirectory(path: string, sync: (fd: number) 
 
 const keys = ['phase', 'daemonBootId', 'botAppId', 'sessionId', 'turnId', 'identityTurnId', 'workerGeneration',
   'dispatchAttempt', 'policyFingerprint', 'requestId', 'operationId', 'catalogVersion', 'effect', 'accountFingerprint',
-  'source', 'resources', 'inputDigest', 'timestamp', 'outcome', 'errorCode', 'durationMs', 'exitCode', 'upstreamRequestId'];
+  'source', 'resources', 'inputDigest', 'timestamp', 'outcome', 'errorCode', 'durationMs', 'exitCode', 'upstreamRequestId', 'failureCode', 'upstream'];
 const resourceKeys = new Set(['repo', 'repoId', 'mr', 'mrId', 'spaceId', 'psm', 'head', 'base']);
 function safeRecord(record: BytedcliAuditRecord): string {
   if (!record || Reflect.ownKeys(record).some(key => typeof key !== 'string' || !keys.includes(key))) throw new Error('unsafe_audit_record');
+  if (record.failureCode !== undefined && !(BYTEDCLI_EXEC_ERROR_CODES as readonly unknown[]).includes(record.failureCode)) throw new Error('unsafe_audit_record');
+  if (record.upstream !== undefined) parseBytedcliUpstreamDiagnostics(record.upstream);
   if (!['intent', 'result'].includes(record.phase) || !['read', 'write', 'unknown'].includes(record.effect)
     || !['machine', 'local', 'platform'].includes(record.source)
     || !/^sha256:[A-Za-z0-9_-]+$/.test(record.accountFingerprint) || !/^sha256:[A-Za-z0-9_-]+$/.test(record.inputDigest)

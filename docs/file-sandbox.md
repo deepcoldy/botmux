@@ -210,7 +210,7 @@ Linux 依赖 bubblewrap（bwrap），macOS 用同一份 policy 经 Seatbelt（`s
     `statusLine` 等都不继承；
   - `~/.claude` 下的 `CLAUDE.md`、`skills`、`agents`、`commands`、`plugins` 不会带过去；
   - `.claude.json` 按「全局减去 `projects`」seed 一次；
-  - 和沙盒 bot 一样关闭 turn recap；`/g` 一次性标题也不会用全局登录去跑，保留占位名。
+  - 和沙盒 bot 一样，turn recap 默认关闭（显式 `replyCardRecap: true` 仍可开启，保留旧版 opt-in 语义）；`/g` 一次性标题也不会用全局登录去跑，保留占位名。
 - **token 刷新不归 botmux 管**：外部脚本负责刷新来源目录里的凭证（必须赶在 CLI 自己
   刷新之前），并 suspend 使用该账号的 bot 让其冷启动取新凭证。
 - 修改某个 bot 的 `credentialsSourceDir`（或换掉它背后的账号）前，先 suspend 该 bot 的
@@ -249,6 +249,8 @@ worker spawnCli
 **角色库子树**：开沙盒的 bot 还会拿到 `<角色库根>/<自己 appId>/` 的 `readWrite`。`workingDir` 只覆盖**当前**角色目录，而角色系统要越过它：「有哪些角色 / 切换角色」枚举兄弟角色目录并读各自 `.botmux-dir.json`，「新建角色」写 `users/<openId>/<slug>/` 并复制库根的 `_role-protocol.md`，切换后「沉淀知识」写的是**新**角色目录下的 `knowledge/`。给 `readWrite` 而非 `readOnly` 正是因为最后一条——只读的话枚举和切换都正常，等到写知识才 EPERM。按 appId 限定（不是整个角色库根）：别的 bot 的角色目录、以及其中别的用户的私有角色，仍在白名单外。两道收口：① `botmux-roles` 与 `<appId>` 这**最后两段各自必须是真目录**，任一段是符号链接就不产生规则——否则被预先摆成指向 `~/.ssh` 或别的 bot 角色库的链接时，跟随解析会把链接目标当成本 bot 的子树授 rw（更上层如 `$HOME` 允许是链接，且必须 realpath，否则 canonical 匹配会 fail-open）；② 任何 deny（baseline / 机主 `sandboxPaths.deny` / mandatory）覆盖该子树时这条规则**整条不产生**——source rank 只裁同路径冲突，否则更深的 internal rw 会在被 deny 的库根上重新开个洞。
 
 两件明确不在射程内、也不该只为这条规则加固的：**TOCTOU**（校验后到 spawn/bind 前把目录换成链接）与**挂载点**（末段是 bind/FUSE 挂载点仍算真目录）。两者都需要宿主级写权限，而拿到宿主级写权限的人本来就能改 `bots.json` 关掉沙盒；且策略里每条路径规则（`workingDir`、`botHome`、`cliDataPaths`…）都在同一时点做一次性检查，同样成立。
+
+**TRAE plugins 缓存是单独加强的例外**：traex/coco 经 `sandboxPinnedReadonlyPath` 声明 `<TRAE_HOME>/plugins`，worker 用 bigint dev/inode 比较 `lstat → realpath → stat` 的目录身份，且不再把结果交给第二次 realpath。Linux 的最终 `/bin/sh` 启动器（PTY 与 tmux/HC 的 args-file 形态相同）调用 Botmux 自身的隐藏 helper，以 `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK` 打开目录、fstat 复核身份，再把该 fd 作为 bwrap 的 fd 6 执行 `--ro-bind-fd`；helper 等待 bwrap 并转发终止信号，不引入 Python/Perl 依赖。prepare 后到 exec 前换成外部 symlink 或 FIFO 都会有界拒绝启动，mount source 仍是已打开的目录。macOS Seatbelt 只有路径规则、没有 fd mount 等价物：生成策略前会拒绝 canonicalization 期间的身份变化，但**生成后到实际 spawn 之间仍存在同用户写入者可利用的替换窗口**；默认沙盒内 agent 对 TRAE 根没有写权限，不能自行换链，而同用户宿主进程本来就能读这些文件。这一残余边界不宣称已闭合，也不改变上一段对其它通用路径规则的说明。
 
 ## botmux send 中转（关键）
 

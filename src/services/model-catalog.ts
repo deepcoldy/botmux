@@ -49,6 +49,7 @@ export const MODEL_DETECT_TTL_MS = 10 * 60 * 1000;
 
 /** detectModels 的可选注入依赖（生产代码不传，测试用 fake 验证缓存/去重）。 */
 export interface DetectModelsOptions {
+  readonly dshProfile?: string;
   /** A probe through the saved local launcher, rather than the native binary. */
   readonly capabilitiesDetector?: () => Promise<readonly DebugModelCapabilities[] | null>;
   /** Never substitute native static guesses for a custom launcher's catalogue. */
@@ -273,7 +274,7 @@ async function detectModelCatalogWith(
                   ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
                   : ''
     );
-    const configIdentity = readConfigIdentity();
+    const configIdentity = opt.cliId === 'dsh' ? opts?.dshProfile?.trim() || 'botmux' : readConfigIdentity();
     // 与 detectClaudeModels 的 replace 短路条件逐字对齐：显式 bot/overlay
     // ANTHROPIC_BASE_URL（网关场景）会禁用 picker；只有同源快照里
     // replaceBuiltInOptions=true 时，返回的 models 才是独占的声明目录。
@@ -342,6 +343,7 @@ async function detectModelCatalogWith(
             const aidenDetector = opts?.aidenCodexDetector ?? detectAidenCodexModels;
             const adapterProbeOptions: CliModelDetectionOptions = {
               env: probeEnv,
+              ...(opts?.dshProfile ? { dshProfile: opts.dshProfile } : {}),
               ...(opts?.probeSettingsEnv && Object.keys(opts.probeSettingsEnv).length > 0
                 ? { settingsEnv: opts.probeSettingsEnv }
                 : {}),
@@ -372,8 +374,9 @@ async function detectModelCatalogWith(
             // R20：离线静态回退（带标记）不是成功 live 目录，不缓存；
             // 上游旋转守卫：探测期间 Codex/atomcode/qodercli 配置身份变化时，不把新读
             // 结果存到旧身份键下。两者任一命中即跳过缓存写入。
+            // DSH composes multiple patch files. Re-read on the next request after a provider sync.
             const configRotated = Boolean(configIdentity) && readConfigIdentity() !== configIdentity;
-            if (!staticFallback && !configRotated) {
+            if (opt.cliId !== 'dsh' && !staticFallback && !configRotated) {
               cache.set(cacheKey, { at: now(), ...detected });
             }
             return detected;

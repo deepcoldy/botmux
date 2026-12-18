@@ -1,11 +1,27 @@
 import { describe, expect, it } from 'vitest';
+import MarkdownIt from 'markdown-it';
 import {
   isGlobalRouterSurface,
+  normalizeCardMarkdown,
   normalizeSuperAgentConfig,
   normalizeTicketId,
   parseExplicitTicketTag,
+  truncateMarkdown,
 } from '../src/core/superagent/model.js';
 import { formatSuperAgentResult, parseSuperAgentArgs } from '../src/cli/superagent-command.js';
+
+const md = new MarkdownIt();
+
+/** 严格判定：结果末尾必须是 paragraph_open / inline('…') / paragraph_close。 */
+function strictSuffixParagraph(s: string): boolean {
+  const tokens = md.parse(s, {});
+  const n = tokens.length;
+  return n >= 3
+    && tokens[n - 1]!.type === 'paragraph_close'
+    && tokens[n - 2]!.type === 'inline'
+    && tokens[n - 2]!.content === '…'
+    && tokens[n - 3]!.type === 'paragraph_open';
+}
 
 describe('superagent model & config normalization', () => {
   it('默认关闭：null/undefined/enabled=false 返回 null（零副作用）', () => {
@@ -160,5 +176,326 @@ describe('superagent model & config normalization', () => {
       groupName: '支付超时专项群',
       ticket: { ticketId: 'T-9', title: '排查支付超时', workerChatId: 'oc_new_9', workerThreadRoot: 'om_9' },
     })).toContain('新建跟进群：支付超时专项群 (oc_new_9)');
+  });
+});
+
+
+describe('superagent card markdown rendering', () => {
+  it('normalizeCardMarkdown 统一换行但保留段落、缩进和代码块', () => {
+    const source = '\n两份变更：\r\n\r\n**alpha_repo** !12\r\n[https://example.test/a](https://example.test/a)\r\n\r\n- 第一层\r\n  - 第二层\r\n\r\n```ts\r\nconst a = 1;\r\n```\r\n\n';
+    const normalized = normalizeCardMarkdown(source);
+    expect(normalized).toBe('两份变更：\n\n**alpha_repo** !12\n[https://example.test/a](https://example.test/a)\n\n- 第一层\n  - 第二层\n\n```ts\nconst a = 1;\n```');
+    expect(normalized).not.toContain('\r');
+  });
+
+  it('truncateMarkdown 原样保留段落、单换行、空行、列表层级、加粗、链接、行内代码和多行代码块', () => {
+    const rich = [
+      '两份变更：',
+      '',
+      '**alpha_repo** !12',
+      '[https://example.test/alpha](https://example.test/alpha)',
+      '',
+      '**beta_repo** !34',
+      '[https://example.test/beta](https://example.test/beta)',
+      '',
+      '- 第一层',
+      '  - 第二层',
+      '单换行后的行内 `code` 与 **加粗**',
+      '',
+      '```ts',
+      'const a = 1;',
+      'const b = 2;',
+      '```',
+    ].join('\n');
+    expect(truncateMarkdown(rich, 20_000)).toBe(rich);
+  });
+
+  it('truncateMarkdown 对长文本在安全边界截断，闭合代码块且不裸露标记', () => {
+    const longCode = [
+      '## 结果',
+      '',
+      '```ts',
+      ...Array.from({ length: 40 }, (_, i) => `const item_${i} = "${'x'.repeat(12)}";`),
+      '```',
+      '',
+      '结尾段落',
+    ].join('\n');
+    const truncated = truncateMarkdown(longCode, 260);
+    expect(truncated.length).toBeLessThanOrEqual(260);
+    expect(truncated.endsWith('…')).toBe(true);
+    const fences = truncated.match(/^```/gm) ?? [];
+    expect(fences.length % 2).toBe(0);
+    expect(truncated.endsWith('```\n\n…')).toBe(true);
+  });
+
+  it('truncateMarkdown 截断保证长度/代理对安全且省略号不落入代码块（不合成错位闭合符）', () => {
+    const md = new MarkdownIt();
+    const ellipsisInCode = (s: string): boolean =>
+      md.parse(s, {}).some(t => (t.type === 'fence' || t.type === 'code_block') && t.content.includes('…'));
+
+    const longBold = `**${'长文本 '.repeat(80)}**`;
+    const boldOut = truncateMarkdown(longBold, 160);
+    expect(boldOut.length).toBeLessThanOrEqual(160);
+    expect(boldOut.endsWith('…')).toBe(true);
+    // 未配对的源标记按 CommonMark 作字面量保留；实现不再追加可能错位的 **。
+    expect(ellipsisInCode(boldOut)).toBe(false);
+
+    const longInline = `前缀 ${'`' + 'code '.repeat(80) + '`'}`;
+    const inlineOut = truncateMarkdown(longInline, 160);
+    expect(inlineOut.length).toBeLessThanOrEqual(160);
+    expect(ellipsisInCode(inlineOut)).toBe(false);
+
+    const longLink = `前文 [很长的链接文字 ${'说明 '.repeat(80)}](https://example.test/path) 后文`;
+    const linkOut = truncateMarkdown(longLink, 160);
+    expect(linkOut.length).toBeLessThanOrEqual(160);
+    // 截断落在链接文字中间时保留可读正文；未闭合的方括号按字面量渲染，不能把前文一起删掉。
+    expect(linkOut).toContain('前文');
+    expect(linkOut).toContain('[很长的链接文字');
+
+    const emoji = truncateMarkdown('😀'.repeat(200), 120);
+    expect(emoji.length).toBeLessThanOrEqual(120);
+    for (let i = 0; i < emoji.length; i += 1) {
+      const code = emoji.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = emoji.charCodeAt(i + 1);
+        expect(next >= 0xdc00 && next <= 0xdfff).toBe(true);
+        i += 1;
+      } else {
+        expect(code >= 0xdc00 && code <= 0xdfff).toBe(false);
+      }
+    }
+  });
+
+  it('truncateMarkdown 对任意小 max 都不输出孤立代理项', () => {
+    for (const max of [0, 1, 2, 3, 4, 5, 8, 16]) {
+      for (const sample of ['😀', 'a😀b', '``[😀)a', '中😀'.repeat(10)]) {
+        const out = truncateMarkdown(sample, max);
+        expect(out.length).toBeLessThanOrEqual(max);
+        for (let i = 0; i < out.length; i += 1) {
+          const code = out.charCodeAt(i);
+          if (code >= 0xd800 && code <= 0xdbff) {
+            const next = out.charCodeAt(i + 1);
+            expect(next >= 0xdc00 && next <= 0xdfff).toBe(true);
+            i += 1;
+          } else {
+            expect(code >= 0xdc00 && code <= 0xdfff).toBe(false);
+          }
+        }
+      }
+    }
+  });
+
+  it('truncateMarkdown 遇到超长围栏标记必须收敛且不超长（回归不动点死循环）', () => {
+    // 17 个反引号的围栏开标记 + 20k 上限：旧实现在收缩循环里反复追加同等长度的闭合符，永不收敛。
+    for (const markerLen of [16, 17, 20, 600]) {
+      const prefixLen = 19_980 - 1 - markerLen;
+      const source = `${'a'.repeat(prefixLen)}\n${'`'.repeat(markerLen)}\n${'x'.repeat(300)}`;
+      const out = truncateMarkdown(source, 20_000);
+      expect(out.length).toBeLessThanOrEqual(20_000);
+      const fences = out.match(/^ {0,3}(`{3,}|~{3,})/gm) ?? [];
+      expect(fences.length % 2).toBe(0);
+      expect(out.endsWith('…')).toBe(true);
+    }
+  });
+
+  it('truncateMarkdown 不会因正文开头一个未闭合方括号把整段报告塌缩成省略号', () => {
+    const report = `${'正文内容 '.repeat(5_000)}`;
+    const source = `今天的结论：见 [附录说明。\n\n${report}`;
+    const out = truncateMarkdown(source, 20_000);
+    expect(out.length).toBeLessThanOrEqual(20_000);
+    // 旧实现只保留 '今天的结论：见'（约 8 字）；修复后应保留绝大部分正文。
+    expect(out.length).toBeGreaterThan(15_000);
+    expect(out).toContain('今天的结论：见');
+    expect(out).toContain('正文内容');
+  });
+
+  it('truncateMarkdown 在固定种子的混合 Markdown 语料上始终满足长度与代理对不变量', () => {
+    const alphabet = ['a', ' ', '\n', '`', '*', '[', ']', '(', ')', '\\', '~', '😀', '中'];
+    let seed = 20261216;
+    const rnd = () => {
+      seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff;
+      return seed / 0x7fffffff;
+    };
+    for (let iter = 0; iter < 3_000; iter += 1) {
+      const len = Math.floor(rnd() * 1200);
+      let source = '';
+      for (let i = 0; i < len; i += 1) source += alphabet[Math.floor(rnd() * alphabet.length)];
+      const max = [1, 2, 3, 4, 10, 80, 260, 20_000][Math.floor(rnd() * 8)]!;
+      const out = truncateMarkdown(source, max);
+      expect(out.length).toBeLessThanOrEqual(max);
+      for (let i = 0; i < out.length; i += 1) {
+        const code = out.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = out.charCodeAt(i + 1);
+          expect(next >= 0xdc00 && next <= 0xdfff).toBe(true);
+          i += 1;
+        } else {
+          expect(code >= 0xdc00 && code <= 0xdfff).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('truncateMarkdown 不重复转义特殊字符', () => {
+    const special = 'A & B < C > D * E _ F [x] `y` \\ 路径';
+    expect(truncateMarkdown(special, 1000)).toBe(special);
+    expect(truncateMarkdown(special, 1000)).not.toContain('&amp;');
+    expect(truncateMarkdown(special, 1000)).not.toContain('&lt;');
+  });
+
+  it('truncateMarkdown 行内标记不跨段落闭合，不在无关末段追加可见标记', () => {
+    const bold = `**unclosed\n\n${'plain text '.repeat(40)}`;
+    const boldOut = truncateMarkdown(bold, 100);
+    // 末段是普通文本，旧实现会在末尾补一个原文不存在的 **；源段自身的单个 ** 作为字面量保留。
+    expect(boldOut.endsWith('**\n\n…')).toBe(false);
+    expect(boldOut).toContain('plain text');
+    expect(boldOut).not.toContain('plain text**');
+    expect(boldOut).toContain('**unclosed');
+
+    const code = '`unclosed\n\n' + 'plain text '.repeat(40);
+    const codeOut = truncateMarkdown(code, 100);
+    expect(codeOut.endsWith('`\n\n…')).toBe(false);
+    expect(codeOut).toContain('plain text');
+    // 第一段的未闭合反引号是源文自身的字面标记，不应被搬到末段。
+    expect(codeOut).not.toMatch(/plain text`/);
+    expect(codeOut).toContain('`unclosed');
+  });
+
+  it('truncateMarkdown 嵌套列表围栏要么正确补闭合、要么保守回退，省略号绝不进代码块', () => {
+    const md = new MarkdownIt();
+    const ellipsisInCode = (s: string): boolean =>
+      md.parse(s, {}).some(t => (t.type === 'fence' || t.type === 'code_block') && t.content.includes('…'));
+
+    const nested = '- outer\n  - inner\n\n    ```ts\n' + 'x'.repeat(200) + '\n    ```\n';
+    const out = truncateMarkdown(nested, 100);
+    expect(out.length).toBeLessThanOrEqual(100);
+    expect(out).toContain('- outer');
+    expect(out.endsWith('…')).toBe(true);
+    expect(ellipsisInCode(out)).toBe(false);
+
+    // 常规列 0 围栏保留正文并补列 0 闭合符。
+    const normal = '```ts\n' + 'y'.repeat(200) + '\n```\n';
+    const normalOut = truncateMarkdown(normal, 100);
+    expect(normalOut.length).toBeLessThanOrEqual(100);
+    expect(normalOut.endsWith('```\n\n…')).toBe(true);
+    expect(ellipsisInCode(normalOut)).toBe(false);
+  });
+
+  it('truncateMarkdown 无空行的标题/列表块边界也重置行内状态（R2 双向）', () => {
+    const heading = `**unclosed\n# heading\n${'plain text '.repeat(40)}`;
+    const headingOut = truncateMarkdown(heading, 100);
+    expect(headingOut).not.toMatch(/plain text\*\*/);
+    expect(headingOut).toContain('# heading');
+
+    const list = `**unclosed\n- item boundary\n${'plain text '.repeat(40)}`;
+    const listOut = truncateMarkdown(list, 100);
+    expect(listOut).not.toMatch(/plain text\*\*/);
+  });
+
+  it('truncateMarkdown NBSP 文本行按内容保留且结构安全（不被当空白行误切）', () => {
+    const md = new MarkdownIt();
+    const bold = `**open\n\u00a0\n${'long body '.repeat(30)}**`;
+    const boldOut = truncateMarkdown(bold, 100);
+    expect(boldOut.length).toBeLessThanOrEqual(100);
+    expect(boldOut).toContain('open');
+    expect(boldOut).toContain('long body');
+    expect(md.parse(boldOut, {}).some(t => (t.type === 'fence' || t.type === 'code_block') && t.content.includes('…'))).toBe(false);
+
+    const code = '`open\n\u00a0\n' + 'long body '.repeat(30) + '`';
+    const codeOut = truncateMarkdown(code, 100);
+    expect(codeOut.length).toBeLessThanOrEqual(100);
+    expect(codeOut).toContain('long body');
+    expect(md.parse(codeOut, {}).some(t => (t.type === 'fence' || t.type === 'code_block') && t.content.includes('…'))).toBe(false);
+  });
+
+  it('truncateMarkdown 2/3 空格列表围栏与过深伪关闭都保证后缀独立、不注入错误闭合（R2/R5）', () => {
+    const strictSuffix = (s: string): boolean => {
+      const tokens = md.parse(s, {});
+      const n = tokens.length;
+      return n >= 3
+        && tokens[n - 1]!.type === 'paragraph_close'
+        && tokens[n - 2]!.type === 'inline'
+        && tokens[n - 2]!.content === '…'
+        && tokens[n - 3]!.type === 'paragraph_open';
+    };
+
+    const twoSpace = '- outer\n  - inner\n\n  ```ts\n' + 'x'.repeat(200) + '\n  ```\n';
+    const out2 = truncateMarkdown(twoSpace, 100);
+    expect(out2.length).toBeLessThanOrEqual(100);
+    expect(out2).toContain('- outer');
+    expect(out2.endsWith('…')).toBe(true);
+    // 要么正确补了同缩进闭合，要么保守丢弃围栏；两种结果后缀都必须是独立段落。
+    expect(strictSuffix(out2)).toBe(true);
+
+    const threeSpace = '- a\n\n   ```ts\n' + 'z'.repeat(200) + '\n   ```\n';
+    const out3 = truncateMarkdown(threeSpace, 100);
+    expect(out3.length).toBeLessThanOrEqual(100);
+    expect(strictSuffix(out3)).toBe(true);
+
+    // 4 空格围栏内 8 空格的「伪关闭」仍是代码正文，不得据此错误闭合后把后缀吞进代码块。
+    const pseudoClose = '- a\n  - b\n\n    ```ts\n' + 'x'.repeat(60) + '\n        ```\n' + 'y'.repeat(60) + '\n';
+    const out4 = truncateMarkdown(pseudoClose, 120);
+    expect(out4.length).toBeLessThanOrEqual(120);
+    expect(out4).not.toContain('…```');
+    expect(out4).not.toMatch(/\*\*literal-code\*\*/);
+    expect(strictSuffix(out4)).toBe(true);
+  });
+
+  it('truncateMarkdown 已闭合围栏及其后长正文都保留，不被误判成未闭合而回退（R4 P2-1）', () => {
+    const suffixIsParagraph = strictSuffixParagraph;
+    const input = 'intro\n\n```ts\ncode1\ncode2\n```\n\n' + 'x'.repeat(200);
+    const out = truncateMarkdown(input, 120);
+    expect(out.length).toBeLessThanOrEqual(120);
+    expect(out).toContain('intro');
+    expect(out).toContain('code1');
+    expect(out).toContain('code2');
+    expect(out).toMatch(/x{5,}/);
+    expect(suffixIsParagraph(out)).toBe(true);
+  });
+
+  it('truncateMarkdown 源文代码块里本来就有的省略号不会触发误回退（R4 P2-2）', () => {
+    const suffixIsParagraph = strictSuffixParagraph;
+    // 合法 4 空格缩进代码块，正文含源文省略号，后接长正文。
+    const indented = '    …\n\n' + 'x'.repeat(2000);
+    const out1 = truncateMarkdown(indented, 120);
+    expect(out1.length).toBeLessThanOrEqual(120);
+    expect(out1).toMatch(/x{5,}/);
+    expect(suffixIsParagraph(out1)).toBe(true);
+
+    // 未闭合围栏正文开头自带省略号：补闭合后新增后缀仍须是独立段落。
+    const fenced = '```ts\n…\n' + 'x'.repeat(200);
+    const out2 = truncateMarkdown(fenced, 100);
+    expect(out2.length).toBeLessThanOrEqual(100);
+    expect(suffixIsParagraph(out2)).toBe(true);
+  });
+
+  it('truncateMarkdown 后缀判定不被更早的源文省略号段落欺骗（R5 P2 组合反例）', () => {
+    // 开头先有一个独立 … 段落，后接 3 空格顶层围栏与 6 空格伪关闭（不构成合法关闭）。
+    const combo = '…\n\n   ```ts\n' + 'x'.repeat(60) + '\n      ```\n' + 'y'.repeat(120);
+    for (const max of [70, 80, 100, 120]) {
+      const out = truncateMarkdown(combo, max);
+      expect(out.length).toBeLessThanOrEqual(max);
+      // 新增后缀必须是 token 流末尾的独立 … 段落，而不是复用开头那个源文 …。
+      expect(strictSuffixParagraph(out)).toBe(true);
+    }
+  });
+
+  it('truncateMarkdown 极端长围栏标记在同步路径上有时间防护（R4 P3）', () => {
+    const input = '`'.repeat(19_999) + '\n' + 'x'.repeat(300);
+    const start = performance.now();
+    const out = truncateMarkdown(input, 20_000);
+    const elapsed = performance.now() - start;
+    expect(out.length).toBeLessThanOrEqual(20_000);
+    // 病态输入也必须快速返回，不能在 daemon 同步路径上阻塞事件循环。
+    expect(elapsed).toBeLessThan(200);
+  });
+
+  it('normalizeCardMarkdown 不吞 Unicode 空白，但 trim 能判空', () => {
+    // NBSP / U+3000 / VT / FF / EM SPACE / U+2028：归一化保留（不破坏排版），trim 后为空。
+    const unicodeWhitespace = ['\u00a0', '\u3000', '\v', '\f', '\u2003', '\u2028'];
+    for (const ws of unicodeWhitespace) {
+      const normalized = normalizeCardMarkdown(ws.repeat(10));
+      expect(normalized.trim()).toBe('');
+    }
   });
 });

@@ -16,6 +16,7 @@ import { writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
 const h = {
   post: vi.fn(),
   poke: vi.fn(),
+  repair: vi.fn(),
   open: vi.fn(),
   get bindings() { return readPlatformBindings(); },
   get primary() { return readPlatformBinding()?.platformUrl ?? null; },
@@ -62,6 +63,7 @@ function deps(overrides: BindCommandDependencies = {}): BindCommandDependencies 
     callDashboard: (...args: unknown[]) => h.poke(...args),
     readGlobalConfig: () => ({ remoteAccess: true }),
     mergeGlobalConfig: vi.fn(),
+    repairOpenPlatformRedirects: (...args: unknown[]) => h.repair(...args),
     ...overrides,
   };
 }
@@ -70,6 +72,7 @@ beforeEach(() => {
   clearPlatformBinding();
   h.post.mockReset();
   h.poke.mockReset().mockResolvedValue({ ok: false });
+  h.repair.mockReset().mockResolvedValue({ ok: true, results: [], wanted: [] });
   h.open.mockReset();
   process.exitCode = 0;
   vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -107,6 +110,164 @@ describe('botmux bind <platform-url>', () => {
     expect(output).toContain('ABCD-2345');
     expect(output).toContain(`${A}/verify?session=session-1`);
     expect(output).toContain('[主平台]');
+  });
+
+  it.each([
+    {
+      name: 'never configured',
+      current: {},
+      expected: {
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      },
+    },
+    {
+      name: 'existing remote-access user',
+      current: { remoteAccess: true },
+      expected: {
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      },
+    },
+  ])('automatically enables the platform OAuth callback for $name', async ({ current, expected }) => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    const mergeGlobalConfig = vi.fn();
+    await cmdBind([A, '--no-open'], deps({ readGlobalConfig: () => current, mergeGlobalConfig }));
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith(expected);
+    const output = vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n');
+    expect(output).toContain(`OAuth 回调地址: https://m-${MACHINE_A}.platform.example.com/oauth/callback`);
+  });
+
+  it('runs best-effort redirect repair only after binding and automatic config are committed', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    const events: string[] = [];
+    const mergeGlobalConfig = vi.fn(() => { events.push('config'); });
+    h.repair.mockImplementation(async () => {
+      events.push('repair');
+      expect(h.bindings).toHaveLength(1);
+      return { ok: true, results: [], wanted: [] };
+    });
+
+    await cmdBind([A, '--no-open'], deps({ readGlobalConfig: () => ({}), mergeGlobalConfig }));
+
+    expect(events).toEqual(['config', 'repair']);
+    expect(h.repair).toHaveBeenCalledExactlyOnceWith();
+    expect(process.exitCode).toBe(0);
+  });
+
+  it.each([
+    { name: 'login is required', failure: () => h.repair.mockResolvedValue({ ok: false, reason: 'login_required', message: 'login required' }) },
+    { name: 'load failed', failure: () => h.repair.mockResolvedValue({ ok: false, reason: 'load_failed', message: '读取本机 Bot 配置失败：EACCES' }) },
+    { name: 'repair throws', failure: () => h.repair.mockRejectedValue(new Error('cookies expired')) },
+  ])('keeps a committed bind successful when $name', async ({ failure }) => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    failure();
+
+    await cmdBind([A, '--no-open'], deps());
+
+    expect(h.primary).toBe(A);
+    expect(process.exitCode).toBe(0);
+    expect(vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n')).toContain('绑定已成功');
+  });
+
+  it('does not print the success checkmark when repair loads zero bots', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    h.repair.mockResolvedValue({ ok: true, results: [], wanted: [] });
+
+    await cmdBind([A, '--no-open'], deps());
+
+    const output = vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n');
+    expect(output).toContain('没有符合条件的自建飞书 Bot');
+    // 修复成功那句（含 ✓）不得出现；bind 主流程自身的 ✓ 与本断言无关。
+    expect(output).not.toContain('已自动检查并补齐本机飞书 Bot 的开放平台回调白名单');
+  });
+
+  it('reports a load_failed repair honestly instead of a green checkmark', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    h.repair.mockResolvedValue({ ok: false, reason: 'load_failed', message: '读取本机 Bot 配置失败：EACCES' });
+
+    await cmdBind([A, '--no-open'], deps());
+
+    const output = vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n');
+    expect(output).toContain('未自动补齐');
+    expect(output).toContain('EACCES');
+    expect(output).not.toContain('已自动检查并补齐本机飞书 Bot');
+  });
+
+  it('refreshes an existing platform_auto callback when rebinding', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    const mergeGlobalConfig = vi.fn();
+
+    await cmdBind([A, '--no-open'], deps({
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: 'https://m-old.platform.example.com',
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig,
+    }));
+
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith({
+      oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+      oauthRedirectBaseSource: 'platform_auto',
+    });
+  });
+
+  it('skips an unchanged primary platform_auto rewrite when binding a secondary', async () => {
+    seed(A, MACHINE_A);
+    h.post.mockResolvedValueOnce({ status: 200, json: { machineId: MACHINE_B, machineToken: 'token-b-new' } });
+    const blob = Buffer.from(JSON.stringify({ u: B, t: 'one-time-code' })).toString('base64url');
+    const mergeGlobalConfig = vi.fn(() => { throw new Error('must not rewrite unchanged config'); });
+
+    await cmdBind([blob], deps({
+      newMachineId: () => MACHINE_B,
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig,
+    }));
+
+    expect(mergeGlobalConfig).not.toHaveBeenCalled();
+    expect(h.bindings.map(item => item.platformUrl)).toEqual([A, B]);
+    expect(h.poke).toHaveBeenCalledWith(expect.objectContaining({ path: '/__cli/platform-rebind' }));
+    expect(h.repair).toHaveBeenCalledExactlyOnceWith();
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('continues notification and repair after a committed bind has a config write failure', async () => {
+    seed(A, MACHINE_A);
+    h.post.mockResolvedValueOnce({ status: 200, json: { machineId: MACHINE_B, machineToken: 'token-b-new' } });
+    const blob = Buffer.from(JSON.stringify({ u: B, t: 'one-time-code' })).toString('base64url');
+
+    await cmdBind([blob], deps({
+      newMachineId: () => MACHINE_B,
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: 'https://m-old.platform.example.com',
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig: vi.fn(() => { throw new Error('injected config write failure'); }),
+    }));
+
+    expect(h.bindings.map(item => item.platformUrl)).toEqual([A, B]);
+    expect(h.poke).toHaveBeenCalledWith(expect.objectContaining({ path: '/__cli/platform-rebind' }));
+    expect(h.repair).toHaveBeenCalledExactlyOnceWith();
+    expect(process.exitCode).toBe(1);
+    expect(vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n')).toContain('本地绑定已写入');
+  });
+
+  it.each([
+    { name: 'explicit loopback', current: { remoteAccess: true, oauthRedirectBase: null } },
+    { name: 'manual origin', current: { remoteAccess: true, oauthRedirectBase: 'https://oauth.example.com' } },
+    { name: 'remote access disabled', current: { remoteAccess: false } },
+  ])('does not overwrite $name', async ({ current }) => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    const mergeGlobalConfig = vi.fn();
+    await cmdBind([A, '--no-open'], deps({ readGlobalConfig: () => current, mergeGlobalConfig }));
+    expect(mergeGlobalConfig).not.toHaveBeenCalled();
   });
 
   it('reuses the same-platform machine ID and supports --name / --primary', async () => {
@@ -231,6 +392,70 @@ describe('botmux bind <platform-url>', () => {
     expect(h.bindings).toEqual([]);
   });
 
+  it('clears an auto-derived callback on unbind without creating a permanent opt-out', async () => {
+    seed(A, MACHINE_A);
+    const mergeGlobalConfig = vi.fn();
+    await cmdUnbind([A], deps({
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig,
+    }));
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith({
+      oauthRedirectBase: undefined, oauthRedirectBaseSource: null,
+    });
+  });
+
+  it('pins loopback when unbinding a manually configured matching callback', async () => {
+    seed(A, MACHINE_A);
+    const mergeGlobalConfig = vi.fn();
+    await cmdUnbind([A], deps({
+      readGlobalConfig: () => ({
+        remoteAccess: true, oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+      }),
+      mergeGlobalConfig,
+    }));
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith({ oauthRedirectBase: null });
+  });
+
+  it('retries matching callback cleanup after the first config write fails', async () => {
+    seed(A, MACHINE_A);
+    let config = {
+      remoteAccess: true,
+      oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com` as string | null,
+    };
+    let failNextWrite = true;
+    const mergeGlobalConfig = vi.fn((patch: { oauthRedirectBase?: string | null }) => {
+      if (failNextWrite) {
+        failNextWrite = false;
+        throw new Error('injected config write failure');
+      }
+      config = { ...config, ...patch };
+    });
+    const retryDeps = deps({ readGlobalConfig: () => config, mergeGlobalConfig });
+    await cmdUnbind([A], retryDeps);
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toEqual([]);
+    expect(config.oauthRedirectBase).toBe(`https://m-${MACHINE_A}.platform.example.com`);
+
+    process.exitCode = 0;
+    await cmdUnbind([A], retryDeps);
+    expect(config.oauthRedirectBase).toBeNull();
+    expect(mergeGlobalConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves an unrelated manual callback on unbind', async () => {
+    seed(A, MACHINE_A);
+    const mergeGlobalConfig = vi.fn();
+    await cmdUnbind([A], deps({
+      readGlobalConfig: () => ({ remoteAccess: true, oauthRedirectBase: 'https://oauth.example.com' }),
+      mergeGlobalConfig,
+    }));
+    expect(mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
   it('v1 zero-generation bindings cannot be resurrected after the file is deleted', async () => {
     rmSync(PLATFORM_BINDING_REVISION_PATH, { force: true });
     writeSecureHostFileSync(PLATFORM_BINDING_PATH, JSON.stringify({
@@ -300,6 +525,57 @@ describe('legacy blob and multi-platform subcommands', () => {
     await cmdBind(['default', B], deps());
     expect(h.primary).toBe(B);
     expect(h.poke).toHaveBeenCalledWith(expect.objectContaining({ path: '/__cli/platform-rebind' }));
+  });
+
+  it('moves a platform_auto callback to the new default platform', async () => {
+    seed(A, MACHINE_A);
+    seed(B, MACHINE_B);
+    const mergeGlobalConfig = vi.fn();
+
+    await cmdBind(['default', B], deps({
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig,
+    }));
+
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith({
+      oauthRedirectBase: `https://m-${MACHINE_B}.staging.example.com`,
+      oauthRedirectBaseSource: 'platform_auto',
+    });
+  });
+
+  it('still refreshes the daemon when default-platform config persistence fails', async () => {
+    seed(A, MACHINE_A);
+    seed(B, MACHINE_B);
+
+    await cmdBind(['default', B], deps({
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig: vi.fn(() => { throw new Error('injected config write failure'); }),
+    }));
+
+    expect(h.primary).toBe(B);
+    expect(h.poke).toHaveBeenCalledWith(expect.objectContaining({ path: '/__cli/platform-rebind' }));
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    { name: 'manual', current: { remoteAccess: true, oauthRedirectBase: 'https://manual.example.com' } },
+    { name: 'loopback', current: { remoteAccess: true, oauthRedirectBase: null } },
+  ])('does not overwrite a $name callback when switching the default platform', async ({ current }) => {
+    seed(A, MACHINE_A);
+    seed(B, MACHINE_B);
+    const mergeGlobalConfig = vi.fn();
+
+    await cmdBind(['default', B], deps({ readGlobalConfig: () => current, mergeGlobalConfig }));
+
+    expect(mergeGlobalConfig).not.toHaveBeenCalled();
   });
 
   it('unbinds one URL without touching the other platform', async () => {

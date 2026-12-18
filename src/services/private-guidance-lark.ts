@@ -3,7 +3,7 @@ import { materializeDashboardImages } from '../core/dashboard-images.js';
 import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { getBot, getBotBrand } from '../bot-registry.js';
+import { getBot, getBotBrand, getStrictOwnerOpenId, ownerResolutionAllowsAnonymous } from '../bot-registry.js';
 import { stripBotmuxEnvelopeBlocks } from '../utils/prompt-display-strip.js';
 import { config } from '../config.js';
 import { withBotSteerDirective } from '../core/bot-steer-directive.js';
@@ -11,10 +11,11 @@ import { isNativeTopicId } from '../core/native-topic-id.js';
 import { botInjectedEnv } from '../core/env-policy.js';
 import { botOneShotEnv } from '../core/session-env-resolve.js';
 import { privateReplyEnabled } from '../core/private-reply.js';
-import { resolveSessionReplyTarget } from '../core/reply-target.js';
+import { fallbackTurnId, resolveSessionReplyTarget } from '../core/reply-target.js';
 import { triggerSessionTurn } from '../core/trigger-session.js';
 import { findActiveBySessionId, getActiveSessionsRegistry, guideCodexAppQueue, publishDutyReply } from '../core/worker-pool.js';
 import { resolveDashboardAdminOpenIds } from '../dashboard/dashboard-admins.js';
+import { resolveVerifiedUserIdentityByUnionId, type ResolvedSender } from '../im/lark/identity-cache.js';
 import { getMessageDetail, resolveUserUnionId } from '../im/lark/client.js';
 import { chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
 import { extractAuthoredMessageText, extractCardContent } from '../im/lark/message-parser.js';
@@ -24,7 +25,7 @@ import { readPrivateGuidanceMessages } from './codex-app-threads.js';
 import { drainTranscript, extractAssistantText, extractTurnStartText, isMeaningfulUserEvent, pickAssistantTextEvents } from './claude-transcript.js';
 import { codexSessionsRootFromRolloutPath, drainCodexRollout } from './codex-transcript.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from './codex-instance-pool.js';
-import { dutyHistoryTurnPrefix, dutyPublishTurnPrefix, dutyTurnTimeoutMs, privateGuidanceCliId, supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
+import { privateGuidanceCliId, supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { drainGrokUpdates } from './grok-transcript.js';
 import { drainPiTranscript, resetPiPendingTurnState } from './pi-transcript.js';
 import { resolveTraexChildHome } from './traex-paths.js';
@@ -36,7 +37,7 @@ import { resolveSessionTranscriptPath } from './transcript-resolver.js';
 
 const guidanceDependencies = {
   getBotConfig: (app: string) => getBot(app).config,
-  resolveDashboardAdminOpenIds, resolveUserUnionId, getMessageDetail,
+  getStrictOwnerOpenId, ownerResolutionAllowsAnonymous, resolveVerifiedUserIdentityByUnionId, resolveDashboardAdminOpenIds, resolveUserUnionId, getMessageDetail,
   findActiveBySessionId, getActiveSessionsRegistry, guideCodexAppQueue, publishDutyReply, triggerSessionTurn,
 };
 type GuidanceDependencies = typeof guidanceDependencies;
@@ -54,16 +55,16 @@ export async function handlePrivateGuidance(
     if (!operators.some(operator => operator.unionId === operatorUnionId)) throw new Error('仅本机器人的值班人员可以纠偏');
   }
 
-  const request = body as { op?: unknown; target?: unknown; allowPublish?: unknown } | null;
+  const request = body as { op?: unknown; target?: unknown; allowPublish?: unknown; coManager?: { unionId?: string } } | null;
   if (request?.op === 'summary') return openingQuestion(session, deps.getMessageDetail);
 
-  const canAgentPublish = !privateReplyEnabled(session);
+  const canAgentPublish = !request?.coManager && !privateReplyEnabled(session);
   if (request?.allowPublish === true && !canAgentPublish) {
     throw new Error('此会话配置为私聊回复，无法发布到原群或话题。');
   }
   const ds = deps.findActiveBySessionId(session.sessionId);
   const native = privateGuidanceCliId(ds?.session ?? session) === 'codex-app';
-  const canGuideNatively = native && !bot.groupSerialInput?.[session.chatId];
+  const canGuideNatively = !request?.coManager && native && !bot.groupSerialInput?.[session.chatId];
   if (request?.op === 'guide') {
     if (!canGuideNatively || !ds || typeof request.target !== 'string'
       || await deps.guideCodexAppQueue(ds, request.target) !== 'delivered') {
@@ -71,17 +72,25 @@ export async function handlePrivateGuidance(
     }
     body = { op: 'open' };
   }
+  // Resolve the co-manager's person identity BEFORE enqueueing the append so
+  // an unverifiable identity fails the HTTP request (400) instead of dispatching
+  // an actorless turn that downstream context could re-attribute to the
+  // persisted owner.
+  let resolvedCoManagerSender: ResolvedSender | undefined;
+  if (request?.op === 'append' && request.coManager) {
+    if (!request.coManager.unionId) throw new Error('协管者身份缺少 union_id，未派发');
+    resolvedCoManagerSender = await deps.resolveVerifiedUserIdentityByUnionId(app, request.coManager.unionId);
+    if (!resolvedCoManagerSender) throw new Error('无法验证协管者身份，请稍后重试或联系管理员');
+  }
   const view = await privateGuidance(config.session.dataDir, session, body, {
     context: () => openingQuestion(session, deps.getMessageDetail),
-    generate: async (text, images, allowPublish, dispatchTurnId) => {
+    generate: async (text, images, _allowPublish, dispatchTurnId) => {
       if (request?.op !== 'append') return correctOriginalSession(session, text, deps, dispatchTurnId);
       const attachments = materializeDashboardImages(app, images ?? [], session.assistantOwnerOpenId);
       // A queued turn can outlive its dashboard waiter. The attachment sweep owns the worker copy.
-      const result = await dispatchOperatorInput(session, text, 'history', deps, attachments, allowPublish, dispatchTurnId);
-      if (!result.ok) {
-        if (result.errorCode === 'wait_timeout') return { answer: '', draft: '', waiting: true, target: result.replyTarget };
-        throw new Error(result.error || '原会话未返回答复');
-      }
+      const result = await dispatchOperatorInput(session, text, 'history', deps, dispatchTurnId, attachments, request.coManager, resolvedCoManagerSender);
+      if (!result.ok) throw new Error(result.error || '原会话未返回答复');
+      if (result.action === 'queued') return { answer: '', draft: '', waiting: true, target: result.replyTarget };
       if (!result.output?.content?.trim()) throw new Error('原会话未返回答复');
       if (result.output.content === guidanceReceipt(result.triggerId!)) return { answer: '', draft: '', guided: true };
       return { answer: result.output.content.trim(), draft: '', target: result.replyTarget };
@@ -120,7 +129,9 @@ async function openingQuestion(session: Session, readMessage: typeof getMessageD
 
 async function dispatchOperatorInput(
   session: Session, text: string, mode: 'draft' | 'history', deps: GuidanceDependencies,
-  attachments?: LarkAttachment[], allowPublish?: true, stableTurnId?: string,
+  id: string, attachments?: LarkAttachment[],
+  coManager?: { unionId?: string },
+  coManagerSender?: ResolvedSender,
 ) {
   const ds = deps.findActiveBySessionId(session.sessionId);
   const activeSessions = deps.getActiveSessionsRegistry();
@@ -128,8 +139,33 @@ async function dispatchOperatorInput(
     throw new Error('原 AI 会话未就绪');
   }
   const history = mode === 'history';
-  const prefix = history ? (allowPublish ? dutyPublishTurnPrefix : dutyHistoryTurnPrefix) : 'trg_duty_';
-  const id = stableTurnId ?? prefix + (allowPublish ? `${Date.now() + dutyTurnTimeoutMs}_` : '') + randomUUID();
+  const strictOwnerOpenId = deps.getStrictOwnerOpenId(ds.larkAppId);
+  let dashboardOperator: { sender?: { openId: string; type: 'user' | 'bot'; name?: string; email?: string }; anonymous?: boolean } | undefined;
+  if (history) {
+    if (coManager) {
+      // The Dashboard only admits a co-manager carrying a validated on_ union
+      // id, and handlePrivateGuidance resolves it before enqueueing; resolve
+      // here too for direct callers. A personless/unresolvable co-manager turn
+      // must not be dispatched, because downstream context builders could
+      // re-attribute its missing sender to the persisted owner.
+      const sender = coManagerSender
+        ?? (coManager.unionId ? await deps.resolveVerifiedUserIdentityByUnionId(ds.larkAppId, coManager.unionId) : undefined);
+      if (!coManager.unionId || !sender) throw new Error('无法验证协管者身份，请稍后重试或联系管理员');
+      dashboardOperator = { sender };
+    } else if (!strictOwnerOpenId) {
+      // No resolvable strict owner. Only a positively clean ownerless /
+      // multi-operator configuration runs an explicit anonymous turn (flagged
+      // so Super-Agent never inherits the persisted owner). Any declared owner
+      // or unresolved email/union candidate leaves dashboardOperator unset so
+      // the actor:'owner' path runs and trigger fails closed with
+      // owner_unresolved instead of guessing an identity.
+      if (deps.ownerResolutionAllowsAnonymous?.(ds.larkAppId)) {
+        dashboardOperator = { sender: undefined, anonymous: true };
+      } else {
+        dashboardOperator = undefined;
+      }
+    }
+  }
   const hasNativeSteering = privateGuidanceCliId(ds.session) === 'codex-app';
   const native = hasNativeSteering && !deps.getBotConfig(ds.larkAppId).groupSerialInput?.[ds.session.chatId];
   const steer = native && computeCodexAppSteerable({
@@ -147,12 +183,12 @@ async function dispatchOperatorInput(
     source: { type: 'ui', connectorId: 'duty-sessions', requestId: id },
     target: { kind: 'turn', botId: ds.larkAppId, sessionId: session.sessionId },
     envelope: { format: 'text', sourceName: '值班人员', trusted: false, ...(history ? {} : { rawText: text }) },
-    ...(history || !hasNativeSteering ? { actor: 'owner' as const } : {}),
+    ...(!dashboardOperator && (history || !hasNativeSteering) ? { actor: 'owner' as const } : {}),
     instruction: native ? instruction : withBotSteerDirective(instruction),
     presentation: { topicMessage: null, thinking: 'hidden' },
-    options: { steer: !history && steer, waitForFinalOutput: true, timeoutMs: dutyTurnTimeoutMs },
+    options: { steer: !history && steer, waitForFinalOutput: true, ...(history ? {} : { timeoutMs: 300_000 }) },
   }, { larkAppId: ds.larkAppId, activeSessions }, {
-    operatorAttachments: attachments, stableTurnId: id,
+    dashboardOperator, operatorAttachments: attachments, stableTurnId: id,
     operatorMessage: history ? undefined : text, operatorCorrection: native ? undefined : true,
     persistInputHistory: false,
     onLateFinalOutput: content => {
@@ -167,7 +203,7 @@ async function dispatchOperatorInput(
     },
     validateBeforeDispatch: () => {
       if (history) {
-        replyTarget = resolveSessionReplyTarget(ds, id);
+        replyTarget = resolveSessionReplyTarget(ds, dashboardOperator ? fallbackTurnId(ds, undefined) : id);
         if (!recordGuidanceReplyTarget(config.session.dataDir, session, id, replyTarget)) {
           throw new Error('后台指导记录已不可用，未派发');
         }
@@ -182,7 +218,7 @@ async function dispatchOperatorInput(
 }
 
 export async function correctOriginalSession(session: Session, text: string, deps: GuidanceDependencies = guidanceDependencies, stableTurnId?: string) {
-  const result = await dispatchOperatorInput(session, text, 'draft', deps, undefined, undefined, stableTurnId);
+  const result = await dispatchOperatorInput(session, text, 'draft', deps, stableTurnId ?? 'trg_duty_' + randomUUID());
   if (!result.ok) {
     if (result.errorCode === 'wait_timeout') return { answer: '', draft: '', waiting: true as const, target: result.replyTarget };
     throw new Error(result.error || '原会话未返回答复');

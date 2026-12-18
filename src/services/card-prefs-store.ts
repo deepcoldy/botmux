@@ -1,4 +1,4 @@
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -46,15 +46,20 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
  *                                  groups: chat | chat-topic | new-topic | shared
  *                                  (see chat-reply-mode-store). Default 'chat'.
  */
+import { isCardCostCurrency } from './model-pricing.js';
 import { rmwBotEntry } from './config-store.js';
+import { replyCardRecapDefaultOn, resolveReplyCardRecap } from './reply-card-recap-policy.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji, readReactionEmoji, type ReactionEmojiKey } from '../core/reaction-emoji.js';
 import {
   getBot,
   normalizeUsageDisplay,
+  normalizeCostDisplay,
   normalizeCotEnabled,
   DEFAULT_USAGE_DISPLAY,
+  DEFAULT_COST_DISPLAY,
   type ChatReplyMode,
   type UsageDisplayMode,
+  type CostDisplayMode,
 } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from '../core/dashboard-events.js';
@@ -86,6 +91,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   /** Whether to show 5h / 7d rolling account quota percentages in the card
    *  usage line. Default TRUE (absent = on; only explicit false persists). */
   showUsageQuota: boolean;
+  /** Session-cumulative cost display on cards: 'off' (default), 'usd', or 'cny'. */
+  costDisplay: CostDisplayMode;
   disableStreamingCard: boolean;
   replyCardMode: ReplyCardMode;
   hiddenStreamingCardButtons: StreamingCardButtonId[];
@@ -131,11 +138,14 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
    *  Default false; only an explicit true enables it. */
   replyCardActions: boolean;
   /** Next-input suggestion button on the last reply card of a turn.
-   *  Default false; only an explicit true enables it. */
+   *  Default TRUE (absent = on; only an explicit false persists). */
   replyCardNextStep: boolean;
   /** Collapsed「本轮回顾」panel on the last reply card of a turn.
-   *  Default false; only an explicit true enables it. */
+   *  Ordinary bots default on; isolated bots retain the legacy opt-in default. */
   replyCardRecap: boolean;
+  /** Context-dependent absence default, exposed so UI dirty state can tell an
+   *  isolated default-off from an explicit user override. */
+  replyCardRecapDefault: boolean;
   /** Per-bot override for in-card task & sub-session progress: null = inherit global, true = on, false = off. */
   taskProgressInCard: boolean | null;
   /** Per-bot step threshold override (2..10): null = inherit global. */
@@ -148,6 +158,9 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
    *  Default TRUE (absent = on; only explicit false persists). Per-chat
    *  opt-out lives in noCotChats (`/cot off`), not here. */
   cotEnabled: boolean;
+  /** Whether CoT messages and unified reply card activity include internal
+   *  `thinking` blocks. Default TRUE (absent = show; only explicit false persists). */
+  cotShowThinking: boolean;
   thinkingCardToolResult: boolean;
   /** Unified reply cards show tool calls/commands/results/counts.
    *  Default TRUE (absent = show; only explicit false persists). Only takes
@@ -206,15 +219,19 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
 }
 
 /** Current card prefs for a bot (`usageDisplay` defaults to 'streaming';
- * `botToBotSameDir` defaults true; other booleans default false). */
+ * `botToBotSameDir`, `cotEnabled`, `replyCardNextStep` and a few other booleans
+ * default true — each field's own comment states which; recap's default also
+ * depends on isolation, and the remaining booleans default false). */
 export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
   try {
     const c = getBot(larkAppId).config;
     return {
-      ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, c[key] !== false])),
+      ...REPLY_FOOTER_DEFAULTS,
+      ...normalizeReplyFooter(c),
       showReplyTiming: c.showReplyTiming === true,
       usageDisplay: normalizeUsageDisplay(c),
       showUsageQuota: c.showUsageQuota !== false,
+      costDisplay: normalizeCostDisplay(c),
       disableStreamingCard: c.disableStreamingCard === true,
       replyCardMode: normalizeReplyCardMode(c.replyCardMode),
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(c.hiddenStreamingCardButtons) ?? [],
@@ -234,6 +251,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       codexBrowser: c.codexBrowser?.enabled === true,
       codexBrowserAutoApproveOrigins: c.codexBrowser?.autoApproveOrigins === true,
       thinkingCardToolResult: c.thinkingCardToolResult !== false,
+      cotShowThinking: c.cotShowThinking !== false,
       replyCardShowTools: c.replyCardShowTools !== false,
       replyCardNativeCot: c.replyCardNativeCot === true,
       writableTerminalLinkInCard: c.writableTerminalLinkInCard === true,
@@ -242,8 +260,9 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       foldBackgroundUpdates: c.foldBackgroundUpdates === true,
       privateCard: c.privateCard === true,
       replyCardActions: c.replyCardActions === true,
-      replyCardNextStep: c.replyCardNextStep === true,
-      replyCardRecap: c.replyCardRecap === true,
+      replyCardNextStep: c.replyCardNextStep !== false,
+      replyCardRecap: resolveReplyCardRecap(c),
+      replyCardRecapDefault: replyCardRecapDefaultOn(c),
       taskProgressInCard: typeof c.taskProgressInCard === 'boolean' ? c.taskProgressInCard : null,
       taskProgressMinSteps: typeof c.taskProgressMinSteps === 'number'
         && Number.isFinite(c.taskProgressMinSteps)
@@ -276,10 +295,11 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
     };
   } catch {
     return {
-      ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, true])),
+      ...REPLY_FOOTER_DEFAULTS,
       showReplyTiming: false,
       usageDisplay: DEFAULT_USAGE_DISPLAY,
       showUsageQuota: true,
+      costDisplay: DEFAULT_COST_DISPLAY,
       disableStreamingCard: false,
       replyCardMode: 'legacy',
       hiddenStreamingCardButtons: [],
@@ -299,6 +319,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       codexBrowser: false,
       codexBrowserAutoApproveOrigins: false,
       thinkingCardToolResult: true,
+      cotShowThinking: true,
       replyCardShowTools: true,
       replyCardNativeCot: false,
       writableTerminalLinkInCard: false,
@@ -307,8 +328,9 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       foldBackgroundUpdates: false,
       privateCard: false,
       replyCardActions: false,
-      replyCardNextStep: false,
-      replyCardRecap: false,
+      replyCardNextStep: true,
+      replyCardRecap: true,
+      replyCardRecapDefault: true,
       taskProgressInCard: null,
       taskProgressMinSteps: null,
       botToBotSerialInput: null,
@@ -339,8 +361,10 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
 
 /**
  * Persist a partial card-prefs change. Only the keys present in `patch` are
- * touched; a `false` value removes the key (keeps bots.json tidy — absent means
- * the default). Returns the full resolved prefs after the write.
+ * touched. Sparse storage is field-specific: most booleans persist only their
+ * non-default side, while recap preserves explicit true as well as false so a
+ * frozen-isolated or future-isolated session cannot lose its opt-in. Returns
+ * the full resolved prefs after the write.
  */
 export async function updateBotCardPrefs(
   larkAppId: string,
@@ -429,6 +453,12 @@ async function updateBotCardPrefsInternal(
     if (val === 'footer' || val === 'off') entry[key] = val;
     else delete entry[key];
   };
+  // 会话费用显示：只存非默认模式；'off'（默认）删键保持 bots.json 干净。
+  const applyCostDisplay = (entry: any, key: keyof BotCardPrefs, val: CostDisplayMode | undefined) => {
+    if (val === undefined) return;
+    if (isCardCostCurrency(val)) entry[key] = val;
+    else delete entry[key];
+  };
   const applyHiddenButtons = (entry: any, val: StreamingCardButtonId[] | undefined) => {
     if (val === undefined) return;
     const normalized = normalizeHiddenStreamingCardButtons(val);
@@ -443,10 +473,13 @@ async function updateBotCardPrefsInternal(
       entry.replyCardMode = 'unified';
       entry.disableStreamingCard = true;
     }
-    for (const key of REPLY_FOOTER_KEYS) applyDefaultTrue(entry, key, patch[key]);
+    for (const key of REPLY_FOOTER_KEYS) {
+      (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
+    }
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
+    applyCostDisplay(entry, 'costDisplay', patch.costDisplay);
     apply(entry, 'disableStreamingCard', patch.disableStreamingCard);
     if (patch.replyCardMode !== undefined) {
       if (patch.replyCardMode === 'legacy') delete entry.replyCardMode;
@@ -480,6 +513,7 @@ async function updateBotCardPrefsInternal(
       }
     }
     applyDefaultTrue(entry, 'thinkingCardToolResult', patch.thinkingCardToolResult);
+    applyDefaultTrue(entry, 'cotShowThinking', patch.cotShowThinking);
     applyDefaultTrue(entry, 'replyCardShowTools', patch.replyCardShowTools);
     apply(entry, 'replyCardNativeCot', patch.replyCardNativeCot);
     apply(entry, 'writableTerminalLinkInCard', patch.writableTerminalLinkInCard);
@@ -488,8 +522,13 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
     apply(entry, 'privateCard', patch.privateCard);
     apply(entry, 'replyCardActions', patch.replyCardActions);
-    apply(entry, 'replyCardNextStep', patch.replyCardNextStep);
-    apply(entry, 'replyCardRecap', patch.replyCardRecap);
+    // Next step is default-TRUE: false persists, true/absent clears the key.
+    applyDefaultTrue(entry, 'replyCardNextStep', patch.replyCardNextStep);
+    if (patch.replyCardRecap !== undefined) {
+      // Preserve explicit ON for frozen-isolated sessions and future isolation
+      // changes; deleting true can silently turn those sessions off.
+      entry.replyCardRecap = patch.replyCardRecap;
+    }
     if (patch.taskProgressInCard !== undefined) {
       if (typeof patch.taskProgressInCard === 'boolean') entry.taskProgressInCard = patch.taskProgressInCard;
       else delete entry.taskProgressInCard;
@@ -550,10 +589,12 @@ async function updateBotCardPrefsInternal(
     return {
       write: true,
       result: {
+        ...REPLY_FOOTER_DEFAULTS,
         ...normalizeReplyFooter(entry),
         showReplyTiming: entry.showReplyTiming === true,
         usageDisplay: normalizeUsageDisplay(entry),
         showUsageQuota: entry.showUsageQuota !== false,
+        costDisplay: normalizeCostDisplay(entry),
         disableStreamingCard: entry.disableStreamingCard === true,
         replyCardMode: normalizeReplyCardMode(entry.replyCardMode),
         hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons) ?? [],
@@ -573,6 +614,7 @@ async function updateBotCardPrefsInternal(
           || (typeof entry.codexBrowser === 'object' && entry.codexBrowser?.enabled === true),
         codexBrowserAutoApproveOrigins: entry.codexBrowser?.autoApproveOrigins === true,
         thinkingCardToolResult: entry.thinkingCardToolResult !== false,
+        cotShowThinking: entry.cotShowThinking !== false,
         replyCardShowTools: entry.replyCardShowTools !== false,
         replyCardNativeCot: entry.replyCardNativeCot === true,
         writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true,
@@ -581,8 +623,9 @@ async function updateBotCardPrefsInternal(
         foldBackgroundUpdates: entry.foldBackgroundUpdates === true,
         privateCard: entry.privateCard === true,
         replyCardActions: entry.replyCardActions === true,
-        replyCardNextStep: entry.replyCardNextStep === true,
-        replyCardRecap: entry.replyCardRecap === true,
+        replyCardNextStep: entry.replyCardNextStep !== false,
+        replyCardRecap: resolveReplyCardRecap(entry),
+        replyCardRecapDefault: replyCardRecapDefaultOn(entry),
         taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : null,
         taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
           && Number.isFinite(entry.taskProgressMinSteps)
@@ -637,7 +680,7 @@ async function updateBotCardPrefsInternal(
 
   // Sync in-memory config so live card builders / routing react without a restart.
   for (const key of REPLY_FOOTER_KEYS) {
-    if (patch[key] !== undefined) bot.config[key] = patch[key] === false ? false : undefined;
+    if (patch[key] !== undefined) bot.config[key] = patch[key] === REPLY_FOOTER_DEFAULTS[key] ? undefined : patch[key];
   }
   if (patch.showReplyTiming !== undefined) bot.config.showReplyTiming = patch.showReplyTiming || undefined;
   if (patch.usageDisplay !== undefined) {
@@ -649,6 +692,12 @@ async function updateBotCardPrefsInternal(
   if (patch.showUsageQuota !== undefined) {
     // Default true: store false explicitly, clear (→ default on) when true.
     bot.config.showUsageQuota = patch.showUsageQuota === false ? false : undefined;
+  }
+  if (patch.costDisplay !== undefined) {
+    // Store only a non-default mode; 'off' (default) clears the key.
+    bot.config.costDisplay = isCardCostCurrency(patch.costDisplay)
+      ? patch.costDisplay
+      : undefined;
   }
   if (patch.disableStreamingCard !== undefined) {
     bot.config.disableStreamingCard = patch.disableStreamingCard || undefined;
@@ -705,10 +754,12 @@ async function updateBotCardPrefsInternal(
     bot.config.replyCardActions = patch.replyCardActions || undefined;
   }
   if (patch.replyCardNextStep !== undefined) {
-    bot.config.replyCardNextStep = patch.replyCardNextStep || undefined;
+    // Default true: store false explicitly, clear (→ default on) when true.
+    bot.config.replyCardNextStep = patch.replyCardNextStep === false ? false : undefined;
   }
   if (patch.replyCardRecap !== undefined) {
-    bot.config.replyCardRecap = patch.replyCardRecap || undefined;
+    // Mirror the locked-file representation, including explicit true.
+    bot.config.replyCardRecap = patch.replyCardRecap;
   }
   if (patch.taskProgressInCard !== undefined) {
     bot.config.taskProgressInCard = typeof patch.taskProgressInCard === 'boolean' ? patch.taskProgressInCard : undefined;
@@ -729,6 +780,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.thinkingCardToolResult !== undefined) {
     bot.config.thinkingCardToolResult = patch.thinkingCardToolResult === false ? false : undefined;
+  }
+  if (patch.cotShowThinking !== undefined) {
+    bot.config.cotShowThinking = patch.cotShowThinking === false ? false : undefined;
   }
   if (patch.replyCardNativeCot !== undefined) {
     bot.config.replyCardNativeCot = patch.replyCardNativeCot || undefined;
@@ -825,6 +879,7 @@ async function updateBotCardPrefsInternal(
   logger.info(
     `[card-prefs:${larkAppId}] usageDisplay=${r.result.usageDisplay} ` +
     `showUsageQuota=${r.result.showUsageQuota} ` +
+    `costDisplay=${r.result.costDisplay} ` +
     `disableStreamingCard=${r.result.disableStreamingCard} ` +
     `hiddenStreamingCardButtons=${r.result.hiddenStreamingCardButtons.join(',') || '-'} ` +
     `streamingCardAutoTitle=${r.result.streamingCardAutoTitle} ` +
@@ -834,6 +889,7 @@ async function updateBotCardPrefsInternal(
     `codexBrowser=${r.result.codexBrowser} ` +
     `writableTerminalLinkInCard=${r.result.writableTerminalLinkInCard} goalStatusCard=${r.result.goalStatusCard} followUpReply=${r.result.followUpReply} foldBackgroundUpdates=${r.result.foldBackgroundUpdates} privateCard=${r.result.privateCard} ` +
     `cotEnabled=${r.result.cotEnabled} ` +
+    `cotShowThinking=${r.result.cotShowThinking} ` +
     `thinkingCardToolResult=${r.result.thinkingCardToolResult} ` +
     `senderTag=${r.result.senderTag} ` +
     `senderTagHideEmail=${r.result.senderTagHideEmail} ` +

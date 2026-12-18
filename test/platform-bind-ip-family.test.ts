@@ -10,10 +10,14 @@ vi.mock('../src/platform/platform-http.js', () => ({
 
 const readPlatformBindingByUrl = vi.fn();
 const upsertPlatformBinding = vi.fn();
+const resolvePendingPlatformMachineId = vi.fn();
+const unbindPlatformAtomic = vi.fn();
 vi.mock('../src/platform/binding.js', () => ({
   normalizePlatformUrl: (value: string) => new URL(value).origin,
   readPlatformBindingByUrl: (...a: unknown[]) => readPlatformBindingByUrl(...a),
   upsertPlatformBinding: (...a: unknown[]) => upsertPlatformBinding(...a),
+  resolvePendingPlatformMachineId: (...a: unknown[]) => resolvePendingPlatformMachineId(...a),
+  unbindPlatformAtomic: (...a: unknown[]) => unbindPlatformAtomic(...a),
 }));
 
 vi.mock('../src/cli/dashboard-endpoint.js', () => ({ callDashboard: vi.fn(async () => ({ ok: false })) }));
@@ -27,12 +31,17 @@ import { cmdBind } from '../src/platform/bind.js';
 const blob = Buffer.from(JSON.stringify({ u: 'https://platform.example.com', t: 'code-1' })).toString('base64url');
 const okRes = { status: 200, json: { machineId: 'm-1', machineToken: 'tok-1' } };
 const netErr = () => Object.assign(new Error('connect ENETUNREACH'), { code: 'ENETUNREACH' });
-const hostOnly = { isAgentContext: () => false };
+const hostOnly = {
+  isAgentContext: () => false,
+  repairOpenPlatformRedirects: async () => ({ ok: true as const, results: [], wanted: [] }),
+};
 
 describe('cmdBind 协议族兜底（不落盘 ipFamily）', () => {
   beforeEach(() => {
     postJson.mockReset();
     readPlatformBindingByUrl.mockReset().mockReturnValue(null);
+    resolvePendingPlatformMachineId.mockReset().mockReturnValue('m-pending');
+    unbindPlatformAtomic.mockReset();
     upsertPlatformBinding.mockReset().mockImplementation((binding: { platformUrl: string }) => ({
       primary: binding.platformUrl,
       bindings: [binding],
@@ -92,6 +101,7 @@ describe('cmdBind 协议族兜底（不落盘 ipFamily）', () => {
     expect(process.exitCode).toBe(2);
     expect(postJson).not.toHaveBeenCalled();
     expect(readPlatformBindingByUrl).not.toHaveBeenCalled();
+    expect(resolvePendingPlatformMachineId).not.toHaveBeenCalled();
     expect(upsertPlatformBinding).not.toHaveBeenCalled();
     expect(console.error).toHaveBeenCalled();
     expect(vi.mocked(console.error).mock.calls.some(c => String(c[0]).includes('宿主终端'))).toBe(true);

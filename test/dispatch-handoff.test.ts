@@ -7,7 +7,7 @@ import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { InputTurnDeduper } from '../src/core/input-turn-dedupe.js';
 import { isOrdinaryImTurnId } from '../src/core/ordinary-im-turn.js';
 import { inputForcesSerialTurn } from '../src/utils/pending-input-queue.js';
-import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
+import { parseDispatchArgs, shouldUseLegacyPublishFallback } from '../src/cli/dispatch-args.js';
 import { buildDispatchHandoffRequest } from '../src/core/dispatch-handoff.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
@@ -45,6 +45,48 @@ function briefFromCanonicalArgv(argv: string[]): string | undefined {
   }
   return parsed.value.brief;
 }
+
+describe('legacy publish fallback shape', () => {
+  const base = ['--title', '任务', '--bot-app', 'cli_worker', '--brief-file', './task.md', '--result-delivery', 'publish'];
+  const parse = (argv: string[]) => {
+    const result = parseDispatchArgs(argv);
+    expect(result.ok).toBe(true);
+    return result.ok ? result.value : undefined;
+  };
+  it('accepts only the simple publish form and only while the gate is closed', () => {
+    expect(shouldUseLegacyPublishFallback(parse(base)!, false)).toBe(true);
+    expect(shouldUseLegacyPublishFallback(parse(base)!, true)).toBe(false);
+  });
+  it('accepts the canonical brief-base64 replay used by the host watcher', () => {
+    const replay = base.map((arg, index) => index === 4 ? '--brief-base64' : index === 5 ? 'eA==' : arg);
+    expect(shouldUseLegacyPublishFallback(parse(replay)!, false)).toBe(true);
+    expect(shouldUseLegacyPublishFallback(parse([...replay, '--brief-file', './other.md'])!, false)).toBe(false);
+  });
+  it.each(['--brief-file', '--brief-base64'])('rejects an explicitly empty brief payload: %s', flag => {
+    const empty = base.map((arg, index) => index === 4 ? flag : index === 5 ? '' : arg);
+    expect(shouldUseLegacyPublishFallback(parse(empty)!, false)).toBe(false);
+  });
+  it.each([
+    ['--into', 'om_existing'], ['--brief', 'inline'],
+    ['--repo', '/repo'], ['--start-in', '/repo'], ['--model', 'model'], ['--reasoning-effort', 'high'],
+    ['--standby'], ['--steer'], ['--session-mode', 'fresh'], ['--shared-thread', 'shared'],
+    ['--task-id', 'TASK-1'], ['--task-url', 'https://example.test/task'], ['--kind', 'review'],
+    ['--delegate', 'schedule:create'], ['--no-delegate', 'schedule:create'],
+    ['--bot-app', 'cli_other'], ['--bot', 'ou_other'],
+  ])('refuses to discard a richer option through legacy fallback: %s', (...extra) => {
+    expect(shouldUseLegacyPublishFallback(parse([...base, ...extra])!, false)).toBe(false);
+  });
+  it.each([
+    ['--into', ''], ['--repo', ''], ['--start-in', ''], ['--model', ''],
+    ['--reasoning-effort', ''], ['--session-mode', ''], ['--shared-thread', ''],
+    ['--task-id', ''], ['--task-url', ''], ['--kind', ''],
+  ])('treats an explicitly empty option as provided and refuses fallback: %s', (...extra) => {
+    expect(shouldUseLegacyPublishFallback(parse([...base, ...extra])!, false)).toBe(false);
+  });
+  it('requires the explicit publish delivery mode', () => {
+    expect(shouldUseLegacyPublishFallback(parse(base.slice(0, -2))!, false)).toBe(false);
+  });
+});
 
 describe('dispatch handoff canonical request', () => {
   it.each([

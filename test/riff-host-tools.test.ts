@@ -21,8 +21,16 @@ import { assertCardPatchChat } from '../src/cli/card-dispatch.js';
 const roots: string[] = [], servers: Server[] = [];
 function root(): string { const r = mkdtempSync(join(tmpdir(), 'riff-host-test-')); roots.push(r); return r; }
 const request = (argv = ['project', 'status'], operationId = 'operation-0001') => ({ argv, operationId });
+function testHostEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  // The suite's fixtures are direct bots unless a case explicitly says otherwise.
+  // Never inherit the transport identity of the session running the tests.
+  delete env.BOTMUX_LARK_HOSTED;
+  delete env.BOTMUX_LARK_APP_SECRET;
+  return env;
+}
 function context(dataDir = root(), overrides: Partial<RiffHostContext> = {}): RiffHostContext {
-  return { sessionId: 'session-1', turnId: 'turn-1', dataDir, workingDir: dataDir, env: { ...process.env }, isCurrent: () => true, ...overrides };
+  return { sessionId: 'session-1', turnId: 'turn-1', dataDir, workingDir: dataDir, env: testHostEnv(), isCurrent: () => true, ...overrides };
 }
 async function listen(gateway: RiffHostTools): Promise<string> {
   const s = createServer((req, res) => { void gateway.handle(req, res); });
@@ -84,7 +92,7 @@ describe('Riff host boundary', () => {
     const result = await executeRiffHostTool(request(['card', 'patch', '--message-id', 'om_patch', '--card-json',
       JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'updated' }] } })]),
     context(directory, { cliPath: fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url)),
-      env: { ...process.env, BOTS_CONFIG: bots, BOTMUX_LARK_APP_ID: app, BOTMUX_CHAT_ID: 'oc_test',
+      env: { ...testHostEnv(), BOTS_CONFIG: bots, BOTMUX_LARK_APP_ID: app, BOTMUX_CHAT_ID: 'oc_test',
         BOTMUX_ROOT_MESSAGE_ID: 'om_root', BOTMUX_LARK_TOOL_BINDING: undefined, BOTMUX_TEST_PATCH_CHAT_ID: chatId,
         ...(isBunRuntime() ? {} : { NODE_OPTIONS: `--import=${createRequire(import.meta.url).resolve('tsx')}` }) } }));
     if (chatId === 'oc_test') {
@@ -176,7 +184,7 @@ describe('Riff host boundary', () => {
       replyTargets: { [turnId]: { senderOpenId: 'ou_requester', updatedAt: new Date().toISOString(),
         participants: [{ openId: 'ou_requester', isBot: false }] } },
     } });
-    const env = { ...process.env, BOTMUX_LARK_TOOL_BINDING: undefined, BOTS_CONFIG: bots, BOTMUX_LARK_APP_ID: app,
+    const env = { ...testHostEnv(), BOTMUX_LARK_TOOL_BINDING: undefined, BOTS_CONFIG: bots, BOTMUX_LARK_APP_ID: app,
       BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_root', BOTMUX_SESSION_SCOPE: 'thread',
       ...(isBunRuntime() ? {} : { NODE_OPTIONS: `--import=${createRequire(import.meta.url).resolve('tsx')}` }) };
     const gateway = new RiffHostTools();
@@ -291,7 +299,7 @@ describe('Riff host boundary', () => {
     writeFileSync(join(dataDir, 'dashboard-daemons', `${app}.json`), JSON.stringify({
       larkAppId: app, ipcPort: (ipc.address() as { port: number }).port, lastHeartbeat: Date.now(),
     }));
-    const env = { ...process.env, BOTMUX_LARK_TOOL_BINDING: undefined, BOTS_CONFIG: bots, BOTMUX_LARK_APP_ID: app, BOTMUX_CHAT_ID: 'oc_test',
+    const env = { ...testHostEnv(), BOTMUX_LARK_TOOL_BINDING: undefined, BOTS_CONFIG: bots, BOTMUX_LARK_APP_ID: app, BOTMUX_CHAT_ID: 'oc_test',
       BOTMUX_SESSION_SCOPE: 'chat', BOTMUX_ROOT_MESSAGE_ID: '',
       ...(isBunRuntime() ? {} : { NODE_OPTIONS: `--import=${createRequire(import.meta.url).resolve('tsx')}` }) };
     const gateway = new RiffHostTools();
@@ -322,7 +330,7 @@ describe('Riff host boundary', () => {
         session:process.env.BOTMUX_SESSION_ID, turn:process.env.BOTMUX_TURN_ID, bridge:process.env.BOTMUX_RIFF_HOST_BINDING ?? null}));`);
     const result = await executeRiffHostTool({ ...request(['send', '--content-file', 'riff-upload:0', '--no-mention']),
       files: [{ name: 'body.md', dataBase64: Buffer.from('content').toString('base64') }] },
-    context(dataDir, { cliPath: fixture, env: { ...process.env, BOTMUX_RIFF_HOST_BINDING: 'untrusted' } }));
+    context(dataDir, { cliPath: fixture, env: { ...testHostEnv(), BOTMUX_RIFF_HOST_BINDING: 'untrusted' } }));
     expect(result.exitCode).toBe(0);
     const observed = JSON.parse(result.stdout);
     expect(observed).toMatchObject({ content: 'content', session: 'session-1', turn: 'turn-1', bridge: null,

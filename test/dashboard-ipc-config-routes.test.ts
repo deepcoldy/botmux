@@ -453,6 +453,23 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(existsSync(traceDir)).toBe(true);
   });
 
+  it('persists, reloads and clears the owner-send signature through the steward route', async () => {
+    const save = (steward: unknown) => put('/api/bot-steward', JSON.stringify({ steward }));
+    const response = await save({ enabled: true, ownerSendSignature: '  -- Owner\r\n第二行  ' });
+    expect(response.status).toBe(200);
+    const configured = { enabled: true, ownerSendSignature: '-- Owner\n第二行' };
+    expect(await response.json()).toEqual({ ok: true, steward: configured });
+    expect(persistedBot().steward).toEqual(configured);
+    expect(loadBotConfigs()[0]!.steward).toEqual(configured);
+
+    expect((await save({ ...configured, ownerSendSignature: 1 })).status).toBe(400);
+    expect(persistedBot().steward).toEqual(configured);
+    const cleared = await save({ enabled: true, ownerSendSignature: '  ' });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ ok: true, steward: { enabled: true } });
+    expect(loadBotConfigs()[0]!.steward).toEqual({ enabled: true });
+  });
+
   it('reconciles Antigravity board hooks immediately after a steward PUT', async () => {
     const originalHome = process.env.HOME;
     process.env.HOME = dir;
@@ -643,6 +660,27 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       setBot('antigravity', 'zmx');
       expect((await put('/api/bot-agent', '{"cliId":"claude-code"}')).status).toBe(200);
       expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none', backendType: 'zmx' });
+    });
+
+    it('rejects TMates on apiOnly (local/WeCom) bots at the shared agent route and allows it on Lark bots', async () => {
+      const reload = () => {
+        __testOnly_resetBotRegistry();
+        loadBotConfigs().forEach((c: any) => registerBot(c));
+      };
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', apiOnly: true }]));
+      reload();
+      const before = readFileSync(configPath, 'utf8');
+      const denied = await put('/api/bot-agent', '{"cliId":"tmates"}');
+      expect(denied.status).toBe(400);
+      await expect(denied.json()).resolves.toMatchObject({ ok: false, error: 'tmates_requires_lark' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+      // Positive control: a normal Feishu/Lark bot is the supported target.
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' }]));
+      reload();
+      const allowed = await put('/api/bot-agent', '{"cliId":"tmates"}');
+      expect(allowed.status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'remote-runner', wrapperCli: 'botmux tmates-runner' });
     });
 
     it('validates the inherited backend when removing a working override', async () => {

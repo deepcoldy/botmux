@@ -151,11 +151,20 @@ describe('same-owner sibling bot can operate', () => {
     expect(canOperate(RECV, 'oc_1', SIB_OPEN, SIB_UNION)).toBe(true);
   });
 
-  it('a sibling removed from bots.json, or marked apiOnly, is no longer a sibling', () => {
+  it('a sibling removed from bots.json, marked apiOnly, or disabled is no longer a sibling', () => {
     writeBots(BOTS.filter(b => b.larkAppId !== SIB));
     expect(canOperate(RECV, 'oc_1', SIB_OPEN, SIB_UNION)).toBe(false);
     writeBots(BOTS.map(b => (b.larkAppId === SIB ? { ...b, apiOnly: true } : b)));
     expect(canOperate(RECV, 'oc_1', SIB_OPEN, SIB_UNION)).toBe(false);
+    writeBots(BOTS.map(b => (b.larkAppId === SIB ? { ...b, disabled: true } : b)));
+    expect(canOperate(RECV, 'oc_1', SIB_OPEN, SIB_UNION)).toBe(false);
+    expect(evaluateAuthenticatedLocalBotTalk({
+      larkAppId: RECV, chatId: 'oc_1', senderOpenId: SIB_OPEN, senderAppId: SIB,
+    }).reason).not.toBe('sameOwnerBot');
+    // Re-enabling the exact row restores canOperate; the positive sameOwnerBot
+    // talk path is covered by the dedicated cases above.
+    writeBots(BOTS);
+    expect(canOperate(RECV, 'oc_1', SIB_OPEN, SIB_UNION)).toBe(true);
   });
 
   it('owner changed but not yet republished (either side) → treated as a different owner', async () => {

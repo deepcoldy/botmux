@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import * as sessionStore from '../src/services/session-store.js';
+import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import {
@@ -37,6 +42,50 @@ function setup() {
 }
 
 describe('fork identity acknowledgement', () => {
+  it('rolls back a failed native switch in SQLite, then keeps the first committed task boundary on replay', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-title-switch-'));
+    const appId = 'cli_title_switch';
+    vi.stubEnv('SESSION_DATA_DIR', dir);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    sessionStore.init(appId);
+    try {
+      const h = setup();
+      const session = sessionStore.createSession('oc_test', 'om_test', '开场', 'group', 'thread');
+      session.cliSessionId = 'parent';
+      sessionStore.updateSession(session);
+      Object.assign(h.ds, { session });
+      h.update.mockImplementation(sessionStore.updateSession);
+      const switchNative = () => h.handle({ type: 'cli_session_id', cliSessionId: 'replacement' });
+      const db = openDatabaseSyncNow(join(dir, 'session-stores', appId, 'sessions.db'))!;
+      try {
+        db.exec("CREATE TRIGGER reject_switch BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'switch blocked'); END");
+        expect(switchNative).toThrow(/switch blocked/);
+        expect(h.titlePatch).not.toHaveBeenCalled();
+        for (const row of [session, sessionStore.getSessionFresh(session.sessionId)!]) {
+          expect(row.cliSessionId).toBe('parent');
+          expect(row.dashboardTaskSinceMs).toBeUndefined();
+        }
+        db.exec('DROP TRIGGER reject_switch');
+      } finally { db.close(); }
+      const retriedAt = Date.now() + 15_000;
+      vi.setSystemTime(retriedAt);
+      switchNative();
+      expect(sessionStore.getSessionFresh(session.sessionId)).toMatchObject({
+        cliSessionId: 'replacement', dashboardTaskSinceMs: retriedAt,
+      });
+      vi.setSystemTime(retriedAt + 15_000);
+      switchNative();
+      expect(session.dashboardTaskSinceMs).toBe(retriedAt);
+      expect(sessionStore.getSessionFresh(session.sessionId)?.dashboardTaskSinceMs).toBe(retriedAt);
+      expect(h.titlePatch).toHaveBeenCalledTimes(1);
+    } finally {
+      sessionStore.init(appId, { owner: false });
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('an early observation of the parent cannot consume the persisted fork intent', () => {
     const h = setup();
     h.handle({ type: 'cli_session_id', cliSessionId: 'parent' });
@@ -68,6 +117,7 @@ describe('fork identity acknowledgement', () => {
     h.ds.initConfig.forkSession = false;
     h.handle({ type: 'cli_session_id', cliSessionId: 'replacement' });
     expect(h.ds.session).toMatchObject({
+      dashboardTaskSinceMs: expect.any(Number),
       cliSessionId: 'replacement', projectRouteRevision: 2, projectImportPending: false,
     });
     expect(h.update).toHaveBeenCalledExactlyOnceWith(h.ds.session);

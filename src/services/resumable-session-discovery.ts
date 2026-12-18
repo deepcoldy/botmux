@@ -958,20 +958,26 @@ export async function discoverAntigravitySessions(
     const display = typeof rec.display === 'string' ? rec.display : '';
     // A botmux-injected submit marks the whole conversation as botmux-origin.
     if (isBotmuxInjected(display)) { botmuxConversations.add(conversationId); return; }
-    const existing = byConversation.get(conversationId);
-    if (!existing) {
-      if (!display.trim()) return; // empty/no-prompt submit — skip
-      byConversation.set(conversationId, {
-        cliSessionId: conversationId,
-        cwd: workspace,
-        title: truncateTitle(display),
-        lastActivityAt: ts,
-      });
-    } else if (ts > existing.lastActivityAt) {
-      existing.lastActivityAt = ts;
+    // Merge the latest activity timestamp for every record independently of
+    // the title candidate: a block-only early submit can clean to an empty
+    // title but still carries the newest timestamp that drives limit/sort.
+    let entry = byConversation.get(conversationId);
+    if (!entry) {
+      entry = { cliSessionId: conversationId, cwd: workspace, title: '', lastActivityAt: ts };
+      byConversation.set(conversationId, entry);
+    } else if (ts > entry.lastActivityAt) {
+      entry.lastActivityAt = ts;
+    }
+    // First display that leaves a usable title wins (the log's first submit is
+    // conventionally the title); an early block-only/empty submit is skipped so
+    // a later normal submit supplies the title.
+    if (!entry.title) {
+      const title = truncateTitle(stripBotmuxDisplayBlocks(display));
+      if (title) entry.title = title;
     }
   }, 1_000_000);
   return [...byConversation.values()]
+    .filter((s) => Boolean(s.title))
     .filter((s) => !exclude?.has(s.cliSessionId) && !botmuxConversations.has(s.cliSessionId))
     .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
     .slice(0, limit);

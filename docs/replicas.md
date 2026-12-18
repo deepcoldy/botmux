@@ -19,6 +19,7 @@ Webhook 跨副本幂等以及持久化辅助状态统一保留 GC。
 | 只读集群观测、Prometheus 与 `/__ready` | [`2026-12-03-cluster-observability-and-readiness.md`](design/2026-12-03-cluster-observability-and-readiness.md) |
 | 跨副本 Peer 发现与 Trigger 双向签名转发 | [`2026-12-05-durable-peer-trigger-forwarding.md`](design/2026-12-05-durable-peer-trigger-forwarding.md) |
 | Dashboard 跨副本持久会话与集群级撤销 | [`2026-12-05-durable-dashboard-sessions.md`](design/2026-12-05-durable-dashboard-sessions.md) |
+| 跨副本持久化 Scoped API Token | [`2026-12-08-durable-api-tokens.md`](design/2026-12-08-durable-api-tokens.md) |
 | 跨副本持久化 Webhook 幂等 | [`2026-12-05-durable-webhook-idempotency.md`](design/2026-12-05-durable-webhook-idempotency.md) |
 | 持久化辅助状态统一保留 GC | [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md) |
 
@@ -157,8 +158,8 @@ Dashboard 监控页（`#/monitoring`）的「多副本资源池」面板与本�
   - `draining` / `shutting_down` / `unavailable` 返回 `503`（不泄露 `replicaId`、主机名或存储报错细节）。
   - 配合 `botmux replicas drain --wait`，滚动发布时负载均衡会自动摘除正在排空的副本，再等待在途任务清零。
 - **鉴权只读集群聚合接口**（要求 Dashboard 已鉴权会话）：
-  - `GET /api/cluster/overview[?larkAppId=<appId>]`：聚合副本池、集群资源、持久会话统计、定时任务认领状态与 `degradedSections`。
-  - `GET /api/cluster/metrics[?format=prometheus|json]`：输出 Prometheus 0.0.4 文本指标（`botmux_cluster_replicas`、`botmux_cluster_active_sessions`、`botmux_cluster_active_turns`、`botmux_cluster_schedule_claims` 等）或 JSON 摘要。
+  - `GET /api/cluster/overview[?larkAppId=<appId>]`：聚合副本池、集群资源、持久会话统计、定时任务认领状态、持久协调队列健康（`queues`：Inbox 排队/认领/过期认领、Outbox 待投/预留/投递中/模糊，含租约过期的 `expiredReserved`/`expiredAttempting` 派生计数、控制操作待办/模糊与告警级别 `ok|warning|critical`，需 provider 支持 `readCoordinationQueueStats`）与 `degradedSections`。
+  - `GET /api/cluster/metrics[?format=prometheus|json]`：输出 Prometheus 0.0.4 文本指标（`botmux_cluster_replicas`、`botmux_cluster_active_sessions`、`botmux_cluster_active_turns`、`botmux_cluster_schedule_claims`、`botmux_cluster_durable_inbox_rows`、`botmux_cluster_durable_outbox_rows`、`botmux_cluster_durable_outbox_expired_claims`、`botmux_cluster_durable_control_operations_rows`、`botmux_cluster_durable_queues_alert` 等）或 JSON 摘要。
   - `GET /api/cluster/schedule-claims[?larkAppId=<appId>&state=live_fence|reclaimable|settled_retained|gc_eligible|all]`：按生命周期状态分页检索定时任务认领记录。
 
 Kubernetes `readinessProbe` 最小示例。`httpGet.port` 必须填 Dashboard 容器内实际监听的
@@ -182,8 +183,11 @@ readinessProbe:
 
 - **定时任务跨副本防重与排空让渡**：同一任务触发窗口（`occurrenceKey`）通过持久租约与 CAS 防重，确保多副本仅单次执行；排空中的副本主动让渡新窗口，崩溃遗留的可接管租约由健康副本接手（见 [`2026-12-02-durable-schedule-coordination.md`](design/2026-12-02-durable-schedule-coordination.md)）。
 - **Dashboard 跨副本持久会话与集群级撤销**：H5 登录会话写入持久辅助存储，任意副本均可冷启动回水校验；登出或撤销写入集群撤销墓碑，由各副本后台轮询并在有界时间内断开活跃 SSE / 终端连接（见 [`2026-12-05-durable-dashboard-sessions.md`](design/2026-12-05-durable-dashboard-sessions.md)）。
+- **跨副本持久化 Scoped API Token（`botmux token` 与设置页）**：在 `BOTMUX_COORDINATION_MODE=primary` 下，Scoped API Bearer Token（`bmx_tok_...`）自动切换至持久辅助存储（每 token 独立键 `auxiliary::api-token::id::<id>`，仅存 SHA-256 哈希，不存明文），跨副本零延迟校验、存储故障 fail-closed 返回 `503`（不回退本机 `.api-tokens.json` 或 cookie）：
+  - **CLI 用法与前提**：在已配置 `BOTMUX_COORDINATION_MODE=primary` 与 `BOTMUX_COORDINATION_PROVIDER_BIN` 的可信宿主 shell 中执行 `botmux token create --name <名称> [--scopes ...] [--ttl ...]` / `list` / `revoke <tokenId>`，直接读写集群持久存储并在 `revoke` 时广播集群撤销墓碑（若仅撤销成功但跨副本广播失败，可幂等重试 `botmux token revoke <tokenId>` 或在设置页点「重试同步」）。
+  - **滚动升级迁移**：首次切入 `primary` 时自动将本机 `.api-tokens.json` 中尚未迁入的 token 迁移至持久存储，并通过永久 `seen` 台账记录历史 ID，避免已吊销/损坏行被 30 天保留 GC 清理后再次重启时复活旧凭据（详见 [`2026-12-08-durable-api-tokens.md`](design/2026-12-08-durable-api-tokens.md)）。
 - **Webhook 跨副本持久化幂等**：携带幂等键的 Webhook 请求在副本间共享 `in_flight / settled / released` 状态，避免重试落到另一副本导致重复触发（见 [`2026-12-05-durable-webhook-idempotency.md`](design/2026-12-05-durable-webhook-idempotency.md)）。
-- **持久化辅助状态统一保留 GC**：后台由集群租约互斥执行，按公平预算与游标续扫清理过期终端路由、Peer 端点、Trigger 会话归属、Dashboard 会话、Webhook 幂等与副本池历史记录；活跃记录严格保留，损坏记录保留 24 小时取证窗口（见 [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md)）。
+- **持久化辅助状态统一保留 GC**：后台由集群租约互斥执行，按公平预算与游标续扫清理过期终端路由、Peer 端点、Trigger 会话归属、Dashboard 会话、Scoped API Token（吊销或过期记录保留 30 天）、Webhook 幂等、Inbox 准入证据（`auxiliary::inbox-worker-accepted::`，按 7 天 TTL 且仅在对应 Inbox 行已 `completed` 并过完结宽限期后 fail-closed 清扫）、会话控制副作用边界围栏（`auxiliary::session-control-effect::`，按 7 天 TTL 且仅在对应控制操作已 `completed` 并过完结宽限期后 fail-closed 清扫）与副本池历史记录；活跃记录严格保留，损坏记录（含损坏的 API Token 行）保留 24 小时取证窗口，损坏/未知状态的 Inbox 准入证据与会话控制围栏行永不误删（见 [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md)）。
 - **端到端混沌与交接回归套件**：仓库内置 `test/durable-cluster-chaos.test.ts`，在单进程内确定性覆盖多副本认领、排空交接、崩溃恢复、定时防重、观测指标与 GC 闭环，可通过 `bun test test/durable-cluster-chaos.test.ts` 或 `bun run vitest run test/durable-cluster-chaos.test.ts` 运行。
 
 ## 跨副本 Trigger 转发（可选）

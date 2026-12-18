@@ -69,6 +69,20 @@ function localTime(iso: string): string {
 }
 
 describe('managed schedule frequency update', () => {
+  it('replaces and clears result targets without losing the protected precondition or execution history', () => {
+    const before = patrolTask();
+    const resultDelivery = { users: [], chats: ['oc_results'] };
+    expect(readManagedScheduleUpdate({ resultDelivery })).toEqual({ ok: true, updates: { resultDelivery } });
+    expect(applyManagedScheduleUpdate(before.id, APP_ID, { resultDelivery }))
+      .toMatchObject({ ok: true, task: { resultDelivery } });
+    const after = getTask(before.id, APP_ID)!;
+    expect(after.runStats).toEqual(before.runStats);
+    expect(resolveSchedulePrecondition(after, APP_ID)).toMatchObject({ kind: 'configured' });
+    expect(applyManagedScheduleUpdate(before.id, APP_ID, { resultDelivery: null }))
+      .toMatchObject({ ok: true, task: { resultDelivery: null } });
+    expect(getTask(before.id, APP_ID)?.resultDelivery).toBeUndefined();
+    expect(resolveSchedulePrecondition(getTask(before.id, APP_ID)!, APP_ID)).toMatchObject({ kind: 'configured' });
+  });
   it('changes a cron frequency and keeps every other field, the precondition and the history', () => {
     const before = patrolTask();
     const result = applyManagedScheduleUpdate(before.id, APP_ID, { schedule: '30 */4 * * *' });

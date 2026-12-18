@@ -440,6 +440,65 @@ describe('cross-replica H5 login, session hydration, and cluster-wide revocation
     expect(sessions.isRevoked(identity.authSessionId)).toBe(true);
   });
 
+  it('keeps recognizing pending revocation intents with numeric-string timestamps from older/external writers', async () => {
+    const store = createTestStore();
+    const nowMs = 1_750_000_000_000;
+    const raw = 'string-ts-pending-cookie-0123456789abcdef';
+    const tokenHash = hashDashboardSessionToken(raw);
+    const identity = persistentIdentity('string_ts_pending_sid_001', nowMs);
+    const durable = createDurableDashboardSessionStore({ store, ownerId: 'seed', now: () => nowMs });
+    await durable.writeActiveSession({ tokenHash, identity });
+
+    // A pending outbox row whose timestamps are decimal millisecond strings:
+    // the shape an older producer or an external coordination provider may hold.
+    const sid = identity.authSessionId;
+    const key = durableDashboardSessionOutboxKey(sid);
+    const ts = String(nowMs);
+    const lease = await store.acquireSessionLease({ sessionKey: key, ownerId: 'legacy-writer', leaseDurationMs: 10_000 });
+    expect(lease.kind).toBe('acquired');
+    if (lease.kind === 'acquired') {
+      const written = await store.writeAuxiliaryState({
+        lease: lease.lease,
+        expectedRevision: null,
+        value: {
+          version: DURABLE_DASHBOARD_SESSION_VERSION,
+          type: 'botmux.dashboard-session.revocation-outbox',
+          authSessionId: sid,
+          reason: 'logout',
+          status: 'pending',
+          createdAt: ts,
+          updatedAt: ts,
+        } as DurableJson,
+      });
+      expect(written.kind).toBe('written');
+      await store.releaseSessionLease(lease.lease).catch(() => undefined);
+    }
+
+    // The shared read/recovery contract normalizes numeric strings instead of
+    // quarantining the row as corrupt.
+    const intent = await durable.readRevocationIntent(sid);
+    expect(intent?.status).toBe('pending');
+    const recovered = await durable.listPendingRevocationIntents();
+    expect(recovered.map(i => i.authSessionId)).toContain(sid);
+
+    // With the active sid/tok pair still present (publisher crashed before the
+    // tombstone write), a peer must still fail closed via the pending intent.
+    const sessions = new DashboardSessionStore({ now: () => nowMs });
+    const peer = createDurableDashboardSessionSync({ store, sessions, ownerId: 'string-ts-peer', now: () => nowMs });
+    expect(await peer.syncAuthSession(sid, { force: true })).toBe('revoked');
+    expect(sessions.isRevoked(sid)).toBe(true);
+    peer.stop();
+
+    // A cold cookie hydration on an independent peer is also denied.
+    const cookieSessions = new DashboardSessionStore({ now: () => nowMs });
+    const cookiePeer = createDurableDashboardSessionSync({ store, sessions: cookieSessions, ownerId: 'string-ts-cookie-peer', now: () => nowMs });
+    await cookiePeer.hydrateToken(raw);
+    expect(cookieSessions.resolveToken(raw)).toBeNull();
+    expect(cookieSessions.liveAuthSession(sid)).toBe(false);
+    expect(cookieSessions.isRevoked(sid)).toBe(true);
+    cookiePeer.stop();
+  });
+
   it('force-polls the paired token even while the authSessionId is locally live', async () => {
     const store = createTestStore();
     const nowMs = 720_000;

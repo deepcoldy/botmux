@@ -336,7 +336,7 @@ describe('dashboard replica pool panel', () => {
         liveFenceClaims: 3,
         settledRetainedClaims: 12,
         reclaimableClaims: 1,
-        gcEligibleClaims: 0,
+        gcEligibleClaims: 4,
         quarantined: 2,
         truncated: false,
         recentClaims: [
@@ -383,6 +383,9 @@ describe('dashboard replica pool panel', () => {
     expect(obsRow).toHaveLength(1);
     const obsText = textContent(obsRow[0]!);
     expect(obsText).toContain('9/42+');
+    const gcEligiblePill = renderer.root.findAllByProps({ 'data-cluster-schedule-gc-eligible': '' });
+    expect(gcEligiblePill).toHaveLength(1);
+    expect(textContent(gcEligiblePill[0]!)).toContain('4');
     expect(obsText).toContain('28.4% / 45.9%');
     expect(obsText).toContain('4.0 GiB / 16.0 GiB');
     // Quarantined total = 4 (replicas) + 1 (sessions) + 2 (schedules) = 7.
@@ -502,6 +505,9 @@ describe('dashboard replica pool panel', () => {
       });
       // Mount poll applied the good overview (durable sessions 9/42).
       expect(textContent(renderer.root)).toContain('9/42');
+      // gcEligibleClaims=0 must not render the GC-eligible pill (negative control
+      // for the >0-only guard; the positive case is asserted in the overview test).
+      expect(renderer.root.findAllByProps({ 'data-cluster-schedule-gc-eligible': '' })).toHaveLength(0);
 
       const panel = renderer.root.findAllByType(ReplicaPoolPanel)[0]!;
       await act(async () => {
@@ -638,5 +644,90 @@ describe('dashboard replica pool panel', () => {
         (globalThis as { window: unknown }).window = originalWindow;
       }
     }
+  });
+
+  it('renders durable coordination queue backlog, ambiguous ops, and expired claim pills when supported', () => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(ReplicaPoolPanel, {
+        snapshot: makePrimarySnapshot(),
+        overview: {
+          ok: true,
+          coordinationMode: 'primary',
+          sessions: { supported: true, total: 5, active: 2, closed: 3, quarantined: 0, truncated: false },
+          schedules: {
+            supported: true,
+            liveFenceClaims: 1,
+            settledRetainedClaims: 0,
+            reclaimableClaims: 0,
+            gcEligibleClaims: 0,
+            quarantined: 0,
+            recentClaims: [],
+            truncated: false,
+          },
+          queues: {
+            supported: true,
+            alertLevel: 'warning',
+            inbox: { queued: 3, claimed: 2, expiredClaims: 1, completed: 40, oldestQueuedAgeMs: 12_000 },
+            outbox: { pending: 2, reserved: 1, attempting: 1, ambiguous: 2, delivered: 50 },
+            controlOperations: { pending: 0, attempting: 0, ambiguous: 1, completed: 9 },
+          },
+        },
+        canMutate: false,
+      }));
+    });
+    const backlogPill = renderer.root.findByProps({ 'data-cluster-queues-backlog': '' });
+    expect(textContent(backlogPill)).toContain('5 / 4');
+    const ambiguousPill = renderer.root.findByProps({ 'data-cluster-queues-ambiguous': '' });
+    expect(textContent(ambiguousPill)).toContain('3');
+    const expiredPill = renderer.root.findByProps({ 'data-cluster-queues-expired-claims': '' });
+    expect(textContent(expiredPill)).toContain('1');
+    act(() => {
+      renderer.unmount();
+    });
+  });
+
+  it('includes lease-expired outbox attempts/reservations in the ambiguous and expired pills', () => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(ReplicaPoolPanel, {
+        snapshot: makePrimarySnapshot(),
+        overview: {
+          ok: true,
+          coordinationMode: 'primary',
+          sessions: { supported: true, total: 5, active: 2, closed: 3, quarantined: 0, truncated: false },
+          schedules: {
+            supported: true,
+            liveFenceClaims: 1,
+            settledRetainedClaims: 0,
+            reclaimableClaims: 0,
+            gcEligibleClaims: 0,
+            quarantined: 0,
+            recentClaims: [],
+            truncated: false,
+          },
+          queues: {
+            supported: true,
+            alertLevel: 'critical',
+            inbox: { queued: 1, claimed: 0, expiredClaims: 2, completed: 4 },
+            outbox: {
+              pending: 0, reserved: 0, attempting: 0, ambiguous: 1, delivered: 9,
+              expiredReserved: 3, expiredAttempting: 4,
+            },
+            controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 1 },
+          },
+        },
+        canMutate: false,
+      }));
+    });
+    // ambiguous = outbox.ambiguous(1) + expiredAttempting(4) + control.ambiguous(0) = 5
+    const ambiguousPill = renderer.root.findByProps({ 'data-cluster-queues-ambiguous': '' });
+    expect(textContent(ambiguousPill)).toContain('5');
+    // expired claims = inbox.expiredClaims(2) + outbox.expiredReserved(3) = 5
+    const expiredPill = renderer.root.findByProps({ 'data-cluster-queues-expired-claims': '' });
+    expect(textContent(expiredPill)).toContain('5');
+    act(() => {
+      renderer.unmount();
+    });
   });
 });

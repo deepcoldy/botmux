@@ -65,6 +65,7 @@ describe('schedule form modal interaction and sizing', () => {
                 larkAppId: 'cli_modal',
                 chatIds: ['oc_modal_long'],
                 chatDisplayName: longChatName,
+                ...(window.scheduleEditingOverrides ?? {}),
               }}
               error={null}
               bots={[{ larkAppId: 'cli_modal', botName: 'Modal bot' }]}
@@ -74,7 +75,7 @@ describe('schedule form modal interaction and sizing', () => {
                 window.closeCount += 1;
                 setOpen(false);
               }}
-              onSubmit={() => {}}
+              onSubmit={data => { window.lastScheduleSubmit = data; }}
             />;
           }
 
@@ -118,6 +119,62 @@ describe('schedule form modal interaction and sizing', () => {
 
   afterEach(async () => {
     await page?.close();
+  });
+
+  it('selects personal recipients before placement and submits without a group binding', async () => {
+    await page.getByRole('radio', { name: '个人', exact: true }).check();
+    expect(await page.locator('.schedule-chat-picker').count()).toBe(0);
+    await page.getByLabel('接收用户', { exact: true }).fill('alice@example.com, bob@example.com');
+    await page.getByRole('radio', { name: '每次新话题', exact: true }).check();
+    await page.locator('button[type="submit"]').click();
+    const submitted = await page.evaluate(() => (window as any).lastScheduleSubmit);
+    expect(submitted.resultDelivery).toEqual({ users: ['alice@example.com', 'bob@example.com'], chats: [] });
+    expect(submitted.chatIds).toEqual(['schedule-private']);
+    expect(submitted.executionPosition).toBe('new-topic');
+    expect(submitted.rootMessageId).toBe('');
+    await page.getByRole('radio', { name: '个人', exact: true }).scrollIntoViewIfNeeded();
+    await page.screenshot({ path: '/tmp/botmux-schedule-personal-delivery.png', fullPage: true });
+  });
+
+  it('requires personal recipients and discards them when switching back to groups', async () => {
+    await page.getByRole('radio', { name: '个人', exact: true }).check();
+    await page.locator('button[type="submit"]').click();
+    expect(await page.evaluate(() => (window as any).lastScheduleSubmit)).toBeUndefined();
+    expect(await page.locator('[role="alert"]').count()).toBeGreaterThan(0);
+    await page.getByLabel('接收用户', { exact: true }).fill('ou_private');
+    await page.getByRole('radio', { name: '本任务专属话题', exact: true }).check();
+    await page.locator('button[type="submit"]').click();
+    expect(await page.evaluate(() => (window as any).lastScheduleSubmit.executionPosition)).toBe('task');
+    await page.getByRole('radio', { name: '群聊', exact: true }).check();
+    await page.locator('button[type="submit"]').click();
+    expect(await page.evaluate(() => (window as any).lastScheduleSubmit.resultDelivery)).toBeNull();
+    expect(await page.evaluate(() => (window as any).lastScheduleSubmit.chatIds)).toEqual(['oc_modal_long']);
+  });
+
+  it('preserves independent execution and CLI result chats on an unrelated edit', async () => {
+    const custom = await browser.newPage({ viewport: { width: 720, height: 800 } });
+    try {
+      await custom.setContent('<div id="root"></div>');
+      await custom.evaluate(() => {
+        (window as any).scheduleEditingOverrides = {
+          resultDelivery: { users: [], chats: ['oc_modal_1', 'oc_modal_2'] },
+        };
+      });
+      await custom.addStyleTag({ content: readFileSync('src/dashboard/web/style.css', 'utf8') });
+      await custom.addScriptTag({ content: script });
+      await custom.locator('.schedule-form-dialog[open]').waitFor();
+      expect(await custom.getByLabel('结果群聊', { exact: true }).inputValue()).toBe('oc_modal_1, oc_modal_2');
+      expect(await custom.locator('.schedule-chat-picker-summary').textContent()).toBe(LONG_CHAT_NAME);
+      await custom.locator('.schedule-prompt-textarea').fill('edited prompt');
+      await custom.locator('button[type="submit"]').click();
+      const submitted = await custom.evaluate(() => (window as any).lastScheduleSubmit);
+      expect(submitted).toMatchObject({
+        prompt: 'edited prompt', chatIds: ['oc_modal_long'],
+        resultDelivery: { users: [], chats: ['oc_modal_1', 'oc_modal_2'] },
+      });
+    } finally {
+      await custom.close();
+    }
   });
 
   it('keeps edits open for an inner padding click but closes for an outside backdrop click', async () => {

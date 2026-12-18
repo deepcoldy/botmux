@@ -28,8 +28,7 @@ import type { PlatformBinding } from '../platform/binding.js';
 
 export interface DashboardRequestIdentity extends TerminalDashboardActor {
   kind: 'legacy-dashboard' | 'platform-dashboard' | DashboardAuthIdentity['kind'];
-  previewCapability: 'operate' | 'readonly';
-  /**
+  previewCapability: 'operate' | 'readonly';  /**
    * 本机管理能力（settings / schedules / groups 的读写与不脱敏）。
    *
    * 与 `legacy-dashboard` 身份的区别刻意保留：本机管理 cookie 之外，**平台授予
@@ -43,6 +42,16 @@ export interface DashboardRequestIdentity extends TerminalDashboardActor {
   canManageHost: boolean;
   /** Cross-app stable human identity. Absent for legacy/local-only sessions. */
   principalUnionId?: string;
+}
+
+/** The narrow authority historically required by private IM connection management.
+ * `kind` is assigned only after the gate proves legacyAuthed. A platform
+ * co-manager may have canManageHost, but is not the host administrator. */
+export function isLegacyDashboardHostAdmin(
+  identity: DashboardRequestIdentity | null | undefined,
+): identity is DashboardRequestIdentity {
+  return identity?.kind === 'legacy-dashboard'
+    && identity.canManageHost === true;
 }
 
 export interface DashboardIdentityInput {
@@ -356,6 +365,32 @@ export interface DashboardRequestGate {
   decision: AuthDecision;
 }
 
+export function isDashboardCoManager(identity: DashboardRequestIdentity | null): boolean {
+  // A co-manager acts as a *person*. The platform role `owner` alone only
+  // proves a machine-level grant; without the validated actor union_id (the
+  // proxy injects `X-Botmux-Actor`, accepted only when it is an `on_` id)
+  // there is no person to attribute the turn to, so the narrow self-identity
+  // append/read surface must stay closed rather than silently becoming an
+  // actorless host instruction that downstream could re-attribute to the
+  // persisted owner.
+  return identity?.kind === 'platform-dashboard'
+    && identity.terminalCapability === 'owner'
+    && typeof identity.principalUnionId === 'string'
+    && identity.principalUnionId.startsWith('on_');
+}
+
+/**
+ * Every platform owner-role identity, including an actorless machine grant
+ * (no validated person union). This is the BROAD predicate for owner-only
+ * *prohibitions* (e.g. proxy-publish): whether or not a natural person is
+ * attributable, a platform identity is never the legacy machine owner for
+ * publishing to the original group/topic. The positive append/read narrow
+ * surface uses the stricter {@link isDashboardCoManager}.
+ */
+export function isPlatformDashboardOwner(identity: DashboardRequestIdentity | null): boolean {
+  return identity?.kind === 'platform-dashboard' && identity.terminalCapability === 'owner';
+}
+
 export function resolveDashboardRequestGate(input: {
   method: string;
   pathname: string;
@@ -400,6 +435,9 @@ export function resolveDashboardRequestGate(input: {
   const turnsRead = input.method === 'GET' && /^\/api\/sessions\/[^/]+\/turns$/.test(input.pathname);
   const decision = turnsRead && !managementCredential
     ? { kind: 'deny401' as const }
+    : isDashboardCoManager(input.identity) && input.method === 'GET'
+      && /^\/api\/sessions\/[^/]+\/(?:history(?:\/reactions|\/[^/]+\/merge-forward)?|media\/[^/]+\/[^/]+)$/.test(input.pathname)
+    ? { kind: 'allow' as const }
     : workbenchOnlyIdentity
     ? decideWorkbenchH5Auth({ method: input.method, pathname: input.pathname })
     : decideDashboardAuth({

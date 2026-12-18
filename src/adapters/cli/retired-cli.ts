@@ -9,6 +9,8 @@
  * would fail inside the first session instead of at startup.
  */
 
+import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
+
 export interface RetiredCli {
   /** Name shown to the user. */
   label: string;
@@ -43,6 +45,7 @@ export function findRetiredCliBots(entries: readonly unknown[]): Array<{ index: 
   const out: Array<{ index: number; appId: string; cliId: string; label: string }> = [];
   entries.forEach((entry, index) => {
     const row = (entry ?? {}) as { cliId?: unknown; larkAppId?: unknown; name?: unknown };
+    if (isBotEntryDisabled(row)) return;
     if (!retiredCli(row.cliId)) return;
     const appId = typeof row.larkAppId === 'string' ? row.larkAppId : '';
     const label = typeof row.name === 'string' && row.name.trim() ? `${row.name.trim()}（${appId}）` : appId || `#${index}`;

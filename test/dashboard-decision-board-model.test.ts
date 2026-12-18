@@ -321,6 +321,20 @@ describe('steward config payload', () => {
     expect(normalizeStewardConfig({ ...old, boardSyncHook: 'true' })).toMatchObject({ ok: false });
   });
 
+  it('round-trips the optional owner-send signature and keeps empty signatures out of the payload', () => {
+    const off = stewardFormFrom(null);
+    expect(off.ownerSendSignature).toBe('');
+    expect(stewardPayload(off)).toBeNull();
+    expect(stewardPayload({ ...off, ownerSendSignature: ' \r\n ' })).toBeNull();
+
+    const configured = { ...off, ownerSendSignature: '  -- Owner\r\n第二行  ' };
+    const payload = stewardPayload(configured);
+    expect(payload).toEqual({ enabled: false, ownerSendSignature: '-- Owner\n第二行' });
+    expect(stewardFormFrom(payload).ownerSendSignature).toBe('-- Owner\n第二行');
+    expect(stewardPayload(stewardFormFrom(payload))).toEqual(payload);
+    expect(normalizeStewardConfig(payload)).toEqual({ ok: true, value: payload });
+  });
+
   it('produces exactly what the server validator accepts and stores', () => {
     for (const form of forms) {
       const payload = stewardPayload(form);

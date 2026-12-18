@@ -1,3 +1,4 @@
+import type { BotConfigInvariantError, zeroPromptBackendChangeError } from '../../services/bot-config-invariants.js';
 import type { DashboardJsonResponse } from './dashboard-api.js';
 
 /**
@@ -21,10 +22,14 @@ export function responseErrorText(res: DashboardJsonResponse): string {
   return String(reason || res.body?.error || res.status);
 }
 
+type ConfigInvariantErrorCode =
+  | BotConfigInvariantError
+  | NonNullable<ReturnType<typeof zeroPromptBackendChangeError>>;
+
 /** Codes the bot-defaults page translates to readable text: shared bots.json
  *  invariants a save can trip, plus the read-isolation route's own 409 guards
  *  (its first dashboard caller is the legacy-flag clear button). */
-const CONFIG_INVARIANT_TEXT_KEYS: Record<string, string> = {
+export const CONFIG_INVARIANT_TEXT_KEYS: Readonly<Record<ConfigInvariantErrorCode, string> & Record<string, string>> = {
   zero_prompt_zmx_unsupported: 'botDefaults.promptInjectionUnsupportedZmx',
   zero_prompt_remote_unsupported: 'botDefaults.promptInjectionUnsupportedCli',
   sandbox_network_policy_requires_local_pty_oncall: 'botDefaults.networkPolicyBlocksChange',
@@ -32,10 +37,17 @@ const CONFIG_INVARIANT_TEXT_KEYS: Record<string, string> = {
   zero_prompt_unsupported: 'botDefaults.promptInjectionUnsupportedScratch',
   reply_delivery_unsupported: 'botDefaults.replyDeliverySaveUnsupported',
   codex_config_home_conflict: 'botDefaults.codexConfigHomeConflict',
+  codex_browser_requires_codex_app: 'botDefaults.codexBrowserRequiresCodexApp',
+  codex_browser_config_conflict: 'botDefaults.codexBrowserConfigConflict',
+  existing_app_server_sandbox_conflict: 'botDefaults.existingAppServerSandboxConflict',
   invalid_receivedReactionEmoji: 'reactionEmoji.invalid',
   invalid_doneReactionEmoji: 'reactionEmoji.invalid',
   read_isolation_active_sessions: 'botDefaults.readIsolationClearActiveSessions',
   read_isolation_teardown_unverified: 'botDefaults.readIsolationClearTeardownUnverified',
+  invalid_qoder_permission_mode: 'botDefaults.qoderPermissionModeInvalid',
+  qoder_permission_mode_blocked_by_disable_cli_bypass: 'botDefaults.qoderPermissionModeBypassDisabledNote',
+  invalid_compiled_wiki: 'botDefaults.compiledWikiInvalid',
+  compiled_wiki_denied_root: 'botDefaults.compiledWikiDeniedRoot',
 };
 
 /** {@link responseErrorText}, with known config-invariant codes translated. */

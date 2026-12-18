@@ -13,6 +13,11 @@
  * created in, no persistent run scopes, no delegation, a per-person quota, and
  * the whole feature stops firing the moment the bot-level switch is turned off
  * or the person loses talk access / leaves the group.
+ *
+ * Explicit result destinations (`resultDelivery`: private users or extra
+ * chats) widen who receives the output beyond the source chat, so they are
+ * refused here even when the request labels the source chat as `chatId`; the
+ * host rewrites a private task onto its virtual anchor after this check.
  */
 import type { ScheduledTask } from '../types.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
@@ -80,6 +85,7 @@ export function talkerScheduleScopeError(
     topicTitle?: unknown;
     untilDone?: unknown;
     notify?: unknown;
+    resultDelivery?: unknown;
   },
   turn: { chatId: string; rootMessageId: string | undefined },
 ): TalkerScheduleScopeError | undefined {
@@ -90,7 +96,10 @@ export function talkerScheduleScopeError(
     || task.followActive === true
     || task.topicTitle !== undefined
     || task.untilDone !== undefined
-    || task.notify !== undefined) {
+    || task.notify !== undefined
+    // Explicit recipients/chats route output outside the source conversation;
+    // the host rewrites private tasks to a virtual anchor after this check.
+    || task.resultDelivery !== undefined) {
     return 'schedule_talker_scope_invalid';
   }
   if (task.executionPosition === 'topic' && (!turn.rootMessageId || task.rootMessageId !== turn.rootMessageId)) {
@@ -132,6 +141,31 @@ export interface AuthorizedTalkerScheduleRun {
 /** `'p2p'` for a private-chat task, `'group'` for every group shape. */
 export function talkerScheduleChatType(task: Pick<ScheduledTask, 'chatType'>): 'group' | 'p2p' {
   return task.chatType === 'p2p' ? 'p2p' : 'group';
+}
+
+/**
+ * Pure structural authorization invariants a talker direct record must keep.
+ * These are exactly the identity/delegation checks {@link authorizeTalkerScheduleRun}
+ * performs before its network admission. The management route re-runs this on a
+ * freshly re-read authority snapshot after an admission await so a concurrent
+ * rewrite cannot be adopted with a swapped creator union, a claim marker, or
+ * delegated authority. Deliberately excludes live policy/talk/membership and
+ * the mutable `enabled`/`state` fields (a pause must remain observable, not
+ * reject the snapshot).
+ */
+export function talkerAuthorityIdentityIntact(
+  task: Pick<ScheduledTask, 'ownerOpenId' | 'ownerUnionId' | 'runAsClaim'>,
+  authority: ScheduleAuthorityRecord,
+): boolean {
+  if (authority.kind !== 'direct' || !isTalkerScheduledTask(authority.task)) return false;
+  const openId = authority.controlOpenId;
+  const unionId = authority.controlUnionId;
+  if (!openId || !unionId) return false;
+  if (authority.task.ownerOpenId !== openId || authority.task.ownerUnionId !== unionId) return false;
+  if (task.ownerOpenId !== openId || task.ownerUnionId !== unionId) return false;
+  if (authority.task.runAsClaim !== undefined || task.runAsClaim !== undefined) return false;
+  if (authority.runScopes.length > 0 || authority.selfManage) return false;
+  return true;
 }
 
 /**

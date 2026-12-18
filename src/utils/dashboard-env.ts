@@ -6,10 +6,10 @@
 // wants). index-dashboard.ts used to dotenv-load that file WHOLESALE into
 // process.env, and the dashboard process is the worst place in the fleet for
 // that: it forks `botmux start-bot/stop-bot` children, a global npm/pnpm/bun
-// install (whose lifecycle scripts run with the inherited env), herdr plugin
-// installs, and it starts plugin PM2 services — every one of
-// those inherited the whole file. A secret that has no consumer in the
-// dashboard must therefore never enter its process.env at all.
+// install (whose lifecycle scripts run with the inherited env), and it starts
+// plugin PM2 services — every one of those inherited the whole file. A secret
+// that has no consumer in the dashboard must therefore never enter its
+// process.env at all.
 //
 // So the entry loads the file into a side object and copies over ONLY the keys
 // the dashboard actually consumes (this module's allowlist). Everything else —
@@ -61,6 +61,12 @@ export const DASHBOARD_ENV_ALLOWLIST = [
   'FEISHU_USER_ACCESS_TOKEN',
   'BOTMUX_DASHBOARD_DEV_RELOAD',
   'BOTMUX_TMUX_SOCKET',
+  'BOTMUX_DURABLE_SESSION_GC_ENABLED',
+  'BOTMUX_DURABLE_SESSION_CLOSED_RETENTION_DAYS',
+  'BOTMUX_DURABLE_SESSION_SHADOW_RETENTION_DAYS',
+  'BOTMUX_DURABLE_SESSION_CORRUPT_RETENTION_DAYS',
+  'BOTMUX_DURABLE_SESSION_CAPACITY_LIMIT',
+  'BOTMUX_DURABLE_SESSION_GC_INTERVAL_MS',
   'http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY',
   'no_proxy', 'NO_PROXY', 'all_proxy', 'ALL_PROXY',
 ] as const;

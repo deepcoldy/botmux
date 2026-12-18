@@ -17,6 +17,7 @@
  */
 import { t, type Locale } from '../i18n/index.js';
 import { type Brand } from '../im/lark/lark-runtime-hosts.js';
+import type { LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import {
   createLarkRequestExecutor,
   type LarkRequestTransportOptions,
@@ -89,13 +90,14 @@ export async function lookupAppVersionReview(
   appId: string,
   appSecret: string,
   brand: Brand,
-  opts: { signal?: AbortSignal; budgetMs?: number; openApiBaseUrl?: string } & LarkRequestTransportOptions = {},
+  opts: { signal?: AbortSignal; budgetMs?: number; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig } & LarkRequestTransportOptions = {},
 ): Promise<AppVersionReviewLookup> {
   const budget = AbortSignal.timeout(opts.budgetMs ?? 5_000);
   const signal = opts.signal ? AbortSignal.any([opts.signal, budget]) : budget;
   const executor = createLarkRequestExecutor({
     appId, appSecret, brand,
     openApiBaseUrl: opts.openApiBaseUrl,
+    clientAssertion: opts.clientAssertion,
     larkTransport: opts.larkTransport,
     hostedTransport: opts.hostedTransport,
   }, { inheritRegisteredTransport: true });

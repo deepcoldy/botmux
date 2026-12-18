@@ -1530,6 +1530,35 @@ export function clearSessionIdentity(
   } catch { /* best-effort: absence is the desired state */ }
 }
 
+/** Capture the exact identity body an asynchronous publication may later retire. */
+export function readSessionIdentityBodyForInvalidation(
+  sessionDataDir: string,
+  sessionId: string,
+  tool: IdentityTool,
+  turnId: string | undefined,
+  model: IdentityStorageModel,
+): string | undefined {
+  if (model === 'proven') return recallProvenIdentityContent(sessionDataDir, sessionId, turnId ?? '', tool);
+  try { return readFileSync(join(sessionIdentityDataDir(sessionDataDir, sessionId), `${tool}.env`), 'utf8'); }
+  catch { return undefined; }
+}
+
+/** Clear only if no newer publication replaced the captured body. The read and
+ * delete are synchronous, so another async publication cannot interleave here. */
+export function clearSessionIdentityIfUnchanged(
+  sessionDataDir: string,
+  sessionId: string,
+  tool: IdentityTool,
+  turnId: string | undefined,
+  model: IdentityStorageModel,
+  expectedBody: string | undefined,
+): boolean {
+  const current = readSessionIdentityBodyForInvalidation(sessionDataDir, sessionId, tool, turnId, model);
+  if (current !== expectedBody) return false;
+  clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, model);
+  return true;
+}
+
 /** Drop every identity for a session (teardown). Proven contents are memory
  *  only; single-snapshot files and any on-disk leftovers from an older layout
  *  are removed as well. */
@@ -2282,6 +2311,26 @@ export function renderIdentityWrapper(
     `    printf '%s\\n' 'botmux: ${tool} 的按人目录无法创建，命令未执行。' >&2`,
     `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '  fi',
+    // bytedcli installs helper CLIs (slardar app-cli: ~110MB, minutes) under
+    // `$HOME/.local/share/bytedcli/dependency` and upgrades them in the
+    // background when `data/*_version_check.json` is stale. Both are about npm
+    // packages, not a person's state, so the person HOME links the machine
+    // HOME's copies: one install, one upgrade schedule.
+    ...(tool === 'bytedcli' ? [
+      '  __botmux_bc_src="$HOME/.local/share/bytedcli"',
+      '  __botmux_bc_dst="$__botmux_home/.local/share/bytedcli"',
+      '  if [ -d "$__botmux_bc_src/dependency" ] && [ ! -e "$__botmux_bc_dst/dependency" ]; then',
+      // `-n` is required: two first-use execs can both pass the existence test.
+      // Without it the losing `ln -s` dereferences the winner's symlink-to-dir
+      // and creates a nested `dependency/dependency` INSIDE the shared machine
+      // tree. `-n` makes ln treat that symlink as the link itself, so the loser
+      // fails harmlessly (suppressed) and the winner's link stays correct.
+      '    (umask 077; mkdir -p "$__botmux_bc_dst/data") 2>/dev/null && ln -sn "$__botmux_bc_src/dependency" "$__botmux_bc_dst/dependency" 2>/dev/null',
+      '    for __botmux_bc_f in "$__botmux_bc_src"/data/*_version_check.json; do',
+      '      [ -f "$__botmux_bc_f" ] && ln -s "$__botmux_bc_f" "$__botmux_bc_dst/data/" 2>/dev/null',
+      '    done',
+      '  fi',
+    ] : []),
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
     ...(tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL ? [
       `  case "$${TURN_VAR}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
@@ -3420,7 +3469,7 @@ export function prepareTriggerUserCliEnv(
   let identityResolver: string[] | undefined;
   let gitResolver: string[] | undefined;
   let gitWebhookResolver: string[] | undefined;
-  if (gitCommitIdentity || (model === 'proven' && process.platform === 'linux' && execution)) {
+  if (gitCommitIdentity || (model === 'proven' && execution)) {
     const moduleDir = dirname(fileURLToPath(import.meta.url));
     const sourceExecArgs = process.execArgv.map((arg, index, args) =>
       args[index - 1] === '--import' && arg === 'tsx' ? createRequire(import.meta.url).resolve('tsx') : arg);
@@ -3429,10 +3478,10 @@ export function prepareTriggerUserCliEnv(
       : resolveEntrySpawn('cli-identity-runner', resolve(moduleDir, '..'));
     const launcher = [runner.command, ...runner.args].map(p => sessionVisiblePath(p, canonicalPaths));
     if (gitCommitIdentity) gitResolver = [...launcher, '--git-actor-email'];
-    if (model === 'proven' && process.platform === 'linux' && execution) {
+    if (model === 'proven' && execution) {
       const sessionArgs = ['--session-id', sessionId, '--app-id', execution.appId, '--ipc-port', String(execution.ipcPort)];
       identityResolver = [...launcher, '--data-dir', sessionDataDir, ...sessionArgs, '--tool'];
-      if (webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
+      if (process.platform === 'linux' && webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
         gitWebhookResolver = [...launcher, ...sessionArgs, '--git-webhook-turn'];
       }
     }

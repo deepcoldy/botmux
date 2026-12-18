@@ -125,7 +125,13 @@ describe('worker IPC preload', () => {
     const entry = readFileSync(resolve('src/standalone-entry.ts'), 'utf8');
     const build = readFileSync(resolve('scripts/build-bun-binary.mjs'), 'utf8');
 
-    const workerBranch = entry.split('} else if')[0]!;
+    // A `__core-only` branch now precedes the worker branch, so isolate the
+    // worker else-if by its condition instead of taking the first if-block.
+    const workerCondition = entry.indexOf("process.argv[2] === '__worker'");
+    expect(workerCondition).toBeGreaterThanOrEqual(0);
+    const afterCondition = entry.slice(workerCondition);
+    const nextBranch = afterCondition.search(/\} else (?:if|\{)/);
+    const workerBranch = nextBranch >= 0 ? afterCondition.slice(0, nextBranch) : afterCondition;
     const preload = workerBranch.indexOf("import('./worker-ipc-preload.js')");
     const wait = workerBranch.indexOf('waitForWorkerIpcPreloadMessage(', preload);
     expect(preload).toBeGreaterThanOrEqual(0);

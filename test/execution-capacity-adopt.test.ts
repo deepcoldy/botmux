@@ -31,7 +31,7 @@ vi.mock('../src/core/session-controller.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/core/session-controller.js')>(),
   controllerForSession: () => undefined,
 }));
-import { initWorkerPool, sendWorkerInput, setActiveSessionsRegistry, forkAdoptWorker, drainExecutionCapacityQueue } from '../src/core/worker-pool.js';
+import { initWorkerPool, sendWorkerInput, setActiveSessionsRegistry, forkWorker, forkAdoptWorker, drainExecutionCapacityQueue } from '../src/core/worker-pool.js';
 import * as sessionStore from '../src/services/session-store.js';
 
 const sessions = new Map<string, DaemonSession>();
@@ -153,6 +153,70 @@ describe('adopt capacity opening boundary', () => {
       await vi.advanceTimersByTimeAsync(0);
       const init = vi.mocked(waiting.worker!.send).mock.calls.map(c => c[0] as any).find(m => m.type === 'init');
       expect(init).toMatchObject({ adoptMode: true, prompt: 'exact-adopt-input', turnId: 'adopt-wait', atMostOnce: true });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('dequeues a managed resume-import through forkWorker instead of replaying the old adopt', async () => {
+    vi.useFakeTimers();
+    try {
+      setup(1);
+      const first = adopted(0), waiting = adopted(1);
+      waiting.session.projectImportSource = 'resume_import';
+      waiting.session.cliSessionId = 'native-import-b';
+      waiting.session.pendingSharedResumeImport = 'native-import-b';
+      sessionStore.updateSession(waiting.session);
+      forkAdoptWorker(first, { prompt: '', turnId: 'observe-first' });
+      expect(forkWorker(waiting, { content: 'managed-import' }, { resume: true, turnId: 'import-b' })).toBe(true);
+      expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+      const child = first.worker!;
+      child.emit('message', { type: 'worker_ipc_ready' });
+      child.emit('message', { type: 'ready', port: 1234, token: 'fake', cliId: 'codex', cliVersion: 'test' });
+      await vi.advanceTimersByTimeAsync(0);
+      child.emit('message', { type: 'screen_update', content: 'idle', status: 'idle', backgroundTasks: 0 });
+      await vi.advanceTimersByTimeAsync(0);
+      drainExecutionCapacityQueue();
+      expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+      waiting.worker!.emit('message', { type: 'worker_ipc_ready' });
+      await vi.advanceTimersByTimeAsync(0);
+      const init = vi.mocked(waiting.worker!.send).mock.calls.map(c => c[0] as any).find(m => m.type === 'init');
+      expect(init).toMatchObject({ cliSessionId: 'native-import-b', prompt: 'managed-import', turnId: 'import-b' });
+      expect(init.adoptMode).not.toBe(true);
+      expect(waiting.session.adoptedFrom).toBeUndefined();
+      expect(waiting.adoptedFrom).toBeUndefined();
+      waiting.worker!.emit('message', { type: 'ready', persistentReattach: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(waiting.session.adoptedFrom).toBeUndefined();
+      expect(waiting.adoptedFrom).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['claude-code', 'codex'] as const)('uses managed fork for an immediately dispatched resume-import and preserves the %s profile', async (cliId) => {
+    vi.useFakeTimers();
+    try {
+      setup(1);
+      getBot('local_capacity_test').config.cliId = cliId;
+      const waiting = adopted(2);
+      const profileDir = join(dataDir, 'profiles', cliId);
+      waiting.session.cliConfigDir = profileDir;
+      waiting.session.projectImportSource = 'resume_import';
+      waiting.session.cliSessionId = 'native-immediate-import';
+      waiting.session.pendingSharedResumeImport = 'native-immediate-import';
+      waiting.session.executionCapacity = {} as any;
+      sessionStore.updateSession(waiting.session);
+
+      expect(sendWorkerInput(waiting, 'immediate-managed-import', 'immediate-import')).toBe(true);
+      expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+      waiting.worker!.emit('message', { type: 'worker_ipc_ready' });
+      await vi.advanceTimersByTimeAsync(0);
+      const init = vi.mocked(waiting.worker!.send).mock.calls.map(c => c[0] as any).find(m => m.type === 'init');
+      expect(init).toMatchObject({
+        cliId, cliConfigDir: profileDir,
+        cliSessionId: 'native-immediate-import', prompt: 'immediate-managed-import', turnId: 'immediate-import',
+      });
+      expect(init.adoptMode).not.toBe(true);
+      expect(waiting.session.cliConfigDir).toBe(profileDir);
+      expect(waiting.session.adoptedFrom).toBeUndefined();
+      expect(waiting.adoptedFrom).toBeUndefined();
     } finally { vi.useRealTimers(); }
   });
 });

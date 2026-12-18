@@ -78,7 +78,7 @@ function run(
   ds: any,
   body: Record<string, unknown>,
   trustedHost: boolean,
-  hooks: { beforeProviderWrite?: () => void; duringLookup?: () => void; multiTopicEnabled?: boolean;
+  hooks: { beforeProviderWrite?: () => void; duringLookup?: () => void; multiTopicEnabled?: boolean; projectMode?: boolean;
     registration?: Record<string, unknown> } = {},
 ) {
   // Provider seams behave like the real Lark client: whatever happens inside
@@ -107,7 +107,7 @@ function run(
     jsonRes: (_res: unknown, status: number, value: any) => ({ status, value }),
     isMultiTopicOrchestrationEnabled: () => hooks.multiTopicEnabled ?? true,
     readGroupCollaborationMode: () => undefined,
-    evaluateProjectDispatchPolicy: () => ({ ok: true }),
+    evaluateProjectDispatchPolicy: () => ({ ok: true, ...(hooks.projectMode ? { projectMode: true } : {}) }),
     readDispatchRegistryLoose: (dataDir: string) => dataDir === '/nonexistent' ? { om_child: hooks.registration } : {},
     lookupMessageChatId: async () => {
       await Promise.resolve();
@@ -117,7 +117,7 @@ function run(
     sendMessage, replyMessage, selectDispatchKickoffContent, deliverWithDispatchTurnProtocol, isRegisteredDispatchRoot: () => true,
     loadOrCreateDispatchReportBindingSecret: () => 'secret',
     createDispatchReportBinding: () => ({}),
-    recordDispatchRegistryEntry: async () => undefined,
+    recordDispatchRegistryEntry: vi.fn(async () => undefined),
     initialDispatchLifecycle: () => ({}),
     projectCoordinator: { run: async () => undefined },
     getBot: () => ({ config: {} }),
@@ -132,11 +132,16 @@ function run(
     join, logger: { info: vi.fn(), warn: vi.fn() },
   };
   const handler = new Function('scope', `with (scope) { ${code}; return handler; }`)(scope);
-  return { result: handler({}, {}) as Promise<{ status: number; value: any }>, sendMessage, replyMessage, writes };
+  return { result: handler({}, {}) as Promise<{ status: number; value: any }>, sendMessage, replyMessage, writes,
+    recordDispatchRegistryEntry: scope.recordDispatchRegistryEntry };
 }
 
 const paneClaim = { sessionId: 'source-session', originCapability: CAPABILITY, originTurnId: 'om_turn', originDispatchAttempt: 1 };
 const registerBody = { ...paneClaim, seedText: '子项目', targetChatId: 'oc_target', targetAppIds: [], title: 't' };
+const legacyRegisterBody = {
+  ...registerBody, targetAppIds: ['cli_target'], acceptanceRequested: true,
+  purpose: 'brief', resultDelivery: 'publish', legacyPublishFallback: true,
+};
 const deliverBody = { ...paneClaim, rootId: 'om_child', chatId: 'oc_target', content: '{"zh_cn":{"content":[]}}', targetAppIds: [] };
 
 const routes: Array<[string, string, Record<string, unknown>, 'sendMessage' | 'replyMessage']> = [
@@ -294,6 +299,45 @@ describe('dispatch routes: multi-topic orchestration kill-switch', () => {
     const { status, value } = await call.result;
     expect(status).toBe(403);
     expect(value.error).not.toBe('multi_topic_disabled');
+  });
+
+  it('sends a narrow legacy seed through the same fences without creating orchestration state', async () => {
+    const call = run(registerCode, session({ cliId: 'claude-code' }), legacyRegisterBody, false, { multiTopicEnabled: false });
+    expect(await call.result).toMatchObject({ status: 200, value: { ok: true, dispatchRoot: 'om_seed', mode: 'legacy-fallback' } });
+    expect(call.writes).toEqual(['seed']);
+    expect(call.recordDispatchRegistryEntry).not.toHaveBeenCalled();
+  });
+
+  it('still applies the isolated output-sink fence to a legacy fallback seed', async () => {
+    const call = run(registerCode, session({ sink: 'http_wait' }), legacyRegisterBody, false, { multiTopicEnabled: false });
+    expect(await call.result).toMatchObject({ status: 409, value: { error: 'origin_not_sendable' } });
+    expect(call.writes).toEqual([]);
+    expect(call.recordDispatchRegistryEntry).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { targetAppIds: [] },
+    { acceptanceRequested: false },
+    { requestedLaunch: { model: 'x' }, effectiveRuntime: { model: 'x' } },
+  ])('rejects an invalid legacy fallback shape before any write: %j', async patch => {
+    const call = run(registerCode, session({ cliId: 'claude-code' }), { ...legacyRegisterBody, ...patch }, false, { multiTopicEnabled: false });
+    expect(await call.result).toMatchObject({ status: 400, value: { error: 'invalid_legacy_publish_fallback' } });
+    expect(call.writes).toEqual([]);
+    expect(call.recordDispatchRegistryEntry).not.toHaveBeenCalled();
+  });
+
+  it('keeps project-mode dispatches on the fully registered orchestration path', async () => {
+    const call = run(registerCode, session({ cliId: 'claude-code' }), legacyRegisterBody, false, { multiTopicEnabled: false, projectMode: true });
+    expect(await call.result).toMatchObject({ status: 409, value: { error: 'legacy_fallback_project_mode_unsupported' } });
+    expect(call.writes).toEqual([]);
+    expect(call.recordDispatchRegistryEntry).not.toHaveBeenCalled();
+  });
+
+  it('does not accept a fallback marker while full orchestration is enabled', async () => {
+    const call = run(registerCode, session({ cliId: 'claude-code' }), legacyRegisterBody, false, { multiTopicEnabled: true });
+    expect(await call.result).toMatchObject({ status: 400, value: { error: 'invalid_legacy_publish_fallback' } });
+    expect(call.writes).toEqual([]);
+    expect(call.recordDispatchRegistryEntry).not.toHaveBeenCalled();
   });
 
   it('leaves kickoff delivery into an existing topic (--into) ungated', async () => {

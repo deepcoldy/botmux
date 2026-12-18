@@ -13,7 +13,7 @@ import { buildTurnTerminalFooterPatch } from '../src/im/lark/card-builder.js';
 import { customFinalCardError } from '../src/im/lark/final-card-sections.js';
 import { buildDiffCard, parseUnifiedDiff } from '../src/im/lark/md-card.js';
 import { extractCardContent } from '../src/im/lark/message-parser.js';
-import { normalizeCompletionProposalInput } from '../src/core/completion-proposal.js';
+import { createCompletionProposalStore, normalizeCompletionProposalInput } from '../src/core/completion-proposal.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
 const key = { larkAppId: 'cli_test', sessionId: 'sid_custom_final', turnId: 'om_turn' };
@@ -36,7 +36,7 @@ function captured(stdout: unknown): any[] {
   return String(stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
     .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
 }
-function setup(cliId = 'codex', feedback = true, scope = 'thread', chatType = 'group') {
+function setup(cliId = 'codex', feedback = true, scope = 'thread', chatType = 'group', requesterMismatch = false) {
   const root = mkdtempSync(join(tmpdir(), 'botmux-custom-final-'));
   const dataDir = join(root, 'data');
   mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
@@ -50,18 +50,28 @@ function setup(cliId = 'codex', feedback = true, scope = 'thread', chatType = 'g
   seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
     sessionId: key.sessionId, status: 'active', cliId, cliSessionId: 'native_custom',
     larkAppId: key.larkAppId, chatId: 'oc_test', rootMessageId: 'om_root', scope, chatType,
-    workingDir: root, ownerOpenId: 'ou_requester', lastCallerOpenId: 'ou_requester',
-    replyTargets: { [key.turnId]: { updatedAt: new Date().toISOString(), senderOpenId: 'ou_requester',
-      participants: [{ openId: 'ou_requester', isBot: false }] } },
-    turnReplyContexts: { [key.turnId]: { replyTargetSenderOpenId: 'ou_requester', replyTargetSenderIsBot: false } },
+    workingDir: root,
+    ...(requesterMismatch ? {
+      backendType: 'tmux', ownerOpenId: 'ou_owner', lastCallerOpenId: 'ou_latest_c',
+      quoteTargetId: 'om_latest_c', quoteTargetSenderOpenId: 'ou_latest_c', replyTargets: {},
+      turnReplyContexts: { [key.turnId]: {
+        requesterOpenId: 'ou_requester_a', requesterIsBot: false,
+        quoteTargetId: 'om_quoted_b', replyTargetSenderOpenId: 'ou_quoted_b', replyTargetSenderIsBot: false,
+      } },
+    } : {
+      ownerOpenId: 'ou_requester', lastCallerOpenId: 'ou_requester',
+      replyTargets: { [key.turnId]: { updatedAt: new Date().toISOString(), senderOpenId: 'ou_requester',
+        participants: [{ openId: 'ou_requester', isBot: false }] } },
+      turnReplyContexts: { [key.turnId]: { replyTargetSenderOpenId: 'ou_requester', replyTargetSenderIsBot: false } },
+    }),
   } });
   const run = (card: unknown = customCard, kind = 'final', args: string[] = [],
-    options: { cardFile?: boolean; hostRelay?: boolean } = {}) => {
+    options: { cardFile?: boolean; hostRelay?: boolean; bareDefault?: boolean; standard?: boolean } = {}) => {
     const cardPath = join(root, 'custom-input.json');
     if (options.cardFile) writeFileSync(cardPath, JSON.stringify(card));
-    const input = options.cardFile ? ['--card-file', cardPath] : ['--card-json', JSON.stringify(card)];
+    const input = options.standard ? [] : options.cardFile ? ['--card-file', cardPath] : ['--card-json', JSON.stringify(card)];
     return spawnSyncTsScript(fixture,
-    ['send', ...input, '--response-kind', kind, ...(args.includes('--no-mention') ? [] : ['--mention-back']), ...args], {
+    ['send', ...input, '--response-kind', kind, ...(options.bareDefault || args.includes('--no-mention') ? [] : ['--mention-back']), ...args], {
       cwd: fileURLToPath(new URL('..', import.meta.url)),
       env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
         BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
@@ -347,4 +357,63 @@ describe('custom schema-2 final uses the canonical reply lifecycle', () => {
       { tag: 'column_set', columns: [{ tag: 'column', elements: [{ tag: 'markdown', element_id: 'botmux_feedback' }] }] },
     ] } })).toContain('botmux_');
   });
+
+  it('binds default-final feedback to the exact requester instead of the quoted author', async () => {
+    const { root, dataDir, run } = setup('codex', true, 'chat', 'group', true);
+    let feedbackStore: SkillFeedbackStore | undefined;
+    try {
+      const result = run(customCard, 'final', [], { bareDefault: true });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const requests = captured(result.stdout);
+      expect(requests).toHaveLength(1);
+      const cardJson = requests[0].body.content as string;
+      expect(cardJson).toContain('<at id=ou_requester_a>');
+      expect(cardJson).not.toContain('<at id=ou_quoted_b>');
+      feedbackStore = await SkillFeedbackStore.open(dataDir);
+      const delivery = feedbackStore.findDeliveryByPlatformMessage('lark', key.larkAppId, 'om_separate_message');
+      expect(delivery?.requesterSubjectId).toBe('ou_requester_a');
+      const callbackFor = (openId: string, unionId: string) => handleSkillFeedbackCardAction({
+        context: { open_message_id: 'om_separate_message' }, operator: { open_id: openId, union_id: unionId },
+        action: { value: { action: 'feedback_submit', result: 'conclusive_usable' } },
+      } as any, key.larkAppId, { store: feedbackStore!, loadBaseCard: async () => JSON.parse(cardJson) });
+      expect((await callbackFor('ou_quoted_b', 'on_quoted_b')).toast)
+        .toMatchObject({ type: 'error' });
+      expect((await callbackFor('ou_requester_a', 'on_requester_a')).card).toBeDefined();
+    } finally {
+      feedbackStore?.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  it('keeps completion-proposal authority on the exact requester after reply-target pruning', () => {
+    const { root, dataDir, run } = setup('codex', false, 'chat', 'group', true);
+    try {
+      const proposalPath = join(root, 'proposal.json');
+      writeFileSync(proposalPath, JSON.stringify({
+        title: 'Next step', body: 'Add boundary tests.', acceptLabel: 'Continue', dismissLabel: 'Not now',
+      }));
+      const result = run(undefined, 'final', ['answer', '--completion-proposal-file', proposalPath],
+        { bareDefault: true, standard: true });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const requests = captured(result.stdout);
+      expect(requests).toHaveLength(1);
+      expect(requests[0].body.content).toContain('<at id=ou_requester_a>');
+      const receipt = String(result.stdout).split('\n').flatMap(line => {
+        try { return [JSON.parse(line) as { success?: boolean; proposalId?: string }]; }
+        catch { return []; }
+      }).find(value => value.success === true && value.proposalId);
+      expect(receipt?.proposalId).toMatch(/^cp_/);
+      const proposalStore = createCompletionProposalStore(dataDir);
+      const proposal = proposalStore.get(receipt!.proposalId!);
+      expect(proposal).toMatchObject({ requesterOpenId: 'ou_requester_a', status: 'open', cardMessageId: 'om_separate_message' });
+      const decide = (operatorOpenId: string) => proposalStore.decide({
+        proposalId: proposal!.proposalId, nonce: proposal!.nonce, larkAppId: key.larkAppId,
+        cardMessageId: 'om_separate_message', operatorOpenId, decision: 'accept',
+      });
+      expect(decide('ou_quoted_b').outcome).toBe('unauthorized');
+      expect(decide('ou_requester_a').outcome).toBe('accepted');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 40_000);
 });

@@ -34,7 +34,7 @@ import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/service
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
-import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
+import { privateGuidance, recordLateGuidanceFailure, recordLateGuidanceFinal, type GuidanceIo } from '../src/services/private-guidance.js';
 import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 import {
   decideFailureDispatcherMention,
@@ -72,6 +72,9 @@ vi.mock('../src/im/lark/client.js', () => ({
   MessageWithdrawnError: class MessageWithdrawnError extends Error {
     constructor(id: string) { super(`withdrawn: ${id}`); this.name = 'MessageWithdrawnError'; }
   },
+  MessageUpdateExpiredError: class MessageUpdateExpiredError extends Error {
+    constructor(id: string) { super(`expired: ${id}`); this.name = 'MessageUpdateExpiredError'; }
+  },
 }));
 
 vi.mock('../src/im/lark/doc-comment.js', () => ({
@@ -90,7 +93,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'Claude'),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code' },
     resolvedAllowedUsers: [],
@@ -187,7 +190,7 @@ import {
   __testOnly_resetOrdinaryImDeliveries,
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
-import { MessageWithdrawnError } from '../src/im/lark/client.js';
+import { MessageWithdrawnError, MessageUpdateExpiredError } from '../src/im/lark/client.js';
 import { markRetryAttempt } from '../src/services/failed-turn-retry.js';
 import { holdPurgeClickRollback, PURGE_CONTINUATION_WITHHELD, PURGE_IMAGES_NOT_APPLIED } from '../src/services/image-purge-recovery.js';
 import { emitSessionLifecycleHook } from '../src/services/session-lifecycle-hooks.js';
@@ -361,7 +364,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     // positive usage-render tests see footer usage (individual tests override).
     vi.mocked(resolveUsageDisplay).mockReturnValue('footer');
     rmSync(config.session.dataDir, { recursive: true, force: true });
-    mkdirSync(config.session.dataDir, { recursive: true });
+    mkdirSync(config.session.dataDir, { recursive: true, mode: 0o700 });
   });
 
   afterEach(async () => {
@@ -382,7 +385,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     vi.useRealTimers();
   });
 
-  it('persists a late duty final through the real no-waiter final_output branch after restart', async () => {
+  it.each(['final', 'failure', 'live failure'])('persists a private %s before acknowledging worker delivery', async outcome => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     ds.session.larkAppId = 'app_test';
@@ -397,17 +400,114 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const running = await call({ op: 'open' });
     const turn = running.turns[0]!;
     expect(turn.state).toBe('running');
-    ds.pendingWaitPromises = undefined; // daemon restart drops the expired waiter
+    const id = turn.dispatchTurnId!;
+    if (outcome === 'live failure') {
+      ds.pendingWaitPromises = new Map([[id, { resolve: vi.fn(), reject: () => {
+        if (!recordLateGuidanceFailure(config.session.dataDir, ds.session, id)) throw new Error('missing private record');
+      } }]]);
+    } else {
+      ds.pendingWaitPromises = undefined; // Restart drops the in-memory waiter.
+    }
     const sessionReply = vi.fn(async () => 'om_should_not_send');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
     const complete = vi.fn();
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
-    deliver(ds, { ...finalOutputMsg(), turnId: turn.dispatchTurnId!, content: 'late after restart' }, 'tag', 0, complete);
-    expect(complete).toHaveBeenCalledExactlyOnceWith(true);
+    const msg = { ...finalOutputMsg(), turnId: id, content: 'late after restart', turnFailed: outcome !== 'final' };
+    const folder = join(config.session.dataDir, 'duty-sessions');
+    renameSync(folder, folder + '-offline');
+    deliver(ds, msg, 'tag', 0, complete);
+    expect(complete).toHaveBeenLastCalledWith(false);
+    if (outcome === 'live failure') expect(ds.pendingWaitPromises?.has(id)).toBe(true);
+    renameSync(folder + '-offline', folder);
+    deliver(ds, msg, 'tag', 0, complete);
+    expect(complete).toHaveBeenLastCalledWith(true);
     expect(sessionReply).not.toHaveBeenCalled();
-    expect((await call({ op: 'open' })).turns[0]).toMatchObject({
-      answer: 'late after restart', answeredAt: expect.any(Number),
-    });
+    const saved = (await call({ op: 'open' })).turns[0];
+    expect(saved).toMatchObject(outcome === 'final' ? { answer: msg.content, answeredAt: expect.any(Number) }
+      : { state: 'failed', answer: '', answeredAt: expect.any(Number) });
+  });
+
+  it('keeps a live private success waiter retryable when the record write fails', async () => {
+    // The background-history waiter installs a retained sink whose resolve
+    // persists the guidance record. A failed durable write must surface as
+    // onComplete(false) (never escape the delivery contract) and keep the
+    // exact waiter so a redelivered final can persist the body.
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = 'app_test';
+    ds.session.sessionId = 'sid-duty-live-success-write';
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    await call({ op: 'append', revision: opened.revision, text: 'long task' });
+    const turn = (await call({ op: 'open' })).turns[0]!;
+    const id = turn.dispatchTurnId!;
+    ds.pendingWaitPromises = new Map([[id, {
+      resolve: (text: string) => {
+        if (!recordLateGuidanceFinal(config.session.dataDir, ds.session, id, text)) {
+          throw new Error('missing private record');
+        }
+        ds.pendingWaitPromises?.delete(id); // retained sink's drop()
+      },
+      reject: vi.fn(),
+    }]]);
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_noop'), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const msg = { ...finalOutputMsg(), turnId: id, content: 'live answer' };
+    const folder = join(config.session.dataDir, 'duty-sessions');
+    renameSync(folder, folder + '-offline');
+    expect(() => deliver(ds, msg, 'tag', 0, complete)).not.toThrow();
+    expect(complete).toHaveBeenLastCalledWith(false);
+    expect(ds.pendingWaitPromises?.has(id)).toBe(true);
+    renameSync(folder + '-offline', folder);
+    deliver(ds, msg, 'tag', 0, complete);
+    expect(complete).toHaveBeenLastCalledWith(true);
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({ answer: 'live answer' });
+  });
+
+  it.each(['native', 'handoff'] as const)('restores a private answer without a live waiter through %s', async transport => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = ds.larkAppId;
+    ds.session.sessionId = `sid-duty-${transport}`;
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    const queued = await call({ op: 'append', revision: opened.revision, text: 'queued private input' });
+    const turnId = queued.turns[0]!.dispatchTurnId!;
+    const sessionReply = vi.fn(async () => 'om_should_not_send');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const base = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId, content: 'recovered answer' };
+    if (transport === 'native') {
+      ds.session.cliId = 'codex-app';
+      ds.session.codexAppDispatchLedger = [{ dispatchId: 'private-dispatch', turnId, state: 'prepared',
+        content: '', deliverySink: 'http_wait' }];
+      __testOnly_setupWorkerHandlers(ds, ds.worker!);
+      await ds.worker!.listeners('message')[0]({
+        ...base, codexAppSettlement: { requestId: 'private-settle', generation: 'private-generation', seq: 1,
+          dispatchId: 'private-dispatch' },
+      });
+      expect(ds.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'codex_app_dispatch_persisted', requestId: 'private-settle', ok: true,
+      }));
+    } else {
+      ds.initConfig = { ...ds.initConfig, finalOutputHandoff: { version: 2, token: 'private-handoff' } };
+      __testOnly_setupWorkerHandlers(ds, ds.worker!);
+      const snapshot = outputSnapshot(ds.larkAppId, base);
+      await ds.worker!.listeners('message')[0]({
+        ...base, handoff: { version: 2, token: 'private-handoff', id: snapshot.id, fingerprint: snapshot.fingerprint },
+      });
+      expect(outputDeliveryJournal(config.session.dataDir, ds.larkAppId).read(snapshot.id)?.state).toBe('settled');
+    }
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({ answer: base.content });
+    expect(sessionReply).not.toHaveBeenCalled();
   });
 
   it.each([3_000_000, 8_000_000])('delivers a %i-byte MiniMax final as one Markdown file after a transient send failure', async size => {
@@ -468,6 +568,160 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).not.toHaveBeenCalled();
     expect(complete).toHaveBeenCalledExactlyOnceWith(false);
     expect(ds.lastBridgeEmittedUuid).toBeUndefined();
+  });
+
+  it('binds the effort menu to the delivered final even before the Codex App dispatch settles', async () => {
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request' } as any];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_reply', nonce: expect.any(String) });
+    expect(sessionReply.mock.calls[0][1]).toContain(ds.replyEffortTarget!.nonce);
+  });
+
+  it('keeps signed recovered timing beside the footer selector only for the matching dispatch', async () => {
+    getBot('app_test').config.showReplyTiming = true;
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    const turnId = 'om_request';
+    ds.session.codexAppDispatchLedger = [{ turnId, state: 'prepared', dispatchId: 'exact', enqueuedAt: 1000, content: 'q' }];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    for (const dispatchId of ['exact', 'different']) {
+      deliver(ds, { ...finalOutputMsg(), turnId, executionStartedAtMs: 4900,
+        codexAppSettlement: { requestId: 'req', generation: 'gen', seq: 1, dispatchId, completedAtMs: 139300 } }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    const card = sessionReply.mock.calls[0][1];
+    expect(card).toContain('reply_effort_nonce');
+    expect(card).toContain('等待 3.9 秒');
+    expect(card).toContain('执行耗时 2 分 14.4 秒');
+    expect(sessionReply.mock.calls[1][1]).not.toContain('执行耗时');
+    expect(sessionReply.mock.calls[1][1]).not.toContain('等待 3.9 秒');
+  });
+
+  it('keeps the posted effort nonce stable when an ambiguous delivery retry recovers the same message', async () => {
+    const posted: string[] = [];
+    const sessionReply = vi.fn()
+      .mockImplementationOnce(async (_anchor: string, card: string) => { posted.push(card); throw new Error('response lost after post'); })
+      .mockImplementationOnce(async (_anchor: string, card: string) => { posted.push(card); return 'om_same'; });
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request' } as any];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(posted).toHaveLength(2);
+    const nonce = (card: string) => /"reply_effort_nonce":"([^"]+)"/.exec(card)?.[1];
+    expect(nonce(posted[0])).toEqual(expect.any(String));
+    expect(nonce(posted[1])).toBe(nonce(posted[0]));
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_same', nonce: nonce(posted[0]) });
+  });
+
+  it('does not let an older reply card overwrite the target after a newer card completes first', async () => {
+    const pending = new Map<string, { card: string; resolve: (messageId: string) => void }>();
+    const sessionReply = vi.fn((_anchor: string, card: string) =>
+      new Promise<string>(resolve => {
+        const turnId = card.includes('old answer') ? 'om_old' : 'om_new';
+        pending.set(turnId, { card, resolve });
+      }));
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'antigravity';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
+    ds.activeModel = 'gemini-4-neon-medium';
+    ds.activeReasoningEffort = 'medium';
+    ds.workerReady = true;
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const oldComplete = vi.fn();
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer' }, 'tag', 0, oldComplete);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([...pending.keys()]).toEqual(['om_old', 'om_new']);
+    expect(pending.get('om_old')!.card).toContain('reply_effort_nonce');
+    expect(pending.get('om_new')!.card).toContain('reply_effort_nonce');
+    pending.get('om_new')!.resolve('om_new');
+    await vi.waitFor(() => expect(ds.replyEffortTarget?.messageId).toBe('om_new'));
+    pending.get('om_old')!.resolve('om_old');
+    await vi.waitFor(() => expect(oldComplete).toHaveBeenCalled());
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+  });
+
+  it.each(['provider', 'prepare'] as const)('preserves the first delivery sequence across a LinkRef %s retry', async retryKind => {
+    const oldAttempts: Array<{ card: string; resolve: (id: string) => void; reject: (error: Error) => void }> = [];
+    let resolveNew!: (id: string) => void;
+    const sessionReply = vi.fn((_anchor: string, card: string) => new Promise<string>((resolve, reject) => {
+      if (card.includes('new answer')) resolveNew = resolve;
+      else oldAttempts.push({ card, resolve, reject });
+    }));
+    let prepareCalls = 0;
+    linkRefRuntime.current = {
+      prepareFinalDraft: vi.fn(() => {
+        if (retryKind === 'prepare' && prepareCalls++ === 0) throw new Error('transient LinkRef prepare failure');
+        return { content: 'expanded old answer', draftPending: false };
+      }),
+      clearPendingDraft: vi.fn(),
+    };
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'antigravity';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
+    ds.activeModel = 'gemini-4-neon-medium';
+    ds.activeReasoningEffort = 'medium';
+    ds.workerReady = true;
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const oldComplete = vi.fn();
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer', linkRefMode: 'enabled' }, 'tag', 0, oldComplete);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(oldAttempts).toHaveLength(retryKind === 'provider' ? 1 : 0);
+    resolveNew('om_new');
+    await vi.waitFor(() => expect(ds.replyEffortTarget?.messageId).toBe('om_new'));
+    if (retryKind === 'provider') oldAttempts[0].reject(new Error('response lost after LinkRef expansion'));
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.waitFor(() => expect(oldAttempts).toHaveLength(retryKind === 'provider' ? 2 : 1));
+    oldAttempts.at(-1)!.resolve('om_old');
+    await vi.waitFor(() => expect(oldComplete).toHaveBeenCalled());
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+  });
+
+  it('restores waiting time from the matching prepared ledger entry for a numbered dispatch', async () => {
+    getBot('app_test').config.showReplyTiming = true;
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request', state: 'prepared', dispatchId: 'exact', dispatchAttempt: 1, enqueuedAt: 1000, content: 'q' }];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request', dispatchAttempt: 1, executionStartedAtMs: 4900,
+      codexAppSettlement: { requestId: 'req', generation: 'gen', seq: 1, dispatchId: 'exact', completedAtMs: 139300 } }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sessionReply.mock.calls[0][1]).toContain('等待 3.9 秒');
+    expect(sessionReply.mock.calls[0][1]).toContain('执行耗时 2 分 14.4 秒');
   });
 
   it('expands LinkRefs before markdown card rendering and keeps the worker IPC immutable', async () => {
@@ -6928,8 +7182,9 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(getDaemonReplyCardRenderSnapshot(ds, { turnId: 'turn-observed' }).timing).toBeUndefined();
   });
 
-  it('freezes timing and its display setting across final reply retries', async () => {
+  it('freezes timing and the short session ID across final reply retries', async () => {
     const bot = getBot('app_test'); bot.config.showReplyTiming = true;
+    bot.config.replyFooterSession = true;
     vi.mocked(getBot).mockReturnValue(bot);
     const sessionReply = vi.fn().mockRejectedValueOnce(new Error('transient')).mockResolvedValue('om_reply');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
@@ -6940,8 +7195,11 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     __testOnly_deliverFinalOutput(ds, msg, 'tag', 0);
     await vi.advanceTimersByTimeAsync(0);
     bot.config.showReplyTiming = false;
+    bot.config.replyFooterSession = false;
+    bot.config.replyFooterEnabled = false;
     await vi.advanceTimersByTimeAsync(5000);
     expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(sessionReply.mock.calls[0][1]).toContain(`sid: ${ds.session.sessionId.slice(0, 8)}`);
     expect(sessionReply.mock.calls[0][1]).toContain('5.0');
     expect(sessionReply.mock.calls[0][1]).toContain('2.0');
     expect(sessionReply.mock.calls[1][1]).toBe(sessionReply.mock.calls[0][1]);
@@ -8311,5 +8569,65 @@ describe('purge-and-continue on the daemon side', () => {
     expect(sendWorkerInput(ds, { content: 'continue' }, 'retry-purge', { purgeUndersizedImages: true })).toBe(false);
     expect(ds.session.queuedActivationTail ?? []).toHaveLength(0);
     expect((ds.worker as any).send).not.toHaveBeenCalled();
+  });
+});
+
+describe('streaming card PATCH failure handling in bridge-final-output-retry client mock (#5192)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    updateMessageMock.mockReset();
+    updateMessageMock.mockImplementation(async () => {});
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    setActiveSessionsRegistry(undefined);
+  });
+
+  it('handles a rejected streaming card PATCH without throwing a missing MessageUpdateExpiredError export', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.streamCardId = 'om_stream_patch';
+    ds.currentTurnId = 'om_turn_patch';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any, { ready: true, failureNotified: false });
+    updateMessageMock.mockRejectedValueOnce(new Error('transient patch failure'));
+
+    (ds.worker as any).emit('message', {
+      type: 'screen_update',
+      content: 'running step 1',
+      status: 'working',
+      turnId: 'om_turn_patch',
+    } satisfies Extract<WorkerToDaemon, { type: 'screen_update' }>);
+
+    await vi.waitFor(() => expect(updateMessageMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(ds.streamCardId).toBe('om_stream_patch');
+  });
+
+  it('clears ds.streamCardId cleanly when a streaming card PATCH fails with MessageUpdateExpiredError', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.streamCardId = 'om_stream_expired';
+    ds.currentTurnId = 'om_turn_expired';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any, { ready: true, failureNotified: false });
+    updateMessageMock.mockRejectedValueOnce(new MessageUpdateExpiredError('om_stream_expired'));
+
+    (ds.worker as any).emit('message', {
+      type: 'screen_update',
+      content: 'running step 2',
+      status: 'working',
+      turnId: 'om_turn_expired',
+    } satisfies Extract<WorkerToDaemon, { type: 'screen_update' }>);
+
+    await vi.waitFor(() => expect(updateMessageMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(ds.streamCardId).toBeUndefined();
   });
 });

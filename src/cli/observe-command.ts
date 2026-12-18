@@ -104,22 +104,24 @@ const HELP_TEXT = `botmux observe — 读取 daemon 实时 SessionRow 投影（v
   identity/cli/backend, liveness (alive|not_running|closed|unknown),
   turn (working|idle|starting|analyzing|limited|stalled|interrupted|unknown),
   phase (仅 'unknown'), queued/parkedOrSuspended/closed (boolean|'unknown'),
+  queue: 每会话排队状态 { status: 'known', pendingCount, oldestEnqueuedAt|null } 或 { status: 'unknown', pendingCount: 'unknown', oldestEnqueuedAt: 'unknown' }（按排队条目计数而非原始消息数；不可用时报 unknown，不填 0）。
   inputPending: live worker 尚有未被 CLI 接受的输入（可选 true）；waiting: 当前等待原因与时长。
   executionActivity: 已验证阶段(tool|model_queue|unknown)、来源、运行时长与最后活动；缺少时长时不填 0。
   backgroundTaskCount, pendingRepo, queuedActivationPending, queuedActivationTailCount, lastActivityAt, workingDirectory, rawStatus, context, credits.
   probe.status: ok|unauthorized|unreachable|not_found|daemon_offline|not_hosted_here。
   not_hosted_here：指定的 Bot 不在本机（在别的机器上），本机看不到，不代表离线。
 
-context（上下文占用，仅 --session 单会话查询；Claude Code / Codex / AtomCode / Qoder CLI）：
+context（上下文占用，仅 --session 单会话查询；Claude Code / Codex / AtomCode / Qoder CLI / MiniMax / Kimi / Pi / TraeX）：
   { usedTokens, windowTokens|null, percentUsed?, compactions|null, measuredAt, source }
   usedTokens    最近一次请求的提示大小（不是累计 token）；仅当 CLI 原生只报占用比例
                 （如 Qoder 托管模型）时为 0 并附带 percentUsed。
   windowTokens  CLI 自己报的上下文窗口；Claude 取 statusline 快照（超过 10 分钟即
-                null），Codex 取 rollout、AtomCode 取 .index、Qoder CLI 取 JSONL；从不按模型名猜。
+                null），Codex / TraeX 取 rollout、AtomCode 取 .index、Qoder CLI 取 JSONL、
+                MiniMax 取 SQLite、Kimi 取 config.toml、Pi 取 models.json；从不按模型名猜。
   percentUsed   原生上下文占用百分比（0–100，仅在 CLI 原生提供比例且无 token 计数时出现）。
   compactions   上下文被压缩的次数；无法可靠统计时为 null（不是 0）。
   measuredAt    原生测量时间；没有逐条时间戳时取文件 mtime 上界（epoch ms）。
-  source        claude-transcript | codex-rollout | atomcode-index | qoder-jsonl。
+  source        claude-transcript | codex-rollout | atomcode-index | qoder-jsonl | minimax-sqlite | kimi-wire | pi-jsonl | traex-jsonl。
   credits       累计 provider credit 消耗（如 Qoder 托管订阅模型，仅 > 0 时出现在会话顶层）。
   拿不到（别的 CLI、无 transcript、尚无用量、transcript 过大）时整块缺省——
   不会填 0 或猜测值。列表模式为避免批量扫 transcript 不带 context，要读请用 --session。

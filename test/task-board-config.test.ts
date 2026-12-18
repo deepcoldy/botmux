@@ -112,15 +112,12 @@ describe('default guide consumes the dispatch entry config', () => {
       expect(guide).not.toContain('{{接活bot}}');
       expect(guide).not.toContain('未设置的变量：派活群');
       expect(guide).not.toContain('Unset variables:');
-      expect(guide).toContain(locale === 'zh' ? '私聊需求入口' : 'Private-chat request entry');
+      expect(guide).toContain(locale === 'zh' ? '私聊入口规则' : 'Private-chat entry rules');
       const protocolSteps = [
-        'botmux bots list --chat-id oc_dispatch',
-        '--top-level',
-        '--into <om_…>',
-        'botmux topic show <om_…> --format json',
-        'open_thread_id',
-        '--key thread:<omt_…>',
-        '--link thread=oc_dispatch/<omt_…>',
+        'botmux dispatch --chat-id oc_dispatch --bot-app cli_worker',
+        'botmux send --chat-id oc_dispatch --into',
+        '--key topic:',
+        '--link "thread=oc_dispatch/',
       ];
       for (const step of protocolSteps) expect(guide).toContain(step);
       for (let index = 1; index < protocolSteps.length; index++) {
@@ -130,20 +127,20 @@ describe('default guide consumes the dispatch entry config', () => {
   );
   it('does not add the entry section to stewards without entry config (existing guides stay unchanged)', () => {
     const zh = composeStewardGuide({ enabled: true, taskBoardCard: true }, 'zh', 'ou_owner');
-    expect(zh).not.toContain('私聊需求入口');
+    expect(zh).not.toContain('私聊入口规则');
     expect(zh).not.toContain('oc_dispatch');
     const en = composeStewardGuide({ enabled: true }, 'en', 'ou_owner');
-    expect(en).not.toContain('Private-chat request entry');
+    expect(en).not.toContain('Private-chat entry rules');
   });
   it('gates the entry section on matching vars too and substitutes their values', () => {
     const guide = composeStewardGuide({ enabled: true, vars: { 派活群: 'oc_v', 接活bot: 'cli_v' } }, 'zh');
-    expect(guide).toContain('私聊需求入口');
+    expect(guide).toContain('私聊入口规则');
     expect(guide).toContain('oc_v');
     expect(guide).toContain('cli_v');
   });
   it('does not inject the system entry section when custom guide text owns the rules', () => {
     const guide = composeStewardGuide({ ...entryCfg, guideText: '我的自定义规则 {{派活群}}' }, 'zh', 'ou_owner');
-    expect(guide).not.toContain('私聊需求入口');
+    expect(guide).not.toContain('私聊入口规则');
     expect(guide).toContain('我的自定义规则 oc_dispatch');
   });
 });

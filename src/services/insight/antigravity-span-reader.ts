@@ -139,7 +139,10 @@ function matchingPendingIndex(pending: RawInsightSpan[], type: string): number {
 }
 
 export function parseAntigravityInsight(path: string, opts: InsightReaderOptions = {}): InsightParseResult {
-  const read = readCompleteJsonlObjects(path, opts.maxTranscriptBytes);
+  const read = readCompleteJsonlObjects(path, {
+    maxBytes: opts.maxTranscriptBytes,
+    writableTreeRoot: opts.writableTreeRoot,
+  });
   const spans: RawInsightSpan[] = [];
   const pending: RawInsightSpan[] = [];
   const turnPrompts: InsightParseResult['turnPrompts'] = [];
@@ -153,7 +156,7 @@ export function parseAntigravityInsight(path: string, opts: InsightReaderOptions
     if (entry?.source === 'USER_EXPLICIT' && entry?.type === 'USER_INPUT') {
       currentTurn++;
       turnActivityMs[currentTurn] = ms;
-      const preview = safePromptPreview(extractPrompt(entry.content), opts.promptMax);
+      const preview = safePromptPreview(extractPrompt(entry.content), opts);
       if (preview) turnPrompts[currentTurn] = preview;
       continue;
     }

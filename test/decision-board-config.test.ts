@@ -247,7 +247,7 @@ describe('管家群常驻提示', () => {
     expect(follow()).not.toContain('<botmux_steward');
   });
 
-  it('first owner DM gets the one-line hint in the same turn, while other DMs and zero-injection stay unchanged', async () => {
+  it('first owner DM gets the one-line hint in the same turn; zero-injection keeps it only in that steward DM', async () => {
     await loaded([{ larkAppId: 'app_s', steward: { enabled: true, taskBoardCard: true } }]);
     vi.stubEnv('SESSION_DATA_DIR', join(dir, 'sessions'));
     sessionStore.init('app_s');
@@ -264,11 +264,38 @@ describe('管家群常驻提示', () => {
     ).content;
     expect(opening('oc_owner_dm')).toContain('<botmux_steward chat_id="oc_owner_dm">');
     expect(opening('oc_other_dm')).not.toContain('<botmux_steward');
-    expect(opening('oc_owner_dm', 'none')).not.toContain('<botmux_steward');
+    // 2026-12-14 产品决定：零注入在管家私聊（按 owner 解析出的 steward chat）也保留
+    // 这一行指针，作为绝对零注入的唯一例外；别的私聊仍纯原文。
+    expect(opening('oc_owner_dm', 'none')).toContain('<botmux_steward chat_id="oc_owner_dm">');
+    expect(opening('oc_other_dm', 'none')).not.toContain('<botmux_steward');
     expect(follow('oc_owner_dm')).toContain('<botmux_steward chat_id="oc_owner_dm">');
     expect(follow('oc_owner_dm')).toContain('botmux board guide');
     expect(follow('oc_other_dm')).not.toContain('<botmux_steward');
-    expect(follow('oc_owner_dm', 'none')).not.toContain('<botmux_steward');
+    expect(follow('oc_owner_dm', 'none')).toContain('<botmux_steward chat_id="oc_owner_dm">');
+    expect(follow('oc_other_dm', 'none')).not.toContain('<botmux_steward');
+    sessionStore.init('test-reset');
+  });
+
+  it('Codex App 零注入只把 steward 放进 additionalContext，legacy 回退仍完整', async () => {
+    await loaded([{ larkAppId: 'app_s', cliId: 'codex-app', steward: { enabled: true, taskBoardCard: true } }]);
+    vi.stubEnv('SESSION_DATA_DIR', join(dir, 'sessions-codex-app-zero'));
+    sessionStore.init('app_s');
+    const session = sessionStore.createSession('oc_owner_dm', 'om_first', 'first', 'p2p', 'chat');
+    Object.assign(session, { larkAppId: 'app_s', ownerOpenId: 'ou_owner', creatorOpenId: 'ou_owner' });
+    sessionStore.updateSession(session);
+    const opening = sessionManager.buildNewTopicCliInput(
+      'hello', session.sessionId, 'codex-app', undefined, undefined, undefined, undefined, undefined, undefined, 'zh', undefined,
+      { larkAppId: 'app_s', chatId: 'oc_owner_dm', promptInjection: 'none' },
+    );
+    const followUp = sessionManager.buildFollowUpCliInput('继续', session.sessionId, {
+      cliId: 'codex-app', larkAppId: 'app_s', chatId: 'oc_owner_dm', promptInjection: 'none',
+    });
+    for (const built of [opening, followUp]) {
+      expect(built.content).toContain('<botmux_steward chat_id="oc_owner_dm">');
+      expect(built.codexAppInput?.text).not.toContain('<botmux_steward');
+      expect(built.codexAppInput?.additionalContext?.botmux_role.value).toContain('<botmux_steward chat_id="oc_owner_dm">');
+      expect(Object.keys(built.codexAppInput?.additionalContext ?? {})).toEqual(['botmux_role']);
+    }
     sessionStore.init('test-reset');
   });
 

@@ -20,6 +20,9 @@ import { spawnTsScript } from './helpers/ts-runner.js';
 import { SANDBOX_RELAY_ROUTE_GATE_ENV } from '../src/core/sandbox-send-route.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+// These cases pin sandbox dispatch routing, not the multi-topic default (now
+// off); the inline CLI spawns spread process.env, so opt in at file scope.
+process.env.BOTMUX_MULTI_TOPIC_ENABLED = 'true';
 const roots: string[] = [];
 
 afterEach(() => {
@@ -34,7 +37,8 @@ function runCli(args: string[], env: NodeJS.ProcessEnv): Promise<{
   return new Promise((resolve, reject) => {
     const child = spawnTsScript(join(__dirname, '..', 'src', 'cli.ts'), args, {
       cwd: join(__dirname, '..'),
-      env,
+      // These cases pin sandbox dispatch routing, not the multi-topic default.
+      env: { BOTMUX_MULTI_TOPIC_ENABLED: 'true', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';

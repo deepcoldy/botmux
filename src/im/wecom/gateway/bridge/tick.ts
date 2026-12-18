@@ -11,7 +11,7 @@
  */
 import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { WecomPeerAuthorityChangedError } from './peer.js';
+import { cleanupFallbacks, WecomPeerAuthorityChangedError } from './peer.js';
 import { enqueueWecomFeedbackEvent, dispatchWecomFeedbackOutbox } from '../native-feedback.js';
 import type { TriggerResponse } from '../../../../services/trigger-types.js';
 import { buildWecomTaskCard } from '../presentation.js';
@@ -107,7 +107,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
   bridge.save();
   // The context of the earlier conversation does not carry over: say so on the
   // card the requester is looking at. Once, best effort.
-  if (confirmedAdmissionNotice(task) === 'stream') {
+  if (confirmedAdmissionNotice(task) === 'stream' && bridge.taskAllowed(task)) {
     try {
       await bridge.replyTask(task, WECOM_SESSION_RENEWED, { streamId: task.streamId, finish: false });
     } catch { /* not retried */ }
@@ -129,6 +129,12 @@ async function dispatchTurn(bridge: WecomBridge, task: Task): Promise<TriggerRes
           // renewSession 的目录/通知等待窗里任务可能已被 Dashboard close /
           // 撤销结束：不再对一个已交付/撤销的任务发起新 turn。
           if (task.revoked || task.delivered) return undefined;
+          // A grant can also expire while the old session or its replacement
+          // is being looked up. Check before sending the fresh request.
+          if (!bridge.taskAllowed(task)) {
+            bridge.revoke(task);
+            return undefined;
+          }
           continue;
         }
         return undefined;
@@ -210,6 +216,7 @@ export function tick(this: WecomBridge): Promise<void> {
       this.asksFailureLogged = false;
     }
     if (!this.halted) {
+      await cleanupFallbacks(this);
       await this.reminders.owners();
       await dispatchWecomFeedbackOutbox({
         state: this.state,
@@ -239,6 +246,14 @@ async function relayDelivered(bridge: WecomBridge, task: Task): Promise<void> {
 
 /** A task that may run and is not delivered yet: dispatch its turn, follow it, deliver its answer. */
 async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches): Promise<Exclude<TaskStep, 'proceed'>> {
+  const pendingStop = bridge.pendingTaskStops.get(task.streamId);
+  if (pendingStop?.locallySettled) {
+    // The off-lane /stop speculatively settled this undispatched task, but the
+    // lane has not committed or rejected it yet. Do not deliver the stop copy
+    // (an irreversible message) until the pending entry is removed: commit lets
+    // delivery proceed, rollback unsets the settlement and the task dispatches.
+    return 'nextTask';
+  }
   if (task.result === undefined && (!task.sessionId || !task.triggerId)) {
     if (await dispatchTask(bridge, task) === 'nextTask') {
       return 'nextTask';
@@ -266,6 +281,13 @@ async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches)
     bridge.revoke(task);
     return 'nextTask';
   }
+  if (bridge.isTaskStopPending(task)) {
+    // A speculative off-lane /stop is still awaiting the lane decision. Publishing
+    // the terminal answer is an irreversible message, so defer until the pending
+    // entry is removed: commit lets the authoritative stop path (and this task's
+    // next tick) finish, rollback leaves the real result for delivery.
+    return 'nextTask';
+  }
   return deliverAnswer(bridge, task);
 }
 
@@ -276,7 +298,7 @@ async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches)
  * not repeated.
  */
 async function sendRelayAck(bridge: WecomBridge, task: Task): Promise<void> {
-  if (task.stopRequested || task.revoked || !bridge.taskAllowed(task)) {
+  if (bridge.isTaskStopEffective(task) || task.revoked || !bridge.taskAllowed(task)) {
     return;
   }
   await recordThenSend(bridge, {
@@ -318,7 +340,9 @@ function joinRouteSession(bridge: WecomBridge, task: Task): 'ready' | 'wait' {
     // 前序任务已 quota-fallback 转交 peer 且仍在执行：route 还指向被中断的旧
     // 本地 SID，此时派发会在本地会话上与 peer 并行。排队等它终结（同一 tick
     // 仍会轮询 peer，不会死锁），而不是加入旧本地 turn。
-    if (other.peer) {
+    // A peer's request must return its own answer. Steering a later human
+    // input into it can swallow the return or forward that person's text.
+    if (other.peer || (other.relay && other.result === undefined)) {
       return 'wait';
     }
     if (!other.sessionId) {
@@ -386,7 +410,7 @@ async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<Ta
   // reached core. The idempotent replay (same turnIdempotencyKey) recovers the
   // authoritative trigger id, after which followTurn interrupts it — this is the
   // master "lost response then stop" K3 invariant (wecom-bridge durable tests).
-  if (task.stopRequested && !task.dispatchAttempted) {
+  if (bridge.isTaskStopEffective(task) && !task.dispatchAttempted) {
     bridge.settleLocalTerminal(task, '任务已停止。', 'interrupted');
     bridge.save();
     return 'nextTask';
@@ -458,7 +482,10 @@ async function sendRunningCard(bridge: WecomBridge, task: Task): Promise<void> {
  * settled one is recorded and the task goes on to delivery.
  */
 async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches): Promise<Exclude<TaskStep, 'endTick'>> {
-  if (task.stopRequested) {
+  // Only a lane-confirmed/authoritative stop may issue the irreversible
+  // core.interrupt. A speculative pending stop waits for the lane /stop to
+  // commit (stopCommand interrupts then); a denied one is rolled back.
+  if (bridge.isTaskStopAuthoritative(task)) {
     await interruptTurn(bridge, task);
   }
   const response = await pollResult(bridge, task);
@@ -471,7 +498,7 @@ async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches):
     return 'nextTask';
   }
   // A stop may arrive during result polling, after the pre-poll check.
-  if (task.stopRequested) {
+  if (bridge.isTaskStopAuthoritative(task)) {
     await interruptTurn(bridge, task);
   }
   if (!response.ok || !response.state) {
@@ -487,7 +514,10 @@ async function followTurn(bridge: WecomBridge, task: Task, asks: AskDispatches):
   // 落盘，收尾（关掉受理时打开的流式卡片、贴 DONE）交给 deliverAnswer。
   // 没有完成（被停止、失败）的不折叠：发这条消息的人要看到它的终态，哪怕
   // 宿主轮是别人发起的。
+  // A folded input can already have posted its own explicit final. Keep that
+  // answer (including any hand-over) without posting the merged text again.
   if (response.state === 'completed' && response.absorbedIntoTurnId
+    && !(task.modelSends?.final === 'delivered' && task.modelSends.finalText)
     && response.absorbedIntoTurnId !== task.triggerId) {
     task.absorbedIntoTurnId = response.absorbedIntoTurnId;
     // 保留宿主合并答复：正常由宿主轮投递；宿主随后被撤销/失权/消失时，

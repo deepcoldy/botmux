@@ -25,6 +25,7 @@ import {
 } from '../utils/daemon-discovery.js';
 import {
   OBSERVE_SCHEMA_VERSION,
+  UNKNOWN_OBSERVE_QUEUE_STATE,
   isRecentlyActiveObserveSession,
   normalizeSessionRow,
   type ObserveDaemonEnvelope,
@@ -419,6 +420,7 @@ function synthesizeMissingSession(
     turn: 'unknown',
     phase: 'unknown',
     queued: 'unknown',
+    queue: UNKNOWN_OBSERVE_QUEUE_STATE,
     parkedOrSuspended: 'unknown',
     closed: 'unknown',
   };

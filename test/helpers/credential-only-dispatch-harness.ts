@@ -281,6 +281,9 @@ process.exit(r.status ?? 1);
     BOTMUX_CHAT_ID: 'oc_src',
     BOTMUX_ROOT_MESSAGE_ID: 'om_root',
     BOTMUX_DISPATCH_ACCEPT_TIMEOUT_MS: '0',
+    // Harness pins dispatch routing for every skill shape, not the multi-topic
+    // default (now off); applies to both the pane CLI and the host relay child.
+    BOTMUX_MULTI_TOPIC_ENABLED: 'true',
     FAKE_LARK_PORT: String(larkPort),
   };
   const stopWatcher = startOutboxWatcher(relay.outbox, { ...baseEnv }, sessionId, {

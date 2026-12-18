@@ -26,6 +26,7 @@ export interface ClusterObservabilityApiDeps {
   jsonRes(res: ServerResponse, status: number, body: unknown): void;
   now?: () => number;
   timeoutMs?: number;
+  sessionCapacityLimit?: number;
   onWarn?(message: string): void;
 }
 
@@ -285,6 +286,7 @@ export async function handleClusterObservabilityApi(
       localFallback: deps.localFallback,
       ...(larkAppId ? { larkAppId } : {}),
       ...(deps.now ? { now: deps.now } : {}),
+      ...(deps.sessionCapacityLimit !== undefined ? { sessionCapacityLimit: deps.sessionCapacityLimit } : {}),
       signal: disconnect.signal,
       timeoutMs,
       onWarn: deps.onWarn,
@@ -293,7 +295,8 @@ export async function handleClusterObservabilityApi(
     if (disconnect.signal.aborted || res.destroyed || res.writableEnded) return true;
 
     const failedSections = overview.degradedSections.filter(d => d.reason !== 'truncated');
-    if (deps.coordinationMode === 'primary' && failedSections.length >= 3) {
+    const coreFailedSections = failedSections.filter(d => d.section !== 'queues');
+    if (deps.coordinationMode === 'primary' && coreFailedSections.length >= 3) {
       if (format === 'prometheus') {
         res.writeHead(503, {
           'Content-Type': 'text/plain; charset=utf-8',
@@ -341,6 +344,7 @@ export async function handleClusterObservabilityApi(
           byApp: overview.schedules.byApp,
           truncated: overview.schedules.truncated,
         },
+        ...(overview.queues ? { queues: overview.queues } : {}),
         degradedSections: overview.degradedSections,
       });
       return true;

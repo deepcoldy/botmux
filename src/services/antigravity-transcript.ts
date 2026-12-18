@@ -2975,6 +2975,7 @@ function reorderScheduledCreationsAfterOwners(events: CodexBridgeEvent[]): void 
 export function reconcileAntigravityDaemonHistory(
   path: string,
   knownScheduledTaskIds?: ReadonlySet<string>,
+  opts: { endOffset?: number } = {},
 ): { events: CodexBridgeEvent[]; state: AntigravityTranscriptState } {
   const before = statSync(path);
   const events: CodexBridgeEvent[] = [];
@@ -2983,7 +2984,9 @@ export function reconcileAntigravityDaemonHistory(
   let scanError: unknown;
   const scanned = scanJsonlFromOffset(path, 0, {
     onLine: (line, lineStart) => {
-      if (!line) return;
+      // `endOffset` is a line boundary (a drain frontier): stopping there
+      // leaves every later record to the caller's live drain, exactly once.
+      if (!line || (opts.endOffset !== undefined && lineStart >= opts.endOffset)) return;
       let obj: any;
       try { obj = JSON.parse(line); } catch { return; }
       state = foldRecord(
@@ -3586,8 +3589,28 @@ export interface AntigravityCompletedTurnCandidate {
   skipPriorMatches?: number;
 }
 
+/** Raw submitted-text identity: CRLF normalization only, exactly matching the
+ *  pre-2026-12-14 persisted reconcile hash. This is the ONLY text-only key that
+ *  may positively attribute a USER_INPUT without independent turn evidence. */
+export function normalizeAntigravitySubmittedText(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
 export function hashAntigravitySubmittedText(text: string): string {
-  return createHash('sha256').update(text.replace(/\r\n?/g, '\n')).digest('hex');
+  return createHash('sha256').update(normalizeAntigravitySubmittedText(text)).digest('hex');
+}
+
+/** agy can omit private-use citation markers (observed with U+E201) from
+ *  USER_INPUT even though history retains them. Co stripping is therefore kept
+ *  as a SEPARATE weak comparison, never as the submitted text's identity. */
+const ANTIGRAVITY_PRIVATE_USE_CHARS_RE = /\p{Co}/gu;
+
+function normalizeAntigravitySubmittedTextWeak(text: string): string {
+  return normalizeAntigravitySubmittedText(text).replace(ANTIGRAVITY_PRIVATE_USE_CHARS_RE, '');
+}
+
+export function hashAntigravitySubmittedTextWeak(text: string): string {
+  return createHash('sha256').update(normalizeAntigravitySubmittedTextWeak(text)).digest('hex');
 }
 
 /** 将采样文件坐标系下的字节下界换算到当前读取的 transcriptPath；
@@ -3616,16 +3639,22 @@ export interface AntigravityUserInputMatch {
   offset: number;
   /** agy's step_index, shared by the compact and full transcripts of a conversation. */
   stepIndex?: number;
+  /** Raw identity of this record, independent of the candidate being scanned. */
+  rawSha256: string;
+  /** Independent BotMux envelope identity, when present. */
+  messageLocationId?: string;
+  /** Raw always wins when both identities match the same candidate. */
+  kind: 'raw' | 'weak';
 }
 
-/** Incremental scan for USER_INPUT records whose unwrapped payload hashes to
- *  `textSha256`, from `fromOffset` to the last complete line. Returns the
- *  matches and the next resume offset (never past a partial trailing line),
- *  or null when the file cannot be read. */
+/** Incremental scan for USER_INPUT records matching a raw identity and,
+ *  optionally, its separate Co-stripped weak identity. Raw matches are always
+ *  classified first. Only complete lines are consumed. */
 export function scanAntigravityUserInputMatches(
   transcriptPath: string,
   textSha256: string,
   fromOffset: number,
+  weakTextSha256?: string,
 ): { matches: AntigravityUserInputMatch[]; nextOffset: number } | null {
   if (!transcriptPath || !existsSync(transcriptPath)) return null;
   const matches: AntigravityUserInputMatch[] = [];
@@ -3642,8 +3671,19 @@ export function scanAntigravityUserInputMatches(
       }
       if (!isExplicitUserInput(rec)) return;
       const unwrapped = unwrapAntigravityUserInput(typeof rec.content === 'string' ? rec.content : '');
-      if (hashAntigravitySubmittedText(unwrapped) !== textSha256) return;
-      matches.push({ offset: lineStart, ...(Number.isInteger(rec.step_index) ? { stepIndex: rec.step_index } : {}) });
+      const rawSha256 = hashAntigravitySubmittedText(unwrapped);
+      const raw = rawSha256 === textSha256;
+      const weak = weakTextSha256 !== undefined
+        && hashAntigravitySubmittedTextWeak(unwrapped) === weakTextSha256;
+      if (!raw && !weak) return;
+      const messageLocationId = extractBotmuxMessageLocationId(unwrapped);
+      matches.push({
+        offset: lineStart,
+        ...(Number.isInteger(rec.step_index) ? { stepIndex: rec.step_index } : {}),
+        rawSha256,
+        ...(messageLocationId ? { messageLocationId } : {}),
+        kind: raw ? 'raw' : 'weak',
+      });
     },
   });
   if (!cursor || failed) return null;
@@ -3693,7 +3733,7 @@ const COMPLETED_TURN_MAX_TAIL_BYTES = 4 * 1024 * 1024;
 
 /** 从 BotMux 注入的 envelope 头部提取 `<message_location message_id="..."/>`。
  *  仅扫描 `<user_message>` 之前的系统头，防止正文引用伪造回执归属。 */
-function extractBotmuxMessageLocationId(unwrappedUserInput: string): string | undefined {
+export function extractBotmuxMessageLocationId(unwrappedUserInput: string): string | undefined {
   const userMsgIdx = unwrappedUserInput.indexOf('<user_message>');
   const header = userMsgIdx >= 0 ? unwrappedUserInput.slice(0, userMsgIdx) : unwrappedUserInput;
   const match = header.match(/(?:^|\n)<message_location\b[^>]*\bmessage_id="([^"]+)"[^>]*\/>(?:\n|$)/);
@@ -4095,6 +4135,7 @@ function readPairedCurrentUserInput(
   writtenInput: string,
   boundary: AntigravityTranscriptWriteBoundary | undefined,
   testHooks?: TranscriptProofTestHooks,
+  requireUnique = false,
 ): PairedCurrentUserInputProof | undefined {
   if (!transcriptPath || !writtenInput || !boundary
     || !Number.isSafeInteger(boundary.minByteOffset) || boundary.minByteOffset < 0) {
@@ -4120,7 +4161,7 @@ function readPairedCurrentUserInput(
         && windowStart >= boundary.minByteOffset) {
         return false;
       }
-      if (skipPriorMatches > 0 && windowStart > 0) return false;
+      if ((requireUnique || skipPriorMatches > 0) && windowStart > 0) return false;
       return findLastUserInputIndex(records) >= 0
         && !(windowStart > 0 && records.some(r => isTaskResultRecord(r.rec)));
     },
@@ -4140,7 +4181,7 @@ function readPairedCurrentUserInput(
     || pair.compact.records[matched.compactIdx]!.lineStart < compactMinOffset) {
     return undefined;
   }
-  if (skipPriorMatches > 0) {
+  if (requireUnique || skipPriorMatches > 0) {
     if ((pair.full.windowStart > 0 && pair.full.windowStart >= fullMinOffset)
       || (pair.compact.windowStart > 0 && pair.compact.windowStart >= compactMinOffset)) {
       return undefined;
@@ -4150,6 +4191,7 @@ function readPairedCurrentUserInput(
     const fullMatches = countMatchingUserInputsFromOffset(pair.full, expected, fullMinOffset, false, undefined);
     const compactMatches = countMatchingUserInputsFromOffset(pair.compact, expected, compactMinOffset, true, fullByStep);
     if (fullMatches <= skipPriorMatches || compactMatches <= skipPriorMatches) return undefined;
+    if (requireUnique && (fullMatches !== skipPriorMatches + 1 || compactMatches !== fullMatches)) return undefined;
   }
   return { full: pair.full, compact: pair.compact, matched };
 }
@@ -4279,6 +4321,28 @@ function countMatchingUserInputsFromOffset(
   return count;
 }
 
+/** Only recover an agreed, tool-free final from the native pair after this write. */
+export function recoverAntigravityFinal(
+  path: string, input: string, boundary: AntigravityTranscriptWriteBoundary,
+): string | undefined {
+  if (![COMPACT_TRANSCRIPT_NAME, FULL_TRANSCRIPT_NAME].includes(basename(path))) return;
+  const pair = readPairedCurrentUserInput(path, input, boundary, undefined, true);
+  if (!pair || hasPendingTasksInSnapshot(pair.full) || hasPendingTasksInSnapshot(pair.compact)) return;
+  const tail = (snap: ParsedTranscriptSnapshot, index: number) => {
+    for (let i = snap.records.length - 1; i > index; i--) {
+      const rec = snap.records[i]!.rec;
+      if (rec.type === 'CHECKPOINT') continue;
+      if (rec.type !== 'PLANNER_RESPONSE' || rec.source !== 'MODEL' || rec.status !== 'DONE'
+        || (rec.tool_calls != null && (!Array.isArray(rec.tool_calls) || rec.tool_calls.length))
+        || typeof rec.content !== 'string' || !rec.content.trim() || rec.content.length > 16384) return;
+      return { step: recordStepId(rec), text: rec.content };
+    }
+  };
+  const full = tail(pair.full, pair.matched.fullIdx);
+  const compact = tail(pair.compact, pair.matched.compactIdx);
+  return full?.step && full.step === compact?.step && full.text === compact.text ? full.text : undefined;
+}
+
 /**
  * Paired answered-turn proof on the same stat-bounded snapshot pair.
  * Used in default `replyDelivery: 'send'` mode to detect when `agy` internally
@@ -4397,6 +4461,44 @@ function mapMinByteOffsetInSnapshots(
   return null;
 }
 
+interface AntigravityTurnHashCandidate {
+  turnId: string;
+  minByteOffset?: number;
+  skipPriorMatches: number;
+  messageLocationId?: string;
+}
+
+type AntigravityTurnHashIndex = Map<string, AntigravityTurnHashCandidate[]>;
+
+function addAntigravityTurnHashCandidate(
+  index: AntigravityTurnHashIndex,
+  hash: string,
+  entry: AntigravityTurnHashCandidate,
+): void {
+  const list = index.get(hash);
+  if (list) {
+    if (!list.some(item => item.turnId === entry.turnId)) list.push(entry);
+  } else {
+    index.set(hash, [entry]);
+  }
+}
+
+/** Raw identity always owns the record first. Weak lookup is eligible only for
+ *  one distinct candidate; a stripped collision is explicit and must never be
+ *  converted into an owned/completed turn. */
+function lookupAntigravityTurnHashCandidates(
+  rawIndex: AntigravityTurnHashIndex,
+  weakIndex: AntigravityTurnHashIndex,
+  unwrapped: string,
+): { kind: 'raw' | 'weak'; entries: AntigravityTurnHashCandidate[] } | { kind: 'weak-ambiguous' } | null {
+  const raw = rawIndex.get(hashAntigravitySubmittedText(unwrapped));
+  if (raw?.length) return { kind: 'raw', entries: raw };
+  const weak = weakIndex.get(hashAntigravitySubmittedTextWeak(unwrapped));
+  if (weak?.length === 1) return { kind: 'weak', entries: weak };
+  if (weak?.length) return { kind: 'weak-ambiguous' };
+  return null;
+}
+
 function evaluateCompletedTurnsInSnapshot(
   snap: ParsedTranscriptSnapshot,
   sibling: ParsedTranscriptSnapshot,
@@ -4404,11 +4506,8 @@ function evaluateCompletedTurnsInSnapshot(
   isCompact: boolean,
 ): { busy: boolean; completed: Set<string>; offsetUnmappable: boolean } {
   const candidateIds = new Set<string>();
-  const hashToCandidates = new Map<string, Array<{
-    turnId: string;
-    minByteOffset?: number;
-    skipPriorMatches: number;
-  }>>();
+  const hashToCandidates: AntigravityTurnHashIndex = new Map();
+  const weakHashToCandidates: AntigravityTurnHashIndex = new Map();
   let offsetUnmappable = false;
 
   for (const candidate of candidates) {
@@ -4416,23 +4515,29 @@ function evaluateCompletedTurnsInSnapshot(
     candidateIds.add(candidate.turnId);
     const textSha256 = candidate.submittedTextSha256
       ?? (candidate.submittedText ? hashAntigravitySubmittedText(candidate.submittedText) : undefined);
-    if (textSha256) {
-      const effectiveMinOffset = mapMinByteOffsetInSnapshots(candidate, snap, sibling);
-      if (effectiveMinOffset === null) {
-        offsetUnmappable = true;
-        continue;
-      }
-      const entry = {
-        turnId: candidate.turnId,
-        minByteOffset: effectiveMinOffset,
-        skipPriorMatches: Math.max(0, candidate.skipPriorMatches ?? 0),
-      };
-      const list = hashToCandidates.get(textSha256);
-      if (list) {
-        if (!list.some(item => item.turnId === candidate.turnId)) list.push(entry);
-      } else {
-        hashToCandidates.set(textSha256, [entry]);
-      }
+    if (!textSha256) continue;
+    const effectiveMinOffset = mapMinByteOffsetInSnapshots(candidate, snap, sibling);
+    if (effectiveMinOffset === null) {
+      offsetUnmappable = true;
+      continue;
+    }
+    const messageLocationId = candidate.submittedText
+      ? extractBotmuxMessageLocationId(candidate.submittedText) : undefined;
+    const entry = {
+      turnId: candidate.turnId,
+      minByteOffset: effectiveMinOffset,
+      skipPriorMatches: Math.max(0, candidate.skipPriorMatches ?? 0),
+      ...(messageLocationId ? { messageLocationId } : {}),
+    };
+    addAntigravityTurnHashCandidate(hashToCandidates, textSha256, entry);
+    // A persisted raw hash cannot recover the original text needed for a weak
+    // key. Only an in-memory full-text candidate can opt into weak matching.
+    if (candidate.submittedText) {
+      addAntigravityTurnHashCandidate(
+        weakHashToCandidates,
+        hashAntigravitySubmittedTextWeak(candidate.submittedText),
+        entry,
+      );
     }
   }
 
@@ -4457,21 +4562,22 @@ function evaluateCompletedTurnsInSnapshot(
       if (locId && candidateIds.has(locId)) {
         matched.push(locId);
       }
-      if (hashToCandidates.size > 0) {
-        const byHash = hashToCandidates.get(hashAntigravitySubmittedText(unwrapped));
-        if (byHash) {
-          let claimedThisOccurrence = false;
-          for (const entry of byHash) {
-            if (locId && locId !== entry.turnId) continue;
-            if (entry.minByteOffset !== undefined && lineStart < entry.minByteOffset) continue;
-            const seen = (plainTextSeenCounts.get(entry.turnId) ?? 0) + 1;
-            plainTextSeenCounts.set(entry.turnId, seen);
-            if (claimedThisOccurrence || plainTextClaimed.has(entry.turnId)) continue;
-            if (seen <= entry.skipPriorMatches) continue;
-            plainTextClaimed.add(entry.turnId);
-            claimedThisOccurrence = true;
-            if (!matched.includes(entry.turnId)) matched.push(entry.turnId);
-          }
+      const hashMatch = lookupAntigravityTurnHashCandidates(hashToCandidates, weakHashToCandidates, unwrapped);
+      if (hashMatch?.kind === 'raw' || hashMatch?.kind === 'weak') {
+        let claimedThisOccurrence = false;
+        for (const entry of hashMatch.entries) {
+          if (locId && locId !== entry.turnId) continue;
+          // A candidate carrying BotMux's exact envelope id never falls back
+          // to an id-less/different-id record merely because Co text matches.
+          if (entry.messageLocationId && locId !== entry.messageLocationId) continue;
+          if (entry.minByteOffset !== undefined && lineStart < entry.minByteOffset) continue;
+          const seen = (plainTextSeenCounts.get(entry.turnId) ?? 0) + 1;
+          plainTextSeenCounts.set(entry.turnId, seen);
+          if (claimedThisOccurrence || plainTextClaimed.has(entry.turnId)) continue;
+          if (seen <= entry.skipPriorMatches) continue;
+          plainTextClaimed.add(entry.turnId);
+          claimedThisOccurrence = true;
+          if (!matched.includes(entry.turnId)) matched.push(entry.turnId);
         }
       }
       for (const turnId of matched) {
@@ -4548,7 +4654,8 @@ export function findCompletedAntigravityTurnIdsPaired(
     : transcriptPath;
 
   const candidateIds = new Set<string>();
-  const candidateHashes = new Set<string>();
+  const candidateHashes: AntigravityTurnHashIndex = new Map();
+  const candidateWeakHashes: AntigravityTurnHashIndex = new Map();
   const earliestOffsetByPath = new Map<string, number>();
   let needsCrossSiblingWholeFile = false;
 
@@ -4562,7 +4669,20 @@ export function findCompletedAntigravityTurnIdsPaired(
     candidateIds.add(c.turnId);
     const hash = c.submittedTextSha256
       ?? (c.submittedText ? hashAntigravitySubmittedText(c.submittedText) : undefined);
-    if (hash) candidateHashes.add(hash);
+    const messageLocationId = c.submittedText ? extractBotmuxMessageLocationId(c.submittedText) : undefined;
+    const hashEntry = {
+      turnId: c.turnId,
+      skipPriorMatches: Math.max(0, c.skipPriorMatches ?? 0),
+      ...(messageLocationId ? { messageLocationId } : {}),
+    };
+    if (hash) addAntigravityTurnHashCandidate(candidateHashes, hash, hashEntry);
+    if (c.submittedText) {
+      addAntigravityTurnHashCandidate(
+        candidateWeakHashes,
+        hashAntigravitySubmittedTextWeak(c.submittedText),
+        hashEntry,
+      );
+    }
     if (c.minByteOffset !== undefined) {
       if (c.minByteOffset === 0) {
         if (!c.sampledTranscriptPath || c.sampledTranscriptPath === compactPath || c.sampledTranscriptPath === fullPath) {
@@ -4603,9 +4723,11 @@ export function findCompletedAntigravityTurnIdsPaired(
               const content = typeof r.rec.content === 'string' ? r.rec.content : '';
               const unwrapped = unwrapAntigravityUserInput(content).replace(/\r\n?/g, '\n');
               const locId = extractBotmuxMessageLocationId(unwrapped);
+              const hashMatch = lookupAntigravityTurnHashCandidates(candidateHashes, candidateWeakHashes, unwrapped);
               if (
                 (locId && candidateIds.has(locId))
-                || (candidateHashes.size > 0 && (hasTruncatedContent(r.rec) || candidateHashes.has(hashAntigravitySubmittedText(unwrapped))))
+                || hasTruncatedContent(r.rec)
+                || hashMatch !== null
               ) {
                 return false;
               }
@@ -4625,9 +4747,11 @@ export function findCompletedAntigravityTurnIdsPaired(
             const unwrapped = unwrapAntigravityUserInput(r.rec.content).replace(/\r\n?/g, '\n');
             const locId = extractBotmuxMessageLocationId(unwrapped);
             if (locId && candidateIds.has(locId)) seenIds.add(locId);
-            if (candidateHashes.size > 0) {
-              const h = hashAntigravitySubmittedText(unwrapped);
-              if (candidateHashes.has(h)) seenHashes.add(h);
+            const hashMatch = lookupAntigravityTurnHashCandidates(candidateHashes, candidateWeakHashes, unwrapped);
+            if (hashMatch) {
+              seenHashes.add(hashMatch.kind === 'raw'
+                ? hashAntigravitySubmittedText(unwrapped)
+                : hashAntigravitySubmittedTextWeak(unwrapped));
             }
           }
           if (seenIds.size + seenHashes.size < candidateIds.size) return false;

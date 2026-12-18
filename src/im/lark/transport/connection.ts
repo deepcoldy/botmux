@@ -3,7 +3,7 @@ import { describeLarkWsProxy, describeWsRuntime, larkWsAgentFor, resolveLarkWsPr
 import { logger } from '../../../utils/logger.js';
 import { type Brand, sdkDomain } from '../lark-runtime-hosts.js';
 import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
-import { larkCredentialParams, type LarkClientAssertionConfig } from '../client-assertion.js';
+import { clearClientAssertionCache, larkCredentialParams, type LarkClientAssertionConfig } from '../client-assertion.js';
 import { registerLarkConnectionHealth, type LarkConnectionHealth } from './connection-health.js';
 import { createResilientWsClient } from './resilient-ws-client.js';
 
@@ -75,7 +75,11 @@ export function startLarkConnection(
     };
     active = createResilientWsClient({
       appId: larkAppId,
-      ...larkCredentialParams({ larkAppSecret, clientAssertion: lifecycle.clientAssertion }),
+      ...larkCredentialParams({
+        appId: larkAppId,
+        larkAppSecret,
+        clientAssertion: lifecycle.clientAssertion,
+      }),
       domain: activeDomain,
       agent: larkWsAgentFor(wsProxy),
       loggerLevel: process.env.DEBUG ? Lark.LoggerLevel.info : Lark.LoggerLevel.warn,
@@ -93,6 +97,7 @@ export function startLarkConnection(
       },
       onError: () => {
         if (!isCurrent()) return;
+        if (lifecycle.clientAssertion) clearClientAssertionCache(larkAppId);
         changeState('failed');
         logger.error(`[ws] ${larkAppId} terminal connection failure (${diagnostics})`);
       },
@@ -138,6 +143,7 @@ export function startLarkConnection(
     const throttled = rebuilds >= maxRebuilds;
     if (throttled && now - generationStarted < Math.max(reconnectLimit, inboundLimit)) return;
     logger.warn(`[ws] ${larkAppId} ${reason}; rebuilding WSClient ${++rebuilds}${throttled ? ' (throttled)' : `/${maxRebuilds}`} (${diagnostics})`);
+    if (lifecycle.clientAssertion) clearClientAssertionCache(larkAppId);
     generation++;
     active.close({ force: true });
     if (health.state === 'connected') {
@@ -159,6 +165,7 @@ export function startLarkConnection(
       const normalized = normalizeOpenApiBaseUrl(nextDomain);
       if (normalized === activeDomain) return false;
       generation++;
+      if (lifecycle.clientAssertion) clearClientAssertionCache(larkAppId);
       activeDomain = normalized;
       // Proxy selection is domain-sensitive: recompute NO_PROXY / HTTPS_PROXY
       // from the same origin used by both the SDK handshake and WSClient.

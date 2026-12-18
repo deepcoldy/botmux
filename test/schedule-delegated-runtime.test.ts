@@ -200,6 +200,44 @@ describe('delegated schedule runtime authorization', () => {
     })).resolves.toBeUndefined();
   });
 
+  it.each(['top-level', 'new-topic', 'task'] as const)('lets personal %s tasks stop themselves without querying a virtual group', async position => {
+    const turnId = 'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000001';
+    const targetChatId = position === 'new-topic'
+      ? 'schedule-private:a1b2c3d4:00000000-0000-4000-8000-000000000001'
+      : 'schedule-private:a1b2c3d4';
+    const record: ScheduleAuthorityRecord = { ...authority, kind: 'direct', task: { ...task,
+      chatId: 'schedule-private', executionPosition: position, resultDelivery: { users: ['ou_recipient'], chats: [] } } };
+    const members = vi.fn(async () => []);
+    const input = { ...deps(), selfManageEnabled: false, targetChatId, scheduledTurnId: turnId,
+      listChatMemberOpenIds: members };
+    await expect(authorizeScheduleSelfManage(record, input)).resolves.toBeUndefined();
+    expect(members).not.toHaveBeenCalled();
+    for (const invalidChat of ['schedule-private', 'schedule-private:other',
+      'schedule-private:a1b2c3d4:00000000-0000-4000-8000-000000000002']) {
+      await expect(authorizeScheduleSelfManage(record, { ...input, targetChatId: invalidChat }))
+        .rejects.toThrow('binding');
+    }
+    await expect(authorizeScheduleSelfManage(record, { ...input, scheduledTurnId: undefined }))
+      .rejects.toThrow('binding');
+    await expect(authorizeScheduleSelfManage(record, { ...input, adminOpenIds: [] }))
+      .rejects.toThrow('allowed bot operator');
+    await expect(authorizeScheduleSelfManage(record, { ...input, resolveTargetOpenId: async () => 'ou_other' }))
+      .rejects.toThrow('identity');
+    await expect(authorizeScheduleSelfManage({ ...record, state: 'paused' }, input))
+      .rejects.toThrow('state');
+  });
+
+  it('rechecks administrator permission after a personal controller lookup', async () => {
+    const turnId = 'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000001';
+    let admins = ['ou_user_target'];
+    await expect(authorizeScheduleSelfManage({ ...authority, kind: 'direct', task: { ...task,
+      chatId: 'schedule-private', executionPosition: 'task', resultDelivery: { users: ['ou_recipient'], chats: [] } } }, {
+      ...deps(), selfManageEnabled: false, targetChatId: 'schedule-private:a1b2c3d4', scheduledTurnId: turnId,
+      currentAdminOpenIds: () => admins,
+      resolveTargetOpenId: async () => { admins = []; return 'ou_user_target'; },
+    })).rejects.toThrow('allowed bot operator');
+  });
+
   it('lets a host-terminal task without any controller stop itself', async () => {
     const hostTask = {
       ...authority,

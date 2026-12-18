@@ -9,7 +9,11 @@ import {
   broadcastFoldBackgroundUpdatesToWorkers,
   registerFoldBackgroundUpdatesChangeHandler,
 } from '../src/services/fold-background-updates-change.js';
-import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
+import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
+import { nextStepIo } from '../src/core/next-step-io.js';
+import { turnRecapIo } from '../src/core/turn-recap-io.js';
+import { noteRecapCard, noteRecapTurnStarted } from '../src/core/turn-recap-state.js';
+import { AwaySummaryFocus, awaySummaryFocusRefusal, FOCUS_OUT } from '../src/services/away-summary-focus.js';
 import {
   broadcastStreamingCardAutoTitleChange,
   registerStreamingCardAutoTitleChangeHandler,
@@ -19,6 +23,7 @@ const previousBotsConfig = process.env.BOTS_CONFIG;
 const tempDirs: string[] = [];
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
   else process.env.BOTS_CONFIG = previousBotsConfig;
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -271,6 +276,47 @@ describe('independent native CoT preference', () => {
   });
 });
 
+describe('cotShowThinking card preference', () => {
+  const fixture = () => createBotsFixture('cot-show-thinking-store-', [
+    { larkAppId: 'cli_think_one', larkAppSecret: 'fixture', cliId: 'claude-code' },
+    { larkAppId: 'cli_think_two', larkAppSecret: 'fixture', cliId: 'codex', cotShowThinking: false },
+  ]);
+
+  it('defaults to on, persists only explicit false, updates live config, and stays per bot', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(true);
+    expect(getBotCardPrefs('cli_think_two').cotShowThinking).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_think_one', { cotShowThinking: false })).ok).toBe(true);
+    expect(getBot('cli_think_one').config.cotShowThinking).toBe(false);
+    expect(f.read()[0].cotShowThinking).toBe(false);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(false);
+
+    // Restoring default (true) strips the key sparsely from bots.json.
+    expect((await updateBotCardPrefs('cli_think_one', { cotShowThinking: true })).ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('cotShowThinking');
+    expect(getBot('cli_think_one').config.cotShowThinking).toBeUndefined();
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(true);
+    // Sibling bot stays unaffected.
+    expect(getBotCardPrefs('cli_think_two').cotShowThinking).toBe(false);
+  });
+
+  it('supports /config round-trip via findConfigField("cotShowThinking")', async () => {
+    const f = fixture();
+    const field = findConfigField('cotShowThinking')!;
+    expect(field).toBeDefined();
+    expect((await applyConfigField('cli_think_one', field, false)).ok).toBe(true);
+    expect(f.read()[0].cotShowThinking).toBe(false);
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(false);
+
+    expect((await applyConfigField('cli_think_one', field, true)).ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('cotShowThinking');
+    expect(getBot('cli_think_one').config.cotShowThinking).toBeUndefined();
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(true);
+  });
+});
+
 describe('showUsageQuota card preference', () => {
   const fixture = () => createBotsFixture('show-usage-quota-store-', [
     { larkAppId: 'cli_quota_on', larkAppSecret: 'fixture', cliId: 'antigravity' },
@@ -317,6 +363,239 @@ describe('showUsageQuota card preference', () => {
     expect((await applyConfigField('cli_quota_on', field, undefined)).ok).toBe(true);
     expect(getBotCardPrefs('cli_quota_on').showUsageQuota).toBe(true);
     expect(f.read()[0]).not.toHaveProperty('showUsageQuota');
+  });
+});
+
+describe('replyCardNextStep / replyCardRecap default-ON switches', () => {
+  const fixture = () => createBotsFixture('reply-card-default-on-', [
+    { larkAppId: 'cli_next_default', larkAppSecret: 'fixture', cliId: 'claude-code' },
+    { larkAppId: 'cli_next_off', larkAppSecret: 'fixture', cliId: 'claude-code', replyCardNextStep: false },
+    { larkAppId: 'cli_recap_default', larkAppSecret: 'fixture', cliId: 'claude-code' },
+    { larkAppId: 'cli_recap_off', larkAppSecret: 'fixture', cliId: 'claude-code', replyCardRecap: false },
+    { larkAppId: 'cli_both_on', larkAppSecret: 'fixture', cliId: 'claude-code', replyCardNextStep: true, replyCardRecap: true },
+    { larkAppId: 'cli_recap_sandbox_default', larkAppSecret: 'fixture', cliId: 'claude-code', sandbox: 'oncall' },
+    { larkAppId: 'cli_recap_sandbox_on', larkAppSecret: 'fixture', cliId: 'claude-code', sandbox: 'oncall', replyCardRecap: true },
+    { larkAppId: 'cli_recap_credentials_default', larkAppSecret: 'fixture', cliId: 'claude-code', credentialsSourceDir: '/fixture/source' },
+    { larkAppId: 'cli_recap_credentials_on', larkAppSecret: 'fixture', cliId: 'claude-code', credentialsSourceDir: '/fixture/source', replyCardRecap: true },
+    { larkAppId: 'cli_recap_scratch_default', larkAppSecret: 'fixture', cliId: 'claude-code', sandbox: 'scratch' },
+    { larkAppId: 'cli_recap_legacy_credentials_default', larkAppSecret: 'fixture', credentialsSourceDir: '/fixture/source' },
+    { larkAppId: 'cli_recap_legacy_credentials_on', larkAppSecret: 'fixture', credentialsSourceDir: '/fixture/source', replyCardRecap: true },
+  ]);
+
+  it('resolves the context default while preserving explicit values (prefs + dashboard payload)', () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(true);
+    expect(getBotCardPrefs('cli_recap_default').replyCardRecap).toBe(true);
+    expect(getBotCardPrefs('cli_both_on').replyCardNextStep).toBe(true);
+    expect(getBotCardPrefs('cli_both_on').replyCardRecap).toBe(true);
+    expect(getBotCardPrefs('cli_next_off').replyCardNextStep).toBe(false);
+    expect(getBotCardPrefs('cli_recap_off').replyCardRecap).toBe(false);
+    for (const appId of ['cli_recap_sandbox_default', 'cli_recap_credentials_default', 'cli_recap_scratch_default', 'cli_recap_legacy_credentials_default']) {
+      expect(getBotCardPrefs(appId)).toMatchObject({ replyCardRecap: false, replyCardRecapDefault: false });
+    }
+    for (const appId of ['cli_recap_sandbox_on', 'cli_recap_credentials_on', 'cli_recap_legacy_credentials_on']) {
+      expect(getBotCardPrefs(appId)).toMatchObject({ replyCardRecap: true, replyCardRecapDefault: false });
+    }
+    // Explicit true is meaningful for an isolated bot and must survive parsing.
+    expect(getBot('cli_recap_sandbox_on').config.replyCardRecap).toBe(true);
+
+    expect(botDefaultsPayload({ larkAppId: 'cli_next_default' }, getBotCardPrefs('cli_next_default')).replyCardNextStep).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_recap_off' }, getBotCardPrefs('cli_recap_off')).replyCardRecap).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_recap_sandbox_default', cliId: 'claude-code' }, getBotCardPrefs('cli_recap_sandbox_default')))
+      .toMatchObject({ replyCardRecap: false, replyCardRecapDefault: false });
+    expect(botDefaultsPayload({ larkAppId: 'cli_recap_sandbox_on', cliId: 'claude-code' }, getBotCardPrefs('cli_recap_sandbox_on')))
+      .toMatchObject({ replyCardRecap: true, replyCardRecapDefault: false });
+    // Raw-config projection (including offline Dashboard rows).
+    expect(botDefaultsPayload({ larkAppId: 'x' }, {} as any).replyCardNextStep).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'x' }, { replyCardRecap: false } as any).replyCardRecap).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'x', cliId: 'claude-code' }, { cliId: 'claude-code', sandbox: 'oncall' }))
+      .toMatchObject({ replyCardRecap: false, replyCardRecapDefault: false });
+    expect(botDefaultsPayload({ larkAppId: 'x', cliId: 'claude-code' }, { cliId: 'claude-code', credentialsSourceDir: '/fixture/source' }))
+      .toMatchObject({ replyCardRecap: false, replyCardRecapDefault: false });
+    expect(botDefaultsPayload({ larkAppId: 'x' }, { credentialsSourceDir: '/fixture/source' }))
+      .toMatchObject({ replyCardRecap: false, replyCardRecapDefault: false });
+    expect(botDefaultsPayload({ larkAppId: 'x', cliId: 'claude-code' }, sparseOverridesFromRawBotConfig({
+      larkAppId: 'x', credentialsSourceDir: '/fixture/source',
+    }))).toMatchObject({ replyCardRecap: false, replyCardRecapDefault: false });
+
+    expect(f.read().map(e => e.larkAppId)).toHaveLength(12);
+  });
+
+  it('persists explicit false and true across reloads for ordinary and isolated bots', async () => {
+    const f = fixture();
+
+    // A fresh bot (no key): turning off writes false and publishes false live.
+    expect((await updateBotCardPrefs('cli_next_default', { replyCardNextStep: false })).ok).toBe(true);
+    expect(getBot('cli_next_default').config.replyCardNextStep).toBe(false);
+    expect(f.read()[0].replyCardNextStep).toBe(false);
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(false);
+
+    // The off bot survives a registry reload.
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_next_off').replyCardNextStep).toBe(false);
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(false);
+    expect(getBot('cli_next_default').config.replyCardNextStep).toBe(false);
+
+    // Switching back on drops the key (absent === default on), matching cotEnabled.
+    expect((await updateBotCardPrefs('cli_next_default', { replyCardNextStep: true })).ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('replyCardNextStep');
+    expect(getBot('cli_next_default').config.replyCardNextStep).toBeUndefined();
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(true);
+
+    // Same lifecycle for the recap switch.
+    expect((await updateBotCardPrefs('cli_recap_default', { replyCardRecap: false })).ok).toBe(true);
+    expect(getBot('cli_recap_default').config.replyCardRecap).toBe(false);
+    expect(f.read()[2].replyCardRecap).toBe(false);
+    expect(getBotCardPrefs('cli_recap_default').replyCardRecap).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_recap_off', { replyCardRecap: true })).ok).toBe(true);
+    expect(f.read()[3].replyCardRecap).toBe(true);
+    expect(getBot('cli_recap_off').config.replyCardRecap).toBe(true);
+    expect(getBotCardPrefs('cli_recap_off').replyCardRecap).toBe(true);
+
+    // An isolated opt-in must remain explicit on disk and across a reload;
+    // deleting this key would silently restore the isolated default OFF.
+    expect((await updateBotCardPrefs('cli_recap_sandbox_default', { replyCardRecap: true })).ok).toBe(true);
+    expect(f.read()[5].replyCardRecap).toBe(true);
+    expect(getBot('cli_recap_sandbox_default').config.replyCardRecap).toBe(true);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBot('cli_recap_sandbox_default').config.replyCardRecap).toBe(true);
+    expect(getBotCardPrefs('cli_recap_sandbox_default').replyCardRecap).toBe(true);
+    expect((await updateBotCardPrefs('cli_recap_sandbox_default', { replyCardRecap: false })).ok).toBe(true);
+    expect(f.read()[5].replyCardRecap).toBe(false);
+    expect(getBot('cli_recap_sandbox_default').config.replyCardRecap).toBe(false);
+
+    // Legacy entries omit cliId; the parser default is claude-code, so the
+    // credential-isolated opt-in must use the same explicit-true round trip.
+    expect((await updateBotCardPrefs('cli_recap_legacy_credentials_default', { replyCardRecap: true })).ok).toBe(true);
+    expect(f.read()[10].replyCardRecap).toBe(true);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBot('cli_recap_legacy_credentials_default').config).toMatchObject({ cliId: 'claude-code', replyCardRecap: true });
+    expect(getBotCardPrefs('cli_recap_legacy_credentials_default').replyCardRecap).toBe(true);
+  });
+
+  it('persists /config boolean writes with the same context-dependent semantics', async () => {
+    fixture();
+    const nextStepField = findConfigField('replyCardNextStep')!;
+    const recapField = findConfigField('replyCardRecap')!;
+
+    const f = () => JSON.parse(readFileSync(process.env.BOTS_CONFIG!, 'utf8'));
+    await applyConfigField('cli_next_default', nextStepField, false);
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(false);
+    expect(f()[0].replyCardNextStep).toBe(false);
+
+    await applyConfigField('cli_next_default', nextStepField, true);
+    expect(getBotCardPrefs('cli_next_default').replyCardNextStep).toBe(true);
+    expect(f()[0]).not.toHaveProperty('replyCardNextStep');
+
+    await applyConfigField('cli_recap_default', recapField, false);
+    expect(getBotCardPrefs('cli_recap_default').replyCardRecap).toBe(false);
+    expect(f()[2].replyCardRecap).toBe(false);
+
+    await applyConfigField('cli_recap_sandbox_default', recapField, true);
+    expect(getBotCardPrefs('cli_recap_sandbox_default').replyCardRecap).toBe(true);
+    expect(getBot('cli_recap_sandbox_default').config.replyCardRecap).toBe(true);
+    expect(f()[5].replyCardRecap).toBe(true);
+    await applyConfigField('cli_recap_sandbox_default', recapField, false);
+    expect(getBotCardPrefs('cli_recap_sandbox_default').replyCardRecap).toBe(false);
+    expect(f()[5].replyCardRecap).toBe(false);
+  });
+
+  it('keeps explicit ON effective for frozen-isolated sessions under an ordinary current bot', async () => {
+    const f = fixture();
+    const gate = (larkAppId: string) => turnRecapIo.enabled({
+      larkAppId, initConfig: { cliId: 'claude-code', sandbox: 'oncall' },
+    } as any);
+    expect(gate('cli_recap_default')).toBe(false);
+    expect(gate('cli_next_default')).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_recap_default', { replyCardRecap: true })).ok).toBe(true);
+    expect(f.read()[2].replyCardRecap).toBe(true);
+    expect(gate('cli_recap_default')).toBe(true);
+    loadBotConfigs().forEach(registerBot);
+    expect(gate('cli_recap_default')).toBe(true);
+
+    await applyConfigField('cli_next_default', findConfigField('replyCardRecap')!, true);
+    expect(f.read()[0].replyCardRecap).toBe(true);
+    expect(gate('cli_next_default')).toBe(true);
+    loadBotConfigs().forEach(registerBot);
+    expect(gate('cli_next_default')).toBe(true);
+  });
+
+  it('real runtime gates use the frozen session isolation and preserve explicit opt-ins', () => {
+    fixture();
+    const ds = (larkAppId: string) => ({ larkAppId }) as any;
+    // The gates the daemon uses when placing rows/panels and requesting focus.
+    expect(nextStepIo.enabled(ds('cli_next_default'))).toBe(true);
+    expect(nextStepIo.enabled(ds('cli_both_on'))).toBe(true);
+    expect(nextStepIo.enabled(ds('cli_next_off'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('cli_recap_default'))).toBe(true);
+    expect(turnRecapIo.enabled(ds('cli_both_on'))).toBe(true);
+    expect(turnRecapIo.enabled(ds('cli_recap_off'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('cli_recap_sandbox_default'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('cli_recap_sandbox_on'))).toBe(true);
+    expect(turnRecapIo.enabled(ds('cli_recap_credentials_default'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('cli_recap_credentials_on'))).toBe(true);
+    expect(turnRecapIo.enabled(ds('cli_recap_scratch_default'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('cli_recap_legacy_credentials_default'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('cli_recap_legacy_credentials_on'))).toBe(true);
+    // Frozen launch and current bot config are both isolation signals. An
+    // incomplete old init message cannot hide the configured isolation, and a
+    // later config edit cannot reopen an already isolated pane.
+    expect(turnRecapIo.enabled({ larkAppId: 'cli_recap_default', initConfig: { cliId: 'claude-code', sandbox: 'oncall' } } as any)).toBe(false);
+    expect(turnRecapIo.enabled({ larkAppId: 'cli_recap_sandbox_default', initConfig: { cliId: 'claude-code' } } as any)).toBe(false);
+    expect(turnRecapIo.enabled({ larkAppId: 'cli_recap_credentials_default', initConfig: { cliId: 'claude-code' } } as any)).toBe(false);
+    expect(turnRecapIo.enabled({ larkAppId: 'cli_recap_sandbox_default', initConfig: { cliId: 'claude-code', sandbox: false } } as any)).toBe(false);
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    expect(turnRecapIo.enabled(ds('cli_recap_default'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('cli_both_on'))).toBe(true);
+    // Fail closed when the bot is not registered in this process.
+    expect(nextStepIo.enabled(ds('app_not_registered_5209'))).toBe(false);
+    expect(turnRecapIo.enabled(ds('app_not_registered_5209'))).toBe(false);
+  });
+
+  it('settles cards into real focus IPC only for ordinary or explicitly enabled isolated sessions', () => {
+    fixture();
+    expect(awaySummaryFocusRefusal({ cliId: 'claude-code', cliVersion: '2.1.325', backendType: 'tmux', adoptMode: false })).toBeUndefined();
+    const cases = [
+      { appId: 'cli_recap_default', launch: {}, expected: true },
+      { appId: 'cli_recap_sandbox_default', launch: { sandbox: 'oncall' }, expected: false },
+      { appId: 'cli_recap_sandbox_on', launch: { sandbox: 'oncall' }, expected: true },
+      { appId: 'cli_recap_credentials_default', launch: { credentialsSourceDir: '/fixture/source' }, expected: false },
+      { appId: 'cli_recap_credentials_on', launch: { credentialsSourceDir: '/fixture/source' }, expected: true },
+      { appId: 'cli_recap_legacy_credentials_default', launch: { credentialsSourceDir: '/fixture/source' }, expected: false },
+      { appId: 'cli_recap_legacy_credentials_on', launch: { credentialsSourceDir: '/fixture/source' }, expected: true },
+      { appId: 'cli_recap_off', launch: {}, expected: false },
+    ];
+    for (const { appId, launch, expected } of cases) {
+      const turnId = `turn_${appId}`;
+      const ipc: any[] = [];
+      const ds = {
+        larkAppId: appId,
+        initConfig: { cliId: 'claude-code', ...launch },
+        session: { sessionId: `sess_${appId}` },
+        currentTurnId: turnId,
+        worker: { connected: true, killed: false, send: (msg: any) => ipc.push(msg) },
+      } as any;
+      noteRecapTurnStarted(ds, turnId);
+      noteRecapCard(ds, turnId, { kind: 'legacy', messageId: `card_${appId}` }, turnRecapIo);
+      const requests = ipc.filter(msg => msg.type === 'away_summary_focus');
+      expect(requests, appId).toHaveLength(expected ? 1 : 0);
+
+      const writes: string[] = [];
+      const focus = new AwaySummaryFocus({
+        now: () => 0,
+        setTimer: () => () => {},
+        refusal: () => undefined,
+        currentTurnId: () => turnId,
+        watched: () => false,
+        write: bytes => { writes.push(bytes); return true; },
+        log: () => {},
+      });
+      for (const _request of requests) focus.request(turnId);
+      if (requests.length) focus.noteSuggestion(turnId);
+      expect(writes, appId).toEqual(expected ? [FOCUS_OUT] : []);
+    }
   });
 });
 

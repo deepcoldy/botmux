@@ -22,14 +22,17 @@ function stringifyValue(value: unknown): string | undefined {
 
 function commandFromInput(input: unknown): string | undefined {
   if (typeof input === 'string') {
+    // A plain shell command is not JSON and fails to parse — keep it verbatim.
+    // A JSON-encoded payload is parsed and projected through the command-key
+    // whitelist below. If it parses but carries no command key (e.g.
+    // write_stdin's { session_id, chars } keystroke payload), return undefined
+    // instead of stringifying the whole object: arbitrary fields such as
+    // `chars` can contain typed secrets that no content scrubber can recognize.
     try {
-      const parsed = JSON.parse(input);
-      const parsedCommand = commandFromInput(parsed);
-      if (parsedCommand) return parsedCommand;
+      return commandFromInput(JSON.parse(input));
     } catch {
-      // Plain shell command strings are valid inputs too.
+      return input;
     }
-    return input;
   }
   if (!input || typeof input !== 'object') return undefined;
   const obj = input as Record<string, unknown>;

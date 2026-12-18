@@ -3,7 +3,7 @@ import { parseBotSteerDirective } from './bot-steer-directive.js';
 import { isHistoryInput } from '../utils/duty-steering.js';
 import { isDutyTurn, privateHistoryDeliveryContext } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
-import { isAbsolute, relative, sep } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { config } from '../config.js';
 import { resolveAssistantSpawn } from './assistant-spawn.js';
 import { bindWebhookToolCredential, clearWebhookToolCredential, rememberWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
@@ -17,7 +17,12 @@ import { outputDeliveryJournal } from '../services/output-delivery-journal.js';
 import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-streaming-card.js';
 import { messageListenerTaskAnchor } from './message-listener-silence.js';
 import { rememberMessageListenerExecution } from '../services/message-listener-identity.js';
-import { rememberExternalTriggerTurn, rememberTriggerTurn } from './turn-origin.js';
+import {
+  isHumanReplyCardTriggerRequest,
+  rememberExternalTriggerTurn,
+  rememberHumanReplyCardTriggerTurn,
+  rememberTriggerTurn,
+} from './turn-origin.js';
 import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-injection.js';
 import { assertEntryAgentBackend, plannedOpeningBackendType } from './opening-backend.js';
 import { withLarkTurnIdempotency } from './lark-turn-idempotency.js';
@@ -30,6 +35,8 @@ import * as idempotencyStore from '../services/idempotency-store.js';
 import * as groupsStore from '../services/groups-store.js';
 import * as oncallStore from '../services/oncall-store.js';
 import { randomUUID } from 'node:crypto';
+import { emitPluginObservationLazy } from './plugins/observations/dispatcher.js';
+import { buildTriggerSessionObservation } from './plugins/observations/emitters.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { getBot, getStrictOwnerOpenId, ownerUnionIdVerdict, effectiveDefaultWorkingDir, LarkTransportDisabledError } from '../bot-registry.js';
 import { isNativeGatewayCoreProcess } from './runtime-mode.js';
@@ -39,8 +46,8 @@ import { beginReplyTargetTurn } from './reply-target.js';
 import { renderInboundMessageLocation } from './reply-message.js';
 import { getChatMode, getMessageChatId, sendMessage, replyMessage, resolveUnionIdFromOpenIdStrict, type ChatMode } from '../im/lark/client.js';
 import { resolveRegularGroupMode, type ChatReplyMode } from '../services/chat-reply-mode-store.js';
-import { localeForBot, t, type Locale } from '../i18n/index.js';
-import { validateWorkingDir } from './working-dir.js';
+import { localeForBot, t } from '../i18n/index.js';
+import { resolveNativeGatewayWorkingDirectory, validateWorkingDir } from './working-dir.js';
 import { buildFollowUpCliInput, buildNewTopicCliInput, ensureSessionWhiteboard, getAvailableBots, rememberLastCliInput } from './session-manager.js';
 import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
@@ -62,7 +69,7 @@ import { currentDeviceIsolationFreezeLease } from './device-isolation-activation
 import * as messageQueue from '../services/message-queue.js';
 import type { DaemonSession } from './types.js';
 import { activeSessionKey, sessionKey, larkTransportEnabled, isHttpVirtualSession } from './types.js';
-import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
+import type { TriggerErrorCode, TriggerRequest, TriggerResponse, WebhookWorkingDirAuthority } from '../services/trigger-types.js';
 import { triggerEnvDigest } from '../services/trigger-env.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
@@ -94,6 +101,10 @@ export interface TriggerSessionDeps {
   webhookCredentialProof?: string;
   /** Supplied by the host-only connector dispatch route; read only when opening a session. */
   connectorAgent?: ConnectorAgent;
+  /** Trusted webhook directory authority. The deferred form validates the raw
+   *  candidate after the durable lease lookup so filesystem/config changes
+   *  cannot change an exact retry's requestHash or replay verdict. */
+  webhookWorkingDir?: WebhookWorkingDirAuthority;
   /** Admission of a request's `runAs` person for a chat. Supplied by the trusted
    *  host IPC route only; a request carrying `runAs` is refused without it. */
   resolveRunAs?: (chatId: string, runAs: string) => Promise<RunAsResolution>;
@@ -110,6 +121,7 @@ export interface TriggerSessionInternalOptions {
   creatorBirthAlarm?: string;
   /** Text entered by the authenticated operator, delivered as native user input. */
   operatorMessage?: string;
+  dashboardOperator?: { sender?: ResolvedSender; /** Verified ownerless/anonymous Dashboard turn: must not inherit persisted owner identity. */ anonymous?: boolean };
   operatorAttachments?: LarkAttachment[];
   operatorCorrection?: true;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
@@ -454,27 +466,8 @@ function resolveWorkingDir(larkAppId: string, chatId: string, explicit?: string)
   return { ok: true, workingDir: v.resolvedPath, fromBotDefault };
 }
 
-/**
- * Resolve `options.connectorWorkingDirectory` against the configured root of a
- * fresh core-only session. In core-only mode `/api/trigger` is a public route
- * (no host HMAC), so this containment check is the only thing standing between
- * a caller and an arbitrary directory: the root and the candidate are both
- * resolved with realpath (symlinks followed) and the candidate must be the root
- * itself or lie below it. Returns the directory to run in, or undefined when
- * the candidate does not exist, escapes the root, or is not a usable directory.
- */
-export function resolveNativeGatewayWorkingDirectory(root: string, candidate: string, locale?: Locale): string | undefined {
-  try {
-    const realRoot = realpathSync(root);
-    const realCandidate = realpathSync(candidate);
-    const fromRoot = relative(realRoot, realCandidate);
-    const escapesRoot = fromRoot === '..' || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot);
-    if (escapesRoot) return undefined;
-    const validated = validateWorkingDir(realCandidate, locale);
-    return validated.ok ? validated.resolvedPath : undefined;
-  } catch {
-    return undefined;
-  }
+function realDirectory(path: string): string {
+  try { return realpathSync(path); } catch { return path; }
 }
 
 function activeBySessionId(activeSessions: Map<string, DaemonSession>, sessionId: string): DaemonSession | undefined {
@@ -989,23 +982,24 @@ function waitForSessionFinalOutput(
         resolve({ ok: false, triggerId, errorCode: 'trigger_failed', error: err.message });
       },
     };
+    const backgroundHistory = isHistoryInput(triggerId) && !!onLateFinalOutput && !!onLateFailure;
+    const retainOutcomeSink = () => {
+      waiter.resolve = (text: string) => {
+        onLateFinalOutput?.(text);
+        settled = true;
+        drop();
+      };
+      waiter.reject = (error: Error) => {
+        onLateFailure?.(error);
+        settled = true;
+        drop();
+      };
+    };
     const onTimeout = () => {
       if (settled) return;
       if (onLateFinalOutput || onLateFailure) {
-        // Keep the exact duty-turn sink alive after the synchronous caller has
-        // gone. A final/failure must persist before the worker IPC is acked;
-        // throwing leaves this expired waiter available for a replay.
         waiter.expired = true;
-        waiter.resolve = (text: string) => {
-          onLateFinalOutput?.(text);
-          settled = true;
-          drop();
-        };
-        waiter.reject = (error: Error) => {
-          onLateFailure?.(error);
-          settled = true;
-          drop();
-        };
+        retainOutcomeSink();
       } else {
         settled = true;
         drop();
@@ -1016,16 +1010,17 @@ function waitForSessionFinalOutput(
       if (settled || waiter.started) return;
       waiter.started = true;
       waiter.createdAt = Date.now();
-      timer = setTimeout(onTimeout, timeoutMs);
+      if (!backgroundHistory) timer = setTimeout(onTimeout, timeoutMs);
     };
     ds.pendingWaitPromises!.set(triggerId, waiter);
     try {
       if (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1') outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, triggerId, { kind: 'http', mode: 'wait' });
-      // Private duty turns can sit behind a long ordinary turn. Only their
-      // worker-start signal consumes the response budget; other HTTP waits keep
-      // the legacy admission-based timing unchanged.
+      // Dashboard history acknowledges dispatch and persists the worker outcome
+      // by turn ID, independently of both the browser and HTTP wait budgets.
+      if (backgroundHistory) retainOutcomeSink();
       if (!isDutyTurn(triggerId) || (!onLateFinalOutput && !onLateFailure)) waiter.start();
       dispatchTurn();
+      if (backgroundHistory) resolve({ ok: true, triggerId, action: 'queued' });
     } catch (err) {
       settled = true;
       if (timer) clearTimeout(timer);
@@ -1223,6 +1218,7 @@ function buildExistingSessionContent(
   owner?: ResolvedSender,
   rootMessageId?: string,
   attachments?: LarkAttachment[],
+  dashboardOperator?: TriggerSessionInternalOptions['dashboardOperator'],
 ) {
   ensureSessionWhiteboard(ds);
   const botCfg = getBot(larkAppId).config;
@@ -1243,9 +1239,11 @@ function buildExistingSessionContent(
     sessionBackendType: ds.session.backendType,
     promptInjection: sessionPromptInjection(ds),
     turnId,
+    ...(owner || dashboardOperator ? { sender: owner ?? dashboardOperator?.sender, messageLocation: { rootMessageId } } : {}),
+    // An explicitly ownerless Dashboard turn has no verified person; stop the
+    // Super-Agent context builder from inheriting the persisted owner.
+    ...(dashboardOperator?.anonymous ? { suppressPersistedSenderFallback: true as const } : {}),
     ...(owner ? {
-      sender: owner,
-      messageLocation: { rootMessageId },
       trustedCaller: { requestLarkAppId: larkAppId, requestUserOpenId: owner.openId, senderType: 'user' },
     } : {}),
   });
@@ -1367,10 +1365,18 @@ async function dispatchSessionTurn(
   const stableTurnId = internal?.stableTurnId?.trim();
   const ownerActor = req.actor === 'owner';
   const runAs = req.runAs;
-  const hostInstructionOnly = ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
+  const dashboardOperator = internal?.dashboardOperator;
+  const hostInstructionOnly = !!dashboardOperator || ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
+  if (isHumanReplyCardTriggerRequest(req, triggerId, {
+    verifiedUserWebhook: deps.verifiedUserWebhook,
+    suppressFinalOutput: internal?.suppressFinalOutput,
+    hasMessageListener: Boolean(internal?.messageListenerRun || internal?.messageListenerExecution),
+  })) {
+    rememberHumanReplyCardTriggerTurn(triggerId);
+  }
   // HTTP opt-in for codex-app native in-flight steer (turn/steer). The flag is
   // pure AUTHORIZATION forwarded to the worker — the live runner decides whether
   // it can actually merge into an active turn (canSteer); when it cannot, the
@@ -1544,7 +1550,7 @@ async function dispatchSessionTurn(
 
   const dryRun = !!req.options?.dryRun;
   const dutyTurn = isDutyTurn(triggerId);
-  const privateHistory = ownerActor && dutyTurn;
+  const privateHistory = (ownerActor || !!dashboardOperator) && dutyTurn;
   // Only the authenticated dashboard marks a private turn as a queued
   // correction. The directive is for Botmux and never part of the prompt.
   const operatorCorrection = dutyTurn && req.instruction && internal?.operatorCorrection === true
@@ -1667,6 +1673,25 @@ async function dispatchSessionTurn(
       // decision.kind === 'takeover' — an older-boot pre-dispatch reserved lease.
       // Fall through to create a fresh session + RE-CLAIM via takeover below.
       idempotencyTakeover = hit;
+    }
+  }
+  // Deferred webhook directories reach this point only after an exact durable
+  // replay had a chance to return above. On a lease miss, validate the current
+  // root and candidate before any session is opened; no root means the field is
+  // event data and selects no directory, matching the non-durable contract.
+  let executionWorkingDir = req.options?.workingDir;
+  if (typeof deps.webhookWorkingDir === 'object') {
+    const authority = deps.webhookWorkingDir;
+    const candidate = Object.hasOwn(authority, 'candidate') ? authority.candidate : req.options?.workingDir;
+    if (candidate !== undefined && (typeof candidate !== 'string' || !isAbsolute(candidate))) {
+      return { ok: false, triggerId, errorCode: 'bad_request', error: 'workingDir must be an absolute path' };
+    }
+    const root = authority.root;
+    executionWorkingDir = root && candidate !== undefined
+      ? resolveNativeGatewayWorkingDirectory(root, candidate)
+      : undefined;
+    if (root && candidate !== undefined && !executionWorkingDir) {
+      return { ok: false, triggerId, errorCode: 'bad_request', error: 'workingDir must be an existing directory inside the connector workingDirRoot' };
     }
   }
   if (deps.connectorAgent?.kind === 'template-replay-only') {
@@ -1956,8 +1981,18 @@ async function dispatchSessionTurn(
       return { ok: false, errorCode: 'agent_template_conflict', error: 'Session uses another Agent template. Start a new topic.' };
     }
   };
+  // A webhook names its directory for the session it opens; an existing
+  // session keeps its own directory, so a different one is refused.
+  const workingDirConflict = (target: DaemonSession): TriggerResponse | undefined => {
+    const requested = deps.webhookWorkingDir ? executionWorkingDir : undefined;
+    if (requested === undefined) return;
+    const current = target.workingDir ?? target.session.workingDir;
+    if (current !== undefined && realDirectory(current) === realDirectory(requested)) return;
+    return { ok: false, triggerId, errorCode: 'bad_request',
+      error: `workingDir does not match the working directory of existing session ${target.session.sessionId}; omit workingDir or open a new topic` };
+  };
   if (dryRun) {
-    const conflict = ds && templateConflict(ds.session);
+    const conflict = ds && (templateConflict(ds.session) ?? workingDirConflict(ds));
     if (conflict) return conflict;
     return {
       ok: true,
@@ -2009,7 +2044,7 @@ async function dispatchSessionTurn(
       : runAsPerson;
     if (ownerOpenId && getStrictOwnerOpenId(larkAppId) !== owner?.openId) return ownerUnresolved();
     const checkExistingRunnable = (): TriggerResponse | undefined => {
-      const conflict = templateConflict(target.session);
+      const conflict = templateConflict(target.session) ?? workingDirConflict(target);
       if (conflict) return conflict;
       const policyError = webhookPolicyError(target);
       if (policyError) return policyError;
@@ -2033,7 +2068,13 @@ async function dispatchSessionTurn(
         };
       }
       const live = !!target.worker && !target.worker.killed;
-      if (owner && hasQueuedActivationAdmissionGate(target)) {
+      // A named co-manager turn is a named-person input too: it must hit the
+      // same pre-dispatch rejection while activation is pending instead of
+      // being durably admitted into the activation tail (which would later
+      // deliver it with the wrong opening context). The explicitly anonymous
+      // ownerless case keeps the legacy tail behavior.
+      const namedDashboardOperatorOpenId = dashboardOperator?.sender?.openId;
+      if ((owner || namedDashboardOperatorOpenId) && hasQueuedActivationAdmissionGate(target)) {
         return { ok: false, triggerId, errorCode: 'session_not_runnable', error: 'wait for the session activation to complete before sending as a named person' };
       }
       if (!live && (target.pendingRepo || target.initialStartPending
@@ -2087,7 +2128,7 @@ async function dispatchSessionTurn(
 
     const workerIsLive = !!target.worker && !target.worker.killed;
     const replyAnchor = target.currentReplyTarget ?? target.session.currentReplyTarget;
-    const ownerRoot = owner
+    const ownerRoot = owner || dashboardOperator
       ? (sharedTopicRootId ?? (target.scope === 'thread' ? target.session.rootMessageId : replyAnchor?.rootMessageId))
       : undefined;
     let content: ReturnType<typeof buildExistingSessionContent>;
@@ -2095,7 +2136,8 @@ async function dispatchSessionTurn(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
+        (owner || dashboardOperator) && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext,
+        triggerId, owner, ownerRoot, internal?.operatorAttachments, dashboardOperator,
       );
     } catch (err) {
       withdrawSharedTopicSeed();
@@ -2616,7 +2658,7 @@ async function dispatchSessionTurn(
 
   if (ds) return deliverToExisting(ds);
 
-  let resolvedWd = resolveWorkingDir(larkAppId, chatId, req.options?.workingDir);
+  let resolvedWd = resolveWorkingDir(larkAppId, chatId, executionWorkingDir);
   const gatewayDirectory = req.options?.connectorWorkingDirectory;
   if (gatewayDirectory) {
     // Only a fresh HTTP virtual session of an apiOnly bot may pick a directory,
@@ -2639,7 +2681,7 @@ async function dispatchSessionTurn(
   if (assistantSpawn.kind === 'unclaimed') {
     return { ok: false, errorCode: 'trigger_failed', error: 'assistant mode: this chat has no assistant owner' };
   }
-  if (assistantSpawn.kind === 'owner' && req.options?.workingDir !== undefined) {
+  if (assistantSpawn.kind === 'owner' && executionWorkingDir !== undefined) {
     return { ok: false, errorCode: 'bad_request', error: 'assistant mode: options.workingDir is not supported; the session runs in the chat owner work dir' };
   }
   if (assistantSpawn.kind === 'owner' && runAs !== undefined) {
@@ -2819,6 +2861,7 @@ async function dispatchSessionTurn(
     // synchronously accepted it. This is both the route reservation and the
     // retry payload if a write-ahead hook/fork throws before acceptance.
     newDs.pendingPrompt = prompt;
+    newDs.pendingPromptEnqueuedAt = now;
     newDs.pendingCodexAppText = codexAppText;
     newDs.pendingCodexAppApplicationContext = codexAppApplicationContext || undefined;
     newDs.pendingCodexAppMessageContext = codexAppMessageContext;
@@ -3077,6 +3120,7 @@ async function dispatchSessionTurn(
   // HTTP options.steer on a FRESH turn marks the opening root as steerable
   // (codex canSteer requires the root itself to be positively authorized), so a
   // later follow-up can natively turn/steer into it. No-op for non-codex CLIs.
+  if (newDs.pendingPromptEnqueuedAt !== undefined) promptInput.enqueuedAt = newDs.pendingPromptEnqueuedAt;
   if (steerRequested) promptInput.codexAppSteerable = true;
   try {
     if (runAsPerson) {
@@ -3110,6 +3154,7 @@ async function dispatchSessionTurn(
   const releaseInitialReservation = (): void => {
     newDs.initialStartPending = false;
     newDs.pendingPrompt = undefined;
+    newDs.pendingPromptEnqueuedAt = undefined;
     newDs.pendingCodexAppText = undefined;
     newDs.pendingCodexAppApplicationContext = undefined;
     newDs.pendingCodexAppMessageContext = undefined;
@@ -3461,5 +3506,28 @@ export async function triggerSessionTurn(
     result.steer = true;
   }
   if (req.actor === 'owner' && result.ok) result.actor = req.actor;
+  const isPrivateGuidanceTurn = internal?.persistInputHistory === false
+    || req.source.connectorId === 'duty-sessions'
+    || (typeof result.triggerId === 'string' && isDutyTurn(result.triggerId));
+  const alreadySettledAsyncDurable = (() => {
+    if (req.options?.asyncReturnSessionId !== true || !result.triggerId) return false;
+    const sessionId = result.target?.sessionId ?? req.target.sessionId;
+    if (!sessionId) return false;
+    try {
+      const persisted = asyncTriggerStore.lookup(sessionId, result.triggerId);
+      return !!persisted && persisted.result.status !== 'pending';
+    } catch {
+      return false;
+    }
+  })();
+  if (
+    !isPrivateGuidanceTurn
+    && !alreadySettledAsyncDurable
+    && req.options?.dryRun !== true
+    && result.idempotent !== true
+    && !(req.options?.asyncReturnSessionId === true && result.ok && result.action === 'queued')
+  ) {
+    emitPluginObservationLazy(deps.larkAppId, 'trigger.result', () => buildTriggerSessionObservation(req, result));
+  }
   return result;
 }

@@ -3,7 +3,7 @@ import { authorizeDelegatedScheduleRun, type DelegatedScheduleRuntimeDependencie
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import type { ScheduledRunIdentity } from './schedule-identity-claim.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
-import { effectiveScheduleChatIds } from '../services/schedule-store.js';
+import { scheduledTaskExecutionChatMatches, type ScheduleExecutionSession } from './schedule-execution-target.js';
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import { isManualScheduledTurn } from './scheduled-turn-provenance.js';
 
@@ -12,6 +12,7 @@ export async function resolveNativeScheduledControlActor(input: {
   turnId: string;
   appId: string;
   chatId: string;
+  executionSession?: ScheduleExecutionSession;
   authority: ScheduleAuthorityRecord;
   cliConfig: () => CliExecutionConfig;
   deps: DelegatedScheduleRuntimeDependencies;
@@ -21,7 +22,7 @@ export async function resolveNativeScheduledControlActor(input: {
   const a = input.authority;
   if (configuredCliExecutionMode(input.cliConfig()) !== 'native'
     || parseScheduledTurnId(input.turnId) !== a.task.id
-    || a.task.larkAppId !== input.appId || !effectiveScheduleChatIds(a.task).includes(input.chatId)) return undefined;
+    || a.task.larkAppId !== input.appId || !scheduledTaskExecutionChatMatches(a.task, input.chatId, input.turnId, input.executionSession)) return undefined;
   if (a.state !== 'active'
     && !(a.state === 'completed' && isAutoCompletedSchedule(a.task))
     && !(a.state === 'paused' && isManualScheduledTurn(a.task, input.turnId))) {

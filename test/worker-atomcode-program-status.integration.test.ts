@@ -15,35 +15,38 @@ async function waitFor(check: () => boolean, timeoutMs = 15_000, intervalMs = 10
   }
 }
 
-/** Real worker.ts -> atomcode-runner.ts -> fake-atomcode-acp.mjs end-to-end:
+/** Real worker.ts -> adapter runner -> fake-atomcode-acp.mjs end-to-end:
  *  verifies OSC 7501 Program Status eliminates the 2-3.2s IdleDetector
  *  quiescence/spinner-guard wait after every turn while strictly preserving
  *  `final_output` + `turn_terminal` before `prompt_ready` / `screen_update:idle`. */
-describe('AtomCode worker OSC 7501 fast idle transitions', () => {
+describe.each(['atomcode', 'onlyloops'] as const)('%s worker OSC 7501 fast idle transitions', cliId => {
+  const display = cliId === 'onlyloops' ? 'OnlyLoops' : 'AtomCode';
+  const homeKey = `${cliId.toUpperCase()}_HOME`;
+  const runnerKey = `BOTMUX_TEST_${cliId.toUpperCase()}_RUNNER_PATH`;
   it('transitions to idle immediately via source=program-status strictly after final_output and turn_terminal', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-osc7501-'));
+    const root = mkdtempSync(join(tmpdir(), `botmux-${cliId}-osc7501-`));
     const dataDir = join(root, 'data');
     const home = join(root, 'home');
-    const atomcodeHome = join(root, 'atomcode-home');
+    const agentHome = join(root, 'agent-home');
     const workDir = join(root, 'work');
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(home, { recursive: true });
-    mkdirSync(atomcodeHome, { recursive: true });
+    mkdirSync(agentHome, { recursive: true });
     mkdirSync(workDir, { recursive: true });
 
     const prefix = nodeTsRunnerPrefix();
-    const fakeBin = join(root, 'atomcode');
+    const fakeBin = join(root, cliId);
     writeFileSync(
       fakeBin,
       `#!/bin/sh\nexec ${[prefix.command, resolve('test/fixtures/fake-atomcode-acp.mjs')].map(quote).join(' ')} "$@"\n`,
       { mode: 0o700 },
     );
 
-    const runnerShim = join(root, 'run-atomcode-runner.mjs');
+    const runnerShim = join(root, `run-${cliId}-runner.mjs`);
     writeFileSync(
       runnerShim,
       `import { spawn } from 'node:child_process';
-const child = spawn(${JSON.stringify(prefix.command)}, [${prefix.prefixArgs.map(a => JSON.stringify(a)).join(', ')}, ${JSON.stringify(resolve('src/atomcode-runner.ts'))}, ...process.argv.slice(2)], { cwd: ${JSON.stringify(resolve('.'))}, stdio: 'inherit', env: process.env });
+const child = spawn(${JSON.stringify(prefix.command)}, [${prefix.prefixArgs.map(a => JSON.stringify(a)).join(', ')}, ${JSON.stringify(resolve(`src/${cliId}-runner.ts`))}, ...process.argv.slice(2)], { cwd: ${JSON.stringify(resolve('.'))}, stdio: 'inherit', env: process.env });
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => child.kill(sig));
 child.on('exit', (code, signal) => {
   // Drop our own signal handlers before self-signalling: otherwise the signal
@@ -55,7 +58,7 @@ child.on('exit', (code, signal) => {
 `,
     );
 
-    const sessionId = 'atomcode-osc7501-fast-idle';
+    const sessionId = `${cliId}-osc7501-fast-idle`;
     let logs = '';
     let worker: ReturnType<typeof spawnNodeTsScript> | undefined;
     try {
@@ -69,9 +72,9 @@ child.on('exit', (code, signal) => {
           HOME: home,
           USERPROFILE: home,
           BOTMUX_HOME: join(home, '.botmux'),
-          ATOMCODE_HOME: atomcodeHome,
+          [homeKey]: agentHome,
           BOTMUX_NO_CLAIM: '1',
-          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerShim,
+          [runnerKey]: runnerShim,
           ATOMCODE_TEST_LOG: join(root, 'calls.jsonl'),
           // Push IdleDetector's quiescence/spinner-guard fallbacks out to 6000ms
           // (production defaults: 2000ms / 3000ms) so the wall-clock bound below
@@ -171,13 +174,13 @@ child.on('exit', (code, signal) => {
         chatId: 'oc_test',
         rootMessageId: 'om_root',
         workingDir: workDir,
-        cliId: 'atomcode',
+        cliId,
         cliPathOverride: fakeBin,
         backendType: 'pty',
         prompt: '',
         larkAppId: 'app_test',
         larkAppSecret: 'test',
-        env: { ATOMCODE_HOME: atomcodeHome },
+        env: { [homeKey]: agentHome },
       });
 
       await done;
@@ -239,17 +242,17 @@ child.on('exit', (code, signal) => {
   }, 45_000);
 
   it('recovers a lost turn-end OSC 7501 idle via the trusted final plus rendered prompt bounded recovery', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-osc7501-recovery-'));
+    const root = mkdtempSync(join(tmpdir(), `botmux-${cliId}-osc7501-recovery-`));
     const dataDir = join(root, 'data');
     const home = join(root, 'home');
-    const atomcodeHome = join(root, 'atomcode-home');
+    const agentHome = join(root, 'agent-home');
     const workDir = join(root, 'work');
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(home, { recursive: true });
-    mkdirSync(atomcodeHome, { recursive: true });
+    mkdirSync(agentHome, { recursive: true });
     mkdirSync(workDir, { recursive: true });
 
-    const fakeBin = join(root, 'atomcode-bin');
+    const fakeBin = join(root, `${cliId}-bin`);
     writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
 
     // Fault runner: boot idle plus per-turn working/final/prompt, but NEVER the
@@ -261,15 +264,15 @@ child.on('exit', (code, signal) => {
       `import { createInterface } from 'node:readline';
 const BEL = '\\x07';
 const ESC = '\\x1b';
-const osc7501 = (state) => ESC + ']7501;state=' + state + ':app=atomcode' + BEL;
+const osc7501 = (state) => ESC + ']7501;state=' + state + ':app=${cliId}' + BEL;
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-process.stdout.write('AtomCode runner ready (fault).\\n');
+process.stdout.write('${display} runner ready (fault).\\n');
 process.stdout.write('›\\n');
 process.stdout.write(osc7501('idle'));
 let turn = 0;
 const rl = createInterface({ input: process.stdin });
 rl.on('line', async (line) => {
-  const prefix = '::botmux-atomcode:';
+  const prefix = '::botmux-${cliId}:';
   if (!line.startsWith(prefix)) return;
   let payload;
   try { payload = JSON.parse(Buffer.from(line.slice(prefix.length), 'base64').toString('utf8')); } catch { return; }
@@ -278,7 +281,7 @@ rl.on('line', async (line) => {
   const turnId = typeof payload.replyTurnId === 'string' ? payload.replyTurnId : 'fault-turn-' + turn;
   await sleep(50);
   process.stdout.write(osc7501('working'));
-  process.stdout.write('[AtomCode] running…\\n');
+  process.stdout.write('[${display}] running…\\n');
   await sleep(50);
   const finalPayload = JSON.stringify({ content: 'echo:recovery-' + turn, turnId, ...(payload.replyDispatchAttempt !== undefined ? { dispatchAttempt: payload.replyDispatchAttempt } : {}) });
   process.stdout.write(ESC + ']777;botmux:final:' + Buffer.from(finalPayload, 'utf8').toString('base64') + BEL);
@@ -288,7 +291,7 @@ rl.on('line', async (line) => {
 `,
     );
 
-    const sessionId = 'atomcode-osc7501-recovery';
+    const sessionId = `${cliId}-osc7501-recovery`;
     let logs = '';
     let worker: ReturnType<typeof spawnNodeTsScript> | undefined;
     try {
@@ -302,9 +305,9 @@ rl.on('line', async (line) => {
           HOME: home,
           USERPROFILE: home,
           BOTMUX_HOME: join(home, '.botmux'),
-          ATOMCODE_HOME: atomcodeHome,
+          [homeKey]: agentHome,
           BOTMUX_NO_CLAIM: '1',
-          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: faultRunner,
+          [runnerKey]: faultRunner,
         },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
@@ -347,13 +350,13 @@ rl.on('line', async (line) => {
         chatId: 'oc_test',
         rootMessageId: 'om_root',
         workingDir: workDir,
-        cliId: 'atomcode',
+        cliId,
         cliPathOverride: fakeBin,
         backendType: 'pty',
         prompt: '',
         larkAppId: 'app_test',
         larkAppSecret: 'test',
-        env: { ATOMCODE_HOME: atomcodeHome },
+        env: { [homeKey]: agentHome },
       });
 
       await done;
@@ -377,17 +380,17 @@ rl.on('line', async (line) => {
   }, 60_000);
 
   it('does not publish ready from a stale idle when the same burst immediately reports working', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-osc7501-race-'));
+    const root = mkdtempSync(join(tmpdir(), `botmux-${cliId}-osc7501-race-`));
     const dataDir = join(root, 'data');
     const home = join(root, 'home');
-    const atomcodeHome = join(root, 'atomcode-home');
+    const agentHome = join(root, 'agent-home');
     const workDir = join(root, 'work');
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(home, { recursive: true });
-    mkdirSync(atomcodeHome, { recursive: true });
+    mkdirSync(agentHome, { recursive: true });
     mkdirSync(workDir, { recursive: true });
 
-    const fakeBin = join(root, 'atomcode-bin');
+    const fakeBin = join(root, `${cliId}-bin`);
     writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
 
     // Fault runner: boot idle for the initial ready; on the test turn it emits
@@ -400,23 +403,23 @@ rl.on('line', async (line) => {
       `import { createInterface } from 'node:readline';
 const BEL = '\\x07';
 const ESC = '\\x1b';
-const osc7501 = (state) => ESC + ']7501;state=' + state + ':app=atomcode' + BEL;
-process.stdout.write('AtomCode runner ready (race).\\n');
+const osc7501 = (state) => ESC + ']7501;state=' + state + ':app=${cliId}' + BEL;
+process.stdout.write('${display} runner ready (race).\\n');
 process.stdout.write('›\\n');
 process.stdout.write(osc7501('idle'));
 const rl = createInterface({ input: process.stdin });
 rl.on('line', (line) => {
-  const prefix = '::botmux-atomcode:';
+  const prefix = '::botmux-${cliId}:';
   if (!line.startsWith(prefix)) return;
   let payload;
   try { payload = JSON.parse(Buffer.from(line.slice(prefix.length), 'base64').toString('utf8')); } catch { return; }
   if (!payload || payload.type !== 'message') return;
-  process.stdout.write(osc7501('idle') + osc7501('working') + '[AtomCode] running…\\n');
+  process.stdout.write(osc7501('idle') + osc7501('working') + '[${display}] running…\\n');
 });
 `,
     );
 
-    const sessionId = 'atomcode-osc7501-race';
+    const sessionId = `${cliId}-osc7501-race`;
     let logs = '';
     let worker: ReturnType<typeof spawnNodeTsScript> | undefined;
     let promptReadyCount = 0;
@@ -432,9 +435,9 @@ rl.on('line', (line) => {
           HOME: home,
           USERPROFILE: home,
           BOTMUX_HOME: join(home, '.botmux'),
-          ATOMCODE_HOME: atomcodeHome,
+          [homeKey]: agentHome,
           BOTMUX_NO_CLAIM: '1',
-          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: raceRunner,
+          [runnerKey]: raceRunner,
         },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
@@ -469,13 +472,13 @@ rl.on('line', (line) => {
         chatId: 'oc_test',
         rootMessageId: 'om_root',
         workingDir: workDir,
-        cliId: 'atomcode',
+        cliId,
         cliPathOverride: fakeBin,
         backendType: 'pty',
         prompt: '',
         larkAppId: 'app_test',
         larkAppSecret: 'test',
-        env: { ATOMCODE_HOME: atomcodeHome },
+        env: { [homeKey]: agentHome },
       });
 
       // Positive evidence the race burst was processed and the new guard aborted

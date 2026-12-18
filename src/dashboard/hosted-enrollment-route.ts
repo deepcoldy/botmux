@@ -3,8 +3,11 @@ import {
   HOSTED_BOT_APPLY_ENROLLMENT_PATH,
   HostedEnrollmentError,
   parseHostedBotEnrollmentRequest,
+  parseHostedBotRevertDirectRequest,
   type HostedBotEnrollmentRequest,
   type HostedBotEnrollmentResult,
+  type HostedBotRevertDirectRequest,
+  type HostedBotRevertDirectResult,
 } from '../im/lark/hosted/hosted-enrollment.js';
 import { verifyHostedEnrollmentAssertion } from '../im/lark/hosted/hosted-enrollment-assertion.js';
 import { HOSTED_LARK_IDENTITY_HEADER } from '../im/lark/hosted/hosted-delivery.js';
@@ -18,23 +21,34 @@ export interface HostedEnrollmentRouteDeps {
   now?: () => Date;
 }
 
+export interface HostedRevertDirectRouteDeps {
+  revert(request: HostedBotRevertDirectRequest): Promise<HostedBotRevertDirectResult>;
+  hostAdmin: boolean;
+  csrfValid: () => boolean;
+}
+
 function writeJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(body));
 }
 
-function writeError(res: ServerResponse, error: unknown): void {
+function writeError(res: ServerResponse, error: unknown, fallback = 'hosted_enrollment_failed'): void {
   if (error instanceof HostedEnrollmentError) {
-    writeJson(res, error.statusCode, { ok: false, error: error.code, message: error.message });
+    writeJson(res, error.statusCode, {
+      ok: false,
+      error: error.code,
+      message: error.message,
+      ...(error.previousPlatformUrl ? { previousPlatformUrl: error.previousPlatformUrl } : {}),
+    });
     return;
   }
-  writeJson(res, 500, { ok: false, error: 'hosted_enrollment_failed' });
+  writeJson(res, 500, { ok: false, error: fallback });
 }
 
-async function readBody(req: IncomingMessage): Promise<Buffer> {
+async function readBody(req: IncomingMessage, action = '托管接入'): Promise<Buffer> {
   const contentType = req.headers['content-type'];
   if (typeof contentType !== 'string' || contentType.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
-    throw new HostedEnrollmentError('invalid_enrollment_request', '托管接入要求 application/json');
+    throw new HostedEnrollmentError('invalid_enrollment_request', `${action}要求 application/json`);
   }
   const chunks: Buffer[] = [];
   let total = 0;
@@ -42,7 +56,7 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
     const bytes = Buffer.from(chunk);
     total += bytes.length;
     if (total > BODY_LIMIT) {
-      throw new HostedEnrollmentError('invalid_enrollment_request', '托管接入请求体过大', 413);
+      throw new HostedEnrollmentError('invalid_enrollment_request', `${action}请求体过大`, 413);
     }
     chunks.push(bytes);
   }
@@ -129,6 +143,51 @@ export async function handleLocalHostedEnrollmentRoute(
     writeJson(res, 200, await deps.apply(request));
   } catch (error) {
     writeError(res, error);
+  }
+  return true;
+}
+
+/** Local-only recovery path. Platform-tunnel callers never receive this route. */
+export async function handleLocalHostedRevertDirectRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  deps: HostedRevertDirectRouteDeps,
+): Promise<boolean> {
+  const match = url.pathname.match(/^\/api\/bots\/([^/]+)\/revert-direct$/);
+  if (!match) return false;
+  if (req.method !== 'POST') {
+    writeJson(res, 405, { ok: false, error: 'hosted_revert_requires_post' });
+    return true;
+  }
+  if (!deps.hostAdmin) {
+    writeJson(res, 403, { ok: false, error: 'hosted_revert_admin_required' });
+    return true;
+  }
+  if (!deps.csrfValid()) return true;
+  try {
+    let appId: string;
+    try { appId = decodeURIComponent(match[1]!); } catch {
+      throw new HostedEnrollmentError('invalid_enrollment_request', 'appId 格式无效');
+    }
+    const body = await readBody(req, '切回直连');
+    let decoded: unknown;
+    try { decoded = JSON.parse(body.toString('utf8')); } catch {
+      throw new HostedEnrollmentError('invalid_enrollment_request', '切回直连请求不是有效 JSON');
+    }
+    if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+      const bodyAppId = (decoded as Record<string, unknown>).appId;
+      if (bodyAppId !== undefined && bodyAppId !== appId) {
+        throw new HostedEnrollmentError('invalid_enrollment_request', '请求体 appId 与路由不一致');
+      }
+    }
+    const request = parseHostedBotRevertDirectRequest({
+      ...(decoded as Record<string, unknown>),
+      appId,
+    });
+    writeJson(res, 200, await deps.revert(request));
+  } catch (error) {
+    writeError(res, error, 'hosted_revert_failed');
   }
   return true;
 }

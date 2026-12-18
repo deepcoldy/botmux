@@ -29,12 +29,12 @@
  *      its daemon re-checks before every mutation on the relay path. The CLI
  *      schedules.json projection is only a preflight, never the final boundary.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { parseScheduledTurnId } from './scheduled-turn-id.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
-import { effectiveScheduleChatIds } from '../services/schedule-store.js';
+import { scheduledTaskExecutionChatMatches, type ScheduleExecutionSession } from './schedule-execution-target.js';
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import type { ScheduledTask, TrustedCaller } from '../types.js';
 import { parseScheduleRunAsClaim, scheduledTaskRunAs } from './schedule-run-as.js';
@@ -54,6 +54,16 @@ export function isManualScheduledTurn(task: ScheduledTask, turnId: string): bool
     && task.manualRunAuthorization.turnIds.includes(turnId);
 }
 
+export function scheduledAuthorityAdmissionKey(record: ScheduleAuthorityRecord): string {
+  return createHash('sha256').update(JSON.stringify({
+    definition: backgroundAuthorityKey(record.task),
+    kind: record.kind, controlOpenId: record.controlOpenId, controlUnionId: record.controlUnionId,
+    credentialOpenId: record.credentialOpenId, runScopes: record.runScopes,
+    personalRunAuthorizationRevision: record.personalRunAuthorizationRevision,
+    grantId: record.grantId, selfManage: record.selfManage,
+  })).digest('hex');
+}
+
 /** A lookup or credential publication may await while the user edits/revokes
  * authority. Runtime accounting and topic materialization do not change this
  * definition fence. Call again after each asynchronous admission boundary. */
@@ -67,16 +77,9 @@ export function assertScheduledAuthorityCurrent(
     || (current.state === 'paused' && (context.turnId
       ? isManualScheduledTurn(current.task, context.turnId)
       : isManualScheduleRun(current.task, context.runId))));
-  const controlKey = (record: ScheduleAuthorityRecord) => JSON.stringify({
-    kind: record.kind, controlOpenId: record.controlOpenId, controlUnionId: record.controlUnionId,
-    credentialOpenId: record.credentialOpenId, runScopes: record.runScopes,
-    personalRunAuthorizationRevision: record.personalRunAuthorizationRevision,
-    grantId: record.grantId, selfManage: record.selfManage,
-  });
   if (!permitted || !current
     || (context.runId && current.task.lastRunId !== context.runId)
-    || backgroundAuthorityKey(current.task) !== backgroundAuthorityKey(original.task)
-    || controlKey(current) !== controlKey(original)) {
+    || scheduledAuthorityAdmissionKey(current) !== scheduledAuthorityAdmissionKey(original)) {
     throw new Error('schedule authority changed during turn admission');
   }
 }
@@ -215,6 +218,7 @@ export function authorizeScheduledTurn(input: {
   turnId: string;
   sessionLarkAppId: string;
   sessionChatId: string;
+  executionSession?: ScheduleExecutionSession;
   isOwnerAllowed: (larkAppId: string, ownerOpenId: string) => boolean;
   /** Daemon-owned exact-turn liveness. Omit on paths that cannot prove it. */
   isScheduledTurnLive?: (turnId: string) => boolean;
@@ -266,13 +270,7 @@ export function authorizeScheduledTurn(input: {
   // their one chatId). The provenance reader does not migrate rows, so a
   // hand-corrupted chatIds shape must fail closed as a binding mismatch rather
   // than throw out of the error-code contract.
-  let boundChatIds: string[];
-  try {
-    boundChatIds = effectiveScheduleChatIds(task);
-  } catch {
-    return { error: 'binding_mismatch' };
-  }
-  if (!boundChatIds.includes(input.sessionChatId)) {
+  if (!scheduledTaskExecutionChatMatches(task, input.sessionChatId, input.turnId, input.executionSession)) {
     return { error: 'binding_mismatch' };
   }
 

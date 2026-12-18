@@ -916,6 +916,29 @@ describe('CodexBridgeQueue', () => {
     ]);
   });
 
+  it('does not replay an outgoing session buffer into a newer mark after rotation cleanup', () => {
+    const q = new CodexBridgeQueue();
+    q.mark('old', 'old input', 100);
+    q.mark('new', 'new input', 500);
+
+    // While the old fingerprint owns the head, the new input is buffered. Its
+    // late timestamp is AFTER the incoming mark and the rotation boundary: this
+    // is still outgoing evidence, never proof that it belongs to the new session.
+    q.ingest([userEv('new input', 'u-outgoing', 600)]);
+    expect(q.peek().find(turn => turn.turnId === 'new')?.started).toBe(false);
+    q.discardUnmatched();
+    expect(q.dropPendingTurn('old')?.turnId).toBe('old');
+    expect(q.peek().find(turn => turn.turnId === 'new')?.started).toBe(false);
+
+    q.ingest([asstEv('stale old answer', 'a-outgoing', 650)]);
+    expect(q.drainEmittable()).toEqual([]);
+    q.ingest([userEv('new input', 'u-incoming', 700)]);
+    q.ingest([asstEv('fresh new answer', 'a-incoming', 800)]);
+    expect(q.drainEmittable()).toEqual([
+      expect.objectContaining({ turnId: 'new', finalText: 'fresh new answer' }),
+    ]);
+  });
+
   it('preserves a later successful event across two failed head drops', () => {
     const q = new CodexBridgeQueue();
     q.mark('failed-1', 'first submit failed', 100);

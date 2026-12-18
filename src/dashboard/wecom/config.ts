@@ -1,3 +1,4 @@
+import { isTMatesSelection } from '../../adapters/tmates/selection.js';
 import {DEFAULT_WECOM_SESSION_MODE,validateWecomSessionMode} from '../../im/wecom/config/session-mode.js';
 import {wecomCommandTriggerConflicts,wecomTriggerPassthrough} from '../../im/wecom/config/command-triggers.js';
 import { resolveCliSelection, selectionKeyForBot } from '../../setup/cli-selection.js';
@@ -13,9 +14,9 @@ import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { evaluateReadIsolationGate, qoderReadIsolationRedirectSupported } from '../../adapters/cli/read-isolation.js';
 import { backendSandboxCompatibilityError } from '../../adapters/backend/session-backend-selector.js';
 import { localSandboxApplies } from '../../adapters/backend/sandbox.js';
-import { probeScratchCapability } from '../../adapters/backend/scratch-capability.js';
+import { dashboardHostFacts } from '../host-facts.js';
 import { globalBuiltinSkillInjectionDefault, resolveSkillInjectionSupport } from '../../skills/injection-mode.js';
-import { hostDnsServers, proxyEnvKeys } from '../../core/sandbox-network-policy.js';
+import { proxyEnvKeys } from '../../core/sandbox-network-policy.js';
 import { buildSessionChildEnv, botInjectedEnv } from '../../core/env-policy.js';
 import { botConfigSandboxMode } from '../../adapters/cli/sandbox-mode.js';
 import { readFileSync, statSync } from 'node:fs';
@@ -200,7 +201,7 @@ export class WecomDashboardConfig {
     };
     return {
       sandboxNetworkPolicyPlatform: process.platform,
-      sandboxNetworkHostDns: process.platform === 'linux' ? hostDnsServers(path => readFileSync(path, 'utf8')) : [],
+      sandboxNetworkHostDns: process.platform === 'linux' ? dashboardHostFacts.hostDnsServers() : [],
       sandboxNetworkProxyEnv: proxyEnvKeys(env),
       sandboxCapable: backendSandboxCompatibilityError({
         backendType: core.backend,
@@ -220,7 +221,7 @@ export class WecomDashboardConfig {
         sessionDataDirSet: true,
       }).enabled,
       scratchSupported: process.platform === 'linux' || process.platform === 'darwin',
-      scratchCapability: probeScratchCapability(),
+      scratchCapability: dashboardHostFacts.scratchCapability(),
       skillInjectionSupport: resolveSkillInjectionSupport(cfg.cliId, cfg.cliPathOverride),
       skillInjectionDefault: globalBuiltinSkillInjectionDefault(),
       ownerReminderStates: WECOM_OWNER_REMINDER_STATES,
@@ -340,6 +341,9 @@ export class WecomDashboardConfig {
           profile.cliPathOverride = (patch.cliRuntime as Record<string, unknown>).executable;
         }
       }
+    }
+    if (isTMatesSelection(cli, typeof profile.wrapperCli === 'string' ? profile.wrapperCli : undefined)) {
+      throw new Error('wecom_invalid_configuration');
     }
     try {
       const sessionMode = body.sessionMode !== undefined ? validateWecomSessionMode(body.sessionMode) : config.sessionMode;

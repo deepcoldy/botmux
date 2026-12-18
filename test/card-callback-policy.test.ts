@@ -563,4 +563,54 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
     };
     expect(findDisallowedCardCallback(legitCard, 'card', pluginPolicy)).toBeNull();
   });
+
+  it.each(['input', 'select_static'] as const)(
+    'admits standalone Card 2.0 %s carrying allowed behaviors callback and rejects unauthorized top-level value',
+    tag => {
+      const control = {
+        tag,
+        name: 'standalone_control',
+        ...(tag === 'select_static' ? { options: [{ text: { tag: 'plain_text', content: 'A' }, value: 'a' }] } : {}),
+        behaviors: [{ type: 'callback', value: { action: 'demo.pick' } }],
+      };
+      expect(findDisallowedCardCallback(control, 'card', pluginPolicy)).toBeNull();
+      expect(findDisallowedCardCallback(control, 'card')).not.toBeNull();
+      expect(findDisallowedCardCallback({ ...control, value: { action: 'other.evil' } }, 'card', pluginPolicy))
+        .toBe('card.value');
+      expect(findDisallowedCardCallback({ ...control, value: {} }, 'card', pluginPolicy))
+        .toBe('card.value');
+    },
+  );
+
+  it('does not reject non-action top-level value metadata on controls inside an admitted form', () => {
+    // Compatibility regression (P2-4): an existing plugin form may carry
+    // arbitrary control metadata in `value`; the form submit is the trust
+    // anchor. The standalone-control value fence must not fire here, and this
+    // must hold even for plugins that never declare microFeedback.
+    const formWithMetadataValue = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'form', name: 'f', elements: [
+          { ...selectControl(), value: { foo: 'bar' } },
+          { tag: 'input', name: 'q', value: 'default text' },
+          behaviorsSubmit(),
+        ],
+      }] },
+    };
+    expect(findDisallowedCardCallback(formWithMetadataValue, 'card', pluginPolicy)).toBeNull();
+
+    // A real smuggled callback action on a control value is still caught by the
+    // generic value.action check even inside the admitted form.
+    const formWithSmuggledAction = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'form', name: 'f', elements: [
+          { ...selectControl(), value: { action: 'other.evil' } },
+          behaviorsSubmit(),
+        ],
+      }] },
+    };
+    const smuggledPath = findDisallowedCardCallback(formWithSmuggledAction, 'card', pluginPolicy);
+    expect(smuggledPath).toMatch(/\.value\.action$/);
+  });
 });

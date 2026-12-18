@@ -144,6 +144,7 @@ const nativeLinks = new Map<string, Promise<string | undefined>>();
 /** A read-only preload, shared by the daemon and CLI final delivery. A platform
  * launch URL is never recorded as a created ticket or a successful handoff. */
 export async function prepareNativeOncallCard(appId: string, chatId: string, questionId: string, sessionId?: string): Promise<string | undefined> {
+  if (!questionId.startsWith('om_')) return undefined;
   const bot = getBot(appId).config;
   const effectivePolicy = resolveEffectiveOncallPolicy(bot.oncallGroup, chatId);
   if (!oncallGroupEnabled(bot.oncallGroup, chatId) || effectivePolicy?.flowMode !== 'classify'

@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { sessionSearchText, workbenchSessionTitle, type WorkbenchSessionRow } from './agent-workbench-model.js';
+import { sessionSearchText, type WorkbenchSessionRow } from './agent-workbench-model.js';
+import { useWorkbenchRows } from './agent-workbench-session-list.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
 import { PrivateGuidancePanel } from './private-guidance-panel.js';
+import { sessionDisplayTitle, ui } from './ui.js';
 
 function DutySessionRow({ row, open, updated }: { row: WorkbenchSessionRow; open(): void; updated: number }) {
   const [question, setQuestion] = useState('');
@@ -16,7 +18,7 @@ function DutySessionRow({ row, open, updated }: { row: WorkbenchSessionRow; open
     return () => cancel.abort();
   }, [row.sessionId]);
   return <li><button onClick={open}>
-    <span><small>{row.chatDisplayName || row.chatId}</small><strong>{question || workbenchSessionTitle(row)}</strong></span>
+    <span><small>{row.chatDisplayName || row.chatId}</small><strong>{question || sessionDisplayTitle(row)}</strong></span>
     {updated > 0 && <time dateTime={new Date(updated).toISOString()}>
       {new Date(updated).toLocaleString('zh-CN', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'})}
     </time>}
@@ -29,7 +31,7 @@ export function DutySessionsPage({ sessions }: { sessions: WorkbenchSessionRow[]
   const [selected, setSelected] = useState<WorkbenchSessionRow>();
   useClosedHistorySearch(query, undefined, 'duty-sessions');
   const search = query.trim().toLowerCase();
-  const rows = sessions.filter(row => supportsPrivateGuidance(row) && sessionSearchText(row).includes(search));
+  const rows = useWorkbenchRows(sessions).filter(row => supportsPrivateGuidance(row) && sessionSearchText(row).includes(search));
   const updated = (row: WorkbenchSessionRow) => row.lastMessageAt || row.closedAt || row.spawnedAt || 0;
   rows.sort((a, b) => updated(b) - updated(a));
 
@@ -43,6 +45,7 @@ export function DutySessionsPage({ sessions }: { sessions: WorkbenchSessionRow[]
     {rows.length > limit && <button onClick={() => setLimit(n => n + 15)}>显示更多会话</button>}
     {rows.length === 0 && <p role="status">{search ? '没有找到匹配的会话' : '暂无可用的飞书群会话'}</p>}
     {selected && <PrivateGuidancePanel sessionId={selected.sessionId} group={selected.chatDisplayName || selected.chatId || ''}
+      canPublish={ui.hostTerminal === true || ui.workbenchCapabilities.canRequestGuidance === true}
       close={() => setSelected(undefined)} />}
   </main>;
 }

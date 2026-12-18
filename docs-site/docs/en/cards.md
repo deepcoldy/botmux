@@ -104,8 +104,11 @@ When the agent asks with `botmux ask`, or Claude Code / Codex asks a question on
 | "Add a note, or write your own answer if none fits" | Most questions have this box under their options (unless the asker turned it off, or the card has text / number fields). With options ticked, what you write is a note on that question and goes to the asker with them; with nothing ticked, it is that question's answer. Up to 1000 characters per question, 2000 per card |
 | Text / number fields | Fill them in; required fields can't be blank, and numbers must stay within any given range |
 | The small line @-mentions one person | The asker named an answerer with `--answerer`, and only that person can submit (questions routed in from another app show "only the designated member may answer" instead). It only limits who can answer; it is not a business approval |
+| A custom title, header color or body | The asker changed the card shell with `--title`, `--template` and `--body-file`: the title and color are theirs, and the body sits above the question, which is bold. Such a card has a single small footer line (timeout default, deadline, reply in the topic); once it ends the title stays and a tag next to it says "Answered", "Default applied", "Timed out" or "No longer valid" |
+| One row of buttons at the bottom | The asker used `--layout row`: a click on a button submits that option; the filled button is the recommended option (the timeout default is not filled; the small line names it) |
+| "Defaults to "…" on timeout" in the small line | The asker used `--timeout-default`: if nobody answers before the deadline, that option is used. The card turns grey with a "Default applied" tag, the result line reads "⏱ that option", and a small line below says the preset was applied, not chosen by a person |
 
-After you submit, the card turns green ("Submitted") and lists what you chose or wrote under each question with ✓ (a note on its own "Note: …" line) and who submitted it; a timed-out or invalidated card turns grey and still shows the questions. Without a designated answerer, anyone in the chat who can talk to the bot can answer. If no option fits, you can also just reply in the topic with text. When an ask has so many questions and options that checkboxes no longer fit on one card, the card only lists them; reply with your answer in the chat. See [CLI commands](/en/cli-commands) for the flags.
+After you submit, the card turns green ("Submitted") and lists what you chose or wrote under each question with ✓ (a note on its own "Note: …" line) and who submitted it (the caller's `--answerer-label` or the locally known name; when neither is known, Feishu still resolves the open_id to the name); a custom title stays and only turns green; a timed-out or invalidated card turns grey and still shows the questions. Without a designated answerer, anyone in the chat who can talk to the bot can answer. If no option fits, you can also just reply in the topic with text. When an ask has so many questions and options that checkboxes no longer fit on one card, the card only lists them; reply with your answer in the chat. See [CLI commands](/en/cli-commands) for the flags.
 
 ### Terminal permission card (Claude Code)
 
@@ -272,11 +275,17 @@ The footer at the bottom of the final reply card can show the items below; toggl
 |---------|---------|---------|
 | `replyFooterEnabled` | Master switch; when off the whole footer is hidden and the item settings are kept | On |
 | `replyFooterBrand` | Brand signature (customize the text with `brandLabel`) | On |
+| `replyFooterConsole` | Platform console link; appears only when remote access is on, the host is bound to the central platform, and the brand signature is shown. Turning it off hides just this link | On |
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
+| `replyFooterSession` | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available | Off |
 | `replyFooterVoice` | Voice summary button | On |
 | `showReplyTiming` | Waiting and execution time | Off |
+
+When `replyFooterSession` is on, the short ID appears before the recipients. Side answers, progress updates and folded replies also respect the footer settings. A report delivered directly to the original thread uses that thread's session ID. Public reports and reports posted after a failed relay use the publishing session's ID.
+
+Listener prechecks have no session and omit the footer. Custom cards sent as non-final replies only add recipient mentions when needed. In unified mode (`replyCardMode: "unified"`), a failed or empty turn has no reply footer if it produces no final reply card.
 
 ### Where usage is shown
 

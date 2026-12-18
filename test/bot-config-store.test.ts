@@ -5,7 +5,7 @@
  *
  * Run: pnpm vitest run test/bot-config-store.test.ts
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -471,6 +471,28 @@ describe('bot-config store', () => {
     }
   });
 
+  it.each([
+    ['sandbox', { sandbox: 'oncall' }],
+    ['credential source', { credentialsSourceDir: '/accounts/b' }],
+    ['legacy credential source without cliId', { cliId: undefined, credentialsSourceDir: '/accounts/b' }],
+  ])('shows and persists the isolated recap opt-in through /config (%s)', async (_name, isolation) => {
+    const { registry, store } = await loaded(isolation);
+    const spec = store.findConfigField('replyCardRecap')!;
+    const shown = () => store.getConfigCardData('app_default', [])?.booleans
+      .find((row: { key: string; on: boolean }) => row.key === 'replyCardRecap')?.on;
+    expect(shown()).toBe(false);
+
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().replyCardRecap).toBe(true);
+    expect(registry.getBot('app_default').config.replyCardRecap).toBe(true);
+    expect(shown()).toBe(true);
+
+    expect(await store.applyConfigField('app_default', spec, false)).toMatchObject({ ok: true });
+    expect(readConfig().replyCardRecap).toBe(false);
+    expect(registry.getBot('app_default').config.replyCardRecap).toBe(false);
+    expect(shown()).toBe(false);
+  });
+
   it('checks a picker model snapshot inside the file lock before writing effort', async () => {
     const { registry, store } = await loaded({ model: 'opus' });
     const { withFileLock } = await import('../src/utils/file-lock.js');
@@ -723,6 +745,35 @@ describe('bot-config store', () => {
     // A fresh reload accepts the next generation instead of running one
     // family's binary under the other family's interaction contract.
     expect(() => registry.loadBotConfigs()).not.toThrow();
+  });
+
+  it('publishes the complete CLI selection to a registry replaced during rename', async () => {
+    const runtime = { id: 'vendor-codex', executable: '/opt/bin/vendor-codex' } as const;
+    const { registry, store } = await loaded({
+      cliId: 'codex', cliRuntime: { ...runtime, update: { provider: 'none' } }, cliPathOverride: runtime.executable,
+    });
+    const oldConfig = registry.getBot('app_default').config;
+    const actualRename = fsp.rename;
+    let replacedByReload = false;
+    const renameSpy = vi.spyOn(fsp, 'rename').mockImplementation(async (oldPath, newPath) => {
+      if (!replacedByReload && String(newPath) === configPath) {
+        registry.loadBotConfigs().forEach((cfg: any) => registry.registerBot(cfg));
+        replacedByReload = registry.getBot('app_default').config !== oldConfig;
+      }
+      return actualRename(oldPath, newPath);
+    });
+    try {
+      expect(await store.applyConfigField('app_default', store.findConfigField('cli')!, 'kimi'))
+        .toMatchObject({ ok: true });
+    } finally {
+      renameSpy.mockRestore();
+    }
+    expect(replacedByReload).toBe(true);
+    expect(readConfig()).toMatchObject({ cliId: 'kimi' });
+    const live = registry.getBot('app_default').config;
+    expect(live).toMatchObject({ cliId: 'kimi' });
+    expect(live.cliRuntime).toBeUndefined();
+    expect(live.cliPathOverride).toBeUndefined();
   });
 
   it.each([
@@ -2743,6 +2794,14 @@ describe('bot-config store', () => {
     expect(readConfig().replyDelivery).toBeUndefined();
   });
 
+  it.each(['opencode', 'opencode2'])('rejects %s transcript under oncall when the bot moves XDG_DATA_HOME outside the host mount', async cliId => {
+    const { store } = await loaded({ cliId, sandbox: 'oncall', env: { XDG_DATA_HOME: '/custom/data' } });
+    const spec = store.findConfigField('replyDelivery')!;
+    const r = await store.applyConfigField('app_default', spec, 'transcript');
+    expect(r).toMatchObject({ ok: false, reason: 'reply_delivery_unsupported' });
+    expect(readConfig().replyDelivery).toBeUndefined();
+  });
+
   it('accepts replyDelivery=transcript for doubao under oncall (authPaths directory bind keeps the host path readable)', async () => {
     const { store } = await loaded({ cliId: 'doubao', sandbox: 'oncall' });
     const spec = store.findConfigField('replyDelivery')!;
@@ -2752,24 +2811,24 @@ describe('bot-config store', () => {
   });
 
   it('#2828 P2: legacy entry with persisted transcript on a non-capture CLI (no scratch) is not locked — editing an unrelated field succeeds', async () => {
-    // 可达形状：claude-code+transcript 切 cliId 到 opencode（invariant master 历来放行，
-    // 运行时回落 send）。窄化前的判据会把该 bot 的任何字段编辑锁死在
-    // reply_delivery_unsupported；现在改 model/name 等无关字段必须成功。
-    const { store } = await loaded({ cliId: 'opencode', replyDelivery: 'transcript', model: 'old' });
+    // 可达形状：claude-code+transcript 切 cliId 到无普通转写采集的 antigravity
+    //（invariant master 历来放行，运行时回落 send）。窄化前的判据会把该 bot 的
+    // 任何字段编辑锁死在 reply_delivery_unsupported；现在改 model/name 等无关字段必须成功。
+    const { store } = await loaded({ cliId: 'antigravity', replyDelivery: 'transcript', model: 'old' });
     const r = await store.applyConfigField('app_default', store.findConfigField('model')!, 'new-model');
     expect(r.ok).toBe(true);
-    expect(readConfig()).toMatchObject({ cliId: 'opencode', replyDelivery: 'transcript', model: 'new-model' });
+    expect(readConfig()).toMatchObject({ cliId: 'antigravity', replyDelivery: 'transcript', model: 'new-model' });
 
     // 直接写 transcript 到不支持的 CLI 仍被写入门禁拒绝（master 既有行为，不在本次放宽面）。
     const reject = await store.applyConfigField('app_default', store.findConfigField('replyDelivery')!, 'transcript');
     expect(reject).toMatchObject({ ok: false, reason: 'reply_delivery_unsupported' });
 
-    // 该 entry 切 scratch 也不锁：opencode「从来没有」转写采集，scratch 下显式
-    // transcript 只是运行时回落 send（不静默）。锁它会误伤存量 bots.json。
+    // 该存量 entry 切 scratch 也不锁：普通 antigravity 的显式 transcript 只是
+    // 运行时回落 send。锁它会误伤存量 bots.json。
     const sandboxStore = await import('../src/services/sandbox-store.js');
     const sr = await sandboxStore.updateBotSandboxMode('app_default', 'scratch');
     expect(sr.ok).toBe(true);
-    expect(readConfig()).toMatchObject({ cliId: 'opencode', sandbox: 'scratch', replyDelivery: 'transcript' });
+    expect(readConfig()).toMatchObject({ cliId: 'antigravity', sandbox: 'scratch', replyDelivery: 'transcript' });
   });
 
   it('#2828 P3: codex+scratch+transcript switching cliId to a never-capture CLI stays allowed (master-reachable legacy shape), to doubao/cursor stays rejected', async () => {

@@ -266,7 +266,7 @@ describe('Qoder CLI adapter', () => {
     expect(CLI_ID_CHOICES['37']).toBe('atomcode');
     expect(CLI_ID_CHOICES['38']).toBe('codebuddy');
     expect(CLI_ID_CHOICES['39']).toBe('qodercli');
-    expect(Object.keys(CLI_ID_CHOICES).at(-1)).toBe('39');
+    expect(CLI_ID_CHOICES['40']).toBe('onlyloops');
   });
 
   it('encodes framed stdin lines with ::botmux-qodercli: prefix and turn metadata', async () => {

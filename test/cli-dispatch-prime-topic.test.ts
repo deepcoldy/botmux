@@ -75,6 +75,8 @@ async function dispatch(options: {
     const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((done, reject) => {
       const child = spawnTsEvalWithRepoImports(code, { env: { ...env, HOME: home, USERPROFILE: home, SESSION_DATA_DIR: data,
         BOTS_CONFIG: configs, BOTMUX_LARK_GATE_RETRY_BASE_MS: '1',
+        // Fixture pins dispatch seed/prime routing, not the multi-topic default.
+        BOTMUX_MULTI_TOPIC_ENABLED: 'true',
         BOTMUX_DAEMON_IPC_PORT: String((server.address() as AddressInfo).port) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 });
       let stdout = ''; let stderr = '';
       child.stdout!.on('data', chunk => { stdout += chunk; }); child.stderr!.on('data', chunk => { stderr += chunk; });

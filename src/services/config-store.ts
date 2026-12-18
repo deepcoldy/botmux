@@ -6,6 +6,7 @@ import { withManagedDirectoriesAsync } from './managed-directory-retention.js';
 import { promises as fsp } from 'node:fs';
 import { getBot, getLoadedConfigPath } from '../bot-registry.js';
 import { notifyAwaySummaryFocusRevoked } from './away-summary-focus-revocation.js';
+import { canonicalSandboxWire, normalizeReplyCardRecapConfig, replyCardRecapTransitionMayRevoke } from './reply-card-recap-policy.js';
 import { assertQuotaFallbackGraphAcyclic } from './quota-fallback.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { assertCodexInstanceConfigWrite } from './codex-instance-config-guard.js';
@@ -75,15 +76,31 @@ export function findEntryIndex(raw: any[], larkAppId: string): number {
   return raw.findIndex((e: any) => e?.larkAppId === larkAppId);
 }
 
-function notifyReplyCardRecapRevocation(previousRaw: any[], nextRaw: any[], larkAppId: string): void {
-  const wasEnabled = previousRaw.find(entry => entry?.larkAppId === larkAppId)?.replyCardRecap === true;
-  const isEnabled = nextRaw.find(entry => entry?.larkAppId === larkAppId)?.replyCardRecap === true;
-  if (wasEnabled && !isEnabled) {
-    // Publish the live value BEFORE notifying workers. The await that follows
-    // the commit lets queued card settlements run before the caller's own
-    // post-rmw sync; they must see off here rather than issue a fresh request.
-    try { getBot(larkAppId).config.replyCardRecap = undefined; } catch { /* CLI process / unregistered bot */ }
-    notifyAwaySummaryFocusRevoked(larkAppId);
+function publishReplyCardRecapCommit(previousRaw: any[], nextRaw: any[], larkAppId: string): void {
+  const previousEntry = previousRaw.find(entry => entry?.larkAppId === larkAppId);
+  const nextEntry = nextRaw.find(entry => entry?.larkAppId === larkAppId);
+  const previous = normalizeReplyCardRecapConfig(previousEntry);
+  const next = normalizeReplyCardRecapConfig(nextEntry);
+  if (JSON.stringify(previous) === JSON.stringify(next)) return;
+
+  // Publish EVERY committed policy direction (including OFF→ON) to the current
+  // registry object before notification or later bookkeeping. A registry reload
+  // may have replaced the caller's captured object, and post-rename failure must
+  // not strand durable ON/OFF behind stale in-memory state.
+  try {
+    const cfg = getBot(larkAppId).config;
+    if (nextEntry) {
+      cfg.cliId = next.cliId as typeof cfg.cliId;
+      cfg.sandbox = canonicalSandboxWire(next.sandbox) as typeof cfg.sandbox;
+      cfg.readIsolation = next.readIsolation;
+      cfg.credentialsSourceDir = next.credentialsSourceDir as typeof cfg.credentialsSourceDir;
+    }
+    cfg.replyCardRecap = next.replyCardRecap as typeof cfg.replyCardRecap;
+  } catch { /* CLI process / unregistered bot */ }
+
+  const transition = { previous, next };
+  if (replyCardRecapTransitionMayRevoke(transition)) {
+    notifyAwaySummaryFocusRevoked(larkAppId, transition);
   }
 }
 
@@ -144,7 +161,7 @@ export async function rmwBotEntry<T>(
         await writeRawConfigAtomic(path, raw, async () => {
           // Preserve the pre-existing live-revocation order while keeping both
           // post-rename effects inside the managed-directory reservation.
-          notifyReplyCardRecapRevocation(previousRaw, raw, larkAppId);
+          publishReplyCardRecapCommit(previousRaw, raw, larkAppId);
           await options.onCommitted?.();
         }, options.beforeCommit);
         return { ok: true as const };

@@ -34,26 +34,17 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import {
+  probe,
+  zmxSnapshot,
+  herdrProbe,
+  zellijRestore,
+  bot,
+  wp,
+  transferState,
+} from './helpers/restore-zombie-close-state.js';
 
 let tempDir: string;
-
-// Mutable probe verdict the mocked TmuxBackend returns this test run.
-const probe = vi.hoisted(() => ({ result: 'exists' as 'exists' | 'missing' | 'unknown' }));
-const zmxSnapshot = vi.hoisted(() => ({
-  ok: true,
-  sessions: [] as string[],
-  unhealthySessions: [] as string[],
-}));
-const herdrProbe = vi.hoisted(() => ({ result: 'exists' as 'exists' | 'missing' | 'unknown' }));
-const zellijRestore = vi.hoisted(() => ({ resolution: { status: 'alive' } as any }));
-// Mutable bot-side wrapperCli for the wrapper-axis mismatch tests.
-const bot = vi.hoisted(() => ({
-  cliId: 'claude-code' as import('../src/adapters/cli/types.js').CliId,
-  cliRuntime: undefined as import('../src/adapters/cli/runtime.js').CliRuntimeConfig | undefined,
-  cliPathOverride: undefined as string | undefined,
-  wrapperCli: undefined as string | undefined,
-  cliLaunchMode: undefined as import('../src/core/cli-launch-mode.js').CliLaunchMode | undefined,
-}));
 
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({ canTalk: vi.fn(() => true) }));
 
@@ -74,15 +65,6 @@ vi.mock('../src/utils/logger.js', () => ({
 
 vi.mock('../src/services/frozen-card-store.js', () => ({
   deleteFrozenCards: vi.fn(),
-}));
-
-// Shared holder so the mocked worker-pool's closeSession evicts from the SAME
-// Map the test passes into restoreActiveSessions — production's closeSession
-// evicts from activeSessionsRegistry, which IS that Map.
-const wp = vi.hoisted(() => ({ registry: null as Map<string, any> | null }));
-const transferState = vi.hoisted(() => ({
-  active: new WeakSet<object>(),
-  callbacks: new WeakMap<object, Set<() => void>>(),
 }));
 
 vi.mock('../src/core/worker-pool.js', () => ({
@@ -1585,6 +1567,47 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     expect(call![3]?.reattachLiveBackend).toBeUndefined();
   });
 
+  it('restores a deferred managed B import without re-attaching retained adopt A', async () => {
+    probe.result = 'exists';
+    const s = makeActivePersistentSession('om_deferred_import_restore');
+    s.title = 'Adopt: A';
+    s.cliSessionId = 'native-b';
+    s.workerGeneration = 4;
+    s.adoptedFrom = {
+      source: 'tmux', tmuxTarget: 'old:0.0', originalCliPid: 111,
+      cliId: 'traex', sessionId: 'native-a', cwd: '/tmp/proj',
+    } as any;
+    s.projectImportSource = 'resume_import';
+    s.pendingSharedResumeImport = 'native-b';
+    s.pendingSharedResumeImportPrevious = {
+      workingDir: '/tmp/proj', cliSessionId: 'native-a', adoptedFrom: s.adoptedFrom,
+      title: 'Adopt: A', hasHistory: true,
+    };
+    sessionStore.updateSession(s);
+    vi.mocked(forkWorker).mockReturnValue(true);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    expect(forkAdoptWorker).not.toHaveBeenCalled();
+    expect(forkWorker).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session: expect.objectContaining({ sessionId: s.sessionId, cliSessionId: 'native-b' }),
+      }),
+      '',
+      true,
+      expect.objectContaining({ memoryNoticeAudience: 'owner-only' }),
+    );
+    expect(vi.mocked(forkWorker).mock.calls[0]![3]?.reattachLiveBackend).not.toBe(true);
+    const persisted = sessionStore.getSession(s.sessionId)!;
+    expect(vi.mocked(forkWorker).mock.calls[0]![0].adoptedFrom).toBeUndefined();
+    expect(persisted.pendingSharedResumeImport).toBe('native-b');
+    expect(persisted.pendingSharedResumeImportPrevious).toBeDefined();
+    expect(persisted.adoptedFrom?.sessionId).toBe('native-a');
+    expect(map.get(sessionKey('om_deferred_import_restore', 'app_test'))).toBeDefined();
+  });
+
   it('migrates a live legacy Zellij adopt pid to the current root and re-attaches', async () => {
     probe.result = 'exists';
     zellijRestore.resolution = {
@@ -2323,5 +2346,90 @@ describe('restoreActiveSessions — deployment interrupted Codex turn', () => {
     const active = new Map<string, DaemonSession>(); wp.registry = active;
     await restoreActiveSessions(active);
     expect(forkWorker).not.toHaveBeenCalled();
+  });
+});
+
+describe('restoreActiveSessions — TMates interrupted close recovery', () => {
+  function seedTmatesClose(step: 'checking' | 'stop' | 'exit') {
+    // Match the bot selection so the ordinary CLI-mismatch cleanup does not close
+    // the row before the TMates close-fence recovery under test.
+    bot.cliId = 'remote-runner';
+    bot.wrapperCli = 'botmux tmates-runner';
+    const s = sessionStore.createSession('oc_tmates_chat', `om_tmates_${step}`, 'TMates', 'group');
+    s.larkAppId = 'app_test';
+    s.workingDir = '/tmp/proj';
+    s.scope = 'thread';
+    s.cliId = 'remote-runner';
+    s.wrapperCli = 'botmux tmates-runner';
+    s.backendType = 'remote-runner';
+    sessionStore.updateSession(s);
+    mutatePersistedSessionRow(tempDir, 'app_test', s.sessionId, row => {
+      row.remoteBackendState = {
+        version: 1,
+        provider: 'tmates',
+        generation: 3,
+        remoteSessionId: 'rs-1',
+        agentThreadId: '123',
+        providerState: { binding: 'bind', closingStep: step, pending: { turnId: 'om_one' } },
+      };
+    });
+    sessionStore.init('app_test');
+    return sessionStore.getSessionFresh(s.sessionId)!;
+  }
+
+  it.each(['checking', 'stop', 'exit'] as const)('completes the durable %s close before reattach', async step => {
+    const s = seedTmatesClose(step);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    await restoreActiveSessions(map);
+    expect(vi.mocked(closeSession)).toHaveBeenCalledWith(s.sessionId);
+    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('closed');
+    expect([...map.values()].some(ds => ds.session.sessionId === s.sessionId)).toBe(false);
+    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
+  });
+
+  it('keeps the owner reachable for an explicit close retry when recovery fails', async () => {
+    const s = seedTmatesClose('stop');
+    vi.mocked(closeSession).mockResolvedValueOnce({ ok: false, error: 'remote_runner_worker_not_ready' } as any);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    await restoreActiveSessions(map);
+    const row = sessionStore.getSessionFresh(s.sessionId)!;
+    expect(row.status).toBe('active');
+    expect((row.remoteBackendState as any).providerState.closingStep).toBe('stop');
+    expect(row.restoreQuarantinedAt).toBeTruthy();
+    // The runtime owner stays registered so a later explicit closeSession() can
+    // resolve it and wake a close-control worker (not remote_runner_worker_missing).
+    const registered = [...map.values()].find(ds => ds.session.sessionId === s.sessionId);
+    expect(registered).toBeTruthy();
+    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
+    // A second, explicit close uses the faithful mock close and converges.
+    const retry = await closeSession(s.sessionId);
+    expect(retry.ok).toBe(true);
+    expect(vi.mocked(closeSession)).toHaveBeenCalledTimes(2);
+    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('closed');
+  });
+
+  it('does not run TMates close recovery for a tmates row without a close fence', async () => {
+    // Match the bot selection so the ordinary CLI-mismatch cleanup does not close it.
+    bot.cliId = 'remote-runner';
+    bot.wrapperCli = 'botmux tmates-runner';
+    const s = sessionStore.createSession('oc_rr_chat', 'om_rr_plain', 'RR', 'group');
+    s.larkAppId = 'app_test';
+    s.scope = 'thread';
+    s.cliId = 'remote-runner';
+    s.wrapperCli = 'botmux tmates-runner';
+    s.backendType = 'remote-runner';
+    sessionStore.updateSession(s);
+    mutatePersistedSessionRow(tempDir, 'app_test', s.sessionId, row => {
+      row.remoteBackendState = { version: 1, provider: 'tmates', generation: 1, providerState: { binding: 'b' } };
+    });
+    sessionStore.init('app_test');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    await restoreActiveSessions(map);
+    expect(vi.mocked(closeSession)).not.toHaveBeenCalledWith(s.sessionId);
+    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('active');
+    expect([...map.values()].some(ds => ds.session.sessionId === s.sessionId)).toBe(true);
   });
 });

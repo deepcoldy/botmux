@@ -1,3 +1,4 @@
+import { scheduledTaskExecutionChatMatches } from './schedule-execution-target.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
 /** Registered scheduled jobs may outlive a turn; a Unix UID is never a job credential. */
 import { randomUUID } from 'node:crypto';
@@ -7,7 +8,6 @@ import type { IdentityRouteTool } from '../services/trigger-user-auth.js';
 import { getBot, type BotConfig } from '../bot-registry.js';
 import { localeForBot } from '../i18n/index.js';
 import { canOperate } from '../im/lark/event-dispatcher.js';
-import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import * as sessionStore from '../services/session-store.js';
@@ -66,7 +66,7 @@ export function resolveAuthorizedScheduledSession(
   if (!authority || authority.kind !== 'direct'
     || (authority.state !== 'active' && !(authority.state === 'completed' && isAutoCompletedSchedule(authority.task)))) return null;
   if ((authority.task.larkAppId && authority.task.larkAppId !== larkAppId)
-    || !scheduleStore.effectiveScheduleChatIds(authority.task).includes(chatId)) return null;
+    || !scheduledTaskExecutionChatMatches(authority.task, chatId, scheduledTurnId, session)) return null;
   if (ds?.reportedIdentityModel ? identityStorageModelForDaemonSession(ds) !== 'proven'
     : !automaticallyClosed && readIdentityLayout(sessionDataDir, sessionId) !== 'proven') return null;
   return { ds, session, larkAppId, chatId, botConfig, scheduledTurnId, taskId, authority,
@@ -171,9 +171,9 @@ function unquoteEnvAssignment(body: string, key: string): string | undefined {
   return undefined;
 }
 
-function cachedIdentityNeedsRefresh(env: string | undefined, job: BackgroundExecutionRegistration): boolean {
+export function cachedIdentityNeedsRefresh(env: string | undefined, openId: string): boolean {
   if (!env || unquoteEnvAssignment(env, 'BOTMUX_IDENTITY_MODE') === 'denied'
-    || unquoteEnvAssignment(env, 'BOTMUX_IDENTITY_OPEN_ID') !== job.openId) return true;
+    || unquoteEnvAssignment(env, 'BOTMUX_IDENTITY_OPEN_ID') !== openId) return true;
   // Inspect every actual regional field, including i18nbd and tx.
   for (const line of env.split('\n')) {
     const key = line.slice(0, line.indexOf('='));
@@ -207,7 +207,7 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
   const current = () => recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, input.tool);
   // Legacy Lark UATs are opaque (no exp claim); ask the provider each time.
   if (referenceTool === 'lark-cli' || !current() || cachedIdentityNeedsRefresh(
-    recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, referenceTool), ctx.job)) {
+    recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, referenceTool), ctx.job.openId)) {
     const flightKey = JSON.stringify([input.sessionDataDir, ctx.job.id]);
     let pending = inFlightPublishes.get(flightKey);
     if (!pending) {

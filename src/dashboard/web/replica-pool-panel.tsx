@@ -106,8 +106,38 @@ export type ClusterOverviewApiSnapshot = {
     recentClaims: ClusterOverviewScheduleClaim[];
     truncated: boolean;
   };
+  queues?: {
+    supported: boolean;
+    alertLevel: 'ok' | 'warning' | 'critical';
+    inbox: {
+      queued: number;
+      claimed: number;
+      expiredClaims: number;
+      completed: number;
+      oldestQueuedAgeMs?: number;
+    };
+    outbox: {
+      pending: number;
+      reserved: number;
+      attempting: number;
+      ambiguous: number;
+      delivered: number;
+      oldestPendingAgeMs?: number;
+      oldestAmbiguousAgeMs?: number;
+      expiredReserved?: number;
+      expiredAttempting?: number;
+      oldestExpiredAttemptingAgeMs?: number;
+    };
+    controlOperations: {
+      pending: number;
+      attempting: number;
+      ambiguous: number;
+      completed: number;
+      oldestAmbiguousAgeMs?: number;
+    };
+  };
   degradedSections?: Array<{
-    section: 'replicas' | 'sessions' | 'schedules';
+    section: 'replicas' | 'sessions' | 'schedules' | 'queues';
     // Wire contract of ClusterDegradedSection: `error` is the sanitized detail
     // code; `reason` is only the failed|truncated classification.
     error: string;
@@ -273,6 +303,51 @@ export function ReplicaPoolPanel({
                   <span className="resource-pill">
                     <span>{tr('monitoring.replicas.scheduleSettled')}</span>
                     <strong>{activeOverview.schedules.settledRetainedClaims}</strong>
+                  </span>
+                ) : null}
+                {activeOverview.schedules.gcEligibleClaims > 0 ? (
+                  <span className="resource-pill" data-cluster-schedule-gc-eligible="">
+                    <span>{tr('monitoring.replicas.scheduleGcEligible')}</span>
+                    <strong>{activeOverview.schedules.gcEligibleClaims}</strong>
+                  </span>
+                ) : null}
+              </>
+            ) : null}
+            {activeOverview.queues?.supported ? (
+              <>
+                <span
+                  className={`resource-pill${activeOverview.queues.alertLevel !== 'ok' ? ' is-warn' : ''}`}
+                  data-cluster-queues-backlog=""
+                >
+                  <span>{tr('monitoring.replicas.queueBacklog')}</span>
+                  <strong>
+                    {activeOverview.queues.inbox.queued + activeOverview.queues.inbox.claimed}
+                    {' / '}
+                    {activeOverview.queues.outbox.pending
+                      + activeOverview.queues.outbox.reserved
+                      + activeOverview.queues.outbox.attempting}
+                  </strong>
+                </span>
+                {activeOverview.queues.outbox.ambiguous
+                  + (activeOverview.queues.outbox.expiredAttempting ?? 0)
+                  + activeOverview.queues.controlOperations.ambiguous > 0 ? (
+                  <span className="resource-pill is-warn" data-cluster-queues-ambiguous="">
+                    <span>{tr('monitoring.replicas.queueAmbiguous')}</span>
+                    <strong>
+                      {activeOverview.queues.outbox.ambiguous
+                        + (activeOverview.queues.outbox.expiredAttempting ?? 0)
+                        + activeOverview.queues.controlOperations.ambiguous}
+                    </strong>
+                  </span>
+                ) : null}
+                {activeOverview.queues.inbox.expiredClaims
+                  + (activeOverview.queues.outbox.expiredReserved ?? 0) > 0 ? (
+                  <span className="resource-pill is-warn" data-cluster-queues-expired-claims="">
+                    <span>{tr('monitoring.replicas.queueExpiredClaims')}</span>
+                    <strong>
+                      {activeOverview.queues.inbox.expiredClaims
+                        + (activeOverview.queues.outbox.expiredReserved ?? 0)}
+                    </strong>
                   </span>
                 ) : null}
               </>

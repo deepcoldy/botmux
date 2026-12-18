@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery } from '../src/services/antigravity-background-delivery.js';
-import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
+import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
+import { buildBtwReplyCard, buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { larkTransportEnabled } from '../src/core/types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -53,7 +54,7 @@ function rig(sharedRoot?: string) {
     antigravityBackgroundReplyPreview: new AntigravityBackgroundReplyPreview(() => receiptPath),
     codexBridgeFallbackActive: () => true,
     sessionId: 'sid-background',
-    replyDeliveryMode: () => 'send',
+    replyDeliveryMode: () => 'transcript',
     bridgeMarkerPath: () => markerPath,
     closeRequested: false,
     existsSync, readFileSync,
@@ -243,6 +244,58 @@ function daemonRig(h: ReturnType<typeof rig>, provider = new Map<string, string>
 }
 
 describe('Background preview overlap probes', () => {
+  it.each([
+    { enabled: true, next: false, missing: false },
+    { enabled: false, next: true, missing: false },
+    { enabled: true, next: true, missing: true },
+  ])('freezes the background card and UUID across retries ($enabled → $next, missing=$missing)', async ({ enabled, next, missing }) => {
+    // Real timers only: driving the retry setTimeout through vitest fake timers
+    // + advanceTimersByTimeAsync deadlocks under the `bun test` runner (the
+    // retry promise never resolves and the case hits the 180s timeout). A short
+    // real backoff keeps the test fast on both engines. The preference flip is
+    // applied inside the first POST so ordering is deterministic without any
+    // timer advancement.
+    const h = rig();
+    try {
+      const { scope, handle } = daemonRig(h);
+      const config = { followUpReply: true, replyFooterSession: enabled };
+      scope.getBot = () => ({ config });
+      scope.buildCanonicalFinalReplyCard = buildCanonicalFinalReplyCard;
+      scope.FINAL_OUTPUT_RETRY_BACKOFF_MS = [0, 40];
+      scope.deliverWithRetry = loadWorkerPoolFunction('deliverWithRetry', scope);
+      if (missing) scope.ds.session.sessionId = undefined;
+      scope.scopedReply.mockImplementationOnce(async () => {
+        // The card is already frozen into backgroundState.snapshot by now; flip
+        // the live preference (and restore the session id for the missing case)
+        // before the retry so a non-frozen rebuild would change the card.
+        config.replyFooterSession = next;
+        scope.ds.session.sessionId = h.scope.sessionId;
+        throw new Error('transient');
+      });
+      const delivery = handle({ type: 'absorbed_reply', progress: true, backgroundProgress: true, source: 'text',
+        turnId: 'om_footer', replyUuid: 'reply-1', answer: 'Progress' });
+      await delivery;
+      expect(scope.scopedReply).toHaveBeenCalledTimes(2);
+      const [first, retry] = scope.scopedReply.mock.calls;
+      expect(first[0].includes('sid: ')).toBe(enabled && !missing);
+      if (enabled && !missing) expect(first[0]).toContain('sid: sid-back');
+      expect(retry[3].uuid).toBe(first[3].uuid);
+      expect(retry[0]).toBe(first[0]);
+    } finally { h.close(); }
+  });
+
+  it.each(['replyFooterEnabled', 'replyFooterBrand', 'replyFooterRecipients'])('respects %s on side replies independently of session display', key => {
+    for (const replyFooterSession of [false, true]) {
+      const presentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', {
+        getBot: () => ({ config: { [key]: false, replyFooterSession } }),
+      })({ session: { sessionId: 'a1b2c3d4-rest' } });
+      const card = buildBtwReplyCard({ question: 'Q', answer: 'A', brand: 'SIGNATURE', recipientOpenId: 'ou_test', presentation });
+      expect(card.includes('SIGNATURE')).toBe(key === 'replyFooterRecipients');
+      expect(card.includes('ou_test')).toBe(key === 'replyFooterBrand');
+      expect(card.includes('sid: a1b2c3d4')).toBe(replyFooterSession && key !== 'replyFooterEnabled');
+    }
+  });
+
   it.each([false, true])('releases an expired preview barrier with the original carrier identity (adopt=%s)', async adoptMode => {
     vi.useFakeTimers();
     const h = rig();
@@ -394,13 +447,14 @@ describe('Background preview overlap probes', () => {
       const receipts: any[] = [];
       const daemonScope: Record<string, any> = {
         ownsLifecycleMutation: () => true,
-        ds: { session: { sessionId: 'sid-background', rootMessageId: 'om_root' }, larkAppId: 'api_bot', chatId: 'oc_test' },
+        ds: { session: { sessionId: 'sid-background', rootMessageId: 'om_root', promptInjection: 'none' }, larkAppId: 'api_bot', chatId: 'oc_test' },
         config: { session: { dataDir: h.root } }, antigravityBackgroundDeliveryPath, skipAntigravityBackgroundDelivery, bridgePostText,
         getBot: () => ({ config: { apiOnly: true, followUpReply: false } }),
         effectiveCliId: 'antigravity',
         isAntigravityBackgroundReply, isAntigravityOrdinaryProgress,
         isDutyTurn: () => false, isDutyOwnerTurn: () => false,
         isSilentMessageListenerSession: () => false, larkTransportEnabled,
+        logger: { debug: () => {}, warn: () => {}, error: () => {}, info: () => {} }, t: 'api-test',
         worker: { killed: false, send: (m: any) => receipts.push(m) },
       };
       daemonScope.managedAuxUiSuppressed = loadWorkerPoolClosure('managedAuxUiSuppressed', daemonScope);
@@ -545,6 +599,165 @@ describe('Background preview overlap probes', () => {
       expect(terminals).toContainEqual({ turnId: 'om_footer', status: 'completed' });
       expect(daemon.provider.size).toBe(1);
       expect(restored.scope.send.mock.calls.map(([m]: any[]) => m).filter((m: any) => m.type === 'final_output')).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it('forwards a preserved final at settlement before a delayed hot-off skip inside the preview retry window, while suppressing when final botmux send landed', async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const h = rig();
+    try {
+      const terminals = enableRealFinalEmitter(h);
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = true;
+      const daemon = daemonRig(h);
+      const conclusion = 'PRE_WAKEUP_CONCLUSION_5232: all checks and evidence are complete.';
+      const cleanup = 'Short cleanup note.';
+      h.queue.mark('om_reverse_skip_race', 'Question', Date.now());
+      h.append(user('Question'), running, answer(conclusion));
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      const speculative = h.scope.send.mock.calls.map(([m]: any[]) => m)
+        .find((m: any) => m.type === 'absorbed_reply');
+      expect(speculative).toMatchObject({ answer: conclusion, backgroundProgress: true });
+      expect(speculative.antigravityPreservedFinal).toBeUndefined();
+
+      // The daemon has not processed the speculative IPC yet. The live switch
+      // turns off and the wakeup arrives. The worker holds the preservation
+      // candidate until settlement, then emits it inside the <5s retry window
+      // when no `botmux send --response-kind final` occurred.
+      h.scope.followUpReplyLive = false;
+      daemon.scope.getBot = () => ({ config: { cliId: 'antigravity', replyDelivery: 'send', followUpReply: false } });
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(cleanup),
+      );
+      expect(h.scope.send.mock.calls.filter(([m]: any[]) => m.type === 'absorbed_reply')).toHaveLength(1);
+
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      for (let n = 0; n < 3; n++) { vi.advanceTimersByTime(500); h.tick(); }
+      h.scope.emitReadyCodexTurns();
+      const frames = h.scope.send.mock.calls.map(([m]: any[]) => m)
+        .filter((m: any) => m.type === 'absorbed_reply');
+      expect(frames).toHaveLength(2);
+      expect(frames[1]).toMatchObject({
+        answer: conclusion,
+        replyUuid: speculative.replyUuid,
+        antigravityPreservedFinal: true,
+      });
+
+      await daemon.handle(speculative);
+      await daemon.handle(frames[1]);
+      expect(daemon.receipts.map((m: any) => m.type)).toEqual([
+        'absorbed_reply_skipped', 'absorbed_reply_delivered',
+      ]);
+      expect(daemon.scope.scopedReply).toHaveBeenCalledTimes(1);
+      expect(daemon.provider.size).toBe(1);
+      const finalFrames = h.scope.send.mock.calls.map(([m]: any[]) => m)
+        .filter((m: any) => m.type === 'final_output');
+      expect(finalFrames).toMatchObject([{ content: cleanup }]);
+      expect(terminals).toContainEqual({ turnId: 'om_reverse_skip_race', status: 'completed' });
+
+      // Twin probe: same hot-off race, except the model DID deliver its answer
+      // via `botmux send --response-kind final` after wakeup. Neither the
+      // skipped speculative card nor the deferred wakeup placeholder may post.
+      h.scope.send.mockClear();
+      daemon.receipts.length = 0;
+      daemon.provider.clear();
+      daemon.scope.scopedReply.mockClear();
+      h.scope.followUpReplyLive = true;
+      daemon.scope.getBot = () => ({ config: { cliId: 'antigravity', replyDelivery: 'send', followUpReply: true } });
+      h.scope.screen = '>\n────────\n? for shortcuts · 1 task(s) · /tasks';
+      h.scope.newTask = true;
+      vi.advanceTimersByTime(1000);
+      const markedAt2 = Date.now();
+      h.queue.mark('om_reverse_skip_race_sent', 'Question 2', markedAt2);
+      h.append(user('Question 2'), running, answer('Waiting for task-99 to complete.'));
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      const speculative2 = h.scope.send.mock.calls.map(([m]: any[]) => m)
+        .find((m: any) => m.type === 'absorbed_reply');
+      expect(speculative2).toMatchObject({ answer: 'Waiting for task-99 to complete.', backgroundProgress: true });
+      h.scope.followUpReplyLive = false;
+      daemon.scope.getBot = () => ({ config: { cliId: 'antigravity', replyDelivery: 'send', followUpReply: false } });
+      await daemon.handle(speculative2);
+      expect(daemon.receipts.map((m: any) => m.type)).toEqual(['absorbed_reply_skipped']);
+      h.markers([{
+        sessionId: h.scope.sessionId,
+        turnId: 'om_reverse_skip_race_sent',
+        responseKind: 'final',
+        messageId: 'om_explicit_final_99',
+        sentAtMs: Date.now(),
+        deliveryKind: 'current_session_send',
+        targetChatId: 'oc_test',
+        targetRootMessageId: 'om_root',
+      }]);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer('BOTMUX_NOTHING_TO_SEND'),
+      );
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      for (let n = 0; n < 3; n++) { vi.advanceTimersByTime(500); h.tick(); }
+      h.scope.emitReadyCodexTurns();
+      expect(h.scope.send.mock.calls.filter(([m]: any[]) => m.type === 'absorbed_reply')).toHaveLength(1);
+      expect(h.scope.send.mock.calls.filter(([m]: any[]) => m.type === 'final_output')).toEqual([]);
+      expect(daemon.provider.size).toBe(0);
+      expect(terminals).toContainEqual({ turnId: 'om_reverse_skip_race_sent', status: 'completed' });
+    } finally { h.close(); }
+  });
+
+  it('suppresses a superseded host waiting placeholder when exact host final send lands, and preserves it when unsent', () => {
+    vi.useFakeTimers({ now: 2_000_000 });
+    const h = rig();
+    try {
+      const terminals = enableRealFinalEmitter(h);
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = false;
+      const hostMarkedAt = Date.now();
+      h.queue.mark('om_superseded_host_sent', 'Start long query', hostMarkedAt);
+      h.append(user('Start long query'), running, answer('Waiting for task-34 to complete.'));
+      vi.advanceTimersByTime(1000);
+      const followMarkedAt = Date.now();
+      h.queue.mark('om_superseded_followup_sent', 'Also check queue 2', followMarkedAt);
+      // Folded follow-up arrives while task-34 is still pending -> emits preservedFinal + antigravity_turn_superseded.
+      h.append(user('Also check queue 2'));
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // Host finishes and delivers its exact final receipt after followMarkedAt.
+      vi.advanceTimersByTime(500);
+      h.markers([
+        {
+          sessionId: h.scope.sessionId,
+          turnId: 'om_superseded_host_sent',
+          responseKind: 'final',
+          messageId: 'om_host_final_receipt',
+          sentAtMs: Date.now(),
+          deliveryKind: 'current_session_send',
+          targetChatId: 'oc_test',
+          targetRootMessageId: 'om_root',
+        },
+        {
+          sessionId: h.scope.sessionId,
+          turnId: 'om_superseded_followup_sent',
+          responseKind: 'final',
+          messageId: 'om_followup_final_receipt',
+          sentAtMs: Date.now() + 10,
+          deliveryKind: 'current_session_send',
+          targetChatId: 'oc_test',
+          targetRootMessageId: 'om_root',
+        },
+      ]);
+      h.append(answer('BOTMUX_NOTHING_TO_SEND'));
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      for (let n = 0; n < 3; n++) { vi.advanceTimersByTime(500); h.tick(); }
+      h.scope.emitReadyCodexTurns();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(terminals).toContainEqual({ turnId: 'om_superseded_host_sent', status: 'completed' });
+      expect(terminals).toContainEqual({ turnId: 'om_superseded_followup_sent', status: 'completed' });
     } finally { h.close(); }
   });
 

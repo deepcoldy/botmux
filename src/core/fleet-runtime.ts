@@ -22,8 +22,10 @@ import { resolveEntrySpawn } from './self-spawn.js';
 import { readFleetState, readFleetStateSnapshot } from './fleet-state-store.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
 import {
+  clearPendingBotCommands,
   enqueueFleetCommand,
   withdrawFleetCommand,
+  type FleetCommand,
   type FleetCommandResult,
   type FleetMemberCommandOp,
 } from './fleet-command-queue.js';
@@ -37,6 +39,7 @@ import { FLEET_DAEMON_EXIT_SLACK_MS, FLEET_SUCCESSOR_SETTLE_MS } from './shutdow
 import type { FleetProcState, FleetState } from './fleet-supervisor-policy.js';
 import { FLEET_GRACEFUL_EXIT_CODE } from './fleet-supervisor-policy.js';
 import { botProcessName, parseBotConfigsJson } from '../setup/bot-config-editor.js';
+import { isBotEntryDisabled } from './bot-entry-disabled.js';
 import { resolveDaemonEnv } from '../cli/daemon-lifecycle-env.js';
 import { scrubDetachedRestartEnvRefresh } from './restart-env-refresh.js';
 import type { RestartEnvFallback } from './restart-env-refresh.js';
@@ -316,9 +319,18 @@ export function resolveFleetBots(): FleetBotSpec[] {
 }
 
 /** Pure projection used by startup and regression tests. Cyclic handoff members
- * are intentionally absent; the dashboard is appended separately by
- * resolveFleetMembers(), so operators retain a recovery surface. */
-export function resolveFleetBotsFromEntries(list: readonly unknown[]): FleetBotSpec[] {
+ *  and explicitly disabled rows are intentionally absent; the dashboard is
+ *  appended separately by resolveFleetMembers(), so operators retain a
+ *  recovery surface. Raw array indexes are always preserved: a middle entry
+ *  being skipped must not shift later bots' BOTMUX_BOT_INDEX / process names.
+ *
+ *  `includeDisabled` is the raw-slot projection for stop-bot cleanup: it keeps
+ *  EVERY slot (including cyclic/retired rows), because a stop must be able to
+ *  address a process left over from before the row was disabled or retired. */
+export function resolveFleetBotsFromEntries(
+  list: readonly unknown[],
+  options: { includeDisabled?: boolean } = {},
+): FleetBotSpec[] {
   const cyclicAppIds = new Set(findQuotaFallbackCycles(list as any[]).flat());
   // Rows on a removed CLI (gemini) are not started either: their daemon would
   // only exit on the same notice in a restart loop (see retired-cli.ts).
@@ -333,7 +345,10 @@ export function resolveFleetBotsFromEntries(list: readonly unknown[]): FleetBotS
       appId: typeof bot.larkAppId === 'string' ? bot.larkAppId : '',
       botIndex: index,
     };
-  }).filter(spec => !cyclicAppIds.has(spec.appId) && !retiredIndexes.has(spec.botIndex));
+  }).filter(spec => options.includeDisabled
+    || (!isBotEntryDisabled(list[spec.botIndex])
+      && !cyclicAppIds.has(spec.appId)
+      && !retiredIndexes.has(spec.botIndex)));
 }
 
 const LOG_DIR = join(CONFIG_DIR, 'logs');
@@ -632,6 +647,13 @@ export interface RestartFleetOptions extends StartFleetOptions {
 
 export function restartFleet(options: RestartFleetOptions = {}): RestartFleetResult {
   const stop = stopFleet(options.timeoutMs);
+  // Explicit fleet-wide restart supersedes any stale pre-restart single-bot
+  // commands (e.g. a stop-bot persisted while the fleet was previously down)
+  // before spawning the fresh supervisor. Any stop-bot arriving AFTER the spawn
+  // (during the new supervisor's pre-claim bootstrap window) stays durable.
+  if (stop.action !== 'timeout') {
+    clearPendingBotCommands(fleetCommandPath());
+  }
   const start = startFleetViaSupervisor({
     refreshPersistedEnv: options.refreshPersistedEnv,
     readFailureFallback: options.readFailureFallback,
@@ -755,7 +777,10 @@ export interface WaitFleetOnlineResult {
   pending: string[];
 }
 
-function matchesFleetMember(member: string | FleetBotSpec, row: FleetStatusRow): boolean {
+function matchesFleetMember(
+  member: string | FleetBotSpec,
+  row: Pick<FleetStatusRow, 'name' | 'appId'>,
+): boolean {
   if (typeof member === 'string') return row.name === member;
   return !member.external && (member.entry ?? 'daemon') === 'daemon' && member.appId
     ? row.appId === member.appId
@@ -818,13 +843,27 @@ export function wecomFleetMemberNames(): string[] {
   }
 }
 
-/** Resolve one bot's fleet spec by larkAppId (null if not in bots.json). */
-export function resolveFleetBotByAppId(appId: string): FleetBotSpec | null {
-  return resolveFleetBots().find((b) => b.appId === appId) ?? null;
+/** Resolve one bot's fleet spec by larkAppId (null if not in bots.json).
+ *  Stop routing opts into disabled rows so a process left over from before the
+ *  operator set `disabled: true` can still be stopped by its stable slot. */
+export function resolveFleetBotByAppId(
+  appId: string,
+  options: { includeDisabled?: boolean } = {},
+): FleetBotSpec | null {
+  const bots = options.includeDisabled
+    ? resolveFleetBotsFromEntries(readRawFleetBotEntries(), { includeDisabled: true })
+    : resolveFleetBots();
+  return bots.find((b) => b.appId === appId) ?? null;
+}
+
+function readRawFleetBotEntries(): readonly unknown[] {
+  const botsJson = join(CONFIG_DIR, 'bots.json');
+  if (!existsSync(botsJson)) return [];
+  return parseBotConfigsJson(readFileSync(botsJson, 'utf-8'), botsJson);
 }
 
 export type StartBotSupervisorResult =
-  | { ok: true; state: 'started' | 'already-online'; name: string }
+  | { ok: true; state: 'started' | 'already-online'; name: string; freshIncarnation?: true; generation?: number }
   | { ok: false; reason: 'not_found' | 'fleet_down' | 'timeout'; message: string; name?: string };
 
 export type StopBotSupervisorResult =
@@ -847,6 +886,7 @@ export function startBotViaSupervisor(
   idFactory: () => string,
   nowIso: () => string,
   timeoutMs = 30_000,
+  options: { requireFreshIncarnation?: boolean } = {},
 ): StartBotSupervisorResult {
   const spec = resolveFleetBotByAppId(appId);
   if (!spec) return { ok: false, reason: 'not_found', message: `appId ${appId} 不在 bots.json 中` };
@@ -859,8 +899,22 @@ export function startBotViaSupervisor(
   if (existing && existing.status === 'online' && existing.alive) {
     return { ok: true, state: 'already-online', name: existing.name };
   }
+  const commandId = idFactory();
+  const previousGenerations = options.requireFreshIncarnation
+    ? new Map(
+      (readFleetState(fleetStatePath())?.procs ?? [])
+        .filter(row => matchesFleetMember(spec, row))
+        .map(row => [row.name, row.generation] as const),
+    )
+    : new Map();
   enqueueFleetCommand(fleetCommandPath(), {
-    id: idFactory(), op: 'start-bot', name: spec.name, appId: spec.appId, botIndex: spec.botIndex, at: nowIso(),
+    id: commandId,
+    op: 'start-bot',
+    name: spec.name,
+    appId: spec.appId,
+    botIndex: spec.botIndex,
+    at: nowIso(),
+    ...(options.requireFreshIncarnation ? { startCommandId: commandId } : {}),
   });
   if (!signalAttestedFleetProcess(supervisorTarget, 'SIGHUP')) {
     return { ok: false, reason: 'fleet_down', message: 'supervisor 已不在运行', name: spec.name };
@@ -871,7 +925,21 @@ export function startBotViaSupervisor(
   for (;;) {
     const status = readFleetStatus();
     const online = status.supervisorAlive && status.rows.find(r => matchesFleetMember(spec, r) && r.status === 'online' && r.alive);
-    if (online) return { ok: true, state: 'started', name: online.name };
+    if (online) {
+      if (!options.requireFreshIncarnation) return { ok: true, state: 'started', name: online.name };
+      const recorded = readFleetState(fleetStatePath())?.procs
+        .find(row => row.name === online.name && row.pid === online.pid);
+      if (recorded && recorded.generation > (previousGenerations.get(recorded.name) ?? 0)
+        && recorded.startCommandId === commandId) {
+        return {
+          ok: true,
+          state: 'started',
+          name: online.name,
+          freshIncarnation: true,
+          generation: recorded.generation,
+        };
+      }
+    }
     if (Date.now() >= deadline) return { ok: false, reason: 'timeout', message: `${spec.name} 未在超时时间内上线`, name: spec.name };
     sleepSyncMs(250);
   }
@@ -889,28 +957,39 @@ export function stopBotViaSupervisor(
   nowIso: () => string,
   timeoutMs = 15_000,
 ): StopBotSupervisorResult {
-  const spec = resolveFleetBotByAppId(appId);
+  const spec = resolveFleetBotByAppId(appId, { includeDisabled: true });
   if (!spec) return { ok: false, reason: 'not_found', message: `appId ${appId} 不在 bots.json 中` };
-  const supervisorTarget = liveSupervisorTarget();
-  if (!supervisorTarget) {
-    return { ok: false, reason: 'fleet_down', message: 'daemon 未在运行', name: spec.name };
-  }
-  const existing = readFleetStatus().rows.filter((r) => matchesFleetMember(spec, r));
-  // Short-circuit as already-stopped ONLY when the bot is genuinely at rest with
-  // no supervisor-side work pending: absent, 'stopped' (pid 0), or 'errored'
-  // (parked, no restart timer). A 'launching' bot is mid-crash-backoff — the
-  // supervisor still holds a pending restart timer that WILL respawn it, so it is
-  // NOT stopped; reporting 'already-stopped' here would be a lie and the bot
-  // reappears ~200ms later. 'online' (with or without a live pid) likewise needs
-  // the supervisor to act. In all those cases we must enqueue + SIGHUP so the
-  // supervisor's stopOneBot cancels the timer and marks it stopped authoritatively.
-  const atRest = existing.every(r => r.status === 'stopped' || r.status === 'errored');
-  if (atRest) {
-    return { ok: true, state: 'already-stopped', name: spec.name };
-  }
-  enqueueFleetCommand(fleetCommandPath(), {
+  const makeCommand = (): FleetCommand => ({
     id: idFactory(), op: 'stop-bot', name: spec.name, appId: spec.appId, botIndex: spec.botIndex, at: nowIso(),
   });
+  let supervisorTarget = liveSupervisorTarget();
+  if (!supervisorTarget) {
+    // Dekker store-load barrier against a slow-bootstrapping supervisor (#5004):
+    // persist the durable stop-bot intent BEFORE re-checking fleet-state. Either
+    // the bootstrapping supervisor reads this command after its ownership claim
+    // (and skips spawning the bot), or our re-check observes its claim and
+    // proceeds to signal SIGHUP.
+    enqueueFleetCommand(fleetCommandPath(), makeCommand());
+    supervisorTarget = liveSupervisorTarget();
+    if (!supervisorTarget) {
+      return { ok: false, reason: 'fleet_down', message: 'daemon 未在运行', name: spec.name };
+    }
+  } else {
+    const existing = readFleetStatus().rows.filter((r) => matchesFleetMember(spec, r));
+    // Short-circuit as already-stopped ONLY when the bot is genuinely at rest with
+    // no supervisor-side work pending: absent, 'stopped' (pid 0), or 'errored'
+    // (parked, no restart timer). A 'launching' bot is mid-crash-backoff — the
+    // supervisor still holds a pending restart timer that WILL respawn it, so it is
+    // NOT stopped; reporting 'already-stopped' here would be a lie and the bot
+    // reappears ~200ms later. 'online' (with or without a live pid) likewise needs
+    // the supervisor to act. In all those cases we must enqueue + SIGHUP so the
+    // supervisor's stopOneBot cancels the timer and marks it stopped authoritatively.
+    const atRest = existing.every(r => r.status === 'stopped' || r.status === 'errored');
+    if (atRest) {
+      return { ok: true, state: 'already-stopped', name: spec.name };
+    }
+    enqueueFleetCommand(fleetCommandPath(), makeCommand());
+  }
   if (!signalAttestedFleetProcess(supervisorTarget, 'SIGHUP')) {
     return { ok: false, reason: 'fleet_down', message: 'supervisor 已不在运行', name: spec.name };
   }

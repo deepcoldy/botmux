@@ -14,6 +14,7 @@ import {
   traexQuestionSignature,
   traexQuestionState,
   traexQuestionStepAllowed,
+  stepOpensInlineOther,
   type TraexQuestionPage,
 } from '../src/utils/traex-question-page.js';
 
@@ -313,5 +314,263 @@ describe('entering an answer one verified input at a time', () => {
     expect(traexQuestionStepAllowed(notes, { kind: 'paste', text: 'x' })).toBe(true);
     expect(traexQuestionStepAllowed(notes, { kind: 'paste', text: 'x\x1by' })).toBe(false);
     expect(traexQuestionStepAllowed(page('traex-0.214.1-single-notes-typed-160x50.txt'), { kind: 'paste', text: 'x' })).toBe(false);
+  });
+});
+
+describe('parseTraexQuestionPage on real traecli 0.219.0 screens (issue #5253)', () => {
+  it('parses the verbatim issue sample: single-choice "Other" + "type to answer" footer', () => {
+    const p = page('traex-0.219.0-issue-5253-sample.txt');
+    expect(p).toMatchObject({
+      index: 1, total: 1, unanswered: 1,
+      prompt: 'Choose validity period for the operation?',
+      multiSelect: false, highlighted: 1, notesOpen: false, submitAll: false,
+    });
+    expect(p.options).toEqual([
+      { number: 1, label: '1 day (Recommended)', description: 'Short-lived validity', other: false },
+      { number: 2, label: '3 days', description: 'Multi-round testing', other: false },
+      { number: 3, label: 'Other', description: 'Type your answer.', other: true },
+    ]);
+    expect(traexQuestionFlowVisible(fixture('traex-0.219.0-issue-5253-sample.txt'))).toBe(true);
+    expect(classifyStuckPage(fixture('traex-0.219.0-issue-5253-sample.txt'))).toBeUndefined();
+  });
+
+  it('reads the live single / multi / batch / notes / narrow captures', () => {
+    expect(page('traex-0.219.0-single-160x50.txt')).toMatchObject({
+      prompt: 'Choose validity period for the operation?', multiSelect: false, highlighted: 1,
+      options: [
+        { number: 1, label: '1 day', description: 'Short-lived validity', other: false },
+        { number: 2, label: '3 days', description: 'Multi-round testing', other: false },
+        { number: 3, label: 'Other', description: 'Type your answer.', other: true },
+      ],
+    });
+    const multi = page('traex-0.219.0-multiselect-160x50.txt');
+    expect(multi).toMatchObject({ multiSelect: true, highlighted: 1 });
+    expect(multi.options.map(o => [o.label, o.checked, o.other])).toEqual([
+      ['Caching', false, false], ['Metrics', false, false], ['Tracing', false, false], ['Other', false, true],
+    ]);
+    expect(page('traex-0.219.0-batch-q2-submit-all-160x50.txt')).toMatchObject({
+      index: 2, total: 2, unanswered: 1, submitAll: true,
+      prompt: 'Choose a cache?',
+    });
+    // The classic Tab notes field still exists in 0.219; only the footer gained
+    // `type to answer` ahead of the clear-notes hint.
+    const notes = page('traex-0.219.0-notes-open-160x50.txt');
+    expect(notes).toMatchObject({ notesOpen: true, notesText: '', highlighted: 1 });
+    expect(notes.otherInline).toBeUndefined();
+    // 80x24: the longer multi footer wraps to two rows and still parses.
+    const narrow = page('traex-0.219.0-narrow-multi-80x24.txt');
+    expect(narrow).toMatchObject({ multiSelect: true, index: 1, total: 1 });
+    expect(narrow.options.map(o => o.label)).toEqual(['us-east-1', 'eu-west-1', 'ap-southeast-1', 'Other']);
+  });
+
+  it('reads the inline Other editor (empty placeholder and typed value), including wrapped lines', () => {
+    const empty = page('traex-0.219.0-single-other-inline-160x50.txt');
+    expect(empty).toMatchObject({
+      highlighted: 3, notesOpen: true, notesText: '', otherInline: true,
+    });
+    expect(empty.options.at(-1)).toMatchObject({ label: 'Other', description: 'Type your answer.', other: true });
+    const typed = page('traex-0.219.0-single-other-typed-160x50.txt');
+    expect(typed).toMatchObject({ notesOpen: true, notesText: '7 days (custom)', otherInline: true });
+    const multiEmpty = page('traex-0.219.0-multiselect-other-inline-160x50.txt');
+    expect(multiEmpty).toMatchObject({ multiSelect: true, highlighted: 4, notesText: '', otherInline: true });
+    // A long custom value wraps under the text start at 80 columns; the joined
+    // value must still be verifiable against the card answer.
+    const wrapped = page('traex-0.219.0-narrow-other-typed-80x24.txt');
+    expect(wrapped.notesText).toBe('this is a fairly long custom answer that wraps across rows in the narrow pane');
+  });
+
+  it('normalises the upstream alternate notes placeholder to an empty field', () => {
+    // traecli 0.219 also draws "Select an option to add notes" (codex
+    // notes_placeholder with no selected index); it is chrome, not user text.
+    const notes = fixture('traex-0.219.0-notes-open-160x50.txt');
+    const alt = notes.replace('❯ Add notes', '❯ Select an option to add notes');
+    expect(parseTraexQuestionPage(alt)).toMatchObject({ notesOpen: true, notesText: '' });
+    // A genuine note that happens to contain the words is still kept.
+    const real = notes.replace('❯ Add notes', '❯ Select an option to add notes please');
+    expect(parseTraexQuestionPage(real)?.notesText).toBe('Select an option to add notes please');
+  });
+
+  it('keeps the card signature stable across closed / inline-empty / typed Other states', () => {
+    const closed = page('traex-0.219.0-single-160x50.txt');
+    const inline = page('traex-0.219.0-single-other-inline-160x50.txt');
+    const typed = page('traex-0.219.0-single-other-typed-160x50.txt');
+    expect(traexQuestionSignature(inline)).toBe(traexQuestionSignature(closed));
+    expect(traexQuestionSignature(typed)).toBe(traexQuestionSignature(closed));
+    // Pointer / focus / text are still distinct states for the settle check.
+    expect(traexQuestionState(inline)).not.toBe(traexQuestionState(closed));
+    expect(traexQuestionState(typed)).not.toBe(traexQuestionState(inline));
+    const multiClosed = page('traex-0.219.0-multiselect-160x50.txt');
+    const multiInline = page('traex-0.219.0-multiselect-other-inline-160x50.txt');
+    expect(traexQuestionSignature(multiInline)).toBe(traexQuestionSignature(multiClosed));
+  });
+
+  it('enters a 0.219 custom answer by moving to Other, pasting directly, then Enter — never Tab', () => {
+    const answer = { kind: 'custom' as const, text: '7 days (custom)' };
+    // Pointer on 1 of 3: Up wraps straight into the inline editor (real probe).
+    expect(nextTraexQuestionStep(page('traex-0.219.0-single-160x50.txt'), answer))
+      .toEqual({ kind: 'key', key: 'Up', final: false });
+    // The inline editor is already open (reached by this answer's Up): paste,
+    // no Tab to open a notes box. Ownership context marks the empty placeholder
+    // as native rather than a human typing the same words.
+    expect(nextTraexQuestionStep(page('traex-0.219.0-single-other-inline-160x50.txt'), answer, { inlineOwned: true }))
+      .toEqual({ kind: 'paste', text: '7 days (custom)' });
+    // A pre-existing inline whose normalized-empty value is ambiguous must not
+    // be pasted into without ownership proof.
+    expect(nextTraexQuestionStep(page('traex-0.219.0-single-other-inline-160x50.txt'), answer).kind)
+      .toBe('fail');
+    expect(nextTraexQuestionStep(page('traex-0.219.0-single-other-typed-160x50.txt'), answer))
+      .toEqual({ kind: 'key', key: 'Enter', final: true });
+    // A field holding other text is never overwritten.
+    expect(nextTraexQuestionStep(page('traex-0.219.0-single-other-typed-160x50.txt'),
+      { kind: 'custom', text: 'something else' }).kind).toBe('fail');
+    // Wrapped text still matches after whitespace folding.
+    const wrapped = page('traex-0.219.0-narrow-other-typed-80x24.txt');
+    expect(nextTraexQuestionStep(wrapped, { kind: 'custom', text: wrapped.notesText! }))
+      .toEqual({ kind: 'key', key: 'Enter', final: true });
+  });
+
+  it('drives multi-select custom answers with the Other digit first, then paste', () => {
+    const answer = { kind: 'custom' as const, text: 'Audit log' };
+    const closed = page('traex-0.219.0-multiselect-160x50.txt');
+    expect(nextTraexQuestionStep(closed, answer)).toEqual({ kind: 'key', key: '4', final: false });
+    expect(nextTraexQuestionStep(page('traex-0.219.0-multiselect-other-inline-160x50.txt'), answer, { inlineOwned: true }))
+      .toEqual({ kind: 'paste', text: 'Audit log' });
+    // Without ownership the normalized-empty inline is ambiguous: fail, no paste.
+    expect(nextTraexQuestionStep(page('traex-0.219.0-multiselect-other-inline-160x50.txt'), answer).kind)
+      .toBe('fail');
+    // A plain option is still picked with its digit (select + submit on single).
+    expect(nextTraexQuestionStep(page('traex-0.219.0-single-160x50.txt'), { kind: 'options', numbers: [2] }))
+      .toEqual({ kind: 'key', key: '2', final: true });
+  });
+
+  it('does not submit stray ticks with a custom answer when the inline Other is open', () => {
+    // Caching ticked and the empty inline editor open. Whether the normalized
+    // empty is the native placeholder or a human typed the placeholder words is
+    // indistinguishable in a plain capture, so the bridge must prove it opened
+    // the editor itself before any destructive Tab recovery.
+    const inline = fixture('traex-0.219.0-multiselect-other-inline-160x50.txt')
+      .replace('[ ] 1. Caching', '[✓] 1. Caching');
+    const overlap = parseTraexQuestionPage(inline)!;
+    expect(overlap).toMatchObject({ otherInline: true, notesOpen: true });
+    const custom = { kind: 'custom' as const, text: 'Audit log' };
+    // Pre-existing inline (no ownership context): fail closed, never Tab-clear.
+    expect(nextTraexQuestionStep(overlap, custom).kind).toBe('fail');
+    // This answer navigated into the editor (bridge-owned): Tab exits the empty
+    // editor first so the closed-form reconcile can untick the option.
+    expect(nextTraexQuestionStep(overlap, custom, { inlineOwned: true }))
+      .toEqual({ kind: 'key', key: 'Tab', final: false });
+    expect(traexQuestionStepAllowed(overlap, { kind: 'key', key: 'Tab', final: false })).toBe(true);
+    // Back on the closed Other row with Caching still ticked: untick it.
+    const dClosed = parseTraexQuestionPage(
+      fixture('traex-0.219.0-multiselect-160x50.txt')
+        .replace('  ❯ [ ] 1. Caching', '    [✓] 1. Caching')
+        .replace('    [ ] 4. Other', '  ❯ [ ] 4. Other'),
+    )!;
+    expect(dClosed).toMatchObject({ notesOpen: false, highlighted: 4 });
+    expect(nextTraexQuestionStep(dClosed, custom)).toEqual({ kind: 'key', key: '1', final: false });
+  });
+
+  it('fails closed for an option-plus-note while the inline Other editor is open', () => {
+    const inline = fixture('traex-0.219.0-multiselect-other-inline-160x50.txt')
+      .replace('[ ] 1. Caching', '[✓] 1. Caching');
+    const overlap = parseTraexQuestionPage(inline)!;
+    const answer = { kind: 'options' as const, numbers: [1], note: 'only cache' };
+    // The inline Other field is not the option's note box and Tab would just
+    // toggle the editor; never paste the note into it (would submit a second
+    // Other answer).
+    expect(nextTraexQuestionStep(overlap, answer).kind).toBe('fail');
+    // The normal closed-form multi flow still opens the classic notes with Tab
+    // once the ticks already match the wanted option.
+    const dClosed = parseTraexQuestionPage(
+      fixture('traex-0.219.0-multiselect-160x50.txt')
+        .replace('  ❯ [ ] 1. Caching', '    [✓] 1. Caching')
+        .replace('    [ ] 4. Other', '  ❯ [ ] 4. Other'),
+    )!;
+    expect(nextTraexQuestionStep(dClosed, answer)).toEqual({ kind: 'key', key: 'Tab', final: false });
+  });
+
+  it('attributes a closed->inline transition only to a key targeting Other', () => {
+    // 4 options (3 real + Other). Closed multi page with pointer on option 1.
+    const closed = page('traex-0.219.0-multiselect-160x50.txt');
+    expect(closed.options).toHaveLength(4);
+    const at = (highlighted: number): TraexQuestionPage => ({ ...closed, highlighted });
+    // The Other digit, the wrap Up from row 1, the Down from row 3, and Tab on
+    // the focused Other row open the inline editor.
+    expect(stepOpensInlineOther({ kind: 'key', key: '4', final: false }, at(1))).toBe(true);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Up', final: false }, at(1))).toBe(true);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Down', final: false }, at(3))).toBe(true);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Tab', final: false }, at(4))).toBe(true);
+    // Unrelated option digits / arrows do not target Other (a human opening
+    // inline right after them must stay unowned).
+    expect(stepOpensInlineOther({ kind: 'key', key: '1', final: false }, at(1))).toBe(false);
+    expect(stepOpensInlineOther({ kind: 'key', key: '2', final: false }, at(1))).toBe(false);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Down', final: false }, at(1))).toBe(false);
+    expect(stepOpensInlineOther({ kind: 'key', key: 'Tab', final: false }, at(1))).toBe(false);
+    expect(stepOpensInlineOther({ kind: 'paste', text: 'x' }, at(4))).toBe(false);
+  });
+
+  it('maps card results and refuses the inline placeholder as a custom answer', () => {
+    const single = page('traex-0.219.0-single-160x50.txt');
+    expect(traexQuestionAnswerFromAsk(single, answered(['2']))).toEqual({ kind: 'options', numbers: [2] });
+    expect(traexQuestionAnswerFromAsk(single, answered([], { customAnswers: ['7 days'] })))
+      .toEqual({ kind: 'custom', text: '7 days' });
+    expect(typeof traexQuestionAnswerFromAsk(single, answered([], { customAnswers: ['Type your answer'] })))
+      .toBe('string');
+    // The "(optional)" placeholder variant the inline parser normalizes to an
+    // empty field must be refused at mapping time too, not after a paste.
+    expect(typeof traexQuestionAnswerFromAsk(single, answered([], { customAnswers: ['Type your answer (optional)'] })))
+      .toBe('string');
+    // A real answer that merely starts like the placeholder is still accepted.
+    expect(traexQuestionAnswerFromAsk(single, answered([], { customAnswers: ['Type your answer please'] })))
+      .toEqual({ kind: 'custom', text: 'Type your answer please' });
+  });
+
+  it('holds input on normalized display snapshots but reads cards only from exact screens', async () => {
+    for (const name of ['traex-0.219.0-single-160x50.txt', 'traex-0.219.0-single-other-inline-160x50.txt',
+      'traex-0.219.0-multiselect-160x50.txt', 'traex-0.219.0-narrow-multi-80x24.txt']) {
+      const renderer = new TerminalRenderer(160, 50);
+      try {
+        const rows = fixture(name).replace(/\n+$/, '').split('\n');
+        await renderer.writeAndFlush('\x1b[2J\x1b[H' + rows.map((row, i) => `\x1b[${i + 1};1H${row}`).join(''));
+        const display = renderer.rawSnapshot();
+        expect(traexQuestionFlowVisible(display), `${name} display`).toBe(true);
+        expect(parseTraexQuestionPage(display), `${name} display`).toBeUndefined();
+        expect(parseTraexQuestionPage(renderer.rawSnapshot({ preserveFormatting: true })), `${name} exact`)
+          .toBeDefined();
+      } finally {
+        renderer.dispose();
+      }
+    }
+  });
+
+  it('fails closed on 0.219 pages one detail away from the real layout', () => {
+    const single = fixture('traex-0.219.0-single-160x50.txt');
+    const inline = fixture('traex-0.219.0-single-other-inline-160x50.txt');
+    expect(parseTraexQuestionPage(single)).toBeDefined();
+    expect(parseTraexQuestionPage(inline)).toBeDefined();
+    // Strict card parsing rejects every mutation. `flow` is the looser input
+    // hold: chrome that no real TRAE layout draws may still be held (safe),
+    // but a broken footer/description must not be recognised at all.
+    const strictOnly: Array<[string, string]> = [
+      ['the inline footer on the closed row form',
+        single.replace('enter submit answer', 'tab or esc clear answer  |  enter submit answer')],
+      ['an inline editor whose pointer is not on Other',
+        // Move the pointer to option 1 while the footer still says "clear
+        // answer": highlighted=1 must hit the explicit pointer-on-Other guard
+        // rather than the generic "no pointer" rejection.
+        inline.replace('    1. 1 day', '  ❯ 1. 1 day')
+          .replace('  ❯ 3. Type your answer', '    3. Type your answer')],
+    ];
+    for (const [what, screen] of strictOnly) {
+      expect(parseTraexQuestionPage(screen), what).toBeUndefined();
+    }
+    const unrecognised: Array<[string, string]> = [
+      ['an unknown new footer hint', single.replace('type to answer', 'type here')],
+      ['an Other row with an unrelated description', single.replace('Type your answer.', 'Pick something else.')],
+    ];
+    for (const [what, screen] of unrecognised) {
+      expect(parseTraexQuestionPage(screen), what).toBeUndefined();
+      expect(traexQuestionFlowVisible(screen), what).toBe(false);
+    }
   });
 });

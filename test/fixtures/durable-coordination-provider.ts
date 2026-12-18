@@ -9,8 +9,13 @@ import { DURABLE_COORDINATION_CONTRACT_VERSION } from '../../src/services/durabl
 const badContract = process.argv.includes('--bad-contract');
 const closeStdinAfterHello = process.argv.includes('--close-stdin-after-hello');
 const readLeaseCapability = process.argv.includes('--read-lease-capability');
+const deleteSessionCapability = process.argv.includes('--delete-session-capability');
 const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capability');
+const readInboxStatusCapability = process.argv.includes('--read-inbox-status-capability');
+const readQueueStatsCapability = process.argv.includes('--read-queue-stats-capability');
+const readQueueStatsOldShape = process.argv.includes('--read-queue-stats-old-shape');
 const storeTimeCapability = process.argv.includes('--store-time-capability');
+const atomicControlCapability = process.argv.includes('--atomic-control-capability');
 const emitStderr = process.argv.includes('--emit-stderr');
 const delayArg = process.argv.find(arg => arg.startsWith('--delay-key='));
 const delaySpec = delayArg ? (() => {
@@ -67,8 +72,12 @@ lines.on('line', line => {
     }
     const capabilities = [
       ...(readLeaseCapability ? ['readSessionLease'] : []),
+      ...(deleteSessionCapability ? ['deleteSession'] : []),
       ...(deleteAuxiliaryCapability ? ['deleteAuxiliaryState'] : []),
+      ...(readInboxStatusCapability ? ['readInboxStatus'] : []),
+      ...(readQueueStatsCapability ? ['readCoordinationQueueStats'] : []),
       ...(storeTimeCapability ? ['readStoreTime'] : []),
+      ...(atomicControlCapability ? ['commitControlOperationCanonical'] : []),
     ];
     send({
       ...base,
@@ -102,6 +111,19 @@ lines.on('line', line => {
     });
     return;
   }
+  if (request.method === 'deleteSession') {
+    const rev = request.input?.expectedRevision;
+    send({
+      ...base,
+      type: 'result',
+      result: rev === 1
+        ? { kind: 'deleted' }
+        : rev === 2
+          ? { kind: 'not_found' }
+          : { kind: 'conflict', current: { sessionKey: request.input.lease.sessionKey, revision: 9, value: {}, updatedAt: 10 } },
+    });
+    return;
+  }
   if (request.method === 'deleteAuxiliaryState') {
     const rev = request.input?.expectedRevision;
     send({
@@ -112,6 +134,39 @@ lines.on('line', line => {
         : rev === 2
           ? { kind: 'not_found' }
           : { kind: 'conflict', current: { stateKey: request.input.lease.sessionKey, revision: 9, value: {}, updatedAt: 10 } },
+    });
+    return;
+  }
+  if (request.method === 'readInboxStatus') {
+    const eventId = request.input;
+    send({
+      ...base,
+      type: 'result',
+      result: eventId === 'evt-completed'
+        ? { eventId, state: 'completed', updatedAt: 100, completedAt: 100 }
+        : eventId === 'evt-queued'
+          ? { eventId, state: 'queued', updatedAt: 100 }
+          : eventId === 'evt-claimed'
+            ? { eventId, state: 'claimed', updatedAt: 100 }
+            : eventId === 'evt-mismatched'
+              ? { eventId: 'evt-other', state: 'completed', updatedAt: 100, completedAt: 100 }
+              : null,
+    });
+    return;
+  }
+  if (request.method === 'readCoordinationQueueStats') {
+    const outbox = readQueueStatsOldShape
+      ? { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000 }
+      : { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000, expiredReserved: 0, expiredAttempting: 0 };
+    send({
+      ...base,
+      type: 'result',
+      result: {
+        sampledAt: 100_000,
+        inbox: { queued: 2, claimed: 1, expiredClaims: 0, completed: 10, oldestQueuedAt: 95_000 },
+        outbox,
+        controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 5 },
+      },
     });
     return;
   }
@@ -249,6 +304,22 @@ lines.on('line', line => {
             evidence: { source: 'fixture' },
           },
         }),
+      },
+    });
+    return;
+  }
+  if (request.method === 'commitControlOperationCanonical') {
+    send({
+      ...base,
+      type: 'result',
+      result: {
+        kind: 'written',
+        record: {
+          sessionKey: request.input.lease.sessionKey,
+          revision: request.input.expectedRevision + 1,
+          value: request.input.value,
+          updatedAt: 2,
+        },
       },
     });
     return;

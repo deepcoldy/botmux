@@ -16,7 +16,20 @@
     "maxQueuedSessions": 200,
     "maxWaitMs": 1800000,
     "maxInputsPerSession": 128,
-    "maxInputBytes": 1048576
+    "maxInputBytes": 1048576,
+    "queueStrategy": "fair_round_robin",
+    "warmContinuationWindowMs": 1200000,
+    "releaseOnDeliveredFinal": true,
+    "postTerminalIdleGraceMs": 5000,
+    "postTerminalStaleMs": 600000,
+    "idleUnsettledStaleMs": 120000,
+    "reservedStaleMs": 180000,
+    "usageLimitReleaseMs": 120000,
+    "reconciliationStaleMs": 300000,
+    "executionStaleMs": 1800000,
+    "staleExecutionRelease": false,
+    "maxColdStartsPerDrain": "unlimited",
+    "coldStartSpacingMs": 1000
   }
 }
 ```
@@ -28,6 +41,11 @@
 - 队列默认最多 1000 个等待会话、最多等待 30 分钟。每会话最多保留 128 个未结输入，每个输入最多 1 MiB；这些界限不是宿主总内存预算。
 - 降低阈值阻止新增名额，提高阈值由每秒重新检查的队列唤醒。全局配置读缓存另有两秒 TTL。
 - 非法的显式容量配置拒绝启动，不静默变成不限额。
+- `queueStrategy` 默认 `fair_round_robin`，保持跨发起方轮转、新输入不插队的已发布语义。`fifo` 是显式全局到达顺序；`continuous_delivery` 只有显式配置后才启用，温窗由 `warmContinuationWindowMs` 控制（默认 20 分钟，`0` 关闭，`unlimited` 不限窗），温轮连续次数不设上限，冷等待仍受 `maxWaitMs` 拒绝边界约束。
+- `releaseOnDeliveredFinal` 默认开启：主轮 `completed` 且精确 `(turnId, dispatchAttempt)` final 已投递即可释放前台名额；剩余后台任务转为 `detachedBackgroundTasks` 观测。设为 `false` 可恢复必须等待后台任务归零的旧释放方式。
+- 水平巡检阈值均可按全局/Bot 两层覆盖；`staleExecutionRelease` 默认只告警，只有显式 `true` 才把静默执行隔离并释放，且不会重放不确定输入。
+- `maxColdStartsPerDrain` 默认不限；配置为有限值后，ordinary 与 v3 的新冷启动都先进入持久队列，按每波数量和 `coldStartSpacingMs` 出队，存活 worker 的跟进输入与恢复的既有 lease 不消耗冷启动预算。
+- Dashboard 全局/Bot 容量编辑器覆盖上述全部字段；留空表示继承/内置默认，显式 `false`、`0`、`unlimited` 与策略选择在读取后再保存时都必须保留。
 
 ### 全局配置的严格读取与便利读取
 
@@ -41,9 +59,9 @@
 
 `waiting_for_capacity` 存放在独立的 `executionCapacity` 投影和 SQLite 准入日志中，不改变手动待办池 `queued` 的语义。手动待办不会因为队列 tick 自动启动；只有已请求执行、被容量拦住的输入参加自动出队。看板/工作台显示容量等待和执行状态待确认，等待会话不会因空闲/休眠而被隐藏。
 
-在异步启动之前以单个 `BEGIN IMMEDIATE` 检查并持久化名额、FIFO 顺序和输入。每个会话最多一份持额 `exact receipt`（执行回执）。等待中的补充输入保留在同一会话，包含结构化输入、附件引用、可信调用方和原回复上下文。同发起方 FIFO；共享 Bot 总量时保留完整发起方环进行轮转，新输入不插队。出队重新检查配置和权限。
+在异步启动之前以单个 `BEGIN IMMEDIATE` 检查并持久化名额、队列顺序和输入。每个会话最多一份持额 `exact receipt`（执行回执）。等待中的补充输入保留在同一会话，包含结构化输入、附件引用、可信调用方和原回复上下文。同发起方 FIFO；默认 `fair_round_robin` 在共享 Bot 总量时保留完整发起方环进行轮转，新输入不插队。显式 `fifo` 改为全局 `order`，显式 `continuous_delivery` 则在温窗内优先同会话追问，两个车道内部仍按发起方轮转；出队都重新检查配置和权限。
 
-主任务终态不是输入 ACK。只有主任务已结束、没有未结/暂存输入、且后台任务数归零后才能释放。空闲的常驻 worker 下一次执行重新准入。取消/关闭通过原有生命周期入口进行；容量闸不拦管理指令。关闭释放绑定原名额 token 与 worker 代次，不因 `.killed` 或 registry 删除就释放。
+主任务终态不是输入 ACK。默认释放要求主任务 `completed`、没有未结/暂存输入，并且同一 turn/attempt 的 final 已确认投递；后台任务数此时转为 detached 观测，不再阻塞前台名额。`releaseOnDeliveredFinal=false` 或未取得精确 final 证据时，仍要求后台任务数归零后才释放。空闲的常驻 worker 下一次执行重新准入。取消/关闭通过原有生命周期入口进行；容量闸不拦管理指令。关闭释放绑定原名额 token 与 worker 代次，不因 `.killed` 或 registry 删除就释放。
 
 ## 启动安全与崩溃恢复
 
@@ -52,6 +70,17 @@
 无法证明投递结果的会话显式停在 `reconciliation_required`。已证实后端不存在时释放容量但仍保留歧义输入；可能存活或无法核实的后端继续持额，等待权威关闭/确认，而不是猜测执行已结束。
 
 已尝试 spawn 但尚未 ACK 的存活 worker 继续持额；时间经过或后端 unknown 不是不存在证明。bootstrap 延迟投递核对 worker 身份与代次；pre-ready exit 只在 worker 已退出且 backing 确认不存在后结算。已验证 suspend 和 close 使用捕获的 token/代次，旧回执不能释放新名额。终态 SQLite 写失败按回执顺序重试，后续 idle 不越过失败终态；显示提示不结算未发送输入，未发送头输入失败不会遗弃已接收的后续输入。
+
+## 水平巡检与活动证据
+
+普通会话的共享 housekeeping 在事务外预采集 OS/PID/backing/Ledger 探针，并以 `(probeToken, probeRevision)` CAS 后才允许释放；SQLite `BEGIN IMMEDIATE` 内不执行外部探针。H1 补齐迟到 final，H2 修复 idle 边沿丢失，H3/T2 处理终态后后台静默，H4/T3 处理限流、空闲未结算与执行静默，H5 处理隔离态、未启动预占和 Ready 后退出。
+
+- 空 `inFlight` 不是终态证明：seed/adopt 的活 worker 可以没有重建后的 accepted-input 记录。仍在 `working` 的 worker 不得进入 H3/post-terminal 释放；只有精确终态或明确的非 working（idle/limited）证据才进入这些检查。历史 `lastCompletedTurn` 只覆盖终态后的背景工作；复用卡片路径的 post-terminal live-work episode 判定，新 turn、同 turn 的新 dispatchAttempt、以及无 turnId 的 directSubmit 活动 episode 都会 veto H1/H2/H3/H4。`apiOnly` 等抑制 card episode 的传输形态另由事件级 turnId/workerGeneration 冲突检查兜底；episode/冲突解除后同 turn 的 final/超时恢复仍可用。
+- `reserved + spawnAttempted` 且已绑定 PID/进程出生串的记录必须参加死亡复检，避免漏 exit 后永久占槽。**没有 PID 的 unbound spawn intent 永远是 UNKNOWN，不能推断 `workerPidGone=true`**；只有实际 exit 或精确绑定/后端证据才能解除 fencing。
+- 屏幕活动签名使用完整内容 SHA-256，不使用长度或固定尾部。默认 `staleExecutionRelease=false` 时静默只告警；显式开启后也只隔离并释放，不重放 attempted/submitted 输入。
+- `detachedBackgroundTasks` 是提前释放后的观测计数，不再代表前台占额；其随后台完成递减的投影收敛属于后续增强，不得反向重新占用名额。
+
+有限 `maxColdStartsPerDrain` 对直接准入与既有等待者使用同一个 drain 预算，ordinary 新 worker 与 v3 新 attempt 都按波次放行；活 worker follow-up 和恢复既有 lease 不受阻。这样空槽时的同步新话题突发也不能绕过冷启动削峰。旧会话仍持额但 worker 已消失的冷替代同样排队；出队时替换该会话自己的 lease，不额外计一份 Bot/发起人容量，attempted/submitted 未决输入不得借此替换。每波时间同时写入接收 Bot 的持久 `lastColdStartAt`，resume 取持久值与内存值的较新者，重启不能把等待间隔重置为零；`enabled=false` 不启用该 pacing 闸。
 
 跨进程接收端通过 capacity IPC 提供接收权威，v3 run-birth 引用与普通会话共用持久结算责任。本地 adapter 只能使用已选择的 owned Bot store，不能通过 init 切换 Bot 绕过。
 
@@ -98,7 +127,7 @@ lease-bind ACK 后先核原 attempt/instance、run cancellation 与当前提案�
 
 执行准入接在 store-backed 会话的 `forkWorker`、`sendWorkerInput` 与已有输入/终态处理上。其共享调用方包含普通话题、监听、Dashboard 开始、懒唤醒与恢复，但调用点清单不等于所有入口和真实部署组合都受到完整保护。
 
-- `forkAdoptWorker` opening 已接入同一份 SQLite 准入、FIFO 和原始 adopt IPC；等待期间不创建 bridge worker。既有外部 CLI 仍可能自行运行，观察式 adopt 不是暂停外部进程的机制，不能据此认为所有已存在 adopted backing 都已纳入总执行上限。
+- `forkAdoptWorker` opening 已接入同一份 SQLite 准入、持久队列和原始 adopt IPC；等待期间不创建 bridge worker。既有外部 CLI 仍可能自行运行，观察式 adopt 不是暂停外部进程的机制，不能据此认为所有已存在 adopted backing 都已纳入总执行上限。
 - v3 ephemeral-pool 与 shared runtime 使用同账本的 planned descriptor/预占/lease-bind/dispatch/ACK/outer-close 适配，不伪造普通 Session。接收 IPC、run-birth 与持久恢复必须由拥有 native SQLite 接收权威的 adapter 提供；不存在接收 adapter 属于安装/配置错误，不能视为容量准入已经生效。
 - Listener run-preview 的历史消息或 Dashboard owner 不提供当前动作的 person 证明；HTTP bearer/HMAC 与本地 headless IPC 也只证明访问权限，不能从 body、owner 或 lastCaller 猜身份。只有实际原生事件、当前执行身份与完整动作/聊天绑定都校验成功时才保留 person；缺少关联证明的旧/共享宿主入口仍使用告警的受限桶。
 - 外部 CLI/原始终端直接键入不由这份业务输入准入控制；尤其不能限制已经存在的 adopted CLI 被外部使用者启动。

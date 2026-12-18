@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   buildFsPolicy,
   canonicalizeUserAllowRules,
@@ -39,6 +40,7 @@ import { protectedMcpHomePaths, type ProtectedMcpWorkerPolicy } from '../src/cor
 import { sessionSkillManifestPath } from '../src/core/skills/manifest-store.js';
 import { sessionSkillSnapshotRoot } from '../src/core/skills/snapshot.js';
 import { workflowNodePluginDir } from '../src/skills/workflow-node-plugin-dir.js';
+import { compileHostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 
 const ctx = (o: Partial<FsPolicyContext> = {}): FsPolicyContext => ({
   platform: 'darwin',
@@ -51,6 +53,123 @@ const ctx = (o: Partial<FsPolicyContext> = {}): FsPolicyContext => ({
   botHome: '/Users/u/.botmux/bots/cli_self',
   redirectedCliData: true,
   ...o,
+});
+
+describe('scheduled result route ownership', () => {
+  it.each(['linux', 'darwin'] as const)('keeps own routes read-only despite wider and deeper write grants on %s', platform => {
+    const options = ctx({ platform });
+    const root = `${options.sessionDataDir}/schedule-result-routes/${options.sessionId}`;
+    const file = `${root}/result-route.json`;
+    const policy = buildFsPolicy({ ...options, userPaths: { readWrite: [options.sessionDataDir, file] } });
+    expect(accessForPath(policy.rules, file).access).toBe('readOnly');
+    expect(accessForPath(policy.rules, `${options.sessionDataDir}/turn-send-ledger/${options.sessionId}/receipt.json`).access).toBe('readWrite');
+  });
+
+  it('pins Darwin route ancestors without narrowing broad write grants', () => {
+    const stateDir = '/tmp/pr5164-fs/state';
+    const dataDir = `${stateDir}/data`;
+    const options = ctx({
+      platform: 'darwin', homeDir: '/tmp/pr5164-fs/home',
+      botmuxHome: '/tmp/pr5164-fs/home/.botmux', sessionDataDir: dataDir,
+      workingDir: '/tmp/pr5164-fs', botHome: '/tmp/pr5164-fs/home/.botmux/bots/cli_self',
+    });
+    const policy = buildFsPolicy(options);
+    expect(accessForPath(policy.rules, stateDir).access).toBe('readWrite');
+    expect(accessForPath(policy.rules, dataDir).access).toBe('readWrite');
+    expect(accessForPath(policy.rules, `${dataDir}/turn-send-ledger/${options.sessionId}/receipt.json`).access).toBe('readWrite');
+    expect(accessForPath(policy.rules, `${dataDir}/schedule-result-routes/${options.sessionId}/result.json`).access).toBe('readOnly');
+    expect(policy.pinnedDirs).toEqual(expect.arrayContaining([stateDir, dataDir]));
+    const profile = compileToSeatbelt(policy);
+    for (const path of [stateDir, dataDir]) {
+      expect(profile).toContain(`(deny file-write-unlink (literal "${path}"))`);
+    }
+  });
+
+  it.each(['linux', 'darwin'] as const)('does not widen a deeper read-only ceiling while pinning route ancestors on %s', platform => {
+    const stateDir = '/tmp/pr5164-readonly/state';
+    const dataDir = `${stateDir}/data`;
+    const options = ctx({
+      platform, homeDir: '/tmp/pr5164-readonly/home',
+      botmuxHome: '/tmp/pr5164-readonly/home/.botmux', sessionDataDir: dataDir,
+      workingDir: '/tmp/pr5164-readonly', botHome: '/tmp/pr5164-readonly/home/.botmux/bots/cli_self',
+      userPaths: { readOnly: [stateDir] },
+    });
+    const policy = buildFsPolicy(options);
+    expect(accessForPath(policy.rules, stateDir).access).toBe('readOnly');
+    expect(accessForPath(policy.rules, dataDir).access).toBe('readOnly');
+    expect(accessForPath(policy.rules, `${dataDir}/turn-send-ledger/${options.sessionId}/receipt.json`).access).toBe('readWrite');
+    expect(policy.pinnedDirs ?? []).not.toContain(stateDir);
+    expect(policy.pinnedDirs ?? []).not.toContain(dataDir);
+  });
+
+  it.skipIf(process.platform !== 'linux')('blocks route ancestor renames in real bwrap while preserving writable grants', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-route-ancestor-pins-'));
+    try {
+      const stateDir = join(root, 'state');
+      const dataDir = join(stateDir, 'data');
+      const sessionId = 'route_pins';
+      const sessionRoot = join(dataDir, 'schedule-result-routes', sessionId);
+      const routeFile = join(sessionRoot, 'result-route.json');
+      const receiptFile = join(dataDir, 'turn-send-ledger', sessionId, 'receipt.json');
+      const homeDir = join(root, 'home');
+      const botmuxHome = join(homeDir, '.botmux');
+      const botHome = join(botmuxHome, 'bots', 'cli_route_pins');
+      const emptyDir = join(root, 'empty');
+      const emptiesDir = join(root, 'empties');
+      for (const dir of [sessionRoot, dirname(receiptFile), homeDir, botHome, emptyDir, emptiesDir]) {
+        mkdirSync(dir, { recursive: true });
+      }
+      writeFileSync(routeFile, 'original');
+      const policy = buildFsPolicy({
+        platform: 'linux', homeDir, botmuxHome, sessionDataDir: dataDir,
+        workingDir: root, currentAppId: 'cli_route_pins', sessionId,
+        botHome, redirectedCliData: true,
+      });
+      expect(accessForPath(policy.rules, stateDir).access).toBe('readWrite');
+      expect(accessForPath(policy.rules, dataDir).access).toBe('readWrite');
+      const existingPolicy = { ...policy, rules: mergeFsRules([
+        ...policy.rules.filter(rule => rule.access === 'deny' || existsSync(rule.path)),
+        ...['/bin', '/usr', '/lib', '/lib64'].filter(path => existsSync(path))
+          .map(path => ({ path, access: 'readOnly' as const, source: 'baseline' as const })),
+      ]) };
+      const compiled = compileHostBwrap(existingPolicy, { emptyDir, emptiesDir, chdir: root });
+      for (const empty of compiled.emptyFiles) {
+        mkdirSync(dirname(empty.maskedPath), { recursive: true });
+        writeFileSync(empty.path, '');
+      }
+      for (const mask of compiled.maskMounts) {
+        if (mask.kind === 'dir') mkdirSync(mask.path, { recursive: true });
+        else {
+          mkdirSync(dirname(mask.path), { recursive: true });
+          writeFileSync(mask.path, '');
+        }
+      }
+      const [bin, args] = hostBwrapLaunch([
+        ...compiled.args, '/bin/sh', '-c',
+        `set +e
+mv "$1" "$1.moved" 2>/dev/null
+data_status=$?
+mv "$2" "$2.moved" 2>/dev/null
+state_status=$?
+set -e
+printf receipt > "$1/turn-send-ledger/route_pins/receipt.json"
+printf work > "$3/work-file"
+test "$data_status" -ne 0
+test "$state_status" -ne 0
+test "$(cat "$1/schedule-result-routes/route_pins/result-route.json")" = original`,
+        'sh', dataDir, stateDir, root,
+      ]);
+      const result = spawnSync(bin, args, { encoding: 'utf8', timeout: 30_000 });
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(routeFile, 'utf8')).toBe('original');
+      expect(readFileSync(receiptFile, 'utf8')).toBe('receipt');
+      expect(readFileSync(join(root, 'work-file'), 'utf8')).toBe('work');
+      expect(existsSync(`${dataDir}.moved`)).toBe(false);
+      expect(existsSync(`${stateDir}.moved`)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Linux 沙箱 lark-cli 数据根', () => {
@@ -605,6 +724,10 @@ describe('buildFsPolicy', () => {
     const p = buildFsPolicy(ctx());
     expect(accessForPath(p.rules, '/System/Library/Frameworks/x').access).toBe('readOnly');
     expect(accessForPath(p.rules, '/usr/bin/env').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/Xcode.app/Contents/Developer/usr/lib/libxcrun.dylib').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/Xcode.app/Contents/SharedFrameworks/DVTFoundation.framework').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/OtherApp.app/Contents/MacOS/OtherApp').access).toBe('none');
+    expect(accessForPath(p.rules, '/Applications').access).toBe('none');
     expect(accessForPath(p.rules, '/private/var/folders/ab/T/x').access).toBe('readWrite');
     expect(accessForPath(p.rules, '/Users/u/.ssh/id_rsa').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/Library/Application Support/lark-cli/appsecret.enc').access).toBe('deny');
@@ -616,28 +739,55 @@ describe('buildFsPolicy', () => {
     expect(accessForPath(p.rules, '/Users/u/other-project/secret').access).toBe('none');
   });
 
-  it('readonlyRoots (traex/coco migration markers) expose the marker READ-ONLY without making sibling ~/.trae code writable', () => {
-    // Regression for the traex/coco goal-mode wedge: the first-run migration
-    // prompt is silenced by making ~/.trae/.coco-rollouts-migrated visible, but
-    // via the readOnly channel — NOT by widening authPaths to the whole ~/.trae
-    // (that root holds hooks/plugins/skills/traecli.toml, which authPaths would
-    // bind readWrite and let a chat-driven sandbox mutate code other bots run).
+  it.each(['darwin', 'linux'] as const)('traex/coco readonlyRoots expose the plugin cache READ-ONLY without opening sibling TRAE code on %s', platform => {
+    // Traex 0.210+ reads <TRAE_HOME>/plugins during startup. The cache shares
+    // its parent with executable hooks/skills and traecli.toml, so this grant
+    // must stay at plugins/ and must not flow through readWrite authPaths.
+    const homeDir = platform === 'darwin' ? '/Users/u' : '/home/u';
+    const root = join(homeDir, '.trae');
+    const plugins = join(root, 'plugins');
+    const hooks = join(root, 'hooks');
     const p = buildFsPolicy(ctx({
-      platform: 'linux', homeDir: '/home/u', botHome: '/home/u/.botmux/bots/cli_self',
-      botmuxHome: '/home/u/.botmux', sessionDataDir: '/home/u/.botmux/data', workingDir: '/home/u/proj',
-      authPaths: ['/home/u/.trae/cli'],
-      readonlyRoots: ['/home/u/.trae/.coco-rollouts-migrated', '/home/u/.trae/.coco-migrated'],
+      platform, homeDir, botHome: join(homeDir, '.botmux/bots/cli_self'),
+      botmuxHome: join(homeDir, '.botmux'), sessionDataDir: join(homeDir, '.botmux/data'),
+      workingDir: join(homeDir, 'proj'),
+      authPaths: [join(root, 'cli')],
+      readonlyRoots: [
+        join(root, 'traecli.toml'), plugins,
+        join(root, '.coco-rollouts-migrated'), join(root, '.coco-migrated'),
+      ],
     }));
-    // markers visible read-only (mere existence gates the traecli prompt)
-    expect(accessForPath(p.rules, '/home/u/.trae/.coco-rollouts-migrated').access).toBe('readOnly');
-    expect(accessForPath(p.rules, '/home/u/.trae/.coco-migrated').access).toBe('readOnly');
-    // cli/ stays readWrite (SQLite state/log DBs)
-    expect(accessForPath(p.rules, '/home/u/.trae/cli/state_x.sqlite').access).toBe('readWrite');
-    // sibling executable/config surface stays UNwritable (deny-by-default 'none')
-    expect(accessForPath(p.rules, '/home/u/.trae/hooks/hooks.json').access).toBe('none');
-    expect(accessForPath(p.rules, '/home/u/.trae/plugins/p/hooks.json').access).toBe('none');
-    expect(accessForPath(p.rules, '/home/u/.trae/skills/s/skill.md').access).toBe('none');
-    expect(accessForPath(p.rules, '/home/u/.trae/traecli.toml').access).toBe('none');
+    expect(accessForPath(p.rules, join(plugins, 'core-plugins/store.rs')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, '.coco-rollouts-migrated')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, '.coco-migrated')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, 'traecli.toml')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, 'cli/state_x.sqlite')).access).toBe('readWrite');
+    expect(accessForPath(p.rules, root).access).toBe('none');
+    expect(accessForPath(p.rules, join(hooks, 'hooks.json')).access).toBe('none');
+    expect(accessForPath(p.rules, join(root, 'skills/s/skill.md')).access).toBe('none');
+
+    if (platform === 'darwin') {
+      const profile = compileToSeatbelt(p);
+      expect(profile).toContain(`(allow file-read* (subpath "${plugins}"))`);
+      expect(profile).toContain(`(deny file-write* (subpath "${plugins}"))`);
+      expect(profile).not.toContain(`(allow file-write* (subpath "${plugins}"))`);
+      // A subpath grant does not itself authorize realpath/stat of its parent.
+      // The compiler adds literal metadata-only traversal, not a root subpath
+      // read grant, so plugin discovery cannot enumerate or read TRAE siblings.
+      expect(profile).toContain(`(allow file-read-metadata (literal "${root}"))`);
+      expect(profile).not.toContain(`(allow file-read* (subpath "${root}"))`);
+      expect(profile).not.toContain(`(allow file-read* (subpath "${hooks}"))`);
+      expect(profile).not.toContain(`(allow file-write* (subpath "${hooks}"))`);
+    } else {
+      const { args } = compileToBwrap(p, {
+        emptyDir: '/sbx/empty', emptiesDir: '/sbx/empties', chdir: join(homeDir, 'proj'),
+      });
+      const source = args.indexOf(plugins);
+      expect(source).toBeGreaterThan(0);
+      expect(args.slice(source - 1, source + 2)).toEqual(['--ro-bind', plugins, plugins]);
+      expect(args).not.toContain(hooks);
+      expect(args).not.toContain(root);
+    }
   });
 
   it('language toolchains under $HOME are readable so python/perl/rust/go/etc. run; their credential files stay denied', () => {
@@ -1243,6 +1393,19 @@ describe('buildFsPolicy (baseline + net)', () => {
     expect(accessForPath(p.rules, '/usr/lib/x.so').access).toBe('readOnly');
     expect(accessForPath(p.rules, '/etc/ssl/certs/ca.pem').access).toBe('readOnly');
     expect(p.rules.some(r => r.path.startsWith('/System'))).toBe(false);
+    expect(p.rules.some(r => r.path.startsWith('/Applications'))).toBe(false);
+  });
+
+  it('darwin Seatbelt exposes /Applications/Xcode.app read-only without exposing /Applications, and honors user deny override', () => {
+    const p = buildFsPolicy(ctx());
+    const sb = compileToSeatbelt(p);
+    expect(sb).toContain('(allow file-read* (subpath "/Applications/Xcode.app"))');
+    expect(sb).toContain('(deny file-write* (subpath "/Applications/Xcode.app"))');
+    expect(sb).toContain('(allow file-read-metadata (literal "/Applications"))');
+    expect(sb).not.toContain('(allow file-read* (subpath "/Applications"))');
+
+    const denied = buildFsPolicy(ctx({ userPaths: { deny: ['/Applications/Xcode.app'] } }));
+    expect(accessForPath(denied.rules, '/Applications/Xcode.app/Contents/Developer/usr/lib/libxcrun.dylib').access).toBe('deny');
   });
 
   it('net defaults true; false only when explicitly disabled', () => {

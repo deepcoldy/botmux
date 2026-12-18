@@ -38,6 +38,12 @@ export const DAEMON_ENV_KEYS = [
   'BOTMUX_TERMINAL_ROUTE_HOST',
   'BOTMUX_TERMINAL_ROUTE_PORT',
   'BOTMUX_DAEMON_IPC_BASE_PORT',
+  // Optional loopback port range for hosted lark-cli's per-invocation proxy.
+  // Non-secret and consumed in the session runner, so it must survive both the
+  // fleet lifecycle snapshot and the worker/pane transport. In particular, a
+  // session-origin restart must re-read an edited ~/.botmux/.env value and must
+  // clear a removed one rather than retaining the old daemon's port range.
+  'BOTMUX_LARK_TOOL_PROXY_PORTS',
   'BOTMUX_DASHBOARD_PUBLIC_READONLY',
   // Closed local companion control surface. The values are lifecycle settings:
   // start/restart flags override them in inherited env; ~/.botmux/.env keeps
@@ -145,6 +151,14 @@ export const DAEMON_ENV_KEYS = [
   // overrides inherited keys), and deleting the key cannot restore unset.
   'BOTMUX_PREVIEW_ACTION_HOOK',
   'BOTMUX_ON_SESSION_CLOSE_HOOK',
+  // Opt-in runtime launch plugin (core/agent-runtime.ts), an absolute module
+  // path. The worker deletes it before spawning the CLI, so a restart issued
+  // from a session never inherits it: without this entry such a restart only
+  // kept it if the daemon's own dotenv load happened to find it, and a value
+  // set only in the starting shell was silently lost, so sessions launched
+  // unwrapped. An unset key resolves to '' and runtimePluginSetting() treats
+  // blank as off.
+  'BOTMUX_RUNTIME_PLUGIN',
 ] as const;
 
 export type DaemonEnvKey = (typeof DAEMON_ENV_KEYS)[number];

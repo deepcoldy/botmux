@@ -4,10 +4,10 @@
  * these directories without loading the MCP SDK.
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { clearMcpGatewayLaunchRecord, readMcpGatewayLaunchRecord } from './launch-record.js';
 
 /** Root for every Gateway socket directory.
@@ -131,8 +131,9 @@ export interface GatewayDirSweepOptions {
   root?: string;
   now?: number;
   graceMs?: number;
-  /** Which of `needles` (directory names) a live process references; `null`
-   *  = cannot tell, and then nothing is removed this round. */
+  /** Which of `needles` (full resolved/real directory paths plus bare directory
+   *  names) a live process references; `null` = cannot tell, and then nothing
+   *  is removed this round. */
   liveReferences: (needles: readonly string[]) => Promise<ReadonlySet<string> | null>;
   socketAccepting?: (socketPath: string) => Promise<boolean>;
 }
@@ -167,7 +168,7 @@ export async function sweepOrphanSessionMcpGatewayDirs(
   const keep = new Set([...protectedSessionIds].map(id => gatewayDirName(id, dataDir, uid)));
   let names: string[];
   try { names = readdirSync(root); } catch { return []; }
-  const candidates: string[] = [];
+  const candidates: Array<{ dir: string; needles: string[] }> = [];
   for (const name of names) {
     if (!pattern.test(name) || keep.has(name)) continue;
     const dir = join(root, name);
@@ -175,15 +176,22 @@ export async function sweepOrphanSessionMcpGatewayDirs(
     try { if (now - lstatSync(dir).mtimeMs <= graceMs) continue; } catch { continue; }
     const socketPath = join(dir, 'g.sock');
     if (existsSync(socketPath) && await accepting(socketPath)) continue;
-    candidates.push(name);
+    // Pass the full resolved / real directory path so Linux /proc/<pid>/fd/*
+    // and /proc/<pid>/cwd prefix checks (insideAny) match open sockets/files
+    // even when argv/environ do not mention the directory name; also keep the
+    // bare directory name for alias-path argv/environ references and callers
+    // that match by basename (#5058).
+    const needles = new Set<string>([resolvePath(dir), dir]);
+    try { needles.add(realpathSync(dir)); } catch { /* gone — resolved path + name still apply */ }
+    needles.add(name);
+    candidates.push({ dir, needles: [...needles] });
   }
   if (candidates.length === 0) return [];
-  const live = await opts.liveReferences(candidates);
+  const live = await opts.liveReferences([...new Set(candidates.flatMap(candidate => candidate.needles))]);
   if (!live) return [];
   const removed: string[] = [];
-  for (const name of candidates) {
-    if (live.has(name)) continue;
-    const dir = join(root, name);
+  for (const { dir, needles } of candidates) {
+    if (needles.some(needle => live.has(needle))) continue;
     const socketPath = join(dir, 'g.sock');
     try {
       // A host may have bound this directory since the batch probe (a resume

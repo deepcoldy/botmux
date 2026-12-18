@@ -206,4 +206,150 @@ describe('trusted-host durable Session control request', () => {
       wait: async ms => { clock += ms; },
     })).resolves.toEqual({ ok: false, error: 'durable_control_timeout' });
   });
+
+  it('treats residual shadow rows as durable_session_not_found/disappeared while still failing closed on corrupt primary envelopes (#3095)', async () => {
+    const shadowRecord: DurableSessionRecord = {
+      sessionKey: 'om_root::cli_test',
+      revision: 2,
+      updatedAt: 50,
+      value: {
+        version: 1,
+        type: 'botmux.session.shadow',
+        session: {
+          sessionId: 'session-1',
+          larkAppId: 'cli_test',
+          status: 'active',
+        },
+      },
+    };
+
+    // 1) Explicit sessionKey hitting residual shadow row -> structured durable_session_not_found (never 503 throw).
+    const enqueueOnShadow = vi.fn();
+    const shadowOnlyStore = {
+      readSession: vi.fn(async () => shadowRecord),
+      enqueueInbox: enqueueOnShadow,
+    } as unknown as DurableCoordinationStore;
+    await expect(requestDurableSessionControl({
+      store: shadowOnlyStore,
+      request: {
+        larkAppId: 'cli_test',
+        sessionKey: 'om_root::cli_test',
+        sessionId: 'session-1',
+        action: 'close',
+      },
+    })).resolves.toEqual({ ok: false, error: 'durable_session_not_found' });
+    expect(enqueueOnShadow).not.toHaveBeenCalled();
+
+    // 2) Polling loop encountering a residual shadow row -> durable_session_disappeared (never throws).
+    let reads = 0;
+    const pollShadowStore = {
+      readSession: vi.fn(async () => {
+        reads += 1;
+        return reads === 1 ? record('active', 7) : shadowRecord;
+      }),
+      enqueueInbox: vi.fn(async () => ({ kind: 'inserted' as const })),
+    } as unknown as DurableCoordinationStore;
+    await expect(requestDurableSessionControl({
+      store: pollShadowStore,
+      request: {
+        larkAppId: 'cli_test',
+        sessionKey: 'om_root::cli_test',
+        sessionId: 'session-1',
+        action: 'close',
+      },
+      timeoutMs: 10,
+      pollIntervalMs: 1,
+      wait: async () => undefined,
+    })).resolves.toEqual({ ok: false, error: 'durable_session_disappeared' });
+
+    // 3) Malformed primary envelope still throws fail-closed on both initial read and poll read.
+    const corruptPrimary: DurableSessionRecord = {
+      sessionKey: 'om_root::cli_test',
+      revision: 3,
+      updatedAt: 60,
+      value: {
+        version: 1,
+        type: 'botmux.session.primary',
+        session: { sessionId: 'session-1' },
+      },
+    };
+    const corruptInitialStore = {
+      readSession: vi.fn(async () => corruptPrimary),
+      enqueueInbox: vi.fn(),
+    } as unknown as DurableCoordinationStore;
+    await expect(requestDurableSessionControl({
+      store: corruptInitialStore,
+      request: {
+        larkAppId: 'cli_test',
+        sessionKey: 'om_root::cli_test',
+        sessionId: 'session-1',
+        action: 'close',
+      },
+    })).rejects.toThrow();
+
+    let corruptPollReads = 0;
+    const corruptPollStore = {
+      readSession: vi.fn(async () => {
+        corruptPollReads += 1;
+        return corruptPollReads === 1 ? record('active', 7) : corruptPrimary;
+      }),
+      enqueueInbox: vi.fn(async () => ({ kind: 'inserted' as const })),
+    } as unknown as DurableCoordinationStore;
+    await expect(requestDurableSessionControl({
+      store: corruptPollStore,
+      request: {
+        larkAppId: 'cli_test',
+        sessionKey: 'om_root::cli_test',
+        sessionId: 'session-1',
+        action: 'close',
+      },
+      timeoutMs: 10,
+      pollIntervalMs: 1,
+      wait: async () => undefined,
+    })).rejects.toThrow();
+  });
+
+  it('scans pages and rescues a canonical primary when the explicit key holds a residual shadow', async () => {
+    const shadowRecord: DurableSessionRecord = {
+      sessionKey: 'om_root::cli_test',
+      revision: 2,
+      updatedAt: 50,
+      value: {
+        version: 1,
+        type: 'botmux.session.shadow',
+        sessionId: 'session-1',
+        larkAppId: 'cli_test',
+        anchorId: 'om_root',
+        scope: 'thread',
+        status: 'active',
+      },
+    };
+    const canonicalClosed = record('closed', 9);
+    let reads = 0;
+    const listSessions = vi.fn(async () => ({
+      records: [canonicalClosed],
+      nextSessionKey: undefined,
+    }));
+    const enqueueInbox = vi.fn();
+    const store = {
+      readSession: vi.fn(async () => {
+        reads += 1;
+        return reads === 1 ? shadowRecord : canonicalClosed;
+      }),
+      listSessions,
+      enqueueInbox,
+    } as unknown as DurableCoordinationStore;
+
+    await expect(requestDurableSessionControl({
+      store,
+      request: {
+        larkAppId: 'cli_test',
+        sessionKey: 'om_root::cli_test',
+        sessionId: 'session-1',
+        action: 'close',
+      },
+    })).resolves.toEqual({ ok: true, outcome: 'closed', alreadyClosed: true });
+    expect(listSessions).toHaveBeenCalledOnce();
+    expect(enqueueInbox).not.toHaveBeenCalled();
+  });
 });

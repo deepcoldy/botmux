@@ -67,8 +67,11 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
     prepared = prepareProgressText(bridge, task, progress, policy);
   }
   let modelCardFrameWritten = false;
+  let modelSendDeferred = false;
   try {
-    modelCardFrameWritten = await dispatchModelSends(bridge, task);
+    const dispatched = await dispatchModelSends(bridge, task);
+    modelCardFrameWritten = dispatched.cardFrameWritten;
+    modelSendDeferred = dispatched.deferred;
   } catch (error) {
     // One failed poll skips this tick's model messages only; they are listed again next tick.
     if (bridge.poisoned) {
@@ -98,7 +101,14 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
     await handOverToPeer(bridge, task, fallback, progress.limit.key);
     return;
   }
-  if (progressValid && prepared?.changed && (prepared.presentation || prepared.hadPrevious)) {
+  // A deferred model send blocks BOTH automatic-progress transports: neither a
+  // unified frame nor a legacy standalone message may overtake its unsent suffix.
+  // If no model frame already carried this presentation, roll its cursor back so
+  // the next identical poll retries after the model queue has resumed.
+  if (modelSendDeferred && !modelCardFrameWritten && progressValid && prepared?.changed) {
+    task.progressText = prepared.previous;
+  }
+  if (!modelSendDeferred && progressValid && prepared?.changed && (prepared.presentation || prepared.hadPrevious)) {
     try {
       await emitProgressFrame(bridge, task, prepared.presentation, policy, {
         // The model dispatch already wrote this tick's card frame (composed with
@@ -183,7 +193,10 @@ async function handOverToPeer(
   bridge.save();
   try {
     await bridge.options.core.interrupt(task.sessionId!, task.triggerId!);
-    if (task.stopRequested || task.revoked || !bridge.taskAllowed(task)) {
+    // A speculative pending /stop must not permanently cancel the at-most-once
+    // quota hand-over; only a lane-confirmed/host stop (or revocation/loss of
+    // access) is authoritative. A later denied /stop then leaves the hand-over intact.
+    if (task.revoked || !bridge.taskAllowed(task) || bridge.isTaskStopAuthoritative(task)) {
       task.fallbackIntent.status = 'cancelled';
       bridge.save();
       return;
@@ -203,7 +216,7 @@ async function handOverToPeer(
     };
     task.fallbackIntent.status = 'accepted';
     bridge.save();
-    if (task.stopRequested || task.revoked || !bridge.taskAllowed(task)) {
+    if (task.revoked || !bridge.taskAllowed(task) || bridge.isTaskStopAuthoritative(task)) {
       await bridge.peerCall(task, 'interrupt');
       return;
     }

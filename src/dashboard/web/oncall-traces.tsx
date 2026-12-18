@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { fetchGroupsNamesSnapshot } from './groups-api.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { copyText } from './clipboard.js';
@@ -157,6 +157,63 @@ function TracePromptSettings(props: Props) {
   </details>;
 }
 
+type FollowupSettings = NonNullable<Settings['traceThreadFollowup']>;
+
+function useFollowupForm(raw: FollowupSettings | undefined) {
+  const [enabled, setEnabled] = useState(raw?.enabled === true);
+  const [delay, setDelay] = useState(String(raw?.delayHours ?? 24));
+  const [messages, setMessages] = useState(String(raw?.maxMessages ?? 50));
+  // Hand-edited byte limits need not be whole KiB. Keep the exact value
+  // when saving another field, even within the same follow-up settings.
+  const initialKib = (raw?.maxBytes ?? 128 * 1024) / 1024;
+  const [kib, setKib] = useState(String(initialKib));
+  const dirty = enabled !== (raw?.enabled === true)
+    || (enabled && (Number(delay) !== (raw?.delayHours ?? 24)
+      || Number(messages) !== (raw?.maxMessages ?? 50)
+      || Number(kib) !== initialKib));
+  function payload(): FollowupSettings | { enabled: false } | undefined | 'invalid' {
+    if (!dirty) return undefined;
+    if (!enabled) return { enabled: false };
+    const delayHours = Number(delay);
+    const maxMessages = Number(messages);
+    const maxKib = Number(kib);
+    if (!Number.isInteger(delayHours) || delayHours < 1 || delayHours > 72
+      || !Number.isInteger(maxMessages) || maxMessages < 1 || maxMessages > 200
+      || (maxKib !== initialKib && !Number.isInteger(maxKib)) || maxKib < 1 || maxKib > 1024) return 'invalid';
+    return { enabled: true, delayHours, maxMessages, maxBytes: maxKib * 1024 };
+  }
+  const kibStep = Number(kib) === initialKib && !Number.isInteger(initialKib) ? 'any' : 1;
+  return { enabled, setEnabled, delay, setDelay, messages, setMessages, kib, setKib, kibStep, dirty, payload };
+}
+
+type FollowupForm = ReturnType<typeof useFollowupForm>;
+
+function FollowupBlock({ prefix, titleKey, helpKey, form, busy }: {
+  prefix: string; titleKey: string; helpKey: string; form: FollowupForm; busy: boolean;
+}) {
+  const tr = useT();
+  return <>
+    <label className="toggle-row" data-input={`${prefix}Row`}>
+      <input type="checkbox" data-input={`${prefix}Enabled`} checked={form.enabled} disabled={busy}
+        onChange={event => form.setEnabled(event.currentTarget.checked)} />
+      <span className="switch" aria-hidden="true" />
+      <span className="toggle-tx"><strong>{tr(titleKey)}</strong>
+        <small>{tr(helpKey)}</small></span>
+    </label>
+    {form.enabled && <div className="oc-followup" data-input={`${prefix}Fields`}>
+      <label><span>{tr('ocTrace.followup.delay')}</span>
+        <input type="number" data-input={`${prefix}Delay`} min={1} max={72} step={1} value={form.delay}
+          disabled={busy} onChange={event => form.setDelay(event.target.value)} /></label>
+      <label><span>{tr('ocTrace.followup.messages')}</span>
+        <input type="number" data-input={`${prefix}Messages`} min={1} max={200} step={1} value={form.messages}
+          disabled={busy} onChange={event => form.setMessages(event.target.value)} /></label>
+      <label><span>{tr('ocTrace.followup.bytes')}</span>
+        <input type="number" data-input={`${prefix}Kib`} min={1} max={1024} step={form.kibStep} value={form.kib}
+          disabled={busy} onChange={event => form.setKib(event.target.value)} /></label>
+    </div>}
+  </>;
+}
+
 export function TraceSettings(props: Props & { usage?: TraceList; saved(value: Settings): void }) {
   const tr = useT();
   const { bot } = props;
@@ -167,18 +224,30 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(settings.workingDir || ''));
   const [bytedcli, setBytedcli] = useState(settings.traceBytedcli === true);
   const [days, setDays] = useState(settings.traceRetentionDays || 0);
+  const threadFf = useFollowupForm(settings.traceThreadFollowup);
+  const chatFf = useFollowupForm(settings.traceChatFollowup);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const ffDirty = threadFf.dirty || chatFf.dirty;
   const changed = (enabled && bytedcli !== (settings.traceBytedcli === true)) ||
-    (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0);
+    (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0)
+    || (enabled && ffDirty);
   async function save() {
     if (busy || (enabled && !dir.trim())) return;
     if (enabled && days && !window.confirm(tr('ocTrace.confirm', { days }))) return;
+    const threadPayload = threadFf.payload();
+    const chatPayload = chatFf.payload();
+    if (threadPayload === 'invalid' || chatPayload === 'invalid') {
+      setNotice(tr('ocTrace.followup.invalid'));
+      return;
+    }
     setBusy(true);
     setNotice('');
     try {
       const { ok, body } = await write('PUT', endpoint(bot), {
         ...(enabled && bytedcli !== (settings.traceBytedcli === true) ? { traceBytedcli: bytedcli } : {}),
+        ...(threadPayload ? { traceThreadFollowup: threadPayload } : {}),
+        ...(chatPayload ? { traceChatFollowup: chatPayload } : {}),
         traceDir: enabled ? dir.trim() : '', days: enabled ? days : 0, confirmExpiry: enabled && !!days,
       });
       if (!ok || !body?.ok || !body.defaultOncall) {
@@ -223,6 +292,10 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
         {data && <small>{tr('ocTrace.usage')} {data.sizePartial ? '≥ ' : ''}{formatBytes(data.bytes)}</small>}
       </div>
       {days > 0 && <small>{tr('ocTrace.expiry', { days })}</small>}
+      <FollowupBlock prefix="traceThreadFollowup" titleKey="ocTrace.followup.threadTitle"
+        helpKey="ocTrace.followup.threadHelp" form={threadFf} busy={busy} />
+      <FollowupBlock prefix="traceChatFollowup" titleKey="ocTrace.followup.chatTitle"
+        helpKey="ocTrace.followup.chatHelp" form={chatFf} busy={busy} />
     </>}
     {changed && <div className="oc-actions">
       <span role="alert">{notice}</span>
@@ -448,7 +521,10 @@ export function TraceViewer(props: Props & {
   const card = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
   const [selected, select] = useState<string>();
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   useEffect(() => { select(undefined); }, [props.active, bot.larkAppId]);
+  useEffect(() => { setPage(1); }, [bot.larkAppId]);
   useEffect(() => {
     const el = card.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
@@ -458,7 +534,6 @@ export function TraceViewer(props: Props & {
   }, []);
   const [group, setGroup] = useState('');
   const [range, setRange] = useState('0');
-  const [limit, setLimit] = useState(15);
   const rows = data?.rows ?? [];
   const [resolved, setResolved] = useState<Map<string, string>>(new Map());
   useEffect(() => {
@@ -478,11 +553,31 @@ export function TraceViewer(props: Props & {
   const groupName = (r: TraceRow) => names.get(r.chatId) || tr('oncallBoard.traces');
   const cutoff = Number(range) ? Date.now() - Number(range) * 86400000 : 0;
   const filtered = rows.filter(r => (!group || r.chatId === group) && Date.parse(r.createdAt) >= cutoff);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const startIndex = (safePage - 1) * pageSize;
+  const visibleRows = filtered.slice(startIndex, startIndex + pageSize);
+  const pageNumbers = totalPages <= 5
+    ? Array.from({ length: totalPages }, (_, i) => i + 1)
+    : [...new Set([1, safePage - 1, safePage, safePage + 1, totalPages].filter(p => p >= 1 && p <= totalPages))];
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
   const empty = enabled ? 'empty' : 'off';
   const readable = filtered.filter(r => !r.restricted);
   const index = readable.findIndex(r => r.sessionId === selected);
   const row = readable[index];
   const inline = !!row && wide;
+  function resetPage() {
+    select(undefined);
+    setPage(1);
+  }
+  function goToPage(next: number) {
+    if (next === safePage) return;
+    setPage(next);
+    const el = card.current;
+    if (el && el.getBoundingClientRect().top < 120) el.scrollIntoView({ block: 'start' });
+  }
   function openReader(target: TraceRow) {
     select(target.sessionId);
     if (!wide) return;
@@ -495,11 +590,11 @@ export function TraceViewer(props: Props & {
   }
   function closeReader() {
     select(undefined);
-    if (!wide) return;
     const i = filtered.indexOf(row);
-    setLimit(n => Math.max(n, i + 1));
+    if (i < 0) return;
+    setPage(Math.floor(i / pageSize) + 1);
     requestAnimationFrame(() => {
-      const button = card.current?.querySelectorAll<HTMLButtonElement>('.oc-session')[i];
+      const button = card.current?.querySelectorAll<HTMLButtonElement>('.oc-session')[i % pageSize];
       button?.focus({ preventScroll: true });
       button?.scrollIntoView({ block: 'nearest' });
     });
@@ -514,9 +609,9 @@ export function TraceViewer(props: Props & {
       <h3>{tr('oncallBoard.traces')}{data && <span className="oc-badge">{tr('ocTrace.sessions', { n: filtered.length })}</span>}</h3>
       {!!rows.length && (<div className="oc-filters">
         <DropdownField dataInput="traceGroup" ariaLabel={tr('ocTrace.groups')} value={group} searchable={names.size > 6}
-          options={[{ value: '', label: tr('ocTrace.groups') }, ...Array.from(names, ([value, label]) => ({ value, label }))]} onChange={id => { select(undefined); setGroup(id); }} />
+          options={[{ value: '', label: tr('ocTrace.groups') }, ...Array.from(names, ([value, label]) => ({ value, label }))]} onChange={id => { setGroup(id); resetPage(); }} />
         <DropdownField dataInput="traceTime" ariaLabel={tr('ocTrace.time')} value={range}
-          options={(['0','1','7','30'] as const).map(value => ({ value, label: tr(RANGE_KEY[value]) }))} onChange={days => { select(undefined); setRange(days); }} />
+          options={(['0','1','7','30'] as const).map(value => ({ value, label: tr(RANGE_KEY[value]) }))} onChange={days => { setRange(days); resetPage(); }} />
       </div>)}
       <div className="oc-actions">
         {enabled && <button type="button" className="oc-link" onClick={refresh}>{tr('oncallBoard.refresh')}</button>}
@@ -537,8 +632,8 @@ export function TraceViewer(props: Props & {
     </div>}
     {!!rows.length && !inline && <div className="oc-trace-list">
       {!filtered.length && <div className="oc-blank">{tr('ocTrace.noMatch')}<button type="button" className="oc-link"
-        onClick={() => { setGroup(''); setRange('0'); }}>{tr('ocTrace.clear')}</button></div>}
-      {filtered.slice(0, limit).map(r => <button type="button" className="oc-session" key={r.sessionId}
+        onClick={() => { setGroup(''); setRange('0'); resetPage(); }}>{tr('ocTrace.clear')}</button></div>}
+      {visibleRows.map(r => <button type="button" className="oc-session" key={r.sessionId}
         disabled={r.restricted} title={r.restricted ? tr('ocTrace.protected') : undefined} onClick={() => openReader(r)}>
         <span className="oc-session-icon"><Glyph name="chat" /></span>
         <span className="oc-session-name">
@@ -556,7 +651,35 @@ export function TraceViewer(props: Props & {
           <path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="1.5" />
         </svg>}
       </button>)}
-      {filtered.length > limit && <button type="button" className="oc-link" onClick={() => setLimit(l => l + 25)}>{tr('ocTrace.more')}</button>}
+      {filtered.length > 0 && <nav className="oc-trace-pagination" aria-label={tr('ocTrace.pagination.label')}>
+        <span className="oc-trace-page-status" aria-live="polite">
+          {tr('ocTrace.pagination.summary', {
+            from: startIndex + 1, to: Math.min(startIndex + pageSize, filtered.length), total: filtered.length,
+          })}
+        </span>
+        <div className="oc-trace-page-controls">
+          <DropdownField dataInput="tracePageSize" ariaLabel={tr('ocTrace.pagination.pageSize')}
+            value={String(pageSize)}
+            options={[10, 20, 50].map(n => ({ value: String(n), label: tr('ocTrace.pagination.perPage', { n }) }))}
+            onChange={value => { setPageSize(Number(value)); resetPage(); }} />
+          <div className="oc-trace-page-buttons">
+            <button type="button" className="oc-page-btn" data-action="trace-page-prev" disabled={safePage <= 1}
+              aria-label={tr('ocTrace.pagination.prev')} title={tr('ocTrace.pagination.prev')} onClick={() => goToPage(safePage - 1)}>
+              <Glyph name="prev" />
+            </button>
+            {pageNumbers.map((p, i) => <Fragment key={p}>
+              {i > 0 && p - pageNumbers[i - 1] > 1 && <span className="oc-page-ellipsis" aria-hidden="true">…</span>}
+              <button type="button" className="oc-page-btn oc-page-num" aria-label={tr('ocTrace.pagination.page', { page: p })}
+                aria-current={p === safePage ? 'page' : undefined} onClick={() => goToPage(p)}>{p}</button>
+            </Fragment>)}
+            <span className="oc-trace-page-compact">{safePage} / {totalPages}</span>
+            <button type="button" className="oc-page-btn" data-action="trace-page-next" disabled={safePage >= totalPages}
+              aria-label={tr('ocTrace.pagination.next')} title={tr('ocTrace.pagination.next')} onClick={() => goToPage(safePage + 1)}>
+              <Glyph name="next" />
+            </button>
+          </div>
+        </div>
+      </nav>}
     </div>}
     {reader}
     {!inline && data?.partial && <small>{tr('ocTrace.limited')}</small>}

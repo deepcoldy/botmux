@@ -64,11 +64,21 @@ export function readAntigravityBackgroundDelivery(path: string | undefined, iden
 }
 /** Synchronous intent before the daemon's first provider await. A worker
  * restart/rebind retries the original reply UUID even if its first ACK was lost. */
-export function beginAntigravityBackgroundDelivery(path: string | undefined, identity: AntigravityBackgroundDeliveryIdentity, replyUuid: string): AntigravityBackgroundDeliveryRecord | undefined {
+export function beginAntigravityBackgroundDelivery(path: string | undefined, identity: AntigravityBackgroundDeliveryIdentity, replyUuid: string, reopenSkipped = false): AntigravityBackgroundDeliveryRecord | undefined {
   if (!path) return undefined;
   const rows = records(path);
   const existing = rows.find(r => r.key === key(identity));
-  if (existing) return existing;
+  if (existing) {
+    // A live followUpReply flip may have skipped the speculative preview just
+    // before the transcript emits its last-chance preserved final. Only that
+    // caller may reopen the intent. Keep the original timestamp/provider key:
+    // an old unknown POST must not gain a fresh provider-dedup window.
+    if (existing.status === 'skipped' && reopenSkipped) {
+      existing.status = 'pending';
+      save(path, rows);
+    }
+    return existing;
+  }
   const record: AntigravityBackgroundDeliveryRecord = { key: key(identity), replyUuid, status: 'pending', at: Date.now() };
   save(path, [...rows, record]);
   return record;
@@ -97,11 +107,15 @@ export function completeAntigravityBackgroundDelivery(path: string | undefined, 
 
 /** A policy change may hide the retry of an earlier pending POST. Record that
  * disposition durably; it releases the barrier without claiming delivery. */
-export function skipAntigravityBackgroundDelivery(path: string | undefined, identity: AntigravityBackgroundDeliveryIdentity, replyUuid: string): void {
+export function skipAntigravityBackgroundDelivery(path: string | undefined, identity: AntigravityBackgroundDeliveryIdentity, replyUuid: string, createIfMissing = true): void {
   if (!path) return;
   const rows = records(path);
   const record = rows.find(r => r.key === key(identity));
+  // A delivered receipt is external delivery truth and must not be erased by a
+  // late speculative-preview policy skip racing its preserved-final delivery.
+  if (record?.status === 'delivered') return;
   if (record) record.status = 'skipped';
-  else rows.push({ key: key(identity), replyUuid, status: 'skipped', at: Date.now() });
+  else if (createIfMissing) rows.push({ key: key(identity), replyUuid, status: 'skipped', at: Date.now() });
+  else return;
   save(path, rows);
 }

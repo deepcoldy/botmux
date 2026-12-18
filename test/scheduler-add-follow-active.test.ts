@@ -55,6 +55,21 @@ afterEach(() => {
 });
 
 describe('scheduler.addTask → schedule-store', () => {
+  it('creates a personal task without binding any group', async () => {
+    const { scheduler } = await freshImport();
+    const task = scheduler.addTask({ ...PARAMS, chatId: '', rootMessageId: undefined,
+      executionPosition: 'task', resultDelivery: { users: ['ou_a', 'ou_b'], chats: [] } });
+    expect(task.chatId).toBe('schedule-private');
+    expect(task.chatIds).toBeUndefined();
+    expect(task.resultDelivery?.users).toEqual(['ou_a', 'ou_b']);
+  });
+
+  it('rejects an existing group topic as the placement of a personal task', async () => {
+    const { scheduler } = await freshImport();
+    expect(() => scheduler.addTask({ ...PARAMS, resultDelivery: { users: ['ou_a'], chats: [] } }))
+      .toThrow('schedule_private_topic_unsupported');
+  });
+
   it('persists followActive: true so the stored task carries it', async () => {
     const { store, scheduler } = await freshImport();
     const task = scheduler.addTask({ ...PARAMS, followActive: true });

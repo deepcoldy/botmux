@@ -31,6 +31,21 @@ describe('latestReplyDeliveryForRespawn (daemon-side carrier)', () => {
     expect(latestReplyDeliveryForRespawn(makeSession('antigravity'))).toBe('send');
   });
 
+  it('uses the exact restart env, falling back to the old init env only when restart resolution is unavailable', () => {
+    bot({ cliId: 'opencode', replyDelivery: 'transcript' });
+    const ds = makeSession('opencode');
+    (ds as any).session.sandbox = 'oncall';
+    (ds as any).initConfig = { env: { XDG_DATA_HOME: `${process.env.HOME}/.local/share` } };
+    expect(latestReplyDeliveryForRespawn(ds, {
+      env: { XDG_DATA_HOME: '/custom/data' }, envUnset: [],
+    })).toBe('send');
+    expect(latestReplyDeliveryForRespawn(ds, (ds as any).initConfig)).toBe('transcript');
+    (ds as any).initConfig.env.XDG_DATA_HOME = '/custom/data';
+    // restartSessionEnvFields 的真实失败出口是 truthy 的 { env: undefined }，
+    // 不是 undefined；也必须保留旧 init，而非重新读 live 环境。
+    expect(latestReplyDeliveryForRespawn(ds, { env: undefined })).toBe('send');
+  });
+
   it('returns undefined when the bot lookup throws (worker keeps its snapshot)', () => {
     vi.spyOn(botRegistry, 'getBot').mockImplementation(() => { throw new Error('bot_not_found'); });
     expect(latestReplyDeliveryForRespawn(makeSession())).toBeUndefined();
