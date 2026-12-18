@@ -174,6 +174,27 @@ describe('stripTrailingMemoryCitation for <trae-mem-citation> (TRAE 0.223.0+)', 
     );
   });
 
+  it('continues to the next family when the earlier family candidate is not a valid suffix', () => {
+    // The loop must try each family instead of bailing on the first miss. An
+    // inline earlier-family mention (fails the line-boundary rule) followed by
+    // a valid trailing block of the later family still gets that block removed.
+    const trailingTrae = memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION);
+    const inlineOaiThenTrae = `Answer line.\n\nAs noted <oai-mem-citation> inline.\n\n${trailingTrae}`;
+    expect(stripTrailingOaiMemoryCitation(inlineOaiThenTrae))
+      .toBe('Answer line.\n\nAs noted <oai-mem-citation> inline.');
+
+    // A line-boundary but malformed oai block (missing rollout_ids) fails the
+    // strict suffix regex; the valid trailing trae block is still stripped and
+    // the malformed oai block is preserved verbatim.
+    const malformedOai = [
+      '<oai-mem-citation>',
+      '<citation_entries>x</citation_entries>',
+      '</oai-mem-citation>',
+    ].join('\n');
+    const malformedOaiThenTrae = `${malformedOai}\n\n${trailingTrae}`;
+    expect(stripTrailingOaiMemoryCitation(malformedOaiThenTrae)).toBe(malformedOai);
+  });
+
   it('stops each trae section at its first closing tag', () => {
     const extraCitationText = [
       '<trae-mem-citation>',
