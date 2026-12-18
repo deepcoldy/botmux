@@ -5,7 +5,11 @@ import { SubstituteModeSection } from '../src/dashboard/web/bot-defaults-page.js
 import { sendJson } from '../src/dashboard/web/dashboard-api.js';
 import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 
-vi.mock('../src/dashboard/web/dashboard-api.js', () => ({ sendJson: vi.fn() }));
+vi.mock('../src/dashboard/web/dashboard-api.js', () => ({
+  sendJson: vi.fn(),
+  requestJson: vi.fn(),
+  controlCsrfHeaders: vi.fn(() => ({})),
+}));
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 const classifierPlugins = [
@@ -22,6 +26,16 @@ function stubPluginsPayload() {
         json: async () => ({
           plugins: classifierPlugins,
           bots: [{ id: 'app_test', plugins: ['intent-demo'] }],
+        }),
+      } as Response;
+    }
+    if (url.startsWith('/api/im-user-bridge/status?')) {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          available: true,
+          bridges: [{ pluginId: 'bridge-demo', ready: true, authenticated: true, capabilities: ['status', 'send'] }],
         }),
       } as Response;
     }
@@ -116,5 +130,40 @@ describe('substitute intent config controls', () => {
     expect(orphanOption).toBeTruthy();
     const topicToggle = renderer.root.findByProps({ 'data-action': 'toggle-substitute-topic-sessions' });
     expect(topicToggle.props.checked).toBe(true);
+  });
+
+  it('guides owner replies into read-only mode, shows bridge/external status and saves the policy', async () => {
+    stubPluginsPayload();
+    vi.mocked(sendJson).mockResolvedValue({
+      ok: true, status: 200,
+      body: {
+        ok: true,
+        substituteMode: {
+          ...baseBot.substituteMode,
+          replyAsOwner: true,
+          readOnlyTools: true,
+          ownerSendSignature: '— owner',
+        },
+      },
+    } as any);
+    await render();
+
+    const ownerToggle = renderer.root.findByProps({ 'data-action': 'toggle-substitute-reply-as-owner' });
+    await act(async () => ownerToggle.props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(renderer.root.findByProps({ 'data-action': 'toggle-substitute-read-only-tools' }).props.checked).toBe(true);
+    expect(renderer.root.findByProps({ 'data-substitute-bridge-status': 'ready' })).toBeTruthy();
+    expect(renderer.root.findByProps({ 'data-substitute-external-policy': '' })).toBeTruthy();
+
+    const signature = renderer.root.findByProps({ 'data-input': 'substituteOwnerSendSignature' });
+    await act(async () => signature.props.onChange({ currentTarget: { value: '— owner' } }));
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'save-substitute-mode' }).props.onClick();
+    });
+    expect(sendJson).toHaveBeenCalledWith('PUT', '/api/bots/app_test/substitute-mode', expect.objectContaining({
+      replyAsOwner: true,
+      readOnlyTools: true,
+      ownerSendSignature: '— owner',
+    }));
   });
 });

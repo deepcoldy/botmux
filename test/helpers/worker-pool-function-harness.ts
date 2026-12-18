@@ -30,6 +30,8 @@ import { nativeFinalPublicationContent } from '../../src/services/output-deliver
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
 import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
+import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
+import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
@@ -126,6 +128,12 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'getDaemonBootId') return scope[key] ??= () => 'worker-pool-test-boot';
   if (key === 'controllerForSession') return controllerForSession;
   if (key === 'recordSubstituteRouteReply') return recordSubstituteRouteReply;
+  // PR #5546 owner-identity final delivery: sliced deliverFinalOutput erases the
+  // module imports, so wire the real decision/transport/error bindings. Fixtures
+  // without substituteOwnerSession resolve to not_requested and never send.
+  if (key === 'substituteOwnerDeliveryDecision') return substituteOwnerDeliveryDecision;
+  if (key === 'sendSubstituteOwnerFinal') return sendSubstituteOwnerFinal;
+  if (key === 'SubstituteOwnerSendError') return SubstituteOwnerSendError;
   if (key === 'activeSessionKey') return activeSessionKey;
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'scheduledSessionRun') return scheduledSessionRun;

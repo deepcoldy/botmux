@@ -378,10 +378,16 @@ export interface CliAdapter {
      *  block. When strict, the adapter emits `--strict-mcp-config` and an
      *  `--mcp-config` allowlist. Absent = today's launch, unchanged. */
     claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
+    /** Effective Claude Code .claude.json used for strict MCP config. Existing
+     * BOT_HOME redirects point at their own gateway, not the previous global copy. */
+    claudeStateJsonPath?: string;
     /** transcript-only: this session is a solo chat (owner + this bot). Drops
      *  the identity routing_rules (no other bot to route to). Ignored for
      *  'send'. */
     solo?: boolean;
+    /** Dedicated substitute read-only session. Adapters that cannot hard-enforce
+     * the policy reject it at admission; no adapter may silently ignore it. */
+    substituteReadOnly?: boolean;
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;
