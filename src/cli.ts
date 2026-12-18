@@ -26991,9 +26991,10 @@ switch (command) {
       break;
     }
     try {
-      const { ipcPort, sessionId } = resolveBotmuxAncestorContext();
+      const { ipcPort, fallbackIpcPort, sessionId } = resolveBotmuxAncestorContext();
       const actor = await resolveCurrentActor({
         ipcPort,
+        fallbackIpcPort,
         sessionId,
       });
       process.stdout.write(`${JSON.stringify(actor)}\n`);
