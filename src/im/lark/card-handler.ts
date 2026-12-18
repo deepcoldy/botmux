@@ -148,7 +148,7 @@ import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
-import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
+import { buildPendingRawFollowUp, claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
 import { publishAttentionPatch, publishClosedSessionPatch, announcePendingRepoSession } from '../../core/session-activity.js';
 import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting, voiceSummarySourceTurnId } from '../../core/reply-target.js';
 import { sendWorkerIpc } from '../../core/worker-ipc.js';
@@ -1003,25 +1003,9 @@ export async function commitRepoSelection(
         return false;
       }
       if (pendingRawInput && hasBufferedInput && wrappedInput) {
-        ds.pendingFollowUpInput = {
-          userPrompt: ds.pendingCodexAppText !== undefined || ds.pendingCodexAppFollowUps
-            ? [ds.pendingCodexAppText ?? '', ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
-            : pendingPrompt || ds.pendingFollowUps?.join('\n\n') || '',
-          cliInput: wrappedInput.content,
-          ...(typeof ds.pendingPromptEnqueuedAt === 'number'
-            && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0
-            ? { enqueuedAt: ds.pendingPromptEnqueuedAt }
-            : {}),
-          ...((ds.pendingFollowUpTurnIds?.at(-1) ?? ds.pendingFollowUpTurnId)
-            ? { turnId: ds.pendingFollowUpTurnIds?.at(-1) ?? ds.pendingFollowUpTurnId }
-            : {}),
-          ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
-            ? { codexAppInput: wrappedInput.codexAppInput }
-            : {}),
-          ...(wrappedInput.displayText ? { displayText: wrappedInput.displayText } : {}),
-          ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
-          codexAppInputGateFrozen: true,
-        };
+        ds.pendingFollowUpInput = buildPendingRawFollowUp(
+          ds, wrappedInput, effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true,
+        );
       }
       if (pendingRawInput) rememberLastCliInput(ds, pendingRawInput, pendingRawInput, ds.pendingRawTurnId ?? ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId);
       else if (hasBufferedInput && wrappedInput) rememberLastCliInput(ds, pendingPrompt, wrappedInput, ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId);

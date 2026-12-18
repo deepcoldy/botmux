@@ -128,6 +128,15 @@ describe('actual worker TraeX RPC write edge', () => {
     }));
   });
 
+  it('does not replay a conditional frozen role after switching to zero injection', async () => {
+    const h = rpcHarness();
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    h.scope.lastInitConfig.promptInjection = 'none';
+    h.scope.pendingMessages[0].content = prompt('ROLE', 'hi').replace('<role>', '<role inject="compact" context="group">');
+    await h.flush();
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toBe('<user_message>hi</user_message>');
+  });
+
   it('publishes accepted context only after the native ACK', async () => {
     const h = rpcHarness();
     h.scope.pendingMessages[0].content = prompt('A', 'hello');
@@ -311,13 +320,13 @@ describe('actual worker TraeX RPC write edge', () => {
     expect(h.scope.pendingMessages).toHaveLength(0);
   });
 
-  it('resends the role after native compaction invalidates an accepted receipt', async () => {
+  it.each(['accepted', 'unknown'] as const)('resends the role after native compaction invalidates a %s receipt', async status => {
     const h = rpcHarness();
     h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
-      context.prepareTraexNativeContext(prompt('A', 'first'), 'thread'), 'om_first', 'accepted',
+      context.prepareTraexNativeContext(prompt('A', 'first'), 'thread'), 'om_first', status,
     );
     h.scope.invalidateTraexNativeContextReceipt('other-thread');
-    expect(h.scope.lastInitConfig.traexNativeContextReceipt.status).toBe('accepted');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt.compacted).toBeUndefined();
 
     h.scope.invalidateTraexNativeContextReceipt('thread');
     expect(h.scope.lastInitConfig.traexNativeContextReceipt).toMatchObject({ nativeThreadId: 'thread', status: 'unknown' });
@@ -325,9 +334,107 @@ describe('actual worker TraeX RPC write edge', () => {
       type: 'traex_native_context_receipt',
       receipt: expect.objectContaining({ nativeThreadId: 'thread', status: 'unknown' }),
     });
-    h.scope.pendingMessages[0].content = prompt('A', 'after compaction');
+    const refreshed = prompt('A', 'after compaction').replace('<role>', '<role context="group">');
+    h.scope.pendingMessages[0].content = refreshed.replace('<role ', '<role inject="compact" ');
     await h.flush();
-    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toBe(prompt('A', 'after compaction'));
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toBe(refreshed);
+  });
+
+  it('handles a native compaction before the first receipt and filters a frozen role after switching to none', async () => {
+    const h = rpcHarness();
+    h.scope.invalidateTraexNativeContextReceipt('other');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt).toBeUndefined();
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    const marked = prompt('latest', 'chat').replace('<role>', '<role inject="compact" context="group">');
+    expect(context.prepareTraexNativeContext(marked, 'thread', h.scope.lastInitConfig.traexNativeContextReceipt).content)
+      .toContain('latest');
+    h.scope.codexRpcEngine = undefined;
+    h.scope.lastInitConfig.promptInjection = 'none';
+    h.scope.pendingMessages[0].content = marked;
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput.mock.calls[0]?.[1]).toBe('<user_message>chat</user_message>');
+  });
+
+  it('retries a post-compaction role after an ambiguous write, then stops on native ACK', async () => {
+    const h = rpcHarness();
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    const marked = prompt('latest', 'chat').replace('<role>', '<role inject="compact" context="group">');
+    h.scope.pendingMessages[0].content = marked;
+    h.scope.codexRpcEngine.sendTurn = ambiguousSendTurn();
+    await h.flush();
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toContain('latest');
+    const receipt = h.scope.lastInitConfig.traexNativeContextReceipt;
+    expect(receipt).toMatchObject({ status: 'unknown', compacted: true });
+    const retry = context.prepareTraexNativeContext(marked, 'thread', receipt);
+    expect(retry.content).toContain('latest');
+    const accepted = context.settleTraexNativeContextReceipt(retry, 'retry', 'accepted');
+    expect(context.prepareTraexNativeContext(marked, 'thread', accepted).content).not.toContain('latest');
+  });
+
+  it('matches a compaction against the active thread even if a stale receipt survived a refork', async () => {
+    const h = rpcHarness();
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('old', 'hello'), 'old-thread'), 'first', 'accepted',
+    );
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    h.scope.pendingMessages[0].content = prompt('latest', 'chat').replace('<role>', '<role inject="compact" context="group">');
+    await h.flush();
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toContain('latest');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt).toMatchObject({ nativeThreadId: 'thread', status: 'accepted' });
+  });
+
+  it('does not let an older RPC ACK overwrite a compaction observed after dispatch', async () => {
+    const h = rpcHarness();
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('old', 'hello'), 'thread'), 'first', 'accepted',
+    );
+    const marked = prompt('latest', 'chat').replace('<role>', '<role inject="compact" context="group">');
+    h.scope.pendingMessages[0].content = '<project_group_mode>new</project_group_mode>\n\n' + marked;
+    h.scope.codexRpcEngine.sendTurn = vi.fn(async (_text: string, _id: unknown, opts?: SendTurnOpts) => {
+      opts?.onDispatch?.();
+      h.scope.invalidateTraexNativeContextReceipt('thread');
+      return { nativeTurnId: 'native' };
+    });
+    await h.flush();
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).not.toContain('latest');
+    const receipt = h.scope.lastInitConfig.traexNativeContextReceipt;
+    expect(context.prepareTraexNativeContext(marked, 'thread', receipt).content).toContain('latest');
+  });
+
+  it('keeps a compaction pending through a roleless RPC turn with a parked catalog', async () => {
+    const h = rpcHarness();
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('old', 'hello'), 'thread'), 'first', 'accepted',
+    );
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    Object.assign(h.scope.pendingMessages[0], {
+      content: '<project_group_mode>group</project_group_mode>\n\n<user_message>job</user_message>',
+      traexSkillCatalog: '<botmux_skills>catalog</botmux_skills>',
+    });
+    await h.flush();
+    const receipt = h.scope.lastInitConfig.traexNativeContextReceipt;
+    expect(receipt).toMatchObject({ status: 'accepted', compacted: true });
+    const marked = prompt('latest', 'chat').replace('<role>', '<role inject="compact" context="group">');
+    const next = context.prepareTraexNativeContext(marked, 'thread', receipt);
+    expect(next.content).toBe(marked.replace(' inject="compact"', ''));
+    const accepted = context.settleTraexNativeContextReceipt(next, 'chat', 'accepted');
+    expect(context.prepareTraexNativeContext(marked, 'thread', accepted).content).toBe('<user_message>chat</user_message>');
+  });
+
+  it.each([[false, true], [true, false], [true, true]])('removes internal role metadata from paste fallback (compacted=%s, submitted=%s)', async (compacted, submitted) => {
+    const h = rpcHarness();
+    h.scope.codexRpcEngine = undefined;
+    h.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted }));
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('old', 'hello'), 'thread'), 'first', 'accepted',
+    );
+    if (compacted) h.scope.invalidateTraexNativeContextReceipt('thread');
+    const user = '<user_message>literal <role inject="compact" context="group">quoted</role></user_message>';
+    const role = '<role context="group">latest</role>\n\n';
+    h.scope.pendingMessages[0].content = role.replace('<role ', '<role inject="compact" ') + user;
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput.mock.calls[0]?.[1]).toBe((compacted ? role : '') + user);
+    expect(!!h.scope.lastInitConfig.traexNativeContextReceipt.compacted).toBe(compacted && !submitted);
   });
 
   it('folds a catalog parked for RPC back into the text when the write falls back to paste', async () => {

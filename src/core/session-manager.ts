@@ -151,6 +151,7 @@ import { sameUsageLimit } from '../utils/cli-usage-limit.js';
 import { t, localeForBot, getDefaultLocale, type Locale } from '../i18n/index.js';
 import { parseWorkingDirList } from '../utils/working-dir.js';
 import { resolveRoleInjection } from './role-resolver.js';
+import { getSessionCompactionCount } from './cost-calculator.js';
 import { ensureDefaultWhiteboard, getWhiteboard, whiteboardEnabled } from '../services/whiteboard-store.js';
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
@@ -1100,26 +1101,65 @@ export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: L
   return `<attachments hint="${xmlEscape(t('ai.attach.hint', undefined, locale))}">\n${items.join('\n')}${videoHint}\n</attachments>`;
 }
 
+interface RoleRenderOptions {
+  sessionId: string;
+  cliId?: CliId;
+  sessionBackendType?: BackendType;
+  followUp?: boolean;
+  isAdoptMode?: boolean;
+  traexRpcContext?: boolean;
+  /** Shared only by the inline, hook and RPC views of this one input. */
+  compactDecision?: { value?: { include: boolean; observed?: CliTurnPayload['compactRole'] } };
+}
+
+export function compactRoleDecision(larkAppId: string, opts: RoleRenderOptions): {
+  include: boolean; observed?: CliTurnPayload['compactRole'];
+} {
+  const session = sessionStore.getSession(opts.sessionId);
+  const nativeId = session?.cliSessionId;
+  const cliId = session?.cliLaunchSnapshot?.cliId ?? opts.cliId ?? session?.cliId;
+  const backend = opts.sessionBackendType ?? session?.backendType;
+  const opening = !opts.followUp;
+  // Both dsh runtimes, Codex App and other CLIs without a local counter
+  // deliberately get only the opening. Never guess an unbound Codex rollout.
+  if ((cliId !== 'codex' && cliId !== 'claude-code' && cliId !== 'seed' && cliId !== 'relay')
+    || (backend && !PROMPT_HOOK_LOCAL_BACKENDS.has(backend)) || opts.isAdoptMode || session?.adoptedFrom
+    || (session?.larkAppId && session.larkAppId !== larkAppId)) return { include: opening };
+  let count: number | null = null;
+  if (cliId !== 'codex' || nativeId) {
+    try {
+      count = getSessionCompactionCount({
+        cliId, sessionId: opts.sessionId, cliSessionId: nativeId, cwd: session?.workingDir, larkAppId, fresh: true,
+      });
+    } catch { /* A missing transcript is not a compaction. */ }
+  }
+  if (count === null && !opening) return { include: false };
+  const observed = { cliId, nativeId, count: count ?? 0 };
+  const saved = session?.compactRoleReceipt;
+  const sameThread = saved?.cliId === cliId && (!saved.nativeId || saved.nativeId === nativeId);
+  return { include: opening || (sameThread && observed.count > saved.count), observed };
+}
+
 function renderRoleContextBlock(
   larkAppId: string | undefined,
   chatId: string | undefined,
-  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean },
+  opts: RoleRenderOptions,
 ): string {
   if (!larkAppId || !chatId) return '';
+  const { content, source, injectMode } = resolveRoleInjection(larkAppId, chatId);
+  if (!content || (opts.followUp && injectMode === 'once')) return '';
+  const nativeCompact = injectMode === 'compact' && opts.traexRpcContext;
+  if (injectMode === 'compact' && !nativeCompact) {
+    // Rendering never reserves a boundary. Concurrent prompts may both include
+    // the role until a real start confirms the observed count.
+    const memo = opts.compactDecision ?? {};
+    memo.value ??= compactRoleDecision(larkAppId, opts);
+    if (!memo.value.include) return '';
+  }
 
-  const { content: roleContent, source: roleSource, injectMode } = resolveRoleInjection(larkAppId, chatId);
-  if (!roleContent) return '';
-
-  // "inject once" mode: emit the role only on the opening/refork turn (which
-  // rebuilds the CLI's full context) and skip it on follow-up messages, so a
-  // large persona isn't re-sent every round. Default 'every' keeps re-injecting.
-  if (opts?.followUp && injectMode === 'once') return '';
-
-  const ctx = roleSource === 'team' ? 'team' : 'group';
-  const renderedRoleContent = opts?.escapeTagLikeContent
-    ? escapeXmlTagLikeTokens(roleContent)
-    : roleContent;
-  return `<role context="${ctx}" chat_id="${xmlEscape(chatId)}">\n${renderedRoleContent}\n</role>`;
+  const ctx = source === 'team' ? 'team' : 'group';
+  const renderedRoleContent = opts.traexRpcContext ? escapeXmlTagLikeTokens(content) : content;
+  return `<role${nativeCompact && opts.followUp ? ' inject="compact"' : ''} context="${ctx}" chat_id="${xmlEscape(chatId)}">\n${renderedRoleContent}\n</role>`;
 }
 
 export function renderProjectGroupModeBlock(
@@ -1240,7 +1280,7 @@ export function renderSuperAgentContextBlock(
 function renderApplicationRoleBlock(
   larkAppId: string | undefined,
   chatId: string | undefined,
-  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean; sessionId?: string; senderOpenId?: string; suppressPersistedSenderFallback?: boolean; omitSteward?: boolean },
+  opts: RoleRenderOptions & { senderOpenId?: string; suppressPersistedSenderFallback?: boolean; omitSteward?: boolean },
 ): string {
   return [
     renderRoleContextBlock(larkAppId, chatId, opts),
@@ -1808,6 +1848,7 @@ function mergeBackgroundAttachments(current: LarkAttachment[] | undefined, backg
  *  turnId（= 发给 worker 的 turnId，最终成为 managedTurnOrigin.turnId），用于
  *  sidecar 绑定；sessionBackendType 取会话冻结的后端类型（远端后端无本地 hook 进程）。 */
 type NewTopicOpts = {
+  compactDecision?: RoleRenderOptions['compactDecision'];
   /** A workflow node session (design 2026-11-03 §4.2): no workflow discovery
    *  hint and no workflow skill family in the opening input. */
   workflowNodeSession?: boolean;
@@ -2106,8 +2147,9 @@ function buildNewTopicBlocks(
   }
 
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
-    escapeTagLikeContent: compactTraexRpcContext,
-    sessionId,
+    traexRpcContext: compactTraexRpcContext,
+    compactDecision: opts?.compactDecision,
+    sessionId, cliId, sessionBackendType: opts?.sessionBackendType,
     senderOpenId: sender?.openId,
     omitSteward: hookMode,
   });
@@ -2303,6 +2345,7 @@ export function buildNewTopicCliInput(
     solo?: boolean;
     selfMention?: { name?: string | null; openId?: string | null };
     traexRpcContextEnabled?: boolean;
+    compactDecision?: RoleRenderOptions['compactDecision'];
     /** opening 轮的权威 turnId（= 发给 worker 的 turnId，最终成为
      *  managedTurnOrigin.turnId）。hook 模式下用于 sidecar 绑定；缺失回退 inline。 */
     turnId?: string;
@@ -2318,6 +2361,7 @@ export function buildNewTopicCliInput(
 ): CliTurnPayload {
   opts = {
     ...opts,
+    compactDecision: {},
     relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, cliId),
     workflowNodeSession: opts?.workflowNodeSession ?? isWorkflowNodeSessionRow(sessionId),
@@ -2336,7 +2380,7 @@ export function buildNewTopicCliInput(
   // 等稳定上下文），不再包 `<user_message>` 外壳。无须注入的 envelope（空）时不落盘
   // sidecar、仍去 `<user_message>`；缺失 turnId、正文/PTY 文本清洗后以 `!`/`/` 开头
   // （防止触发 Claude 交互式 Bash 或原生斜杠命令）或条件不满足/超限时 fail-closed 回退 inline。
-  const hookTurnId = opts?.turnId;
+  const hookTurnId = opts.turnId;
   const codexRpcStructured = codexRpcStructuredInputEnabled({
     cliId, cliPathOverride, sessionBackendType: opts?.sessionBackendType,
     promptInjection: opts?.promptInjection, larkAppId: opts?.larkAppId,
@@ -2410,7 +2454,7 @@ export function buildNewTopicCliInput(
   const roleBlock = zeroInjection
     ? renderStewardContextBlock(opts?.larkAppId, opts?.chatId)
     : renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
-      sessionId,
+      sessionId, cliId, sessionBackendType: opts.sessionBackendType, compactDecision: opts.compactDecision,
       senderOpenId: sender?.openId,
     });
   const whiteboardBlock = zeroInjection ? '' : renderWhiteboardBlock({
@@ -2496,6 +2540,7 @@ type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | '
 /** follow-up 构建选项。sessionBackendType 取会话冻结的后端类型（非当前 bot 配置，
  *  那些是 next-session 生效），用于判断该会话是否有本地 Claude hook 进程。 */
 type FollowUpOpts = {
+  compactDecision?: RoleRenderOptions['compactDecision'];
   messageLocation?: InboundMessageLocation;
   promptInjection?: PromptInjection;
   attachments?: LarkAttachment[];
@@ -2550,7 +2595,7 @@ type FollowUpOpts = {
    *  否则提醒与「无事不发」直接矛盾。 */
   omitReminder?: boolean;
   /** The session's frozen launch config writes through TraeX RPC: render the
-   *  self-contained compact envelope (role on every turn). Omitting blocks the
+   *  self-contained envelope for eligible roles. Omitting blocks the
    *  native thread already accepted happens only at the worker's RPC write
    *  edge, never in a payload that is queued, persisted or re-forked. */
   traexRpcContext?: true;
@@ -2559,6 +2604,8 @@ type FollowUpOpts = {
    *  and `<session_id>` once on the respawned turn instead of repeating them
    *  on every ordinary live follow-up. */
   isRefork?: boolean;
+  /** A fresh recovery has no role in its new native thread. */
+  freshConversation?: boolean;
 };
 
 function followUpFormattingBlock(
@@ -2651,12 +2698,17 @@ function buildFollowUpBlocks(
   const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
   const transcript = tmates
     || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)) === 'transcript');
-  const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
+  const roleCliId = session?.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? session?.cliId;
+  const traexRpcContext = opts?.traexRpcContext ?? (roleCliId === 'traex' && !opts?.isAdoptMode
+    ? traexRpcContextForInput(sessionId, session) : undefined);
+  const bare = transcript && opts?.solo === true && !traexRpcContext;
   const attentionSupported = resolveFollowUpAttentionSupport(sessionId, opts, noTransport, session);
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
-    followUp: !opts?.traexRpcContext,
-    escapeTagLikeContent: !!opts?.traexRpcContext,
-    sessionId,
+    followUp: !opts?.freshConversation,
+    isAdoptMode: opts?.isAdoptMode,
+    traexRpcContext,
+    compactDecision: opts?.compactDecision,
+    sessionId, cliId: opts?.cliId, sessionBackendType: opts?.sessionBackendType,
     senderOpenId: opts?.sender?.openId,
     suppressPersistedSenderFallback: opts?.suppressPersistedSenderFallback,
     omitSteward: hookMode,
@@ -3330,6 +3382,7 @@ function finalizeCliTurnInput(
   userText: string,
   opts: {
     acceptedInput?: AcceptedCommandInput;
+    compactDecision?: RoleRenderOptions['compactDecision'];
     displayText?: string;
     cliId?: string;
     linkRefMode?: LinkRefMode;
@@ -3339,6 +3392,8 @@ function finalizeCliTurnInput(
     attachments?: LarkAttachment[];
   } | undefined,
 ): CliTurnPayload {
+  const observed = opts?.compactDecision?.value?.observed;
+  if (observed && !opts?.acceptedInput) payload = { ...payload, compactRole: observed };
   // Only opt in when ingress retained the original question. A model prompt
   // can include report context, document excerpts, or generated instructions.
   if (opts?.cliId === 'onlyloops' && opts.displayText?.trim()) {
@@ -3393,6 +3448,7 @@ function buildFollowUpCliInputUnmarked(
   opts?: FollowUpOpts,
 ): CliTurnPayload {
   opts = { ...opts,
+    compactDecision: {},
     relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, opts?.cliId) };
   const background = backgroundForInput(sessionId, opts.cliId, opts);
@@ -3479,8 +3535,9 @@ function buildFollowUpCliInputUnmarked(
   const roleBlock = zeroInjection
     ? renderStewardContextBlock(opts.larkAppId, opts.chatId)
     : renderApplicationRoleBlock(opts.larkAppId, opts.chatId, {
-      followUp: true,
-      sessionId,
+      followUp: !opts.freshConversation,
+      compactDecision: opts.compactDecision,
+      sessionId, cliId: opts.cliId, sessionBackendType: opts.sessionBackendType,
       senderOpenId: opts.sender?.openId,
       suppressPersistedSenderFallback: opts.suppressPersistedSenderFallback,
     });
@@ -3657,18 +3714,29 @@ export function buildBridgeInputContent(
 /** Sentinel value (CARD_POSTING_SENTINEL from worker-pool) we must skip — it marks an in-flight POST, not a real message_id. */
 const STREAM_CARD_SENTINEL = '__posting__';
 
-/** Structured refork variant. Adopted external CLIs intentionally remain on
- * their existing raw bridge path and never receive a Codex App sidecar.
- *  The compact RPC envelope only applies to a session whose frozen launch config
- *  actually engages RPC: paste/sandbox/isolation/wrapper/startup-command sessions
- *  have no turn/start transport and keep the legacy envelope. */
+function hasTraexCompaction(session: Session | null | undefined): boolean {
+  const receipt = session?.traexNativeContextReceipt;
+  return !!receipt?.compacted && !!session?.cliSessionId && receipt.nativeThreadId === session.cliSessionId;
+}
+
+// Most continuation producers only have a session id. Resolve the frozen
+// transport here so document comments, schedules and card clicks agree.
+function traexRpcContextForInput(sessionId: string, session: Session | null | undefined): true | undefined {
+  if (session?.adoptedFrom) return;
+  const ds = findActiveBySessionId(sessionId);
+  if (ds) return traexRpcContextForSession(ds, 'traex');
+  return hasTraexCompaction(session) ? true : undefined;
+}
+
 export function traexRpcContextForSession(
   ds: DaemonSession,
   cliId: string | undefined,
 ): FollowUpOpts['traexRpcContext'] {
-  if (cliId !== 'traex' || ds.adoptedFrom || !ds.initConfig || !ds.session.cliSessionId) return undefined;
-  if (!codexRpcEligible(ds.initConfig, { sandboxForced: sandboxEnabled() })) return undefined;
-  return true;
+  if (cliId !== 'traex' || ds.adoptedFrom || ds.session.adoptedFrom || !ds.session.cliSessionId) return;
+  // A cold refork has no init yet. Carry the conditional role to the write
+  // edge; both RPC and paste check the actual native thread there.
+  if (hasTraexCompaction(ds.session)) return true;
+  return ds.initConfig && codexRpcEligible(ds.initConfig, { sandboxForced: sandboxEnabled() }) ? true : undefined;
 }
 
 export function buildReforkCliInput(
@@ -3734,7 +3802,7 @@ export function buildReforkCliInput(
     codexAppMessageContext: opts?.codexAppMessageContext,
     solo: ds.soloSession,
     selfMention: opts?.selfMention,
-    traexRpcContext: traexRpcContextForSession(ds, opts?.cliId),
+    traexRpcContext: traexRpcContextForSession(ds, ds.session.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? ds.session.cliId),
     isRefork: true,
   });
 }

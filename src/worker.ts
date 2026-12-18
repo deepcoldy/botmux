@@ -1303,6 +1303,7 @@ import {
 import {
   appendTraexSkillCatalog,
   prepareTraexNativeContext,
+  prepareTraexPasteContext,
   settleTraexNativeContextReceipt,
   TraexContextBudgetError,
   type PreparedTraexNativeContext,
@@ -10269,7 +10270,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
         // A passthrough is a real CLI turn and can settle with a terminal, so it
         // gets the same write-anchored execution window as a queued message.
-        markTurnExecutionStart(msg.turnId, undefined);
+        markTurnExecutionStart(msg.turnId, undefined, { rawWithFollowUp: !!msg.followUpContent });
         stampMojoTurnMark(msg.turnId, undefined); // a passthrough IS a mojo turn
         writeCliPidMarker();
         publishSandboxRelayCapability();
@@ -43423,7 +43424,14 @@ async function flushPending(): Promise<void> {
           && !/^\s*[/]/.test(item.content) && !/^\s*[/]/.test(logicalMsg),
       });
       const cursorInputMarker = cursorWrite.marker;
-      const msg = cursorWrite.content;
+      // A frozen RPC item can outlive a change of transport or injection policy.
+      const traexPaste = lastInitConfig?.cliId === 'traex'
+        && (!writeRpcEngine || lastInitConfig.promptInjection === 'none' || lastInitConfig.adoptMode)
+        && cursorWrite.content.includes('<role inject="compact" ')
+        ? prepareTraexPasteContext(cursorWrite.content, lastInitConfig.cliSessionId,
+          lastInitConfig.promptInjection === 'none' || lastInitConfig.adoptMode ? undefined : lastInitConfig.traexNativeContextReceipt)
+        : undefined;
+      const msg = traexPaste?.content ?? cursorWrite.content;
       let submittedText = item.codexAppInput?.text ?? msg;
       let turnSeq = usageLimitTracker.currentTurn();
       let bridgeTurnId: string | undefined;
@@ -44395,6 +44403,14 @@ async function flushPending(): Promise<void> {
         if (!writeContinuationIsCurrent()) {
           handleStaleWriteContinuation('write_generation_changed');
           break;
+        }
+        if (traexPaste?.consumed && result?.submitted !== false
+          && lastInitConfig?.traexNativeContextReceipt === traexPaste.consumed) {
+          // Paste can consume a known compaction, but cannot attest to RPC fixed context.
+          const receipt = { ...traexPaste.consumed, status: 'unknown' as const };
+          delete receipt.compacted;
+          lastInitConfig.traexNativeContextReceipt = receipt;
+          send({ type: 'traex_native_context_receipt', receipt });
         }
         if (typeAheadWriteId && item.turnId && result?.submitted !== false) {
           // Presentation evidence only. The earlier type_ahead_queued event is
@@ -61906,7 +61922,7 @@ let pendingTurnExecutionStart: { turnId: string; dispatchAttempt?: number; start
 function markTurnExecutionStart(
   turnId: string | undefined,
   dispatchAttempt?: number,
-  opts?: { evidenceAlreadyStarted?: boolean },
+  opts?: { evidenceAlreadyStarted?: boolean; rawWithFollowUp?: boolean },
 ): void {
   workerSessionEventScope?.recordSubmission(turnId, dispatchAttempt);
   const startedAtMs = Date.now();
@@ -61931,7 +61947,8 @@ function markTurnExecutionStart(
     return;
   }
   pendingTurnExecutionStart = undefined;
-  send({ type: 'turn_execution_started', turnId, dispatchAttempt, startedAtMs });
+  send({ type: 'turn_execution_started', turnId, dispatchAttempt, startedAtMs,
+    ...(opts?.rawWithFollowUp ? { rawWithFollowUp: true as const } : {}) });
 }
 
 /** Freeze argv-delivery eligibility when spawn decides it. The ready/idle UI
@@ -62797,11 +62814,17 @@ function acknowledgeNativeInputConsumed(
  * again (an `unknown` receipt never omits anything). */
 function invalidateTraexNativeContextReceipt(threadId: string | undefined): void {
   const receipt = lastInitConfig?.traexNativeContextReceipt;
-  if (lastInitConfig?.cliId !== 'traex' || receipt?.status !== 'accepted') return;
-  if (threadId && receipt.nativeThreadId !== threadId) return;
-  const invalidated = { ...receipt, status: 'unknown' as const };
+  if (lastInitConfig?.cliId !== 'traex') return;
+  const nativeThreadId = codexRpcEngine?.activeThreadId ?? lastInitConfig.cliSessionId ?? receipt?.nativeThreadId ?? threadId;
+  if (!nativeThreadId || (threadId && nativeThreadId !== threadId)) return;
+  // Older sessions may have no fixed-context receipt. A native event is
+  // sufficient evidence of compaction, never of an accepted role or digest.
+  const invalidated: TraexNativeContextReceipt = {
+    ...(receipt?.nativeThreadId === nativeThreadId ? receipt : { nativeThreadId, turnId: '', roleDigest: '', skillCatalogDigest: '' }),
+    status: 'unknown', compacted: true,
+  };
   lastInitConfig.traexNativeContextReceipt = invalidated;
-  log(`TraeX native thread ${receipt.nativeThreadId} compacted; fixed context will be resent`);
+  log(`TraeX native thread ${nativeThreadId} compacted; fixed context will be resent`);
   send({ type: 'traex_native_context_receipt', receipt: invalidated });
 }
 
@@ -62811,6 +62834,9 @@ function publishTraexNativeContextReceipt(
   status: 'accepted' | 'unknown',
 ): void {
   if (lastInitConfig?.cliId !== 'traex' || lastInitConfig.codexRpcInput !== true || !prepared) return;
+  const current = lastInitConfig.traexNativeContextReceipt;
+  if (current?.compacted && current.nativeThreadId === prepared.nativeThreadId
+    && current !== prepared.compactionReceipt) return;
   const receipt = settleTraexNativeContextReceipt(prepared, turnId, status);
   if (!receipt) return;
   lastInitConfig.traexNativeContextReceipt = receipt;

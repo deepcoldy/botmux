@@ -684,6 +684,8 @@ export interface Session {
   bytecloudBrokerColdStart?: true;
   /** Last settled fixed context for one TraeX native thread. */
   traexNativeContextReceipt?: import('./core/traex-native-context.js').TraexNativeContextReceipt;
+  /** Native compaction count at opt-in or the last submitted role. */
+  compactRoleReceipt?: { cliId: string; nativeId?: string; count: number };
   nativeGoalStatusCard?: import('./core/goal-status-card.js').GoalStatusCardRecord;
   nativeGoalCardOrigin?: import('./core/goal-status-card.js').GoalStatusCardOrigin;
   sessionLifecycle?: import('./services/session-contract.js').SessionLifecycle;
@@ -2686,6 +2688,8 @@ export interface CliTurnPayload {
    *  once-per-process declarations without changing the live slim payload.
    *  Workers never consume this marker as instruction or authority. */
   isFollowUp?: true;
+  /** Read-only observation from prompt assembly. Only a real start can advance it. */
+  compactRole?: Readonly<NonNullable<Session['compactRoleReceipt']>>;
   /** Per-turn metadata moved out of `content` into a prompt-ctx sidecar under
    *  Claude Code UserPromptSubmit hook mode; retained by daemon for lossless
    *  failed-turn retries and replays. */
@@ -3351,8 +3355,9 @@ export type WorkerToDaemonBase =
    *  coalesced message count) and earliest entry `enqueuedAt` (epoch ms, or
    *  null when empty / untimestamped). */
   | { type: 'worker_queue_state'; pendingCount: number; oldestEnqueuedAt: number | null; queueHandoffId?: string }
-  /** Native write observation for display timing; never an admission or completion receipt. */
-  | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number }
+  /** Native write observation, not an admission or completion receipt.
+   * rawWithFollowUp marks the slash write before its bundled prompt, which may share the same id. */
+  | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number; rawWithFollowUp?: true }
   /** The native CLI accepted this exact dispatched input into its own
    * conversation: an exact owned history/transcript user record, or an RPC
    * turn acknowledgement. Neither IPC arrival, queue ownership nor a generic

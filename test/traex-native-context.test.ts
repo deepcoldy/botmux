@@ -49,6 +49,21 @@ describe('TraeX native-thread context receipt', () => {
     expect(changed.roleDigest).not.toBe(receipt.roleDigest);
     expect(changed.content).toContain('CHANGED_GROUP_BOUNDARY');
   });
+  it('keeps an accepted project protocol when a once role disappears or a regular role changes', () => {
+    const group = '<project_group_mode>PROJECT_A</project_group_mode>';
+    const prepare = (content: string, receipt?: TraexNativeContextReceipt) =>
+      prepareTraexNativeContext(content + '\n\n' + user, 'native-thread-1', receipt);
+    const first = prepare(role + '\n\n' + group);
+    const accepted = settleTraexNativeContextReceipt(first, 'opening', 'accepted')!;
+    expect(prepare(group, accepted).content).toBe(user);
+    const edited = prepare('<role>edited</role>\n\n' + group, accepted);
+    expect(edited.content).toContain('<role>edited</role>');
+    expect(edited.content).not.toContain(group);
+    expect(prepare(group.replace('PROJECT_A', 'PROJECT_B'), accepted).content).toContain('PROJECT_B');
+    expect(prepare(group, { ...accepted, status: 'unknown' }).content).toContain(group);
+    expect(prepare(group, { ...accepted, nativeThreadId: 'other' }).content).toContain(group);
+  });
+
   it('records the minimal accepted receipt and excludes variable payload from the fixed budget', () => {
     const prepared = prepareTraexNativeContext(
       [role, skills, '<session_id>sid</session_id>', user, identity].join('\n\n'),

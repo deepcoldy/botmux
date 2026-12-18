@@ -252,7 +252,8 @@ import {
   markMessageListenerRunPreviewRunning,
   markMessageListenerRunPreviewCompleted,
 } from '../services/message-listener-run-preview-store.js';
-import { persistStreamCardState, rememberLastCliInput, prepareFollowUpReforkInput } from './session-manager.js';
+import { compactRoleDecision, persistStreamCardState, rememberLastCliInput, prepareFollowUpReforkInput } from './session-manager.js';
+import { BoundedMap } from '../utils/bounded-map.js';
 import { MissingWorkingDirError } from './working-dir-recovery.js';
 import { spawnWorker, isStandaloneBinary, preloadImportSpecifier, WORKER_ENTRY_SUBCOMMAND } from './self-spawn.js';
 import {
@@ -402,6 +403,7 @@ import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-image
 import { normalizeDoubaoReplyImages } from '../services/doubao-rich-media.js';
 import { doubaoWorkspaceForSession } from '../services/doubao-transcript.js';
 import { getSessionUsageSnapshot, getSessionUsageWithContext } from './cost-calculator.js';
+import { resolveRoleInjection } from './role-resolver.js';
 import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
 import { handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled } from '../im/lark/cot-message.js';
@@ -25953,6 +25955,50 @@ export function assistantLiveInputAdmission(
   return false;
 }
 
+// Keep the observed count with the actual dispatch. Re-reading the transcript
+// on start could consume a compaction that happened while the input waited.
+// Losing an entry can only defer a checkpoint; nothing reserves the role.
+function noteRoleObservation(
+  ds: DaemonSession, turnId: string | undefined, attempt: number | undefined, observed: CliTurnPayload['compactRole'],
+): void {
+  if (!turnId || (!observed && !ds.compactRoleObservations?.size)) return;
+  const key = JSON.stringify([ds.workerGeneration, turnId, attempt ?? null]);
+  if (!observed) { ds.compactRoleObservations?.delete(key); return; }
+  (ds.compactRoleObservations ??= new BoundedMap(64)).set(key, observed);
+}
+
+function recordStartedRole(ds: DaemonSession, cliId: CliId, turnId: string, attempt?: number): void {
+  const s = ds.session;
+  const saved = s.compactRoleReceipt;
+  if (!saved && !ds.compactRoleObservations?.size) return;
+  const key = JSON.stringify([ds.workerGeneration, turnId, attempt ?? null]);
+  const observed = ds.compactRoleObservations?.get(key);
+  ds.compactRoleObservations?.delete(key);
+  const role = resolveRoleInjection(ds.larkAppId, s.chatId);
+  if (role.content && role.injectMode === 'compact') {
+    if (!observed || observed.cliId !== cliId || (observed.nativeId && observed.nativeId !== s.cliSessionId)) return;
+    if (saved?.cliId === cliId && saved.nativeId === s.cliSessionId && saved.count === observed.count) return;
+    if (saved?.cliId === cliId && (!saved.nativeId || saved.nativeId === s.cliSessionId) && observed.count < saved.count) {
+      // An older input can start late. Only lower the count on a real truncation.
+      const current = compactRoleDecision(ds.larkAppId, {
+        sessionId: s.sessionId, cliId, sessionBackendType: ds.initConfig?.backendType ?? s.backendType, followUp: true,
+      }).observed;
+      if (!current || current.count >= saved.count) return;
+    }
+    s.compactRoleReceipt = { cliId, nativeId: s.cliSessionId, count: observed.count };
+  } else {
+    if (!saved) return;
+    delete s.compactRoleReceipt;
+  }
+  const receipt = s.compactRoleReceipt;
+  try { sessionStore.updateSession(s); }
+  catch (err) {
+    // updateSession rolls back the row. Let the next ordinary save carry it.
+    s.compactRoleReceipt = receipt;
+    logger.warn(`[${tag(ds)}] Could not persist role compaction count: ${String(err)}`);
+  }
+}
+
 export function sendWorkerInput(
   ds: DaemonSession,
   payload: string | CliTurnPayload,
@@ -26120,6 +26166,7 @@ function sendWorkerInputUnmetered(
           content: normalized.content,
           ...(normalized.displayText ? { displayText: normalized.displayText } : {}),
           ...(normalized.isFollowUp ? { isFollowUp: true as const } : {}),
+          ...(normalized.compactRole ? { compactRole: { ...normalized.compactRole } } : {}),
           ...(normalized.hookEnvelope ? { hookEnvelope: normalized.hookEnvelope } : {}),
           ...(normalized.codexAppInput
             ? { codexAppInput: normalized.codexAppInput }
@@ -26408,6 +26455,7 @@ function sendWorkerInputUnmetered(
     return false;
   }
   commitAcceptedInputTitle(ds, automaticTitlePlan);
+  noteRoleObservation(ds, effectiveTurnId, opts.dispatchAttempt, failedTurnRewind ? undefined : normalized.compactRole);
   if (failedTurnRewind && effectiveTurnId) {
     const pending = ds.pendingFailedTurnRewinds ??= new Map();
     pending.set(effectiveTurnId, {
@@ -26882,6 +26930,7 @@ export function promoteQueuedActivationTail(
       : {}),
     ...(head.cliInput.displayText ? { displayText: head.cliInput.displayText } : {}),
     ...(head.cliInput.isFollowUp ? { isFollowUp: true as const } : {}),
+    ...(head.cliInput.compactRole ? { compactRole: { ...head.cliInput.compactRole } } : {}),
     ...(head.cliInput.hookEnvelope ? { hookEnvelope: head.cliInput.hookEnvelope } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(head.cliInput.localImages?.length ? { localImages: [...head.cliInput.localImages] } : {}),
@@ -27056,6 +27105,7 @@ export function promoteQueuedActivationTail(
     }
     if (head.turnId) acceptQueuedRecoveryReplyCardHandoff(ds, head.turnId);
     rememberScheduledTurnCaller(ds, head.turnId, exactInput.trustedCaller);
+    noteRoleObservation(ds, head.turnId, head.dispatchAttempt, exactInput.compactRole);
     recordAdmittedOrdinaryUserTurn(ds, head.turnId, {
       beginRecovery: true,
       ...(head.dispatchAttempt !== undefined
@@ -27216,6 +27266,7 @@ export function admitQueuedActivationTail(
       content: frozenInput.content,
       ...(frozenInput.displayText ? { displayText: frozenInput.displayText } : {}),
       ...(frozenInput.isFollowUp ? { isFollowUp: true as const } : {}),
+      ...(frozenInput.compactRole ? { compactRole: { ...frozenInput.compactRole } } : {}),
       ...(frozenInput.hookEnvelope ? { hookEnvelope: frozenInput.hookEnvelope } : {}),
       ...(acceptedCodexAppInput ? { codexAppInput: acceptedCodexAppInput } : {}),
       ...(frozenInput.localImages?.length ? { localImages: [...frozenInput.localImages] } : {}),
@@ -28020,6 +28071,7 @@ function queueBehindPendingProtectedHttpEgressFork(
           content: payload.content,
           ...(payload.displayText ? { displayText: payload.displayText } : {}),
           ...(payload.isFollowUp ? { isFollowUp: true as const } : {}),
+          ...(payload.compactRole ? { compactRole: { ...payload.compactRole } } : {}),
           ...(payload.hookEnvelope ? { hookEnvelope: payload.hookEnvelope } : {}),
           ...(payload.codexAppInput ? { codexAppInput: payload.codexAppInput } : {}),
           ...(payload.localImages?.length ? { localImages: [...payload.localImages] } : {}),
@@ -29234,6 +29286,7 @@ function forkWorkerPrepared(
         cliInput: {
           content: prompt,
           ...(promptPayload.displayText ? { displayText: promptPayload.displayText } : {}),
+          ...(promptPayload.compactRole ? { compactRole: { ...promptPayload.compactRole } } : {}),
           ...(promptPayload.hookEnvelope ? { hookEnvelope: promptPayload.hookEnvelope } : {}),
           ...(promptPayload.codexAppInput
             ? { codexAppInput: promptPayload.codexAppInput }
@@ -30242,6 +30295,7 @@ function forkWorkerPrepared(
       content: prompt,
       ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
       ...(promptPayload.displayText ? { displayText: promptPayload.displayText } : {}),
+      ...(promptPayload.compactRole ? { compactRole: { ...promptPayload.compactRole } } : {}),
       ...(promptCodexAppInput ? { codexAppInput: promptCodexAppInput } : {}),
       ...(promptLocalImages ? { localImages: promptLocalImages } : {}),
       ...(promptPayload.linkRefs ? { linkRefs: promptPayload.linkRefs } : {}),
@@ -31050,6 +31104,7 @@ function forkWorkerPrepared(
     if (!bootstrapArmed) rollbackUndeliveredForkInit();
   }
   if (prompt.length > 0) {
+    noteRoleObservation(ds, initAttributionTurnId, initDispatchAttempt, promptPayload.compactRole);
     recordAdmittedOrdinaryUserTurn(ds, initAttributionTurnId ?? `admitted-turn-${randomUUID()}`, {
       beginRecovery: true,
       ...(initDispatchAttempt !== undefined
@@ -34611,6 +34666,8 @@ function setupWorkerHandlers(
         if (exactTerminal || exactAttemptlessSupersession || predatesLegacyTerminal || retiredSameAttempt) {
           break;
         }
+        // The raw command can fail before the bundled prompt reaches the CLI.
+        if (!msg.rawWithFollowUp) recordStartedRole(ds, effectiveCliId, msg.turnId, msg.dispatchAttempt);
         observeRecoveryStarted(ds, msg.turnId, workerGeneration, msg.startedAtMs);
         beginCliNotice(msg.turnId, msg.dispatchAttempt);
         if (!sessionUsesTurnTerminal(ds, botCfg)) {
@@ -35989,6 +36046,7 @@ function setupWorkerHandlers(
           // enqueues followUpContent only after the Enter landed.
           const followUp = ds.pendingFollowUpInput;
           ds.pendingFollowUpInput = undefined;
+          if (followUp) noteRoleObservation(ds, followUp.turnId, undefined, followUp.compactRole);
           const queueHandoffId = randomUUID();
           ds.queueHandoff = { id: queueHandoffId, worker };
           const followUpCodexAppInput = followUp?.codexAppInputGateFrozen

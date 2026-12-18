@@ -1090,6 +1090,8 @@ function aggregateHasAllCodexMetrics(agg: TokenUsageAggregate): boolean {
 
 interface UsageReadResult {
   agg: TokenUsageAggregate;
+  /** A skipped scan is not evidence that the thread had zero compactions. */
+  compactionCountUnavailable?: true;
   result: SessionTokenUsage | null;
   /** Resolved transcript the numbers came from (file-backed CLIs only). */
   transcriptPath?: string;
@@ -1498,9 +1500,11 @@ function readSessionTokenAggregateCached(
         `(${scanBytes} bytes > ${MAX_USAGE_TRANSCRIPT_BYTES} bytes)`,
       );
     }
-    if (cached && (!oversizedClaude || incremental)) return { agg: cached.previewAgg, result: cached.result };
+    if (cached && (!oversizedClaude || incremental)) {
+      return { agg: cached.previewAgg, result: cached.result, compactionCountUnavailable: true };
+    }
     if (oversizedClaude) usageFileCache.delete(key);
-    return { agg: newTokenUsageAggregate(), result: null };
+    return { agg: newTokenUsageAggregate(), result: null, compactionCountUnavailable: true };
   }
 
   if (kind === 'aiden') {
@@ -1546,7 +1550,9 @@ function readSessionTokenAggregateCached(
     if (oversizedClaude && !scanError && incremental) {
       if (!retryAfter) return readSessionTokenAggregateCached(path, kind, { fresh: true }, st);
       try {
-        if (sameFileGrew(st, statSync(path))) return { agg: incremental.previewAgg, result: incremental.result };
+        if (sameFileGrew(st, statSync(path))) {
+          return { agg: incremental.previewAgg, result: incremental.result, compactionCountUnavailable: true };
+        }
       } catch { return null; }
     }
     return null;
@@ -2118,7 +2124,7 @@ function observeContext(q: SessionTokenUsageQuery, read: UsageReadResult): Sessi
   if (measuredAtMs === null || !Number.isFinite(measuredAtMs) || measuredAtMs <= 0) return undefined;
   const roundedMeasuredAtMs = Math.round(measuredAtMs);
   if (q.cliId === 'claude-code') {
-    return { measuredAtMs: roundedMeasuredAtMs, compactions: agg.compactions, source: 'claude-transcript' };
+    return { measuredAtMs: roundedMeasuredAtMs, compactions: read.compactionCountUnavailable ? null : agg.compactions, source: 'claude-transcript' };
   }
   if (q.cliId === 'codex') {
     const compactions = read.transcriptPath
@@ -2248,6 +2254,22 @@ export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsage
   if (q.cliId === 'atomcode') return readAtomcodeSessionUsage(q).snapshot;
   if (q.cliId === 'qodercli') return readQoderSessionUsage(q).snapshot;
   return usageSnapshotFromRead(q, readSessionUsage(q));
+}
+
+/** A boundary can precede the first usage sample after a compact. Do not
+ * require a token count, or infer compaction from a shrinking token gauge. */
+export function getSessionCompactionCount(q: SessionTokenUsageQuery): number | null {
+  if (q.cliId === 'codex') {
+    const transcript = resolveSessionTranscriptPath(q);
+    return transcript
+      ? readCodexCompactionCount(transcript.path, { maxColdScanBytes: MAX_USAGE_TRANSCRIPT_BYTES })
+      : null;
+  }
+  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay') {
+    const read = readSessionUsage(q);
+    return read?.compactionCountUnavailable ? null : read?.agg.compactions ?? null;
+  }
+  return null;
 }
 
 /** One native read feeding BOTH the cumulative token totals and the context
