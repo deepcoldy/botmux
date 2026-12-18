@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   authoritativeCreateFor,
   computeNextRun,
+  computeRunPlan,
   getRuntimeTask,
   normalizeTopicTitle,
   parseSchedule,
@@ -225,7 +226,7 @@ export const botmuxScheduleExecutor: SideEffectingExecutor<ScheduleInput, Schedu
       }),
       larkAppId: input.larkAppId,
       owner: input.ownerOpenId ? { kind: 'human', openId: input.ownerOpenId } : { kind: 'ownerless' },
-      nextRunAt: computeNextRun(input.parsed) ?? undefined,
+      ...computeRunPlan(input.parsed),
       repeat: input.repeat ? { times: input.repeat.times, completed: 0 } : undefined,
       deliver: input.deliver,
       silent: input.silent,
