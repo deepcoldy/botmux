@@ -29,6 +29,13 @@ describe('isUpgradeFallbackCardContent', () => {
     expect(isUpgradeFallbackCardContent(JSON.stringify({ user_dsl: realInner }))).toBe(false);
   });
 
+  it('decodes unicode-escaped marker text before classifying (R8-3)', () => {
+    // Raw card JSON whose notice is encoded with standard \uXXXX escapes.
+    const escaped = '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"\\u8bf7\\u5347\\u7ea7\\u81f3\\u6700\\u65b0\\u7248\\u672c\\u5ba2\\u6237\\u7aef"}]}}';
+    expect(escaped).toContain('\\u8bf7');
+    expect(isUpgradeFallbackCardContent(escaped)).toBe(true);
+  });
+
   it('recognizes the established fixed suffix template (repo fixtures)', () => {
     expect(isUpgradeFallbackCardContent('请升级至最新版本客户端，以查看内容')).toBe(true);
     expect(isUpgradeFallbackCardContent('请升级至最新版本客户端，以查看内容。')).toBe(true);

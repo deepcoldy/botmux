@@ -579,8 +579,18 @@ function isCanonicalUpgradeNoticeLine(line: string): boolean {
  * notice — even on the same line with additional authored text — has other
  * substantive content and is NOT classified as fallback.
  */
+/** Decode literal `\uXXXX` escapes so an escaped marker still matches. */
+function decodeUnicodeEscapes(s: string): string {
+  return s.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
+}
+
 export function isUpgradeFallbackCardContent(content: string): boolean {
-  if (typeof content !== 'string' || !content.includes(CARD_UPGRADE_FALLBACK)) return false;
+  if (typeof content !== 'string') return false;
+  // The raw substring check misses markers encoded as `\u8bf7`; test both the
+  // literal and a unicode-unescaped view before doing structural work.
+  if (!content.includes(CARD_UPGRADE_FALLBACK) && !decodeUnicodeEscapes(content).includes(CARD_UPGRADE_FALLBACK)) {
+    return false;
+  }
   // user_dsl wraps the real card JSON one level deep; classify the inner payload
   // (tryParseCardJson unwraps the same way) so a wrapped placeholder is detected.
   const candidate = unwrapUserDslContent(content) ?? content;
@@ -588,10 +598,10 @@ export function isUpgradeFallbackCardContent(content: string): boolean {
   try {
     parsed = JSON.parse(candidate);
   } catch {
-    return isCanonicalUpgradeNoticeLine(candidate.trim());
+    return isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(candidate).trim());
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return isCanonicalUpgradeNoticeLine(candidate.trim());
+    return isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(candidate).trim());
   }
   const lines = extractCardContent(candidate)
     .split('\n')
@@ -600,8 +610,8 @@ export function isUpgradeFallbackCardContent(content: string): boolean {
     // Alt-less media in the placeholder renders as a bare `[图片]` line; it is
     // zero-information and must not defeat the "only the notice" test.
     .filter(line => !BARE_MEDIA_PLACEHOLDER_LINE_RE.test(line));
-  if (lines.length === 0) return isCanonicalUpgradeNoticeLine(candidate.trim());
-  return lines.every(isCanonicalUpgradeNoticeLine);
+  if (lines.length === 0) return isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(candidate).trim());
+  return lines.every(line => isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(line)));
 }
 
 export interface MessageResource {
