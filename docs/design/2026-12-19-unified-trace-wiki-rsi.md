@@ -1,6 +1,6 @@
 # Unified Trace × Compiled Wiki × RSI: 统一记忆、双轨编纂与评测门禁架构设计
 
-> 状态：RFC v1.1（承接 [2026-12-16 Proactive Cognition × Compiled Wiki](./2026-12-16-proactive-cognition-and-compiled-wiki.md)，定义 PR-A / PR-B / PR-C 三段增量契约；本文严格区分 **已实现能力**、**设计目标** 与 **已知限制**，不做绝对安全承诺）
+> 状态：RFC v1.2（承接 [2026-12-16 Proactive Cognition × Compiled Wiki](./2026-12-16-proactive-cognition-and-compiled-wiki.md)，定义 PR-A / PR-B / PR-C 三段增量契约；本文严格区分 **已实现能力**、**设计目标** 与 **已知限制**，不做绝对安全承诺）
 
 ## 1. 背景与目标
 
@@ -83,12 +83,15 @@
 
 - **`traceModes` 配置**：支持 `'oncall' | 'general' | 'unknown'`；启动校验**拒绝空数组** `traceModes: []`（避免误将空集当作「不限模式」）。
 - **显式 `allowedBusinessRepos`**：`WikiConfig` 新增可选 `allowedBusinessRepos?: string[]`（默认 `[]`，**绝不**默认回退到 `businessRepos[0]`）。
-- **共享业务轨边界**：
+- **共享业务轨边界与输入侧隔离**：
   - `template === 'personal'` 的 Wiki 不产生 `business_skill` 提案（其普通 `general` 经验仍正常沉淀到个人 Wiki 页面与个人 `kind: 'skill'` 提案）；
-  - `general`、`p2p`、`unknown` 模式的 Trace **禁止**进入共享 `business_skill` 轨；
-  - 仅当 Wiki 为 `team`、配置了显式 `allowedBusinessRepos` 且 Trace 为非 `p2p` 的 `oncall`（或针对已显式绑定业务仓的膨胀扫描）时，才允许生成 `business_skill` 提案。
-- **全驱动统一持久化拦截**：`compiler.ts` 在最终持久化边界对 `heuristic`、`http-llm`、`mock` 三种驱动统一强制执行隐私域拦截，并将 `wikiId` 与 `privacyDomain`（`'team' | 'personal' | 'restricted'`）写入每条 `EvolutionProposal` 与 `OpenLoopRecord`。
-- **已知限制**：`proposals.json` 与 `open-loops.json` 仍共存在同一插件 `stateDir` 中，依赖 `wikiId`/`privacyDomain` 字段与应用层隔离，而非操作系统级多租户存储隔离。
+  - `general`、`p2p`、`unknown` 模式的 Trace **禁止**进入共享 `business_skill` / `business_knowledge` 轨；
+  - 仅当 Wiki 为 `team`、配置了显式 `allowedBusinessRepos` 且 Trace 为非 `p2p`、非受保护的 `oncall`（或针对已显式绑定业务仓的真实膨胀扫描）时，才允许生成业务提案；
+  - **输入侧隔离（双轨拆分调用）**：当 `team` Wiki 且 `allowedBusinessRepos.length > 0` 在同一批次中混合出现非业务 Trace（`general`/`p2p`/`unknown`）与 `oncall` 非 P2P Trace 时，`compiler.ts` 将编纂拆分为两次隔离调用（① 普通 Wiki 轨 `compileTrack: 'wiki'`：传入全部 `traceModes` 允许的 Trace，不传业务仓资产并丢弃任何业务提案；② 业务提案轨 `compileTrack: 'business'`：仅传入 `oncall` 非 P2P Trace 与真实扫描到的 `allowedBusinessRepos` 资产，不传 `inboxNotes`、`existingIndex` 与 `relevantPages`）。若本批仅含 `oncall` 非 P2P Trace（无非业务 Trace），则仍可单次调用。`heuristic`、`http-llm` 与 `mock` 三种驱动均遵守该边界。
+- **全驱动统一持久化证据校验与审批重验**：
+  - `compiler.ts` 在持久化边界要求业务提案（`business_skill` / `business_knowledge` 或带 `repoName`）的 `evidenceIds` **非空**，且**每一条**均须精确解析为：① 本次允许的 `oncall` 非 P2P Trace ID，或 ② `repo:<allowedRepo>:<relPath>` 且 `<relPath>` 真实存在于本次扫描到的该仓库文件集合中；拒绝任何未知 ID 或伪造 `repo:` 路径。所有提案与 OpenLoop 持久化前对 `evidenceIds` / `evidenceRefs` 逐条执行类型、长度、控制字符校验与精准脱敏，并写入 `wikiId` 与 `privacyDomain`（`'team' | 'personal' | 'restricted'`）。
+  - 审批（`POST /api/proposals/:proposalId/decision`）批准业务提案时，再次核验提案的 `wikiId` 仍在配置中且 `template === 'team'`、`privacyDomain === 'team'`，且 `repoName` 仍在当前 `wiki.allowedBusinessRepos` 与 `config.businessRepos` 中，否则返回 `409`/`403` 拒绝。
+- **已知限制**：`proposals.json` 与 `open-loops.json` 仍共存在同一插件 `stateDir` 中，依赖 `wikiId`/`privacyDomain` 字段与应用层隔离，而非操作系统级多租户存储隔离；当本批仅含 `oncall` 非 P2P Trace 时，单次调用仍会共享该 Wiki 已有的 `existingIndex` / `relevantPages` 与 `inbox/`。
 
 ### 3.3 团队 Trace Hub 协作（PR-C 已实现）
 
@@ -121,24 +124,26 @@
 `examples/cognition-compiler-plugin` 实现单写者编纂闭环，支持 `heuristic`（零外部模型、确定性）、`http-llm` 与 `mock` 三种驱动：
 
 1. **共享锁覆盖完整写入域**：
-   - Wiki 写锁同时覆盖 `compile` 与 `revertWikiCommit`（rollback）。当 `canonicalWikiRoot/.git` 为真实目录时，锁文件优先落在 `canonicalWikiRoot/.git/cognition-compiler.lock`（跨不同 `stateDir` 生效且不污染工作区）；否则回退至 `stateDir/locks/`。
-   - 锁文件以原子临时文件 + `fsync` + `link` 创建，记录唯一 `token`、`pid`、`startedAt`。释放锁与回收过期锁前均校验 inode/dev 与拥有者 `token`；空文件或损坏锁在超过 `10s` 短宽限期后按过期回收。并发编译返回 `409 compile_in_progress`。
-   - `storage.ts` 增加共享状态锁（`.state.lock`），串行化 `trace-cursor.json`、`proposals.json`、`open-loops.json`、`state.json` 的并发读改写。
+   - Wiki 写锁同时覆盖 `compile` 与 `revertWikiCommit`（rollback）。当 `canonicalWikiRoot/.git` 为真实目录或 Git worktree 的 `.git` 文件时，通过清洗环境后的 `git rev-parse --git-common-dir` 定位共享 `.git` 公共目录，将锁文件落在 `<gitCommonDir>/cognition-compiler.lock`（跨不同 `stateDir` 与同仓 worktree 生效且不污染工作区）；**已知限制**：非 Git 目录（或无法解析公共 Git 目录时）回退至 `stateDir/locks/`，因此非 Git Wiki 无法跨独立 `stateDir` 共享锁。
+   - 锁文件以原子临时文件 + `fsync` + `link` 创建，记录唯一 `token`、`pid`、`startedAt`。回收过期锁前先校验 inode/dev 与拥有者 `token`，再 `renameSync` 至带 `<pid>.<rand>` 的临时回收名（`ENOENT` 说明已被其他回收者抢走），移动后二次核验 inode/dev 与 `token` 才 `unlinkSync`（若发现已被新持有者替换，则以 `linkSync` 非覆盖式归还并放弃删除）；空文件或损坏锁在超过 `10s` 短宽限期后按过期回收。并发编译返回 `409 compile_in_progress`。`compiler.ts` 与 `wiki-ops.ts` 均将锁获取紧贴 `try { ... } finally { release(); }`，全部目录创建均置于 `try` 内以防异常泄锁。**已知限制**：Node/Bun 无原生内核 `flock` 或按 inode 条件重命名（`renameat2` CAS），在二次校验与 `renameSync` 之间仍存在极窄并发回收竞争边界。
+   - `storage.ts` 增加共享状态锁（`.state.lock`），串行化 `trace-cursor.json`、`proposals.json`、`open-loops.json`、`compiler-runs.json`、`feedback-log.jsonl` 与 `state.json` 的并发读改写。
 2. **非破坏性 Staging 编纂（已移除全目录清空恢复）**：
    - 若目标 Wiki 既无待消费 `inbox/` 便签，也无匹配 `traceModes` 的增量 Trace，直接返回 `status: 'noop'`。
    - `compile` 与 `dryRun` 均在隔离临时目录 `stateDir/staging/<wikiId>/<runId>/` 执行：复制常规 Wiki 文件并记录初始 SHA-256 哈希（跳过 `.git`、`node_modules` 与符号链接），在 staging 内应用页面更新、移除本轮消费的 inbox 副本、重建 `index.md` / 追加 `log.md`，并在 staging 内运行 `botmux wiki lint`。
    - 若 `dryRun: true` 或 Lint 失败，直接删除 staging 目录——**真实 Wiki 目录（含符号链接、`node_modules`、并发新增 inbox、并发编辑）零触碰**，且不落盘提案、OpenLoop 或移动 `HEAD`。
 3. **双射索引容量与显式消费/游标推进**：
    - `renderBijectiveIndex` 重建与全部正式页严格双射且 `≤ 200 行 / ≤ 16 KiB` 的 `index.md`；若所有候选格式均超限，显式抛出 `index_capacity_exceeded`（`422`），不写出超限索引。
-   - 所有驱动（`heuristic` / `http-llm` / `mock`）均返回精确的 `consumedInboxPaths` 与 `processedTraceKeys`（严格对应 40 条 inbox / 30 条 trace / 25 个页面更新上限内实际处理的子集）。`compiler.ts` 仅移出在 `consumedInboxPaths` 中且哈希未变的 inbox 便签至 `stateDir/consumed-inbox/<wikiId>/<runId>/`，仅推进 `processedTraceKeys` 对应的 `trace-cursor.json` 条目（含无输出快速返回场景）；超限或未处理输入留待下一轮。
-   - 非 ASCII 标题经 `toSlug()` 回退为 `<prefix><12hex>`（如 `topic-`、`pref-`、`item-`）；`business_skill` 提案要求明确服务实体，拒绝使用哈希回退 slug 作为业务 Skill 名。
-4. **按文件哈希校验发布与受控回滚**：
-   - 仅当非 `dryRun` 且 Lint 通过后，才发布本轮实际创建/修改/删除的精确文件清单。发布前复核 `HEAD` 未变动、变更路径无冲突暂存以及每个目标/inbox 文件的当前 SHA-256 与 staging 复制时一致；覆写/删除前将每个受影响文件备份至 `stateDir/backups/<wikiId>/<runId>/`。
-   - 若检测到并发改动或写入失败，立即中止并仅回滚本轮已触碰文件（若已创建提交且 `HEAD` 仍等于该提交，则回退 `HEAD`）；若回滚过程本身失败，**保留**备份目录（不在 `finally` 删除）并在错误消息中报告备份路径。
-   - **已知限制**：按文件发布 + 备份恢复提供冲突检测与受控补偿，并非操作系统/文件系统级多文件原子事务（例如宿主机在发布中途突然断电仍需人工依据备份目录核对）。
-5. **隔离 `GIT_INDEX_FILE`、CAS 提交与安全回退**：
-   - 编纂提交**绝不**执行 `git add -A`。提交在隔离临时 `GIT_INDEX_FILE` 中执行（先 `git read-tree HEAD`），仅暂存本轮精确修改/删除的文件路径（`--` 分隔），经 `write-tree` → `commit-tree` → 原子 CAS `git update-ref HEAD <new> <headBefore>` 推进 `HEAD`，随后仅对本轮变更路径执行 `git reset --quiet <new> -- <paths>` 同步默认索引，避免误提交用户预先暂存的其他文件。
-   - `revertWikiCommit` 在持有同一 Wiki 写锁下执行严格 hex SHA 校验与 `git revert --no-edit`，回退后重新校验 Lint；若 Lint 失败，**仅当 `HEAD` 仍等于刚生成的 revert 提交 SHA** 时才执行 `git reset --hard prevHead`，发现并发提交立即停止（`409`）并保留现场。
+   - 所有驱动（`heuristic` / `http-llm` / `mock`）均须显式返回 `consumedInboxPaths` 与 `processedTraceKeys`（对应 40 条 inbox / 30 条 trace / 25 个页面更新上限内实际处理的子集）；`http-llm` 与自定义 `mock` 的 `defaultWhenOmitted` 固定为 `false`，省略清单时返回 `[]`，**绝不**默认确认整批输入。只要发生**任意**截断或过滤（Wiki 更新超 25、提案超 10、OpenLoop 超 15、无效输出被跳过，或 `compiler.ts` 中有提案因隐私域/Diff 校验被拒绝），即按最终实际保留输出的来源引用收敛 `consumedInboxPaths` 与 `processedTraceKeys`（若最终保留输出为空且存在被丢弃/拒绝输出，则不推进游标）。无最终输出的快速返回分支中，若 `lint` 未通过或 `dryRun: true`，**绝不**推进游标；仅在无输出丢弃、驱动显式声明且 `lint` 通过时推进。`compiler.ts` 仅移出在收敛后 `consumedInboxPaths` 中且哈希未变的 inbox 便签至 `stateDir/consumed-inbox/<wikiId>/<runId>/`，超限或未处理输入留待下一轮。
+   - 非 ASCII 标题经 `toSlug()` 回退为 `<prefix><12hex>`（如 `topic-`、`pref-`、`item-`）；`business_skill` 新建路径拒绝使用哈希回退 slug 作为业务 Skill 名，且**不可**被模型自报的 `beforeContent` 或 `repo:` 证据绕过（仅当 `targetPath` 真实存在于本次扫描到的目标仓文件集合中时，才允许更新该已有文件；新建目标强制 `beforeBytes = 0`）。
+4. **写后登记发布、发布哈希校验回滚与游标顺序一致**：
+   - 仅当非 `dryRun` 且 Lint 通过后，才发布本轮实际创建/修改/删除的精确文件清单。发布前复核 `HEAD` 未变动、变更路径无冲突暂存以及每个目标/inbox 文件的当前 SHA-256 与 staging 复制时一致；覆写/删除前将每个受影响文件备份至 `stateDir/backups/<wikiId>/<runId>/`。**仅在** `atomicWriteFile` / `unlinkSync` 成功之后，才将条目登记到 `appliedWrites`（附带 `publishedSha256`）或 `appliedDeletes`。
+   - 若检测到并发改动、写入失败或持久化失败，回滚严格保护并发人工编辑：① 原先存在的文件仅当当前磁盘仍为普通非符号链接文件且 SHA-256 等于 `publishedSha256` 时才恢复旧备份；② 本轮新增文件仅当仍为普通非符号链接文件且 SHA-256 等于 `publishedSha256` 时才删除；③ 本轮删除的 inbox 文件仅当目标路径当前不存在（`ENOENT`，通过独占 `writeFileExclusiveAtomic`）时才写回原备份。发生任何回滚错误或并发冲突时，保留用户现场文件与备份目录（不在 `finally` 删除），并在错误消息中报告备份路径。
+   - 状态持久化在 `.state.lock` 下按固定顺序执行：先更新 `proposals.json`、`open-loops.json`、`state.json` 并追加 `compiler-runs.json`，**最后**记录 `cursorSnapshotBefore` 后推进 `trace-cursor.json`。推进前任一步失败均不会触碰游标；推进本身或之后异常时，回滚恢复 `cursorSnapshotBefore`。
+   - **已知限制**：按文件发布 + 备份恢复提供冲突检测与受控补偿，并非操作系统/文件系统级多文件原子事务（例如宿主机在发布中途突然断电，或 `proposals.json` / `open-loops.json` 已更新后 `appendCompilerRun` 失败，仍需人工依据备份目录核对；提案/OpenLoop 通过去重键抑制重复条目）。
+5. **精确字节暂存、CAS 提交与隔离安全回退**：
+   - 编纂提交**绝不**执行 `git add -A` 或重新读取实时工作树。在隔离临时 `GIT_INDEX_FILE` 中（先 `git read-tree HEAD`），直接将本轮实际发布的内存 `Buffer` 经 `git hash-object -w --stdin` 写入对象库，再通过 `git update-index -z --index-info`（与 `--force-remove -z --stdin`）写入精确字节 OID，经 `write-tree` → `commit-tree` → 原子 CAS `git update-ref HEAD <new> <headBefore>` 推进 `HEAD`。CAS 成功后，仅对真实索引未被并发修改且当前工作树哈希仍等于刚提交 `publishedSha256`（或删除路径仍不存在）的路径同步真实索引，并检查 Git 退出码（非 0 或跳过时记入 `warnings` / 摘要，不静默忽略）。
+   - 对于尚无初始提交（`!headBefore`）的 Git Wiki，若首次提交成功后发生状态保存失败，仅当 `HEAD` 指向的符号引用（`refs/heads/<branch>`）当前仍等于刚创建的 `commitSha` 时，通过 `git update-ref -d <ref> <commitSha>` 回退，不破坏并发新提交（若为 detached HEAD 则记录回滚告警并保留）。
+   - `revertWikiCommit` **不再**对真实工作树执行 `git reset --hard`。在持有同一 Wiki 写锁后，于隔离临时仓库（通过 `stateDir/staging/<wikiId>/revert-<id>/` 的无 symlink 祖先目录校验创建，经只读 `objects/info/alternates` 共享对象库并设 `core.symlinks=false`）中执行 `git revert --no-edit --no-gpg-sign`、提取差异字节并运行 `botmux wiki lint`；若 Lint 失败直接删除临时目录，**真实 Wiki 工作树（含并发未提交编辑）零触碰**。仅当 Lint 通过后，再次核验真实 `HEAD === prevHead` 且工作树干净，再复用与 `compiler.ts` 相同的按文件初始哈希校验发布 + `hash-object`/`update-index`/`commit-tree`/`update-ref` CAS 提交 + 按 `publishedSha256` 回滚机制。
    - `execGit` 清洗继承的 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_CONFIG*`、`GIT_COMMON_DIR`、`GIT_ALTERNATE_OBJECT_DIRECTORIES`、`GIT_SSH*` 等环境变量，并附加 `-c core.hooksPath=/dev/null`；`install-plugin.mjs` 的 `execFileSync` 设置 `120s` 超时。
 6. **`http-llm` 驱动约束**：
    - 发送前清洗索引、页面摘要与 inbox 元数据；`redirect: 'error'`；超时定时器覆盖**完整流式响应体读取**（读完后 `clearTimeout`），并施加解压后默认 `2 MiB` 字节上限。
@@ -153,11 +158,11 @@
 1. **只读覆盖率与健康分类**：`scanBusinessReposReadOnly` 跳过 `.git` / `node_modules` / `dist` / 隐藏目录与符号链接，以 `O_NOFOLLOW` 有界读取匹配 `skillGlobs` / `knowledgeGlobs` 的 Markdown 文件，对照 Trace 的 `loadedSkills` 与文本命中统计 `traceHits` 与仓库级 `coverage`，并将资产分类为 `bloated`（`> 6000 B` 或 `> 180 行`）、`active`、`stale`（无命中且超 90 天）、`unused`。
 2. **真实基线 Diff 与骨架保留瘦身**：
    - 针对高频/高返工的未覆盖 `oncall` Trace（且具备明确服务实体与显式 `allowedBusinessRepos`），生成新增 `business_skill` 提案；
-   - 针对 `bloated` Skill，读取既有文件真实字节数与内容（只读），启发式瘦身提案**保留原有 frontmatter、标题与精简 SOP 骨架**（标记需人工剥离的冗余事实段），不再把整篇 SOP 替换为占位说明；
-   - `buildUnifiedDiff` 精确处理文件末尾换行计数与 `\ No newline at end of file` 标记（可直接通过 `git apply --check`）。
-3. **审批后才落盘补丁、永不静默改仓**：
+   - 针对 `bloated` Skill，读取既有文件真实字节数与内容（只读），启发式瘦身提案**仅裁剪明确的历史/背景/Changelog/案例/架构等事实说明段落**（折叠为人工搬迁至 Wiki L2 的注释），对 frontmatter、所有标题、所有围栏代码块及实操步骤/SOP/排查/回滚/验证/中性章节**保留完整内容不截断为 TODO**；若没有可安全瘦身的背景段（或无法缩减体积），则不生成破坏性瘦身提案；
+   - `buildUnifiedDiff` 检测原文件换行风格（CRLF vs LF）避免无故改写换行，并在拆分行时保留每行自带换行符标记（使 `before = "A"` → `after = "A\nB\n"` 正确输出 `-A\n\ No newline at end of file\n+A\n+B`），经 `git apply --check` 验证。
+3. **审批后才落盘补丁、状态机单向流转与永不静默改仓**：
    - 编译阶段**绝不**写入 `stateDir/patches/*.patch`；提案对象中仅保存脱敏后的 Unified Diff；对 `http-llm` 返回的 Diff 校验 `--- a/` `+++ b/` 严格匹配 `targetPath`（不匹配则基于前后内容重生成或拒绝）。
-   - 仅当人工审核批准（`decision === 'approved'`）时，再次脱敏与校验头路径后写入 `stateDir/patches/<proposalId>.patch`，绝不直接修改外部业务仓库文件。
+   - 仅允许 `pending -> approved | rejected` 单向流转（对已决提案再次提交返回 `409 proposal_already_decided`）。仅当人工审核批准（`decision === 'approved'`）且在 `.state.lock` 下重新通过业务隐私域/允许仓校验与 Diff 校验后，才写入 `stateDir/patches/<proposalId>.patch`，随后保存 `proposals.json`；若 `proposals.json` 写入失败则立即清理刚写出的 `.patch`，绝不直接修改外部业务仓库文件。**已知限制**：若进程在写出 `.patch` 与重命名 `proposals.json` 之间异常崩溃，仍可能遗留一个未登记的孤立 `.patch` 文件（提案状态仍为 `pending`）。
 
 ---
 
@@ -166,7 +171,7 @@
 `examples/cognition-compiler-plugin/eval/` 提供零外部依赖的离线评测与团队轨迹分析引擎：
 
 1. **Trace → EvalCase 自动蒸馏（`distiller.ts`）**：
-   - 兼容 `ExportedTraceRecord` 与原始 `{ meta, origin, summary, events }` 归档；对带 `protectedResults` / `protected` / `restricted` / `protectedGap` 或 `turn_redacted` 事件的受保护记录拒绝蒸馏。
+   - 兼容 `ExportedTraceRecord` 与原始 `{ meta, origin, summary, events }` 归档；对带 `protectedResults` / `protected` / `restricted` / `unverifiable` / `eventsUnverifiable` / `protectedGap` 或 `turn_redacted` 事件的受保护记录拒绝蒸馏。原始 `events.jsonl` 的受保护标记扫描与 200 条 / 4 MiB 展示上限完全解耦：超过上限或遇到超长/畸形行时，以固定 `64 KiB + 40 B` 重叠窗口流式扫描全文件剩余字节（线性无回溯 `hasTurnRedactedTypeMarker`，跳过奇数反斜杠转义的 `\"type\"`）；若 `events.jsonl` 存在但读取失败（非 `ENOENT`，含符号链接/目录/权限错误），在编译、导出与蒸馏侧均 fail-closed 标记为 `protected` / `unverifiable`。
    - 内置脱敏清洗（6 类平台原始 ID、密钥、个人目录路径），保留正常 API 路由与常见代码标识（如 `on_error`、`cli_session`）。
    - 自动抽取加权检查点（`cp_signal`、`cp_root_cause`、`cp_evidence`、`cp_action`、`cp_guardrail`）与 `trustScore`（人工 `corrected` 赋予最高权重）。
 2. **确定性 A/B Benchmark 与子句级否定识别（`benchmark.ts`）**：
@@ -187,8 +192,8 @@
    - **同快照 Skill 限制**：当前 `POST /api/eval/run` 将同一份 Skill 快照同时传入基线（`empty-wiki`）与候选（`current-wiki (<headSha>)`），因此无法衡量 Skill 体积变化；响应显式标记 `skillsCompared: false`，控制台移除自由文本标签输入框，改为只读展示真实快照标签并标注「未对比（同快照）」。
 4. **人机微反馈、观测去重与渐进信任（L0–L3）**：
    - `POST /observations` 先按 `eventId` 对同批事件去重再计数，并使用基于 `eventId` 的确定性 `loopId`（`loop-obs-<12hex>`）支持重放幂等。
-   - 反馈幂等键采用 `pending → applied` 两阶段持久化与确定性 inbox 便签文件名（`fb-<16hex>.md`），**绝不**静默吞掉 inbox 写入异常；全部副作用完成后才标记 `applied`，允许对中断的 `pending` 记录重试补偿。
-   - `corrected` 反馈严格写回 `loop.wikiId`（**禁止**回退 `config.wikis[0]`）；若 Loop 缺少有效 `wikiId`，返回 `400` 拒绝自动回写，除非调用方显式传入同隐私域的 `targetWikiId`。
+   - 反馈幂等键采用 `pending → applied` 两阶段持久化与确定性 inbox 便签文件名（`fb-<16hex>.md`），`appendFeedbackLog` 在 `.state.lock` 下先按 `idempotencyKey` 查重再追加（消除日志落盘与状态保存间崩溃重放导致的重复日志），**绝不**静默吞掉 inbox 写入异常；全部副作用完成后才标记 `applied`，允许对中断的 `pending` 记录重试补偿。
+   - `corrected` 反馈严格写回 `loop.wikiId`（**禁止**回退 `config.wikis[0]`）；绑定 Wiki 分支、显式 `targetWikiId` 分支以及 `pending` 事务重试分支均重新核验当前 Wiki 的隐私域与 `loop.privacyDomain`（及事务记录的 `inboxPrivacyDomain`）一致，不匹配返回 `400 privacy_domain_mismatch`。
    - **已知限制**：飞书卡片 `corrected` 按钮不包含文本输入控件，当 `correctionText` 缺失时不会伪造纠正便签（需通过 Console 或后续带文本的反馈提交）；`recordNudgeDelivered()` 尚未接入宿主真实投递回调，`snoozed` 不重置连续 noisy 计数。
 
 ---
@@ -196,16 +201,16 @@
 ## 8. 安全边界与已知限制
 
 1. **回环隔离、跨站防护与分级鉴权**：
-   - HTTP 服务强制绑定 `127.0.0.1` 并严格校验 `Host` 头（含端口）。所有响应附加 `Cross-Origin-Resource-Policy: same-origin`；`/api/*` 与 `/favicon.ico` 附加 `Cache-Control: no-store`。
-   - 所有 `/api/*`（含 `GET`/`HEAD`/`POST`）均拒绝 `Sec-Fetch-Site: cross-site` 与跨站 `Origin`（返回 `403`）。
+   - HTTP 服务强制绑定 `127.0.0.1` 并严格校验 `Host` 头：当监听端口非 `80`/`443` 时，要求 `Host` 显式携带匹配的端口号（拒绝省略端口的 `Host: 127.0.0.1`）。所有响应附加 `Cross-Origin-Resource-Policy: same-origin`；`/api/*` 与 `/favicon.ico` 附加 `Cache-Control: no-store`。
+   - 所有 `/api/*`（含 `GET`/`HEAD`/`POST`）均严格校验 Fetch Metadata 与 `Origin`：`Sec-Fetch-Site` 拒绝多值数组、含逗号、含 `cross-site` 或不属于 `{ 'same-origin', 'same-site', 'none' }` 的值；`Origin` 的 `host`（hostname + port）须为回环且与当前请求 `Host` 精确一致（拒绝 `127.0.0.1` Host 混配 `localhost` Origin），违反均返回 `403`。
    - 所有变更型 `POST /api/*` 强制校验 `X-Console-Token`（缺失/错误返回 `401`）。为保障单用户本机直接打开浏览的实用体验，默认 `auth.requireForReads` 为 `false`（本机 `127.0.0.1` `GET /api/*` 允许只读浏览）；在多人共用主机或需要更强隔离时，将 `auth.requireForReads` 设为 `true` 即可要求全部 `GET /api/*` 携带 `X-Console-Token`，前端收到 `401` 时自动展示锁定/解锁页。
-   - 前端 Token 默认仅保存在**页面内存**中（刷新即清除），并提供可选勾选框「在本次标签页会话记住（sessionStorage）」；解锁后 `GET` 与 `POST` 均携带 `X-Console-Token`。
+   - 前端 Token 默认仅保存在**页面内存**中（刷新即清除），并提供可选勾选框「在本次标签页会话记住（sessionStorage）」；解锁后 `GET` 与 `POST` 均携带 `X-Console-Token`。当从非 Overview 路由直接恢复会话时，`web/app.js` 在后台刷新 Overview 状态时同步 `authRequiredForReads`（若在同步完成前点击重新锁定则立即触发策略复核），确保手动点击「重新锁定」立即清除 Token 并遮蔽页面显示锁定页。
    - 上游 `/observations`、`/card-actions`、`/telemetry` 使用独立 Bearer Token，缺失或读取失败即 fail-closed 返回 `401`。令牌文件通过 `O_NOFOLLOW` + `fstat` 读取，校验当前进程所有者与 owner-only 权限（`(mode & 0o077) === 0`，通常为 `0600`），并使用 SHA-256 摘要 `timingSafeEqual` 比对。
 2. **本地可信配置边界、路径防护与持久化 fail-closed**：
    - 启动时拒绝 `wikis[].root`、`stateDir`、`traceHubDir`、`businessRepos[].root` 之间的目录重叠（允许默认 `traceHubDir` 严格位于 `stateDir` 内且避开 `staging`/`backups`/`patches`/`locks`/`consumed-inbox`/`evalDir` 保留子目录）。
    - `evalModulePath` 校验为绝对、非符号链接的 `.js`/`.mjs` 文件，并限制在插件目录或已配置的 `stateDir` 内；由于其本质仍是加载本地可执行 JS 模块，属于**本地可信配置边界**。
-   - 运行时路径经 `resolveSafePath` / `realpathSync` 校验，拒绝 `..`、编码穿越、NUL 字节、隐藏文件与符号链接逃逸。**已知限制**：在未启用 `openat2` 的 POSIX 环境下，进程外并发替换祖先目录符号链接的极窄 TOCTOU 窗口无法被完全消除。
-   - `storage.ts` 的 `readJsonOrDefault()` **仅**在 `code === 'ENOENT'` 时返回默认值；JSON 损坏、超过 `16 MiB` 读取上限或权限错误均抛错 fail-closed，避免将既有持久状态当作空数据覆盖。
+   - 运行时路径经 `resolveSafePath` / `realpathSync` 校验，拒绝 `..`、编码穿越、NUL 字节、隐藏文件与符号链接逃逸；`stateDir` 下的 `staging`、`backups`、`patches`、`locks`、`consumed-inbox` 及 `evalDir` / `traceHubDir` 子目录均通过 `ensureSafeSubdir` 逐级 `lstatSync`（拒绝任意静态符号链接祖先）并单层 `mkdirSync` 创建，`atomicWriteFile` / `writeFileExclusiveAtomic` / `appendLineDurable` 校验可选 `trustedRoot` 整条祖先链。**已知限制**：在未启用 `openat2` 的 POSIX / Darwin 环境下，进程外并发替换祖先目录符号链接的极窄 TOCTOU 窗口无法被完全消除。
+   - `storage.ts` 的 `readJsonOrDefault()` **仅**在 `code === 'ENOENT'` 时返回默认值；JSON 损坏、超过 `16 MiB` 读取上限或权限错误均抛错 fail-closed，避免将既有持久状态当作空数据覆盖。写入端对称校验 `16 MiB` UTF-8 字节上限（超限抛出 `413 state_file_too_large`），避免写出下次无法读取的持久化文件。
    - JSON 解析过滤 `__proto__` / `constructor` / `prototype` 并限制 64 层深度；YAML Frontmatter 采用有界解析。请求体按路由施加字节上限：`/observations` `64 KiB`、`/card-actions` `256 KiB`（对齐主干 `src/core/plugins/card-actions/protocol.ts`）、常规 API `256 KiB`、Trace Bundle 导入 `16 MiB`；并附加路由级 body 超时（常规 `15s`、导入 `60s`）、chunk 数上限与导入并发上限（`2`），超限时主动销毁连接。
 3. **静态控制台 CSP 与最小化 XSS 表面**：
    - 响应附加严格 `Content-Security-Policy`（无 `unsafe-inline` / `unsafe-eval`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`。
@@ -213,8 +218,9 @@
    - **已知限制**：上述措施用于最小化 XSS 表面，并非绝对「零 XSS」数学保证。
 4. **适度精准脱敏与受保护会话隔离**：
    - 脱敏聚焦高敏感且精准的目标：私钥、API Key、Bearer/Cookie 头、URL 凭据与敏感查询参数、密钥赋值、6 类平台原始 ID（`cli_`/`ou_`/`oc_`/`on_`/`om_`/`omt_`，1+ 后缀，保留 `on_error`/`cli_session` 等常见代码标识符）、个人主目录/临时目录路径（保留正常业务/运维路径、API 路由与普通正文），以及含 `senderName`/`chatName` 等显式身份字段（含深度与大小有界的嵌套 JSON 字符串与人员对象 `name`，避免误伤 `skill`/`tool` 名）。
-   - 凡显式带有 `protectedResults === true`、`protected === true`、`restricted === true`、`protectedGap` 或含 `turn_redacted` 事件的记录，均拒绝导出、蒸馏与进入业务轨。
-   - **已知限制**：基于模式与字段名的脱敏属于**纵深防御（best-effort）**，无法保证拦截任意非结构化自然语言中的未知凭据或隐私信息；且超 4 MiB 的原始 `events.jsonl` 文件读取上限仍存在截断/跳过风险（后续可改为流式读取并显式标记）。
+   - 导入与脱敏阶段对 Trace 的 `createdAt` / `updatedAt` / `closedAt` 执行严格 ISO-8601（含日历有效性）或有限毫秒时间戳校验并规范化为 ISO 字符串，无效值回退为受控当前时间或 `null`，绝不原样透传任意文本；提案 `evidenceIds` 与 OpenLoop `evidenceRefs` 持久化前逐条校验类型/长度/控制字符并脱敏。
+   - 凡显式带有 `protectedResults === true`、`protected === true`、`restricted === true`、`unverifiable === true`、`eventsUnverifiable === true`、`protectedGap` 或含 `turn_redacted` 事件（含超出 200 条 / 4 MiB 展示上限后的流式全量扫描命中，或 `events.jsonl` 读取失败 fail-closed）的记录，均拒绝导出、蒸馏与进入编纂。
+   - **已知限制**：基于模式与字段名的脱敏属于**纵深防御（best-effort）**，无法保证拦截任意非结构化自然语言中的未知凭据或隐私信息；`events.jsonl` 的 200 条 / 4 MiB 上限仍仅用于展示与指标统计，不影响全文件受保护标记检测。
 
 ---
 
@@ -224,5 +230,5 @@
 | --- | --- | --- |
 | **Phase 1（已落地主干）** | Compiled Wiki 内核、`botmux wiki` CLI、`SessionStart` L1 只读注入、插件观测分发流、微反馈路由与遥测契约。 | 已合入主干。 |
 | **Phase 2（PR-A / PR-B）** | 宿主 `trace.settled` + Oncall 双轨分流（PR-A）；普通模式 Trace 采集与 `botmux trace` Hub CLI（PR-B）。 | 位于独立分支，本分支未修改宿主源码，亦未在本分支执行跨分支 PR-A/PR-B 实机联调。 |
-| **Phase 2（PR-C，当前分支）** | `cognition-compiler-plugin` 单写者双轨编纂器、RSI 5 维评测引擎与 5 视图本地 Console。 | 已在隔离分支完成 R2 审阅修复，并通过构建（`build.mjs`）、TypeScript 类型检查（含 `eval/`）、`test/` 与 `eval-test/` 单元/回归测试、前端 `node --check`、CSP/XSS 静态扫描及域名审计；**未**在当前分支执行真实无头浏览器自动化 e2e 攻击载荷测试。 |
-| **Phase 3（后续演进）** | 接入线上模型回放 `replayScorer`（可选 LLM-as-Judge）、独立 Skill 基线快照对比、大事件文件流式读取、真实投递预算扣减与跨仓 PR 自动草拟。 | 规划中（维持 L0 默认静默与只读业务仓原则）。 |
+| **Phase 2（PR-C，当前分支）** | `cognition-compiler-plugin` 单写者双轨编纂器、RSI 5 维评测引擎与 5 视图本地 Console。 | 已在隔离分支完成 R2-2 审阅修复（RFC v1.2），并通过 `build.mjs`、TypeScript 类型检查（含 `eval/`）、`test/` 与 `eval-test/` 全部 101 项单元/回归测试、前端 `node --check`、域名审计与 `test-hygiene`；**未**在当前分支执行真实无头浏览器自动化 e2e 攻击载荷测试。 |
+| **Phase 3（后续演进）** | 接入线上模型回放 `replayScorer`（可选 LLM-as-Judge）、独立 Skill 基线快照对比（替换 `skillsCompared: false`）、真实投递预算扣减与跨仓 PR 自动草拟。 | 规划中（维持 L0 默认静默与只读业务仓原则）。 |

@@ -395,6 +395,9 @@ describe('single-writer compiler, wiki ops, lint rollback, and git revert', () =
       });
       expect(seenAuth).toBe(`Bearer ${secretVal}`);
       expect(out.wikiUpdates.length).toBe(1);
+      // Omitting consumedInboxPaths / processedTraceKeys must NOT acknowledge the batch (R2-P0-03).
+      expect(out.consumedInboxPaths).toEqual([]);
+      expect(out.processedTraceKeys).toEqual([]);
 
       mode = 'fail';
       try {

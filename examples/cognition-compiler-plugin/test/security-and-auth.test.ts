@@ -163,6 +163,10 @@ describe('security primitives and HTTP auth boundaries', () => {
   it('validates Host and Origin headers strictly', () => {
     expect(isAllowedLoopbackHostHeader('127.0.0.1:18792', 18792)).toBe(true);
     expect(isAllowedLoopbackHostHeader('localhost:18792', 18792)).toBe(true);
+    expect(isAllowedLoopbackHostHeader('127.0.0.1', 18792)).toBe(false);
+    expect(isAllowedLoopbackHostHeader('localhost', 18792)).toBe(false);
+    expect(isAllowedLoopbackHostHeader('127.0.0.1', 80)).toBe(true);
+    expect(isAllowedLoopbackHostHeader('localhost', 443)).toBe(true);
     expect(isAllowedLoopbackHostHeader('evil.com:18792', 18792)).toBe(false);
     expect(isAllowedLoopbackHostHeader('127.0.0.1:9999', 18792)).toBe(false);
     expect(isAllowedLoopbackHostHeader('127.0.0.1@evil.com', 18792)).toBe(false);
@@ -170,6 +174,12 @@ describe('security primitives and HTTP auth boundaries', () => {
     expect(isAllowedLoopbackOrigin(undefined, 18792)).toBe(true);
     expect(isAllowedLoopbackOrigin('http://127.0.0.1:18792', 18792)).toBe(true);
     expect(isAllowedLoopbackOrigin('http://localhost:18792', 18792)).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://127.0.0.1:18792', 18792, '127.0.0.1:18792')).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://localhost:18792', 18792, 'localhost:18792')).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://localhost:18792', 18792, '127.0.0.1:18792')).toBe(false);
+    expect(isAllowedLoopbackOrigin('http://127.0.0.1:18792', 18792, 'localhost:18792')).toBe(false);
+    expect(isAllowedLoopbackOrigin('http://127.0.0.1', 18792, '127.0.0.1:18792')).toBe(false);
+    expect(isAllowedLoopbackOrigin('http://127.0.0.1', 80, '127.0.0.1')).toBe(true);
     expect(isAllowedLoopbackOrigin('null', 18792)).toBe(false);
     expect(isAllowedLoopbackOrigin('http://evil.com:18792', 18792)).toBe(false);
     expect(isAllowedLoopbackOrigin('http://127.0.0.1:18793', 18792)).toBe(false);

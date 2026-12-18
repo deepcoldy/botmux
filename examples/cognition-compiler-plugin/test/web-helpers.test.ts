@@ -1,12 +1,65 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 
+class FakeClassList {
+  private readonly set = new Set<string>();
+  constructor(private readonly owner: FakeNode) {}
+  syncFrom(raw: string): void {
+    this.set.clear();
+    for (const part of String(raw || '').split(/\s+/).filter(Boolean)) this.set.add(part);
+  }
+  private flush(): void {
+    this.owner._className = [...this.set].join(' ');
+    this.owner.attributes.set('class', this.owner._className);
+  }
+  add(...names: string[]): void {
+    for (const n of names) if (n) this.set.add(n);
+    this.flush();
+  }
+  remove(...names: string[]): void {
+    for (const n of names) this.set.delete(n);
+    this.flush();
+  }
+  toggle(name: string, force?: boolean): boolean {
+    const next = force !== undefined ? Boolean(force) : !this.set.has(name);
+    if (next) this.set.add(name);
+    else this.set.delete(name);
+    this.flush();
+    return next;
+  }
+  contains(name: string): boolean {
+    return this.set.has(name);
+  }
+}
+
 class FakeNode {
   childNodes: FakeNode[] = [];
   parentNode: FakeNode | null = null;
   attributes = new Map<string, string>();
   tagName = '';
-  className = '';
+  id = '';
+  title = '';
+  type = '';
+  value = '';
+  checked = false;
+  disabled = false;
+  dataset: Record<string, string> = {};
+  _className = '';
+  classList: FakeClassList;
   textContent = '';
+  private readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+  constructor() {
+    this.classList = new FakeClassList(this);
+  }
+
+  get className(): string {
+    return this._className;
+  }
+
+  set className(val: string) {
+    this.classList.syncFrom(val);
+    this._className = String(val || '');
+  }
 
   get firstChild(): FakeNode | null {
     return this.childNodes[0] ?? null;
@@ -26,17 +79,63 @@ class FakeNode {
     return child;
   }
 
+  remove(): void {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+
   setAttribute(k: string, v: string): void {
     this.attributes.set(k, String(v));
     if (k === 'class') this.className = String(v);
+    if (k === 'id') this.id = String(v);
   }
 
   getAttribute(k: string): string | null {
     return this.attributes.get(k) ?? null;
   }
 
-  addEventListener(): void {
+  addEventListener(ev: string, fn: (e: unknown) => void): void {
+    const list = this.listeners.get(ev) ?? [];
+    list.push(fn);
+    this.listeners.set(ev, list);
+  }
+
+  removeEventListener(ev: string, fn: (e: unknown) => void): void {
+    const list = this.listeners.get(ev);
+    if (!list) return;
+    this.listeners.set(ev, list.filter((f) => f !== fn));
+  }
+
+  dispatch(ev: string, payload: unknown = {}): void {
+    for (const fn of [...(this.listeners.get(ev) ?? [])]) fn(payload);
+  }
+
+  focus(): void {
     // no-op
+  }
+
+  querySelector(selector: string): FakeNode | null {
+    if (selector.startsWith('.')) {
+      const cls = selector.slice(1);
+      for (const child of this.childNodes) {
+        if (child.classList.contains(cls)) return child;
+        const found = child.querySelector(selector);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  querySelectorAll(selector: string): FakeNode[] {
+    const out: FakeNode[] = [];
+    if (selector.startsWith('.')) {
+      const cls = selector.slice(1);
+      const visit = (n: FakeNode) => {
+        if (n.classList.contains(cls)) out.push(n);
+        for (const c of n.childNodes) visit(c);
+      };
+      visit(this);
+    }
+    return out;
   }
 }
 
@@ -164,5 +263,146 @@ describe('web UI pure-DOM helpers (markdown underscore rules, SVG chart sizing, 
     const bRoot = renderMarkdown(unclosed);
     expect(flattenText(bRoot)).toContain('tail');
     expect(performance.now() - start).toBeLessThan(200);
+  });
+
+  // [R2-2-12] R2-P2-04: restoring session from sessionStorage directly onto a non-Overview route syncs requireForReads and locks immediately on re-lock click
+  it('[R2-2-12] syncs authRequiredForReads from background overview on non-Overview routes and masks page immediately when re-locking', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g.window;
+    const prevFetch = g.fetch;
+    const prevDoc = g.document;
+    const prevHTMLElement = g.HTMLElement;
+
+    const makeStorage = () => {
+      const store = new Map<string, string>();
+      return {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, String(v)); },
+        removeItem: (k: string) => { store.delete(k); },
+      };
+    };
+    const sessionStorage = makeStorage();
+    sessionStorage.setItem('botmux_cognition_token', 'tok-restored-session');
+    const localStorage = makeStorage();
+
+    const makeEl = (tag: string, id = '') => {
+      const n = new FakeNode();
+      n.tagName = tag;
+      if (id) n.id = id;
+      return n;
+    };
+    const byId = new Map<string, FakeNode>();
+    for (const id of [
+      'main-content', 'sidebar-nav', 'mobile-nav', 'topbar-title', 'topbar-subtitle',
+      'sidebar-health-dot', 'sidebar-health-text', 'btn-auth', 'icon-auth', 'label-auth',
+      'btn-refresh', 'icon-refresh', 'btn-theme', 'icon-theme', 'label-theme',
+      'modal-root', 'toast-root',
+    ]) {
+      byId.set(id, makeEl('div', id));
+    }
+    const mainContent = byId.get('main-content')!;
+    const btnAuth = byId.get('btn-auth')!;
+    const docEl = makeEl('html');
+    const bodyEl = makeEl('body');
+
+    const winListeners = new Map<string, Array<(e: unknown) => void>>();
+    const pendingTimers: Array<() => void> = [];
+    g.HTMLElement = FakeNode;
+    g.window = {
+      sessionStorage,
+      localStorage,
+      location: { hash: '#traces' },
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        const list = winListeners.get(ev) ?? [];
+        list.push(fn);
+        winListeners.set(ev, list);
+      },
+      removeEventListener: (ev: string, fn: (e: unknown) => void) => {
+        winListeners.set(ev, (winListeners.get(ev) ?? []).filter((f) => f !== fn));
+      },
+      setTimeout: (fn: () => void) => {
+        pendingTimers.push(fn);
+        return pendingTimers.length;
+      },
+      clearTimeout: () => {},
+    };
+    g.document = {
+      documentElement: docEl,
+      body: bodyEl,
+      getElementById: (id: string) => byId.get(id) ?? null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: (tag: string) => makeEl(tag),
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      createTextNode: (text: string) => {
+        const n = makeEl('#text');
+        n.textContent = String(text);
+        return n;
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    const seenAuthHeaders: string[] = [];
+    g.fetch = async (url: string, init?: { headers?: Record<string, string> }) => {
+      seenAuthHeaders.push(String(init?.headers?.['X-Console-Token'] ?? ''));
+      const hasValidToken = init?.headers?.['X-Console-Token'] === 'tok-restored-session';
+      if (!hasValidToken) {
+        return {
+          ok: false,
+          status: 401,
+          text: async () => JSON.stringify({ ok: false, error: 'Unauthorized', code: 'unauthorized' }),
+        };
+      }
+      if (String(url).startsWith('/api/overview')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            ok: true,
+            data: {
+              status: 'healthy',
+              trustLevel: 'L1',
+              authRequiredForWrites: true,
+              authRequiredForReads: true,
+              openLoops: { totalActive: 0 },
+              proposals: { pending: 0 },
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, data: { total: 0, items: [] } }),
+      };
+    };
+
+    try {
+      const apiMod = await import('../web/lib/api.js');
+      await import(`../web/app.js?r22=${Date.now()}`);
+      // Wait for background GET /api/overview and #traces view requests to settle.
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+      await new Promise<void>((r) => globalThis.setTimeout(r, 20));
+
+      expect(seenAuthHeaders.includes('tok-restored-session')).toBe(true);
+      expect(apiMod.getAuthRequiredForReads()).toBe(true);
+      expect(apiMod.isUnlocked()).toBe(true);
+
+      // Manually click "重新锁定" -> clears token and immediately replaces mainContent with .lock-screen.
+      btnAuth.dispatch('click');
+      expect(apiMod.isUnlocked()).toBe(false);
+      expect(sessionStorage.getItem('botmux_cognition_token')).toBeNull();
+      expect(mainContent.querySelector('.lock-screen')).not.toBeNull();
+    } finally {
+      g.document = prevDoc;
+      if (prevWindow === undefined) delete g.window;
+      else g.window = prevWindow;
+      if (prevFetch === undefined) delete g.fetch;
+      else g.fetch = prevFetch;
+      if (prevHTMLElement === undefined) delete g.HTMLElement;
+      else g.HTMLElement = prevHTMLElement;
+    }
   });
 });

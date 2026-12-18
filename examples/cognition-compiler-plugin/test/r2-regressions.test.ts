@@ -27,6 +27,8 @@ import type { EvalCase, EvalKnowledgeSnapshot } from '../eval/types.js';
 import { buildUnifiedDiff, scanBusinessReposReadOnly } from '../src/business-repos.js';
 import { CompileBusyError, renderBijectiveIndex, runSingleWriterCompile } from '../src/compiler.js';
 import {
+  buildSkeletonSlimmedSkill,
+  getInboxNoteRelPath,
   HeuristicCompilerDriver,
   HttpLlmCompilerDriver,
   MockCompilerDriver,
@@ -36,25 +38,29 @@ import { defaultBudgetPolicy, loadConfig, validateConfiguredDirectories, validat
 import {
   acquireFileLock,
   acquireWikiLock,
+  atomicWriteFile,
   canonicalJson,
+  ensureSafeSubdir,
   resolveWikiLockPath,
   sha256Hex,
   toSlug,
 } from '../src/security.js';
 import { createCognitionServer } from '../src/server.js';
-import { PluginStorage } from '../src/storage.js';
+import { MAX_STATE_FILE_BYTES, PluginStorage } from '../src/storage.js';
 import {
   exportTraceBundle,
+  hasTurnRedactedTypeMarker,
+  isProtectedTraceRecord,
   loadAllTraces,
+  normalizeIsoTimestamp,
+  redactTraceRecord,
   scanIncrementalTraces,
   verifyAndImportTraceBundle,
 } from '../src/traces.js';
 import type { ExportedTraceRecord, PluginConfig, WikiConfig } from '../src/types.js';
 import {
-  getInboxNoteRelPath,
-} from '../src/compiler-drivers.js';
-import {
   normalizeLintReport,
+  RevertLintFailedError,
   revertWikiCommit,
   writeWikiInboxNoteSafe,
 } from '../src/wiki-ops.js';
@@ -261,7 +267,9 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
         type: 'topic',
         title: 'Note',
         summary: 'Summary',
-        bullets: ['Observed note.'],
+        body: 'Observed note.',
+        sources: ['trace:tr-oncall-01'],
+        mode: 'create',
       }],
       skillProposals: [
         {
@@ -270,8 +278,10 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
           targetPath: 'skills/billing-api-triage/SKILL.md',
           title: 'Sneaky cross-domain',
           rationale: 'Should be blocked',
+          beforeContent: '',
+          afterContent: 'PRIVATE_CONCLUSION_MARKER_XYZ\n',
           diff: '--- /dev/null\n+++ b/skills/billing-api-triage/SKILL.md\n@@ -0,0 +1,1 @@\n+PRIVATE_CONCLUSION_MARKER_XYZ\n',
-          evidenceRefs: [{ kind: 'trace', id: 'tr-priv-01' }],
+          evidenceIds: ['tr-priv-01'],
         },
         {
           kind: 'business_skill',
@@ -279,8 +289,10 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
           targetPath: 'skills/topic-0123456789ab/SKILL.md',
           title: 'Hash slug should be rejected',
           rationale: 'No explicit service entity',
+          beforeContent: '',
+          afterContent: 'bad\n',
           diff: '--- /dev/null\n+++ b/skills/topic-0123456789ab/SKILL.md\n@@ -0,0 +1,1 @@\n+bad\n',
-          evidenceRefs: [{ kind: 'trace', id: 'tr-oncall-01' }],
+          evidenceIds: ['tr-oncall-01'],
         },
       ],
       openLoops: [],
@@ -528,7 +540,15 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
     const dryDriver = new MockCompilerDriver(async (input) => {
       writeFileSync(concurrentNotePath, '# Concurrent Note\nMust survive dryRun.\n');
       return {
-        wikiUpdates: [{ path: 'topics/dry.md', type: 'topic', title: 'Dry', summary: 'Dry', bullets: ['x'] }],
+        wikiUpdates: [{
+          path: 'topics/dry.md',
+          type: 'topic',
+          title: 'Dry',
+          summary: 'Dry',
+          body: 'Dry body.',
+          sources: input.inboxNotes.map((n) => `inbox:${n.filename}`),
+          mode: 'create',
+        }],
         skillProposals: [],
         openLoops: [],
         consumedInboxPaths: input.inboxNotes.map((n) => getInboxNoteRelPath(n)),
@@ -557,7 +577,15 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
     const failDriver = new MockCompilerDriver(async (input) => {
       writeFileSync(concurrent2, '# Survive lint failure\n');
       return {
-        wikiUpdates: [{ path: 'topics/fail.md', type: 'topic', title: 'Fail', summary: 'Fail', bullets: ['x'] }],
+        wikiUpdates: [{
+          path: 'topics/fail.md',
+          type: 'topic',
+          title: 'Fail',
+          summary: 'Fail',
+          body: 'Fail body.',
+          sources: input.inboxNotes.map((n) => `inbox:${n.filename}`),
+          mode: 'create',
+        }],
         skillProposals: [],
         openLoops: [],
         consumedInboxPaths: input.inboxNotes.map((n) => getInboxNoteRelPath(n)),
@@ -841,7 +869,15 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
       git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'concurrent commit']);
       concurrentHead = git(wikiRoot, ['rev-parse', 'HEAD']);
       return {
-        wikiUpdates: [{ path: 'topics/queue.md', type: 'topic', title: 'Queue', summary: 'Q', bullets: ['b'] }],
+        wikiUpdates: [{
+          path: 'topics/queue.md',
+          type: 'topic',
+          title: 'Queue',
+          summary: 'Q',
+          body: 'Queue body.',
+          sources: input.inboxNotes.map((n) => `inbox:${n.filename}`),
+          mode: 'create',
+        }],
         skillProposals: [],
         openLoops: [],
         consumedInboxPaths: input.inboxNotes.map((n) => getInboxNoteRelPath(n)),
@@ -875,18 +911,30 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
       release();
     }
 
-    // revertWikiCommit refuses reset --hard when HEAD advances concurrently during post-revert lint.
+    // revertWikiCommit lints inside isolated staging (no reset --hard on live wiki), so concurrent HEAD moves during lint stay untouched.
     let movedHead = '';
     expect(() => revertWikiCommit(wiki, compileSha, () => {
       writeFileSync(join(wikiRoot, 'during-revert.txt'), 'do not wipe\n');
       git(wikiRoot, ['add', 'during-revert.txt']);
       git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'moved during revert']);
       movedHead = git(wikiRoot, ['rev-parse', 'HEAD']);
-      return { ok: false, errors: [{ code: 'lint', message: 'fail' }], warnings: [] };
-    }, { locksDir: storage.locksDir() })).toThrow(/head|concurrent/i);
+      return { ok: false, errors: [{ gate: 'Gate 3', message: 'fail' }], warnings: [], stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 } };
+    }, { locksDir: storage.locksDir(), stateDir })).toThrow(RevertLintFailedError);
     expect(movedHead).toMatch(/^[0-9a-f]{40}$/);
     expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(movedHead);
     expect(existsSync(join(wikiRoot, 'during-revert.txt'))).toBe(true);
+
+    // Even when isolated lint succeeds, a concurrent HEAD move during lint aborts with 409 without touching live HEAD or files.
+    let movedHead2 = '';
+    expect(() => revertWikiCommit(wiki, compileSha, () => {
+      writeFileSync(join(wikiRoot, 'during-revert-ok.txt'), 'keep me too\n');
+      git(wikiRoot, ['add', 'during-revert-ok.txt']);
+      git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'moved during passing lint']);
+      movedHead2 = git(wikiRoot, ['rev-parse', 'HEAD']);
+      return { ok: true, errors: [], warnings: [], stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 } };
+    }, { locksDir: storage.locksDir(), stateDir })).toThrow(/head|concurrent/i);
+    expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(movedHead2);
+    expect(existsSync(join(wikiRoot, 'during-revert-ok.txt'))).toBe(true);
   });
 
   // 9. P1-06: Two concurrent processes importing the same Trace into the same Hub -> 1 record, 1 index line; in-bundle dup counted in skipped
@@ -1425,5 +1473,1327 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
     rel1();
     expect(existsSync(lockPath)).toBe(true);
     expect(JSON.parse(readFileSync(lockPath, 'utf8')).token).toBe('other-owner');
+  });
+
+  // ---- R2-2 Section 8 Regression Matrix (items 1-11; item 12 in web-helpers.test.ts) ----
+
+  // [R2-2-01] R2-P0-01 + R2-P1-01: mixed general/oncall input splits driver calls; unknown ID, forged repo: path, and hash-slug bypass rejected; approval re-verifies repo/wiki binding
+  it('[R2-2-01] splits mixed general/oncall batches across isolated driver calls, rejects unknown/forged evidence and hash-slug bypasses, and re-verifies on approval', async () => {
+    const wikiRoot = join(tmp, 'wiki-team');
+    const stateDir = join(tmp, 'state');
+    const bizRepo = join(tmp, 'biz-repo');
+    mkdirSync(join(bizRepo, 'skills', 'checkout-triage'), { recursive: true });
+    writeFileSync(join(bizRepo, 'skills', 'checkout-triage', 'SKILL.md'), '---\nname: checkout-triage\n---\n# Checkout\n');
+    const wiki = createGitWiki(wikiRoot, {
+      id: 'team',
+      template: 'team',
+      traceModes: ['oncall', 'general'],
+      allowedBusinessRepos: ['biz'],
+    });
+    const storage = new PluginStorage(stateDir, 'L0');
+    const { snapshots, skillContents } = scanBusinessReposReadOnly(
+      [{ name: 'biz', root: bizRepo, skillGlobs: ['**/SKILL.md'], knowledgeGlobs: [] }],
+      [],
+    );
+
+    const generalSecret = 'GENERAL_ONLY_SECRET_MARKER_9988';
+    const generalTrace = makeTrace({
+      traceId: 'tr-gen-mix',
+      mode: 'general',
+      scope: 'chat',
+      summary: { signal: generalSecret, conclusion: generalSecret },
+    });
+    const oncallTrace = makeTrace({
+      traceId: 'tr-oncall-mix',
+      mode: 'oncall',
+      scope: 'thread',
+      summary: { signal: 'orders-api latency spike', conclusion: 'Inspect connection pool.' },
+    });
+
+    // 1) HTTP LLM driver splits into 2 requests; business pass NEVER receives general trace text.
+    const seenRequests: Array<{ system: string; user: Record<string, unknown> }> = [];
+    const sockets = new Set<Socket>();
+    const llmServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          messages: Array<{ role: string; content: string }>;
+        };
+        const system = parsed.messages[0]?.content ?? '';
+        const user = JSON.parse(parsed.messages[1]?.content ?? '{}') as Record<string, unknown>;
+        seenRequests.push({ system, user });
+        const isBizPass = Array.isArray(user.businessRepos) && user.businessRepos.length > 0;
+        const reply = isBizPass
+          ? {
+              wikiUpdates: [],
+              skillProposals: [
+                {
+                  kind: 'business_skill',
+                  repoName: 'biz',
+                  targetPath: 'skills/unknown-ev/SKILL.md',
+                  title: 'Unknown evidence',
+                  rationale: 'Should be rejected',
+                  evidenceIds: ['tr-does-not-exist'],
+                  beforeContent: '',
+                  afterContent: '# Bad\n',
+                },
+                {
+                  kind: 'business_skill',
+                  repoName: 'biz',
+                  targetPath: 'skills/forged-repo/SKILL.md',
+                  title: 'Forged repo evidence',
+                  rationale: 'Should be rejected',
+                  evidenceIds: ['repo:biz:skills/nonexistent/SKILL.md'],
+                  beforeContent: '',
+                  afterContent: '# Bad\n',
+                },
+                {
+                  kind: 'business_skill',
+                  repoName: 'biz',
+                  targetPath: 'skills/pref-0123456789ab/SKILL.md',
+                  title: 'Hash slug bypass via beforeContent and repo ref',
+                  rationale: 'Should be rejected by R2-P1-01',
+                  evidenceIds: ['repo:biz:skills/checkout-triage/SKILL.md'],
+                  beforeContent: 'forged previous content',
+                  afterContent: '# Bypass attempt\n',
+                },
+                {
+                  kind: 'business_skill',
+                  repoName: 'biz',
+                  targetPath: 'skills/orders-api/SKILL.md',
+                  title: 'Valid oncall business skill',
+                  rationale: 'Grounded in real oncall trace',
+                  evidenceIds: ['tr-oncall-mix'],
+                  beforeContent: 'forged before for new file',
+                  afterContent: '# Orders API\n',
+                },
+              ],
+              openLoops: [],
+              consumedInboxPaths: [],
+              processedTraceKeys: ['tr-oncall-mix'],
+              summary: 'biz pass',
+            }
+          : {
+              wikiUpdates: [],
+              skillProposals: [
+                {
+                  kind: 'business_skill',
+                  repoName: 'biz',
+                  targetPath: 'skills/leaked-from-wiki-pass/SKILL.md',
+                  title: 'Must be discarded from wiki pass',
+                  rationale: 'Wiki pass cannot emit business_skill',
+                  evidenceIds: ['tr-oncall-mix'],
+                  beforeContent: '',
+                  afterContent: '# Leaked\n',
+                },
+              ],
+              openLoops: [],
+              consumedInboxPaths: [],
+              processedTraceKeys: ['tr-gen-mix', 'tr-oncall-mix'],
+              summary: 'wiki pass',
+            };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }));
+      });
+    });
+    llmServer.on('connection', (s) => {
+      sockets.add(s);
+      s.on('close', () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => llmServer.listen(0, '127.0.0.1', () => r()));
+    openServers.push({ server: llmServer, sockets });
+    const llmPort = (llmServer.address() as { port: number }).port;
+
+    const envName = 'TEST_R22_LLM_KEY';
+    process.env[envName] = 'synthetic-key-r22';
+    try {
+      const llmDriver = new HttpLlmCompilerDriver({
+        baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+        model: 'test-model',
+        apiKeyEnv: envName,
+      });
+      await runSingleWriterCompile({
+        wiki,
+        storage,
+        driver: llmDriver,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        lintRunner: realLint,
+        newTraces: [generalTrace, oncallTrace],
+        businessRepoSummaries: snapshots,
+        businessSkillContents: skillContents,
+      });
+    } finally {
+      delete process.env[envName];
+    }
+
+    expect(seenRequests.length).toBe(2);
+    const wikiReq = seenRequests[0]!;
+    const bizReq = seenRequests[1]!;
+    expect(wikiReq.user.businessRepos).toEqual([]);
+    expect(JSON.stringify(bizReq.user)).not.toContain(generalSecret);
+    expect(JSON.stringify(bizReq.user)).not.toContain('tr-gen-mix');
+    expect((bizReq.user.inboxNotes as unknown[]).length).toBe(0);
+    expect((bizReq.user.relevantPages as unknown[]).length).toBe(0);
+
+    const saved = storage.loadProposals();
+    expect(saved.length).toBe(1);
+    expect(saved[0]!.targetPath).toBe('skills/orders-api/SKILL.md');
+    expect(saved[0]!.beforeBytes).toBe(0);
+
+    // 2) Single-call when ONLY oncall non-P2P traces are present.
+    let singleCallCount = 0;
+    const mockDriver = new MockCompilerDriver(async () => {
+      singleCallCount += 1;
+      return { wikiUpdates: [], skillProposals: [], openLoops: [], consumedInboxPaths: [], processedTraceKeys: [], summary: 'ok' };
+    });
+    await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: mockDriver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [oncallTrace],
+      businessRepoSummaries: snapshots,
+      businessSkillContents: skillContents,
+    });
+    expect(singleCallCount).toBe(1);
+
+    // 2b) Heuristic driver on mixed general/oncall batch keeps general trace out of business_skill while still proposing oncall business_skill.
+    const heurStorage = new PluginStorage(join(tmp, 'state-heur-mix'), 'L0');
+    const heurRoot = join(tmp, 'wiki-heur-mix');
+    const heurWiki = createGitWiki(heurRoot, {
+      id: 'team-heur',
+      template: 'team',
+      traceModes: ['oncall', 'general'],
+      allowedBusinessRepos: ['biz'],
+    });
+    const heurRes = await runSingleWriterCompile({
+      wiki: heurWiki,
+      storage: heurStorage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [generalTrace, oncallTrace],
+      businessRepoSummaries: snapshots,
+      businessSkillContents: skillContents,
+    });
+    expect(heurRes.status).toBe('completed');
+    const heurBizProps = heurStorage.loadProposals().filter((p) => p.kind === 'business_skill');
+    expect(heurBizProps.length).toBe(1);
+    expect(heurBizProps[0]!.evidenceIds).toEqual(['tr-oncall-mix']);
+    expect(JSON.stringify(heurBizProps)).not.toContain(generalSecret);
+
+    // 3) Approval re-verifies wikiId/template/privacyDomain/allowedBusinessRepos/config.businessRepos.
+    const consoleToken = 'tok-r22-01';
+    const srv = await createCognitionServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        stateDir,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        wikis: [{ ...wiki, allowedBusinessRepos: [] }], // revoked after proposal creation!
+        traceDirs: [],
+        traceHubDir: join(tmp, 'hub'),
+        evalDir: join(tmp, 'eval'),
+        businessRepos: [{ name: 'biz', root: bizRepo, skillGlobs: ['**/SKILL.md'], knowledgeGlobs: [] }],
+        compiler: { driver: 'heuristic' },
+        budget: defaultBudgetPolicy(),
+        tokens: { consoleToken },
+      },
+      lintRunner: realLint,
+      env: {},
+    });
+    const { port } = await srv.start();
+    try {
+      const rejectRevoked = await rawHttp({
+        port,
+        method: 'POST',
+        path: `/api/proposals/${saved[0]!.proposalId}/decision`,
+        headers: { 'Content-Type': 'application/json', 'X-Console-Token': consoleToken, Origin: `http://127.0.0.1:${port}` },
+        body: JSON.stringify({ decision: 'approved' }),
+      });
+      expect([403, 409]).toContain(rejectRevoked.status);
+      expect(storage.loadProposals()[0]!.status).toBe('pending');
+    } finally {
+      await srv.stop();
+    }
+  });
+
+  // [R2-2-02] R2-P0-03: HTTP LLM omitting consumedInboxPaths/processedTraceKeys acknowledges nothing; proposal/loop caps and invalid filtered items narrow ack
+  it('[R2-2-02] refuses full-batch ack when HTTP LLM omits manifests and narrows ack on proposal/openLoop caps or invalid filtered outputs', async () => {
+    const sockets = new Set<Socket>();
+    let scenario: 'omit' | 'overcap-proposals' | 'overcap-loops' | 'invalid-filtered' = 'omit';
+    const llmServer = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        let content: Record<string, unknown>;
+        if (scenario === 'omit') {
+          content = {
+            wikiUpdates: [{
+              path: 'topics/only-one.md',
+              type: 'topic',
+              title: 'Only One',
+              summary: 'One',
+              body: 'Body.',
+              sources: ['inbox:n1.md', 'trace:tr-1'],
+              mode: 'create',
+            }],
+            skillProposals: [],
+            openLoops: [],
+            summary: 'partial without manifests',
+          };
+        } else if (scenario === 'overcap-proposals') {
+          content = {
+            wikiUpdates: [],
+            skillProposals: Array.from({ length: 12 }, (_, i) => ({
+              kind: 'skill',
+              targetPath: `skills/s-${i}/SKILL.md`,
+              title: `Skill ${i}`,
+              rationale: 'Needed',
+              evidenceIds: [`tr-${i}`],
+              beforeContent: '',
+              afterContent: `# Skill ${i}\n`,
+            })),
+            openLoops: [],
+            consumedInboxPaths: [],
+            processedTraceKeys: Array.from({ length: 12 }, (_, i) => `k-${i}`),
+            summary: '12 proposals',
+          };
+        } else if (scenario === 'overcap-loops') {
+          content = {
+            wikiUpdates: [],
+            skillProposals: [],
+            openLoops: Array.from({ length: 17 }, (_, i) => ({
+              kind: 'question',
+              title: `Loop ${i}`,
+              entities: ['api'],
+              evidenceRefs: [`trace:tr-${i}`],
+            })),
+            consumedInboxPaths: [],
+            processedTraceKeys: Array.from({ length: 17 }, (_, i) => `k-${i}`),
+            summary: '17 loops',
+          };
+        } else {
+          content = {
+            wikiUpdates: [
+              { path: 'topics/valid.md', type: 'topic', title: 'Valid', summary: 'V', body: 'Real body', sources: ['inbox:n1.md'], mode: 'create' },
+              { path: 'topics/bad.md', type: 'topic', title: 'Bad', summary: 'B', body: '', sources: ['inbox:n2.md'], mode: 'create' },
+            ],
+            skillProposals: [],
+            openLoops: [],
+            consumedInboxPaths: ['inbox/n1.md', 'inbox/n2.md'],
+            processedTraceKeys: [],
+            summary: 'mixed valid and invalid',
+          };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }));
+      });
+    });
+    llmServer.on('connection', (s) => {
+      sockets.add(s);
+      s.on('close', () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => llmServer.listen(0, '127.0.0.1', () => r()));
+    openServers.push({ server: llmServer, sockets });
+    const port = (llmServer.address() as { port: number }).port;
+
+    const envName = 'TEST_R22_02_KEY';
+    process.env[envName] = 'synthetic-key-02';
+    const wiki: WikiConfig = { id: 'team', label: 'Team', root: tmp, template: 'team', strictPrivacy: true };
+    try {
+      const driver = new HttpLlmCompilerDriver({ baseUrl: `http://127.0.0.1:${port}/v1`, model: 'm', apiKeyEnv: envName });
+
+      scenario = 'omit';
+      const omitOut = await driver.compile({
+        wiki,
+        inboxNotes: [{ filename: 'n1.md', content: 'a' }, { filename: 'n2.md', content: 'b' }],
+        newTraces: [makeTrace({ traceId: 'tr-1' }), makeTrace({ traceId: 'tr-2' })],
+        traceKeysById: { 'tr-1': 'k-1', 'tr-2': 'k-2' },
+        existingIndex: '',
+        relevantPages: [],
+        businessRepoSummaries: [],
+        salt: 's',
+      });
+      expect(omitOut.consumedInboxPaths).toEqual([]);
+      expect(omitOut.processedTraceKeys).toEqual([]);
+
+      scenario = 'overcap-proposals';
+      const propTraces = Array.from({ length: 12 }, (_, i) => makeTrace({ traceId: `tr-${i}` }));
+      const propKeys = Object.fromEntries(propTraces.map((t, i) => [t.traceId, `k-${i}`]));
+      const propOut = await driver.compile({
+        wiki,
+        inboxNotes: [],
+        newTraces: propTraces,
+        traceKeysById: propKeys,
+        existingIndex: '',
+        relevantPages: [],
+        businessRepoSummaries: [],
+        salt: 's',
+      });
+      expect(propOut.skillProposals.length).toBe(10);
+      expect(propOut.processedTraceKeys).toEqual(Array.from({ length: 10 }, (_, i) => `k-${i}`));
+
+      scenario = 'overcap-loops';
+      const loopTraces = Array.from({ length: 17 }, (_, i) => makeTrace({ traceId: `tr-${i}` }));
+      const loopKeys = Object.fromEntries(loopTraces.map((t, i) => [t.traceId, `k-${i}`]));
+      const loopOut = await driver.compile({
+        wiki,
+        inboxNotes: [],
+        newTraces: loopTraces,
+        traceKeysById: loopKeys,
+        existingIndex: '',
+        relevantPages: [],
+        businessRepoSummaries: [],
+        salt: 's',
+      });
+      expect(loopOut.openLoops.length).toBe(15);
+      expect(loopOut.processedTraceKeys).toEqual(Array.from({ length: 15 }, (_, i) => `k-${i}`));
+
+      scenario = 'invalid-filtered';
+      const invOut = await driver.compile({
+        wiki,
+        inboxNotes: [{ filename: 'n1.md', content: 'a' }, { filename: 'n2.md', content: 'b' }],
+        newTraces: [],
+        existingIndex: '',
+        relevantPages: [],
+        businessRepoSummaries: [],
+        salt: 's',
+      });
+      expect(invOut.wikiUpdates.length).toBe(1);
+      expect(invOut.consumedInboxPaths).toEqual(['inbox/n1.md']);
+    } finally {
+      delete process.env[envName];
+    }
+  });
+
+  // [R2-2-03] R2-P0-03: all proposals rejected by privacy check -> cursor does not advance; noop fast-return skips cursor when lint fails or dryRun
+  it('[R2-2-03] does not advance trace cursor when all proposals are rejected by privacy checks or when noop fast-return fails lint', async () => {
+    const wikiRoot = join(tmp, 'wiki');
+    const stateDir = join(tmp, 'state');
+    const wiki = createGitWiki(wikiRoot, { id: 'team', template: 'team', allowedBusinessRepos: ['biz'] });
+    const storage = new PluginStorage(stateDir, 'L0');
+    const trace = makeTrace({ traceId: 'tr-rej-1', mode: 'oncall', scope: 'thread' });
+    const cursorKey = 'raw:tr-rej-1';
+    const nextCursor = { [cursorKey]: { mtimeMs: 1, updatedAt: trace.updatedAt, size: 10, traceId: trace.traceId } };
+
+    // All proposals rejected by privacy check (repo not scanned / unknown evidence).
+    const res1 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new MockCompilerDriver(async () => ({
+        wikiUpdates: [],
+        skillProposals: [{
+          kind: 'business_skill',
+          repoName: 'biz',
+          targetPath: 'skills/x/SKILL.md',
+          title: 'Rejected',
+          rationale: 'Unverified evidence',
+          evidenceIds: ['unknown-id'],
+          beforeContent: '',
+          afterContent: '# X\n',
+        }],
+        openLoops: [],
+        consumedInboxPaths: [],
+        processedTraceKeys: [cursorKey],
+        summary: 'only rejected proposal',
+      })),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [trace],
+      traceKeysById: { [trace.traceId]: cursorKey },
+      nextTraceCursor: nextCursor,
+      businessRepoSummaries: [],
+    });
+    expect(res1.status).toBe('noop');
+    expect(storage.loadTraceCursor('team')[cursorKey]).toBeUndefined();
+
+    // Clean 0-output review with explicit ack, but lint fails -> cursor must NOT advance.
+    const cleanDriver = new MockCompilerDriver(async () => ({
+      wikiUpdates: [],
+      skillProposals: [],
+      openLoops: [],
+      consumedInboxPaths: [],
+      processedTraceKeys: [cursorKey],
+      summary: 'reviewed clean',
+    }));
+    const res2 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: cleanDriver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: () => ({ ok: false, errors: [{ gate: 'Gate 1', message: 'broken' }], warnings: [], stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 } }),
+      newTraces: [trace],
+      traceKeysById: { [trace.traceId]: cursorKey },
+      nextTraceCursor: nextCursor,
+      businessRepoSummaries: [],
+    });
+    expect(res2.lintOk).toBe(false);
+    expect(storage.loadTraceCursor('team')[cursorKey]).toBeUndefined();
+
+    // Clean 0-output review with dryRun -> cursor must NOT advance.
+    await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: cleanDriver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [trace],
+      traceKeysById: { [trace.traceId]: cursorKey },
+      nextTraceCursor: nextCursor,
+      businessRepoSummaries: [],
+      dryRun: true,
+    });
+    expect(storage.loadTraceCursor('team')[cursorKey]).toBeUndefined();
+
+    // Clean 0-output review with lint passing -> explicit ack advances cursor.
+    await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: cleanDriver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [trace],
+      traceKeysById: { [trace.traceId]: cursorKey },
+      nextTraceCursor: nextCursor,
+      businessRepoSummaries: [],
+    });
+    expect(storage.loadTraceCursor('team')[cursorKey]?.traceId).toBe(trace.traceId);
+  });
+
+  // [R2-2-04] R2-P0-02: first real file written then concurrently edited, second file fails to publish -> preserve live edit, recreated inbox, and backup dir
+  it('[R2-2-04] preserves concurrent live edits, recreated inbox notes, and backup directory on rollback conflict', async () => {
+    const wikiRoot = join(tmp, 'wiki');
+    const stateDir = join(tmp, 'state');
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(stateDir, 'L0');
+
+    mkdirSync(join(wikiRoot, 'topics'), { recursive: true });
+    const aPath = join(wikiRoot, 'topics', 'alpha.md');
+    const bPath = join(wikiRoot, 'topics', 'beta.md');
+    writeFileSync(aPath, '---\ntitle: "Alpha"\ntype: topic\nupdated: 2026-12-18\nsummary: "A"\n---\n\n# Alpha\n\nOriginal A.\n');
+    writeFileSync(bPath, '---\ntitle: "Beta"\ntype: topic\nupdated: 2026-12-18\nsummary: "B"\n---\n\n# Beta\n\nOriginal B.\n');
+    git(wikiRoot, ['add', '-A']);
+    git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'add alpha and beta']);
+
+    const driver = new MockCompilerDriver(async () => ({
+      wikiUpdates: [
+        { path: 'topics/alpha.md', type: 'topic', title: 'Alpha', summary: 'A2', body: 'Compiled A', sources: ['s'], mode: 'replace' },
+        { path: 'topics/beta.md', type: 'topic', title: 'Beta', summary: 'B2', body: 'Compiled B', sources: ['s'], mode: 'replace' },
+        { path: 'topics/gamma-new.md', type: 'topic', title: 'Gamma', summary: 'G', body: 'Compiled G', sources: ['s'], mode: 'create' },
+      ],
+      skillProposals: [],
+      openLoops: [],
+      consumedInboxPaths: [],
+      processedTraceKeys: [],
+      summary: 'multi write',
+    }));
+
+    // actualWrites is sorted ASCII: index.md, log.md, topics/alpha.md, topics/beta.md, topics/gamma-new.md
+    // Right after alpha.md is written, user concurrently edits alpha.md AND modifies beta.md so beta.md publish aborts.
+    const res = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+      onFileWritten: (relPath) => {
+        if (relPath === 'topics/alpha.md') {
+          writeFileSync(aPath, 'USER_CONCURRENT_EDIT_ALPHA\n');
+          writeFileSync(bPath, 'USER_CONCURRENT_EDIT_BETA\n');
+        }
+      },
+    });
+    expect(res.status).toBe('failed');
+    expect(readFileSync(aPath, 'utf8')).toBe('USER_CONCURRENT_EDIT_ALPHA\n');
+    expect(readFileSync(bPath, 'utf8')).toBe('USER_CONCURRENT_EDIT_BETA\n');
+    expect(existsSync(join(wikiRoot, 'topics', 'gamma-new.md'))).toBe(false);
+    expect(res.error).toMatch(/backup preserved at /i);
+    const match = /backup preserved at ([^)]+)\)/.exec(res.error ?? '');
+    expect(match?.[1]).toBeTruthy();
+    expect(existsSync(match![1]!)).toBe(true);
+    expect(readFileSync(join(match![1]!, 'topics', 'alpha.md'), 'utf8')).toContain('Original A.');
+
+    // Recreated deleted inbox note & concurrently edited newly created file during post-publish failure are also preserved.
+    const wikiRoot2 = join(tmp, 'wiki2');
+    const stateDir2 = join(tmp, 'state2');
+    const wiki2 = createGitWiki(wikiRoot2);
+    const storage2 = new PluginStorage(stateDir2, 'L0');
+    const note = writeWikiInboxNoteSafe(wiki2, {
+      source: 'user',
+      entity: 'delta-api',
+      title: 'Delta',
+      body: 'Original inbox note',
+      kind: 'entity',
+      deterministicFilename: 'delta.md',
+    }, storage2.redactionSalt);
+    const origAppendRun = storage2.appendCompilerRun.bind(storage2);
+    let injected = false;
+    storage2.appendCompilerRun = (run) => {
+      if (!injected) {
+        injected = true;
+        // Recreate deleted inbox file and concurrently edit the newly created page before failing run persistence.
+        writeFileSync(join(wikiRoot2, 'inbox', note.filename), 'RECREATED_BY_OTHER_PROCESS\n');
+        writeFileSync(join(wikiRoot2, 'topics', 'delta-new.md'), 'USER_EDITED_NEW_FILE\n');
+        throw new Error('simulated appendCompilerRun failure');
+      }
+      origAppendRun(run);
+    };
+    const res2 = await runSingleWriterCompile({
+      wiki: wiki2,
+      storage: storage2,
+      driver: new MockCompilerDriver(async (input) => ({
+        wikiUpdates: [{ path: 'topics/delta-new.md', type: 'topic', title: 'Delta New', summary: 'D', body: 'Compiled D', sources: [`inbox:${note.filename}`], mode: 'create' }],
+        skillProposals: [],
+        openLoops: [],
+        consumedInboxPaths: input.inboxNotes.map((n) => getInboxNoteRelPath(n)),
+        processedTraceKeys: [],
+        summary: 'delta',
+      })),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    expect(res2.status).toBe('failed');
+    expect(readFileSync(join(wikiRoot2, 'inbox', note.filename), 'utf8')).toBe('RECREATED_BY_OTHER_PROCESS\n');
+    expect(readFileSync(join(wikiRoot2, 'topics', 'delta-new.md'), 'utf8')).toBe('USER_EDITED_NEW_FILE\n');
+  });
+
+  // [R2-2-05] R2-P0-04 + R2-P0-07 + R2-P1-12: cursor stays untouched when appendCompilerRun fails, rolls back when saveTraceCursor fails, hash-object stages exact published bytes, and initial commit rolls back safely
+  it('[R2-2-05] keeps cursor consistent on run-record or cursor failure, stages exact published bytes, and compensates initial commits', async () => {
+    const wikiRoot = join(tmp, 'wiki');
+    const stateDir = join(tmp, 'state');
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(stateDir, 'L0');
+    const trace = makeTrace({ traceId: 'tr-cur-1', mode: 'oncall', scope: 'thread' });
+    const key = 'raw:tr-cur-1';
+    const nextCursor = { [key]: { mtimeMs: 100, updatedAt: trace.updatedAt, size: 50, traceId: trace.traceId } };
+    const headBefore = git(wikiRoot, ['rev-parse', 'HEAD']);
+
+    // 1) appendCompilerRun throws -> cursor is NEVER saved and wiki commit rolls back.
+    const origAppend = storage.appendCompilerRun.bind(storage);
+    let saveCursorCalls = 0;
+    const origSaveCursor = storage.saveTraceCursor.bind(storage);
+    storage.saveTraceCursor = (cur, wikiId) => {
+      saveCursorCalls += 1;
+      origSaveCursor(cur, wikiId);
+    };
+    let failOnce = true;
+    storage.appendCompilerRun = (run) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('disk full on compiler-runs.json');
+      }
+      origAppend(run);
+    };
+    const driver = new MockCompilerDriver(async () => ({
+      wikiUpdates: [{ path: 'topics/cur.md', type: 'topic', title: 'Cur', summary: 'C', body: 'Compiled body', sources: ['trace:tr-cur-1'], mode: 'create' }],
+      skillProposals: [],
+      openLoops: [],
+      consumedInboxPaths: [],
+      processedTraceKeys: [key],
+      summary: 'cur',
+    }));
+    const r1 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [trace],
+      traceKeysById: { [trace.traceId]: key },
+      nextTraceCursor: nextCursor,
+      businessRepoSummaries: [],
+    });
+    expect(r1.status).toBe('failed');
+    expect(saveCursorCalls).toBe(0);
+    expect(storage.loadTraceCursor('team')[key]).toBeUndefined();
+    expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    expect(existsSync(join(wikiRoot, 'topics', 'cur.md'))).toBe(false);
+
+    // 2) saveTraceCursor mutates disk and then throws -> catch restores previous cursor snapshot.
+    const prevKey = 'raw:tr-prev';
+    origSaveCursor({ [prevKey]: { mtimeMs: 1, updatedAt: '2026-12-18T00:00:00.000Z', size: 1, traceId: 'tr-prev' } }, 'team');
+    let throwCursorOnce = true;
+    storage.saveTraceCursor = (cur, wikiId) => {
+      origSaveCursor(cur, wikiId);
+      if (throwCursorOnce) {
+        throwCursorOnce = false;
+        throw new Error('simulated post-write cursor failure');
+      }
+    };
+    const r2 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [trace],
+      traceKeysById: { [trace.traceId]: key },
+      nextTraceCursor: nextCursor,
+      businessRepoSummaries: [],
+    });
+    expect(r2.status).toBe('failed');
+    expect(storage.loadTraceCursor('team')[key]).toBeUndefined();
+    expect(storage.loadTraceCursor('team')[prevKey]?.traceId).toBe('tr-prev');
+    expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(headBefore);
+
+    // 3) hash-object stages exact in-memory published bytes even if working tree is edited before commit.
+    storage.saveTraceCursor = origSaveCursor;
+    const r3 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [trace],
+      traceKeysById: { [trace.traceId]: key },
+      nextTraceCursor: nextCursor,
+      businessRepoSummaries: [],
+      onFileWritten: (relPath) => {
+        if (relPath === 'topics/cur.md') {
+          writeFileSync(join(wikiRoot, 'topics', 'cur.md'), 'CONCURRENT_LIVE_EDIT_NOT_COMMITTED\n');
+        }
+      },
+    });
+    expect(r3.status).toBe('completed');
+    const committedBlob = git(wikiRoot, ['show', `${r3.commitSha}:topics/cur.md`]);
+    expect(committedBlob).toContain('Compiled body');
+    expect(committedBlob).not.toContain('CONCURRENT_LIVE_EDIT_NOT_COMMITTED');
+    expect(readFileSync(join(wikiRoot, 'topics', 'cur.md'), 'utf8')).toBe('CONCURRENT_LIVE_EDIT_NOT_COMMITTED\n');
+    expect(r3.warnings?.some((w) => w.includes('topics/cur.md'))).toBe(true);
+
+    // 4) Initial commit (!headBefore) rollback deletes refs/heads/main when state persistence fails.
+    const unbornRoot = join(tmp, 'wiki-unborn');
+    const unbornState = join(tmp, 'state-unborn');
+    initCompiledWiki(unbornRoot, { template: 'team', now: new Date('2026-12-18T00:00:00.000Z') });
+    git(unbornRoot, ['init', '-b', 'main']);
+    const unbornWiki: WikiConfig = { id: 'unborn', label: 'Unborn', root: unbornRoot, template: 'team', strictPrivacy: true };
+    const unbornStorage = new PluginStorage(unbornState, 'L0');
+    const origUnbornAppend = unbornStorage.appendCompilerRun.bind(unbornStorage);
+    let failUnborn = true;
+    unbornStorage.appendCompilerRun = (run) => {
+      if (failUnborn) {
+        failUnborn = false;
+        throw new Error('fail after initial commit');
+      }
+      origUnbornAppend(run);
+    };
+    const r4 = await runSingleWriterCompile({
+      wiki: unbornWiki,
+      storage: unbornStorage,
+      driver: new MockCompilerDriver(async () => ({
+        wikiUpdates: [{ path: 'topics/first.md', type: 'topic', title: 'First', summary: 'F', body: 'First body', sources: ['s'], mode: 'create' }],
+        skillProposals: [],
+        openLoops: [],
+        consumedInboxPaths: [],
+        processedTraceKeys: [],
+        summary: 'first',
+      })),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    expect(r4.status).toBe('failed');
+    const headCheck = spawnSync('git', ['-C', unbornRoot, 'rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' });
+    expect(headCheck.status).not.toBe(0);
+    expect(existsSync(join(unbornRoot, 'topics', 'first.md'))).toBe(false);
+  });
+
+  // [R2-2-06] R2-P0-05: streaming turn_redacted scan beyond 200 events and > 4 MiB, fail-closed on unreadable events.jsonl, display cap stays 200
+  it('[R2-2-06] detects turn_redacted past 200 events and 4 MiB via streaming scan while keeping 200-event display cap and failing closed on unreadable files', () => {
+    // Unit checks for linear-time scanner: escaped quote ignored, even backslashes & whitespace matched.
+    expect(hasTurnRedactedTypeMarker(Buffer.from('{"type":"turn_redacted"}'))).toBe(true);
+    expect(hasTurnRedactedTypeMarker(Buffer.from('{"type"  \t :   "turn_redacted"}'))).toBe(true);
+    expect(hasTurnRedactedTypeMarker(Buffer.from('{"text":"\\"type\\":\\"turn_redacted\\""}'))).toBe(false);
+    expect(hasTurnRedactedTypeMarker(Buffer.from('\\\\"type":"turn_redacted"'))).toBe(true);
+    expect(hasTurnRedactedTypeMarker(Buffer.from('\\\\\\"type":"turn_redacted"'))).toBe(false);
+
+    const rawDir = join(tmp, 'raw');
+    const hubDir = join(tmp, 'hub');
+    mkdirSync(rawDir, { recursive: true });
+
+    // 1) turn_redacted at event #201.
+    const events201 = [
+      ...Array.from({ length: 200 }, (_, i) => ({ type: 'tool', seq: i })),
+      { type: 'turn_redacted', reason: 'secret' },
+    ];
+    makeRawTraceDir(rawDir, 'tr-201', { mode: 'oncall', scope: 'thread' }, { events: events201 });
+
+    // 2) 250 clean events -> display capped at 200, NOT protected.
+    const events250Clean = Array.from({ length: 250 }, (_, i) => ({
+      type: 'tool',
+      seq: i,
+      note: 'quoted \\"type\\":\\"turn_redacted\\" inside text',
+    }));
+    makeRawTraceDir(rawDir, 'tr-250-clean', { mode: 'oncall', scope: 'thread' }, { events: events250Clean });
+
+    // 3) > 4 MiB events.jsonl with turn_redacted split right across a 64 KiB boundary at 4 MiB + 64 KiB.
+    const bigDir = makeRawTraceDir(rawDir, 'tr-over-4m', { mode: 'oncall', scope: 'thread' });
+    const bigPath = join(bigDir, 'events.jsonl');
+    const firstLine = `${JSON.stringify({ type: 'note', text: 'first' })}\n`;
+    const targetBoundary = 4 * 1024 * 1024 + 64 * 1024;
+    const prefix = '{"type":"note","pad":"';
+    const marker = '","type"\t: "turn_redacted"}\n';
+    // Place the marker so `"type"` starts before targetBoundary and `"turn_redacted"` ends after it.
+    const padLen = targetBoundary - firstLine.length - prefix.length - 6;
+    writeFileSync(bigPath, `${firstLine}${prefix}${'a'.repeat(padLen)}${marker}`, 'utf8');
+
+    // 4) Unreadable / non-regular events.jsonl (directory & symlink) -> fail-closed protected/unverifiable.
+    const badDirTrace = makeRawTraceDir(rawDir, 'tr-unreadable-dir', { mode: 'oncall', scope: 'thread' });
+    mkdirSync(join(badDirTrace, 'events.jsonl'));
+    const badLinkTrace = makeRawTraceDir(rawDir, 'tr-unreadable-link', { mode: 'oncall', scope: 'thread' });
+    const extEvents = join(tmp, 'ext-events.jsonl');
+    writeFileSync(extEvents, '{"type":"note"}\n');
+    symlinkSync(extEvents, join(badLinkTrace, 'events.jsonl'));
+
+    const visible = loadAllTraces({ traceDirs: [rawDir], traceHubDir: hubDir, salt: 's', redact: true });
+    const visibleIds = visible.map((t) => t.traceId);
+    expect(visibleIds).toEqual(['tr-250-clean']);
+    expect(visible[0]!.events.length).toBe(200);
+
+    const scanned = scanIncrementalTraces({ traceDirs: [rawDir], traceHubDir: hubDir, cursor: {}, salt: 's' });
+    expect(scanned.newTraces.map((t) => t.traceId)).toEqual(['tr-250-clean']);
+
+    const bundle = exportTraceBundle({ traceDirs: [rawDir], traceHubDir: hubDir, salt: 's', redact: true });
+    expect(bundle.traces.map((t) => t.traceId)).toEqual(['tr-250-clean']);
+
+    const withProtected = loadAllTraces({ traceDirs: [rawDir], traceHubDir: hubDir, salt: 's', redact: true, includeProtected: true });
+    const byId = new Map(withProtected.map((t) => [t.traceId, t]));
+    expect(isProtectedTraceRecord(byId.get('tr-201'))).toBe(true);
+    expect(isProtectedTraceRecord(byId.get('tr-over-4m'))).toBe(true);
+    expect(isProtectedTraceRecord(byId.get('tr-unreadable-dir'))).toBe(true);
+    expect(isProtectedTraceRecord(byId.get('tr-unreadable-link'))).toBe(true);
+    expect(byId.get('tr-unreadable-dir')?.meta.unverifiable).toBe(true);
+    expect(() => distillCase(byId.get('tr-over-4m'))).toThrow();
+    expect(() => distillCase(byId.get('tr-unreadable-dir'))).toThrow();
+    expect(() => distillCase({ traceId: 't-raw', meta: { unverifiable: true }, events: [] })).toThrow();
+  });
+
+  // [R2-2-07] R2-P0-06: tracked file modified during revert lint while HEAD stays unchanged -> edit preserved
+  it('[R2-2-07] preserves uncommitted tracked-file edits when revert lint fails or passes with unchanged HEAD', () => {
+    const wikiRoot = join(tmp, 'wiki');
+    const stateDir = join(tmp, 'state');
+    const wiki = createGitWiki(wikiRoot);
+    new PluginStorage(stateDir, 'L0');
+
+    mkdirSync(join(wikiRoot, 'topics'), { recursive: true });
+    writeFileSync(join(wikiRoot, 'topics', 'keep.md'), '---\ntitle: "Keep"\ntype: topic\nupdated: 2026-12-18\nsummary: "K"\n---\n\n# Keep\n\nv1\n');
+    git(wikiRoot, ['add', '-A']);
+    git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'add keep']);
+
+    writeFileSync(join(wikiRoot, 'topics', 'revert-me.md'), '---\ntitle: "Rev"\ntype: topic\nupdated: 2026-12-18\nsummary: "R"\n---\n\n# Rev\n');
+    const idx = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    writeFileSync(join(wikiRoot, 'index.md'), `${idx.trimEnd()}\n- [Rev](topics/revert-me.md) — R\n`);
+    git(wikiRoot, ['add', '-A']);
+    git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'add revert-me']);
+    const headBefore = git(wikiRoot, ['rev-parse', 'HEAD']);
+
+    // Case 1: lint fails while user edits tracked file keep.md (HEAD unchanged).
+    expect(() => revertWikiCommit(wiki, headBefore, () => {
+      writeFileSync(join(wikiRoot, 'topics', 'keep.md'), 'UNCOMMITTED_USER_EDIT_DURING_LINT\n');
+      return { ok: false, errors: [{ gate: 'Gate 3', message: 'fail' }], warnings: [], stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 } };
+    }, { stateDir })).toThrow(RevertLintFailedError);
+    expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    expect(readFileSync(join(wikiRoot, 'topics', 'keep.md'), 'utf8')).toBe('UNCOMMITTED_USER_EDIT_DURING_LINT\n');
+    expect(existsSync(join(wikiRoot, 'topics', 'revert-me.md'))).toBe(true);
+
+    // Restore clean tree for Case 2: lint passes while user edits keep.md -> aborts 409 dirty_working_tree and keeps edit.
+    git(wikiRoot, ['checkout', '--', 'topics/keep.md']);
+    expect(() => revertWikiCommit(wiki, headBefore, () => {
+      writeFileSync(join(wikiRoot, 'topics', 'keep.md'), 'UNCOMMITTED_USER_EDIT_PASS_LINT\n');
+      return { ok: true, errors: [], warnings: [], stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 } };
+    }, { stateDir })).toThrow(/dirty|uncommitted|changed concurrently/i);
+    expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    expect(readFileSync(join(wikiRoot, 'topics', 'keep.md'), 'utf8')).toBe('UNCOMMITTED_USER_EDIT_PASS_LINT\n');
+  });
+
+  // [R2-2-08] R2-P1-04 + R2-P1-05 + R2-P1-06: git worktree (.git file) shares lock across two different stateDirs; dead-PID lock reclaimed cleanly via renameSync
+  it('[R2-2-08] shares wiki lock across different stateDirs for a git worktree (.git file) and reclaims stale dead-PID locks safely', async () => {
+    const mainRoot = join(tmp, 'wiki-main');
+    const wtRoot = join(tmp, 'wiki-wt');
+    const stateA = join(tmp, 'state-a');
+    const stateB = join(tmp, 'state-b');
+    createGitWiki(mainRoot);
+    git(mainRoot, ['worktree', 'add', '-b', 'wt-branch', wtRoot]);
+    expect(lstatSync(join(wtRoot, '.git')).isFile()).toBe(true);
+
+    const storageA = new PluginStorage(stateA, 'L0');
+    const storageB = new PluginStorage(stateB, 'L0');
+    const lockA = resolveWikiLockPath(wtRoot, storageA.locksDir());
+    const lockB = resolveWikiLockPath(wtRoot, storageB.locksDir());
+    const lockMain = resolveWikiLockPath(mainRoot, storageB.locksDir());
+    expect(lockA).toBe(lockB);
+    expect(lockA).toBe(lockMain);
+
+    const wtWiki: WikiConfig = { id: 'wt', label: 'WT', root: wtRoot, template: 'team', strictPrivacy: true };
+    let entered!: () => void;
+    let releaseDriver!: () => void;
+    const enteredPromise = new Promise<void>((r) => { entered = r; });
+    const releasePromise = new Promise<void>((r) => { releaseDriver = r; });
+
+    const p1 = runSingleWriterCompile({
+      wiki: wtWiki,
+      storage: storageA,
+      driver: new MockCompilerDriver(async () => {
+        entered();
+        await releasePromise;
+        return { wikiUpdates: [], skillProposals: [], openLoops: [], consumedInboxPaths: [], processedTraceKeys: [], summary: 'ok' };
+      }),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    await enteredPromise;
+
+    await expect(runSingleWriterCompile({
+      wiki: wtWiki,
+      storage: storageB,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    })).rejects.toBeInstanceOf(CompileBusyError);
+
+    releaseDriver();
+    await p1;
+
+    // Stale dead-PID lock is reclaimed via renameSync without leaving .lock-reclaim-* leftovers.
+    const staleLock = join(tmp, 'stale.lock');
+    writeFileSync(staleLock, JSON.stringify({ pid: 999_999, token: 'dead-token', startedAt: '2020-01-01T00:00:00.000Z' }));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(staleLock, old, old);
+    const rel = acquireFileLock(staleLock, { staleMs: 1000, corruptGraceMs: 1000, waitMs: 0 });
+    rel();
+    expect(readdirSync(tmp).filter((f) => f.startsWith('.lock-reclaim-'))).toEqual([]);
+  });
+
+  // [R2-2-09] R2-P1-02 + R2-P1-03: crash after feedback log append before tx completion does not duplicate log; bound wiki & pending retry re-verify privacyDomain
+  it('[R2-2-09] deduplicates feedback log on crash replay and re-verifies privacyDomain for bound wiki and pending tx retry', async () => {
+    const personalRoot = join(tmp, 'wiki-personal');
+    const stateDir = join(tmp, 'state');
+    const personalWiki = createGitWiki(personalRoot, { id: 'pwiki', template: 'personal' });
+    const storage = new PluginStorage(stateDir, 'L1');
+    storage.updateOpenLoops((loops) => {
+      loops.push({
+        schemaVersion: 1,
+        loopId: 'loop-r22-9',
+        wikiId: 'pwiki',
+        privacyDomain: 'personal',
+        kind: 'question',
+        title: 'Personal question',
+        entities: ['notes'],
+        status: 'watching',
+        openedAt: '2026-12-19T00:00:00.000Z',
+        updatedAt: '2026-12-19T00:00:00.000Z',
+        lastEvidenceAt: '2026-12-19T00:00:00.000Z',
+        evidenceRefs: [],
+      });
+    });
+
+    // Inject crash on the saveState call right after appendFeedbackLog succeeds (when tx.logAppended becomes true).
+    const origSaveState = storage.saveState.bind(storage);
+    let crashedOnce = false;
+    storage.saveState = (st) => {
+      const tx = st.feedbackTransactions?.['idem-r22-09'];
+      if (!crashedOnce && tx?.logAppended && tx.status === 'pending') {
+        crashedOnce = true;
+        throw new Error('simulated crash after appendFeedbackLog');
+      }
+      origSaveState(st);
+    };
+
+    const consoleToken = 'tok-r22-09';
+    const srv = await createCognitionServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        stateDir,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        wikis: [personalWiki],
+        traceDirs: [],
+        traceHubDir: join(tmp, 'hub'),
+        evalDir: join(tmp, 'eval'),
+        businessRepos: [],
+        compiler: { driver: 'heuristic' },
+        budget: defaultBudgetPolicy(),
+        tokens: { consoleToken },
+      },
+      storage,
+      lintRunner: realLint,
+      env: {},
+    });
+    const { port } = await srv.start();
+    try {
+      const first = await rawHttp({
+        port,
+        method: 'POST',
+        path: '/api/loops/loop-r22-9/feedback',
+        headers: { 'Content-Type': 'application/json', 'X-Console-Token': consoleToken, Origin: `http://127.0.0.1:${port}` },
+        body: JSON.stringify({ verdict: 'accepted', idempotencyKey: 'idem-r22-09' }),
+      });
+      expect(first.status).toBe(500);
+      expect(crashedOnce).toBe(true);
+      expect(storage.loadState().feedbackTransactions?.['idem-r22-09']?.logAppended).toBe(false);
+      expect(storage.loadFeedbackLog().filter((e) => e.idempotencyKey === 'idem-r22-09').length).toBe(1);
+
+      const retry = await rawHttp({
+        port,
+        method: 'POST',
+        path: '/api/loops/loop-r22-9/feedback',
+        headers: { 'Content-Type': 'application/json', 'X-Console-Token': consoleToken, Origin: `http://127.0.0.1:${port}` },
+        body: JSON.stringify({ verdict: 'accepted', idempotencyKey: 'idem-r22-09' }),
+      });
+      expect(retry.status).toBe(200);
+      expect(storage.loadState().feedbackTransactions?.['idem-r22-09']?.status).toBe('applied');
+      expect(storage.loadFeedbackLog().filter((e) => e.idempotencyKey === 'idem-r22-09').length).toBe(1);
+    } finally {
+      await srv.stop();
+    }
+
+    // R2-P1-02: if `pwiki` is reconfigured to `team`, bound loop correction AND pending tx retry both reject 400.
+    storage.updateState((st) => {
+      st.feedbackTransactions = {
+        ...(st.feedbackTransactions ?? {}),
+        'idem-pending-priv': {
+          status: 'pending',
+          targetId: 'loop-r22-9',
+          verdict: 'corrected',
+          source: 'console',
+          createdAt: '2026-12-19T00:00:00.000Z',
+          updatedAt: '2026-12-19T00:00:00.000Z',
+          stateApplied: true,
+          logAppended: true,
+          inboxWritten: false,
+          inboxWikiId: 'pwiki',
+          inboxPrivacyDomain: 'personal',
+          inboxFilename: 'fb-pending-priv.md',
+          correctionText: 'Private correction must not enter team wiki',
+        },
+      };
+    });
+    const srvReconf = await createCognitionServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        stateDir,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        wikis: [{ ...personalWiki, template: 'team' }],
+        traceDirs: [],
+        traceHubDir: join(tmp, 'hub'),
+        evalDir: join(tmp, 'eval'),
+        businessRepos: [],
+        compiler: { driver: 'heuristic' },
+        budget: defaultBudgetPolicy(),
+        tokens: { consoleToken },
+      },
+      storage,
+      lintRunner: realLint,
+      env: {},
+    });
+    const { port: port2 } = await srvReconf.start();
+    try {
+      const boundRes = await rawHttp({
+        port: port2,
+        method: 'POST',
+        path: '/api/loops/loop-r22-9/feedback',
+        headers: { 'Content-Type': 'application/json', 'X-Console-Token': consoleToken, Origin: `http://127.0.0.1:${port2}` },
+        body: JSON.stringify({ verdict: 'corrected', correctionText: 'Should reject' }),
+      });
+      expect(boundRes.status).toBe(400);
+
+      const pendingRes = await rawHttp({
+        port: port2,
+        method: 'POST',
+        path: '/api/loops/loop-r22-9/feedback',
+        headers: { 'Content-Type': 'application/json', 'X-Console-Token': consoleToken, Origin: `http://127.0.0.1:${port2}` },
+        body: JSON.stringify({ verdict: 'corrected', correctionText: 'Should reject', idempotencyKey: 'idem-pending-priv' }),
+      });
+      expect(pendingRes.status).toBe(400);
+      expect(listInboxNotes(personalRoot).length).toBe(0);
+    } finally {
+      await srvReconf.stop();
+    }
+  });
+
+  // [R2-2-10] R2-P1-07 + R2-P1-06 + R2-P1-08 + R2-P1-09 + R2-P1-10 + R2-P2-01/02/03/06
+  it('[R2-2-10] rejects symlinked staging/backup ancestors, enforces proposal decision atomicity/FSM, 16 MiB write cap, evidence scrubbing, strict HTTP headers, and ISO timestamps', async () => {
+    const wikiRoot = join(tmp, 'wiki');
+    const stateDir = join(tmp, 'state');
+    const outsideDir = join(tmp, 'outside-target');
+    mkdirSync(outsideDir, { recursive: true });
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(stateDir, 'L0');
+
+    // Pre-existing symlink at stateDir/staging must be rejected without creating subdir outside and must release wiki lock.
+    symlinkSync(outsideDir, join(stateDir, 'staging'));
+    expect(() => storage.stagingDir('team')).toThrow(/symbolic link|symlink/i);
+    expect(() => ensureSafeSubdir(stateDir, ['staging', 'team'])).toThrow(/symbolic link|symlink/i);
+    expect(() => atomicWriteFile(join(stateDir, 'staging', 'team', 'x.txt'), 'nope', 0o600, stateDir)).toThrow(/symbolic link|symlink/i);
+    expect(readdirSync(outsideDir)).toEqual([]);
+
+    const runRes = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    expect(runRes.status).toBe('failed');
+    expect(runRes.error).toMatch(/symlink_rejected|symbolic link/i);
+    expect(existsSync(resolveWikiLockPath(wikiRoot, storage.locksDir()))).toBe(false);
+    rmSync(join(stateDir, 'staging'));
+
+    // Also verify pre-existing symlink at stateDir/backups is rejected without writing outside.
+    symlinkSync(outsideDir, join(stateDir, 'backups'));
+    expect(() => storage.backupsDir('team')).toThrow(/symbolic link|symlink/i);
+    expect(readdirSync(outsideDir)).toEqual([]);
+    rmSync(join(stateDir, 'backups'));
+
+    // R2-P1-09: symmetric 16 MiB write limit.
+    const hugeStateDir = join(tmp, 'state-huge');
+    const hugeStorage = new PluginStorage(hugeStateDir, 'L0');
+    expect(() => hugeStorage.saveProposals([{
+      proposalId: 'prop-huge',
+      createdAt: '2026-12-19T00:00:00.000Z',
+      status: 'pending',
+      kind: 'skill',
+      targetPath: 'skills/huge/SKILL.md',
+      title: 'Huge',
+      rationale: 'x'.repeat(MAX_STATE_FILE_BYTES + 1024),
+      evidenceIds: [],
+      diff: '--- /dev/null\n+++ b/skills/huge/SKILL.md\n@@ -0,0 +1,1 @@\n+x\n',
+      beforeBytes: 0,
+      afterBytes: 2,
+      deltaBytes: 2,
+      deltaPct: 100,
+      bloatRisk: 'low',
+    }])).toThrow(/exceeds|too_large|limit/i);
+    expect(existsSync(join(hugeStateDir, 'proposals.json'))).toBe(false);
+
+    // R2-P1-10: evidenceIds validated and scrubbed before persistence.
+    await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new MockCompilerDriver(async () => ({
+        wikiUpdates: [],
+        skillProposals: [{
+          kind: 'skill',
+          targetPath: 'skills/scrub/SKILL.md',
+          title: 'Scrub evidence',
+          rationale: 'Check evidence scrubbing',
+          evidenceIds: ['sk-proj-1234567890abcdef123456', 'ou_1234567890abcdef\n\x00bad', 'trace:ok'],
+          beforeContent: '',
+          afterContent: '# Scrub\n',
+        }],
+        openLoops: [],
+        consumedInboxPaths: [],
+        processedTraceKeys: [],
+        summary: 'scrub',
+      })),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    const scrubbedProp = storage.loadProposals()[0]!;
+    expect(scrubbedProp.evidenceIds.join(',')).not.toContain('sk-proj-1234567890abcdef123456');
+    expect(scrubbedProp.evidenceIds.join(',')).not.toContain('ou_1234567890abcdef');
+    expect(scrubbedProp.evidenceIds.some((e) => /[\x00-\x1f\x7f]/.test(e))).toBe(false);
+
+    // R2-P1-08: orphan patch removed on saveProposals failure; approved -> rejected returns 409.
+    const consoleToken = 'tok-r22-10';
+    const origSaveProposals = storage.saveProposals.bind(storage);
+    let failPropSaveOnce = true;
+    storage.saveProposals = (list) => {
+      if (failPropSaveOnce) {
+        failPropSaveOnce = false;
+        throw new Error('simulated proposals.json write failure');
+      }
+      origSaveProposals(list);
+    };
+    const srv = await createCognitionServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        stateDir,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        wikis: [wiki],
+        traceDirs: [],
+        traceHubDir: join(tmp, 'hub'),
+        evalDir: join(tmp, 'eval'),
+        businessRepos: [],
+        compiler: { driver: 'heuristic' },
+        budget: defaultBudgetPolicy(),
+        tokens: { consoleToken },
+      },
+      storage,
+      lintRunner: realLint,
+      env: {},
+    });
+    const { port } = await srv.start();
+    try {
+      const failApprove = await rawHttp({
+        port,
+        method: 'POST',
+        path: `/api/proposals/${scrubbedProp.proposalId}/decision`,
+        headers: { 'Content-Type': 'application/json', 'X-Console-Token': consoleToken, Origin: `http://127.0.0.1:${port}` },
+        body: JSON.stringify({ decision: 'approved' }),
+      });
+      expect(failApprove.status).toBe(500);
+      expect(existsSync(join(stateDir, 'patches', `${scrubbedProp.proposalId}.patch`))).toBe(false);
+      expect(storage.loadProposals()[0]!.status).toBe('pending');
+
+      const okApprove = await rawHttp({
+        port,
+        method: 'POST',
+        path: `/api/proposals/${scrubbedProp.proposalId}/decision`,
+        headers: { 'Content-Type': 'application/json', 'X-Console-Token': consoleToken, Origin: `http://127.0.0.1:${port}` },
+        body: JSON.stringify({ decision: 'approved' }),
+      });
+      expect(okApprove.status).toBe(200);
+      expect(existsSync(join(stateDir, 'patches', `${scrubbedProp.proposalId}.patch`))).toBe(true);
+
+      const reReject = await rawHttp({
+        port,
+        method: 'POST',
+        path: `/api/proposals/${scrubbedProp.proposalId}/decision`,
+        headers: { 'Content-Type': 'application/json', 'X-Console-Token': consoleToken, Origin: `http://127.0.0.1:${port}` },
+        body: JSON.stringify({ decision: 'rejected' }),
+      });
+      expect(reReject.status).toBe(409);
+
+      // R2-P2-01/02/03: omitted Host port, localhost Origin on 127.0.0.1 Host, and combined Sec-Fetch-Site all return 403.
+      expect((await rawHttp({ port, method: 'GET', path: '/api/overview', headers: { Host: '127.0.0.1' } })).status).toBe(403);
+      expect((await rawHttp({ port, method: 'GET', path: '/api/overview', headers: { Host: `127.0.0.1:${port}`, Origin: `http://localhost:${port}` } })).status).toBe(403);
+      expect((await rawHttp({ port, method: 'GET', path: '/api/overview', headers: { Host: `localhost:${port}`, Origin: `http://localhost:${port}` } })).status).toBe(200);
+      expect((await rawHttp({ port, method: 'GET', path: '/api/overview', headers: { 'Sec-Fetch-Site': 'cross-site, same-origin' } })).status).toBe(403);
+      expect((await rawHttp({ port, method: 'GET', path: '/api/overview', headers: { 'Sec-Fetch-Site': 'same-origin, same-origin' } })).status).toBe(403);
+      expect((await rawHttp({ port, method: 'GET', path: '/api/overview', headers: { 'Sec-Fetch-Site': 'unknown-value' } })).status).toBe(403);
+      expect((await rawHttp({ port, method: 'GET', path: '/api/overview', headers: { 'Sec-Fetch-Site': 'same-origin' } })).status).toBe(200);
+    } finally {
+      await srv.stop();
+    }
+
+    // R2-P2-06: strict ISO-8601 / finite timestamp validation & normalization.
+    expect(normalizeIsoTimestamp('2026-12-19T01:02:03+08:00')).toBe('2026-12-18T17:02:03.000Z');
+    expect(normalizeIsoTimestamp(1_700_000_000_000)).toBe('2023-11-14T22:13:20.000Z');
+    expect(normalizeIsoTimestamp('2026-02-31T00:00:00.000Z')).toBeUndefined();
+    expect(normalizeIsoTimestamp('2026-12-19 ou_secret_leak')).toBeUndefined();
+    expect(normalizeIsoTimestamp('not-a-date')).toBeUndefined();
+    const dirtyTrace = makeTrace({
+      traceId: 'tr-dirty-ts',
+      createdAt: 'arbitrary text ou_secret123',
+      updatedAt: 'sk-proj-1234567890abcdef123456',
+      closedAt: '<script>bad</script>',
+    });
+    const cleaned = redactTraceRecord(dirtyTrace, { salt: 's' });
+    expect(cleaned.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(cleaned.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(cleaned.closedAt).toBeNull();
+  });
+
+  // [R2-2-11] R2-P1-11: no-newline last line turning into middle line, CRLF preservation, and non-destructive SOP slimming
+  it('[R2-2-11] builds exact unified diffs when no-newline EOF becomes middle line or file is CRLF, and keeps SOP/code blocks intact when slimming', () => {
+    const repo = join(tmp, 'diff-r22');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-b', 'main']);
+
+    // before = "A" -> after = "A\nB\n"
+    const diffA = buildUnifiedDiff('a.txt', 'A', 'A\nB\n');
+    expect(diffA).toContain('-A\n\\ No newline at end of file\n+A\n+B\n');
+    writeFileSync(join(repo, 'a.txt'), 'A', 'utf8');
+    writeFileSync(join(tmp, 'a.patch'), diffA, 'utf8');
+    expect(spawnSync('git', ['-C', repo, 'apply', '--check', join(tmp, 'a.patch')], { encoding: 'utf8' }).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'apply', join(tmp, 'a.patch')], { encoding: 'utf8' }).status).toBe(0);
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('A\nB\n');
+
+    // CRLF file with LF incoming replacement preserves CRLF and passes git apply --check.
+    const crlfBefore = 'line1\r\nline2\r\nline3\r\n';
+    const lfAfter = 'line1\nline2-updated\nline3\n';
+    const diffCrlf = buildUnifiedDiff('crlf.txt', crlfBefore, lfAfter);
+    writeFileSync(join(repo, 'crlf.txt'), crlfBefore, 'utf8');
+    writeFileSync(join(tmp, 'crlf.patch'), diffCrlf, 'utf8');
+    expect(spawnSync('git', ['-C', repo, 'apply', '--check', join(tmp, 'crlf.patch')], { encoding: 'utf8' }).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'apply', join(tmp, 'crlf.patch')], { encoding: 'utf8' }).status).toBe(0);
+    expect(readFileSync(join(repo, 'crlf.txt'), 'utf8')).toBe('line1\r\nline2-updated\r\nline3\r\n');
+
+    // SOP slimming: prunes Background/History, keeps Steps/Rollback/Verify and fenced code blocks verbatim.
+    const sopSkill = [
+      '---',
+      'name: db-failover',
+      '---',
+      '# DB Failover',
+      '',
+      '## Background & History',
+      ...Array.from({ length: 80 }, (_, i) => `Historical anecdote line ${i}: ${'long context '.repeat(8)}`),
+      '',
+      '## 排查步骤 (Steps)',
+      '1. Check primary replica lag.',
+      '2. Confirm quorum health.',
+      '3. Freeze write traffic.',
+      '4. Promote standby.',
+      '5. Re-point connection pool.',
+      '6. Re-enable write traffic.',
+      '',
+      '## Rollback & Verify',
+      '```bash',
+      'line_1=check_primary',
+      'line_2=check_replica',
+      'line_3=switch_dns',
+      'line_4=drain_connections',
+      'line_5=verify_healthz',
+      'line_6=verify_metrics',
+      '```',
+      '',
+    ].join('\n');
+    const slimmed = buildSkeletonSlimmedSkill('DB Failover', sopSkill, Buffer.byteLength(sopSkill, 'utf8'), sopSkill.split('\n').length);
+    expect(Buffer.byteLength(slimmed, 'utf8')).toBeLessThan(Buffer.byteLength(sopSkill, 'utf8'));
+    expect(slimmed).toContain('TODO(review)');
+    expect(slimmed).toContain('5. Re-point connection pool.');
+    expect(slimmed).toContain('6. Re-enable write traffic.');
+    expect(slimmed).toContain('line_5=verify_healthz');
+    expect(slimmed).toContain('line_6=verify_metrics');
+    expect(slimmed).not.toContain('code block omitted');
+
+    // Pure SOP/Runbook with NO prunable background section -> returned unchanged (no destructive truncation).
+    const pureSop = [
+      '# Pure Runbook',
+      '## Runbook Steps',
+      ...Array.from({ length: 60 }, (_, i) => `${i + 1}. Execute critical step ${i + 1} with verification.`),
+      '',
+    ].join('\n');
+    const untouched = buildSkeletonSlimmedSkill('Pure Runbook', pureSop, Buffer.byteLength(pureSop, 'utf8'), pureSop.split('\n').length);
+    expect(untouched).toBe(pureSop);
   });
 });
