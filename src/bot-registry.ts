@@ -31,6 +31,7 @@ import { parseInviteConfig, type InviteConfig } from './services/invite-config.j
 import { readGlobalConfigBestEffort } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
+import { isProtectedResultToolsConfig } from './core/plugins/mcp/protected-result-policy.js';
 import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
 import { larkSdk } from './im/lark/lark-sdk.js';
 import { normalizeCodexInstancePool, registerCodexInstanceBot, clearCodexInstanceBots, validateCodexInstanceRoster } from './services/codex-instance-pool.js';
@@ -2105,7 +2106,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   sandboxWithholdBotSecret?: boolean;
   /** Opt-in opaque plugin results. Requires a managed oncall sandbox. */
   protectedResults?: boolean;
-  protectedResultTools?: Record<string, string[]>;
+  protectedResultTools?: import('./core/plugins/mcp/protected-result-policy.js').ProtectedResultToolsConfig;
   /**
    * LEGACY read-isolation flag (pre fs-policy). The unified sandbox is
    * deny-by-default, so cross-bot read isolation is inherent — this flag is
@@ -5061,12 +5062,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
     }
     if (entry.protectedResultTools !== undefined) {
-      if (entry.protectedResults !== true || !entry.protectedResultTools
-        || typeof entry.protectedResultTools !== 'object' || Array.isArray(entry.protectedResultTools)
-        || Object.entries(entry.protectedResultTools).some(([pluginId, tools]) =>
-          !/^[a-z0-9][a-z0-9-]{0,99}$/.test(pluginId) || !Array.isArray(tools) || !tools.length
-          || tools.some(tool => typeof tool !== 'string' || !/^[A-Za-z0-9_.-]{1,200}$/.test(tool)))) {
-        throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and explicit plugin tool names`);
+      if (entry.protectedResults !== true || !isProtectedResultToolsConfig(entry.protectedResultTools)) {
+        throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and valid legacy tool lists or protected plugin declarations`);
       }
     }
     if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
