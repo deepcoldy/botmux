@@ -1120,6 +1120,42 @@ describe('compact role through activation and restart', () => {
     expect(follow('om_after_reset').content).toContain('QUEUE_ROLE');
   });
 
+  it('clamps a late stale observation to the reset count before checkpointing', async () => {
+    const { path, compact, read, follow, dispatch, start } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    // The persisted checkpoint predates a transcript reset; the new file holds 3.
+    for (let i = 0; i < 3; i++) compact();
+    dispatch('om_stale'); // frozen observation count 3
+    compact(); compact(); // file advances to 5; the current turn confirms it
+    dispatch('om_current');
+    await start('om_current');
+    expect(read().compactRoleReceipt?.count).toBe(5);
+    // Reset lands after the stale payload was assembled but before its start.
+    writeFileSync(path, '');
+    await start('om_stale');
+    // The stale 3 must not become the baseline over the reset count 0.
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    compact();
+    expect(follow('om_after_reset').content).toContain('QUEUE_ROLE');
+  });
+
+  it('does not raise the baseline with a frozen high observation after rebaseline', async () => {
+    const { path, compact, read, follow, dispatch, start } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    for (let i = 0; i < 5; i++) compact();
+    dispatch('om_old_high'); // frozen observation count 5
+    writeFileSync(path, ''); // transcript resets
+    dispatch('om_rebase'); // fresh observation count 0
+    await start('om_rebase');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    await start('om_old_high'); // late stale start must not raise the checkpoint
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    compact(); // one genuine new compaction in the reset transcript
+    expect(follow('om_next').content).toContain('QUEUE_ROLE');
+  });
+
   it('does not consume a compaction that happened after dispatch but before execution', async () => {
     const { compact, read, follow, dispatch, start, message } = setup();
     vi.useFakeTimers();

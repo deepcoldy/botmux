@@ -25977,15 +25977,27 @@ function recordStartedRole(ds: DaemonSession, cliId: CliId, turnId: string, atte
   const role = resolveRoleInjection(ds.larkAppId, s.chatId);
   if (role.content && role.injectMode === 'compact') {
     if (!observed || observed.cliId !== cliId || (observed.nativeId && observed.nativeId !== s.cliSessionId)) return;
-    if (saved?.cliId === cliId && saved.nativeId === s.cliSessionId && saved.count === observed.count) return;
-    if (saved?.cliId === cliId && (!saved.nativeId || saved.nativeId === s.cliSessionId) && observed.count < saved.count) {
-      // An older input can start late. Only lower the count on a real truncation.
-      const current = compactRoleDecision(ds.larkAppId, {
-        sessionId: s.sessionId, cliId, sessionBackendType: ds.initConfig?.backendType ?? s.backendType, followUp: true,
-      }).observed;
-      if (!current || current.count >= saved.count) return;
+    // Re-read the count at the real start boundary. A payload assembled earlier
+    // can outlive a transcript truncation/rotation that reset the counter; the
+    // frozen observation is then stale-high. Clamping the checkpoint down to the
+    // fresh count keeps an inflated baseline from suppressing the role after
+    // the next genuine compaction. An unavailable read is not proof of a reset.
+    const fresh = compactRoleDecision(ds.larkAppId, {
+      sessionId: s.sessionId, cliId, sessionBackendType: ds.initConfig?.backendType ?? s.backendType, followUp: true,
+    }).observed;
+    const freshSameThread = !!fresh && fresh.cliId === cliId
+      && (!fresh.nativeId || fresh.nativeId === s.cliSessionId);
+    const savedSameThread = saved?.cliId === cliId
+      && (!saved.nativeId || saved.nativeId === s.cliSessionId);
+    if (savedSameThread && observed.count < saved.count && (!freshSameThread || fresh.count >= saved.count)) {
+      // An older input starting late in an unchanged, monotonic transcript:
+      // keep the newer baseline instead of rolling the checkpoint back.
+      return;
     }
-    s.compactRoleReceipt = { cliId, nativeId: s.cliSessionId, count: observed.count };
+    let checkpoint = observed.count;
+    if (freshSameThread && fresh.count < checkpoint) checkpoint = fresh.count;
+    if (saved?.cliId === cliId && saved.nativeId === s.cliSessionId && saved.count === checkpoint) return;
+    s.compactRoleReceipt = { cliId, nativeId: s.cliSessionId, count: checkpoint };
   } else {
     if (!saved) return;
     delete s.compactRoleReceipt;
