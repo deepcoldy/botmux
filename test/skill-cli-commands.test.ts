@@ -1,3 +1,8 @@
+import { setSkillOverrideBody, setSkillDisabled } from '../src/services/customization-store.js';
+import { runCustomizeCommand } from '../src/core/skills/customize-command.js';
+import { parseAskQuestionsFile } from '../src/core/ask-args.js';
+import { parseAskFormValues } from '../src/core/ask-form.js';
+import { SEND_SKILL } from '../src/skills/definitions.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -113,25 +118,125 @@ describe('botmux skill session command', () => {
     expect(result.stdout).toContain('--layout result');
   });
 
+  it('loads the advertised send references without a manifest and rejects non-resource paths', () => {
+    const guide = runSkillSessionCommand(['show', 'botmux-send'], {}).stdout;
+    const list = runSkillSessionCommand(['resources', 'botmux-send'], {});
+    expect(list.code).toBe(0);
+    expect(guide.length).toBeLessThan(SEND_SKILL.length / 2);
+    for (const file of list.stdout.trim().split('\n')) {
+      expect(guide).toContain(file);
+      const ref = runSkillSessionCommand(['read', 'botmux-send', file], {});
+      expect(ref.code).toBe(0);
+      expect(ref.stdout.trim()).not.toBe('');
+      expect(guide).not.toContain(ref.stdout.trim());
+    }
+    for (const path of ['../media.md', '/etc/passwd', 'constructor', '__proto__']) {
+      expect(runSkillSessionCommand(['read', 'botmux-send', path], {})).toMatchObject({ code: 1, stdout: '' });
+    }
+  });
+
+  it('applies the same layout snapshot to the guide and flag reference', () => {
+    const read = (env: Record<string, string>) =>
+      runSkillSessionCommand(['read', 'botmux-send', 'flags.md'], env).stdout;
+    const stale = { BOTMUX_REPLY_STYLE: '{"layout":false}' };
+    expect(read(stale)).toContain('--layout');
+    expect(read({ ...stale, BOTMUX_SESSION_ID: 's', BOTMUX_LARK_APP_ID: 'app' })).not.toContain('--layout');
+  });
+
+  it.each(['BOTMUX_CODEX_COMMENTARY_SUPPORTED', 'BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED'])(
+    'selects card-aware guidance only for enabled %s', key => {
+      const show = (value: string) => runSkillSessionCommand(['show', 'botmux-send'], { [key]: value }).stdout;
+      expect(show('1')).not.toEqual(show('0'));
+      expect(show('0')).toEqual(runSkillSessionCommand(['show', 'botmux-send'], {}).stdout);
+    });
+
+  it('exports a self-contained template that survives override round-trip and respects disable', () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'false');
+    const exported = runCustomizeCommand(['skill', 'show', 'botmux-send']);
+    expect(exported.code).toBe(0);
+    const template = exported.stdout;
+    // The export is the complete inlined template, not the compact guide and
+    // not the raw fragment table: it carries the dynamic layout chapter/row
+    // and the when-to-send list, but no virtual resource index.
+    expect(template).toContain('可选语义卡头');
+    const layoutRow = '| `--layout <result\\|progress\\|risk\\|blocked\\|handoff>` | 可选语义卡头；只用于关键节点 |';
+    expect(template.split(layoutRow).length - 1).toBe(1);
+    const flagsStart = template.indexOf('\n## 参数');
+    expect(flagsStart).toBeGreaterThan(0);
+    expect(template.indexOf(layoutRow)).toBeGreaterThan(flagsStart);
+    expect(template.slice(0, flagsStart)).not.toContain(layoutRow);
+    expect(template).toContain('## 什么时候不用');
+    expect(template).not.toContain('## 按需查阅');
+    // XPI is off by default in this env: the experimental --as section is
+    // gated out of the export so an override cannot bypass the gating.
+    expect(template).not.toContain('对方正在执行任务时');
+    expect(template).not.toContain('--as independent');
+
+    // Export → save as override → session show must preserve the same
+    // self-contained body (override bypasses the factory renderer).
+    setSkillOverrideBody('botmux-send', template);
+    const shown = runSkillSessionCommand(['show', 'botmux-send'], {}).stdout;
+    expect(shown.trim()).toBe(template.trim());
+    expect(shown).toContain('可选语义卡头');
+    expect(shown).toContain('--layout <result');
+    expect(shown).not.toContain('对方正在执行任务时');
+    expect(runSkillSessionCommand(['resources', 'botmux-send'], {}).stdout.trim()).toBe('');
+    expect(runSkillSessionCommand(['read', 'botmux-send', 'cards.md'], {}).code).not.toBe(0);
+
+    setSkillOverrideBody('botmux-send', '# Local guide');
+    expect(runSkillSessionCommand(['show', 'botmux-send'], {}).stdout.trim()).toBe('# Local guide');
+    setSkillDisabled('botmux-send', true);
+    expect(runSkillSessionCommand(['show', 'botmux-send'], {}).code).not.toBe(0);
+    expect(runSkillSessionCommand(['read', 'botmux-send', 'cards.md'], {}).code).not.toBe(0);
+  });
+
+  it('carries recipe style through export → override → show instead of resurrecting factory recipes', () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'false');
+    vi.stubEnv('BOTMUX_REPLY_STYLE', JSON.stringify({ recipes: false }));
+    const exported = runCustomizeCommand(['skill', 'show', 'botmux-send']);
+    expect(exported.stdout).not.toContain('可选排版配方');
+    expect(exported.stdout).not.toContain('结果摘要');
+    // Save the exported body as an override; the override path bypasses the
+    // factory renderer, so the exported recipe decision must be self-contained.
+    setSkillOverrideBody('botmux-send', exported.stdout);
+    const shown = runSkillSessionCommand(['show', 'botmux-send'], {}).stdout;
+    expect(shown.trim()).toBe(exported.stdout.trim());
+    expect(shown).not.toContain('可选排版配方');
+    expect(shown).not.toContain('结果摘要');
+  });
+
+  it('accepts skip, custom text, defaults and multiple choices in the shipped ask form', () => {
+    const guide = runSkillSessionCommand(['show', 'botmux-ask'], {}).stdout;
+    const json = guide.match(/```json\n(\[[\s\S]*?\])\n```/)![1];
+    const questions = parseAskQuestionsFile(json);
+    const [first, , multi] = questions;
+    const selected = multi.options.slice(0, 2).map(o => o.key);
+    expect(parseAskFormValues(questions, { q0: 'skip', q1: 'custom', q2: selected }))
+      .toEqual({ answers: [['skip'], [], selected, []], inputs: [null, 'custom', null, null] });
+    expect(parseAskFormValues(questions, { q0: first.defaultSelectedKeys, q2: ['skip'] })?.answers)
+      .toEqual([first.defaultSelectedKeys, [], ['skip'], []]);
+    expect(parseAskFormValues(questions, {})).toBeNull();
+  });
+
   it('reads relative resources', () => {
     expect(runSkillSessionCommand(['read', 'deploy', 'references/release.md'], { BOTMUX_SESSION_ID: 's1' }).stdout).toContain('# Release');
   });
 
   it('enumerates an empty resource set for an in-memory built-in without a session manifest', () => {
-    const result = runSkillSessionCommand(['resources', 'botmux-send'], {
+    const result = runSkillSessionCommand(['resources', 'botmux-history'], {
       BOTMUX_SESSION_ID: 'missing-session',
     });
     expect(result).toEqual({ code: 0, stdout: '\n', stderr: '' });
   });
 
   it('reports that in-memory built-ins have no readable sidecar resources', () => {
-    const result = runSkillSessionCommand(['read', 'botmux-send', 'references/demo.md'], {
+    const result = runSkillSessionCommand(['read', 'botmux-history', 'references/demo.md'], {
       BOTMUX_SESSION_ID: 'missing-session',
     });
     expect(result).toEqual({
       code: 1,
       stdout: '',
-      stderr: 'built-in skill botmux-send has no resources\n',
+      stderr: 'built-in skill botmux-history has no resources\n',
     });
   });
 
