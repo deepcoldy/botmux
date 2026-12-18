@@ -1,3 +1,4 @@
+import { codexAppExecutionLine } from './stream-card-activity.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
@@ -6553,8 +6554,10 @@ export async function handleCommand(
           const qoderModeValue = effectiveCliId === 'qodercli'
             ? (ds.activeRuntimeMode ?? ds.session.qoderMode)
             : undefined;
+          const execution = alive && effectiveCliId === 'codex-app' ? codexAppExecutionLine(ds, loc) : undefined;
           const lines = [
             `Session: ${ds.session.sessionId}`,
+            ...(execution ? [execution] : []),
             ...[modelPinText(resolveSessionModelPinView(ds, botCfg))].filter((s): s is string => !!s),
             ...(ds.session.cliInstanceBinding ? [`Codex instance: ${ds.session.cliInstanceBinding.instanceId ?? 'legacy'} (${ds.session.cliInstanceBinding.source}; ${ds.session.creationSource ?? 'legacy'})`] : []),
             ...(agyAccountLine ? [agyAccountLine] : []),

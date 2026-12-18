@@ -28,6 +28,7 @@ import { resetStartingCardHealth } from '../../src/core/starting-card-health.js'
 import { isStructuredNoticeProtocolMessage } from '../../src/services/structured-notice-protocol.js';
 import { nativeFinalPublicationContent } from '../../src/services/output-delivery-journal.js';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
+import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
@@ -205,6 +206,12 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'config') return { terminalEffortWriteback: false, session: { dataDir: getHarnessDataDir() } };
   if (key === 'nativeFinalPublicationContent') return nativeFinalPublicationContent;
   if (key === 'ProtectedResultStore') return ProtectedResultStore;
+  // #5563: the plugin_result_delivery slice computes host readProtection via
+  // these policy helpers; source slicing erases the module import, so wire the
+  // real bindings instead of falling back to globalThis (undefined call hung
+  // the upload-intervention harness until its timeout).
+  if (key === 'protectedResultEgressPolicy') return protectedResultEgressPolicy;
+  if (key === 'protectedResultReadPolicy') return protectedResultReadPolicy;
   if (key === 'scheduledSessionRunWithEvidence') return scheduledSessionRunWithEvidence;
   if (key === 'settleScheduledSessionRun') return settleScheduledSessionRun;
   if (key === 'findScheduleRunTrigger') return findScheduleRunTrigger;

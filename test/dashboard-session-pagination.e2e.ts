@@ -124,6 +124,71 @@ describe('dashboard history pagination in Chromium', () => {
     expect(await modal.getByRole('button', { name: '加载更早消息' }).count()).toBe(0);
   });
 
+  it('auto-loads one earlier segment near the top, retries manually after failure, and preserves the reading anchor', async () => {
+    const routePath = '**/api/sessions/s-0001/history?*';
+    const calls: Array<{ token: string | null; limit: string | null }> = [];
+    const message = (id: string, value: string, index: number) => ({
+      messageId: id, msgType: 'text', senderType: 'user', senderId: `ou_${index % 2}`,
+      senderName: `User ${index % 2}`, content: value, createTime: 1700000000000 + index * 1000,
+      parts: [{ type: 'text', text: value }],
+    });
+    await page.route(routePath, route => {
+      const url = new URL(route.request().url());
+      const token = url.searchParams.get('pageToken');
+      calls.push({ token, limit: url.searchParams.get('limit') });
+      if (!token) {
+        return route.fulfill({ json: {
+          ok: true, hasMore: true, pageToken: 'older-page',
+          messages: Array.from({ length: 25 }, (_, index) => message(`om_new_${index}`, `new-${index}`, index)),
+        } });
+      }
+      if (calls.length === 2) return route.fulfill({ status: 502, json: { error: 'temporary' } });
+      return route.fulfill({ json: {
+        ok: true, hasMore: false,
+        messages: Array.from({ length: 30 }, (_, index) => message(`om_old_${index}`, `old-${index}`, index)),
+      } });
+    });
+    try {
+      await page.goto('http://pagination.test/#/sessions?session=s-0001');
+      await page.locator('.drawer-more summary').click();
+      await page.locator('#history-drawer-btn').click();
+      const modal = page.locator('#history-modal');
+      const body = modal.locator('.history-body');
+      await modal.getByText('new-24', { exact: true }).waitFor();
+      await expect.poll(() => body.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+
+      const anchorBefore = await body.evaluate(element => {
+        element.scrollTop = 0;
+        const anchor = element.querySelector('[data-message-id="om_new_0"]')!;
+        const top = anchor.getBoundingClientRect().top - element.getBoundingClientRect().top;
+        // Repeated events before the response must share one in-flight segment.
+        for (let index = 0; index < 3; index += 1) element.dispatchEvent(new Event('scroll'));
+        return top;
+      });
+      await modal.getByRole('alert').waitFor();
+      expect(calls).toHaveLength(2);
+      expect(calls.map(call => call.limit)).toEqual(['25', '30']);
+
+      await body.evaluate(element => {
+        for (let index = 0; index < 3; index += 1) element.dispatchEvent(new Event('scroll'));
+      });
+      await page.waitForTimeout(150);
+      expect(calls).toHaveLength(2); // failed automatic loads wait for a human retry
+      await modal.getByRole('button', { name: '加载更早消息' }).click();
+      await modal.getByText('old-0', { exact: true }).waitFor();
+      await expect.poll(() => calls.length).toBe(3);
+      const anchorAfter = await body.evaluate(element => {
+        const anchor = element.querySelector('[data-message-id="om_new_0"]')!;
+        return anchor.getBoundingClientRect().top - element.getBoundingClientRect().top;
+      });
+      expect(Math.abs(anchorAfter - anchorBefore)).toBeLessThanOrEqual(2);
+      expect(await body.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+      expect(calls[2]).toEqual({ token: 'older-page', limit: '30' });
+    } finally {
+      await page.unroute(routePath);
+    }
+  });
+
   afterAll(async () => { await browser?.close(); });
 
   it('keeps the session list usable and lets users dismiss an unavailable link', async () => {

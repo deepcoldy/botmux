@@ -31,6 +31,7 @@ import { parseInviteConfig, type InviteConfig } from './services/invite-config.j
 import { readGlobalConfigBestEffort } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
+import { isProtectedResultToolsConfig } from './core/plugins/mcp/protected-result-policy.js';
 import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
 import { larkSdk } from './im/lark/lark-sdk.js';
 import { normalizeCodexInstancePool, registerCodexInstanceBot, clearCodexInstanceBots, validateCodexInstanceRoster } from './services/codex-instance-pool.js';
@@ -2040,6 +2041,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   larkUserOwnerFallback?: boolean;
   /**
+   * 会话密钥证明（默认关闭）。
+   * 开启（true）时，内核追溯不到会话进程的调用（nohup/setsid 后台任务、被改挂父进程的子线程、
+   * 进程扫描超时）可凭本会话 lark-cli 绑定文件里的访问密钥，以会话主体取 bytedcli/codebase/git 凭据、
+   * git 提交作者和 `lark-cli --as user`。同一 UID 的进程都能读写绑定文件，密钥随会话存活并跟随当前会话主体，
+   * 开启即把同 UID 视为同一信任域。BOTMUX_AS 指定他人仍需当前回合证明。每次调用实时读取，改完立即生效。
+   */
+  sessionKeyProof?: boolean;
+  /**
    * Local file sandbox selection.
    *   true/"oncall" — per-session deny-by-default three-tier whitelist
    *     (Linux bwrap + macOS Seatbelt, identical semantics; see
@@ -2108,7 +2117,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   sandboxWithholdBotSecret?: boolean;
   /** Opt-in opaque plugin results. Requires a managed oncall sandbox. */
   protectedResults?: boolean;
-  protectedResultTools?: Record<string, string[]>;
+  protectedResultTools?: import('./core/plugins/mcp/protected-result-policy.js').ProtectedResultToolsConfig;
   /**
    * LEGACY read-isolation flag (pre fs-policy). The unified sandbox is
    * deny-by-default, so cross-bot read isolation is inherent — this flag is
@@ -5064,12 +5073,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
     }
     if (entry.protectedResultTools !== undefined) {
-      if (entry.protectedResults !== true || !entry.protectedResultTools
-        || typeof entry.protectedResultTools !== 'object' || Array.isArray(entry.protectedResultTools)
-        || Object.entries(entry.protectedResultTools).some(([pluginId, tools]) =>
-          !/^[a-z0-9][a-z0-9-]{0,99}$/.test(pluginId) || !Array.isArray(tools) || !tools.length
-          || tools.some(tool => typeof tool !== 'string' || !/^[A-Za-z0-9_.-]{1,200}$/.test(tool)))) {
-        throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and explicit plugin tool names`);
+      if (entry.protectedResults !== true || !isProtectedResultToolsConfig(entry.protectedResultTools)) {
+        throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and valid legacy tool lists or protected plugin declarations`);
       }
     }
     if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
@@ -5077,6 +5082,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
     if (entry.larkBotDocumentDelivery !== undefined && typeof entry.larkBotDocumentDelivery !== 'boolean') {
       throw new Error(`Bot config [${i}]: larkBotDocumentDelivery must be true or false`);
+    }
+    if (entry.sessionKeyProof !== undefined && typeof entry.sessionKeyProof !== 'boolean') {
+      throw new Error(`Bot config [${i}]: sessionKeyProof must be true or false`);
     }
     if (entry.protectedResults === true && (!(entry.sandbox === true || entry.sandbox === 'oncall')
       || entry.larkToolBinding === false)) {
@@ -5748,6 +5756,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       larkToolBinding: typeof entry.larkToolBinding === 'boolean' ? entry.larkToolBinding : undefined,
       larkBotDocumentDelivery: entry.larkBotDocumentDelivery,
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
+      sessionKeyProof: entry.sessionKeyProof,
       // Wire representation stays backwards compatible: oncall = legacy `true`;
       // only scratch is a string; off serializes as false.
       sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' ? 'scratch' : false,
