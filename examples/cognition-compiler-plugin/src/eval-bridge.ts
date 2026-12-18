@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getPluginRootDir, validateEvalModulePath } from './config.js';
 import {
   atomicWriteFile,
+  ensureSafeSubdir,
   FORBIDDEN_OBJECT_KEYS,
   isPlainRecord,
   readBoundedFileNoFollow,
@@ -62,10 +63,9 @@ function createFallbackEvalEngine(opts: {
   thresholds?: Partial<EvalGateThresholds>;
 }): EvalEngine {
   const evalRoot = resolve(opts.evalDir);
-  const casesDir = join(evalRoot, 'cases');
-  const runsDir = join(evalRoot, 'runs');
-  mkdirSync(casesDir, { recursive: true, mode: 0o700 });
-  mkdirSync(runsDir, { recursive: true, mode: 0o700 });
+  mkdirSync(evalRoot, { recursive: true, mode: 0o700 });
+  const casesDir = ensureSafeSubdir(evalRoot, ['cases'], 0o700);
+  const runsDir = ensureSafeSubdir(evalRoot, ['runs'], 0o700);
 
   const thresholds: EvalGateThresholds = {
     ...DEFAULT_EVAL_THRESHOLDS,
@@ -92,8 +92,8 @@ function createFallbackEvalEngine(opts: {
 
   const saveCase = (c: EvalCase): void => {
     const safeId = validateSafeFilenameId(c.caseId, 'case_id');
-    mkdirSync(casesDir, { recursive: true, mode: 0o700 });
-    atomicWriteFile(join(casesDir, `${safeId}.json`), `${JSON.stringify(c, null, 2)}\n`, 0o600);
+    const dir = ensureSafeSubdir(evalRoot, ['cases'], 0o700);
+    atomicWriteFile(join(dir, `${safeId}.json`), `${JSON.stringify(c, null, 2)}\n`, 0o600, evalRoot);
   };
 
   const deleteCase = (caseId: string): boolean => {
@@ -533,8 +533,8 @@ function createFallbackEvalEngine(opts: {
       comparisons,
     };
 
-    mkdirSync(runsDir, { recursive: true, mode: 0o700 });
-    atomicWriteFile(join(runsDir, `${runId}.json`), `${JSON.stringify(result, null, 2)}\n`, 0o600);
+    const dir = ensureSafeSubdir(evalRoot, ['runs'], 0o700);
+    atomicWriteFile(join(dir, `${runId}.json`), `${JSON.stringify(result, null, 2)}\n`, 0o600, evalRoot);
     return result;
   };
 

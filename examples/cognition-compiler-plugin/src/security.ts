@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   closeSync,
@@ -77,6 +78,7 @@ export interface FileLockOptions {
   corruptGraceMs?: number;
   waitMs?: number;
   onBusy?: () => Error;
+  trustedRoot?: string;
 }
 
 export function acquireFileLock(lockPath: string, opts: FileLockOptions = {}): () => void {
@@ -84,8 +86,13 @@ export function acquireFileLock(lockPath: string, opts: FileLockOptions = {}): (
   const corruptGraceMs = opts.corruptGraceMs ?? 10_000;
   const waitMs = Math.max(0, opts.waitMs ?? 0);
   const absLock = resolve(lockPath);
-  const parent = dirname(absLock);
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const parent = opts.trustedRoot
+    ? ensureParentUnderTrustedRoot(opts.trustedRoot, absLock, 0o700)
+    : (() => {
+        const p = dirname(absLock);
+        mkdirSync(p, { recursive: true, mode: 0o700 });
+        return p;
+      })();
   const parentStat = tryLstat(parent);
   if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
     throw new SecurityError('unsafe_lock_dir', 'Lock directory is missing or unsafe', 400);
@@ -168,7 +175,9 @@ export function acquireFileLock(lockPath: string, opts: FileLockOptions = {}): (
     }
     if (!shouldReclaim) return false;
 
-    // Re-verify inode/dev and token immediately before unlinking to avoid racing a new holder.
+    // Move the stale lock aside to a unique per-process reclaim path before unlinking,
+    // then verify inode/dev (and owner token) and restore via linkSync if a newer lock was moved.
+    const reclaimPath = join(dirname(canonicalLock), `.lock-reclaim-${process.pid}-${randomBytes(6).toString('hex')}`);
     try {
       const cur = tryLstat(canonicalLock);
       if (!cur) return true;
@@ -177,9 +186,36 @@ export function acquireFileLock(lockPath: string, opts: FileLockOptions = {}): (
         const curRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(canonicalLock, 4096).toString('utf8'));
         if (!isPlainRecord(curRaw) || curRaw.token !== parsedToken) return false;
       }
-      unlinkSync(canonicalLock);
-      return true;
+      try {
+        renameSync(canonicalLock, reclaimPath);
+      } catch (renErr) {
+        if ((renErr as NodeJS.ErrnoException)?.code === 'ENOENT') return true;
+        return false;
+      }
+      let matchesStale = false;
+      try {
+        const moved = tryLstat(reclaimPath);
+        if (moved && !moved.isSymbolicLink() && moved.ino === st.ino && moved.dev === st.dev) {
+          if (parsedToken !== undefined) {
+            const movedRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(reclaimPath, 4096).toString('utf8'));
+            matchesStale = isPlainRecord(movedRaw) && movedRaw.token === parsedToken;
+          } else {
+            matchesStale = true;
+          }
+        }
+      } catch {
+        matchesStale = false;
+      }
+      if (matchesStale) {
+        try { unlinkSync(reclaimPath); } catch { /* ignore */ }
+        return true;
+      }
+      // A different holder's lock was swapped in right before renameSync; restore without overwriting a newer link.
+      try { linkSync(reclaimPath, canonicalLock); } catch { /* another holder already created canonicalLock */ }
+      try { unlinkSync(reclaimPath); } catch { /* ignore */ }
+      return false;
     } catch {
+      try { unlinkSync(reclaimPath); } catch { /* ignore */ }
       return false;
     }
   };
@@ -218,14 +254,93 @@ export function acquireFileLock(lockPath: string, opts: FileLockOptions = {}): (
   };
 }
 
+const STRIPPED_GIT_ENV_KEYS = new Set([
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_SSH_COMMAND',
+  'GIT_SSH',
+  'GIT_EXEC_PATH',
+  'GIT_TEMPLATE_DIR',
+  'GIT_NAMESPACE',
+  'GIT_SUPER_PREFIX',
+  'GIT_ASKPASS',
+  'GIT_EDITOR',
+]);
+
+export function buildCleanGitEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+  const nullDev = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (STRIPPED_GIT_ENV_KEYS.has(k) || k.startsWith('GIT_CONFIG')) continue;
+    cleanEnv[k] = v;
+  }
+  cleanEnv.GIT_TERMINAL_PROMPT = '0';
+  cleanEnv.GIT_CONFIG_NOSYSTEM = '1';
+  cleanEnv.GIT_CONFIG_GLOBAL = nullDev;
+  if (extra) {
+    Object.assign(cleanEnv, extra);
+  }
+  return cleanEnv;
+}
+
+export function resolveGitCommonDir(canonicalRoot: string): string | undefined {
+  const absRoot = resolve(canonicalRoot);
+  const rootStat = tryLstat(absRoot);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return undefined;
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(absRoot);
+  } catch {
+    return undefined;
+  }
+  const gitEntry = tryLstat(join(realRoot, '.git'));
+  if (!gitEntry || gitEntry.isSymbolicLink() || (!gitEntry.isDirectory() && !gitEntry.isFile())) {
+    return undefined;
+  }
+  const nullDev = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  const res = spawnSync(
+    'git',
+    ['-C', realRoot, '-c', `core.hooksPath=${nullDev}`, 'rev-parse', '--git-common-dir'],
+    {
+      shell: false,
+      encoding: 'utf8',
+      timeout: 5_000,
+      maxBuffer: 256 * 1024,
+      env: buildCleanGitEnv(),
+    },
+  );
+  if (res.error || res.status !== 0) return undefined;
+  const rawCommon = (res.stdout ?? '').trim();
+  if (!rawCommon || CONTROL_CHAR_RE.test(rawCommon)) return undefined;
+  const candidate = resolve(realRoot, rawCommon);
+  const commonStat = tryLstat(candidate);
+  if (!commonStat || commonStat.isSymbolicLink() || !commonStat.isDirectory()) return undefined;
+  try {
+    return realpathSync(candidate);
+  } catch {
+    return undefined;
+  }
+}
+
 export function resolveWikiLockPath(canonicalRoot: string, locksDir?: string): string {
-  const gitDir = join(canonicalRoot, '.git');
-  const gitStat = tryLstat(gitDir);
-  if (gitStat && gitStat.isDirectory() && !gitStat.isSymbolicLink()) {
-    return join(gitDir, 'cognition-compiler.lock');
+  const absRoot = resolve(canonicalRoot);
+  const commonDir = resolveGitCommonDir(absRoot);
+  if (commonDir) {
+    return join(commonDir, 'cognition-compiler.lock');
+  }
+  let realRoot = absRoot;
+  try {
+    realRoot = realpathSync(absRoot);
+  } catch {
+    // Keep resolved path when root does not yet exist.
   }
   const base = locksDir ? resolve(locksDir) : join(tmpdir(), 'botmux-cognition-locks');
-  return join(base, `compile-${sha256Hex(canonicalRoot).slice(0, 16)}.lock`);
+  return join(base, `compile-${sha256Hex(realRoot).slice(0, 16)}.lock`);
 }
 
 export function acquireWikiLock(
@@ -272,6 +387,10 @@ export function isAllowedLoopbackHostHeader(
     const port = Number(match[2]);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
     if (expectedPort !== undefined && expectedPort > 0 && port !== expectedPort) return false;
+    return true;
+  }
+  if (expectedPort !== undefined && expectedPort > 0 && expectedPort !== 80 && expectedPort !== 443) {
+    return false;
   }
   return true;
 }
@@ -279,14 +398,35 @@ export function isAllowedLoopbackHostHeader(
 export function isAllowedLoopbackOrigin(
   originHeader: string | string[] | undefined,
   expectedPort: number,
+  requestHost?: string | string[],
 ): boolean {
   if (originHeader === undefined) return true;
   if (typeof originHeader !== 'string') return false;
   const trimmed = originHeader.trim();
   if (!trimmed || trimmed === 'null' || CONTROL_CHAR_RE.test(trimmed)) return false;
-  const allowed1 = `http://127.0.0.1:${expectedPort}`;
-  const allowed2 = `http://localhost:${expectedPort}`;
-  return trimmed === allowed1 || trimmed === allowed2;
+  const match = /^http:\/\/(127\.0\.0\.1|localhost)(?::([1-9]\d{0,4}))?$/i.exec(trimmed);
+  if (!match) return false;
+  const originHostname = match[1]!.toLowerCase();
+  let originPort: number;
+  if (match[2] !== undefined) {
+    originPort = Number(match[2]);
+    if (!Number.isInteger(originPort) || originPort < 1 || originPort > 65535) return false;
+    if (originPort !== expectedPort) return false;
+  } else {
+    if (expectedPort !== 80) return false;
+    originPort = 80;
+  }
+  if (requestHost !== undefined) {
+    if (typeof requestHost !== 'string' || !isAllowedLoopbackHostHeader(requestHost, expectedPort)) {
+      return false;
+    }
+    const hostMatch = /^(127\.0\.0\.1|localhost)(?::([1-9]\d{0,4}))?$/i.exec(requestHost.trim());
+    if (!hostMatch) return false;
+    const reqHostname = hostMatch[1]!.toLowerCase();
+    const reqPort = hostMatch[2] !== undefined ? Number(hostMatch[2]) : (expectedPort === 443 ? 443 : 80);
+    if (reqHostname !== originHostname || reqPort !== originPort) return false;
+  }
+  return true;
 }
 
 export function timingSafeTokenEqual(a: string | undefined, b: string | undefined): boolean {
@@ -588,14 +728,104 @@ export function resolveSafePath(
   };
 }
 
+export function ensureSafeSubdir(
+  trustedRoot: string,
+  relSegments: readonly string[],
+  mode = 0o700,
+): string {
+  const absRoot = resolve(trustedRoot);
+  const rootStat = tryLstat(absRoot);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new SecurityError('unsafe_root_dir', 'Trusted root directory is missing or unsafe', 403);
+  }
+  const canonicalRoot = realpathSync(absRoot);
+  let current = canonicalRoot;
+  for (const seg of relSegments) {
+    if (
+      typeof seg !== 'string'
+      || seg.length === 0
+      || seg === '.'
+      || seg === '..'
+      || seg.includes('/')
+      || seg.includes('\\')
+      || CONTROL_CHAR_RE.test(seg)
+    ) {
+      throw new SecurityError('invalid_path', `Invalid subdirectory segment: ${String(seg)}`, 400);
+    }
+    current = join(current, seg);
+    let st = tryLstat(current);
+    if (!st) {
+      try {
+        mkdirSync(current, { mode });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      }
+      st = tryLstat(current);
+    }
+    if (!st) {
+      throw new SecurityError('unsafe_dir', 'Failed to verify subdirectory', 500);
+    }
+    if (st.isSymbolicLink()) {
+      throw new SecurityError('symlink_rejected', `Symbolic link directory is forbidden: ${seg}`, 403);
+    }
+    if (!st.isDirectory()) {
+      throw new SecurityError('unsafe_dir', `Expected directory at segment: ${seg}`, 400);
+    }
+    const realCurrent = realpathSync(current);
+    if (!isPathInsideRoot(realCurrent, canonicalRoot)) {
+      throw new SecurityError('symlink_escape', 'Subdirectory resolves outside trusted root', 403);
+    }
+    current = realCurrent;
+  }
+  return current;
+}
+
+function ensureParentUnderTrustedRoot(trustedRoot: string, targetPath: string, dirMode: number): string {
+  const absRoot = resolve(trustedRoot);
+  const rootStat = tryLstat(absRoot);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new SecurityError('unsafe_root_dir', 'Trusted root directory is missing or unsafe', 403);
+  }
+  const canonicalRoot = realpathSync(absRoot);
+  const absTarget = resolve(targetPath);
+  let rel: string;
+  if (isPathInsideRoot(absTarget, canonicalRoot)) {
+    rel = relative(canonicalRoot, absTarget);
+  } else if (isPathInsideRoot(absTarget, absRoot)) {
+    rel = relative(absRoot, absTarget);
+  } else {
+    throw new SecurityError('path_traversal', 'Target path escapes trusted root directory', 403);
+  }
+  if (!rel || rel === '.') {
+    throw new SecurityError('invalid_path', 'Target path must reference a file inside trusted root', 400);
+  }
+  const segments = rel.split(sep);
+  if (segments.some((s) => !s || s === '.' || s === '..')) {
+    throw new SecurityError('path_traversal', 'Target path contains invalid traversal segment', 403);
+  }
+  return ensureSafeSubdir(canonicalRoot, segments.slice(0, -1), dirMode);
+}
+
 export function atomicWriteFile(
   targetPath: string,
   content: string | Buffer,
   mode = 0o600,
+  trustedRoot?: string,
 ): void {
-  const abs = resolve(targetPath);
-  const parent = dirname(abs);
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const rawAbs = resolve(targetPath);
+  const dirMode = (mode & 0o044) !== 0 ? 0o755 : 0o700;
+  let parent: string;
+  let abs: string;
+  let canonicalRoot: string | undefined;
+  if (trustedRoot !== undefined) {
+    parent = ensureParentUnderTrustedRoot(trustedRoot, rawAbs, dirMode);
+    canonicalRoot = realpathSync(resolve(trustedRoot));
+    abs = join(parent, basename(rawAbs));
+  } else {
+    abs = rawAbs;
+    parent = dirname(abs);
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+  }
 
   const parentStat = tryLstat(parent);
   if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
@@ -630,6 +860,9 @@ export function atomicWriteFile(
   closeSync(fd);
 
   try {
+    if (canonicalRoot !== undefined && !isPathInsideRoot(realpathSync(parent), canonicalRoot)) {
+      throw new SecurityError('symlink_escape', 'Parent directory escaped trusted root before rename', 403);
+    }
     const preRename = tryLstat(abs);
     if (preRename && (preRename.isSymbolicLink() || preRename.isDirectory())) {
       throw new SecurityError('unsafe_target_file', 'Target file became unsafe before rename', 400);
@@ -645,10 +878,20 @@ export function writeFileExclusiveAtomic(
   targetPath: string,
   content: string | Buffer,
   mode = 0o600,
+  trustedRoot?: string,
 ): boolean {
-  const abs = resolve(targetPath);
-  const parent = dirname(abs);
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const rawAbs = resolve(targetPath);
+  const dirMode = (mode & 0o044) !== 0 ? 0o755 : 0o700;
+  let parent: string;
+  let abs: string;
+  if (trustedRoot !== undefined) {
+    parent = ensureParentUnderTrustedRoot(trustedRoot, rawAbs, dirMode);
+    abs = join(parent, basename(rawAbs));
+  } else {
+    abs = rawAbs;
+    parent = dirname(abs);
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+  }
   const parentStat = tryLstat(parent);
   if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
     throw new SecurityError('unsafe_parent_dir', 'Parent directory is missing or unsafe', 400);
@@ -690,10 +933,22 @@ export function writeFileExclusiveAtomic(
   }
 }
 
-export function appendLineDurable(targetPath: string, line: string, mode = 0o600): void {
-  const abs = resolve(targetPath);
-  const parent = dirname(abs);
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
+export function appendLineDurable(
+  targetPath: string,
+  line: string,
+  mode = 0o600,
+  trustedRoot?: string,
+): void {
+  const rawAbs = resolve(targetPath);
+  let abs: string;
+  if (trustedRoot !== undefined) {
+    const parent = ensureParentUnderTrustedRoot(trustedRoot, rawAbs, 0o700);
+    abs = join(parent, basename(rawAbs));
+  } else {
+    abs = rawAbs;
+    const parent = dirname(abs);
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+  }
   const existing = tryLstat(abs);
   if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
     throw new SecurityError('unsafe_target_file', 'Append target is unsafe', 400);
@@ -1104,6 +1359,6 @@ export function loadOrCreateRedactionSalt(stateDir: string): string {
     }
   }
   const salt = randomBytes(32).toString('hex');
-  atomicWriteFile(saltPath, `${salt}\n`, 0o600);
+  atomicWriteFile(saltPath, `${salt}\n`, 0o600, stateDir);
   return salt;
 }

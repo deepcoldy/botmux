@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
   acquireFileLock,
   appendLineDurable,
   atomicWriteFile,
   canonicalJson,
+  ensureSafeSubdir,
   IDENTITY_NAME_KEYS,
   isPathInsideRoot,
   isPlainRecord,
@@ -40,6 +41,13 @@ const MAX_REPORT_BYTES = 256 * 1024;
 const MAX_EVENTS_BYTES = 4 * 1024 * 1024;
 const MAX_HUB_RECORD_BYTES = 8 * 1024 * 1024;
 const MAX_EVENTS_KEPT = 200;
+const EVENTS_SCAN_CHUNK_BYTES = 64 * 1024;
+const EVENTS_SCAN_OVERLAP_BYTES = 40;
+const TYPE_KEY_BYTES = Buffer.from('type"');
+const KIND_KEY_BYTES = Buffer.from('kind"');
+const TURN_REDACTED_VALUE_BYTES = Buffer.from('"turn_redacted"');
+const STRICT_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+const MAX_VALID_EPOCH_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
 const DATE_DIR_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
@@ -57,30 +65,237 @@ function readOptionalJson(filePath: string, maxBytes: number): unknown {
   }
 }
 
-function readOptionalEvents(filePath: string): Array<Record<string, unknown>> {
-  const st = tryLstat(filePath);
-  if (!st || st.isSymbolicLink() || !st.isFile()) return [];
-  let text: string;
-  try {
-    text = readBoundedFileNoFollow(filePath, Math.min(st.size, MAX_EVENTS_BYTES)).toString('utf8');
-  } catch {
-    return [];
-  }
-  const events: Array<Record<string, unknown>> = [];
-  for (const line of text.split('\n')) {
-    if (events.length >= MAX_EVENTS_KEPT) break;
-    const trimmed = line.trim();
-    if (!trimmed) continue;
+export function normalizeIsoTimestamp(raw: unknown): string | undefined {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0 || raw > MAX_VALID_EPOCH_MS) return undefined;
     try {
-      const parsed = safeJsonParse(trimmed);
-      if (isPlainRecord(parsed)) {
-        events.push(parsed);
-      }
+      return new Date(raw).toISOString();
     } catch {
-      // Skip malformed line.
+      return undefined;
     }
   }
-  return events;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64 || !STRICT_ISO_TIMESTAMP_RE.test(trimmed)) return undefined;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || ms < 0 || ms > MAX_VALID_EPOCH_MS) return undefined;
+  // Reject rolled-over calendar dates such as 2026-02-31.
+  const year = Number(trimmed.slice(0, 4));
+  const month = Number(trimmed.slice(5, 7));
+  const day = Number(trimmed.slice(8, 10));
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return undefined;
+  }
+  try {
+    return new Date(ms).toISOString();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Linear-time, backtracking-free byte scanner for `"type": "turn_redacted"` (and `"kind": "turn_redacted"`)
+ * with 0..8 horizontal whitespace chars around `:`, skipping quotes escaped by an odd number of leading `\`.
+ */
+export function hasTurnRedactedTypeMarker(buf: Buffer, leadingBackslashes = 0): boolean {
+  const len = buf.length;
+  const minLen = 1 + TYPE_KEY_BYTES.length + 1 + TURN_REDACTED_VALUE_BYTES.length;
+  if (len < minLen) return false;
+  let consecutiveBs = leadingBackslashes;
+  for (let i = 0; i < len; i += 1) {
+    const b = buf[i]!;
+    if (b === 0x5c) {
+      consecutiveBs += 1;
+      continue;
+    }
+    if (b === 0x22 && (consecutiveBs & 1) === 0 && i + minLen <= len) {
+      const keyStart = i + 1;
+      const keyEnd = keyStart + TYPE_KEY_BYTES.length;
+      if (
+        buf.compare(TYPE_KEY_BYTES, 0, TYPE_KEY_BYTES.length, keyStart, keyEnd) === 0
+        || buf.compare(KIND_KEY_BYTES, 0, KIND_KEY_BYTES.length, keyStart, keyEnd) === 0
+      ) {
+        let j = keyEnd;
+        let ws1 = 0;
+        while (ws1 < 8 && j < len && (buf[j] === 0x20 || buf[j] === 0x09)) {
+          j += 1;
+          ws1 += 1;
+        }
+        if (j < len && buf[j] === 0x3a) {
+          j += 1;
+          let ws2 = 0;
+          while (ws2 < 8 && j < len && (buf[j] === 0x20 || buf[j] === 0x09)) {
+            j += 1;
+            ws2 += 1;
+          }
+          if (
+            j + TURN_REDACTED_VALUE_BYTES.length <= len
+            && buf.compare(
+              TURN_REDACTED_VALUE_BYTES,
+              0,
+              TURN_REDACTED_VALUE_BYTES.length,
+              j,
+              j + TURN_REDACTED_VALUE_BYTES.length,
+            ) === 0
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    consecutiveBs = 0;
+  }
+  return false;
+}
+
+function readOptionalEvents(filePath: string): {
+  events: Array<Record<string, unknown>>;
+  hasProtectedMarker: boolean;
+  unreadable: boolean;
+} {
+  const flags =
+    constants.O_RDONLY
+    | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW)
+    | (constants.O_NONBLOCK ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { events: [], hasProtectedMarker: false, unreadable: true };
+    }
+    const events: Array<Record<string, unknown>> = [];
+    let hasProtectedMarker = false;
+    let collecting = true;
+    let pendingChunks: Buffer[] = [];
+    let pendingBytes = 0;
+    let displayBytesProcessed = 0;
+    let overlap: Buffer = Buffer.alloc(0);
+    let overlapLeadingBs = 0;
+    const scratch = Buffer.allocUnsafe(EVENTS_SCAN_CHUNK_BYTES);
+
+    const feedRawScan = (slice: Buffer): void => {
+      if (hasProtectedMarker || slice.length === 0) return;
+      const combined = overlap.length > 0 ? Buffer.concat([overlap, slice], overlap.length + slice.length) : slice;
+      if (hasTurnRedactedTypeMarker(combined, overlapLeadingBs)) {
+        hasProtectedMarker = true;
+        return;
+      }
+      const keep = Math.min(EVENTS_SCAN_OVERLAP_BYTES, combined.length);
+      const dropped = combined.length - keep;
+      let trailingBs = 0;
+      let idx = dropped - 1;
+      while (idx >= 0 && combined[idx] === 0x5c) {
+        trailingBs += 1;
+        idx -= 1;
+      }
+      overlapLeadingBs = idx < 0 ? overlapLeadingBs + trailingBs : trailingBs;
+      overlap = Buffer.from(combined.subarray(dropped));
+    };
+
+    const enterRawScan = (remainder: Buffer): void => {
+      collecting = false;
+      overlap = Buffer.alloc(0);
+      overlapLeadingBs = 0;
+      for (const c of pendingChunks) {
+        feedRawScan(c);
+        if (hasProtectedMarker) break;
+      }
+      pendingChunks = [];
+      pendingBytes = 0;
+      if (!hasProtectedMarker && remainder.length > 0) {
+        feedRawScan(remainder);
+      }
+    };
+
+    const processDisplayLine = (lineBuf: Buffer): void => {
+      const trimmed = lineBuf.toString('utf8').trim();
+      if (!trimmed) return;
+      try {
+        const parsed = safeJsonParse(trimmed);
+        if (isPlainRecord(parsed)) {
+          if (parsed.type === 'turn_redacted' || parsed.kind === 'turn_redacted') {
+            hasProtectedMarker = true;
+          }
+          events.push(parsed);
+          return;
+        }
+      } catch {
+        // Fall through to raw marker check on malformed line.
+      }
+      if (hasTurnRedactedTypeMarker(lineBuf)) {
+        hasProtectedMarker = true;
+      }
+    };
+
+    while (true) {
+      const n = readSync(fd, scratch, 0, EVENTS_SCAN_CHUNK_BYTES, null);
+      if (n === 0) break;
+      const chunk = scratch.subarray(0, n);
+      if (!collecting) {
+        feedRawScan(chunk);
+        if (hasProtectedMarker) break;
+        continue;
+      }
+      let pos = 0;
+      while (pos < chunk.length && collecting) {
+        const nlIdx = chunk.indexOf(0x0a, pos);
+        if (nlIdx === -1) {
+          const tail = chunk.subarray(pos);
+          if (displayBytesProcessed + pendingBytes + tail.length > MAX_EVENTS_BYTES) {
+            enterRawScan(tail);
+            break;
+          }
+          pendingChunks.push(Buffer.from(tail));
+          pendingBytes += tail.length;
+          pos = chunk.length;
+        } else {
+          const part = chunk.subarray(pos, nlIdx);
+          const lineTotalLen = pendingBytes + part.length;
+          if (displayBytesProcessed + lineTotalLen > MAX_EVENTS_BYTES) {
+            enterRawScan(chunk.subarray(pos));
+            break;
+          }
+          const lineBuf = pendingChunks.length === 0
+            ? part
+            : Buffer.concat([...pendingChunks, part], lineTotalLen);
+          pendingChunks = [];
+          pendingBytes = 0;
+          displayBytesProcessed += lineTotalLen + 1;
+          pos = nlIdx + 1;
+          processDisplayLine(lineBuf);
+          if (events.length >= MAX_EVENTS_KEPT || displayBytesProcessed >= MAX_EVENTS_BYTES) {
+            enterRawScan(chunk.subarray(pos));
+            break;
+          }
+        }
+      }
+      if (!collecting && hasProtectedMarker) break;
+    }
+
+    if (collecting && pendingChunks.length > 0) {
+      const lineBuf = pendingChunks.length === 1
+        ? pendingChunks[0]!
+        : Buffer.concat(pendingChunks, pendingBytes);
+      if (events.length < MAX_EVENTS_KEPT) {
+        processDisplayLine(lineBuf);
+      } else {
+        feedRawScan(lineBuf);
+      }
+    }
+
+    return { events, hasProtectedMarker, unreadable: false };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { events: [], hasProtectedMarker: false, unreadable: false };
+    }
+    return { events: [], hasProtectedMarker: false, unreadable: true };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
 }
 
 function unwrapTraceEnvelope(raw: unknown): Record<string, unknown> | null {
@@ -112,6 +327,8 @@ export function isProtectedTraceRecord(raw: unknown): boolean {
     obj.protectedResults === true
     || obj.protected === true
     || obj.restricted === true
+    || obj.unverifiable === true
+    || obj.eventsUnverifiable === true
     || obj.protectedGap === true
     || (obj.protectedGap !== undefined && obj.protectedGap !== null && obj.protectedGap !== false && obj.protectedGap !== 0 && obj.protectedGap !== '')
   );
@@ -227,15 +444,29 @@ function readRawTraceDirectory(dirAbs: string): {
 
   const origin = unwrapTraceEnvelope(readOptionalJson(originPath, MAX_REPORT_BYTES));
   const summary = unwrapTraceEnvelope(readOptionalJson(summaryPath, MAX_REPORT_BYTES));
-  const events = readOptionalEvents(eventsPath);
+  const eventsResult = readOptionalEvents(eventsPath);
+  const events = eventsResult.events;
+  const metaCopy: Record<string, unknown> = { ...rawMeta };
+  if (eventsResult.hasProtectedMarker) {
+    metaCopy.protected = true;
+    if (!metaCopy.protectedGap) metaCopy.protectedGap = 'turn_redacted_detected';
+  }
+  if (eventsResult.unreadable) {
+    metaCopy.protected = true;
+    metaCopy.unverifiable = true;
+    metaCopy.eventsUnverifiable = true;
+  }
 
   const sessionId = typeof rawMeta.sessionId === 'string' && rawMeta.sessionId.trim()
     ? rawMeta.sessionId.trim()
     : basename(dirAbs);
   const traceId = makeSafeTraceId(sessionId);
-  const createdAt = typeof rawMeta.createdAt === 'string' ? rawMeta.createdAt : new Date(metaStat.mtimeMs).toISOString();
-  const updatedAt = typeof rawMeta.updatedAt === 'string' ? rawMeta.updatedAt : createdAt;
-  const closedAt = typeof rawMeta.closedAt === 'string' ? rawMeta.closedAt : null;
+  const fallbackIso = new Date(metaStat.mtimeMs).toISOString();
+  const createdAt = normalizeIsoTimestamp(rawMeta.createdAt) ?? fallbackIso;
+  const updatedAt = normalizeIsoTimestamp(rawMeta.updatedAt) ?? createdAt;
+  const closedAt = rawMeta.closedAt === null || rawMeta.closedAt === undefined
+    ? null
+    : (normalizeIsoTimestamp(rawMeta.closedAt) ?? null);
 
   let maxMtime = metaStat.mtimeMs;
   let totalSize = metaStat.size;
@@ -268,7 +499,7 @@ function readRawTraceDirectory(dirAbs: string): {
       ? Math.max(0, Math.floor(rawMeta.turnCount))
       : 0,
     loadedSkills: extractLoadedSkills(rawMeta.loadedSkills),
-    meta: { ...rawMeta },
+    meta: metaCopy,
     origin,
     summary,
     events,
@@ -438,6 +669,15 @@ export function redactTraceRecord(
   const cleanCliId = record.cliId ? sanitizeSingleLine(scrubText(record.cliId, scalarScrubOpts), 64) : undefined;
   const cleanContributor = record.contributor ? sanitizeSingleLine(scrubText(record.contributor, scalarScrubOpts), 64) : undefined;
 
+  const fallbackIso = new Date().toISOString();
+  const cleanCreatedAt = normalizeIsoTimestamp(record.createdAt) ?? fallbackIso;
+  const cleanUpdatedAt = normalizeIsoTimestamp(record.updatedAt) ?? fallbackIso;
+  const cleanClosedAt = record.closedAt === undefined
+    ? undefined
+    : record.closedAt === null
+      ? null
+      : (normalizeIsoTimestamp(record.closedAt) ?? null);
+
   return {
     traceId: redactIdField(record.traceId),
     sessionId: redactIdField(record.sessionId),
@@ -448,9 +688,9 @@ export function redactTraceRecord(
     chatRef: redactIdField(record.chatRef),
     ...(safeChatLabel ? { chatLabel: safeChatLabel } : {}),
     ...(cleanContributor ? { contributor: cleanContributor } : {}),
-    createdAt: record.createdAt,
-    updatedAt: record.updatedAt,
-    ...(record.closedAt !== undefined ? { closedAt: record.closedAt } : {}),
+    createdAt: cleanCreatedAt,
+    updatedAt: cleanUpdatedAt,
+    ...(cleanClosedAt !== undefined ? { closedAt: cleanClosedAt } : {}),
     turnCount: record.turnCount,
     loadedSkills: record.loadedSkills.map((s) => sanitizeSingleLine(scrubText(s, scalarScrubOpts), 120)),
     meta: scrubbedMeta,
@@ -573,7 +813,7 @@ function normalizeImportedRecord(raw: Record<string, unknown>, defaultContributo
   const nowIso = new Date().toISOString();
   const metricsRaw = isPlainRecord(raw.metrics) ? raw.metrics : {};
   const metaRec: Record<string, unknown> = isPlainRecord(raw.meta) ? { ...raw.meta } : {};
-  for (const flagKey of ['protectedResults', 'protected', 'restricted', 'protectedGap'] as const) {
+  for (const flagKey of ['protectedResults', 'protected', 'restricted', 'unverifiable', 'eventsUnverifiable', 'protectedGap'] as const) {
     if (raw[flagKey] !== undefined && metaRec[flagKey] === undefined) {
       metaRec[flagKey] = raw[flagKey];
     }
@@ -593,9 +833,9 @@ function normalizeImportedRecord(raw: Record<string, unknown>, defaultContributo
     chatRef: typeof raw.chatRef === 'string' ? raw.chatRef : 'unknown',
     ...(typeof raw.chatLabel === 'string' && raw.chatLabel.trim() ? { chatLabel: raw.chatLabel.trim() } : {}),
     contributor: resolvedContributor,
-    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : nowIso,
-    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : nowIso,
-    closedAt: typeof raw.closedAt === 'string' ? raw.closedAt : null,
+    createdAt: normalizeIsoTimestamp(raw.createdAt) ?? nowIso,
+    updatedAt: normalizeIsoTimestamp(raw.updatedAt) ?? nowIso,
+    closedAt: raw.closedAt === null || raw.closedAt === undefined ? null : (normalizeIsoTimestamp(raw.closedAt) ?? null),
     turnCount: typeof raw.turnCount === 'number' && Number.isFinite(raw.turnCount) ? Math.max(0, Math.floor(raw.turnCount)) : 0,
     loadedSkills: extractLoadedSkills(raw.loadedSkills),
     meta: metaRec,
@@ -951,7 +1191,7 @@ function rebuildTraceHubIndexUnlocked(hubRoot: string): number {
   const records = readHubTraces(hubRoot);
   const lines = records.map((item) => makeHubIndexLine(item.record));
   const content = lines.length > 0 ? `${lines.join('\n')}\n` : '';
-  atomicWriteFile(join(hubRoot, 'index.jsonl'), content, 0o600);
+  atomicWriteFile(join(hubRoot, 'index.jsonl'), content, 0o600, hubRoot);
   return records.length;
 }
 
@@ -962,6 +1202,7 @@ export function rebuildTraceHubIndex(hubDir: string): number {
     waitMs: 10_000,
     staleMs: 60_000,
     corruptGraceMs: 10_000,
+    trustedRoot: hubRoot,
   });
   try {
     return rebuildTraceHubIndexUnlocked(hubRoot);
@@ -1062,7 +1303,7 @@ export function verifyAndImportTraceBundle(input: {
 
   const runImport = (): TraceImportResult => {
     if (!input.verifyOnly) {
-      mkdirSync(recordsDir, { recursive: true, mode: 0o700 });
+      ensureSafeSubdir(hubRoot, ['records'], 0o700);
     }
 
     const indexedIds = new Set<string>();
@@ -1104,7 +1345,7 @@ export function verifyAndImportTraceBundle(input: {
         }
         continue;
       }
-      const created = writeFileExclusiveAtomic(targetPath, serialized, 0o600);
+      const created = writeFileExclusiveAtomic(targetPath, serialized, 0o600, hubRoot);
       if (!created) {
         skipped += 1;
         if (!indexedIds.has(rec.traceId)) {
@@ -1113,7 +1354,7 @@ export function verifyAndImportTraceBundle(input: {
         continue;
       }
       if (!indexNeedsRebuild && !indexedIds.has(rec.traceId)) {
-        appendLineDurable(indexPath, makeHubIndexLine(rec), 0o600);
+        appendLineDurable(indexPath, makeHubIndexLine(rec), 0o600, hubRoot);
         indexedIds.add(rec.traceId);
       } else {
         indexNeedsRebuild = true;
@@ -1163,6 +1404,7 @@ export function verifyAndImportTraceBundle(input: {
     waitMs: 10_000,
     staleMs: 60_000,
     corruptGraceMs: 10_000,
+    trustedRoot: hubRoot,
   });
   try {
     return runImport();

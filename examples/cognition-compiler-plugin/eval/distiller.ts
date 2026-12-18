@@ -1255,7 +1255,13 @@ function isProtectedTraceInput(raw: unknown): boolean {
   const meta = asRecord(rec.meta);
   const hasFlag = (obj: Record<string, unknown> | null): boolean => {
     if (!obj) return false;
-    if (obj.protectedResults === true || obj.protected === true || obj.restricted === true) {
+    if (
+      obj.protectedResults === true
+      || obj.protected === true
+      || obj.restricted === true
+      || obj.unverifiable === true
+      || obj.eventsUnverifiable === true
+    ) {
       return true;
     }
     const gap = obj.protectedGap;

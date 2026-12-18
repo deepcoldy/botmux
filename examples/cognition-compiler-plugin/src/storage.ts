@@ -4,6 +4,7 @@ import {
   acquireFileLock,
   appendLineDurable,
   atomicWriteFile,
+  ensureSafeSubdir,
   isPlainRecord,
   loadOrCreateRedactionSalt,
   readBoundedFileNoFollow,
@@ -22,7 +23,7 @@ import type {
   TrustLevel,
 } from './types.js';
 
-const MAX_STATE_FILE_BYTES = 16 * 1024 * 1024;
+export const MAX_STATE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_DEDUP_IDS = 50_000;
 const MAX_FEEDBACK_KEYS = 10_000;
 const MAX_RUNS = 500;
@@ -46,7 +47,17 @@ export class PluginStorage {
 
   constructor(stateDir: string, initialTrustLevel: TrustLevel = 'L0') {
     this.stateDir = resolve(stateDir);
-    mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+    const existing = tryLstat(this.stateDir);
+    if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+      throw new SecurityError('unsafe_state_dir', 'State directory must be a non-symlink directory', 403);
+    }
+    if (!existing) {
+      mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+    }
+    const created = tryLstat(this.stateDir);
+    if (!created || created.isSymbolicLink() || !created.isDirectory()) {
+      throw new SecurityError('unsafe_state_dir', 'State directory must be a non-symlink directory', 403);
+    }
     this.redactionSalt = loadOrCreateRedactionSalt(this.stateDir);
     this.withStateLock(() => {
       if (!tryLstat(this.filePath('state.json'))) {
@@ -63,6 +74,7 @@ export class PluginStorage {
       staleMs: 30_000,
       corruptGraceMs: 10_000,
       waitMs: 5_000,
+      trustedRoot: this.stateDir,
     });
     this.stateLockDepth += 1;
     try {
@@ -78,36 +90,38 @@ export class PluginStorage {
   }
 
   patchesDir(): string {
-    const dir = join(this.stateDir, 'patches');
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return dir;
+    return ensureSafeSubdir(this.stateDir, ['patches'], 0o700);
   }
 
   consumedInboxDir(wikiId: string): string {
     const safe = validateSafeFilenameId(wikiId, 'wiki_id');
-    const dir = join(this.stateDir, 'consumed-inbox', safe);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return dir;
+    return ensureSafeSubdir(this.stateDir, ['consumed-inbox', safe], 0o700);
   }
 
   locksDir(): string {
-    const dir = join(this.stateDir, 'locks');
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return dir;
+    return ensureSafeSubdir(this.stateDir, ['locks'], 0o700);
   }
 
   stagingDir(wikiId: string): string {
     const safe = validateSafeFilenameId(wikiId, 'wiki_id');
-    const dir = join(this.stateDir, 'staging', safe);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return dir;
+    return ensureSafeSubdir(this.stateDir, ['staging', safe], 0o700);
   }
 
   backupsDir(wikiId: string): string {
     const safe = validateSafeFilenameId(wikiId, 'wiki_id');
-    const dir = join(this.stateDir, 'backups', safe);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return dir;
+    return ensureSafeSubdir(this.stateDir, ['backups', safe], 0o700);
+  }
+
+  private writeBoundedStateFile(name: string, payload: string, mode = 0o600): void {
+    const byteLength = Buffer.byteLength(payload, 'utf8');
+    if (byteLength > MAX_STATE_FILE_BYTES) {
+      throw new SecurityError(
+        'state_file_too_large',
+        `Refusing to write ${name}: ${byteLength} bytes exceeds ${MAX_STATE_FILE_BYTES} byte limit`,
+        413,
+      );
+    }
+    atomicWriteFile(this.filePath(name), payload, mode, this.stateDir);
   }
 
   private createDefaultState(trustLevel: TrustLevel): PersistedState {
@@ -240,7 +254,7 @@ export class PluginStorage {
         feedbackTransactions: prunedTx,
         auditLog: state.auditLog.slice(-MAX_AUDIT_LOG),
       };
-      atomicWriteFile(this.filePath('state.json'), `${JSON.stringify(trimmed, null, 2)}\n`, 0o600);
+      this.writeBoundedStateFile('state.json', `${JSON.stringify(trimmed, null, 2)}\n`, 0o600);
     });
   }
 
@@ -301,7 +315,7 @@ export class PluginStorage {
         }
       }
       if (newIds.length > 0) {
-        atomicWriteFile(this.filePath('observations-dedup.json'), `${JSON.stringify(order)}\n`, 0o600);
+        this.writeBoundedStateFile('observations-dedup.json', `${JSON.stringify(order)}\n`, 0o600);
       }
       return { newIds, duplicateCount };
     });
@@ -317,7 +331,7 @@ export class PluginStorage {
 
   saveOpenLoops(loops: OpenLoopRecord[]): void {
     this.withStateLock(() => {
-      atomicWriteFile(this.filePath('open-loops.json'), `${JSON.stringify(loops, null, 2)}\n`, 0o600);
+      this.writeBoundedStateFile('open-loops.json', `${JSON.stringify(loops, null, 2)}\n`, 0o600);
     });
   }
 
@@ -325,7 +339,7 @@ export class PluginStorage {
     return this.withStateLock(() => {
       const loops = this.loadOpenLoops();
       const result = mutator(loops);
-      atomicWriteFile(this.filePath('open-loops.json'), `${JSON.stringify(loops, null, 2)}\n`, 0o600);
+      this.writeBoundedStateFile('open-loops.json', `${JSON.stringify(loops, null, 2)}\n`, 0o600);
       return result;
     });
   }
@@ -340,7 +354,7 @@ export class PluginStorage {
 
   saveProposals(proposals: EvolutionProposal[]): void {
     this.withStateLock(() => {
-      atomicWriteFile(this.filePath('proposals.json'), `${JSON.stringify(proposals, null, 2)}\n`, 0o600);
+      this.writeBoundedStateFile('proposals.json', `${JSON.stringify(proposals, null, 2)}\n`, 0o600);
     });
   }
 
@@ -348,7 +362,7 @@ export class PluginStorage {
     return this.withStateLock(() => {
       const proposals = this.loadProposals();
       const result = mutator(proposals);
-      atomicWriteFile(this.filePath('proposals.json'), `${JSON.stringify(proposals, null, 2)}\n`, 0o600);
+      this.writeBoundedStateFile('proposals.json', `${JSON.stringify(proposals, null, 2)}\n`, 0o600);
       return result;
     });
   }
@@ -357,12 +371,56 @@ export class PluginStorage {
     const safeId = validateSafeFilenameId(proposalId, 'proposal_id');
     const filename = `${safeId}.patch`;
     const absPath = join(this.patchesDir(), filename);
-    atomicWriteFile(absPath, diff.endsWith('\n') ? diff : `${diff}\n`, 0o600);
+    atomicWriteFile(absPath, diff.endsWith('\n') ? diff : `${diff}\n`, 0o600, this.stateDir);
     return `patches/${filename}`;
   }
 
-  appendFeedbackLog(entry: FeedbackLogEntry): void {
-    appendLineDurable(this.filePath('feedback-log.jsonl'), JSON.stringify(entry), 0o600);
+  private hasFeedbackLogIdempotencyKey(logPath: string, key: string): boolean {
+    const st = tryLstat(logPath);
+    if (!st) return false;
+    let content: string;
+    try {
+      content = readBoundedFileNoFollow(logPath, MAX_STATE_FILE_BYTES).toString('utf8');
+    } catch (err) {
+      if (err instanceof SecurityError && err.code === 'not_found') return false;
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+      throw err;
+    }
+    for (const line of content.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = safeJsonParse<unknown>(trimmed);
+        if (isPlainRecord(parsed) && parsed.idempotencyKey === key) {
+          return true;
+        }
+      } catch {
+        // Ignore corrupted trailing line.
+      }
+    }
+    return false;
+  }
+
+  appendFeedbackLog(entry: FeedbackLogEntry): boolean {
+    return this.withStateLock(() => {
+      const logPath = this.filePath('feedback-log.jsonl');
+      if (entry.idempotencyKey && this.hasFeedbackLogIdempotencyKey(logPath, entry.idempotencyKey)) {
+        return false;
+      }
+      const serialized = JSON.stringify(entry);
+      const st = tryLstat(logPath);
+      const existingBytes = st && st.isFile() && !st.isSymbolicLink() ? st.size : 0;
+      const addedBytes = Buffer.byteLength(serialized, 'utf8') + 1;
+      if (existingBytes + addedBytes > MAX_STATE_FILE_BYTES) {
+        throw new SecurityError(
+          'state_file_too_large',
+          `Refusing to append feedback-log.jsonl: ${existingBytes + addedBytes} bytes exceeds ${MAX_STATE_FILE_BYTES} byte limit`,
+          413,
+        );
+      }
+      appendLineDurable(logPath, serialized, 0o600, this.stateDir);
+      return true;
+    });
   }
 
   loadFeedbackLog(windowDays?: number, nowMs = Date.now()): FeedbackLogEntry[] {
@@ -407,7 +465,7 @@ export class PluginStorage {
       const runs = this.loadCompilerRuns();
       runs.unshift(run);
       const trimmed = runs.slice(0, MAX_RUNS);
-      atomicWriteFile(this.filePath('compiler-runs.json'), `${JSON.stringify(trimmed, null, 2)}\n`, 0o600);
+      this.writeBoundedStateFile('compiler-runs.json', `${JSON.stringify(trimmed, null, 2)}\n`, 0o600);
     });
   }
 
@@ -453,8 +511,8 @@ export class PluginStorage {
       }
       const key = wikiId ? validateSafeFilenameId(wikiId, 'wiki_id') : '_default';
       byWiki[key] = cursor;
-      atomicWriteFile(
-        this.filePath('trace-cursor.json'),
+      this.writeBoundedStateFile(
+        'trace-cursor.json',
         `${JSON.stringify({ schemaVersion: 2, byWiki }, null, 2)}\n`,
         0o600,
       );
