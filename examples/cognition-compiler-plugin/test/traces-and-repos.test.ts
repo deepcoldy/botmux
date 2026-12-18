@@ -3,7 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildUnifiedDiff, computeBloatMetrics, scanBusinessReposReadOnly } from '../src/business-repos.js';
-import { exportTraceBundle, loadAllTraces, scanIncrementalTraces, verifyAndImportTraceBundle } from '../src/traces.js';
+import { canonicalJson, sha256Hex } from '../src/security.js';
+import {
+  deriveTraceTitle,
+  exportTraceBundle,
+  loadAllTraces,
+  scanIncrementalTraces,
+  verifyAndImportTraceBundle,
+} from '../src/traces.js';
 import type { ExportedTraceRecord } from '../src/types.js';
 
 function createSampleTraceDir(root: string, date: string, sessionId: string, opts?: { mode?: 'oncall' | 'general'; skill?: string }) {
@@ -199,5 +206,105 @@ describe('traces redaction/import/export and read-only business repo scanning', 
     expect(computeBloatMetrics(1000, 1100).bloatRisk).toBe('low');
     expect(computeBloatMetrics(1000, 1250).bloatRisk).toBe('medium');
     expect(computeBloatMetrics(1000, 4500).bloatRisk).toBe('high');
+    expect(computeBloatMetrics(16953, 319)).toEqual({
+      deltaBytes: -16634,
+      deltaPct: -98.12,
+      bloatRisk: 'low',
+    });
+  });
+
+  it('returns hub total on import, preserves per-trace contributor and safe chatLabel, and derives titles across real Botmux shapes', () => {
+    const hubDir = join(tmp, 'multi-hub');
+    const makeBundle = (traces: ExportedTraceRecord[], bundleContributor: string) => ({
+      schemaVersion: 1 as const,
+      format: 'botmux-trace-bundle' as const,
+      exportedAt: '2026-12-19T02:00:00.000Z',
+      contributor: bundleContributor,
+      redacted: true,
+      traceCount: traces.length,
+      sha256: sha256Hex(canonicalJson(traces)),
+      traces,
+    });
+
+    const baseTrace = (id: string): ExportedTraceRecord => ({
+      traceId: id,
+      sessionId: id,
+      mode: 'oncall',
+      scope: 'thread',
+      status: 'closed',
+      chatRef: 'c_000000000001',
+      createdAt: '2026-12-19T01:00:00.000Z',
+      updatedAt: '2026-12-19T01:10:00.000Z',
+      turnCount: 2,
+      loadedSkills: [],
+      meta: {},
+      origin: null,
+      summary: null,
+      events: [],
+      metrics: { toolCallCount: 1, errorCount: 0 },
+    });
+
+    const tAlice: ExportedTraceRecord = {
+      ...baseTrace('tr-alice'),
+      contributor: 'team-demo',
+      meta: { contributor: 'alice' },
+      chatLabel: '支付核心 Oncall 群',
+      summary: { schemaVersion: 1, value: { signal: 'checkout-api 504 告警' } },
+    };
+    const tBob: ExportedTraceRecord = {
+      ...baseTrace('tr-bob'),
+      contributor: 'bob',
+      chatLabel: '敏感群 oc_1234567890abcdef',
+      origin: { schemaVersion: 1, value: [{ kind: 'trigger', text: 'order-api 超时触发消息' }] },
+    };
+    const tFallback: ExportedTraceRecord = {
+      ...baseTrace('tr-carol'),
+      chatLabel: '研发日常讨论',
+      events: [{ role: 'user', text: '帮忙看下打包构建脚本' }],
+    };
+
+    const imp1 = verifyAndImportTraceBundle({
+      bundle: makeBundle([tAlice, tBob], 'team-demo'),
+      hubDir,
+      salt: 'hub-salt',
+    });
+    expect(imp1).toEqual({ imported: 2, skipped: 0, total: 2 });
+
+    // Second import with 1 new + 1 duplicate must return total = 3 (hub total, not bundle length 2).
+    const imp2 = verifyAndImportTraceBundle({
+      bundle: makeBundle([tBob, tFallback], 'team-demo'),
+      hubDir,
+      salt: 'hub-salt',
+    });
+    expect(imp2).toEqual({ imported: 1, skipped: 1, total: 3 });
+
+    const loaded = loadAllTraces({ traceDirs: [], traceHubDir: hubDir, salt: 'hub-salt' });
+    const byId = new Map(loaded.map((t) => [t.traceId, t]));
+    expect(byId.get('tr-alice')?.contributor).toBe('alice');
+    expect(byId.get('tr-bob')?.contributor).toBe('bob');
+    expect(byId.get('tr-carol')?.contributor).toBe('team-demo');
+
+    // Safe chatLabel is kept; unsafe chatLabel containing raw IM ID is dropped.
+    expect(byId.get('tr-alice')?.chatLabel).toBe('支付核心 Oncall 群');
+    expect(byId.get('tr-bob')?.chatLabel).toBeUndefined();
+    expect(byId.get('tr-carol')?.chatLabel).toBe('研发日常讨论');
+
+    // Title priority chain: summary.value.signal -> origin.value[0].text -> origin.signals[0].text -> chatLabel -> first user event -> Trace <id>.
+    expect(deriveTraceTitle(tAlice)).toBe('checkout-api 504 告警');
+    expect(deriveTraceTitle(tBob)).toBe('order-api 超时触发消息');
+    expect(
+      deriveTraceTitle({
+        ...baseTrace('tr-sig'),
+        origin: { signals: [{ text: 'from origin.signals' }] },
+      }),
+    ).toBe('from origin.signals');
+    expect(deriveTraceTitle(tFallback)).toBe('研发日常讨论');
+    expect(
+      deriveTraceTitle({
+        ...baseTrace('tr-ev'),
+        events: [{ role: 'user', text: '首条用户提问内容' }],
+      }),
+    ).toBe('首条用户提问内容');
+    expect(deriveTraceTitle(baseTrace('tr-empty'))).toBe('Trace tr-empty');
   });
 });

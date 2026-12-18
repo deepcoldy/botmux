@@ -135,6 +135,22 @@ function parseWikis(raw: unknown, baseDir: string): WikiConfig[] {
     const template: WikiTemplateId = VALID_TEMPLATES.has(templateRaw as WikiTemplateId)
       ? (templateRaw as WikiTemplateId)
       : 'team';
+    let traceModes: Array<'oncall' | 'general'> | undefined;
+    if (item.traceModes !== undefined) {
+      if (!Array.isArray(item.traceModes)) {
+        throw new SecurityError('invalid_trace_modes', `Wiki ${id} traceModes must be an array of "oncall" | "general"`, 400);
+      }
+      const modeSet = new Set<'oncall' | 'general'>();
+      for (const m of item.traceModes) {
+        if (m !== 'oncall' && m !== 'general') {
+          throw new SecurityError('invalid_trace_modes', `Wiki ${id} has invalid traceMode: ${String(m)}`, 400);
+        }
+        modeSet.add(m);
+      }
+      if (modeSet.size > 0) {
+        traceModes = [...modeSet];
+      }
+    }
     out.push({
       id,
       label: sanitizeSingleLine(item.label, 128) || id,
@@ -142,6 +158,7 @@ function parseWikis(raw: unknown, baseDir: string): WikiConfig[] {
       template,
       strictPrivacy: item.strictPrivacy !== false,
       indexMaxLines: parseIntInRange(item.indexMaxLines, 200, 10, 200, 'indexMaxLines'),
+      ...(traceModes ? { traceModes } : {}),
     });
   }
   return out;

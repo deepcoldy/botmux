@@ -253,12 +253,22 @@ export function fmtBytes(bytes) {
 
 export function fmtDuration(ms) {
   if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return '—';
-  const n = Number(ms);
+  const n = Math.max(0, Number(ms));
   if (n < 1000) return `${Math.round(n)}ms`;
   if (n < 60_000) return `${(n / 1000).toFixed(1)}s`;
-  const min = Math.floor(n / 60_000);
-  const sec = Math.round((n % 60_000) / 1000);
-  return `${min}m ${sec}s`;
+  const totalMin = Math.floor(n / 60_000);
+  if (totalMin < 60) {
+    const sec = Math.round((n % 60_000) / 1000);
+    return `${totalMin}m ${sec}s`;
+  }
+  const totalHours = Math.floor(totalMin / 60);
+  if (totalHours < 24) {
+    const remMin = totalMin % 60;
+    return `${totalHours} 小时 ${remMin} 分`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return `${days} 天 ${remHours} 小时`;
 }
 
 export function fmtDate(iso) {

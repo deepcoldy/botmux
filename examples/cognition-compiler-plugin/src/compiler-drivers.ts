@@ -1,4 +1,4 @@
-import { buildUnifiedDiff } from './business-repos.js';
+import { buildUnifiedDiff, type ScannedBusinessSkillContent } from './business-repos.js';
 import {
   ENV_VAR_NAME_RE,
   isPlainRecord,
@@ -37,6 +37,7 @@ export interface CompilerDriverInput {
   existingIndex: string;
   relevantPages: WikiPageMeta[];
   businessRepoSummaries: BusinessRepoSnapshot[];
+  businessSkillContents?: readonly ScannedBusinessSkillContent[];
   salt: string;
 }
 
@@ -360,15 +361,32 @@ function extractTraceText(trace: ExportedTraceRecord): {
   errorSnippets: string[];
   toolNames: string[];
 } {
-  const s = trace.summary ?? {};
+  const rawS = trace.summary ?? {};
+  const s = isPlainRecord(rawS.value) ? rawS.value : rawS;
   const signal = typeof s.signal === 'string' ? s.signal : '';
-  const finding = typeof s.finding === 'string' ? s.finding : '';
+  const finding = typeof s.finding === 'string'
+    ? s.finding
+    : typeof s.conclusion === 'string'
+      ? s.conclusion
+      : typeof s.resolution === 'string'
+        ? s.resolution
+        : '';
   const problem = typeof s.problem === 'string' ? s.problem : '';
-  const notes = typeof s.notes === 'string' ? s.notes : '';
+  const notes = typeof s.notes === 'string'
+    ? s.notes
+    : Array.isArray(s.notes)
+      ? s.notes.filter((n): n is string => typeof n === 'string' && n.trim().length > 0).join(' | ')
+      : '';
   let originText = '';
   if (trace.origin) {
-    if (typeof trace.origin.text === 'string') originText = trace.origin.text;
-    else if (Array.isArray(trace.origin.signals)) {
+    if (typeof trace.origin.text === 'string') {
+      originText = trace.origin.text;
+    } else if (Array.isArray(trace.origin.value)) {
+      originText = trace.origin.value
+        .map((sig) => (typeof sig === 'string' ? sig : isPlainRecord(sig) && typeof sig.text === 'string' ? sig.text : ''))
+        .filter(Boolean)
+        .join(' | ');
+    } else if (Array.isArray(trace.origin.signals)) {
       originText = trace.origin.signals
         .filter(isPlainRecord)
         .map((sig) => (typeof sig.text === 'string' ? sig.text : ''))
@@ -400,6 +418,15 @@ export class HeuristicCompilerDriver implements CompilerDriver {
   readonly name = 'heuristic';
 
   async compile(input: CompilerDriverInput): Promise<CompilerDriverOutput> {
+    if (input.inboxNotes.length === 0 && input.newTraces.length === 0) {
+      return {
+        wikiUpdates: [],
+        skillProposals: [],
+        openLoops: [],
+        summary: 'No new inbox notes or traces to compile.',
+      };
+    }
+
     const scrubOpts = {
       salt: input.salt,
       redactImIds: input.wiki.strictPrivacy,
@@ -630,13 +657,20 @@ export class HeuristicCompilerDriver implements CompilerDriver {
     }
 
     // 4. Generate slimming proposals for bloated business skills.
+    const skillContentByKey = new Map<string, ScannedBusinessSkillContent>();
+    for (const sc of input.businessSkillContents ?? []) {
+      skillContentByKey.set(`${sc.repoName}:${sc.path}`, sc);
+    }
     for (const repo of input.businessRepoSummaries) {
       for (const item of repo.items) {
         if (skillProposals.length >= MAX_PROPOSALS) break;
         if (item.status !== 'bloated') continue;
+        const existingSkill = skillContentByKey.get(`${repo.name}:${item.path}`);
+        const realBeforeContent = existingSkill?.content ?? '';
+        const realBeforeBytes = existingSkill?.bytes ?? item.bytes;
         const placeholderNote = [
           '<!-- Review note: split factual domain knowledge into Compiled Wiki L2 pages -->',
-          `<!-- Current size: ${item.bytes} bytes, ${item.lines} lines -->`,
+          `<!-- Current size: ${realBeforeBytes} bytes, ${item.lines} lines -->`,
           '',
           `# ${item.title} (Slimmed Outline)`,
           '',
@@ -644,16 +678,19 @@ export class HeuristicCompilerDriver implements CompilerDriver {
           '- Move static architecture facts and historical incidents into Compiled Wiki.',
           '',
         ].join('\n');
+        const diffBefore = realBeforeContent
+          || `# ${item.title}\n(Existing bloated skill file: ${realBeforeBytes} bytes, ${item.lines} lines)\n`;
         skillProposals.push({
           kind: 'business_skill',
           repoName: repo.name,
           targetPath: item.path,
-          title: `Slim bloated skill ${item.title} (${item.bytes}B / ${item.lines}L)`,
-          rationale: `Skill exceeds bloat threshold (${item.bytes} bytes, ${item.lines} lines). Extract factual knowledge to Compiled Wiki.`,
+          title: `Slim bloated skill ${item.title} (${realBeforeBytes}B / ${item.lines}L)`,
+          rationale: `Skill exceeds bloat threshold (${realBeforeBytes} bytes, ${item.lines} lines). Extract factual knowledge to Compiled Wiki.`,
           evidenceIds: [`repo:${repo.name}:${item.path}`],
-          beforeContent: '',
+          beforeContent: realBeforeContent,
+          beforeBytes: realBeforeBytes,
           afterContent: placeholderNote,
-          diff: buildUnifiedDiff(item.path, '', placeholderNote),
+          diff: buildUnifiedDiff(item.path, diffBefore, placeholderNote),
         });
       }
     }

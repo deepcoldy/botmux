@@ -128,6 +128,12 @@ describe('all 4 upstream endpoints, all 28 Console REST APIs, static hosting, an
     expect(health.ok).toBe(true);
     expect(health.pluginId).toBe('cognition-compiler');
 
+    // Favicon returns 204 No Content (zero 404 console errors)
+    const favGet = await fetch(`${baseUrl}/favicon.ico`);
+    expect(favGet.status).toBe(204);
+    const favHead = await fetch(`${baseUrl}/favicon.ico`, { method: 'HEAD' });
+    expect(favHead.status).toBe(204);
+
     // Upstream: POST /observations (including trace.settled + dedup)
     const obsEnvelope = {
       schemaVersion: 1,

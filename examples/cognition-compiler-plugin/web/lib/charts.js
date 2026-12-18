@@ -109,7 +109,8 @@ export function renderDailyStackedBarChart(byDay = []) {
   const svg = svgEl(
     'svg',
     {
-      className: 'chart-svg',
+      className: 'chart-svg daily-bar-svg',
+      height: String(height),
       viewBox: `0 0 ${width} ${height}`,
       role: 'img',
       'aria-label': '每日 Trace 趋势柱状图',
@@ -147,8 +148,10 @@ export function renderRatioBar(firstVal, secondVal, { firstLabel = 'Oncall', sec
   return svgEl(
     'svg',
     {
-      className: 'chart-svg',
+      className: 'chart-svg ratio-bar-svg',
+      height: String(height),
       viewBox: `0 0 ${width} ${height}`,
+      preserveAspectRatio: 'none',
       role: 'img',
       'aria-label': `${firstLabel} ${a} / ${secondLabel} ${b}`,
     },
@@ -158,7 +161,7 @@ export function renderRatioBar(firstVal, secondVal, { firstLabel = 'Oncall', sec
         y: '0',
         width: String(width),
         height: String(height),
-        rx: '4',
+        rx: '0',
         className: 'chart-track',
       }),
       aWidth > 0
@@ -167,7 +170,7 @@ export function renderRatioBar(firstVal, secondVal, { firstLabel = 'Oncall', sec
             y: '0',
             width: aWidth.toFixed(1),
             height: String(height),
-            rx: '4',
+            rx: '0',
             className: 'chart-bar-primary',
           })
         : null,
@@ -177,7 +180,7 @@ export function renderRatioBar(firstVal, secondVal, { firstLabel = 'Oncall', sec
             y: '0',
             width: bWidth.toFixed(1),
             height: String(height),
-            rx: aWidth > 0 ? '0' : '4',
+            rx: '0',
             className: 'chart-bar-secondary',
           })
         : null,
@@ -206,18 +209,20 @@ export function renderComparisonBar(baselineVal, candidateVal, { max = null, can
   return svgEl(
     'svg',
     {
-      className: 'chart-svg',
+      className: 'chart-svg comparison-bar-svg',
+      height: String(height),
       viewBox: `0 0 ${width} ${height}`,
+      preserveAspectRatio: 'none',
       role: 'img',
       'aria-label': `Baseline ${b} vs Candidate ${c}`,
     },
     [
       // Baseline track + bar
-      svgEl('rect', { x: '0', y: '2', width: String(width), height: '7', rx: '3.5', className: 'chart-track' }),
-      svgEl('rect', { x: '0', y: '2', width: Math.max(2, bW).toFixed(1), height: '7', rx: '3.5', className: 'chart-bar-muted' }),
+      svgEl('rect', { x: '0', y: '2', width: String(width), height: '7', rx: '2', className: 'chart-track' }),
+      svgEl('rect', { x: '0', y: '2', width: Math.max(2, bW).toFixed(1), height: '7', rx: '2', className: 'chart-bar-muted' }),
       // Candidate track + bar
-      svgEl('rect', { x: '0', y: '13', width: String(width), height: '7', rx: '3.5', className: 'chart-track' }),
-      svgEl('rect', { x: '0', y: '13', width: Math.max(2, cW).toFixed(1), height: '7', rx: '3.5', className: toneClass }),
+      svgEl('rect', { x: '0', y: '13', width: String(width), height: '7', rx: '2', className: 'chart-track' }),
+      svgEl('rect', { x: '0', y: '13', width: Math.max(2, cW).toFixed(1), height: '7', rx: '2', className: toneClass }),
     ]
   );
 }
@@ -225,7 +230,7 @@ export function renderComparisonBar(baselineVal, candidateVal, { max = null, can
 export function renderBloatDeltaBar(deltaPct, bloatRisk = 'low') {
   const clamped = Math.max(0, Math.min(100, Math.abs(Number(deltaPct) || 0)));
   const width = 120;
-  const height = 8;
+  const height = 6;
   const fillW = Math.max(4, (clamped / 100) * width);
   const toneClass =
     bloatRisk === 'high'
@@ -237,14 +242,16 @@ export function renderBloatDeltaBar(deltaPct, bloatRisk = 'low') {
   return svgEl(
     'svg',
     {
-      className: 'chart-svg',
+      className: 'chart-svg bloat-bar-svg',
+      height: String(height),
       viewBox: `0 0 ${width} ${height}`,
+      preserveAspectRatio: 'none',
       role: 'img',
       'aria-label': `体积变化 ${deltaPct}%`,
     },
     [
-      svgEl('rect', { x: '0', y: '0', width: String(width), height: String(height), rx: '4', className: 'chart-track' }),
-      svgEl('rect', { x: '0', y: '0', width: fillW.toFixed(1), height: String(height), rx: '4', className: toneClass }),
+      svgEl('rect', { x: '0', y: '0', width: String(width), height: String(height), rx: '0', className: 'chart-track' }),
+      svgEl('rect', { x: '0', y: '0', width: fillW.toFixed(1), height: String(height), rx: '0', className: toneClass }),
     ]
   );
 }

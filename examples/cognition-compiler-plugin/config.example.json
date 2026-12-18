@@ -9,7 +9,8 @@
       "label": "Team Wiki",
       "root": "/path/to/your/compiled-wiki",
       "template": "team",
-      "strictPrivacy": true
+      "strictPrivacy": true,
+      "traceModes": ["oncall"]
     }
   ],
   "traceDirs": [

@@ -198,6 +198,7 @@ export interface WikiConfig {
   template: WikiTemplateId;
   strictPrivacy: boolean;
   indexMaxLines?: number;
+  traceModes?: Array<'oncall' | 'general'>;
 }
 
 export interface BusinessRepoConfig {
@@ -738,6 +739,7 @@ export interface CompilerSkillProposalDraft {
   rationale: string;
   evidenceIds: string[];
   beforeContent: string;
+  beforeBytes?: number;
   afterContent: string;
   diff?: string;
 }

@@ -278,12 +278,46 @@ export class PluginStorage {
     atomicWriteFile(this.filePath('compiler-runs.json'), `${JSON.stringify(trimmed, null, 2)}\n`, 0o600);
   }
 
-  loadTraceCursor(): TraceCursorMap {
+  loadTraceCursor(wikiId?: string): TraceCursorMap {
     const raw = this.readJsonOrDefault<unknown>('trace-cursor.json', {});
-    return isPlainRecord(raw) ? (raw as TraceCursorMap) : {};
+    if (!isPlainRecord(raw)) return {};
+    if (raw.schemaVersion === 2 && isPlainRecord(raw.byWiki)) {
+      const key = wikiId ? validateSafeFilenameId(wikiId, 'wiki_id') : '_default';
+      const entry = raw.byWiki[key];
+      if (isPlainRecord(entry)) {
+        return entry as TraceCursorMap;
+      }
+      if (!wikiId) {
+        const firstKey = Object.keys(raw.byWiki)[0];
+        if (firstKey && isPlainRecord(raw.byWiki[firstKey])) {
+          return raw.byWiki[firstKey] as TraceCursorMap;
+        }
+      }
+      return {};
+    }
+    // Backward compatibility: legacy flat single-cursor map.
+    return raw as TraceCursorMap;
   }
 
-  saveTraceCursor(cursor: TraceCursorMap): void {
-    atomicWriteFile(this.filePath('trace-cursor.json'), `${JSON.stringify(cursor, null, 2)}\n`, 0o600);
+  saveTraceCursor(cursor: TraceCursorMap, wikiId?: string): void {
+    const existing = this.readJsonOrDefault<unknown>('trace-cursor.json', {});
+    const byWiki: Record<string, TraceCursorMap> = {};
+    if (isPlainRecord(existing) && existing.schemaVersion === 2 && isPlainRecord(existing.byWiki)) {
+      for (const [k, v] of Object.entries(existing.byWiki)) {
+        if (isPlainRecord(v)) {
+          byWiki[k] = v as TraceCursorMap;
+        }
+      }
+    } else if (isPlainRecord(existing) && Object.keys(existing).length > 0 && !('schemaVersion' in existing)) {
+      // Preserve legacy flat cursor under _default when upgrading to v2.
+      byWiki._default = existing as TraceCursorMap;
+    }
+    const key = wikiId ? validateSafeFilenameId(wikiId, 'wiki_id') : '_default';
+    byWiki[key] = cursor;
+    atomicWriteFile(
+      this.filePath('trace-cursor.json'),
+      `${JSON.stringify({ schemaVersion: 2, byWiki }, null, 2)}\n`,
+      0o600,
+    );
   }
 }

@@ -12,7 +12,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { buildUnifiedDiff, computeBloatMetrics } from './business-repos.js';
+import { buildUnifiedDiff, computeBloatMetrics, type ScannedBusinessSkillContent } from './business-repos.js';
 import type { CompilerDriver } from './compiler-drivers.js';
 import {
   atomicWriteFile,
@@ -313,6 +313,7 @@ export interface RunCompileOptions {
   newTraces: ExportedTraceRecord[];
   nextTraceCursor?: TraceCursorMap;
   businessRepoSummaries: BusinessRepoSnapshot[];
+  businessSkillContents?: readonly ScannedBusinessSkillContent[];
   dryRun?: boolean;
   now?: Date;
 }
@@ -354,6 +355,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       existingIndex: tree.indexMd,
       relevantPages: tree.pages,
       businessRepoSummaries,
+      ...(opts.businessSkillContents ? { businessSkillContents: opts.businessSkillContents } : {}),
       salt: storage.redactionSalt,
     });
 
@@ -382,7 +384,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         summary: 'No changes detected.',
       };
       if (!dryRun && opts.nextTraceCursor) {
-        storage.saveTraceCursor(opts.nextTraceCursor);
+        storage.saveTraceCursor(opts.nextTraceCursor, wiki.id);
       }
       storage.appendCompilerRun(summary);
       return summary;
@@ -531,6 +533,10 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
     }
 
     // Persist new skill proposals (deduplicated against existing pending proposals).
+    const skillContentByKey = new Map<string, ScannedBusinessSkillContent>();
+    for (const sc of opts.businessSkillContents ?? []) {
+      skillContentByKey.set(`${sc.repoName}:${sc.path}`, sc);
+    }
     const existingProposals = storage.loadProposals();
     const pendingKeys = new Set(
       existingProposals
@@ -545,11 +551,19 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       if (pendingKeys.has(key)) continue;
       pendingKeys.add(key);
       const proposalId = `prop-${dateStr.replace(/-/g, '')}-${randomUUID().slice(0, 8)}`;
-      const beforeBytes = Buffer.byteLength(draft.beforeContent, 'utf8');
+      const matchedSkill = draft.repoName
+        ? skillContentByKey.get(`${draft.repoName}:${draft.targetPath}`)
+        : undefined;
+      const effectiveBeforeContent = draft.beforeContent || matchedSkill?.content || '';
+      const beforeBytes = draft.beforeBytes !== undefined && Number.isFinite(draft.beforeBytes) && draft.beforeBytes >= 0
+        ? Math.floor(draft.beforeBytes)
+        : effectiveBeforeContent
+          ? Buffer.byteLength(effectiveBeforeContent, 'utf8')
+          : matchedSkill?.bytes ?? 0;
       const afterBytes = Buffer.byteLength(draft.afterContent, 'utf8');
       const diff = draft.diff?.trim()
         ? draft.diff
-        : buildUnifiedDiff(draft.targetPath, draft.beforeContent, draft.afterContent);
+        : buildUnifiedDiff(draft.targetPath, effectiveBeforeContent, draft.afterContent);
       const metrics = computeBloatMetrics(beforeBytes, afterBytes);
       const patchPath = storage.writeProposalPatch(proposalId, diff);
       const proposal: EvolutionProposal = {
@@ -624,11 +638,18 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       }
     });
     if (opts.nextTraceCursor) {
-      storage.saveTraceCursor(opts.nextTraceCursor);
+      storage.saveTraceCursor(opts.nextTraceCursor, wiki.id);
     }
 
     const runStatus: CompilerRunSummary['status'] =
       gitChanged || proposalsCreated > 0 || loopsCreated > 0 ? 'completed' : 'noop';
+
+    const wikiUpdatesApplied = pagesCreated + pagesUpdated;
+    const postDedupSummary = runStatus === 'noop'
+      ? `No new changes after deduplication (${inboxConsumed} inbox note(s), ${newTraces.length} trace(s) scanned).`
+      : driver.name === 'heuristic' || proposalsCreated !== driverOutput.skillProposals.length || loopsCreated !== driverOutput.openLoops.length
+        ? `${driver.name === 'heuristic' ? 'Heuristic' : driver.name} compile produced ${wikiUpdatesApplied} wiki update(s) (+${pagesCreated}/~${pagesUpdated}), ${proposalsCreated} proposal(s), ${loopsCreated} open loop(s) from ${inboxConsumed} inbox note(s) and ${newTraces.length} trace(s).`
+        : driverOutput.summary;
 
     const summary: CompilerRunSummary = {
       runId,
@@ -646,7 +667,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       openLoopsCreated: loopsCreated,
       lintOk: true,
       ...(commitSha ? { commitSha } : {}),
-      summary: sanitizeSingleLine(scrubText(driverOutput.summary, scrubOpts), 300),
+      summary: sanitizeSingleLine(scrubText(postDedupSummary, scrubOpts), 300),
     };
     storage.appendCompilerRun(summary);
     return summary;

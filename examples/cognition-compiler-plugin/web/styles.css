@@ -1539,6 +1539,34 @@ pre,
   overflow: visible;
 }
 
+.bloat-bar-svg {
+  width: 100%;
+  height: 6px;
+  display: block;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+
+.ratio-bar-svg {
+  width: 100%;
+  height: 8px;
+  display: block;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+
+.comparison-bar-svg {
+  width: 100%;
+  height: 22px;
+  display: block;
+}
+
+.daily-bar-svg {
+  width: 100%;
+  height: 104px;
+  display: block;
+}
+
 .chart-bar-primary {
   fill: var(--accent);
 }
@@ -1708,13 +1736,14 @@ pre,
 }
 
 .dim-card {
-  padding: 11px 12px;
+  padding: 12px 13px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   display: flex;
   flex-direction: column;
   gap: 7px;
+  min-width: 0;
 }
 
 .dim-title {
@@ -1727,13 +1756,32 @@ pre,
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px 8px;
+  flex-wrap: wrap;
   font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.dim-values--stacked {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
 }
 
 .dim-candidate {
-  font-size: 16px;
+  font-size: 15.5px;
   font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.dim-values--stacked .dim-candidate {
+  font-size: 14px;
+}
+
+.dim-delta {
+  white-space: nowrap;
+  font-size: 11.5px;
 }
 
 .delta-pos {
@@ -2014,6 +2062,53 @@ pre,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.kv-sub {
+  font-size: 11px;
+  color: var(--info);
+  font-weight: 500;
+}
+
+.trace-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.trace-section-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.trace-text {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.trace-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.trace-origin-msg {
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 /* ---------- Animations ---------- */

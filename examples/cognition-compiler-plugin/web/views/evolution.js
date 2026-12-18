@@ -51,7 +51,12 @@ function loopStatusBadge(status) {
 }
 
 function bloatBadge(risk, deltaPct) {
-  const pctStr = deltaPct !== undefined ? `${deltaPct >= 0 ? '+' : ''}${Number(deltaPct).toFixed(1)}%` : '';
+  const hasPct = deltaPct !== undefined && deltaPct !== null && !Number.isNaN(Number(deltaPct));
+  const numPct = hasPct ? Number(deltaPct) : 0;
+  const pctStr = hasPct ? `${numPct >= 0 ? '+' : ''}${numPct.toFixed(1)}%` : '';
+  if (hasPct && numPct < 0) {
+    return badge(`瘦身 ${numPct.toFixed(1)}%`, risk === 'high' ? 'warning' : 'success');
+  }
   if (risk === 'high') return badge(`膨胀高风险 ${pctStr}`.trim(), 'danger');
   if (risk === 'medium') return badge(`膨胀注意 ${pctStr}`.trim(), 'warning');
   return badge(`体积健康 ${pctStr}`.trim(), 'success');

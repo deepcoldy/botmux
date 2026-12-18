@@ -51,9 +51,10 @@ export function resolveWikiRelativePath(currentPath, rawHref) {
 
 function appendInline(parent, text, opts) {
   let remaining = String(text || '');
-  // Match order: code span, wiki link [[...]], markdown link [...](...), bold, strike, italic
+  // Match order: code span, wiki link [[...]], markdown link [...](...), bold, strike, italic.
+  // GFM intraword underscore rule: `_..._` and `__...__` only match when not adjacent to [A-Za-z0-9_].
   const tokenRe =
-    /(`[^`\n]+`)|(\[\[([^\]|]+)(?:\|([^\]]+))?\]\])|(\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?)\))|(\*\*([^*\n]+)\*\*|__([^_\n]+)__)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*|_([^_\n]+)_)/;
+    /(`[^`\n]+`)|(\[\[([^\]|]+)(?:\|([^\]]+))?\]\])|(\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?)\))|(\*\*([^*\n]+)\*\*|(?<![A-Za-z0-9_])__([^_\n]+)__(?![A-Za-z0-9_]))|(~~([^~\n]+)~~)|(\*([^*\n]+)\*|(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_]))/;
 
   while (remaining.length > 0) {
     const m = tokenRe.exec(remaining);

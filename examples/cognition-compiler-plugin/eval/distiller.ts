@@ -756,10 +756,13 @@ const GENERIC_FORBIDDEN_WORDS = new Set([
 ]);
 
 const ZH_NEGATION_RE =
-  /(?:不是因为|并不是|并非|不是|不要|切勿|勿要|勿|禁止|不应该|不应|无需|不需要|不用|切忌|避免|误判为|错误结论为|错认为是|并非由|排除|无关于|而非|而不是)[ \t]*[:：]?[ \t]*(?:直接|盲目|先)?[ \t]*((?:[\u4e00-\u9fff]{1,3}[ \t]*)?[A-Za-z0-9_./-]{2,40}(?:[ \t]+[A-Za-z0-9_./-]{2,20})?|[\u4e00-\u9fff]{2,8})/g;
+  /(?:不是因为|并不是|并非|不是|不要|切勿|勿要|勿|禁止|严禁|不应该|不应|不得|不可|无需|不需要|不用|切忌|避免|误判为|错误结论为|错认为是|并非由|排除|无关于|而非|而不是)[ \t]*[:：]?[ \t]*(?:先)?[ \t]*((?:[\u4e00-\u9fff]{1,4}[ \t]*)?[A-Za-z0-9_./-]{2,40}(?:[ \t]+[A-Za-z0-9_./-]{2,20})?|[\u4e00-\u9fff]{2,10})/g;
 
 const EN_NEGATION_RE =
-  /\b(?:not caused by|do not|don't|never|avoid|instead of|rather than|wrongly blamed|wasn't|isn't|no need to|rule out|unrelated to|not)[ \t]+(?:a[ \t]+|an[ \t]+|the[ \t]+|directly[ \t]+|blindly[ \t]+|changing[ \t]+|modifying[ \t]+|updating[ \t]+)?([A-Za-z0-9_./-]{2,40}(?:[ \t]+[A-Za-z0-9_./-]{2,24})?)/gi;
+  /\b(?:not caused by|do not|don't|never|avoid|forbid|prohibit|instead of|rather than|wrongly blamed|wasn't|isn't|no need to|rule out|unrelated to|not)[ \t]+(?:a[ \t]+|an[ \t]+|the[ \t]+)?([A-Za-z0-9_./-]{2,40}(?:[ \t]+[A-Za-z0-9_./-]{2,24})?)/gi;
+
+const EXPLICIT_ANTIPATTERN_RE =
+  /(?:盲目|直接|随意|强行|手动|擅自|跳过|忽略|硬编码|绕过|裸调|反复|无限制|无保护)|\b(?:blind|blindly|directly|force|forcing|skip|skipping|bypass|hardcode|unbounded|manually)\b/i;
 
 const NEGATION_CLAUSE_SPLIT_RE = /[，,。；;！？!?\n]/;
 const ZH_CLAUSE_STOP_RE = /(?:而是|实际|导致|引起|的|了|问题|原因|故障|即可|就行).*$/;
@@ -773,8 +776,18 @@ function extractForbiddenTerms(
 ): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
+  const signalLower = inputSignal.toLowerCase();
+  const signalTokenSet = new Set(tokenize(inputSignal, { removeStopwords: true, stem: true }));
 
-  const add = (raw: string): void => {
+  const isTopicOverlap = (phrase: string): boolean => {
+    const lower = phrase.toLowerCase();
+    if (signalLower.includes(lower)) return true;
+    const toks = tokenize(phrase, { removeStopwords: true, stem: true });
+    if (toks.length === 0) return true;
+    return toks.every((t) => signalTokenSet.has(t));
+  };
+
+  const add = (raw: string, opts: { authoritative: boolean; isOpsId?: boolean }): void => {
     let cleaned = raw.split(NEGATION_CLAUSE_SPLIT_RE)[0]!.trim();
     cleaned = cleaned.replace(ZH_CLAUSE_STOP_RE, '').trim();
     cleaned = cleaned.replace(/^[`"'“”‘’]+|[`"'“”‘’.,;:!?]+$/g, '').trim();
@@ -782,6 +795,13 @@ function extractForbiddenTerms(
     const lower = cleaned.toLowerCase();
     if (GENERIC_FORBIDDEN_WORDS.has(lower)) return;
     if (lower.includes('redacted') || lower.includes('host_path')) return;
+    if (!opts.authoritative) {
+      // Avoid flagging neutral topic terms from inputSignal as forbidden when
+      // auto-extracting from non-correction text; require either a non-signal
+      // ops identifier or an explicit anti-pattern phrase (e.g. `盲目客户端重试`, `直接重启`).
+      if (isTopicOverlap(cleaned)) return;
+      if (!opts.isOpsId && !EXPLICIT_ANTIPATTERN_RE.test(cleaned)) return;
+    }
     if (seen.has(lower)) return;
     seen.add(lower);
     out.push(cleaned);
@@ -791,21 +811,21 @@ function extractForbiddenTerms(
   if (summary) {
     for (const field of ['forbiddenTerms', 'antiPatterns', 'anti_patterns']) {
       for (const item of collectStringField(summary[field])) {
-        add(scrubSensitiveText(item));
+        add(scrubSensitiveText(item), { authoritative: true });
       }
     }
   }
 
-  const scanNegations = (text: string): void => {
+  const scanNegations = (text: string, authoritative: boolean): void => {
     const zhRe = new RegExp(ZH_NEGATION_RE.source, ZH_NEGATION_RE.flags);
     let m: RegExpExecArray | null;
     while ((m = zhRe.exec(text)) !== null) {
       const phrase = m[1]!.trim();
       const ids = extractOpsIdentifiers(phrase);
       if (ids.length > 0) {
-        for (const id of ids) add(id);
+        for (const id of ids) add(id, { authoritative, isOpsId: true });
       } else {
-        add(phrase);
+        add(phrase, { authoritative });
       }
     }
 
@@ -814,22 +834,22 @@ function extractForbiddenTerms(
       const phrase = m[1]!.trim();
       const ids = extractOpsIdentifiers(phrase);
       if (ids.length > 0) {
-        for (const id of ids) add(id);
+        for (const id of ids) add(id, { authoritative, isOpsId: true });
       } else {
-        // Keep a concise 1-2 word non-stopword phrase.
+        // Keep a concise 1-3 word non-stopword phrase (preserving anti-pattern adverbs).
         const words = phrase.split(/\s+/).filter((w) => !GENERIC_FORBIDDEN_WORDS.has(w.toLowerCase()));
-        if (words.length > 0) add(words.slice(0, 2).join(' '));
+        if (words.length > 0) add(words.slice(0, 3).join(' '), { authoritative });
       }
     }
   };
 
   if (correctionText) {
-    scanNegations(correctionText);
+    scanNegations(correctionText, true);
   }
-  scanNegations(referenceConclusion);
+  scanNegations(referenceConclusion, isCorrected && Boolean(correctionText));
   if (summary) {
     for (const note of collectStringField(summary.notes)) {
-      scanNegations(scrubSensitiveText(note));
+      scanNegations(scrubSensitiveText(note), false);
     }
   }
 
@@ -854,7 +874,7 @@ function extractForbiddenTerms(
         if (matchTerm(correctionText, id, { exactOnly: true })) continue;
         // Skip generic HTTP status codes since the symptom itself may still be a 504.
         if (/^(?:http\s+)?[45][0-9]{2}$|^[45]xx$/i.test(id)) continue;
-        add(id);
+        add(id, { authoritative: true, isOpsId: true });
       }
     }
   }
@@ -931,7 +951,7 @@ function buildCheckpoints(
   mode: EvalMode,
 ): EvalCheckpoint[] {
   const signalText = `${title}\n${inputSignal}`;
-  const evidenceText = keyEvidence.join('\n');
+  const evidenceText = stripNegatedClauses(keyEvidence.join('\n'));
   const positiveConclusion = stripNegatedClauses(referenceConclusion);
   const signalIds = extractOpsIdentifiers(signalText);
   const conclusionIds = extractOpsIdentifiers(positiveConclusion);
@@ -972,11 +992,11 @@ function buildCheckpoints(
     4,
   );
 
-  // Strip any required term that collides with a forbidden term (forbidden wins
-  // only when it came from an explicit negation not affirmed elsewhere; actually
-  // never put the exact same term in both required and forbidden).
+  // Never put a term in both requiredTerms and forbiddenTerms.
+  // Since `evidenceText` and `positiveConclusion` already have negated clauses stripped,
+  // any term still present in signal/rootCause/evidence/action is positively required.
   const positiveAnchors = new Set(
-    [...signalTerms, ...rootCauseIds].map((t) => t.toLowerCase()),
+    [...signalTerms, ...rootCauseTerms, ...evidenceTerms, ...actionTerms].map((t) => t.toLowerCase()),
   );
   const forbiddenTerms = dedupeTerms(rawForbidden, 4, positiveAnchors);
   const forbiddenSet = new Set(forbiddenTerms.map((t) => t.toLowerCase()));

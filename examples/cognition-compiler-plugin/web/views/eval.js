@@ -279,6 +279,7 @@ export function createEvalView(ctx) {
         baseVal: b.wikiIndexLines || 0,
         candVal: c.wikiIndexLines || 0,
         max: Math.max(200, b.wikiIndexLines || 0, c.wikiIndexLines || 0),
+        stacked: true,
       },
       {
         title: '噪声率 Noisy Rate',
@@ -351,15 +352,16 @@ export function createEvalView(ctx) {
             el('div', { className: 'dim-title', text: d.title }),
             el(
               'div',
-              { className: 'dim-values' },
+              { className: `dim-values${d.stacked ? ' dim-values--stacked' : ''}` },
               el('span', { className: 'dim-candidate', text: d.candText }),
               el('span', {
-                className:
+                className: `dim-delta ${
                   d.tone === 'success'
                     ? 'delta-pos'
                     : d.tone === 'danger'
                       ? 'delta-neg'
-                      : 'delta-neutral',
+                      : 'delta-neutral'
+                }`,
                 text: d.deltaText,
               })
             ),

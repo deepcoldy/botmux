@@ -5,9 +5,12 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initCompiledWiki, lintCompiledWiki } from '../../../src/core/wiki/index.js';
+import { scanBusinessReposReadOnly } from '../src/business-repos.js';
 import { CompileBusyError, renderBijectiveIndex, runSingleWriterCompile } from '../src/compiler.js';
 import { HeuristicCompilerDriver, HttpLlmCompilerDriver, MockCompilerDriver } from '../src/compiler-drivers.js';
+import { loadConfig } from '../src/config.js';
 import { PluginStorage } from '../src/storage.js';
+import { scanIncrementalTraces } from '../src/traces.js';
 import type { ExportedTraceRecord, WikiConfig } from '../src/types.js';
 import {
   getWikiHistory,
@@ -411,5 +414,193 @@ describe('single-writer compiler, wiki ops, lint rollback, and git revert', () =
       delete process.env[envName];
       await new Promise<void>((r) => srv.close(() => r()));
     }
+  });
+
+  it('computes real beforeBytes, negative deltaPct, and real unified diff for bloated skill slimming proposals, and deduplicates summary counts', async () => {
+    const wikiRoot = join(tmp, 'wiki-bloat');
+    const stateDir = join(tmp, 'state-bloat');
+    const bizRepo = join(tmp, 'biz-bloat');
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(stateDir, 'L0');
+
+    const skillDir = join(bizRepo, 'skills', 'legacy-release-checklist');
+    mkdirSync(skillDir, { recursive: true });
+    const bloatedLines = [
+      '---',
+      'name: legacy-release-checklist',
+      '---',
+      '# Legacy Release Checklist',
+      ...Array.from({ length: 60 }, (_, idx) => `- Legacy step ${idx + 1}: ${'verbose architecture history '.repeat(9)}`),
+    ];
+    const bloatedContent = `${bloatedLines.join('\n')}\n`;
+    const skillPath = join(skillDir, 'SKILL.md');
+    writeFileSync(skillPath, bloatedContent, 'utf8');
+    const expectedBeforeBytes = Buffer.byteLength(bloatedContent, 'utf8');
+    expect(expectedBeforeBytes).toBeGreaterThan(10_000);
+
+    const { snapshots, skillContents } = scanBusinessReposReadOnly(
+      [{ name: 'biz', root: bizRepo, skillGlobs: ['**/SKILL.md'], knowledgeGlobs: ['docs/**/*.md'] }],
+      [],
+    );
+    const realLintRunner = (w: WikiConfig) => normalizeLintReport(lintCompiledWiki(w.root, { strictPrivacy: w.strictPrivacy }));
+
+    // When there are 0 inbox notes and 0 new traces, heuristic driver must return noop immediately.
+    const noopRun = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: snapshots,
+      businessSkillContents: skillContents,
+    });
+    expect(noopRun.status).toBe('noop');
+    expect(noopRun.skillProposalsCreated).toBe(0);
+    expect(storage.loadProposals().length).toBe(0);
+
+    // Add an inbox note so compile runs and produces the slimming proposal with real beforeBytes/diff.
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'oncall',
+      entity: 'release-service',
+      title: 'Release check note',
+      body: 'Keep checklist lean.',
+      kind: 'entity',
+    }, storage.redactionSalt);
+
+    const run1 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: snapshots,
+      businessSkillContents: skillContents,
+    });
+    expect(run1.status).toBe('completed');
+    expect(run1.skillProposalsCreated).toBe(1);
+    expect(run1.summary).toContain('1 proposal(s)');
+
+    const proposals = storage.loadProposals();
+    expect(proposals.length).toBe(1);
+    const prop = proposals[0]!;
+    expect(prop.beforeBytes).toBe(expectedBeforeBytes);
+    expect(prop.afterBytes).toBeLessThan(1000);
+    expect(prop.deltaBytes).toBe(prop.afterBytes - expectedBeforeBytes);
+    expect(prop.deltaBytes).toBeLessThan(0);
+    expect(prop.deltaPct).toBeLessThan(-90);
+    expect(prop.bloatRisk).toBe('low');
+    expect(prop.diff).toContain('--- a/skills/legacy-release-checklist/SKILL.md');
+    expect(prop.diff).toContain('-# Legacy Release Checklist');
+    expect(readFileSync(skillPath, 'utf8')).toBe(bloatedContent);
+
+    // Second compile with another inbox note deduplicates the existing pending proposal,
+    // and summary text must report 0 proposal(s) rather than 1.
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'oncall',
+      entity: 'release-service',
+      title: 'Second note',
+      body: 'Follow-up note.',
+      kind: 'entity',
+    }, storage.redactionSalt);
+    const run2 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: snapshots,
+      businessSkillContents: skillContents,
+    });
+    expect(run2.skillProposalsCreated).toBe(0);
+    expect(run2.summary).toContain('0 proposal(s)');
+  });
+
+  it('isolates traces per wiki using traceModes and independent per-wiki cursors (with legacy cursor compat)', () => {
+    const traceDir = join(tmp, 'mode-traces');
+    const hubDir = join(tmp, 'mode-hub');
+    const stateDir = join(tmp, 'mode-state');
+    const storage = new PluginStorage(stateDir, 'L0');
+
+    const writeTrace = (sessionId: string, mode: 'oncall' | 'general') => {
+      const dir = join(traceDir, '2026-12-19', sessionId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'meta.json'), JSON.stringify({
+        schemaVersion: 1,
+        sessionId,
+        mode,
+        status: 'closed',
+        createdAt: '2026-12-19T01:00:00.000Z',
+        updatedAt: '2026-12-19T01:05:00.000Z',
+        turnCount: 2,
+      }));
+    };
+    writeTrace('tr-oncall-1', 'oncall');
+    writeTrace('tr-general-1', 'general');
+
+    // Oncall wiki scans only oncall traces and saves its own cursor.
+    const oncallScan = scanIncrementalTraces({
+      traceDirs: [traceDir],
+      traceHubDir: hubDir,
+      cursor: storage.loadTraceCursor('oncall'),
+      salt: storage.redactionSalt,
+      allowedModes: ['oncall'],
+    });
+    expect(oncallScan.newTraces.map((t) => t.traceId)).toEqual(['tr-oncall-1']);
+    storage.saveTraceCursor(oncallScan.nextCursor, 'oncall');
+
+    // Personal wiki still sees general traces independently despite oncall wiki having scanned!
+    const personalScan = scanIncrementalTraces({
+      traceDirs: [traceDir],
+      traceHubDir: hubDir,
+      cursor: storage.loadTraceCursor('personal'),
+      salt: storage.redactionSalt,
+      allowedModes: ['general'],
+    });
+    expect(personalScan.newTraces.map((t) => t.traceId)).toEqual(['tr-general-1']);
+    storage.saveTraceCursor(personalScan.nextCursor, 'personal');
+
+    // Re-scanning either wiki yields 0 new traces.
+    expect(
+      scanIncrementalTraces({
+        traceDirs: [traceDir],
+        traceHubDir: hubDir,
+        cursor: storage.loadTraceCursor('oncall'),
+        salt: storage.redactionSalt,
+        allowedModes: ['oncall'],
+      }).newTraces.length,
+    ).toBe(0);
+    expect(
+      scanIncrementalTraces({
+        traceDirs: [traceDir],
+        traceHubDir: hubDir,
+        cursor: storage.loadTraceCursor('personal'),
+        salt: storage.redactionSalt,
+        allowedModes: ['general'],
+      }).newTraces.length,
+    ).toBe(0);
+
+    // Config parsing validates traceModes.
+    const cfgPath = join(tmp, 'cfg.json');
+    writeFileSync(cfgPath, JSON.stringify({
+      wikis: [
+        { id: 'oncall', root: join(tmp, 'w1'), template: 'team', traceModes: ['oncall'] },
+        { id: 'personal', root: join(tmp, 'w2'), template: 'personal', traceModes: ['general'] },
+      ],
+    }));
+    const parsed = loadConfig({ configPath: cfgPath, env: {} });
+    expect(parsed.wikis[0]?.traceModes).toEqual(['oncall']);
+    expect(parsed.wikis[1]?.traceModes).toEqual(['general']);
+
+    const badCfgPath = join(tmp, 'bad-cfg.json');
+    writeFileSync(badCfgPath, JSON.stringify({
+      wikis: [{ id: 'bad', root: join(tmp, 'w3'), traceModes: ['invalid_mode'] }],
+    }));
+    expect(() => loadConfig({ configPath: badCfgPath, env: {} })).toThrow(/traceMode/i);
   });
 });

@@ -249,9 +249,26 @@ function readRawTraceDirectory(dirAbs: string): {
   return { record, mtimeMs: maxMtime, size: totalSize, rawHostPaths };
 }
 
+const RAW_IM_ID_DETECT_RE = /(?<![A-Za-z0-9_-])(?:oc|ou|om|omt|on|cli)_[A-Za-z0-9]{8,}(?![A-Za-z0-9_-])/;
+
+function sanitizeSafeChatLabel(
+  rawLabel: string | undefined,
+  scrubOpts: { salt: string; redactImIds: boolean; stripHostPaths: boolean; extraHostPaths?: readonly string[] },
+): string | undefined {
+  if (typeof rawLabel !== 'string' || !rawLabel.trim()) return undefined;
+  const trimmed = rawLabel.trim();
+  if (RAW_IM_ID_DETECT_RE.test(trimmed)) return undefined;
+  const scrubbed = scrubText(trimmed, scrubOpts);
+  if (scrubbed !== trimmed || scrubbed.includes('<redacted') || scrubbed.includes('<host_path>')) {
+    return undefined;
+  }
+  const clean = sanitizeSingleLine(scrubbed, 120);
+  return clean || undefined;
+}
+
 export function redactTraceRecord(
   record: ExportedTraceRecord,
-  opts: { salt: string; keepNames?: boolean; extraHostPaths?: readonly string[] },
+  opts: { salt: string; keepNames?: boolean; keepSafeChatLabel?: boolean; extraHostPaths?: readonly string[] },
 ): ExportedTraceRecord {
   const scrubOpts = {
     salt: opts.salt,
@@ -278,6 +295,12 @@ export function redactTraceRecord(
     scrubbedMeta.workingDir = '<workspace>';
   }
 
+  const safeChatLabel = opts.keepNames && record.chatLabel
+    ? sanitizeSingleLine(scrubText(record.chatLabel, scrubOpts), 120)
+    : opts.keepSafeChatLabel
+      ? sanitizeSafeChatLabel(record.chatLabel, scrubOpts)
+      : undefined;
+
   return {
     traceId: redactIdField(record.traceId),
     sessionId: redactIdField(record.sessionId),
@@ -286,7 +309,7 @@ export function redactTraceRecord(
     status: sanitizeSingleLine(record.status, 32) || 'unknown',
     ...(record.cliId ? { cliId: sanitizeSingleLine(record.cliId, 64) } : {}),
     chatRef: redactIdField(record.chatRef),
-    ...(opts.keepNames && record.chatLabel ? { chatLabel: sanitizeSingleLine(scrubText(record.chatLabel, scrubOpts), 120) } : {}),
+    ...(safeChatLabel ? { chatLabel: safeChatLabel } : {}),
     ...(record.contributor ? { contributor: sanitizeSingleLine(scrubText(record.contributor, scrubOpts), 64) } : {}),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
@@ -412,6 +435,11 @@ function normalizeImportedRecord(raw: Record<string, unknown>, defaultContributo
   const sessionId = typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : traceId;
   const nowIso = new Date().toISOString();
   const metricsRaw = isPlainRecord(raw.metrics) ? raw.metrics : {};
+  const metaRec = isPlainRecord(raw.meta) ? raw.meta : {};
+  const ownContributor =
+    (typeof metaRec.contributor === 'string' && metaRec.contributor.trim() ? metaRec.contributor.trim() : undefined)
+    ?? (typeof raw.contributor === 'string' && raw.contributor.trim() ? raw.contributor.trim() : undefined);
+  const resolvedContributor = sanitizeSingleLine(ownContributor || defaultContributor, 64) || 'imported';
   return {
     traceId,
     sessionId,
@@ -420,14 +448,14 @@ function normalizeImportedRecord(raw: Record<string, unknown>, defaultContributo
     status: typeof raw.status === 'string' ? raw.status : 'unknown',
     ...(typeof raw.cliId === 'string' ? { cliId: raw.cliId } : {}),
     chatRef: typeof raw.chatRef === 'string' ? raw.chatRef : 'unknown',
-    ...(typeof raw.chatLabel === 'string' ? { chatLabel: raw.chatLabel } : {}),
-    contributor: typeof raw.contributor === 'string' && raw.contributor.trim() ? raw.contributor.trim() : defaultContributor,
+    ...(typeof raw.chatLabel === 'string' && raw.chatLabel.trim() ? { chatLabel: raw.chatLabel.trim() } : {}),
+    contributor: resolvedContributor,
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : nowIso,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : nowIso,
     closedAt: typeof raw.closedAt === 'string' ? raw.closedAt : null,
     turnCount: typeof raw.turnCount === 'number' && Number.isFinite(raw.turnCount) ? Math.max(0, Math.floor(raw.turnCount)) : 0,
     loadedSkills: extractLoadedSkills(raw.loadedSkills),
-    meta: isPlainRecord(raw.meta) ? raw.meta : {},
+    meta: metaRec,
     origin: isPlainRecord(raw.origin) ? raw.origin : null,
     summary: isPlainRecord(raw.summary) ? raw.summary : null,
     events: Array.isArray(raw.events) ? raw.events.filter(isPlainRecord).slice(0, MAX_EVENTS_KEPT) : [],
@@ -463,7 +491,11 @@ export function loadAllTraces(input: {
   for (const item of readHubTraces(input.traceHubDir)) {
     if (byId.has(item.record.traceId)) continue;
     const rec = shouldRedact
-      ? redactTraceRecord(item.record, { salt: input.salt, keepNames: input.keepNames })
+      ? redactTraceRecord(item.record, {
+          salt: input.salt,
+          keepNames: input.keepNames,
+          keepSafeChatLabel: input.keepNames !== false,
+        })
       : item.record;
     byId.set(rec.traceId, rec);
   }
@@ -476,16 +508,21 @@ export function scanIncrementalTraces(input: {
   traceHubDir: string;
   cursor: TraceCursorMap;
   salt: string;
+  allowedModes?: readonly ('oncall' | 'general')[];
 }): { newTraces: ExportedTraceRecord[]; nextCursor: TraceCursorMap; scannedCount: number } {
   const nextCursor: TraceCursorMap = { ...input.cursor };
   const newTraces: ExportedTraceRecord[] = [];
   const seenIds = new Set<string>();
+  const allowedModeSet = input.allowedModes && input.allowedModes.length > 0
+    ? new Set(input.allowedModes)
+    : null;
   let scannedCount = 0;
 
   for (const dirAbs of discoverRawTraceDirs(input.traceDirs)) {
     const key = `raw:${sha256Hex(dirAbs).slice(0, 24)}`;
     const read = readRawTraceDirectory(dirAbs);
     if (!read) continue;
+    if (allowedModeSet && !allowedModeSet.has(read.record.mode)) continue;
     scannedCount += 1;
     const prev = input.cursor[key];
     if (prev && prev.mtimeMs === read.mtimeMs && prev.size === read.size && prev.updatedAt === read.record.updatedAt) {
@@ -509,12 +546,13 @@ export function scanIncrementalTraces(input: {
   }
 
   for (const item of readHubTraces(input.traceHubDir)) {
+    if (allowedModeSet && !allowedModeSet.has(item.record.mode)) continue;
     scannedCount += 1;
     const prev = input.cursor[item.key];
     if (prev && prev.mtimeMs === item.mtimeMs && prev.size === item.size && prev.updatedAt === item.record.updatedAt) {
       continue;
     }
-    const rec = redactTraceRecord(item.record, { salt: input.salt, keepNames: false });
+    const rec = redactTraceRecord(item.record, { salt: input.salt, keepNames: false, keepSafeChatLabel: true });
     if (!seenIds.has(rec.traceId)) {
       seenIds.add(rec.traceId);
       newTraces.push(rec);
@@ -530,10 +568,63 @@ export function scanIncrementalTraces(input: {
   return { newTraces, nextCursor, scannedCount };
 }
 
+function extractTextFromSignalList(list: readonly unknown[]): string | undefined {
+  const candidates: Array<{ kind?: string; text: string }> = [];
+  for (const item of list) {
+    if (typeof item === 'string' && item.trim()) {
+      candidates.push({ text: item.trim() });
+    } else if (isPlainRecord(item)) {
+      const text = item.text ?? item.content ?? item.message ?? item.signal;
+      if (typeof text === 'string' && text.trim()) {
+        candidates.push({
+          kind: typeof item.kind === 'string' ? item.kind : undefined,
+          text: text.trim(),
+        });
+      }
+    }
+  }
+  const trigger = candidates.find((c) => c.kind === 'trigger');
+  return (trigger ?? candidates[0])?.text;
+}
+
+function extractFirstUserEventText(events: readonly Record<string, unknown>[]): string | undefined {
+  for (const ev of events) {
+    const role = typeof ev.role === 'string' ? ev.role.toLowerCase() : '';
+    const type = typeof ev.type === 'string' ? ev.type.toLowerCase() : typeof ev.kind === 'string' ? ev.kind.toLowerCase() : '';
+    if (role === 'user' || type === 'user_message' || type === 'input') {
+      const txt = ev.text ?? ev.content ?? ev.prompt ?? ev.message;
+      if (typeof txt === 'string' && txt.trim()) return txt.trim();
+    }
+    const delta = isPlainRecord(ev.conversationDelta) ? ev.conversationDelta : undefined;
+    const nested = Array.isArray(delta?.messages)
+      ? delta.messages
+      : Array.isArray(ev.messages)
+        ? ev.messages
+        : undefined;
+    if (nested) {
+      for (const msg of nested) {
+        if (isPlainRecord(msg) && typeof msg.role === 'string' && msg.role.toLowerCase() === 'user') {
+          const txt = msg.text ?? msg.content ?? msg.message;
+          if (typeof txt === 'string' && txt.trim()) return txt.trim();
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 export function deriveTraceTitle(trace: ExportedTraceRecord): string {
   const summary = trace.summary;
   if (summary) {
-    for (const key of ['signal', 'problem', 'finding', 'title']) {
+    const summaryValue = isPlainRecord(summary.value) ? summary.value : undefined;
+    if (summaryValue) {
+      for (const key of ['signal', 'title', 'problem', 'finding', 'conclusion']) {
+        if (typeof summaryValue[key] === 'string' && summaryValue[key]!.trim()) {
+          return sanitizeSingleLine(summaryValue[key], 120);
+        }
+      }
+    }
+    for (const key of ['signal', 'title', 'problem', 'finding', 'conclusion']) {
       if (typeof summary[key] === 'string' && summary[key]!.trim()) {
         return sanitizeSingleLine(summary[key], 120);
       }
@@ -541,15 +632,26 @@ export function deriveTraceTitle(trace: ExportedTraceRecord): string {
   }
   const origin = trace.origin;
   if (origin) {
-    if (typeof origin.text === 'string' && origin.text.trim()) {
-      return sanitizeSingleLine(origin.text, 120);
+    if (Array.isArray(origin.value)) {
+      const fromVal = extractTextFromSignalList(origin.value);
+      if (fromVal) return sanitizeSingleLine(fromVal, 120);
     }
     if (Array.isArray(origin.signals)) {
-      const first = origin.signals[0];
-      if (isPlainRecord(first) && typeof first.text === 'string' && first.text.trim()) {
-        return sanitizeSingleLine(first.text, 120);
+      const fromSig = extractTextFromSignalList(origin.signals);
+      if (fromSig) return sanitizeSingleLine(fromSig, 120);
+    }
+    for (const key of ['text', 'signal', 'title', 'prompt']) {
+      if (typeof origin[key] === 'string' && origin[key]!.trim()) {
+        return sanitizeSingleLine(origin[key], 120);
       }
     }
+  }
+  if (typeof trace.chatLabel === 'string' && trace.chatLabel.trim()) {
+    return sanitizeSingleLine(trace.chatLabel, 120);
+  }
+  const firstUser = extractFirstUserEventText(trace.events);
+  if (firstUser) {
+    return sanitizeSingleLine(firstUser, 120);
   }
   return `Trace ${trace.traceId}`;
 }
@@ -705,8 +807,9 @@ export function verifyAndImportTraceBundle(input: {
     const rec = normalizeImportedRecord(item, contributor);
     if (seenInBundle.has(rec.traceId)) continue;
     seenInBundle.add(rec.traceId);
-    // Always scrub imported records to defend against unredacted or tainted bundles.
-    normalized.push(redactTraceRecord(rec, { salt: input.salt, keepNames: false }));
+    // Always scrub imported records to defend against unredacted or tainted bundles,
+    // preserving safe sanitized chatLabel when it contains no private IDs or secrets.
+    normalized.push(redactTraceRecord(rec, { salt: input.salt, keepNames: false, keepSafeChatLabel: true }));
   }
 
   const hubRoot = resolve(input.hubDir);
@@ -743,5 +846,17 @@ export function verifyAndImportTraceBundle(input: {
     imported += 1;
   }
 
-  return { imported, skipped, total: b.traces.length };
+  let hubTotal = 0;
+  const recordsStat = tryLstat(recordsDir);
+  if (recordsStat && !recordsStat.isSymbolicLink() && recordsStat.isDirectory()) {
+    try {
+      hubTotal = readdirSync(recordsDir, { withFileTypes: true }).filter(
+        (e) => !e.isSymbolicLink() && e.isFile() && e.name.endsWith('.json') && !e.name.startsWith('.'),
+      ).length;
+    } catch {
+      hubTotal = 0;
+    }
+  }
+
+  return { imported, skipped, total: input.verifyOnly ? hubTotal + imported : hubTotal };
 }

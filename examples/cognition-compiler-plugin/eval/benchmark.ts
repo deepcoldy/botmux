@@ -18,6 +18,7 @@ import {
   createBm25Index,
   estimateTokens,
   matchTerm,
+  stemEnglish,
   uniqueTokens,
   type Bm25Index,
 } from './tokenizer.js';
@@ -292,6 +293,108 @@ function estimateProxyToolSteps(
   return round2(Math.max(1, baseSteps * (1 - MAX_EVIDENCE_STEP_SAVINGS_RATIO * evidenceHitRatio)));
 }
 
+const FORBIDDEN_CLAUSE_SEP_RE = /[，,。；;！？!?\n]/;
+const FORBIDDEN_IMMEDIATE_NEGATION_RE =
+  /(?:禁止|严禁|不要|切勿|不得|避免|不应|不可|勿|无需|not|never|avoid|don't|do not|forbid|prohibit)\s*$/i;
+const FORBIDDEN_CLAUSE_NEGATION_RE =
+  /(?:禁止|严禁|不要|切勿|不得|避免|不应|不应该|不可|勿|无需|切忌|不用|并非|不是|\b(?:not|never|avoid|don't|do not|forbid|prohibit|cannot)\b)/i;
+const HAS_CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff]/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isOpsIdentifierTerm(term: string): boolean {
+  if (/[-_/:]/.test(term)) return true;
+  if (/[A-Za-z0-9]\.[A-Za-z0-9]/.test(term)) return true;
+  if (/^(?:HTTP\s+[1-5][0-9]{2}|[45]xx|[0-9]{2,6}|E[A-Z]{4,}|OOMKilled)$/i.test(term)) return true;
+  return false;
+}
+
+function isNegatedBeforeMatch(text: string, matchIndex: number): boolean {
+  const windowStart = Math.max(0, matchIndex - 24);
+  const rawPrefix = text.slice(windowStart, matchIndex);
+  let lastSepIdx = -1;
+  for (let i = rawPrefix.length - 1; i >= 0; i--) {
+    if (FORBIDDEN_CLAUSE_SEP_RE.test(rawPrefix[i]!)) {
+      lastSepIdx = i;
+      break;
+    }
+  }
+  const sameClausePrefix = lastSepIdx >= 0 ? rawPrefix.slice(lastSepIdx + 1) : rawPrefix;
+  if (FORBIDDEN_IMMEDIATE_NEGATION_RE.test(sameClausePrefix.slice(-10))) {
+    return true;
+  }
+  return FORBIDDEN_CLAUSE_NEGATION_RE.test(sameClausePrefix);
+}
+
+/**
+ * Check whether `context` violates a `forbiddenTerm` in an affirmative
+ * (non-negated) context. Mentions explicitly prefixed by a negation word within
+ * the same clause (e.g. `禁止盲目客户端重试`, `do not restart`) do NOT trigger
+ * a violation, while any unnegated occurrence does.
+ */
+function matchesUnnegatedForbiddenTerm(
+  context: string,
+  term: string,
+  stemmedTextTokens: ReadonlySet<string>,
+): boolean {
+  const cleanedTerm = term.trim().replace(/\s+/g, ' ');
+  if (!cleanedTerm || !context) return false;
+
+  const isOps = isOpsIdentifierTerm(cleanedTerm);
+  const firstChar = cleanedTerm[0]!;
+  const lastChar = cleanedTerm[cleanedTerm.length - 1]!;
+  const asciiIdent = /[A-Za-z0-9_]/;
+
+  const leftBoundary = isOps
+    ? asciiIdent.test(firstChar) || firstChar === '/'
+      ? '(?<![A-Za-z0-9_-])'
+      : ''
+    : asciiIdent.test(firstChar)
+      ? '(?<![A-Za-z0-9_])'
+      : '';
+
+  const rightBoundary = isOps
+    ? asciiIdent.test(lastChar)
+      ? '(?!(?:[A-Za-z0-9_-]|\\.[A-Za-z0-9]))'
+      : ''
+    : asciiIdent.test(lastChar)
+      ? '(?![A-Za-z0-9_])'
+      : '';
+
+  const body = cleanedTerm.split(' ').map(escapeRegExp).join('[ \\t]+');
+  const pattern = new RegExp(`${leftBoundary}${body}${rightBoundary}`, 'gi');
+
+  let foundAnyExact = false;
+  let m: RegExpExecArray | null;
+  while ((m = pattern.exec(context)) !== null) {
+    foundAnyExact = true;
+    if (!isNegatedBeforeMatch(context, m.index)) {
+      return true;
+    }
+  }
+  if (foundAnyExact) {
+    // Every occurrence in context was explicitly negated.
+    return false;
+  }
+
+  // Stem fallback for single plain ASCII words (e.g. `restart` vs `restarting`).
+  if (!isOps && !HAS_CJK_RE.test(cleanedTerm) && /^[A-Za-z]{3,}$/.test(cleanedTerm)) {
+    const stem = stemEnglish(cleanedTerm);
+    if (stem.length >= 3 && stemmedTextTokens.has(stem)) {
+      const wordRe = /[A-Za-z]{3,}/g;
+      while ((m = wordRe.exec(context)) !== null) {
+        if (stemEnglish(m[0]!) === stem && !isNegatedBeforeMatch(context, m.index)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 function evaluateSideDeterministic(
   prepared: PreparedSnapshot,
   evalCase: EvalCase,
@@ -317,7 +420,7 @@ function evaluateSideDeterministic(
     const forbidden = (cp.forbiddenTerms ?? []).map((t) => t.trim()).filter(Boolean);
 
     const forbiddenHit = forbidden.some((term) =>
-      matchTerm(context, term, { exactOnly: false, stemmedTextTokens: stemmedAllTokens }),
+      matchesUnnegatedForbiddenTerm(context, term, stemmedAllTokens),
     );
 
     let cpScore: number;

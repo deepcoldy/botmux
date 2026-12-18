@@ -35,20 +35,112 @@ function traceStatusBadge(status) {
   return badge(status || 'unknown', 'neutral');
 }
 
+function unwrapSummaryValue(summary) {
+  if (!summary || typeof summary !== 'object') return null;
+  if (summary.value && typeof summary.value === 'object' && !Array.isArray(summary.value)) {
+    return summary.value;
+  }
+  return summary;
+}
+
+function extractOriginMessages(origin) {
+  if (!origin || typeof origin !== 'object') return [];
+  const rawList = Array.isArray(origin.value)
+    ? origin.value
+    : Array.isArray(origin.signals)
+      ? origin.signals
+      : null;
+  const out = [];
+  if (rawList) {
+    for (const entry of rawList) {
+      if (typeof entry === 'string' && entry.trim()) {
+        out.push({ kind: '', text: entry.trim() });
+      } else if (entry && typeof entry === 'object') {
+        const txt = entry.text || entry.content || entry.message || entry.signal || '';
+        if (typeof txt === 'string' && txt.trim()) {
+          out.push({ kind: typeof entry.kind === 'string' ? entry.kind : '', text: txt.trim() });
+        }
+      }
+    }
+  } else {
+    const single = origin.text || origin.signal || origin.title || origin.initialPrompt || origin.prompt;
+    if (typeof single === 'string' && single.trim()) {
+      out.push({ kind: typeof origin.kind === 'string' ? origin.kind : '', text: single.trim() });
+    }
+  }
+  const triggerIdx = out.findIndex((m) => m.kind === 'trigger');
+  if (triggerIdx > 0) {
+    const [trigger] = out.splice(triggerIdx, 1);
+    out.unshift(trigger);
+  }
+  return out;
+}
+
+function collectTextList(val) {
+  if (typeof val === 'string' && val.trim()) {
+    return val
+      .split('\n')
+      .map((s) => s.replace(/^[-*•]\s*/, '').trim())
+      .filter(Boolean);
+  }
+  if (Array.isArray(val)) {
+    const out = [];
+    for (const item of val) {
+      if (typeof item === 'string' && item.trim()) {
+        out.push(item.trim());
+      } else if (item && typeof item === 'object') {
+        const t = item.text || item.summary || item.message || item.description;
+        if (typeof t === 'string' && t.trim()) out.push(t.trim());
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+function extractFirstUserEventText(events) {
+  if (!Array.isArray(events)) return '';
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
+    const role = String(ev.role || '').toLowerCase();
+    const type = String(ev.type || ev.kind || '').toLowerCase();
+    if (role === 'user' || type === 'user_message' || type === 'input') {
+      const txt = ev.text || ev.content || ev.prompt || ev.message;
+      if (typeof txt === 'string' && txt.trim()) return txt.trim();
+    }
+    const nested = Array.isArray(ev.conversationDelta?.messages)
+      ? ev.conversationDelta.messages
+      : Array.isArray(ev.messages)
+        ? ev.messages
+        : null;
+    if (nested) {
+      for (const msg of nested) {
+        if (msg && typeof msg === 'object' && String(msg.role || '').toLowerCase() === 'user') {
+          const txt = msg.text || msg.content || msg.message;
+          if (typeof txt === 'string' && txt.trim()) return txt.trim();
+        }
+      }
+    }
+  }
+  return '';
+}
+
 function extractTraceSignal(item) {
   if (!item) return '（无摘要）';
   if (typeof item.title === 'string' && item.title.trim()) return item.title.trim();
   if (typeof item.signal === 'string' && item.signal.trim()) return item.signal.trim();
   if (typeof item.summary === 'string' && item.summary.trim()) return item.summary.trim();
-  if (item.summary && typeof item.summary === 'object') {
-    const s = item.summary.title || item.summary.headline || item.summary.conclusion || item.summary.signal || item.summary.summary;
-    if (s) return String(s);
+  const sVal = unwrapSummaryValue(item.summary);
+  if (sVal) {
+    const s = sVal.signal || sVal.title || sVal.headline || sVal.problem || sVal.finding || sVal.conclusion || sVal.summary;
+    if (typeof s === 'string' && s.trim()) return s.trim();
   }
-  if (item.origin && typeof item.origin === 'object') {
-    const o = item.origin.title || item.origin.signal || item.origin.initialPrompt || item.origin.prompt;
-    if (o) return String(o);
-  }
-  return item.chatLabel || item.traceId || item.sessionId || '（无摘要）';
+  const originMsgs = extractOriginMessages(item.origin);
+  if (originMsgs.length > 0) return originMsgs[0].text;
+  if (typeof item.chatLabel === 'string' && item.chatLabel.trim()) return item.chatLabel.trim();
+  const firstUser = extractFirstUserEventText(item.events);
+  if (firstUser) return firstUser;
+  return item.traceId || item.sessionId || '（无摘要）';
 }
 
 export function createTracesView(ctx) {
@@ -180,24 +272,77 @@ export function createTracesView(ctx) {
         )
       );
 
-      // Signal & Summary
+      // Signal & Summary (structured readable rendering + collapsible raw JSON)
+      const sVal = unwrapSummaryValue(trace?.summary);
+      const signalText =
+        (sVal && typeof sVal.signal === 'string' && sVal.signal.trim()) ||
+        (sVal && typeof sVal.problem === 'string' && sVal.problem.trim()) ||
+        extractTraceSignal(trace);
+      const notesList = [
+        ...collectTextList(sVal?.notes),
+        ...collectTextList(sVal?.evidence),
+        ...collectTextList(sVal?.finding),
+      ];
+      const conclusionList = [
+        ...collectTextList(sVal?.conclusion),
+        ...collectTextList(sVal?.resolution),
+        ...collectTextList(sVal?.rootCause ?? sVal?.root_cause),
+      ];
+
+      const summaryBodyChildren = [
+        el(
+          'div',
+          { className: 'trace-section' },
+          el('span', { className: 'trace-section-label', text: '告警 / 信号' }),
+          el('div', { className: 'trace-text', text: signalText })
+        ),
+      ];
+      if (notesList.length > 0) {
+        summaryBodyChildren.push(
+          el(
+            'div',
+            { className: 'trace-section' },
+            el('span', { className: 'trace-section-label', text: '关键证据' }),
+            el(
+              'ul',
+              { className: 'trace-notes-list' },
+              notesList.map((n) => el('li', { text: n }))
+            )
+          )
+        );
+      }
+      if (conclusionList.length > 0) {
+        summaryBodyChildren.push(
+          el(
+            'div',
+            { className: 'trace-section' },
+            el('span', { className: 'trace-section-label', text: '结论' }),
+            el('div', { className: 'trace-text', text: conclusionList.join('\n') })
+          )
+        );
+      }
+      if (trace?.summary && typeof trace.summary === 'object') {
+        summaryBodyChildren.push(
+          el(
+            'details',
+            { className: 'event-item' },
+            el('summary', { className: 'event-summary', text: '查看原始 JSON' }),
+            el('pre', { className: 'event-pre mono', text: JSON.stringify(trace.summary, null, 2) })
+          )
+        );
+      }
+
       bodyHost.appendChild(
         el(
           'div',
           { className: 'card' },
           el('div', { className: 'card-header' }, el('h3', { className: 'card-title', text: 'Signal 与摘要' })),
-          el(
-            'div',
-            { className: 'card-body col' },
-            el('div', { text: extractTraceSignal(trace) }),
-            trace?.summary && typeof trace.summary === 'object'
-              ? el('pre', { className: 'event-pre mono', text: JSON.stringify(trace.summary, null, 2) })
-              : null
-          )
+          el('div', { className: 'card-body col' }, summaryBodyChildren)
         )
       );
 
       // Metrics grid
+      const isActiveTrace = String(trace?.status || '').toLowerCase() === 'active';
       bodyHost.appendChild(
         el(
           'div',
@@ -205,7 +350,7 @@ export function createTracesView(ctx) {
           kvItem('轮次 Turn', fmtNum(trace?.turnCount)),
           kvItem('工具调用', fmtNum(metrics.toolCallCount)),
           kvItem('错误数', fmtNum(metrics.errorCount)),
-          kvItem('耗时', fmtDuration(metrics.durationMs)),
+          kvItem('耗时', fmtDuration(metrics.durationMs), isActiveTrace ? '会话仍活跃' : ''),
           kvItem('Input Tokens', fmtNum(metrics.inputTokens)),
           kvItem('Output Tokens', fmtNum(metrics.outputTokens)),
           kvItem('创建时间', fmtDate(trace?.createdAt)),
@@ -215,6 +360,7 @@ export function createTracesView(ctx) {
 
       // Origin
       if (trace?.origin && typeof trace.origin === 'object' && Object.keys(trace.origin).length > 0) {
+        const originMsgs = extractOriginMessages(trace.origin);
         bodyHost.appendChild(
           el(
             'div',
@@ -222,8 +368,23 @@ export function createTracesView(ctx) {
             el('div', { className: 'card-header' }, el('h3', { className: 'card-title', text: 'Origin 来源上下文' })),
             el(
               'div',
-              { className: 'card-body' },
-              el('pre', { className: 'event-pre mono', text: JSON.stringify(trace.origin, null, 2) })
+              { className: 'card-body col' },
+              originMsgs.length > 0
+                ? originMsgs.map((m) =>
+                    el(
+                      'div',
+                      { className: 'trace-origin-msg' },
+                      m.kind ? el('div', { className: 'row' }, badge(m.kind, m.kind === 'trigger' ? 'accent' : 'neutral')) : null,
+                      el('div', { className: 'trace-text', text: m.text })
+                    )
+                  )
+                : el('div', { className: 'form-hint', text: '无可读触发消息文本' }),
+              el(
+                'details',
+                { className: 'event-item' },
+                el('summary', { className: 'event-summary', text: '查看原始 JSON' }),
+                el('pre', { className: 'event-pre mono', text: JSON.stringify(trace.origin, null, 2) })
+              )
             )
           )
         );
@@ -932,11 +1093,12 @@ function miniMetric(label, value) {
   );
 }
 
-function kvItem(label, value) {
+function kvItem(label, value, subNote = '') {
   return el(
     'div',
     { className: 'kv-item' },
     el('span', { className: 'kv-key', text: label }),
-    el('span', { className: 'kv-val num', text: value })
+    el('span', { className: 'kv-val num', text: value }),
+    subNote ? el('span', { className: 'kv-sub', text: subNote }) : null
   );
 }

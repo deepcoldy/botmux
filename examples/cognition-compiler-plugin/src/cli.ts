@@ -134,8 +134,9 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
         : scanIncrementalTraces({
             traceDirs: config.traceDirs,
             traceHubDir: config.traceHubDir,
-            cursor: storage.loadTraceCursor(),
+            cursor: storage.loadTraceCursor(wiki.id),
             salt: storage.redactionSalt,
+            allowedModes: wiki.traceModes,
           });
       const allTraces = loadAllTraces({
         traceDirs: config.traceDirs,
@@ -143,7 +144,7 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
         salt: storage.redactionSalt,
         redact: true,
       });
-      const { snapshots } = scanBusinessReposReadOnly(config.businessRepos, allTraces);
+      const { snapshots, skillContents } = scanBusinessReposReadOnly(config.businessRepos, allTraces);
       const summary = await runSingleWriterCompile({
         wiki,
         storage,
@@ -153,6 +154,7 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
         newTraces: scanned.newTraces,
         nextTraceCursor: scanned.nextCursor,
         businessRepoSummaries: snapshots,
+        businessSkillContents: skillContents,
         dryRun: flags.dryRun,
       });
       return JSON.stringify(summary, null, 2);

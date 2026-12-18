@@ -577,6 +577,13 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
       return;
     }
 
+    if (pathname === '/favicon.ico' && (method === 'GET' || method === 'HEAD')) {
+      setSecurityHeaders(res, false);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+
     if (pathname === '/observations' && method === 'POST') {
       requireBearer(req, 'observationsToken');
       const body = await readJsonBody(req, BODY_CAP_OBSERVATIONS);
@@ -922,8 +929,9 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           const scanned = scanIncrementalTraces({
             traceDirs: config.traceDirs,
             traceHubDir: config.traceHubDir,
-            cursor: storage.loadTraceCursor(),
+            cursor: storage.loadTraceCursor(targetWiki.id),
             salt: storage.redactionSalt,
+            allowedModes: targetWiki.traceModes,
           });
           newTraces = scanned.newTraces;
           nextTraceCursor = scanned.nextCursor;
@@ -934,7 +942,11 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           salt: storage.redactionSalt,
           redact: true,
         });
-        const { snapshots: businessRepoSummaries } = scanBusinessReposReadOnly(config.businessRepos, allTraces, nowFn());
+        const { snapshots: businessRepoSummaries, skillContents: businessSkillContents } = scanBusinessReposReadOnly(
+          config.businessRepos,
+          allTraces,
+          nowFn(),
+        );
         const summary = await runSingleWriterCompile({
           wiki: targetWiki,
           storage,
@@ -945,6 +957,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           newTraces,
           nextTraceCursor,
           businessRepoSummaries,
+          businessSkillContents,
           dryRun,
           now: nowFn(),
         });
@@ -1361,21 +1374,22 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
   const runScheduledCompile = async () => {
     if (config.wikis.length === 0) return;
     try {
-      const scanned = scanIncrementalTraces({
-        traceDirs: config.traceDirs,
-        traceHubDir: config.traceHubDir,
-        cursor: storage.loadTraceCursor(),
-        salt: storage.redactionSalt,
-      });
       const allTraces = loadAllTraces({
         traceDirs: config.traceDirs,
         traceHubDir: config.traceHubDir,
         salt: storage.redactionSalt,
         redact: true,
       });
-      const { snapshots } = scanBusinessReposReadOnly(config.businessRepos, allTraces, nowFn());
+      const { snapshots, skillContents } = scanBusinessReposReadOnly(config.businessRepos, allTraces, nowFn());
       for (const wiki of config.wikis) {
         try {
+          const scanned = scanIncrementalTraces({
+            traceDirs: config.traceDirs,
+            traceHubDir: config.traceHubDir,
+            cursor: storage.loadTraceCursor(wiki.id),
+            salt: storage.redactionSalt,
+            allowedModes: wiki.traceModes,
+          });
           await runSingleWriterCompile({
             wiki,
             storage,
@@ -1386,6 +1400,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
             newTraces: scanned.newTraces,
             nextTraceCursor: scanned.nextCursor,
             businessRepoSummaries: snapshots,
+            businessSkillContents: skillContents,
             now: nowFn(),
           });
         } catch {

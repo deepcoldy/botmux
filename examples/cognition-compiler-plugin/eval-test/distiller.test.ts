@@ -256,4 +256,42 @@ describe('distiller', () => {
     expect(c1.sourceTraceId).not.toContain(fakeUser);
     expect(c1.caseId).not.toBe(c2.caseId);
   });
+
+  it('avoids extracting neutral inputSignal topic words as forbiddenTerms and preserves explicit anti-pattern phrases', () => {
+    const checkoutRetryTrace = {
+      traceId: 'trace-checkout-retry-001',
+      mode: 'oncall' as const,
+      status: 'closed',
+      createdAt: '2026-12-19T01:00:00.000Z',
+      updatedAt: '2026-12-19T01:08:00.000Z',
+      closedAt: '2026-12-19T01:08:00.000Z',
+      turnCount: 4,
+      loadedSkills: ['checkout-triage'],
+      origin: {
+        value: [{ kind: 'trigger', text: 'checkout-api 超时后客户端重试导致重复扣款' }],
+      },
+      summary: {
+        value: {
+          signal: 'checkout-api 超时后客户端重试导致重复扣款',
+          notes: '禁止盲目客户端重试，必须先检查 idempotency_key 和 write_result=committed 状态',
+          conclusion: '根因为上游超时后缺少幂等校验，禁止盲目客户端重试，应核验 idempotency_key。',
+        },
+      },
+      events: [],
+      metrics: { toolCallCount: 3, errorCount: 0 },
+    };
+
+    const evalCase = distillCase(checkoutRetryTrace);
+    const allForbidden = evalCase.expectedCheckpoints.flatMap((cp) => cp.forbiddenTerms ?? []);
+    const allRequired = evalCase.expectedCheckpoints.flatMap((cp) => cp.requiredTerms ?? []);
+
+    // Neutral topic term `客户端重试` must NOT be marked forbidden; full anti-pattern `盲目客户端重试` may be used.
+    expect(allForbidden).not.toContain('客户端重试');
+    expect(allForbidden).toContain('盲目客户端重试');
+    // Required and forbidden terms must never overlap.
+    const reqLower = new Set(allRequired.map((t) => t.toLowerCase()));
+    for (const f of allForbidden) {
+      expect(reqLower.has(f.toLowerCase())).toBe(false);
+    }
+  });
 });

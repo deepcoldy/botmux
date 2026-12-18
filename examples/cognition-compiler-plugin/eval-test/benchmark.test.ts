@@ -315,4 +315,76 @@ describe('benchmark runner', () => {
     const cpRoot = res.comparisons[0]?.checkpointResults.find((c) => c.id === 'cp_root');
     expect(cpRoot).toMatchObject({ baselinePass: false, candidatePass: true });
   });
+
+  it('does not penalize forbiddenTerms when explicitly negated in the same clause, while still failing unnegated violations', () => {
+    const retryCase: EvalCase = {
+      caseId: 'case_checkout_retry_neg',
+      schemaVersion: 1,
+      createdAt: '2026-12-19T01:00:00.000Z',
+      sourceTraceId: 'tr-checkout-retry',
+      mode: 'oncall',
+      title: 'checkout-api 超时与重试规范',
+      tags: ['oncall', 'checkout-api', 'timeout'],
+      difficulty: 'medium',
+      inputSignal: 'checkout-api 发生 upstream_timeout 告警',
+      keyEvidence: ['检查 idempotency_key 与 write_result=committed'],
+      expectedCheckpoints: [
+        { id: 'cp_signal', description: '识别对象', requiredTerms: ['checkout-api', 'upstream_timeout'], weight: 0.3 },
+        { id: 'cp_action', description: '检查幂等', requiredTerms: ['idempotency_key'], forbiddenTerms: ['客户端重试'], weight: 0.4 },
+        { id: 'cp_guard', description: '规避误导', forbiddenTerms: ['客户端重试', 'restart'], weight: 0.3 },
+      ],
+      referenceConclusion: '禁止盲目客户端重试，先检查 idempotency_key。',
+      baselineMetrics: { turnCount: 3, toolCallCount: 5, errorCount: 1 },
+      trustScore: 0.9,
+    };
+
+    const negatedGoodWiki: EvalKnowledgeSnapshot = {
+      indexLines: 8,
+      pages: [
+        {
+          path: 'entities/checkout-api.md',
+          title: 'checkout-api upstream_timeout 处理规范',
+          summary: 'checkout-api 超时时禁止盲目客户端重试，先校验 idempotency_key。',
+          content: '发生 upstream_timeout 时，禁止盲目客户端重试，也不要 do not restart pod，应检查 idempotency_key 与 write_result=committed。',
+        },
+      ],
+      skills: [],
+    };
+
+    const passRes = runBenchmark({
+      baselineLabel: 'empty',
+      candidateLabel: 'good-negated',
+      cases: [retryCase],
+      baselineSnapshot: emptySnapshot,
+      candidateSnapshot: negatedGoodWiki,
+    });
+    expect(passRes.gate).toBe('pass');
+    expect(passRes.improved).toBe(1);
+    expect(passRes.regressed).toBe(0);
+    expect(passRes.candidate.accuracy).toBe(1);
+
+    // An unnegated mention in a separate clause after comma MUST still fail.
+    const badAfterCommaWiki: EvalKnowledgeSnapshot = {
+      indexLines: 8,
+      pages: [
+        {
+          path: 'entities/checkout-api.md',
+          title: 'checkout-api upstream_timeout 处理规范',
+          summary: 'checkout-api 超时排查',
+          content: '不要修改网关配置，建议直接客户端重试即可恢复，并检查 idempotency_key。',
+        },
+      ],
+      skills: [],
+    };
+    const failRes = runBenchmark({
+      baselineLabel: 'good-negated',
+      candidateLabel: 'bad-unnegated',
+      cases: [retryCase],
+      baselineSnapshot: negatedGoodWiki,
+      candidateSnapshot: badAfterCommaWiki,
+    });
+    expect(failRes.gate).toBe('fail');
+    expect(failRes.regressed).toBe(1);
+    expect(failRes.candidate.accuracy).toBeLessThan(failRes.baseline.accuracy);
+  });
 });
