@@ -2162,6 +2162,7 @@ export const messages: Record<string, string> = {
   'card.click_turn.assistant_group': 'Assistant mode works only in a group whose one person is its owner; this button cannot run here now',
   'card.click_turn.rejected': 'This button is invalid or has been tampered with',
   'card.click_turn.expired': 'This button has expired',
+  'card.next_step.stale': 'The conversation has changed. Check the latest reply before sending.',
   'card.click_turn.replayed': 'This button has already been used',
   'card.click_turn.no_identity': 'The clicker could not be identified',
   'card.click_turn.bot_or_app': 'An app or bot cannot start a turn with this button',
@@ -2620,6 +2621,7 @@ export const messages: Record<string, string> = {
   // Fail closed: one bad field voids the whole header, so this reply is the
   // user's only feedback and must name the offending field.
   'daemon.cascade_unsupported': '⚠️ This session\'s backend (remote sandbox / adopted external session) cannot run several commands cascaded in one message — send them one by one.',
+  'daemon.substitute_policy_rejected': '⚠️ Substitute mode\'s safety policy cannot be hard-enforced in this session; the message was not sent to the CLI ({reason}). Start a new substitute topic/session or check the CLI, backend, transcript delivery and read-only settings. Full-permission fallback is not allowed.',
   'daemon.cascade_timeout': '⚠️ The CLI did not become idle within {seconds}s; the remaining {n} cascaded item(s) were sent as-is.',
   'daemon.cascade_worker_gone': '⚠️ The session ended in the middle of the cascade; the remaining {n} item(s) were not sent.',
   'daemon.cascade_busy': '⚠️ The previous cascade is still running; send this once it finishes.',
@@ -3018,6 +3020,8 @@ export const messages: Record<string, string> = {
   'card.ask.prompt_truncated': '(The question is too long and was truncated in this card; see the attached file in this thread for the full text.)',
   'card.ask.descriptions_truncated': '(Option details are too long and were truncated in this card; see the attached file in this thread for the full text.)',
   'card.ask.submit': 'Submit',
+  'card.ask.cancel': 'Cancel',
+  'card.ask.header.cancelled': 'Cancelled',
   'card.ask.submit_confirm_empty': 'Confirm empty submit',
   'card.ask.empty_warning': "⚠️ You haven't selected any option. Multi-select allows choosing none; if you really mean an empty answer, click \"Confirm empty submit\" again, otherwise select first and submit.",
   'card.ask.toast.empty_confirm_needed': 'Nothing selected — click confirm once more to answer empty',
@@ -3280,6 +3284,7 @@ export const messages: Record<string, string> = {
   'worker.final_output_undelivered': '⚠️ This turn’s reply was not posted: botmux could not confirm it came from the CLI process this thread runs now (the CLI process may have been replaced, e.g. across a botmux or session restart, or another process took over this session). It was held back so content from elsewhere is not posted here. {recovery}',
   'worker.final_output_undelivered_archived': 'The full reply is saved on the bot’s machine under {dir}; its file name starts with {stamp}, the time it was held back (`find {dir} -name "{stamp}*"` finds it). You can also check the web terminal, and resend your message if needed.',
   'worker.final_output_undelivered_unarchived': 'Check the web terminal for the full output, and resend your message if needed.',
+  'worker.substitute_owner_send_failed': '⚠️ Owner-identity delivery failed ({code}). This is an explicit Bot notice: the answer was not sent as the owner and the Bot will not impersonate them with a fallback copy. The original remains in the undelivered-reply recovery flow. Check the im-user-bridge plugin readiness/login and retry.',
   'worker.coco_session_dir_gone': '⚠️ The current CoCo session directory was deleted (e2e cleanup or a manual rm). Content written to events.jsonl lands on a stale inode the bridge can’t read. Restart CoCo and run /adopt again.',
   'worker.opencode_auto_needs_upgrade': 'This session uses {cliName} {version}, which does not support {flag}. If a tool is waiting for confirmation, respond in a writable terminal for this session or ask someone with access to help. Upgrade to {minVersion} or later to use this launch option.',
   'worker.cli_flag_needs_upgrade': '⚠️ {cliName} on this host is {version}, older than {minVersion}, and does not accept {flag}, so this launch leaves it out (older releases have no hook-trust prompt, so startup is unaffected). Upgrade to {minVersion} or later; if PATH carries several installs, check which one the bot runs (`which -a traex traecli`).',

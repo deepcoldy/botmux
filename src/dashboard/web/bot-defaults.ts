@@ -235,6 +235,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
       'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
       'botDefaults.substituteTopicSessions', 'botDefaults.substituteIntentPlugin',
+      'botDefaults.substituteReplyAsOwner', 'botDefaults.substituteReadOnlyTools', 'botDefaults.substituteOwnerSendSignature',
     ],
   },
   {
@@ -619,6 +620,9 @@ export type BotSubstituteMode = {
   excludedChats?: string[];
   replyMode?: 'thread' | 'quote';
   disableControlCard?: boolean;
+  replyAsOwner?: boolean;
+  readOnlyTools?: boolean;
+  ownerSendSignature?: string;
   /** 话题群支持（缺省 true；显式 false 关）。 */
   topicGroups?: boolean;
   /** 话题里已有本 bot 活跃会话时是否仍触发替身（缺省 true）。 */
