@@ -310,6 +310,52 @@ describe('durable schedule lifecycle settlement', () => {
     }
   });
 
+  it('finalizes a committed-first/lost-response pair exactly once on the next tick', async () => {
+    const schedule = '30 1 * * *';
+    const firstAt = '2027-11-07T05:30:00.000Z';
+    const secondAt = '2027-11-07T06:30:00.000Z';
+    const value = task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: secondAt,
+      nextRunTimeZone: 'America/New_York' });
+    const firstKey = durableScheduleFireKey(APP, value.id,
+      scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: firstAt }));
+    const secondKey = durableScheduleFireKey(APP, value.id,
+      scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: secondAt }));
+    const write = store.writeAuxiliaryState.bind(store);
+    let loseFirstResponse = true;
+    const spy = vi.spyOn(store, 'writeAuxiliaryState').mockImplementation(async input => {
+      const result = await write(input);
+      if (loseFirstResponse && input.lease.sessionKey === firstKey) {
+        loseFirstResponse = false;
+        throw new Error('first fence response lost after commit');
+      }
+      return result;
+    });
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/New_York');
+    installBoth(value);
+    vi.setSystemTime(Date.parse(secondAt) + 1000);
+    try {
+      await tick('b');
+      expect(executions).toEqual([]);
+      expect(await store.readAuxiliaryState(firstKey)).toBeDefined();
+      expect(parseDurableScheduleFireRecord((await store.readAuxiliaryState(secondKey))!.value).foldPairPending)
+        .toBe(true);
+      expect(local('b')?.nextRunAt).toBe(secondAt);
+
+      vi.setSystemTime(Date.parse(secondAt) + 2000);
+      await tick('b');
+      expect(executions).toEqual(['b']);
+      const first = parseDurableScheduleFireRecord((await store.readAuxiliaryState(firstKey))!.value);
+      const second = parseDurableScheduleFireRecord((await store.readAuxiliaryState(secondKey))!.value);
+      expect(second.foldPairPending).toBeUndefined();
+      expect(second.runId).toBe(first.runId);
+      expect(local('b')?.nextRunAt).toBe('2027-11-08T06:30:00.000Z');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('executes a different wall time after a real first-fold insertion instead of treating it as a duplicate', async () => {
     const schedule = '30 0,22,23 * * *';
     const firstAt = '2027-04-04T02:30:00.000Z'; // New York 22:30

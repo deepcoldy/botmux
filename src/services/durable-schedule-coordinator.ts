@@ -574,6 +574,45 @@ export function createDurableScheduleCoordinator(input: {
       const lifecycle = lifecycleFor(claimInput.task, claimInput.deadlineDue);
       let foldPair: { firstKey: string; firstOccurrenceKey: string } | undefined;
       let recoverPendingFoldPair = false;
+      const finalizePendingFoldPair = async (
+        peer: DurableScheduleFireRecord,
+      ): Promise<DurableScheduleClaimResult> => {
+        const acquiredSecond = await input.store.acquireSessionLease({
+          sessionKey: key, ownerId, leaseDurationMs,
+        });
+        if (acquiredSecond.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+        try {
+          const currentRaw = await input.store.readAuxiliaryState(key);
+          if (!currentRaw) return { kind: 'fold_claimed' };
+          const current = parseDurableScheduleFireRecord(currentRaw.value, {
+            larkAppId, taskId, occurrenceKey,
+          });
+          // Only the exact unfinished pair may finalize. Any other record is an
+          // observation, never permission to execute this wall time again.
+          if (current.foldPairPending !== true || current.runId !== peer.runId
+            || current.cronWallTime !== peer.cronWallTime) {
+            return { kind: 'already_claimed', record: current };
+          }
+          const finalized = parseDurableScheduleFireRecord({ ...current, foldPairPending: undefined });
+          const written = await input.store.writeAuxiliaryState({
+            lease: acquiredSecond.lease, expectedRevision: currentRaw.revision,
+            value: finalized as unknown as DurableJson,
+          });
+          if (written.kind === 'written') {
+            maybeTriggerBackgroundPrune();
+            return { kind: 'claimed', record: finalized };
+          }
+          if (written.kind === 'conflict' && written.current) {
+            const winner = parseDurableScheduleFireRecord(written.current.value, {
+              larkAppId, taskId, occurrenceKey,
+            });
+            return { kind: 'already_claimed', record: winner };
+          }
+          return { kind: 'unavailable', reason: written.kind };
+        } finally {
+          await input.store.releaseSessionLease(acquiredSecond.lease).catch(() => undefined);
+        }
+      };
 
       try {
         // A replica may have been offline during the first pass. Observe its
@@ -593,7 +632,7 @@ export function createDurableScheduleCoordinator(input: {
             const repeated = peer.cronWallTime !== undefined
               ? peer.cronWallTime === claimInput.cronWallTime
               : peer.plannedNextRunAt !== claimInput.nextRunAt;
-            if (repeated) return { kind: 'fold_claimed' };
+            if (repeated) return finalizePendingFoldPair(peer);
             // A different wall time is a valid occurrence, not a fold replay.
             // If an earlier paired write stopped halfway, its current-key marker
             // is recoverable below; no first-fold alias was committed for it.
@@ -645,7 +684,7 @@ export function createDurableScheduleCoordinator(input: {
               const repeated = peer.cronWallTime !== undefined
                 ? peer.cronWallTime === claimInput.cronWallTime
                 : peer.plannedNextRunAt !== claimInput.nextRunAt;
-              if (repeated) return { kind: 'fold_claimed' };
+              if (repeated) return finalizePendingFoldPair(peer);
               recoverPendingFoldPair = true;
             } else {
               const secondAcquired = await input.store.acquireSessionLease({
@@ -712,8 +751,27 @@ export function createDurableScheduleCoordinator(input: {
                   }
                   return { kind: 'unavailable', reason: firstWritten.kind };
                 }
+                // First fence is durable, but pending still proves execution was
+                // not authorized. Clear it under the second lease before returning.
+                // If this write faults, the next tick can finalize the exact pair.
+                const finalizedSecond = parseDurableScheduleFireRecord({
+                  ...secondRecord, foldPairPending: undefined,
+                });
+                const finalizedWrite = await input.store.writeAuxiliaryState({
+                  lease: secondAcquired.lease, expectedRevision: secondWritten.record.revision,
+                  value: finalizedSecond as unknown as DurableJson,
+                });
+                if (finalizedWrite.kind !== 'written') {
+                  if (finalizedWrite.kind === 'conflict' && finalizedWrite.current) {
+                    const current = parseDurableScheduleFireRecord(finalizedWrite.current.value, {
+                      larkAppId, taskId, occurrenceKey,
+                    });
+                    return { kind: 'already_claimed', record: current };
+                  }
+                  return { kind: 'unavailable', reason: finalizedWrite.kind };
+                }
                 maybeTriggerBackgroundPrune();
-                return { kind: 'claimed', record: secondRecord };
+                return { kind: 'claimed', record: finalizedSecond };
               } finally {
                 await input.store.releaseSessionLease(secondAcquired.lease).catch(() => undefined);
               }
