@@ -118,10 +118,14 @@ export function readDarwinCodexChildThread(
   };
   const pid = onlyChild();
   if (!pid) return;
-  const child = darwinReadExecutableImage(pid);
+  const child = darwinReadExecutableImage(pid, { allowUnlinked: true });
   if (!child) return;
-  const argv = darwinReadProcessArgsAndEnv(pid)?.argv;
-  if (!argv?.length) return;
+  const command = darwinReadProcessArgsAndEnv(pid);
+  if (!command?.argv.length) return;
+  const { argv, execPath } = command;
+  // Desktop updates can move and unlink a live Codex. Its original exec
+  // path must still agree with argv and name the same native executable.
+  if (child.unlinked && (!isAbsolute(execPath) || execPath !== argv[0] || basename(execPath) !== 'codex')) return;
   let thread: string | undefined;
   if (basename(child.path) === 'codex' && accepts(child, argv)) {
     thread = readLiveThread(pid);
@@ -133,7 +137,7 @@ export function readDarwinCodexChildThread(
 
   // Reading the open rollout headers can race an exec, exit or PID reuse.
   const sameImage = (before: DarwinExecutableImage) => {
-    const after = darwinReadExecutableImage(before.pid);
+    const after = darwinReadExecutableImage(before.pid, { allowUnlinked: before.unlinked });
     return after && after.procStart === before.procStart && after.dev === before.dev && after.ino === before.ino;
   };
   return thread && onlyChild() === pid && sameImage(child) && sameImage(runner) ? thread : undefined;

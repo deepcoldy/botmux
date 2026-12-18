@@ -310,7 +310,7 @@ describe('warm superseded final recovery after completed activity was already AC
 });
 
 describe('macOS Codex App upgrade during a running turn', () => {
-  function upgraded(npm = false) {
+  function upgraded(npm = false, unlinked = false) {
     vi.useFakeTimers();
     const h = harness('native-recovery', true);
     h.env.process.platform = 'darwin';
@@ -320,7 +320,7 @@ describe('macOS Codex App upgrade during a running turn', () => {
     h.env.readDarwinCodexAppThread = attestation.readDarwinCodexAppThread;
     h.env.readCodexLiveSessionId = vi.fn((pid: number) => pid === 222 ? 'native-conversation' : undefined);
     const runner = { pid: 111, dev: '1', ino: '2', procStart: '111.001000', path: '/bin/botmux.prev' };
-    const engine = { pid: 222, dev: '1', ino: '3', procStart: '222.001000', path: '/app/codex' };
+    const engine = { pid: 222, dev: '1', ino: '3', procStart: '222.001000', path: unlinked ? '/update/old/codex' : '/app/codex' };
     const args = ['/bin/botmux', '__codex-app-runner', '--session-id', h.ref.sessionId];
     const engineArgs = ['/app/codex', 'app-server', '--listen', 'stdio://'];
     const parents = [{ pid: 111, ppid: 10 }, { pid: 222, ppid: 111 }];
@@ -332,15 +332,29 @@ describe('macOS Codex App upgrade during a running turn', () => {
       parents.push({ pid: 333, ppid: 111 });
     }
     vi.spyOn(darwin, 'darwinListLiveProcessParents').mockImplementation(() => parents);
-    vi.spyOn(darwin, 'darwinReadExecutableImage').mockImplementation(pid =>
-      pid === 111 ? { ...runner } : pid === 222 ? { ...engine } : npm && pid === 333 ? { ...launcher } : undefined);
+    vi.spyOn(darwin, 'darwinReadExecutableImage').mockImplementation((pid, options) => {
+      if (pid === 222 && unlinked) return options?.allowUnlinked ? { ...engine, unlinked: true } : undefined;
+      return pid === 111 ? { ...runner } : pid === 222 ? { ...engine } : npm && pid === 333 ? { ...launcher } : undefined;
+    });
     vi.spyOn(darwin, 'darwinReadProcessArgsAndEnv').mockImplementation(pid => ({
-      execPath: pid === 111 ? runner.path : pid === 333 ? launcher.path : engine.path,
+      execPath: pid === 111 ? runner.path : pid === 333 ? launcher.path : '/app/codex',
       argv: pid === 111 ? args : pid === 333 ? launcherArgs : engineArgs, env: {},
     }));
     resources.push(() => vi.restoreAllMocks());
     return { h, runner, engine, args, engineArgs, parents, launcher, launcherArgs };
   }
+
+  it.each(['intact', 'wrong-exec', 'changed-inode'])(
+    'checks the mapped app-server after a desktop update unlinks its executable (%s)', async condition => {
+      const { h, engine, engineArgs } = upgraded(false, true);
+      if (condition === 'wrong-exec') engineArgs[0] = '/other/codex';
+      if (condition === 'changed-inode') h.env.readCodexLiveSessionId.mockImplementation(() => {
+        engine.ino = '123';
+        return 'native-conversation';
+      });
+      h.restoreNative(); await h.drainBindings();
+      expect(h.store.authorizedExecutionObserver(h.ref, h.historicalRuntime, h.scope.worker, h.execution)).toBe(condition === 'intact');
+    });
 
   it.each(['intact', 'foreign-script', 'wrong-mode', 'changed-launcher', 'second-child', 'reparented'])(
     'checks the npm app-server launcher across the thread lookup (%s)', async condition => {
