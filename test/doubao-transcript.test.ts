@@ -171,6 +171,11 @@ describe('Doubao export recovery authority', () => {
     // Duplicate descriptions from distinct call ids are both consumed.
     const dup = `${d1}\n\n${d1}\n\n${answer}`;
     expect(stripDoubaoExportToolStatus(dup, 2, [d1, d1])).toBe(answer);
+    // Restart fallback (count 0) keeps per-call multiplicity: the value set is
+    // de-duplicated for membership, but the strip bound must still consume both
+    // identical paragraphs rather than leaking the second one.
+    expect(stripDoubaoExportToolStatus(dup, 0, [d1, d1])).toBe(answer);
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n${d1}`, 0, [d1, d1])).toBe(`${d1}\n\n${d1}`);
   });
 
   it('mixes exact 2.41.1 descriptions with legacy 2.39/2.40 template paragraphs', () => {

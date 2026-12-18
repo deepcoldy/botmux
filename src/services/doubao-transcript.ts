@@ -675,16 +675,26 @@ function statusParagraphEndsLikeSentence(paragraph: string): boolean {
 }
 
 /** Normalise the caller-supplied observed descriptions into a bounded,
- *  de-duplicated-by-value anchor set. Order is retained by the caller's list;
- *  the strip only needs membership for exact whole-paragraph matches. */
-function normaliseExportDescriptions(descriptions: readonly string[] | undefined): Set<string> {
+ *  de-duplicated-by-value anchor set for whole-paragraph membership, plus the
+ *  number of valid entries. The count keeps multiplicity: distinct call ids may
+ *  carry the same description and the export writes one paragraph per call, so
+ *  the restart fallback (count unknown) must bound the strip by that count rather
+ *  than the size of the value set. */
+function normaliseExportDescriptions(descriptions: readonly string[] | undefined): {
+  anchors: Set<string>;
+  count: number;
+} {
   const anchors = new Set<string>();
-  if (!descriptions) return anchors;
+  let count = 0;
+  if (!descriptions) return { anchors, count };
   for (const candidate of descriptions) {
     const description = normaliseDoubaoToolDescription(candidate);
-    if (description) anchors.add(description);
+    if (description) {
+      anchors.add(description);
+      count++;
+    }
   }
-  return anchors;
+  return { anchors, count };
 }
 
 /** Whether a leading paragraph is exactly one observed tool description. The
@@ -716,13 +726,14 @@ export function stripDoubaoExportToolStatus(
   toolCalls: number,
   descriptions?: readonly string[],
 ): string {
-  const anchors = normaliseExportDescriptions(descriptions);
+  const { anchors, count: descriptionCount } = normaliseExportDescriptions(descriptions);
   const hasCount = Number.isSafeInteger(toolCalls) && toolCalls > 0;
-  if (!hasCount && anchors.size === 0) return response;
+  if (!hasCount && descriptionCount === 0) return response;
   // With a live count, strip exactly that many paragraphs (the legacy all-or-
   // nothing contract). After a worker restart only restored descriptions exist
-  // and the count is 0, so their number bounds the strip.
-  const paragraphsToCheck = hasCount ? toolCalls : anchors.size;
+  // and the count is 0, so their per-call number bounds the strip (equal
+  // descriptions from distinct calls still count separately).
+  const paragraphsToCheck = hasCount ? toolCalls : descriptionCount;
   if (paragraphsToCheck <= 0) return response;
   let rest = response;
   for (let i = 0; i < paragraphsToCheck; i++) {
