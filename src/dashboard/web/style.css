@@ -24288,10 +24288,22 @@ dialog select[multiple]:hover:not(:disabled) {
 }
 
 .sect-sort-pop[data-menu~="bd-field-menu"] {
-  width: var(--anchor-width);
-  min-width: var(--anchor-width);
+  /* 不再锁死成触发器宽度：触发器可能只显示短选项（如「停止发送」），而另一个选项
+     更长（「改发到群顶层（默认）」），锁宽会把长选项裁成省略号。按选项内容自然
+     展开，同时不窄于触发器与全局最小宽度；窄屏用视口宽度兜底，长列表仍可纵向滚动。 */
+  width: max-content;
+  min-width: max(var(--dropdown-popover-min-width), var(--anchor-width, 0px));
+  max-width: min(480px, calc(100vw - 16px));
   max-height: min(280px, 42vh, var(--available-height, 100vh));
   overflow-y: auto;
+}
+
+/* 话题策略下方的场景说明：<small> 默认 inline，纵向 margin 不生效，会紧贴下拉；
+   弹层与触发器之间有 8px 间隙，inline 文字的字顶会露进这条缝、被弹层切成残线。
+   改成 block 并留出 12px，让首行文字整体落在不透明弹层之下。 */
+.bot-defaults-page .bd-subsection > .bd-section-note[data-topic-unavailable-scene] {
+  display: block;
+  margin-top: 12px;
 }
 
 /* 下拉选项的第二行说明（hint）：标题单行省略，副文案可折行，整块按钮变高、
