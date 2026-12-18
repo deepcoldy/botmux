@@ -34,7 +34,7 @@ import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admissio
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
+import { getChatInfo, findCurrentChatUserMembers, findChatUserMember, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import { threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
@@ -81,7 +81,7 @@ import { docWatchAnchor, getDocSubscription, putDocSubscription, removeDocSubscr
 import { wasPendingReviewNotified, markPendingReviewNotified } from '../../services/under-review-notify-store.js';
 import { clearRequiredScopeNotice, recordRequiredScopeNoticeDelivered, requiredScopeNoticeKey, wasRequiredScopeNoticeDelivered } from '../../services/required-scope-notice-store.js';
 import { beginVcScopeObservation, notifyVcMissingScopesOnce } from '../../services/vc-scope-notify-store.js';
-import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed, fetchDocTitle, BOT_REPLY_SENTINEL, addCommentReactionChecked } from './doc-comment.js';
+import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed, docCommentMentionsSelf, fetchDocTitle, BOT_REPLY_SENTINEL, addCommentReactionChecked } from './doc-comment.js';
 import {
   requiredScopesForBotConfig,
   DOC_FEATURE_SCOPES,
@@ -117,7 +117,8 @@ import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { buildGrantCard } from './card-builder.js';
-import { openPending, isThrottled, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
+import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
+import { beginGrantRequestPreparation, finishGrantRequestPreparation, openPendingMultiIfCurrent, isThrottled, throttleReason, checkNonce, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
 import { resolveGrantApprover, resolveGrantRequestRoute, type GrantRequestRoute } from './grant-owner.js';
 import { localeForBot, t } from '../../i18n/index.js';
 import {
@@ -3956,78 +3957,120 @@ export async function maybeSendGrantRequestCard(
   const forwardToOwnerDm = getBot(larkAppId).config.grantRequestToOwnerDm === true;
   // 未开转投时 p2p 维持不发卡：卡 reply 回来只会发给申请人自己（按钮又是 owner 专属）且暴露 owner。
   if (chatType === 'p2p' && !forwardToOwnerDm) return 'p2p_not_forwarded';
-  const routePromise: Promise<GrantRequestRoute | undefined> = forwardToOwnerDm
-    ? resolveGrantRequestRoute(larkAppId, chatId, chatType, message).catch(() => undefined)
-    : resolveGrantApprover(larkAppId, chatId, message)
-      .then(approver => (approver ? { approver, delivery: 'in_chat' as const } : undefined))
-      .catch(() => undefined);
-  // 名字优先级：本消息 mentions（真人发送方、被 @ 目标都在此）→ observed-bots 花名册
-  // （/introduce 登记过的 (open_id,name)）→ 裸 open_id 兜底。外部 bot 发送方不在自己
-  // 消息的 mentions 里（那是 @ 目标），只靠 mentions 会让 owner 只看到 open_id。
-  const mentionName = (message?.mentions ?? []).find((m: any) => mentionOpenId(m) === requesterOpenId)?.name;
-  const observedName = mentionName
-    ? undefined
-    : listObservedBots(config.session.dataDir, larkAppId, chatId).find(b => b.openId === requesterOpenId)?.name;
-  const profileName = mentionName || observedName
-    ? undefined
-    : (await getUserProfile(larkAppId, requesterOpenId).catch(() => null))?.name;
-  const shortRequester = `${requesterOpenId.slice(0, 10)}…${requesterOpenId.slice(-4)}`;
-  const name = mentionName ?? observedName ?? profileName ?? shortRequester;
-  const route = await routePromise;
-  const approver = route?.approver ?? owner;
-  // 把原始消息事件挂在 pending 上：授权成功后可重放，用户无需再 @ 一遍。
+  // 在首个 await 之前同步登记 nonce 与原始消息：后续消息只能按到达序挂到它后面；
+  // 远程查询期间若被新卡替换，openPending 会把消息按原顺序转交，批准后统一重放。
+  // 未送达的 pending 不落盘，查询途中重启不会留下 durable 假申请。
   const botConfig = getBot(larkAppId).config;
   const quota = botConfig.messageQuota?.defaultLimit ?? DEFAULT_GRANT_QUOTA;
   const durationMs = botConfig.grantDefaultDurationMs ?? DEFAULT_GRANT_DURATION_MS;
-  const nonce = openPending(
-    larkAppId,
-    chatId,
-    requesterOpenId,
-    quota,
-    messageData,
-    durationMs,
-  );
-  const loc = localeForBot(larkAppId);
-  if (route?.delivery === 'dm' || chatType === 'p2p') {
-    const delivery = chatType === 'p2p' ? 'dm_p2p' : 'dm_group';
-    const sentToDm = await sendGrantRequestToApproverDm({
-      larkAppId, chatId, requesterOpenId, name: String(name), approver, nonce, quota, durationMs, delivery,
-    });
-    if (sentToDm) {
-      // 卡已送达才落盘：daemon 重启后管理员照样能点这张卡。
-      markPendingDelivered(larkAppId, chatId, [requesterOpenId], nonce);
-      await replyMessage(larkAppId, message.message_id, t('card.grant.request_forwarded', undefined, loc))
-        .catch(err => logger.debug(`grant request forwarded ack failed: ${err}`));
-      return 'card_sent';
-    }
-    clearPending(larkAppId, chatId, requesterOpenId);
-    return 'send_failed';
-  }
-  const card = buildGrantCard(
-    {
-      ownerOpenId: approver,
-      targets: [{ openId: requesterOpenId, name: String(name) }],
-      chatId,
-      nonce,
-      mode: 'request',
-      quota,
-      durationMs,
-    },
-    loc,
-  );
+  const preparation = beginGrantRequestPreparation(larkAppId, chatId, [requesterOpenId]);
+  let nonce: string | undefined;
   try {
-    await replyMessage(larkAppId, message.message_id, card, 'interactive');
+    nonce = openPendingMultiIfCurrent(preparation, quota, messageData, durationMs);
+    if (!nonce) return 'throttled_silent';
+    const routePromise: Promise<GrantRequestRoute | undefined> = forwardToOwnerDm
+      ? resolveGrantRequestRoute(larkAppId, chatId, chatType, message).catch(() => undefined)
+      : resolveGrantApprover(larkAppId, chatId, message)
+        .then(approver => (approver ? { approver, delivery: 'in_chat' as const } : undefined))
+        .catch(() => undefined);
+    // 名字优先级：本消息 mentions → observed-bots → 通讯录 → 群成员。sender_type 是飞书
+    // 入站事件已盖章的身份事实，必须随卡透传；contact 41050 只表示不可见，不等于 bot。
+    const senderType = messageData?.sender?.sender_type ?? message?.sender_type;
+    const observed = listObservedBots(config.session.dataDir, larkAppId, chatId)
+      .find(b => b.openId === requesterOpenId);
+    let identity: GrantTargetIdentity = senderType === 'user'
+      ? 'human'
+      : senderType === 'app' || senderType === 'bot' ? 'bot' : 'unknown';
+    let name = normalizeGrantTargetName(
+      (message?.mentions ?? []).find((m: any) => mentionOpenId(m) === requesterOpenId)?.name,
+      requesterOpenId,
+    ) ?? normalizeGrantTargetName(observed?.name, requesterOpenId);
+    // 已确认的 bot 不再打通讯录/群成员接口；其它情况在仍缺名字或身份未知时继续补全。
+    if (identity !== 'bot' && (!name || identity === 'unknown')) {
+      const profile = await getUserProfile(larkAppId, requesterOpenId).catch(() => null);
+      if (profile) {
+        identity = 'human';
+        name ??= normalizeGrantTargetName(profile.name, requesterOpenId);
+      }
+    }
+    // 群成员接口只返回真人且不受通讯录 41050 限制；私聊转投 dm_p2p 不做群成员查询。
+    if (identity !== 'bot' && chatType === 'group' && (!name || identity === 'unknown')) {
+      const member = await findChatUserMember(larkAppId, chatId, requesterOpenId).catch(() => null);
+      if (member) {
+        identity = 'human';
+        name ??= normalizeGrantTargetName(member.name, requesterOpenId);
+      }
+    }
+    // observed/cross-ref 只在真人列表未命中时作为 bot 证据；sender_type='user' 永不被其覆盖。
+    if (identity === 'unknown' && (observed || isKnownPeerBot(config.session.dataDir, larkAppId, requesterOpenId))) {
+      identity = 'bot';
+    }
+    const target: GrantTarget = { openId: requesterOpenId, ...(name ? { name } : {}), identity };
+    const route = await routePromise;
+    const approver = route?.approver ?? owner;
+    // 查询期间可能已被 /grant / 自助新卡替换，或已被 approve/deny。只继续自己仍持有的 nonce；
+    // pending 替换已携带原消息，批准也会先重放它，因此这里不能再 openPending 或重复挂接。
+    if (!checkNonce(larkAppId, chatId, requesterOpenId, nonce)) {
+      const reason = throttleReason(larkAppId, chatId, requesterOpenId);
+      if (reason === 'denied' && opts?.notifyThrottledRequester) {
+        const notified = await replyThrottledRequester(larkAppId, message, chatId, requesterOpenId);
+        return notified ? 'throttle_notice_sent' : 'throttled_silent';
+      }
+      if (reason === 'pending') return 'held';
+      // claimPendingGrant 批准后 pending 已删除，throttleReason 看不见该终态；以实际授权态为准。
+      if (evaluateTalk(larkAppId, chatId, requesterOpenId).allowed) return 'held';
+      return 'send_failed';
+    }
+    const loc = localeForBot(larkAppId);
+    if (route?.delivery === 'dm' || chatType === 'p2p') {
+      const delivery = chatType === 'p2p' ? 'dm_p2p' : 'dm_group';
+      const sentToDm = await sendGrantRequestToApproverDm({
+        larkAppId, chatId, requesterOpenId, target, approver, nonce, quota, durationMs, delivery,
+      });
+      if (sentToDm) {
+        // 卡已送达才落盘：daemon 重启后管理员照样能点这张卡。
+        markPendingDelivered(larkAppId, chatId, [requesterOpenId], nonce);
+        await replyMessage(larkAppId, message.message_id, t('card.grant.request_forwarded', undefined, loc))
+          .catch(err => logger.debug(`grant request forwarded ack failed: ${err}`));
+        return 'card_sent';
+      }
+      clearPending(larkAppId, chatId, requesterOpenId, nonce);
+      return 'send_failed';
+    }
+    const card = buildGrantCard(
+      {
+        ownerOpenId: approver,
+        targets: [target],
+        chatId,
+        nonce,
+        mode: 'request',
+        quota,
+        durationMs,
+      },
+      loc,
+    );
+    try {
+      await replyMessage(larkAppId, message.message_id, card, 'interactive');
+    } catch (err) {
+      // 发卡失败必须撤掉刚开的 pending，否则该发送方被节流压死、owner 永远看不到卡片，
+      // 只能等 daemon 重启或别的 target 触发全表 prune 才恢复。清掉后下次 @ 会重试发卡。
+      clearPending(larkAppId, chatId, requesterOpenId, nonce);
+      logger.debug(`grant request card send failed: ${err}`);
+      return 'send_failed';
+    }
+    // 卡已送达才落盘：daemon 重启后管理员照样能点这张卡。卡就回复在申请人自己的消息下面，
+    // 它本身就是「在等管理员处理」的说明，待处理期间申请人再来找 bot 不另发文字提示。
+    markPendingDelivered(larkAppId, chatId, [requesterOpenId], nonce, { shownToRequester: true });
+    return 'card_sent';
   } catch (err) {
-    // 发卡失败必须撤掉刚开的 pending，否则该发送方被节流压死、owner 永远看不到卡片，
-    // 只能等 daemon 重启或别的 target 触发全表 prune 才恢复。清掉后下次 @ 会重试发卡。
-    clearPending(larkAppId, chatId, requesterOpenId);
-    logger.debug(`grant request card send failed: ${err}`);
+    // 提前登记后，身份读取、路由、构卡或发送的任一异常都只按 nonce 回滚自己。
+    if (nonce !== undefined) clearPending(larkAppId, chatId, requesterOpenId, nonce);
+    logger.debug(`grant request preparation/send failed: ${err}`);
     return 'send_failed';
+  } finally {
+    // 自助卡查询/发送期间保持活跃代次，给被压制的旧 /grant 留下失败后的恢复机会。
+    finishGrantRequestPreparation(preparation);
   }
-  // 卡已送达才落盘：daemon 重启后管理员照样能点这张卡。卡就回复在申请人自己的消息下面，
-  // 它本身就是「在等管理员处理」的说明，待处理期间申请人再来找 bot 不另发文字提示。
-  markPendingDelivered(larkAppId, chatId, [requesterOpenId], nonce, { shownToRequester: true });
-  return 'card_sent';
 }
 
 /** 授权申请没有给任何人留下可见痕迹时，对应的 mention-drop 原因；可见 / 已挂起重放则返回 undefined。 */
@@ -4081,7 +4124,7 @@ async function sendGrantRequestToApproverDm(o: {
   larkAppId: string;
   chatId: string;
   requesterOpenId: string;
-  name: string;
+  target: GrantTarget;
   approver: string;
   nonce: string;
   quota: number | undefined;
@@ -4099,7 +4142,7 @@ async function sendGrantRequestToApproverDm(o: {
   const card = buildGrantCard(
     {
       ownerOpenId: o.approver,
-      targets: [{ openId: o.requesterOpenId, name: o.name }],
+      targets: [o.target],
       chatId: o.chatId,
       nonce: o.nonce,
       mode: 'request',
@@ -6527,6 +6570,8 @@ export interface DocCommentContext {
   isWhole?: boolean;
   /** 评论发表者 open_id。 */
   authorOpenId?: string;
+  /** This exact reply explicitly mentions this application's bot. */
+  mentionsSelf?: boolean;
 }
 
 /**
@@ -7721,6 +7766,7 @@ async function processCommentEvent(
     })).filter(reply => reply.text.length > 0),
     isWhole: comment.isWhole,
     authorOpenId: trigger.userId,
+    mentionsSelf: docCommentMentionsSelf(trigger.mentions, selfBotOpenId),
   };
   logger.info(`[doc-comment] dispatch file=${fileToken.slice(0, 12)} comment=${commentId.slice(0, 12)} mode=${sub.commentTriggerMode} → session anchor=${sub.sessionAnchor.slice(0, 12)}`);
   // 标题补齐（只在缺时补，**故意不 await**）：评论事件热路径，用户在等回复，不能
@@ -7749,6 +7795,7 @@ async function processCommentEvent(
       priorReplies: delivery.priorReplies,
       isWhole: delivery.isWhole,
       authorOpenId: delivery.authorOpenId,
+      mentionsSelf: delivery.mentionsSelf,
       queuedAt: Date.now(),
     },
     accepted,

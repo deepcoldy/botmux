@@ -1145,6 +1145,75 @@ export interface ChatUserMember {
   name?: string;
 }
 
+/** Best-effort 单成员查询只缓存很短时间：申请与审批相邻调用共享结果，群成员变更也不会长期滞留。 */
+const CHAT_USER_MEMBER_LOOKUP_CACHE_TTL_MS = 30_000;
+const CHAT_USER_MEMBER_LOOKUP_PAGE_CAP = 20;
+const CHAT_USER_MEMBER_LOOKUP_CACHE_MAX = 1000;
+const chatUserMemberLookupCache = new Map<string, { member: ChatUserMember | null; expiresAt: number }>();
+
+function cacheChatUserMemberLookup(key: string, member: ChatUserMember | null): void {
+  if (chatUserMemberLookupCache.size >= CHAT_USER_MEMBER_LOOKUP_CACHE_MAX) chatUserMemberLookupCache.clear();
+  chatUserMemberLookupCache.set(key, { member, expiresAt: Date.now() + CHAT_USER_MEMBER_LOOKUP_CACHE_TTL_MS });
+}
+
+/**
+ * 在群成员列表中查一个 open_id，命中即停止翻页。该接口只受 im:chat 约束，不受
+ * contact/v3/users 的应用通讯录可见范围（41050）影响；返回列表也永不包含 bot，
+ * 因此命中同时是「当前群里的真人」证明。未命中/失败都不是 bot 证明。
+ *
+ * 结果短缓存 30 秒（含完整翻页后的未命中），避免申请卡与回调高频重复扫描；API 错误、
+ * 畸形分页和 2000 人页上限不缓存，调用方按 unknown 降级，绝不能据此登记 observed-bots。
+ */
+export async function findChatUserMember(
+  larkAppId: string,
+  chatId: string,
+  openId: string,
+): Promise<ChatUserMember | null> {
+  if (!openId) return null;
+  const cacheKey = `${larkAppId}:${chatId}:${openId}`;
+  const cached = chatUserMemberLookupCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.member;
+
+  const c = getBotClient(larkAppId);
+  let pageToken: string | undefined;
+  const usedTokens = new Set<string>();
+  for (let page = 0; page < CHAT_USER_MEMBER_LOOKUP_PAGE_CAP; page++) {
+    const res = await larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members`, {
+      member_id_type: 'open_id',
+      page_size: '100',
+      ...(pageToken ? { page_token: pageToken } : {}),
+    });
+    if (res?.code !== 0) throw larkApiError('find chat user member', res);
+    const items = res.data?.items;
+    if (!Array.isArray(items)) throw new Error(`find chat user member: page ${page + 1} has no items array`);
+    for (const item of items) {
+      if (item?.member_id !== openId) continue;
+      const name = typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : undefined;
+      const member = { openId, ...(name ? { name } : {}) };
+      cacheChatUserMemberLookup(cacheKey, member);
+      return member;
+    }
+    const hasMore = res.data?.has_more;
+    if (typeof hasMore !== 'boolean') throw new Error(`find chat user member: page ${page + 1} has no boolean has_more`);
+    if (!hasMore) {
+      cacheChatUserMemberLookup(cacheKey, null);
+      return null;
+    }
+    const next = res.data?.page_token;
+    if (typeof next !== 'string' || !next || usedTokens.has(next)) {
+      throw new Error(`find chat user member: page ${page + 1} has a missing or repeated page_token`);
+    }
+    usedTokens.add(next);
+    pageToken = next;
+  }
+  throw new Error(`find chat user member: page cap reached before ${openId.substring(0, 12)} was found`);
+}
+
+/** Test-only cache reset; production invalidation is the short TTL above. */
+export function _clearChatUserMemberLookupCacheForTest(): void {
+  chatUserMemberLookupCache.clear();
+}
+
 /**
  * List a chat's user members with app-scoped open_ids and optional display
  * names, paginating until exhausted. Names support exact unique mention lookup.

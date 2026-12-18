@@ -50,13 +50,14 @@ import { writeSessionModelPin, recordTurnExplicitMention, updateOnlyLoopsEffort,
 import { failedTurnRewindInFlight } from '../../core/failed-turn-rewind.js';
 import { messageMentionsBot } from './message-parser.js';
 import { validateModelPin } from '../../core/model-pin.js';
-import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand } from './event-dispatcher.js';
+import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand, isKnownPeerBot } from './event-dispatcher.js';
 import { isBotAdmin } from './grant-owner.js';
 import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
-import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
+import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, findChatUserMember, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
-import type { GrantCardDelivery } from './card-builder.js';
+import type { GrantCardDelivery, GrantTargetEntry } from './card-builder.js';
+import { normalizeGrantTargetIdentity, normalizeGrantTargetName, type GrantTargetIdentity } from './grant-target.js';
 import { codexServiceTierBadge } from '../../services/codex-service-tier.js';
 import {
   findConfigField,
@@ -97,7 +98,7 @@ import { readGlobalConfig } from '../../global-config.js';
 import { handleSessionTagCardAction, SESSION_TAG_ACTIONS } from '../../services/session-tag.js';
 import { listOnlineDaemons } from '../../utils/daemon-discovery.js';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
-import { recordObservedBots } from '../../services/observed-bots-store.js';
+import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
 import type { V3GateCardHandlerDeps } from './v3-gate-card-handler.js';
 import type { V3BlockedCardHandlerDeps } from './v3-blocked-card-handler.js';
 import type { V3LoopGrantCardHandlerDeps } from './v3-loop-grant-card-handler.js';
@@ -685,8 +686,56 @@ function duplicateMultiWorktreeChildNames(repoPaths: string[], projects: Project
   return [...dupes];
 }
 
+/** 解析授权卡目标。新卡的 human/bot 是入站时已确认的事实，直接沿用；没有字段的旧卡
+ *  依次用通讯录、群成员、observed/cross-ref 补全。41050/接口失败一律是 unknown，不等于 bot。 */
+async function resolveGrantCardTargets(
+  larkAppId: string,
+  chatId: string,
+  targets: string[],
+  names: string[],
+  rawIdentities: unknown,
+  allowGroupLookup: boolean,
+): Promise<GrantTargetEntry[]> {
+  const identityHints = Array.isArray(rawIdentities) ? rawIdentities : [];
+  let observed: ReturnType<typeof listObservedBots> = [];
+  try {
+    observed = listObservedBots(config.session.dataDir, larkAppId, chatId);
+  } catch { /* best-effort display/identity resolution */ }
+
+  return Promise.all(targets.map(async (openId, index): Promise<GrantTargetEntry> => {
+    const hint = normalizeGrantTargetIdentity(identityHints[index]);
+    let name = normalizeGrantTargetName(names[index], openId);
+    const observedEntry = observed.find(bot => bot.openId === openId);
+    if (hint !== 'unknown') {
+      if (hint === 'bot') name ??= normalizeGrantTargetName(observedEntry?.name, openId);
+      return { openId, ...(name ? { name } : {}), identity: hint };
+    }
+
+    let identity: GrantTargetIdentity = 'unknown';
+    if (await isHumanOpenId(larkAppId, openId).catch(() => false)) identity = 'human';
+    // 通讯录 41050 后走 /members：命中既给出真实 name，也证明是真人；真人证据优先于花名册。
+    if (identity === 'unknown' && allowGroupLookup) {
+      const member = await findChatUserMember(larkAppId, chatId, openId).catch(() => null);
+      if (member) {
+        identity = 'human';
+        name ??= normalizeGrantTargetName(member.name, openId);
+      }
+    }
+    if (identity === 'unknown' && observedEntry) {
+      identity = 'bot';
+      name ??= normalizeGrantTargetName(observedEntry.name, openId);
+    }
+    if (identity === 'unknown') {
+      try {
+        if (isKnownPeerBot(config.session.dataDir, larkAppId, openId)) identity = 'bot';
+      } catch { /* unknown remains unknown */ }
+    }
+    return { openId, ...(name ? { name } : {}), identity };
+  }));
+}
+
 /** 转投私聊的申请卡被拒后，回原会话告知申请人（fire-and-forget，不阻塞 callback）。
- *  群里 bot 申请人只写名字不 @，避免唤醒对方 bot 拉空会话（与授权成功通知同一口径）。 */
+ *  群里确知 bot 的申请人只写名字不 @；真人或无名 unknown 的渲染兜底统一由 card-builder 决定。 */
 function notifyGrantRequesterInOrigin(
   larkAppId: string,
   chatId: string,
@@ -694,13 +743,11 @@ function notifyGrantRequesterInOrigin(
   delivery: GrantCardDelivery,
   targets: string[],
   names: string[],
+  identities: unknown,
   loc?: Locale,
 ): void {
   void (async () => {
-    const humanFlags = delivery === 'dm_group'
-      ? await Promise.all(targets.map(id => isHumanOpenId(larkAppId, id).catch(() => false)))
-      : targets.map(() => true);
-    const entries = targets.map((id, i) => ({ openId: id, name: names[i] || undefined, isBot: !humanFlags[i] }));
+    const entries = await resolveGrantCardTargets(larkAppId, chatId, targets, names, identities, delivery === 'dm_group');
     await sendMessage(larkAppId, chatId, buildGrantRequesterNoticeCard(outcome, delivery, entries, loc), 'interactive');
   })().catch(err => logger.warn(`grant requester notice (${outcome}) failed: ${err}`));
 }
@@ -2252,6 +2299,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       ? value.delivery
       : undefined;
     const originChatName = typeof value.chat_name === 'string' ? value.chat_name : undefined;
+    const names: string[] = Array.isArray(value.target_names)
+      ? value.target_names.map((name: unknown) => typeof name === 'string' ? name : '')
+      : [];
+    // 新版申请卡透传的已确认身份；旧卡无此字段，逐项进入三态补全而不是默认 bot。
+    const targetIdentities: unknown = value.target_identities;
     // 全部 target 都得仍 pending 且 nonce 匹配，否则视为整卡失效。
     if (!targets.length || !grantChatId || !nonce || !targets.every(tt => checkNonce(larkAppId, grantChatId, tt, nonce))) {
       return { toast: { type: 'error', content: t('card.grant.toast_expired', undefined, loc) } };
@@ -2286,8 +2338,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'error', content: t('card.grant.toast_unsaved', undefined, loc) } };
       }
       if (delivery) {
-        const denyNames: string[] = Array.isArray(value.target_names) ? value.target_names : [];
-        notifyGrantRequesterInOrigin(larkAppId, grantChatId, 'deny', delivery, targets, denyNames, loc);
+        notifyGrantRequesterInOrigin(larkAppId, grantChatId, 'deny', delivery, targets, names, targetIdentities, loc);
       }
       return JSON.parse(buildGrantResultCard('deny', loc));
     }
@@ -2311,9 +2362,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // 授权（talk-only）：grant_chat 写本群 chatGrants，grant_global 写全局 globalGrants，
     // 两者都绝不碰 allowedUsers（operate 只由 bots.json 配）。逐个落库，统计成功/失败。
     const kind = value.action === 'grant_global' ? 'global' as const : 'chat' as const;
-    const names: string[] = Array.isArray(value.target_names) ? value.target_names : [];
     const idToName = new Map<string, string>();
-    targets.forEach((tt, i) => idToName.set(tt, names[i] ?? ''));
+    const idToIdentity = new Map<string, unknown>();
+    targets.forEach((tt, i) => {
+      idToName.set(tt, names[i] ?? '');
+      idToIdentity.set(tt, Array.isArray(targetIdentities) ? targetIdentities[i] : undefined);
+    });
     // 先核销整张卡的 nonce（内存 + 磁盘）再落授权：核销落不了盘就不授权，否则旧 nonce 会在
     // daemon 重启后复活，迟到的回调能再授权一次、把额度和有效期重置。
     const claim = claimPendingGrant(larkAppId, grantChatId, targets, nonce);
@@ -2364,31 +2418,32 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // 留着的话 isThrottled 会挡住失败 target 后续的自助申请直到 pending 过期（已落盘，重启也清不掉）。
     // 失败 target 可重新走 /grant 或自助申请；失败清单下面在原线程明确告知 owner，
     // 不做「撤卡 + 静默失败 + pending 永久卡住」。
-    // 一次查通讯录判定哪些 grantee 是真人（vs bot），结果同时供下面两处复用：
-    //   1. observed 花名册自动登记（只收 bot，剔真人）；
-    //   2. 通知卡 @ 渲染（只 @ 真人，bot 用纯文本名字 —— 见下方注释）。
-    // 缺 contact 读权限/查询瞬时失败 → 一律按 bot 处理（false）：登记侧沿用历史「全部登记」回退，
-    // 通知侧则把对方当 bot 不 @（宁可少 @ 一次真人，也不误唤醒 bot 拉空会话）。
-    const humanFlags = await Promise.all(granted.map(id => isHumanOpenId(larkAppId, id).catch(() => false)));
-    // /grant @bot 成功后顺带把「bot」目标登记进 observed 花名册（等价内部跑一次 /introduce），
-    // 授权 + 可点名一步到位。写的是 observed-bots-store（让本 daemon 能 @ 回对方），不影响
-    // isKnownPeerBot 接收闸（那查的是 cross-ref，两套独立存储），零额外路由权。best-effort。
-    // 真人**不**登记：查通讯录确认是真人就剔除，避免污染 <available_bots> 误导模型。
+    // 新卡直接沿用入站已确认身份；旧卡在这里补查。三态结果同时供花名册和 @ 渲染：
+    // 只有 identity==='bot' 才登记/纯文本，human 必 @，unknown 永不写 observed-bots。
+    const notifyTargets = await resolveGrantCardTargets(
+      larkAppId,
+      grantChatId,
+      granted,
+      granted.map(id => idToName.get(id) ?? ''),
+      granted.map(id => idToIdentity.get(id)),
+      delivery !== 'dm_p2p',
+    );
+    // /grant @bot 成功后顺带登记真实 bot 名。真人、unknown 以及 masked/空名字都不写入，
+    // 避免 41050 把真人连同 ou_… 占位名污染进 <available_bots>。
     try {
-      const botEntries = granted
-        .map((id, i) => ({ id, human: humanFlags[i] }))
-        .filter(x => !x.human)
-        .map(x => ({ openId: x.id, name: idToName.get(x.id) ?? '' }));
+      const botEntries = notifyTargets
+        .filter(target => target.identity === 'bot')
+        .map(target => ({ openId: target.openId, name: normalizeGrantTargetName(target.name, target.openId) ?? '' }))
+        .filter(target => target.name.length > 0);
       const skipped = granted.length - botEntries.length;
-      if (skipped > 0) logger.debug(`grant auto-introduce: skipped ${skipped} confirmed human target(s)`);
+      if (skipped > 0) logger.debug(`grant auto-introduce: skipped ${skipped} human/unknown/unnamed target(s)`);
       if (botEntries.length > 0) {
         recordObservedBots(config.session.dataDir, larkAppId, grantChatId, botEntries, 'introduce');
       }
     } catch (err) {
       logger.warn(`grant auto-introduce (observed) failed (grant still applied): ${err}`);
     }
-    // 通知卡的 grantee 渲染参数：bot 只用纯文本名字（不 <at>，否则唤醒对方 bot 误拉空会话），真人 @ 点名。
-    const notifyTargets = granted.map((id, i) => ({ openId: id, name: idToName.get(id) || undefined, isBot: !humanFlags[i] }));
+    // card-builder 对确认真人始终输出原生 <at>；确认 bot 只用纯文本，不能唤醒对方拉空会话。
     // 授权成功后：**就地 patch 原卡**为终态（正文直接 @ 被授权人 + 额度/有效期），这一张卡既是
     // 「已授权」结果态、又 ping 到被授权人——无需再单独发通知卡、也无需撤回原卡（申晗 2026-07-31
     // 反馈：直接在原卡更新即可）。同步返回该 body 即完成 in-place patch，避免 deleteMessage 与

@@ -520,11 +520,11 @@ export const messages: Record<string, string> = {
 
   // 群内授权卡片
   'card.grant.title': '🔑 使用授权',
-  'card.grant.body_request': '发送方 **{name}** 申请在本群使用我。<at id={owner}></at> 是否允许 ta 在本群与我对话？',
-  'card.grant.body_owner': '是否授权 **{name}** 在本群与我对话？（<at id={owner}></at>）',
+  'card.grant.body_request': '发送方 {name} 申请在本群使用我。<at id={owner}></at> 是否允许 ta 在本群与我对话？',
+  'card.grant.body_owner': '是否授权 {name} 在本群与我对话？（<at id={owner}></at>）',
   'card.grant.body_owner_multi': '是否授权 {names} 在本群与我对话？（<at id={owner}></at>）',
-  'card.grant.body_request_p2p': '**{name}** 在私聊中申请与我对话，是否允许？',
-  'card.grant.body_request_remote': '**{name}** 在群「{chat}」@ 了我并申请使用；该群没有 Bot 管理员，申请已转到你的私聊。是否允许 ta 在该群与我对话？',
+  'card.grant.body_request_p2p': '{name} 在私聊中申请与我对话，是否允许？',
+  'card.grant.body_request_remote': '{name} 在群「{chat}」@ 了我并申请使用；该群没有 Bot 管理员，申请已转到你的私聊。是否允许 ta 在该群与我对话？',
   'card.grant.btn_chat': '授权本群对话',
   'card.grant.btn_global': '全局授权对话',
   'card.grant.btn_deny': '拒绝',
@@ -583,6 +583,7 @@ export const messages: Record<string, string> = {
   'cmd.grant.chat_done': '✅ 已授权本群所有成员与我对话（@ 我即可）。敏感操作仍仅限 allowedUsers。',
   'cmd.grant.chat_already': 'ℹ️ 本群已是授权状态，无需重复授权。',
   'cmd.grant.chat_failed': '⚠️ 授权失败：{reason}',
+  'cmd.grant.superseded_unfinished': '⚠️ 此批次已被较新的授权申请取代；{names} 仍未获得授权且没有待审批卡。请核对后重新 /grant。',
   'cmd.revoke.owner_only': '仅 Bot 管理员可使用 /revoke。',
   'cmd.revoke.usage': '用法：@机器人 /revoke @某人（撤销 ta 的本群对话权，可一次 @ 多人/多 bot）｜@机器人 /revoke（撤销本群整群对话授权）。',
   'cmd.revoke.chat_done': '✅ 已撤销本群整群对话授权。',

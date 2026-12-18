@@ -1500,7 +1500,7 @@ let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
 import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
-import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
+import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
 import { classifyLarkError } from './im/lark/error-classify.js';
 import { closeSessionsInGoneChat, closeSessionsInGoneChatsOnStartup } from './core/dismiss-command.js';
 import { ListenerCircuitBreaker } from './services/listener-circuit-breaker.js';
@@ -1509,6 +1509,7 @@ import { learnFromMentions, getIdentity, resolveSender, resolveVerifiedUserIdent
 import { normalizeActorEmail } from './cli/current-actor.js';
 import { normalizeBrand, larkHosts } from './im/lark/lark-runtime-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
+import { decideDocCommentEdit } from './core/doc-comment-edit-authority.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
 import { shutdownBackendDisposition } from './core/persistent-backend.js';
@@ -39355,6 +39356,10 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
       const promptInput = {
         fileToken: sub.fileToken,
         fileType: sub.fileType,
+        commentId,
+        replyId: userReplyId ?? undefined,
+        isWhole: ctx.isWhole === true,
+        canEdit: decideDocCommentEdit({ ownerOpenId: getOwnerOpenId(larkAppId), authorOpenId: ctx.authorOpenId, mentionsSelf: ctx.mentionsSelf }).canEdit,
         question: text,
         author: authorName,
         selectedText: ctx.selectedText,
@@ -39607,6 +39612,7 @@ async function retryPendingDocCommentDeliveries(
           priorReplies: pending.priorReplies,
           isWhole: pending.isWhole,
           authorOpenId: pending.authorOpenId,
+          mentionsSelf: pending.mentionsSelf === true,
         });
         if (!accepted) {
           blockedFiles.add(snapshot.fileToken);
@@ -39646,7 +39652,10 @@ export const __testOnly_retryPendingDocCommentDeliveries = retryPendingDocCommen
  * 不会推给应用。逐文档 subscribe API 又强制 User Token，所以 --all 使用应用身份
  * 读取评论列表，持久化 reply 时间游标，补齐“不 @ 也回复”。
  */
-async function pollWatchedDocComments(larkAppId: string): Promise<void> {
+async function pollWatchedDocComments(larkAppId: string, deps?: {
+  list?: typeof listDocComments;
+  deliver?: (ctx: DocCommentContext) => Promise<boolean>;
+}): Promise<void> {
   if (docCommentPollRunning) return;
   docCommentPollRunning = true;
   try {
@@ -39669,7 +39678,7 @@ async function pollWatchedDocComments(larkAppId: string): Promise<void> {
       // 403/404 会把一篇可读文档推入熔断。
       let comments;
       try {
-        comments = await listDocComments(larkAppId, {
+        comments = await (deps?.list ?? listDocComments)(larkAppId, {
           fileToken: snapshot.fileToken,
           fileType: snapshot.fileType,
         });
@@ -39752,7 +39761,7 @@ async function pollWatchedDocComments(larkAppId: string): Promise<void> {
               return true;
             }
             logger.info(`[doc-comment-poll] dispatch file=${current.fileToken.slice(0, 12)} comment=${reply.commentId.slice(0, 12)} reply=${reply.replyId.slice(0, 12)} mode=${stillWatching.commentTriggerMode}`);
-            const ok = await handleDocComment({
+            const ok = await (deps?.deliver ?? handleDocComment)({
               larkAppId,
               sub: stillWatching,
               commentId: reply.commentId,
@@ -39765,6 +39774,7 @@ async function pollWatchedDocComments(larkAppId: string): Promise<void> {
               })).filter(previous => previous.text.length > 0),
               isWhole: reply.isWhole,
               authorOpenId: reply.authorOpenId,
+              mentionsSelf: docCommentMentionsSelf(reply.mentions, selfBotOpenId),
             });
             if (!ok) {
               logger.warn(`[doc-comment-poll] cursor NOT advanced for reply=${reply.replyId.slice(0, 12)} (handleDocComment returned false; stopping this round, will retry next poll)`);
@@ -39782,6 +39792,7 @@ async function pollWatchedDocComments(larkAppId: string): Promise<void> {
                 priorReplies: reply.priorReplies,
                 isWhole: reply.isWhole,
                 authorOpenId: reply.authorOpenId,
+                mentionsSelf: docCommentMentionsSelf(reply.mentions, selfBotOpenId),
                 queuedAt: Date.now(),
               },
               true,
@@ -39802,6 +39813,8 @@ async function pollWatchedDocComments(larkAppId: string): Promise<void> {
     docCommentPollRunning = false;
   }
 }
+
+export const __testOnly_pollWatchedDocComments = pollWatchedDocComments;
 
 function normalizeDocNativeSubscriptionsBeforeSessionRestore(larkAppId: string): void {
   let subs: DocSubscription[];
