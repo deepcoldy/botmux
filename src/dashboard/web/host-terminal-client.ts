@@ -345,6 +345,30 @@ export class HostTerminalView {
       }
       this.fixedGridFollow = this.element.scrollHeight - this.element.clientHeight - this.element.scrollTop <= 2;
     });
+    // 固定原生网格超高时，滚轮必须滚外层容器。xterm 在鼠标模式（?1002/?1006）下会把
+    // wheel 编码成鼠标上报发给 PTY 并 preventDefault，外层收不到滚动——真实滚轮回看失效。
+    // 在捕获阶段、xterm 之前分流：自己按像素滚外层并拦住事件；网格放得下时不拦截，照常给 TUI。
+    this.element.addEventListener('wheel', (e) => {
+      if (!this.info?.fixedSize) return;
+      const el = this.element;
+      const canY = el.scrollHeight > el.clientHeight + 1;
+      const canX = el.scrollWidth > el.clientWidth + 1;
+      if (!canY && !canX) return;
+      e.preventDefault();
+      e.stopPropagation();
+      let dy = e.deltaY;
+      let dx = e.deltaX;
+      if (e.deltaMode === 1) {
+        const line = this.fixedLineHeight();
+        dy *= line;
+        dx *= line;
+      } else if (e.deltaMode === 2) {
+        dy *= el.clientHeight;
+        dx *= el.clientWidth;
+      }
+      if (dy) el.scrollTop += dy;
+      if (dx) el.scrollLeft += dx;
+    }, { capture: true, passive: false });
     // 点到这个终端 = 开始用它：抢回 PTY 尺寸（别的端可能正按它们的尺寸在用）。
     this.element.addEventListener('pointerdown', () => this.claimSize(), { capture: true, passive: true });
     // 浏览器右键菜单会盖住终端程序自己的右键菜单（herdr / tmux 开了鼠标时右键是给它们的），
@@ -501,6 +525,11 @@ export class HostTerminalView {
       if (Math.abs(dy) < 1) return;
       this.touchY = t.clientY;
       e.preventDefault();
+      // 固定原生网格：单指滑动直接滚外层容器（与滚轮同一条分流），不转成 TUI 鼠标事件。
+      if (this.info?.fixedSize) {
+        if (this.element.scrollHeight > this.element.clientHeight + 1) this.element.scrollTop += dy;
+        return;
+      }
       // 按行累积：一次滑动换算成整行滚轮，避免亚像素抖动刷屏。
       const cell = Math.max(8, this.element.clientHeight / Math.max(1, this.term.rows));
       this.touchCarry += dy;
@@ -913,6 +942,14 @@ export class HostTerminalView {
       this.updateFollowing();
       this.followFixedGridBottom();
     });
+  }
+
+  /** 固定网格的单行像素高（用于 deltaMode=1 的滚轮换算）；量不到时退回字号估算。 */
+  private fixedLineHeight(): number {
+    const screen = this.term.element?.querySelector('.xterm-screen') as HTMLElement | null;
+    const h = screen?.getBoundingClientRect().height ?? 0;
+    if (h > 0 && this.term.rows > 0) return h / this.term.rows;
+    return Math.max(8, (this.term.options.fontSize ?? DEFAULT_FONT_SIZE) * 1.2);
   }
 
   /** Keep bottom-anchored TUI menus visible in an oversized native grid, like the session terminal. */

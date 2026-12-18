@@ -174,4 +174,31 @@ describe('management terminal layout', () => {
       await page.screenshot({ path: `${process.env.BOTMUX_TERMINAL_EVIDENCE}/model-selection-${renderer}.png` });
     }
   });
+
+  it('routes a real wheel gesture to the outer grid even in mouse mode', async () => {
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.evaluate(() => (window as any).createFixedView('dom'));
+    // 模型菜单一类全屏 TUI 会打开 ?1002/?1006 鼠标上报：旧实现把 wheel 编码成鼠标帧
+    // 发给 PTY 并阻止默认滚动，外层固定网格滚不动。
+    const output = '\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H'
+      + 'LINE-00\r\n'.repeat(49) + 'LINE-49';
+    await page.evaluate(async data => {
+      (window as any).socket.output(data);
+      await (window as any).flush();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, output);
+    const before = await page.evaluate(() => {
+      const el = (window as any).view.element;
+      const r = el.getBoundingClientRect();
+      return { top: el.scrollTop, max: el.scrollHeight - el.clientHeight, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    expect(before.max).toBeGreaterThan(100);
+    const binaryBefore = await page.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+    await page.mouse.move(before.x, before.y);
+    await page.mouse.wheel(0, -300);
+    await expect.poll(() => page.evaluate(() => (window as any).view.element.scrollTop)).toBeLessThan(before.top - 100);
+    // wheel 被外层消费：不得转成鼠标上报字节发给 PTY。
+    const binaryAfter = await page.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+    expect(binaryAfter).toBe(binaryBefore);
+  });
 });

@@ -63,6 +63,7 @@ function startHarness(extra: {
   tmuxArgs?: string[];
   describeManagedTmuxSession?: (n: string) => string | undefined;
   localPeerIdentity?: boolean;
+  fixedSizePollMs?: number;
 } = {}): Promise<Harness> {
   const { localPeerIdentity, ...mgrExtra } = extra;
   const mgr = createHostTerminalManager({
@@ -704,6 +705,28 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     expect(result.status).toBe(409);
     expect(result.json.error).toBe('tmux_size_unavailable');
     expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}').trim()).toBe('1100');
+  });
+
+  it('follows a native window resize after open and broadcasts the new fixed grid', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+    harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 80 });
+    const created = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(created.status).toBe(200);
+    expect(created.json.terminal).toMatchObject({ cols: 100, rows: 41, fixedSize: true });
+    const c = client(wsUrl(harness, created.json.terminal.id));
+    await c.opened();
+    c.controls.length = 0;
+    // 查看器打开之后，worker / 用户把托管窗口从 100x40 改成 120x45。
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '120', '-y', '45');
+    await c.waitFor(
+      () => c.controls.some((m: any) => m.t === 'size' && m.cols === 120 && m.rows === 46),
+      'followed native resize to 120x46',
+      10_000,
+    );
+    // ignore-size 仍生效：网页 attach PTY 跟随变大，但不反向改动托管窗口。
+    expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}x#{window_height}').trim()).toBe('120x45');
   });
 
   it('attaches with -E so the clean web client env never rewrites the session environment', async () => {
