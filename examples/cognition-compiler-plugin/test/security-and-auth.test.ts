@@ -166,7 +166,10 @@ describe('security primitives and HTTP auth boundaries', () => {
     expect(isAllowedLoopbackHostHeader('127.0.0.1', 18792)).toBe(false);
     expect(isAllowedLoopbackHostHeader('localhost', 18792)).toBe(false);
     expect(isAllowedLoopbackHostHeader('127.0.0.1', 80)).toBe(true);
-    expect(isAllowedLoopbackHostHeader('localhost', 443)).toBe(true);
+    expect(isAllowedLoopbackHostHeader('localhost', 443)).toBe(false);
+    expect(isAllowedLoopbackHostHeader('127.0.0.1', 443)).toBe(false);
+    expect(isAllowedLoopbackHostHeader('localhost:443', 443)).toBe(true);
+    expect(isAllowedLoopbackHostHeader('127.0.0.1:443', 443)).toBe(true);
     expect(isAllowedLoopbackHostHeader('evil.com:18792', 18792)).toBe(false);
     expect(isAllowedLoopbackHostHeader('127.0.0.1:9999', 18792)).toBe(false);
     expect(isAllowedLoopbackHostHeader('127.0.0.1@evil.com', 18792)).toBe(false);

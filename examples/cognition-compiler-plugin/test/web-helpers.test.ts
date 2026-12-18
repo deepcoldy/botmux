@@ -405,4 +405,210 @@ describe('web UI pure-DOM helpers (markdown underscore rules, SVG chart sizing, 
       else g.HTMLElement = prevHTMLElement;
     }
   });
+
+  // [R2-3-06] P2-A: clicking re-lock before read policy is synced immediately clears credentials and masks the page;
+  // stays masked while overview request is pending, stays masked on network failure (and ignores stale in-flight
+  // pre-lock overview/view responses), and unmasks only when overview explicitly returns authRequiredForReads === false.
+  it('[R2-3-06] masks page immediately when re-locking before read policy sync, stays masked on failure, and recovers only on explicit false', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g.window;
+    const prevFetch = g.fetch;
+    const prevDoc = g.document;
+    const prevHTMLElement = g.HTMLElement;
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 12; i += 1) await Promise.resolve();
+      await new Promise<void>((r) => globalThis.setTimeout(r, 15));
+    };
+
+    const runScenario = async (outcome: 'network-fail' | 'open-false' | 'require-true' | 'missing-flag') => {
+      const store = new Map<string, string>();
+      store.set('botmux_cognition_token', 'tok-unsynced-session');
+      const makeStorage = (m = new Map<string, string>()) => ({
+        getItem: (k: string) => m.get(k) ?? null,
+        setItem: (k: string, v: string) => { m.set(k, String(v)); },
+        removeItem: (k: string) => { m.delete(k); },
+      });
+      const sessionStorage = makeStorage(store);
+      const localStorage = makeStorage();
+
+      const makeEl = (tag: string, id = '') => {
+        const n = new FakeNode();
+        n.tagName = tag;
+        if (id) n.id = id;
+        return n;
+      };
+      const byId = new Map<string, FakeNode>();
+      for (const id of [
+        'main-content', 'sidebar-nav', 'mobile-nav', 'topbar-title', 'topbar-subtitle',
+        'sidebar-health-dot', 'sidebar-health-text', 'btn-auth', 'icon-auth', 'label-auth',
+        'btn-refresh', 'icon-refresh', 'btn-theme', 'icon-theme', 'label-theme',
+        'modal-root', 'toast-root',
+      ]) {
+        byId.set(id, makeEl('div', id));
+      }
+      const mainContent = byId.get('main-content')!;
+      const btnAuth = byId.get('btn-auth')!;
+      const btnRefresh = byId.get('btn-refresh')!;
+      const winListeners = new Map<string, Array<(e: unknown) => void>>();
+
+      g.HTMLElement = FakeNode;
+      g.window = {
+        sessionStorage,
+        localStorage,
+        location: { hash: '#traces' },
+        addEventListener: (ev: string, fn: (e: unknown) => void) => {
+          const list = winListeners.get(ev) ?? [];
+          list.push(fn);
+          winListeners.set(ev, list);
+        },
+        removeEventListener: (ev: string, fn: (e: unknown) => void) => {
+          winListeners.set(ev, (winListeners.get(ev) ?? []).filter((f) => f !== fn));
+        },
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+      };
+      g.document = {
+        documentElement: makeEl('html'),
+        body: makeEl('body'),
+        getElementById: (id: string) => byId.get(id) ?? null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: (tag: string) => makeEl(tag),
+        createElementNS: (_ns: string, tag: string) => makeEl(tag),
+        createTextNode: (text: string) => {
+          const n = makeEl('#text');
+          n.textContent = String(text);
+          return n;
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+
+      let resolveInitialOverview!: (v: unknown) => void;
+      let resolvePostLockOverview!: (v: unknown) => void;
+      let rejectPostLockOverview!: (e: unknown) => void;
+      let resolveInitialTraces!: (v: unknown) => void;
+      let overviewCalls = 0;
+      let tracesCalls = 0;
+      const overviewTokens: string[] = [];
+
+      g.fetch = (url: string, init?: { headers?: Record<string, string> }) => {
+        const u = String(url);
+        const tok = String(init?.headers?.['X-Console-Token'] ?? '');
+        if (u.startsWith('/api/overview')) {
+          overviewCalls += 1;
+          overviewTokens.push(tok);
+          if (overviewCalls === 1) {
+            return new Promise((resolve) => { resolveInitialOverview = resolve; });
+          }
+          return new Promise((resolve, reject) => {
+            resolvePostLockOverview = resolve;
+            rejectPostLockOverview = reject;
+          });
+        }
+        if (u.startsWith('/api/traces')) {
+          tracesCalls += 1;
+          if (tracesCalls <= 2 && tok === 'tok-unsynced-session') {
+            return new Promise((resolve) => {
+              if (u.includes('analytics')) {
+                resolve({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true, data: {} }) });
+              } else {
+                resolveInitialTraces = resolve;
+              }
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ ok: true, data: { total: 0, items: [] } }),
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true, data: {} }) });
+      };
+
+      const apiMod = await import('../web/lib/api.js');
+      apiMod.resetAuthState();
+      await import(`../web/app.js?r23-${outcome}-${Date.now()}-${Math.random()}`);
+      await Promise.resolve();
+
+      // Policy is NOT yet synced while initial overview is pending; simulate previously rendered content.
+      expect(apiMod.isAuthPolicySynced()).toBe(false);
+      expect(apiMod.isUnlocked()).toBe(true);
+
+      // Click re-lock synchronously BEFORE initial overview settles.
+      btnAuth.dispatch('click');
+      expect(apiMod.isUnlocked()).toBe(false);
+      expect(sessionStorage.getItem('botmux_cognition_token')).toBeNull();
+      expect(mainContent.querySelector('.lock-screen')).not.toBeNull();
+
+      // While post-lock overview is still pending, stale pre-lock overview (claiming false!) and stale traces resolve.
+      expect(overviewCalls).toBe(2);
+      expect(overviewTokens[1]).toBe('');
+      resolveInitialOverview({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, data: { status: 'healthy', authRequiredForReads: false } }),
+      });
+      resolveInitialTraces({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, data: { total: 1, items: [{ traceId: 'stale-secret' }] } }),
+      });
+      await flushMicrotasks();
+      expect(mainContent.querySelector('.lock-screen')).not.toBeNull();
+
+      // Now settle the post-lock overview policy check.
+      if (outcome === 'network-fail') {
+        rejectPostLockOverview(new TypeError('network down'));
+      } else if (outcome === 'open-false') {
+        resolvePostLockOverview({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ok: true, data: { status: 'healthy', authRequiredForReads: false, authRequiredForWrites: true } }),
+        });
+      } else if (outcome === 'require-true') {
+        resolvePostLockOverview({
+          ok: false,
+          status: 401,
+          text: async () => JSON.stringify({ ok: false, error: 'Unauthorized', code: 'unauthorized' }),
+        });
+      } else {
+        resolvePostLockOverview({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ok: true, data: { status: 'healthy' } }),
+        });
+      }
+      await flushMicrotasks();
+
+      if (outcome === 'open-false') {
+        expect(mainContent.querySelector('.lock-screen')).toBeNull();
+        expect(apiMod.isAuthPolicySynced()).toBe(true);
+        expect(apiMod.getAuthRequiredForReads()).toBe(false);
+      } else {
+        expect(mainContent.querySelector('.lock-screen')).not.toBeNull();
+        // Refreshing while masked after failure/unknown policy must keep the lock screen active.
+        btnRefresh.dispatch('click');
+        expect(mainContent.querySelector('.lock-screen')).not.toBeNull();
+      }
+    };
+
+    try {
+      await runScenario('network-fail');
+      await runScenario('missing-flag');
+      await runScenario('require-true');
+      await runScenario('open-false');
+    } finally {
+      const apiMod = await import('../web/lib/api.js');
+      apiMod.resetAuthState();
+      g.document = prevDoc;
+      if (prevWindow === undefined) delete g.window;
+      else g.window = prevWindow;
+      if (prevFetch === undefined) delete g.fetch;
+      else g.fetch = prevFetch;
+      if (prevHTMLElement === undefined) delete g.HTMLElement;
+      else g.HTMLElement = prevHTMLElement;
+    }
+  });
 });

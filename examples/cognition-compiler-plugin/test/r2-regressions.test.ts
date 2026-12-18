@@ -11,6 +11,7 @@ import {
   readlinkSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -41,7 +42,10 @@ import {
   atomicWriteFile,
   canonicalJson,
   ensureSafeSubdir,
+  isAllowedLoopbackHostHeader,
+  isAllowedLoopbackOrigin,
   resolveWikiLockPath,
+  SecurityError,
   sha256Hex,
   toSlug,
 } from '../src/security.js';
@@ -55,6 +59,7 @@ import {
   normalizeIsoTimestamp,
   redactTraceRecord,
   scanIncrementalTraces,
+  TurnRedactedJsonlScanner,
   verifyAndImportTraceBundle,
 } from '../src/traces.js';
 import type { ExportedTraceRecord, PluginConfig, WikiConfig } from '../src/types.js';
@@ -1642,10 +1647,12 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
     expect(saved[0]!.targetPath).toBe('skills/orders-api/SKILL.md');
     expect(saved[0]!.beforeBytes).toBe(0);
 
-    // 2) Single-call when ONLY oncall non-P2P traces are present.
-    let singleCallCount = 0;
-    const mockDriver = new MockCompilerDriver(async () => {
-      singleCallCount += 1;
+    // 2) Even when ONLY oncall non-P2P traces are present, a team wiki with scoped business repos
+    // still splits into isolated `wiki` and `business` calls so historical wiki context never enters business requests (R2-3 P1-A);
+    // without scoped business repos it stays a single `wiki` call.
+    const seenTracks: string[] = [];
+    const mockDriver = new MockCompilerDriver(async (inp) => {
+      seenTracks.push(inp.compileTrack ?? 'wiki');
       return { wikiUpdates: [], skillProposals: [], openLoops: [], consumedInboxPaths: [], processedTraceKeys: [], summary: 'ok' };
     });
     await runSingleWriterCompile({
@@ -1659,7 +1666,20 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
       businessRepoSummaries: snapshots,
       businessSkillContents: skillContents,
     });
-    expect(singleCallCount).toBe(1);
+    expect(seenTracks).toEqual(['wiki', 'business']);
+
+    seenTracks.length = 0;
+    await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: mockDriver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [oncallTrace],
+      businessRepoSummaries: [],
+    });
+    expect(seenTracks).toEqual(['wiki']);
 
     // 2b) Heuristic driver on mixed general/oncall batch keeps general trace out of business_skill while still proposing oncall business_skill.
     const heurStorage = new PluginStorage(join(tmp, 'state-heur-mix'), 'L0');
@@ -2225,8 +2245,8 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
     expect(hasTurnRedactedTypeMarker(Buffer.from('{"type":"turn_redacted"}'))).toBe(true);
     expect(hasTurnRedactedTypeMarker(Buffer.from('{"type"  \t :   "turn_redacted"}'))).toBe(true);
     expect(hasTurnRedactedTypeMarker(Buffer.from('{"text":"\\"type\\":\\"turn_redacted\\""}'))).toBe(false);
-    expect(hasTurnRedactedTypeMarker(Buffer.from('\\\\"type":"turn_redacted"'))).toBe(true);
-    expect(hasTurnRedactedTypeMarker(Buffer.from('\\\\\\"type":"turn_redacted"'))).toBe(false);
+    expect(hasTurnRedactedTypeMarker(Buffer.from('{"a":"\\\\","type":"turn_redacted"}'))).toBe(true);
+    expect(hasTurnRedactedTypeMarker(Buffer.from('{"a":"\\\\\\"type\\":\\"turn_redacted\\""}'))).toBe(false);
 
     const rawDir = join(tmp, 'raw');
     const hubDir = join(tmp, 'hub');
@@ -2795,5 +2815,802 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
     ].join('\n');
     const untouched = buildSkeletonSlimmedSkill('Pure Runbook', pureSop, Buffer.byteLength(pureSop, 'utf8'), pureSop.split('\n').length);
     expect(untouched).toBe(pureSop);
+  });
+
+  // [R2-3-01] P0-A: 25 distinct inbox pages + mixed general/oncall batch (oncall has loaded skill and needs a new page)
+  // -> business track must NOT advance wiki-skipped trace cursor or consume inbox notes; next round still scans & compiles it.
+  it('[R2-3-01] prevents business track from advancing wiki-skipped trace cursor or inbox ack under page/loop/bullet caps', async () => {
+    const wikiRoot = join(tmp, 'wiki-r23-01');
+    const stateDir = join(tmp, 'state-r23-01');
+    const bizRepo = join(tmp, 'biz-r23-01');
+    const rawDir = join(tmp, 'raw-r23-01');
+    const hubDir = join(tmp, 'hub-r23-01');
+    mkdirSync(join(bizRepo, 'skills', 'existing-triage'), { recursive: true });
+    writeFileSync(join(bizRepo, 'skills', 'existing-triage', 'SKILL.md'), '---\nname: existing-triage\n---\n# Existing\n');
+    const wiki = createGitWiki(wikiRoot, {
+      id: 'team-r23',
+      template: 'team',
+      traceModes: ['oncall', 'general'],
+      allowedBusinessRepos: ['biz'],
+    });
+    const storage = new PluginStorage(stateDir, 'L0');
+    const repoConfigs = [{ name: 'biz', root: bizRepo, skillGlobs: ['**/SKILL.md'], knowledgeGlobs: ['docs/**/*.md'] }];
+    const { snapshots, skillContents } = scanBusinessReposReadOnly(repoConfigs, []);
+
+    // Seed 25 inbox notes targeting 25 distinct entity pages (saturates MAX_WIKI_UPDATES = 25).
+    for (let i = 0; i < 25; i += 1) {
+      writeWikiInboxNoteSafe(wiki, {
+        source: 'user',
+        entity: `inbox-cap-${String(i).padStart(2, '0')}-service`,
+        title: `Inbox cap note ${i}`,
+        body: `Fact ${i} for distinct page.`,
+        kind: 'entity',
+      }, storage.redactionSalt);
+    }
+
+    makeRawTraceDir(rawDir, 'tr-gen-r23-01', { mode: 'general', scope: 'chat', loadedSkills: [] }, {
+      summary: { signal: 'general-cap-service discussion', conclusion: 'Needs its own general page.' },
+    });
+    makeRawTraceDir(rawDir, 'tr-oncall-r23-01', { mode: 'oncall', scope: 'thread', loadedSkills: ['existing-triage'] }, {
+      summary: { signal: 'oncall-cap-service outage', conclusion: 'Needs its own new wiki page despite loaded skill.' },
+    });
+
+    const scan1 = scanIncrementalTraces({
+      traceDirs: [rawDir],
+      traceHubDir: hubDir,
+      cursor: storage.loadTraceCursor(wiki.id),
+      salt: storage.redactionSalt,
+      allowedModes: wiki.traceModes,
+    });
+    expect(scan1.newTraces.map((t) => t.traceId).sort()).toEqual(['tr-gen-r23-01', 'tr-oncall-r23-01']);
+
+    const run1 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: scan1.newTraces,
+      traceKeysById: scan1.traceKeysById,
+      nextTraceCursor: scan1.nextCursor,
+      businessRepoSummaries: snapshots,
+      businessRepoConfigs: repoConfigs,
+      businessSkillContents: skillContents,
+    });
+    expect(run1.status).toBe('completed');
+    expect(run1.inboxConsumed).toBe(25);
+    expect(listInboxNotes(wikiRoot).length).toBe(0);
+
+    // Neither the general nor the oncall trace may advance in cursor because wiki track hit MAX_WIKI_UPDATES.
+    const cursorAfter1 = storage.loadTraceCursor(wiki.id);
+    const oncallKey = scan1.traceKeysById['tr-oncall-r23-01']!;
+    const genKey = scan1.traceKeysById['tr-gen-r23-01']!;
+    expect(cursorAfter1[oncallKey]).toBeUndefined();
+    expect(cursorAfter1[genKey]).toBeUndefined();
+    expect(existsSync(join(wikiRoot, 'entities', 'oncall-cap-service.md'))).toBe(false);
+
+    // Verify heuristic explicitly flags truncatedOrFiltered on page overflow.
+    const heurCheck = await new HeuristicCompilerDriver().compile({
+      wiki,
+      inboxNotes: Array.from({ length: 26 }, (_, i) => ({
+        filename: `n-${i}.md`,
+        entity: `overflow-${i}-service`,
+        content: `Line ${i}`,
+        kind: 'entity',
+      })),
+      newTraces: [],
+      existingIndex: '',
+      relevantPages: [],
+      businessRepoSummaries: [],
+      salt: 's',
+      compileTrack: 'wiki',
+      allowBusinessProposals: false,
+    });
+    expect(heurCheck.truncatedOrFiltered).toBe(true);
+    expect(heurCheck.consumedInboxPaths.length).toBe(25);
+
+    // Second pass: both traces are still returned by incremental scan, compiled into wiki pages, and advance cursor.
+    const scan2 = scanIncrementalTraces({
+      traceDirs: [rawDir],
+      traceHubDir: hubDir,
+      cursor: cursorAfter1,
+      salt: storage.redactionSalt,
+      allowedModes: wiki.traceModes,
+    });
+    expect(scan2.newTraces.map((t) => t.traceId).sort()).toEqual(['tr-gen-r23-01', 'tr-oncall-r23-01']);
+    const run2 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: scan2.newTraces,
+      traceKeysById: scan2.traceKeysById,
+      nextTraceCursor: scan2.nextCursor,
+      businessRepoSummaries: snapshots,
+      businessRepoConfigs: repoConfigs,
+      businessSkillContents: skillContents,
+    });
+    expect(run2.status).toBe('completed');
+    const cursorAfter2 = storage.loadTraceCursor(wiki.id);
+    expect(cursorAfter2[oncallKey]?.traceId).toBe('tr-oncall-r23-01');
+    expect(cursorAfter2[genKey]?.traceId).toBe('tr-gen-r23-01');
+    expect(existsSync(join(wikiRoot, 'entities', 'oncall-cap-service.md'))).toBe(true);
+
+    // Business track returning consumedInboxPaths or rejecting a proposal gates cursor without consuming inbox.
+    const inboxFile = writeWikiInboxNoteSafe(wiki, {
+      source: 'user',
+      entity: 'gate-service',
+      title: 'Gate note',
+      body: 'Keep unconsumed if wiki omits it.',
+      kind: 'entity',
+    }, storage.redactionSalt);
+    const gateTrace = makeTrace({ traceId: 'tr-gate-r23', mode: 'oncall', scope: 'thread' });
+    const gateKey = 'raw:tr-gate-r23';
+    const gateNext = { [gateKey]: { mtimeMs: 99, updatedAt: gateTrace.updatedAt, size: 10, traceId: gateTrace.traceId } };
+    const gateDriver = new MockCompilerDriver(async (inp) => {
+      if (inp.compileTrack === 'business') {
+        return {
+          wikiUpdates: [],
+          skillProposals: [],
+          openLoops: [],
+          consumedInboxPaths: [`inbox/${inboxFile.filename}`], // ignored because business track owns no inbox
+          processedTraceKeys: [gateKey],
+          summary: 'biz ack',
+        };
+      }
+      return {
+        wikiUpdates: [],
+        skillProposals: [],
+        openLoops: [],
+        consumedInboxPaths: [],
+        processedTraceKeys: [], // wiki did NOT confirm gateTrace
+        summary: 'wiki unconfirmed',
+      };
+    });
+    await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: gateDriver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [gateTrace],
+      traceKeysById: { [gateTrace.traceId]: gateKey },
+      nextTraceCursor: gateNext,
+      businessRepoSummaries: snapshots,
+      businessRepoConfigs: repoConfigs,
+      businessSkillContents: skillContents,
+    });
+    expect(listInboxNotes(wikiRoot)).toContain(inboxFile.filename);
+    expect(storage.loadTraceCursor(wiki.id)[gateKey]).toBeUndefined();
+  });
+
+  // [R2-3-02] P0-B: cross-chunk finite-state JSONL scanner detects arbitrary JSON whitespace, Unicode escapes,
+  // and split \u005f across 64 KiB boundary (past 200 events and past 4 MiB); zero false positives on escaped
+  // string values and valid multi-byte UTF-8; fails closed on malformed JSONL / >128 nesting depth.
+  it('[R2-3-02] detects non-compact and Unicode-escaped turn_redacted across 64 KiB boundaries with zero false positives and fail-closed malformed handling', () => {
+    // 1-byte chunking unit checks.
+    const scanByteByByte = (raw: string) => {
+      const s = new TurnRedactedJsonlScanner();
+      const buf = Buffer.from(raw, 'utf8');
+      for (let i = 0; i < buf.length; i += 1) {
+        s.feed(buf.subarray(i, i + 1));
+      }
+      return s.finish();
+    };
+    expect(scanByteByByte('{"type":         "turn_redacted"}\n')).toEqual({ hasProtectedMarker: true, malformed: false });
+    expect(scanByteByByte('{"type":"turn\\u005fredacted"}\n')).toEqual({ hasProtectedMarker: true, malformed: false });
+    expect(scanByteByByte('{"\\u0074ype":"turn_redacted"}\n')).toEqual({ hasProtectedMarker: true, malformed: false });
+    expect(scanByteByByte('{\n  "\\u006bind"\t\r\n:\n  "turn\\u005Fredacted"\n}\n')).toEqual({ hasProtectedMarker: true, malformed: false });
+    expect(scanByteByByte('{"note":"{\\"type\\":\\"turn_redacted\\"}"}\n')).toEqual({ hasProtectedMarker: false, malformed: false });
+    expect(scanByteByByte('{"note":"turn\\\\u005fredacted"}\n')).toEqual({ hasProtectedMarker: false, malformed: false });
+    expect(scanByteByByte('{"type":"turn\\\\u005fredacted"}\n')).toEqual({ hasProtectedMarker: false, malformed: false });
+    expect(scanByteByByte('{"type":["turn_redacted"],"nested":{"other":"turn_redacted"}}\n')).toEqual({ hasProtectedMarker: false, malformed: false });
+    expect(scanByteByByte('{"note":"中文告警🚀与代理对\\uD83D\\uDE00正常日志"}\n\n   \t\n')).toEqual({ hasProtectedMarker: false, malformed: false });
+    expect(scanByteByByte('{"broken": "unclosed}\n').malformed).toBe(true);
+    expect(scanByteByByte('{"type": "turn\\u005gredacted"}\n').malformed).toBe(true);
+    expect(scanByteByByte('{type: "tool"}\n').malformed).toBe(true);
+    expect(scanByteByByte('{"a":'.repeat(129) + '1' + '}'.repeat(129)).malformed).toBe(true);
+
+    const rawDir = join(tmp, 'raw-r23-02');
+    const hubDir = join(tmp, 'hub-r23-02');
+    mkdirSync(rawDir, { recursive: true });
+    const header200 = `${Array.from({ length: 200 }, (_, i) => JSON.stringify({ type: 'tool', seq: i })).join('\n')}\n`;
+
+    // After line 200: wide whitespace, \u005f value escape, \u0074 key escape.
+    const dWs = makeRawTraceDir(rawDir, 'tr-201-ws', { mode: 'oncall', scope: 'thread' });
+    writeFileSync(join(dWs, 'events.jsonl'), `${header200}{"type":            "turn_redacted"}\n`);
+
+    const dValEsc = makeRawTraceDir(rawDir, 'tr-201-valesc', { mode: 'oncall', scope: 'thread' });
+    writeFileSync(join(dValEsc, 'events.jsonl'), `${header200}{"type":"turn\\u005fredacted"}\n`);
+
+    const dKeyEsc = makeRawTraceDir(rawDir, 'tr-201-keyesc', { mode: 'oncall', scope: 'thread' });
+    writeFileSync(join(dKeyEsc, 'events.jsonl'), `${header200}{"\\u0074ype":"turn_redacted"}\n`);
+
+    // Past 4 MiB with `\u005f` split directly across a 64 KiB chunk boundary (`\u00` before, `5f` after).
+    const writeSplitAtBoundary = (id: string, marker: string, splitOffsetInsideMarker: number) => {
+      const dir = makeRawTraceDir(rawDir, id, { mode: 'oncall', scope: 'thread' });
+      const firstLine = `${JSON.stringify({ type: 'note', text: 'ok' })}\n`;
+      const boundary = 4 * 1024 * 1024 + 64 * 1024;
+      const prefix = '{"type":"note","pad":"';
+      const padLen = boundary - firstLine.length - prefix.length - splitOffsetInsideMarker;
+      writeFileSync(join(dir, 'events.jsonl'), `${firstLine}${prefix}${'a'.repeat(padLen)}${marker}\n`);
+    };
+    writeSplitAtBoundary('tr-4m-split-u005f', '","type":"turn\\u005fredacted"}', '","type":"turn\\u00'.length);
+    writeSplitAtBoundary('tr-4m-split-key', '","\\u0074ype":          "turn_redacted"}', '","\\u00'.length);
+    writeSplitAtBoundary('tr-4m-split-ws', '","type":                    "turn_redacted"}', '","type":          '.length);
+
+    // Malformed line past 200 -> fail-closed protected/unverifiable.
+    const dBad = makeRawTraceDir(rawDir, 'tr-201-malformed', { mode: 'oncall', scope: 'thread' });
+    writeFileSync(join(dBad, 'events.jsonl'), `${header200}{"type":"tool","bad":"\\u12zz"}\n`);
+
+    // Clean trace past 4 MiB containing pseudo-markers inside string values & multi-byte UTF-8 across chunk boundary.
+    const dClean = makeRawTraceDir(rawDir, 'tr-4m-clean-utf8', { mode: 'oncall', scope: 'thread' });
+    const cleanFirst = `${JSON.stringify({ type: 'note', text: 'hello' })}\n`;
+    const cleanBoundary = 4 * 1024 * 1024 + 64 * 1024;
+    const cleanPrefix = '{"type":"note","pad":"';
+    const utf8Filler = '中文🚀'; // 10 UTF-8 bytes
+    const cleanPadLen = cleanBoundary - cleanFirst.length - cleanPrefix.length - 1;
+    const cleanTail = `${utf8Filler}","note":"{\\"type\\":\\"turn_redacted\\"}","esc":"turn\\\\u005fredacted"}\n`;
+    writeFileSync(join(dClean, 'events.jsonl'), `${cleanFirst}${cleanPrefix}${'b'.repeat(cleanPadLen)}${cleanTail}`);
+
+    const visible = loadAllTraces({ traceDirs: [rawDir], traceHubDir: hubDir, salt: 's', redact: true });
+    expect(visible.map((t) => t.traceId)).toEqual(['tr-4m-clean-utf8']);
+    expect(visible[0]!.events.length).toBe(1);
+
+    const all = new Map(
+      loadAllTraces({ traceDirs: [rawDir], traceHubDir: hubDir, salt: 's', redact: true, includeProtected: true })
+        .map((t) => [t.traceId, t]),
+    );
+    for (const id of ['tr-201-ws', 'tr-201-valesc', 'tr-201-keyesc', 'tr-4m-split-u005f', 'tr-4m-split-key', 'tr-4m-split-ws']) {
+      expect(isProtectedTraceRecord(all.get(id))).toBe(true);
+    }
+    expect(all.get('tr-201-malformed')?.meta.unverifiable).toBe(true);
+    expect(isProtectedTraceRecord(all.get('tr-201-malformed'))).toBe(true);
+    expect(hasTurnRedactedTypeMarker(Buffer.from('{"note":"{\\"type\\":\\"turn_redacted\\"}"}'))).toBe(false);
+  });
+
+  // [R2-3-03] P0-C: revert binds expected hashes to prevHead OIDs/modes, refusing to overwrite gitignored files
+  // at `A` paths, refusing symlink/file parent paths, and refusing M/D edits occurring between post-lint status and publish.
+  it('[R2-3-03] refuses to overwrite gitignored local files or post-lint M/D edits during isolated revert', () => {
+    const wikiRoot = join(tmp, 'wiki-r23-03');
+    const stateDir = join(tmp, 'state-r23-03');
+    const wiki = createGitWiki(wikiRoot);
+    new PluginStorage(stateDir, 'L0');
+
+    mkdirSync(join(wikiRoot, 'topics'), { recursive: true });
+    const localPage = join(wikiRoot, 'topics', 'local.md');
+    writeFileSync(localPage, '---\ntitle: "Local"\ntype: topic\nupdated: 2026-12-18\nsummary: "L"\n---\n\n# Local\n\nold tracked\n');
+    writeFileSync(join(wikiRoot, 'topics', 'edit.md'), '---\ntitle: "Edit"\ntype: topic\nupdated: 2026-12-18\nsummary: "E"\n---\n\n# Edit\n\nv1\n');
+    const baseIdx = readFileSync(join(wikiRoot, 'index.md'), 'utf8').trimEnd();
+    writeFileSync(join(wikiRoot, 'index.md'), `${baseIdx}\n- [Local](topics/local.md) — L\n- [Edit](topics/edit.md) — E\n`);
+    git(wikiRoot, ['add', '-A']);
+    git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'add local and edit']);
+
+    // Commit deleting topics/local.md and updating index.md.
+    unlinkSync(localPage);
+    writeFileSync(join(wikiRoot, 'index.md'), `${baseIdx}\n- [Edit](topics/edit.md) — E\n`);
+    git(wikiRoot, ['add', '-A']);
+    git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'delete local']);
+    const deleteSha = git(wikiRoot, ['rev-parse', 'HEAD']);
+
+    // Ignore topics/local.md and create a brand-new untracked user file at the same path.
+    writeFileSync(join(wikiRoot, '.gitignore'), 'topics/local.md\n');
+    git(wikiRoot, ['add', '.gitignore']);
+    git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'ignore local']);
+    const headBefore = git(wikiRoot, ['rev-parse', 'HEAD']);
+    const userLocalBytes = Buffer.from('PRECIOUS_UNTRACKED_IGNORED_USER_FILE_BYTES\n', 'utf8');
+    writeFileSync(localPage, userLocalBytes);
+    expect(git(wikiRoot, ['status', '--porcelain', '--'])).toBe('');
+
+    expect(() => revertWikiCommit(wiki, deleteSha, realLint, { stateDir })).toThrow(/already exists|concurrent/i);
+    expect(readFileSync(localPage).equals(userLocalBytes)).toBe(true);
+    expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(headBefore);
+
+    // Also verify M path edited strictly AFTER post-lint git status check (before publish) is rejected & preserved.
+    unlinkSync(localPage);
+    writeFileSync(join(wikiRoot, 'topics', 'edit.md'), '---\ntitle: "Edit"\ntype: topic\nupdated: 2026-12-18\nsummary: "E"\n---\n\n# Edit\n\nv2\n');
+    git(wikiRoot, ['add', '-A']);
+    git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'update edit v2']);
+    const editV2Sha = git(wikiRoot, ['rev-parse', 'HEAD']);
+
+    const concurrentEdit = 'POST_LINT_WINDOW_MANUAL_EDIT\n';
+    expect(() => revertWikiCommit(wiki, editV2Sha, realLint, {
+      stateDir,
+      onBeforePublish: () => {
+        writeFileSync(join(wikiRoot, 'topics', 'edit.md'), concurrentEdit, 'utf8');
+      },
+    })).toThrow(/modified concurrently/i);
+    expect(readFileSync(join(wikiRoot, 'topics', 'edit.md'), 'utf8')).toBe(concurrentEdit);
+    expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(editV2Sha);
+
+    // Also verify parent directory replaced with a regular file blocks `A` revert cleanly.
+    const wikiRoot2 = join(tmp, 'wiki-r23-03b');
+    const wiki2 = createGitWiki(wikiRoot2);
+    mkdirSync(join(wikiRoot2, 'topics', 'nested'), { recursive: true });
+    writeFileSync(join(wikiRoot2, 'topics', 'nested', 'item.md'), '---\ntitle: "Item"\ntype: topic\nupdated: 2026-12-18\nsummary: "I"\n---\n\n# Item\n');
+    git(wikiRoot2, ['add', '-A']);
+    git(wikiRoot2, ['commit', '--no-gpg-sign', '-m', 'add nested']);
+    rmSync(join(wikiRoot2, 'topics', 'nested'), { recursive: true, force: true });
+    git(wikiRoot2, ['add', '-A']);
+    git(wikiRoot2, ['commit', '--no-gpg-sign', '-m', 'remove nested']);
+    const rmNestedSha = git(wikiRoot2, ['rev-parse', 'HEAD']);
+    writeFileSync(join(wikiRoot2, '.gitignore'), 'topics/nested\n');
+    git(wikiRoot2, ['add', '.gitignore']);
+    git(wikiRoot2, ['commit', '--no-gpg-sign', '-m', 'ignore nested']);
+    writeFileSync(join(wikiRoot2, 'topics', 'nested'), 'I_AM_A_FILE_NOT_A_DIR\n');
+    expect(() => revertWikiCommit(wiki2, rmNestedSha, () => ({ ok: true, errors: [], warnings: [], stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 } }), { stateDir })).toThrow(/not a directory|unsafe/i);
+    expect(readFileSync(join(wikiRoot2, 'topics', 'nested'), 'utf8')).toBe('I_AM_A_FILE_NOT_A_DIR\n');
+  });
+
+  // [R2-3-04] P1-A & P1-B: historical general wiki page + oncall-only batch keeps business HTTP request free
+  // of historical index/page summaries/inbox; kind:skill + repoName rejected; hash slug blocked for all new
+  // business targets (incl. business_knowledge); 17th invalid evidenceId is NOT sliced away before validation;
+  // approval re-verifies kind/repo/targetPath consistency.
+  it('[R2-3-04] isolates business HTTP pass on oncall-only batches and enforces kind/repo/hash-slug/full-evidenceIds validation', async () => {
+    const wikiRoot = join(tmp, 'wiki-r23-04');
+    const stateDir = join(tmp, 'state-r23-04');
+    const bizRepo = join(tmp, 'biz-r23-04');
+    mkdirSync(join(bizRepo, 'skills', 'checkout'), { recursive: true });
+    writeFileSync(join(bizRepo, 'skills', 'checkout', 'SKILL.md'), '---\nname: checkout\n---\n# Checkout\n');
+    mkdirSync(join(bizRepo, 'docs'), { recursive: true });
+    writeFileSync(join(bizRepo, 'docs', 'topic-0123456789ab.md'), '# Existing legacy hash doc\n');
+
+    const wiki = createGitWiki(wikiRoot, {
+      id: 'team-r23-04',
+      template: 'team',
+      traceModes: ['oncall', 'general'],
+      allowedBusinessRepos: ['biz'],
+    });
+    const histSecret = 'HISTORICAL_GENERAL_WIKI_SECRET_R23';
+    const inboxSecret = 'PENDING_INBOX_SECRET_R23';
+    mkdirSync(join(wikiRoot, 'topics'), { recursive: true });
+    writeFileSync(join(wikiRoot, 'topics', 'hist.md'), `---\ntitle: "Hist"\ntype: topic\nupdated: 2026-12-18\nsummary: "${histSecret}"\n---\n\n# Hist\n\n${histSecret}\n`);
+    writeFileSync(join(wikiRoot, 'index.md'), `${readFileSync(join(wikiRoot, 'index.md'), 'utf8').trimEnd()}\n- [Hist](topics/hist.md) — ${histSecret}\n`);
+    git(wikiRoot, ['add', '-A']);
+    git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'add historical general page']);
+
+    const storage = new PluginStorage(stateDir, 'L0');
+    writeWikiInboxNoteSafe(wiki, { source: 'user', entity: 'note-service', title: 'Inbox', body: inboxSecret, kind: 'entity' }, storage.redactionSalt);
+
+    const repoConfigs = [{ name: 'biz', root: bizRepo, skillGlobs: ['**/SKILL.md'], knowledgeGlobs: ['docs/**/*.md'] }];
+    const { snapshots, skillContents } = scanBusinessReposReadOnly(repoConfigs, []);
+    const oncallTrace = makeTrace({ traceId: 'tr-oncall-only-r23', mode: 'oncall', scope: 'thread' });
+
+    const seenReqs: Array<Record<string, unknown>> = [];
+    const sockets = new Set<Socket>();
+    const llmServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages: Array<{ content: string }> };
+        const user = JSON.parse(parsed.messages[1]?.content ?? '{}') as Record<string, unknown>;
+        seenReqs.push(user);
+        const isBiz = Array.isArray(user.businessRepos) && user.businessRepos.length > 0;
+        const reply = isBiz
+          ? {
+              wikiUpdates: [],
+              skillProposals: [
+                // 1) kind: 'skill' smuggling repoName -> MUST be rejected.
+                {
+                  kind: 'skill',
+                  repoName: 'biz',
+                  targetPath: 'skills/smuggled/SKILL.md',
+                  title: 'Smuggled',
+                  rationale: 'Should fail kind/repo check',
+                  evidenceIds: ['tr-oncall-only-r23'],
+                  beforeContent: '',
+                  afterContent: '# Bad\n',
+                },
+                // 2) business_knowledge targeting a NEW hash-fallback slug -> MUST be rejected.
+                {
+                  kind: 'business_knowledge',
+                  repoName: 'biz',
+                  targetPath: 'docs/topic-abcdef123456.md',
+                  title: 'Hash knowledge',
+                  rationale: 'Should fail hash slug check for non-business_skill',
+                  evidenceIds: ['tr-oncall-only-r23'],
+                  beforeContent: '',
+                  afterContent: '# Bad hash doc\n',
+                },
+                // 3) business_skill targeting non-skill knowledge path -> MUST be rejected.
+                {
+                  kind: 'business_skill',
+                  repoName: 'biz',
+                  targetPath: 'docs/wrong-kind.md',
+                  title: 'Wrong target path',
+                  rationale: 'business_skill must target skill pattern',
+                  evidenceIds: ['tr-oncall-only-r23'],
+                  beforeContent: '',
+                  afterContent: '# Bad\n',
+                },
+                // 4) 16 valid evidenceIds + 17th unresolvable ID -> MUST be rejected (no premature slice(0, 16)).
+                {
+                  kind: 'business_skill',
+                  repoName: 'biz',
+                  targetPath: 'skills/ev17-bad/SKILL.md',
+                  title: '17th bad evidence',
+                  rationale: 'Must inspect item #17',
+                  evidenceIds: [...Array.from({ length: 16 }, () => 'tr-oncall-only-r23'), 'tr-forged-17th'],
+                  beforeContent: '',
+                  afterContent: '# Bad 17th\n',
+                },
+                // 5) Existing scanned hash-slug file updated as business_knowledge -> ALLOWED.
+                {
+                  kind: 'business_knowledge',
+                  repoName: 'biz',
+                  targetPath: 'docs/topic-0123456789ab.md',
+                  title: 'Update existing hash doc',
+                  rationale: 'File exists in scan',
+                  evidenceIds: ['tr-oncall-only-r23', 'repo:biz:docs/topic-0123456789ab.md'],
+                  beforeContent: '# Existing legacy hash doc\n',
+                  afterContent: '# Existing legacy hash doc updated\n',
+                },
+              ],
+              openLoops: [],
+              consumedInboxPaths: [],
+              processedTraceKeys: ['tr-oncall-only-r23'],
+              summary: 'biz',
+            }
+          : {
+              wikiUpdates: [],
+              skillProposals: [],
+              openLoops: [],
+              consumedInboxPaths: [],
+              processedTraceKeys: ['tr-oncall-only-r23'],
+              summary: 'wiki',
+            };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }));
+      });
+    });
+    llmServer.on('connection', (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
+    await new Promise<void>((r) => llmServer.listen(0, '127.0.0.1', () => r()));
+    openServers.push({ server: llmServer, sockets });
+    const llmPort = (llmServer.address() as { port: number }).port;
+
+    const envName = 'TEST_R23_04_KEY';
+    process.env[envName] = 'synthetic-key-r23-04';
+    try {
+      await runSingleWriterCompile({
+        wiki,
+        storage,
+        driver: new HttpLlmCompilerDriver({ baseUrl: `http://127.0.0.1:${llmPort}/v1`, model: 'm', apiKeyEnv: envName }),
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        lintRunner: realLint,
+        newTraces: [oncallTrace], // oncall-only batch!
+        businessRepoSummaries: snapshots,
+        businessRepoConfigs: repoConfigs,
+        businessSkillContents: skillContents,
+      });
+    } finally {
+      delete process.env[envName];
+    }
+
+    expect(seenReqs.length).toBe(2);
+    const bizReq = seenReqs[1]!;
+    expect(JSON.stringify(bizReq)).not.toContain(histSecret);
+    expect(JSON.stringify(bizReq)).not.toContain(inboxSecret);
+    expect(bizReq.existingIndex).toBe('');
+    expect(bizReq.relevantPages).toEqual([]);
+    expect(bizReq.inboxNotes).toEqual([]);
+
+    const saved = storage.loadProposals();
+    expect(saved.map((p) => p.targetPath)).toEqual(['docs/topic-0123456789ab.md']);
+
+    // Approval endpoint rejects legacy illegal combinations directly stored in proposals.json.
+    storage.updateProposals((list) => {
+      list.push(
+        {
+          proposalId: 'prop-legacy-kind-mismatch',
+          createdAt: '2026-12-19T00:00:00.000Z',
+          status: 'pending',
+          wikiId: wiki.id,
+          privacyDomain: 'team',
+          kind: 'skill',
+          repoName: 'biz',
+          targetPath: 'skills/smuggled/SKILL.md',
+          title: 'Legacy mismatch',
+          rationale: 'r',
+          evidenceIds: ['tr-oncall-only-r23'],
+          diff: '--- /dev/null\n+++ b/skills/smuggled/SKILL.md\n@@ -0,0 +1 @@\n+# X\n',
+          beforeBytes: 0,
+          afterBytes: 4,
+          deltaBytes: 4,
+          deltaPct: 100,
+          bloatRisk: 'low',
+        },
+        {
+          proposalId: 'prop-legacy-hash-new',
+          createdAt: '2026-12-19T00:00:00.000Z',
+          status: 'pending',
+          wikiId: wiki.id,
+          privacyDomain: 'team',
+          kind: 'business_knowledge',
+          repoName: 'biz',
+          targetPath: 'docs/pref-abcdef123456.md',
+          title: 'Legacy hash',
+          rationale: 'r',
+          evidenceIds: ['tr-oncall-only-r23'],
+          diff: '--- /dev/null\n+++ b/docs/pref-abcdef123456.md\n@@ -0,0 +1 @@\n+# X\n',
+          beforeBytes: 0,
+          afterBytes: 4,
+          deltaBytes: 4,
+          deltaPct: 100,
+          bloatRisk: 'low',
+        },
+      );
+    });
+    const tok = 'tok-r23-04';
+    const srv = await createCognitionServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        stateDir,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        wikis: [wiki],
+        traceDirs: [],
+        traceHubDir: join(tmp, 'hub-r23-04'),
+        evalDir: join(tmp, 'eval-r23-04'),
+        businessRepos: repoConfigs,
+        compiler: { driver: 'heuristic' },
+        budget: defaultBudgetPolicy(),
+        tokens: { consoleToken: tok },
+      },
+      lintRunner: realLint,
+      env: {},
+    });
+    const { port } = await srv.start();
+    try {
+      for (const pid of ['prop-legacy-kind-mismatch', 'prop-legacy-hash-new']) {
+        const res = await rawHttp({
+          port,
+          method: 'POST',
+          path: `/api/proposals/${pid}/decision`,
+          headers: { 'Content-Type': 'application/json', 'X-Console-Token': tok, Origin: `http://127.0.0.1:${port}` },
+          body: JSON.stringify({ decision: 'approved' }),
+        });
+        expect([400, 403]).toContain(res.status);
+      }
+      const after = new Map(storage.loadProposals().map((p) => [p.proposalId, p.status]));
+      expect(after.get('prop-legacy-kind-mismatch')).toBe('pending');
+      expect(after.get('prop-legacy-hash-new')).toBe('pending');
+    } finally {
+      await srv.stop();
+    }
+  });
+
+  // [R2-3-05] P1-C & P1-D & P1-E:
+  // - saveTraceCursor failure rolls back proposals/openLoops/state/compiler-runs/trace-cursor BEFORE releasing .state.lock,
+  //   and compiler-runs.json contains strictly ONE record (failed) for runId (no completed+failed duplicate).
+  // - stale lock reclaim uses <lockPath>.reclaim arbiter and preserves displaced lock as .lock-conflict-* when linkSync fails.
+  // - Git exact-byte commit and revert preserve 100755 executable mode and reject 120000 symlink entries.
+  it('[R2-3-05] rolls back all 5 state files under one lock on cursor failure, arbitrates stale lock reclaim, and preserves 100755 Git modes', async () => {
+    // 1) P1-C: single-lock rollback of all 5 state files + unique runId upsert.
+    const wikiRoot = join(tmp, 'wiki-r23-05');
+    const stateDir = join(tmp, 'state-r23-05');
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(stateDir, 'L0');
+    const headBefore = git(wikiRoot, ['rev-parse', 'HEAD']);
+    const stateBefore = storage.loadState();
+    const prevKey = 'raw:tr-prev-r23';
+    storage.saveTraceCursor({ [prevKey]: { mtimeMs: 1, updatedAt: '2026-12-18T00:00:00.000Z', size: 1, traceId: 'tr-prev-r23' } }, wiki.id);
+    storage.saveProposals([]);
+    storage.saveOpenLoops([]);
+
+    let stateLockHeldDuringRestore = false;
+    const origRestore = storage.restoreStateFileSnapshots.bind(storage);
+    storage.restoreStateFileSnapshots = (snaps, names) => {
+      stateLockHeldDuringRestore = existsSync(join(stateDir, '.state.lock'));
+      return origRestore(snaps, names);
+    };
+    const origSaveCursor = storage.saveTraceCursor.bind(storage);
+    let failCursor = true;
+    storage.saveTraceCursor = (cur, wikiId) => {
+      origSaveCursor(cur, wikiId); // mutate disk before failing
+      if (failCursor) {
+        failCursor = false;
+        throw new Error('simulated cursor disk error');
+      }
+    };
+
+    const trace = makeTrace({ traceId: 'tr-p1c-1', mode: 'oncall', scope: 'thread' });
+    const traceKey = 'raw:tr-p1c-1';
+    const nextCursor = { [traceKey]: { mtimeMs: 2, updatedAt: trace.updatedAt, size: 10, traceId: trace.traceId } };
+    const failRun = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new MockCompilerDriver(async () => ({
+        wikiUpdates: [{ path: 'topics/p1c.md', type: 'topic', title: 'P1C', summary: 'S', body: 'Body', sources: ['trace:tr-p1c-1'], mode: 'create' }],
+        skillProposals: [{ kind: 'skill', targetPath: 'skills/p1c/SKILL.md', title: 'P1C Skill', rationale: 'r', evidenceIds: ['tr-p1c-1'], beforeContent: '', afterContent: '# P1C\n' }],
+        openLoops: [{ kind: 'question', title: 'P1C Loop', entities: ['api'], evidenceRefs: ['trace:tr-p1c-1'] }],
+        consumedInboxPaths: [],
+        processedTraceKeys: [traceKey],
+        summary: 'p1c',
+      })),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [trace],
+      traceKeysById: { [trace.traceId]: traceKey },
+      nextTraceCursor: nextCursor,
+      businessRepoSummaries: [],
+    });
+    expect(failRun.status).toBe('failed');
+    expect(stateLockHeldDuringRestore).toBe(true);
+    expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    expect(existsSync(join(wikiRoot, 'topics', 'p1c.md'))).toBe(false);
+    expect(storage.loadProposals()).toEqual([]);
+    expect(storage.loadOpenLoops()).toEqual([]);
+    expect(storage.loadState().wikiStatus[wiki.id]).toEqual(stateBefore.wikiStatus[wiki.id]);
+    expect(storage.loadTraceCursor(wiki.id)[traceKey]).toBeUndefined();
+    expect(storage.loadTraceCursor(wiki.id)[prevKey]?.traceId).toBe('tr-prev-r23');
+    const runsForId = storage.loadCompilerRuns().filter((r) => r.runId === failRun.runId);
+    expect(runsForId.length).toBe(1);
+    expect(runsForId[0]!.status).toBe('failed');
+
+    // Direct upsertCompilerRun uniqueness check: completed followed by failed with same runId replaces it.
+    storage.appendCompilerRun({ ...failRun, status: 'completed', error: undefined });
+    storage.appendCompilerRun({ ...failRun, status: 'failed' });
+    const deduped = storage.loadCompilerRuns().filter((r) => r.runId === failRun.runId);
+    expect(deduped.length).toBe(1);
+    expect(deduped[0]!.status).toBe('failed');
+
+    // 2) P1-D: active .reclaim arbiter blocks concurrent reclaimer; linkSync failure preserves .lock-conflict-*.
+    const lockDir = join(tmp, 'locks-r23-05');
+    mkdirSync(lockDir, { recursive: true });
+    const lockPath = join(lockDir, 'target.lock');
+    const oldTime = new Date(Date.now() - 60_000);
+    writeFileSync(lockPath, JSON.stringify({ pid: 999_999, token: 'dead-a', startedAt: '2020-01-01T00:00:00.000Z' }));
+    utimesSync(lockPath, oldTime, oldTime);
+    const arbPath = `${lockPath}.reclaim`;
+    writeFileSync(arbPath, JSON.stringify({ pid: process.pid, token: 'live-arb', startedAt: new Date().toISOString() }));
+    expect(() => acquireFileLock(lockPath, { staleMs: 1000, corruptGraceMs: 1000, waitMs: 0 })).toThrow(/lock_busy|currently held/i);
+    expect(JSON.parse(readFileSync(lockPath, 'utf8')).token).toBe('dead-a');
+    unlinkSync(arbPath);
+
+    let conflictReported = '';
+    let arbiterExistedDuringRename = false;
+    let errThrown: unknown;
+    try {
+      acquireFileLock(lockPath, {
+        staleMs: 1000,
+        corruptGraceMs: 1000,
+        waitMs: 0,
+        onConflict: (p) => { conflictReported = p; },
+        onBeforeReclaimRename: () => {
+          arbiterExistedDuringRename = existsSync(arbPath);
+          // Holder C replaces dead-a right before renameSync (new inode + live PID + new token).
+          unlinkSync(lockPath);
+          writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'holder-c', startedAt: new Date().toISOString() }));
+        },
+        onBeforeReclaimRestore: () => {
+          // Holder D occupies canonicalLock before linkSync restore runs.
+          writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'holder-d', startedAt: new Date().toISOString() }));
+        },
+      });
+    } catch (e) {
+      errThrown = e;
+    }
+    expect(arbiterExistedDuringRename).toBe(true);
+    expect(existsSync(arbPath)).toBe(false);
+    expect(errThrown).toBeInstanceOf(SecurityError);
+    expect((errThrown as SecurityError).code).toBe('lock_reclaim_conflict');
+    expect(conflictReported).toContain('.lock-conflict-');
+    expect(existsSync(conflictReported)).toBe(true);
+    expect(JSON.parse(readFileSync(conflictReported, 'utf8')).token).toBe('holder-c');
+    expect(JSON.parse(readFileSync(lockPath, 'utf8')).token).toBe('holder-d');
+
+    // 3) P1-E: 100755 executable mode preserved on compile update and revert; 120000 symlink rejected.
+    const modeRoot = join(tmp, 'wiki-mode-r23-05');
+    const modeState = join(tmp, 'state-mode-r23-05');
+    const modeWiki = createGitWiki(modeRoot);
+    const modeStorage = new PluginStorage(modeState, 'L0');
+    mkdirSync(join(modeRoot, 'topics'), { recursive: true });
+    const execPage = join(modeRoot, 'topics', 'runbook.md');
+    writeFileSync(execPage, '---\ntitle: "Runbook"\ntype: topic\nupdated: 2026-12-18\nsummary: "R"\n---\n\n# Runbook\n\nv1\n');
+    chmodSync(execPage, 0o755);
+    writeFileSync(join(modeRoot, 'index.md'), `${readFileSync(join(modeRoot, 'index.md'), 'utf8').trimEnd()}\n- [Runbook](topics/runbook.md) — R\n`);
+    git(modeRoot, ['add', '-A']);
+    git(modeRoot, ['update-index', '--chmod=+x', 'topics/runbook.md']);
+    git(modeRoot, ['commit', '--no-gpg-sign', '-m', 'add executable runbook']);
+    expect(git(modeRoot, ['ls-tree', 'HEAD', 'topics/runbook.md'])).toMatch(/^100755 /);
+
+    const updRes = await runSingleWriterCompile({
+      wiki: modeWiki,
+      storage: modeStorage,
+      driver: new MockCompilerDriver(async () => ({
+        wikiUpdates: [{ path: 'topics/runbook.md', type: 'topic', title: 'Runbook', summary: 'R2', body: 'v2 body', sources: ['s'], mode: 'merge' }],
+        skillProposals: [],
+        openLoops: [],
+        consumedInboxPaths: [],
+        processedTraceKeys: [],
+        summary: 'upd',
+      })),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    expect(updRes.status).toBe('completed');
+    expect(git(modeRoot, ['ls-tree', 'HEAD', 'topics/runbook.md'])).toMatch(/^100755 /);
+    expect(git(modeRoot, ['ls-files', '--stage', 'topics/runbook.md'])).toMatch(/^100755 /);
+    if (process.platform !== 'win32') {
+      expect((lstatSync(execPage).mode & 0o100) !== 0).toBe(true);
+    }
+
+    // Downgrade mode 100755 -> 100644, commit, then revert -> 100755 restored!
+    chmodSync(execPage, 0o644);
+    git(modeRoot, ['update-index', '--chmod=-x', 'topics/runbook.md']);
+    git(modeRoot, ['commit', '--no-gpg-sign', '-m', 'drop exec bit']);
+    const dropExecSha = git(modeRoot, ['rev-parse', 'HEAD']);
+    expect(git(modeRoot, ['ls-tree', 'HEAD', 'topics/runbook.md'])).toMatch(/^100644 /);
+
+    revertWikiCommit(modeWiki, dropExecSha, realLint, { stateDir: modeState });
+    expect(git(modeRoot, ['ls-tree', 'HEAD', 'topics/runbook.md'])).toMatch(/^100755 /);
+    expect(git(modeRoot, ['ls-files', '--stage', 'topics/runbook.md'])).toMatch(/^100755 /);
+    if (process.platform !== 'win32') {
+      expect((lstatSync(execPage).mode & 0o100) !== 0).toBe(true);
+    }
+
+    // Reject 120000 symlink entry in revert AND in compile.
+    const symRoot = join(tmp, 'wiki-sym-r23-05');
+    const symWiki = createGitWiki(symRoot);
+    git(symRoot, ['config', 'core.symlinks', 'false']);
+    symlinkSync('SCHEMA.md', join(symRoot, 'topics-link.md'));
+    git(symRoot, ['add', 'topics-link.md']);
+    git(symRoot, ['commit', '--no-gpg-sign', '-m', 'add symlink']);
+    const symSha = git(symRoot, ['rev-parse', 'HEAD']);
+    expect(git(symRoot, ['ls-tree', 'HEAD', 'topics-link.md'])).toMatch(/^120000 /);
+    expect(() => revertWikiCommit(symWiki, symSha, realLint, { stateDir: modeState })).toThrow(/symlink|unsafe_revert_entry/i);
+  });
+
+  // [R2-3-06] P2-B: pure HTTP Host validation treats only port 80 as omittable default (rejects omitted port on 443).
+  it('[R2-3-06] rejects Host without explicit port on plain HTTP 443 while allowing port 80 and explicit :443', async () => {
+    expect(isAllowedLoopbackHostHeader('127.0.0.1', 80)).toBe(true);
+    expect(isAllowedLoopbackHostHeader('localhost', 80)).toBe(true);
+    expect(isAllowedLoopbackHostHeader('127.0.0.1', 443)).toBe(false);
+    expect(isAllowedLoopbackHostHeader('localhost', 443)).toBe(false);
+    expect(isAllowedLoopbackHostHeader('127.0.0.1:443', 443)).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://127.0.0.1', 443, '127.0.0.1')).toBe(false);
+    expect(isAllowedLoopbackOrigin('http://127.0.0.1:443', 443, '127.0.0.1:443')).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://127.0.0.1', 80, '127.0.0.1')).toBe(true);
+
+    // Live server rejects omitted non-80 port with HTTP 403.
+    const stateDir = join(tmp, 'state-r23-06');
+    const wikiRoot = join(tmp, 'wiki-r23-06');
+    const wiki = createGitWiki(wikiRoot);
+    const srv = await createCognitionServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        stateDir,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        wikis: [wiki],
+        traceDirs: [],
+        traceHubDir: join(tmp, 'hub-r23-06'),
+        evalDir: join(tmp, 'eval-r23-06'),
+        businessRepos: [],
+        compiler: { driver: 'heuristic' },
+        budget: defaultBudgetPolicy(),
+        tokens: { consoleToken: 'tok-r23-06' },
+      },
+      lintRunner: realLint,
+      env: {},
+    });
+    const { port } = await srv.start();
+    try {
+      expect((await rawHttp({ port, method: 'GET', path: '/api/overview', headers: { Host: '127.0.0.1' } })).status).toBe(403);
+      expect((await rawHttp({ port, method: 'GET', path: '/api/overview', headers: { Host: `127.0.0.1:${port}` } })).status).toBe(200);
+    } finally {
+      await srv.stop();
+    }
   });
 });
