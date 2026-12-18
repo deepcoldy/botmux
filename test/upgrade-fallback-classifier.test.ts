@@ -17,6 +17,24 @@ describe('isUpgradeFallbackCardContent', () => {
     expect(isUpgradeFallbackCardContent(card)).toBe(true);
   });
 
+  it('recognizes the established fixed suffix template (repo fixtures)', () => {
+    expect(isUpgradeFallbackCardContent('请升级至最新版本客户端，以查看内容')).toBe(true);
+    expect(isUpgradeFallbackCardContent('请升级至最新版本客户端，以查看内容。')).toBe(true);
+    // Attached media prefix on the same line, as group-context's canonical guard.
+    expect(isUpgradeFallbackCardContent('[图片 1] 请升级至最新版本客户端，以查看内容')).toBe(true);
+    // Independent bare image line plus the suffixed notice.
+    const card = JSON.stringify({
+      schema: '2.0',
+      body: {
+        elements: [
+          { tag: 'img', img_key: 'img_v3_x' },
+          { tag: 'markdown', content: '请升级至最新版本客户端，以查看内容' },
+        ],
+      },
+    });
+    expect(isUpgradeFallbackCardContent(card)).toBe(true);
+  });
+
   it('does not swallow a real single-line card that starts with the notice phrase', () => {
     const sentence = `${marker}后，可在历史页查看审批详情与发布人`;
     expect(isUpgradeFallbackCardContent(sentence)).toBe(false);

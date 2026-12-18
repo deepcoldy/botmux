@@ -550,14 +550,23 @@ export function isPureCardUpgradeFallback(content: string): boolean {
 const BARE_MEDIA_PLACEHOLDER_LINE_RE = /^\[(?:图片|文件|视频|语音)(?:\s+\d+)?\]$/;
 
 /**
- * Strict, exact match for the upgrade notice after removing any leading media
- * placeholders. Unlike {@link isPureCardUpgradeFallback} this does NOT use a
- * prefix match, so a real sentence that merely starts with the notice (e.g.
- * "请升级…后，可在历史页查看审批详情") is not mistaken for the placeholder.
+ * The fixed Lark upgrade-notice template. Beyond the bare marker the platform
+ * also emits the established suffix `，以查看内容` (and an optional trailing
+ * sentence punctuation). This is an allowlist of the exact known templates —
+ * NOT a prefix match — so a real sentence that merely begins with the marker
+ * (e.g. "请升级…后，可在历史页查看审批详情") is still treated as authored
+ * content. Mirrors the canonical guard in services/group-context-content.ts.
  */
-function isExactUpgradeNoticeLine(line: string): boolean {
+const CANONICAL_UPGRADE_NOTICE_RE = /^请升级至最新版本客户端(?:[，,]以查看内容)?[。.!！]?$/;
+
+/**
+ * Strict match for one rendered notice line: strip leading media placeholders
+ * (`[图片]`, `[文件 1]`, …) then require the remainder to be one of the fixed
+ * upgrade templates.
+ */
+function isCanonicalUpgradeNoticeLine(line: string): boolean {
   const rest = line.replace(/^(?:\s*\[(?:图片|文件|视频|语音)(?:\s+\d+)?\])+/, '').trim();
-  return rest === CARD_UPGRADE_FALLBACK;
+  return CANONICAL_UPGRADE_NOTICE_RE.test(rest);
 }
 
 /**
@@ -565,10 +574,10 @@ function isExactUpgradeNoticeLine(line: string): boolean {
  * the JSON Schema 2.0 / Format A B-face that {@link isPureCardUpgradeFallback}
  * misses because the payload starts with `{`.
  *
- * The placeholder renders to nothing but the notice line(s) (plus optional bare
- * media placeholders from alt-less images). A real card that quotes the notice
- * — even on the same line with additional authored text — has other substantive
- * content and is NOT classified as fallback.
+ * The placeholder renders to nothing but the fixed notice line(s) (plus optional
+ * bare media placeholders from alt-less images). A real card that quotes the
+ * notice — even on the same line with additional authored text — has other
+ * substantive content and is NOT classified as fallback.
  */
 export function isUpgradeFallbackCardContent(content: string): boolean {
   if (typeof content !== 'string' || !content.includes(CARD_UPGRADE_FALLBACK)) return false;
@@ -576,10 +585,10 @@ export function isUpgradeFallbackCardContent(content: string): boolean {
   try {
     parsed = JSON.parse(content);
   } catch {
-    return isExactUpgradeNoticeLine(content.trim());
+    return isCanonicalUpgradeNoticeLine(content.trim());
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return isExactUpgradeNoticeLine(content.trim());
+    return isCanonicalUpgradeNoticeLine(content.trim());
   }
   const lines = extractCardContent(content)
     .split('\n')
@@ -588,8 +597,8 @@ export function isUpgradeFallbackCardContent(content: string): boolean {
     // Alt-less media in the placeholder renders as a bare `[图片]` line; it is
     // zero-information and must not defeat the "only the notice" test.
     .filter(line => !BARE_MEDIA_PLACEHOLDER_LINE_RE.test(line));
-  if (lines.length === 0) return isExactUpgradeNoticeLine(content.trim());
-  return lines.every(isExactUpgradeNoticeLine);
+  if (lines.length === 0) return isCanonicalUpgradeNoticeLine(content.trim());
+  return lines.every(isCanonicalUpgradeNoticeLine);
 }
 
 export interface MessageResource {
