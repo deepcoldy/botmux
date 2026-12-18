@@ -3,10 +3,16 @@ import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
 import { parseBytedcliOperationPolicy, type BytedcliOperationPolicy } from './bytedcli-operation-policy-config.js';
+import { BytedcliRegistryStore } from './bytedcli-registry-store.js';
+import { createLegacyBytedcliRegistry, registryCustomPolicy } from './bytedcli-registry-migration.js';
+import type { BytedcliCommandRegistry } from './bytedcli-config-types.js';
+import { withBytedcliRegistrySync } from './bytedcli-registry-context.js';
 
 export interface BytedcliHostOperationPolicySnapshot {
   readonly policy?: BytedcliOperationPolicy;
   readonly revision: string;
+  readonly registry?: BytedcliCommandRegistry;
+  readonly registryRevision?: string;
   /** A present invalid/unsafe/unstable file is never the default policy. */
   readonly errorCode?: 'operation_policy_invalid';
 }
@@ -15,6 +21,8 @@ export interface BytedcliFrozenOperationPolicy {
   readonly globalRevision: string;
   readonly globalPolicy?: BytedcliOperationPolicy;
   readonly botPolicy?: BytedcliOperationPolicy;
+  readonly registry?: BytedcliCommandRegistry;
+  readonly registryRevision?: string;
 }
 const MAX_BYTES = 32 * 1024;
 const hash = (value: unknown): string => 'sha256:' + createHash('sha256').update(JSON.stringify(value)).digest('base64url');
@@ -33,6 +41,7 @@ export function createBytedcliHostOperationPolicyReader(privateRoot: string): ()
     return () => Object.freeze({ revision: hash('invalid-root'), errorCode: 'operation_policy_invalid' });
   }
   const directory = join(privateRoot, 'policy'), file = join(directory, 'operation-policy.json');
+  const registryStore=new BytedcliRegistryStore(privateRoot,()=>createLegacyBytedcliRegistry(privateRoot));
   const ancestors: string[] = []; let cursor = directory;
   while (cursor !== parse(cursor).root) { ancestors.unshift(cursor); cursor = dirname(cursor); }
   const directories = () => ancestors.map(path => {
@@ -55,6 +64,7 @@ export function createBytedcliHostOperationPolicyReader(privateRoot: string): ()
     try {
       ensureBytedcliPrivateDirectory(privateRoot);
       ensureBytedcliPrivateDirectory(directory);
+      const registrySnapshot=registryStore.read();
       const before = directories(), beforeFile = fileStat(file);
       const validFile = (stat: BigIntStats) => {
         if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || (stat.mode & 0o777n) !== 0o600n
@@ -76,15 +86,16 @@ export function createBytedcliHostOperationPolicyReader(privateRoot: string): ()
         if (count !== Number(opened.size) || !same(metadata(opened), metadata(fstatSync(fd, { bigint: true })))) throw new Error('unstable_policy_file');
         const raw: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, count)));
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid_policy_object');
-        policy = parseBytedcliOperationPolicy(raw);
+        policy = withBytedcliRegistrySync(registrySnapshot.registry,()=>parseBytedcliOperationPolicy(raw));
         if (!policy) throw new Error('invalid_policy_object');
       }
       const after = directories(), afterFile = fileStat(file);
       if (!same(directoryState(before), directoryState(after))
         || !same(beforeFile ? metadata(beforeFile) : null, afterFile ? metadata(afterFile) : null)) throw new Error('unstable_policy_path');
-      const revision = hash([policy ?? null, directoryState(before),
+      const revision = hash([policy ?? null, registrySnapshot.revision,registrySnapshot.activationRevision,directoryState(before),
         beforeFile ? metadata(beforeFile) : null]);
-      return Object.freeze({ revision, ...(policy ? { policy } : {}) });
+      const effective=withBytedcliRegistrySync(registrySnapshot.registry,()=>registryCustomPolicy(registrySnapshot.registry,policy));
+      return Object.freeze({ revision,registry:registrySnapshot.registry,registryRevision:registrySnapshot.revision, ...(effective ? { policy:effective } : {}) });
     } catch { return invalid(); }
     finally { if (fd !== undefined) closeSync(fd); }
   };

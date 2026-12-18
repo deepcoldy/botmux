@@ -339,7 +339,10 @@ export function OncallWorkbench(props: {
     ['inbox', 'scope', tr(SCOPE_LABEL_KEY[scope]), 'review'],
   ] as const;
   const events = (view?.proposals ?? []).map(item => ({
-    date: item.createdAt, title: review.proposalLabel(item.state), id: item.id, text: tr('botDefaults.oncallV2EditCount', { count: item.edits.length }),
+    date: item.createdAt, title: review.proposalLabel(item.state), id: item.id,
+    text: item.wikiNotes?.length
+      ? tr('botDefaults.oncallV2EditAndWikiCount', { edits: item.edits.length, notes: item.wikiNotes.length })
+      : tr('botDefaults.oncallV2EditCount', { count: item.edits.length }),
   }));
   if (view?.run?.startedAt) {
     const runStateKey = ownLabel(RUN_STATE_KEY, view.run.state);
@@ -422,8 +425,10 @@ export function OncallWorkbench(props: {
           </header>
           {pending.length ? pending.slice(0, 3).map(item => <button type="button" key={item.id} className="oc-row" onClick={() => setDetail(item.id)}>
             <span className="oc-symbol">{icon('review')}</span>
-            <span><strong>{item.edits[0]?.rationale || tr('botDefaults.oncallV2Proposal')}</strong>
-              <small>{new Date(item.createdAt).toLocaleString()} · {tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</small></span>
+            <span><strong>{item.edits[0]?.rationale || item.wikiNotes?.[0]?.title || tr('botDefaults.oncallV2Proposal')}</strong>
+              <small>{new Date(item.createdAt).toLocaleString()} · {item.wikiNotes?.length
+                ? tr('botDefaults.oncallV2EditAndWikiCount', { edits: item.edits.length, notes: item.wikiNotes.length })
+                : tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</small></span>
             {icon('arrow')}
           </button>) : <div className="oc-blank">
             <span className={'oc-symbol' + (view && !pendingCount ? ' is-ok' : '')}>{icon(view && !pendingCount ? 'check' : 'inbox')}</span>

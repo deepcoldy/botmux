@@ -1083,7 +1083,7 @@ import {
   withBotTurnAdmission,
   withBotTurnMutation,
 } from './core/bot-turn-mutation-gate.js';
-import { claimInitialUserTurn, isInitialUserTurnPending, markInitialUserTurnPending, releaseInitialUserTurn } from './core/initial-user-turn.js';
+import { buildPendingRawFollowUp, claimInitialUserTurn, isInitialUserTurnPending, markInitialUserTurnPending, releaseInitialUserTurn } from './core/initial-user-turn.js';
 import { applyQueuedCodexAppLegacyFallback, mergeQueuedCodexAppTurn } from './core/session-create.js';
 import { fillNativeTopicId, isNativeTopicId } from './core/native-topic-id.js';
 import { findOnlineDaemon, listOnlineDaemons } from './utils/daemon-discovery.js';
@@ -1197,7 +1197,11 @@ import { HerdrBackend } from './adapters/backend/herdr-backend.js';
 import { ZellijBackend } from './adapters/backend/zellij-backend.js';
 import { ZmxBackend } from './adapters/backend/zmx-backend.js';
 import { probeHcAvailability } from './setup/ensure-hc.js';
-import { createOncallTraceFollowupSweeper } from './services/oncall-trace-runtime.js';
+import {
+  createOncallTraceFollowupSweeper,
+  drainPendingTraceSettledNotifications,
+  setTraceSettledObserver,
+} from './services/oncall-trace-runtime.js';
 import { createGroupIdleCloseSweeper } from './core/group-idle-close-sweeper.js';
 import {
   coalesceSweepTriggers,
@@ -1540,6 +1544,7 @@ import {
 import {
   buildAsyncTriggerSettledObservation,
   buildImMessageObservation,
+  buildTraceSettledObservation,
   buildVcActivityObservation,
   buildVcTranscriptObservation,
 } from './core/plugins/observations/emitters.js';
@@ -26959,6 +26964,7 @@ function clearInitialStartBuffers(ds: DaemonSession): void {
   ds.pendingCodexAppSteerable = undefined;
   ds.pendingLinkRefMode = undefined;
   ds.pendingFollowUps = undefined;
+  ds.pendingFollowUpTurnId = undefined;
   ds.pendingFollowUpTurnIds = undefined;
   ds.pendingStructuredOpeningTurnId = undefined;
   ds.pendingCodexAppFollowUps = undefined;
@@ -28452,6 +28458,7 @@ async function driveNextXpiSharedCwdTurn(
 
 export const __testOnly_driveNextXpiSharedCwdTurn = driveNextXpiSharedCwdTurn;
 export const __testOnly_forkReservedInitialSession = forkReservedInitialSession;
+export const __testOnly_forkReservedInitialRawSession = forkReservedInitialRawSession;
 
 /** Fork an ordinary opening turn and release its route reservation. There is
  * deliberately no await between the final buffered-input snapshot, fork, and
@@ -30396,28 +30403,8 @@ function forkReservedInitialRawSession(ds: DaemonSession, availableBots: Availab
     const bufferedCodexAppInputAccepted = bufferedGateDecisions.length > 0
       ? bufferedGateDecisions.every(Boolean)
       : codexAppCleanInputAcceptedForSession(ds);
-    ds.pendingFollowUpInput = {
-      userPrompt: ds.pendingCodexAppText !== undefined || ds.pendingCodexAppFollowUps
-        ? [ds.pendingCodexAppText ?? '', ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
-        : ds.pendingPrompt || ds.pendingFollowUps?.join('\n\n') || '',
-      cliInput: input.content,
-      ...(typeof ds.pendingPromptEnqueuedAt === 'number'
-        && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0
-        ? { enqueuedAt: ds.pendingPromptEnqueuedAt }
-        : {}),
-      // 会话生效 CLI 用与 sessionCliId 同样的 snapshot → session.cliId → bot 优先级。曾经是
-      // session.cliId 与 bot.cliId「任一为 codex-app」的 OR：`/cli codex-app` 之后、首次 fork 之前
-      // （snapshot pending、session.cliId 为空）而 bot 默认不是 codex-app 时，OR 恒为 false，
-      // 把 bufferedCodexAppInputAccepted 已放行的 sidecar 又丢掉。
-      ...(isCodexAppCliId(ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId)
-        && bufferedCodexAppInputAccepted
-        && input.codexAppInput
-        ? { codexAppInput: input.codexAppInput }
-        : {}),
-      ...(input.displayText ? { displayText: input.displayText } : {}),
-      ...(input.localImages?.length ? { localImages: input.localImages } : {}),
-      codexAppInputGateFrozen: true,
-    };
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+    ds.pendingFollowUpInput = buildPendingRawFollowUp(ds, input, isCodexAppCliId(cliId) && bufferedCodexAppInputAccepted);
   }
   const rawInput = ds.pendingRawInput ?? '';
   rememberLastCliInput(ds, rawInput, rawInput, ds.pendingRawTurnId ?? ds.pendingTurnId);
@@ -37928,6 +37915,9 @@ async function handleThreadReplyAdmittedInner(
     // 不能无条件先跑 buildRefork——它现在有副作用（写 follow-up sidecar），opening 时
     // 结果会被 buildNewTopicCliInput 覆盖丢弃，但 sidecar 已写入 opening 的 turnId，
     // opening 的 hook 会领到这份从没发出去的 speculative reminder → 双注入。
+    const reforkTurnId = queuedHasDurableTail
+      ? (ds.session.queuedActivationTurnId ?? `queued-opening:${ds.session.sessionId}`)
+      : parsed.messageId;
     let wrappedInput: CliTurnPayload;
     if (openingTurn) {
       const openingCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? dsBotCfgForFork.cliId;
@@ -37984,7 +37974,7 @@ async function handleThreadReplyAdmittedInner(
         acceptedInput: queuedHasDurableTail ? ds.pendingAcceptedInput : ctx.acceptedInput,
         codexAppApplicationContext: queuedHasDurableTail ? undefined : codexAppApplicationContext,
         codexAppMessageContext: reforkCodexApp.messageContext,
-        turnId: parsed.messageId,
+        turnId: reforkTurnId,
         linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
         ...(!queuedHasDurableTail ? { messageLocation: buildTurnMessageLocation(ds) } : {}),
       });
@@ -38023,9 +38013,6 @@ async function handleThreadReplyAdmittedInner(
       driveNextPrincipalLaneTurn(ds);
       return;
     }
-    const reforkTurnId = queuedHasDurableTail
-      ? (ds.session.queuedActivationTurnId ?? `queued-opening:${ds.session.sessionId}`)
-      : parsed.messageId;
     let reforkAccepted = true;
     let xpiAdmission: XpiSharedCwdTurnAdmission = { kind: 'unmanaged' };
     let xpiAdmissionAcquired = false;
@@ -40053,6 +40040,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // live Lark session too. The rejection is logged loudly at error level — this
   // is a backstop for the next missed `.catch`, not permission to omit them.
   installDaemonRejectionGuard(logger);
+
+  // Initialize the bytedcli command registry AFTER the rejection guard is in
+  // place: the wiring test requires no `await` before the guard, and registry
+  // initialization must remain strict (fail closed) for the daemon.
+  if(!isCoreOnlyProcess())(await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
 
   // Optional provider-neutral coordination process. `shadow` proves the
   // configured provider speaks the public contract without replacing the live
@@ -42408,6 +42400,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         content: settled.content,
         errorCode: settled.errorCode,
       });
+    });
+  });
+  setTraceSettledObserver((larkAppId, resolve) => {
+    emitPluginObservationLazy(larkAppId, 'trace.settled', () => {
+      const input = resolve();
+      return input ? buildTraceSettledObservation(input) : undefined;
     });
   });
   // NOTE: the core-only ready line + readiness release (setCoreOnlyReady) are
@@ -46708,7 +46706,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       logger.warn(`[scheduler] durable settlement flush failed during shutdown: ${String(error)}`);
     });
     scheduler.setDurableScheduleGate(null);
+    await drainPendingTraceSettledNotifications(Math.min(2_000, remainingBudget())).catch(() => {});
     setAsyncTriggerSettlementObserver(undefined);
+    setTraceSettledObserver(undefined);
     setDefaultPluginObservationForbiddenPorts(undefined);
     stopPluginObservationDispatcher();
     for (const watcher of durableConfigReloadWatchers) {
@@ -46812,6 +46812,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     oncallImprovement?.stop();
     ownerGroupFollower?.stop();
     setAsyncTriggerSettlementObserver(undefined);
+    // `process.on('exit')` is strictly synchronous so async drain cannot run here;
+    // graceful `shutdown` awaits `drainPendingTraceSettledNotifications` above, and
+    // abrupt exits rely on downstream cursor scanning plus `reconcileAppend`.
+    setTraceSettledObserver(undefined);
     setDefaultPluginObservationForbiddenPorts(undefined);
     stopPluginObservationDispatcher();
     clearInterval(docCommentPollTimer);

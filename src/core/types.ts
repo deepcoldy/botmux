@@ -540,6 +540,7 @@ export interface DaemonSession {
    *  the next turn instead of being dropped. In-memory only, like
    *  pendingRawInput. */
   pendingFollowUpInput?: {
+    compactRole?: CliTurnPayload['compactRole'];
     displayText?: string;
     userPrompt: string;
     cliInput: string;
@@ -724,6 +725,8 @@ export interface DaemonSession {
   lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
   /** Bounded per-turn admission times for reply timing and Codex task progress. */
   turnReceivedAtMs?: Map<string, number>;
+  /** Dispatch observations only. Prompt builders never consult outstanding turns. */
+  compactRoleObservations?: Map<string, NonNullable<CliTurnPayload['compactRole']>>;
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
     startedAtMs: number; workerGeneration: number;

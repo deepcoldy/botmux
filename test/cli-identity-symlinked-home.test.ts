@@ -27,6 +27,7 @@ import {
   canonicalPathNearest,
   prepareTriggerUserCliEnv,
   publishActiveTurn,
+  resolveBytedcliAuditRunnerRuntime,
   sessionIdentityBinDir,
   sessionVisiblePath,
   writeSessionIdentity,
@@ -153,7 +154,7 @@ describe('trigger-user identity paths on a symlinked home', () => {
 
     const askpass = readFileSync(env.GIT_ASKPASS!, 'utf8');
     expect(askpass).toContain(join(binDir, 'bytedcli'));
-    const wrapper = readFileSync(join(binDir, 'bytedcli'), 'utf8');
+    const wrapper = readFileSync(join(binDir, '.bytedcli-identity'), 'utf8');
     expect(wrapper).toContain(join(layout.stubBin, 'bytedcli'));
     for (const body of [askpass, wrapper]) expect(body).not.toContain(layout.alias);
   });
@@ -161,7 +162,7 @@ describe('trigger-user identity paths on a symlinked home', () => {
   it('writes the proven-model resolver data dir by realpath', () => {
     if (!linux) return;
     prepare(true, 'proven');
-    const wrapper = readFileSync(join(sessionIdentityBinDir(layout.canonicalDataDir, SESSION), 'bytedcli'), 'utf8');
+    const wrapper = readFileSync(join(sessionIdentityBinDir(layout.canonicalDataDir, SESSION), '.bytedcli-identity'), 'utf8');
     expect(wrapper).toContain(`'--data-dir' '${layout.canonicalDataDir}'`);
     expect(wrapper).not.toContain(layout.alias);
   });
@@ -201,7 +202,7 @@ describe('trigger-user identity paths on a symlinked home', () => {
     // Both forms name the same directory, so read each wrapper before the next write.
     const wrapperFor = (canonicalPaths: boolean) => {
       prepare(canonicalPaths, 'proven');
-      return readFileSync(join(sessionIdentityBinDir(layout.canonicalDataDir, SESSION), 'bytedcli'), 'utf8');
+      return readFileSync(join(sessionIdentityBinDir(layout.canonicalDataDir, SESSION), '.bytedcli-identity'), 'utf8');
     };
     let sandboxed: string, unsandboxed: string;
     try {
@@ -252,13 +253,20 @@ describe('managed lark-cli wrapper on a symlinked home', () => {
 
 describe.skipIf(!canRunBwrap)('identity helper inside a bwrap root that only mounts canonical paths', () => {
   function policyFor(env: NodeJS.ProcessEnv, execFiles: readonly string[] = []): FsPolicy {
-    // Mirrors what the worker grants: this session's identity dir and the real
-    // tool's directory, by canonical path. Nothing under the home root.
+    // Mirrors what the worker grants: this session's identity dir, the real
+    // tool's directory, and the audit runner's interpreter/source/dependency
+    // surfaces (canonical node_modules target included for symlinked worktrees),
+    // by canonical path. Nothing under the home root.
     const execDirs = execFiles.map(file => dirname(realpathSync(file)));
+    const readOnlyPaths = [...new Set([
+      '/usr', '/etc', realpathSync(env.BOTMUX_IDENTITY_BIN!), layout.stubBin,
+      dirname(realpathSync(process.execPath)), process.cwd(),
+      ...resolveBytedcliAuditRunnerRuntime().readOnlyPaths,
+      ...execDirs,
+    ])];
     return {
       rules: [
-        ...['/usr', '/etc', realpathSync(env.BOTMUX_IDENTITY_BIN!), layout.stubBin, ...execDirs]
-          .map(path => ({ path, access: 'readOnly' as const, source: 'internal' as const })),
+        ...readOnlyPaths.map(path => ({ path, access: 'readOnly' as const, source: 'internal' as const })),
         { path: join(layout.root, 'work'), access: 'readWrite' as const, source: 'internal' as const },
       ],
       net: true,

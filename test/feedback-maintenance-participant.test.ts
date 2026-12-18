@@ -54,6 +54,8 @@ async function fixture(
     () => ({ busy: isFeedbackMaintenanceBusy('participant-test', [session]), ...(options.persistence?.() ?? persistence) }),
     async () => { await beforeOutboxStopped(); outboxRunning = false; },
     async () => { outboxRunning = true; },
+    // Checkpoints assert a fresh report on every tick.
+    { refreshMs: 0 },
   );
   cleanups.push(async () => { stop(); clock.mockRestore(); heartbeatClock.mockRestore(); });
   async function checkpoint(ready: boolean, blockers: string[] = []) {

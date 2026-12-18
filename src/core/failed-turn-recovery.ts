@@ -720,7 +720,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
             larkAppId: target.larkAppId, chatId: target.chatId, cliId: target.session.cliId,
             locale: localeForBot(target.larkAppId), turnId, codexAppText: codexAppInput?.text,
             attachments: record.attachments,
-            isRefork: true,
+            isRefork: true, freshConversation: true,
           })
           : {
             content: record.cliInput,

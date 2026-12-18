@@ -124,7 +124,7 @@ import {
   getAvailableBots,
   resumeSession,
 } from './session-manager.js';
-import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from './initial-user-turn.js';
+import { buildPendingRawFollowUp, claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from './initial-user-turn.js';
 import { clearSessionTagViaSubmit, resendSessionTagCard, sessionTagSnapshot } from '../services/session-tag.js';
 import { discoverSlashCommandsForAdapter, listMcpServerNames, supportsFilesystemCommandDiscovery } from './command-discovery.js';
 import { validateWorkingDir } from './working-dir.js';
@@ -197,7 +197,7 @@ import {
   readRoleProfileEntry,
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
-import type { LarkMessage, CodexAppTurnInput, FrozenSessionReplyTarget, ScheduleExecutionPosition, CliTurnPayload } from '../types.js';
+import type { LarkMessage, FrozenSessionReplyTarget, ScheduleExecutionPosition, CliTurnPayload } from '../types.js';
 import type { ResolvedSender } from '../im/lark/identity-cache.js';
 import { activeSessionKey, sessionKey, sessionAnchorId, storedSessionAnchorId, principalLaneRoutingAnchorId, markRepoCardConsumed } from './types.js';
 import type { DaemonSession } from './types.js';
@@ -5300,7 +5300,7 @@ export async function handleCommand(
               || (current.pendingFollowUps?.length ?? 0) > 0
               || current.pendingChatContext !== undefined
               || current.pendingGroupJoinContext !== undefined;
-            let wrappedInput: { content: string; displayText?: string; codexAppInput?: CodexAppTurnInput; localImages?: string[] } | undefined;
+            let wrappedInput: CliTurnPayload | undefined;
             if (hasBufferedInput) {
               const { buildNewTopicCliInput: buildInput, ensureSessionWhiteboard, getAvailableBots } = await import('./session-manager.js');
               ensureSessionWhiteboard(current);
@@ -5352,25 +5352,9 @@ export async function handleCommand(
               );
             }
             if (pendingRawInput && hasBufferedInput && wrappedInput) {
-              current.pendingFollowUpInput = {
-                userPrompt: current.pendingCodexAppText !== undefined || current.pendingCodexAppFollowUps
-                  ? [current.pendingCodexAppText ?? '', ...(current.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
-                  : pendingPrompt || current.pendingFollowUps?.join('\n\n') || '',
-                cliInput: wrappedInput.content,
-                ...(typeof current.pendingPromptEnqueuedAt === 'number'
-                  && Number.isFinite(current.pendingPromptEnqueuedAt) && current.pendingPromptEnqueuedAt >= 0
-                  ? { enqueuedAt: current.pendingPromptEnqueuedAt }
-                  : {}),
-                ...((current.pendingFollowUpTurnIds?.at(-1) ?? current.pendingFollowUpTurnId)
-                  ? { turnId: current.pendingFollowUpTurnIds?.at(-1) ?? current.pendingFollowUpTurnId }
-                  : {}),
-                ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
-                  ? { codexAppInput: wrappedInput.codexAppInput }
-                  : {}),
-                ...(wrappedInput.displayText ? { displayText: wrappedInput.displayText } : {}),
-                ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
-                codexAppInputGateFrozen: true,
-              };
+              current.pendingFollowUpInput = buildPendingRawFollowUp(
+                current, wrappedInput, effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true,
+              );
             }
             if (pendingRawInput) rememberLastCliInput(current, pendingRawInput, pendingRawInput, current.pendingRawTurnId ?? current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);
             else if (hasBufferedInput && wrappedInput) rememberLastCliInput(current, pendingPrompt, wrappedInput, current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);

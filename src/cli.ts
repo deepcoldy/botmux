@@ -3729,6 +3729,7 @@ async function cmdStart(): Promise<void> {
     console.error('   请先运行: botmux setup');
     process.exit(1);
   }
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   const initialBots = loadBotsJson();
   if (allowEmpty) {
     const validation = validateBotConfigEntries(initialBots);
@@ -4251,6 +4252,7 @@ async function cmdRestart(): Promise<void> {
     console.error('   请先运行: botmux setup');
     process.exit(1);
   }
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   const initialBots = loadBotsJson();
   const initialValidation = validateBotConfigEntries(initialBots);
   if (!initialValidation.ok) {
@@ -25728,6 +25730,9 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'bytedcli-exec-runner') {
     process.exit(await (await import('./cli/bytedcli-exec.js')).runBytedcliExecEntry(process.argv.slice(3)));
   }
+  else if (__entrySubcommand === 'bytedcli-audit-runner') {
+    process.exit(await (await import('./cli/bytedcli-audit-run.js')).runBytedcliAuditRunner(process.argv.slice(3)));
+  }
   else if (__entrySubcommand === 'cli-identity-runner') {
     await import('./cli-identity-runner.js');
     process.exit(process.exitCode ?? 0);
@@ -26881,6 +26886,9 @@ if (managedOriginVerdict?.noTransport) {
   process.exit(2);
 }
 
+if(command!=='bytedcli-config'&&!isolatedCliProcess()&&!isSessionScopedCliProcess()) {
+  (await import('./core/bytedcli-registry-host-context.js')).useExistingBytedcliConfiguration();
+}
 switch (command) {
   case 'managed-directories': {
     const { managedDirectoriesCommand } = await import('./cli/managed-directories.js');
@@ -26984,9 +26992,10 @@ switch (command) {
       break;
     }
     try {
-      const { ipcPort, sessionId } = resolveBotmuxAncestorContext();
+      const { ipcPort, fallbackIpcPort, sessionId } = resolveBotmuxAncestorContext();
       const actor = await resolveCurrentActor({
         ipcPort,
+        fallbackIpcPort,
         sessionId,
       });
       process.stdout.write(`${JSON.stringify(actor)}\n`);
@@ -27098,6 +27107,16 @@ switch (command) {
   case 'stop':    await runFleetMutationCommand('stop', cmdStop); break;
   case 'restart': await runFleetMutationCommand('restart', cmdRestart); break;
   case 'logs':    await cmdLogs(); break;
+  case 'bytedcli-audit': {
+    const { runBytedcliAuditCommand } = await import('./cli/bytedcli-audit.js');
+    process.exitCode = runBytedcliAuditCommand(process.argv.slice(3));
+    break;
+  }
+  case 'bytedcli-config': {
+    if(isolatedCliProcess()||isSessionScopedCliProcess())throw new Error('bytedcli-config is available only from a trusted host shell');
+    const {runBytedcliConfigCommand}=await import('./cli/bytedcli-config.js');
+    process.exitCode=runBytedcliConfigCommand(process.argv.slice(3));break;
+  }
   case 'status':  await cmdStatus(); break;
   case 'config-cas': {
     try {

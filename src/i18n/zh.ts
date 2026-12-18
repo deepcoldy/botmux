@@ -2912,7 +2912,7 @@ export const messages: Record<string, string> = {
   'card.dashboard.groups.project_roles.inherited': '未设置群角色，将继承该 Bot 的团队默认角色（如有）',
   'card.dashboard.groups.project_roles.edit': '编辑群角色',
   'card.dashboard.groups.project_roles.empty': '当前项目配置中没有可编辑的 Agent。',
-  'card.dashboard.groups.project_roles.footer': '与 /role 和 Dashboard 共用同一份群角色配置；每轮注入模式从下一条消息生效，仅首轮模式在新会话或重建后生效。',
+  'card.dashboard.groups.project_roles.footer': '与 /role 和 Dashboard 共用群角色配置。修改会在下次发送角色时生效，发送时机取决于该 Bot 的注入方式。',
   'card.dashboard.groups.edit_role': '编辑 Role',
   'card.dashboard.groups.role_placeholder': '输入这个 bot 在本群的 role 描述',
   'card.dashboard.groups.oncall_enabled': 'Oncall 开启 {workingDir}',

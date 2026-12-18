@@ -14987,6 +14987,14 @@ describe('role profile IPC routes', () => {
         dispatchCompletionEnabled: false,
       });
 
+      const compact = await fetch(roleUrl, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ injectMode: 'compact' }),
+      });
+      expect(await compact.json()).toMatchObject({ ok: true, changed: false });
+      expect(await (await fetch(roleUrl)).json()).toMatchObject({ injectMode: 'compact', content: '# Dispatcher' });
+
       await fetch(roleUrl, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },

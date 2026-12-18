@@ -149,7 +149,7 @@ import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
-import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
+import { buildPendingRawFollowUp, claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
 import { publishAttentionPatch, publishClosedSessionPatch, announcePendingRepoSession } from '../../core/session-activity.js';
 import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting, voiceSummarySourceTurnId } from '../../core/reply-target.js';
 import { sendWorkerIpc } from '../../core/worker-ipc.js';
@@ -1004,25 +1004,9 @@ export async function commitRepoSelection(
         return false;
       }
       if (pendingRawInput && hasBufferedInput && wrappedInput) {
-        ds.pendingFollowUpInput = {
-          userPrompt: ds.pendingCodexAppText !== undefined || ds.pendingCodexAppFollowUps
-            ? [ds.pendingCodexAppText ?? '', ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
-            : pendingPrompt || ds.pendingFollowUps?.join('\n\n') || '',
-          cliInput: wrappedInput.content,
-          ...(typeof ds.pendingPromptEnqueuedAt === 'number'
-            && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0
-            ? { enqueuedAt: ds.pendingPromptEnqueuedAt }
-            : {}),
-          ...((ds.pendingFollowUpTurnIds?.at(-1) ?? ds.pendingFollowUpTurnId)
-            ? { turnId: ds.pendingFollowUpTurnIds?.at(-1) ?? ds.pendingFollowUpTurnId }
-            : {}),
-          ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
-            ? { codexAppInput: wrappedInput.codexAppInput }
-            : {}),
-          ...(wrappedInput.displayText ? { displayText: wrappedInput.displayText } : {}),
-          ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
-          codexAppInputGateFrozen: true,
-        };
+        ds.pendingFollowUpInput = buildPendingRawFollowUp(
+          ds, wrappedInput, effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true,
+        );
       }
       if (pendingRawInput) rememberLastCliInput(ds, pendingRawInput, pendingRawInput, ds.pendingRawTurnId ?? ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId);
       else if (hasBufferedInput && wrappedInput) rememberLastCliInput(ds, pendingPrompt, wrappedInput, ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId);
@@ -2030,6 +2014,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const result = runtime.decide({ id: value.proposalId, version: value.version, owner: operatorOpenId,
       decision: value.decision, card: { nonce: value.nonce, messageId: cardMessageId } });
     if (result === 'invalid_proposal' || result === 'superseded') return refused;
+    if (result === 'wiki_notes_confirmation_required') {
+      return {
+        toast: {
+          type: 'warning',
+          content: english
+            ? 'Review the full Wiki Markdown and approve in Dashboard'
+            : '请在 Dashboard 查看完整 Wiki 笔记 Markdown 后再批准',
+        },
+      };
+    }
     return {
       toast: { type: 'info', content: english ? 'Decision recorded' : '已记录操作' },
       afterAck: async () => {
