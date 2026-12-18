@@ -861,10 +861,15 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     { name: 'nested containers', definition: '> - > [x]: ../../outside.md', use: '> - > [x]' },
     { name: 'multiline blockquote', definition: '> [x]:\n>   <../../outside.md>\n>   "Title"', use: '> [x]' },
     { name: 'multiline list', definition: '- [x]:\n    <../../outside.md>\n    "Title"', use: '  [x]' },
+    { name: 'multiline label at top level', definition: '[foo\nbar]: ../../outside.md', use: '[foo bar]' },
+    { name: 'multiline label in a blockquote', definition: '> [foo\n> bar]: ../../outside.md', use: '> [foo bar]' },
+    { name: 'multiline label in a list', definition: '- [foo\n  bar]: ../../outside.md', use: '  [foo bar]' },
+    { name: 'multiline label with literal backticks', definition: '[foo`\nbar]: ../../outside.md "`"', use: '[foo` bar]' },
+    { name: 'multiline label with escaped bracket', definition: '[foo\\]:\nbar]: ../../outside.md', use: '[foo\\]: bar]' },
     { name: 'blockquote before thematic break', definition: '> [x]: ../../outside.md\n> ---', use: '> [x]' },
     { name: 'blockquote tab after marker', definition: '>\t[x]: ../../outside.md', use: '> [x]' },
     { name: 'blockquote space-tab after marker', definition: '> \t[x]: ../../outside.md', use: '> [x]' },
-  ])('Gate 3 checks reference targets in $name containers, including unused definitions', ({ definition, use }) => {
+  ])('Gate 3 checks reference targets with $name, including unused definitions', ({ definition, use }) => {
     const root = join(createTempDir(), 'wiki-container-reference');
     initCompiledWiki(root, { template: 'personal' });
     const focusPath = join(root, 'topics', 'current-focus.md');
@@ -928,8 +933,36 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     expect(report.stats.indexedLinks).toBe(2);
   });
 
-  it('does not join reference definitions across sibling container blocks', () => {
+  it('Gate 2 resolves a multiline label and masks the entire definition through its title', () => {
+    const root = join(createTempDir(), 'wiki-multiline-label');
+    initCompiledWiki(root, { template: 'personal' });
+    const index = [
+      '> [Current',
+      '>   Wiki',
+      '> Focus]:',
+      '>   <topics/current-focus.md>',
+      '>   "See [example](missing.md)"',
+      '',
+      '[Focus][current wiki focus]',
+      '[Style](preferences/working-style.md)',
+    ].join('\n');
+    expect(countCommonMarkLinks(index)).toBe(2);
+    expect(extractResolvedMarkdownLinks(index)).toEqual([
+      { rawTarget: 'topics/current-focus.md', line: 7, isImage: false },
+      { rawTarget: 'preferences/working-style.md', line: 8, isImage: false },
+    ]);
+    writeFileSync(join(root, 'index.md'), index, 'utf8');
+    const report = lintCompiledWiki(root);
+    expect(report.ok, report.errors.join(' | ')).toBe(true);
+    expect(report.stats.indexedLinks).toBe(2);
+  });
+
+  it('does not infer reference definitions from prose or across block boundaries', () => {
     for (const markdown of [
+      'Paragraph\n[foo\nbar]: ../../outside.md\n\n[foo bar]',
+      '[foo\n\nbar]: ../../outside.md\n\n[foo bar]',
+      '> [foo\n>\n> bar]: ../../outside.md\n\n[foo bar]',
+      '- [foo\n- bar]: ../../outside.md\n\n[foo bar]',
       '- [x]:\n- ../../outside.md\n\n[x]',
       '> [x]:\n\n../../outside.md\n\n[x]',
       '> ```\n> [x]: ../../outside.md\n> ```\n\n[x]',
