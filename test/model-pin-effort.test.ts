@@ -975,3 +975,30 @@ it('distinguishes a Codex App pin from defaults on cold launch, restart and unpi
   expect(latestPinEffortForRespawn(ds).codexAppResumePin).toBeNull();
   expect(__testOnly_sessionAgentConfig(ds, bot).codexAppResumePin).toBeUndefined();
 });
+
+it('downgrades the Codex App resume marker to model-only when a historical pinned effort is unsupported', () => {
+  // P2 regression: a persisted pin whose effort the resolved model cannot keep
+  // (e.g. older state) must not advertise model-effort while the effective
+  // launch effort is dropped. The model still applies on resume; the native
+  // effort is preserved and the pin view carries the downgrade note.
+  const { ds } = fixture('codex-app');
+  // Simulate a legacy/upgrade row that current write validation would reject:
+  // persist it straight to the store so config resolution reloads it.
+  ds.session.modelPin = {
+    model: 'gpt-5.6-luna', effort: 'ultra', source: 'command', setBy: 'owner', setAt: '2026-11-01T00:00:00Z',
+  };
+  ds.session.reasoningEffort = undefined;
+  if (ds.initConfig) ds.initConfig.reasoningEffort = undefined;
+  store.updateSession(ds.session, { modelPinWrite: true });
+  expect(__testOnly_sessionAgentConfig(ds, bot).codexAppResumePin).toBe('model');
+  expect(latestPinEffortForRespawn(ds).codexAppResumePin).toBe('model');
+  const pinView = resolveSessionModelPinView(ds, bot);
+  expect(pinView?.effortDowngradeNote).toBeTruthy();
+  expect(pinView?.effortDowngradeNote).toContain('降级');
+  // A keepable explicit effort still advertises model-effort.
+  ds.session.modelPin = {
+    model: 'gpt-5.6-luna', effort: 'high', source: 'command', setBy: 'owner', setAt: '2026-11-01T00:00:00Z',
+  };
+  store.updateSession(ds.session, { modelPinWrite: true });
+  expect(__testOnly_sessionAgentConfig(ds, bot).codexAppResumePin).toBe('model-effort');
+});

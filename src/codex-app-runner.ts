@@ -2316,6 +2316,13 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
             threadId: resumedThreadId, model: pinnedModel, ...(effort ? { effort } : {}),
           }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/settings/update') });
         } catch (error) {
+          // Preserve the active-writer classification: the outer handler maps
+          // CodexAppActiveWriterError to exit 75 so the daemon parks and keeps
+          // the thread. Wrapping it as a plain Error would degrade to exit 1
+          // and a generic crash restart that can lose the thread protection.
+          if (isActiveWriterConflict(error)) {
+            throw new CodexAppActiveWriterError(resumedThreadId, error);
+          }
           // A settings failure must never be treated as a missing thread.
           throw new Error('Could not apply Codex App session model pin', { cause: error });
         }
