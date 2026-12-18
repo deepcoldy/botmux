@@ -2758,6 +2758,24 @@ describe('bot-config store', () => {
     expect(readConfig()).toMatchObject({ promptInjection: 'none', sandbox: 'oncall' });
   });
 
+  it('accepts scratch for a zero-injection Doubao Bot using global ACP', async () => {
+    const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({
+      sessionEnv: { set: { DOUBAO_BOTMUX_TRANSPORT: 'acp' } },
+    }));
+    try {
+      const { registry } = await loaded({ cliId: 'doubao', promptInjection: 'none' });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      expect(await sandboxStore.updateBotSandboxMode('app_default', 'scratch')).toMatchObject({ ok: true, sandbox: 'scratch' });
+      expect(readConfig().sandbox).toBe('scratch');
+      expect(registry.getBot('app_default').config.sandbox).toBe('scratch');
+    } finally {
+      if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
+    }
+  });
+
   it('repair exit: a stored zero-injection cursor+scratch entry can leave scratch', async () => {
     await loaded({ cliId: 'cursor', promptInjection: 'none', sandbox: 'scratch' });
     const sandboxStore = await import('../src/services/sandbox-store.js');

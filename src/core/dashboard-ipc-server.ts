@@ -261,7 +261,7 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
-import { zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
+import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
 import * as backendTypeStore from '../services/backend-type-store.js';
 import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
@@ -423,7 +423,7 @@ import { groupContextSettingsStorePath } from '../services/group-context-setting
 import { buildSafeInsightConversation, buildSafeInsightOverview, buildSafeInsightReport, buildSafeInsightTurnDetail } from '../services/insight/report.js';
 import type { InsightConversationRole, InsightDetail, InsightSeverity, SafeSpanTag } from '../services/insight/types.js';
 import { parseSessionTurnsPage, readSessionTurns } from '../services/session-turns.js';
-import { readRawConfig, findEntryIndex, requireConfigPath, rmwBotEntry } from '../services/config-store.js';
+import { readRawConfig, findEntryIndex, requireConfigPath, rmwBotEntry, currentBotConfigInvariantContext } from '../services/config-store.js';
 import {
   findQuotaFallbackCycle,
   normalizeQuotaFallbackBotConfig,
@@ -16027,7 +16027,9 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     wrapperCli,
     localLauncherConfigSupported: true,
     antigravityTransport: currentBotConfig.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
-    doubaoTransport: currentBotConfig.env?.DOUBAO_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
+    doubaoTransport: doubaoTransportForEntry(currentBotConfig, {
+      globalSessionEnv: currentBotConfigInvariantContext().globalSessionEnv,
+    }),
     cliLaunchMode,
     model,
     modelBackendVariant,
@@ -17426,7 +17428,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // executable). Otherwise preserve the server's locked launch configuration,
       // including wrappers that have no registered Dashboard selection key.
       selected = resolveAgentSaveSelection(entry, key, body);
-      const backendError = zeroPromptBackendChangeError(entry, selected.cliId, entry.backendType, config.daemon.backendType);
+      const backendError = zeroPromptBackendChangeError(
+        entry, selected.cliId, entry.backendType, config.daemon.backendType, currentBotConfigInvariantContext(),
+      );
       if (backendError) return { write: false, result: { error: backendError } };
       // TMates binds one Feishu/Lark human principal. apiOnly entries are local
       // bots or WeCom-managed bots (WeCom records set apiOnly), which have no
