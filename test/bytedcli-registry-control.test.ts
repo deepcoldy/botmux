@@ -38,6 +38,16 @@ const slardar=(type:string)=>['slardar','web','data','list','--origin','https://
   '--ev-type',type,'--start-time','1797490140','--end-time','1797493740','--filter-conditions-json',JSON.stringify({type:'and',children:[{type:'expression',field:'device_id',op:'eq',values:['123']}]}),
   '--metrics-json','["timestamp","device_id"]','--page-size','20','--order','asc'];
 describe('configuration migration and control',()=>{
+  it('refuses stale administrator save and rollback previews after A-B-A', () => {
+    const f = fixture(), initial = readBytedcliRegistryControl(f.store), active = f.store.read();
+    const changed = f.store.apply(broaden(active.registry), active.revision);
+    f.store.rollback(active.revision, changed.revision);
+    expect(f.store.read().revision).toBe(active.revision);
+    expect(() => applyBytedcliRegistryControl(broaden(initial.registry), initial.revision, f.store)).toThrow('config_changed');
+    expect(() => rollbackBytedcliRegistryControl(active.revision, initial.revision, f.store)).toThrow('config_changed');
+    expect(readBytedcliRegistryControl(f.store).revision).not.toBe(initial.revision);
+  });
+
   it('enforces configured Git parameter restrictions for native and alias bundle inputs',()=>{
     const original=createBytedcliRegistrySeed(),raw=structuredClone(original) as any;
     raw.grammar.adapters[0].allowedFlags=raw.grammar.adapters[0].allowedFlags.filter((flag:string)=>flag!=='--body-file');
@@ -156,6 +166,19 @@ describe('configuration migration and control',()=>{
   });
 });
 describe('host-admin configuration API',()=>{
+  it.each(['save', 'rollback'] as const)('returns a conflict for a stale %s after A-B-A', async action => {
+    const f = fixture(), initial = readBytedcliRegistryControl(f.store), active = f.store.read();
+    const changed = f.store.apply(broaden(active.registry), active.revision);
+    f.store.rollback(active.revision, changed.revision);
+    const res = response();
+    await handleBytedcliConfigApi({ method: action === 'save' ? 'PUT' : 'POST' } as any, res,
+      new URL(action === 'save' ? 'http://fixture/api/bytedcli-config' : 'http://fixture/api/bytedcli-config/rollback'),
+      { hostAdmin: true, csrfValid: true, store: f.store,
+        readBody: async () => ({ registry: broaden(initial.registry), revision: active.revision, expectedRevision: initial.revision }) });
+    expect(res.status).toBe(409); expect(res.body.error).toBe('config_changed');
+    expect(f.store.read().revision).toBe(active.revision);
+  });
+
   function response(){const res:any={writeHead:(status:number)=>res.status=status,end:(text:string)=>res.body=JSON.parse(text)};return res;}
   it('requires host-admin and CSRF access before reading or writing configuration',async()=>{
     const f=fixture(),readBody=vi.fn(async()=>({}));const res=response();

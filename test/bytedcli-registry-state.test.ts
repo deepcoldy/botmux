@@ -59,6 +59,63 @@ function deferred() {
 }
 
 describe('registry publication and reconstruction', () => {
+  it('keeps activation identity across reconstruction and advances it through rollback to the same content', () => {
+    const { directory, seed, store } = fixture(), initial = store.read();
+    const changed = store.apply(denyUnmatched(seed), initial.revision, undefined, initial.activationRevision);
+    const restarted = new BytedcliRegistryStore(directory, () => { throw new Error('seed_must_not_run'); });
+    expect(restarted.read().activationRevision).toBe(changed.activationRevision);
+    const restored = restarted.rollback(initial.revision, changed.revision, undefined, changed.activationRevision);
+    expect(restored.registry).toEqual(initial.registry);
+    expect(restored.revision).toBe(initial.revision);
+    expect(restored.activationGeneration).toBeGreaterThan(changed.activationGeneration);
+    expect(restored.activationRevision).not.toBe(initial.activationRevision);
+    expect(() => restarted.apply(denyUnmatched(seed), initial.revision, undefined, initial.activationRevision)).toThrow('config_changed');
+    expect(() => restarted.rollback(initial.revision, initial.revision, undefined, initial.activationRevision)).toThrow('config_changed');
+    expect(restarted.apply(initial.registry, restored.revision, undefined, restored.activationRevision).activationRevision).toBe(restored.activationRevision);
+    expect(restarted.history()).toHaveLength(2);
+  });
+
+  it('reads an old pointer without rewriting it and detects a restored old pointer after A-B-A', () => {
+    const { seed, store } = fixture(), initial = store.read();
+    const legacy = JSON.stringify({ schema: 'botmux.bytedcli-registry-active.v1', revision: initial.revision }) + '\n';
+    fs.writeFileSync(store.active, legacy, { mode: 0o600 });
+    const reader = createBytedcliHostOperationPolicyReader(store.privateRoot), before = reader(), old = store.read();
+    expect(fs.readFileSync(store.active, 'utf8')).toBe(legacy);
+    expect(reader().revision).toBe(before.revision);
+    expect(old.registry).toEqual(initial.registry);
+    const changed = store.apply(denyUnmatched(seed), old.revision, undefined, old.activationRevision);
+    expect(changed.activationGeneration).toBeGreaterThan(old.activationGeneration);
+    const restored = join(store.directory, 'restored-pointer.json');
+    fs.writeFileSync(restored, legacy, { mode: 0o600 }); fs.renameSync(restored, store.active);
+    expect(store.read().registry).toEqual(initial.registry);
+    expect(reader().revision).not.toBe(before.revision);
+    expect(() => store.apply(denyUnmatched(seed), old.revision, undefined, old.activationRevision)).toThrow('config_changed');
+  });
+
+  it('preserves activation identity when pointer publication fails after a candidate is durable', () => {
+    const { directory, seed, store } = fixture(), initial = store.read();
+    hooks.beforeRename = (_from, to) => { if (to === store.active) throw new Error('injected_pointer_failure'); };
+    expect(() => store.apply(denyUnmatched(seed), initial.revision, undefined, initial.activationRevision)).toThrow('injected_pointer_failure');
+    hooks.beforeRename = undefined;
+    const restarted = new BytedcliRegistryStore(directory, () => { throw new Error('seed_must_not_run'); });
+    expect(restarted.read().activationRevision).toBe(initial.activationRevision);
+    const changed = restarted.apply(denyUnmatched(seed), initial.revision, undefined, initial.activationRevision);
+    expect(changed.activationGeneration).toBeGreaterThan(initial.activationGeneration);
+    expect(restarted.history()).toHaveLength(2);
+  });
+
+  it('refuses A-B-A that occurs while waiting to acquire the activation lock', () => {
+    const { seed, store } = fixture(), initial = store.read(); let replaced = false;
+    hooks.beforeOpen = path => {
+      if (path !== store.active + '.lock' || replaced) return;
+      replaced = true; hooks.beforeOpen = undefined;
+      const changed = store.apply(denyUnmatched(seed), initial.revision);
+      store.rollback(initial.revision, changed.revision);
+    };
+    expect(() => store.apply(denyUnmatched(seed), initial.revision, undefined, initial.activationRevision)).toThrow('config_changed');
+    expect(replaced).toBe(true); expect(store.read().revision).toBe(initial.revision);
+  });
+
   it.each(['version', 'pointer'] as const)('reconstructs a first migration interrupted before publishing its %s', stage => {
     const { directory, seed, store } = fixture(), seeded = vi.fn(() => seed);
     const initial = new BytedcliRegistryStore(directory, seeded), journal = join(store.directory, 'bootstrap.json');
@@ -259,6 +316,37 @@ async function runtimeFixture() {
 }
 
 describe('configuration changes during active work', () => {
+  it.each(['read', 'write'] as const)('revokes a %s waiting for credentials across A-B-A', async kind => {
+    const s = await runtimeFixture(), initial = s.store.read();
+    vi.useFakeTimers(); const entered = deferred();
+    s.mint(async () => { entered.release(); await new Promise(resolve => setTimeout(resolve, 1000)); });
+    const argv = kind === 'read' ? ['codebase', 'mr', 'list', '--repo', 'org/repo']
+      : ['codebase', 'mr', 'close', '1', '--repo', 'org/repo'];
+    const pending = s.execute(argv, 'credential-aba');
+    await entered.promise;
+    const changed = s.store.apply(denyUnmatched(initial.registry), initial.revision);
+    s.store.rollback(initial.revision, changed.revision);
+    expect(s.store.read().revision).toBe(initial.revision);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await pending).toMatchObject({ outcome: 'rejected', errorCode: 'policy_changed', stdoutBase64: '' });
+    expect(s.dispatched).toEqual([]);
+  });
+
+  it('keeps a dispatched write uncertain and refuses queued work after A-B-A', async () => {
+    const s = await runtimeFixture(), initial = s.store.read(); vi.useFakeTimers(); const entered = deferred();
+    s.run(async () => { entered.release(); await new Promise(resolve => setTimeout(resolve, 1000)); });
+    const first = s.execute(['codebase', 'mr', 'close', '1', '--repo', 'org/repo'], 'aba-long-write');
+    await entered.promise;
+    const queued = s.execute(['codebase', 'mr', 'close', '2', '--repo', 'org/repo'], 'aba-queued-write');
+    await vi.advanceTimersByTimeAsync(100);
+    const changed = s.store.apply(denyUnmatched(initial.registry), initial.revision);
+    s.store.rollback(initial.revision, changed.revision);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await first).toMatchObject({ outcome: 'write_outcome_unknown', failureCode: 'policy_changed', stdoutBase64: '' });
+    expect(await queued).toMatchObject({ outcome: 'rejected', errorCode: 'policy_changed', stdoutBase64: '' });
+    expect(s.dispatched).toHaveLength(1);
+  });
+
   it.each(['apply', 'rollback'] as const)('revokes a frozen request while credentials wait (%s)', async action => {
     const s = await runtimeFixture(), initial = s.store.read();
     const configured = action === 'rollback' ? s.store.apply(denyUnmatched(initial.registry), initial.revision) : initial;

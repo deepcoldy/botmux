@@ -6,14 +6,19 @@ import { withFileLockSync } from '../utils/file-lock.js';
 import { BYTEDCLI_REGISTRY_MAX_BYTES, parseBytedcliCommandRegistry, bytedcliRegistryCatalog } from './bytedcli-command-registry.js';
 import type { BytedcliCommandRegistry } from './bytedcli-config-types.js';
 
-export interface BytedcliRegistrySnapshot {
+export interface BytedcliRegistryVersion {
   readonly registry: BytedcliCommandRegistry;
   readonly revision: string;
   readonly createdAt: string;
   readonly migration: {readonly state:'migrated'|'configured';readonly source?:string};
 }
-interface Version extends BytedcliRegistrySnapshot { readonly schema:'botmux.bytedcli-registry-version.v1' }
-interface Active { schema:'botmux.bytedcli-registry-active.v1';revision:string }
+export interface BytedcliRegistrySnapshot extends BytedcliRegistryVersion {
+  readonly activationGeneration: number;
+  readonly activationRevision: string;
+}
+interface Version extends BytedcliRegistryVersion { readonly schema:'botmux.bytedcli-registry-version.v1' }
+interface Active { schema:'botmux.bytedcli-registry-active.v1';revision:string;generation?:number }
+interface ActiveSnapshot { revision:string;generation:number;activationRevision:string }
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const validRevision=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 function statOwned(path:string,maxBytes:number) {
@@ -22,14 +27,15 @@ function statOwned(path:string,maxBytes:number) {
     ||process.getuid&&stat.uid!==process.getuid()||stat.size>maxBytes)throw new Error('unsafe_registry_file');
   return stat;
 }
-function readPrivate(path:string,maxBytes:number):unknown {
+function readPrivate(path:string,maxBytes:number,captureIdentity?:(identity:string)=>void):unknown {
   const observed=statOwned(path,maxBytes);
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const before=fstatSync(fd); if(!before.isFile()||before.size>maxBytes||before.nlink!==1||(before.mode&0o777)!==0o600
       ||process.getuid&&before.uid!==process.getuid()||before.ino!==observed.ino||before.dev!==observed.dev)throw new Error('unsafe_registry_file');
     const bytes=readFileSync(fd);const after=fstatSync(fd);
-    if(before.size!==after.size||before.mtimeMs!==after.mtimeMs||bytes.length!==before.size)throw new Error('registry_changed');
+    if(before.size!==after.size||before.mtimeMs!==after.mtimeMs||before.ctimeMs!==after.ctimeMs||bytes.length!==before.size)throw new Error('registry_changed');
+    captureIdentity?.(hash([after.dev,after.ino,after.size,after.mtimeMs,after.ctimeMs]));
     return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
   }finally{closeSync(fd);}
 }
@@ -57,13 +63,35 @@ export class BytedcliRegistryStore {
       return work();
     },{maxWaitMs:2000});
   }
-  private activeRevision():string|undefined {
-    try{const p=readPrivate(this.active,4096) as Active;if(p.schema!=='botmux.bytedcli-registry-active.v1'||!validRevision(p.revision))throw new Error('invalid_registry_pointer');return p.revision;}
+  private activeState():ActiveSnapshot|undefined {
+    try{
+      let identity='';const p=readPrivate(this.active,4096,value=>identity=value) as Active;
+      const generation=p.generation===undefined?0:p.generation;
+      if(p.schema!=='botmux.bytedcli-registry-active.v1'||!validRevision(p.revision)
+        ||!Number.isSafeInteger(generation)||generation<0)throw new Error('invalid_registry_pointer');
+      // The persistent generation survives reconstruction. File identity also
+      // detects legacy writers or an operator restoring an older pointer.
+      return {revision:p.revision,generation,activationRevision:hash([p.revision,generation,identity])};
+    }
     catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw e;}
+  }
+  private snapshot(active:ActiveSnapshot):BytedcliRegistrySnapshot {
+    return Object.freeze({...this.version(active.revision),activationGeneration:active.generation,activationRevision:active.activationRevision});
+  }
+  private activate(revision:string,current?:ActiveSnapshot):ActiveSnapshot {
+    const generation=(current?.generation??0)+1;
+    if(!Number.isSafeInteger(generation))throw new Error('invalid_registry_pointer');
+    writePrivate(this.active,{schema:'botmux.bytedcli-registry-active.v1',revision,generation});
+    const published=this.activeState();
+    if(!published||published.revision!==revision||published.generation!==generation)throw new Error('registry_changed');
+    return published;
+  }
+  private assertActiveUnchanged(current:ActiveSnapshot):void {
+    if(this.activeState()?.activationRevision!==current.activationRevision)throw new Error('config_changed');
   }
   private consumeCommittedBootstrap():void {
     const journal=join(this.directory,'bootstrap.json');
-    if(!existsSync(journal)||!this.activeRevision())return;
+    if(!existsSync(journal)||!this.activeState())return;
     const row=readPrivate(journal,BYTEDCLI_REGISTRY_MAX_BYTES+4096) as Version;
     if(row.schema!=='botmux.bytedcli-registry-version.v1'||row.migration?.state!=='migrated'
       ||row.revision!==hash(parseBytedcliCommandRegistry(row.registry)))throw new Error('invalid_registry_bootstrap');
@@ -82,11 +110,11 @@ export class BytedcliRegistryStore {
     const version=Object.freeze({...raw,registry});this.cache.set(revision,{identity,version});return version;
   }
   read():BytedcliRegistrySnapshot {
-    this.prepare();let revision=this.activeRevision();
-    if(revision&&existsSync(join(this.directory,'bootstrap.json')))this.locked(()=>{this.consumeCommittedBootstrap();revision=this.activeRevision();});
-    if(!revision) {
+    this.prepare();let active=this.activeState();
+    if(active&&existsSync(join(this.directory,'bootstrap.json')))this.locked(()=>{this.consumeCommittedBootstrap();active=this.activeState();});
+    if(!active) {
       this.locked(()=>{
-        revision=this.activeRevision();if(revision)return;
+        active=this.activeState();if(active)return;
         const journal=join(this.directory,'bootstrap.json');
         let version:Version;
         if(existsSync(journal)){
@@ -103,31 +131,35 @@ export class BytedcliRegistryStore {
           writePrivate(journal,version);
         }
         writePrivate(join(this.versions,version.revision+'.json'),version);
-        writePrivate(this.active,{schema:'botmux.bytedcli-registry-active.v1',revision:version.revision});revision=version.revision;
+        active=this.activate(version.revision);
         unlinkSync(journal);syncDirectory(this.directory);
       });
     }
-    return this.version(revision!);
+    return this.snapshot(active!);
   }
   history() {this.prepare();return readdirSync(this.versions).filter(n=>/^[a-f0-9]{64}\.json$/.test(n)).map(n=>{
     const row=this.version(n.slice(0,-5));return {revision:row.revision,createdAt:row.createdAt};
   }).sort((a,b)=>b.createdAt.localeCompare(a.createdAt));}
-  inspectVersion(revision:string):BytedcliRegistrySnapshot {this.prepare();return this.version(revision);}
-  apply(raw:unknown,expectedRevision:string,beforeActivate?:()=>void):BytedcliRegistrySnapshot {
+  inspectVersion(revision:string):BytedcliRegistryVersion {this.prepare();return this.version(revision);}
+  apply(raw:unknown,expectedRevision:string,beforeActivate?:()=>void,expectedActivationRevision?:string):BytedcliRegistrySnapshot {
     const registry=parseBytedcliCommandRegistry(raw);
     return this.locked(()=>{
       this.consumeCommittedBootstrap();
-      const current=this.activeRevision();if(current!==expectedRevision)throw new Error('config_changed');
-      const revision=hash(registry);if(revision===current){beforeActivate?.();return this.version(revision);}
+      const current=this.activeState();if(!current||current.revision!==expectedRevision
+        ||expectedActivationRevision!==undefined&&current.activationRevision!==expectedActivationRevision)throw new Error('config_changed');
+      const revision=hash(registry);if(revision===current.revision){beforeActivate?.();this.assertActiveUnchanged(current);return this.snapshot(current);}
       const version:Version={schema:'botmux.bytedcli-registry-version.v1',registry,revision,createdAt:new Date().toISOString(),migration:{state:'configured'}};
       const file=join(this.versions,revision+'.json');if(!existsSync(file))writePrivate(file,version);else this.version(revision);
       beforeActivate?.();
-      writePrivate(this.active,{schema:'botmux.bytedcli-registry-active.v1',revision});return this.version(revision);
+      this.assertActiveUnchanged(current);
+      return this.snapshot(this.activate(revision,current));
     });
   }
-  rollback(revision:string,expectedRevision:string,beforeActivate?:()=>void):BytedcliRegistrySnapshot {
-    return this.locked(()=>{this.consumeCommittedBootstrap();if(this.activeRevision()!==expectedRevision)throw new Error('config_changed');const selected=this.version(revision);
-      beforeActivate?.();writePrivate(this.active,{schema:'botmux.bytedcli-registry-active.v1',revision});return selected;});
+  rollback(revision:string,expectedRevision:string,beforeActivate?:()=>void,expectedActivationRevision?:string):BytedcliRegistrySnapshot {
+    return this.locked(()=>{this.consumeCommittedBootstrap();const current=this.activeState();
+      if(!current||current.revision!==expectedRevision||expectedActivationRevision!==undefined&&current.activationRevision!==expectedActivationRevision)throw new Error('config_changed');
+      this.version(revision);beforeActivate?.();this.assertActiveUnchanged(current);
+      return this.snapshot(this.activate(revision,current));});
   }
 }
 

@@ -43,10 +43,12 @@ function effectiveRegistry(registry:BytedcliCommandRegistry,policies:ReturnType<
   });
   return parseBytedcliCommandRegistry({...registry,custom:result});
 }
-function controlRevision(revision:string,policies:ReturnType<typeof legacyPolicies>) {return digest([revision,[...policies]]);}
+function controlRevision(snapshot:Pick<ReturnType<BytedcliRegistryStore['read']>,'revision'|'activationRevision'>,policies:ReturnType<typeof legacyPolicies>) {
+  return digest([snapshot.revision,snapshot.activationRevision,[...policies]]);
+}
 export function readBytedcliRegistryControl(store=defaultBytedcliRegistryStore()) {
   const snapshot=store.read();const policies=legacyPolicies(store,snapshot.registry);
-  return {...snapshot,registry:effectiveRegistry(snapshot.registry,policies),revision:controlRevision(snapshot.revision,policies),history:store.history()};
+  return {...snapshot,registry:effectiveRegistry(snapshot.registry,policies),revision:controlRevision(snapshot,policies),history:store.history()};
 }
 function referencedRegistry(store:BytedcliRegistryStore,registry:BytedcliCommandRegistry) {
   const policies=legacyPolicies(store,registry);
@@ -64,22 +66,22 @@ export function validateBytedcliRegistryControl(raw:unknown,store=defaultBytedcl
 export function applyBytedcliRegistryControl(raw:unknown,expectedRevision:unknown,store=defaultBytedcliRegistryStore()) {
   if(typeof expectedRevision!=='string')throw new Error('config_changed');
   const snapshot=store.read();const current=legacyPolicies(store,snapshot.registry);
-  if(controlRevision(snapshot.revision,current)!==expectedRevision)throw new Error('config_changed');
+  if(controlRevision(snapshot,current)!==expectedRevision)throw new Error('config_changed');
   const prepared=referencedRegistry(store,parseBytedcliCommandRegistry(raw));
   if(digest([...prepared.policies])!==digest([...current]))throw new Error('config_changed');
   store.apply(prepared.registry,snapshot.revision,()=>{
     if(digest([...legacyPolicies(store,snapshot.registry)])!==digest([...current]))throw new Error('config_changed');
-  });
+  },snapshot.activationRevision);
   return readBytedcliRegistryControl(store);
 }
 export function rollbackBytedcliRegistryControl(revision:unknown,expectedRevision:unknown,store=defaultBytedcliRegistryStore()) {
   if(typeof revision!=='string'||typeof expectedRevision!=='string')throw new Error('config_changed');
   const snapshot=store.read();const current=legacyPolicies(store,snapshot.registry);
-  if(controlRevision(snapshot.revision,current)!==expectedRevision)throw new Error('config_changed');
+  if(controlRevision(snapshot,current)!==expectedRevision)throw new Error('config_changed');
   referencedRegistry(store,store.inspectVersion(revision).registry);
   store.rollback(revision,snapshot.revision,()=>{
     if(digest([...legacyPolicies(store,snapshot.registry)])!==digest([...current]))throw new Error('config_changed');
-  });
+  },snapshot.activationRevision);
   return readBytedcliRegistryControl(store);
 }
 export function bytedcliRegistryMigrationSummary(store=defaultBytedcliRegistryStore()) {

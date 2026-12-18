@@ -92,7 +92,7 @@ export function createBytedcliHostOperationPolicyReader(privateRoot: string): ()
       const after = directories(), afterFile = fileStat(file);
       if (!same(directoryState(before), directoryState(after))
         || !same(beforeFile ? metadata(beforeFile) : null, afterFile ? metadata(afterFile) : null)) throw new Error('unstable_policy_path');
-      const revision = hash([policy ?? null, registrySnapshot.revision,directoryState(before),
+      const revision = hash([policy ?? null, registrySnapshot.revision,registrySnapshot.activationRevision,directoryState(before),
         beforeFile ? metadata(beforeFile) : null]);
       const effective=withBytedcliRegistrySync(registrySnapshot.registry,()=>registryCustomPolicy(registrySnapshot.registry,policy));
       return Object.freeze({ revision,registry:registrySnapshot.registry,registryRevision:registrySnapshot.revision, ...(effective ? { policy:effective } : {}) });
