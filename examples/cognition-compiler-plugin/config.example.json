@@ -10,7 +10,8 @@
       "root": "/path/to/your/compiled-wiki",
       "template": "team",
       "strictPrivacy": true,
-      "traceModes": ["oncall"]
+      "traceModes": ["oncall"],
+      "allowedBusinessRepos": ["example-service"]
     }
   ],
   "traceDirs": [
@@ -49,6 +50,10 @@
     "snoozeMinutes": 240,
     "noisyDowngradeThreshold": 3
   },
+  "auth": {
+    "requireForReads": false
+  },
+  "requireRedactedImport": false,
   "tokens": {
     "consoleTokenFile": "/path/to/console.token",
     "observationsTokenFile": "/path/to/observations.token",

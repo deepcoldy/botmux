@@ -305,16 +305,44 @@ export function scanBusinessReposReadOnly(
   return { snapshots, skillContents };
 }
 
+const NO_NEWLINE_MARKER = '\\ No newline at end of file';
+
+function splitDiffLines(text: string): { lines: string[]; hasTrailingNewline: boolean } {
+  if (text === '') return { lines: [], hasTrailingNewline: false };
+  const norm = text.replace(/\r\n?/g, '\n');
+  const hasTrailingNewline = norm.endsWith('\n');
+  const stripped = hasTrailingNewline ? norm.slice(0, -1) : norm;
+  return { lines: stripped.split('\n'), hasTrailingNewline };
+}
+
 export function buildUnifiedDiff(targetPath: string, before: string, after: string): string {
   const cleanPath = targetPath.replace(/^\/+/, '').replace(/\\/g, '/');
-  const oldLines = before === '' ? [] : before.replace(/\r\n?/g, '\n').split('\n');
-  const newLines = after === '' ? [] : after.replace(/\r\n?/g, '\n').split('\n');
-  const header = `--- ${oldLines.length === 0 ? '/dev/null' : `a/${cleanPath}`}\n+++ ${newLines.length === 0 ? '/dev/null' : `b/${cleanPath}`}`;
+  const oldSplit = splitDiffLines(before);
+  const newSplit = splitDiffLines(after);
+  const oldLines = oldSplit.lines;
+  const newLines = newSplit.lines;
+  const oldHasNl = oldSplit.hasTrailingNewline;
+  const newHasNl = newSplit.hasTrailingNewline;
+  const m = oldLines.length;
+  const n = newLines.length;
+  const header = `--- ${m === 0 ? '/dev/null' : `a/${cleanPath}`}\n+++ ${n === 0 ? '/dev/null' : `b/${cleanPath}`}`;
+
+  if (m === 0 && n === 0) {
+    return `${header}\n`;
+  }
+
+  const body: string[] = [];
+  const pushDel = (idx: number) => {
+    body.push(`-${oldLines[idx]}`);
+    if (idx === m - 1 && !oldHasNl) body.push(NO_NEWLINE_MARKER);
+  };
+  const pushAdd = (idx: number) => {
+    body.push(`+${newLines[idx]}`);
+    if (idx === n - 1 && !newHasNl) body.push(NO_NEWLINE_MARKER);
+  };
 
   // Simple bounded LCS for concise readable hunks; fallback to full replace hunk if very large.
-  if (oldLines.length * newLines.length <= 250_000) {
-    const m = oldLines.length;
-    const n = newLines.length;
+  if (m * n <= 250_000) {
     const dp = new Uint32Array((m + 1) * (n + 1));
     const stride = n + 1;
     for (let i = m - 1; i >= 0; i -= 1) {
@@ -326,32 +354,42 @@ export function buildUnifiedDiff(targetPath: string, before: string, after: stri
         }
       }
     }
-    const body: string[] = [];
     let i = 0;
     let j = 0;
     while (i < m && j < n) {
       if (oldLines[i] === newLines[j]) {
-        body.push(` ${oldLines[i]}`);
+        const bothLast = i === m - 1 && j === n - 1;
+        if (bothLast && oldHasNl !== newHasNl) {
+          pushDel(i);
+          pushAdd(j);
+        } else {
+          body.push(` ${oldLines[i]}`);
+          if (bothLast && !oldHasNl && !newHasNl) body.push(NO_NEWLINE_MARKER);
+        }
         i += 1;
         j += 1;
       } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
-        body.push(`-${oldLines[i]}`);
+        pushDel(i);
         i += 1;
       } else {
-        body.push(`+${newLines[j]}`);
+        pushAdd(j);
         j += 1;
       }
     }
-    while (i < m) body.push(`-${oldLines[i++]}`);
-    while (j < n) body.push(`+${newLines[j++]}`);
+    while (i < m) {
+      pushDel(i);
+      i += 1;
+    }
+    while (j < n) {
+      pushAdd(j);
+      j += 1;
+    }
     return `${header}\n@@ -${m === 0 ? 0 : 1},${m} +${n === 0 ? 0 : 1},${n} @@\n${body.join('\n')}\n`;
   }
 
-  const body = [
-    ...oldLines.map((l) => `-${l}`),
-    ...newLines.map((l) => `+${l}`),
-  ];
-  return `${header}\n@@ -${oldLines.length === 0 ? 0 : 1},${oldLines.length} +${newLines.length === 0 ? 0 : 1},${newLines.length} @@\n${body.join('\n')}\n`;
+  for (let i = 0; i < m; i += 1) pushDel(i);
+  for (let j = 0; j < n; j += 1) pushAdd(j);
+  return `${header}\n@@ -${m === 0 ? 0 : 1},${m} +${n === 0 ? 0 : 1},${n} @@\n${body.join('\n')}\n`;
 }
 
 export function computeBloatMetrics(beforeBytes: number, afterBytes: number): {

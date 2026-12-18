@@ -27,9 +27,12 @@ for (let i = 0; i < args.length; i += 1) {
   }
 }
 
+const EXEC_TIMEOUT_MS = 120_000;
+
 execFileSync(process.execPath, [join(root, 'build.mjs')], {
   stdio: 'inherit',
   shell: false,
+  timeout: EXEC_TIMEOUT_MS,
 });
 
 const installArgs = ['plugin', 'install', root, ...(link ? ['--link'] : [])];
@@ -42,4 +45,5 @@ if (!apply) {
 execFileSync(botmuxBin, installArgs, {
   stdio: 'inherit',
   shell: false,
+  timeout: EXEC_TIMEOUT_MS,
 });

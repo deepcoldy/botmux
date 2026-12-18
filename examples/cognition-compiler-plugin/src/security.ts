@@ -1,9 +1,10 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   closeSync,
   constants,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -14,8 +15,8 @@ import {
   writeSync,
   type Stats,
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 export const STRICT_GIT_SHA_RE = /^[0-9a-f]{7,40}$/;
@@ -39,6 +40,206 @@ export class SecurityError extends Error {
     this.code = code;
     this.statusCode = statusCode;
   }
+}
+
+export class CompileBusyError extends SecurityError {
+  constructor(wikiId: string) {
+    super('compile_in_progress', `A write operation is already active for wiki "${wikiId}"`, 409);
+    this.name = 'CompileBusyError';
+  }
+}
+
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+const activeProcessLocks = new Set<string>();
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* fallback */ }
+  }
+}
+
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
+  }
+}
+
+export interface FileLockOptions {
+  staleMs?: number;
+  corruptGraceMs?: number;
+  waitMs?: number;
+  onBusy?: () => Error;
+}
+
+export function acquireFileLock(lockPath: string, opts: FileLockOptions = {}): () => void {
+  const staleMs = opts.staleMs ?? 10 * 60_000;
+  const corruptGraceMs = opts.corruptGraceMs ?? 10_000;
+  const waitMs = Math.max(0, opts.waitMs ?? 0);
+  const absLock = resolve(lockPath);
+  const parent = dirname(absLock);
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const parentStat = tryLstat(parent);
+  if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new SecurityError('unsafe_lock_dir', 'Lock directory is missing or unsafe', 400);
+  }
+  const canonicalLock = join(realpathSync(parent), basename(absLock));
+
+  const token = randomUUID();
+  const payload = Buffer.from(
+    `${JSON.stringify({ token, pid: process.pid, startedAt: new Date().toISOString() })}\n`,
+    'utf8',
+  );
+  const createFlags =
+    constants.O_CREAT
+    | constants.O_EXCL
+    | constants.O_WRONLY
+    | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW);
+
+  const tryCreate = (): Stats | null => {
+    if (activeProcessLocks.has(canonicalLock)) return null;
+    const tmpPath = join(dirname(canonicalLock), `.lock-tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
+    let fd: number | undefined;
+    try {
+      fd = openSync(tmpPath, createFlags, 0o600);
+      let offset = 0;
+      while (offset < payload.length) {
+        offset += writeSync(fd, payload, offset, payload.length - offset);
+      }
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = undefined;
+      linkSync(tmpPath, canonicalLock);
+      const st = tryLstat(canonicalLock);
+      if (!st || st.isSymbolicLink() || !st.isFile()) {
+        throw new SecurityError('unsafe_lock_file', 'Lock path is not a regular file', 400);
+      }
+      activeProcessLocks.add(canonicalLock);
+      return st;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') return null;
+      throw err;
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    }
+  };
+
+  const tryReclaimStale = (): boolean => {
+    if (activeProcessLocks.has(canonicalLock)) return false;
+    const st = tryLstat(canonicalLock);
+    if (!st) return true;
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new SecurityError('unsafe_lock_file', 'Lock path is a symlink or directory', 400);
+    }
+    const ageMs = Date.now() - st.mtimeMs;
+    let parsedToken: string | undefined;
+    let shouldReclaim = false;
+    try {
+      const rawText = readBoundedFileNoFollow(canonicalLock, 4096).toString('utf8').trim();
+      if (!rawText) {
+        shouldReclaim = ageMs >= corruptGraceMs;
+      } else {
+        const parsed = safeJsonParse<unknown>(rawText);
+        if (!isPlainRecord(parsed) || typeof parsed.pid !== 'number' || typeof parsed.token !== 'string') {
+          shouldReclaim = ageMs >= corruptGraceMs;
+        } else {
+          parsedToken = parsed.token;
+          if (parsed.pid !== process.pid && !isProcessAlive(parsed.pid) && ageMs >= Math.min(staleMs, corruptGraceMs)) {
+            shouldReclaim = true;
+          } else if (ageMs >= staleMs && !isProcessAlive(parsed.pid)) {
+            shouldReclaim = true;
+          }
+        }
+      }
+    } catch (err) {
+      if (err instanceof SecurityError && err.code === 'not_found') return true;
+      if (err instanceof SecurityError && err.code === 'symlink_rejected') throw err;
+      shouldReclaim = ageMs >= corruptGraceMs;
+    }
+    if (!shouldReclaim) return false;
+
+    // Re-verify inode/dev and token immediately before unlinking to avoid racing a new holder.
+    try {
+      const cur = tryLstat(canonicalLock);
+      if (!cur) return true;
+      if (cur.isSymbolicLink() || cur.ino !== st.ino || cur.dev !== st.dev) return false;
+      if (parsedToken !== undefined) {
+        const curRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(canonicalLock, 4096).toString('utf8'));
+        if (!isPlainRecord(curRaw) || curRaw.token !== parsedToken) return false;
+      }
+      unlinkSync(canonicalLock);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const deadline = Date.now() + waitMs;
+  let heldStat = tryCreate();
+  while (!heldStat) {
+    if (tryReclaimStale()) {
+      heldStat = tryCreate();
+      if (heldStat) break;
+    }
+    if (Date.now() >= deadline) {
+      throw opts.onBusy ? opts.onBusy() : new SecurityError('lock_busy', 'Resource lock is currently held', 409);
+    }
+    sleepSyncMs(Math.min(15, Math.max(1, deadline - Date.now())));
+    heldStat = tryCreate();
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      const cur = tryLstat(canonicalLock);
+      if (cur && !cur.isSymbolicLink() && cur.ino === heldStat.ino && cur.dev === heldStat.dev) {
+        const curRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(canonicalLock, 4096).toString('utf8'));
+        if (isPlainRecord(curRaw) && curRaw.token === token) {
+          unlinkSync(canonicalLock);
+        }
+      }
+    } catch {
+      // Never delete a lock owned by another holder if verification fails.
+    } finally {
+      activeProcessLocks.delete(canonicalLock);
+    }
+  };
+}
+
+export function resolveWikiLockPath(canonicalRoot: string, locksDir?: string): string {
+  const gitDir = join(canonicalRoot, '.git');
+  const gitStat = tryLstat(gitDir);
+  if (gitStat && gitStat.isDirectory() && !gitStat.isSymbolicLink()) {
+    return join(gitDir, 'cognition-compiler.lock');
+  }
+  const base = locksDir ? resolve(locksDir) : join(tmpdir(), 'botmux-cognition-locks');
+  return join(base, `compile-${sha256Hex(canonicalRoot).slice(0, 16)}.lock`);
+}
+
+export function acquireWikiLock(
+  canonicalRoot: string,
+  wikiId: string,
+  opts: { locksDir?: string; staleMs?: number; corruptGraceMs?: number } = {},
+): () => void {
+  const lockPath = resolveWikiLockPath(canonicalRoot, opts.locksDir);
+  return acquireFileLock(lockPath, {
+    staleMs: opts.staleMs ?? 10 * 60_000,
+    corruptGraceMs: opts.corruptGraceMs ?? 10_000,
+    waitMs: 0,
+    onBusy: () => new CompileBusyError(wikiId),
+  });
 }
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -271,6 +472,27 @@ export function isPathInsideRoot(candidateAbs: string, canonicalRoot: string): b
   return !isAbsolute(rel);
 }
 
+export function resolveCanonicalWithAncestor(rawPath: string): string {
+  const abs = resolve(rawPath);
+  const missing: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const real = realpathSync(cursor);
+      return missing.length === 0 ? real : join(real, ...missing.reverse());
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return abs;
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) return abs;
+      missing.push(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 export interface ResolveSafePathOptions {
   allowLeadingSlash?: boolean;
   allowRoot?: boolean;
@@ -419,6 +641,55 @@ export function atomicWriteFile(
   }
 }
 
+export function writeFileExclusiveAtomic(
+  targetPath: string,
+  content: string | Buffer,
+  mode = 0o600,
+): boolean {
+  const abs = resolve(targetPath);
+  const parent = dirname(abs);
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const parentStat = tryLstat(parent);
+  if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new SecurityError('unsafe_parent_dir', 'Parent directory is missing or unsafe', 400);
+  }
+  const existing = tryLstat(abs);
+  if (existing) {
+    if (existing.isSymbolicLink() || existing.isDirectory()) {
+      throw new SecurityError('unsafe_target_file', 'Target file is a symlink or directory', 400);
+    }
+    return false;
+  }
+  const tmpPath = join(parent, `.tmp-excl-${process.pid}-${randomBytes(6).toString('hex')}`);
+  const flags =
+    constants.O_CREAT
+    | constants.O_EXCL
+    | constants.O_WRONLY
+    | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW);
+  const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmpPath, flags, mode);
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    linkSync(tmpPath, abs);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') return false;
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+  }
+}
+
 export function appendLineDurable(targetPath: string, line: string, mode = 0o600): void {
   const abs = resolve(targetPath);
   const parent = dirname(abs);
@@ -534,7 +805,7 @@ export function sha256Hex(input: string | Buffer): string {
   return createHash('sha256').update(input).digest('hex');
 }
 
-export function toSlug(raw: string, maxLen = 40): string {
+export function toSlug(raw: string, maxLen = 40, fallbackPrefix = 'topic-'): string {
   const ascii = raw
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
@@ -542,7 +813,8 @@ export function toSlug(raw: string, maxLen = 40): string {
     .slice(0, maxLen)
     .replace(/-+$/g, '');
   if (ascii.length > 0) return ascii;
-  return `u-${sha256Hex(raw).slice(0, 8)}`;
+  const prefix = fallbackPrefix || 'topic-';
+  return `${prefix}${sha256Hex(raw).slice(0, 12)}`;
 }
 
 // Secret patterns aligned with src/core/wiki/linter.ts (Gate 4) plus extra credential forms.
@@ -605,22 +877,61 @@ const SECRET_REPLACE_RULES: ReadonlyArray<{ pattern: RegExp; replacement: string
   },
 ];
 
-// Matches raw Feishu / private IM IDs while preserving pseudonyms (u_, c_, app_, m_) and common words like on_error.
-const RAW_IM_ID_RE = /(?<![A-Za-z0-9_])(oc|ou|om|omt|on|cli)_[A-Za-z0-9]{8,}\b/g;
+// Matches all 6 raw Feishu/IM ID families (1+ suffix) while keeping common snake_case code identifiers intact.
+export const RAW_IM_ID_RE = /(?<![A-Za-z0-9_])(cli|ou|oc|on|omt|om)_([A-Za-z0-9][A-Za-z0-9_-]{0,127})(?![A-Za-z0-9_-])/g;
+export const RAW_IM_ID_EXACT_RE = /^(cli|ou|oc|on|omt|om)_[A-Za-z0-9_-]{1,128}$/;
 
+export const SAFE_CODE_IM_IDENTIFIERS = new Set([
+  'on_error', 'on_click', 'on_close', 'on_exit', 'on_start', 'on_stop', 'on_change',
+  'on_load', 'on_open', 'on_message', 'on_ready', 'on_call', 'on_disk', 'on_demand',
+  'on_prem', 'on_premise', 'on_host', 'on_timeout', 'on_retry', 'on_success', 'on_failure',
+  'on_update', 'on_delete', 'on_create', 'on_init', 'on_end', 'on_data', 'on_line',
+  'on_drain', 'on_finish', 'on_connect', 'on_disconnect', 'on_reconnect', 'on_tick',
+  'on_event', 'on_select', 'on_submit', 'on_focus', 'on_blur', 'on_key', 'on_press',
+  'cli_session', 'cli_version', 'cli_args', 'cli_flags', 'cli_mode', 'cli_tool',
+  'cli_path', 'cli_id', 'cli_bin', 'cli_config', 'cli_output', 'cli_command',
+  'cli_name', 'cli_type', 'cli_help', 'cli_test', 'cli_run', 'cli_err', 'cli_log',
+]);
+
+// Strip personal home directories and temporary folders without mangling normal app/ops paths or API routes.
 const HOST_PATH_RES: readonly RegExp[] = [
   /\/Users\/[A-Za-z0-9._-]+(?:\/[^\s"'`<>),;]*)?/g,
   /\/home\/[A-Za-z0-9._-]+(?:\/[^\s"'`<>),;]*)?/g,
-  /\/private\/var\/folders\/[^\s"'`<>),;]+/g,
+  /\/private\/(?:var\/folders|tmp)\/[^\s"'`<>),;]+/g,
   /\/root\/[^\s"'`<>),;]+/g,
   /[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?:\\[^\s"'`<>),;]*)?/g,
 ];
+
+export const IDENTITY_NAME_KEYS = new Set([
+  'sendername', 'sender_name',
+  'chatname', 'chat_name',
+  'displayname', 'display_name',
+  'username', 'user_name',
+  'authorname', 'author_name',
+  'realname', 'real_name',
+  'nickname', 'nick_name',
+]);
+
+export const PERSON_CONTAINER_KEYS = new Set([
+  'sender', 'author', 'operator', 'user', 'actor', 'member', 'owner', 'from', 'assignee', 'creator', 'reporter',
+]);
+
+const KNOWN_ID_VALUE_KEYS = new Set([
+  'chatid', 'chat_id', 'larkappid', 'lark_app_id', 'openid', 'open_id',
+  'unionid', 'union_id', 'messageid', 'message_id', 'open_message_id',
+  'rootmessageid', 'root_message_id', 'threadid', 'thread_id', 'root_id',
+  'chatref', 'chat_ref',
+]);
+
+const MAX_NESTED_JSON_SCRUB_BYTES = 16_384;
+const MAX_NESTED_JSON_SCRUB_DEPTH = 6;
 
 export function pseudonymizeImId(rawId: string, salt: string): string {
   const digest = createHmac('sha256', salt).update(rawId, 'utf8').digest('hex').slice(0, 12);
   if (rawId.startsWith('oc_')) return `c_${digest}`;
   if (rawId.startsWith('cli_')) return `app_${digest}`;
-  if (rawId.startsWith('om_') || rawId.startsWith('omt_')) return `m_${digest}`;
+  if (rawId.startsWith('omt_')) return `t_${digest}`;
+  if (rawId.startsWith('om_')) return `m_${digest}`;
   return `u_${digest}`;
 }
 
@@ -629,6 +940,10 @@ export interface ScrubOptions {
   redactImIds?: boolean;
   stripHostPaths?: boolean;
   extraHostPaths?: readonly string[];
+  redactIdentityFields?: boolean;
+  redactNestedJson?: boolean;
+  keepNames?: boolean;
+  identityNames?: ReadonlyArray<{ raw: string; replacement: string }>;
 }
 
 export function scrubText(input: string, opts: ScrubOptions = {}): string {
@@ -639,7 +954,10 @@ export function scrubText(input: string, opts: ScrubOptions = {}): string {
   }
   if (opts.redactImIds !== false) {
     const salt = opts.salt ?? 'cognition-compiler-default-redaction';
-    out = out.replace(RAW_IM_ID_RE, (match) => pseudonymizeImId(match, salt));
+    out = out.replace(RAW_IM_ID_RE, (match) => {
+      if (SAFE_CODE_IM_IDENTIFIERS.has(match.toLowerCase())) return match;
+      return pseudonymizeImId(match, salt);
+    });
   }
   if (opts.stripHostPaths) {
     const extras = opts.extraHostPaths ?? [];
@@ -656,24 +974,71 @@ export function scrubText(input: string, opts: ScrubOptions = {}): string {
       out = out.replace(re, '<workspace>');
     }
   }
+  if (opts.identityNames && opts.identityNames.length > 0 && !opts.keepNames) {
+    for (const item of opts.identityNames) {
+      if (item.raw.length >= 2 && out.includes(item.raw)) {
+        out = out.split(item.raw).join(item.replacement);
+      }
+    }
+  }
   return out;
 }
 
-export function scrubValue(value: unknown, opts: ScrubOptions = {}, depth = 0): unknown {
+function scrubNestedJsonString(raw: string, opts: ScrubOptions, depth: number, jsonDepth: number): string {
+  if (
+    !opts.redactNestedJson
+    || jsonDepth >= MAX_NESTED_JSON_SCRUB_DEPTH
+    || raw.length < 2
+    || raw.length > MAX_NESTED_JSON_SCRUB_BYTES
+  ) {
+    return scrubText(raw, opts);
+  }
+  const trimmed = raw.trim();
+  if (!((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']')))) {
+    return scrubText(raw, opts);
+  }
+  try {
+    const parsed = safeJsonParse<unknown>(trimmed);
+    if (parsed && typeof parsed === 'object') {
+      const scrubbed = scrubValue(parsed, opts, depth + 1, '', jsonDepth + 1);
+      const before = JSON.stringify(parsed);
+      const after = JSON.stringify(scrubbed);
+      if (before !== after) {
+        return after;
+      }
+    }
+  } catch {
+    // Fall through to plain text scrubbing if not valid bounded JSON.
+  }
+  return scrubText(raw, opts);
+}
+
+export function scrubValue(
+  value: unknown,
+  opts: ScrubOptions = {},
+  depth = 0,
+  parentKeyLower = '',
+  jsonDepth = 0,
+): unknown {
   if (depth > MAX_JSON_DEPTH) return '[TRUNCATED]';
-  if (typeof value === 'string') return scrubText(value, opts);
-  if (Array.isArray(value)) return value.map((item) => scrubValue(item, opts, depth + 1));
+  if (typeof value === 'string') return scrubNestedJsonString(value, opts, depth, jsonDepth);
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubValue(item, opts, depth + 1, parentKeyLower, jsonDepth));
+  }
   if (value && typeof value === 'object') {
+    const salt = opts.salt ?? 'cognition-compiler-default-redaction';
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+      const scrubbedKey = scrubText(k, { salt, redactImIds: opts.redactImIds, stripHostPaths: opts.stripHostPaths });
+      if (!scrubbedKey || FORBIDDEN_OBJECT_KEYS.has(scrubbedKey)) continue;
+      const lowerKey = k.toLowerCase();
       if (opts.stripHostPaths && (k === 'transcriptPath' || k === 'workingDir' || k === 'cwd' || k === 'oncallTraceDir' || k === 'oncallTraceRoot')) {
         if (typeof v === 'string' && v.length > 0) {
-          out[k] = '<workspace>';
+          out[scrubbedKey] = '<workspace>';
           continue;
         }
       }
-      const lowerKey = k.toLowerCase();
       if (
         lowerKey === 'authorization'
         || lowerKey === 'cookie'
@@ -685,10 +1050,23 @@ export function scrubValue(value: unknown, opts: ScrubOptions = {}, depth = 0): 
         || lowerKey === 'accesstoken'
         || lowerKey === 'access_token'
       ) {
-        out[k] = '[REDACTED]';
+        out[scrubbedKey] = '[REDACTED]';
         continue;
       }
-      out[k] = scrubValue(v, opts, depth + 1);
+      if (opts.redactIdentityFields && !opts.keepNames && typeof v === 'string') {
+        if (IDENTITY_NAME_KEYS.has(lowerKey) || (lowerKey === 'name' && PERSON_CONTAINER_KEYS.has(parentKeyLower))) {
+          out[scrubbedKey] = '[REDACTED_NAME]';
+          continue;
+        }
+      }
+      if (opts.redactImIds !== false && typeof v === 'string' && KNOWN_ID_VALUE_KEYS.has(lowerKey)) {
+        const trimmed = v.trim();
+        if (RAW_IM_ID_EXACT_RE.test(trimmed)) {
+          out[scrubbedKey] = pseudonymizeImId(trimmed, salt);
+          continue;
+        }
+      }
+      out[scrubbedKey] = scrubValue(v, opts, depth + 1, lowerKey, jsonDepth);
     }
     return out;
   }
@@ -702,7 +1080,10 @@ export function hasSecretOrRawImId(text: string, strictPrivacy = true): boolean 
   }
   if (strictPrivacy) {
     RAW_IM_ID_RE.lastIndex = 0;
-    if (RAW_IM_ID_RE.test(text)) return true;
+    let m: RegExpExecArray | null;
+    while ((m = RAW_IM_ID_RE.exec(text)) !== null) {
+      if (!SAFE_CODE_IM_IDENTIFIERS.has(m[0]!.toLowerCase())) return true;
+    }
   }
   return false;
 }

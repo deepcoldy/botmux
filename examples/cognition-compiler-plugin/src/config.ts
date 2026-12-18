@@ -1,11 +1,14 @@
 import { existsSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   assertLoopbackBindHost,
   ENV_VAR_NAME_RE,
+  isPathInsideRoot,
   isPlainRecord,
   readBoundedFileNoFollow,
   readTokenFileStrict,
+  resolveCanonicalWithAncestor,
   safeJsonParse,
   sanitizeSingleLine,
   SecurityError,
@@ -15,13 +18,16 @@ import {
 import {
   DEFAULT_HOST,
   DEFAULT_PORT,
+  TRACE_MODES,
   TRUST_LEVELS,
   type AttentionBudgetPolicy,
   type BusinessRepoConfig,
   type CompilerConfig,
+  type PluginAuthConfig,
   type PluginConfig,
   type ResolvedTokens,
   type TokenSourceConfig,
+  type TraceMode,
   type TrustLevel,
   type WikiConfig,
   type WikiTemplateId,
@@ -30,6 +36,7 @@ import {
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const VALID_TEMPLATES = new Set<WikiTemplateId>(['team', 'personal', 'research']);
 const VALID_DRIVERS = new Set<CompilerConfig['driver']>(['heuristic', 'http-llm', 'mock']);
+const VALID_TRACE_MODES = new Set<string>(TRACE_MODES);
 
 export function defaultBudgetPolicy(): AttentionBudgetPolicy {
   return {
@@ -135,20 +142,40 @@ function parseWikis(raw: unknown, baseDir: string): WikiConfig[] {
     const template: WikiTemplateId = VALID_TEMPLATES.has(templateRaw as WikiTemplateId)
       ? (templateRaw as WikiTemplateId)
       : 'team';
-    let traceModes: Array<'oncall' | 'general'> | undefined;
+    let traceModes: TraceMode[] | undefined;
     if (item.traceModes !== undefined) {
-      if (!Array.isArray(item.traceModes)) {
-        throw new SecurityError('invalid_trace_modes', `Wiki ${id} traceModes must be an array of "oncall" | "general"`, 400);
+      if (!Array.isArray(item.traceModes) || item.traceModes.length === 0) {
+        throw new SecurityError(
+          'invalid_trace_modes',
+          `Wiki ${id} traceModes must be a non-empty array of "oncall" | "general" | "unknown"`,
+          400,
+        );
       }
-      const modeSet = new Set<'oncall' | 'general'>();
+      const modeSet = new Set<TraceMode>();
       for (const m of item.traceModes) {
-        if (m !== 'oncall' && m !== 'general') {
+        if (typeof m !== 'string' || !VALID_TRACE_MODES.has(m)) {
           throw new SecurityError('invalid_trace_modes', `Wiki ${id} has invalid traceMode: ${String(m)}`, 400);
         }
-        modeSet.add(m);
+        modeSet.add(m as TraceMode);
       }
-      if (modeSet.size > 0) {
-        traceModes = [...modeSet];
+      traceModes = [...modeSet];
+    }
+    const allowedBusinessRepos: string[] = [];
+    if (item.allowedBusinessRepos !== undefined) {
+      if (!Array.isArray(item.allowedBusinessRepos)) {
+        throw new SecurityError(
+          'invalid_allowed_business_repos',
+          `Wiki ${id} allowedBusinessRepos must be an array of repository names`,
+          400,
+        );
+      }
+      const repoSet = new Set<string>();
+      for (const r of item.allowedBusinessRepos) {
+        const repoName = validateSafeFilenameId(r, 'repo_name');
+        if (!repoSet.has(repoName)) {
+          repoSet.add(repoName);
+          allowedBusinessRepos.push(repoName);
+        }
       }
     }
     out.push({
@@ -159,6 +186,7 @@ function parseWikis(raw: unknown, baseDir: string): WikiConfig[] {
       strictPrivacy: item.strictPrivacy !== false,
       indexMaxLines: parseIntInRange(item.indexMaxLines, 200, 10, 200, 'indexMaxLines'),
       ...(traceModes ? { traceModes } : {}),
+      allowedBusinessRepos,
     });
   }
   return out;
@@ -219,7 +247,19 @@ function parseCompiler(raw: unknown): CompilerConfig {
       if (apiKeyEnv && !ENV_VAR_NAME_RE.test(apiKeyEnv)) {
         throw new SecurityError('invalid_api_key_env', 'llm.apiKeyEnv must be a valid environment variable name', 400);
       }
-      llm = { baseUrl, model, apiKeyEnv };
+      const timeoutMs = raw.llm.timeoutMs !== undefined
+        ? parseIntInRange(raw.llm.timeoutMs, 60_000, 100, 600_000, 'llm.timeoutMs')
+        : undefined;
+      const maxResponseBytes = raw.llm.maxResponseBytes !== undefined
+        ? parseIntInRange(raw.llm.maxResponseBytes, 2 * 1024 * 1024, 1024, 16 * 1024 * 1024, 'llm.maxResponseBytes')
+        : undefined;
+      llm = {
+        baseUrl,
+        model,
+        apiKeyEnv,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(maxResponseBytes !== undefined ? { maxResponseBytes } : {}),
+      };
     }
   }
   return {
@@ -245,6 +285,93 @@ function parseTokens(raw: unknown, baseDir: string): TokenSourceConfig {
     telemetryToken: optStr(raw.telemetryToken),
     telemetryTokenFile: optPath(raw.telemetryTokenFile),
   };
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  return a === b || isPathInsideRoot(a, b) || isPathInsideRoot(b, a);
+}
+
+export function validateConfiguredDirectories(input: {
+  stateDir: string;
+  traceHubDir: string;
+  evalDir: string;
+  wikis: readonly WikiConfig[];
+  businessRepos: readonly BusinessRepoConfig[];
+}): void {
+  const state = resolveCanonicalWithAncestor(input.stateDir);
+  const hub = resolveCanonicalWithAncestor(input.traceHubDir);
+  const evalD = resolveCanonicalWithAncestor(input.evalDir);
+  const wikiEntries = input.wikis.map((w) => ({ label: `wiki "${w.id}"`, path: resolveCanonicalWithAncestor(w.root) }));
+  const repoEntries = input.businessRepos.map((r) => ({ label: `businessRepo "${r.name}"`, path: resolveCanonicalWithAncestor(r.root) }));
+
+  const reject = (a: string, b: string) => {
+    throw new SecurityError('overlapping_directory', `Configured directories must not overlap: ${a} and ${b}`, 400);
+  };
+
+  for (let i = 0; i < wikiEntries.length; i += 1) {
+    const w = wikiEntries[i]!;
+    for (let j = i + 1; j < wikiEntries.length; j += 1) {
+      if (pathsOverlap(w.path, wikiEntries[j]!.path)) reject(w.label, wikiEntries[j]!.label);
+    }
+    if (pathsOverlap(w.path, state)) reject(w.label, 'stateDir');
+    if (pathsOverlap(w.path, hub)) reject(w.label, 'traceHubDir');
+    for (const r of repoEntries) {
+      if (pathsOverlap(w.path, r.path)) reject(w.label, r.label);
+    }
+  }
+
+  for (const r of repoEntries) {
+    if (pathsOverlap(r.path, state)) reject(r.label, 'stateDir');
+    if (pathsOverlap(r.path, hub)) reject(r.label, 'traceHubDir');
+  }
+
+  // Allow default traceHubDir strictly inside stateDir (e.g. stateDir/trace-hub),
+  // but reject identical paths, stateDir nested inside traceHubDir, or overlap with reserved state subdirectories.
+  if (hub === state || isPathInsideRoot(state, hub)) {
+    reject('stateDir', 'traceHubDir');
+  }
+  const reserved = ['staging', 'backups', 'patches', 'locks', 'consumed-inbox'];
+  for (const sub of reserved) {
+    if (pathsOverlap(hub, join(state, sub))) reject('traceHubDir', `stateDir/${sub}`);
+  }
+  if (pathsOverlap(hub, evalD)) {
+    reject('traceHubDir', 'evalDir');
+  }
+}
+
+export function validateEvalModulePath(
+  rawPath: string,
+  allowedRoots: readonly string[],
+): string {
+  if (typeof rawPath !== 'string' || !rawPath.trim() || /[\x00-\x1f\x7f]/.test(rawPath)) {
+    throw new SecurityError('invalid_eval_module_path', 'evalModulePath contains invalid characters', 400);
+  }
+  if (!isAbsolute(rawPath.trim())) {
+    throw new SecurityError('invalid_eval_module_path', 'evalModulePath must be an absolute path', 400);
+  }
+  const ext = extname(rawPath.trim()).toLowerCase();
+  if (ext !== '.js' && ext !== '.mjs') {
+    throw new SecurityError('invalid_eval_module_path', 'evalModulePath must point to a .js or .mjs file', 400);
+  }
+  const abs = resolve(rawPath.trim());
+  const st = tryLstat(abs);
+  if (st && (st.isSymbolicLink() || !st.isFile())) {
+    throw new SecurityError('invalid_eval_module_path', 'evalModulePath must be a regular non-symlink file', 400);
+  }
+  const canonical = resolveCanonicalWithAncestor(abs);
+  const canonicalRoots = allowedRoots.map((r) => resolveCanonicalWithAncestor(r));
+  if (!canonicalRoots.some((root) => isPathInsideRoot(canonical, root))) {
+    throw new SecurityError(
+      'invalid_eval_module_path',
+      'evalModulePath must reside inside the plugin directory or configured stateDir',
+      400,
+    );
+  }
+  return canonical;
+}
+
+export function getPluginRootDir(): string {
+  return resolve(dirname(fileURLToPath(import.meta.url)), '..');
 }
 
 export function loadConfig(opts: {
@@ -317,8 +444,14 @@ export function loadConfig(opts: {
     baseDir,
   );
 
-  const evalModulePath = typeof raw.evalModulePath === 'string' && raw.evalModulePath.trim()
-    ? resolveRelativeToBase(raw.evalModulePath, baseDir)
+  const evalModulePathRaw = typeof raw.evalModulePath === 'string' && raw.evalModulePath.trim()
+    ? raw.evalModulePath.trim()
+    : undefined;
+  const evalModulePath = evalModulePathRaw
+    ? validateEvalModulePath(
+        evalModulePathRaw,
+        [getPluginRootDir(), stateDir],
+      )
     : undefined;
 
   const webDir = typeof raw.webDir === 'string' && raw.webDir.trim()
@@ -358,23 +491,34 @@ export function loadConfig(opts: {
     }
   }
 
+  const auth: PluginAuthConfig = isPlainRecord(raw.auth)
+    ? { requireForReads: raw.auth.requireForReads === true }
+    : { requireForReads: false };
+  const requireRedactedImport = raw.requireRedactedImport === true;
+
+  const wikis = parseWikis(raw.wikis, baseDir);
+  const businessRepos = parseBusinessRepos(raw.businessRepos, baseDir);
+  validateConfiguredDirectories({ stateDir, traceHubDir, evalDir, wikis, businessRepos });
+
   return {
     host,
     port,
     stateDir,
     botmuxBin,
     botmuxArgs,
-    wikis: parseWikis(raw.wikis, baseDir),
+    wikis,
     traceDirs,
     traceHubDir,
     evalDir,
     ...(evalModulePath ? { evalModulePath } : {}),
     ...(evalThresholds ? { evalThresholds } : {}),
     ...(webDir ? { webDir } : {}),
-    businessRepos: parseBusinessRepos(raw.businessRepos, baseDir),
+    businessRepos,
     compiler: parseCompiler(raw.compiler),
     budget: parseBudget(raw.budget),
     tokens,
+    auth,
+    requireRedactedImport,
   };
 }
 

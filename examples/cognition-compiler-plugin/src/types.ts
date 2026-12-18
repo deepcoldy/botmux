@@ -41,6 +41,12 @@ export type WikiInboxKind = (typeof WIKI_INBOX_KINDS)[number];
 
 export type WikiTemplateId = 'team' | 'personal' | 'research';
 
+export const PRIVACY_DOMAINS = ['team', 'personal', 'restricted'] as const;
+export type PrivacyDomain = (typeof PRIVACY_DOMAINS)[number];
+
+export const TRACE_MODES = ['oncall', 'general', 'unknown'] as const;
+export type TraceMode = (typeof TRACE_MODES)[number];
+
 export const TRUST_LEVELS = ['L0', 'L1', 'L2', 'L3'] as const;
 export type TrustLevel = (typeof TRUST_LEVELS)[number];
 
@@ -98,6 +104,8 @@ export type AcceptedObservationSource = (typeof ACCEPTED_OBSERVATION_SOURCES)[nu
 export interface OpenLoopRecord {
   schemaVersion: 1;
   loopId: string;
+  wikiId?: string;
+  privacyDomain?: PrivacyDomain;
   kind: OpenLoopKind;
   title: string;
   entities: string[];
@@ -151,6 +159,26 @@ export interface AuditLogEntry {
   meta?: Record<string, string | number | boolean>;
 }
 
+export interface FeedbackIdempotencyRecord {
+  status: 'pending' | 'applied';
+  targetId: string;
+  verdict: MicroFeedbackVerdict;
+  source: 'card_action' | 'console';
+  createdAt: string;
+  updatedAt: string;
+  appliedAt?: string;
+  stateApplied: boolean;
+  logAppended: boolean;
+  inboxWritten: boolean;
+  inboxFilename?: string;
+  inboxWikiId?: string;
+  snoozeMinutes?: number;
+  correctionText?: string;
+  resultTrustLevel?: TrustLevel;
+  resultDowngraded?: boolean;
+  resultConsecutiveNoisy?: number;
+}
+
 export interface PersistedState {
   schemaVersion: 1;
   trustLevel: TrustLevel;
@@ -176,6 +204,7 @@ export interface PersistedState {
     lintWarningCount: number;
   }>;
   processedFeedbackKeys: string[];
+  feedbackTransactions?: Record<string, FeedbackIdempotencyRecord>;
   auditLog: AuditLogEntry[];
 }
 
@@ -198,7 +227,8 @@ export interface WikiConfig {
   template: WikiTemplateId;
   strictPrivacy: boolean;
   indexMaxLines?: number;
-  traceModes?: Array<'oncall' | 'general'>;
+  traceModes?: TraceMode[];
+  allowedBusinessRepos?: string[];
 }
 
 export interface BusinessRepoConfig {
@@ -212,6 +242,8 @@ export interface CompilerLlmConfig {
   baseUrl: string;
   model: string;
   apiKeyEnv: string;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
 }
 
 export interface CompilerConfig {
@@ -241,6 +273,10 @@ export interface ResolvedTokens {
   telemetryToken?: string;
 }
 
+export interface PluginAuthConfig {
+  requireForReads?: boolean;
+}
+
 export interface PluginConfig {
   host: string;
   port: number;
@@ -258,6 +294,8 @@ export interface PluginConfig {
   compiler: CompilerConfig;
   budget: AttentionBudgetPolicy;
   tokens: TokenSourceConfig;
+  auth?: PluginAuthConfig;
+  requireRedactedImport?: boolean;
 }
 
 export interface WikiLintError {
@@ -299,6 +337,7 @@ export interface WikiPageMeta {
 
 export interface WikiInboxNoteItem {
   filename: string;
+  relPath?: string;
   source?: string;
   entity?: string;
   kind?: string;
@@ -366,6 +405,8 @@ export interface EvolutionProposal {
   proposalId: string;
   createdAt: string;
   status: 'pending' | 'approved' | 'rejected';
+  wikiId?: string;
+  privacyDomain?: PrivacyDomain;
   kind: ProposalKind;
   repoName?: string;
   targetPath: string;
@@ -407,7 +448,7 @@ export interface BusinessRepoSnapshot {
 export interface ExportedTraceRecord {
   traceId: string;
   sessionId: string;
-  mode: 'oncall' | 'general';
+  mode: TraceMode;
   scope: 'chat' | 'thread' | 'p2p';
   status: string;
   cliId?: string;
@@ -435,7 +476,7 @@ export interface ExportedTraceRecord {
 export interface TraceListItem {
   traceId: string;
   sessionId: string;
-  mode: 'oncall' | 'general';
+  mode: TraceMode;
   scope: 'chat' | 'thread' | 'p2p';
   status: string;
   cliId?: string;
@@ -460,6 +501,7 @@ export interface TraceBundleV1 {
   redacted: boolean;
   traceCount: number;
   sha256: string;
+  envelopeSha256?: string;
   traces: ExportedTraceRecord[];
 }
 
@@ -560,7 +602,7 @@ export interface EvalCase {
   schemaVersion: 1;
   createdAt: string;
   sourceTraceId: string;
-  mode: 'oncall' | 'general';
+  mode: TraceMode;
   title: string;
   tags: string[];
   difficulty: 'easy' | 'medium' | 'hard';
@@ -607,7 +649,7 @@ export interface EvalDimensionScore {
 export interface EvalCaseComparison {
   caseId: string;
   title: string;
-  mode: 'oncall' | 'general';
+  mode: TraceMode;
   baselineScore: number;
   candidateScore: number;
   delta: number;
@@ -631,8 +673,9 @@ export interface EvalRunSummary {
   candidateLabel: string;
   wikiId?: string;
   caseCount: number;
-  gate: 'pass' | 'fail';
+  gate: 'pass' | 'fail' | 'insufficient_data';
   gateReasons: string[];
+  skillsCompared?: boolean;
   baseline: EvalDimensionScore;
   candidate: EvalDimensionScore;
   improved: number;
@@ -648,7 +691,7 @@ export interface EvalRunResult extends EvalRunSummary {
 export interface TeamTraceAnalytics {
   generatedAt: string;
   totalTraces: number;
-  byMode: { oncall: number; general: number };
+  byMode: { oncall: number; general: number; unknown?: number };
   byStatus: Record<string, number>;
   byContributor: Array<{
     contributor: string;
@@ -657,7 +700,7 @@ export interface TeamTraceAnalytics {
     avgTools: number;
     errorCount: number;
   }>;
-  byDay: Array<{ date: string; oncall: number; general: number }>;
+  byDay: Array<{ date: string; oncall: number; general: number; unknown?: number }>;
   avgTurns: number;
   avgToolCalls: number;
   errorRate: number;
@@ -707,6 +750,7 @@ export interface EvalEngine {
     baselineSnapshot: EvalSnapshotInput;
     candidateSnapshot: EvalSnapshotInput;
     noisyRate?: number;
+    skillsCompared?: boolean;
   }): EvalRunResult;
   listRuns(): EvalRunSummary[];
   getRun(runId: string): EvalRunResult | null;
@@ -757,5 +801,7 @@ export interface CompilerDriverOutput {
   wikiUpdates: CompilerWikiUpdate[];
   skillProposals: CompilerSkillProposalDraft[];
   openLoops: CompilerOpenLoopDraft[];
+  consumedInboxPaths: string[];
+  processedTraceKeys: string[];
   summary: string;
 }

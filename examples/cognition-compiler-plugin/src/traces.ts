@@ -2,13 +2,19 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
+  acquireFileLock,
   appendLineDurable,
   atomicWriteFile,
   canonicalJson,
+  IDENTITY_NAME_KEYS,
   isPathInsideRoot,
   isPlainRecord,
+  PERSON_CONTAINER_KEYS,
   pseudonymizeImId,
+  RAW_IM_ID_EXACT_RE,
+  RAW_IM_ID_RE,
   readBoundedFileNoFollow,
+  SAFE_CODE_IM_IDENTIFIERS,
   safeJsonParse,
   sanitizeSingleLine,
   scrubText,
@@ -18,12 +24,15 @@ import {
   timingSafeTokenEqual,
   tryLstat,
   validateSafeFilenameId,
+  writeFileExclusiveAtomic,
+  type ScrubOptions,
 } from './security.js';
 import type { TraceCursorMap } from './storage.js';
 import type {
   ExportedTraceRecord,
   TraceBundleV1,
   TraceListItem,
+  TraceMode,
 } from './types.js';
 
 const MAX_META_BYTES = 512 * 1024;
@@ -91,10 +100,30 @@ function deriveScope(raw: unknown): 'chat' | 'thread' | 'p2p' {
   return 'chat';
 }
 
-function deriveMode(meta: Record<string, unknown>): 'oncall' | 'general' {
+function deriveMode(meta: Record<string, unknown>): TraceMode {
   if (meta.mode === 'general' || meta.traceMode === 'general') return 'general';
   if (meta.mode === 'oncall' || meta.traceMode === 'oncall') return 'oncall';
-  return 'oncall';
+  return 'unknown';
+}
+
+export function isProtectedTraceRecord(raw: unknown): boolean {
+  if (!isPlainRecord(raw)) return false;
+  const hasFlag = (obj: Record<string, unknown>): boolean => (
+    obj.protectedResults === true
+    || obj.protected === true
+    || obj.restricted === true
+    || obj.protectedGap === true
+    || (obj.protectedGap !== undefined && obj.protectedGap !== null && obj.protectedGap !== false && obj.protectedGap !== 0 && obj.protectedGap !== '')
+  );
+  if (hasFlag(raw)) return true;
+  if (isPlainRecord(raw.meta) && hasFlag(raw.meta)) return true;
+  if (Array.isArray(raw.events)) {
+    for (const ev of raw.events) {
+      if (!isPlainRecord(ev)) continue;
+      if (ev.type === 'turn_redacted' || ev.kind === 'turn_redacted') return true;
+    }
+  }
+  return false;
 }
 
 function extractLoadedSkills(raw: unknown): string[] {
@@ -249,17 +278,109 @@ function readRawTraceDirectory(dirAbs: string): {
   return { record, mtimeMs: maxMtime, size: totalSize, rawHostPaths };
 }
 
-const RAW_IM_ID_DETECT_RE = /(?<![A-Za-z0-9_-])(?:oc|ou|om|omt|on|cli)_[A-Za-z0-9]{8,}(?![A-Za-z0-9_-])/;
+const GENERIC_NON_PERSON_NAMES = new Set([
+  'bot', 'user', 'chat', 'admin', 'system', 'test', 'unknown', 'local', 'anonymous',
+  'assistant', 'tool', 'null', 'none', 'oncall', 'general', 'team', 'default',
+  'error', 'info', 'warn', 'debug', 'true', 'false', 'codex', 'claude', 'gemini',
+  'botmux', 'member', 'owner', 'sender', 'author', 'group', 'thread', 'channel',
+]);
+
+function containsRawImId(text: string): boolean {
+  const re = new RegExp(RAW_IM_ID_RE.source, RAW_IM_ID_RE.flags);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (!SAFE_CODE_IM_IDENTIFIERS.has(m[0]!.toLowerCase())) return true;
+  }
+  return false;
+}
+
+function collectIdentityNamesForTrace(record: ExportedTraceRecord): Array<{ raw: string; replacement: string }> {
+  const excluded = new Set<string>(GENERIC_NON_PERSON_NAMES);
+  for (const skill of record.loadedSkills) {
+    excluded.add(skill.toLowerCase());
+  }
+  if (record.contributor) {
+    excluded.add(record.contributor.toLowerCase());
+  }
+  if (typeof record.meta.contributor === 'string') {
+    excluded.add(record.meta.contributor.toLowerCase());
+  }
+  for (const ev of record.events) {
+    const tool = ev.toolName ?? ev.tool ?? ev.tool_name;
+    if (typeof tool === 'string' && tool.trim()) excluded.add(tool.trim().toLowerCase());
+  }
+
+  const found = new Set<string>();
+  const addCandidate = (val: unknown) => {
+    if (typeof val !== 'string') return;
+    const trimmed = val.trim();
+    if (trimmed.length < 2 || trimmed.length > 80) return;
+    if (excluded.has(trimmed.toLowerCase())) return;
+    if (/^[a-z0-9._/-]+$/i.test(trimmed) && !trimmed.includes(' ') && trimmed.length < 4) return;
+    found.add(trimmed);
+  };
+
+  if (typeof record.meta.chatName === 'string') {
+    addCandidate(record.meta.chatName);
+  }
+
+  const walk = (val: unknown, parentKey: string, depth: number, jsonDepth: number) => {
+    if (depth > 32 || found.size >= 64) return;
+    if (typeof val === 'string') {
+      if (jsonDepth < 4 && val.length >= 2 && val.length <= 16_384) {
+        const trimmed = val.trim();
+        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+          try {
+            const parsed = safeJsonParse<unknown>(trimmed);
+            walk(parsed, '', depth + 1, jsonDepth + 1);
+          } catch {
+            // ignore non-JSON strings
+          }
+        }
+      }
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) walk(item, parentKey, depth + 1, jsonDepth);
+      return;
+    }
+    if (isPlainRecord(val)) {
+      for (const [k, v] of Object.entries(val)) {
+        const lk = k.toLowerCase();
+        if (IDENTITY_NAME_KEYS.has(lk) || (lk === 'name' && PERSON_CONTAINER_KEYS.has(parentKey))) {
+          addCandidate(v);
+        } else {
+          walk(v, lk, depth + 1, jsonDepth);
+        }
+      }
+    }
+  };
+
+  walk(record.meta, '', 0, 0);
+  walk(record.origin, '', 0, 0);
+  walk(record.summary, '', 0, 0);
+  walk(record.events, '', 0, 0);
+
+  return [...found]
+    .sort((a, b) => b.length - a.length)
+    .map((raw) => ({ raw, replacement: '[REDACTED_NAME]' }));
+}
 
 function sanitizeSafeChatLabel(
   rawLabel: string | undefined,
-  scrubOpts: { salt: string; redactImIds: boolean; stripHostPaths: boolean; extraHostPaths?: readonly string[] },
+  scrubOpts: ScrubOptions,
 ): string | undefined {
   if (typeof rawLabel !== 'string' || !rawLabel.trim()) return undefined;
   const trimmed = rawLabel.trim();
-  if (RAW_IM_ID_DETECT_RE.test(trimmed)) return undefined;
+  if (containsRawImId(trimmed)) return undefined;
   const scrubbed = scrubText(trimmed, scrubOpts);
-  if (scrubbed !== trimmed || scrubbed.includes('<redacted') || scrubbed.includes('<host_path>')) {
+  if (
+    scrubbed !== trimmed
+    || scrubbed.includes('<redacted')
+    || scrubbed.includes('[REDACTED')
+    || scrubbed.includes('<host_path>')
+    || scrubbed.includes('<workspace>')
+  ) {
     return undefined;
   }
   const clean = sanitizeSingleLine(scrubbed, 120);
@@ -270,7 +391,18 @@ export function redactTraceRecord(
   record: ExportedTraceRecord,
   opts: { salt: string; keepNames?: boolean; keepSafeChatLabel?: boolean; extraHostPaths?: readonly string[] },
 ): ExportedTraceRecord {
-  const scrubOpts = {
+  const identityNames = opts.keepNames ? [] : collectIdentityNamesForTrace(record);
+  const scrubOpts: ScrubOptions = {
+    salt: opts.salt,
+    redactImIds: true,
+    stripHostPaths: true,
+    extraHostPaths: opts.extraHostPaths,
+    redactIdentityFields: !opts.keepNames,
+    redactNestedJson: true,
+    keepNames: opts.keepNames === true,
+    identityNames,
+  };
+  const scalarScrubOpts: ScrubOptions = {
     salt: opts.salt,
     redactImIds: true,
     stripHostPaths: true,
@@ -278,10 +410,11 @@ export function redactTraceRecord(
   };
 
   const redactIdField = (raw: string): string => {
-    if (/^(oc|ou|om|omt|on|cli)_[A-Za-z0-9]{8,}$/.test(raw)) {
-      return pseudonymizeImId(raw, opts.salt);
+    const trimmed = raw.trim();
+    if (RAW_IM_ID_EXACT_RE.test(trimmed)) {
+      return pseudonymizeImId(trimmed, opts.salt);
     }
-    return scrubText(raw, scrubOpts);
+    return scrubText(raw, scalarScrubOpts);
   };
 
   const scrubbedMeta = scrubValue(record.meta, scrubOpts) as Record<string, unknown>;
@@ -296,26 +429,30 @@ export function redactTraceRecord(
   }
 
   const safeChatLabel = opts.keepNames && record.chatLabel
-    ? sanitizeSingleLine(scrubText(record.chatLabel, scrubOpts), 120)
+    ? sanitizeSingleLine(scrubText(record.chatLabel, scalarScrubOpts), 120)
     : opts.keepSafeChatLabel
-      ? sanitizeSafeChatLabel(record.chatLabel, scrubOpts)
+      ? sanitizeSafeChatLabel(record.chatLabel, { ...scalarScrubOpts, identityNames, keepNames: false })
       : undefined;
+
+  const cleanStatus = sanitizeSingleLine(scrubText(record.status, scalarScrubOpts), 32) || 'unknown';
+  const cleanCliId = record.cliId ? sanitizeSingleLine(scrubText(record.cliId, scalarScrubOpts), 64) : undefined;
+  const cleanContributor = record.contributor ? sanitizeSingleLine(scrubText(record.contributor, scalarScrubOpts), 64) : undefined;
 
   return {
     traceId: redactIdField(record.traceId),
     sessionId: redactIdField(record.sessionId),
     mode: record.mode,
     scope: record.scope,
-    status: sanitizeSingleLine(record.status, 32) || 'unknown',
-    ...(record.cliId ? { cliId: sanitizeSingleLine(record.cliId, 64) } : {}),
+    status: cleanStatus,
+    ...(cleanCliId ? { cliId: cleanCliId } : {}),
     chatRef: redactIdField(record.chatRef),
     ...(safeChatLabel ? { chatLabel: safeChatLabel } : {}),
-    ...(record.contributor ? { contributor: sanitizeSingleLine(scrubText(record.contributor, scrubOpts), 64) } : {}),
+    ...(cleanContributor ? { contributor: cleanContributor } : {}),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     ...(record.closedAt !== undefined ? { closedAt: record.closedAt } : {}),
     turnCount: record.turnCount,
-    loadedSkills: record.loadedSkills.map((s) => sanitizeSingleLine(scrubText(s, scrubOpts), 120)),
+    loadedSkills: record.loadedSkills.map((s) => sanitizeSingleLine(scrubText(s, scalarScrubOpts), 120)),
     meta: scrubbedMeta,
     origin: record.origin ? (scrubValue(record.origin, scrubOpts) as Record<string, unknown>) : null,
     summary: record.summary ? (scrubValue(record.summary, scrubOpts) as Record<string, unknown>) : null,
@@ -435,15 +572,21 @@ function normalizeImportedRecord(raw: Record<string, unknown>, defaultContributo
   const sessionId = typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : traceId;
   const nowIso = new Date().toISOString();
   const metricsRaw = isPlainRecord(raw.metrics) ? raw.metrics : {};
-  const metaRec = isPlainRecord(raw.meta) ? raw.meta : {};
+  const metaRec: Record<string, unknown> = isPlainRecord(raw.meta) ? { ...raw.meta } : {};
+  for (const flagKey of ['protectedResults', 'protected', 'restricted', 'protectedGap'] as const) {
+    if (raw[flagKey] !== undefined && metaRec[flagKey] === undefined) {
+      metaRec[flagKey] = raw[flagKey];
+    }
+  }
   const ownContributor =
     (typeof metaRec.contributor === 'string' && metaRec.contributor.trim() ? metaRec.contributor.trim() : undefined)
     ?? (typeof raw.contributor === 'string' && raw.contributor.trim() ? raw.contributor.trim() : undefined);
   const resolvedContributor = sanitizeSingleLine(ownContributor || defaultContributor, 64) || 'imported';
+  const mode: TraceMode = raw.mode === 'general' ? 'general' : raw.mode === 'oncall' ? 'oncall' : 'unknown';
   return {
     traceId,
     sessionId,
-    mode: raw.mode === 'general' ? 'general' : 'oncall',
+    mode,
     scope: deriveScope(raw.scope),
     status: typeof raw.status === 'string' ? raw.status : 'unknown',
     ...(typeof raw.cliId === 'string' ? { cliId: raw.cliId } : {}),
@@ -475,13 +618,16 @@ export function loadAllTraces(input: {
   salt: string;
   redact?: boolean;
   keepNames?: boolean;
+  includeProtected?: boolean;
 }): ExportedTraceRecord[] {
   const byId = new Map<string, ExportedTraceRecord>();
   const shouldRedact = input.redact !== false;
+  const includeProtected = input.includeProtected === true;
 
   for (const dirAbs of discoverRawTraceDirs(input.traceDirs)) {
     const read = readRawTraceDirectory(dirAbs);
     if (!read) continue;
+    if (!includeProtected && isProtectedTraceRecord(read.record)) continue;
     const rec = shouldRedact
       ? redactTraceRecord(read.record, { salt: input.salt, keepNames: input.keepNames, extraHostPaths: read.rawHostPaths })
       : read.record;
@@ -489,6 +635,7 @@ export function loadAllTraces(input: {
   }
 
   for (const item of readHubTraces(input.traceHubDir)) {
+    if (!includeProtected && isProtectedTraceRecord(item.record)) continue;
     if (byId.has(item.record.traceId)) continue;
     const rec = shouldRedact
       ? redactTraceRecord(item.record, {
@@ -508,21 +655,29 @@ export function scanIncrementalTraces(input: {
   traceHubDir: string;
   cursor: TraceCursorMap;
   salt: string;
-  allowedModes?: readonly ('oncall' | 'general')[];
-}): { newTraces: ExportedTraceRecord[]; nextCursor: TraceCursorMap; scannedCount: number } {
+  allowedModes?: readonly TraceMode[];
+}): {
+  newTraces: ExportedTraceRecord[];
+  nextCursor: TraceCursorMap;
+  traceKeysById: Record<string, string>;
+  scannedCount: number;
+} {
   const nextCursor: TraceCursorMap = { ...input.cursor };
   const newTraces: ExportedTraceRecord[] = [];
+  const traceKeysById: Record<string, string> = {};
   const seenIds = new Set<string>();
-  const allowedModeSet = input.allowedModes && input.allowedModes.length > 0
+  // Isolate `unknown` mode by default unless explicitly opted into via `allowedModes`.
+  const allowedModeSet: Set<TraceMode> = input.allowedModes && input.allowedModes.length > 0
     ? new Set(input.allowedModes)
-    : null;
+    : new Set<TraceMode>(['oncall', 'general']);
   let scannedCount = 0;
 
   for (const dirAbs of discoverRawTraceDirs(input.traceDirs)) {
     const key = `raw:${sha256Hex(dirAbs).slice(0, 24)}`;
     const read = readRawTraceDirectory(dirAbs);
     if (!read) continue;
-    if (allowedModeSet && !allowedModeSet.has(read.record.mode)) continue;
+    if (isProtectedTraceRecord(read.record)) continue;
+    if (!allowedModeSet.has(read.record.mode)) continue;
     scannedCount += 1;
     const prev = input.cursor[key];
     if (prev && prev.mtimeMs === read.mtimeMs && prev.size === read.size && prev.updatedAt === read.record.updatedAt) {
@@ -536,17 +691,19 @@ export function scanIncrementalTraces(input: {
     if (!seenIds.has(rec.traceId)) {
       seenIds.add(rec.traceId);
       newTraces.push(rec);
+      traceKeysById[rec.traceId] = key;
+      nextCursor[key] = {
+        mtimeMs: read.mtimeMs,
+        size: read.size,
+        updatedAt: read.record.updatedAt,
+        traceId: rec.traceId,
+      };
     }
-    nextCursor[key] = {
-      mtimeMs: read.mtimeMs,
-      size: read.size,
-      updatedAt: read.record.updatedAt,
-      traceId: rec.traceId,
-    };
   }
 
   for (const item of readHubTraces(input.traceHubDir)) {
-    if (allowedModeSet && !allowedModeSet.has(item.record.mode)) continue;
+    if (isProtectedTraceRecord(item.record)) continue;
+    if (!allowedModeSet.has(item.record.mode)) continue;
     scannedCount += 1;
     const prev = input.cursor[item.key];
     if (prev && prev.mtimeMs === item.mtimeMs && prev.size === item.size && prev.updatedAt === item.record.updatedAt) {
@@ -556,16 +713,17 @@ export function scanIncrementalTraces(input: {
     if (!seenIds.has(rec.traceId)) {
       seenIds.add(rec.traceId);
       newTraces.push(rec);
+      traceKeysById[rec.traceId] = item.key;
+      nextCursor[item.key] = {
+        mtimeMs: item.mtimeMs,
+        size: item.size,
+        updatedAt: item.record.updatedAt,
+        traceId: rec.traceId,
+      };
     }
-    nextCursor[item.key] = {
-      mtimeMs: item.mtimeMs,
-      size: item.size,
-      updatedAt: item.record.updatedAt,
-      traceId: rec.traceId,
-    };
   }
 
-  return { newTraces, nextCursor, scannedCount };
+  return { newTraces, nextCursor, traceKeysById, scannedCount };
 }
 
 function extractTextFromSignalList(list: readonly unknown[]): string | undefined {
@@ -746,24 +904,78 @@ export function exportTraceBundle(input: {
     mode: input.mode,
     since: input.since,
   });
-  const contributorTag = sanitizeSingleLine(input.contributor || 'anonymous', 64) || 'anonymous';
-  const tagged = filtered.map((t) => ({
-    ...t,
-    contributor: input.contributor && (!t.contributor || t.contributor === 'local')
-      ? contributorTag
-      : (t.contributor || contributorTag),
-  }));
-  const canonical = canonicalJson(tagged);
-  return {
-    schemaVersion: 1,
-    format: 'botmux-trace-bundle',
-    exportedAt: (input.now ?? new Date()).toISOString(),
+  const contributorTag = sanitizeSingleLine(
+    scrubText(input.contributor || 'anonymous', { salt: exportSalt, redactImIds: true, stripHostPaths: true }),
+    64,
+  ) || 'anonymous';
+  const tagged = filtered
+    .filter((t) => !isProtectedTraceRecord(t))
+    .map((t) => ({
+      ...t,
+      contributor: input.contributor && (!t.contributor || t.contributor === 'local')
+        ? contributorTag
+        : (t.contributor || contributorTag),
+    }));
+  const exportedAt = (input.now ?? new Date()).toISOString();
+  const sha256 = sha256Hex(canonicalJson(tagged));
+  const envelopeBody = {
+    schemaVersion: 1 as const,
+    format: 'botmux-trace-bundle' as const,
+    exportedAt,
     contributor: contributorTag,
     redacted: redact,
     traceCount: tagged.length,
-    sha256: sha256Hex(canonical),
     traces: tagged,
   };
+  const envelopeSha256 = sha256Hex(canonicalJson(envelopeBody));
+  return {
+    ...envelopeBody,
+    sha256,
+    envelopeSha256,
+  };
+}
+
+function makeHubIndexLine(rec: ExportedTraceRecord): string {
+  return JSON.stringify({
+    traceId: rec.traceId,
+    mode: rec.mode,
+    status: rec.status,
+    contributor: rec.contributor,
+    updatedAt: rec.updatedAt,
+    turnCount: rec.turnCount,
+    loadedSkills: rec.loadedSkills,
+  });
+}
+
+function rebuildTraceHubIndexUnlocked(hubRoot: string): number {
+  const records = readHubTraces(hubRoot);
+  const lines = records.map((item) => makeHubIndexLine(item.record));
+  const content = lines.length > 0 ? `${lines.join('\n')}\n` : '';
+  atomicWriteFile(join(hubRoot, 'index.jsonl'), content, 0o600);
+  return records.length;
+}
+
+export function rebuildTraceHubIndex(hubDir: string): number {
+  const hubRoot = resolve(hubDir);
+  mkdirSync(hubRoot, { recursive: true, mode: 0o700 });
+  const release = acquireFileLock(join(hubRoot, '.hub.lock'), {
+    waitMs: 10_000,
+    staleMs: 60_000,
+    corruptGraceMs: 10_000,
+  });
+  try {
+    return rebuildTraceHubIndexUnlocked(hubRoot);
+  } finally {
+    release();
+  }
+}
+
+export interface TraceImportResult {
+  imported: number;
+  skipped: number;
+  total: number;
+  envelopeVerified: boolean;
+  claimsUnauthenticated: true;
 }
 
 export function verifyAndImportTraceBundle(input: {
@@ -771,13 +983,17 @@ export function verifyAndImportTraceBundle(input: {
   hubDir: string;
   salt: string;
   verifyOnly?: boolean;
-}): { imported: number; skipped: number; total: number } {
+  requireRedacted?: boolean;
+}): TraceImportResult {
   if (!isPlainRecord(input.bundle)) {
     throw new SecurityError('invalid_bundle', 'Trace bundle must be a JSON object', 400);
   }
   const b = input.bundle;
   if (b.schemaVersion !== 1 || b.format !== 'botmux-trace-bundle') {
     throw new SecurityError('invalid_bundle_format', 'Unsupported trace bundle schema or format', 400);
+  }
+  if (input.requireRedacted === true && b.redacted !== true) {
+    throw new SecurityError('redaction_required', 'Trace bundle must have redacted=true when requireRedactedImport is enabled', 400);
   }
   if (!Array.isArray(b.traces)) {
     throw new SecurityError('invalid_bundle_traces', 'Trace bundle traces must be an array', 400);
@@ -794,69 +1010,163 @@ export function verifyAndImportTraceBundle(input: {
     throw new SecurityError('bundle_sha256_mismatch', 'Trace bundle sha256 checksum verification failed', 400);
   }
 
+  let envelopeVerified = false;
+  if (b.envelopeSha256 !== undefined) {
+    if (typeof b.envelopeSha256 !== 'string' || !SHA256_RE.test(b.envelopeSha256)) {
+      throw new SecurityError('invalid_bundle_envelope_sha256', 'Trace bundle envelopeSha256 must be 64 lowercase hex chars', 400);
+    }
+    const envelopeObj: Record<string, unknown> = { ...b };
+    delete envelopeObj.sha256;
+    delete envelopeObj.envelopeSha256;
+    const expectedEnvelope = sha256Hex(canonicalJson(envelopeObj));
+    if (!timingSafeTokenEqual(expectedEnvelope, b.envelopeSha256)) {
+      throw new SecurityError('bundle_envelope_sha256_mismatch', 'Trace bundle envelopeSha256 verification failed', 400);
+    }
+    envelopeVerified = true;
+  }
+
   const contributor = typeof b.contributor === 'string' && b.contributor.trim()
-    ? sanitizeSingleLine(b.contributor, 64)
+    ? sanitizeSingleLine(scrubText(b.contributor, { salt: input.salt, redactImIds: true, stripHostPaths: true }), 64)
     : 'imported';
 
-  const normalized: ExportedTraceRecord[] = [];
+  const normalized: Array<{ rec: ExportedTraceRecord; serialized: string }> = [];
   const seenInBundle = new Set<string>();
+  let skipped = 0;
   for (const item of b.traces) {
     if (!isPlainRecord(item)) {
       throw new SecurityError('invalid_trace_record', 'Each trace entry must be an object', 400);
     }
     const rec = normalizeImportedRecord(item, contributor);
-    if (seenInBundle.has(rec.traceId)) continue;
+    if (seenInBundle.has(rec.traceId)) {
+      skipped += 1;
+      continue;
+    }
     seenInBundle.add(rec.traceId);
-    // Always scrub imported records to defend against unredacted or tainted bundles,
-    // preserving safe sanitized chatLabel when it contains no private IDs or secrets.
-    normalized.push(redactTraceRecord(rec, { salt: input.salt, keepNames: false, keepSafeChatLabel: true }));
+    if (isProtectedTraceRecord(item) || isProtectedTraceRecord(rec)) {
+      skipped += 1;
+      continue;
+    }
+    // Always scrub imported records as defense-in-depth while preserving safe readable chatLabel.
+    const scrubbed = redactTraceRecord(rec, { salt: input.salt, keepNames: false, keepSafeChatLabel: true });
+    validateSafeFilenameId(scrubbed.traceId, 'trace_id');
+    const serialized = `${JSON.stringify(scrubbed, null, 2)}\n`;
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_HUB_RECORD_BYTES) {
+      throw new SecurityError('trace_record_too_large', `Serialized trace record exceeds ${MAX_HUB_RECORD_BYTES} bytes`, 413);
+    }
+    normalized.push({ rec: scrubbed, serialized });
   }
 
   const hubRoot = resolve(input.hubDir);
   const recordsDir = join(hubRoot, 'records');
-  if (!input.verifyOnly) {
-    mkdirSync(recordsDir, { recursive: true, mode: 0o700 });
-  }
+  const indexPath = join(hubRoot, 'index.jsonl');
 
-  let imported = 0;
-  let skipped = 0;
-  for (const rec of normalized) {
-    const safeId = validateSafeFilenameId(rec.traceId, 'trace_id');
-    const targetPath = join(recordsDir, `${safeId}.json`);
-    if (tryLstat(targetPath)) {
-      skipped += 1;
-      continue;
-    }
+  const runImport = (): TraceImportResult => {
     if (!input.verifyOnly) {
-      atomicWriteFile(targetPath, `${JSON.stringify(rec, null, 2)}\n`, 0o600);
-      appendLineDurable(
-        join(hubRoot, 'index.jsonl'),
-        JSON.stringify({
-          traceId: rec.traceId,
-          mode: rec.mode,
-          status: rec.status,
-          contributor: rec.contributor,
-          updatedAt: rec.updatedAt,
-          turnCount: rec.turnCount,
-          loadedSkills: rec.loadedSkills,
-        }),
-        0o600,
-      );
+      mkdirSync(recordsDir, { recursive: true, mode: 0o700 });
     }
-    imported += 1;
-  }
 
-  let hubTotal = 0;
-  const recordsStat = tryLstat(recordsDir);
-  if (recordsStat && !recordsStat.isSymbolicLink() && recordsStat.isDirectory()) {
-    try {
-      hubTotal = readdirSync(recordsDir, { withFileTypes: true }).filter(
+    const indexedIds = new Set<string>();
+    let indexNeedsRebuild = false;
+    if (!input.verifyOnly) {
+      const idxStat = tryLstat(indexPath);
+      if (idxStat) {
+        const rawIdx = readBoundedFileNoFollow(indexPath, 32 * 1024 * 1024).toString('utf8');
+        for (const line of rawIdx.split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const parsed = safeJsonParse<unknown>(trimmed);
+            if (!isPlainRecord(parsed) || typeof parsed.traceId !== 'string') {
+              indexNeedsRebuild = true;
+              continue;
+            }
+            if (indexedIds.has(parsed.traceId)) {
+              indexNeedsRebuild = true;
+            } else {
+              indexedIds.add(parsed.traceId);
+            }
+          } catch {
+            indexNeedsRebuild = true;
+          }
+        }
+      }
+    }
+
+    let imported = 0;
+    for (const { rec, serialized } of normalized) {
+      const safeId = validateSafeFilenameId(rec.traceId, 'trace_id');
+      const targetPath = join(recordsDir, `${safeId}.json`);
+      if (input.verifyOnly) {
+        if (tryLstat(targetPath)) {
+          skipped += 1;
+        } else {
+          imported += 1;
+        }
+        continue;
+      }
+      const created = writeFileExclusiveAtomic(targetPath, serialized, 0o600);
+      if (!created) {
+        skipped += 1;
+        if (!indexedIds.has(rec.traceId)) {
+          indexNeedsRebuild = true;
+        }
+        continue;
+      }
+      if (!indexNeedsRebuild && !indexedIds.has(rec.traceId)) {
+        appendLineDurable(indexPath, makeHubIndexLine(rec), 0o600);
+        indexedIds.add(rec.traceId);
+      } else {
+        indexNeedsRebuild = true;
+      }
+      imported += 1;
+    }
+
+    let hubTotal = 0;
+    const recordsStat = tryLstat(recordsDir);
+    if (recordsStat && !recordsStat.isSymbolicLink() && recordsStat.isDirectory()) {
+      const entries = readdirSync(recordsDir, { withFileTypes: true }).filter(
         (e) => !e.isSymbolicLink() && e.isFile() && e.name.endsWith('.json') && !e.name.startsWith('.'),
-      ).length;
-    } catch {
-      hubTotal = 0;
+      );
+      hubTotal = entries.length;
+      if (!input.verifyOnly && !indexNeedsRebuild) {
+        if (indexedIds.size !== hubTotal) {
+          indexNeedsRebuild = true;
+        } else {
+          for (const e of entries) {
+            const id = e.name.slice(0, -5);
+            if (!indexedIds.has(id)) {
+              indexNeedsRebuild = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!input.verifyOnly && indexNeedsRebuild) {
+        hubTotal = rebuildTraceHubIndexUnlocked(hubRoot);
+      }
     }
-  }
 
-  return { imported, skipped, total: input.verifyOnly ? hubTotal + imported : hubTotal };
+    return {
+      imported,
+      skipped,
+      total: input.verifyOnly ? hubTotal + imported : hubTotal,
+      envelopeVerified,
+      claimsUnauthenticated: true,
+    };
+  };
+
+  if (input.verifyOnly) {
+    return runImport();
+  }
+  mkdirSync(hubRoot, { recursive: true, mode: 0o700 });
+  const release = acquireFileLock(join(hubRoot, '.hub.lock'), {
+    waitMs: 10_000,
+    staleMs: 60_000,
+    corruptGraceMs: 10_000,
+  });
+  try {
+    return runImport();
+  } finally {
+    release();
+  }
 }

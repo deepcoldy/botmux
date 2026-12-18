@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import {
+  acquireWikiLock,
   countLines,
   FORBIDDEN_OBJECT_KEYS,
   isPathInsideRoot,
@@ -28,6 +29,7 @@ import {
   toSlug,
   tryLstat,
   validateGitSha,
+  validateSafeFilenameId,
 } from './security.js';
 import {
   WIKI_DIR_TO_PAGE_TYPE,
@@ -322,6 +324,7 @@ export function readWikiTree(
       const fm = parsed.data;
       inbox.push({
         filename: basename(relPath),
+        relPath,
         ...(typeof fm.source === 'string' ? { source: fm.source } : {}),
         ...(typeof fm.entity === 'string' ? { entity: fm.entity } : {}),
         ...(typeof fm.kind === 'string' ? { kind: fm.kind } : {}),
@@ -389,9 +392,10 @@ export function writeWikiInboxNoteSafe(
     confidence?: string;
     ref?: string;
     refs?: string[];
+    deterministicFilename?: string;
   },
   salt: string,
-): { filename: string; lineCount: number } {
+): { filename: string; lineCount: number; alreadyExisted?: boolean } {
   const canonicalRoot = getCanonicalWikiRoot(wiki);
   const scrubOpts = { salt, redactImIds: wiki.strictPrivacy, stripHostPaths: true };
   const source = sanitizeSingleLine(scrubText(input.source, scrubOpts), 128);
@@ -471,7 +475,22 @@ export function writeWikiInboxNoteSafe(
     mkdirSync(inboxDir, { recursive: true, mode: 0o755 });
   }
 
-  const baseStem = `${datePrefix}-${toSlug(source, 32)}-${toSlug(entity, 32)}`;
+  const baseStem = `${datePrefix}-${toSlug(source, 32, 'src-')}-${toSlug(entity, 32, 'item-')}`;
+  let fixedFilename: string | undefined;
+  if (input.deterministicFilename !== undefined) {
+    const safeName = validateSafeFilenameId(input.deterministicFilename, 'inbox_filename');
+    if (!safeName.endsWith('.md')) {
+      throw new SecurityError('invalid_inbox_filename', 'deterministicFilename must end with .md', 400);
+    }
+    fixedFilename = safeName;
+    const existing = tryLstat(join(inboxDir, fixedFilename));
+    if (existing) {
+      if (existing.isSymbolicLink() || !existing.isFile()) {
+        throw new SecurityError('unsafe_inbox_file', 'Existing inbox filename is unsafe', 400);
+      }
+      return { filename: fixedFilename, lineCount: countLines(finalContent), alreadyExisted: true };
+    }
+  }
   const tmpPath = join(inboxDir, `.tmp-inbox-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
   const flags =
     constants.O_CREAT
@@ -494,6 +513,17 @@ export function writeWikiInboxNoteSafe(
   closeSync(fd);
 
   try {
+    if (fixedFilename) {
+      try {
+        linkSync(tmpPath, join(inboxDir, fixedFilename));
+        return { filename: fixedFilename, lineCount: countLines(finalContent) };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          return { filename: fixedFilename, lineCount: countLines(finalContent), alreadyExisted: true };
+        }
+        throw err;
+      }
+    }
     for (let attempt = 0; attempt < 32; attempt += 1) {
       const filename = attempt === 0
         ? `${baseStem}.md`
@@ -649,20 +679,61 @@ export function runBotmuxWikiLint(
   }
 }
 
-export function execGit(cwd: string, args: readonly string[], maxBuffer = 4 * 1024 * 1024): {
+const STRIPPED_GIT_ENV_KEYS = new Set([
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_SSH_COMMAND',
+  'GIT_SSH',
+  'GIT_EXEC_PATH',
+  'GIT_TEMPLATE_DIR',
+  'GIT_NAMESPACE',
+  'GIT_SUPER_PREFIX',
+  'GIT_ASKPASS',
+  'GIT_EDITOR',
+]);
+
+export interface ExecGitOptions {
+  maxBuffer?: number;
+  env?: Record<string, string>;
+}
+
+export function execGit(
+  cwd: string,
+  args: readonly string[],
+  maxBufferOrOpts: number | ExecGitOptions = 4 * 1024 * 1024,
+): {
   status: number;
   stdout: string;
   stderr: string;
 } {
-  const res = spawnSync('git', ['-C', cwd, ...args], {
+  const opts: ExecGitOptions = typeof maxBufferOrOpts === 'number'
+    ? { maxBuffer: maxBufferOrOpts }
+    : maxBufferOrOpts;
+  const maxBuffer = opts.maxBuffer ?? 4 * 1024 * 1024;
+  const nullDev = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (STRIPPED_GIT_ENV_KEYS.has(k) || k.startsWith('GIT_CONFIG')) continue;
+    cleanEnv[k] = v;
+  }
+  cleanEnv.GIT_TERMINAL_PROMPT = '0';
+  cleanEnv.GIT_CONFIG_NOSYSTEM = '1';
+  cleanEnv.GIT_CONFIG_GLOBAL = nullDev;
+  if (opts.env) {
+    Object.assign(cleanEnv, opts.env);
+  }
+
+  const res = spawnSync('git', ['-C', cwd, '-c', `core.hooksPath=${nullDev}`, ...args], {
     shell: false,
     encoding: 'utf8',
     timeout: GIT_TIMEOUT_MS,
     maxBuffer,
-    env: {
-      ...process.env,
-      GIT_TERMINAL_PROMPT: '0',
-    },
+    env: cleanEnv,
   });
   if (res.error) {
     throw new SecurityError('git_exec_failed', `git command failed: ${res.error.message}`, 500);
@@ -790,43 +861,59 @@ export function revertWikiCommit(
   wiki: WikiConfig,
   rawSha: unknown,
   runLint: WikiLintRunner,
+  opts: { locksDir?: string } = {},
 ): { newSha: string; lint: NormalizedLintReport } {
   const canonicalRoot = getCanonicalWikiRoot(wiki);
   const sha = assertCommitExistsInRepo(canonicalRoot, rawSha);
+  const releaseLock = acquireWikiLock(canonicalRoot, wiki.id, { locksDir: opts.locksDir });
 
-  const statusRes = execGit(canonicalRoot, ['status', '--porcelain', '--']);
-  if (statusRes.status !== 0 || statusRes.stdout.trim().length > 0) {
-    throw new SecurityError('dirty_working_tree', 'Wiki working tree has uncommitted changes; aborting revert', 409);
+  try {
+    const statusRes = execGit(canonicalRoot, ['status', '--porcelain', '--']);
+    if (statusRes.status !== 0 || statusRes.stdout.trim().length > 0) {
+      throw new SecurityError('dirty_working_tree', 'Wiki working tree has uncommitted changes; aborting revert', 409);
+    }
+
+    const headRes = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
+    if (headRes.status !== 0) {
+      throw new SecurityError('no_head_commit', 'Repository has no HEAD commit', 400);
+    }
+    const prevHead = headRes.stdout.trim();
+
+    const revertRes = execGit(canonicalRoot, [
+      '-c', 'user.name=cognition-compiler',
+      '-c', 'user.email=cognition-compiler@local',
+      'revert',
+      '--no-edit',
+      '--no-gpg-sign',
+      sha,
+    ]);
+    if (revertRes.status !== 0) {
+      execGit(canonicalRoot, ['revert', '--abort']);
+      throw new SecurityError('git_revert_failed', 'git revert failed due to conflict or invalid commit', 409);
+    }
+
+    const revertHeadRes = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
+    const revertHead = revertHeadRes.status === 0 ? revertHeadRes.stdout.trim() : '';
+
+    const lint = runLint(wiki);
+    if (!lint.ok) {
+      const currentHeadRes = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
+      const currentHead = currentHeadRes.status === 0 ? currentHeadRes.stdout.trim() : '';
+      if (!revertHead || currentHead !== revertHead) {
+        throw new SecurityError(
+          'concurrent_head_moved',
+          'Revert failed lint and HEAD moved concurrently; leaving repository untouched for manual inspection',
+          409,
+        );
+      }
+      execGit(canonicalRoot, ['reset', '--hard', prevHead]);
+      throw new RevertLintFailedError(lint);
+    }
+
+    return { newSha: revertHead || prevHead, lint };
+  } finally {
+    releaseLock();
   }
-
-  const headRes = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
-  if (headRes.status !== 0) {
-    throw new SecurityError('no_head_commit', 'Repository has no HEAD commit', 400);
-  }
-  const prevHead = headRes.stdout.trim();
-
-  const revertRes = execGit(canonicalRoot, [
-    '-c', 'user.name=cognition-compiler',
-    '-c', 'user.email=cognition-compiler@local',
-    'revert',
-    '--no-edit',
-    '--no-gpg-sign',
-    sha,
-  ]);
-  if (revertRes.status !== 0) {
-    execGit(canonicalRoot, ['revert', '--abort']);
-    throw new SecurityError('git_revert_failed', 'git revert failed due to conflict or invalid commit', 409);
-  }
-
-  const lint = runLint(wiki);
-  if (!lint.ok) {
-    execGit(canonicalRoot, ['reset', '--hard', prevHead]);
-    throw new RevertLintFailedError(lint);
-  }
-
-  const newHeadRes = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
-  const newSha = newHeadRes.status === 0 ? newHeadRes.stdout.trim() : prevHead;
-  return { newSha, lint };
 }
 
 export function buildWikiSummary(wiki: WikiConfig, state: PersistedState): WikiSummaryItem {
