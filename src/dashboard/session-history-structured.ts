@@ -42,7 +42,8 @@ import { stripTrailingGroupContextCardPurposeMarker } from '../im/lark/group-con
 import { REPLY_CARD_FOOTER_MARKER } from '../im/lark/reply-card-footer-signature.js';
 import { enrichHistorySenders, type HistoryMessage } from './history-senders.js';
 import { seedSessionHistoryIdentity, type SessionHistorySelfIdentity } from './session-history-identity.js';
-import { deleteCardSnapshot, getCardSnapshotEntry, type CardSnapshotEntry } from './session-history-card-cache.js';
+import { deleteCardSnapshot, getCardSnapshotEntry, recordCardSnapshot, type CardSnapshotEntry } from './session-history-card-cache.js';
+import { daemonSessionHistoryCache, type DaemonSessionHistoryCache } from './session-history-cache.js';
 
 // ─── Structured AST Types ────────────────────────────────────────────────────
 
@@ -163,7 +164,9 @@ const REACTION_CONCURRENCY = 6;
 const REACTION_PER_REQUEST_TIMEOUT_MS = 2_500;
 const REACTION_TOTAL_BUDGET_MS = 4_000;
 const CARD_RESOLVE_CONCURRENCY = 5;
-const CARD_RESOLVE_TOTAL_BUDGET_MS = 5_000;
+const CARD_RESOLVE_FIRST_PAGE_BUDGET_MS = 800;
+const CARD_RESOLVE_BACKGROUND_BUDGET_MS = 2_500;
+const CARD_RESOLVE_FIRST_PAGE_LIMIT = 4;
 const CARD_CACHE_STALE_SKEW_MS = 10_000;
 
 const SAFE_INLINE_MIMES = new Set([
@@ -1726,6 +1729,7 @@ export interface SessionHistoryRouteDeps {
   getUserProfile?: typeof getUserProfile;
   listChatBotMembers?: typeof listChatBotMembers;
   accessRegistry?: SessionHistoryAccessRegistry;
+  historyCache?: DaemonSessionHistoryCache;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -1780,6 +1784,25 @@ function collectCardResourceKeys(card: HistoryCardData | undefined): string[] {
   return keys;
 }
 
+function registerHistoryAccess(
+  registry: SessionHistoryAccessRegistry,
+  session: SessionHistorySessionRecord,
+  messages: readonly StructuredHistoryMessage[],
+  threadId?: string,
+): void {
+  for (const message of messages) {
+    if (!message.messageId) continue;
+    const resourceKeys = [
+      ...collectPartResourceKeys(message.parts),
+      ...collectCardResourceKeys(message.card),
+    ];
+    for (const key of resourceKeys) {
+      registry.recordResource(session.sessionId, session.chatId, message.messageId, key, []);
+    }
+  }
+  registry.recordMessages(session.sessionId, session.chatId, messages.map(message => message.messageId), threadId);
+}
+
 /** `GET /api/sessions/:sessionId/history` */
 export async function handleSessionHistoryGet(
   req: IncomingMessage,
@@ -1800,11 +1823,36 @@ export async function handleSessionHistoryGet(
   const pageToken = url.searchParams.get('pageToken')?.trim() || undefined;
   const includeReactions = url.searchParams.get('includeReactions') === '1'
     || url.searchParams.get('includeReactions') === 'true';
+  const preferCache = !pageToken && url.searchParams.get('cache') === 'prefer';
+  const forceRefresh = !pageToken && url.searchParams.get('refresh') === '1';
+  const preload = url.searchParams.get('preload') === '1';
+  const resolveAllCards = !preload && url.searchParams.get('cardResolve') === 'all';
+  const historyCache = deps.historyCache ?? daemonSessionHistoryCache;
 
   const listPage = deps.listSessionMessagesPage ?? listSessionMessagesPage;
   const resolveCard = deps.resolveMergedCardContent ?? resolveMergedCardContent;
   const fetchReactions = deps.listMessageReactions ?? listMessageReactions;
   const registry = deps.accessRegistry ?? sessionHistoryAccessRegistry;
+
+  if (preferCache) {
+    let cachedPage: Record<string, unknown> | undefined;
+    try {
+      const cached = await historyCache.read(session, appId);
+      if (cached && Array.isArray(cached.messages) && cached.messages.every(message => (
+        isPlainObject(message) && typeof message.messageId === 'string' && message.messageId
+      ))) {
+        const messages = cached.messages as StructuredHistoryMessage[];
+        registerHistoryAccess(registry, session, messages);
+        cachedPage = cached;
+      }
+    } catch {
+      // Any malformed cache projection is a miss, never a terminal history error.
+    }
+    if (cachedPage) {
+      sendJson(res, 200, cachedPage);
+      return;
+    }
+  }
 
   try {
     const page = await listPage(appId, {
@@ -1834,16 +1882,23 @@ export async function handleSessionHistoryGet(
       }
     }
 
-    // Bound cold-cache card resolution with a concurrency pool & time budget so a
-    // large page of bot cards never bursts Feishu QPS limits or stalls the modal.
+    // First paint resolves only the newest few cards inside a short budget.
+    // A foreground background-refresh can request the rest; idle preloads never
+    // spend Feishu QPS on cold card detail reads at all.
     const resolvedCards = new Map<string, { text: string; structuredContent: string; updateTime?: number } | null>();
-    if (cardResolveIds.length > 0) {
-      const deadline = Date.now() + CARD_RESOLVE_TOTAL_BUDGET_MS;
-      const workers = Math.min(CARD_RESOLVE_CONCURRENCY, cardResolveIds.length);
+    const selectedCardIds = preload
+      ? []
+      : resolveAllCards
+        ? cardResolveIds
+        : cardResolveIds.slice(-CARD_RESOLVE_FIRST_PAGE_LIMIT);
+    if (selectedCardIds.length > 0) {
+      const budgetMs = resolveAllCards ? CARD_RESOLVE_BACKGROUND_BUDGET_MS : CARD_RESOLVE_FIRST_PAGE_BUDGET_MS;
+      const deadline = Date.now() + budgetMs;
+      const workers = Math.min(CARD_RESOLVE_CONCURRENCY, selectedCardIds.length);
       let cursor = 0;
       await Promise.all(Array.from({ length: workers }, async () => {
-        while (cursor < cardResolveIds.length && Date.now() < deadline) {
-          const mid = cardResolveIds[cursor++]!;
+        while (cursor < selectedCardIds.length && Date.now() < deadline) {
+          const mid = selectedCardIds[cursor++]!;
           const remainingMs = deadline - Date.now();
           if (remainingMs <= 0) break;
           const signal = AbortSignal.timeout(remainingMs);
@@ -1852,35 +1907,22 @@ export async function handleSessionHistoryGet(
             signal,
           }).catch(() => null);
           resolvedCards.set(mid, resolved);
+          if (resolved?.structuredContent) {
+            recordCardSnapshot(mid, resolved.structuredContent, { larkAppId: appId, chatId: session.chatId });
+          }
         }
       }));
     }
+    const deferredCardCount = cardResolveIds.filter(mid => !resolvedCards.get(mid)).length;
 
     const structured = page.messages.map((rawMsg: any) => {
       const msgId = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
-      const message = buildStructuredHistoryMessage(rawMsg, {
+      return buildStructuredHistoryMessage(rawMsg, {
         cardSnapshot: msgId ? snapshots.get(msgId) : undefined,
         resolvedCard: msgId ? (resolvedCards.get(msgId) ?? null) : null,
       });
-
-      if (msgId) {
-        const resKeys = [
-          ...collectPartResourceKeys(message.parts),
-          ...collectCardResourceKeys(message.card),
-        ];
-        for (const rk of resKeys) {
-          registry.recordResource(session.sessionId, session.chatId, msgId, rk, []);
-        }
-      }
-      return message;
     });
-
-    registry.recordMessages(
-      session.sessionId,
-      session.chatId,
-      structured.map(m => m.messageId),
-      page.threadId,
-    );
+    registerHistoryAccess(registry, session, structured, page.threadId);
 
     const [enriched, reactionMap] = await Promise.all([
       enrichStructuredMessages(structured, {
@@ -1906,14 +1948,23 @@ export async function handleSessionHistoryGet(
       }))
       : enriched;
 
-    sendJson(res, 200, {
+    const responseBody = {
       ok: true,
       scope: session.scope ?? 'thread',
       ownerOpenId: session.ownerOpenId,
       messages,
       hasMore: page.hasMore,
       ...(page.hasMore && page.pageToken ? { pageToken: page.pageToken } : {}),
-    });
+      ...(deferredCardCount > 0 ? { deferredCardCount } : {}),
+    };
+    sendJson(res, 200, responseBody);
+    if (!pageToken && (preferCache || forceRefresh)) {
+      // Projection and disk I/O happen after the response. The bounded memory
+      // copy is immediately visible to the next cache-preferred open.
+      try {
+        historyCache.store(session, appId, responseBody);
+      } catch { /* cache projection must never change the history response */ }
+    }
   } catch (err: unknown) {
     if (err instanceof InvalidSessionHistoryCursorError) {
       sendJson(res, 400, { ok: false, error: 'invalid_page_token' });

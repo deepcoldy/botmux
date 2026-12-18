@@ -207,6 +207,7 @@ export interface HistoryState {
   loading: boolean;
   loadingMore?: boolean;
   loadMoreFailed?: boolean;
+  deferredCardCount?: number;
   messages: HistoryMessageItem[];
   ownerOpenId?: string;
   scope?: 'chat' | 'thread';
