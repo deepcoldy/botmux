@@ -303,7 +303,7 @@ import {
   selectUnifiedTransportProvenanceOwner,
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
-import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
   dispatchDeferredTopicSend,
@@ -5728,6 +5728,7 @@ interface AdoptedFromData {
 interface SessionData {
   sessionId: string;
   dutyPrivateTranscript?: boolean;
+  hiddenThinkingTurns?: import('./types.js').Session['hiddenThinkingTurns'];
   followThreadEpoch?: string;
   messageListenerRun?: import('./core/message-listener-silence.js').SilentMessageListenerRun;
   chatId: string;
@@ -9888,6 +9889,7 @@ const ASK_HELP_BODY = [
   '  ask buttons --title <text>           换掉待答卡标题（≤60 字纯文本）；作答后标题保留，只换颜色',
   '  ask buttons --template <color>       待答卡顶条颜色：blue/wathet/turquoise/green/yellow/orange/red/carmine/violet/purple/indigo/grey',
   '  ask buttons --body-file <md>         问题上方的 Markdown 正文（UTF-8，≤8 KiB）；其中的 <at> 会被去掉，只有 --mention 能 @ 人；不能与 --diff 同用',
+  '  ask buttons --layout dropdown        与 --questions-file 一起使用，选项与输入同表单，底部并列提交、取消',
   '  ask buttons --layout row             选项排成底部一排按钮，点一下即提交（自动打开 --quick）；仅单题单选，',
   '                                       2–4 个选项且每个标签 ≤12 字，否则仍按竖排显示；不能与 --multi、--questions-file 同用',
   '  ask buttons --timeout-default <key>  超时无人作答时按该 key 处理：stdout 照样给 key，但 timedOut=true、defaultApplied=true，退出码 125；',
@@ -18505,10 +18507,13 @@ async function cmdSend(
             isWithdrawn: error => error instanceof MessageWithdrawnError,
             render: record => {
               const botCfg = getBot(appId).config;
+              const cliId = s.cliLaunchSnapshot?.cliId ?? s.cliId ?? botCfg.cliId;
+              const hidden = s.hiddenThinkingTurns?.includes(record.turnId);
               const taskProgress = readRenderableSessionTaskProgress({
                 larkAppId: appId,
                 sessionId: sid,
-                cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? botCfg.cliId,
+                cliId,
+                planSinceMs: cliId === 'codex' ? (hidden ? null : record.startedAtMs ?? null) : undefined,
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
                 fresh: effectiveResponseKind === 'final',
@@ -18520,6 +18525,7 @@ async function cmdSend(
                 showEffortSource: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).effortSource,
                 canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true,
                 preserveStoredAskFooter: true,
+                codexSummary: cliId === 'codex' && !hidden && isBotTaskProgressEnabled(appId),
                 ...(taskProgress ? { taskProgress } : {}),
               }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
                 phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake });
@@ -23086,7 +23092,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     layout = parseAskLayout(shellValue('--layout', 'layout_invalid'));
     const bodyFile = shellValue('--body-file', 'body_invalid');
     const timeoutDefaultRaw = shellValue('--timeout-default', 'timeout_default_invalid'); // checked once options/timeout are known
-    if (layout && (multiSelect || hasQuestionsFile)) {
+    if (layout === 'row' && (multiSelect || hasQuestionsFile)) {
       throw new AskArgsError('layout_invalid', '--layout row 只用于单题单选，不能与 --multi 或 --questions-file 混用');
     }
     if (bodyFile !== undefined) {
@@ -23141,6 +23147,12 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       catch { throw new AskArgsError('questions_invalid', '--questions-file 无法读取'); }
       questions = parseAskQuestionsFile(raw);
     } else options = parseAskOptions(optionsRaw);
+    if (layout === 'dropdown') {
+      const { supportsDropdownAskForm } = await import('./core/ask-form.js');
+      if (!questions || !supportsDropdownAskForm(questions)) {
+        throw new AskArgsError('layout_invalid', '--layout dropdown 需要 --questions-file，且表单包含选择题与输入字段');
+      }
+    }
     if (noTextReply && questions?.some(q => q.inputMode === 'text')) {
       throw new AskArgsError('questions_invalid', '--no-text-reply 不能用于纯文本回复问题（inputMode: "text"）');
     }
@@ -23339,6 +23351,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       timedOut: result.kind === 'timedOut',
       // Only callers that asked for a default see the field, so other stdout stays byte-identical.
       ...(timeoutDefaultKey !== undefined ? { defaultApplied } : {}),
+      ...(result.kind === 'invalidated' && result.failureCode === 'user_cancelled' ? { cancelled: true } : {}),
     };
     stdoutPayload = JSON.stringify(out) + '\n';
   } else if (defaultApplied) {
@@ -23394,6 +23407,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       console.error(`botmux ask: 超时（${timeoutMs / 1000}s），无回复`);
       process.exit(124);
     case 'invalidated':
+      if (result.failureCode === 'user_cancelled') {
+        console.error('botmux ask: 已取消');
+        process.exit(3);
+      }
       if (result.failureCode === 'click_only_card_not_interactive') {
         console.error('botmux ask: --no-text-reply 的题目/选项过多，卡片无法保留可点选控件（会降级成无按钮列表）。请减少题目或选项，或去掉 --no-text-reply 允许在话题里文字作答。');
         process.exit(2);
@@ -25613,6 +25630,7 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'qoder-runner') await import('./qoder-runner.js');
   else if (__entrySubcommand === 'antigravity-runner') await import('./antigravity-runner.js');
   else if (__entrySubcommand === 'onlyloops-runner') await import('./onlyloops-runner.js');
+  else if (__entrySubcommand === 'doubao-runner') await import('./doubao-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
   else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');
   else if (__entrySubcommand === 'mir-runner') await import('./mir-runner.js');

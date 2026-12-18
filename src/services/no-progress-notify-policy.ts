@@ -1,7 +1,6 @@
 /**
- * Per-bot tuning for the Codex App once-per-turn "no observable progress"
- * nudge (#1162). Deliberately scoped to the Lark push only: the worker keeps
- * polling either way, so the dashboard stalled projection and the
+ * Per-bot tuning for Codex App and CLI progress reminders (#1162).
+ * Muting affects Lark pushes only. The dashboard stalled projection and the
  * `session.requires_attention` lifecycle hook stay observable even when muted.
  *
  * `timeoutMs` overrides the liveness window from the next worker fork (same
@@ -17,9 +16,9 @@
 export interface NoProgressNotifyPolicy {
   /** Default true. `false` mutes only the Lark push. */
   enabled: boolean;
-  /** Opt-in daemon-owned Codex CLI notices. App behavior is unchanged. */
+  /** Opt-in Codex CLI notices. Codex App does not require this flag. */
   cliEnabled?: boolean;
-  /** Positive integer within [MIN, MAX]; absent = App 90s / opted-in CLI 5min default. */
+  /** Positive integer within [MIN, MAX]; default 5min for pushes, 90s for App dashboard liveness. */
   timeoutMs?: number;
 }
 

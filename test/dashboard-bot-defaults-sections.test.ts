@@ -85,12 +85,35 @@ describe('WorkingDirSection automatic worktree notices', () => {
     await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
     expect(request).toHaveBeenCalledWith('PUT', '/api/bots/app_worktree/working-dir-mode', {
       mode: 'default', workingDir: '/repo', autoWorktree: true, autoWorktreeNotify: false,
+      autoWorktreeFailClosed: false,
     });
     expect(patchBot).toHaveBeenCalledWith('app_worktree', expect.objectContaining({ defaultWorkingDirAutoWorktreeNotify: false }));
     await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: false })));
     expect(notice().props.checked).toBe(false);
     await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: true })));
     expect(notice().props.checked).toBe(true);
+  });
+  it('rejects an unconfirmed fail-closed change from an older daemon', async () => {
+    const request = vi.fn(async (_method: string, _url: string, body: any) => ({ ok: true, status: 200, body: {
+      ok: true, defaultWorkingDir: body.workingDir, defaultWorkingDirAutoWorktree: body.autoWorktree,
+      defaultWorkingDirAutoWorktreeNotify: body.autoWorktreeNotify,
+      // Older daemon: no defaultWorkingDirAutoWorktreeFailClosed response field.
+    } }));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_old_fail_closed', defaultWorkingDir: '/repo', defaultWorkingDirAutoWorktree: true },
+        patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any,
+      })));
+    });
+    activeRenderers.push(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-input': 'autoWorktreeFailClosed' }).props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(patchBot).not.toHaveBeenCalled();
+    const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
+    expect(status.props.status?.ok).not.toBe(true);
+    expect(status.props.status?.text).toBeTruthy();
   });
 });
 

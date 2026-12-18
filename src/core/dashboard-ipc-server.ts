@@ -29,6 +29,7 @@ import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, nativeGatewaySettl
 import {
   EXPECTED_CORE_BOOT_HEADER,
   NATIVE_GATEWAY_CORE_PROOF_HEADER,
+  NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS,
   signNativeGatewayCoreProof,
   NATIVE_GATEWAY_CAPABILITIES,
   NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS,
@@ -261,7 +262,7 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
-import { zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
+import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
 import * as backendTypeStore from '../services/backend-type-store.js';
 import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
@@ -423,7 +424,7 @@ import { groupContextSettingsStorePath } from '../services/group-context-setting
 import { buildSafeInsightConversation, buildSafeInsightOverview, buildSafeInsightReport, buildSafeInsightTurnDetail } from '../services/insight/report.js';
 import type { InsightConversationRole, InsightDetail, InsightSeverity, SafeSpanTag } from '../services/insight/types.js';
 import { parseSessionTurnsPage, readSessionTurns } from '../services/session-turns.js';
-import { readRawConfig, findEntryIndex, requireConfigPath, rmwBotEntry } from '../services/config-store.js';
+import { readRawConfig, findEntryIndex, requireConfigPath, rmwBotEntry, currentBotConfigInvariantContext } from '../services/config-store.js';
 import {
   findQuotaFallbackCycle,
   normalizeQuotaFallbackBotConfig,
@@ -615,6 +616,7 @@ import {
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
 import {
+  lookupNativeScheduleRegistration,
   settleAsyncDeferredLaunchFailure,
   settleFreshAsyncMemoryRejection,
   triggerSessionTurn,
@@ -4715,6 +4717,8 @@ function parsePromptKeyCandidates(
  * fail-open。原生唤醒必须等其 worker 处理，且从不领取 IM envelope。
  */
 ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, params) => {
+  // Stamp the hook before async processing and the worker round trip.
+  const at = Date.now();
   const body = await readJsonBody<{
     fingerprint?: unknown;
     prefix?: unknown;
@@ -4757,7 +4761,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     const generation = ds.workerGeneration;
     const owner = ds.managedTurnOrigin;
     const disposition = await forwardNativeWakeSubmit(w, {
-      type: 'prompt_submitted', fingerprint, ...(prefix ? { prefix } : {}),
+      type: 'prompt_submitted', at, fingerprint, ...(prefix ? { prefix } : {}),
       nativeWake: {
         requestId: randomBytes(16).toString('hex'), taskIds: wakeTasks,
         ...(owner?.turnId ? { turnId: owner.turnId } : {}),
@@ -4799,7 +4803,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   if (ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
     try {
       w.send({
-        type: 'prompt_submitted',
+        type: 'prompt_submitted', at,
         fingerprint,
         ...(prefix ? { prefix } : {}),
         // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
@@ -11400,6 +11404,17 @@ ipcRoute('POST', '/api/sessions/:sessionId/react-as-user', async (req, res, para
   });
 });
 
+// A lost HTTP response does not authorize another trigger. Only the original
+// gateway can locate its still-live disposable session on this same core boot.
+ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.scheduleRegistration, async (_req, res, params) => {
+  const missing = () => jsonRes(res, 404, { ok: false, error: 'not_found' });
+  const activeSessions = getActiveSessionsRegistry();
+  if (!isNativeGatewayCoreProcess() || !nativeGatewayResponseProofs.has(res)
+    || !cachedLarkAppId || !activeSessions) return missing();
+  const registration = await lookupNativeScheduleRegistration({ larkAppId: cachedLarkAppId, activeSessions }, params.key);
+  return registration ? jsonRes(res, 200, registration) : missing();
+});
+
 // Authenticated host API; deliberately outside the core-only public allowlist.
 ipcRoute('GET', '/api/sessions/:sessionId/trigger-registration', (req, res, params) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
@@ -13758,8 +13773,14 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
     }
     // Keep environment values out of the request used to build prompts and audit events.
     const request = triggerEnv ? { ...valid.request, options } : valid.request;
+    // The gateway can lose both the POST and its follow-up lookup while a
+    // mutation holds the bot gate. Bound admission by the signed POST time
+    // (seconds, rounded down), even if socket close has not been observed yet.
+    const gateway = request.source.type === 'schedule' ? nativeGatewayResponseProofs.get(res) : undefined;
     const result = await triggerSessionTurn(request, {
       larkAppId: cachedLarkAppId, activeSessions,
+      nativeScheduleAdmissionOpen: gateway ? () => !req.aborted && !res.destroyed
+        && Date.now() < Number(gateway.ts) * 1000 + NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS : undefined,
       triggerEnv,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
       verifiedUserWebhook: webhookUser,
@@ -15813,6 +15834,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     replyDeliveryDefault = defaultReplyDeliveryFor(cfg.cliId);
     replyDeliverySupported = supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
       sandbox: cfg.sandbox,
+      env: cfg.env,
       ...openCodeTranscriptEnvironmentForBot(cfg),
     });
   } catch { /* default send */ }
@@ -16026,6 +16048,9 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     wrapperCli,
     localLauncherConfigSupported: true,
     antigravityTransport: currentBotConfig.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
+    doubaoTransport: doubaoTransportForEntry(currentBotConfig, {
+      globalSessionEnv: currentBotConfigInvariantContext().globalSessionEnv,
+    }),
     cliLaunchMode,
     model,
     modelBackendVariant,
@@ -16220,6 +16245,9 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     autoStartOnGroupJoin: cardPrefs.autoStartOnGroupJoin,
     autoStartOnGroupJoinPrompt: cardPrefs.autoStartOnGroupJoinPrompt,
     autoStartOnGroupJoinSeed: cardPrefs.autoStartOnGroupJoinSeed,
+    groupJoinStatusCard: cardPrefs.groupJoinStatusCard,
+    groupJoinStatusCardBody: cardPrefs.groupJoinStatusCardBody,
+    groupJoinStatusCardBodyDefault: t('card.group_join.body_working', undefined, localeForBot(cachedLarkAppId)),
     // 当前生效的内置默认 seed 文案（按 bot locale），供前端 placeholder 展示。
     autoStartOnGroupJoinSeedDefault: t('daemon.auto_start_join_seed', undefined, localeForBot(cachedLarkAppId)),
     autoStartOnNewTopic: cardPrefs.autoStartOnNewTopic,
@@ -16303,9 +16331,11 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
       cachedLarkAppId,
       undefined,
       false,
-      // The Dashboard defaults list must match the adapter capability set for
-      // the bot's configured Antigravity transport (ACP has no TUI modal lists).
-      getBot(cachedLarkAppId).config.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
+      // The Dashboard defaults list must match the configured CLI's transport
+      // (ACP has no TUI modal lists).
+      currentBotConfig.cliId === 'antigravity' && currentBotConfig.env?.AGY_BOTMUX_TRANSPORT === 'acp'
+        || currentBotConfig.cliId === 'doubao' && currentBotConfig.env?.DOUBAO_BOTMUX_TRANSPORT === 'acp'
+        ? 'acp' : 'terminal',
     )],
     customPassthroughCommands,
     disabledPassthroughCommands,
@@ -16462,7 +16492,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
-    autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; autoStartOnNewTopic?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
+    autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
+    groupJoinStatusCardBody?: unknown;
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
     regularGroupReplyMode?: unknown; regularGroupMentionMode?: unknown; docSubscribeDefaultMode?: unknown;
     chatManagerEnabled?: unknown;
@@ -16489,7 +16520,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
     botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
-    autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; autoStartOnNewTopic?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
+    autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
+    groupJoinStatusCardBody?: string;
     groupJoinCommandEnabled?: boolean; groupJoinCommand?: string;
     regularGroupReplyMode?: ChatReplyMode; regularGroupMentionMode?: 'always' | 'topic' | 'never' | 'ambient';
     docSubscribeDefaultMode?: 'mention-only' | 'all';
@@ -16647,6 +16679,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.summaryMemoryPath === 'string') patch.summaryMemoryPath = body.summaryMemoryPath;
   if (typeof body.autoInviteOwnerOnGroupAdd === 'boolean') patch.autoInviteOwnerOnGroupAdd = body.autoInviteOwnerOnGroupAdd;
   if (typeof body.autoStartOnGroupJoin === 'boolean') patch.autoStartOnGroupJoin = body.autoStartOnGroupJoin;
+  if (typeof body.groupJoinStatusCard === 'boolean') patch.groupJoinStatusCard = body.groupJoinStatusCard;
+  if (typeof body.groupJoinStatusCardBody === 'string') patch.groupJoinStatusCardBody = body.groupJoinStatusCardBody;
   if (typeof body.autoStartOnGroupJoinPrompt === 'string') patch.autoStartOnGroupJoinPrompt = body.autoStartOnGroupJoinPrompt;
   if (typeof body.autoStartOnGroupJoinSeed === 'string') {
     // 编辑态软预填会把「当前生效的内置默认文案」直接填进输入框，因此一次顺手的
@@ -17140,6 +17174,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     traexAutoModel?: unknown;
     codexRpcInput?: unknown;
     turnTimeoutMs?: unknown;
+    turnInactivityTimeoutMs?: unknown;
     cliRuntime?: unknown;
     dshRuntime?: unknown;
     dshProfile?: unknown;
@@ -17239,6 +17274,19 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       return jsonRes(res, 400, { ok: false, error: 'invalid_turn_timeout_ms' });
     }
     nextTurnTimeoutMs = n;
+  }
+  // Opt-in quiet-time watchdog for CLIs without a native turn timeout. Same
+  // present/absent/clear semantics and 32-bit timer bound as turnTimeoutMs.
+  // Persisted for every CLI; the worker itself excludes native-timeout CLIs
+  // and remote backends, so switching CLI keeps the value for round-trip.
+  const inactivityTimeoutFieldPresent = Object.prototype.hasOwnProperty.call(body, 'turnInactivityTimeoutMs');
+  let nextInactivityTimeoutMs: number | undefined;
+  if (inactivityTimeoutFieldPresent && body.turnInactivityTimeoutMs !== null && body.turnInactivityTimeoutMs !== '') {
+    const n = Number(body.turnInactivityTimeoutMs);
+    if (!Number.isInteger(n) || n <= 0 || n > MAX_TURN_TIMEOUT_MS) {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_turn_inactivity_timeout_ms' });
+    }
+    nextInactivityTimeoutMs = n;
   }
   // dsh-only runtime variant (official JSON-RPC runner vs dsh-tui PTY TUI).
   // Same present/absent semantics as turnTimeoutMs: absent preserves, present
@@ -17425,7 +17473,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // executable). Otherwise preserve the server's locked launch configuration,
       // including wrappers that have no registered Dashboard selection key.
       selected = resolveAgentSaveSelection(entry, key, body);
-      const backendError = zeroPromptBackendChangeError(entry, selected.cliId, entry.backendType, config.daemon.backendType);
+      const backendError = zeroPromptBackendChangeError(
+        entry, selected.cliId, entry.backendType, config.daemon.backendType, currentBotConfigInvariantContext(),
+      );
       if (backendError) return { write: false, result: { error: backendError } };
       // TMates binds one Feishu/Lark human principal. apiOnly entries are local
       // bots or WeCom-managed bots (WeCom records set apiOnly), which have no
@@ -17759,6 +17809,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         if (nextTurnTimeoutMs !== undefined) entry.turnTimeoutMs = nextTurnTimeoutMs;
         else delete entry.turnTimeoutMs;
       }
+      // Inactivity watchdog budget: present/clear semantics for every CLI.
+      if (inactivityTimeoutFieldPresent) {
+        if (nextInactivityTimeoutMs !== undefined) entry.turnInactivityTimeoutMs = nextInactivityTimeoutMs;
+        else delete entry.turnInactivityTimeoutMs;
+      }
       // dsh-only runtime variant: same present/absent semantics as turnTimeoutMs.
       if (!supportsDshRuntime) delete entry.dshRuntime;
       else if (dshRuntimeFieldPresent) {
@@ -17883,6 +17938,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     // take an explicit field or preserve the existing value when absent.
     if (!supportsTurnTimeout) bot.config.turnTimeoutMs = undefined;
     else if (turnTimeoutFieldPresent) bot.config.turnTimeoutMs = nextTurnTimeoutMs;
+    if (inactivityTimeoutFieldPresent) bot.config.turnInactivityTimeoutMs = nextInactivityTimeoutMs;
     // dsh-only runtime variant: same mirror semantics as turnTimeoutMs.
     if (!supportsDshRuntime) bot.config.dshRuntime = undefined;
     else if (dshRuntimeFieldPresent) bot.config.dshRuntime = nextDshRuntime;
@@ -17935,6 +17991,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       codexRpcInputDefault: config.codexRpcInputDefault,
       codexRpcInputEffective: resolveBotCodexRpcInput(bot.config, config.codexRpcInputDefault),
       turnTimeoutMs: supportsTurnTimeout ? bot.config.turnTimeoutMs ?? null : null,
+      turnInactivityTimeoutMs: typeof bot.config.turnInactivityTimeoutMs === 'number'
+        ? bot.config.turnInactivityTimeoutMs : null,
       dshRuntime: supportsDshRuntime ? bot.config.dshRuntime ?? null : null,
       dshProfile: supportsDshProfile ? bot.config.dshProfile ?? null : null,
       qoderPermissionMode: supportsQoderPermissionMode ? bot.config.qoderPermissionMode ?? null : null,
@@ -19932,6 +19990,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
 ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown;
+    autoWorktreeFailClosed?: unknown;
     traceDir?: unknown; createTraceDir?: unknown; traceBytedcli?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
@@ -19945,6 +20004,9 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   const autoWorktree = body.autoWorktree === true;
   if (body.autoWorktreeNotify !== undefined && typeof body.autoWorktreeNotify !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_auto_worktree_notify' });
+  }
+  if (body.autoWorktreeFailClosed !== undefined && typeof body.autoWorktreeFailClosed !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_auto_worktree_fail_closed' });
   }
   if (body.traceDir !== undefined && typeof body.traceDir !== 'string') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_trace_dir' });
@@ -19972,13 +20034,14 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     if (!v.ok) return jsonRes(res, 400, { ok: false, error: v.error });
     resolvedTraceDir = v.resolvedPath;
   }
-  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli);
+  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli, body.autoWorktreeFailClosed);
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
     defaultWorkingDir: r.defaultWorkingDir,
     defaultWorkingDirAutoWorktree: r.defaultWorkingDirAutoWorktree,
     defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
+    defaultWorkingDirAutoWorktreeFailClosed: r.defaultWorkingDirAutoWorktreeFailClosed,
     defaultOncall: r.defaultOncall,
     traceBytedcli: r.defaultOncall.traceBytedcli === true,
     resolvedPath: resolvedPath || undefined,

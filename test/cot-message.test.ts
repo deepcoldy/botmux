@@ -9,6 +9,7 @@
  * terminal batch fails.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const request = vi.fn();
 vi.mock('../src/bot-registry.js', () => ({
@@ -692,6 +693,57 @@ describe('handleCotThinkingUpdate', () => {
     const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT')!;
     expect(result.content.toolCallId).toBe('E1');
     expect(JSON.parse(result.content.content)).toEqual({ type: 'text', text: '✓ 已完成' });
+  });
+
+  it('renders compact group and milestone titles once, retaining the edit label', async () => {
+    const ds = makeDs();
+    const tools = t('cot.compact.tools', {}, localeForBot(ds.larkAppId));
+    const build = t('cot.compact.build', {}, localeForBot(ds.larkAppId));
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'group', name: tools, args: '', subject: '× 10', compact: true },
+      { kind: 'tool_call', id: 'build', name: 'shell', args: '', subject: build, compact: true },
+      { kind: 'tool_call', id: 'edit', name: 'apply_patch', args: '', subject: 'view.ts', compact: true },
+    ]));
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_START').map(e => e.content.title))
+      .toEqual([tools + ' × 10', build, t('cot.tool.write', {}, localeForBot(ds.larkAppId)) + ' · view.ts']);
+  });
+
+  it.each([[true, false], [false, false], [true, true], [false, true]])('reports a silent detailed command failure (show=%s, capped=%s)', async (show, capped) => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
+    const ds = makeDs();
+    const call = { kind: 'tool_call', id: 'silent', name: 'shell', args: '{"command":"false"}' };
+    const failure = { kind: 'tool_result', id: 'silent', result: '', failed: true };
+    if (capped) {
+      handleCotThinkingUpdate(ds, upd([call]));
+      await flush();
+      const scope = { thinkingCapNoted: true, thinkingEntries: [call, { kind: 'thinking', text: '…' }] };
+      loadWorkerFunction('completeCotToolResultsAfterCap', scope)([failure]);
+      handleCotThinkingUpdate(ds, upd(scope.thinkingEntries));
+    } else {
+      handleCotThinkingUpdate(ds, upd([call, failure]));
+    }
+    await flush();
+    const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT')?.content.content;
+    expect(result).toContain('✗');
+    expect(result).not.toContain('✓');
+  });
+
+  it.each([true, false])('keeps compact failures and missing results distinct from success (show results: %s)', async show => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
+    handleCotThinkingUpdate(makeDs(), upd([
+      { kind: 'tool_call', id: 'first', name: 'shell', args: '', compact: true },
+      { kind: 'tool_result', id: 'first', result: '✗ 3s\nError: private', compactStatus: 'failed' },
+      { kind: 'tool_call', id: 'second', name: 'shell', args: '', compact: true },
+      { kind: 'tool_result', id: 'second', result: '', compactStatus: 'unknown' },
+    ]));
+    await flush();
+    const results = pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT').map(e => e.content.content);
+    expect(results).toHaveLength(2);
+    expect(results[0]).toContain('✗');
+    expect(results[0].includes('private')).toBe(show);
+    expect(results[1]).toContain('未收到执行结果');
+    expect(results.join('')).not.toContain('✓');
   });
 
   it('coalesces bursts to the latest entry list (single in-flight pump)', async () => {

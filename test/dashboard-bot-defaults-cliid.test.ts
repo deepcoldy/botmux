@@ -3350,6 +3350,17 @@ describe('reply footer parent response synchronization', () => {
 });
 
 describe('Codex CLI runtime no-progress notice (3.2 dashboard switch)', () => {
+  it.each(['codex-app', 'codex'])('shows the default first reminder at 300s for Lark %s', cliId => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(CodexAppDisplaySection, {
+        bot: { larkAppId: 'cli_codex', cliId }, putCardPref: vi.fn(), patchBot: vi.fn(),
+      }));
+    });
+    expect(renderer.root.findByProps({ 'data-input': 'no-progress-timeout-sec' }).props.placeholder).toBe('300');
+    act(() => renderer.unmount());
+  });
+
   it('shows the CLI opt-in (not App-only controls) and PUTs cliEnabled while preserving enabled', async () => {
     const patchBot = vi.fn();
     const fetches: Array<{ url: string; body: unknown }> = [];

@@ -37,6 +37,8 @@ import type {
   MarkOutboxAmbiguousInput,
   OutboxMutationResult,
   OutboxReservation,
+  PruneTerminalCoordinationRecordsInput,
+  PruneTerminalCoordinationRecordsResult,
   ReconcileControlOperationInput,
   ReconcileControlOperationResult,
   RenewInboxClaimInput,
@@ -343,6 +345,12 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
       this.readCoordinationQueueStats = response.capabilities?.includes('readCoordinationQueueStats')
         ? async () => await this.call('readCoordinationQueueStats', null) as unknown as DurableCoordinationQueueStats
         : undefined;
+      this.pruneTerminalCoordinationRecords = response.capabilities?.includes('pruneTerminalCoordinationRecords')
+        ? async input => await this.call(
+            'pruneTerminalCoordinationRecords',
+            input,
+          ) as unknown as PruneTerminalCoordinationRecordsResult
+        : undefined;
       this.connected = true;
       this.initialConnectDone = true;
     } catch (error) {
@@ -646,6 +654,10 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
   readInboxStatus?: (eventId: string) => Promise<DurableInboxStatus | undefined>;
 
   readCoordinationQueueStats?: () => Promise<DurableCoordinationQueueStats>;
+
+  pruneTerminalCoordinationRecords?: (
+    input: PruneTerminalCoordinationRecordsInput,
+  ) => Promise<PruneTerminalCoordinationRecordsResult>;
 
   async enqueueOutbox(input: EnqueueOutboxInput): Promise<DurableInsertResult | { kind: 'stale_lease' }> {
     return await this.call('enqueueOutbox', input) as unknown as DurableInsertResult | { kind: 'stale_lease' };

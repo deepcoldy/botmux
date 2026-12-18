@@ -7,7 +7,7 @@
  */
 
 import { parseAskQuestions } from './ask-questions.js';
-import type { AskCardTemplate, AskOption } from './ask-types.js';
+import type { AskCardShell, AskCardTemplate, AskOption } from './ask-types.js';
 import { ASK_CARD_TEMPLATES, ASK_TITLE_MAX_CHARS, MAX_ASK_BODY_MARKDOWN_BYTES, isAskCardTemplate } from './ask-types.js';
 
 export class AskArgsError extends Error {
@@ -290,11 +290,14 @@ export function parseAskBodyMarkdown(raw: string): string {
   return body;
 }
 
-/** Parse `--layout <value>`; only `row` exists. */
-export function parseAskLayout(raw: string | undefined): 'row' | undefined {
+/** Parse `--layout <value>`. */
+export function parseAskLayout(raw: string | undefined): AskCardShell['layout'] {
   if (raw === undefined) return undefined;
-  if (raw.trim() !== 'row') throw new AskArgsError('layout_invalid', `--layout 只支持 row，收到 "${raw}"`);
-  return 'row';
+  const layout = raw.trim();
+  if (layout !== 'row' && layout !== 'dropdown') {
+    throw new AskArgsError('layout_invalid', `--layout 只支持 row 或 dropdown，收到 "${raw}"`);
+  }
+  return layout;
 }
 
 /** Check `--timeout-default <key>`: a key of `--options`, single choice, and a real deadline. */
