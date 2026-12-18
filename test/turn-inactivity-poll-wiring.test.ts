@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { TurnInactivityWatchdog, type TurnInactivityTimeoutEvent } from '../src/services/turn-inactivity-watchdog.js';
+import { ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
+import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 // 结构护栏(K1)：poll/terminal 闭包在 worker.ts，无法直接 import；经 AST 抽取真实函数
@@ -80,6 +82,66 @@ describe('turn inactivity worker lifecycle wiring', () => {
     scope.isPromptReady = true;
     poll();
     expect(watchdog.size()).toBe(0);
+  });
+
+  it.each(['observer', 'markPromptReady'] as const)('settles a fast successor through synchronous readiness edges (%s)', readyEdge => {
+    const watchdog = new TurnInactivityWatchdog(60_000);
+    watchdog.start('om_fast_successor', undefined, 0, 'submitting', false);
+    const scope: Record<string, unknown> = {
+      currentBotmuxTurnId: 'om_fast_successor', currentBotmuxDispatchAttempt: undefined,
+      turnInactivityWatchdogForConfig: () => watchdog,
+      promptReadinessRevision: 0,
+      isPromptReady: false, isFlushing: false, durableTurnInFlight: false,
+      preserveActiveTurnAuthorityForReady: false,
+      releaseActiveTurnAuthority: vi.fn(() => false),
+      lastInitConfig: { cliId: 'claude-code' }, effectiveBackendType: 'tmux',
+      pendingMessages: [], pendingRawInputs: [], pendingAdoptMessages: [], pendingSessionRename: null,
+      queuedTypeAheadTurns: [], promptReadyEdges: 0, decideQueuedReadyTransition, promptReadyDisplacedTurns: [],
+      ptyOutputGeneration: { snapshot: () => 1 },
+      inflightInputs: { onTurnComplete: vi.fn(), takeStartedCarryOver: vi.fn(() => []) },
+      backgroundTaskTracker: { pendingTurnAgents: () => 0 },
+      structuredBridgeIs: () => false, antigravityBridgeState: () => ({}),
+      codexBridgeDrainAndMaybeEmit: vi.fn(), spawnArgvInitialPromptBusy: false, spawnArgvNeedsWorkingSeed: false,
+      renderer: { snapshot: () => ({ content: '' }) },
+      idleDetector: { isStartupPending: () => false, adoptPromptReady: vi.fn(), reset: vi.fn() },
+      freshnessInputQueue: { onPromptReady: vi.fn() }, isCodexAppCliId: () => false,
+      hasStructuredLifecycleBlock: () => false, releaseInterruptedStructuredBridgeOnFirstPrompt: vi.fn(),
+      bridgeQueue: { cliQueueDrained: vi.fn() }, currentCodexObservedPid: vi.fn(),
+      currentInputDeliveryQuarantine: () => false, holdForNativeSessionFork: () => false,
+      probeStartupBlocker: () => false, readyGate: { shouldHold: () => false },
+      publishScreenStatus: vi.fn(), classifyUsageLimitWithNativeEvidence: () => ({}),
+      projectedRuntimeScreenStatus: () => 'idle', backgroundWaitPayload: () => ({}), modelRequestPayload: () => ({}),
+      modelRequestClock: new ClaudeModelRequestClock(), flushPending: vi.fn(), log: vi.fn(),
+      localPassthroughTurnTracker: { peek: () => [], takeReadyToSettle: vi.fn(() => []), drop: vi.fn() },
+      traexNativeContinuation: { notePromptReady: vi.fn() }, busyReadyDeferral: { clear: vi.fn() },
+    };
+    for (const name of ['traexFirstPromptViewportRejects', 'currentPostTerminalInputFence',
+      'spawnArgvTurnStartGateHolds', 'syncQueuedTurnsFromMarkerDisk', 'shouldFlushInjectionsFirst']) scope[name] = () => false;
+    for (const name of ['stopStructuredStartGraceRecheck', 'stopBusyPatternIdleProbe',
+      'judgeClaudeBridgeTurn', 'settleSessionRenameOnPrompt', 'releaseRawInputRestartGate',
+      'maybeEmitWorkflowTranscriptOutput', 'send', 'refreshBackgroundWait', 'settleRestartAttemptOnReady',
+      'advanceQueuedTypeAheadTurn']) scope[name] = vi.fn();
+    scope.invalidatePromptReadinessEvidence = loadWorkerFunction('invalidatePromptReadinessEvidence', scope);
+    const revoke = loadWorkerFunction<() => void>('revokePromptReadiness', scope);
+    const observe = loadWorkerFunction<(ready: boolean) => void>('observeTurnInactivityPromptReady', scope);
+    scope.observeTurnInactivityPromptReady = observe;
+    const markReady = loadWorkerFunction<() => void>('markPromptReady', scope);
+
+    // The predecessor's ready edge is rejected, exactly as it is at 1 Hz.
+    observe(true);
+    expect(watchdog.snapshot('om_fast_successor')?.seenBusy).toBe(false);
+    expect(watchdog.size()).toBe(1);
+    // The successor starts and finishes entirely between polls.
+    revoke();
+    expect(watchdog.snapshot('om_fast_successor')?.seenBusy).toBe(true);
+    if (readyEdge === 'observer') observe(true);
+    else {
+      const stop = new Error('stop-after-watchdog-ready');
+      scope.refreshBackgroundWait = () => { throw stop; };
+      expect(markReady).toThrow(stop);
+    }
+    expect(watchdog.size()).toBe(0);
+    expect(watchdog.poll(60_000)).toEqual([]);
   });
 
   it('does not let a rejected stale terminal clear a re-armed episode', () => {

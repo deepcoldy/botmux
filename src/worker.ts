@@ -5863,6 +5863,7 @@ function readinessTrackedInput(input: PtyHandle): PtyHandle {
 function revokePromptReadiness(opts?: { preserveTraexStartupEvidence?: boolean }): void {
   invalidatePromptReadinessEvidence(opts);
   isPromptReady = false;
+  if (typeof observeTurnInactivityPromptReady === 'function') observeTurnInactivityPromptReady(false);
 }
 /** Prompt-ready edges published by markPromptReady(). A backend compares it with
  *  its spawn-time value to tell whether its CLI has shown a confirmed prompt yet. */
@@ -9644,6 +9645,7 @@ function restoreSessionRenameReadiness(surface: SessionRenameSurface | undefined
   // whose previous worker had not established readiness before disappearing.
   if (opts.preserveReattachGate && (reattachOpenTurnGate || !isPromptReady)) return;
   isPromptReady = true;
+  if (typeof observeTurnInactivityPromptReady === 'function') observeTurnInactivityPromptReady(true);
   if (!opts.preserveReattachGate) reattachOpenTurnGate = false;
   idleDetector?.adoptPromptReady?.();
 }
@@ -32034,7 +32036,12 @@ function beginCliWriteCycle(opts: { preserveTraexRetiredOwnerCompletion?: boolea
     // write boundary (runStartupCommands / deliverRawInput / writeRename /
     // prepareNormalWrite) so firstWriteMayProceed and pre-dequeue checks can
     // still inspect the verified startup screen.
-    setPromptReady: ready => { if (ready) isPromptReady = true; else revokePromptReadiness({ preserveTraexStartupEvidence: true }); },
+    setPromptReady: ready => {
+      if (ready) {
+        isPromptReady = true;
+        if (typeof observeTurnInactivityPromptReady === 'function') observeTurnInactivityPromptReady(true);
+      } else revokePromptReadiness({ preserveTraexStartupEvidence: true });
+    },
     resetIdleDetector: () => { idleDetector?.reset({ inputCycle: true }); },
   });
   // Input is about to reach the CLI: the main agent's turn starts here, before
@@ -39944,6 +39951,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   // idle throughout. Before any flush below: a submit's reset() disarms it.
   idleDetector?.adoptPromptReady();
   isPromptReady = true;
+  if (typeof observeTurnInactivityPromptReady === 'function') observeTurnInactivityPromptReady(true);
   // Reaching the accepted commit means lifecycle/admission guards passed, but
   // not that a real prompt was seen: a hard-cap / evidence-less gate forced
   // ready also lands here with a source-less call. Gate the carry retirement on
@@ -61971,6 +61979,19 @@ function ensureTurnInactivityPollTimer(): void {
     catch (error) { log(`turn-inactivity poll failed: ${error instanceof Error ? error.message : String(error)}`); }
   }, 1_000);
   turnInactivityPollTimer.unref?.();
+}
+
+/** Synchronous readiness edges are authoritative even when a fast turn starts
+ *  and finishes between two 1 Hz polls. Feed them through the same episode
+ *  state machine as the poll so predecessor edges remain isolated. */
+function observeTurnInactivityPromptReady(ready: boolean): void {
+  const watchdog = turnInactivityWatchdogForConfig();
+  if (!watchdog?.enabled) return;
+  const turnId = currentBotmuxTurnId;
+  if (!turnId) return;
+  if (watchdog.observePromptReady(turnId, currentBotmuxDispatchAttempt, ready)) {
+    watchdog.settle(turnId, currentBotmuxDispatchAttempt);
+  }
 }
 
 function pollTurnInactivityWatchdog(): void {
