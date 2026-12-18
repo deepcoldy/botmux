@@ -41,6 +41,7 @@ import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js'
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { applyEnvOps, envLayerWithinBudget, globalEnvLayer, isEmptyEnvLayer, type EnvLayer, type EnvOp } from './core/session-env.js';
+import { globalSessionEnvChangeError, type ZeroPromptCandidateEntry } from './services/bot-config-invariants.js';
 import { readPromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
 import { readIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
@@ -2125,14 +2126,44 @@ export function readRawGlobalSessionEnv(): unknown {
   return readRawConfig().sessionEnv;
 }
 
+/** Bot context is mandatory for an actual Doubao transport change. */
+export interface GlobalSessionEnvWriteContext {
+  /** The same file lock every bots.json writer already uses. */
+  botsPath: string;
+  /** Read the latest registry while holding botsPath's cross-process lock. */
+  loadBots: () => readonly ZeroPromptCandidateEntry[];
+  daemonBackendType: string;
+}
+
 /** Apply validated ops to the global session-env layer; an empty result
  *  removes the key so an untouched install keeps no trace of the feature. */
-export function applyGlobalSessionEnvOps(ops: readonly EnvOp[]): { ok: true; layer: EnvLayer } | { ok: false; error: 'layer_too_large' } {
-  const prev = globalEnvLayer(readRawConfig().sessionEnv);
-  const next = applyEnvOps(prev, ops);
-  if (!envLayerWithinBudget(prev, next)) return { ok: false, error: 'layer_too_large' };
-  mergeGlobalConfig({ sessionEnv: isEmptyEnvLayer(next) ? null : next });
-  return { ok: true, layer: next };
+export function applyGlobalSessionEnvOps(
+  ops: readonly EnvOp[],
+  context?: GlobalSessionEnvWriteContext,
+): { ok: true; layer: EnvLayer } | { ok: false; error: 'layer_too_large' | 'zero_prompt_unsupported' | 'bot_context_required' } {
+  const touchesTransport = ops.some(op => op.key === 'DOUBAO_BOTMUX_TRANSPORT');
+  const apply = (): { ok: true; layer: EnvLayer } | { ok: false; error: 'layer_too_large' | 'zero_prompt_unsupported' | 'bot_context_required' } => {
+    const prev = globalEnvLayer(readRawConfig().sessionEnv);
+    const next = applyEnvOps(prev, ops);
+    if (!envLayerWithinBudget(prev, next)) return { ok: false, error: 'layer_too_large' };
+    const transportChanged = touchesTransport && JSON.stringify(prev) !== JSON.stringify(next);
+    if (transportChanged && !context) return { ok: false, error: 'bot_context_required' };
+    if (transportChanged && context) {
+      // This callback runs while holding the SAME bots.json lock as Bot writers.
+      // Never validate the stale snapshot a Dashboard request happened to carry.
+      const error = globalSessionEnvChangeError(prev, next, context.loadBots(), context.daemonBackendType);
+      if (error) return { ok: false, error };
+    }
+    mergeGlobalConfig({ sessionEnv: isEmptyEnvLayer(next) ? null : next });
+    return { ok: true, layer: next };
+  };
+  if (touchesTransport && context) {
+    mkdirSync(dirname(context.botsPath), { recursive: true });
+    // Fixed nesting order: bots → global. Bot writers never take the global lock,
+    // and unrelated global writers never take the bots lock, so this cannot cycle.
+    return withFileLockSync(context.botsPath, () => withGlobalConfigFileLock(apply));
+  }
+  return withGlobalConfigFileLock(apply);
 }
 
 /** Merge only the dashboard sub-config, preserving unknown keys inside that

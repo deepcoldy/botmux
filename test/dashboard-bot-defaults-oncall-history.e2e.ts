@@ -420,4 +420,59 @@ describe('Oncall workbench browser history', () => {
       await page.close();
     }
   });
+
+  it('shows avatars in the oncall bot switcher and widens its popup so names are not truncated', async () => {
+    const extraBots = [
+      { larkAppId: 'oncall_avatar_alpha', botName: '值班机器人一号', cliId: 'codex', online: true },
+      { larkAppId: 'oncall_avatar_beta', botName: 'Oncall Avatar Beta', cliId: 'claude-code', online: true },
+    ];
+    const page = await newPage(extraBots);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=oncall`);
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+      const trigger = page.locator('#bd-menu-oncallBot');
+      await trigger.waitFor({ state: 'visible' });
+      // 收起态也显示选中 bot 的同一颗头像。
+      expect(await trigger.locator('.dropdown-field-choice .orb-avatar').count()).toBe(1);
+
+      await trigger.locator('.sect-sort-trigger').click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="oncall-bot-menu"]').first();
+      await popup.waitFor({ state: 'visible' });
+
+      const box = await popup.boundingBox();
+      expect(box).not.toBeNull();
+      // 弹层不再锁死面包屑里的窄触发器宽度：至少达到声明的最小宽度 210px。
+      // 变异证据：摘掉 oncall-bot-menu 加宽规则后弹层回到锚点宽 ~124px，本断言变红。
+      expect(box!.width).toBeGreaterThanOrEqual(209);
+      expect(box!.width).toBeLessThanOrEqual(281);
+
+      const items = popup.locator('.sect-sort-item');
+      expect(await items.count()).toBeGreaterThanOrEqual(3);
+      for (let i = 0; i < await items.count(); i++) {
+        const avatar = items.nth(i).locator('.sect-sort-option-leading .orb-avatar');
+        expect(await avatar.count()).toBe(1);
+        const avatarBox = await avatar.boundingBox();
+        expect(Math.round(avatarBox!.width)).toBe(24);
+        expect(Math.round(avatarBox!.height)).toBe(24);
+      }
+
+      // 普通长度的名字在加宽后的文字列里不被省略号截断。
+      const alphaTitle = popup.locator('.sect-sort-item').filter({ hasText: '值班机器人一号' }).first()
+        .locator('.sect-sort-option-title');
+      await expect.poll(() => alphaTitle.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+      // 390px 窄屏：弹层仍在视口内，页面无横向溢出。
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.keyboard.press('Escape');
+      await trigger.locator('.sect-sort-trigger').click();
+      await popup.waitFor({ state: 'visible' });
+      const narrowBox = await popup.boundingBox();
+      expect(narrowBox!.x).toBeGreaterThanOrEqual(0);
+      expect(narrowBox!.x + narrowBox!.width).toBeLessThanOrEqual(390);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      expect(overflow).toBeLessThanOrEqual(1);
+    } finally {
+      await page.close();
+    }
+  });
 });
