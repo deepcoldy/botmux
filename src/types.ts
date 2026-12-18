@@ -2657,6 +2657,9 @@ export interface CodexAppDispatchLedgerEntry {
   quoteTargetId?: string;
   replyTargetSenderOpenId?: string;
   replyTargetSenderIsBot?: boolean;
+  /** Frozen inbound principal. Legacy entries cannot prove caller identity. */
+  requesterOpenId?: string;
+  requesterIsBot?: boolean;
   /** A followed-chat reply never authenticates its sender as the origin
    * session's human principal, including after a warm worker recovery. */
   crossChatOrigin?: {

@@ -122,7 +122,7 @@ import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
-import { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
+import { clearWorkerQueueState, composeSessionQueueState, recordWorkerQueueState } from './session-queue-state.js';
 export { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
@@ -3664,6 +3664,10 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
   const execLabel = streamCardExecutionLabel(cliId, observed, notifyQueue);
+  if (execLabel && isCodexAppCliId(cliId) && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)) {
+    const queue = composeSessionQueueState(ds);
+    if (queue?.status === 'known' && queue.pendingCount > 0) execLabel.queuedMessages = queue.pendingCount;
+  }
   const idle = idleCardLabel(ds);
   if (waiting && (waiting.reason !== 'model_capacity' || notifyQueue)) {
     if (execLabel) {
@@ -24386,6 +24390,8 @@ function acceptCodexAppDispatch(
     replyTurnId?: string;
     replyTarget?: FrozenSessionReplyTarget;
     quoteTargetId?: string;
+    requesterOpenId?: string;
+    requesterIsBot?: boolean;
     replyTargetSenderOpenId?: string;
     replyTargetSenderIsBot?: boolean;
     crossChatOrigin?: CodexAppDispatchLedgerEntry['crossChatOrigin'];
@@ -24416,6 +24422,8 @@ function acceptCodexAppDispatch(
       ...(payload.replyTurnId ? { replyTurnId: payload.replyTurnId } : {}),
       ...(payload.replyTarget ? { replyTarget: payload.replyTarget } : {}),
       ...(payload.quoteTargetId ? { quoteTargetId: payload.quoteTargetId } : {}),
+      ...(payload.requesterOpenId ? { requesterOpenId: payload.requesterOpenId } : {}),
+      ...(payload.requesterIsBot !== undefined ? { requesterIsBot: payload.requesterIsBot } : {}),
       ...(payload.replyTargetSenderOpenId
         ? { replyTargetSenderOpenId: payload.replyTargetSenderOpenId }
         : {}),
@@ -26195,6 +26203,7 @@ function sendWorkerInputUnmetered(
         : {}),
       ...(codexAppInput ? { codexAppInput } : {}),
       ...(replyTurnId ? { replyTurnId } : {}),
+      requesterOpenId: replyContext.requesterOpenId, requesterIsBot: replyContext.requesterIsBot,
       replyTarget: replyContext.target,
       ...(replyContext.quoteTargetId ? { quoteTargetId: replyContext.quoteTargetId } : {}),
       ...(replyContext.replyTargetSenderOpenId
@@ -26941,6 +26950,7 @@ export function promoteQueuedActivationTail(
           : {}),
         ...(codexAppInput ? { codexAppInput } : {}),
         queuedActivationToken: token,
+        requesterOpenId: replyContext.requesterOpenId, requesterIsBot: replyContext.requesterIsBot,
         replyTarget: replyContext.target,
         ...(replyContext.quoteTargetId ? { quoteTargetId: replyContext.quoteTargetId } : {}),
         ...(replyContext.replyTargetSenderOpenId
@@ -30271,6 +30281,7 @@ function forkWorkerPrepared(
           ...(queuedActivationToken ? { queuedActivationToken } : {}),
           ...(initReplyTurnId ? { replyTurnId: initReplyTurnId } : {}),
           ...(initReplyContext ? {
+            requesterOpenId: initReplyContext.requesterOpenId, requesterIsBot: initReplyContext.requesterIsBot,
             replyTarget: initReplyContext.target,
             ...(initReplyContext.quoteTargetId
               ? { quoteTargetId: initReplyContext.quoteTargetId }

@@ -1366,6 +1366,70 @@ describe('Codex App worker replacement durable handoff', () => {
       .toHaveLength(1);
   }, CASE_TIMEOUT_MS);
 
+  it.each([false, true])('checks the recovered caller across a build mismatch (foreign backlog %s)', async backlog => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-upgrade-follow-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    const log = join(root, 'requests.jsonl');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const sessionId = replacementSessionId('follow');
+    tmuxSessions.add(`bmx-${sessionId.slice(0, 8)}`);
+    const env = { FAKE_CODEX_LOG: log, FAKE_CODEX_BEHAVIOR: 'steer-started-first', FAKE_CODEX_VERSION: '0.144.6' };
+    const trustedCaller = { requestLarkAppId: 'app_worker_replacement', requestUserOpenId: 'ou_owner', senderType: 'user' as const };
+    const entry = {
+      dispatchId: 'dispatch-root', turnId: 'om_root', state: 'prepared' as const, content: 'root',
+      codexAppInput: { text: 'root', clientUserMessageId: 'om_root' }, codexAppSteerable: true as const,
+      requesterOpenId: trustedCaller.requestUserOpenId, requesterIsBot: false,
+      replyTargetSenderOpenId: 'ou_quoted', replyTargetSenderIsBot: false,
+    };
+    const launch = (logs: string[], messages: WorkerToDaemon[]) =>
+      spawnWorker(root, sessionId, fakeCodex, log, env.FAKE_CODEX_BEHAVIOR, logs, messages, (msg, worker) => {
+        const requestId = msg.type === 'codex_app_dispatch_transition' ? msg.requestId
+          : msg.type === 'final_output' ? msg.codexAppSettlement?.requestId : undefined;
+        if (requestId) worker.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true });
+      }, env);
+    const firstLogs: string[] = [];
+    const firstMessages: WorkerToDaemon[] = [];
+    const first = launch(firstLogs, firstMessages);
+    first.send(replacementInit(sessionId, fakeCodex, entry.content, {
+      env, turnId: entry.turnId, runnerBuildId: 'old', codexAppDispatchId: entry.dispatchId,
+      codexAppSteerable: true, promptCodexAppInput: entry.codexAppInput,
+    }));
+    const live = (msgs: WorkerToDaemon[]) => msgs.some(m => m.type === 'codex_app_interrupt_target'
+      && m.target?.replyTurnId === entry.turnId);
+    await waitFor(first, firstLogs, () => live(firstMessages), STARTUP_TIMEOUT_MS);
+    await hardKillWorkerOnly(first);
+
+    const logs: string[] = [];
+    const messages: WorkerToDaemon[] = [];
+    const second = launch(logs, messages);
+    const foreign = { ...entry, dispatchId: 'dispatch-foreign', turnId: 'om_foreign', state: 'accepted' as const,
+      content: 'foreign', codexAppInput: { text: 'foreign', clientUserMessageId: 'om_foreign' }, requesterOpenId: 'ou_foreign' };
+    second.send(replacementInit(sessionId, fakeCodex, backlog ? 'init' : '', {
+      ...(backlog ? { trustedCaller, turnId: 'om_init', codexAppDispatchId: 'dispatch-init', codexAppSteerable: true as const,
+        promptCodexAppInput: { text: 'init', clientUserMessageId: 'om_init' } } : {}),
+      env, resume: true, cliSessionId: 'thread-fake', codexAppRecoveredDispatches: backlog ? [entry, foreign] : [entry],
+      runnerBuildId: 'new', persistedRunnerBuildId: 'old',
+    }));
+    await waitFor(second, logs, () => live(messages), STARTUP_TIMEOUT_MS);
+    second.send({ type: 'message', turnId: 'om_follow', content: 'follow', trustedCaller,
+      codexAppDispatchId: 'dispatch-follow', codexAppSteerable: true,
+      codexAppInput: { text: 'follow', clientUserMessageId: 'om_follow' } } satisfies DaemonToWorker);
+    if (backlog) {
+      await waitFor(second, logs, () => messages.some(m => m.type === 'user_notify' && m.turnId === 'om_follow'));
+      expect(messages.some(m => m.type === 'codex_app_dispatch_transition')).toBe(false);
+      expect(readRequests(log).filter(r => r.method === 'turn/steer')).toHaveLength(0);
+      return;
+    }
+    await waitFor(second, logs, () => messages.some(m => m.type === 'final_output' && m.turnId === 'om_follow'));
+    expect(logs.join('')).toContain('freshness=stale_waiting_idle');
+    expect(messages.filter(m => m.type === 'final_output').map(m => m.codexAppSettlement?.dispatchId))
+      .toEqual(['dispatch-root', 'dispatch-follow']);
+    expect(readRequests(log).map(r => r.method).filter(m => m === 'turn/start' || m === 'turn/steer'))
+      .toEqual(['turn/start', 'turn/steer']);
+  }, CASE_TIMEOUT_MS);
+
   it('reattaches a surviving tmux runner and settles its unacked final with an empty replacement prompt', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-codex-replace-'));
     tempDirs.add(root);
