@@ -218,6 +218,33 @@ describe('deferred scheduled run lifecycle', () => {
     expect(calls.slice(2).every(call => call.runId !== runId)).toBe(true);
   });
 
+  it('releases only the exact unsent target and preserves sibling acceptance and worker ownership', async () => {
+    const task = addTwoTargetTask();
+    const { callback } = makeDaemonCallback({ action: chat => chat === 'oc_a' ? 'dispatch' : 'defer' });
+    scheduler.setExecuteCallback(callback);
+    scheduler.runNow(task.id);
+    await flush();
+    const parked = scheduler.getRuntimeTask(task.id, APP)!.deferredRun!;
+    const { runId, targetTurnIds: turns } = parked;
+    const turn = turns!.oc_b;
+    const admit = () => scheduler.markDeferredTargetDispatching(task.id, runId, 'oc_b', turn, APP);
+    const release = () => scheduler.releaseUnsentDeferredTarget(task.id, runId, 'oc_b', turn, APP);
+    expect(admit()).toBe(true);
+    expect(scheduler.releaseUnsentDeferredTarget(task.id, 'old-run', 'oc_b', turn, APP)).toBe(false);
+    expect(scheduler.releaseUnsentDeferredTarget(task.id, runId, 'oc_b', 'old-turn', APP)).toBe(false);
+    expect(release()).toBe(true);
+    expect(scheduler.getRuntimeTask(task.id, APP)!.deferredRun).toMatchObject({
+      targets: { oc_a: 'dispatched', oc_b: 'waiting' }, acceptedTargets: { oc_a: turns!.oc_a },
+      targetTurnIds: turns, additionalPrompt: 'extra-context',
+    });
+    expect(admit()).toBe(true);
+    expect(scheduler.markDeferredTargetHeld(task.id, runId, 'oc_b', turn, APP)).toBe(true);
+    expect(release()).toBe(false);
+    expect(scheduler.recoverDeferredRunOnStartup(task.id, APP)).toBe(true);
+    expect(release()).toBe(false);
+    expect(scheduler.getRuntimeTask(task.id, APP)!.deferredRun!.targets.oc_b).toBe('ambiguous');
+  });
+
   it('marks an in-flight target ambiguous on restart and refuses automatic replay', async () => {
     const task = addTwoTargetTask();
     const { callback } = makeDaemonCallback({ action: () => 'defer' });

@@ -17,7 +17,7 @@ import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
-import { buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
+import { buildTaskProgressElements, codexProgressSummary, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
 
@@ -32,6 +32,7 @@ export interface TurnReplyCardPresentation {
   showLiveUsage?: boolean;
   /** 旁路提取的话题内任务步骤与子话题/原生子会话进度（已通过开关与阈值门控）。 */
   taskProgress?: SessionTaskProgressSnapshot;
+  codexSummary?: boolean;
   showModelInfo?: boolean;
   showEffortSource?: boolean;
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
@@ -319,6 +320,12 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     const missingFinalText = hasDeliveredProgress
       ? t('worker.turn_terminal_receipt.missing_final_progress', undefined, en ? 'en' : 'zh')
       : t('worker.turn_terminal_receipt.missing_final_no_output', undefined, en ? 'en' : 'zh');
+    // Codex tiered progress: collapse multiple progress dots into one summary
+    // line instead of painting every live update as the card body. It replaces
+    // only the body carrier; the unified stage notation below still applies.
+    const codexSummary = presentation.codexSummary && !terminal && presentation.showProcess
+      && !presentation.taskProgress?.todos && record.progress.length > 1
+      ? codexProgressSummary(null, record.progress, en) : undefined;
     let content = '';
     if (!(record.displayRetired && record.progress.length === 0)) {
       if (latest) {
@@ -329,7 +336,9 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         content = stageText ?? (en ? 'Working on your request…' : '正在处理你的请求…');
       }
     }
-    if (content) {
+    if (codexSummary) {
+      card.body.elements.push({ tag: 'div', element_id: `${TASK_PROGRESS_TURN_ELEMENT_ID}_summary`, text: { tag: 'plain_text', content: codexSummary } });
+    } else if (content) {
       card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
         .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
     }
@@ -527,6 +536,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     const planElements = buildTaskProgressElements(presentation.taskProgress, {
       elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
       collapsed: autoCollapse,
+      codexSummary: presentation.codexSummary && !terminal && !record.finalCard,
       includeLeadingDivider: !autoCollapse && insertAt > 0,
       locale: presentation.locale,
     });
