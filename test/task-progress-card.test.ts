@@ -424,29 +424,58 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     }
   });
 
+  function cardSummaryValues(notes: string[]) {
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, commentary: notes }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    }));
+    return [stream.elements, unified.body.elements].map(elements => elements
+      .filter((e: any) => e.element_id?.includes('_plan_summary_'))
+      .map((row: any) => row.columns[1].elements[0].text.content));
+  }
+
   it.each([
     ['部署失败。部署已恢复。正在核对版本。', '部署失败', '部署已恢复'],
     ['等待批准。已获批准。正在核对代码。', '批准', '已获批准'],
+    ['还在等 #5564 合入。#5564 已合入。', '#5564 合入', '#5564 已合入'],
+    ['自动提单还在等 #5564 合入。#5564 已合入。', '自动提单 · #5564 合入', '#5564 已合入'],
+    ['等待评审。评审已通过。', '评审', '评审已通过'],
+    ['等待部署窗口。部署窗口已就绪。', '部署窗口', '部署窗口已就绪'],
+    ['Waiting for CI. CI completed.', 'CI', 'CI completed'],
+    ['Waiting for the CI. CI done.', 'the CI', 'CI done'],
+    ['等待评审。评审通过了。', '评审', '评审通过了'],
+    ['Waiting for the build. Build is done.', 'the build', 'Build is done'],
+    ['Waiting for PR #42. The PR #42 was merged.', 'PR #42', 'The PR #42 was merged'],
     ['Tests did not pass. Tests did pass after fix.', 'Tests did not pass', 'Tests did pass after fix'],
     ['Tests failed. Tests recovered.', 'Tests failed', 'Tests recovered'],
     ['Waiting for approval. Approval granted.', 'approval', 'Approval granted'],
     ['Tests are not passing. Tests now passed.', 'Tests are not passing', 'Tests now passed'],
   ])('retires resolved status on both cards and in reminders: %s', (update, stale, result) => {
     const notes = ['开始。', update];
-    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
-      'nonce', undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, commentary: notes }));
-    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
-      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
-    }));
-    for (const elements of [stream.elements, unified.body.elements]) {
-      const rows = elements.filter((e: any) => e.element_id?.includes('_plan_summary_'));
-      const values = rows.map((row: any) => row.columns[1].elements[0].text.content);
+    for (const values of cardSummaryValues(notes)) {
       expect(values).toContain(result);
       expect(values).not.toContain(stale);
     }
     const reminder = codexProgressSummary(null, notes, false)!;
     expect(reminder).toContain(result);
     expect(reminder).not.toMatch(/⚠|○/);
+  });
+
+  it.each([
+    ['等待部署窗口。权限已恢复。', '部署窗口'],
+    ['等待 #5564 合入。#55640 已合入。', '#5564 合入'],
+    ['等待 #5564 合入。#5564 已通过评审。', '#5564 合入'],
+    ['等待评审。评审已通过。等待部署窗口。', '部署窗口'],
+    ['Waiting for CI. CI is not done.', 'CI'],
+    ['Waiting for CI. CI setup completed.', 'CI'],
+    ['Waiting for CI. CI will be done.', 'CI'],
+  ])('keeps a pending dependency on cards and in reminders: %s', (update, dependency) => {
+    const notes = ['开始。', update];
+    for (const values of cardSummaryValues(notes)) expect(values[0]).toBe(dependency);
+    const first = codexProgressSummary(null, notes, false)!.split('\n')[1]!;
+    expect(first).toMatch(/^○/);
+    expect(first.endsWith(dependency)).toBe(true);
   });
 
   it.each(['Tests did not pass', 'Tests are not passing', 'Tests failed to start'])(

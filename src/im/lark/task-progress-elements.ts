@@ -94,7 +94,8 @@ export function buildCodexSummaryElements(notes: readonly string[], en: boolean,
 function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolActivity, paused = false) {
   const notes = updates.slice(-5).map(cleanSummaryProse);
   const results = new Set<string>();
-  let blocker = '', waiting = '', current = '', next = '';
+  let blocker = '', current = '', next = '';
+  let waiting: { target: string; text: string } | undefined;
   let freshResult = false;
   for (const [index, note] of notes.entries()) {
     const latest = index === notes.length - 1;
@@ -125,7 +126,7 @@ function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolAc
         const dependency = prose.match(/^(?:(.{1,20}?)(?:进程)?(?:也?在运行|已启动)[，,]\s*|([^，,]{1,20}?)(?=还在等|仍在等))?(?:仍|还)?(?:在等|等待|等候)\s*(.{1,32})$/u)
           ?? prose.match(/^(?:still )?waiting for (.{1,32})$/i);
         if (dependency && !/不再|无需|没在|已解决|已恢复/.test(prose)) {
-          if (latest) waiting = dependency.slice(1).filter(Boolean).join(' · ');
+          if (latest) waiting = { target: dependency.at(-1)!, text: dependency.slice(1).filter(Boolean).join(' · ') };
           continue;
         }
         const action = part.match(/^(?:(?:下一步|接下来|随后)(?:我?会)?|我会|I['’]ll\b|will\b|next\b)[，,:：\s]*(.+)/i);
@@ -134,17 +135,17 @@ function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolAc
           continue;
         }
         if (Array.from(part).length > 60) continue;
+        const resolvedWait = latest && waiting && resolvesWait(prose, waiting.target);
         if (/^(?:正在|当前正在|目前正在|running\b|checking\b|testing\b|verifying\b|reviewing\b|investigating\b)/i.test(part)) {
           if (latest) current = part.replace(/^(?:当前|目前)?正在/, '').trim();
         } else if (reportsBlocker(prose)) {
           if (latest) blocker = part;
-        } else if (reportsResult(prose)) {
+        } else if (resolvedWait || reportsResult(prose)) {
           if (latest) {
             freshResult = true;
             // A different check passing does not resolve the current failure.
             if (blocker && resolvesBlocker(prose, blocker)) blocker = '';
-            if (/批准|审批|授权|\bapproval\b/i.test(waiting)
-              && /已(?:获(?:得)?|通过)?(?:批准|审批|授权)|\b(?:approved|approval (?:was )?(?:granted|received))\b/i.test(prose)) waiting = '';
+            if (resolvedWait) waiting = undefined;
           }
           results.add(part);
         }
@@ -156,7 +157,7 @@ function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolAc
   const rows = [];
   const facts = [...results].slice(-2);
   if (blocker) rows.push({ label: en ? '⚠ Blocked' : '⚠ 阻碍', color: 'orange', text: blocker });
-  else if (waiting) rows.push({ label: en ? '○ Waiting' : '○ 等待', color: 'orange', text: waiting });
+  else if (waiting) rows.push({ label: en ? '○ Waiting' : '○ 等待', color: 'orange', text: waiting.text });
   if (current) rows.push({ label: en ? '▶ Now' : '▶ 当前', color: 'blue', text: current });
   if (facts.length) rows.push({ label: en ? '✓ Results' : '✓ 结果', color: 'green', text: facts.join(en ? ' / ' : '、') });
   if (next && next !== current && !results.has(next)) rows.push({ label: en ? '○ Next' : '○ 下一步', color: 'grey', text: next });
@@ -183,6 +184,23 @@ function splitTrailingFailure(text: string): string[] {
 function reportsNoRecurrence(text: string): boolean {
   return /超时|失败|异常|报错|错误|故障|问题/.test(text)
     && /(?:没(?:有)?|未|不)(?:再(?:次)?)?(?:出现|复现|发生|超时|失败|报错)/.test(text);
+}
+
+function resolvesWait(text: string, target: string): boolean {
+  const normalize = (value: string) => value.trim().toLowerCase().replace(/^(?:the|an?)\s+/, '');
+  const expected = normalize(target);
+  if (/^(?:批准|审批|授权|approval)$/.test(expected) && reportsResult(text)
+    && /已(?:获(?:得)?|通过)?(?:批准|审批|授权)|\b(?:approved|approval (?:was )?(?:granted|received))\b/i.test(text)) return true;
+
+  // Keep an explicit outcome in the match: a PR passing review isn't a merge.
+  const zh = text.match(/^(.+?)\s*已(?:经)?(?:全部)?(通过|合入|完成|就绪|恢复|解决|结束)了?$/u)
+    ?? text.match(/^(.+?)\s*(通过|合入|完成|就绪|恢复|解决|结束)了$/u);
+  if (zh) {
+    const subject = normalize(zh[1]!);
+    return expected === subject || expected === subject + zh[2] || expected === subject + ' ' + zh[2];
+  }
+  const en = text.match(/^(.+?)\s+(?:(?:is|was|has|has been)\s+)?(?:completed|merged|done|passed|ready|resolved|recovered)$/i);
+  return !!en && expected === normalize(en[1]!);
 }
 
 function resolvesBlocker(text: string, blocker: string): boolean {
