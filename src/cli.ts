@@ -7545,7 +7545,6 @@ async function cmdProtectedTopic(argv: string[]): Promise<void> {
   const dataDir = resolveDataDir();
   const loadConfig = (): import('./services/protected-topic-migration.js').ProtectedTopicConfig => ({
     bot: loadBotConfigs().find(b => b.larkAppId === appId) as import('./services/protected-topic-migration.js').ProtectedTopicBotFacts | undefined,
-    globalPlugins: readGlobalConfig({ fresh: true }).plugins as string[] | undefined,
   });
   // Resolve once to learn which bots config file is authoritative; the real
   // read happens again inside the stop window.

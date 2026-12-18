@@ -1,10 +1,16 @@
 /**
- * Enable protected result delivery on ONE existing topic of a bot that has been
- * switched to a protected (dual-model, receipt-only) Data MCP profile.
+ * Enable protected result delivery on ONE existing topic of a bot that has
+ * switched on the generic protected-result plugin slot (`protectedResults`).
  *
  * `protectedResults` is frozen on a session at creation, so topics created
  * before the switch keep the old shape forever. This host command migrates one
  * explicitly named topic in place, or rolls one committed migration back.
+ *
+ * The migration is plugin-agnostic: it only flips the host-owned
+ * `protectedResults` switch and freezes the bot's generic `protectedResultTools`
+ * declaration snapshot. Per-plugin business configuration (for example a data
+ * query plugin's model mode or read policy) is owned by the plugin and its
+ * host compatibility layer, never hardcoded here.
  *
  * Exclusion has two layers, both held from the at-rest check to the commit:
  *
@@ -13,9 +19,7 @@
  *    then the bot config locks, and requires the bot to be at rest with no
  *    queued command for it. Crash-backoff starts do not take that file lock;
  *    their durable `launching` row makes the at-rest check refuse instead.
- *    bots.json writers use the config lock. Global config has additional
- *    writers that do not, so `globalPlugins` is a fresh eligibility snapshot,
- *    not an immutable-until-commit guarantee.
+ *    bots.json writers use the config lock.
  * 2. Store ownership: the write runs through {@link runSessionRowStepUnowned}
  *    (host `delete`/`prune` path) — refused while a lease or fresh descriptor
  *    holds the store, lease re-read inside BEGIN IMMEDIATE. This catches a
@@ -39,7 +43,7 @@ import { probeHolder } from './session-command-host.js';
 import { normalizeSandboxMode, sandboxWithholdsBotSecret } from '../adapters/cli/sandbox-mode.js';
 import { usesLarkToolBinding } from '../core/lark-tool-binding.js';
 import { protectedResultProfileAvailable } from './protected-result-delivery.js';
-import { resolveEffectivePluginIds } from '../core/plugins/effective.js';
+import type { ProtectedResultToolsConfig } from '../core/plugins/mcp/protected-result-policy.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
   isSuspendableBackendType,
@@ -47,8 +51,6 @@ import {
   resolvePersistentBackendTarget,
 } from '../core/persistent-backend.js';
 import type { PersistentBackendTarget, SessionProbe } from '../adapters/backend/types.js';
-
-export const PROTECTED_DATA_MCP_PLUGIN = 'data-mcp';
 
 /** The bot-config facts this command reads (a subset of BotConfig). */
 export interface ProtectedTopicBotFacts {
@@ -58,17 +60,14 @@ export interface ProtectedTopicBotFacts {
   sandboxWithholdBotSecret?: boolean;
   assistantMode?: boolean;
   protectedResults?: boolean;
-  protectedResultTools?: Record<string, string[]>;
+  protectedResultTools?: ProtectedResultToolsConfig;
   larkToolBinding?: boolean;
   apiOnly?: boolean;
-  plugins?: readonly string[];
-  pluginRuntime?: Record<string, { env?: Record<string, string> } | undefined>;
 }
 
-/** Bot config + global plugin defaults, read inside the stop window. */
+/** Bot config read inside the stop window. */
 export interface ProtectedTopicConfig {
   bot: ProtectedTopicBotFacts | undefined;
-  globalPlugins?: readonly string[];
 }
 
 const MIGRATION_DDL = `CREATE TABLE IF NOT EXISTS ops_protected_migrations(
@@ -165,20 +164,15 @@ export function fleetStopWindow(opts: {
 
 // ─── Eligibility ────────────────────────────────────────────────────────────
 
-/** Bot-level reasons the bot is not running a protected profile. */
+/** Bot-level reasons the bot has not enabled the generic protected profile.
+ * Plugin-specific readiness (a data plugin's model/read mode, custom plugin
+ * declarations, etc.) is owned by the plugin slot and its compat layer and is
+ * intentionally not inspected here. */
 export function protectedBotRefusals(cfg: ProtectedTopicConfig): string[] {
   const bot = cfg.bot;
   if (!bot) return ['bot_not_configured'];
   const reasons: string[] = [];
   if (bot.protectedResults !== true) reasons.push('bot_protected_results_off');
-  const plugins = resolveEffectivePluginIds(
-    { plugins: bot.plugins as string[] | undefined },
-    { plugins: cfg.globalPlugins as string[] | undefined },
-  );
-  if (!plugins.includes(PROTECTED_DATA_MCP_PLUGIN)) reasons.push('bot_data_mcp_not_enabled');
-  const env = bot.pluginRuntime?.[PROTECTED_DATA_MCP_PLUGIN]?.env ?? {};
-  if (env.DATA_MCP_MODEL_MODE !== 'dual') reasons.push('bot_data_mcp_not_dual');
-  if (env.DATA_MCP_RESULT_DELIVERY_READ_POLICY !== 'receipt-only') reasons.push('bot_data_mcp_not_receipt_only');
   let withholds = false;
   try { withholds = sandboxWithholdsBotSecret(bot as Parameters<typeof sandboxWithholdsBotSecret>[0]); } catch { withholds = false; }
   if (!withholds) reasons.push('bot_does_not_withhold_secret');
@@ -284,8 +278,10 @@ export function enableProtectedTopic(input: {
   return input.window.hold(() => {
     const atRest = input.window.refusals();
     if (atRest.length) return refused(atRest);
-    // bots.json is locked. Global plugins are read fresh, but unrelated global
-    // config writers are not all lock participants (see the header contract).
+    // bots.json is locked. The generic protectedResultTools snapshot is read
+    // fresh inside the window; unrelated global-config writers are not all lock
+    // participants, but the row-level lease/CAS fence still prevents a lost
+    // update across the commit.
     const cfg = input.loadConfig();
     const botReasons = protectedBotRefusals(cfg);
     if (botReasons.length) return refused(botReasons);

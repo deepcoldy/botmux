@@ -56,10 +56,10 @@ function oldTopic(extra: Record<string, unknown> = {}): Record<string, unknown> 
 }
 
 function protectedBot(extra: Partial<ProtectedTopicBotFacts> = {}): ProtectedTopicBotFacts {
+  // Generic protected-profile bot: no data-mcp plugin id or env is required;
+  // plugin-specific policy is carried by `protectedResultTools`.
   return {
     larkAppId: APP, sandbox: 'oncall', sandboxWithholdBotSecret: true, protectedResults: true,
-    plugins: ['data-mcp'],
-    pluginRuntime: { 'data-mcp': { env: { DATA_MCP_MODEL_MODE: 'dual', DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only' } } },
     ...extra,
   };
 }
@@ -204,7 +204,6 @@ describe('stop window: mutual exclusion with daemon start', () => {
 
   it('enable: a lease-less daemon cannot erase migrated protection with a stale-row rename', () => {
     const bot = protectedBot({
-      plugins: ['data-mcp', 'report-plugin'],
       protectedResultTools: { 'report-plugin': ['sensitive_report'] },
     });
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
@@ -388,17 +387,45 @@ describe('eligibility', () => {
     expect(enable()).toMatchObject({ reasons: expect.arrayContaining(['row_closed', 'row_already_protected']) });
   });
 
-  it('reads bot config inside the transaction and refuses after a switch back to single', () => {
+  it('reads bot config once inside the window and refuses when protectedResults is off', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
     let calls = 0;
     const r = enable({
       bot: () => {
         calls += 1;
-        return protectedBot({ pluginRuntime: { 'data-mcp': { env: { DATA_MCP_MODEL_MODE: 'single' } } } });
+        return protectedBot({ protectedResults: false });
       },
     });
     expect(calls).toBe(1);
-    expect(r).toMatchObject({ reasons: expect.arrayContaining(['bot_data_mcp_not_dual', 'bot_data_mcp_not_receipt_only']) });
+    expect(r).toMatchObject({ outcome: 'refused', reasons: expect.arrayContaining(['bot_protected_results_off']) });
+  });
+
+  it('migrates a generic non-data-mcp plugin slot without any data-mcp plugin or env', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    // A custom plugin using the new object declaration, with no `data-mcp`
+    // plugin id and no DATA_MCP_* environment anywhere.
+    const generic = protectedBot({
+      protectedResultTools: {
+        'custom-report-mcp': {
+          hostStatusVisible: true,
+          tools: { render_report: 'delivery', inspect_catalog: 'metadata' },
+        },
+      },
+    });
+    const r = enable({ bot: () => generic });
+    expect(r.outcome).toBe('applied');
+    const row = rows()[SID];
+    expect(row.protectedResults).toBe(true);
+    expect(row.protectedResultTools).toEqual({
+      'custom-report-mcp': {
+        hostStatusVisible: true,
+        tools: { render_report: 'delivery', inspect_catalog: 'metadata' },
+      },
+    });
+    // The generic policy composes the custom declaration as delivery-isolated.
+    const policy = protectedResultEgressPolicy(true, row.protectedResultTools)!;
+    expect(requiresResultIsolation(policy, 'custom-report-mcp', 'render_report')).toBe(true);
+    expect(requiresResultIsolation(policy, 'custom-report-mcp', 'inspect_catalog')).toBe(false);
   });
 
   it('refuses a bot that does not withhold its secret', () => {
@@ -470,7 +497,6 @@ describe('ledger and rollback', () => {
 
   it('freezes additional protected tools and rolls back to an absent tool table', () => {
     const bot = protectedBot({
-      plugins: ['data-mcp', 'report-plugin'],
       protectedResultTools: { 'report-plugin': ['sensitive_report'] },
     });
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
