@@ -1,11 +1,17 @@
-// Unified API client aligned 100% with CONTRACT.md Section 3.
-// Read-only GET /api/* needs no token; mutating POST /api/* injects X-Console-Token from sessionStorage.
+// Unified API client aligned with CONTRACT.md Section 3.
+// Default local loopback mode allows read-only GET /api/* without prompting;
+// when server enforces auth.requireForReads, GET 401 triggers the lock screen.
+// X-Console-Token is stored in memory by default (optional sessionStorage opt-in)
+// and attached to both GET and POST requests whenever unlocked.
 
 const TOKEN_STORAGE_KEY = 'botmux_cognition_token';
 
 const authListeners = new Set();
+let memoryToken = '';
 let authRequiredForWrites = true;
+let authRequiredForReads = false;
 let unlockPromptHandler = null;
+let readLockHandler = null;
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = 'UNKNOWN_ERROR', details = null } = {}) {
@@ -18,8 +24,11 @@ export class ApiError extends Error {
 }
 
 export function getToken() {
+  if (memoryToken) return memoryToken;
   try {
-    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    const stored = window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    if (stored) memoryToken = stored;
+    return stored;
   } catch {
     return '';
   }
@@ -29,10 +38,11 @@ export function isUnlocked() {
   return Boolean(getToken());
 }
 
-export function setToken(token) {
+export function setToken(token, { remember = false } = {}) {
   const clean = String(token || '').trim();
+  memoryToken = clean;
   try {
-    if (clean) {
+    if (clean && remember) {
       window.sessionStorage.setItem(TOKEN_STORAGE_KEY, clean);
     } else {
       window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
@@ -44,7 +54,7 @@ export function setToken(token) {
 }
 
 export function clearToken() {
-  setToken('');
+  setToken('', { remember: false });
 }
 
 export function setAuthRequiredForWrites(flag) {
@@ -56,6 +66,21 @@ export function getAuthRequiredForWrites() {
   return authRequiredForWrites;
 }
 
+export function setAuthRequiredForReads(flag) {
+  const next = flag === true;
+  if (authRequiredForReads === next) return;
+  authRequiredForReads = next;
+  notifyAuthListeners();
+}
+
+export function getAuthRequiredForReads() {
+  return authRequiredForReads;
+}
+
+export function isReadAuthRequiredError(err) {
+  return Boolean(err && err.code === 'AUTH_REQUIRED_READ');
+}
+
 export function onAuthChange(fn) {
   authListeners.add(fn);
   return () => authListeners.delete(fn);
@@ -65,6 +90,7 @@ function notifyAuthListeners() {
   const state = {
     unlocked: isUnlocked(),
     authRequiredForWrites,
+    authRequiredForReads,
   };
   for (const fn of authListeners) {
     try {
@@ -77,6 +103,10 @@ function notifyAuthListeners() {
 
 export function setUnlockPromptHandler(fn) {
   unlockPromptHandler = fn;
+}
+
+export function setReadLockHandler(fn) {
+  readLockHandler = fn;
 }
 
 function buildQuery(params) {
@@ -119,7 +149,7 @@ async function request(method, path, { body = undefined, tokenOverride = null, s
   }
 
   const activeToken = tokenOverride !== null ? tokenOverride : getToken();
-  if (isMutation && activeToken) {
+  if (activeToken) {
     headers['X-Console-Token'] = activeToken;
   }
 
@@ -140,6 +170,23 @@ async function request(method, path, { body = undefined, tokenOverride = null, s
   }
 
   const payload = await parseJsonSafe(res);
+
+  if (res.status === 401 && !isMutation) {
+    if (tokenOverride === null) {
+      clearToken();
+    }
+    setAuthRequiredForReads(true);
+    if (!skipPrompt && readLockHandler) {
+      readLockHandler({
+        reason: (payload && payload.error) || '当前 Console 已启用读取鉴权，请输入本地 Console Token 解锁查看。',
+      });
+    }
+    throw new ApiError('需要验证 Console Token', {
+      status: 401,
+      code: 'AUTH_REQUIRED_READ',
+      details: payload,
+    });
+  }
 
   if (res.status === 401 && isMutation && !skipPrompt && tokenOverride === null && unlockPromptHandler) {
     clearToken();

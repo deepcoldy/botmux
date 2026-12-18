@@ -49,31 +49,78 @@ export function resolveWikiRelativePath(currentPath, rawHref) {
 
 /* ---------- Inline Markdown Parser (Pure DOM) ---------- */
 
-function appendInline(parent, text, opts) {
+const MAX_MARKDOWN_LINES = 5000;
+const MAX_INLINE_LINE_LEN = 10_000;
+const MAX_INLINE_TOKENS = 500;
+const MAX_INLINE_DEPTH = 8;
+const MAX_BLOCKQUOTE_DEPTH = 8;
+const MAX_BRACKET_SCANS = 256;
+
+// Bounded token patterns: disallow `[` inside link labels/targets so runs of unclosed `[` cannot backtrack quadratically.
+const INLINE_TOKEN_FULL_RE =
+  /(`[^`\n]{1,2048}`)|(\[\[([^\]|[\n]{1,512})(?:\|([^\]|\[\n]{1,512}))?\]\])|(\[([^\][\n]{1,512})\]\(([^)\s\n]{1,2048}(?:\s+"[^"\n]{0,256}")?)\))|(\*\*([^*\n]{1,2048})\*\*|(?<![A-Za-z0-9_])__([^_\n]{1,2048})__(?![A-Za-z0-9_]))|(~~([^~\n]{1,2048})~~)|(\*([^*\n]{1,2048})\*|(?<![A-Za-z0-9_])_([^_\n]{1,2048})_(?![A-Za-z0-9_]))/;
+const INLINE_TOKEN_NO_LINK_RE =
+  /(`[^`\n]{1,2048}`)|(\*\*([^*\n]{1,2048})\*\*|(?<![A-Za-z0-9_])__([^_\n]{1,2048})__(?![A-Za-z0-9_]))|(~~([^~\n]{1,2048})~~)|(\*([^*\n]{1,2048})\*|(?<![A-Za-z0-9_])_([^_\n]{1,2048})_(?![A-Za-z0-9_]))/;
+
+function appendInline(parent, text, opts, depth = 0) {
   let remaining = String(text || '');
-  // Match order: code span, wiki link [[...]], markdown link [...](...), bold, strike, italic.
-  // GFM intraword underscore rule: `_..._` and `__...__` only match when not adjacent to [A-Za-z0-9_].
-  const tokenRe =
-    /(`[^`\n]+`)|(\[\[([^\]|]+)(?:\|([^\]]+))?\]\])|(\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?)\))|(\*\*([^*\n]+)\*\*|(?<![A-Za-z0-9_])__([^_\n]+)__(?![A-Za-z0-9_]))|(~~([^~\n]+)~~)|(\*([^*\n]+)\*|(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_]))/;
+  if (!remaining) return;
+  if (depth >= MAX_INLINE_DEPTH || remaining.length > MAX_INLINE_LINE_LEN) {
+    parent.appendChild(document.createTextNode(remaining));
+    return;
+  }
+
+  let openBrackets = 0;
+  let closeBrackets = 0;
+  for (let idx = 0; idx < remaining.length; idx += 1) {
+    const ch = remaining.charCodeAt(idx);
+    if (ch === 91) openBrackets += 1;
+    else if (ch === 93) closeBrackets += 1;
+    if (openBrackets - closeBrackets > MAX_BRACKET_SCANS && closeBrackets === 0) break;
+  }
+  const allowLinks = closeBrackets > 0 && openBrackets - closeBrackets <= MAX_BRACKET_SCANS;
+  const tokenRe = allowLinks ? INLINE_TOKEN_FULL_RE : INLINE_TOKEN_NO_LINK_RE;
+  let tokens = 0;
 
   while (remaining.length > 0) {
+    if (tokens >= MAX_INLINE_TOKENS) {
+      parent.appendChild(document.createTextNode(remaining));
+      break;
+    }
     const m = tokenRe.exec(remaining);
     if (!m) {
       parent.appendChild(document.createTextNode(remaining));
       break;
     }
+    tokens += 1;
 
     if (m.index > 0) {
       parent.appendChild(document.createTextNode(remaining.slice(0, m.index)));
     }
 
-    if (m[1]) {
+    const codeHit = m[1];
+    const wikiHit = allowLinks ? m[2] : undefined;
+    const wikiTarget = allowLinks ? m[3] : undefined;
+    const wikiLabel = allowLinks ? m[4] : undefined;
+    const linkHit = allowLinks ? m[5] : undefined;
+    const linkLabel = allowLinks ? m[6] : undefined;
+    const linkUrl = allowLinks ? m[7] : undefined;
+    const boldHit = allowLinks ? m[8] : m[2];
+    const boldA = allowLinks ? m[9] : m[3];
+    const boldB = allowLinks ? m[10] : m[4];
+    const strikeHit = allowLinks ? m[11] : m[5];
+    const strikeA = allowLinks ? m[12] : m[6];
+    const emHit = allowLinks ? m[13] : m[7];
+    const emA = allowLinks ? m[14] : m[8];
+    const emB = allowLinks ? m[15] : m[9];
+
+    if (codeHit) {
       // Inline code
-      parent.appendChild(el('code', { text: m[1].slice(1, -1) }));
-    } else if (m[2]) {
+      parent.appendChild(el('code', { text: codeHit.slice(1, -1) }));
+    } else if (wikiHit) {
       // [[target|label]] wiki link
-      const targetRaw = (m[3] || '').trim();
-      const label = (m[4] || targetRaw).trim();
+      const targetRaw = (wikiTarget || '').trim();
+      const label = (wikiLabel || targetRaw).trim();
       const targetPath = targetRaw.endsWith('.md') ? targetRaw : `${targetRaw}.md`;
       const resolved = resolveWikiRelativePath(opts.currentPath, targetPath);
       if (resolved && typeof opts.onInternalLink === 'function') {
@@ -93,17 +140,17 @@ function appendInline(parent, text, opts) {
       } else {
         parent.appendChild(el('code', { text: label }));
       }
-    } else if (m[5]) {
+    } else if (linkHit) {
       // [label](href)
-      const label = m[6] || '';
-      const rawUrl = (m[7] || '').replace(/\s+"[^"]*"$/, '').trim();
+      const label = linkLabel || '';
+      const rawUrl = (linkUrl || '').replace(/\s+"[^"]*"$/, '').trim();
       if (isExternalHttpUrl(rawUrl)) {
         const a = el('a', {
           href: rawUrl,
           target: '_blank',
           rel: 'noopener noreferrer',
         });
-        appendInline(a, label, opts);
+        appendInline(a, label, opts, depth + 1);
         parent.appendChild(a);
       } else if (isSafeUrl(rawUrl)) {
         const resolved = resolveWikiRelativePath(opts.currentPath, rawUrl);
@@ -118,7 +165,7 @@ function appendInline(parent, text, opts) {
               },
             },
           });
-          appendInline(a, label, opts);
+          appendInline(a, label, opts, depth + 1);
           parent.appendChild(a);
         } else {
           parent.appendChild(document.createTextNode(label));
@@ -127,17 +174,17 @@ function appendInline(parent, text, opts) {
         // Blocked unsafe scheme (e.g. javascript:) -> render plain label text only
         parent.appendChild(document.createTextNode(label));
       }
-    } else if (m[8]) {
+    } else if (boldHit) {
       const strong = el('strong');
-      appendInline(strong, m[9] || m[10] || '', opts);
+      appendInline(strong, boldA || boldB || '', opts, depth + 1);
       parent.appendChild(strong);
-    } else if (m[11]) {
+    } else if (strikeHit) {
       const del = el('del');
-      appendInline(del, m[12] || '', opts);
+      appendInline(del, strikeA || '', opts, depth + 1);
       parent.appendChild(del);
-    } else if (m[13]) {
+    } else if (emHit) {
       const em = el('em');
-      appendInline(em, m[14] || m[15] || '', opts);
+      appendInline(em, emA || emB || '', opts, depth + 1);
       parent.appendChild(em);
     }
 
@@ -162,7 +209,7 @@ function splitTableRow(line) {
   return trimmed.split('|').map((c) => c.trim());
 }
 
-export function renderMarkdown(markdownText, opts = {}) {
+export function renderMarkdown(markdownText, opts = {}, depth = 0) {
   const root = el('div', { className: 'md-prose' });
   const text = String(markdownText || '').replace(/\r\n/g, '\n');
   if (!text.trim()) {
@@ -170,7 +217,9 @@ export function renderMarkdown(markdownText, opts = {}) {
     return root;
   }
 
-  const lines = text.split('\n');
+  const allLines = text.split('\n');
+  const truncatedLines = allLines.length > MAX_MARKDOWN_LINES;
+  const lines = truncatedLines ? allLines.slice(0, MAX_MARKDOWN_LINES) : allLines;
   let i = 0;
 
   while (i < lines.length) {
@@ -241,8 +290,12 @@ export function renderMarkdown(markdownText, opts = {}) {
         i += 1;
       }
       const bq = el('blockquote');
-      const inner = renderMarkdown(quoteLines.join('\n'), opts);
-      while (inner.firstChild) bq.appendChild(inner.firstChild);
+      if (depth >= MAX_BLOCKQUOTE_DEPTH) {
+        bq.appendChild(el('p', { text: quoteLines.join('\n') }));
+      } else {
+        const inner = renderMarkdown(quoteLines.join('\n'), opts, depth + 1);
+        while (inner.firstChild) bq.appendChild(inner.firstChild);
+      }
       root.appendChild(bq);
       continue;
     }
@@ -343,6 +396,15 @@ export function renderMarkdown(markdownText, opts = {}) {
     const p = el('p');
     appendInline(p, paraLines.join(' '), opts);
     root.appendChild(p);
+  }
+
+  if (truncatedLines) {
+    root.appendChild(
+      el('p', {
+        className: 'card-subtitle',
+        text: `（文档超过 ${MAX_MARKDOWN_LINES} 行，已截断显示）`,
+      })
+    );
   }
 
   return root;

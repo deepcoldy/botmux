@@ -6,7 +6,7 @@
  * `tsc`, `esbuild`, `bun`, and Node 22+ compiled output all interoperate cleanly.
  */
 
-export type EvalMode = 'oncall' | 'general';
+export type EvalMode = 'oncall' | 'general' | 'unknown';
 
 export type EvalDifficulty = 'easy' | 'medium' | 'hard';
 
@@ -112,8 +112,9 @@ export interface EvalRunSummary {
   candidateLabel: string;
   wikiId?: string;
   caseCount: number;
-  gate: 'pass' | 'fail';
+  gate: 'pass' | 'fail' | 'insufficient_data';
   gateReasons: string[];
+  skillsCompared?: boolean;
   baseline: EvalDimensionScore;
   candidate: EvalDimensionScore;
   improved: number;
@@ -129,7 +130,7 @@ export interface EvalRunResult extends EvalRunSummary {
 export interface TeamTraceAnalytics {
   generatedAt: string;
   totalTraces: number;
-  byMode: { oncall: number; general: number };
+  byMode: { oncall: number; general: number; unknown?: number };
   byStatus: Record<string, number>;
   byContributor: Array<{
     contributor: string;
@@ -138,7 +139,7 @@ export interface TeamTraceAnalytics {
     avgTools: number;
     errorCount: number;
   }>;
-  byDay: Array<{ date: string; oncall: number; general: number }>;
+  byDay: Array<{ date: string; oncall: number; general: number; unknown?: number }>;
   avgTurns: number;
   avgToolCalls: number;
   errorRate: number;
@@ -256,6 +257,7 @@ export interface EvalBenchmarkInput {
   baselineSnapshot: EvalKnowledgeSnapshot;
   candidateSnapshot: EvalKnowledgeSnapshot;
   noisyRate?: number;
+  skillsCompared?: boolean;
   thresholds?: Partial<EvalGateThresholds>;
   replayScorer?: ReplayScorer;
   createdAt?: string;

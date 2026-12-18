@@ -2,12 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getPluginRootDir, validateEvalModulePath } from './config.js';
 import {
   atomicWriteFile,
+  FORBIDDEN_OBJECT_KEYS,
   isPlainRecord,
   readBoundedFileNoFollow,
   safeJsonParse,
   sanitizeSingleLine,
+  SecurityError,
   sha256Hex,
   tryLstat,
   validateSafeFilenameId,
@@ -23,8 +26,9 @@ import type {
   EvalSnapshotInput,
   ExportedTraceRecord,
   TeamTraceAnalytics,
+  TraceMode,
 } from './types.js';
-import { deriveTraceTitle } from './traces.js';
+import { deriveTraceTitle, isProtectedTraceRecord } from './traces.js';
 
 export const DEFAULT_EVAL_THRESHOLDS: EvalGateThresholds = {
   minAccuracyDelta: -0.02,
@@ -108,9 +112,12 @@ function createFallbackEvalEngine(opts: {
     rawTrace: unknown,
     distillOpts?: { feedbackVerdict?: string; correctionText?: string },
   ): EvalCase => {
+    if (isProtectedTraceRecord(rawTrace)) {
+      throw new SecurityError('protected_trace_forbidden', 'Cannot distill protected or restricted trace', 403);
+    }
     const trace = (isPlainRecord(rawTrace) ? rawTrace : {}) as Partial<ExportedTraceRecord>;
     const traceId = typeof trace.traceId === 'string' && trace.traceId ? trace.traceId : `tr-${randomUUID().slice(0, 8)}`;
-    const mode = trace.mode === 'general' ? 'general' : 'oncall';
+    const mode: TraceMode = trace.mode === 'general' ? 'general' : trace.mode === 'oncall' ? 'oncall' : 'unknown';
     const summary = isPlainRecord(trace.summary) ? trace.summary : {};
     const signal = typeof summary.signal === 'string' ? summary.signal : '';
     const finding = typeof summary.finding === 'string' ? summary.finding : '';
@@ -198,10 +205,11 @@ function createFallbackEvalEngine(opts: {
     feedbackEvents: Array<{ verdict: string }> = [],
   ): TeamTraceAnalytics => {
     const traces = rawTraces.filter(isPlainRecord) as unknown as ExportedTraceRecord[];
-    const byMode = { oncall: 0, general: 0 };
-    const byStatus: Record<string, number> = {};
+    const byMode: { oncall: number; general: number; unknown?: number } = { oncall: 0, general: 0 };
+    let unknownModeCount = 0;
+    const byStatus: Record<string, number> = Object.create(null) as Record<string, number>;
     const contribMap = new Map<string, { count: number; turns: number; tools: number; errors: number }>();
-    const dayMap = new Map<string, { oncall: number; general: number }>();
+    const dayMap = new Map<string, { oncall: number; general: number; unknown: number }>();
     const skillMap = new Map<string, { hits: number; turns: number }>();
     const keywordMap = new Map<string, number>();
     let totalTurns = 0;
@@ -211,9 +219,12 @@ function createFallbackEvalEngine(opts: {
     const detourTraces: TeamTraceAnalytics['detourTraces'] = [];
 
     for (const t of traces) {
-      const mode = t.mode === 'general' ? 'general' : 'oncall';
-      byMode[mode] += 1;
-      const status = typeof t.status === 'string' ? t.status : 'unknown';
+      const mode: TraceMode = t.mode === 'general' ? 'general' : t.mode === 'oncall' ? 'oncall' : 'unknown';
+      if (mode === 'oncall') byMode.oncall += 1;
+      else if (mode === 'general') byMode.general += 1;
+      else unknownModeCount += 1;
+      const rawStatus = typeof t.status === 'string' ? t.status : 'unknown';
+      const status = FORBIDDEN_OBJECT_KEYS.has(rawStatus) || !rawStatus ? 'unknown' : rawStatus;
       byStatus[status] = (byStatus[status] ?? 0) + 1;
 
       const turns = Number(t.turnCount) || 0;
@@ -234,7 +245,7 @@ function createFallbackEvalEngine(opts: {
       const day = typeof t.createdAt === 'string' && t.createdAt.length >= 10
         ? t.createdAt.slice(0, 10)
         : 'unknown';
-      const d = dayMap.get(day) ?? { oncall: 0, general: 0 };
+      const d = dayMap.get(day) ?? { oncall: 0, general: 0, unknown: 0 };
       d[mode] += 1;
       dayMap.set(day, d);
 
@@ -283,6 +294,10 @@ function createFallbackEvalEngine(opts: {
     }
     const scored = accepted + corrected + dismissed_noisy;
 
+    if (unknownModeCount > 0) {
+      byMode.unknown = unknownModeCount;
+    }
+
     return {
       generatedAt: new Date().toISOString(),
       totalTraces: n,
@@ -298,7 +313,7 @@ function createFallbackEvalEngine(opts: {
         }))
         .sort((a, b) => b.count - a.count),
       byDay: [...dayMap.entries()]
-        .map(([date, v]) => ({ date, oncall: v.oncall, general: v.general }))
+        .map(([date, v]) => ({ date, oncall: v.oncall, general: v.general, ...(v.unknown > 0 ? { unknown: v.unknown } : {}) }))
         .sort((a, b) => a.date.localeCompare(b.date)),
       avgTurns: n === 0 ? 0 : round2(totalTurns / n),
       avgToolCalls: n === 0 ? 0 : round2(totalTools / n),
@@ -459,18 +474,20 @@ function createFallbackEvalEngine(opts: {
     };
 
     const gateReasons: string[] = [];
-    const accDelta = candidate.accuracy - baseline.accuracy;
-    if (accDelta < thresholds.minAccuracyDelta) {
-      gateReasons.push(`accuracy delta ${accDelta.toFixed(4)} < ${thresholds.minAccuracyDelta}`);
-    }
-    const reworkDelta = candidate.reworkRate - baseline.reworkRate;
-    if (reworkDelta > thresholds.maxReworkRateDelta) {
-      gateReasons.push(`reworkRate delta ${reworkDelta.toFixed(4)} > ${thresholds.maxReworkRateDelta}`);
-    }
-    if (baseline.avgPromptTokens > 0) {
-      const tokPct = ((candidate.avgPromptTokens - baseline.avgPromptTokens) / baseline.avgPromptTokens) * 100;
-      if (tokPct > thresholds.maxTokenDeltaPct) {
-        gateReasons.push(`avgPromptTokens delta ${tokPct.toFixed(1)}% > ${thresholds.maxTokenDeltaPct}%`);
+    if (n > 0) {
+      const accDelta = candidate.accuracy - baseline.accuracy;
+      if (accDelta < thresholds.minAccuracyDelta) {
+        gateReasons.push(`accuracy delta ${accDelta.toFixed(4)} < ${thresholds.minAccuracyDelta}`);
+      }
+      const reworkDelta = candidate.reworkRate - baseline.reworkRate;
+      if (reworkDelta > thresholds.maxReworkRateDelta) {
+        gateReasons.push(`reworkRate delta ${reworkDelta.toFixed(4)} > ${thresholds.maxReworkRateDelta}`);
+      }
+      if (baseline.avgPromptTokens > 0) {
+        const tokPct = ((candidate.avgPromptTokens - baseline.avgPromptTokens) / baseline.avgPromptTokens) * 100;
+        if (tokPct > thresholds.maxTokenDeltaPct) {
+          gateReasons.push(`avgPromptTokens delta ${tokPct.toFixed(1)}% > ${thresholds.maxTokenDeltaPct}%`);
+        }
       }
     }
     if (candidate.wikiIndexLines > thresholds.maxIndexLines) {
@@ -486,6 +503,16 @@ function createFallbackEvalEngine(opts: {
       gateReasons.push(`noisyRate ${noisyRate.toFixed(4)} > ${thresholds.maxNoisyRate}`);
     }
 
+    let gate: EvalRunResult['gate'];
+    if (gateReasons.length > 0) {
+      gate = 'fail';
+    } else if (n === 0) {
+      gate = 'insufficient_data';
+      gateReasons.push('No eval cases (caseCount = 0); cannot evaluate accuracy or rework gate.');
+    } else {
+      gate = 'pass';
+    }
+
     const runId = `eval-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomUUID().slice(0, 8)}`;
     const result: EvalRunResult = {
       runId,
@@ -494,8 +521,9 @@ function createFallbackEvalEngine(opts: {
       candidateLabel: input.candidateLabel,
       ...(input.wikiId ? { wikiId: input.wikiId } : {}),
       caseCount: n,
-      gate: gateReasons.length === 0 ? 'pass' : 'fail',
+      gate,
       gateReasons,
+      ...(input.skillsCompared !== undefined ? { skillsCompared: input.skillsCompared } : {}),
       baseline,
       candidate,
       improved,
@@ -550,13 +578,21 @@ export interface EvalBridgeHandle {
 
 export async function loadEvalBridge(opts: {
   evalDir: string;
+  stateDir?: string;
   evalModulePath?: string;
+  allowedModuleRoots?: readonly string[];
   thresholds?: Partial<EvalGateThresholds>;
 }): Promise<EvalBridgeHandle> {
   const thisDir = dirname(fileURLToPath(import.meta.url));
   const candidates: string[] = [];
   if (opts.evalModulePath) {
-    candidates.push(resolve(opts.evalModulePath));
+    const allowedRoots = [
+      getPluginRootDir(),
+      ...(opts.stateDir ? [opts.stateDir] : []),
+      ...(opts.allowedModuleRoots ?? []),
+    ];
+    const validated = validateEvalModulePath(opts.evalModulePath, allowedRoots);
+    candidates.push(validated);
   }
   candidates.push(
     resolve(thisDir, '../eval/index.js'),

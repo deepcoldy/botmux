@@ -3,8 +3,11 @@
 import {
   api,
   clearToken,
+  getAuthRequiredForReads,
+  isReadAuthRequiredError,
   isUnlocked,
   onAuthChange,
+  setReadLockHandler,
   setToken,
   setUnlockPromptHandler,
 } from './lib/api.js';
@@ -57,6 +60,7 @@ const THEME_STORAGE_KEY = 'theme';
 
 let currentViewId = 'overview';
 let currentParams = {};
+let lockScreenActive = false;
 const navBadgeMap = new Map();
 
 /* ---------- Theme Management ---------- */
@@ -100,12 +104,21 @@ function syncAuthButton() {
   if (!btn || !iconHost || !labelHost) return;
 
   const unlocked = isUnlocked();
+  const requireReads = getAuthRequiredForReads();
   btn.classList.toggle('auth-pill--unlocked', unlocked);
   btn.classList.toggle('auth-pill--locked', !unlocked);
   clear(iconHost);
   iconHost.appendChild(icon(unlocked ? 'unlock' : 'lock', 14));
-  labelHost.textContent = unlocked ? '已解锁 · 重新锁定' : '只读模式 · 解锁操作';
-  btn.title = unlocked ? '点击一键重新锁定并清除 sessionStorage 中的 Token' : '点击输入 Console Token 解锁写操作';
+  if (unlocked) {
+    labelHost.textContent = '已解锁 · 重新锁定';
+    btn.title = '点击一键重新锁定并清除已保存的 Token';
+  } else if (requireReads) {
+    labelHost.textContent = '已锁定 · 解锁访问';
+    btn.title = '点击输入 Console Token 解锁查看与操作';
+  } else {
+    labelHost.textContent = '只读模式 · 解锁操作';
+    btn.title = '点击输入 Console Token 解锁写操作';
+  }
 }
 
 function promptUnlockModal({ reason = '' } = {}) {
@@ -120,8 +133,13 @@ function promptUnlockModal({ reason = '' } = {}) {
     const tokenInput = el('input', {
       type: 'password',
       className: 'input mono',
-      placeholder: '输入 X-Console-Token（仅存于当前标签页 sessionStorage）',
+      placeholder: '从本机 console.token 复制并粘贴',
       autocomplete: 'off',
+    });
+
+    const rememberBox = el('input', {
+      type: 'checkbox',
+      checked: false,
     });
 
     const errBox = el('div', { className: 'callout callout--danger is-hidden' });
@@ -137,9 +155,9 @@ function promptUnlockModal({ reason = '' } = {}) {
       errBox.classList.add('is-hidden');
       try {
         await api.verifyToken(candidate);
-        setToken(candidate);
+        setToken(candidate, { remember: rememberBox.checked });
         closeModal();
-        toast('验证通过，写操作已解锁', 'success');
+        toast(getAuthRequiredForReads() ? '验证通过，Console 已解锁' : '验证通过，写操作已解锁', 'success');
         finish(true);
       } catch (err) {
         errBox.textContent = err?.message || 'Token 验证失败，请检查后重试';
@@ -163,7 +181,7 @@ function promptUnlockModal({ reason = '' } = {}) {
     });
 
     openModal({
-      title: '解锁写操作（Console Token）',
+      title: getAuthRequiredForReads() ? '解锁 Console 访问' : '解锁写操作（Console Token）',
       content: el(
         'div',
         { className: 'col' },
@@ -171,16 +189,22 @@ function promptUnlockModal({ reason = '' } = {}) {
           ? el('div', { className: 'callout callout--info', text: reason })
           : el('div', {
               className: 'callout callout--info',
-              text: '只读浏览无需 Token；执行编译、回滚、微反馈、提案审批或 A/B 评测需验证本地 Console Token。',
+              text: '默认本机只读浏览无需 Token；执行编译、回滚、微反馈、提案审批或 A/B 评测需验证本地 console.token。',
             }),
         el(
           'div',
           { className: 'form-field' },
           el('label', { className: 'form-label', text: 'Console Token' }),
           tokenInput,
+          el(
+            'label',
+            { className: 'checkbox-row' },
+            rememberBox,
+            el('span', { text: '在本次标签页会话记住（sessionStorage）' })
+          ),
           el('span', {
             className: 'form-hint',
-            text: 'Token 仅保存在当前浏览器会话的 sessionStorage 中，关闭标签页或点击「重新锁定」即清除。',
+            text: '默认仅保存在当前页面内存中（刷新即清除）；勾选后将在当前标签页 sessionStorage 中保留，关闭标签页或点击「重新锁定」即清除。',
           })
         ),
         errBox
@@ -189,7 +213,7 @@ function promptUnlockModal({ reason = '' } = {}) {
         el('button', {
           type: 'button',
           className: 'btn',
-          text: '保持只读',
+          text: getAuthRequiredForReads() ? '取消' : '保持只读',
           on: {
             click: () => {
               closeModal();
@@ -329,6 +353,122 @@ function bootstrap() {
 
   const mainContent = document.getElementById('main-content');
 
+  function syncLockedSidebarStatus() {
+    const dot = document.getElementById('sidebar-health-dot');
+    const text = document.getElementById('sidebar-health-text');
+    if (dot && text) {
+      dot.className = 'status-dot status-dot--warn';
+      text.textContent = '已锁定 · 需令牌';
+    }
+  }
+
+  function renderReadLockScreen({ reason = '' } = {}) {
+    if (!mainContent) return;
+    syncLockedSidebarStatus();
+    if (lockScreenActive && mainContent.querySelector('.lock-screen')) {
+      return;
+    }
+    lockScreenActive = true;
+    closeModal();
+    clear(mainContent);
+
+    const tokenInput = el('input', {
+      type: 'password',
+      className: 'input mono',
+      placeholder: '从本机 console.token 复制并粘贴',
+      autocomplete: 'off',
+    });
+    const rememberBox = el('input', {
+      type: 'checkbox',
+      checked: false,
+    });
+    const errBox = el('div', { className: 'callout callout--danger is-hidden' });
+
+    const submitUnlock = async () => {
+      const candidate = tokenInput.value.trim();
+      if (!candidate) {
+        errBox.textContent = '请输入 Console Token';
+        errBox.classList.remove('is-hidden');
+        return;
+      }
+      unlockBtn.disabled = true;
+      errBox.classList.add('is-hidden');
+      try {
+        await api.verifyToken(candidate);
+        setToken(candidate, { remember: rememberBox.checked });
+        lockScreenActive = false;
+        toast('验证通过，Console 已解锁', 'success');
+        renderRoute(currentViewId, currentParams);
+        if (currentViewId !== 'overview') {
+          api.getOverview().then(updateGlobalStatus).catch(() => {});
+        }
+      } catch (err) {
+        errBox.textContent = err?.message || 'Token 验证失败，请检查后重试';
+        errBox.classList.remove('is-hidden');
+        unlockBtn.disabled = false;
+      }
+    };
+
+    tokenInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitUnlock();
+      }
+    });
+
+    const unlockBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn--primary',
+        on: { click: submitUnlock },
+      },
+      icon('unlock', 14),
+      '验证并解锁'
+    );
+
+    mainContent.appendChild(
+      el(
+        'div',
+        { className: 'lock-screen' },
+        el(
+          'section',
+          { className: 'card lock-card' },
+          el('div', { className: 'lock-icon' }, icon('shield', 24)),
+          el('h2', { className: 'lock-title', text: 'Console 已启用访问锁定' }),
+          el('p', {
+            className: 'lock-subtitle',
+            text:
+              reason ||
+              '当前实例配置了读取鉴权（auth.requireForReads）。请从本机 console.token 文件复制令牌填入下方以解锁访问。',
+          }),
+          el(
+            'div',
+            { className: 'form-field lock-field' },
+            el('label', { className: 'form-label', text: 'Console Token' }),
+            tokenInput,
+            el(
+              'label',
+              { className: 'checkbox-row' },
+              rememberBox,
+              el('span', { text: '在本次标签页会话记住（sessionStorage）' })
+            ),
+            el('span', {
+              className: 'form-hint',
+              text: '默认仅保存在当前页面内存中（刷新即清除），不会写入 localStorage。',
+            })
+          ),
+          errBox,
+          el('div', { className: 'lock-actions' }, unlockBtn)
+        )
+      )
+    );
+
+    window.setTimeout(() => tokenInput.focus(), 40);
+  }
+
+  setReadLockHandler(renderReadLockScreen);
+
   const ctx = {
     navigate(viewId, params = {}) {
       const nextHash = buildHash(viewId, params);
@@ -352,6 +492,7 @@ function bootstrap() {
   function renderRoute(viewId, params) {
     currentViewId = viewId;
     currentParams = params || {};
+    lockScreenActive = false;
     syncActiveNav(viewId);
     const view = viewInstances[viewId] || viewInstances.overview;
     view.render(mainContent, currentParams);
@@ -373,7 +514,14 @@ function bootstrap() {
   document.getElementById('btn-auth')?.addEventListener('click', () => {
     if (isUnlocked()) {
       clearToken();
-      toast('已重新锁定为只读模式，Token 已清除', 'info');
+      if (getAuthRequiredForReads()) {
+        renderReadLockScreen();
+        toast('已重新锁定，Token 已清除', 'info');
+      } else {
+        toast('已重新锁定为只读模式，Token 已清除', 'info');
+      }
+    } else if (getAuthRequiredForReads()) {
+      renderReadLockScreen();
     } else {
       promptUnlockModal();
     }
@@ -390,7 +538,11 @@ function bootstrap() {
 
   // Background health status sync if user lands directly on a non-overview route
   if (initial.viewId !== 'overview') {
-    api.getOverview().then(updateGlobalStatus).catch(() => {
+    api.getOverview().then(updateGlobalStatus).catch((err) => {
+      if (isReadAuthRequiredError(err)) {
+        syncLockedSidebarStatus();
+        return;
+      }
       const dot = document.getElementById('sidebar-health-dot');
       const text = document.getElementById('sidebar-health-text');
       if (dot && text) {

@@ -293,11 +293,12 @@ function estimateProxyToolSteps(
   return round2(Math.max(1, baseSteps * (1 - MAX_EVIDENCE_STEP_SAVINGS_RATIO * evidenceHitRatio)));
 }
 
-const FORBIDDEN_CLAUSE_SEP_RE = /[，,。；;！？!?\n]/;
-const FORBIDDEN_IMMEDIATE_NEGATION_RE =
-  /(?:禁止|严禁|不要|切勿|不得|避免|不应|不可|勿|无需|not|never|avoid|don't|do not|forbid|prohibit)\s*$/i;
-const FORBIDDEN_CLAUSE_NEGATION_RE =
-  /(?:禁止|严禁|不要|切勿|不得|避免|不应|不应该|不可|勿|无需|切忌|不用|并非|不是|\b(?:not|never|avoid|don't|do not|forbid|prohibit|cannot)\b)/i;
+const FORBIDDEN_CLAUSE_BOUNDARY_RE =
+  /(?:\.(?:\s|$)|[!?。！？;；,，\n]|\b(?:and\s+then|then|and|but|however|instead(?!\s+of)|rather(?!\s+than)|yet)\b|但是|不过|然而|而是|但|然后|再|却)/gi;
+const FORBIDDEN_EN_NEGATION_HEAD_RE =
+  /(?:\b(?:do\s+not|don't|does\s+not|doesn't|did\s+not|didn't|should\s+not|shouldn't|must\s+not|mustn't|cannot|can't|will\s+not|won't|never|avoid|forbid|forbids|forbidding|prohibit|prohibits|prohibiting|stop|no|not|without|skip|refuse|instead\s+of|rather\s+than)\b)\s*(?:(?:to|a|an|the|any|your|this|that|blindly|directly|manually|immediately|routinely|forcefully|forcibly|repeatedly|just|simply|ever|actually|merely|try\s+to|attempt\s+to|trying\s+to|use|using|run|running|do|doing|perform|performing|trigger|triggering|call|calling|enable|enabling|execute|executing|apply|applying)\s+){0,3}[`"'\u201c\u2018(]*$/i;
+const FORBIDDEN_ZH_NEGATION_HEAD_RE =
+  /(?:禁止|严禁|不要|切勿|勿要|不得|避免|不应|不应该|不可|勿|无需|不需要|切忌|不用|并非|不是|杜绝|停止|请勿|不可再|绝不|千万别|别)[ \t:：]*(?:[\u3400-\u4dbf\u4e00-\u9fff]{0,4})[ \t`"'\u201c\u2018(]*$/;
 const HAS_CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff]/;
 
 function escapeRegExp(value: string): string {
@@ -312,27 +313,28 @@ function isOpsIdentifierTerm(term: string): boolean {
 }
 
 function isNegatedBeforeMatch(text: string, matchIndex: number): boolean {
-  const windowStart = Math.max(0, matchIndex - 24);
+  const windowStart = Math.max(0, matchIndex - 64);
   const rawPrefix = text.slice(windowStart, matchIndex);
-  let lastSepIdx = -1;
-  for (let i = rawPrefix.length - 1; i >= 0; i--) {
-    if (FORBIDDEN_CLAUSE_SEP_RE.test(rawPrefix[i]!)) {
-      lastSepIdx = i;
-      break;
-    }
+  const boundaryRe = new RegExp(FORBIDDEN_CLAUSE_BOUNDARY_RE.source, FORBIDDEN_CLAUSE_BOUNDARY_RE.flags);
+  let lastBoundaryEnd = 0;
+  let m: RegExpExecArray | null;
+  while ((m = boundaryRe.exec(rawPrefix)) !== null) {
+    lastBoundaryEnd = m.index + m[0].length;
+    if (m[0].length === 0) boundaryRe.lastIndex++;
   }
-  const sameClausePrefix = lastSepIdx >= 0 ? rawPrefix.slice(lastSepIdx + 1) : rawPrefix;
-  if (FORBIDDEN_IMMEDIATE_NEGATION_RE.test(sameClausePrefix.slice(-10))) {
-    return true;
-  }
-  return FORBIDDEN_CLAUSE_NEGATION_RE.test(sameClausePrefix);
+  const sameClausePrefix = rawPrefix.slice(lastBoundaryEnd);
+  if (sameClausePrefix.length === 0) return false;
+  return (
+    FORBIDDEN_EN_NEGATION_HEAD_RE.test(sameClausePrefix) ||
+    FORBIDDEN_ZH_NEGATION_HEAD_RE.test(sameClausePrefix)
+  );
 }
 
 /**
  * Check whether `context` violates a `forbiddenTerm` in an affirmative
  * (non-negated) context. Mentions explicitly prefixed by a negation word within
  * the same clause (e.g. `禁止盲目客户端重试`, `do not restart`) do NOT trigger
- * a violation, while any unnegated occurrence does.
+ * a violation, while any unnegated exact or inflected/stemmed occurrence does.
  */
 function matchesUnnegatedForbiddenTerm(
   context: string,
@@ -366,29 +368,30 @@ function matchesUnnegatedForbiddenTerm(
   const body = cleanedTerm.split(' ').map(escapeRegExp).join('[ \\t]+');
   const pattern = new RegExp(`${leftBoundary}${body}${rightBoundary}`, 'gi');
 
-  let foundAnyExact = false;
+  const matchIndices = new Set<number>();
   let m: RegExpExecArray | null;
   while ((m = pattern.exec(context)) !== null) {
-    foundAnyExact = true;
-    if (!isNegatedBeforeMatch(context, m.index)) {
-      return true;
-    }
-  }
-  if (foundAnyExact) {
-    // Every occurrence in context was explicitly negated.
-    return false;
+    matchIndices.add(m.index);
+    if (m[0].length === 0) pattern.lastIndex++;
   }
 
-  // Stem fallback for single plain ASCII words (e.g. `restart` vs `restarting`).
+  // Always collect stem/inflection matches too (e.g. `restart` + `restarting`)
+  // so a negated exact match never masks an affirmative inflected occurrence.
   if (!isOps && !HAS_CJK_RE.test(cleanedTerm) && /^[A-Za-z]{3,}$/.test(cleanedTerm)) {
     const stem = stemEnglish(cleanedTerm);
     if (stem.length >= 3 && stemmedTextTokens.has(stem)) {
       const wordRe = /[A-Za-z]{3,}/g;
       while ((m = wordRe.exec(context)) !== null) {
-        if (stemEnglish(m[0]!) === stem && !isNegatedBeforeMatch(context, m.index)) {
-          return true;
+        if (stemEnglish(m[0]!) === stem) {
+          matchIndices.add(m.index);
         }
       }
+    }
+  }
+
+  for (const idx of matchIndices) {
+    if (!isNegatedBeforeMatch(context, idx)) {
+      return true;
     }
   }
 
@@ -552,7 +555,7 @@ export function evaluateGate(params: {
   baseline: EvalDimensionScore;
   candidate: EvalDimensionScore;
   thresholds: EvalGateThresholds;
-}): { gate: 'pass' | 'fail'; gateReasons: string[] } {
+}): { gate: 'pass' | 'fail' | 'insufficient_data'; gateReasons: string[] } {
   const { caseCount, baseline, candidate, thresholds } = params;
   const reasons: string[] = [];
 
@@ -612,7 +615,16 @@ export function evaluateGate(params: {
     );
   }
 
-  return { gate: reasons.length === 0 ? 'pass' : 'fail', gateReasons: reasons };
+  if (reasons.length > 0) {
+    return { gate: 'fail', gateReasons: reasons };
+  }
+  if (caseCount === 0) {
+    return {
+      gate: 'insufficient_data',
+      gateReasons: ['评测题库为空（0 题），样本不足，无法判定通过'],
+    };
+  }
+  return { gate: 'pass', gateReasons: [] };
 }
 
 function generateRunId(createdAtIso: string): string {
@@ -738,6 +750,9 @@ function finalizeRun(params: {
 
   if (input.wikiId !== undefined) {
     result.wikiId = input.wikiId;
+  }
+  if (typeof input.skillsCompared === 'boolean') {
+    result.skillsCompared = input.skillsCompared;
   }
 
   return result;

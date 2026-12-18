@@ -1,6 +1,6 @@
 // View 4: Evolution Proposals — OpenLoop 4-state micro-feedback + Feishu card preview, Skill/Role/Repo proposals with bloat traffic-light & diff, Business Repo coverage.
 
-import { api } from '../lib/api.js';
+import { api, isReadAuthRequiredError } from '../lib/api.js';
 import { renderBloatDeltaBar } from '../lib/charts.js';
 import {
   badge,
@@ -277,7 +277,10 @@ export function createEvolutionView() {
       const [loopsRes, proposalsRes, reposRes] = await Promise.all([
         api.getLoops(loopStatusFilter),
         api.getProposals({ status: proposalStatusFilter, kind: proposalKindFilter }),
-        api.getBusinessRepos().catch(() => ({ repos: [] })),
+        api.getBusinessRepos().catch((err) => {
+          if (isReadAuthRequiredError(err)) throw err;
+          return { repos: [] };
+        }),
       ]);
 
       loops = Array.isArray(loopsRes?.items) ? loopsRes.items : Array.isArray(loopsRes) ? loopsRes : [];
@@ -290,6 +293,7 @@ export function createEvolutionView() {
 
       paint(container);
     } catch (err) {
+      if (isReadAuthRequiredError(err)) return;
       clear(container);
       container.appendChild(renderError('无法加载进化提案视图', err, () => render(container)));
     }

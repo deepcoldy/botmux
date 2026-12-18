@@ -1,6 +1,11 @@
 // View 1: Overview — Trust Level ladder, Attention Budget, 4 KPI Cards, Wiki Summaries, Compile Timeline.
 
-import { api, setAuthRequiredForWrites } from '../lib/api.js';
+import {
+  api,
+  isReadAuthRequiredError,
+  setAuthRequiredForReads,
+  setAuthRequiredForWrites,
+} from '../lib/api.js';
 import { renderRatioBar } from '../lib/charts.js';
 import {
   badge,
@@ -64,9 +69,13 @@ export function createOverviewView(ctx) {
       if (typeof data?.authRequiredForWrites === 'boolean') {
         setAuthRequiredForWrites(data.authRequiredForWrites);
       }
+      if (typeof data?.authRequiredForReads === 'boolean') {
+        setAuthRequiredForReads(data.authRequiredForReads);
+      }
       ctx.updateGlobalStatus(data);
       paint(container, data);
     } catch (err) {
+      if (isReadAuthRequiredError(err)) return;
       clear(container);
       container.appendChild(
         renderError('无法加载系统总览', err, () => render(container))
@@ -459,12 +468,16 @@ export function createOverviewView(ctx) {
         { className: 'kpi-label' },
         el('span', { text: '最新 RSI Gate' }),
         latestEval
-          ? badge(latestEval.gate === 'pass' ? 'GATE PASS' : 'GATE FAIL', latestEval.gate === 'pass' ? 'success' : 'danger')
+          ? latestEval.gate === 'pass'
+            ? badge('GATE PASS', 'success')
+            : latestEval.gate === 'insufficient_data'
+              ? badge('样本不足', 'warning')
+              : badge('GATE FAIL', 'danger')
           : badge('未运行', 'neutral')
       ),
       el('div', {
         className: 'kpi-value',
-        text: latestEval ? fmtPct(latestEval.candidate?.accuracy) : '—',
+        text: latestEval && Number(latestEval.caseCount) > 0 ? fmtPct(latestEval.candidate?.accuracy) : '—',
       }),
       el(
         'div',

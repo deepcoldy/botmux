@@ -1729,6 +1729,18 @@ pre,
   color: var(--danger);
 }
 
+.gate-badge--warn {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.col-nowrap,
+.eval-comparison-table th:last-child,
+.eval-comparison-table td:last-child {
+  white-space: nowrap;
+}
+
 .dim-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -2246,6 +2258,82 @@ pre,
     right: 12px;
     width: calc(100vw - 24px);
   }
+}
+
+/* ---------- Read Lock Screen & Checkbox Row ---------- */
+
+.lock-screen {
+  min-height: calc(100vh - 140px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+}
+
+.lock-card {
+  width: 100%;
+  max-width: 440px;
+  padding: 28px 26px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+}
+
+.lock-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+}
+
+.lock-title {
+  margin: 0;
+  text-align: center;
+  font-size: 18px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.lock-subtitle {
+  margin: 0;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.lock-field {
+  margin-top: 4px;
+}
+
+.lock-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+.checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.checkbox-row input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 @media (max-width: 640px) {

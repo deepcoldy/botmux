@@ -13,9 +13,9 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
     "noEmit": true,
-    "rootDir": "src",
+    "rootDir": ".",
     "types": ["node"]
   },
-  "include": ["src/**/*.ts"],
-  "exclude": ["dist", "eval", "eval-test", "web", "test", "node_modules"]
+  "include": ["src/**/*.ts", "eval/**/*.ts"],
+  "exclude": ["dist", "eval-test", "web", "test", "node_modules"]
 }

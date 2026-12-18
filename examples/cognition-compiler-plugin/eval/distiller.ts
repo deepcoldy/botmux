@@ -76,17 +76,31 @@ const FLAG_SECRET_RE = new RegExp(`(--?${SECRET_KEY_CORE})([ \\t]+)`, 'gi');
 const EXPLICIT_ENV_SECRET_RE =
   /\b(BOTMUX_[A-Z0-9_]{0,64}|LARK_APP_SECRET|LARK_ENCRYPT_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY|DATABASE_URL|REDIS_URL)\s*(=|:)\s*([^\s&;,]+)/g;
 
-const FEISHU_ID_RE = /(?<![A-Za-z0-9_-])(cli|ou|oc|on)_([A-Za-z0-9]{6,64})(?![A-Za-z0-9_-])/g;
+const FEISHU_ID_RE = /(?<![A-Za-z0-9_])(cli|ou|oc|on|omt|om)_([A-Za-z0-9][A-Za-z0-9_-]{0,127})(?![A-Za-z0-9_-])/g;
 const FEISHU_ID_LABELS: Record<string, string> = {
   cli: '<redacted_app_id>',
   ou: '<redacted_user_id>',
   oc: '<redacted_chat_id>',
   on: '<redacted_union_id>',
+  om: '<redacted_message_id>',
+  omt: '<redacted_thread_id>',
 };
+const SAFE_CODE_IM_IDENTIFIERS = new Set([
+  'on_error', 'on_click', 'on_close', 'on_exit', 'on_start', 'on_stop', 'on_change',
+  'on_load', 'on_open', 'on_message', 'on_ready', 'on_call', 'on_disk', 'on_demand',
+  'on_prem', 'on_premise', 'on_host', 'on_timeout', 'on_retry', 'on_success', 'on_failure',
+  'on_update', 'on_delete', 'on_create', 'on_init', 'on_end', 'on_data', 'on_line',
+  'on_drain', 'on_finish', 'on_connect', 'on_disconnect', 'on_reconnect', 'on_tick',
+  'on_event', 'on_select', 'on_submit', 'on_focus', 'on_blur', 'on_key', 'on_press',
+  'cli_session', 'cli_version', 'cli_args', 'cli_flags', 'cli_mode', 'cli_tool',
+  'cli_path', 'cli_id', 'cli_bin', 'cli_config', 'cli_output', 'cli_command',
+  'cli_name', 'cli_type', 'cli_help', 'cli_test', 'cli_run', 'cli_err', 'cli_log',
+]);
 
 const FILE_URL_RE = /\bfile:\/\/\/[^\s"'`<>|,;)}\]]+/gi;
+// Strip personal home/temp host paths without mangling normal app/ops paths or API routes.
 const POSIX_HOST_PATH_RE =
-  /(?<![A-Za-z0-9_.:/-])\/(?:Users|home|root|private|var|tmp|opt|srv|etc|usr|mnt|Volumes|Library|Applications|System|proc|sys|run|workspace|data|app)(?:\/[^\s"'`<>|,;)}\]]+)+/g;
+  /(?<![A-Za-z0-9_.:/-])\/(?:Users|home|root|private\/(?:var\/folders|tmp))(?:\/[^\s"'`<>|,;)}\]]+)+/g;
 const TILDE_HOST_PATH_RE = /(?<![A-Za-z0-9_./-])~\/[^\s"'`<>|,;)}\]]+/g;
 const WINDOWS_HOST_PATH_RE = /(?<![A-Za-z0-9_])[A-Za-z]:\\(?:[^\s"'`<>|,;)}\]]+)/g;
 const HTTP_METHOD_PREFIX_RE = /\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)[ \t]+$/i;
@@ -194,9 +208,8 @@ export function scrubSensitiveText(raw: string): string {
   );
   out = redactSecretAssignments(out, ASSIGN_SECRET_RE, (ch) => /[\s&,;)}\]]/.test(ch), false);
   out = redactSecretAssignments(out, FLAG_SECRET_RE, (ch) => /[\s&,;)}\]]/.test(ch), true);
-  out = out.replace(FEISHU_ID_RE, (match, prefix: string, suffix: string) => {
-    // Require a digit or >=10 hex chars so normal identifiers like `on_error` / `cli_session` stay intact.
-    if (!/[0-9]/.test(suffix) && !/^[0-9a-f]{10,}$/i.test(suffix)) {
+  out = out.replace(FEISHU_ID_RE, (match, prefix: string) => {
+    if (SAFE_CODE_IM_IDENTIFIERS.has(match.toLowerCase())) {
       return match;
     }
     return FEISHU_ID_LABELS[prefix] ?? '<redacted_id>';
@@ -533,8 +546,10 @@ export function normalizeTrace(raw: unknown): NormalizedTrace {
 
   const rawMode = asNonEmptyString(rec.mode ?? meta.mode)?.toLowerCase();
   let mode: EvalMode;
-  if (rawMode === 'oncall' || rawMode === 'general') {
+  if (rawMode === 'oncall' || rawMode === 'general' || rawMode === 'unknown') {
     mode = rawMode;
+  } else if (rawMode !== undefined) {
+    mode = 'unknown';
   } else if (
     originSignals.length > 0 ||
     meta.oncall === true ||
@@ -1234,11 +1249,41 @@ function computeTrustScore(params: {
   return Math.round(Math.min(1, Math.max(0, score)) * 1000) / 1000;
 }
 
+function isProtectedTraceInput(raw: unknown): boolean {
+  const rec = asRecord(raw);
+  if (!rec) return false;
+  const meta = asRecord(rec.meta);
+  const hasFlag = (obj: Record<string, unknown> | null): boolean => {
+    if (!obj) return false;
+    if (obj.protectedResults === true || obj.protected === true || obj.restricted === true) {
+      return true;
+    }
+    const gap = obj.protectedGap;
+    if (gap === true) return true;
+    if (typeof gap === 'string' && gap.trim().length > 0) return true;
+    if (gap && typeof gap === 'object' && Object.keys(gap).length > 0) return true;
+    return false;
+  };
+  if (hasFlag(rec) || hasFlag(meta)) return true;
+  if (Array.isArray(rec.events)) {
+    for (const ev of rec.events) {
+      const evRec = asRecord(ev);
+      if (!evRec) continue;
+      const evType = asNonEmptyString(evRec.type ?? evRec.kind)?.toLowerCase();
+      if (evType === 'turn_redacted' || hasFlag(evRec)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Distill an `ExportedTraceRecord` or raw `{ meta, origin, summary, events }`
  * trace into a sanitized, objectively verifiable `EvalCase`.
  */
 export function distillCase(trace: unknown, opts: DistillCaseOptions = {}): EvalCase {
+  if (isProtectedTraceInput(trace)) {
+    throw new Error('Cannot distill protected or restricted trace');
+  }
   const norm = normalizeTrace(trace);
   const verdict = parseVerdict(opts.feedbackVerdict) ?? norm.feedbackVerdict;
   const rawCorrection = asNonEmptyString(opts.correctionText) ?? norm.correctionText;

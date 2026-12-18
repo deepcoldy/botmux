@@ -56,13 +56,13 @@ export function computeAnalytics(
   const list = Array.isArray(traces) ? traces : [];
   const totalTraces = list.length;
 
-  const byMode = { oncall: 0, general: 0 };
+  const byModeCounts = { oncall: 0, general: 0, unknown: 0 };
   const statusMap = new Map<string, number>();
   const contributorMap = new Map<
     string,
     { count: number; sumTurns: number; sumTools: number; errorCount: number }
   >();
-  const dayMap = new Map<string, { oncall: number; general: number }>();
+  const dayMap = new Map<string, { oncall: number; general: number; unknown: number }>();
   const skillMap = new Map<string, { hits: number; sumTurns: number }>();
   const keywordDf = new Map<string, number>();
   const detours: Array<{
@@ -83,9 +83,11 @@ export function computeAnalytics(
   for (const raw of list) {
     const norm = normalizeTrace(raw);
     if (norm.mode === 'oncall') {
-      byMode.oncall++;
+      byModeCounts.oncall++;
+    } else if (norm.mode === 'general') {
+      byModeCounts.general++;
     } else {
-      byMode.general++;
+      byModeCounts.unknown++;
     }
 
     const statusKey = FORBIDDEN_RECORD_KEYS.has(norm.status) ? 'unknown' : norm.status || 'unknown';
@@ -105,9 +107,10 @@ export function computeAnalytics(
 
     const day = extractUtcDay(norm.createdAt ?? norm.updatedAt);
     if (day) {
-      const bucket = dayMap.get(day) ?? { oncall: 0, general: 0 };
+      const bucket = dayMap.get(day) ?? { oncall: 0, general: 0, unknown: 0 };
       if (norm.mode === 'oncall') bucket.oncall++;
-      else bucket.general++;
+      else if (norm.mode === 'general') bucket.general++;
+      else bucket.unknown++;
       dayMap.set(day, bucket);
     }
 
@@ -173,9 +176,18 @@ export function computeAnalytics(
       return a.contributor.localeCompare(b.contributor);
     });
 
+  const byMode: TeamTraceAnalytics['byMode'] =
+    byModeCounts.unknown > 0
+      ? { oncall: byModeCounts.oncall, general: byModeCounts.general, unknown: byModeCounts.unknown }
+      : { oncall: byModeCounts.oncall, general: byModeCounts.general };
+
   const byDay = Array.from(dayMap.entries())
     .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([date, counts]) => ({ date, oncall: counts.oncall, general: counts.general }));
+    .map(([date, counts]) =>
+      counts.unknown > 0
+        ? { date, oncall: counts.oncall, general: counts.general, unknown: counts.unknown }
+        : { date, oncall: counts.oncall, general: counts.general },
+    );
 
   const topSkills = Array.from(skillMap.entries())
     .map(([skill, stats]) => ({

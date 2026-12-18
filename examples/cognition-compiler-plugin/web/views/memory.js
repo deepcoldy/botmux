@@ -1,6 +1,6 @@
 // View 2: Memory Wiki — Dual Wiki switcher, L1/L2 tree, safe Markdown reader, frontmatter, backlinks, Git diff & rollback, Lint, Inbox writer.
 
-import { api } from '../lib/api.js';
+import { api, isReadAuthRequiredError } from '../lib/api.js';
 import {
   badge,
   chip,
@@ -86,6 +86,7 @@ export function createMemoryView(ctx) {
 
       paint(container);
     } catch (err) {
+      if (isReadAuthRequiredError(err)) return;
       clear(container);
       container.appendChild(renderError('无法加载记忆 Wiki', err, () => render(container, params)));
     }

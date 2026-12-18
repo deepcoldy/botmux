@@ -1,6 +1,6 @@
 // View 5: RSI Eval Lab — A/B Benchmark runner, Gate PASS/FAIL Hero, 5-Dimension bars, Per-Case Checkpoint comparison, Eval Case Library, Run History.
 
-import { api } from '../lib/api.js';
+import { api, isReadAuthRequiredError } from '../lib/api.js';
 import { renderComparisonBar } from '../lib/charts.js';
 import {
   badge,
@@ -31,15 +31,28 @@ function difficultyBadge(diff) {
   return badge('easy', 'success');
 }
 
+function modeBadge(mode) {
+  if (mode === 'oncall') return badge('Oncall', 'accent');
+  if (mode === 'general') return badge('普通', 'info');
+  return badge('未知', 'neutral');
+}
+
+function gateMeta(gate) {
+  if (gate === 'pass') {
+    return { cls: 'gate-badge--pass', iconName: 'check', heroText: 'GATE PASS', callout: 'callout--success', shortText: 'PASS', tone: 'success' };
+  }
+  if (gate === 'insufficient_data') {
+    return { cls: 'gate-badge--warn', iconName: 'alert', heroText: 'INSUFFICIENT DATA · 样本不足', callout: 'callout--warning', shortText: '样本不足', tone: 'warning' };
+  }
+  return { cls: 'gate-badge--fail', iconName: 'x', heroText: 'GATE FAIL', callout: 'callout--danger', shortText: 'FAIL', tone: 'danger' };
+}
+
 export function createEvalView(ctx) {
   let wikis = [];
   let runs = [];
   let cases = [];
   let activeRun = null;
   let selectedWikiId = '';
-  let baselineLabel = 'baseline';
-  let candidateLabel = 'candidate';
-  let evalMode = 'deterministic';
   let runningEval = false;
 
   // Case filters
@@ -53,9 +66,18 @@ export function createEvalView(ctx) {
 
     try {
       const [wikisRes, runsRes, casesRes] = await Promise.all([
-        api.getWikis().catch(() => []),
-        api.getEvalRuns().catch(() => ({ runs: [] })),
-        api.getEvalCases().catch(() => ({ cases: [] })),
+        api.getWikis().catch((err) => {
+          if (isReadAuthRequiredError(err)) throw err;
+          return [];
+        }),
+        api.getEvalRuns().catch((err) => {
+          if (isReadAuthRequiredError(err)) throw err;
+          return { runs: [] };
+        }),
+        api.getEvalCases().catch((err) => {
+          if (isReadAuthRequiredError(err)) throw err;
+          return { cases: [] };
+        }),
       ]);
 
       wikis = Array.isArray(wikisRes) ? wikisRes : Array.isArray(wikisRes?.wikis) ? wikisRes.wikis : [];
@@ -70,13 +92,17 @@ export function createEvalView(ctx) {
         const targetId = activeRun?.runId && runs.some((r) => r.runId === activeRun.runId)
           ? activeRun.runId
           : runs[0].runId;
-        activeRun = await api.getEvalRun(targetId).catch(() => runs[0]);
+        activeRun = await api.getEvalRun(targetId).catch((err) => {
+          if (isReadAuthRequiredError(err)) throw err;
+          return runs[0];
+        });
       } else {
         activeRun = null;
       }
 
       paint(container);
     } catch (err) {
+      if (isReadAuthRequiredError(err)) return;
       clear(container);
       container.appendChild(renderError('无法加载 RSI 评测数据', err, () => render(container)));
     }
@@ -87,6 +113,7 @@ export function createEvalView(ctx) {
       activeRun = await api.getEvalRun(runId);
       paint(container);
     } catch (err) {
+      if (isReadAuthRequiredError(err)) return;
       toast(`加载评测详情失败：${err.message}`, 'danger');
     }
   }
@@ -95,18 +122,15 @@ export function createEvalView(ctx) {
     if (runningEval) return;
     runningEval = true;
     try {
-      const payload = {
-        baselineLabel: baselineLabel.trim() || 'baseline',
-        candidateLabel: candidateLabel.trim() || 'candidate',
-        mode: evalMode,
-      };
+      const payload = {};
       if (selectedWikiId) payload.wikiId = selectedWikiId;
 
       const result = await api.runEval(payload);
       activeRun = result;
+      const gm = gateMeta(result?.gate);
       toast(
-        `A/B 评测完成：Gate ${String(result?.gate || '').toUpperCase()}（${fmtNum(result?.caseCount)} 题）`,
-        result?.gate === 'pass' ? 'success' : 'warning',
+        `A/B 评测完成：Gate ${gm.shortText}（${fmtNum(result?.caseCount)} 题）`,
+        gm.tone === 'success' ? 'success' : 'warning',
         5000
       );
       await render(container);
@@ -123,11 +147,23 @@ export function createEvalView(ctx) {
     clear(container);
 
     // 1. Top Toolbar
+    const activeWiki = wikis.find((w) => w.id === selectedWikiId) || wikis[0] || null;
+    const revShort = activeWiki?.revision ? String(activeWiki.revision).slice(0, 7) : '';
+    const candidateDisplay = revShort ? `current-wiki (${revShort})` : 'current-wiki';
+    const candidateChip = chip(candidateDisplay, { mono: true });
+
     const wikiSelect = el(
       'select',
       {
         className: 'select select--sm',
-        on: { change: (e) => { selectedWikiId = e.target.value; } },
+        on: {
+          change: (e) => {
+            selectedWikiId = e.target.value;
+            const nextWiki = wikis.find((w) => w.id === selectedWikiId) || null;
+            const nextRev = nextWiki?.revision ? String(nextWiki.revision).slice(0, 7) : '';
+            candidateChip.textContent = nextRev ? `current-wiki (${nextRev})` : 'current-wiki';
+          },
+        },
       },
       wikis.length === 0
         ? el('option', { value: '', text: '默认 Wiki' })
@@ -138,34 +174,6 @@ export function createEvalView(ctx) {
               selected: selectedWikiId === w.id,
             })
           )
-    );
-
-    const baselineInput = el('input', {
-      type: 'text',
-      className: 'input input--sm',
-      placeholder: 'Baseline 标签',
-      value: baselineLabel,
-      on: { input: (e) => { baselineLabel = e.target.value; } },
-    });
-
-    const candidateInput = el('input', {
-      type: 'text',
-      className: 'input input--sm',
-      placeholder: 'Candidate 标签',
-      value: candidateLabel,
-      on: { input: (e) => { candidateLabel = e.target.value; } },
-    });
-
-    const modeSelect = el(
-      'select',
-      {
-        className: 'select select--sm',
-        on: { change: (e) => { evalMode = e.target.value; } },
-      },
-      [
-        ['deterministic', 'deterministic'],
-        ['replay', 'replay'],
-      ].map(([v, label]) => el('option', { value: v, text: label, selected: evalMode === v }))
     );
 
     const toolbar = el(
@@ -179,11 +187,12 @@ export function createEvalView(ctx) {
           { className: 'row' },
           el('span', { className: 'form-label', text: 'Wiki' }),
           wikiSelect,
-          el('span', { className: 'form-label', text: 'Baseline' }),
-          baselineInput,
-          el('span', { className: 'form-label', text: 'Candidate' }),
-          candidateInput,
-          modeSelect
+          el('span', { className: 'form-label', text: '对照快照' }),
+          chip('empty-wiki', { mono: true }),
+          el('span', { className: 'form-hint', text: 'vs' }),
+          candidateChip,
+          badge('Skill 同快照（未对比）', 'neutral'),
+          chip('deterministic', { mono: true })
         ),
         el(
           'button',
@@ -227,7 +236,8 @@ export function createEvalView(ctx) {
       );
     }
 
-    const isPass = run.gate === 'pass';
+    const gm = gateMeta(run.gate);
+    const skillsNotCompared = run.skillsCompared === false;
     const b = run.baseline || {};
     const c = run.candidate || {};
     const reasons = Array.isArray(run.gateReasons) ? run.gateReasons : [];
@@ -274,7 +284,9 @@ export function createEvalView(ctx) {
         title: 'L1 索引 / Skill 体积',
         baseText: `${fmtNum(b.wikiIndexLines)} 行 · ${fmtBytes(b.skillTotalBytes)}`,
         candText: `${fmtNum(c.wikiIndexLines)} 行 · ${fmtBytes(c.skillTotalBytes)}`,
-        deltaText: `${linesDelta >= 0 ? '+' : ''}${linesDelta} 行 / ${bytesDelta >= 0 ? '+' : ''}${fmtBytes(bytesDelta)}`,
+        deltaText: skillsNotCompared
+          ? `${linesDelta >= 0 ? '+' : ''}${linesDelta} 行 / 未对比（同快照）`
+          : `${linesDelta >= 0 ? '+' : ''}${linesDelta} 行 / ${bytesDelta >= 0 ? '+' : ''}${fmtBytes(bytesDelta)}`,
         tone: (c.wikiIndexLines || 0) <= 200 && bytesDelta <= 1500 ? 'success' : 'warning',
         baseVal: b.wikiIndexLines || 0,
         candVal: c.wikiIndexLines || 0,
@@ -307,12 +319,13 @@ export function createEvalView(ctx) {
             { className: 'row' },
             el(
               'span',
-              { className: `gate-badge ${isPass ? 'gate-badge--pass' : 'gate-badge--fail'}` },
-              icon(isPass ? 'check' : 'x', 16),
-              isPass ? 'GATE PASS' : 'GATE FAIL'
+              { className: `gate-badge ${gm.cls}` },
+              icon(gm.iconName, 16),
+              gm.heroText
             ),
-            el('strong', { text: `${run.baselineLabel || 'baseline'} vs ${run.candidateLabel || 'candidate'}` }),
-            run.wikiId ? chip(run.wikiId, { mono: true }) : null
+            el('strong', { text: `${run.baselineLabel || 'empty-wiki'} vs ${run.candidateLabel || 'current-wiki'}` }),
+            run.wikiId ? chip(run.wikiId, { mono: true }) : null,
+            skillsNotCompared ? badge('未对比（同快照）', 'warning') : null
           ),
           el(
             'div',
@@ -329,7 +342,7 @@ export function createEvalView(ctx) {
       reasons.length > 0
         ? el(
             'div',
-            { className: `callout ${isPass ? 'callout--success' : 'callout--danger'}` },
+            { className: `callout ${gm.callout}` },
             el(
               'div',
               { className: 'col' },
@@ -417,11 +430,7 @@ export function createEvalView(ctx) {
             el('span', { className: 'form-hint mono', text: cmp.caseId })
           )
         ),
-        el(
-          'td',
-          null,
-          badge(cmp.mode === 'oncall' ? 'Oncall' : '普通', cmp.mode === 'oncall' ? 'accent' : 'info')
-        ),
+        el('td', null, modeBadge(cmp.mode)),
         el('td', null, statusBadge(cmp.status)),
         el(
           'td',
@@ -439,7 +448,7 @@ export function createEvalView(ctx) {
         ),
         el(
           'td',
-          { className: 'num form-hint' },
+          { className: 'num form-hint col-nowrap' },
           `Wiki ${(cmp.matchedWikiPages || []).length} · Skill ${(cmp.matchedSkills || []).length}`
         )
       );
@@ -466,15 +475,15 @@ export function createEvalView(ctx) {
         { className: 'table-wrap' },
         el(
           'table',
-          { className: 'data-table' },
+          { className: 'data-table eval-comparison-table' },
           el(
             'thead',
             null,
             el(
               'tr',
               null,
-              ['评测题', '模式', '结果', 'Baseline → Candidate', 'Tokens', '命中资产'].map((h) =>
-                el('th', { text: h })
+              ['评测题', '模式', '结果', 'Baseline → Candidate', 'Tokens', '命中资产'].map((h, idx) =>
+                el('th', { text: h, className: idx === 5 ? 'col-nowrap' : undefined })
               )
             )
           ),
@@ -615,7 +624,7 @@ export function createEvalView(ctx) {
               el(
                 'div',
                 { className: 'row' },
-                badge(c.mode === 'oncall' ? 'Oncall' : '普通', c.mode === 'oncall' ? 'accent' : 'info'),
+                modeBadge(c.mode),
                 difficultyBadge(c.difficulty || 'medium'),
                 el('strong', { text: c.title || c.caseId })
               ),
@@ -675,6 +684,7 @@ export function createEvalView(ctx) {
               ['', '全部模式'],
               ['oncall', 'Oncall'],
               ['general', '普通'],
+              ['unknown', '未知'],
             ].map(([v, label]) => el('option', { value: v, text: label, selected: caseModeFilter === v }))
           ),
           el(
@@ -757,7 +767,7 @@ export function createEvalView(ctx) {
                       el(
                         'td',
                         null,
-                        badge(r.gate === 'pass' ? 'PASS' : 'FAIL', r.gate === 'pass' ? 'success' : 'danger')
+                        badge(gateMeta(r.gate).shortText, gateMeta(r.gate).tone)
                       ),
                       el(
                         'td',

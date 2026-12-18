@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -13,8 +12,10 @@ import { scanBusinessReposReadOnly } from './business-repos.js';
 import { CompileBusyError, runSingleWriterCompile } from './compiler.js';
 import {
   createCompilerDriver,
+  validateUnifiedDiffTarget,
   type CompilerDriver,
   type CompilerDriverInput,
+  type MockCompilerHandlerOutput,
 } from './compiler-drivers.js';
 import { resolveTokenForRequest, resolveTokens } from './config.js';
 import { buildDigestPreview, selectDigestLoops } from './digest.js';
@@ -33,6 +34,7 @@ import {
   scrubText,
   scrubValue,
   SecurityError,
+  sha256Hex,
   timingSafeTokenEqual,
   tryLstat,
   validateSafeFilenameId,
@@ -42,6 +44,7 @@ import { PluginStorage } from './storage.js';
 import {
   exportTraceBundle,
   filterTraces,
+  isProtectedTraceRecord,
   loadAllTraces,
   scanIncrementalTraces,
   toTraceListItem,
@@ -54,8 +57,8 @@ import {
   PLUGIN_ID,
   PLUGIN_VERSION,
   TRUST_LEVELS,
-  type CompilerDriverOutput,
   type EvalSnapshotInput,
+  type FeedbackIdempotencyRecord,
   type MicroFeedbackVerdict,
   type OpenLoopRecord,
   type PluginCognitionHealthSnapshot,
@@ -67,6 +70,7 @@ import {
 import {
   buildWikiSummary,
   getWikiDiff,
+  getWikiHeadShortSha,
   getWikiHistory,
   readWikiPage,
   readWikiTree,
@@ -78,9 +82,14 @@ import {
 } from './wiki-ops.js';
 
 const BODY_CAP_OBSERVATIONS = 64 * 1024;
-const BODY_CAP_CARD_ACTIONS = 64 * 1024;
+const BODY_CAP_CARD_ACTIONS = 256 * 1024;
 const BODY_CAP_API_DEFAULT = 256 * 1024;
 const BODY_CAP_TRACE_IMPORT = 16 * 1024 * 1024;
+const BODY_TIMEOUT_DEFAULT_MS = 15_000;
+const BODY_TIMEOUT_IMPORT_MS = 60_000;
+const MAX_BODY_CHUNKS_DEFAULT = 4_096;
+const MAX_BODY_CHUNKS_IMPORT = 16_384;
+const MAX_CONCURRENT_TRACE_IMPORTS = 2;
 const MAX_STATIC_ASSET_BYTES = 16 * 1024 * 1024;
 
 const ACCEPTED_SOURCES_SET = new Set<string>(ACCEPTED_OBSERVATION_SOURCES);
@@ -119,6 +128,7 @@ function setSecurityHeaders(res: ServerResponse, noStore: boolean): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Content-Security-Policy', CSP_HEADER);
   if (noStore) {
     res.setHeader('Cache-Control', 'no-store');
@@ -132,7 +142,18 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown, close 
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Length', String(payload.byteLength));
-  if (close) res.setHeader('Connection', 'close');
+  if (close) {
+    res.setHeader('Connection', 'close');
+    const killTimer = setTimeout(() => {
+      try { res.socket?.destroy(); } catch { /* ignore */ }
+    }, 100);
+    killTimer.unref();
+    res.end(payload, () => {
+      clearTimeout(killTimer);
+      try { res.socket?.destroy(); } catch { /* ignore */ }
+    });
+    return;
+  }
   res.end(payload);
 }
 
@@ -144,7 +165,13 @@ function sendApiError(res: ServerResponse, statusCode: number, code: string, err
   sendJson(res, statusCode, { ok: false, error, code }, close);
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  opts: { timeoutMs?: number; maxChunks?: number } = {},
+): Promise<unknown> {
+  const timeoutMs = opts.timeoutMs ?? BODY_TIMEOUT_DEFAULT_MS;
+  const maxChunks = opts.maxChunks ?? MAX_BODY_CHUNKS_DEFAULT;
   const clHeader = req.headers['content-length'];
   if (clHeader !== undefined) {
     const rawCl = Array.isArray(clHeader) ? clHeader[0] : clHeader;
@@ -160,44 +187,81 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
   return new Promise<unknown>((resolvePromise, rejectPromise) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let chunkCount = 0;
     let settled = false;
-    let overflowed = false;
 
-    req.on('data', (chunk: Buffer | string) => {
-      if (overflowed || settled) return;
+    const cleanup = () => {
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+    };
+
+    const fail = (err: SecurityError) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      req.pause();
+      rejectPromise(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new SecurityError('request_timeout', `Request body read timed out (${timeoutMs}ms)`, 408));
+    }, timeoutMs);
+    timer.unref();
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      chunkCount += 1;
+      if (chunkCount > maxChunks) {
+        fail(new SecurityError('too_many_chunks', `Request body exceeded ${maxChunks} chunks`, 413));
+        return;
+      }
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       total += buf.byteLength;
       if (total > maxBytes) {
-        overflowed = true;
-        chunks.length = 0;
-        req.pause();
-        settled = true;
-        rejectPromise(new SecurityError('payload_too_large', `Request body exceeds ${maxBytes} bytes`, 413));
+        fail(new SecurityError('payload_too_large', `Request body exceeds ${maxBytes} bytes`, 413));
         return;
       }
       chunks.push(buf);
-    });
+      if (chunks.length >= 64) {
+        const merged = Buffer.concat(chunks, total);
+        chunks.length = 0;
+        chunks.push(merged);
+      }
+    };
 
-    req.on('end', () => {
+    const onEnd = () => {
       if (settled) return;
       settled = true;
+      cleanup();
       if (total === 0) {
         resolvePromise({});
         return;
       }
-      const raw = Buffer.concat(chunks, total).toString('utf8');
+      const raw = (chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total)).toString('utf8');
+      chunks.length = 0;
       try {
         resolvePromise(safeJsonParse(raw));
       } catch (err) {
         rejectPromise(err);
       }
-    });
+    };
 
-    req.on('error', () => {
-      if (settled) return;
-      settled = true;
-      rejectPromise(new SecurityError('request_read_error', 'Failed to read request body', 400));
-    });
+    const onError = () => {
+      fail(new SecurityError('request_read_error', 'Failed to read request body', 400));
+    };
+
+    const onAborted = () => {
+      fail(new SecurityError('request_aborted', 'Request was aborted by client', 400));
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
   });
 }
 
@@ -236,7 +300,7 @@ export interface CreateServerOptions {
   tokens?: ResolvedTokens;
   lintRunner?: WikiLintRunner;
   compilerDriver?: CompilerDriver;
-  mockCompilerHandler?: (input: CompilerDriverInput) => CompilerDriverOutput | Promise<CompilerDriverOutput>;
+  mockCompilerHandler?: (input: CompilerDriverInput) => MockCompilerHandlerOutput | Promise<MockCompilerHandlerOutput>;
   evalBridge?: EvalBridgeHandle;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
@@ -261,6 +325,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
   const cachedTokens = opts.tokens ?? resolveTokens(config, env);
   const evalBridge = opts.evalBridge ?? await loadEvalBridge({
     evalDir: config.evalDir,
+    stateDir: config.stateDir,
     evalModulePath: config.evalModulePath,
     thresholds: config.evalThresholds,
   });
@@ -268,6 +333,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
 
   let boundPort = config.port;
   let scheduleTimer: NodeJS.Timeout | undefined;
+  let activeTraceImports = 0;
 
   const findWiki = (wikiId: string): WikiConfig => {
     const safeId = validateSafeFilenameId(wikiId, 'wiki_id');
@@ -395,6 +461,50 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
     };
   };
 
+  const resolveCorrectionTargetWiki = (
+    loop: OpenLoopRecord | undefined,
+    explicitTargetWikiId: string | undefined,
+  ): WikiConfig => {
+    const cleanExplicit = explicitTargetWikiId?.trim() ? validateSafeFilenameId(explicitTargetWikiId.trim(), 'wiki_id') : undefined;
+    if (loop?.wikiId) {
+      if (cleanExplicit && cleanExplicit !== loop.wikiId) {
+        throw new SecurityError(
+          'wiki_mismatch',
+          `Corrected feedback for loop "${loop.loopId}" must write back to its origin wiki "${loop.wikiId}"`,
+          400,
+        );
+      }
+      const bound = config.wikis.find((w) => w.id === loop.wikiId);
+      if (bound) return bound;
+      if (!cleanExplicit) {
+        throw new SecurityError(
+          'missing_loop_wiki',
+          `Origin wiki "${loop.wikiId}" is not configured; provide targetWikiId explicitly`,
+          400,
+        );
+      }
+    }
+    if (!cleanExplicit) {
+      throw new SecurityError(
+        'missing_loop_wiki',
+        'Loop has no bound wikiId; refusing automatic correction write-back without explicit targetWikiId',
+        400,
+      );
+    }
+    const candidate = findWiki(cleanExplicit);
+    if (loop?.privacyDomain) {
+      const candidateDomain = candidate.template === 'personal' ? 'personal' : 'team';
+      if (loop.privacyDomain !== candidateDomain) {
+        throw new SecurityError(
+          'privacy_domain_mismatch',
+          `targetWikiId "${candidate.id}" (${candidateDomain}) does not match loop privacyDomain (${loop.privacyDomain})`,
+          400,
+        );
+      }
+    }
+    return candidate;
+  };
+
   const applyFeedback = (input: {
     targetId: string;
     verdict: MicroFeedbackVerdict;
@@ -402,19 +512,131 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
     idempotencyKey?: string;
     snoozeMinutes?: number;
     correctionText?: string;
-  }) => {
+    targetWikiId?: string;
+  }) => storage.withStateLock(() => {
     const now = nowFn();
+    const nowIso = now.toISOString();
     const state = storage.loadState();
-
-    if (input.idempotencyKey) {
-      if (state.processedFeedbackKeys.includes(input.idempotencyKey)) {
-        return { duplicate: true, verdict: input.verdict, trustLevel: state.trustLevel, downgraded: false, loop: undefined };
-      }
-      state.processedFeedbackKeys.push(input.idempotencyKey);
-    }
-
+    if (!state.feedbackTransactions) state.feedbackTransactions = {};
     const loops = storage.loadOpenLoops();
     const loop = loops.find((l) => l.loopId === input.targetId);
+    const trimmedCorrection = input.correctionText?.trim() || undefined;
+    const needsInbox = input.verdict === 'corrected' && Boolean(trimmedCorrection);
+
+    const txKey = input.idempotencyKey?.trim() || undefined;
+    if (txKey) {
+      const existingTx = state.feedbackTransactions[txKey];
+      if (existingTx?.status === 'applied' || (!existingTx && state.processedFeedbackKeys.includes(txKey))) {
+        return {
+          duplicate: true,
+          verdict: existingTx?.verdict ?? input.verdict,
+          trustLevel: existingTx?.resultTrustLevel ?? state.trustLevel,
+          downgraded: false,
+          loop: undefined,
+        };
+      }
+
+      let tx: FeedbackIdempotencyRecord;
+      if (existingTx && existingTx.status === 'pending') {
+        tx = existingTx;
+      } else {
+        const targetWiki = needsInbox ? resolveCorrectionTargetWiki(loop, input.targetWikiId) : undefined;
+        tx = {
+          status: 'pending',
+          targetId: input.targetId,
+          verdict: input.verdict,
+          source: input.source,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          stateApplied: false,
+          logAppended: false,
+          inboxWritten: false,
+          ...(targetWiki ? { inboxWikiId: targetWiki.id, inboxFilename: `fb-${sha256Hex(txKey).slice(0, 16)}.md` } : {}),
+          ...(input.snoozeMinutes !== undefined ? { snoozeMinutes: input.snoozeMinutes } : {}),
+          ...(trimmedCorrection ? { correctionText: trimmedCorrection } : {}),
+        };
+        state.feedbackTransactions[txKey] = tx;
+        storage.saveState(state);
+      }
+
+      if (!tx.stateApplied) {
+        const result = applyMicroFeedbackToState({
+          state,
+          policy: config.budget,
+          loop,
+          verdict: tx.verdict,
+          snoozeMinutes: tx.snoozeMinutes,
+          now,
+        });
+        if (loop) {
+          storage.saveOpenLoops(loops);
+        }
+        tx.stateApplied = true;
+        tx.resultTrustLevel = result.newTrustLevel;
+        tx.resultDowngraded = result.downgraded;
+        tx.resultConsecutiveNoisy = state.consecutiveNoisy;
+        tx.updatedAt = nowIso;
+        storage.saveState(state);
+      }
+
+      if (!tx.logAppended) {
+        storage.appendFeedbackLog({
+          ts: nowIso,
+          targetId: tx.targetId,
+          verdict: tx.verdict,
+          source: tx.source,
+          idempotencyKey: txKey,
+          ...(tx.snoozeMinutes !== undefined ? { snoozeMinutes: tx.snoozeMinutes } : {}),
+          hasCorrection: Boolean(tx.correctionText),
+          trustLevelAfter: tx.resultTrustLevel ?? state.trustLevel,
+          consecutiveNoisyAfter: tx.resultConsecutiveNoisy ?? state.consecutiveNoisy,
+        });
+        tx.logAppended = true;
+        tx.updatedAt = nowIso;
+        storage.saveState(state);
+      }
+
+      if (tx.inboxWikiId && tx.correctionText && !tx.inboxWritten) {
+        const targetWiki = findWiki(tx.inboxWikiId);
+        // Propagate inbox write errors so the transaction stays `pending` and can be safely compensated on retry.
+        writeWikiInboxNoteSafe(
+          targetWiki,
+          {
+            source: tx.source === 'card_action' ? 'micro-feedback' : 'console-feedback',
+            entity: loop?.entities[0] || tx.targetId,
+            title: `Correction for ${loop?.title || tx.targetId}`,
+            body: tx.correctionText,
+            kind: 'corrected',
+            confidence: 'high',
+            ref: tx.targetId,
+            deterministicFilename: tx.inboxFilename ?? `fb-${sha256Hex(txKey).slice(0, 16)}.md`,
+          },
+          storage.redactionSalt,
+        );
+        tx.inboxWritten = true;
+        tx.updatedAt = nowIso;
+        storage.saveState(state);
+      }
+
+      tx.status = 'applied';
+      tx.appliedAt = nowIso;
+      tx.updatedAt = nowIso;
+      if (!state.processedFeedbackKeys.includes(txKey)) {
+        state.processedFeedbackKeys.push(txKey);
+      }
+      storage.saveState(state);
+
+      return {
+        duplicate: false,
+        verdict: tx.verdict,
+        trustLevel: tx.resultTrustLevel ?? state.trustLevel,
+        downgraded: tx.resultDowngraded ?? false,
+        consecutiveNoisy: tx.resultConsecutiveNoisy ?? state.consecutiveNoisy,
+        loop,
+      };
+    }
+
+    const targetWiki = needsInbox ? resolveCorrectionTargetWiki(loop, input.targetWikiId) : undefined;
     const result = applyMicroFeedbackToState({
       state,
       policy: config.budget,
@@ -430,35 +652,30 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
     storage.saveState(state);
 
     storage.appendFeedbackLog({
-      ts: now.toISOString(),
+      ts: nowIso,
       targetId: input.targetId,
       verdict: input.verdict,
       source: input.source,
-      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       ...(input.snoozeMinutes !== undefined ? { snoozeMinutes: input.snoozeMinutes } : {}),
-      hasCorrection: Boolean(input.correctionText && input.correctionText.trim()),
+      hasCorrection: Boolean(trimmedCorrection),
       trustLevelAfter: state.trustLevel,
       consecutiveNoisyAfter: state.consecutiveNoisy,
     });
 
-    if (input.verdict === 'corrected' && input.correctionText?.trim() && config.wikis.length > 0) {
-      try {
-        writeWikiInboxNoteSafe(
-          config.wikis[0]!,
-          {
-            source: input.source === 'card_action' ? 'micro-feedback' : 'console-feedback',
-            entity: loop?.entities[0] || input.targetId,
-            title: `Correction for ${loop?.title || input.targetId}`,
-            body: input.correctionText.trim(),
-            kind: 'corrected',
-            confidence: 'high',
-            ref: input.targetId,
-          },
-          storage.redactionSalt,
-        );
-      } catch {
-        // Never fail feedback acknowledgment because an optional wiki root is missing.
-      }
+    if (targetWiki && trimmedCorrection) {
+      writeWikiInboxNoteSafe(
+        targetWiki,
+        {
+          source: input.source === 'card_action' ? 'micro-feedback' : 'console-feedback',
+          entity: loop?.entities[0] || input.targetId,
+          title: `Correction for ${loop?.title || input.targetId}`,
+          body: trimmedCorrection,
+          kind: 'corrected',
+          confidence: 'high',
+          ref: input.targetId,
+        },
+        storage.redactionSalt,
+      );
     }
 
     return {
@@ -469,7 +686,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
       consecutiveNoisy: state.consecutiveNoisy,
       loop,
     };
-  };
+  });
 
   const requireBearer = (req: IncomingMessage, kind: 'observationsToken' | 'cardActionToken' | 'telemetryToken'): void => {
     const expected = resolveTokenForRequest(kind, config, cachedTokens, env);
@@ -482,7 +699,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
     }
   };
 
-  const requireConsoleWriteAuth = (req: IncomingMessage): void => {
+  const requireConsoleOriginGuard = (req: IncomingMessage): void => {
     const secFetchSite = req.headers['sec-fetch-site'];
     if (typeof secFetchSite === 'string' && secFetchSite.toLowerCase() === 'cross-site') {
       throw new SecurityError('forbidden_origin', 'Cross-site requests are forbidden', 403);
@@ -490,9 +707,12 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
     if (!isAllowedLoopbackOrigin(req.headers.origin, boundPort)) {
       throw new SecurityError('forbidden_origin', 'Origin must match loopback server origin', 403);
     }
+  };
+
+  const requireConsoleToken = (req: IncomingMessage): void => {
     const expected = resolveTokenForRequest('consoleToken', config, cachedTokens, env);
     if (!expected) {
-      throw new SecurityError('auth_not_configured', 'Console write token is not configured', 401);
+      throw new SecurityError('auth_not_configured', 'Console token is not configured', 401);
     }
     const rawHeader = req.headers['x-console-token'];
     const provided = typeof rawHeader === 'string' ? rawHeader.trim() : undefined;
@@ -578,7 +798,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
     }
 
     if (pathname === '/favicon.ico' && (method === 'GET' || method === 'HEAD')) {
-      setSecurityHeaders(res, false);
+      setSecurityHeaders(res, true);
       res.statusCode = 204;
       res.end();
       return;
@@ -617,39 +837,64 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
         });
       }
 
-      const { newIds, duplicateCount } = storage.markObservationEvents(validEvents.map((e) => e.eventId));
-      const newIdSet = new Set(newIds);
+      // Deduplicate by eventId within the batch BEFORE counting and creating failed OpenLoops (P1-04).
+      const uniqueById = new Map<string, (typeof validEvents)[number]>();
+      let inBatchDupes = 0;
+      for (const ev of validEvents) {
+        if (uniqueById.has(ev.eventId)) {
+          inBatchDupes += 1;
+          continue;
+        }
+        uniqueById.set(ev.eventId, ev);
+      }
+      const uniqueEvents = [...uniqueById.values()];
       const nowIso = nowFn().toISOString();
 
-      storage.updateState((st) => {
-        st.observations.eventsIngested += newIds.length;
-        st.observations.eventsDeduplicated += duplicateCount;
-        st.observations.droppedReported += dropped;
-        st.observations.lastDeliveryAt = nowIso;
-      });
+      const { ingested, deduplicated } = storage.withStateLock(() => {
+        const { newIds, duplicateCount: persistedDupes } = storage.getUnseenObservationIds(
+          uniqueEvents.map((e) => e.eventId),
+        );
+        const newIdSet = new Set(newIds);
+        const totalDupes = inBatchDupes + persistedDupes;
 
-      // Surface failed observations as watch loops on the hot blackboard.
-      const failedNew = validEvents.filter((e) => newIdSet.has(e.eventId) && e.state === 'failed');
-      if (failedNew.length > 0) {
-        const loops = storage.loadOpenLoops();
-        for (const ev of failedNew.slice(0, 5)) {
-          loops.unshift({
-            schemaVersion: 1,
-            loopId: `loop-obs-${randomUUID().slice(0, 8)}`,
-            kind: 'watch',
-            title: sanitizeSingleLine(ev.textPreview || `Failed ${ev.source} (${ev.kind})`, 160),
-            entities: [],
-            status: 'watching',
-            openedAt: nowIso,
-            updatedAt: nowIso,
-            lastEvidenceAt: ev.ts,
-            evidenceRefs: [`obs:${ev.source}:${ev.eventId.slice(0, 48)}`],
+        // Create deterministic failed OpenLoops BEFORE marking dedup so replay after crash recovers cleanly without duplicates.
+        const failedNew = uniqueEvents.filter((e) => newIdSet.has(e.eventId) && e.state === 'failed');
+        if (failedNew.length > 0) {
+          storage.updateOpenLoops((loops) => {
+            const existingIds = new Set(loops.map((l) => l.loopId));
+            for (const ev of failedNew.slice(0, 5)) {
+              const loopId = `loop-obs-${sha256Hex(ev.eventId).slice(0, 12)}`;
+              if (existingIds.has(loopId)) continue;
+              existingIds.add(loopId);
+              loops.unshift({
+                schemaVersion: 1,
+                loopId,
+                privacyDomain: 'restricted',
+                kind: 'watch',
+                title: sanitizeSingleLine(ev.textPreview || `Failed ${ev.source} (${ev.kind})`, 160),
+                entities: [],
+                status: 'watching',
+                openedAt: nowIso,
+                updatedAt: nowIso,
+                lastEvidenceAt: ev.ts,
+                evidenceRefs: [`obs:${ev.source}:${ev.eventId.slice(0, 48)}`],
+              });
+            }
           });
         }
-        storage.saveOpenLoops(loops);
-      }
 
-      sendJson(res, 200, { ok: true, ingested: newIds.length, deduplicated: duplicateCount });
+        storage.markObservationEvents(newIds);
+        storage.updateState((st) => {
+          st.observations.eventsIngested += newIds.length;
+          st.observations.eventsDeduplicated += totalDupes;
+          st.observations.droppedReported += dropped;
+          st.observations.lastDeliveryAt = nowIso;
+        });
+
+        return { ingested: newIds.length, deduplicated: totalDupes };
+      });
+
+      sendJson(res, 200, { ok: true, ingested, deduplicated });
       return;
     }
 
@@ -717,8 +962,9 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
         sendApiError(res, 405, 'method_not_allowed', 'Method not allowed');
         return;
       }
-      if (method === 'POST') {
-        requireConsoleWriteAuth(req);
+      requireConsoleOriginGuard(req);
+      if (method === 'POST' || config.auth?.requireForReads === true) {
+        requireConsoleToken(req);
       }
 
       // 28. POST /api/auth/verify
@@ -764,9 +1010,11 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
         });
         let oncall = 0;
         let general = 0;
+        let unknown = 0;
         for (const t of traces) {
           if (t.mode === 'general') general += 1;
-          else oncall += 1;
+          else if (t.mode === 'oncall') oncall += 1;
+          else unknown += 1;
         }
         const evalRuns = evalBridge.engine.listRuns();
         const recentRuns = storage.loadCompilerRuns().slice(0, 20);
@@ -775,6 +1023,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
         sendApiOk(res, {
           status,
           authRequiredForWrites: true,
+          authRequiredForReads: config.auth?.requireForReads === true,
           trustLevel: state.trustLevel,
           attentionBudget: getBudgetOverview(state, config.budget, now),
           wikis,
@@ -784,6 +1033,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
             total: traces.length,
             oncall,
             general,
+            unknown,
             ...(state.traces.lastIngestedAt ? { lastIngestedAt: state.traces.lastIngestedAt } : {}),
           },
           observations: { ...state.observations },
@@ -873,7 +1123,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
             sendApiError(res, 400, 'invalid_body', 'Expected JSON object');
             return;
           }
-          const result = revertWikiCommit(wiki, body.sha, (w) => runLintAndPersist(w));
+          const result = revertWikiCommit(wiki, body.sha, (w) => runLintAndPersist(w), { locksDir: storage.locksDir() });
           sendApiOk(res, result);
           return;
         }
@@ -925,6 +1175,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
         const scanTraces = rec.scanTraces !== false;
         let newTraces: ReturnType<typeof loadAllTraces> = [];
         let nextTraceCursor;
+        let traceKeysById: Record<string, string> | undefined;
         if (scanTraces) {
           const scanned = scanIncrementalTraces({
             traceDirs: config.traceDirs,
@@ -935,18 +1186,25 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           });
           newTraces = scanned.newTraces;
           nextTraceCursor = scanned.nextCursor;
+          traceKeysById = scanned.traceKeysById;
         }
-        const allTraces = loadAllTraces({
-          traceDirs: config.traceDirs,
-          traceHubDir: config.traceHubDir,
-          salt: storage.redactionSalt,
-          redact: true,
-        });
-        const { snapshots: businessRepoSummaries, skillContents: businessSkillContents } = scanBusinessReposReadOnly(
-          config.businessRepos,
-          allTraces,
-          nowFn(),
+        const allowedRepoSet = new Set(
+          targetWiki.template === 'team' ? (targetWiki.allowedBusinessRepos ?? []) : [],
         );
+        const scopedRepos = config.businessRepos.filter((r) => allowedRepoSet.has(r.name));
+        let businessRepoSummaries: ReturnType<typeof scanBusinessReposReadOnly>['snapshots'] = [];
+        let businessSkillContents: ReturnType<typeof scanBusinessReposReadOnly>['skillContents'] = [];
+        if (scopedRepos.length > 0) {
+          const oncallTraces = loadAllTraces({
+            traceDirs: config.traceDirs,
+            traceHubDir: config.traceHubDir,
+            salt: storage.redactionSalt,
+            redact: true,
+          }).filter((t) => t.mode === 'oncall' && t.scope !== 'p2p');
+          const scannedRepos = scanBusinessReposReadOnly(scopedRepos, oncallTraces, nowFn());
+          businessRepoSummaries = scannedRepos.snapshots;
+          businessSkillContents = scannedRepos.skillContents;
+        }
         const summary = await runSingleWriterCompile({
           wiki: targetWiki,
           storage,
@@ -955,6 +1213,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           botmuxArgs: config.botmuxArgs,
           lintRunner: opts.lintRunner,
           newTraces,
+          traceKeysById,
           nextTraceCursor,
           businessRepoSummaries,
           businessSkillContents,
@@ -1026,21 +1285,34 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
         return;
       }
 
-      // 15. POST /api/traces/import (16 MiB cap)
+      // 15. POST /api/traces/import (16 MiB cap, 60s timeout, bounded concurrency)
       if (pathname === '/api/traces/import' && method === 'POST') {
-        const body = await readJsonBody(req, BODY_CAP_TRACE_IMPORT);
-        const result = verifyAndImportTraceBundle({
-          bundle: body,
-          hubDir: config.traceHubDir,
-          salt: storage.redactionSalt,
-        });
-        if (result.imported > 0) {
-          storage.updateState((st) => {
-            st.traces.lastIngestedAt = nowFn().toISOString();
-          });
+        if (activeTraceImports >= MAX_CONCURRENT_TRACE_IMPORTS) {
+          sendApiError(res, 429, 'too_many_requests', 'Too many concurrent trace imports; retry shortly', true);
+          return;
         }
-        sendApiOk(res, result);
-        return;
+        activeTraceImports += 1;
+        try {
+          const body = await readJsonBody(req, BODY_CAP_TRACE_IMPORT, {
+            timeoutMs: BODY_TIMEOUT_IMPORT_MS,
+            maxChunks: MAX_BODY_CHUNKS_IMPORT,
+          });
+          const result = verifyAndImportTraceBundle({
+            bundle: body,
+            hubDir: config.traceHubDir,
+            salt: storage.redactionSalt,
+            requireRedacted: config.requireRedactedImport === true,
+          });
+          if (result.imported > 0) {
+            storage.updateState((st) => {
+              st.traces.lastIngestedAt = nowFn().toISOString();
+            });
+          }
+          sendApiOk(res, result);
+          return;
+        } finally {
+          activeTraceImports -= 1;
+        }
       }
 
       // 16. POST /api/traces/:traceId/distill-eval
@@ -1052,10 +1324,15 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           traceHubDir: config.traceHubDir,
           salt: storage.redactionSalt,
           redact: true,
+          includeProtected: true,
         });
         const trace = all.find((t) => t.traceId === traceId);
         if (!trace) {
           sendApiError(res, 404, 'trace_not_found', `Trace "${traceId}" not found`);
+          return;
+        }
+        if (isProtectedTraceRecord(trace)) {
+          sendApiError(res, 403, 'protected_trace_forbidden', 'Protected or restricted traces cannot be distilled into eval cases');
           return;
         }
         const evalCase = evalBridge.engine.distillCase(trace);
@@ -1118,12 +1395,20 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
         const correctionText = typeof body.correctionText === 'string'
           ? sanitizeSingleLine(scrubText(body.correctionText, { salt: storage.redactionSalt, stripHostPaths: true }), 1000)
           : undefined;
+        const targetWikiId = typeof body.targetWikiId === 'string' && body.targetWikiId.trim()
+          ? validateSafeFilenameId(body.targetWikiId.trim(), 'wiki_id')
+          : undefined;
+        const idempotencyKey = typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
+          ? sanitizeSingleLine(body.idempotencyKey, 128)
+          : undefined;
         const outcome = applyFeedback({
           targetId: loopId,
           verdict: body.verdict as MicroFeedbackVerdict,
           source: 'console',
+          ...(idempotencyKey ? { idempotencyKey } : {}),
           snoozeMinutes,
           correctionText,
+          ...(targetWikiId ? { targetWikiId } : {}),
         });
         sendApiOk(res, outcome);
         return;
@@ -1167,23 +1452,28 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           sendApiError(res, 400, 'invalid_decision', 'decision must be approved or rejected');
           return;
         }
-        const proposals = storage.loadProposals();
-        const proposal = proposals.find((p) => p.proposalId === proposalId);
-        if (!proposal) {
-          sendApiError(res, 404, 'proposal_not_found', `Proposal "${proposalId}" not found`);
-          return;
-        }
-        proposal.status = body.decision;
-        proposal.reviewedAt = nowFn().toISOString();
-        if (typeof body.note === 'string' && body.note.trim()) {
-          proposal.reviewNote = sanitizeSingleLine(scrubText(body.note, { salt: storage.redactionSalt, stripHostPaths: true }), 500);
-        }
-        // Approving exports the patch inside stateDir/patches/ and NEVER mutates external business repos.
-        if (body.decision === 'approved') {
-          proposal.patchPath = storage.writeProposalPatch(proposal.proposalId, proposal.diff);
-        }
-        storage.saveProposals(proposals);
-        sendApiOk(res, proposal);
+        // Approving exports the scrubbed, target-verified patch inside stateDir/patches/ and NEVER mutates external business repos.
+        const updatedProposal = storage.updateProposals((proposals) => {
+          const proposal = proposals.find((p) => p.proposalId === proposalId);
+          if (!proposal) {
+            throw new SecurityError('proposal_not_found', `Proposal "${proposalId}" not found`, 404);
+          }
+          if (body.decision === 'approved') {
+            const scrubbedDiff = scrubText(proposal.diff, { salt: storage.redactionSalt, redactImIds: true, stripHostPaths: true });
+            if (!validateUnifiedDiffTarget(scrubbedDiff, proposal.targetPath)) {
+              throw new SecurityError('invalid_proposal_diff', 'Proposal diff header does not strictly match targetPath', 400);
+            }
+            proposal.diff = scrubbedDiff;
+            proposal.patchPath = storage.writeProposalPatch(proposal.proposalId, scrubbedDiff);
+          }
+          proposal.status = body.decision as 'approved' | 'rejected';
+          proposal.reviewedAt = nowFn().toISOString();
+          if (typeof body.note === 'string' && body.note.trim()) {
+            proposal.reviewNote = sanitizeSingleLine(scrubText(body.note, { salt: storage.redactionSalt, stripHostPaths: true }), 500);
+          }
+          return proposal;
+        });
+        sendApiOk(res, updatedProposal);
         return;
       }
 
@@ -1250,15 +1540,12 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
       if (pathname === '/api/eval/run' && method === 'POST') {
         const body = await readJsonBody(req, BODY_CAP_API_DEFAULT);
         const rec = isPlainRecord(body) ? body : {};
-        const baselineLabel = typeof rec.baselineLabel === 'string' && rec.baselineLabel.trim()
-          ? sanitizeSingleLine(rec.baselineLabel, 64)
-          : 'empty-baseline';
-        const candidateLabel = typeof rec.candidateLabel === 'string' && rec.candidateLabel.trim()
-          ? sanitizeSingleLine(rec.candidateLabel, 64)
-          : 'current-wiki';
         const wiki = typeof rec.wikiId === 'string' && rec.wikiId.trim()
           ? findWiki(rec.wikiId.trim())
           : config.wikis[0];
+        const headSha = wiki ? getWikiHeadShortSha(wiki) : undefined;
+        const baselineLabel = 'empty-wiki';
+        const candidateLabel = headSha ? `current-wiki (${headSha})` : 'current-wiki';
         let cases = evalBridge.engine.listCases();
         if (Array.isArray(rec.caseIds)) {
           const wanted = new Set(rec.caseIds.filter((id): id is string => typeof id === 'string'));
@@ -1280,6 +1567,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           baselineSnapshot,
           candidateSnapshot,
           noisyRate,
+          skillsCompared: false,
         });
         sendApiOk(res, result);
         return;
@@ -1364,7 +1652,8 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
         return;
       }
       if (err instanceof SecurityError) {
-        sendApiError(res, err.statusCode, err.code, err.message, err.statusCode === 413);
+        const shouldClose = err.statusCode === 413 || err.statusCode === 408 || err.statusCode === 429;
+        sendApiError(res, err.statusCode, err.code, err.message, shouldClose);
         return;
       }
       sendApiError(res, 500, 'internal_error', 'Internal server error');
@@ -1374,13 +1663,13 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
   const runScheduledCompile = async () => {
     if (config.wikis.length === 0) return;
     try {
-      const allTraces = loadAllTraces({
+      const allOncallTraces = loadAllTraces({
         traceDirs: config.traceDirs,
         traceHubDir: config.traceHubDir,
         salt: storage.redactionSalt,
         redact: true,
-      });
-      const { snapshots, skillContents } = scanBusinessReposReadOnly(config.businessRepos, allTraces, nowFn());
+      }).filter((t) => t.mode === 'oncall' && t.scope !== 'p2p');
+      const { snapshots, skillContents } = scanBusinessReposReadOnly(config.businessRepos, allOncallTraces, nowFn());
       for (const wiki of config.wikis) {
         try {
           const scanned = scanIncrementalTraces({
@@ -1390,6 +1679,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
             salt: storage.redactionSalt,
             allowedModes: wiki.traceModes,
           });
+          const allowedRepoSet = new Set(wiki.template === 'team' ? (wiki.allowedBusinessRepos ?? []) : []);
           await runSingleWriterCompile({
             wiki,
             storage,
@@ -1398,9 +1688,10 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
             botmuxArgs: config.botmuxArgs,
             lintRunner: opts.lintRunner,
             newTraces: scanned.newTraces,
+            traceKeysById: scanned.traceKeysById,
             nextTraceCursor: scanned.nextCursor,
-            businessRepoSummaries: snapshots,
-            businessSkillContents: skillContents,
+            businessRepoSummaries: snapshots.filter((s) => allowedRepoSet.has(s.name)),
+            businessSkillContents: skillContents.filter((sc) => allowedRepoSet.has(sc.repoName)),
             now: nowFn(),
           });
         } catch {

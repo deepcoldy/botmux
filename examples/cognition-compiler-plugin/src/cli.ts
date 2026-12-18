@@ -21,7 +21,7 @@ import {
   verifyAndImportTraceBundle,
 } from './traces.js';
 import { PLUGIN_ID, PLUGIN_VERSION, type EvalSnapshotInput } from './types.js';
-import { buildWikiSummary, readWikiPage, readWikiTree, runBotmuxWikiLint } from './wiki-ops.js';
+import { buildWikiSummary, getWikiHeadShortSha, readWikiPage, readWikiTree, runBotmuxWikiLint } from './wiki-ops.js';
 
 interface ParsedFlags {
   configPath?: string;
@@ -130,7 +130,7 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
       const wiki = pickWiki();
       const driver = createCompilerDriver(config.compiler);
       const scanned = flags.noScan
-        ? { newTraces: [], nextCursor: undefined }
+        ? { newTraces: [], nextCursor: undefined, traceKeysById: undefined }
         : scanIncrementalTraces({
             traceDirs: config.traceDirs,
             traceHubDir: config.traceHubDir,
@@ -138,13 +138,19 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
             salt: storage.redactionSalt,
             allowedModes: wiki.traceModes,
           });
-      const allTraces = loadAllTraces({
-        traceDirs: config.traceDirs,
-        traceHubDir: config.traceHubDir,
-        salt: storage.redactionSalt,
-        redact: true,
-      });
-      const { snapshots, skillContents } = scanBusinessReposReadOnly(config.businessRepos, allTraces);
+      const allowedRepoSet = new Set(wiki.template === 'team' ? (wiki.allowedBusinessRepos ?? []) : []);
+      const scopedRepos = config.businessRepos.filter((r) => allowedRepoSet.has(r.name));
+      const { snapshots, skillContents } = scopedRepos.length > 0
+        ? scanBusinessReposReadOnly(
+            scopedRepos,
+            loadAllTraces({
+              traceDirs: config.traceDirs,
+              traceHubDir: config.traceHubDir,
+              salt: storage.redactionSalt,
+              redact: true,
+            }).filter((t) => t.mode === 'oncall' && t.scope !== 'p2p'),
+          )
+        : { snapshots: [], skillContents: [] };
       const summary = await runSingleWriterCompile({
         wiki,
         storage,
@@ -152,6 +158,7 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
         botmuxBin: config.botmuxBin,
         botmuxArgs: config.botmuxArgs,
         newTraces: scanned.newTraces,
+        traceKeysById: scanned.traceKeysById,
         nextTraceCursor: scanned.nextCursor,
         businessRepoSummaries: snapshots,
         businessSkillContents: skillContents,
@@ -181,6 +188,7 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
       const wiki = config.wikis.length > 0 ? pickWiki() : undefined;
       const bridge = await loadEvalBridge({
         evalDir: config.evalDir,
+        stateDir: config.stateDir,
         evalModulePath: config.evalModulePath,
         thresholds: config.evalThresholds,
       });
@@ -205,13 +213,15 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
         };
       }
       const { noisyRate } = computeShadowPrecision(storage.loadFeedbackLog(30));
+      const headSha = wiki ? getWikiHeadShortSha(wiki) : undefined;
       const result = bridge.engine.runBenchmark({
-        baselineLabel: 'empty-baseline',
-        candidateLabel: 'current-wiki',
+        baselineLabel: 'empty-wiki',
+        candidateLabel: headSha ? `current-wiki (${headSha})` : 'current-wiki',
         ...(wiki ? { wikiId: wiki.id } : {}),
         baselineSnapshot: { indexLines: 0, pages: [], skills },
         candidateSnapshot,
         noisyRate,
+        skillsCompared: false,
       });
       if (result.gate === 'fail') process.exitCode = 1;
       return JSON.stringify(result, null, 2);
@@ -244,6 +254,7 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
         hubDir: config.traceHubDir,
         salt: storage.redactionSalt,
         verifyOnly: flags.verifyOnly,
+        requireRedacted: config.requireRedactedImport === true,
       });
       return JSON.stringify({ ok: true, ...result }, null, 2);
     }

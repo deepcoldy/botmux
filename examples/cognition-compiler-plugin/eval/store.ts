@@ -311,7 +311,7 @@ function isValidEvalCaseShape(value: unknown, expectedId: string): value is Eval
     value.schemaVersion === 1 &&
     typeof value.createdAt === 'string' &&
     typeof value.sourceTraceId === 'string' &&
-    (value.mode === 'oncall' || value.mode === 'general') &&
+    (value.mode === 'oncall' || value.mode === 'general' || value.mode === 'unknown') &&
     typeof value.title === 'string' &&
     Array.isArray(value.expectedCheckpoints)
   );
@@ -325,7 +325,7 @@ function isValidEvalRunShape(value: unknown, expectedId: string): value is EvalR
     typeof value.baselineLabel === 'string' &&
     typeof value.candidateLabel === 'string' &&
     typeof value.caseCount === 'number' &&
-    (value.gate === 'pass' || value.gate === 'fail') &&
+    (value.gate === 'pass' || value.gate === 'fail' || value.gate === 'insufficient_data') &&
     Array.isArray(value.gateReasons) &&
     Array.isArray(value.comparisons) &&
     isPlainRecord(value.baseline) &&
@@ -351,6 +351,9 @@ function toRunSummary(run: EvalRunResult): EvalRunSummary {
   };
   if (run.wikiId !== undefined) {
     summary.wikiId = run.wikiId;
+  }
+  if (typeof run.skillsCompared === 'boolean') {
+    summary.skillsCompared = run.skillsCompared;
   }
   return summary;
 }

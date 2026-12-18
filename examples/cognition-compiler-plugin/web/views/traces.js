@@ -1,6 +1,6 @@
 // View 3: Traces & Team Hub — Analytics strip, filters, bundle export/import, slide-over detail drawer, distill-eval, contributor & detour insights.
 
-import { api } from '../lib/api.js';
+import { api, isReadAuthRequiredError } from '../lib/api.js';
 import { renderDailyStackedBarChart, renderRatioBar } from '../lib/charts.js';
 import {
   badge,
@@ -167,7 +167,10 @@ export function createTracesView(ctx) {
 
     try {
       const [analyticsRes, listRes] = await Promise.all([
-        api.getTracesAnalytics().catch(() => null),
+        api.getTracesAnalytics().catch((err) => {
+          if (isReadAuthRequiredError(err)) throw err;
+          return null;
+        }),
         api.getTraces({
           mode: filters.mode,
           status: filters.status,
@@ -182,6 +185,7 @@ export function createTracesView(ctx) {
       listData = listRes || { total: 0, items: [] };
       paint(container);
     } catch (err) {
+      if (isReadAuthRequiredError(err)) return;
       clear(container);
       container.appendChild(renderError('无法加载执行轨迹', err, () => render(container)));
     }
@@ -264,7 +268,10 @@ export function createTracesView(ctx) {
         el(
           'div',
           { className: 'row' },
-          badge(trace?.mode === 'oncall' ? 'Oncall' : '普通', trace?.mode === 'oncall' ? 'accent' : 'info'),
+          badge(
+            trace?.mode === 'oncall' ? 'Oncall' : trace?.mode === 'general' ? '普通' : '未知',
+            trace?.mode === 'oncall' ? 'accent' : trace?.mode === 'general' ? 'info' : 'neutral'
+          ),
           traceStatusBadge(trace?.status),
           trace?.scope ? badge(trace.scope, 'neutral') : null,
           trace?.cliId ? chip(`CLI: ${trace.cliId}`, { mono: true }) : null,
@@ -762,14 +769,16 @@ export function createTracesView(ctx) {
       )
     );
 
+    const modeOptions = [
+      ['', '全部'],
+      ['oncall', 'Oncall'],
+      ['general', '普通'],
+      ['unknown', '未知'],
+    ];
     const modeControl = el(
       'div',
       { className: 'segmented', role: 'group', 'aria-label': 'Trace 模式筛选' },
-      [
-        ['', '全部'],
-        ['oncall', 'Oncall'],
-        ['general', '普通'],
-      ].map(([val, label]) =>
+      modeOptions.map(([val, label], idx) =>
         el('button', {
           type: 'button',
           className: `segmented-btn${filters.mode === val ? ' is-active' : ''}`,
@@ -779,8 +788,6 @@ export function createTracesView(ctx) {
               filters.mode = val;
               filters.offset = 0;
               for (const btn of modeControl.children) btn.classList.remove('is-active');
-              // Re-mark active
-              const idx = val === '' ? 0 : val === 'oncall' ? 1 : 2;
               modeControl.children[idx]?.classList.add('is-active');
               reloadListOnly(tableCardHost);
             },
@@ -860,7 +867,10 @@ export function createTracesView(ctx) {
           el(
             'td',
             null,
-            badge(item.mode === 'oncall' ? 'Oncall' : '普通', item.mode === 'oncall' ? 'accent' : 'info')
+            badge(
+              item.mode === 'oncall' ? 'Oncall' : item.mode === 'general' ? '普通' : '未知',
+              item.mode === 'oncall' ? 'accent' : item.mode === 'general' ? 'info' : 'neutral'
+            )
           ),
           el(
             'td',
@@ -1027,7 +1037,10 @@ export function createTracesView(ctx) {
                     'div',
                     { className: 'row row--between' },
                     el('strong', { className: 'cell-truncate', text: d.title || d.traceId }),
-                    badge(d.mode === 'oncall' ? 'Oncall' : '普通', d.mode === 'oncall' ? 'accent' : 'info')
+                    badge(
+                      d.mode === 'oncall' ? 'Oncall' : d.mode === 'general' ? '普通' : '未知',
+                      d.mode === 'oncall' ? 'accent' : d.mode === 'general' ? 'info' : 'neutral'
+                    )
                   ),
                   el(
                     'div',
