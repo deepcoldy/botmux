@@ -36,6 +36,7 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => {
     replyMessage: vi.fn(async () => 'om_reply'),
     sendUserMessage: vi.fn(async () => 'om_dm'),
     getUserProfile: vi.fn(async () => ({ name: '访客甲' })),
+    findChatUserMember: vi.fn(async (): Promise<{ openId: string; name?: string } | null> => null),
     listChatMemberOpenIds: vi.fn(async () => [] as string[]),
     getChatName: vi.fn(async () => '值班群' as string | null),
   };
@@ -45,7 +46,8 @@ import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js
 import { maybeSendGrantRequestCard } from '../src/im/lark/event-dispatcher.js';
 import { checkNonce, isThrottled, OWNER_DM_MAX_PER_WINDOW, tryReserveOwnerDmSlot, _resetForTest as _resetGrantPending, _simulateRestartForTest } from '../src/im/lark/grant-pending.js';
 import { clearChatMemberCache } from '../src/im/lark/grant-owner.js';
-import { replyMessage, sendUserMessage, listChatMemberOpenIds, getChatName } from '../src/im/lark/client.js';
+import { replyMessage, sendUserMessage, listChatMemberOpenIds, getChatName, getUserProfile, findChatUserMember } from '../src/im/lark/client.js';
+import { recordObservedBots } from '../src/services/observed-bots-store.js';
 
 const APP = 'dm_route_app';
 const OWNER = 'ou_owner';
@@ -70,6 +72,10 @@ function registerRestrictedBot(extra: Record<string, unknown> = {}) {
 const groupMsg = (id: string) => ({ message_id: id, chat_type: 'group' });
 const nonceOf = (card: string) => /"nonce":"([^"]+)"/.exec(card)?.[1] ?? '';
 const p2pMsg = (id: string) => ({ message_id: id, chat_type: 'p2p' });
+const requestEvent = (message: any, senderType: 'user' | 'app' | 'bot' = 'user') => ({
+  message,
+  sender: { sender_id: { open_id: REQUESTER }, sender_type: senderType },
+});
 
 describe('maybeSendGrantRequestCard — grantRequestToOwnerDm off (default)', () => {
   beforeEach(() => {
@@ -80,6 +86,8 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm off (default)', ()
     vi.mocked(replyMessage).mockClear();
     vi.mocked(sendUserMessage).mockReset().mockResolvedValue('om_dm');
     vi.mocked(listChatMemberOpenIds).mockReset().mockResolvedValue([REQUESTER]);
+    vi.mocked(getUserProfile).mockReset().mockResolvedValue({ name: '访客甲' } as any);
+    vi.mocked(findChatUserMember).mockReset().mockResolvedValue(null);
   });
   afterEach(() => { rmSync(tempDir, { recursive: true, force: true }); });
 
@@ -92,6 +100,37 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm off (default)', ()
     const [, , card, msgType] = vi.mocked(replyMessage).mock.calls[0] as any[];
     expect(msgType).toBe('interactive');
     expect(card).toContain(`<at id=${OWNER}></at>`);
+  });
+
+  it('contact 41050：群内真人自助申请从 /members 补真实姓名并携带 human 事实', async () => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    vi.mocked(getUserProfile).mockResolvedValue(null);
+    vi.mocked(findChatUserMember).mockResolvedValue({ openId: REQUESTER, name: '群成员丁' });
+    const message = groupMsg('om_off_member_name');
+
+    await maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message));
+
+    const card = vi.mocked(replyMessage).mock.calls[0]![2] as string;
+    expect(card).toContain('群成员丁');
+    expect(card).toContain('"target_names":["群成员丁"]');
+    expect(card).toContain('"target_identities":["human"]');
+    expect(card).not.toContain(`<at id=${REQUESTER}>`);
+    expect(findChatUserMember).toHaveBeenCalledWith(APP, GROUP, REQUESTER);
+  });
+
+  it('外部 bot 自助申请：sender_type=app + observed 名字保持纯文本，不 @ 申请人', async () => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    recordObservedBots(tempDir, APP, GROUP, [{ openId: REQUESTER, name: 'ExternalBot' }]);
+    const message = groupMsg('om_off_external_bot');
+
+    await maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message, 'app'));
+
+    const card = vi.mocked(replyMessage).mock.calls[0]![2] as string;
+    expect(card).toContain('ExternalBot');
+    expect(card).toContain('"target_identities":["bot"]');
+    expect(card).not.toContain(`<at id=${REQUESTER}>`);
+    expect(getUserProfile).not.toHaveBeenCalled();
+    expect(findChatUserMember).not.toHaveBeenCalled();
   });
 
   it('p2p → no card anywhere, no reply, no pending (old silent behavior)', async () => {
@@ -113,6 +152,8 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm on', () => {
     vi.mocked(sendUserMessage).mockReset().mockResolvedValue('om_dm');
     vi.mocked(listChatMemberOpenIds).mockReset().mockResolvedValue([]);
     vi.mocked(getChatName).mockReset().mockResolvedValue('值班群');
+    vi.mocked(getUserProfile).mockReset().mockResolvedValue({ name: '访客甲' } as any);
+    vi.mocked(findChatUserMember).mockReset().mockResolvedValue(null);
   });
   afterEach(() => { rmSync(tempDir, { recursive: true, force: true }); });
 
@@ -187,6 +228,22 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm on', () => {
     expect(isThrottled(APP, GROUP, REQUESTER)).toBe(true);
   });
 
+  it('dm_group 转投也复用群成员姓名：contact 41050 不向管理员展示 masked open_id', async () => {
+    registerRestrictedBot();
+    vi.mocked(listChatMemberOpenIds).mockResolvedValue([REQUESTER]);
+    vi.mocked(getUserProfile).mockResolvedValue(null);
+    vi.mocked(findChatUserMember).mockResolvedValue({ openId: REQUESTER, name: '群成员戊' });
+    const message = groupMsg('om_dm_member_name');
+
+    await maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message));
+
+    const card = vi.mocked(sendUserMessage).mock.calls[0]![2] as string;
+    expect(card).toContain('群成员戊');
+    expect(card).toContain('"delivery":"dm_group"');
+    expect(card).toContain('"target_identities":["human"]');
+    expect(card).not.toContain(`${REQUESTER.slice(0, 10)}…${REQUESTER.slice(-4)}`);
+  });
+
   it('group member lookup failure → in-chat card (fails to the old behavior)', async () => {
     registerRestrictedBot();
     vi.mocked(listChatMemberOpenIds).mockRejectedValue(new Error('missing scope'));
@@ -233,6 +290,23 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm on', () => {
     expect(card).toContain('访客甲');
     expect(replyMessage).toHaveBeenCalledTimes(1);
     expect((vi.mocked(replyMessage).mock.calls[0] as any[])[1]).toBe('om_p1');
+  });
+
+  it('dm_p2p + contact 41050：真人申请卡降级为合法原生 <at>，不查群成员、不存 masked 假名', async () => {
+    registerRestrictedBot();
+    vi.mocked(getUserProfile).mockResolvedValue(null);
+    const message = p2pMsg('om_p_native_at');
+    const masked = `${REQUESTER.slice(0, 10)}…${REQUESTER.slice(-4)}`;
+
+    await maybeSendGrantRequestCard(APP, message, P2P, REQUESTER, requestEvent(message));
+
+    const card = vi.mocked(sendUserMessage).mock.calls[0]![2] as string;
+    expect(card).toContain(`<at id=${REQUESTER}></at>`);
+    expect(card).toContain('"target_names":[""]');
+    expect(card).toContain('"target_identities":["human"]');
+    expect(card).not.toContain('**<at');
+    expect(card).not.toContain(masked);
+    expect(findChatUserMember).not.toHaveBeenCalled();
   });
 
   it('p2p DM failure → no reply to the requester, pending cleared for a later retry', async () => {

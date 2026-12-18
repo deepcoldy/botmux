@@ -90,6 +90,21 @@ describe('requestGrantForAskClicker', () => {
     expect(flat).toContain('ou_pm');
   });
 
+  it('ask 点击者天然是真人：姓名全部不可见时申请卡原生 @，不回填 masked 假名', async () => {
+    let sent: string | undefined;
+    requestGrantForAskClicker(ASK, 'ou_pm', okDeps({
+      resolveTargetName: async () => undefined,
+      deliverCard: async (_target, json) => { sent = json; },
+    }));
+    await vi.waitFor(() => expect(sent).toBeDefined());
+    expect(sent).toContain('<at id=ou_pm></at>');
+    expect(sent).toContain('"target_identities":["human"]');
+    expect(sent).toContain('"target_names":[""]');
+    expect(sent).not.toContain('**<at');
+    const masked = `${'ou_pm'.slice(0, 10)}…${'ou_pm'.slice(-4)}`;
+    expect(sent).not.toContain(masked);
+  });
+
   // 接线钉：卡发出去之后才落盘，daemon 重启后 owner 照样能点；发卡失败则什么都不留。
   it('发卡成功 → 卡片落盘，daemon 重启后 nonce 仍有效', async () => {
     let sent: string | undefined;

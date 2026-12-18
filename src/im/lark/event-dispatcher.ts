@@ -34,7 +34,7 @@ import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admissio
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
+import { getChatInfo, findCurrentChatUserMembers, findChatUserMember, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import { threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
@@ -117,6 +117,7 @@ import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { buildGrantCard } from './card-builder.js';
+import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
 import { openPending, isThrottled, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
 import { resolveGrantApprover, resolveGrantRequestRoute, type GrantRequestRoute } from './grant-owner.js';
 import { localeForBot, t } from '../../i18n/index.js';
@@ -3961,18 +3962,39 @@ export async function maybeSendGrantRequestCard(
     : resolveGrantApprover(larkAppId, chatId, message)
       .then(approver => (approver ? { approver, delivery: 'in_chat' as const } : undefined))
       .catch(() => undefined);
-  // 名字优先级：本消息 mentions（真人发送方、被 @ 目标都在此）→ observed-bots 花名册
-  // （/introduce 登记过的 (open_id,name)）→ 裸 open_id 兜底。外部 bot 发送方不在自己
-  // 消息的 mentions 里（那是 @ 目标），只靠 mentions 会让 owner 只看到 open_id。
-  const mentionName = (message?.mentions ?? []).find((m: any) => mentionOpenId(m) === requesterOpenId)?.name;
-  const observedName = mentionName
-    ? undefined
-    : listObservedBots(config.session.dataDir, larkAppId, chatId).find(b => b.openId === requesterOpenId)?.name;
-  const profileName = mentionName || observedName
-    ? undefined
-    : (await getUserProfile(larkAppId, requesterOpenId).catch(() => null))?.name;
-  const shortRequester = `${requesterOpenId.slice(0, 10)}…${requesterOpenId.slice(-4)}`;
-  const name = mentionName ?? observedName ?? profileName ?? shortRequester;
+  // 名字优先级：本消息 mentions → observed-bots → 通讯录 → 群成员。sender_type 是飞书
+  // 入站事件已盖章的身份事实，必须随卡透传；contact 41050 只表示不可见，不等于 bot。
+  const senderType = messageData?.sender?.sender_type ?? message?.sender_type;
+  const observed = listObservedBots(config.session.dataDir, larkAppId, chatId)
+    .find(b => b.openId === requesterOpenId);
+  let identity: GrantTargetIdentity = senderType === 'user'
+    ? 'human'
+    : senderType === 'app' || senderType === 'bot' ? 'bot' : 'unknown';
+  let name = normalizeGrantTargetName(
+    (message?.mentions ?? []).find((m: any) => mentionOpenId(m) === requesterOpenId)?.name,
+    requesterOpenId,
+  ) ?? normalizeGrantTargetName(observed?.name, requesterOpenId);
+  // 已确认的 bot 不再打通讯录/群成员接口；其它情况在仍缺名字或身份未知时继续补全。
+  if (identity !== 'bot' && (!name || identity === 'unknown')) {
+    const profile = await getUserProfile(larkAppId, requesterOpenId).catch(() => null);
+    if (profile) {
+      identity = 'human';
+      name ??= normalizeGrantTargetName(profile.name, requesterOpenId);
+    }
+  }
+  // 群成员接口只返回真人且不受通讯录 41050 限制；私聊转投 dm_p2p 不做群成员查询。
+  if (identity !== 'bot' && chatType === 'group' && (!name || identity === 'unknown')) {
+    const member = await findChatUserMember(larkAppId, chatId, requesterOpenId).catch(() => null);
+    if (member) {
+      identity = 'human';
+      name ??= normalizeGrantTargetName(member.name, requesterOpenId);
+    }
+  }
+  // observed/cross-ref 只在真人列表未命中时作为 bot 证据；sender_type='user' 永不被其覆盖。
+  if (identity === 'unknown' && (observed || isKnownPeerBot(config.session.dataDir, larkAppId, requesterOpenId))) {
+    identity = 'bot';
+  }
+  const target: GrantTarget = { openId: requesterOpenId, ...(name ? { name } : {}), identity };
   const route = await routePromise;
   const approver = route?.approver ?? owner;
   // 把原始消息事件挂在 pending 上：授权成功后可重放，用户无需再 @ 一遍。
@@ -3991,7 +4013,7 @@ export async function maybeSendGrantRequestCard(
   if (route?.delivery === 'dm' || chatType === 'p2p') {
     const delivery = chatType === 'p2p' ? 'dm_p2p' : 'dm_group';
     const sentToDm = await sendGrantRequestToApproverDm({
-      larkAppId, chatId, requesterOpenId, name: String(name), approver, nonce, quota, durationMs, delivery,
+      larkAppId, chatId, requesterOpenId, target, approver, nonce, quota, durationMs, delivery,
     });
     if (sentToDm) {
       // 卡已送达才落盘：daemon 重启后管理员照样能点这张卡。
@@ -4006,7 +4028,7 @@ export async function maybeSendGrantRequestCard(
   const card = buildGrantCard(
     {
       ownerOpenId: approver,
-      targets: [{ openId: requesterOpenId, name: String(name) }],
+      targets: [target],
       chatId,
       nonce,
       mode: 'request',
@@ -4081,7 +4103,7 @@ async function sendGrantRequestToApproverDm(o: {
   larkAppId: string;
   chatId: string;
   requesterOpenId: string;
-  name: string;
+  target: GrantTarget;
   approver: string;
   nonce: string;
   quota: number | undefined;
@@ -4099,7 +4121,7 @@ async function sendGrantRequestToApproverDm(o: {
   const card = buildGrantCard(
     {
       ownerOpenId: o.approver,
-      targets: [{ openId: o.requesterOpenId, name: o.name }],
+      targets: [o.target],
       chatId: o.chatId,
       nonce: o.nonce,
       mode: 'request',

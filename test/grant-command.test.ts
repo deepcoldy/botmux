@@ -11,15 +11,28 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 
 // 拦截发卡/回执，避免真实 Lark API 调用。
 const replyMock = vi.fn(async () => 'om_reply');
+const getUserProfileMock = vi.fn(async (): Promise<{ name: string } | null> => null);
+const findChatUserMemberMock = vi.fn(async (): Promise<{ openId: string; name?: string } | null> => null);
+const listObservedMock = vi.fn((): any[] => []);
 vi.mock('../src/im/lark/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/im/lark/client.js')>();
-  return { ...actual, replyMessage: (...a: any[]) => replyMock(...a) };
+  return {
+    ...actual,
+    replyMessage: (...a: any[]) => replyMock(...a),
+    getUserProfile: (...a: any[]) => getUserProfileMock(...a),
+    findChatUserMember: (...a: any[]) => findChatUserMemberMock(...a),
+  };
+});
+vi.mock('../src/services/observed-bots-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/observed-bots-store.js')>();
+  return { ...actual, listObservedBots: (...a: any[]) => listObservedMock(...a) };
 });
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseGrantTarget, parseGrantTargets, parseGrantQuota, tryHandleGrantCommand, isGrantTargetOnly } from '../src/im/lark/grant-command.js';
+import { parseGrantTarget, parseGrantTargets, parseGrantQuota, tryHandleGrantCommand, isGrantTargetOnly, _resetGrantExecutionForTest } from '../src/im/lark/grant-command.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { registerBot, getBot, loadBotConfigs } from '../src/bot-registry.js';
 import { addChatGrant, addAllowedChatGroup } from '../src/services/grant-store.js';
 import * as pending from '../src/im/lark/grant-pending.js';
@@ -29,10 +42,15 @@ let executionDataDir: string;
 beforeEach(() => {
   executionDataDir = mkdtempSync(join(tmpdir(), 'botmux-grant-execution-'));
   vi.stubEnv('SESSION_DATA_DIR', executionDataDir);
+  getUserProfileMock.mockReset().mockResolvedValue(null);
+  findChatUserMemberMock.mockReset().mockResolvedValue(null);
+  listObservedMock.mockReset().mockReturnValue([]);
   resetTriggered();
+  _resetGrantExecutionForTest();
 });
 afterEach(() => {
   resetTriggered();
+  _resetGrantExecutionForTest();
   vi.unstubAllEnvs();
   rmSync(executionDataDir, { recursive: true, force: true });
 });
@@ -275,6 +293,36 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
     expect(pending.getPendingGrantLimits('b1', 'oc_1', 'ou_z')?.durationMs).toBe(60 * 60 * 1000);
   });
 
+  it('contact 不可见且 mention 缺名：/grant 通过群成员补真实姓名并透传 human', async () => {
+    const message: any = grantMessage();
+    message.mentions[1] = { key: '@_user_2', id: { open_id: 'ou_z' }, name: 'ou_z' };
+    findChatUserMemberMock.mockResolvedValue({ openId: 'ou_z', name: '群成员丙' });
+
+    await tryHandleGrantCommand('b1', message, 'ou_owner');
+
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    expect(content).toContain('群成员丙');
+    expect(content).not.toContain('**<at');
+    const grantChat = findCardCallbackValue(JSON.parse(content), 'grant_chat');
+    expect(grantChat.target_names).toEqual(['群成员丙']);
+    expect(grantChat.target_identities).toEqual(['human']);
+  });
+
+  it('/grant @已观察到的外部 bot：纯文本名、不 @，并把 bot 事实透传到回调', async () => {
+    const message: any = grantMessage();
+    message.mentions[1] = { key: '@_user_2', id: { open_id: 'ou_z' }, name: 'ExternalBot' };
+    listObservedMock.mockReturnValue([{ openId: 'ou_z', name: 'ExternalBot' }]);
+
+    await tryHandleGrantCommand('b1', message, 'ou_owner');
+
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    expect(content).toContain('ExternalBot');
+    expect(content).not.toContain('<at id=ou_z>');
+    const grantChat = findCardCallbackValue(JSON.parse(content), 'grant_chat');
+    expect(grantChat.target_names).toEqual(['ExternalBot']);
+    expect(grantChat.target_identities).toEqual(['bot']);
+  });
+
   it('uses the configured finite duration for both the /grant card and pending limits', async () => {
     getBot('b1').config.grantDefaultDurationMs = 8 * 60 * 60 * 1000;
 
@@ -312,7 +360,7 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
     replyMock.mockImplementationOnce(() => new Promise<string>(resolve => { finishSend = resolve; }));
     const first = tryHandleGrantCommand('b1', grantMessage(), 'ou_owner');
     try {
-      expect(replyMock).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(replyMock).toHaveBeenCalledOnce());
       const value = findCardCallbackValue(JSON.parse(replyMock.mock.calls[0][2]), 'grant_chat');
       expect(await tryHandleGrantCommand('b1', grantMessage(), 'ou_owner')).toBe(true);
       expect(replyMock).toHaveBeenCalledOnce();
@@ -321,6 +369,63 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
       finishSend('om_reply');
       await first;
     }
+  });
+
+  it('较旧身份查询晚于新拒绝完成时不得重开 pending 或再发旧卡', async () => {
+    let releaseOlder!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }));
+    const olderMessage = { ...grantMessage(), message_id: 'om_older' };
+    const newerMessage = { ...grantMessage(), message_id: 'om_newer' };
+    const older = tryHandleGrantCommand('b1', olderMessage, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(1));
+
+    // 较新命令完成发卡并被管理员拒绝；旧命令仍卡在 contact 查询。
+    await tryHandleGrantCommand('b1', newerMessage, 'ou_owner');
+    const interactive = () => replyMock.mock.calls.filter(call => call[3] === 'interactive');
+    expect(interactive()).toHaveLength(1);
+    const newerValue = findCardCallbackValue(JSON.parse(interactive()[0]![2]), 'grant_chat');
+    await handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { ...newerValue, action: 'grant_deny' } },
+    } as any, { activeSessions: new Map(), sessionReply: vi.fn(), lastRepoScan: new Map() } as any, 'b1');
+    expect(pending.throttleReason('b1', 'oc_1', 'ou_z')).toBe('denied');
+
+    releaseOlder();
+    await older;
+
+    expect(pending.throttleReason('b1', 'oc_1', 'ou_z')).toBe('denied');
+    expect(interactive()).toHaveLength(1);
+    expect(getBot('b1').config.chatGrants).toBeUndefined();
+    // 被淘汰的旧消息保留 durable 墓碑，重启后的重投也不能变成新申请。
+    expect(hasTriggeredMessage('b1', 'om_older')).toBe(true);
+  });
+
+  it('身份查询途中重启没有 durable 假执行记录，同消息重投可重新发卡', async () => {
+    let releaseFirst!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseFirst = () => resolve(null); }));
+    const message = { ...grantMessage(), message_id: 'om_restart_during_lookup' };
+    const first = tryHandleGrantCommand('b1', message, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(1));
+
+    expect(hasTriggeredMessage('b1', 'om_restart_during_lookup')).toBe(false);
+    expect(pending.throttleReason('b1', 'oc_1', 'ou_z')).toBeNull();
+    expect(replyMock).not.toHaveBeenCalled();
+
+    // 模拟进程退出：内存执行代次消失；pending/triggered 只保留已落盘内容（此处为空）。
+    pending._simulateRestartForTest();
+    resetTriggered();
+    _resetGrantExecutionForTest();
+
+    await tryHandleGrantCommand('b1', message, 'ou_owner');
+    expect(getUserProfileMock).toHaveBeenCalledTimes(2);
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    expect(pending.throttleReason('b1', 'oc_1', 'ou_z')).toBe('pending');
+    expect(hasTriggeredMessage('b1', 'om_restart_during_lookup')).toBe(true);
+
+    // 测试里旧 Promise 需要显式收尾；真实旧进程已退出，不可能继续执行到这一步。
+    releaseFirst();
+    await first;
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
   });
 
   it('keeps the execution claim after a cache reload and an uncertain send failure', async () => {

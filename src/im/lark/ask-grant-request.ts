@@ -27,7 +27,8 @@ import {
 import { listObservedBots } from '../../services/observed-bots-store.js';
 import { logger } from '../../utils/logger.js';
 import { buildGrantCard } from './card-builder.js';
-import { getUserProfile, replyMessage, sendMessage } from './client.js';
+import { getUserProfile, findChatUserMember, replyMessage, sendMessage } from './client.js';
+import { normalizeGrantTargetName } from './grant-target.js';
 import { clearPending, markPendingDelivered, openPending, throttleReason } from './grant-pending.js';
 import { resolveGrantApprover } from './grant-owner.js';
 import { evaluateTalk } from './event-dispatcher.js';
@@ -68,7 +69,7 @@ export interface AskGrantRequestDeps {
     grantDefaultDurationMs?: number;
   };
   /** 展示名解析（异步，不在 ACK 路径上）。 */
-  resolveTargetName?: (larkAppId: string, chatId: string, openId: string) => Promise<string>;
+  resolveTargetName?: (larkAppId: string, chatId: string, openId: string) => Promise<string | undefined>;
   /** 实际投递授权卡（异步，不在 ACK 路径上）。 */
   deliverCard?: (target: AskGrantRequestTarget, cardJson: string) => Promise<void>;
   /** 群内审批人解析（异步，不在 ACK 路径上）。 */
@@ -142,7 +143,8 @@ export function requestGrantForAskClicker(
         const cardJson = buildGrantCard(
           {
             ownerOpenId: approver ?? owner,
-            targets: [{ openId: clickerOpenId, name }],
+            // 卡片点击操作人是飞书已验明的真人；即使 contact 41050，也不能在回调时降成 bot。
+            targets: [{ openId: clickerOpenId, name: normalizeGrantTargetName(name, clickerOpenId), identity: 'human' }],
             chatId,
             nonce,
             mode: 'request',
@@ -168,19 +170,30 @@ export function requestGrantForAskClicker(
   }
 }
 
-/** 名字优先级：observed-bots 花名册（/introduce 登记过的 bot）→ 通讯录 → 截短 open_id。
- *  卡片回调没有 mentions，所以拿不到对话路径那条「本消息 mentions」的免费来源。 */
-async function defaultResolveTargetName(
+/** 名字优先级：observed-bots → 通讯录 → 群成员。卡片回调没有 mentions；
+ *  点击者必为真人，所以所有来源都失败时返回 undefined，让申请卡用原生 <at>，不再生成 masked 假名。 */
+export async function defaultResolveTargetName(
   larkAppId: string,
   chatId: string,
   openId: string,
-): Promise<string> {
-  const observedName = listObservedBots(config.session.dataDir, larkAppId, chatId)
+  deps: {
+    getUserProfile?: typeof getUserProfile;
+    findChatUserMember?: typeof findChatUserMember;
+    listObservedBots?: typeof listObservedBots;
+  } = {},
+): Promise<string | undefined> {
+  const listObserved = deps.listObservedBots ?? listObservedBots;
+  const getProfile = deps.getUserProfile ?? getUserProfile;
+  const findMember = deps.findChatUserMember ?? findChatUserMember;
+  const observedName = listObserved(config.session.dataDir, larkAppId, chatId)
     .find(b => b.openId === openId)?.name;
-  if (observedName) return observedName;
-  const profileName = (await getUserProfile(larkAppId, openId).catch(() => null))?.name;
-  if (profileName) return profileName;
-  return `${openId.slice(0, 10)}…${openId.slice(-4)}`;
+  const normalizedObserved = normalizeGrantTargetName(observedName, openId);
+  if (normalizedObserved) return normalizedObserved;
+  const profileName = (await getProfile(larkAppId, openId).catch(() => null))?.name;
+  const normalizedProfile = normalizeGrantTargetName(profileName, openId);
+  if (normalizedProfile) return normalizedProfile;
+  const member = await findMember(larkAppId, chatId, openId).catch(() => null);
+  return normalizeGrantTargetName(member?.name, openId);
 }
 
 /** 把授权卡贴到 ask 卡片下面：thread-scope 走 reply_in_thread 留在话题里，
