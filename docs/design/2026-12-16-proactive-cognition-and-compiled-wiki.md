@@ -98,6 +98,7 @@ PR-1 聚焦**最小闭环、零后台常驻侵入**的 Compiled Wiki 基础设�
 - `botmux wiki init <dir> [--template personal|team|research] [--overwrite] [--json]`
 - `botmux wiki inbox <dir> --source <src> --entity <entity> --title <title> --body <text> [--kind ...] [--ref <ref>] [--confidence low|medium|high] [--json]`
 - `botmux wiki lint <dir> [--no-strict-privacy] [--json]`（校验通过退出码 `0`，存在 Lint 错误退出码 `1`）
+  - 引用式链接定义的标签可以在同一块内跨行，包括引用块和列表项。索引匹配时，标签中的换行和相邻空白按一个空格处理。即使没有正文引用，检查器也会校验定义的目标，并将断链或越界错误定位到定义首行。
 - `botmux wiki index <dir> [--entity <e>] [--max-lines <1..200>] [--max-bytes <32..16384>] [--json]`
 - **会话/沙箱安全护栏**：在 `cli.ts` 接入 `isolatedCliProcess() || isSessionScopedCliProcess()`；受管会话或沙箱内严格拒绝 `init` / `inbox` 写操作（退出码 `2`），仅放行只读 `lint` / `index`。
 
