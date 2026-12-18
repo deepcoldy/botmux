@@ -254,6 +254,20 @@ describe('Codex progress before the shared cap', () => {
     expect(w.send.mock.calls.filter(([m]: any[]) => m.type === 'turn_progress')).toHaveLength(2);
   });
 
+  it.each([true, false])('preserves empty command failures in detailed cards (show=%s)', show => {
+    const w = app('detailed');
+    w.lastInitConfig.cliId = 'codex';
+    w.observeCotEntries([call('empty', 'false'), result('empty', '')], turn, 1);
+    w.flushThinkingUpdate(true);
+    const card = buildTurnReplyCard({
+      version: 1, mode: 'unified', larkAppId: 'app_test', sessionId: 's', turnId: turn.turnId, chatId: 'oc_chat', rootId: 'om_root',
+      phase: 'working', createdAtMs: 1, progress: [], tools: publicReplyCardTools(w.thinkingEntries, show),
+    }, { showProcess: true, showToolResults: show, canStop: true });
+    expect(card).toContain('false');
+    expect(card).toContain('✗');
+    expect(card).not.toContain('✓');
+  });
+
   it('compacts parallel TraeX calls without applying a sibling’s failure to a successful tool', () => {
     const w = app();
     w.lastInitConfig = { cliId: 'traex' };

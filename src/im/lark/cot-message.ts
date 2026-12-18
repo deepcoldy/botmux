@@ -1416,9 +1416,11 @@ function buildToolCallResultContent(
   language: string | undefined,
   showToolResult: boolean,
 ): string {
-  const resultText = entry.result;
+  const resultText = entry.failed
+    ? [t('cot.compact.failed', undefined, localeForBot(ds.larkAppId)), entry.result].filter(Boolean).join('\n')
+    : entry.result;
   if (!showToolResult || (!script && resultText.length === 0)) {
-    const marker = entry.compactStatus === 'failed' ? 'cot.compact.failed'
+    const marker = entry.failed || entry.compactStatus === 'failed' ? 'cot.compact.failed'
       : entry.compactStatus === 'unknown' ? 'cot.compact.unknown' : 'cot.tool.result_done';
     return JSON.stringify({ type: 'text', text: t(marker, undefined, localeForBot(ds.larkAppId)) });
   }

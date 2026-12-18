@@ -46,7 +46,7 @@ export interface ReplyCardDeliveryEvidence {
 
 export type ReplyCardPhase = 'queued' | 'working' | 'waiting' | 'stopping' | 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded';
 export interface ReplyCardTool {
-  id: string; name: string; subject: string; completed?: boolean; result?: string;
+  id: string; name: string; subject: string; completed?: boolean; failed?: true; result?: string;
   /** Compact summaries can represent several calls. Preserve the outcome even with result bodies off. */
   compactStatus?: 'pending' | 'done' | 'succeeded' | 'failed' | 'unknown';
 }

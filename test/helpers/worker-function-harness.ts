@@ -53,7 +53,7 @@ import {
 import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId, isCodexFamilyCliId } from '../../src/adapters/cli/types.js';
 import { larkTransportEnabled } from '../../src/core/types.js';
-import { CompactCodexProgress } from '../../src/services/codex-app-progress.js';
+import { CompactCodexProgress, cotToolExitCode } from '../../src/services/codex-app-progress.js';
 import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
@@ -618,6 +618,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       return dependencies.get(key);
     }
     if (key === 'CompactCodexProgress') return CompactCodexProgress;
+    if (key === 'cotToolExitCode') return cotToolExitCode;
     if (key === 'isCodexFamilyCliId') return isCodexFamilyCliId;
     if (key === 'sessionLarkTransportEnabled') return larkTransportEnabled;
     // Both helpers need the caller's live state, including the current turn's

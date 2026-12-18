@@ -822,7 +822,7 @@ import type {
 } from './types.js';
 import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexAppSideQuestionResult } from './services/codex-app-side-question.js';
 import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
-import { CompactCodexProgress } from './services/codex-app-progress.js';
+import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
 import { normalizeQoderCotMarker } from './services/qoder-cot.js';
@@ -17900,7 +17900,15 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     thinkingTotalChars = 0;
     thinkingCapNoted = false;
   }
-  appendThinkingEntries(thinkingTurn?.compact?.project(kept, exitCode) ?? kept);
+  if (thinkingTurn?.compact) {
+    appendThinkingEntries(thinkingTurn.compact.project(kept, exitCode));
+  } else if (exitCode !== undefined && lastInitConfig?.codexAppProgress === 'detailed'
+      && sessionLarkTransportEnabled({ chatId: lastInitConfig.chatId, apiOnly: lastInitConfig.apiOnly })) {
+    appendThinkingEntries(kept.map(entry => entry.kind === 'tool_result' && cotToolExitCode(exitCode, entry.id)
+      ? { ...entry, failed: true as const } : entry));
+  } else {
+    appendThinkingEntries(kept);
+  }
 }
 
 function appendThinkingEntries(kept: readonly CotEntry[]): void {

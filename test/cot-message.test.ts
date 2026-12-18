@@ -708,6 +708,18 @@ describe('handleCotThinkingUpdate', () => {
       .toEqual([tools + ' × 10', build, t('cot.tool.write', {}, localeForBot(ds.larkAppId)) + ' · view.ts']);
   });
 
+  it.each([true, false])('reports a silent detailed command failure (show=%s)', async show => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
+    handleCotThinkingUpdate(makeDs(), upd([
+      { kind: 'tool_call', id: 'silent', name: 'shell', args: '{"command":"false"}' },
+      { kind: 'tool_result', id: 'silent', result: '', failed: true },
+    ]));
+    await flush();
+    const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT')?.content.content;
+    expect(result).toContain('✗');
+    expect(result).not.toContain('✓');
+  });
+
   it.each([true, false])('keeps compact failures and missing results distinct from success (show results: %s)', async show => {
     vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
     handleCotThinkingUpdate(makeDs(), upd([

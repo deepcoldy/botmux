@@ -992,6 +992,47 @@ describe('drainCodexRollout', () => {
     ]);
   });
 
+  it.each(['exec_command', 'exec'])('preserves a deferred %s failure and its late diagnostic across polls', name => {
+    const call = name === 'exec_command'
+      ? { type: 'function_call', name, arguments: '{"cmd":"npm test"}' }
+      : { type: 'custom_tool_call', name, input: 'await tools.exec_command({ cmd: "npm test" })' };
+    writeFileSync(path, ev(userResponseItem('test')) + ev({ type: 'response_item', payload: { ...call, call_id: 'run' } }));
+    const first = drainTimeline(path, 0);
+    appendFileSync(path, ev({ type: 'response_item', payload: { call_id: 'run', type: call.type + '_output',
+      output: JSON.stringify({ output: 'progress\\n'.repeat(500) + 'Error: tail cause', metadata: { exit_code: 1 } }),
+    } }) + ev(assistantFinalResponseItem('done')));
+    const event = drainTimeline(path, first.newOffset).events.find(e => e.toolCompletion);
+    expect(event?.cotExitCode).toBe(1);
+    expect(event?.cotEntries?.at(-1)).toMatchObject({ id: 'run', result: expect.stringContaining('Error: tail cause') });
+  });
+
+  it.each(['custom_tool_call', 'function_call'])('ignores application exit_code in %s output across polls', type => {
+    writeFileSync(path, ev(userResponseItem('lookup')) + ev({ type: 'response_item', payload: {
+      type, name: 'catalog_lookup', call_id: 'lookup', arguments: '{}', input: '{}',
+    } }));
+    const first = drainTimeline(path, 0);
+    appendFileSync(path, ev({ type: 'response_item', payload: {
+      type: type + '_output', call_id: 'lookup', output: '{"output":"not found","metadata":{"exit_code":1}}',
+    } }));
+    for (const start of [0, first.newOffset]) {
+      const event = drainTimeline(path, start).events.find(e => e.cotEntries?.[0]?.kind === 'tool_result');
+      expect(event?.cotEntries?.[0]).toMatchObject({ result: 'not found' });
+      expect(event?.cotExitCode).toBeUndefined();
+    }
+  });
+
+  it('attaches the wrapper exit status to the result with output, not its siblings', () => {
+    writeFileSync(path, ev(userResponseItem('check')) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'mixed',
+      input: 'await Promise.all([tools.web__run({ query: "info" }), tools.exec_command({ cmd: "npm test" })])',
+    } }) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call_output', call_id: 'mixed', output: '{"output":"Error: failed","metadata":{"exit_code":1}}',
+    } }) + ev(assistantFinalResponseItem('done')));
+    const event = drainTimeline(path, 0).events.find(e => e.toolCompletion);
+    expect(event?.cotExitCode).toEqual({ 'mixed:1': 1 });
+    expect(event?.cotEntries?.at(-1)).toMatchObject({ id: 'mixed:1', result: 'Error: failed' });
+  });
+
   it('preserves non-exec custom tools', () => {
     writeFileSync(path,
       ev({

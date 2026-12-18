@@ -53,6 +53,7 @@ export function publicReplyCardTools(entries: readonly CotEntry[], showResults: 
       if (tool) {
         tool.completed = true;
         if (tool.compactStatus) tool.compactStatus = entry.compactStatus ?? 'done';
+        else if (entry.failed) tool.failed = true;
         if (showResults) tool.result = entry.result;
       }
     }
@@ -136,7 +137,7 @@ function toolLine(tool: ReplyCardTool, subjectLimit = Infinity, locale?: 'zh' | 
       : tool.compactStatus === 'unknown' ? ' · ' + t('cot.compact.unknown', {}, locale) : '';
     return `${toolIcon(tool.name)} **${publicText(title)}**${status}${subject}`;
   }
-  return `${toolIcon(tool.name)} **${bounded(publicText(tool.name), 120)}**${tool.completed ? ' ✓' : ''}`
+  return `${toolIcon(tool.name)} **${bounded(publicText(tool.name), 120)}**${tool.failed ? ' ✗' : tool.completed ? ' ✓' : ''}`
     + (tool.subject ? ` · ${publicText(bounded(tool.subject, subjectLimit))}` : '');
 }
 

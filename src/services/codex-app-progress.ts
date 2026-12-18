@@ -46,6 +46,10 @@ function milestone(call: ToolCall, cliId: ProgressCli): ToolCall | undefined {
   return { kind: 'tool_call', id: call.id, name: edit ? 'apply_patch' : 'shell', args: '', subject, compact: true };
 }
 
+export function cotToolExitCode(codes: CodexBridgeEvent['cotExitCode'], id: string): number | undefined {
+  return typeof codes === 'number' ? codes : codes && Object.hasOwn(codes, id) ? codes[id] : undefined;
+}
+
 function failureSummary(result: string): string {
   const [status, ...lines] = result.split('\n');
   const error = lines.find(line => /error|fail|exception|错误|失败/i.test(line)) ?? lines.find(line => line.trim());
@@ -85,8 +89,7 @@ export class CompactCodexProgress {
         const displayed = this.open.delete(entry.id);
         // CLI stdout is arbitrary text. Only the App collector owns the ✓/✗ prefix.
         const cli = this.cliId !== 'codex-app';
-        const exitCode = typeof codes === 'number' ? codes
-          : codes && Object.hasOwn(codes, entry.id) ? codes[entry.id] : undefined;
+        const exitCode = cotToolExitCode(codes, entry.id);
         const failed = cli ? exitCode !== undefined && exitCode !== 0 : entry.result.startsWith('✗');
         if (!displayed && !failed) {
           this.count(out, entry.id);

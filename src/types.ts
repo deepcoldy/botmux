@@ -3107,7 +3107,7 @@ export type CotEntry =
      *  回退解析 args。已折叠为单行、≤1000 字符（超长带 `…`）。 */
     subject?: string;
   }
-  | { kind: 'tool_result'; id: string; result: string; compactStatus?: 'succeeded' | 'failed' | 'unknown' };
+  | { kind: 'tool_result'; id: string; result: string; failed?: true; compactStatus?: 'succeeded' | 'failed' | 'unknown' };
 
 /** A Claude model switch that is still in effect: Claude Code fell back off the
  *  configured model and every later reply is served by `fallbackModel` until the
