@@ -43309,12 +43309,20 @@ function setupWorkerHandlers(
               && sessionController.store.authorizedExecutionObserver(sessionController.ref, runtime, contractWorker, execution);
           }) : [];
           const continuation = sessionController.store.executionContinuation(sessionController.ref, msg.bindingId);
-          worker.send({ type: 'runtime_contract_assigned', bindingId: msg.bindingId, runtime: liveRuntime.ref, mayExecute,
-            ...(continuation ? { continuation } : {}),
-            ...(currentObservedExecutions.length ? { observedExecutions: currentObservedExecutions } : {}),
-            ...(observerDecision ? { observerDecision: true } : {}),
-            executions: sessionController.store.executions(sessionController.ref).filter(execution => execution.runtime?.runtimeId === liveRuntime.ref.runtimeId).map(execution => execution.ref),
-            admissionStates: sessionController.store.executions(sessionController.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) } as DaemonToWorker);
+          try {
+            worker.send({ type: 'runtime_contract_assigned', bindingId: msg.bindingId, runtime: liveRuntime.ref, mayExecute,
+              ...(continuation ? { continuation } : {}),
+              ...(currentObservedExecutions.length ? { observedExecutions: currentObservedExecutions } : {}),
+              ...(observerDecision ? { observerDecision: true } : {}),
+              executions: sessionController.store.executions(sessionController.ref).filter(execution => execution.runtime?.runtimeId === liveRuntime.ref.runtimeId).map(execution => execution.ref),
+              admissionStates: sessionController.store.executions(sessionController.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) } as DaemonToWorker);
+          } catch (error) {
+            // The worker can exit between its message and this control reply.
+            // A broken IPC channel is handled by the exit/retirement owner; it
+            // must not escape the message handler as an uncaught EPIPE.
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== 'EPIPE' && code !== 'ECONNRESET' && code !== 'ERR_IPC_CHANNEL_CLOSED') throw error;
+          }
           const replayedExits = new Set<string>();
           for (const pending of sessionController.store.deferredEvents<WorkerToDaemon>(sessionController.ref, msg.bindingId)) {
             const eventId = (pending.sessionContract as WorkerContractContext | undefined)?.eventId;
