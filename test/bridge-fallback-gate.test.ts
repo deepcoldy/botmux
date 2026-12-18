@@ -41,16 +41,18 @@ const markerForContent = (sentAtMs: number, content: string): BridgeSendMarker =
   } as BridgeSendMarker;
 };
 
-const memoryCitation = (lineEnding = '\n', rolloutIds = '019c1234') => [
-  '<oai-mem-citation>',
+const memoryCitation = (lineEnding = '\n', rolloutIds = '019c1234', tag = 'oai-mem-citation') => [
+  `<${tag}>`,
   '<citation_entries>',
   'MEMORY.md:10-12|note=[routing context]',
   '</citation_entries>',
   '<rollout_ids>',
   rolloutIds,
   '</rollout_ids>',
-  '</oai-mem-citation>',
+  `</${tag}>`,
 ].join(lineEnding);
+
+const TRAE_MEMORY_CITATION = 'trae-mem-citation';
 
 describe('stripTrailingOaiMemoryCitation', () => {
   it('strips only a complete citation suffix and its separator', () => {
@@ -110,6 +112,100 @@ describe('stripTrailingOaiMemoryCitation', () => {
     const malformed = `<oai-mem-citation><citation_entries>${repeatedCandidates}`
       + '<rollout_ids>missing final envelope';
     expect(stripTrailingOaiMemoryCitation(malformed)).toBe(malformed);
+  });
+});
+
+describe('stripTrailingMemoryCitation for <trae-mem-citation> (TRAE 0.223.0+)', () => {
+  it('strips a complete trailing trae block and its blank-line separator', () => {
+    const trae = memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION);
+    expect(stripTrailingOaiMemoryCitation(`Visible answer.\n\n${trae}`)).toBe('Visible answer.');
+    expect(stripTrailingOaiMemoryCitation(trae)).toBe('');
+  });
+
+  it('accepts CRLF, trailing whitespace, and an empty rollout_ids section', () => {
+    const trae = memoryCitation('\r\n', '', TRAE_MEMORY_CITATION);
+    expect(stripTrailingOaiMemoryCitation(`Visible answer.\r\n\r\n${trae}\r\n  `))
+      .toBe('Visible answer.');
+  });
+
+  it('preserves trae blocks in the middle, fenced examples, and inline mentions', () => {
+    const trae = memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION);
+
+    const middle = `${trae}\n\nMore visible prose.`;
+    expect(stripTrailingOaiMemoryCitation(middle)).toBe(middle);
+
+    const fenced = `Example:\n\n\`\`\`xml\n${trae}\n\`\`\``;
+    expect(stripTrailingOaiMemoryCitation(fenced)).toBe(fenced);
+
+    const inline = `answer ${trae}`;
+    expect(stripTrailingOaiMemoryCitation(inline)).toBe(inline);
+  });
+
+  it('preserves malformed and incomplete trae blocks', () => {
+    const missingRollouts = '<trae-mem-citation>\n<citation_entries>x</citation_entries>\n</trae-mem-citation>';
+    expect(stripTrailingOaiMemoryCitation(missingRollouts)).toBe(missingRollouts);
+
+    const unclosed = '<trae-mem-citation>\n<citation_entries>x</citation_entries>\n<rollout_ids>';
+    expect(stripTrailingOaiMemoryCitation(unclosed)).toBe(unclosed);
+
+    const missingEntries = '<trae-mem-citation>\n<rollout_ids>x</rollout_ids>\n</trae-mem-citation>';
+    expect(stripTrailingOaiMemoryCitation(missingEntries)).toBe(missingEntries);
+  });
+
+  it('never matches cross-family open/close tag pairs', () => {
+    const crossOpenOaiCloseTrae = [
+      '<oai-mem-citation>',
+      '<citation_entries>x</citation_entries>',
+      '<rollout_ids>y</rollout_ids>',
+      '</trae-mem-citation>',
+    ].join('\n');
+    expect(stripTrailingOaiMemoryCitation(`Answer.\n\n${crossOpenOaiCloseTrae}`)).toBe(
+      `Answer.\n\n${crossOpenOaiCloseTrae}`,
+    );
+
+    const crossOpenTraeCloseOai = [
+      '<trae-mem-citation>',
+      '<citation_entries>x</citation_entries>',
+      '<rollout_ids>y</rollout_ids>',
+      '</oai-mem-citation>',
+    ].join('\n');
+    expect(stripTrailingOaiMemoryCitation(`Answer.\n\n${crossOpenTraeCloseOai}`)).toBe(
+      `Answer.\n\n${crossOpenTraeCloseOai}`,
+    );
+  });
+
+  it('stops each trae section at its first closing tag', () => {
+    const extraCitationText = [
+      '<trae-mem-citation>',
+      '<citation_entries>first</citation_entries>',
+      'visible text after the first closing tag',
+      '<citation_entries>second</citation_entries>',
+      '<rollout_ids>019c1234</rollout_ids>',
+      '</trae-mem-citation>',
+    ].join('\n');
+    expect(stripTrailingOaiMemoryCitation(extraCitationText)).toBe(extraCitationText);
+
+    const extraRolloutText = [
+      '<trae-mem-citation>',
+      '<citation_entries>entry</citation_entries>',
+      '<rollout_ids>first</rollout_ids>',
+      'visible text after the first closing tag',
+      '<rollout_ids>second</rollout_ids>',
+      '</trae-mem-citation>',
+    ].join('\n');
+    expect(stripTrailingOaiMemoryCitation(extraRolloutText)).toBe(extraRolloutText);
+  });
+
+  it('handles a large malformed trae suffix without combinatorial backtracking', () => {
+    const repeatedCandidates = '</citation_entries><citation_entries>x'.repeat(25_000);
+    const malformed = `<trae-mem-citation><citation_entries>${repeatedCandidates}`
+      + '<rollout_ids>missing final envelope';
+    expect(stripTrailingOaiMemoryCitation(malformed)).toBe(malformed);
+  });
+
+  it('is a no-op for text that only mentions the new tag name in prose', () => {
+    const prose = 'TRAE uses the <trae-mem-citation> envelope name in 0.223.0.';
+    expect(stripTrailingOaiMemoryCitation(prose)).toBe(prose);
   });
 });
 
@@ -257,6 +353,12 @@ describe('bridgePostText (adopt sentinel contract — codex #791 blocker)', () =
     expect(bridgePostText(finalText, true)).toBe('Visible fallback.');
   });
 
+  it('removes trae-mem-citation metadata from fallback output in both modes', () => {
+    const finalText = `Visible fallback.\n\n${memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION)}`;
+    expect(bridgePostText(finalText, false)).toBe('Visible fallback.');
+    expect(bridgePostText(finalText, true)).toBe('Visible fallback.');
+  });
+
   it('treats whitespace and Unicode format controls as visually empty', () => {
     const invisible = ' \n\t\u200B\u200C\u200D\u200E\u200F\u202E\u2060\u2066\u2069\uFEFF';
     expect(hasUserVisibleText(invisible)).toBe(false);
@@ -288,6 +390,18 @@ describe('isBridgeNothingToSendFinal', () => {
     expect(isBridgeNothingToSendFinal('a normal reply')).toBe(false);
     expect(isBridgeNothingToSendFinal(undefined)).toBe(false);
     expect(isBridgeNothingToSendFinal('')).toBe(false);
+  });
+
+  it('accounts for a trailing trae-mem-citation envelope around the sentinel', () => {
+    const trae = memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION);
+    // Citation is appended after the sentinel: stripping it exposes the token.
+    expect(isBridgeNothingToSendFinal(`${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${trae}`)).toBe(true);
+    // Prose + sentinel + citation is still a real answer, not silence.
+    expect(isBridgeNothingToSendFinal(
+      `Answer.\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${trae}`,
+    )).toBe(false);
+    // A citation-only final carries no sentinel and is not "nothing to send".
+    expect(isBridgeNothingToSendFinal(trae)).toBe(false);
   });
 });
 
@@ -845,6 +959,20 @@ describe('shouldSuppressBridgeEmit', () => {
     expect(marker.previewText).toBe(visible);
     expect(shouldSuppressBridgeEmit(
       { ...turn(100), finalText: withCitation },
+      200,
+      [marker],
+      false,
+    )).toBe(true);
+  });
+
+  it('compares visible marker/final lengths without trae-mem-citation metadata', () => {
+    const visible = 'TRAE 的答案已经发到飞书。';
+    const withTraeCitation = `${visible}\n\n${memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION)}`;
+    const marker = markerForContent(150, withTraeCitation);
+    expect(marker.contentLength).toBe(normalise(visible).length);
+    expect(marker.previewText).toBe(visible);
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: withTraeCitation },
       200,
       [marker],
       false,
