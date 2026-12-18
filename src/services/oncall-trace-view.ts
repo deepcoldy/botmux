@@ -5,6 +5,7 @@ import { setImmediate as yieldTurn } from 'node:timers/promises';
 import type { BotConfig } from '../bot-registry.js';
 import type { Session } from '../types.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
+import { hasTraceRecordingConfigured } from '../utils/trace-group-regex.js';
 import { reverseTraceEvents } from './oncall-trace-events.js';
 import { maxArtifactBytes, traceLabel } from './oncall-trace-artifact.js';
 import { parseBytedcliTrace } from './oncall-trace-bytedcli.js';
@@ -174,7 +175,7 @@ export async function readOncallTraces(
 ): Promise<TraceList | TraceDetail | undefined> {
   const list: TraceList = { rows: [], partial: false, bytes: 0, sizePartial: false };
   const settings = bot.defaultOncall;
-  if (!settings?.enabled || !settings.traceDir) return target ? undefined : list;
+  if (!hasTraceRecordingConfigured(settings)) return target ? undefined : list;
   const root = validateOncallTraceDir(settings.traceDir);
   if (!root.ok) throw new Error(root.error);
   const candidates = sessions.filter(s => s.oncallTraceDir && s.chatType === 'group' && (!s.larkAppId || s.larkAppId === bot.larkAppId)
@@ -284,7 +285,7 @@ export async function expireOncallTraces(
 ) {
   const settings = bot.defaultOncall;
   const days = settings?.traceRetentionDays;
-  if (!settings?.enabled || !settings.traceDir || !days || ![7, 30, 90].includes(days)) return;
+  if (!hasTraceRecordingConfigured(settings) || !days || ![7, 30, 90].includes(days)) return;
   const root = validateOncallTraceDir(settings.traceDir);
   if (!root.ok) return;
   const configuredDir = settings.traceDir;
@@ -294,7 +295,8 @@ export async function expireOncallTraces(
     if (!closed(session) || !session.oncallTraceDir || dirname(dirname(session.oncallTraceDir)) !== root.resolvedPath ||
         session.chatType !== 'group' || session.larkAppId && session.larkAppId !== bot.larkAppId) continue;
     await yieldTurn();
-    if (settings !== bot.defaultOncall || !settings.enabled || settings.traceDir !== configuredDir || settings.traceRetentionDays !== days) break;
+    if (settings !== bot.defaultOncall || !hasTraceRecordingConfigured(settings)
+      || settings.traceDir !== configuredDir || settings.traceRetentionDays !== days) break;
     try {
       withStoredOncallTrace(bot, session, root.resolvedPath, (files, meta) => {
         if (meta.expired || meta.status !== 'closed' || !meta.closedAt || !(Date.parse(meta.closedAt) <= cutoff)) return false;

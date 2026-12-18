@@ -12,6 +12,8 @@ import { turnFinishedStatus, type TurnFinishedTerminalStatus } from '../core/tur
 import { readSkillFrontmatter } from '../core/skills/frontmatter.js';
 import { directSkillNames, packIdsInPolicy } from '../core/skills/references.js';
 import type { Session } from '../types.js';
+import { getCachedChatName } from '../im/lark/client.js';
+import { matchesTraceGroupNameRegex } from '../utils/trace-group-regex.js';
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../utils/atomic-write.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
 import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
@@ -276,9 +278,14 @@ export function validateOncallTraceDir(raw: string, opts?: { createIfMissing?: b
   }
 }
 
-export function isOncallTraceEligible(bot: BotConfig, session: Pick<Session, 'chatId' | 'chatType'>): boolean {
-  return bot.defaultOncall?.enabled === true && !!bot.defaultOncall.traceDir?.trim()
-    && session.chatType === 'group' && !!findOncallChat(bot.larkAppId, session.chatId);
+export function isOncallTraceEligible(bot: BotConfig, session: Pick<Session, 'chatId' | 'chatType' | 'chatDisplayName'>): boolean {
+  const settings = bot.defaultOncall;
+  if (session.chatType !== 'group' || !settings?.traceDir?.trim()) return false;
+  if (settings.enabled === true && findOncallChat(bot.larkAppId, session.chatId)) return true;
+  // Name matching is for trace collection only. It never creates a chat binding.
+  return settings.traceGroupNameRegexEnabled === true && matchesTraceGroupNameRegex(
+    settings.traceGroupNameRegex, session.chatDisplayName?.trim() || getCachedChatName(bot.larkAppId, session.chatId),
+  );
 }
 
 function traceRoot(bot: BotConfig): string {
@@ -607,6 +614,11 @@ function prepareSessionOncallTraceDir({
 }): string | undefined {
   return traceAttempt('prepare session directory', () => {
     if (session.status === 'closed' || !isOncallTraceEligible(bot, session)) return undefined;
+    // A cold lookup can finish after the daemon's title budget but before
+    // worker launch. Persist the admitting name with the new trace path.
+    if (!session.oncallTraceDir && !session.chatDisplayName?.trim() && bot.defaultOncall?.traceGroupNameRegexEnabled === true) {
+      session.chatDisplayName = getCachedChatName(bot.larkAppId, session.chatId);
+    }
     const root = sessionTraceRoot(bot, session);
     const path = session.oncallTraceDir ?? sessionTracePath(
       root, session, session.chatDisplayName || (isProtected(bot, session, protection) ? '' : session.title), now,
@@ -745,6 +757,20 @@ function canScanFirstArtifactWindow(meta: TraceCursors): boolean {
     && !meta.protectedGap && !meta.messageCursor;
 }
 
+export type RecoveredTraceCloseInfo = {
+  larkAppId: string;
+  sessionId: string;
+  chatId: string;
+  traceDir: string;
+};
+
+let recoveredTraceCloseHook: ((info: RecoveredTraceCloseInfo) => void) | undefined;
+
+/** Register a non-blocking hook invoked when `reconcileAppend` recovers an interrupted `session_closed` entry. */
+export function setRecoveredTraceCloseHook(hook: ((info: RecoveredTraceCloseInfo) => void) | undefined): void {
+  recoveredTraceCloseHook = hook;
+}
+
 function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMeta {
   const { pendingAppend: pending, ...previous } = meta;
   if (!pending) return meta;
@@ -785,6 +811,9 @@ function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMet
   }
   fsyncSync(fd);
   writeMeta(files, recovered);
+  if (previous.status === 'active' && recovered.status === 'closed' && recoveredTraceCloseHook) {
+    try { recoveredTraceCloseHook({ larkAppId: recovered.larkAppId, sessionId: recovered.sessionId, chatId: recovered.chatId, traceDir: files.path }); } catch { /* best effort */ }
+  }
   return recovered;
 }
 

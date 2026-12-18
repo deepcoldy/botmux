@@ -2908,7 +2908,7 @@ export const messages: Record<string, string> = {
   'card.dashboard.groups.project_roles.inherited': 'No group role; this bot inherits its team default role when available',
   'card.dashboard.groups.project_roles.edit': 'Edit group role',
   'card.dashboard.groups.project_roles.empty': 'No editable agents are configured for this project.',
-  'card.dashboard.groups.project_roles.footer': 'Uses the same group-role source as /role and Dashboard. Every-turn mode applies on the next message; once mode applies after a new or rebuilt session.',
+  'card.dashboard.groups.project_roles.footer': 'Shares group roles with /role and Dashboard. Edits apply the next time the bot sends the role, according to its injection setting.',
   'card.dashboard.groups.edit_role': 'Edit Role',
   'card.dashboard.groups.role_placeholder': 'Enter this bot role description for this group',
   'card.dashboard.groups.oncall_enabled': 'Oncall on {workingDir}',

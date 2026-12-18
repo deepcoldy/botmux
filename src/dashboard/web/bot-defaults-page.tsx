@@ -7,7 +7,8 @@ import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '..
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
 import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
-import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
+import type { EvidenceRef, ImprovementCoverage, ImprovementProposal, ImprovementWikiNote, WikiInboxApplyResult } from '../../services/oncall-improvement/store.js';
+import type { WikiInboxNotePreview } from '../../services/oncall-improvement/apply.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
 import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
 import { useDingtalkConnections } from './dingtalk-connections-section.js';
@@ -16,6 +17,9 @@ import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATIO
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
   projectBytedcliCustomCommandEffect, type BytedcliCustomCommandRule, type BytedcliOperationPolicyStatus } from '../../core/bytedcli-operation-policy-config.js';
 import { bytedcliCustomCommandMatches, isBytedcliConfigurableCommandPath } from '../../core/bytedcli-custom-commands.js';
+import type { BytedcliCommandRegistry } from '../../core/bytedcli-config-types.js';
+import { withBytedcliRegistrySync } from '../../core/bytedcli-registry-context.js';
+import { bytedcliConfigCommands } from './bytedcli-config-model.js';
 import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { buildBotLoopBreakerPatch } from '../../core/bot-loop-breaker-config.js';
 import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-delivery-policy.js';
@@ -63,6 +67,7 @@ import {
   WIKI_L1_HARD_MAX_LINES,
   type CompiledWikiConfig,
 } from '../../core/wiki/types.js';
+import { formatWikiInboxMarkdown } from '../../core/wiki/inbox-format.js';
 import {
   DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
   type OwnerGroupFollowConfig, type OwnerGroupFollowMatchResult, type OwnerGroupFollowRule,
@@ -193,7 +198,8 @@ import { requestJson, sendJson, type DashboardJsonResponse } from './dashboard-a
 import { cliAvailabilityRevision, useCliAvailability } from './cli-availability.js';
 import { caughtErrorText, configErrorText, responseErrorText, saveBotField, type StatusMessage } from './bot-defaults-save.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
-import type { RoleInjectMode } from './roles.js';
+import { roleInjectOptions, type RoleInjectMode } from './roles.js';
+import { isRoleInjectMode } from '../../core/role-inject-mode.js';
 import {
   CreateActionButton,
   DropdownMenu,
@@ -1099,7 +1105,12 @@ export function resolveBotDefaultsTarget(
   // 形状（按钮 / 输入框 / aria-label、无规则时的新增按钮）查找落点。
   const automation = (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id)
     || isOncallAutomationField(link.field);
-  const fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
+  let fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
+  if (!fieldLabel && section.id === 'oncall-traces') {
+    // A deep link can point to an input behind either switch. Focus the switch without enrolling the bot.
+    fieldLabel = (link.field === 'ocTrace.groupRegex' && findLabeledElement(sectionEl, label('ocTrace.groupRegexEnabled')))
+      || findLabeledElement(sectionEl, label('ocTrace.record'));
+  }
   if (automation) {
     // When no rule exists yet, take the user to the action that creates one.
     const addRule = !fieldLabel && OWNER_GROUP_FOLLOW_RULE_FIELDS.has(link.field)
@@ -2380,7 +2391,9 @@ export function BotDefaultsCard(props: {
               {(!bot.provider || bot.provider === 'lark') && <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />}
             </section>:null}
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
-              <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent} onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined} />
+              <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
+                onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
+                onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined} />
             </section>:null}
             {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
           </BdTabGrid>
@@ -2418,11 +2431,11 @@ export function BotDefaultsCard(props: {
                 </section>
                 <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'traces'} id={botDefaultsSectionDomId('oncall-traces')}>
                   <TraceViewer bot={bot} active={activeTab === 'oncall' && page === 'traces'}
-                    expand={page === 'search' || props.oncallTarget?.field === 'botDefaults.oncallTraceDirField'}
-                    setup={() => props.onLocate('working-dir')}>
+                    expand={page === 'search' || (props.oncallTarget?.section?.id === 'oncall-traces' && !!props.oncallTarget.field)}>
                     {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
                       <TraceSettings bot={bot} usage={usage}
-                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceRetentionDays])}
+                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.enabled, bot.defaultOncall?.traceDir,
+                          bot.defaultOncall?.traceRetentionDays, bot.defaultOncall?.traceGroupNameRegex, bot.defaultOncall?.traceGroupNameRegexEnabled])}
                         saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
                     </AgentManagedLock>}
                   </TraceViewer>
@@ -6948,6 +6961,11 @@ export interface ImprovementView {
     dropped?: Array<{ targetId: string; reason: string }>;
     notification: ImprovementProposal['notification']['state'];
     publications?: ImprovementProposal['publications'];
+    includeWikiNotes?: boolean;
+    wikiRoot?: string;
+    wikiNotes?: ImprovementWikiNote[];
+    wikiNotePreviews?: WikiInboxNotePreview[];
+    wikiInbox?: WikiInboxApplyResult;
     snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
     edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
   }>;
@@ -7139,8 +7157,9 @@ function skillRegistryJson(registries: OncallSelfImprovementConfig['skillRegistr
   return `{\n${rows.join(',\n')}\n}`;
 }
 
-function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
+export function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
   return a.playbookSkillName === b.playbookSkillName && a.enabled === b.enabled && a.time === b.time && a.timezone === b.timezone && a.teamRole === b.teamRole
+    && (a.wikiInboxEnabled === true) === (b.wikiInboxEnabled === true)
     && JSON.stringify(a.weekdays ?? null) === JSON.stringify(b.weekdays ?? null)
     && sameReviewPrompt(a.reviewPrompt, b.reviewPrompt)
     && JSON.stringify(a.analyzer) === JSON.stringify(b.analyzer)
@@ -7341,6 +7360,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
             target: result.body.detail.targetLabel,
             line: result.body.detail.line,
           }));
+        } else if (result.body?.error === 'wiki_notes_confirmation_required') {
+          setNotice(tr('botDefaults.oncallV2WikiConfirmRequired'));
         } else {
           setNotice(tr('botDefaults.oncallImproveActionFailed', { reason: String(result.body?.error ?? result.status) }));
         }
@@ -7784,6 +7805,16 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
             <button type="button" className="oncall-v2-text-button" onClick={() => void localRole()}>{tV2('ViewRole')}</button>
             {rolePreview !== undefined && <pre className="oncall-improve-diff">{rolePreview === null ? tr('botDefaults.oncallImproveUnavailable') : rolePreview || tV2('NoRole')}</pre>}
           </div>
+          <div className={`oncall-v2-choice ${draft.wikiInboxEnabled === true ? 'is-current' : ''}`}>
+            <div className="oncall-v2-choice-head"><label><input type="checkbox" checked={draft.wikiInboxEnabled === true} disabled={disabled}
+              data-oncall-wiki-inbox-toggle
+              onChange={event => setDraft({ ...draft, wikiInboxEnabled: event.currentTarget.checked ? true : undefined })} /><strong>{tr('botDefaults.oncallV2WikiInbox')}</strong></label>
+              <small className="oncall-improve-pill">{tr('botDefaults.oncallV2Optional')}</small></div>
+            <p>{tr('botDefaults.oncallV2WikiInboxHelp')}</p>
+            <small>{bot.compiledWiki?.root
+              ? tr('botDefaults.oncallV2WikiInboxConfigured', { root: bot.compiledWiki.root })
+              : tr('botDefaults.oncallV2WikiInboxNeedsWiki')}</small>
+          </div>
         </div>
       </section>
       {renderWorkspace && <h4 data-oc-section="advanced" className="bd-section-title">{tr('oncallBoard.advanced')}</h4>}
@@ -8058,15 +8089,59 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
 }) {
   const tr = useT();
   const [shown, setShown] = useState<string>();
+  const [wikiIncluded, setWikiIncluded] = useState<Record<string, boolean>>({});
   const proposal = view.proposals.find(item => item.id === shown) ?? view.proposals[0];
   if (!proposal) return null;
   const all = proposal.edits.map(edit => edit.targetId);
   const options = selected[proposal.id] ?? all;
-  const approve = (ids: string[]) => void action('approve', { id: proposal.id, version: proposal.version, selected: ids });
+  const wikiNotes = proposal.wikiNotes ?? [];
+  const hasWikiNotes = wikiNotes.length > 0;
+  const wikiKey = `${proposal.id}:${proposal.version}`;
+  // Default checked because the full rendered Markdown is shown inline on this page,
+  // keeping approval one-click while letting users uncheck to apply edits only.
+  const includeWiki = hasWikiNotes && (wikiIncluded[wikiKey] ?? true);
+  const approve = (ids: string[], withWiki?: boolean) => void action(
+    'approve',
+    hasWikiNotes
+      ? { id: proposal.id, version: proposal.version, selected: ids, includeWikiNotes: withWiki ?? includeWiki }
+      : { id: proposal.id, version: proposal.version, selected: ids },
+  );
   const reject = () => void action('reject', { id: proposal.id, version: proposal.version });
-  const approveReason = !working ? tr('botDefaults.oncallImproveEnableFirst') : '';
+  const wikiOnly = hasWikiNotes && all.length === 0;
+  const approveAllDisabled = disabled || !working || (wikiOnly && !includeWiki);
+  const approveReason = !working
+    ? tr('botDefaults.oncallImproveEnableFirst')
+    : (wikiOnly && !includeWiki ? tr('botDefaults.oncallV2WikiConfirmRequired') : '');
   const label = (edit: ImprovementView['proposals'][number]['edits'][number]) => edit.kind === 'role'
     ? tr('botDefaults.oncallV2DefaultRole') : edit.path?.split('/').slice(-2).join('/') ?? 'SKILL.md';
+  const evidenceById = new Map(proposal.evidence.map(ref => [ref.id, ref]));
+  const renderedWikiNotes = wikiNotes.map((note, index) => {
+    const serverPreview = proposal.wikiNotePreviews?.[index];
+    if (serverPreview) return { note, preview: serverPreview };
+    try {
+      const createdAt = Number.isFinite(proposal.createdAt)
+        ? new Date(proposal.createdAt).toISOString()
+        : '1970-01-01T00:00:00.000Z';
+      return {
+        note,
+        preview: formatWikiInboxMarkdown({
+          source: 'oncall-improvement',
+          entity: note.entity,
+          kind: note.kind,
+          title: note.title,
+          body: note.body,
+          confidence: note.confidence,
+          refs: [`proposal:${proposal.id}`, ...note.evidenceIds],
+          createdAt,
+        }),
+      };
+    } catch {
+      return {
+        note,
+        preview: { markdown: note.body, lineCount: note.body.split('\n').length, maxLines: 50, truncated: false },
+      };
+    }
+  });
   const coverage = tr('botDefaults.oncallV2ProposalCoverage', { chats: proposal.coverage.chatsRead, sessions: proposal.coverage.sessionsRead,
     push: tr(`botDefaults.oncallV2Push.${proposal.notification}`) });
   return <div className="oncall-v2-proposals">
@@ -8077,7 +8152,14 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
             <span className="oncall-improve-pill">{formatImprovementProposal(tr, proposal.state)}</span></h4>
           {proposal.state === 'pending' && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm" disabled={disabled} onClick={reject}>{tr('botDefaults.oncallV2Reject')}</button>
-            <button type="button" className="btn-sm btn-primary" disabled={disabled || !working} title={approveReason} onClick={() => approve(all)}>{tr('botDefaults.oncallV2ApplyAll')}</button>
+            <button type="button" className="btn-sm btn-primary" disabled={approveAllDisabled} title={approveReason}
+              onClick={() => approve(all, includeWiki)}>
+              {wikiOnly
+                ? tr('botDefaults.oncallV2ApplyAllWiki', { count: wikiNotes.length })
+                : (hasWikiNotes && !includeWiki
+                  ? tr('botDefaults.oncallV2ApplyChangesOnly')
+                  : tr('botDefaults.oncallV2ApplyAll'))}
+            </button>
           </div>}
         </div>
         <p>{new Date(proposal.createdAt).toLocaleString()} · {coverage}</p>
@@ -8115,16 +8197,62 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
             })}</div>}
         </article>;
       })}
+      {hasWikiNotes && <section className="oncall-v2-wiki-notes" data-oncall-wiki-notes>
+        <div className="oncall-v2-bar">
+          <h5>{tr('botDefaults.oncallV2WikiNotesTitle', { count: wikiNotes.length })}</h5>
+          {proposal.wikiRoot && <code>{proposal.wikiRoot}/inbox/</code>}
+        </div>
+        <p className="bd-section-note" data-oncall-wiki-rollback-notice>{tr('botDefaults.oncallV2WikiRollbackNotice')}</p>
+        {renderedWikiNotes.map(({ note, preview }, index) => <article className="oncall-v2-edit oncall-v2-wiki-note" data-oncall-wiki-note={index} key={`${proposal.id}:wiki:${index}:${note.entity}:${note.title}`}>
+          <header className="oncall-v2-bar"><div className="oncall-v2-inline">
+            <strong>📝 {note.title}</strong>
+            <span className="oncall-improve-pill">{note.entity}</span>
+            <span className="oncall-improve-pill">{note.kind}</span>
+            <span className="oncall-improve-pill">{note.confidence}</span>
+            <small>{tr('botDefaults.oncallV2WikiLines', { lines: preview.lineCount, max: preview.maxLines })}</small>
+            {preview.truncated && <span className="oncall-improve-pill is-warn" data-oncall-wiki-truncated>{tr('botDefaults.oncallV2WikiTruncated', { max: preview.maxLines })}</span>}
+          </div></header>
+          <pre className="oncall-improve-diff" data-oncall-wiki-markdown>{preview.markdown}</pre>
+          {!!note.evidenceIds.length && <div className="oncall-v2-inline oncall-v2-evidence">
+            {note.evidenceIds.map(id => {
+              const ref = evidenceById.get(id);
+              const text = ref
+                ? `📎 ${id} · ${ref.chatId ? view.chatNames?.[ref.chatId] ?? ref.messageId : ref.sessionId}`
+                : `📎 ${id}`;
+              return ref?.chatId
+                ? <a key={id} href={`https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(ref.chatId)}`}
+                    target="_blank" rel="noopener noreferrer">{text}</a>
+                : <span key={id}>{text}</span>;
+            })}
+          </div>}
+        </article>)}
+      </section>}
+      {proposal.wikiInbox && <p className="bd-section-note" data-oncall-wiki-inbox-status>
+        {tr('botDefaults.oncallV2WikiInboxStatus', {
+          status: proposal.wikiInbox.status,
+          count: proposal.wikiInbox.notes.length,
+        })}
+        {proposal.wikiInbox.duplicates?.length
+          ? ` · ${tr('botDefaults.oncallV2WikiInboxDuplicates', { count: proposal.wikiInbox.duplicates.length })}`
+          : ''}
+        {proposal.wikiInbox.error ? ` · ${proposal.wikiInbox.error}` : ''}
+      </p>}
       {proposal.state === 'pending' && <section className="oncall-v2-review-options"><h5>{tr('botDefaults.oncallV2SelectEdits')}</h5>
         {proposal.edits.map(edit => <label key={edit.targetId}><input type="checkbox" checked={options.includes(edit.targetId)} disabled={disabled}
           onChange={event => setSelected({ ...selected, [proposal.id]: event.currentTarget.checked ? [...options, edit.targetId] : options.filter(id => id !== edit.targetId) })} /> {label(edit)}</label>)}
-        <button type="button" className="btn-sm" disabled={disabled || !working || options.length === 0} onClick={() => approve(options)}>{tr('botDefaults.oncallImproveApprove')}</button>
+        {hasWikiNotes && <label data-oncall-wiki-include-label><input type="checkbox" data-oncall-wiki-include checked={includeWiki} disabled={disabled}
+          onChange={event => setWikiIncluded({ ...wikiIncluded, [wikiKey]: event.currentTarget.checked })} /> {tr('botDefaults.oncallV2IncludeWikiNotes', { count: wikiNotes.length })}</label>}
+        <button type="button" className="btn-sm" disabled={disabled || !working || (options.length === 0 && !includeWiki)}
+          title={hasWikiNotes && options.length === 0 && !includeWiki ? tr('botDefaults.oncallV2WikiConfirmRequired') : undefined}
+          onClick={() => approve(options, includeWiki)}>{tr('botDefaults.oncallImproveApprove')}</button>
       </section>}
       {proposal.snapshot && <section><h5>{tr('botDefaults.oncallImproveSnapshot')}</h5><ul>
         {proposal.snapshot.map(item => <li key={item.path ?? item.kind}>{item.path ?? tr('botDefaults.oncallV2DefaultRole')} · {tr(item.existed ? 'botDefaults.oncallImproveSnapshotSaved' : 'botDefaults.oncallImproveSnapshotAbsent')}</li>)}
-      </ul></section>}
-      {view.proposals.map(item => item.id !== proposal.id || item.hasSnapshot ? <div className="oncall-v2-history oncall-v2-bar" key={item.id}>
-        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {formatImprovementProposal(tr, item.state)} · {tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
+      </ul>{(proposal.wikiInbox?.notes.length ?? 0) > 0 && <p className="bd-section-note">{tr('botDefaults.oncallV2WikiRollbackNotice')}</p>}</section>}
+      {view.proposals.map(item => item.id !== proposal.id || item.hasSnapshot || !!item.wikiInbox ? <div className="oncall-v2-history oncall-v2-bar" key={item.id}>
+        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {formatImprovementProposal(tr, item.state)} · {item.wikiNotes?.length
+          ? tr('botDefaults.oncallV2EditAndWikiCount', { edits: item.edits.length, notes: item.wikiNotes.length })
+          : tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
         {item.state === 'applied' && item.hasSnapshot && <button type="button" className="btn-sm" disabled={disabled}
           onClick={() => void action('rollback', { id: item.id, version: item.version })}>{tr('botDefaults.oncallV2Rollback')}</button>}
       </div> : null)}
@@ -8138,9 +8266,23 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         <p>{tr('botDefaults.oncallImproveCoverage', { chats: proposal.coverage.chatsRead, sessions: proposal.coverage.sessionsRead,
           gaps: proposal.coverage.chatsSkipped.length, skipped: proposal.coverage.sessionsSkipped })}</p><hr />
         {proposal.edits.map(edit => <div key={edit.targetId}><strong>{label(edit)}</strong><p>{edit.rationale}</p></div>)}
-        <p>{tr('botDefaults.oncallV2FeishuTotal', { count: proposal.edits.length })}</p>
-        {proposal.state === 'pending' && <div className="oncall-v2-preview-actions" aria-hidden="true"><span>{tr('botDefaults.oncallV2ApplyAll')}</span><span>{tr('botDefaults.oncallV2Reject')}</span></div>}
-      </div></div><p>{tr('botDefaults.oncallV2FeishuHelp')}</p>
+        {wikiNotes.map((note, index) => <div key={`preview-wiki-${index}-${note.entity}`}><strong>{note.entity} · {note.title}</strong><p>{note.body.slice(0, 220)}{note.body.length > 220 ? '…' : ''}</p></div>)}
+        <p>{hasWikiNotes
+          ? tr('botDefaults.oncallV2FeishuTotalWithWiki', { edits: proposal.edits.length, notes: wikiNotes.length })
+          : tr('botDefaults.oncallV2FeishuTotal', { count: proposal.edits.length })}</p>
+        {proposal.state === 'pending' && <div className="oncall-v2-preview-actions" aria-hidden="true">
+          {wikiOnly ? <>
+            <span>{tr('botDefaults.oncallV2FeishuViewFullMarkdown')}</span>
+            <span>{tr('botDefaults.oncallV2Reject')}</span>
+          </> : hasWikiNotes ? <>
+            <span>{tr('botDefaults.oncallV2ApplyChangesOnly')}</span>
+            <span>{tr('botDefaults.oncallV2Reject')}</span>
+          </> : <>
+            <span>{tr('botDefaults.oncallV2ApplyAll')}</span>
+            <span>{tr('botDefaults.oncallV2Reject')}</span>
+          </>}
+        </div>}
+      </div></div><p>{hasWikiNotes ? tr('botDefaults.oncallV2FeishuHelpWithWiki') : tr('botDefaults.oncallV2FeishuHelp')}</p>
     </aside>
   </div>;
 }
@@ -8152,6 +8294,7 @@ export function WorkingDirSection(props: {
   putCardPref(patch: CardPrefPatch): Promise<JsonResponse>;
   lock?: AgentLockInfo | null;
   onOpenOncall?(): void;
+  onOpenTraces?(): void;
 }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
@@ -8269,6 +8412,10 @@ export function WorkingDirSection(props: {
       {mode === 'oncall' && props.onOpenOncall && !bot.apiOnly && bot.brand !== 'lark' && <div className="oncall-wd-link">
         <div><strong>{tr('botDefaults.oncallV2Entry')}</strong><p>{tr('botDefaults.oncallV2EntryHelp')}</p></div>
         <button type="button" className="btn-sm btn-primary" onClick={props.onOpenOncall}>{tr('botDefaults.oncallV2Enter')}</button>
+      </div>}
+      {mode !== 'oncall' && props.onOpenTraces && <div className="oncall-wd-link">
+        <div><strong>{tr('oncallBoard.traces')}</strong><p>{tr('ocTrace.entryHelp')}</p></div>
+        <button type="button" className="btn-sm" data-action="open-traces" onClick={props.onOpenTraces}>{tr('ocTrace.settings')}</button>
       </div>}
       </AgentManagedLock>
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
@@ -8934,7 +9081,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [info, setInfo] = useState<{
-    bytedcliOperationPolicy?: BytedcliOperationPolicyStatus;
+    bytedcliOperationPolicy?: BytedcliOperationPolicyStatus & { registry?: BytedcliCommandRegistry; registryRevision?: string };
     bytedcliOperationPresets?: PluginBytedcliOperationPresetsSnapshot;
     bytedcliCommandDiscoverySupported?: boolean;
     authorizedCount?: number;
@@ -8999,36 +9146,40 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   }, [bot.larkAppId, enabled, strict, policyRefresh]);
 
   const hostPolicy = info?.bytedcliOperationPolicy;
+  const registry = hostPolicy?.registry;
+  const scoped = <T,>(work: () => T): T => withBytedcliRegistrySync(registry, work);
+  const versionFields = { cliVersion: registry?.cliVersion ?? BYTEDCLI_AUDITED_RELEASE,
+    catalogVersion: registry?.catalogVersion ?? BYTEDCLI_OPERATION_CATALOG_VERSION };
   let globalPolicy: ReturnType<typeof parseBytedcliOperationPolicy>;
   let policyState: 'pending' | 'unavailable' | 'invalid' | 'ready' = info === null ? 'pending' : 'unavailable';
-  if (strict && hostPolicy?.schema === BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA && hostPolicy.cliVersion === BYTEDCLI_AUDITED_RELEASE
-    && hostPolicy.catalogVersion === BYTEDCLI_OPERATION_CATALOG_VERSION) {
+  if (strict && hostPolicy?.schema === BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA && (registry
+    || hostPolicy.cliVersion === BYTEDCLI_AUDITED_RELEASE && hostPolicy.catalogVersion === BYTEDCLI_OPERATION_CATALOG_VERSION)) {
     if (hostPolicy.global?.state === 'invalid') policyState = 'invalid';
     else if (hostPolicy.global?.state === 'default' || hostPolicy.global?.state === 'valid') {
       try {
-        globalPolicy = parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
-          catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules: hostPolicy.global.rules,
-          ...(hostPolicy.global.customCommands !== undefined ? {customCommands: hostPolicy.global.customCommands} : {}) });
+        globalPolicy = scoped(() => parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, ...versionFields, rules: hostPolicy.global.rules,
+          ...(hostPolicy.global.customCommands !== undefined ? {customCommands: hostPolicy.global.customCommands} : {}) }));
         policyState = 'ready';
       } catch { policyState = 'unavailable'; }
     }
   }
-  const customCommands = policy?.bytedcliOperationPolicy?.customCommands ?? [];
+  const customCommands = registry ? hostPolicy?.botCustomCommands ?? [] : policy?.bytedcliOperationPolicy?.customCommands ?? [];
+  const effectiveBotPolicy = registry ? { ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+    ...versionFields, rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands } : policy?.bytedcliOperationPolicy;
   const customPaths = [...new Map([...globalPolicy?.customCommands ?? [], ...customCommands]
     .map(row => [row.path.join(' '), row.path])).values()].sort((a, b) => a.join(' ') < b.join(' ') ? -1 : 1);
+  const showOriginalOperation = (row: {id: string; path: readonly string[]; aliases?: readonly (readonly string[])[]}) =>
+    !customPaths.some(path => [row.path, ...row.aliases ?? []].some(registered => registered.length === path.length
+      && registered.every((word, i) => word === path[i]))) || globalPolicy?.rules[row.id] !== undefined
+      || policy?.bytedcliOperationPolicy?.rules[row.id] !== undefined;
   const operationRows = [
     ...customPaths.map(path => ({kind: 'custom' as const, id: `custom.${path.join('.')}`, path,
       effect: projectBytedcliCustomCommandEffect(path, [...globalPolicy?.customCommands??[],...customCommands]
         .filter(row=>bytedcliCustomCommandMatches(row.path,['--site','cn',...path]))), condition: undefined})),
-    ...BYTEDCLI_OPERATION_CATALOG.filter(row => {
-      if (row.effect !== 'read' && row.effect !== 'write') return false;
-      const replaced = customPaths.some(path => [row.path, ...row.aliases].some(registered => registered.length === path.length
-        && registered.every((word,i) => word === path[i])));
-      // Keep an explicit original operationId rule visible/editable beside the
-      // declaration row; it still participates in deny > actor > machine.
-      return !replaced || globalPolicy?.rules[row.id] !== undefined
-        || policy?.bytedcliOperationPolicy?.rules[row.id] !== undefined;
-    }).map(row => ({...row, kind: 'builtin' as const})),
+    ...(registry ? bytedcliConfigCommands(registry).filter(row => row.source !== 'custom' && (row.effect === 'read' || row.effect === 'write'))
+      .filter(showOriginalOperation).map(row => ({ id: row.id, path: row.path, effect: row.effect as 'read' | 'write', execution: row.execution,
+        condition: typeof row.value.condition === 'string' ? row.value.condition : undefined, source: row.source, kind: 'builtin' as const }))
+      : BYTEDCLI_OPERATION_CATALOG.filter(row => row.effect === 'read' || row.effect === 'write').filter(showOriginalOperation).map(row => ({...row, kind: 'builtin' as const}))),
   ];
   const botRuleFor = (row: typeof operationRows[number]) => row.kind === 'custom'
     ? customCommands.find(command => command.path.join(' ') === row.path.join(' '))?.rule
@@ -9046,8 +9197,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (value === '') delete rules[operationId];
     else rules[operationId] = value as 'machine' | 'actor' | 'deny';
     try {
-      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
-        catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules });
+      const parsed = scoped(() => parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+        ...versionFields, rules }));
       return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
     } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
@@ -9075,9 +9226,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       .filter(row => row.path.join(' ') !== previousPath?.join(' '));
     if (command) customCommands.push(command);
     try {
-      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
-        cliVersion: BYTEDCLI_AUDITED_RELEASE, catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION,
-        rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands });
+      const parsed = scoped(() => parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+        ...versionFields, rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands }));
       return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
     } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
@@ -9282,7 +9432,11 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {tr(`botDefaults.bytedcliPolicyState.${policyState}`)}
         </p>
         <p className="bd-section-note">{tr('botDefaults.bytedcliPolicyHelp')}</p>
-        <BytedcliCommandRuleEditor key={bot.larkAppId} botPolicy={policy?.bytedcliOperationPolicy} globalPolicy={globalPolicy}
+        {registry ? <p className="bd-section-note" data-action="bytedcli-registry-version">
+          <a href="#/bytedcli-config">{tr('nav.bytedcliConfig')}</a> · {tr('bytedcliConfig.revision')}: {hostPolicy?.registryRevision ?? registry.catalogVersion}
+        </p> : null}
+        <BytedcliCommandRuleEditor key={bot.larkAppId} botPolicy={effectiveBotPolicy} globalPolicy={globalPolicy}
+          identityOnly={!!registry}
           disabled={busy || policyState !== 'ready'} supported={hostPolicy?.customCommandsSupported === true}
           declarationsSupported={hostPolicy?.commandDeclarationsSupported===true}
           discoverySupported={info?.bytedcliCommandDiscoverySupported === true}
@@ -9328,10 +9482,10 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
               <th key={column} style={{ padding: '8px' }}>{tr(`botDefaults.bytedcliPolicy${column}`)}</th>)}</tr></thead>
             <tbody>{visibleOperations.map(row => {
               const custom = row.kind === 'custom', argv = ['--site', 'cn', ...row.path];
-              const effective = policyState === 'ready' ? custom
-                ? resolveBytedcliCustomCommandRule(argv, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined)
-                : resolveBytedcliOperationRule(row.id, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined, argv) : undefined;
-              const globalCustom = custom && globalPolicy ? resolveBytedcliCustomCommandRule(argv, globalPolicy) : undefined;
+              const effective = policyState === 'ready' ? scoped(() => custom
+                ? resolveBytedcliCustomCommandRule(argv, globalPolicy, effectiveBotPolicy ?? undefined)
+                : resolveBytedcliOperationRule(row.id, globalPolicy, effectiveBotPolicy ?? undefined, argv)) : undefined;
+              const globalCustom = custom && globalPolicy ? scoped(() => resolveBytedcliCustomCommandRule(argv, globalPolicy)) : undefined;
               const globalMatches = custom && globalPolicy?.customCommands?.some(command => bytedcliCustomCommandMatches(command.path, argv));
               const globalRule = custom ? globalMatches && globalCustom ? globalCustom.enabled ? globalCustom.identity : 'deny' : 'inherit'
                 : globalPolicy?.rules[row.id] ?? 'inherit';
@@ -9343,7 +9497,6 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                 <td style={{ padding: '8px', width: '48%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
                   {custom ? <>
                     <code>bytedcli {row.path.join(' ')} …</code>
-                    <span className="bd-command-rule-custom-label">{tr('botDefaults.bytedcliRuleCustomLabel')}</span>
                     {declaration?.parameters?<small data-action={`bytedcli-parameters-${row.id}`} style={{display:'block',marginTop:4}}>
                       {[...declaration.parameters.flags,...declaration.parameters.positionals].map(p=>`${p.name}${p.required?' *':''} (${p.type})`).join(', ')||tr('botDefaults.bytedcliParameters.noArguments')}
                     </small>:null}
@@ -9360,8 +9513,10 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                   </> : <>
                     <code style={{ display: 'block', whiteSpace: 'normal' }}>{row.id}</code>
                     <span style={{ display: 'block', marginTop: '4px' }}>{row.path.join(' ')}</span>
+                    {registry && 'source' in row ? <span className="bd-command-rule-custom-label">{tr(`bytedcliConfig.source.${row.source}`)}</span> : null}
+                    {registry ? <a href={`#/bytedcli-config?command=${encodeURIComponent(row.id)}`}>{tr('bytedcliConfig.edit')}</a> : null}
                     {row.condition ? <small id={conditionId} style={{ display: 'block', marginTop: '4px', lineHeight: 1.5 }}>{row.condition}</small> : null}
-                    {hostPolicy?.builtinCommandDeclarationsSupported && isBytedcliConfigurableCommandPath(row.path) ?
+                    {!registry && hostPolicy?.builtinCommandDeclarationsSupported && isBytedcliConfigurableCommandPath(row.path) ?
                       <button type="button" disabled={customActions.disabled} data-action={`bytedcli-builtin-edit-${row.id}`}
                         aria-label={`${tr('botDefaults.bytedcliRuleEdit')}: ${row.path.join(' ')}`}
                         onClick={() => customActions.edit(row.path)}>{tr('botDefaults.bytedcliRuleEdit')}</button> : null}
@@ -10732,7 +10887,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
         if (!active) return;
         if (r.ok && body.ok) {
           const nextRole = typeof body.role === 'string' ? body.role : '';
-          const nextMode: RoleInjectMode = body.injectMode === 'once' ? 'once' : 'every';
+          const nextMode = isRoleInjectMode(body.injectMode) ? body.injectMode : 'every';
           setSnapshot({ role: nextRole, injectMode: nextMode });
           setRole(nextRole);
           setInjectMode(nextMode);
@@ -10777,7 +10932,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
           setReloadVersion(value => value + 1);
           return;
         }
-        const storedMode: RoleInjectMode = body.injectMode === 'once' || body.injectMode === 'every'
+        const storedMode = isRoleInjectMode(body.injectMode)
           ? body.injectMode
           : mode;
         setSnapshot({ role: body.role, injectMode: storedMode });
@@ -10789,10 +10944,8 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
     });
   }
 
-  const injectOptions: Array<{ value: RoleInjectMode; label: string }> = [
-    { value: 'every', label: tr('roles.injectModeEvery') },
-    { value: 'once', label: tr('roles.injectModeOnce') },
-  ];
+  // WeCom assembles its own role outside the daemon's session prompt.
+  const injectOptions = roleInjectOptions(tr, !isWecomSource(bot));
 
   return (
     <section className="bd-section">
@@ -10816,7 +10969,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
           label={dropdownLabel(injectOptions, injectMode)}
           value={injectMode}
           options={injectOptions}
-          onChange={mode => { const next = mode === 'once' ? 'once' : 'every'; setInjectMode(next); void putRole(role, role.trim() === '', next); }}
+          onChange={mode => { setInjectMode(mode); void putRole(role, role.trim() === '', mode); }}
         />
       </div>
       <div className="actions">

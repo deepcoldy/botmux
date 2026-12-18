@@ -95,6 +95,7 @@ export const PLUGIN_OBSERVATION_SOURCES = [
   'vc.meeting',
   'schedule.run',
   'trigger.result',
+  'trace.settled',
 ] as const;
 export type PluginObservationSource = (typeof PLUGIN_OBSERVATION_SOURCES)[number];
 
@@ -104,6 +105,7 @@ export const PLUGIN_OBSERVATION_EVENT_KINDS = [
   'vc_activity',
   'schedule_settled',
   'trigger_settled',
+  'trace_settled',
 ] as const;
 export type PluginObservationEventKind = (typeof PLUGIN_OBSERVATION_EVENT_KINDS)[number];
 

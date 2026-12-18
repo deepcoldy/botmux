@@ -251,7 +251,9 @@ import { createGroupWithBots, transferGroupOwner } from '../services/group-creat
 import * as oncallStore from '../services/oncall-store.js';
 import { readOncallTraces } from '../services/oncall-trace-view.js';
 import { traceReportRequest } from '../services/oncall-trace-report.js';
+import { hasTraceSettledObserver, scheduleTraceSettledNotification } from '../services/oncall-trace-runtime.js';
 import { captureOncallBytedcliTrace, validateOncallTraceDir } from '../services/oncall-trace.js';
+import { validateTraceGroupNameRegex } from '../utils/trace-group-regex.js';
 import { ONCALL_BYTEDCLI_TRACE_ROUTE, parseBytedcliTrace } from '../services/oncall-trace-bytedcli.js';
 import { maxArtifactBytes } from '../services/oncall-trace-artifact.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
@@ -604,7 +606,8 @@ import {
   type DocSubscription,
 } from '../services/doc-subs-store.js';
 import { fetchDocTitle, resolveDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
-import { isValidRoleChatId, isRoleCompositionMode, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleFile, writeRoleComposition, RoleContentRequiredError, deleteRoleFile, readRoleInjectMode, writeRoleInjectMode, deleteRoleMeta, readRoleDispatchCompletionEnabled, writeRoleDispatchCompletionEnabled, readRoleReplyPrivately, writeRoleReplyPrivately, readRolePrivateReplyNotice, writeRolePrivateReplyNotice, type RoleInjectMode } from './role-resolver.js';
+import { isValidRoleChatId, isRoleCompositionMode, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleFile, writeRoleComposition, RoleContentRequiredError, deleteRoleFile, readRoleInjectMode, writeRoleInjectMode, deleteRoleMeta, readRoleDispatchCompletionEnabled, writeRoleDispatchCompletionEnabled, readRoleReplyPrivately, writeRoleReplyPrivately, readRolePrivateReplyNotice, writeRolePrivateReplyNotice } from './role-resolver.js';
+import { isRoleInjectMode } from './role-inject-mode.js';
 import {
   deleteRoleProfileEntry,
   deleteRoleProfileIfEmpty,
@@ -3720,7 +3723,25 @@ ipcRoute('POST', '/api/sessions/:sessionId/oncall-trace', async (req, res, param
           && getBot(ds.larkAppId).config === bot;
       },
     }, body);
-    if (result) return jsonRes(res, result.ok ? 200 : 400, result);
+    if (result) {
+      const larkAppId = ds.larkAppId;
+      const sessionId = params.sessionId;
+      const expectedTraceDir = ds.session.oncallTraceDir;
+      const shouldNotify = result.ok && body.operation === 'report' && !!expectedTraceDir;
+      const response = jsonRes(res, result.ok ? 200 : 400, result);
+      if (shouldNotify && hasTraceSettledObserver()) {
+        // Defer snapshot/store reads via setImmediate until after the HTTP reply
+        // is flushed; skip `getBot`/`getSessionFresh` unless a plugin subscribes.
+        scheduleTraceSettledNotification(larkAppId, 'updated', () => {
+          const freshBot = getBot(larkAppId).config;
+          const freshSession = sessionStore.getSessionFresh(sessionId);
+          if (!freshSession || freshSession.protectedResults || freshBot.protectedResults
+            || freshSession.oncallTraceDir !== expectedTraceDir) return undefined;
+          return { bot: freshBot, session: freshSession };
+        });
+      }
+      return response;
+    }
   } catch { /* Invalid archive or revoked access. */ }
   return jsonRes(res, 403, { ok: false, error: 'trace_unavailable' });
 });
@@ -14804,10 +14825,8 @@ ipcRoute('PUT', '/api/roles/:chatId', requireBoundBot(async (req, res, p) => {
   const body = await readJsonBodyOrBadJson<{ content?: unknown; compositionMode?: unknown; injectMode?: unknown; dispatchCompletionEnabled?: unknown; replyPrivately?: unknown; privateReplyNotice?: unknown }>(req, res);
   if (body === BAD_JSON) return;
   // injectMode is a per-chat setting that can be updated on its own (no content)
-  // — e.g. toggling "inject once" for a chat whose effective role is the team
-  // default. Only 'every'/'once' are accepted; anything else is ignored.
-  const injectMode: RoleInjectMode | undefined =
-    body.injectMode === 'once' ? 'once' : body.injectMode === 'every' ? 'every' : undefined;
+  // — e.g. changing the frequency for a chat that inherits its team role.
+  const injectMode = isRoleInjectMode(body.injectMode) ? body.injectMode : undefined;
   const dispatchCompletionEnabled = typeof body.dispatchCompletionEnabled === 'boolean'
     ? body.dispatchCompletionEnabled
     : undefined;
@@ -18452,7 +18471,8 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
   if (!current()) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   try {
     if ('prompts' in body) {
-      if ('traceDir' in body || 'days' in body || 'traceBytedcli' in body || 'traceThreadFollowup' in body || 'traceChatFollowup' in body) throw new Error('invalid_trace_settings');
+      if ('traceDir' in body || 'days' in body || 'traceBytedcli' in body || 'traceThreadFollowup' in body || 'traceChatFollowup' in body
+        || 'traceGroupNameRegex' in body || 'traceGroupNameRegexEnabled' in body) throw new Error('invalid_trace_settings');
       const snapshot = await oncallStore.setOncallTracePrompts(appId, body.prompts, body.revision, current);
       if (!current()) throw new Error('owner_required');
       return jsonRes(res, 200, { ok: true, ...snapshot });
@@ -18460,6 +18480,13 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
     if ((body.traceBytedcli !== undefined && typeof body.traceBytedcli !== 'boolean') ||
       typeof body.traceDir !== 'string' || typeof body.days !== 'number' || (body.days && body.confirmExpiry !== true))
       throw new Error('invalid_trace_settings');
+    const { traceGroupNameRegex, traceGroupNameRegexEnabled } = body;
+    if ((traceGroupNameRegexEnabled !== undefined && typeof traceGroupNameRegexEnabled !== 'boolean')
+      || (traceGroupNameRegex !== undefined && typeof traceGroupNameRegex !== 'string'))
+      throw new Error('invalid_trace_group_regex');
+    if (traceGroupNameRegex !== undefined && (traceGroupNameRegex.trim() || traceGroupNameRegexEnabled)
+      && !validateTraceGroupNameRegex(traceGroupNameRegex))
+      throw new Error('invalid_trace_group_regex');
     const traceDir = body.traceDir.trim();
     if (traceDir) {
       const validated = validateOncallTraceDir(traceDir, { createIfMissing: true });
@@ -18467,6 +18494,7 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
     }
     const defaultOncall = await oncallStore.setOncallTraceSettings(
       appId, traceDir, body.days, current, body.traceBytedcli, body.traceThreadFollowup, body.traceChatFollowup,
+      traceGroupNameRegex, traceGroupNameRegexEnabled,
     );
     return jsonRes(res, 200, { ok: true, defaultOncall, traceBytedcli: defaultOncall.traceBytedcli === true });
   } catch (error) {
@@ -18584,7 +18612,18 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
       if (selected !== undefined && (!Array.isArray(selected) || !selected.every(id => typeof id === 'string'))) {
         return jsonRes(res, 400, { ok: false, error: 'invalid_targets' });
       }
-      const decision = runtime.decide({ id: body.id, version: body.version, owner, decision: action, selected });
+      const includeWikiNotes = body.includeWikiNotes;
+      if (includeWikiNotes !== undefined && typeof includeWikiNotes !== 'boolean') {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_targets' });
+      }
+      const decision = runtime.decide({
+        id: body.id,
+        version: body.version,
+        owner,
+        decision: action,
+        selected,
+        includeWikiNotes,
+      });
       if (decision === 'approved' || decision === 'rejected') {
         const id = body.id;
         setImmediate(() => {
@@ -18594,8 +18633,8 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
           } catch { logger.warn('[oncall-improvement] deferred application unavailable'); }
         });
       }
-      const accepted = !['invalid_proposal', 'invalid_targets', 'superseded', 'conflict'].includes(decision);
-      return jsonRes(res, accepted ? 202 : 409, { ok: accepted, state: decision });
+      const accepted = !['invalid_proposal', 'invalid_targets', 'wiki_notes_confirmation_required', 'superseded', 'conflict'].includes(decision);
+      return jsonRes(res, accepted ? 202 : 409, { ok: accepted, state: decision, ...(accepted ? {} : { error: decision }) });
     }
     return jsonRes(res, 404, { ok: false, error: 'unknown_action' });
   } catch (error) {
@@ -19371,7 +19410,7 @@ ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req,
     jsonRes(res, 200, {
       ok: true,
       policy,
-      bytedcliOperationPolicy: requestBytedcliBrokers.get(req)?.operationPolicyStatus(cfg.triggerUserAuth),
+      bytedcliOperationPolicy: requestBytedcliBrokers.get(req)?.operationPolicyStatus(cfg.triggerUserAuth,cfg.larkAppId),
       bytedcliCommandDiscoverySupported: requestBytedcliBrokers.get(req)?.commandDiscoverySupported === true,
       bytedcliOperationPresets: readPluginBytedcliOperationPresets(currentBindings),
       authorizedCount,

@@ -1,0 +1,46 @@
+.bytedcli-config-page { max-width: 1280px; margin: 0 auto; min-width: 0; padding: 24px; }
+.bytedcli-config-page h2 { margin: 0 0 8px; }
+.bytedcli-config-page h3 { margin: 0 0 12px; }
+.bytedcli-config-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.bytedcli-config-heading > div { min-width: 0; }
+.bytedcli-config-heading > button { flex-shrink: 0; }
+.bytedcli-config-heading p { max-width: 850px; line-height: 1.6; }
+.bytedcli-config-scope { margin: 16px 0; padding: 14px 16px; border: 1px solid var(--accent); border-left-width: 4px; border-radius: 8px; background: var(--accent-soft, var(--bg-secondary, var(--bg))); line-height: 1.6; }
+.bytedcli-config-scope strong { display: block; font-size: 14px; }
+.bytedcli-config-scope p { margin: 4px 0 0; font-size: 13px; }
+.bytedcli-config-version, .bytedcli-config-toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 16px 0; }
+.bytedcli-config-version { font-size: 12px; color: var(--muted); padding: 12px; background: var(--bg-secondary, var(--bg)); border: 1px solid var(--border); border-radius: 8px; }
+.bytedcli-config-page code { overflow-wrap: anywhere; }
+.bytedcli-config-page label { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 13px; }
+.bytedcli-config-page input, .bytedcli-config-page select, .bytedcli-config-page textarea { width: 100%; min-width: 0; box-sizing: border-box; }
+.bytedcli-config-unmatched { max-width: 360px; margin-bottom: 20px; }
+.bytedcli-config-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(160px, 220px) auto; align-items: end; gap: 12px; margin: 18px 0; }
+.bytedcli-config-table { overflow-x: auto; max-width: 100%; border: 1px solid var(--border); border-radius: 8px; }
+.bytedcli-config-table table { width: 100%; min-width: 660px; text-align: left; border-collapse: collapse; font-size: 13px; }
+.bytedcli-config-table th, .bytedcli-config-table td { padding: 12px; border-bottom: 1px solid var(--border); }
+.bytedcli-config-table td:first-child { width: 45%; overflow-wrap: anywhere; }
+.bytedcli-config-table td:last-child { white-space: nowrap; }
+.bytedcli-config-table small { display: block; margin-top: 4px; }
+.bytedcli-config-table tbody tr:last-child td { border-bottom: 0; }
+.bytedcli-config-details, .bytedcli-config-diff, .bytedcli-config-history, .bytedcli-config-advanced { margin-top: 24px; padding: 20px; border: 1px solid var(--border); border-radius: 10px; }
+.bytedcli-config-details > * + * { margin-top: 16px; }
+.bytedcli-config-details:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.bytedcli-config-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.bytedcli-config-parameters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.bytedcli-config-parameters h4 { grid-column: 1 / -1; margin: 0; }
+.bytedcli-config-page summary { cursor: pointer; font-weight: 600; }
+.bytedcli-config-page details[open] summary { margin-bottom: 16px; }
+.bytedcli-config-json { min-height: 340px; resize: vertical; font-family: var(--font-mono, monospace); font-size: 12px; line-height: 1.6; tab-size: 2; }
+.bytedcli-config-history-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 10px 0; font-size: 12px; }
+.bytedcli-config-history-row > code { flex: 1; min-width: 120px; }
+.bytedcli-config-history-row > time { color: var(--muted); }
+.bytedcli-config-rollback { padding: 12px; margin-top: 16px; border: 1px solid var(--border); border-radius: 8px; }
+.bytedcli-config-error { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--danger, #c33); }
+.bytedcli-config-diff li { margin: 8px 0; overflow-wrap: anywhere; }
+@media (max-width: 650px) {
+  .bytedcli-config-page { padding: 16px; }
+  .bytedcli-config-heading { flex-wrap: wrap; }
+  .bytedcli-config-filters { grid-template-columns: minmax(0, 1fr); }
+  .bytedcli-config-fields, .bytedcli-config-parameters { grid-template-columns: minmax(0, 1fr); }
+  .bytedcli-config-details, .bytedcli-config-diff, .bytedcli-config-history, .bytedcli-config-advanced { padding: 14px; }
+}

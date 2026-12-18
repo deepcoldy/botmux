@@ -1460,17 +1460,38 @@ interface ChatInfoCacheEntry { name: string | null; mode: ChatMode; cachedAt: nu
 // stops the entry count growing with every distinct chat the bot ever touches.
 const chatInfoCache = new BoundedMap<string, ChatInfoCacheEntry>(1000);
 const CHAT_INFO_TTL_MS = 5 * 60 * 1000;
+const chatInfoInFlight = new Map<string, Promise<Pick<ChatInfoCacheEntry, 'name' | 'mode'>>>();
+
+function cachedChatInfo(key: string) {
+  const cached = chatInfoCache.get(key);
+  return cached && Date.now() - cached.cachedAt < CHAT_INFO_TTL_MS ? cached : undefined;
+}
+
+export function getCachedChatName(appId: string, chatId: string): string | undefined {
+  return cachedChatInfo(`${appId}::${chatId}`)?.name ?? undefined;
+}
 
 export async function getChatNameAndMode(
   larkAppId: string,
   chatId: string,
 ): Promise<{ name: string | null; mode: ChatMode }> {
   const cacheKey = `${larkAppId}::${chatId}`;
-  const cached = chatInfoCache.get(cacheKey);
-  if (cached && Date.now() - cached.cachedAt < CHAT_INFO_TTL_MS) {
-    return { name: cached.name, mode: cached.mode };
+  const cached = cachedChatInfo(cacheKey);
+  if (cached) return { name: cached.name, mode: cached.mode };
+  const active = chatInfoInFlight.get(cacheKey);
+  if (active) return active;
+  const request = fetchChatNameAndMode(larkAppId, chatId);
+  chatInfoInFlight.set(cacheKey, request);
+  try {
+    const info = await request;
+    chatInfoCache.set(cacheKey, { ...info, cachedAt: Date.now() });
+    return info;
+  } finally {
+    chatInfoInFlight.delete(cacheKey);
   }
+}
 
+async function fetchChatNameAndMode(larkAppId: string, chatId: string) {
   let name: string | null = null;
   let mode: ChatMode = 'group';
   try {
@@ -1490,7 +1511,6 @@ export async function getChatNameAndMode(
   } catch {
     /* keep safe defaults */
   }
-  chatInfoCache.set(cacheKey, { name, mode, cachedAt: Date.now() });
   return { name, mode };
 }
 

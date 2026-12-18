@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, expect, it, vi } from 'vitest';
-import { OncallImprovementSection, WorkingDirSection } from '../src/dashboard/web/bot-defaults-page.js';
+import { OncallImprovementSection, sameOncallImprovementConfig, WorkingDirSection } from '../src/dashboard/web/bot-defaults-page.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { BotProfileRequestContext } from '../src/dashboard/web/wecom-bot-config.js';
 import { TraceViewer, TraceSettings } from '../src/dashboard/web/oncall-traces.js';
@@ -107,7 +107,7 @@ it('keeps the trace tab independent of self-improvement authorization', async ()
   const render = (panel: OncallReviewPanel) => createElement(OncallWorkbench, {
     bot: value, review: panel, active: true, filtering: false, onClear: vi.fn(), onAdjustDirectory: vi.fn(),
     children: page => page === 'traces' && createElement(TraceViewer, {
-      bot: value, active: true, expand: false, setup: vi.fn(), children: () => null,
+      bot: value, active: true, expand: false, children: () => null,
     }),
   });
   await act(async () => { mounted = TestRenderer.create(render(review)); });
@@ -161,6 +161,118 @@ it('shows the trace field only in Oncall mode and saves the generated sibling di
   expect(trace().props.value).toBe('~/updated');
 });
 
+async function mountGeneralTraces(settings?: typeof bot.defaultOncall) {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const saved = vi.fn();
+  const value = { ...bot, defaultOncall: settings };
+  const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method !== 'PUT') return Response.json({ rows: traceRows(1), bytes: 0 });
+    const body = JSON.parse(String(init.body));
+    return Response.json({ ok: true, defaultOncall: { enabled: false, workingDir: '', ...body } });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
+    bot: value, active: true, expand: false,
+    children: () => createElement(TraceSettings, { bot: value, saved }),
+  })); });
+  const root = mounted!.root;
+  const input = (name: string) => root.findByProps({ 'data-input': name });
+  const change = (name: string, value: string | boolean) => act(async () => {
+    const target = typeof value === 'boolean' ? { checked: value } : { value };
+    input(name).props.onChange({ target, currentTarget: target });
+  });
+  const click = (action: string) => act(async () => root.findByProps({ 'data-action': action }).props.onClick());
+  const submitted = () => JSON.parse(String(fetcher.mock.calls.at(-1)![1]?.body));
+  return { root, saved, fetcher, input, change, click, submitted };
+}
+
+it('lets a bot without Oncall configure trace recording directly and restore the suggested group rule', async () => {
+  const { root, saved, fetcher, input, change, click, submitted } = await mountGeneralTraces();
+  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
+  expect(input('traceEnabled').props.checked).toBe(false);
+  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
+  await act(async () => root.findByProps({ className: 'oc-blank' }).findByType('button').props.onClick());
+  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
+  await change('traceEnabled', true);
+  const suggested = 'oncall|p0|p1|告警|报警|值班|故障|应急|incident';
+  expect(input('oncallTraceGroupRegexEnabled').props.checked).toBe(true);
+  expect(input('oncallTraceGroupRegex').props.value).toBe(suggested);
+  await change('oncallTraceGroupRegex', '^test');
+  await click('reset-trace-group-regex');
+  expect(input('oncallTraceGroupRegex').props.value).toBe(suggested);
+  await change('oncallTraceDir', ' /traces ');
+  expect(fetcher).not.toHaveBeenCalled();
+  await click('save-traces');
+  expect(fetcher).toHaveBeenCalledWith('/api/bots/cli_fixture/oncall-self-improvement/traces', expect.objectContaining({ method: 'PUT' }));
+  expect(submitted()).toEqual({ traceDir: '/traces', days: 0, confirmExpiry: false,
+    traceGroupNameRegexEnabled: true, traceGroupNameRegex: suggested });
+  expect(saved).toHaveBeenCalledWith(expect.objectContaining({ enabled: false, traceDir: '/traces' }));
+});
+
+it('blocks empty, malformed and oversized rules locally and explains server-side safety rejections', async () => {
+  const { root, saved, fetcher, input, change, click, submitted } = await mountGeneralTraces({ enabled: false });
+  await change('traceEnabled', true);
+  for (const pattern of ['   ', '[', 'x'.repeat(257)]) {
+    await change('oncallTraceGroupRegex', pattern);
+    expect(input('oncallTraceGroupRegex').props['aria-invalid']).toBe(true);
+    expect(root.findByProps({ role: 'alert' }).children).toEqual([t('ocTrace.groupRegexInvalid')]);
+    expect(root.findByProps({ 'data-action': 'save-traces' }).props.disabled).toBe(true);
+    await click('save-traces');
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+  await change('oncallTraceGroupRegex', '(x+)+');
+  fetcher.mockResolvedValueOnce(Response.json({ error: 'invalid_trace_group_regex' }, { status: 400 }));
+  await click('save-traces');
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(root.findByProps({ role: 'alert' }).children).toEqual([t('ocTrace.groupRegexInvalid')]);
+  expect(saved).not.toHaveBeenCalled();
+  await change('oncallTraceGroupRegex', '  ^incident  ');
+  expect(root.findByProps({ role: 'alert' }).children).toEqual([]);
+  await click('save-traces');
+  expect(submitted().traceGroupNameRegex).toBe('^incident');
+  expect(saved).toHaveBeenCalledTimes(1);
+});
+
+it('reads matching group traces without Oncall, hides prompt editing and preserves the saved rule on stop', async () => {
+  const { root, fetcher, change, click, submitted } = await mountGeneralTraces({
+    enabled: false, traceDir: '/traces', traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^incident',
+  });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(root.findAllByProps({ className: 'oc-session' })).toHaveLength(1);
+  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
+  expect(root.findAllByProps({ className: 'oc-prompts' })).toHaveLength(0);
+  await change('oncallTraceGroupRegex', '[');
+  await change('traceEnabled', false);
+  await click('save-traces');
+  expect(submitted().traceDir).toBe('');
+  expect(submitted()).not.toHaveProperty('traceGroupNameRegex');
+  expect(submitted()).not.toHaveProperty('traceGroupNameRegexEnabled');
+});
+
+it('does not read dormant non-Oncall directories and saves a regex-only opt-in with the retained pattern', async () => {
+  const { fetcher, input, change, click, submitted } = await mountGeneralTraces({
+    enabled: false, traceDir: '/traces', traceGroupNameRegexEnabled: false, traceGroupNameRegex: '^incident',
+  });
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(input('oncallTraceGroupRegexEnabled').props.checked).toBe(false);
+  await change('oncallTraceGroupRegexEnabled', true);
+  expect(input('oncallTraceGroupRegex').props.value).toBe('^incident');
+  await click('save-traces');
+  expect(submitted()).toMatchObject({ traceDir: '/traces', traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^incident' });
+});
+
+it('requires explicit repair of an enabled rule missing its pattern before reading a non-Oncall directory', async () => {
+  const { fetcher, input, click, submitted } = await mountGeneralTraces({
+    enabled: false, traceDir: '/traces', traceGroupNameRegexEnabled: true,
+  });
+  expect(input('oncallTraceGroupRegex').props['aria-invalid']).toBe(true);
+  await click('reset-trace-group-regex');
+  expect(fetcher).not.toHaveBeenCalled();
+  await click('save-traces');
+  expect(submitted().traceGroupNameRegex).toBe(input('oncallTraceGroupRegex').props.value);
+  expect(submitted().traceGroupNameRegexEnabled).toBe(true);
+});
+
 it('edits recording in the trace list without resubmitting the bot working directory', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const settings = { enabled: true, workingDir: '/repo', traceDir: '/custom' };
@@ -171,7 +283,7 @@ it('edits recording in the trace list without resubmitting the bot working direc
     : { ok: true, rows: [], bytes: 0 }));
   vi.stubGlobal('fetch', fetcher);
   await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
-    bot: value, active: true, expand: false, setup: vi.fn(),
+    bot: value, active: true, expand: false,
     children: () => createElement(TraceSettings, { bot: value, saved }),
   })); });
   const root = mounted!.root;
@@ -179,13 +291,15 @@ it('edits recording in the trace list without resubmitting the bot working direc
   await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
   expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
   expect(root.findByProps({ 'data-input': 'oncallTraceDir' }).props.value).toBe('/custom');
+  expect(root.findByProps({ 'data-input': 'oncallTraceGroupRegexEnabled' }).props.checked).toBe(false);
   await act(async () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' }).props.onClick());
   await act(async () => root.findByProps({ 'data-input': 'oncallTraceBytedcli' }).props.onChange({ currentTarget: { checked: true } }));
   await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
   expect(fetcher).toHaveBeenCalledTimes(2);
   for (const [, init] of fetcher.mock.calls) expect(new Headers(init.headers).has('x-botmux-oncall-browser')).toBe(false);
   expect(fetcher.mock.calls[1][0]).toBe('/api/bots/cli_fixture/oncall-self-improvement/traces');
-  expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toEqual({ traceDir: '/repo-oncall-trace', days: 0, confirmExpiry: false, traceBytedcli: true });
+  expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toEqual({ traceDir: '/repo-oncall-trace', days: 0, confirmExpiry: false,
+    traceBytedcli: true, traceGroupNameRegexEnabled: false, traceGroupNameRegex: '' });
   expect(saved).toHaveBeenCalledWith(expect.objectContaining({ traceDir: '/repo-oncall-trace' }));
 });
 
@@ -199,7 +313,7 @@ it('saves the thread follow-up opt-in as the normalized object and omits it when
     : { ok: true, rows: [], bytes: 0 }));
   vi.stubGlobal('fetch', fetcher);
   await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
-    bot: value, active: true, expand: false, setup: vi.fn(),
+    bot: value, active: true, expand: false,
     children: () => createElement(TraceSettings, { bot: value, saved }),
   })); });
   const root = mounted!.root;
@@ -263,7 +377,7 @@ it('validates follow-up ranges before saving and sends enabled:false to turn a p
     ? { ok: true, defaultOncall: settings } : { ok: true, rows: [], bytes: 0 }));
   vi.stubGlobal('fetch', fetcher);
   await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
-    bot: value, active: true, expand: false, setup: vi.fn(),
+    bot: value, active: true, expand: false,
     children: () => createElement(TraceSettings, { bot: value, saved: vi.fn() }),
   })); });
   const root = mounted!.root;
@@ -282,7 +396,7 @@ async function mountTraceList(rows: TraceRow[], options?: Parameters<typeof Test
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const props = {
     bot: { ...bot, defaultOncall: { enabled: true, workingDir: '/repo', traceDir: '/traces' } },
-    browser: '1'.repeat(32), active: true, expand: false, setup: vi.fn(), children: () => null,
+    browser: '1'.repeat(32), active: true, expand: false, children: () => null,
   };
   const fetcher = vi.fn(async (url: string) => {
     const session = new URL(url, 'http://localhost').searchParams.get('session');
@@ -1530,7 +1644,7 @@ it.each(['legacy', 'open', 'diagnosed'])('separates original input, observations
   });
   await act(async () => { mounted = TestRenderer.create(createElement(TraceViewer, {
     bot: { ...bot, defaultOncall: { enabled: true, workingDir: '/work', traceDir: '/work/trace' } },
-    active: true, expand: false, setup: vi.fn(), children: () => null,
+    active: true, expand: false, children: () => null,
   })); });
   const root = mounted!.root;
   const entry = root.findByProps({ className: 'oc-session' });
@@ -1653,4 +1767,199 @@ it('keeps a saved isolated analyzer until the user explicitly switches the faile
   await act(async () => root.findByProps({ 'data-action': 'switch-oncall-bot-analyzer' }).props.onClick());
   expect(analyzer.props.value).toBe('bot-cli');
   expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+});
+
+it('tracks wikiInboxEnabled dirty state in sameOncallImprovementConfig and toggles it cleanly on save', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const base: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+  };
+  expect(sameOncallImprovementConfig(base, { ...base, wikiInboxEnabled: false })).toBe(true);
+  expect(sameOncallImprovementConfig(base, { ...base, wikiInboxEnabled: true })).toBe(false);
+  expect(sameOncallImprovementConfig({ ...base, wikiInboxEnabled: true }, { ...base, wikiInboxEnabled: true })).toBe(true);
+
+  let savedConfig: OncallSelfImprovementConfig = base;
+  const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(String(init.body)) as { config: OncallSelfImprovementConfig };
+      savedConfig = body.config;
+      return Response.json({ config: savedConfig, candidates: [], proposals: [], readiness: { state: 'ready', checkedAt: 1 } });
+    }
+    return Response.json({ config: savedConfig, candidates: [], proposals: [], readiness: { state: 'ready', checkedAt: 1 } });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const wikiBot = { ...bot, compiledWiki: { root: '/srv/fixture-wiki' }, oncallSelfImprovement: base };
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: wikiBot, active: true, patchBot: vi.fn(),
+    }));
+  });
+  const root = mounted!.root;
+  const footer = () => root.findByType('footer');
+  const toggle = () => root.findByProps({ 'data-oncall-wiki-inbox-toggle': true });
+  expect(toggle().props.checked).toBe(false);
+  expect(footer().props['data-changed']).toBeUndefined();
+
+  await act(async () => toggle().props.onChange({ currentTarget: { checked: true } }));
+  expect(toggle().props.checked).toBe(true);
+  expect(footer().props['data-changed']).toBe(true);
+
+  await act(async () => improvementButton(root, 'oncallV2SaveEnable').props.onClick());
+  expect(savedConfig.wikiInboxEnabled).toBe(true);
+  expect(footer().props['data-changed']).toBeUndefined();
+
+  await act(async () => toggle().props.onChange({ currentTarget: { checked: false } }));
+  expect(footer().props['data-changed']).toBe(true);
+  await act(async () => improvementButton(root, 'oncallV2SaveEnable').props.onClick());
+  expect(savedConfig.wikiInboxEnabled).toBeUndefined();
+});
+
+it('renders full wikiNotes with truncation badge and rollback notice, supports default-checked one-click and mixed/wiki-only approval', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const collectText = (node: unknown, out: string[] = []): string[] => {
+    if (typeof node === 'string' || typeof node === 'number') out.push(String(node));
+    if (Array.isArray(node)) node.forEach(child => collectText(child, out));
+    else if (node && typeof node === 'object' && 'children' in (node as Record<string, unknown>)) {
+      collectText((node as { children: unknown }).children, out);
+    }
+    return out;
+  };
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [], wikiInboxEnabled: true,
+  };
+  const longMarker = 'TAIL_MARKER_PAST_220_CHARS';
+  const longBody = `${'A'.repeat(240)} ${longMarker}`;
+  const truncatedBody = Array.from({ length: 40 }, (_, i) => `Line ${i + 1}`).join('\n');
+  const approveBodies: Array<Record<string, unknown>> = [];
+  const proposals = [
+    {
+      id: 'prop-mixed',
+      version: 'v-mixed',
+      createdAt: Date.parse('2026-12-19T01:00:00.000Z'),
+      state: 'pending' as const,
+      coverage: { chatsRead: 2, chatsSkipped: [], sessionsRead: 1, sessionsSkipped: 0, truncated: false },
+      evidence: [{ id: 'ev-1', source: 'oncall', at: Date.parse('2026-12-19T00:30:00.000Z'), sessionId: 'sess-1' }],
+      hasSnapshot: false,
+      notification: 'sent' as const,
+      wikiRoot: '/srv/fixture-wiki',
+      edits: [{ targetId: 'team-role', kind: 'role' as const, rationale: 'Tighten SOP', evidenceIds: ['ev-1'], diff: '+Check pool' }],
+      wikiNotes: [
+        { entity: 'order-service', kind: 'entity' as const, title: 'Long note', body: longBody, confidence: 'high' as const, evidenceIds: ['ev-1'] },
+        { entity: 'billing-service', kind: 'pattern' as const, title: 'Truncated note', body: truncatedBody, confidence: 'medium' as const, evidenceIds: ['ev-1'] },
+      ],
+    },
+  ];
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/approve') && init?.method === 'POST') {
+      approveBodies.push(JSON.parse(String(init.body)));
+      return Response.json({ ok: true, state: 'approved' }, { status: 202 });
+    }
+    return Response.json({ config, candidates: [], proposals, readiness: { state: 'ready', checkedAt: 1 } });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(),
+    }));
+  });
+  const root = mounted!.root;
+  const fullText = collectText(mounted!.toJSON()).join(' ');
+  expect(fullText).toContain('order-service');
+  expect(fullText).toContain('billing-service');
+  expect(fullText).toContain('high');
+  expect(fullText).toContain('ev-1');
+  expect(fullText).toContain(longMarker);
+  expect(root.findAllByProps({ 'data-oncall-wiki-truncated': true })).toHaveLength(1);
+  expect(root.findAllByProps({ 'data-oncall-wiki-rollback-notice': true }).length).toBeGreaterThan(0);
+
+  // Feishu preview card for mixed proposal aligns with real card: "Apply edits only" + Reject + Dashboard Wiki hint.
+  const mixedPreviewActions = collectText(root.findByProps({ className: 'oncall-v2-preview-actions' }).children).join(' ');
+  expect(mixedPreviewActions).toContain(t('botDefaults.oncallV2ApplyChangesOnly'));
+  expect(mixedPreviewActions).toContain(t('botDefaults.oncallV2Reject'));
+  expect(mixedPreviewActions).not.toContain(t('botDefaults.oncallV2ApplyAll'));
+  const mixedFeishuAside = collectText(root.findByProps({ className: 'oncall-v2-feishu' }).children).join(' ');
+  expect(mixedFeishuAside).toContain(t('botDefaults.oncallV2FeishuHelpWithWiki'));
+  expect(mixedFeishuAside).toContain(t('botDefaults.oncallV2FeishuTotalWithWiki', { edits: 1, notes: 2 }));
+
+  // Checked by default for smooth one-click approval: top "Apply all" sends includeWikiNotes: true.
+  const includeBox = () => root.findByProps({ 'data-oncall-wiki-include': true });
+  expect(includeBox().props.checked).toBe(true);
+  await act(async () => improvementButton(root, 'oncallV2ApplyAll').props.onClick());
+  expect(approveBodies.at(-1)).toEqual({
+    id: 'prop-mixed', version: 'v-mixed', selected: ['team-role'], includeWikiNotes: true,
+  });
+
+  // Unchecking makes BOTH bottom approve and top approve respect includeWikiNotes: false.
+  await act(async () => includeBox().props.onChange({ currentTarget: { checked: false } }));
+  const approveSelected = root.findAllByType('button').find(btn => collectText(btn.children).join('').includes(t('botDefaults.oncallImproveApprove')))!;
+  await act(async () => approveSelected.props.onClick());
+  expect(approveBodies.at(-1)).toEqual({
+    id: 'prop-mixed', version: 'v-mixed', selected: ['team-role'], includeWikiNotes: false,
+  });
+
+  // Top primary button reflects "Apply edits only" and sends includeWikiNotes: false when unchecked.
+  await act(async () => improvementButton(root, 'oncallV2ApplyChangesOnly').props.onClick());
+  expect(approveBodies.at(-1)).toEqual({
+    id: 'prop-mixed', version: 'v-mixed', selected: ['team-role'], includeWikiNotes: false,
+  });
+  await act(async () => mounted?.unmount());
+  mounted = undefined;
+
+  // Wiki-only proposal: checked by default (one-click); unchecking disables both approve buttons.
+  approveBodies.length = 0;
+  const wikiOnlyProposal = { ...proposals[0]!, id: 'prop-wiki-only', version: 'v-wo', edits: [] };
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/approve') && init?.method === 'POST') {
+      approveBodies.push(JSON.parse(String(init.body)));
+      return Response.json({ ok: true, state: 'approved' }, { status: 202 });
+    }
+    return Response.json({ config, candidates: [], proposals: [wikiOnlyProposal], readiness: { state: 'ready', checkedAt: 1 } });
+  }));
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(),
+    }));
+  });
+  const woRoot = mounted!.root;
+  const woPreviewActions = collectText(woRoot.findByProps({ className: 'oncall-v2-preview-actions' }).children).join(' ');
+  expect(woPreviewActions).toContain(t('botDefaults.oncallV2FeishuViewFullMarkdown'));
+  expect(woPreviewActions).toContain(t('botDefaults.oncallV2Reject'));
+  expect(woPreviewActions).not.toContain(t('botDefaults.oncallV2ApplyAll'));
+  expect(woPreviewActions).not.toContain(t('botDefaults.oncallV2ApplyChangesOnly'));
+  expect(collectText(woRoot.findByProps({ className: 'oncall-v2-feishu' }).children).join(' '))
+    .toContain(t('botDefaults.oncallV2FeishuHelpWithWiki'));
+  const woInclude = () => woRoot.findByProps({ 'data-oncall-wiki-include': true });
+  const woApplyAll = () => woRoot.findAllByType('button').find(btn => collectText(btn.children).join('').includes(t('botDefaults.oncallV2ApplyAllWiki', { count: 2 })))!;
+  const woApprove = () => woRoot.findAllByType('button').find(btn => collectText(btn.children).join('').includes(t('botDefaults.oncallImproveApprove')))!;
+  expect(woInclude().props.checked).toBe(true);
+  expect(woApplyAll().props.disabled).toBe(false);
+  expect(woApprove().props.disabled).toBe(false);
+
+  await act(async () => woApplyAll().props.onClick());
+  expect(approveBodies.at(-1)).toEqual({
+    id: 'prop-wiki-only', version: 'v-wo', selected: [], includeWikiNotes: true,
+  });
+
+  await act(async () => woInclude().props.onChange({ currentTarget: { checked: false } }));
+  expect(woApplyAll().props.disabled).toBe(true);
+  expect(woApprove().props.disabled).toBe(true);
+  await act(async () => mounted?.unmount());
+  mounted = undefined;
+
+  // Edits-only proposal (no Wiki notes): Feishu preview keeps "Apply all" + Reject + standard help.
+  const editsOnlyProposal = { ...proposals[0]!, id: 'prop-edits-only', version: 'v-eo', wikiNotes: [] };
+  vi.stubGlobal('fetch', vi.fn(async () => (
+    Response.json({ config, candidates: [], proposals: [editsOnlyProposal], readiness: { state: 'ready', checkedAt: 1 } })
+  )));
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(),
+    }));
+  });
+  const eoRoot = mounted!.root;
+  const eoPreviewActions = collectText(eoRoot.findByProps({ className: 'oncall-v2-preview-actions' }).children).join(' ');
+  expect(eoPreviewActions).toContain(t('botDefaults.oncallV2ApplyAll'));
+  expect(eoPreviewActions).toContain(t('botDefaults.oncallV2Reject'));
+  expect(collectText(eoRoot.findByProps({ className: 'oncall-v2-feishu' }).children).join(' '))
+    .toContain(t('botDefaults.oncallV2FeishuHelp'));
 });

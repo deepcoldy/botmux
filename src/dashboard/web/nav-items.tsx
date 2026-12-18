@@ -111,6 +111,8 @@ export const NAV_ITEMS: NavItem[] = [
     ),
   },
   { id: 'insights', href: '#/insights', labelKey: 'nav.insights', manage: true, icon: <><path d="M2 2v12h12M5 11V7M8.5 11V4.5M12 11V8.5" /></> },
+  { id: 'bytedcli-audit', href: '#/bytedcli-audit', labelKey: 'nav.bytedcliAudit', manage: true, aliases: ['bytedcli', '命令记录', '审计'], icon: <><rect x="3" y="2" width="10" height="12" rx="1" /><path d="M5 5h6M5 8h6M5 11h4" /></> },
+  { id: 'bytedcli-config', href: '#/bytedcli-config', labelKey: 'nav.bytedcliConfig', manage: true, aliases: ['bytedcli', '命令声明', '命令配置', 'command registry'], icon: <><rect x="2" y="2" width="12" height="12" rx="2" /><path d="M4.5 5h7M4.5 8h7M4.5 11h4" /></> },
   { id: 'usage', href: '#/usage', labelKey: 'nav.usage', manage: true, aliases: ['token', '用量', '消耗', 'cost'], icon: <><path d="M2 13h12M4 10V6M8 10V2M12 10V4" /><circle cx="8" cy="13" r="1" /></> },
   { id: 'feedback', href: '#/feedback', labelKey: 'nav.feedback', manage: true, icon: <><path d="M2.2 3.2h11.6v8H8l-3.2 2.6v-2.6H2.2z" /><path d="M5 6.2h6M5 8.3h4" /></> },
   {
@@ -151,8 +153,8 @@ export const NAV_GROUPS: Array<{ id: string; labelKey: string; items: string[] }
   { id: 'overview', labelKey: 'nav.group.overview', items: ['overview'] },
   { id: 'collab', labelKey: 'nav.group.collab', items: ['sessions', 'decision-board', 'task-routing', 'superagent', 'agent-workbench', 'groups', 'schedules', 'workflows'] },
   { id: 'workforce', labelKey: 'nav.group.workforce', items: ['roles', 'federation', 'skills', 'customization', 'message-listeners', 'doc-watches', 'bot-defaults', 'agents'] },
-  { id: 'analytics', labelKey: 'nav.group.analytics', items: ['monitoring', 'insights', 'feedback', 'usage'] },
-  { id: 'manage', labelKey: 'nav.group.manage', items: ['terminal', 'authorizations', 'connectors', 'plugins', 'whiteboards', 'settings'] },
+  { id: 'analytics', labelKey: 'nav.group.analytics', items: ['monitoring', 'insights', 'bytedcli-audit', 'feedback', 'usage'] },
+  { id: 'manage', labelKey: 'nav.group.manage', items: ['terminal', 'authorizations', 'bytedcli-config', 'connectors', 'plugins', 'whiteboards', 'settings'] },
 ];
 
 /**

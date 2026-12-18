@@ -79,7 +79,7 @@ it('installs strict wrappers under source Bun, keeps them after policy disable, 
         if (name === 'botmux-git-askpass' && !result.stderr.includes('git_remote_unavailable_in_mixed_mode')) throw new Error('opaque git refusal');
       }
       const byted = run('bytedcli', ['auth', 'token']);
-      if (byted.status !== 77 || !byted.stderr.includes('unsupported_operation')) throw new Error('not client entry: ' + byted.stderr);
+      if (byted.status !== 75 || byted.stdout || !byted.stderr.includes('write_outcome_unknown')) throw new Error('not client entry: ' + byted.stderr);
       const git = spawnSync('git', ['--version'], { env, encoding: 'utf8' });
       if (git.status !== 0) throw new Error('local git broken');
       const push = run('git', ['-C', root, '-c', 'remote.origin.url=ssh://code.example.com/repo', 'push']);

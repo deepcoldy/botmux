@@ -102,12 +102,12 @@ describe('groupCloneTemplate — prefill for "duplicate as new chat"', () => {
 });
 
 describe('copyChatRoles — chat-level roles only', () => {
-  it('copies explicit chat roles with their settings, skips team-default ones, reports failures', async () => {
+  it.each(['once', 'compact'])('copies explicit %s chat roles with settings, skips team defaults, reports failures', async injectMode => {
     const puts: Array<{ url: string; body: any }> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       if (!init?.method) {
         if (url === '/api/roles/cli_a/oc_src') {
-          return json({ hasRole: true, content: 'role A', injectMode: 'once', replyPrivately: true, effectiveSource: 'chat' });
+          return json({ hasRole: true, content: 'role A', injectMode, replyPrivately: true, effectiveSource: 'chat' });
         }
         // 只有团队默认角色：hasRole=false，不应复制成群级角色
         if (url === '/api/roles/cli_b/oc_src') {
@@ -129,7 +129,7 @@ describe('copyChatRoles — chat-level roles only', () => {
     expect(result.skipped).toEqual(['cli_b']);
     expect(result.failed).toEqual([{ larkAppId: 'cli_c', error: 'bot_offline' }]);
     expect(puts.find(p => p.url === '/api/roles/cli_a/oc_new')?.body)
-      .toEqual({ content: 'role A', injectMode: 'once', replyPrivately: true });
+      .toEqual({ content: 'role A', injectMode, replyPrivately: true });
     expect(puts.some(p => p.url.startsWith('/api/roles/cli_b/'))).toBe(false);
   });
 
