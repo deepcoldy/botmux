@@ -7680,6 +7680,10 @@ describe('Codex App clean-input feature gate', () => {
     ds.session.queuedActivationPending = true; // gate: force admit path
     ds.session.queuedActivationInput = { content: 'opening' };
 
+    ds.session.turnReplyContexts = {
+      'turn-steer-tail': { target: { mode: 'thread', rootMessageId: 'om_root' },
+        requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
+    };
     // Admit a plain-human steerable follow-up into the tail.
     expect(sendWorkerInput(ds, { content: 'follow', codexAppSteerable: true }, 'turn-steer-tail', {
       codexAppSteerable: true,
@@ -7695,7 +7699,9 @@ describe('Codex App clean-input feature gate', () => {
     // The promoted queuedActivationInput and the fresh accept-ledger entry must
     // both still carry the flag (promote exactInput + acceptCodexAppDispatch COPY).
     expect(ds.session.queuedActivationInput?.codexAppSteerable).toBe(true);
-    expect(ds.session.codexAppDispatchLedger?.some(e => e.codexAppSteerable === true)).toBe(true);
+    expect(ds.session.codexAppDispatchLedger?.find(e => e.codexAppSteerable)).toMatchObject({
+      requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+    });
   });
 
   // The promote IPC must take the caller from the FROZEN promote record. A tail
@@ -7892,6 +7898,20 @@ describe('Codex App clean-input feature gate', () => {
     ]);
   });
 
+  it('freezes the opening requester independently of the quoted author on fork', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex-app' }));
+    const ds = makeDs();
+    ds.session.cliId = 'codex-app';
+    ds.session.turnReplyContexts = {
+      om_root: { target: { mode: 'thread', rootMessageId: 'om_root' },
+        requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
+    };
+    forkWorker(ds, 'opening', { turnId: 'om_root' });
+    expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({
+      turnId: 'om_root', requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+    });
+  });
+
   it('copies the inbound turn registry into the durable ledger after mutable reply state advances', () => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex-app' }));
     const worker = makeFakeWorker();
@@ -7908,6 +7928,7 @@ describe('Codex App clean-input feature gate', () => {
     ds.session.turnReplyContexts = {
       'turn-a': {
         target: { mode: 'thread', rootMessageId: 'om_topic_a' },
+        requesterOpenId: 'ou_requester', requesterIsBot: false,
         quoteTargetId: 'turn-a',
         replyTargetSenderOpenId: 'ou_a',
       },
@@ -7918,6 +7939,7 @@ describe('Codex App clean-input feature gate', () => {
     expect(ds.session.codexAppDispatchLedger?.[0]?.replyTarget)
       .toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
     expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({
+      requesterOpenId: 'ou_requester', requesterIsBot: false,
       quoteTargetId: 'turn-a', replyTargetSenderOpenId: 'ou_a',
     });
   });

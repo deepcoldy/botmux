@@ -333,6 +333,7 @@ export const messages: Record<string, string> = {
   'card.status.tool_running': 'Running tools',
   'card.status.worker_alive': 'Worker process alive',
   'card.status.activity_elapsed': 'Turn running for {seconds}s',
+  'card.status.queued_messages': '{count} queued',
   'card.status.activity_progress_age': 'Last execution activity {seconds}s ago',
   'card.status.idle': 'Awaiting input',
   'card.status.idle_silent': '✓ Turn ended (AI determined no reply was needed) · Awaiting input',
@@ -3183,6 +3184,8 @@ export const messages: Record<string, string> = {
   'card.btw_answer_from_screen': '_(Read from the terminal screen; a long answer may be incomplete.)_',
   'card.local_turn_resumed': '🖥️ Local terminal turn resumed (model was mid-output during the daemon restart)',
   'card.local_turn': '🖥️ Local terminal turn (typed directly in the adopted pane, synced to Lark)',
+  'codex.upgrade_steer_rejected': 'The original task ended or declined your follow-up during the upgrade. The message was not executed. Check the task before resending.',
+  'codex.upgrade_queue': 'After the upgrade, this message could not join the active task and is queued. Use /status for progress or /btw with a side question.',
   'card.codex_app_shared_turn': '🖥️ Codex App shared turn (synced to Lark)',
 
   // Scheduler announcements
