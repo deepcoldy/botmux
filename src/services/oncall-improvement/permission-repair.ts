@@ -37,7 +37,7 @@ export async function repairOncallPermissions({ bot, settings, current }: {
 }, deps: typeof defaultDeps & { reviewSettleDelaysMs?: readonly number[] } = defaultDeps): Promise<RepairResult> {
   const appId = bot.larkAppId;
   const encodedId = encodeURIComponent(appId);
-  const manualUrl = `${larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).console}/app/${encodedId}/auth?token_type=user`;
+  let manualUrl = `${larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).console}/app/${encodedId}/auth?token_type=tenant`;
   const fail = (reason: Extract<RepairResult, { ok: false }>['reason']): RepairResult => ({ ok: false, reason, manualUrl });
   if (boundLarkPlatformPolicy(bot) === 'platform-only') return fail('platform_only');
   const signal = AbortSignal.timeout(24_000);
@@ -49,12 +49,20 @@ export async function repairOncallPermissions({ bot, settings, current }: {
     try {
       assertCurrent();
       const diagnostic = await deps.diagnose(bot, settings, 'local', { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) });
-      const requested = diagnostic.appPermissions.scopes.filter(item => item.status === 'missing');
-      const staged = diagnostic.appPermissions.scopes.some(item => item.status === 'pending_publication');
-      const redirect = diagnostic.redirect.status === 'missing' ? diagnostic.redirect.url : null;
+      const requestedTenant = diagnostic.appPermissions.scopes.filter(item => item.status === 'missing');
+      const requestedUser = diagnostic.userPermissions.scopes.filter(item => item.status === 'missing');
+      const requested = [...requestedTenant, ...requestedUser];
+      const staged = [...diagnostic.appPermissions.scopes, ...diagnostic.userPermissions.scopes]
+        .some(item => item.status === 'pending_publication');
+      const needsUser = diagnostic.userPermissions.scopes.length > 0;
+      if (!requestedTenant.length && requestedUser.length) {
+        manualUrl = `${larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).console}/app/${encodedId}/auth?token_type=user`;
+      }
+      const redirect = needsUser && diagnostic.redirect.status === 'missing' ? diagnostic.redirect.url : null;
       if (diagnostic.publication.status === 'in_review') return fail('under_review');
       if (!requested.length && !staged && !redirect && diagnostic.publication.status !== 'unpublished') {
-        return diagnostic.appPermissions.status === 'granted' && diagnostic.redirect.status === 'configured'
+        return diagnostic.appPermissions.status === 'granted'
+          && (!needsUser || diagnostic.userPermissions.status === 'granted' && diagnostic.redirect.status === 'configured')
           ? { ok: true, state: 'unchanged' } : fail('diagnostics_unavailable');
       }
       const fetchImpl: typeof fetch = (input, init) => fetch(input, { ...init, signal });
@@ -76,8 +84,10 @@ export async function repairOncallPermissions({ bot, settings, current }: {
       const visibility = draftId ? undefined : parseOnlineVisibility(await read(`/developers/v1/visible/online/${encodedId}`));
       if (requested.length) {
         const catalog = extractOpenPlatformScopeEntries(await read(`/developers/v1/scope/all/${encodedId}`));
-        const mapped = mapManifestScopesToOpenPlatformIds({ scopes: { user: requested.map(item => item.scope) } }, catalog);
-        if (mapped.missingUserScopes.length) return fail('scope_unavailable');
+        const mapped = mapManifestScopesToOpenPlatformIds({ scopes: {
+          tenant: requestedTenant.map(item => item.scope), user: requestedUser.map(item => item.scope),
+        } }, catalog);
+        if (mapped.missingTenantScopes.length || mapped.missingUserScopes.length) return fail('scope_unavailable');
         await write(`/developers/v1/scope/update/${encodedId}`, buildScopeUpdatePayload(appId, mapped));
       }
       if (redirect) {

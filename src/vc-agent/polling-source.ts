@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { createLarkRequestExecutor, larkRequestIdentityFromBot } from '../im/lark/hosted/request-executor.js';
 import { normalizeVcMeetingEvents } from './normalizer.js';
 import type { NormalizedVcMeetingBatch } from './types.js';
 
@@ -12,23 +13,125 @@ export interface LarkCliVersionInfo {
   meetsVcBotRequirement: boolean;
 }
 
-/**
- * Run `lark-cli --version` and parse the result. Returns `null` when lark-cli
- * is not installed or the version string cannot be parsed.
- */
-export function checkLarkCliVersion(): LarkCliVersionInfo | null {
-  const result = spawnSync('lark-cli', ['--version'], {
-    encoding: 'utf-8',
-    timeout: 5_000,
+async function runLarkCliVersionProbe(): Promise<string | null> {
+  return new Promise(resolve => {
+    execFile('lark-cli', ['--version'], {
+      encoding: 'utf-8',
+      timeout: 5_000,
+      maxBuffer: 64 * 1024,
+    }, (error, stdout) => resolve(error || typeof stdout !== 'string' ? null : stdout));
   });
-  if (result.status !== 0) return null;
-  const match = (result.stdout ?? '').trim().match(/(\d+\.\d+\.\d+)/);
+}
+
+function parseLarkCliVersion(stdout: string | null): LarkCliVersionInfo | null {
+  const match = stdout?.trim().match(/(\d+\.\d+\.\d+)/);
   if (!match) return null;
   const version = match[1];
   return {
     version,
     meetsVcBotRequirement: compareSemver(version, MIN_LARK_CLI_VERSION_FOR_VC_BOT) >= 0,
   };
+}
+
+/** Async, single-flight version probe with a stale-while-revalidate snapshot for
+ * request-serving readers. The child is spawned with execFile (never spawnSync),
+ * so a cold Dashboard settings request cannot freeze the process event loop. */
+export function createLarkCliVersionCache(options: {
+  ttlMs?: number;
+  /** Defer only the initial, speculative background probe; explicit checks run now. */
+  backgroundDelayMs?: number;
+  now?: () => number;
+  probe?: () => Promise<string | null>;
+} = {}) {
+  const ttlMs = options.ttlMs ?? 60_000;
+  const backgroundDelayMs = options.backgroundDelayMs ?? 0;
+  const now = options.now ?? Date.now;
+  const probe = options.probe ?? runLarkCliVersionProbe;
+  let snapshot: { value: LarkCliVersionInfo | null; expiresAt: number } | undefined;
+  let inFlight: Promise<LarkCliVersionInfo | null> | undefined;
+  let forcedRefresh: Promise<LarkCliVersionInfo | null> | undefined;
+  let backgroundTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const start = (): Promise<LarkCliVersionInfo | null> => {
+    inFlight = Promise.resolve()
+      .then(probe)
+      .then(stdout => parseLarkCliVersion(stdout), () => null)
+      .then(value => {
+        snapshot = { value, expiresAt: now() + ttlMs };
+        return value;
+      })
+      .finally(() => { inFlight = undefined; });
+    return inFlight;
+  };
+
+  const check = (force = false): Promise<LarkCliVersionInfo | null> => {
+    if (backgroundTimer) {
+      clearTimeout(backgroundTimer);
+      backgroundTimer = undefined;
+    }
+    if (force && forcedRefresh) return forcedRefresh;
+    if (!force && snapshot && now() < snapshot.expiresAt) return Promise.resolve(snapshot.value);
+    if (inFlight) {
+      if (!force) return inFlight;
+      // The old child may have started before the operator installed/upgraded.
+      // Chain exactly one new probe after it; concurrent force callers share this
+      // follow-up instead of all receiving the pre-install result.
+      const previous = inFlight;
+      forcedRefresh = previous
+        .then(() => start())
+        .finally(() => { forcedRefresh = undefined; });
+      return forcedRefresh;
+    }
+    const started = start();
+    if (force) {
+      // An idle forced check is itself the shared forced generation. Later
+      // force callers must join it, not mistake it for an old background probe
+      // and queue a redundant second child.
+      forcedRefresh = started;
+      void started.finally(() => {
+        if (forcedRefresh === started) forcedRefresh = undefined;
+      });
+    }
+    return started;
+  };
+
+  const cached = (): LarkCliVersionInfo | null => {
+    if (!snapshot || now() >= snapshot.expiresAt) {
+      if (snapshot || backgroundDelayMs <= 0) {
+        void check();
+      } else if (!backgroundTimer && !inFlight) {
+        backgroundTimer = setTimeout(() => {
+          backgroundTimer = undefined;
+          void check();
+        }, backgroundDelayMs);
+        backgroundTimer.unref?.();
+      }
+    }
+    return snapshot?.value ?? null;
+  };
+
+  return {
+    /** Explicit operator actions use force=true; ordinary callers share TTL data. */
+    check,
+    /** Never waits for a process probe. Cold/stale reads refresh in background. */
+    cached,
+    snapshot(): { value: LarkCliVersionInfo | null; pending: boolean } {
+      const value = cached();
+      return { value, pending: !!(backgroundTimer || inFlight || forcedRefresh) };
+    },
+  };
+}
+
+const larkCliVersionCache = createLarkCliVersionCache({ backgroundDelayMs: 1_000 });
+
+/** Fresh-enough async probe for VC operator actions. */
+export function checkLarkCliVersion(options: { force?: boolean } = {}): Promise<LarkCliVersionInfo | null> {
+  return larkCliVersionCache.check(options.force === true);
+}
+
+/** Non-blocking snapshot + pending marker for GET /api/settings. */
+export function getLarkCliVersionSnapshot(): { value: LarkCliVersionInfo | null; pending: boolean } {
+  return larkCliVersionCache.snapshot();
 }
 
 function compareSemver(a: string, b: string): number {
@@ -398,6 +501,114 @@ export function sendMeetingTextMessageAsBot(opts: SendMeetingMessageOptions): { 
     'json',
   ], opts.profile);
   const raw = runLarkCliJson(args, { timeoutMs: opts.timeoutMs });
+  assertLarkCliJsonOk(raw, 'meeting text message send');
+  return { raw };
+}
+
+type VcRequestIdentity = Parameters<typeof larkRequestIdentityFromBot>[0];
+type VcExecutorFactory = typeof createLarkRequestExecutor;
+
+/** Hosted VC operations use the same Bot OpenAPI wire format as lark-cli,
+ * without provisioning or exposing an AppSecret profile. Direct callers keep
+ * the synchronous native functions above. */
+export async function joinMeetingAsBotHosted(
+  bot: VcRequestIdentity, opts: JoinMeetingOptions, createExecutor: VcExecutorFactory = createLarkRequestExecutor,
+): Promise<{ meetingId: string; raw: unknown }> {
+  const raw = await createExecutor(larkRequestIdentityFromBot(bot)).requestJson({
+    method: 'POST', path: '/open-apis/vc/v1/bots/join',
+    data: {
+      join_type: 1, join_identify: { meeting_no: opts.meetingNumber },
+      ...(opts.password ? { password: opts.password } : {}),
+      ...(opts.callId ? { call_id: opts.callId } : {}),
+    },
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+  });
+  assertLarkCliJsonOk(raw, 'meeting join');
+  const meetingId = extractMeetingIdFromJoin(raw);
+  if (!meetingId) throw new Error('meeting join succeeded but response did not contain meeting.id');
+  return { meetingId, raw };
+}
+
+function meetingEventItems(raw: unknown): unknown[] {
+  for (const value of [getPath(raw, 'data.events'), getPath(raw, 'events'), getPath(raw, 'data.items'), getPath(raw, 'items')]) {
+    if (Array.isArray(value)) return value;
+  }
+  return [];
+}
+
+function mergeMeetingEventPages(pages: unknown[]): unknown {
+  if (pages.length === 1) return pages[0];
+  const events = pages.flatMap(meetingEventItems);
+  const last = pages.at(-1) as Record<string, unknown>;
+  const data = getPath(last, 'data');
+  return {
+    ...last, events,
+    ...(data && typeof data === 'object' && !Array.isArray(data)
+      ? { data: { ...data as Record<string, unknown>, events, items: events } }
+      : {}),
+  };
+}
+
+/**
+ * The Bot events OpenAPI expects start_time/end_time as 10-digit Unix-second
+ * strings. Native callers pass ISO 8601 (or YYYY-MM-DD) via lark-cli `--start`,
+ * which normalizes before the raw request; the direct hosted executor bypasses
+ * lark-cli, so it must normalize the same way instead of forwarding ISO verbatim.
+ * Numeric input is treated as seconds; 13-digit values are milliseconds.
+ */
+export function normalizeVcEventsTimeSeconds(value: string): string {
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return trimmed.length > 11 ? String(Math.floor(Number(trimmed) / 1000)) : trimmed;
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) throw new Error(`invalid VC events time: ${value}`);
+  return String(Math.floor(ms / 1000));
+}
+
+export async function fetchMeetingEventsAsBotHosted(
+  bot: VcRequestIdentity, opts: FetchMeetingEventsOptions, createExecutor: VcExecutorFactory = createLarkRequestExecutor,
+): Promise<{ raw: unknown; batch: NormalizedVcMeetingBatch }> {
+  const executor = createExecutor(larkRequestIdentityFromBot(bot));
+  const pages: unknown[] = [];
+  const seenTokens = new Set<string>();
+  let pageToken = opts.pageToken;
+  do {
+    const raw = await executor.requestJson({
+      path: '/open-apis/vc/v1/bots/events',
+      params: {
+        meeting_id: opts.meetingId, page_size: opts.pageSize ?? 100,
+        ...(pageToken ? { page_token: pageToken } : {}),
+        ...(opts.start ? { start_time: normalizeVcEventsTimeSeconds(opts.start) } : {}),
+        ...(opts.end ? { end_time: normalizeVcEventsTimeSeconds(opts.end) } : {}),
+      },
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    });
+    assertLarkCliJsonOk(raw, 'meeting events fetch');
+    pages.push(raw);
+    if (!(opts.pageAll ?? true)) break;
+    const data = getPath(raw, 'data') ?? raw;
+    const next = firstString(getPath(data, 'page_token'), getPath(data, 'next_page_token'));
+    if (!next || getPath(data, 'has_more') === false) break;
+    if (seenTokens.has(next) || pages.length >= 1000) throw new Error('meeting events pagination did not converge');
+    seenTokens.add(next);
+    pageToken = next;
+  } while (pageToken);
+  const raw = mergeMeetingEventPages(pages);
+  return { raw, batch: normalizeVcMeetingEvents(raw, { meetingId: opts.meetingId, source: 'polling' }) };
+}
+
+export async function sendMeetingTextMessageAsBotHosted(
+  bot: VcRequestIdentity, opts: SendMeetingMessageOptions, createExecutor: VcExecutorFactory = createLarkRequestExecutor,
+): Promise<{ raw: unknown }> {
+  const raw = await createExecutor(larkRequestIdentityFromBot(bot)).requestJson({
+    method: 'POST', path: '/open-apis/vc/v1/bots/message',
+    data: {
+      meeting_id: opts.meetingId, msg_type: 'text', content: opts.text,
+      ...(opts.uuid ? { uuid: opts.uuid } : {}),
+    },
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+  });
   assertLarkCliJsonOk(raw, 'meeting text message send');
   return { raw };
 }

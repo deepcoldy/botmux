@@ -59,9 +59,9 @@ export function classifyHttpFailure(status: number, body: unknown): LoadFailure 
  * - 其它异常（典型是 body 流在下载途中断开，如 undici 的 `TypeError: terminated`）：
  *   连接在响应体传输中死掉，属于网络失败 → 返回 `{ streamFailure: true }`。
  * 不能用一个 `.catch(() => undefined)` 把两者合并，否则流中断会被误报成
- * 「服务返回非法响应」，引导用户去查一个不存在的格式问题。
+ * 「服务返回非法响应」或「Dashboard 登录失效」，引导用户去做错误的补救。
  */
-async function readJsonBody(response: Response): Promise<{ body: unknown } | { streamFailure: true }> {
+export async function readJsonBody(response: Response): Promise<{ body: unknown } | { streamFailure: true }> {
   try {
     return { body: await response.json() };
   } catch (error) {
@@ -98,6 +98,42 @@ export function loadFailureText(failure: LoadFailure): string {
   if (failure.kind === 'network') return t('loadFailure.network');
   if (failure.kind === 'dashboard-auth') return t('loadFailure.dashboardAuth');
   return t('loadFailure.http', { reason: failure.message ?? failure.code ?? `HTTP ${failure.status}` });
+}
+
+/**
+ * Workbench 窄身份由 `x-botmux-auth-scope: workbench` 响应头明确标识，判定只依赖
+ * 状态码与响应头、不依赖响应体；因此即使 body 下载中途断流，这个分类仍然可信。
+ * 全局 fetch 守卫对该 scope 返回 ignore，调用方的提示是唯一的管理登录指引来源。
+ */
+export function workbenchScopeDenialText(
+  response: { status: number; headers?: Pick<Headers, 'get'> },
+): string | undefined {
+  if (response.status === 401 && response.headers?.get('x-botmux-auth-scope') === 'workbench') {
+    return t('loadFailure.workbenchOnly');
+  }
+  return undefined;
+}
+
+/**
+ * 写操作 / 飞书授权接口回 401 时，判断是不是 Dashboard 自身登录层的拒绝，是则给出
+ * 可操作的重新登录指引，否则返回 undefined 交给调用方展示接口自己的错误：
+ *
+ * - `x-botmux-auth-scope: workbench`：当前身份只有工作台权限，换一个管理登录才行
+ *   （只看响应头，body 断流也成立，见 {@link workbenchScopeDenialText}）；
+ * - 鉴权层的 HTML「Token expired」页或 `unauthorized` 类错误码：登录缺失或已过期；
+ * - 飞书标签的 `user_login_required` 等业务 401 不在此列，由调用方按原路径处理。
+ *
+ * 否则这些失败只会显示「HTTP 401」，用户不知道该重新登录 Dashboard。
+ */
+export function dashboardAuthDenialText(
+  response: { status: number; headers?: Pick<Headers, 'get'> },
+  body: unknown,
+): string | undefined {
+  if (response.status !== 401) return undefined;
+  const workbench = workbenchScopeDenialText(response);
+  if (workbench) return workbench;
+  const failure = classifyHttpFailure(response.status, body);
+  return failure.kind === 'dashboard-auth' ? loadFailureText(failure) : undefined;
 }
 
 /** 读取失败的提示行 + 「重试」按钮。`className` 是各页自己的样式钩子。 */

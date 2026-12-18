@@ -63,7 +63,10 @@ concurrency:
   # replaces only that same generation; an obsolete attempt cannot cancel a newer
   # dispatch for the PR. On master every merge used to cancel the run before it,
   # so no master run finished; there the running one now completes and only the
-  # newest pending one waits.
+  # newest pending one waits. Distinct /ci generations therefore do NOT cancel
+  # each other here: the trusted ci-dispatch gate actively cancels older same-PR
+  # dispatch runs (cancelSupersededDispatchRuns in ci-review-dispatch-policy.mjs)
+  # after approval, keeping this age-isolated group as the reverse-cancel guard.
   cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.pr_number != '' }}
 
 jobs:
@@ -229,6 +232,8 @@ jobs:
         run: bun run build
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: bun run workflow-core:test
+      - if: steps.binary-gate.outputs.docs_only != 'true'
+        run: bun run native-gateway-sdk:test
       - name: Record build success
         id: status
         run: echo "result=success" >> "$GITHUB_OUTPUT"
@@ -273,10 +278,11 @@ jobs:
   # tail ~45 min), well inside a 55-min cap; 2 shards would hit ~49–60+ min and
   # risk routine timeouts.
   # 2026-12-02 (de-Vitest Step 3): eliminate dual-engine duplicate execution.
-  # All ~2,950 Bun-compatible unit tests execute on `bun-test` alone; Vitest now
-  # covers ONLY the locked `test/vitest-only-allowlist.json` slice (513 files,
-  # ~11% of total recorded duration → 1 shard instead of 3, ~8–14 min wall vs
-  # ~120+ runner-min across 3 shards before, saving 2 runner slots per run):
+  # Bun-compatible unit tests execute on `bun-test` alone; Vitest covers ONLY the
+  # locked `test/vitest-only-allowlist.json` slice. On 2026-12-16 the remaining
+  # allowlist moved to two duration-balanced shards to halve the ~11-minute
+  # single-shard wall. The job-wide 20-minute cap (setup/build included) keeps
+  # the same loaded-runner variance margin the Bun shards need:
   #   - `docs_only=true`: shard 1 runs every registered doc consistency test;
   #   - `vitest_mode=targeted-empty`: localized PRs with 0 affected allowlist
   #     files fast-pass in ~5s (all affected non-allowlist tests + canaries run
@@ -285,17 +291,17 @@ jobs:
   #     subset in shard 1 while `bun-test` runs all non-allowlist affected tests
   #     + canaries (0 overlap, 100% partition coverage);
   #   - `vitest_mode=full` (all master pushes, core/infra/high-fan-out PRs, or
-  #     any classifier/allowlist uncertainty): runs all 513 allowlist files with
-  #     `BOTMUX_VITEST_ALLOWLIST_ONLY=1` while `bun-test` runs full non-allowlist
-  #     shards (union = 100% of unit suite, 0 gaps).
+  #     any classifier/allowlist uncertainty): runs the complete allowlist across
+  #     both shards with `BOTMUX_VITEST_ALLOWLIST_ONLY=1` while `bun-test` runs
+  #     full non-allowlist shards (union = 100% of unit suite, 0 gaps).
   test:
-    name: test (${{ matrix.shard }}/1)
+    name: test (${{ matrix.shard }}/2)
     runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1]
+        shard: [1, 2]
 
     steps:
       - uses: actions/checkout@v6
@@ -411,17 +417,17 @@ jobs:
           fi
           emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
 
-      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/1)
+      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only == 'true' && matrix.shard != 1
-        run: echo "[docs-only] Skipping unit suite on shard ${{ matrix.shard }}/1 (doc consistency tests run in shard 1/1)."
+        run: echo "[docs-only] Skipping unit suite on shard ${{ matrix.shard }}/2 (doc consistency tests run in shard 1/2)."
 
-      - name: Targeted Vitest fast-path skip (shard ${{ matrix.shard }}/1)
+      - name: Targeted Vitest fast-path skip (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted' && matrix.shard != 1
-        run: echo "[vitest-targeted] Skipping Vitest shard ${{ matrix.shard }}/1 (affected allowlist tests run in shard 1/1)."
+        run: echo "[vitest-targeted] Skipping Vitest shard ${{ matrix.shard }}/2 (affected allowlist tests run in shard 1/2)."
 
       - name: Targeted Vitest fast-pass (0 allowlist files affected)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted-empty'
-        run: echo "[vitest-targeted] 0 allowlist files affected (all targeted non-allowlist unit tests run in bun-test); fast-passing shard ${{ matrix.shard }}/1."
+        run: echo "[vitest-targeted] 0 allowlist files affected (all targeted non-allowlist unit tests run in bun-test); fast-passing shard ${{ matrix.shard }}/2."
 
       # dsh 沙盒、linux-isolation 等集成用例要在 runner 上真跑 bwrap(含 bwrap
       # 里再起 bwrap 的嵌套形态)。各镜像要补的系统设置(放开
@@ -460,7 +466,7 @@ jobs:
       # No rerun on failure: a flake must surface to be fixed rather than be
       # retried away (#2464). Runs ONLY test/vitest-only-allowlist.json via
       # BOTMUX_VITEST_ALLOWLIST_ONLY=1 (Bun covers the remaining 2,950+ files).
-      - name: Unit tests (shard ${{ matrix.shard }}/1)
+      - name: Unit tests (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty'
         env:
           BOTMUX_VITEST_ALLOWLIST_ONLY: "1"
@@ -475,7 +481,7 @@ jobs:
           if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
             worker_flag="--maxWorkers=6"
           fi
-          bun run test -- --shard=${{ matrix.shard }}/1 $worker_flag
+          bun run test -- --shard=${{ matrix.shard }}/2 $worker_flag
 
   # One stable check name for the ruleset. Matrix names (`test (1/3)` …)
   # must not be required — they change if the shard count changes. This
@@ -538,8 +544,18 @@ jobs:
   # test to a blocking sub-job); do not quietly flip this back to advisory.
   #
   # Keep ONE process PER FILE for stateful tests: batching leaks module mocks
-  # across files. Three independent duration-balanced shards keep per-PR
-  # concurrency bounded while leaving ample headroom under timeout-minutes: 55.
+  # across files. Twelve independent duration-balanced shards keep loaded slots
+  # inside the 10-minute wall target with default file concurrency.
+  # Batchable files have both a 50-file cap and a 10-second recorded-duration cap,
+  # preventing an otherwise balanced shard from ending with a multi-minute batch.
+  # Serial-after files weigh their measured seconds times the actual file
+  # parallelism ONLY during planning, reserving their final serial wall instead
+  # of treating it as free; execution still runs them strictly after parallel groups.
+  # The cap is job-wide and also covers checkout/install/build/self-check (~1–2.5
+  # min per shard). Healthy slots finish the test phase in 6.7–8.5 min, but run
+  # 49775511596 showed loaded pool slots needing 12.7–14.3 min with the shard at
+  # 97–99% when the old 15-minute job cap killed it; 25 minutes keeps a real hang
+  # bounded while absorbing that observed ~1.8x runner variance.
   # test/bun-shard-timings.json keeps heaviest files first on separate shards.
   # Dual-pool runner routing (shared by `build`, `test`, `test-ok`,
   # `bun-test-shards`, and `bun-test`; packaging jobs `bun-binary*` stay on
@@ -554,13 +570,13 @@ jobs:
   # Every untrusted trigger, external fork `pull_request`, or disabled kill-switch
   # fails closed to `ubuntu-latest`.
   bun-test-shards:
-    name: bun-test (${{ matrix.shard }}/3)
+    name: bun-test (${{ matrix.shard }}/12)
     runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 55
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
     steps:
       - uses: actions/checkout@v6
@@ -676,13 +692,13 @@ jobs:
           fi
           emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
 
-      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/3)
+      - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/12)
         if: steps.pr-gate.outputs.docs_only == 'true' || steps.pr-gate.outputs.bun_mode == 'skip'
-        run: echo "[docs-only] Skipping Bun shard ${{ matrix.shard }}/3 (doc consistency tests run in test 1/1)."
+        run: echo "[docs-only] Skipping Bun shard ${{ matrix.shard }}/12 (doc consistency tests run in test 1/2)."
 
-      - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/3)
+      - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/12)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard != 1
-        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/3 (affected non-allowlist tests + runtime canaries run in shard 1/3)."
+        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/12 (affected non-allowlist tests + runtime canaries run in shard 1/12)."
 
       # Same step as the `test` job above (it moved there with the 3-way unit
       # shard, #1288), repeated because jobs share no filesystem. WITHOUT IT this
@@ -724,17 +740,18 @@ jobs:
       - name: Bun targeted tests (changed tests + runtime canaries)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard == 1
         run: bun run test:bun -- --files-from "$RUNNER_TEMP/bun-target-files.txt"
-      - name: Bun tests (shard ${{ matrix.shard }}/3)
+      - name: Bun tests (shard ${{ matrix.shard }}/12)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         # Keep the runner's default file concurrency (the formula clamps to 4 on
         # the 8-core affinity slots). Raising it to 6 put the planner's
         # heaviest first-wave integration files (Traex/Grok/AGY worker fixtures)
         # six-at-a-time on one slot; run 47111895453 lost 7 heavy files across
         # shards 1/2 to fixture/hook timeouts, while the same code at 4
-        # concurrency passed them (master run 47101747801, same slot). The 3-way
-        # duration split is the 55-minute timeout fix; do not re-add a pool cap
-        # without re-running the full sharded suite under load.
-        run: bun run test:bun -- --shard=${{ matrix.shard }}/3 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
+        # concurrency passed them (master run 47101747801, same slot). The
+        # duration-balanced 12-way split plus the 25-minute job cap is the
+        # long-tail fix; do not re-add a pool cap without re-running the full
+        # sharded suite under load.
+        run: bun run test:bun -- --shard=${{ matrix.shard }}/12 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
       - name: Upload Bun file timings (including partial failures)
         if: ${{ always() && steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip' }}
         uses: actions/upload-artifact@v4
@@ -881,7 +898,7 @@ jobs:
           merge-multiple: true
       - name: Verify complete coverage and merge Bun timings
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
-        run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=3 --output=artifacts/bun-shard-timings.json
+        run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=12 --output=artifacts/bun-shard-timings.json
       - uses: actions/upload-artifact@v4
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         with:

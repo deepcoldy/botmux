@@ -95,7 +95,7 @@ describe('enumerateScratchSecretPaths', () => {
   it('masks the per-person secret dirs even before they exist, so later tokens inside stay hidden', () => {
     mkdirSync(data(), { recursive: true });
     const got = new Set(enumerateScratchSecretPaths({ botmuxHomes: [home()], dataDirs: [data()], sessionId: 'sess-1' }).denyPaths);
-    for (const dir of ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'session-turns', 'cli-identity']) {
+    for (const dir of ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns', 'cli-identity']) {
       expect(got.has(join(data(), dir)), dir).toBe(true);
     }
   });
@@ -162,7 +162,7 @@ describe('enumerateScratchSecretPaths', () => {
     // unconditionally, independent of SESSION_DATA_DIR), the enumerator returns
     // at most the HOST's own lark-cli keystores (a real secret it must never
     // un-mask), no file from the absent fake homes.
-    const fixedDirs = ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'session-turns', 'cli-identity'].map(d => join(data(), d));
+    const fixedDirs = ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns', 'cli-identity'].map(d => join(data(), d));
     fixedDirs.push(BACKGROUND_JOBS_HOME_ROOT, MEEGO_HOME_ROOT);
     const got = enumerateScratchSecretPaths({ botmuxHomes: [home(), join(root, 'nope')], dataDirs: [data()] }).denyPaths;
     // The detached-job host root is sealed even though it lives outside the
@@ -191,7 +191,7 @@ describe('enumerateScratchSecretPaths', () => {
     // login, which may happen while a scratch session runs.
     const customData = join(root, 'custom-state', 'data');
     const got = new Set(enumerateScratchSecretPaths({ botmuxHomes: [], dataDirs: [customData, data()], sessionId: 'sess-1' }).denyPaths);
-    for (const dir of ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'session-turns', 'cli-identity']) {
+    for (const dir of ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns', 'cli-identity']) {
       expect(got.has(join(data(), dir)), dir).toBe(true);
       expect(got.has(join(customData, dir)), `custom:${dir}`).toBe(true);
     }

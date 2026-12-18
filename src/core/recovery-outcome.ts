@@ -17,6 +17,7 @@ export function recoveryOutcomeStore(): RecoveryOutcomeStore {
 }
 type RecoveryObservation =
   | { kind: 'terminal'; ref: NonNullable<TurnResultBinding['recoveryResult']>; execution: TurnResult['execution']; empty?: boolean }
+  | { kind: 'rejected'; ref: NonNullable<TurnResultBinding['recoveryResult']>; completedAt: string }
   | { kind: 'delivery'; ref: NonNullable<TurnResultBinding['recoveryResult']>; output: TurnResult['output']['status']; receipt: TurnDeliveryReceipt }
   | { kind: 'started'; ref: NonNullable<TurnResultBinding['recoveryResult']>; at: number };
 let pump: ReturnType<typeof setInterval> | undefined;
@@ -29,16 +30,24 @@ function applyObservation(value: RecoveryObservation): boolean {
   const record = store.read(value.ref.id);
   const recoveryTurnId = value.ref.recoveryTurnId ?? value.ref.turnId;
   if (!record || record.appId !== value.ref.appId || record.targetSessionId !== value.ref.sessionId || record.turnId !== recoveryTurnId) return false;
-  if (value.kind === 'terminal') {
+  if (value.kind === 'terminal' || value.kind === 'rejected') {
     const refAttempt = value.ref.recoveryAttempt ?? 0;
     const currentAttempt = record.recoveryAttempt ?? 0;
-    // A future continuation terminal waits for its start, exactly like a future
-    // worker-generation terminal. Older attempts are consumed as no-ops.
-    if (refAttempt > currentAttempt) return false;
-    if (refAttempt < currentAttempt) return true;
-    if (record.workerGeneration !== undefined && value.ref.workerGeneration > record.workerGeneration) return false;
+    // A future continuation terminal waits for its start. An authenticated
+    // pre-admission rejection has no start by definition, so its dedicated
+    // observation itself advances the attempt to a cancelled terminal.
+    if (refAttempt > currentAttempt) {
+      if (value.kind !== 'rejected') return false;
+    } else {
+      if (refAttempt < currentAttempt) return true;
+      if (value.kind !== 'rejected' && record.workerGeneration !== undefined
+        && value.ref.workerGeneration > record.workerGeneration) return false;
+    }
   }
   if (value.kind === 'terminal') store.terminal(value.ref, value.execution, value.empty);
+  else if (value.kind === 'rejected') store.terminal(value.ref, {
+    status: 'cancelled', completedAt: value.completedAt,
+  }, false, true);
   else if (value.kind === 'started') store.started(value.ref, value.at);
   else store.delivery(value.ref, { status: value.output }, value.receipt);
   return true;
@@ -137,6 +146,26 @@ export function observeRecoveryTerminal(binding: TurnResultBinding | undefined, 
   try { recordObservation({ kind: 'terminal', ref: binding.recoveryResult, execution, empty }); }
   catch (error) { logger.warn(`Recovery execution receipt unavailable: ${String(error)}`); }
   return true;
+}
+
+export function observeUnwrittenScheduledReplayRejection(ds: DaemonSession, turnId: string, generation: number): boolean {
+  const replay = ds.session.failedTurnRecovery;
+  if (!replay?.scheduleReplay || replay.turnId !== turnId) return true;
+  const binding = recoveryResultBinding(ds, turnId, generation);
+  if (!binding?.recoveryResult) return false;
+  const ref = binding.recoveryResult;
+  try {
+    recordObservation({ kind: 'rejected', ref, completedAt: new Date().toISOString() });
+    // The archive or the durable event journal now owns the rejection. Either is
+    // sufficient to settle the never-started schedule binding; replay finishes
+    // the archive after a temporary write outage without another worker event.
+    return true;
+  } catch (error) {
+    logger.warn(`Recovery rejection receipt unavailable: ${String(error)}`);
+  }
+  const archived = recoveryOutcomeStore().read(ref.id);
+  return (archived?.recoveryAttempt ?? 0) === (ref.recoveryAttempt ?? 0)
+    && archived?.execution?.status === 'cancelled';
 }
 export function observeRecoveryDelivery(binding: TurnResultBinding | undefined, output: TurnResult['output'], receipt: TurnDeliveryReceipt): boolean {
   if (!binding?.recoveryResult) return false;

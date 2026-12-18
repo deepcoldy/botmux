@@ -329,19 +329,6 @@ export function probeProcessGroup(pgid: number | undefined): ProcessGroupProbe {
 /** 把原始 payload 转发给用户自己的 statusline 命令；本函数负责最终 process.exit。 */
 function forwardStatuslineChain(chain: string, raw: Buffer): void {
   let child: ReturnType<typeof spawn>;
-  try {
-    // detached：让 sh 及其子进程独占一个进程组，看门狗按组杀——用户脚本常是
-    // `bash ~/.claude/statusline.sh`（内部再 spawn jq / git），只杀 sh 会留下握着
-    // stdout 管道的孤儿，Claude 读不到 EOF 会一直等。
-    child = spawn('/bin/sh', ['-c', chain], {
-      stdio: ['pipe', 'inherit', 'inherit'],
-      detached: true,
-      env: chainEnv(),
-    });
-  } catch (error) {
-    statuslineDiagnostic(`chain spawn failed: ${error instanceof Error ? error.message : String(error)}`);
-    process.exit(0);
-  }
   const killGroup = (signal: NodeJS.Signals) => {
     if (child.pid) {
       try { process.kill(-child.pid, signal); return; } catch { /* 组已不在 → 退回单进程 */ }
@@ -411,7 +398,23 @@ function forwardStatuslineChain(chain: string, raw: Buffer): void {
     killGroup(sig);
     armKillEscalation();
   };
+  // 子进程可能在 spawn 返回之前就发布 PID。先接管宿主信号，避免此时父进程
+  // 按默认动作退出而留下整个进程组。信号回调在本轮同步初始化结束后执行。
   for (const sig of cleanupSignals) process.on(sig, onParentSignal);
+  try {
+    // detached：让 sh 及其子进程独占一个进程组，看门狗按组杀——用户脚本常是
+    // `bash ~/.claude/statusline.sh`（内部再 spawn jq / git），只杀 sh 会留下握着
+    // stdout 管道的孤儿，Claude 读不到 EOF 会一直等。
+    child = spawn('/bin/sh', ['-c', chain], {
+      stdio: ['pipe', 'inherit', 'inherit'],
+      detached: true,
+      env: chainEnv(),
+    });
+  } catch (error) {
+    detachParentSignals();
+    statuslineDiagnostic(`chain spawn failed: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(0);
+  }
   const watchdog = setTimeout(() => {
     killGroup('SIGTERM');
     armKillEscalation();

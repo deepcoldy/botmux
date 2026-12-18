@@ -67,6 +67,33 @@ describe('latest TRAE native turn completion', () => {
     expect(tracker.observe([], 1)).toEqual({ started: false, completed: false });
   });
 
+  it('resets sequence and open ownership on a pre-drain replacement snapshot', () => {
+    const tracker = new TraexTurnCompletionTracker();
+    tracker.observe([event('user', 'old-open', 1)], 7);
+    expect(tracker.snapshot(7)).toEqual({ sequence: 1, nativeTurnOpen: true });
+    expect(tracker.snapshot(8)).toEqual({ sequence: 0, nativeTurnOpen: false });
+
+    tracker.observe([event('user', 'replacement', 2), event('assistant_final', 'replacement', 3)], 8);
+    expect(tracker.completedTurnSequence()).toBe(1);
+    expect(tracker.snapshot(8)).toEqual({ sequence: 1, nativeTurnOpen: false });
+  });
+
+  it('exposes monotonic native cycles for predecessor-aware completion gates', () => {
+    const tracker = new TraexTurnCompletionTracker();
+    tracker.observe([event('user', 'old', 1)], 1);
+    expect(tracker.snapshot(1).sequence).toBe(1);
+    expect(tracker.snapshot(1).nativeTurnOpen).toBe(true);
+    tracker.observe([event('assistant_final', 'old', 2)], 1);
+    expect(tracker.completedTurnSequence()).toBe(1);
+    expect(tracker.snapshot(1).nativeTurnOpen).toBe(false);
+
+    tracker.observe([event('user', 'new', 3)], 1);
+    expect(tracker.snapshot(1).sequence).toBe(2);
+    expect(tracker.completedTurnSequence()).toBeUndefined();
+    tracker.observe([event('assistant_final', 'new', 4)], 1);
+    expect(tracker.completedTurnSequence()).toBe(2);
+  });
+
   it('completes reversed type-ahead finals only when the last open native turn closes', () => {
     const tracker = new TraexTurnCompletionTracker();
     tracker.observe([

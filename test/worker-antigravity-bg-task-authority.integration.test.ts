@@ -180,6 +180,21 @@ const extraTurns = {
       { step_index: 95, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '收尾附言：任务结束了。' },
     ],
   },
+  EXPLICIT_FINAL_SEND_BG_TURN_MARKER: {
+    body: 'BOTMUX_NOTHING_TO_SEND',
+    records: [
+      { step_index: 96, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nEXPLICIT_FINAL_SEND_BG_TURN_MARKER\\n</USER_REQUEST>' },
+      { step_index: 97, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'query-doorgod' } }] },
+      { step_index: 98, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + nativeId + '/task-explicit-70\\nTask Description: query-doorgod\\n' },
+      { step_index: 99, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting for query-doorgod (task-70) to complete.' },
+      { step_index: 100, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=' + nativeId + '/task-explicit-70 content=Task id "' + nativeId + '/task-explicit-70" finished with result: code 0\\n</SYSTEM_MESSAGE>' },
+      { step_index: 101, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'grant-perm' } }] },
+      { step_index: 102, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + nativeId + '/task-explicit-80\\nTask Description: grant-perm\\n' },
+      { step_index: 103, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting for grant-perm (task-80) to complete.' },
+      { step_index: 104, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=' + nativeId + '/task-explicit-80 content=Task id "' + nativeId + '/task-explicit-80" finished with result: code 0\\n</SYSTEM_MESSAGE>' },
+      { step_index: 105, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'BOTMUX_NOTHING_TO_SEND' },
+    ],
+  },
   TIMER_FIRED_FIRST_TURN_MARKER: {
     body: '定时器先到期，真实后台命令仍在运行。',
     records: [
@@ -459,6 +474,47 @@ setInterval(() => {}, 1_000);
       }]);
     expect(heldConclusionMessages.filter(m => m.type === 'final_output' && m.turnId === heldConclusionTurnId))
       .toMatchObject([{ content: '收尾附言：任务结束了。' }]);
+
+    // Explicit `botmux send --response-kind final` regression (default send mode):
+    // multiple background wakeups (`Waiting for ... (task-70/80)`) followed by an
+    // authoritative final send receipt and `BOTMUX_NOTHING_TO_SEND` must emit ZERO
+    // `absorbed_reply` waiting cards and ZERO fallback `final_output` messages.
+    if (promptInjection === 'default') {
+      const explicitFinalTurnId = 'om_explicit_final_send_after_wakeups';
+      const explicitFinalStart = messages.length;
+      const explicitFinalLogStart = logs.join('').length;
+      const markerDir = join(dataDir, 'turn-sends');
+      mkdirSync(markerDir, { recursive: true });
+      writeFileSync(join(markerDir, `${sessionId}.jsonl`), JSON.stringify({
+        sessionId,
+        turnId: explicitFinalTurnId,
+        responseKind: 'final',
+        messageId: 'om_explicit_final_msg',
+        sentAtMs: Date.now() + 50,
+        deliveryKind: 'current_session_send',
+        targetChatId: 'oc_test',
+        targetRootMessageId: 'om_root',
+      }) + '\n');
+      child.send({
+        type: 'message',
+        content: 'EXPLICIT_FINAL_SEND_BG_TURN_MARKER',
+        turnId: explicitFinalTurnId,
+        caller: {
+          requestUserOpenId: 'ou_tester',
+          requestLarkAppId: 'app_test',
+          senderType: 'user',
+        },
+      } satisfies DaemonToWorker);
+      await waitFor(
+        () => logs.join('').slice(explicitFinalLogStart).includes(`Released active turn authority ${explicitFinalTurnId.slice(0, 12)} (turn_terminal)`),
+        logs,
+      );
+      const explicitFinalMessages = messages.slice(explicitFinalStart);
+      expect(explicitFinalMessages.filter(m => m.type === 'absorbed_reply' && m.turnId === explicitFinalTurnId)).toEqual([]);
+      expect(explicitFinalMessages.filter(m => m.type === 'final_output' && m.turnId === explicitFinalTurnId)).toEqual([]);
+      expect(explicitFinalMessages.filter(m => m.type === 'turn_terminal' && m.turnId === explicitFinalTurnId))
+        .toMatchObject([{ status: 'completed' }]);
+    }
 
     // A second live turn exercises the mixed-batch collision in the same real
     // worker. The ordinary sibling remains RUNNING: no authority release,

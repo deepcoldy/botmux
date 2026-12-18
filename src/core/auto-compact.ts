@@ -26,7 +26,7 @@ export const AUTO_COMPACT_RESTART_HOLD_MAX_MS = 10 * 60_000;
  * passthrough remains intentionally best-effort across a wider roster;
  * unattended maintenance is narrower because an unknown command would consume
  * a turn without doing useful work. */
-const NATIVE_AUTO_COMPACT_CLIS = new Set(['claude-code', 'codex', 'atomcode', 'qodercli']);
+const NATIVE_AUTO_COMPACT_CLIS = new Set(['claude-code', 'codex', 'codex-app', 'atomcode', 'qodercli']);
 
 export function supportsNativeAutoCompact(cliId: string): boolean {
   return NATIVE_AUTO_COMPACT_CLIS.has(cliId);

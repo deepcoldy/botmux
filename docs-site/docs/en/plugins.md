@@ -511,7 +511,8 @@ Buttons on cards the plugin sends can be handled by the plugin when clicked.
 }
 ```
 
-- Provide at least one of `actions` (exact match) and `actionPrefixes` (prefix match); neither may overlap Botmux's own button actions;
+- Provide at least one of `actions` (exact match), `actionPrefixes` (prefix match), or `"microFeedback": true`; selectors must not overlap Botmux's own button actions or the reserved `botmux.micro_feedback.` namespace;
+- A proactive plugin that only needs the standard accept / snooze / dismiss / correct feedback can declare just `"microFeedback": true` with no custom selector; clicks route back to it by card-sender provenance, so several such plugins can coexist on one Bot;
 - a button's action name comes from its `value.action`, falling back to the button's `name`;
 - to send a card with plugin buttons from a session: `botmux send --plugin-card-action my-plugin --card-file card.json` (only together with `--card-file` / `--card-json`).
 

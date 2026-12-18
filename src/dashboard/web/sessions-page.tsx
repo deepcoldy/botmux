@@ -2,7 +2,7 @@ import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CRE
 import { deploymentSupports, useProviderRoster } from './provider-roster.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
-import { sessionDisplayTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
+import { sessionDisplayTitle, sessionEditableTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
 import { ModelPinChip } from './model-pin.js';
 import type React from 'react';
 import {
@@ -113,9 +113,11 @@ import { store } from './store.js';
 import {
   botAvatarHtml,
   botDisplayName,
+  chatDisplayTitle,
   loadNameMaps,
   relTime,
-  stripMentionPrefix,
+  sessionRuntimeLabel,
+  sessionTitleTooltip,
   t,
   ui,
 } from './ui.js';
@@ -750,6 +752,7 @@ function sortValue(s: any, key: string): string | number | boolean {
   if (key === 'tokenOut') return tokenCount(s.tokenUsage?.out) ?? -1;
   if (key === 'adopt') return !!s.adopt;
   if (key === 'chat') return sessionLocationText(s).toLowerCase();
+  if (key === 'title') return sessionDisplayTitle(s).toLowerCase();
   if (key === 'cliId') return sessionCliDisplayName(s).toLowerCase();
   return String(s[key] ?? '').toLowerCase();
 }
@@ -1263,8 +1266,16 @@ export function SessionsTableBase(props: {
           </td>
         );
       }
-      case 'title':
-        return <td className="sessions-table-text-cell" data-label={labels.title} title={sessionDisplayTitle(row)}><div>{Array.from(stripMentionPrefix(sessionDisplayTitle(row))).slice(0, 48).join('')}</div>{props.hiddenColumns.has('chat') && row.chatDisplayName ? <small>{sessionLocationText(row)}</small> : null}{sessionSupportReason(row) ? <div className="session-support-reason" title={sessionSupportReason(row)}>{sessionSupportReason(row)}</div> : null}</td>;
+      case 'title': {
+        const title = sessionDisplayTitle(row);
+        const runtime = sessionRuntimeLabel(row);
+        const meta = [props.hiddenColumns.has('chat') && chatDisplayTitle(row) && sessionLocationText(row), runtime.text].filter(Boolean).join(' · ');
+        return <td className="sessions-table-text-cell" data-label={labels.title} title={title}>
+          <div>{Array.from(title).slice(0, 48).join('')}</div>
+          {meta && <small title={runtime.hint || meta}>{meta}</small>}
+          {sessionSupportReason(row) ? <div className="session-support-reason" title={sessionSupportReason(row)}>{sessionSupportReason(row)}</div> : null}
+        </td>;
+      }
       case 'workingDir':
         return <td className="sessions-table-path-cell" data-label={labels.workingDir} title={row.workingDir ?? ''}>{String(row.workingDir ?? '').slice(-34)}</td>;
       case 'spawnedAt':
@@ -1452,7 +1463,7 @@ export function HistoryModal(props: {
           <div className="term-modal-head">
             <span className="term-modal-title">
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
-              <strong title={String(row.title ?? '')}>{(stripMentionPrefix(row.title) || row.sessionId).slice(0, 60)}</strong>
+              <strong title={sessionTitleTooltip(row)}>{sessionDisplayTitle(row).slice(0, 60)}</strong>
               <span className="history-scope-tag">{t('sessions.history.title')}</span>
             </span>
             <span className="term-modal-actions">
@@ -1516,7 +1527,8 @@ export function TerminalNameEditor(props: { row: any; onRename: (row: any, title
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const title = stripMentionPrefix(props.row.title) || props.row.sessionId;
+  const title = sessionDisplayTitle(props.row);
+  const initial = sessionEditableTitle(props.row);
 
   useLayoutEffect(() => {
     if (!editing || !inputRef.current) return;
@@ -1548,7 +1560,7 @@ export function TerminalNameEditor(props: { row: any; onRename: (row: any, title
   const finish = (commit: boolean) => {
     const next = value.trim();
     setEditing(false);
-    if (commit && next && next !== title) props.onRename(props.row, next);
+    if (commit && next && next !== initial) props.onRename(props.row, next);
   };
 
   if (editing) {
@@ -1571,13 +1583,13 @@ export function TerminalNameEditor(props: { row: any; onRename: (row: any, title
   }
   return (
     <>
-      <strong className="term-modal-name" title={String(props.row.title ?? title)}>{String(title).slice(0, 60)}</strong>
+      <strong className="term-modal-name" title={sessionTitleTooltip(props.row, title)}>{String(title).slice(0, 60)}</strong>
       <IconActionButton
         id="term-modal-edit"
         icon={ICON.edit}
         label={t('sessions.kanban.rename')}
         onClick={() => {
-          setValue(stripMentionPrefix(props.row.title) || '');
+          setValue(initial);
           setEditing(true);
         }}
       />
@@ -1605,7 +1617,7 @@ function TerminalModal(props: { state: TerminalState | null; onClose: () => void
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
               <span className="term-modal-title-copy">
                 <span className="term-modal-title-main">
-                  {sessionSupports(row, 'rename') ? <TerminalNameEditor row={row} onRename={props.onRename} /> : <strong>{row.title || row.sessionId}</strong>}
+                  {sessionSupports(row, 'rename') ? <TerminalNameEditor row={row} onRename={props.onRename} /> : <strong>{sessionDisplayTitle(row)}</strong>}
                   <StatusBadge row={row} />
                 </span>
                 <span className="term-modal-subtitle">
@@ -1796,6 +1808,7 @@ export function SessionDetailsDrawer(props: {
   const footActions = row ? drawerFootActions(row) : 'none';
   const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed && !!terminal;
   const usage = row ? formatSessionRowUsage(row) : null;
+  const runtime = sessionRuntimeLabel(row);
   const [envOpen, setEnvOpen] = useState(false);
   useEffect(() => { setEnvOpen(false); }, [row?.sessionId]);
   return (
@@ -1809,7 +1822,7 @@ export function SessionDetailsDrawer(props: {
         <article>
           <header>
             <div className="drawer-title-row">
-              <h3>{stripMentionPrefix(row.title) || row.sessionId}</h3>
+              <h3 title={sessionTitleTooltip(row)}>{sessionDisplayTitle(row)}</h3>
               <IconActionButton id="drawer-close" className="card-act drawer-close-btn" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
             </div>
             <span className="drawer-status-line">
@@ -1821,7 +1834,8 @@ export function SessionDetailsDrawer(props: {
             <p className="drawer-session-id"><code title={row.sessionId}>{row.sessionId}</code><CopyButton value={row.sessionId} /></p>
           </header>
           <div className="drawer-body">
-            <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}</p>
+            <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}
+              {runtime.text && <span title={runtime.hint}> · {runtime.text}</span>}</p>
             {row.entryAgent && <p><b>{t('sessions.entryAgent')}:</b>{' '}
               {row.entryAgent.kind === 'template' ? t('entryAgent.template', { name: row.entryAgent.agentId }) : row.entryAgent.selectionKey}
               {row.entryAgentHit?.entryAlias && <> · {t('entryAgent.explicit')} {row.entryAgentHit.entryAlias}</>}
@@ -1982,7 +1996,7 @@ export function SessionDetailsDrawer(props: {
         open={envOpen}
         larkAppId={String(row.larkAppId ?? '')}
         sessionId={String(row.sessionId)}
-        title={stripMentionPrefix(row.title) || undefined}
+        title={sessionDisplayTitle(row) || undefined}
         onClose={() => setEnvOpen(false)}
       />
     ) : null}
@@ -2636,6 +2650,7 @@ export function useSessionCreateEntry(openCreateSession: () => Promise<void>, bl
 }
 
 export function SessionsPage(): React.JSX.Element {
+  const titleMode = useStoreSelector(snapshot => snapshot.sessionTitleMode);
   useT();
   const providerRoster = useProviderRoster();
   const { onlyWecom, hasWecomBots } = providerRoster;
@@ -2784,11 +2799,11 @@ export function SessionsPage(): React.JSX.Element {
     // 范围与任务状态取交集；默认看板含已关闭，默认表格只看未关闭。
     filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban' })
       .sort((a, b) => compareRows(a, b, sortKey, sortDir))
-  ), [filters, revision, sortDir, sortKey, storeRows, viewMode]);
+  ), [filters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
   // 统计忽略会话范围，但保留任务状态及其它条件，数量就是点击胶囊后的匹配数。
   const runtimeCounts = useMemo(() => sessionRuntimeCounts(
     filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true }),
-  ), [filters, revision, storeRows]);
+  ), [filters, revision, storeRows, titleMode]);
   const selectRuntimeScope = (scope: string): void => {
     setFilters(prev => ({
       ...prev,
@@ -2851,8 +2866,13 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
-  const assistantSession = ui.authed && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
-  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  // hostTerminal (legacy owner) is an authoritative fallback: if the
+  // /api/workbench/capabilities probe transiently fails and leaves the parsed
+  // capabilities all-false, the owner must not lose the private composer until
+  // a reload. Platform co-managers still rely on canAppendPrivateHistory.
+  const canAppendPrivateHistory = ui.hostTerminal === true || ui.workbenchCapabilities.canAppendPrivateHistory === true;
+  const assistantSession = canAppendPrivateHistory && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
   const historyWithNotes = historyState && historyNotes.length ? {
@@ -2945,7 +2965,9 @@ export function SessionsPage(): React.JSX.Element {
   const persistRename = useCallback(async (row: any, title: string): Promise<void> => {
     if (!sessionSupports(row, 'rename')) return;
     const prevTitle = row.title;
+    const prevSource = row.titleSource;
     row.title = title;
+    row.titleSource = 'dashboard';
     refresh();
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/rename`, {
@@ -2956,11 +2978,13 @@ export function SessionsPage(): React.JSX.Element {
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
         row.title = prevTitle;
+        row.titleSource = prevSource;
         refresh();
         if (r.status !== 401) toast(`${t('sessions.kanban.renameFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
       }
     } catch (e) {
       row.title = prevTitle;
+      row.titleSource = prevSource;
       refresh();
       toast(`${t('sessions.kanban.renameFail')}: ${e}`, { kind: 'error' });
     }
@@ -2991,7 +3015,11 @@ export function SessionsPage(): React.JSX.Element {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
-        if (r.status !== 401) toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (body?.error === 'close_admission_busy' && typeof body.message === 'string') {
+          toast(body.message, { kind: 'warning' });
+        } else if (r.status !== 401) {
+          toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+        }
         return false;
       }
       if (body?.archiveError) {
@@ -3687,6 +3715,7 @@ export function SessionsPage(): React.JSX.Element {
             onToggleSelect={kanbanOnToggleSelect}
             selectedSessionIds={selected}
             namesVersion={revision}
+            titleMode={titleMode}
           />
         </div>
         ) : null}
@@ -3731,6 +3760,7 @@ export function SessionsPage(): React.JSX.Element {
           if (!view || !turn) return null;
           const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
           if (turn.published) return <span className="fh-private-publish">{turn.publishedBy === 'agent' ? '已由助手代发到' : '已发到'}{target}</span>;
+          if (!ui.hostTerminal) return null;
           return <button className="fh-private-publish" type="button"
             disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
               if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
@@ -3746,6 +3776,7 @@ export function SessionsPage(): React.JSX.Element {
             sessionId={historyState.sessionId}
             open={!!historyState}
             assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
+            assistantOwnerActions={ui.hostTerminal}
             assistantHistory={privateHistory}
             onNavigatePlugin={closeHistoryModal}
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}

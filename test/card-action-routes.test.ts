@@ -75,7 +75,7 @@ beforeEach(() => {
 describe('前缀路由表', () => {
   it('表序与前缀逐项钉死', () => {
     expect(CARD_PREFIX_ROUTES.map(r => r.prefix)).toEqual([
-      'dash_settings_', 'dash_sessions_', 'group_sessions_', 'dash_schedules_', 'dash_groups_', 'issue_', 'dash_overview_',
+      'dash_settings_', 'dash_sessions_', 'group_sessions_', 'dash_schedules_', 'dash_groups_', 'user_oauth_', 'issue_', 'dash_overview_',
       'board_card_', 'project_import_',
     ]);
   });

@@ -20,6 +20,7 @@ vi.mock('../src/core/cost-calculator.js', () => ({
 
 import {
   recordSessionUsage,
+  anchorSessionUsage,
   recordSessionOwnership,
   setUsageLedgerPricingResolver,
   setUsageLedgerRecordSink,
@@ -80,6 +81,47 @@ describe('costCny on records', () => {
     expect(rec!.costCny).toBeCloseTo(75.6, 6);
     // Persisted to the ledger line as well.
     expect(ledgerLines(dir)[0].costCny).toBeCloseTo(75.6, 6);
+  });
+
+  it('preserves token records but omits pricing for incomplete model attribution', () => {
+    const rec = recordSessionUsage({
+      ...baseArgs(), ledgerDir: dir, pricing: { usdCny: 7.2 },
+      usage: { ...cumulative(2_000_000, 0), modelAttributionIncomplete: true },
+    });
+    expect(rec?.inputTokens).toBe(2_000_000);
+    expect(rec?.costCny).toBeUndefined();
+  });
+
+  it('seeds per-model totals from an aggregate baseline without guessing the transition delta', () => {
+    anchorSessionUsage({
+      ...baseArgs(), ledgerDir: dir, usage: cumulative(1_000_000, 0),
+    });
+    const first = recordSessionUsage({
+      ...baseArgs(), ledgerDir: dir, pricing: { usdCny: 7.2 },
+      usage: {
+        ...cumulative(2_000_000, 0),
+        models: [
+          { model: 'claude-sonnet-4', inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 },
+          { model: 'claude-opus-4-1', inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 },
+        ],
+      },
+    });
+    // The aggregate baseline cannot identify which model produced this delta.
+    expect(first?.costCny).toBeUndefined();
+    expect(first?.model).toBe('');
+
+    const second = recordSessionUsage({
+      ...baseArgs(), ledgerDir: dir, pricing: { usdCny: 7.2 },
+      usage: {
+        ...cumulative(3_000_000, 0),
+        models: [
+          { model: 'claude-sonnet-4', inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 },
+          { model: 'claude-opus-4-1', inputTokens: 2_000_000, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 },
+        ],
+      },
+    });
+    expect(second?.model).toBe('claude-opus-4-1');
+    expect(second?.costCny).toBeCloseTo(108, 6);
   });
 
   it('prices cache buckets with their own rates', () => {

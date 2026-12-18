@@ -13,7 +13,7 @@ import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot, type BotConfig } from '../src/bot-registry.js';
 import {
-  captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceTurn,
+  captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceClosedBestEffort, recordOncallTraceTurn, recordOncallTraceTurnBestEffort,
   suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
 } from '../src/services/oncall-trace.js';
 import { readOncallTraces, expireOncallTraces } from '../src/services/oncall-trace-view.js';
@@ -24,7 +24,7 @@ import { encodeBytedcliTrace } from '../src/services/oncall-trace-bytedcli.js';
 import { readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot } from '../src/services/oncall-trace-transcript.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, ONCALL_BYTEDCLI_TRACE_BIN_ENV, scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
-import { acquireFileLockSync } from '../src/utils/file-lock.js';
+import { acquireFileLockSync, FileLockTimeoutError } from '../src/utils/file-lock.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { once } from 'node:events';
 
@@ -1886,16 +1886,184 @@ describe('Oncall session trace files', () => {
           await recordOncallTraceTurn({ bot, session, protection: { sessionHasProtection: () => false },
             turn: { turnId: 'om_' + ${writer} + '_' + i, dispatchAttempt: 1, status: 'completed' } });
         }
-      `, { stdio: ['ignore', 'ignore', 'ignore'], env: process.env });
-      return once(child, 'close');
+      `, { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+      let stderr = '';
+      child.stderr?.on('data', chunk => { stderr += String(chunk); });
+      return { closed: once(child, 'close'), stderr: () => stderr };
     });
-    for (const result of await Promise.all(children)) expect(result).toEqual([0, null]);
+    const results = await Promise.all(children.map(c => c.closed));
+    // Keep child output visible: a swallowed lock timeout used to exit 0 while
+    // dropping a settlement (CI observed 79/80). Every writer must succeed and
+    // must not report a durable commit/lock failure.
+    children.forEach((child, index) => {
+      expect(results[index]).toEqual([0, null]);
+      expect(child.stderr()).not.toMatch(/FILE_LOCK_TIMEOUT|record settled turn/i);
+    });
     const events = readEvents(path);
     expect(events).toHaveLength(80);
     expect(new Set(events.map(event => event.turnId)).size).toBe(80);
     expect(readMeta(path).turnCount).toBe(80);
     expect(readMeta(path).recordedTurnIds).toHaveLength(80);
-  }, 20_000);
+  }, 60_000);
+
+  it('uses the production default lock budget: a live 7s holder is waited out (no env override)', async () => {
+    const path = prepare();
+    await record('om_before_default');
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lockPath = join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key);
+    const lease = acquireFileLockSync(lockPath);
+    // This guard must exercise the REAL default budget, not the env override,
+    // so regressing DEFAULT_TRACE_LOCK_WAIT_MS back to 5s reliably goes red.
+    const previousWait = process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS;
+    delete process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS;
+    const settled = record('om_default_budget');
+    try {
+      // Longer than the old fixed 5s give-up and past the stale age, but the
+      // holder is live so the lock must be waited for, not broken/stolen.
+      await new Promise(resolve => setTimeout(resolve, 7_000));
+    } finally {
+      lease.release();
+      if (previousWait !== undefined) process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS = previousWait;
+    }
+    await expect(settled).resolves.toBeUndefined();
+    const events = readEvents(path);
+    expect(events.map(event => event.turnId)).toContain('om_default_budget');
+    expect(events).toHaveLength(2);
+  }, 30_000);
+
+  it('keeps a cross-process settlement when a live writer holds the lock past the old 5s wait', async () => {
+    const path = prepare();
+    await record('om_before_starvation');
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lockPath = join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key);
+    const lease = acquireFileLockSync(lockPath);
+    const input = JSON.stringify({ ...session, protectedResults: true });
+    // Cross-process check with an explicit budget and a hold long enough to
+    // absorb bun/Node startup offset. The production-default guard is the
+    // in-process test above; this one pins cross-process waiting + no steal.
+    const child = spawnTsEvalWithRepoImports(`
+      import { loadBotConfigs, registerBot } from './src/bot-registry.js';
+      import { recordOncallTraceTurn } from './src/services/oncall-trace.js';
+      const [bot] = loadBotConfigs();
+      registerBot(bot);
+      const session = ${input};
+      await recordOncallTraceTurn({ bot, session, protection: { sessionHasProtection: () => false },
+        turn: { turnId: 'om_starved', dispatchAttempt: 1, status: 'completed' } });
+    `, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS: '20000' },
+    });
+    let stderr = '';
+    child.stderr?.on('data', chunk => { stderr += String(chunk); });
+    // Attach the close listener synchronously: an early exit under the old
+    // short budget must not be missed (which would hang the test to timeout).
+    const closed = once(child, 'close');
+    try {
+      await new Promise(resolve => setTimeout(resolve, 9_000));
+    } finally {
+      lease.release();
+    }
+    const [code] = await closed;
+    expect(code).toBe(0);
+    expect(stderr).not.toMatch(/FILE_LOCK_TIMEOUT|record settled turn|broke stale lock/i);
+    const events = readEvents(path);
+    expect(events.map(event => event.turnId)).toContain('om_starved');
+    expect(events).toHaveLength(2);
+  }, 40_000);
+
+  it('reclaims a trace lock left by a dead holder and still records', async () => {
+    const path = prepare();
+    await record('om_before_stale');
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lockTarget = join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key);
+    const holder = spawnTsEvalWithRepoImports(`
+      import { acquireFileLockSync } from './src/utils/file-lock.js';
+      const lease = acquireFileLockSync(${JSON.stringify(lockTarget)});
+      process.stdout.write('HELD\\n');
+      setInterval(() => {}, 60_000);
+    `, { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('holder did not acquire lock')), 10_000);
+      holder.stdout!.on('data', function onData(chunk: Buffer) {
+        if (String(chunk).includes('HELD')) { clearTimeout(timer); holder.stdout!.off('data', onData); resolve(); }
+      });
+    });
+    holder.kill('SIGKILL');
+    await once(holder, 'close');
+    // The stale-break respects a minimum lock age before reaping a dead PID.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await record('om_after_stale');
+    const events = readEvents(path);
+    expect(events.map(event => event.turnId)).toContain('om_after_stale');
+    expect(events).toHaveLength(2);
+  }, 30_000);
+
+  it('propagates durable lock exhaustion instead of silently dropping the settlement', async () => {
+    const path = prepare();
+    await record('om_before_exhaustion');
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lockPath = join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key);
+    const lease = acquireFileLockSync(lockPath);
+    const previousWait = process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS;
+    process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS = '150';
+    try {
+      await expect(record('om_exhausted')).rejects.toBeInstanceOf(Error);
+      // Nothing was appended while the lock was unavailable.
+      expect(readEvents(path)).toHaveLength(1);
+    } finally {
+      lease.release();
+      if (previousWait === undefined) delete process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS;
+      else process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS = previousWait;
+    }
+    // Once the lock is released the same turn records normally.
+    await record('om_exhausted');
+    expect(readEvents(path).map(event => event.turnId)).toContain('om_exhausted');
+  }, 15_000);
+
+  it('keeps the worker-facing best-effort seam non-rejecting under lock exhaustion', async () => {
+    const path = prepare();
+    await record('om_before_seam');
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lease = acquireFileLockSync(join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key));
+    const previousWait = process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS;
+    process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS = '150';
+    try {
+      // The worker-pool contract is fire-and-forget: the seam must contain the
+      // durable failure (logged) instead of producing an unhandled rejection.
+      await expect(recordOncallTraceTurnBestEffort({
+        bot, session, protection, now: later,
+        turn: { turnId: 'om_seam_dropped', dispatchAttempt: 1, status: 'completed' },
+      })).resolves.toBeUndefined();
+      expect(readEvents(path)).toHaveLength(1);
+      await expect(recordOncallTraceClosedBestEffort({ bot, session, reason: 'closed', now: start }))
+        .resolves.toBeUndefined();
+    } finally {
+      lease.release();
+      if (previousWait === undefined) delete process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS;
+      else process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS = previousWait;
+    }
+  }, 15_000);
+
+  it('propagates session-close lock exhaustion with the same strict contract as turns', async () => {
+    const path = prepare();
+    await record('om_before_close_exhaustion');
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lease = acquireFileLockSync(join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key));
+    const previousWait = process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS;
+    process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS = '150';
+    try {
+      await expect(recordOncallTraceClosed({ bot, session, reason: 'closed', now: start }))
+        .rejects.toBeInstanceOf(FileLockTimeoutError);
+      // No session_closed event was appended while the lock was unavailable.
+      expect(readEvents(path).map(event => event.type)).toEqual(['turn']);
+    } finally {
+      lease.release();
+      if (previousWait === undefined) delete process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS;
+      else process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS = previousWait;
+    }
+    await recordOncallTraceClosed({ bot, session, reason: 'closed', now: start });
+    expect(readEvents(path).map(event => event.type)).toContain('session_closed');
+  }, 15_000);
 
   it('keeps existing archives writable after a root change and puts new sessions under the new root', async () => {
     const path = prepare();

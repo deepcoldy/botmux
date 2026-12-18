@@ -15,6 +15,8 @@ import { parseQuotedReadOptions } from '../cli/history-read.js';
 
 export const RIFF_HOST_TOOLS_ROUTE = '/api/riff-host-tools';
 export const RIFF_HOST_BINDING_ENV = 'BOTMUX_RIFF_HOST_BINDING';
+export const LOCAL_HOST_TOOLS_BINDING_FILE = 'host-tools-binding.json';
+export const LOCAL_HOST_TOOLS_SOCKET_PREFIX = 'host-tools-';
 export const RIFF_HOST_MAX_BYTES = 48 * 1024 * 1024;
 // 24 MiB of binary data becomes 32 MiB in base64, leaving room for text
 // and JSON metadata within the sandbox client's 48 MiB response limit.
@@ -24,7 +26,7 @@ const RECEIPT_LIMIT = 1000;
 const RECEIPT_TTL_MS = 7 * 24 * 60 * 60_000;
 let cliSha256: string | undefined;
 
-export interface RiffHostBinding { url: string; token: string; sessionId: string; turnId: string; cliSha256?: string }
+export interface RiffHostBinding { url: string; token: string; sessionId: string; turnId: string; cliSha256?: string; socketPath?: string }
 export interface RiffHostUpload { name: string; dataBase64: string }
 export interface RiffHostRequest { operationId: string; argv: string[]; stdin?: string; files?: RiffHostUpload[] }
 export interface RiffHostResult {
@@ -34,6 +36,9 @@ export interface RiffHostResult {
 export interface RiffHostContext {
   sessionId: string; turnId: string; dispatchAttempt?: number;
   dataDir: string; env: NodeJS.ProcessEnv; cliPath?: string; workingDir?: string;
+  /** A local hosted sandbox gets only the explicitly reviewed relay subset,
+   * even when it bypasses the CLI and talks to the Unix socket directly. */
+  surface?: 'local-hosted';
   isCurrent: () => boolean;
 }
 
@@ -68,6 +73,10 @@ const SPECS: Record<string, { sub?: string[]; values?: string; bools?: string; f
     bools: '--json --handled --receipt --clear-ask --allow-unverified-chat --dismiss-hint',
   },
   workflow: { sub: ['list', 'show', 'run', 'start', 'retry', 'cancel', 'grant'], values: '--param --reason --node', bools: '--json' },
+  report: {
+    values: '--into --dispatch-root --dispatch-kickoff --recipient-root --delivery --publish-to --status --progress --remaining --milestone --shared-run --shared-row --report-id',
+    bools: '--top-level --legacy-dispatch', files: '--content-file --result-file',
+  },
   card: { sub: ['patch'], values: '--message-id --card-json --plugin-card-action', files: '--card-file' },
   'card.stream': { sub: ['open', 'write', 'finish', 'snapshot', 'reanchor'], values: '--message-id --stream-id --element-id --summary --content', files: '--content-file', bools: '--json' },
   whiteboard: { sub: ['status'], bools: '--json' },
@@ -76,6 +85,17 @@ const SPECS: Record<string, { sub?: string[]; values?: string; bools?: string; f
 };
 
 function words(value?: string): Set<string> { return new Set(value?.split(' ') ?? []); }
+
+/** Positive allowlist shared by the sandbox CLI and the host socket. Keep this
+ * separate from SPECS: SPECS is the much wider Riff capability surface. */
+export function allowsLocalHostedHostToolRelay(argv: string[]): boolean {
+  const command = argv[0] ?? '';
+  if (['tabs', 'top-notice', 'card', 'report'].includes(command)) return true;
+  if (command === 'bots') return argv[1] === 'list';
+  if (command === 'chat') return ['create', 'members'].includes(argv[1] ?? '');
+  if (command === 'workflow') return ['list', 'show', 'run'].includes(argv[1] ?? '');
+  return false;
+}
 
 /** Validate both before upload on the client and again at the host boundary. */
 export function riffHostFileArguments(argv: string[]): number[] {
@@ -109,7 +129,7 @@ export function riffHostFileArguments(argv: string[]): number[] {
   return paths;
 }
 
-export function parseRiffHostRequest(raw: unknown): RiffHostRequest {
+export function parseRiffHostRequest(raw: unknown, surface?: RiffHostContext['surface']): RiffHostRequest {
   const r = raw as RiffHostRequest;
   if (!r || typeof r !== 'object' || typeof r.operationId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(r.operationId)
     || !Array.isArray(r.argv) || r.argv.length > 150 || !r.argv.every(v => typeof v === 'string' && v.length < OUTPUT_LIMIT && !v.includes('\0'))
@@ -128,6 +148,9 @@ export function parseRiffHostRequest(raw: unknown): RiffHostRequest {
     used.add(index);
   }
   if (used.size !== (r.files?.length ?? 0)) throw new Error('riff_host_upload_unreferenced');
+  if (surface === 'local-hosted' && !allowsLocalHostedHostToolRelay(r.argv)) {
+    throw new Error(`hosted_sandbox_command_unsupported:${r.argv.slice(0, 2).join(' ')}`);
+  }
   return { operationId: r.operationId, argv: r.argv, stdin: r.stdin, files: r.files };
 }
 
@@ -139,7 +162,7 @@ function validateRiffHostSendRequest(request: RiffHostRequest): string | null {
 }
 
 export async function executeRiffHostTool(request: RiffHostRequest, ctx: RiffHostContext): Promise<RiffHostResult> {
-  parseRiffHostRequest(request);
+  parseRiffHostRequest(request, ctx.surface);
   const sendError = validateRiffHostSendRequest(request);
   if (sendError) throw new Error(sendError);
   if (!ctx.isCurrent()) throw new Error('riff_host_turn_stale');
@@ -300,7 +323,7 @@ export class RiffHostTools {
         req.setTimeout(15_000, () => req.destroy());
         let length = 0; const chunks: Buffer[] = [];
         for await (const chunk of req) { length += chunk.length; if (length > RIFF_HOST_MAX_BYTES) throw new Error('riff_host_request_too_large'); chunks.push(chunk); }
-        request = parseRiffHostRequest(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        request = parseRiffHostRequest(JSON.parse(Buffer.concat(chunks).toString('utf8')), ctx.surface);
         const sendError = validateRiffHostSendRequest(request);
         if (sendError) { json(400, { error: sendError }); return; }
         req.setTimeout(0);

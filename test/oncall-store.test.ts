@@ -74,6 +74,48 @@ describe('default-oncall store persistence', () => {
     expect(readConfig().defaultOncall).toEqual(prior);
   });
 
+  it('requires explicit thread followup opt-in and preserves preferences across older writes', async () => {
+    const prior = { enabled: true, workingDir: '/repo', since: 123, traceDir: '/trace' };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    expect(live.defaultOncall?.traceThreadFollowup).toBeUndefined();
+    const save = (settings: unknown) => store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, settings);
+    for (const invalid of [{ enabled: 'true' }, { enabled: true, delayHours: 1.5 },
+      { enabled: true, maxMessages: 0 }, { enabled: true, maxBytes: 2 ** 24 }, { enabled: true, typo: 1 }]) {
+      await expect(save(invalid)).rejects.toThrow('invalid_trace_thread_followup');
+      expect(readConfig().defaultOncall).toEqual(prior);
+    }
+    const followup = { enabled: true, delayHours: 12, maxMessages: 20, maxBytes: 4096 };
+    await save(followup);
+    await save(undefined);
+    await store.setWorkingDirMode('app_default', 'oncall', '/repo', false);
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceThreadFollowup).toEqual(followup);
+    await save({ enabled: false });
+    expect(live.defaultOncall?.traceThreadFollowup?.enabled).toBe(false);
+    writeConfig({ defaultOncall: { ...prior, traceThreadFollowup: { enabled: true, maxMessages: -1 } } });
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceThreadFollowup).toBeUndefined();
+  });
+
+  it('keeps flat group opt-in independent of thread preferences across legacy updates', async () => {
+    const prior = { enabled: true, workingDir: '/repo', since: 123, traceDir: '/trace' };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    expect(live.defaultOncall?.traceChatFollowup).toBeUndefined();
+    const save = (chat: unknown) => store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, chat);
+    await expect(save({ enabled: 1 })).rejects.toThrow('invalid_trace_chat_followup');
+    expect(readConfig().defaultOncall).toEqual(prior);
+    await save({ enabled: true });
+    await store.setOncallTraceSettings('app_default', '/trace', 0, () => true, false, { enabled: false });
+    await store.setWorkingDirMode('app_default', 'oncall', '/repo', false);
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({
+      traceChatFollowup: { enabled: true, delayHours: 24 }, traceThreadFollowup: { enabled: false },
+    });
+    await save({ enabled: false });
+    expect(live.defaultOncall?.traceChatFollowup?.enabled).toBe(false);
+  });
+
   it('round-trips a trimmed trace directory through old clients, mode changes, and a reload', async () => {
     writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1, traceDir: '  ~/old  ', traceBytedcli: true } });
     registry.loadBotConfigs().forEach(registry.registerBot);

@@ -27,6 +27,20 @@ const record = { phase: 'intent', daemonBootId: 'boot', botAppId: 'app', session
   catalogVersion: '2026-11-26.1', effect: 'write', accountFingerprint: 'sha256:person', source: 'local', resources: { repo: 'org/repo', mr: '1' },
   inputDigest: 'sha256:digest', timestamp: new Date().toISOString() };
 describe('private durable broker audit', () => {
+  it('persists bounded upstream error metadata and rejects provider bodies', async () => {
+    const path = root(); const audit = new BytedcliBrokerAudit(path);
+    const result: any = { ...record, phase: 'result', outcome: 'write_outcome_unknown', errorCode: 'write_outcome_unknown',
+      failureCode: 'upstream_failed', upstream: { httpStatus: 200, businessCode: 'RESOURCE_FORBIDDEN', logId: 'upstream-request-123' } };
+    await audit.append(result);
+    expect(readCommittedBytedcliAudit(path)[0]).toMatchObject({ failureCode: 'upstream_failed', upstream: result.upstream });
+    for (const upstream of [{ httpStatus: 200, message: 'private provider body' }, { httpStatus: 200, cookie: 'secret' },
+      { httpStatus: 200, logId: 'https://unsafe.invalid' }, { httpStatus: 200, businessCode: 'Bearer secret' },
+      { httpStatus: 200, businessCode: 'ERR_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2ln' }]) {
+      await expect(audit.append({ ...result, upstream })).rejects.toThrow();
+    }
+    await expect(audit.append({ ...result, failureCode: 'arbitrary-secret' })).rejects.toThrow();
+    expect(readCommittedBytedcliAudit(path)).toHaveLength(1);
+  });
   it('persists Git branch and fixed commit metadata while refusing malformed or unrelated resource fields', async () => {
     const path = root(); const audit = new BytedcliBrokerAudit(path);
     const git = { ...record, operationId: 'git.push', resources: { repo: 'ecom/mix', branch: 'topic/test', commit: 'a'.repeat(40) } };

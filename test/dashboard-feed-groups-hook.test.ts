@@ -9,7 +9,7 @@ import {
   type FeedGroupsState,
   type UseFeedGroupsOptions,
 } from '../src/dashboard/web/feed-groups.js';
-import { loadFailureText, type LoadFailure } from '../src/dashboard/web/load-failure.js';
+import { dashboardAuthDenialText, loadFailureText, type LoadFailure } from '../src/dashboard/web/load-failure.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -34,6 +34,24 @@ function loginRequiredResponse(message = '尚未获得飞书标签权限'): Resp
 /** Dashboard 自身未登录 / 登录过期：鉴权层回 401 + HTML 页，没有 JSON 错误码。 */
 function dashboardAuthResponse(): Response {
   return { ok: false, status: 401, json: async () => { throw new SyntaxError('Unexpected token <'); } } as unknown as Response;
+}
+
+/**
+ * 401 响应头已返回，但 JSON body 下载中途断流：真实 ReadableStream 在吐出半截
+ * JSON 后以 TypeError 报错。`response.json()` 因此以非 SyntaxError 拒绝，必须按
+ * 网络失败处理，不能折叠成空 body 后误判成 Dashboard 登录失效。
+ */
+function truncatedStream401(headers: Record<string, string> = {}): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"ok":false,"error":"unauthor'));
+      controller.error(new TypeError('terminated'));
+    },
+  });
+  return new Response(stream, {
+    status: 401,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
 }
 
 let calls: Call[];
@@ -201,6 +219,64 @@ describe('useFeedGroups — 授权', () => {
     expect(calls.at(-1)!.url).toBe('/api/feed-groups/auth-url?larkAppId=cli_a%20b');
     expect(onAuthError).toHaveBeenCalledWith('open', '没有可用的应用');
     expect(h.feed.authUrl).toBe('');
+    h.unmount();
+  });
+
+  it('授权链接 / 回调被 Dashboard 登录层拒绝（401 HTML）时给重新登录指引，而不是 HTTP 401', async () => {
+    const onAuthError = vi.fn();
+    handler = call => {
+      if (call.url.startsWith('/api/feed-groups/auth-url')) return dashboardAuthResponse();
+      if (call.url === '/api/feed-groups/oauth-callback') return dashboardAuthResponse();
+      return jsonResponse(listBody([]));
+    };
+    const h = mountHook({ onAuthError });
+    await flush();
+    await act(async () => { await h.feed.openLogin(); });
+    await act(async () => { await h.feed.completeLogin('https://open.feishu.cn/callback?code=x'); });
+    expect(onAuthError).toHaveBeenNthCalledWith(1, 'open', expect.stringContaining('botmux dashboard'));
+    expect(onAuthError).toHaveBeenNthCalledWith(2, 'complete', expect.stringContaining('botmux dashboard'));
+    expect(onAuthError.mock.calls.flat().join(' ')).not.toContain('HTTP 401');
+    h.unmount();
+  });
+
+  it('401 响应体中途断流按网络失败处理，两个授权接线点都不误报登录失效', async () => {
+    const onAuthError = vi.fn();
+    handler = call => {
+      if (call.url.startsWith('/api/feed-groups/auth-url')) return truncatedStream401();
+      if (call.url === '/api/feed-groups/oauth-callback') return truncatedStream401();
+      return jsonResponse(listBody([]));
+    };
+    const h = mountHook({ onAuthError });
+    await flush();
+    await act(async () => { await h.feed.openLogin(); });
+    await act(async () => { await h.feed.completeLogin('https://open.feishu.cn/callback?code=x'); });
+    const networkText = loadFailureText({ kind: 'network' });
+    expect(onAuthError).toHaveBeenNthCalledWith(1, 'open', networkText);
+    expect(onAuthError).toHaveBeenNthCalledWith(2, 'complete', networkText);
+    expect(onAuthError.mock.calls.flat().join(' ')).not.toContain('botmux dashboard');
+    h.unmount();
+  });
+
+  it('401 断流但带 workbench scope 头时保留工作台权限指引，不退化成网络错误', async () => {
+    const onAuthError = vi.fn();
+    handler = call => {
+      if (call.url.startsWith('/api/feed-groups/auth-url')) return truncatedStream401({ 'x-botmux-auth-scope': 'workbench' });
+      if (call.url === '/api/feed-groups/oauth-callback') return truncatedStream401({ 'x-botmux-auth-scope': 'workbench' });
+      return jsonResponse(listBody([]));
+    };
+    const h = mountHook({ onAuthError });
+    await flush();
+    await act(async () => { await h.feed.openLogin(); });
+    await act(async () => { await h.feed.completeLogin('https://open.feishu.cn/callback?code=x'); });
+    // workbench 分类由响应头决定，body 断流不应覆盖它；期望值取自同一个分类器。
+    const workbenchText = dashboardAuthDenialText(
+      { status: 401, headers: new Headers({ 'x-botmux-auth-scope': 'workbench' }) },
+      undefined,
+    );
+    expect(workbenchText).toBeTruthy();
+    expect(onAuthError).toHaveBeenNthCalledWith(1, 'open', workbenchText);
+    expect(onAuthError).toHaveBeenNthCalledWith(2, 'complete', workbenchText);
+    expect(onAuthError.mock.calls.flat().join(' ')).not.toContain(loadFailureText({ kind: 'network' }));
     h.unmount();
   });
 

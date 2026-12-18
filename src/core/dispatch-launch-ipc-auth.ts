@@ -237,7 +237,8 @@ export function verifyDispatchLaunchIpcRequestSignature(input: DispatchLaunchIpc
 /**
  * Optional per-source-app proof for capabilities that elevate the body's
  * source identity into target-side bot authority. The shared daemon secret
- * authenticates the channel; this separate app secret authenticates the source.
+ * authenticates the channel; this separate direct AppSecret or hosted local
+ * per-Bot credential authenticates the source.
  */
 export function signDispatchLaunchIpcSourceProof(input: DispatchLaunchIpcSignInput & {
   sourceLarkAppId: string;

@@ -95,6 +95,9 @@ const SUPERSEDED_BY_NEWER_INPUT_ERROR_CODES: ReadonlySet<string> = new Set([
   // authoritative conversation) retires the old owner; the replacement
   // conversation owns subsequent delivery, so a continue button is misleading.
   'antigravity_conversation_retired',
+  // Pi /new, /resume, /fork, /clone or /import replaces the native session and
+  // retires both started and queued owners from the outgoing conversation.
+  'pi_session_rotated',
   // Antigravity explicit USER_INPUT in `antigravity-transcript.ts` (`foldRecord`)
   // supersedes a previous unfinalized turn (e.g. pending background task/subagent
   // wait or unfinalized adopt turn); the new input owns delivery from here.

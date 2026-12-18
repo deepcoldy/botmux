@@ -14,8 +14,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { feedbackMaintenanceActive } from '../services/feedback-maintenance.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
-import { closeSync, mkdirSync } from 'node:fs';
+import { closeSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { resolveBotStartSlot, type BotStartSlotResolution } from './bot-entry-disabled.js';
+import { botProcessName } from '../setup/bot-config-editor.js';
 import { openRotatedAppendLog } from '../utils/log-rotate.js';
 import { isStandaloneBinary, resolveEntrySpawn, type BotmuxEntry } from './self-spawn.js';
 import { scrubExternalMemberEnv } from '../utils/child-env.js';
@@ -878,7 +880,7 @@ export class FleetSupervisor {
    *  `botmux start-bot`. Idempotent: a no-op if that bot is already online+alive.
    *  Registers the spec so a later exit is handled with the right identity, and
    *  clears any explicit-stop mark (an explicit start overrides a prior stop). */
-  startOneBot(spec: FleetBotSpec): void {
+  startOneBot(spec: FleetBotSpec, startCommandId?: string): void {
     if (this.stopping) return;
     spec = this.resolveDaemonSpec(spec);
     const occupant = this.knownSpecs.get(spec.name);
@@ -912,7 +914,7 @@ export class FleetSupervisor {
       this.log(`start-bot ${spec.name}: already online (pid ${proc.pid})`);
       return;
     }
-    this.spawnBot(spec, /* isRestart */ false, error => { throw error; });
+    this.spawnBot(spec, /* isRestart */ false, error => { throw error; }, startCommandId);
   }
 
   /** Replace one external definition only after its previous child has exited.
@@ -1033,6 +1035,26 @@ export class FleetSupervisor {
     await this.stopOne(name, child);
   }
 
+  /**
+   * Re-read the raw `bots.json` next to fleet-state.json and decide whether a
+   * queued start-bot targets a slot that is currently `disabled: true`. A
+   * durable command can outlive the disabling edit. An unreadable/absent config
+   * fails open here so a transient read issue never blocks a healthy start; the
+   * exact-index daemon loader remains fail-closed for a genuinely disabled slot.
+   */
+  private resolveStartCommandSlot(spec: FleetBotSpec, cmd: FleetCommand): BotStartSlotResolution | undefined {
+    const botsPath = join(dirname(this.opts.statePath), 'bots.json');
+    let entries: unknown;
+    try {
+      entries = JSON.parse(readFileSync(botsPath, 'utf-8'));
+    } catch {
+      return undefined;
+    }
+    if (!Array.isArray(entries)) return undefined;
+    const botIndex = Number.isInteger(spec.botIndex) ? spec.botIndex : cmd.botIndex;
+    return resolveBotStartSlot(entries, { appId: spec.appId || cmd.appId, botIndex });
+  }
+
   /** Drain + execute queued single-bot commands (SIGHUP handler). Each command is
    *  resolved to a spec (queue carries name/appId/botIndex, so no config re-read
    *  is required) and applied via startOneBot/stopOneBot.
@@ -1072,10 +1094,32 @@ export class FleetSupervisor {
       // member in knownSpecs, so use that and fall back to the payload only for
       // a name we have never seen.
       const known = this.knownSpecs.get(cmd.name);
-      const spec: FleetBotSpec = known?.appId === cmd.appId ? known : { name: cmd.name, appId: cmd.appId, botIndex: cmd.botIndex };
+      let spec: FleetBotSpec = known?.appId === cmd.appId ? known : { name: cmd.name, appId: cmd.appId, botIndex: cmd.botIndex };
       if (cmd.op === 'start-bot') {
+        const slot = this.resolveStartCommandSlot(spec, cmd);
+        if (slot?.action === 'discard') {
+          // The start intent was enqueued before the slot was disabled/removed.
+          // Spawning it would make the exact-slot loader refuse the row (or a
+          // different App) and could crash-restart forever.
+          this.log(`start-bot ${spec.name}: target is ${slot.reason} in bots.json; discarding queued start`);
+          this.acknowledgeCommandSafely(cmd.id);
+          continue;
+        }
+        if (slot?.action === 'defer') {
+          // Index drift plus duplicate App IDs cannot be resolved safely. Keep
+          // the command durable instead of spawning under a stale index.
+          this.log(`start-bot ${spec.name}: cannot resolve a unique current bots.json slot; keeping queued start`);
+          continue;
+        }
+        if (slot?.action === 'start') {
+          spec = {
+            ...spec,
+            botIndex: slot.botIndex,
+            name: botProcessName(slot.entry, slot.botIndex),
+          };
+        }
         try {
-          this.startOneBot(spec);
+          this.startOneBot(spec, cmd.startCommandId);
         } catch (error) {
           this.log(`start-bot ${spec.name} failed: ${error instanceof Error ? error.message : error}`);
         }
@@ -1328,6 +1372,7 @@ export class FleetSupervisor {
   private spawnBot(
     spec: FleetBotSpec, isRestart: boolean,
     rejectAdmission: (error: unknown) => void = error => this.log(`scheduled start of ${spec.name} failed: ${error}`),
+    startCommandId?: string,
   ): void {
     if (this.stopping) return;
     // A full reconcile may remove/reassign this member while retirement waits.
@@ -1354,7 +1399,7 @@ export class FleetSupervisor {
         // The same cancellable start slot covers recovery and crash backoff.
         const timer = setTimeout(() => {
           this.restartTimers.delete(spec.name);
-          this.spawnBot(spec, isRestart);
+          this.spawnBot(spec, isRestart, undefined, startCommandId);
         }, 100);
         this.restartTimers.set(spec.name, timer);
       } else {
@@ -1391,7 +1436,7 @@ export class FleetSupervisor {
       // restartTimers, so a requested shutdown still drains normally.
       const timer = setTimeout(() => {
         this.restartTimers.delete(spec.name);
-        this.spawnBot(spec, isRestart);
+        this.spawnBot(spec, isRestart, undefined, startCommandId);
       }, 1000);
       this.restartTimers.set(spec.name, timer);
       return;
@@ -1515,9 +1560,13 @@ export class FleetSupervisor {
         // "running and current". Only external members have one.
         if (spec.external?.configHash !== undefined) existing.configHash = spec.external.configHash;
         else delete existing.configHash;
+        if (startCommandId) existing.startCommandId = startCommandId;
+        else delete existing.startCommandId;
         if (child.pid) existing.processStart = readFleetDurableProcessIdentity(child.pid);
       } else {
-        cur.procs.push({ ...freshProc(spec.name, spec.appId, child.pid ?? 0, now, spec.external?.configHash) });
+        const fresh = freshProc(spec.name, spec.appId, child.pid ?? 0, now, spec.external?.configHash);
+        if (startCommandId) fresh.startCommandId = startCommandId;
+        cur.procs.push(fresh);
         if (child.pid) cur.procs[cur.procs.length - 1].processStart = readFleetDurableProcessIdentity(child.pid);
       }
       generation = existing?.generation ?? cur.procs[cur.procs.length - 1].generation;

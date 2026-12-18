@@ -7,6 +7,7 @@ import { buildSubagentLanes } from './subagent-reader.js';
 import { parseAntigravityInsight } from './antigravity-span-reader.js';
 import { parseClaudeInsight } from './claude-span-reader.js';
 import { parseCodexInsight } from './codex-span-reader.js';
+import { parseQoderInsight } from './qoder-span-reader.js';
 import { FULL_PROMPT_MAX } from './prompt.js';
 import { safeErrorMessage, toSafeSpan } from './redact.js';
 import type {
@@ -73,7 +74,7 @@ const MAX_OVERVIEW_LIMIT = 500;
 const DEFAULT_SLOW_THRESHOLD_MS = 60_000;
 const DIAGNOSTIC_TARGET_CAP = 100;
 const SEVERITY_ORDER: Record<InsightSeverity, number> = { bad: 0, warn: 1, info: 2 };
-const SUPPORTED_CLI_IDS = new Set(['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'antigravity']);
+const SUPPORTED_CLI_IDS = new Set(['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'antigravity', 'qodercli']);
 // Sized above MAX_OVERVIEW_LIMIT so a single overview pass doesn't evict its own
 // earlier sessions (FIFO thrash), defeating the parse-cache amortization.
 const PARSE_CACHE_MAX = 600;
@@ -172,11 +173,12 @@ function parseForKind(kind: string, path: string, opts: InsightReaderOptions = {
   if (kind === 'claude') return parseClaudeInsight(path, opts);
   if (kind === 'codex' || kind === 'traex') return parseCodexInsight(path, opts);
   if (kind === 'antigravity') return parseAntigravityInsight(path, opts);
+  if (kind === 'qoder-jsonl') return parseQoderInsight(path, opts);
   return null;
 }
 
 function isSupportedTranscriptKind(kind: string): boolean {
-  return kind === 'claude' || kind === 'codex' || kind === 'traex' || kind === 'antigravity';
+  return kind === 'claude' || kind === 'codex' || kind === 'traex' || kind === 'antigravity' || kind === 'qoder-jsonl';
 }
 
 function cachedParseForKind(kind: string, path: string, writableTreeRoot?: string): InsightParseResult | null {

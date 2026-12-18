@@ -18,6 +18,8 @@ import type { ScheduleRunTargetResult } from '../services/schedule-run-log-store
 import type { ScheduledTaskPreconditionOutcome } from '../services/schedule-precondition-gate.js';
 import { scheduleTimeZone, zonedTomorrowAt } from '../utils/timezone.js';
 import { emitHookEvent } from '../services/hook-runner.js';
+import { emitPluginObservationLazy } from './plugins/observations/dispatcher.js';
+import { buildScheduleSettledObservation } from './plugins/observations/emitters.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import type {
@@ -33,7 +35,7 @@ import type {
 } from '../types.js';
 import { parseChineseCronStep } from './schedule-cron-step.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
-import { assertScheduleTaskGeneration } from './schedule-task-generation.js';
+import { assertScheduleTaskGeneration, scheduleTaskAuthorizationFingerprint } from './schedule-task-generation.js';
 import {
   completeUntilDone,
   isUntilDoneClosed,
@@ -620,6 +622,15 @@ export function admitManualRunTurn(id: string, runId: string, turnId: string, ap
   return admitted;
 }
 
+/** Retract only the never-dispatched continuation; retain the original manual run. */
+export function revokeManualRunTurn(id: string, runId: string, turnId: string, appId: string): void {
+  mutateRuntimeTask(id, task => {
+    if (!isManualScheduleRun(task, runId) || !task.manualRunAuthorization?.turnIds.includes(turnId)) return;
+    return { ...task, manualRunAuthorization: { runId,
+      turnIds: task.manualRunAuthorization.turnIds.filter(id => id !== turnId) } };
+  }, appId);
+}
+
 function runtimeTask(id: string, appId?: string): ScheduledTask | undefined {
   if (authorityUnavailable) return;
   if (!authorityStore) return scheduleStore.getTask(id, appId);
@@ -749,7 +760,12 @@ const ONESHOT_GRACE_SECONDS = 120;        // one-shots fire even if <2min late
 const MIN_GRACE_SECONDS = 120;            // catch-up window lower bound
 const MAX_GRACE_SECONDS = 2 * 60 * 60;    // catch-up window upper bound (2h)
 
-function emitScheduleFiredHook(task: ScheduledTask, status: 'ok' | 'error' | 'skipped', error?: unknown): void {
+function emitScheduleFiredHook(
+  task: ScheduledTask,
+  status: 'ok' | 'error' | 'skipped',
+  error?: unknown,
+  runId?: string,
+): void {
   const chatIds = task.chatIds
     ? scheduleStore.effectiveScheduleChatIds(task)
     : [task.chatId];
@@ -769,6 +785,11 @@ function emitScheduleFiredHook(task: ScheduledTask, status: 'ok' | 'error' | 'sk
     larkAppId: task.larkAppId,
     runAt: Date.now(),
   });
+  const obsAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+  if (obsAppId) {
+    emitPluginObservationLazy(obsAppId, 'schedule.run', () =>
+      buildScheduleSettledObservation({ task, status, runId, error }));
+  }
 }
 
 export function setExecuteCallback(
@@ -914,9 +935,19 @@ function cleanupRemovedTaskRunLogs(task: ScheduledTask): void {
   }
 }
 
+let removedObserver: ((task: ScheduledTask) => void) | undefined;
+
+/** Registers the one observer told about every removed task, including tasks a finished run removed. */
+export function setScheduleRemovedObserver(observer: typeof removedObserver): void { removedObserver = observer; }
+
 function cleanupRemovedTaskSidecars(task: ScheduledTask): void {
   cleanupRemovedTaskPrecondition(task);
   cleanupRemovedTaskRunLogs(task);
+  try {
+    removedObserver?.(task);
+  } catch (error) {
+    logger.warn(`[scheduler] removal observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function cleanupIfTaskWasAutoRemoved(task: ScheduledTask): void {
@@ -1227,7 +1258,7 @@ function recordDispatchOutcome(
     publishDurableSettlement(current, context.runId, 'error');
     dashboardEventBus.publish({ type: 'schedule.fired', body: {
       id: task.id, runAt: Date.now(), status: 'error', error: current.lastDeliveryError } });
-    emitScheduleFiredHook(task, 'error', current.lastDeliveryError);
+    emitScheduleFiredHook(task, 'error', current.lastDeliveryError, context.runId);
     return;
   }
   if (runHasTerminalOutcome(current, context.runId)) return;
@@ -1261,7 +1292,7 @@ function recordDispatchOutcome(
     type: 'schedule.fired',
     body: { id: task.id, runAt: Date.now(), status },
   });
-  emitScheduleFiredHook(task, status);
+  emitScheduleFiredHook(task, status, undefined, context.runId);
 }
 
 // ─── Deferred runs (managed-runtime handoff) ────────────────────────────────
@@ -1529,7 +1560,7 @@ export function settleParkedRunOnce(
     type: 'schedule.fired',
     body: { id, runAt: Date.now(), status: 'error', error: reason },
   });
-  emitScheduleFiredHook(settled, 'error', reason);
+  emitScheduleFiredHook(settled, 'error', reason, runId);
   return true;
 }
 
@@ -1704,7 +1735,18 @@ export function noteWorkerRuntimeAccepted(
   turnId: string,
   appId?: string,
 ): boolean {
-  return markDeferredTargetAccepted(id, runId, chatId, turnId, appId);
+  const deferred = runtimeTask(id, appId)?.deferredRun;
+  if (deferred?.runId !== runId) return markDeferredTargetAccepted(id, runId, chatId, turnId, appId);
+  // The receipt names the session's execution chat, which is not always the
+  // target key: a private result task runs in its virtual anchor
+  // (`schedule-private:<taskId>`) while its parked target is keyed by the task
+  // chat. Filed under the anchor, the acceptance leaves the real target held
+  // until the handoff timeout fails a run that actually executed. The exact
+  // turn id identifies its one target; a turn no target owns accepts nothing.
+  const targetChatId = Object.entries(deferred.targetTurnIds ?? {})
+    .find(([, parkedTurnId]) => parkedTurnId === turnId)?.[0];
+  if (!targetChatId) return false;
+  return markDeferredTargetAccepted(id, runId, targetChatId, turnId, appId);
 }
 
 /** Restart recovery: a `dispatching` target may or may not have reached the
@@ -2670,7 +2712,7 @@ async function tick(): Promise<void> {
         id: claimedTask.id, runAt: Date.now(), status, calendarCheck,
         error: status === 'error' ? calendarCheck.reason : undefined,
       } });
-      emitScheduleFiredHook(claimedTask, status, status === 'error' ? calendarCheck.reason : undefined);
+      emitScheduleFiredHook(claimedTask, status, status === 'error' ? calendarCheck.reason : undefined, executionContext.runId);
       continue;
     }
     if (calendarCheck) {
@@ -2711,7 +2753,7 @@ function runClaimedExecution(
             error: err instanceof Error ? err.message : String(err),
           },
         });
-        emitScheduleFiredHook(claimedTask, 'error', err);
+        emitScheduleFiredHook(claimedTask, 'error', err, executionContext.runId);
       });
     inFlightScheduleAdmissions.add(admission);
     void admission.finally(() => { inFlightScheduleAdmissions.delete(admission); });
@@ -3382,23 +3424,25 @@ export type ClaimTaskRunAsResult =
 
 /**
  * Record `claim` as the task's run-as identity (claim card). Compare-and-set
- * on the claim the clicked card was rendered for — `expectedClaimedAt` is that
- * claim's time, or null for a card that showed no claim — evaluated inside the
- * authority write transaction, so of two near-simultaneous clicks only the
- * first lands and a stale card can never overwrite a newer claim.
+ * on both the authorization generation and claim the clicked card was rendered
+ * for, evaluated inside the authority write transaction. A Dashboard creator
+ * edit can clear a claim without changing `null` into another claimedAt; the
+ * fingerprint keeps that edit from being overwritten after a platform wait.
  */
 export function claimTaskRunAs(
   id: string,
   appId: string,
   claim: ScheduleRunAsClaim,
   expectedClaimedAt: string | null,
+  expectedFingerprint?: string,
 ): ClaimTaskRunAsResult {
   assertScheduleAuthorityAvailable();
   let refusal: Extract<ClaimTaskRunAsResult, { ok: false }> | undefined;
   let previous: ScheduleRunAsClaim | undefined;
   const task = mutateRuntimeTask(id, current => {
     const existing = parseScheduleRunAsClaim(current.runAsClaim);
-    if ((existing?.claimedAt ?? null) !== expectedClaimedAt) {
+    if ((expectedFingerprint !== undefined && scheduleTaskAuthorizationFingerprint(current) !== expectedFingerprint)
+      || (existing?.claimedAt ?? null) !== expectedClaimedAt) {
       refusal = { ok: false, error: 'stale', ...(existing ? { current: existing } : {}) };
       return undefined;
     }
@@ -3724,7 +3768,7 @@ function dispatchClaimedRun(
         type: 'schedule.fired',
         body: { id: claimedTask.id, runAt: Date.now(), status: 'error', error: msg },
       });
-      emitScheduleFiredHook(claimedTask, 'error', err);
+      emitScheduleFiredHook(claimedTask, 'error', err, executionContext.runId);
     },
   );
 }

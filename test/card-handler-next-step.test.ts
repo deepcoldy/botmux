@@ -8,14 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const mocks = vi.hoisted(() => ({
-  dataDir: '',
-  botConfig: { larkAppId: 'cli_app_next', cliId: 'claude-code', replyCardNextStep: true } as Record<string, unknown>,
-  canOperate: vi.fn(() => true),
-  sendWorkerInput: vi.fn(() => true),
-  sendMessage: vi.fn(async () => 'om_chat_notice'),
-}));
+import { mocks } from './helpers/card-handler-next-step-mocks.js';
 
 vi.mock('../src/config.js', () => ({
   config: {
@@ -79,6 +72,7 @@ vi.mock('../src/services/platform-team-store.js', () => ({ isPlatformTeamBot: ()
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { createCardClickTurnBinder } from '../src/services/card-click-turn-bind.js';
+import { forkWorker, sendWorkerInput } from '../src/core/worker-pool.js';
 import { issueSessionCardClickTurn } from '../src/services/card-click-turn-secret.js';
 import { buildNextStepElement, NEXT_STEP_PROMPT_FIELD } from '../src/im/lark/next-step-card.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
@@ -92,9 +86,9 @@ const CLICKER = 'ou_clicker';
 mocks.dataDir = mkdtempSync(join(tmpdir(), 'botmux-next-step-click-'));
 afterAll(() => rmSync(mocks.dataDir, { recursive: true, force: true }));
 
-function liveSession(): DaemonSession {
+function liveSession(rootMessageId: string): DaemonSession {
   return {
-    session: { sessionId: SID, chatId: 'oc_chat', rootMessageId: ROOT, scope: 'thread', larkAppId: APP, ownerOpenId: 'ou_owner', workingDir: '/tmp' },
+    session: { sessionId: SID, chatId: 'oc_chat', rootMessageId, scope: 'thread', larkAppId: APP, ownerOpenId: 'ou_owner', workingDir: '/tmp' },
     worker: { killed: false },
     larkAppId: APP,
     chatId: 'oc_chat',
@@ -105,20 +99,20 @@ function liveSession(): DaemonSession {
   } as unknown as DaemonSession;
 }
 
-function setup(noteTurnReceived = async () => {}) {
-  const ds = liveSession();
+function setup(noteTurnReceived = async () => {}, rootMessageId = ROOT) {
+  const ds = liveSession(rootMessageId);
   ds.session.status = 'active';
   ds.currentTurnId = 'om_completed';
   ds.lastTurnTerminalTurnId = 'om_completed';
   ds.lastTurnTerminalStatus = 'completed';
-  const activeSessions = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), ds]]);
+  const activeSessions = new Map<string, DaemonSession>([[sessionKey(rootMessageId, APP), ds]]);
   const beginNewTurn = vi.fn();
   const binder = createCardClickTurnBinder({
     activeSessions,
     dataDir: () => mocks.dataDir,
     noteTurnReceived,
     beginNewTurn,
-    trustedCallerForInboundTurn: async (_app, openId) => ({ senderType: 'user', requestUserOpenId: openId } as any),
+    trustedCallerForInboundTurn: async (app, openId) => ({ senderType: 'user', requestUserOpenId: openId, requestLarkAppId: app }),
   });
   const sessionReply = vi.fn(async () => 'om_ack');
   const deps = { activeSessions, sessionReply, lastRepoScan: new Map(), cardClickTurn: binder.accept } as any;
@@ -153,6 +147,8 @@ async function click(data: any, deps: any): Promise<any> {
 
 beforeEach(() => {
   mocks.botConfig.replyCardNextStep = true;
+  delete mocks.botConfig.groupSerialInput;
+  vi.mocked(forkWorker).mockClear();
   mocks.canOperate.mockReset().mockReturnValue(true);
   mocks.sendWorkerInput.mockReset().mockReturnValue(true);
   mocks.sendMessage.mockClear();
@@ -253,6 +249,44 @@ function editableClick(prompt?: string, responseToTurnId = 'om_completed') {
 }
 
 describe('editable Codex next step', () => {
+  it.each(['live', 'serial', 'adopted', 'listener', 'legacy listener', 'workflow', 'other CLI'])('checks follow-up steering on a live worker (%s)', async mode => {
+    const { ds, deps } = setup(undefined, mode === 'legacy listener' ? 'ml:om_source' : ROOT);
+    ds.session.cliId = mode === 'other CLI' ? 'claude' : 'codex-app';
+    if (mode === 'adopted') ds.adoptedFrom = { cwd: '/tmp' };
+    if (mode === 'listener') ds.session.messageListenerRun = { sourceMessageId: 'om_source', replyMode: 'none' };
+    if (mode === 'workflow') ds.session.workflowNode = {
+      runId: 'run', nodeId: 'node', attemptId: 'attempt', handoffMessageId: 'om_handoff',
+      nonce: 'nonce', publishRoot: ROOT, orchestratorAppId: 'cli_main', registeredAt: '2026-01-01T00:00:00Z',
+    };
+    const accepted = await handleCardAction(editableClick('检查构建结果').data, deps, APP);
+    if (mode === 'serial') mocks.botConfig.groupSerialInput = { [ds.chatId]: true };
+    await accepted?.afterAck?.(false);
+
+    expect(sendWorkerInput).toHaveBeenCalledTimes(1);
+    const opts = vi.mocked(sendWorkerInput).mock.calls[0][3];
+    expect(opts?.codexAppSteerable).toBe(mode === 'live' ? true : undefined);
+  });
+
+  it('grants the opening card turn in a serial group so later inputs can steer if serial mode is disabled', async () => {
+    const { ds, deps } = setup();
+    ds.session.cliId = 'codex-app';
+    ds.worker = null;
+    ds.hasHistory = false;
+    mocks.botConfig.groupSerialInput = { [ds.chatId]: true };
+    await click(nextStepClick('开始检查构建'), deps);
+    expect(forkWorker).toHaveBeenCalledWith(ds, expect.objectContaining({ content: 'opening', codexAppSteerable: true }),
+      expect.objectContaining({ resume: false }));
+  });
+
+  it('keeps the steering grant on the payload when resuming without a live worker', async () => {
+    const { ds, deps } = setup();
+    ds.session.cliId = 'codex-app';
+    ds.worker = null;
+    await click(editableClick('检查构建结果').data, deps);
+    expect(forkWorker).toHaveBeenCalledWith(ds, expect.objectContaining({ codexAppSteerable: true }),
+      expect.objectContaining({ resume: true }));
+  });
+
   it('renders a collapsed draft and delivers only the confirmed edited text, once', async () => {
     const { deps, sessionReply } = setup();
     const { row, panel, field, submit, data } = editableClick('只查 Linux CI 的失败日志');

@@ -3,75 +3,16 @@
 // 让 Node 内置 happy-eyeballs 自动选最优路径（IPv4/IPv6 谁先到用谁）。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const { FakeWebSocket, createWebSocketStream, netConnect } = vi.hoisted(() => {
-  const fakeStream = () => {
-    const stream = {
-      on: vi.fn(),
-      pipe: vi.fn(),
-      destroy: vi.fn(),
-      setNoDelay: vi.fn(),
-      // The bridge writes to the TCP socket directly and manages backpressure
-      // itself (no createWebSocketStream / pipe — it throws on Bun). `write`
-      // returns true = "kernel buffer took it", so no pause is needed by default.
-      write: vi.fn(() => true),
-      pause: vi.fn(),
-      resume: vi.fn(),
-    };
-    stream.on.mockReturnValue(stream);
-    stream.pipe.mockReturnValue(stream);
-    stream.setNoDelay.mockReturnValue(stream);
-    return stream;
-  };
+import {
+  FakeWebSocket,
+  createWebSocketStream,
+  netConnect,
+  applyClientDefaults,
+  setPlatformTeams,
+  removePlatformBinding,
+} from './helpers/tunnel-client-ip-family-mocks.js';
 
-  class FakeWebSocket {
-    static OPEN = 1;
-    static instances: FakeWebSocket[] = [];
-    readyState = 0;
-    url: string;
-    opts: { family?: number };
-    private listeners = new Map<string, Array<(...a: unknown[]) => void>>();
-
-    constructor(url: string, opts: { family?: number }) {
-      this.url = url;
-      this.opts = opts || {};
-      FakeWebSocket.instances.push(this);
-    }
-
-    on(ev: string, fn: (...a: unknown[]) => void): this {
-      const arr = this.listeners.get(ev) || [];
-      arr.push(fn);
-      this.listeners.set(ev, arr);
-      return this;
-    }
-
-    emit(ev: string, ...args: unknown[]): void {
-      for (const fn of [...(this.listeners.get(ev) || [])]) fn(...args);
-    }
-
-    send = vi.fn();
-    close(): void {}
-    terminate = vi.fn();
-    // The bridge manages backpressure itself (it no longer uses
-    // createWebSocketStream, which throws on Bun), so the fake has to answer the
-    // flow-control surface the real ws exposes.
-    pause = vi.fn();
-    resume = vi.fn();
-    bufferedAmount = 0;
-  }
-  return {
-    FakeWebSocket,
-    // Still exported by the mock because the real `ws` exports it — but the
-    // bridge must never CALL it (throws "Not supported yet in Bun"). Left here
-    // so a regression that reintroduces the call is visible as a call on this spy
-    // rather than an undefined-import crash that obscures the cause.
-    createWebSocketStream: vi.fn(() => fakeStream()),
-    netConnect: vi.fn(() => fakeStream()),
-  };
-});
 vi.mock('ws', () => ({ WebSocket: FakeWebSocket, createWebSocketStream }));
-const applyClientDefaults = vi.hoisted(() => vi.fn());
-const setPlatformTeams = vi.hoisted(() => vi.fn());
-const removePlatformBinding = vi.hoisted(() => vi.fn());
 vi.mock('../src/platform/client-defaults.js', () => ({ applyPlatformClientDefaults: applyClientDefaults }));
 vi.mock('node:net', () => ({ default: { connect: netConnect } }));
 

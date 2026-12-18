@@ -7,9 +7,11 @@ interface PanelProps {
   sessionId: string;
   group: string;
   close(): void;
+  /** Whether this identity may publish a draft to the original group/topic. Platform co-managers may not. */
+  canPublish?: boolean;
 }
 
-export function PrivateGuidancePanel({ sessionId, group, close }: PanelProps): React.JSX.Element {
+export function PrivateGuidancePanel({ sessionId, group, close, canPublish = true }: PanelProps): React.JSX.Element {
   const [view, setView] = useState<GuidanceView>();
   const [text, setText] = useState('');
   const [error, setError] = useState('');
@@ -70,7 +72,9 @@ export function PrivateGuidancePanel({ sessionId, group, close }: PanelProps): R
         void request('ask', view.revision, '请把已核实的结论整理为供提问人阅读的公开草稿。')}>准备公开草稿</button>}
       {last?.draft && <section className="wg-draft"><h3>公开回复草稿</h3><p>{last.draft}</p>
         {last.published ? <strong role="status">已回复</strong> :
-          <button disabled={loading || view.busy || !!view.error || !!text.trim()} onClick={() => void request('publish', view.revision)}>让 AI 回复</button>}
+          canPublish ?
+            <button disabled={loading || view.busy || !!view.error || !!text.trim()} onClick={() => void request('publish', view.revision)}>让 AI 回复</button>
+            : <small className="wg-publish-hint">协管者不能代发到原群或话题，请由本机 owner 发布。</small>}
         {last.published && view.topicUrl && <a href={view.topicUrl} target="_blank" rel="noreferrer">查看回复位置</a>}
       </section>}
     </>}

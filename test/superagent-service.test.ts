@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SUPERAGENT_LIMITS, type SuperAgentConfig, type SuperAgentDiscoverableSession } from '../src/core/superagent/model.js';
+import { SUPERAGENT_LIMITS, truncateMarkdown, type SuperAgentConfig, type SuperAgentDiscoverableSession } from '../src/core/superagent/model.js';
 import { SuperAgentStore, superAgentDbPath } from '../src/core/superagent/store.js';
 import type { SuperAgentInboundMessage } from '../src/core/superagent/router.js';
 import {
@@ -12,6 +12,7 @@ import {
   type SuperAgentRouterCallbackPayload,
   type SuperAgentWorkerDeliverPayload,
 } from '../src/core/superagent/service.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 
 const tempDirs: string[] = [];
 
@@ -3119,6 +3120,243 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       }
     } finally {
       h.service.close();
+    }
+  });
+
+  it('回传卡片保留 Markdown 段落、换行与富文本：自动同步和显式 relay 都不压成一行', async () => {
+    const h = setupHarness();
+    try {
+      const sample = [
+        '两份变更：',
+        '',
+        '**alpha_repo** !12',
+        '[https://example.test/alpha](https://example.test/alpha)',
+        '',
+        '**beta_repo** !34',
+        '[https://example.test/beta](https://example.test/beta)',
+        '',
+        '- 第一层',
+        '  - 第二层',
+        '行内 `code` 与 **加粗**',
+        '',
+        '```ts',
+        'const a = 1;',
+        'const b = 2;',
+        '```',
+      ].join('\n');
+
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '卡片排版', brief: '保留多行 Markdown' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+
+      // 自动同步：宿主兜底回传必须保留原始换行与 Markdown 标记
+      const auto = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1',
+        chatId: 'oc_worker_pool',
+        rootMessageId: threadRoot,
+        turnId,
+        outcome: 'delivered',
+        startedAt: 10_000,
+        settledAt: 20_000,
+        finalText: sample,
+      });
+      expect(auto).toEqual({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      const autoCard = JSON.parse(h.sentCards.at(-1)!.cardJson);
+      expect(autoCard.header.title.content).toContain('自动同步');
+      expect(autoCard.body.elements[0].content).toBe(sample);
+
+      // 显式 relay：主入口卡片与子话题镜像卡同样保留换行与富文本
+      await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: 'om_explicit_turn',
+        text: '#T-1 补充汇报', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      const explicitTurnId = h.localWorkerTurns.at(-1)!.turnId;
+      const explicit = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: sample },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: explicitTurnId },
+      );
+      expect(explicit).toMatchObject({ staleTurn: false });
+      const explicitCard = JSON.parse(h.sentCards.at(-1)!.cardJson);
+      expect(explicitCard.body.elements[0].content).toBe(sample);
+      const mirrorCard = JSON.parse(h.repliedCards.at(-1)!.cardJson);
+      expect(mirrorCard.body.elements[0].content).toBe(sample);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('较早回合自动同步卡保留换行与 Markdown，不因旧代际降级成一行', async () => {
+    const h = setupHarness();
+    try {
+      const sample = [
+        '**较早回合结论**',
+        '',
+        '- 第一项',
+        '  - 子项',
+        '',
+        '```txt',
+        'line 1',
+        'line 2',
+        '```',
+      ].join('\n');
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '旧回合排版', brief: '验证旧代际卡片' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const oldTurnId = h.localWorkerTurns[0]!.turnId;
+      await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: 'om_newer_turn',
+        text: '#T-1 新回合仍在执行', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(h.localWorkerTurns.at(-1)!.turnId).not.toBe(oldTurnId);
+
+      const staleAuto = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1',
+        chatId: 'oc_worker_pool',
+        rootMessageId: threadRoot,
+        turnId: oldTurnId,
+        outcome: 'delivered',
+        startedAt: 10_000,
+        settledAt: 20_000,
+        finalText: sample,
+      });
+      expect(staleAuto).toEqual({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      const staleCard = JSON.parse(h.sentCards.at(-1)!.cardJson);
+      expect(staleCard.header.title.content).toContain('较早回合回传');
+      expect(staleCard.header.template).toBe('blue');
+      expect(staleCard.body.elements[0].content).toBe(sample);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('显式 relay 拒绝纯 Unicode 空白内容（NBSP/U+3000/VT/FF），不据此完成工单', async () => {
+    const h = setupHarness();
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '空白回传', brief: '校验 Unicode 空白' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const ticketId = String(routed.ticketId ?? 'T-1');
+      const cardsAfterRoute = h.sentCards.length;
+      for (const ws of ['\u00a0', '\u3000', '\v', '\f', '\u2003']) {
+        await expect(h.service.handleCli(
+          { action: 'relay', ticketId, status: 'completed', message: ws.repeat(12) },
+          { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool' },
+        )).rejects.toMatchObject({ status: 400, code: 'missing_message' } satisfies Partial<SuperAgentError>);
+      }
+      // 超过字符上限的纯空白：截断会追加省略号，但必须在截断前按原始输入判空。
+      for (const ws of ['\u00a0', '\u3000']) {
+        await expect(h.service.handleCli(
+          { action: 'relay', ticketId, status: 'completed', message: ws.repeat(20_001) },
+          { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool' },
+        )).rejects.toMatchObject({ status: 400, code: 'missing_message' } satisfies Partial<SuperAgentError>);
+      }
+      // 除路由回执卡外没有发出任何回传卡。
+      expect(h.sentCards).toHaveLength(cardsAfterRoute);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('超长中文/emoji 回传卡的真实请求体不超过飞书 30KB 预算', async () => {
+    const h = setupHarness();
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '超长卡片', brief: '校验字节预算' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const messages = ['中'.repeat(20_001), '😀'.repeat(10_001)];
+      for (let i = 0; i < messages.length; i += 1) {
+        // 每条消息用一个新 Worker turn，避免 relay 回执按 turnId 去重而不再发卡。
+        await h.service.tryHandleInbound({
+          routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: `om_byte_turn_${i}`,
+          text: `#T-1 补充汇报 ${i}`, senderOpenId: 'ou_owner', isSlashCommand: false,
+        });
+        const turnId = h.localWorkerTurns.at(-1)!.turnId;
+        const cardsBefore = h.sentCards.length;
+        await h.service.handleCli(
+          { action: 'relay', ticketId: 'T-1', status: 'completed', message: messages[i], workerTurnId: turnId },
+          { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+        );
+        expect(h.sentCards.length).toBeGreaterThan(cardsBefore);
+        const captured = h.sentCards.at(-1)!;
+        const requestBytes = turnReplyCardRequestBytes(captured.cardJson, captured.chatId);
+        expect(requestBytes).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+        // 仍保留了大段正文，而不是只剩省略号。
+        const card = JSON.parse(captured.cardJson);
+        const body: string = card.body.elements[0].content;
+        expect(body.length).toBeGreaterThan(3000);
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('长中文 relay receipt 崩溃恢复后 replyText 与规范正文一致（不随半步崩溃变短/变长）', async () => {
+    const longText = '中'.repeat(20_001);
+    const canonical = truncateMarkdown(longText, SUPERAGENT_LIMITS.maxRelayContentChars);
+    const turnId = 'sa-ext:req_receipt_long_crash';
+    const h1 = setupHarness();
+    const dataDir = h1.dataDir;
+    let threadRoot = '';
+    const originalSettle = SuperAgentStore.prototype.settlePendingExternalTurnsForTicket;
+    let firstSettleText: string | undefined;
+    const spy = vi.spyOn(SuperAgentStore.prototype, 'settlePendingExternalTurnsForTicket').mockImplementation(function (
+      this: SuperAgentStore, appId: string, ticketId: string, replyText: string, workerTurnId: string, nowMs?: number,
+    ) {
+      if (workerTurnId === turnId) {
+        firstSettleText = replyText;
+        throw new Error('crash_after_receipt_commit');
+      }
+      return originalSettle.call(this, appId, ticketId, replyText, workerTurnId, nowMs);
+    });
+    try {
+      await h1.service.handleExternalInbound({ requestId: 'req_receipt_long_crash', externalChatId: 'ec', externalThreadId: 'et', text: '先发起外部问题' });
+      const routed = await h1.service.handleCli(
+        { action: 'route', isNew: true, title: '长文 receipt', brief: '长中文一致性', externalChatId: 'ec', externalRefId: 'et', externalRequestId: 'req_receipt_long_crash' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      threadRoot = String(routed.threadRoot);
+      await expect(h1.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'in_progress', message: longText, workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      )).rejects.toThrow('crash_after_receipt_commit');
+      // 首轮实际发卡受 30KB 预算拟合，明显短于规范正文。
+      const card = h1.sentCards.at(-1)!;
+      expect(turnReplyCardRequestBytes(card.cardJson, card.chatId)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      expect(firstSettleText).toBe(canonical);
+      spy.mockRestore();
+    } finally {
+      spy.mockRestore();
+      h1.service.close();
+    }
+
+    const h2 = setupHarness(undefined, dataDir);
+    try {
+      const result = await h2.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1', chatId: 'oc_worker_pool', rootMessageId: threadRoot,
+        turnId, outcome: 'delivered', finalText: longText,
+      });
+      expect(result).toMatchObject({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      expect(h2.sentCards).toHaveLength(0);
+      const store = h2.rawStore();
+      try {
+        const ext = store.getExternalTurn('cli_router', 'req_receipt_long_crash');
+        // 恢复路径与首轮结算都使用同一规范正文，而不是卡片拟合后的短正文。
+        expect(ext?.status).toBe('completed');
+        expect(ext?.replyText).toBe(canonical);
+        expect(ext?.replyText).toHaveLength(SUPERAGENT_LIMITS.maxRelayContentChars);
+      } finally {
+        store.close();
+      }
+    } finally {
+      h2.service.close();
     }
   });
 });

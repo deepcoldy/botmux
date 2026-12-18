@@ -8,16 +8,19 @@
  */
 import { describe, expect, it } from 'vitest';
 import { buildBotWorkerEnv, buildSessionChildEnv, type EnvPolicy } from '../src/core/env-policy.js';
-import { isCoreOnlyEnv, isNativeGatewayCoreEnv } from '../src/core/runtime-mode.js';
+import {
+  gatewayMergedTurnsEnabled, isCoreOnlyEnv, isNativeGatewayCoreEnv, NATIVE_GATEWAY_MERGED_TURNS_ENV,
+} from '../src/core/runtime-mode.js';
+import { dingtalkManagedCoreEnvironment } from '../src/im/dingtalk/config/managed-core-env.js';
 import { wecomManagedCoreEnvironment } from '../src/im/wecom/config/managed-core-env.js';
+import { nativeGatewayManagedCoreEnvironment } from '../packages/native-gateway-sdk/src/managed-core.js';
 import { scrubCoreOnlyServiceEnv } from '../src/utils/child-env.js';
 
-const coreDaemonEnv = wecomManagedCoreEnvironment({
-  managedCore: {
-    botId: 'local_mark_fixture', cli: 'codex', backend: 'pty', workingDirectory: '/test/work',
-    port: 19996, stateDir: '/test/core',
-  },
-}, { HOME: '/test/home', PATH: '/usr/bin' });
+const managedCore = {
+  botId: 'local_mark_fixture', cli: 'codex', backend: 'pty', workingDirectory: '/test/work',
+  port: 19996, stateDir: '/test/core',
+} as const;
+const coreDaemonEnv = wecomManagedCoreEnvironment({ managedCore }, { HOME: '/test/home', PATH: '/usr/bin' });
 
 const POLICIES: ReadonlyArray<[string, EnvPolicy | undefined]> = [
   ['inherit envPolicy', undefined],
@@ -27,16 +30,37 @@ const POLICIES: ReadonlyArray<[string, EnvPolicy | undefined]> = [
 describe('the native gateway core mark', () => {
   it('marks the core daemon the managed-core launcher starts', () => {
     expect(isNativeGatewayCoreEnv(coreDaemonEnv)).toBe(true);
+    expect(gatewayMergedTurnsEnabled(coreDaemonEnv)).toBe(true);
+  });
+
+  it('requires both native core mode and explicit opt-in to settle merged requests', () => {
+    expect(gatewayMergedTurnsEnabled({ BOTMUX_CORE_ONLY: '1', BOTMUX_NATIVE_GATEWAY_CORE: '1' })).toBe(false);
+    expect(gatewayMergedTurnsEnabled({ ...coreDaemonEnv, [NATIVE_GATEWAY_MERGED_TURNS_ENV]: '0' })).toBe(false);
+    expect(gatewayMergedTurnsEnabled({ ...coreDaemonEnv, BOTMUX_NATIVE_GATEWAY_CORE: '0' })).toBe(false);
+    expect(gatewayMergedTurnsEnabled({ ...coreDaemonEnv, BOTMUX_CORE_ONLY: '0' })).toBe(false);
   });
 
   it.each(POLICIES)('reaches the core workers (%s)', (_label, policy) => {
-    expect(isNativeGatewayCoreEnv(buildBotWorkerEnv(coreDaemonEnv, policy))).toBe(true);
+    const worker = buildBotWorkerEnv(coreDaemonEnv, policy);
+    expect(isNativeGatewayCoreEnv(worker)).toBe(true);
+    expect(gatewayMergedTurnsEnabled(worker)).toBe(true);
+  });
+
+  it.each(POLICIES)('DingTalk and SDK cores never inherit the WeCom opt-in (%s)', (_label, policy) => {
+    const dingtalk = dingtalkManagedCoreEnvironment({ managedCore }, coreDaemonEnv);
+    const plugin = nativeGatewayManagedCoreEnvironment({ ...managedCore, webProxyBasePort: 19800 }, coreDaemonEnv);
+    for (const env of [dingtalk, plugin]) {
+      expect(isNativeGatewayCoreEnv(env)).toBe(true);
+      expect(gatewayMergedTurnsEnabled(env)).toBe(false);
+      expect(gatewayMergedTurnsEnabled(buildBotWorkerEnv(env, policy))).toBe(false);
+    }
   });
 
   it.each(POLICIES)('stops at the CLI boundary, while the core-only mode itself may pass (%s)', (_label, policy) => {
     const worker = buildBotWorkerEnv(coreDaemonEnv, policy);
     const cli = buildSessionChildEnv(worker, policy);
     expect(isNativeGatewayCoreEnv(cli)).toBe(false);
+    expect(cli[NATIVE_GATEWAY_MERGED_TURNS_ENV]).toBeUndefined();
     if (!policy) expect(isCoreOnlyEnv(cli)).toBe(true);
   });
 
@@ -44,6 +68,7 @@ describe('the native gateway core mark', () => {
     const session = buildBotWorkerEnv(coreDaemonEnv);
     scrubCoreOnlyServiceEnv(session);
     expect(isCoreOnlyEnv(session)).toBe(false);
+    expect(session[NATIVE_GATEWAY_MERGED_TURNS_ENV]).toBeUndefined();
     expect(isNativeGatewayCoreEnv({ ...session, BOTMUX_CORE_ONLY: '1' })).toBe(false);
   });
 });

@@ -769,6 +769,85 @@ describe('deferred scheduled run lifecycle', () => {
     expect(queryScheduleRunLogs(task.id, {}, APP).logs.filter(entry => entry.id === parked.runId)).toHaveLength(1);
   });
 
+  describe('private result task', () => {
+    const PRIVATE = 'deferpriv';
+    const ANCHOR = `schedule-private:${PRIVATE}`;
+
+    /** Park the single task-chat target as held, the way the daemon's TRAE
+     *  dispatch path does for a task that executes in its private anchor. */
+    async function parkHeldPrivateRun(): Promise<{ runId: string; turnId: string; since: string }> {
+      const task = scheduler.addTask({
+        id: PRIVATE,
+        name: 'private result',
+        schedule: 'every 30m',
+        prompt: 'check',
+        workingDir: '/repo',
+        executionPosition: 'top-level',
+        resultDelivery: { users: ['ou_deferred_test'], chats: [] },
+        larkAppId: APP,
+        owner: { kind: 'human', openId: 'ou_deferred_test' },
+      });
+      expect(task.chatId).toBe('schedule-private');
+      scheduler.setExecuteCallback(async (current, context) => {
+        const chatId = scheduleStore.effectiveScheduleChatIds(current)[0]!;
+        const turnId = `schedule:${current.id}:${randomUUID()}`;
+        scheduler.markDeferredTargetDispatching(current.id, context.runId, chatId, turnId, APP);
+        scheduler.markDeferredTargetHeld(current.id, context.runId, chatId, turnId, APP);
+        scheduler.parkDeferredRun(current.id, context, {
+          runId: context.runId, targets: { [chatId]: 'held' }, targetTurnIds: { [chatId]: turnId },
+        });
+        return 'deferred';
+      });
+      scheduler.runNow(task.id);
+      await flush();
+      const parked = scheduler.getRuntimeTask(task.id, APP)!.deferredRun!;
+      expect(parked.targets).toEqual({ 'schedule-private': 'held' });
+      return { runId: parked.runId, turnId: parked.targetTurnIds!['schedule-private']!, since: parked.since };
+    }
+
+    it.each(['unchanged', 'delivery edited while parked', 'position edited while parked'] as const)(
+      'files the worker acceptance under the task chat when the receipt names the private execution anchor (task %s)',
+      async edit => {
+        const { runId, turnId, since } = await parkHeldPrivateRun();
+        // The parked run keeps its frozen inputs; the live task row no longer
+        // describes the anchor the executing session was created with.
+        if (edit === 'delivery edited while parked') {
+          store.updateTask(APP, PRIVATE, current => ({ ...current,
+            resultDelivery: { users: [], chats: ['oc_edited'] } }));
+        }
+        if (edit === 'position edited while parked') {
+          store.updateTask(APP, PRIVATE, current => ({ ...current, executionPosition: 'new-topic' }));
+        }
+
+        expect(scheduler.noteWorkerRuntimeAccepted(PRIVATE, runId, ANCHOR, turnId, APP)).toBe(true);
+
+        const accepted = scheduler.getRuntimeTask(PRIVATE, APP)!.deferredRun!;
+        expect(accepted.targets).toEqual({ 'schedule-private': 'dispatched' });
+        expect(accepted.acceptedTargets).toEqual({ 'schedule-private': turnId });
+        expect(accepted.heldTargets).toBeUndefined();
+        // The next tick settles the accepted run once instead of retrying it to
+        // the handoff timeout.
+        vi.useFakeTimers({ now: new Date(Date.parse(since) + 30_000) });
+        scheduler.startScheduler();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(scheduler.getRuntimeTask(PRIVATE, APP)?.lastStatus).toBe('ok');
+        const logs = queryScheduleRunLogs(PRIVATE, {}, APP).logs.filter(entry => entry.id === runId);
+        expect(logs).toHaveLength(1);
+        expect(logs[0]).toMatchObject({ outcome: 'model_dispatched' });
+      });
+
+    it('accepts nothing for a turn no parked target owns', async () => {
+      const { runId } = await parkHeldPrivateRun();
+
+      expect(scheduler.noteWorkerRuntimeAccepted(PRIVATE, runId, 'oc_unrelated',
+        `schedule:${PRIVATE}:${randomUUID()}`, APP)).toBe(false);
+
+      const held = scheduler.getRuntimeTask(PRIVATE, APP)!.deferredRun!;
+      expect(held.targets).toEqual({ 'schedule-private': 'held' });
+      expect(held.acceptedTargets).toBeUndefined();
+    });
+  });
+
   it('converges an operator pause that lands before the first deferred write', async () => {
     const task = addTwoTargetTask();
     let release!: () => void;

@@ -8,6 +8,7 @@ import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 const platform = { binding: undefined as string | undefined, result: undefined as any, calls: [] as any[] };
 vi.mock('../src/core/platform-credential-source.js', () => ({ activePlatformCredentialBindingKey: () => platform.binding,
+  platformBindingUrlForTransport: (transport: any) => transport?.mode === 'hosted' ? transport.platformUrl : undefined,
   resolvePlatformIdentity: async (args: any) => { platform.calls.push(args); return platform.result; } }));
 beforeEach(() => { platform.binding = undefined; platform.result = undefined; platform.calls.length = 0; });
 const roots: string[] = [];
@@ -77,7 +78,8 @@ function setup(authSource = 'request_jwt') {
       currentJwt = `e30.${Buffer.from(JSON.stringify({ ...account, region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.signature`;
       accounts.set(currentJwt, account);
     },
-    options: { machineHome: root, machineProfile: 'shared', privateRoot: join(root, 'private'), trustedCli, run } };
+    options: { machineHome: root, machineProfile: 'shared', privateRoot: join(root, 'private'), trustedCli, run,
+      botConfig: (larkAppId: string) => ({ larkAppId }) } };
 }
 function cacheFileFor(s: any, kind: 'machine' | 'actor'): string {
   const home = kind === 'machine' ? s.root : bytedcliHomeFor(s.request.actor.credentialOpenId);

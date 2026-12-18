@@ -84,11 +84,13 @@ export function encodeRunnerInput(
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   localImages?: readonly string[],
+  displayText?: string,
 ): string {
   const normalizedLocalImages = normalizeRunnerLocalImages(localImages);
   const payload = {
     type: 'message' as const,
     content,
+    ...(displayText ? { displayText } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(replyTurnId ? { replyTurnId } : {}),
     ...(replyDispatchAttempt !== undefined ? { replyDispatchAttempt } : {}),
@@ -141,8 +143,9 @@ export async function writeRunnerInput(
   replyDispatchAttempt?: number,
   maxLineBytes?: number,
   localImages?: readonly string[],
+  displayText?: string,
 ): Promise<{ submitted: boolean; submissionDisposition: RunnerSubmissionDisposition }> {
-  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt, localImages)}`;
+  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt, localImages, displayText)}`;
 
   // Reject an over-cap frame at the write boundary, where the turn identity is
   // known, before the pre-flush Enter or any chunk reaches the runner. Returning

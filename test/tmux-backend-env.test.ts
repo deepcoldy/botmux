@@ -49,6 +49,15 @@ import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 type ShellKindUnderTest = 'bash' | 'zsh' | 'sh' | 'fish';
 
+describe('per-spawn capability hints reach tmux/zellij panes', () => {
+  it('forwards the Antigravity commentary hint through the injection whitelist', () => {
+    const assignments = buildBotmuxEnvAssignments({
+      BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED: '1',
+    });
+    expect(assignments).toContain('BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED=1');
+  });
+});
+
 describe('host session scope reaches the pane', () => {
   it.each(['thread', 'chat', undefined])('passes host scope %s and rejects inherited or configured replacements', (scope) => {
     const dir = mkdtempSync(join(tmpdir(), 'session-scope-pane-'));
@@ -250,6 +259,17 @@ describe('buildBotmuxEnvAssignments() — CA bundle', () => {
 
   it('omits SSL_CERT_FILE when the worker resolved none and the operator set none', () => {
     expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(a => a.startsWith('SSL_CERT_FILE='))).toBe(false);
+  });
+});
+
+describe('buildBotmuxEnvAssignments() — agy 1.5.30 unified file storage', () => {
+  it('forwards AGY_CLI_FORCE_FILE_TOKEN_STORAGE per pane when the worker sets it', () => {
+    const out = buildBotmuxEnvAssignments({ AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' });
+    expect(out).toContain('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1');
+  });
+
+  it('omits AGY_CLI_FORCE_FILE_TOKEN_STORAGE when the worker did not set it', () => {
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(a => a.startsWith('AGY_CLI_FORCE_FILE_TOKEN_STORAGE='))).toBe(false);
   });
 });
 

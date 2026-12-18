@@ -8,10 +8,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { BackendType } from '../src/adapters/backend/types.js';
-import { botInjectedEnv, buildSessionChildEnv, type EnvPolicy } from '../src/core/env-policy.js';
+import { botInjectedEnv, buildBotWorkerEnv, buildSessionChildEnv, type EnvPolicy } from '../src/core/env-policy.js';
 import { applyGlobalSessionEnvOps, invalidateGlobalConfigCache, readGlobalConfig } from '../src/global-config.js';
 import { botOneShotEnv, botOneShotProbeEnv, resolveSessionEnv, sessionEnvLockContextForBot, sessionNetworkPolicyEnvView } from '../src/core/session-env-resolve.js';
 import { emptyEnvLayer } from '../src/core/session-env.js';
+import { openCodeTranscriptEnvironmentForBot, supportsTranscriptReplyDeliveryForBot } from '../src/core/reply-delivery.js';
 import { readSessionEnvStamp, sessionEnvFingerprint, writeSessionEnvStamp } from '../src/services/session-env-stamp.js';
 
 let dir: string;
@@ -65,6 +66,20 @@ describe('legacy bots compose to exactly the old env', () => {
 });
 
 describe('resolveSessionEnv', () => {
+  it('feeds the global XDG layer into the oncall OpenCode capability decision', () => {
+    applyGlobalSessionEnvOps([{ op: 'set', key: 'XDG_DATA_HOME', value: '/custom/data' }]);
+    for (const cliId of ['opencode', 'opencode2']) {
+      const custom = openCodeTranscriptEnvironmentForBot({ backendType: 'pty' });
+      expect(custom.xdgDataHome).toBe('/custom/data');
+      expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall', ...custom })).toBe(false);
+
+      const restoredDefault = openCodeTranscriptEnvironmentForBot({
+        backendType: 'pty', env: { XDG_DATA_HOME: `${process.env.HOME}/.local/share` },
+      });
+      expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall', ...restoredDefault })).toBe(true);
+    }
+  });
+
   it('layers the global config under the bot config', () => {
     applyGlobalSessionEnvOps([
       { op: 'set', key: 'HTTPS_PROXY', value: 'http://global' },
@@ -133,6 +148,31 @@ describe('resolveSessionEnv', () => {
       OTHER: 'kept',
     });
     expect(probe.settingsEnv).toEqual({ ANTHROPIC_BASE_URL: 'https://from-bot' });
+  });
+
+  it('delivers the hosted-proxy port range through bot env under strict, with opt-in process inheritance', () => {
+    const key = 'BOTMUX_LARK_TOOL_PROXY_PORTS';
+    const host = { PATH: '/usr/bin', HOME: '/home/u', [key]: '30000-30019' };
+    const strict = { mode: 'strict' } as const;
+    const granted = { mode: 'strict', inherit: [key] } as const;
+
+    // The documented bot env path must not depend on ambient inheritance.
+    const resolved = resolveSessionEnv({
+      bot: { env: { [key]: '31000-31019' }, envPolicy: strict },
+      backendType: 'tmux',
+      global: emptyEnvLayer(),
+    });
+    expect(resolved.env).toEqual({ [key]: '31000-31019' });
+    expect(botInjectedEnv(resolved.env, strict)).toEqual({ [key]: '31000-31019' });
+
+    // Strict remains deny-by-default for the process-environment alternative;
+    // the exact key is nevertheless valid in an explicit inherit grant.
+    const workerWithoutGrant = buildBotWorkerEnv(host, strict);
+    expect(workerWithoutGrant[key]).toBeUndefined();
+    expect(buildSessionChildEnv(workerWithoutGrant, strict)[key]).toBeUndefined();
+    const workerWithGrant = buildBotWorkerEnv(host, granted);
+    expect(workerWithGrant[key]).toBe('30000-30019');
+    expect(buildSessionChildEnv(workerWithGrant, granted)[key]).toBe('30000-30019');
   });
 
   it('judges the identity lock by the backend the session launches on, not the bot default', () => {

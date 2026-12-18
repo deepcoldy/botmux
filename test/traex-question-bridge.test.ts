@@ -545,3 +545,319 @@ describe('TraexQuestionBridge', () => {
     expect(h.asks, h.logs.join('\n')).toHaveLength(2);
   });
 });
+
+/**
+ * Issue #5253 end-to-end on real traecli 0.219.0 captures. The Other row is
+ * now an inline editor: reaching it via Up already opens the editable field, so
+ * the bridge must paste directly — the 0.214 Tab step would clear/exit it.
+ */
+describe('TraexQuestionBridge on traecli 0.219.0 inline Other', () => {
+  const fx = (name: string) => readFileSync(new URL(`./fixtures/traex-question/${name}`, import.meta.url), 'utf8');
+  const SINGLE = fx('traex-0.219.0-single-160x50.txt');
+  const INLINE_EMPTY = fx('traex-0.219.0-single-other-inline-160x50.txt');
+  const INLINE_TYPED = fx('traex-0.219.0-single-other-typed-160x50.txt');
+  const COMPOSER = '❯ \n  Seed-Code-UltraFast · /tmp/repo · Context 99% left';
+
+  function fixtureHarness() {
+    const inputs: string[] = [];
+    const notices: TraexQuestionNoticeKey[] = [];
+    const logs: string[] = [];
+    const asks: Array<{ question: AskQuestion; answer: (r: AskResult) => void }> = [];
+    let screen = SINGLE;
+    const bridge = new TraexQuestionBridge({
+      now: () => Date.now(),
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: h => clearTimeout(h as ReturnType<typeof setTimeout>),
+      enabled: () => true,
+      lifetime: () => 1,
+      capture: async () => screen,
+      ask: (question, signal) => new Promise<AskResult>((resolve, reject) => {
+        asks.push({ question, answer: resolve });
+        signal.addEventListener('abort', () => reject(new Error('aborted')));
+      }),
+      writeKey: async key => {
+        inputs.push(key);
+        if (key === 'Up') screen = INLINE_EMPTY;
+        else if (key === 'Enter') screen = COMPOSER;
+        return true;
+      },
+      paste: async text => {
+        inputs.push(`paste:${text}`);
+        screen = INLINE_TYPED; // fixture holds exactly "7 days (custom)"
+        return true;
+      },
+      notify: key => notices.push(key),
+      log: message => logs.push(message),
+    });
+    return { bridge, inputs, notices, logs, asks };
+  }
+
+  it('raises the card and enters a custom answer as Up, paste, Enter (no Tab)', async () => {
+    const h = fixtureHarness();
+    h.bridge.kick();
+    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+    expect(h.asks).toHaveLength(1);
+    // TRAE's own Other row is not a card option; the two real options are.
+    expect(h.asks[0]!.question.options.map(o => o.label)).toEqual(['1 day', '3 days']);
+    h.asks[0]!.answer(answered([], { customAnswers: ['7 days (custom)'] }));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(h.inputs).toEqual(['Up', 'paste:7 days (custom)', 'Enter']);
+    expect(h.notices).toEqual([]);
+    expect(h.bridge.hasOpenCard()).toBe(false);
+    h.bridge.dispose();
+  });
+});
+
+/**
+ * Minimal faithful 0.219 sync-question state machine for the inline Other
+ * editor: digits/arrows that reach Other open the inline field; Tab on a real
+ * option opens the classic notes field, while Tab/Esc in the inline field
+ * clears it back to the closed Other row. Renders parser-valid screens.
+ */
+class FakeTraex219Multi {
+  inputs: string[] = [];
+  ticks = new Set<number>();
+  pointer = 1;
+  mode: 'closed' | 'inline' | 'notes' = 'closed';
+  inlineText = '';
+  notesText = '';
+  notesFor = 1;
+  submitted: Array<{ kind: 'custom' | 'options'; text?: string; note?: string; ticks: number[] }> = [];
+  refusePaste = false;
+  gone = false;
+  /** Test hook: simulate a human acting between the bridge's write and capture. */
+  afterWriteKey?: (key: string) => void;
+  private readonly labels = ['Caching', 'Metrics', 'Tracing'];
+
+  screen(): string {
+    if (this.gone) return '❯ \n  Seed-Code · /tmp/repo · Context 99% left';
+    const rows = ['  Question 1/1 (1 unanswered)', '  Which features do you want to enable?', ''];
+    for (let i = 0; i < 3; i++) {
+      const n = i + 1;
+      const ptr = this.pointer === n ? '❯' : ' ';
+      const box = this.ticks.has(n) ? '✓' : ' ';
+      rows.push(`  ${ptr} [${box}] ${n}. ${this.labels[i]}`);
+    }
+    if (this.mode === 'inline') {
+      rows.push(`  ❯ [ ] 4. ${this.inlineText || 'Type your answer'}`);
+      rows.push('');
+      rows.push('  type to answer  |  tab or esc clear answer  |  enter submit answer');
+      return rows.join('\n');
+    }
+    const otherPtr = this.pointer === 4 ? '❯' : ' ';
+    rows.push(`  ${otherPtr} [ ] 4. Other    Type your answer.`);
+    if (this.mode === 'notes') {
+      rows.push('  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────');
+      rows.push(`  ❯ ${this.notesText || 'Add notes'}`);
+      rows.push('  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────');
+      rows.push('  type to answer  |  tab or esc clear notes  |  enter submit answer');
+      return rows.join('\n');
+    }
+    rows.push('');
+    rows.push('  space toggle  |  type to answer  |  tab add notes  |  enter submit answer  |  esc interrupt');
+    return rows.join('\n');
+  }
+
+  key(key: string): void {
+    this.inputs.push(key);
+    if (this.gone) return;
+    if (this.mode === 'inline') {
+      if (key === 'Tab' || key === 'Escape') { this.mode = 'closed'; this.inlineText = ''; this.pointer = 4; return; }
+      if (key === 'Enter') {
+        this.submitted.push({ kind: 'custom', text: this.inlineText, ticks: [...this.ticks].sort() });
+        this.gone = true;
+        return;
+      }
+      if (key.length === 1) this.inlineText += key;
+      return;
+    }
+    if (this.mode === 'notes') {
+      if (key === 'Tab' || key === 'Escape') { this.mode = 'closed'; this.notesText = ''; return; }
+      if (key === 'Enter') {
+        this.submitted.push({ kind: 'options', note: this.notesText, ticks: [...this.ticks].sort() });
+        this.gone = true;
+        return;
+      }
+      if (key.length === 1) this.notesText += key;
+      return;
+    }
+    if (/^[1-9]$/.test(key)) {
+      const n = Number(key);
+      this.pointer = n;
+      if (n === 4) { this.mode = 'inline'; this.inlineText = ''; return; }
+      if (this.ticks.has(n)) this.ticks.delete(n); else this.ticks.add(n);
+      return;
+    }
+    if (key === 'Up') { this.pointer = this.pointer === 1 ? 4 : this.pointer - 1; if (this.pointer === 4) { this.mode = 'inline'; this.inlineText = ''; } return; }
+    if (key === 'Down') { this.pointer = this.pointer === 4 ? 1 : this.pointer + 1; return; }
+    if (key === 'Tab') { this.mode = 'notes'; this.notesFor = this.pointer; this.notesText = ''; return; }
+    if (key === 'Enter') { this.submitted.push({ kind: 'options', ticks: [...this.ticks].sort() }); this.gone = true; }
+  }
+
+  paste(text: string): void {
+    this.inputs.push(`paste:${text}`);
+    if (this.mode === 'inline') this.inlineText = text;
+    else if (this.mode === 'notes') this.notesText = text;
+  }
+}
+
+function harness219(tui: FakeTraex219Multi) {
+  const asks: Harness['asks'] = [];
+  const notices: TraexQuestionNoticeKey[] = [];
+  const logs: string[] = [];
+  const bridge = new TraexQuestionBridge({
+    now: () => Date.now(),
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: h => clearTimeout(h as ReturnType<typeof setTimeout>),
+    enabled: () => true,
+    lifetime: () => 1,
+    capture: async () => tui.screen(),
+    ask: (question, signal) => new Promise<AskResult>((resolve, reject) => {
+      asks.push({ question, signal, answer: resolve, fail: reject });
+      signal.addEventListener('abort', () => reject(new Error('aborted')));
+    }),
+    writeKey: async key => { tui.key(key); tui.afterWriteKey?.(key); return true; },
+    paste: async text => { if (tui.refusePaste) return false; tui.paste(text); return true; },
+    notify: key => notices.push(key),
+    log: m => logs.push(m),
+  });
+  return { bridge, tui, asks, notices, logs };
+}
+
+describe('TraexQuestionBridge 0.219 inline Other overlap regressions', () => {
+  it('fails closed on a pre-existing ambiguous inline with stray ticks (no Tab clear)', async () => {
+    // The inline editor was already open when the card was answered, holding a
+    // normalized-empty value that is indistinguishable from a human typing the
+    // placeholder words. The planner must not run its Tab recovery (which would
+    // delete that text); the bridge sends nothing and reports the page changed.
+    for (const humanText of ['', 'Type your answer', 'Type your answer (optional)']) {
+      const tui = new FakeTraex219Multi();
+      tui.ticks.add(1);
+      tui.pointer = 4;
+      tui.mode = 'inline';
+      tui.inlineText = humanText;
+      const h = harness219(tui);
+      h.bridge.kick();
+      await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+      expect(h.asks).toHaveLength(1);
+      h.asks[0]!.answer(answered([], { customAnswers: ['Audit log'] }));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.tui.submitted, `text=${JSON.stringify(humanText)}`).toEqual([]);
+      expect(h.tui.inputs, `text=${JSON.stringify(humanText)}`).toEqual([]);
+      expect(h.tui.mode, `text=${JSON.stringify(humanText)}`).toBe('inline');
+      expect(h.tui.inlineText, `text=${JSON.stringify(humanText)}`).toBe(humanText);
+      expect(h.notices).toContain('worker.traex_question.not_written');
+      h.bridge.dispose();
+    }
+  });
+
+  it('unticks stray options then navigates into a bridge-owned inline and submits', async () => {
+    // The safe equivalent starts CLOSED with Caching ticked: the bridge itself
+    // unticks (digit 1), opens Other (digit 4 -> bridge-owned empty inline),
+    // pastes and enters. This is the only path allowed to run the recovery.
+    const tui = new FakeTraex219Multi();
+    tui.ticks.add(1);
+    tui.pointer = 1;
+    tui.mode = 'closed';
+    const h = harness219(tui);
+    h.bridge.kick();
+    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+    expect(h.asks).toHaveLength(1);
+    h.asks[0]!.answer(answered([], { customAnswers: ['Audit log'] }));
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(h.tui.inputs).toEqual(['1', '4', 'paste:Audit log', 'Enter']);
+    expect(h.tui.submitted).toEqual([{ kind: 'custom', text: 'Audit log', ticks: [] }]);
+    expect(h.notices).toEqual([]);
+    h.bridge.dispose();
+  });
+
+  it('does not attribute a mid-answer human-opened inline to the bridge', async () => {
+    // Caching + Metrics ticked. The bridge legally unticks Caching ('1'); before
+    // the next capture the HUMAN opens Other and types placeholder-identical text.
+    // That inline must stay unowned: the planner fails instead of running the
+    // Tab recovery that would delete the human text.
+    for (const humanText of ['Type your answer', 'Type your answer (optional)']) {
+      const tui = new FakeTraex219Multi();
+      tui.ticks.add(1);
+      tui.ticks.add(2);
+      tui.pointer = 1;
+      tui.mode = 'closed';
+      tui.afterWriteKey = key => {
+        if (key === '1') { tui.mode = 'inline'; tui.pointer = 4; tui.inlineText = humanText; }
+      };
+      const h = harness219(tui);
+      h.bridge.kick();
+      await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+      h.asks[0]!.answer(answered([], { customAnswers: ['Audit log'] }));
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(h.tui.inputs, humanText).toEqual(['1']);
+      expect(h.tui.mode, humanText).toBe('inline');
+      expect(h.tui.inlineText, humanText).toBe(humanText);
+      expect(h.tui.submitted, humanText).toEqual([]);
+      h.bridge.dispose();
+    }
+  });
+
+  it('preserves a human-opened inline editor when option-plus-note fails closed', async () => {
+    // The human already opened Other inline and typed text that happens to equal
+    // the card note. The planner refuses (the note belongs to option 1, not
+    // Other); the bridge must NOT claim ownership via text equality and Tab-
+    // clear the human's text.
+    const tui = new FakeTraex219Multi();
+    tui.ticks.add(1);
+    tui.pointer = 4;
+    tui.mode = 'inline';
+    tui.inlineText = 'only cache';
+    const h = harness219(tui);
+    h.bridge.kick();
+    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+    h.asks[0]!.answer(answered(['1'], { notes: ['only cache'] }));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(h.tui.submitted).toEqual([]);
+    // Zero writes: no paste/Enter, and no ownership-based cleanup Tab.
+    expect(h.tui.inputs).toEqual([]);
+    expect(tui.inlineText).toBe('only cache');
+    expect(tui.mode).toBe('inline');
+    expect(h.notices).toContain('worker.traex_question.not_written');
+    h.bridge.dispose();
+  });
+
+  it('still rolls back an inline editor this answer navigated into when paste is refused', async () => {
+    const tui = new FakeTraex219Multi(); // closed, pointer 1
+    tui.refusePaste = true;
+    const h = harness219(tui);
+    h.bridge.kick();
+    await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+    h.asks[0]!.answer(answered([], { customAnswers: ['7 days'] }));
+    await vi.advanceTimersByTimeAsync(4_000);
+    // Digit 4 opens the inline editor; paste is refused; cleanup Tab exits it.
+    expect(h.tui.inputs).toEqual(['4', 'Tab']);
+    expect(h.tui.mode).toBe('closed');
+    expect(h.notices).toContain('worker.traex_question.write_failed');
+    h.bridge.dispose();
+  });
+
+  it('never auto-Tabs a pre-existing inline that renders like the placeholder', async () => {
+    // Plain captures cannot tell the dim native placeholder from a human who
+    // typed the same words; the parser normalises both to notesText ''. Such an
+    // editor is human-owned (already open at answer start, zero bridge writes),
+    // so a fail-closed option+note must not Tab-clear it. The bridge-owned
+    // navigation case is covered separately and still rolls back.
+    for (const humanText of ['', 'Type your answer', 'Type your answer (optional)']) {
+      const tui = new FakeTraex219Multi();
+      tui.pointer = 4;
+      tui.mode = 'inline';
+      tui.inlineText = humanText;
+      const h = harness219(tui);
+      h.bridge.kick();
+      await vi.advanceTimersByTimeAsync(TRAEX_QUESTION_STABLE_MS * 2 + 400);
+      h.asks[0]!.answer(answered(['1'], { notes: ['only cache'] }));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.tui.submitted).toEqual([]);
+      expect(h.tui.inputs, `humanText=${JSON.stringify(humanText)}`).toEqual([]);
+      expect(tui.mode, `humanText=${JSON.stringify(humanText)}`).toBe('inline');
+      expect(tui.inlineText, `humanText=${JSON.stringify(humanText)}`).toBe(humanText);
+      h.bridge.dispose();
+    }
+  });
+});

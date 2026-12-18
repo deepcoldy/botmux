@@ -5,7 +5,9 @@ import {
   createVcMeetingSessionState,
   ingestNormalizedVcMeetingItems,
 } from '../vc-agent/meeting-state.js';
-import { fetchMeetingEventsAsBot, joinMeetingAsBot } from '../vc-agent/polling-source.js';
+import {
+  fetchMeetingEventsAsBot, fetchMeetingEventsAsBotHosted, joinMeetingAsBot, joinMeetingAsBotHosted,
+} from '../vc-agent/polling-source.js';
 import {
   DEFAULT_REALTIME_VOICE_CHANNELS,
   DEFAULT_REALTIME_VOICE_FRAME_MS,
@@ -15,7 +17,7 @@ import {
   fetchRealtimeVoiceEndpoint,
   RealtimeVoiceSession,
 } from '../vc-agent/realtime/index.js';
-import { loadBotConfigs, registerBot } from '../bot-registry.js';
+import { loadBotConfigs, registerBotConfigs } from '../bot-registry.js';
 import { config } from '../config.js';
 import { listVcMeetingRuntimeSessions } from '../services/vc-meeting-runtime-store.js';
 import { latestVcMeetingDeliveryForSession } from '../services/vc-meeting-delivery-store.js';
@@ -25,6 +27,7 @@ import { fetchDaemonIpc } from '../core/daemon-ipc-auth.js';
 import { readManagedOriginCapability } from '../core/managed-origin-capability.js';
 import type { NormalizedVcMeetingItem } from '../vc-agent/types.js';
 import { loopbackFetch } from '../core/loopback-fetch.js';
+import { isLocalHostedHostTools } from './riff-host-tools.js';
 
 const VC_AGENT_SPEAK_MAX_TEXT_LENGTH = 200;
 
@@ -73,11 +76,26 @@ let botRegistryLoaded = false;
 
 function ensureBotRegistryLoaded(): void {
   if (botRegistryLoaded) return;
-  for (const cfg of loadBotConfigs()) registerBot(cfg);
+  registerBotConfigs(loadBotConfigs());
   botRegistryLoaded = true;
 }
 
-function resolveMeetingId(args: string[], opts: { allowJoin?: boolean } = {}): { meetingId: string; joined: boolean } {
+function hostedBotForArgs(args: string[]) {
+  const appId = argValue(args, '--lark-app-id') ?? argValue(args, '--app-id')
+    ?? process.env.BOTMUX_LARK_APP_ID ?? argValue(args, '--profile');
+  let hosted = false;
+  try {
+    const bot = loadBotConfigs().find(cfg => cfg.larkAppId === appId);
+    if (bot?.larkTransport?.mode === 'hosted') return bot;
+    hosted = process.env.BOTMUX_LARK_HOSTED === '1';
+  } catch {
+    hosted = process.env.BOTMUX_LARK_HOSTED === '1';
+  }
+  if (hosted) throw new Error('hosted_vc_identity_unavailable: refusing to fall back to a native AppSecret profile');
+  return undefined;
+}
+
+async function resolveMeetingId(args: string[], opts: { allowJoin?: boolean } = {}): Promise<{ meetingId: string; joined: boolean }> {
   const meetingId = argValue(args, '--meeting-id');
   if (meetingId) return { meetingId, joined: false };
   const meetingNumber = argValue(args, '--meeting-number');
@@ -85,11 +103,13 @@ function resolveMeetingId(args: string[], opts: { allowJoin?: boolean } = {}): {
   if (opts.allowJoin === false) {
     throw new Error('--meeting-number would make the bot join the meeting; use --meeting-id for dry-run');
   }
-  const joined = joinMeetingAsBot({
+  const joinOptions = {
     meetingNumber,
     password: argValue(args, '--password'),
     profile: argValue(args, '--profile'),
-  });
+  };
+  const hosted = hostedBotForArgs(args);
+  const joined = hosted ? await joinMeetingAsBotHosted(hosted, joinOptions) : joinMeetingAsBot(joinOptions);
   return { meetingId: joined.meetingId, joined: true };
 }
 
@@ -114,13 +134,16 @@ async function cmdShareSummary(args: string[]): Promise<void> {
 }
 
 async function cmdTatGate(args: string[]): Promise<void> {
-  const { meetingId, joined } = resolveMeetingId(args);
-  const { raw, batch } = fetchMeetingEventsAsBot({
+  const { meetingId, joined } = await resolveMeetingId(args);
+  const fetchOptions = {
     meetingId,
     pageSize: intArg(args, '--page-size', 100, 20, 100),
     pageAll: true,
     profile: argValue(args, '--profile'),
-  });
+  };
+  const hosted = hostedBotForArgs(args);
+  const { raw, batch } = hosted
+    ? await fetchMeetingEventsAsBotHosted(hosted, fetchOptions) : fetchMeetingEventsAsBot(fetchOptions);
   const rawProblem = larkCliErrorSummary(raw);
   const contentItems = batch.items.filter((item) =>
     item.type === 'chat_received' || item.type === 'transcript_received',
@@ -177,7 +200,7 @@ function sleep(ms: number): Promise<void> {
 async function cmdPoll(args: string[]): Promise<void> {
   const dryRun = hasFlag(args, '--dry-run');
 
-  const { meetingId, joined } = resolveMeetingId(args, { allowJoin: !dryRun });
+  const { meetingId, joined } = await resolveMeetingId(args, { allowJoin: !dryRun });
   const state = createVcMeetingSessionState({
     meeting: { id: meetingId },
     attentionTargetOpenId: argValue(args, '--attention-target'),
@@ -201,14 +224,17 @@ async function cmdPoll(args: string[]): Promise<void> {
       : new Date(Math.max(0, state.ingestion.lastSeenEventTime - lookbackMs)).toISOString();
     let batch: ReturnType<typeof fetchMeetingEventsAsBot>['batch'];
     try {
-      ({ batch } = fetchMeetingEventsAsBot({
+      const fetchOptions = {
         meetingId,
         pageToken: pageTokenMode === 'incremental' ? state.ingestion.pageToken : undefined,
         start: fallbackStart,
         pageSize,
         pageAll: true,
         profile: argValue(args, '--profile'),
-      }));
+      };
+      const hosted = hostedBotForArgs(args);
+      ({ batch } = hosted
+        ? await fetchMeetingEventsAsBotHosted(hosted, fetchOptions) : fetchMeetingEventsAsBot(fetchOptions));
       consecutiveFailures = 0;
     } catch (err) {
       if (maxPolls === 1) throw err;
@@ -377,6 +403,9 @@ async function cmdRequestOutput(args: string[]): Promise<void> {
     }
   }
 
+  if (isLocalHostedHostTools(process.env)) {
+    throw new Error('hosted_sandbox_command_unsupported:vc-agent request-output legacy；dedicated receiver 路由不可用，请从宿主会话重试');
+  }
   ensureBotRegistryLoaded();
   const daemon = findOnlineDaemon(larkAppId);
   if (!daemon) throw new Error(`daemon offline for ${larkAppId}`);

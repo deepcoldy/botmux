@@ -18,7 +18,7 @@ export function BytedcliCommandDeclarationEditor(props:{path?:readonly string[];
   const [enabled,setEnabled]=useState(!!props.initial?.parameters);
   const [flags,setFlags]=useState(()=>props.initial?.parameters?.flags.map(parameterDraft)??[]);
   const [positionals,setPositionals]=useState(()=>props.initial?.parameters?.positionals.map(parameterDraft)??[]);
-  const [mode,setMode]=useState<'unknown'|'read'|'write'|'conditional'>(typeof initialEffect==='object'?'conditional':initialEffect??'unknown');
+  const [mode,setMode]=useState<'undeclared'|'unknown'|'read'|'write'|'conditional'>(typeof initialEffect==='object'?'conditional':initialEffect??(props.initial?'undeclared':'unknown'));
   const [defaultEffect,setDefaultEffect]=useState<'read'|'write'>(typeof initialEffect==='object'?initialEffect.default:'write');
   const [conditions,setConditions]=useState(()=>typeof initialEffect==='object'?initialEffect.rules.map(r=>({...r})):[{flag:'',equals:'true',effect:'read' as 'read'|'write'}]);
   const locked=props.disabled||!props.supported;
@@ -26,10 +26,10 @@ export function BytedcliCommandDeclarationEditor(props:{path?:readonly string[];
   try {
     const parsed=parseBytedcliCommandDeclaration({path:props.path??['manual-command'],rule:'actor',
       ...(enabled?{parameters:{flags:flags.map(parameterValue),positionals:positionals.map(parameterValue)}}:{}),
-      // Selecting "unknown" must always persist an explicit unknown floor, even
-      // when editing a row that previously carried read/write: an omitted effect
-      // is identity-only and would silently inherit a global read layer.
-      ...(mode==='unknown'?{effect:'unknown' as const}:{effect:mode==='conditional'?{default:defaultEffect,rules:conditions}:mode})});
+      // Preserve an existing identity-only declaration unless the administrator
+      // explicitly selects a classification. Parameterized undeclared effects
+      // remain unknown during execution; explicit unknown always sets the floor.
+      ...(mode==='undeclared'?{}:mode==='unknown'?{effect:'unknown' as const}:{effect:mode==='conditional'?{default:defaultEffect,rules:conditions}:mode})});
     fields={...(parsed.parameters?{parameters:parsed.parameters}:{}),...(parsed.effect!==undefined?{effect:parsed.effect}:{})};
   } catch {valid=false;}
   const signature=JSON.stringify(fields??null);
@@ -70,11 +70,11 @@ export function BytedcliCommandDeclarationEditor(props:{path?:readonly string[];
   }
   return <div className="bd-command-declaration-editor">
     <label>{tr('botDefaults.bytedcliParameters.effect')}<select data-action="bytedcli-rule-effect" value={mode} disabled={locked}
-      onChange={e=>{const value=e.currentTarget.value as 'unknown'|'read'|'write'|'conditional';setMode(value);if(value!=='unknown')setEnabled(true);}}>
-      {(['unknown','read','write','conditional'] as const).map(effect=><option key={effect} value={effect}>{tr(`botDefaults.bytedcliPolicyEffect.${effect}`)}</option>)}
+      onChange={e=>{const value=e.currentTarget.value as typeof mode;setMode(value);if(value!=='unknown'&&value!=='undeclared')setEnabled(true);}}>
+      {(['undeclared','unknown','read','write','conditional'] as const).map(effect=><option key={effect} value={effect}>{tr(`botDefaults.bytedcliPolicyEffect.${effect}`)}</option>)}
     </select></label>
     <label className="bd-command-checkbox"><input type="checkbox" data-action="bytedcli-rule-parameters" checked={enabled}
-      disabled={locked||mode!=='unknown'} onChange={e=>setEnabled(e.currentTarget.checked)}/>{tr('botDefaults.bytedcliParameters.enabled')}</label>
+      disabled={locked||mode!=='unknown'&&mode!=='undeclared'} onChange={e=>setEnabled(e.currentTarget.checked)}/>{tr('botDefaults.bytedcliParameters.enabled')}</label>
     {!props.supported?<p className="bd-section-note">{tr('botDefaults.bytedcliParameters.unsupported')}</p>:null}
     {enabled?<>
       <p className="bd-section-note">{tr('botDefaults.bytedcliParameters.help')}</p>

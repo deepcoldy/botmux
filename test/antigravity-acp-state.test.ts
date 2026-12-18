@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
+import { resolveAntigravityCredentialLayoutFromCliDir, selectAntigravityTokenPath } from '../src/services/antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
 const roots: string[] = [];
@@ -38,6 +39,98 @@ describe('Antigravity topic state', () => {
     writeFileSync(join(shared, 'mcp_oauth_tokens.json'), '{"https://mcp.figma.com/mcp":{"token":"v2"}}');
     expect(readFileSync(join(b, 'mcp_oauth_tokens.json'), 'utf8')).toContain('"token":"v2"');
     expect(readFileSync(join(shared, 'conversation_summaries.db'), 'utf8')).toBe('foreign active tasks');
+  });
+
+  it.each([
+    ['legacy', ['antigravity-oauth-token']],
+    ['unified', ['antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session']],
+    ['coexistence', [
+      'antigravity-oauth-token',
+      'antigravity-oauth-token-unified',
+      'antigravity-oauth-token-unified-session',
+    ]],
+  ])('ACP store links %s credential layout', (_label, files) => {
+    const { home, shared } = fixture();
+    for (const name of files) writeFileSync(join(shared, name), `secret-${name}`);
+    const root = prepareAntigravityAcpState({ home, sessionId: `acp-matrix-${files.length}` });
+    for (const name of files) {
+      const target = join(root, name);
+      expect(lstatSync(target).isSymbolicLink()).toBe(true);
+      expect(readFileSync(target, 'utf8')).toBe(`secret-${name}`);
+    }
+  });
+
+  it('ACP store links no credential file when not signed in', () => {
+    const { home } = fixture();
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-signed-out' });
+    for (const name of ['antigravity-oauth-token', 'antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session']) {
+      expect(existsSync(join(root, name))).toBe(false);
+    }
+  });
+
+  it('does not synthesize a unified flag when both tokens are non-empty without a host flag', () => {
+    // Regression for the slot mismatch: the host/account policy selects legacy,
+    // so the ACP isolated store must not gain a selector that picks unified.
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'legacy@example.test' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'unified@example.test' }));
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-dual-no-flag' });
+    expect(existsSync(join(root, 'antigravity-oauth-token-unified-session'))).toBe(false);
+    const isolatedLayout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    expect(selectAntigravityTokenPath(isolatedLayout)).toBe(isolatedLayout.legacyTokenPath);
+  });
+
+  it('migrates a stale synthesized unified flag away after the host flips to legacy', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-migrate' });
+    const flag = join(root, 'antigravity-oauth-token-unified-session');
+    expect(existsSync(flag)).toBe(true);
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'l@example.test' }));
+    prepareAntigravityAcpState({ home, sessionId: 'acp-migrate' });
+    expect(existsSync(flag)).toBe(false);
+    const layout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    expect(selectAntigravityTokenPath(layout)).toBe(layout.legacyTokenPath);
+  });
+
+  it('preserves a non-empty regular unified marker it did not create during migration', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'l@example.test' }));
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-foreign-flag' });
+    const flag = join(root, 'antigravity-oauth-token-unified-session');
+    writeFileSync(flag, 'real-session-marker');
+    prepareAntigravityAcpState({ home, sessionId: 'acp-foreign-flag' });
+    expect(readFileSync(flag, 'utf8')).toBe('real-session-marker');
+  });
+
+  it('preserves a foreign absolute symlink during legacy migration', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'l@e' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-foreign-link' });
+    const flag = join(root, 'antigravity-oauth-token-unified-session');
+    const native = join(home, 'native-state');
+    writeFileSync(native, 'native-state');
+    rmSync(flag, { force: true });
+    symlinkSync(native, flag);
+    prepareAntigravityAcpState({ home, sessionId: 'acp-foreign-link' });
+    expect(lstatSync(flag).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(flag)).toBe(native);
+  });
+
+  it('repairs a dangling Botmux mirror into a concrete marker while host stays unified', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityAcpState({ home, sessionId: 'acp-repair' });
+    const flag = join(root, 'antigravity-oauth-token-unified-session');
+    expect(lstatSync(flag).isSymbolicLink()).toBe(true);
+    rmSync(join(shared, 'antigravity-oauth-token-unified-session'));
+    prepareAntigravityAcpState({ home, sessionId: 'acp-repair' });
+    expect(existsSync(flag)).toBe(true);
+    expect(lstatSync(flag).isSymbolicLink()).toBe(false);
+    expect(readFileSync(flag, 'utf8')).toBe('');
   });
 
   it('imports only the exact conversation, including committed WAL data, and preserves subsequent isolated progress', () => {
