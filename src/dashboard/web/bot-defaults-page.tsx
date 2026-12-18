@@ -22,7 +22,7 @@ import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-deliver
 import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 import { WecomBotDefaultsCard } from './wecom-bot-defaults-card.js';
-import { botCliDisplayOptions, BotProfileLayout, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
+import { botCliDisplayOptions, BotProfileLayout, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection, StartupBlockedNotice } from './bot-profile-ui.js';
 import {
   botProfileCapabilities,
   botProfileSectionProps,
@@ -2270,6 +2270,9 @@ export function BotDefaultsCard(props: {
     reviewerWarnings: feedbackReviewerWarnings, onReviewerWarnings: setFeedbackReviewerWarnings,
   };
   const activeTab = tabs.includes(props.activeTab) ? props.activeTab : tabs[0];
+  // Oncall 工作台是整幅工作台视图（自带面包屑/吸顶栏与 Agent 锁定提示），
+  // Bot 档案级横幅不能露在它顶栏上方；切回配置页签时照常渲染。
+  const showProfileBanners = activeTab !== 'oncall';
   const oncallPanel = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (activeTab !== 'oncall') return;
@@ -2349,18 +2352,8 @@ export function BotDefaultsCard(props: {
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
               {activeTab !== 'oncall' && filterBar}
             </>}>
-      {bot.startupBlocked?.reason === 'quota_fallback_cycle' ? (
-        <div className="bd-startup-blocked" role="alert" data-startup-blocked>
-          <strong>{tr('botDefaults.startupBlockedTitle')}</strong>
-          <span>{tr('botDefaults.startupBlockedHelp', { cycle: bot.startupBlocked.cycle.join(' → ') })}</span>
-        </div>
-      ) : bot.startupBlocked?.reason === 'retired_cli' ? (
-        <div className="bd-startup-blocked" role="alert" data-startup-blocked>
-          <strong>{tr('botDefaults.retiredCliTitle', { cliId: bot.startupBlocked.cliId })}</strong>
-          <span>{tr('botDefaults.retiredCliHelp', { cliId: bot.startupBlocked.cliId, replacement: bot.startupBlocked.replacement })}</span>
-        </div>
-      ) : null}
-      {props.linkedAgent ? (
+      {showProfileBanners && bot.startupBlocked ? <StartupBlockedNotice block={bot.startupBlocked} /> : null}
+      {showProfileBanners && props.linkedAgent ? (
         <div className="bd-agent-linked" data-agent-linked={props.linkedAgent.id}>
           <span>{tr('botDefaults.agentLinkedBanner', { name: props.linkedAgent.name })}</span>
           <a href="#/agents">{tr('botDefaults.agentLinkedOpen')}</a>

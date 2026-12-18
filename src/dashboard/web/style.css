@@ -39506,13 +39506,14 @@ dialog.workspace-agents-dialog.is-fullscreen {
 /* Only expand a mounted, active Feishu Oncall workspace. */
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) > :is(.page-heading,.bd-page-utilities),
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) .bd-layout > .bd-roster,
-.bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome) { display: none; }
+/* 档案级横幅（Agent 关联 / 启动阻断）同样收进配置页，不能露在工作台顶栏上方：
+   JSX 在 oncall 页签不渲染它们，这里再兜底任何仍挂载的入口。 */
+.bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome, .bd-agent-linked, .bd-startup-blocked) { display: none; }
 main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) {
   grid-template-rows: minmax(0,1fr); gap: 0;
 }
-.page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) .bd-layout {
-  grid-template-columns: minmax(0,1fr); max-width: 1140px; width: 100%; margin-inline: auto;
-}
+/* 宽度与普通 Bot 配置完全一致：.bd-layout 沿用全站 max-width:1680px 与全宽网格，
+   不再单独收到 1140px 居中——否则从配置页切入 Oncall 时整块突然内缩、跳变突兀。 */
 .bd-profile:has(#bd-panel-oncall:not([hidden])) > .bd-tab-panels { margin: 0; }
 .oc-board { gap: 20px; padding-bottom: 8px; }
 .oc-board .oc-top { display: grid; gap: 19px; min-width: 0; }
@@ -39603,6 +39604,13 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .oc-board .oc-layout [data-oc-section="history"] { margin-bottom: 14px; }
 .oc-board .oc-layout [data-oc-section="history"] + .oncall-improve { margin-top: 0; }
 .oc-board .oc-layout .oc-content { min-width: 0; }
+/* 带左侧亚导航的表单页（自动化 / 自我改进）在超宽屏保持可读行长：去掉外层
+   1140 收缩后，单列表单会被拉到 1500px+。这里只收内容列（≤1080px，窄于该值
+   时不生效，1440 档与全宽一致）；轨迹、反馈等无亚导航、依赖全宽的数据页不受影响。 */
+.oc-board .oc-layout .oc-menu + .oc-content { max-width: 1080px; }
+/* 工作台内的启动阻断告警复用 .bd-startup-blocked 视觉，但去掉档案横幅的外边距，
+   改由 .oc-board 的 grid gap 控制间距。 */
+.oc-board > .bd-startup-blocked { margin: 0; }
 .oc-board .oc-layout .oncall-v2-automation .bd-section-title[data-oc-section] {
   color: var(--fg); font-size: 15px; line-height: 22px; margin: 0 0 14px;
 }
