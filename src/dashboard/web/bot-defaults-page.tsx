@@ -2383,7 +2383,8 @@ export function BotDefaultsCard(props: {
           </BdTabGrid>
         </LazyTabPanel>
         </>:null}
-        {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}>
+        {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}
+          role="region" ariaLabel={tr('oncallBoard.title')}>
           <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
             onSummary={setOncallStatus} onEditAnalyzer={() => props.onLocate('oncall-self-improve', 'botDefaults.oncallImproveAnalyzer')}
             renderWorkspace={review => <OncallWorkbench bot={bot} review={review}

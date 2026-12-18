@@ -142,6 +142,26 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
     }
   });
 
+  it('gives the Oncall workbench region semantics instead of an orphaned tabpanel', async () => {
+    // Oncall 入口移出 tablist 后，面板不能再是关联不到任何 tab 的 tabpanel；
+    // 它是独立工作台，应为有名称的 region，五个配置面板仍保持 tabpanel。
+    const page = await openPage(1280, 900);
+    try {
+      await page.locator('#bd-tab-oncall').click();
+      const panel = page.locator('#bd-panel-oncall');
+      await panel.locator('.oc-board').waitFor({ state: 'visible' });
+      expect(await panel.getAttribute('role')).toBe('region');
+      expect(await panel.getAttribute('aria-label')).toContain('Oncall');
+      expect(await page.locator('[role="tabpanel"][aria-labelledby="bd-tab-oncall"]').count()).toBe(0);
+      for (const id of ['common', 'sessions', 'security', 'cards', 'advanced']) {
+        expect(await page.locator(`#bd-panel-${id}`).getAttribute('role')).toBe('tabpanel');
+        expect(await page.locator(`#bd-panel-${id}`).getAttribute('aria-labelledby')).toBe(`bd-tab-${id}`);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
   it('passes vertical wheel gestures through the tab bar to the page scroller', async () => {
     // .bd-detail 是 ≥981px 时的真实纵向滚动容器（窄窗由壳层滚动，夹具未复刻）；
     // 滚轮落在不能纵向滚动的 Tab 栏上时必须链接到它，而不是被栏吃掉。
