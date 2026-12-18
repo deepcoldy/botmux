@@ -167,3 +167,72 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
     }
   } finally { await browser.close(); }
 }, 60_000);
+
+// 非文本断言：将真实页面与 CSS 交给浏览器，验证长列表点击后的可见反馈与键盘焦点。
+it.each([1280, 390])('reveals and focuses command details from a long list at viewport width %s', async width => {
+  const bundle = await build({ stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
+    import { renderBytedcliConfigPage } from './src/dashboard/web/bytedcli-config-page.tsx';
+    renderBytedcliConfigPage(document.getElementById('root'));
+  ` }, bundle: true, write: false, platform: 'browser', format: 'esm', jsx: 'automatic', loader: { '.css': 'empty' } });
+  const css = readFileSync('src/dashboard/web/design-tokens.css', 'utf8') + readFileSync('src/dashboard/web/style.css', 'utf8')
+    + readFileSync('src/dashboard/web/bytedcli-config.css', 'utf8');
+  const registry: BytedcliCommandRegistry = { ...bytedcliConfigBrowserFixture(), business: Array.from({ length: 60 }, (_, index) => ({ id: `fixture.read.${index}`, path: ['fixture', 'read', String(index)],
+    aliases: [], effect: 'read', execution: 'isolated-native', flags: {}, required: [], positional: [], condition: 'Fixture command', inputFlags: [] })) };
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'],
+    ...(process.env.BOTMUX_TEST_BROWSER_EXECUTABLE ? { executablePath: process.env.BOTMUX_TEST_BROWSER_EXECUTABLE } : {}) });
+  try {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
+    await context.addInitScript(() => localStorage.setItem('botmux.dashboard.locale', 'zh'));
+    let writes = 0;
+    await context.route('http://bytedcli-config.test/**', async route => {
+      const request = route.request(), path = new URL(request.url()).pathname;
+      if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<html lang="zh"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head><body><main id="root" style="height:900px;overflow:auto"></main><script type="module" src="/entry.js"></script></body></html>' });
+      if (path === '/entry.js') return route.fulfill({ contentType: 'application/javascript', body: bundle.outputFiles[0].text });
+      if (path === '/style.css') return route.fulfill({ contentType: 'text/css', body: css });
+      if (path === '/api/bytedcli-config' && request.method() === 'GET') return route.fulfill({ json: {
+        registry, revision: 'long-list', migration: { state: 'configured' }, history: [] } });
+      writes++; return route.fulfill({ status: 405 });
+    });
+    const page = await context.newPage(), errors: string[] = [];
+    page.setDefaultTimeout(5_000);
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto('http://bytedcli-config.test/#/bytedcli-config');
+    await expect.poll(() => page.locator('tbody tr[data-command-id]').count()).toBe(50);
+    const first = page.getByRole('button', { name: '查看 / 编辑: fixture.read.0', exact: true });
+    const panel = page.locator('.bytedcli-config-details');
+    const assertEditorVisible = async () => {
+      await expect.poll(() => panel.evaluate(element => {
+        const heading = element.querySelector('h3')!.getBoundingClientRect();
+        return heading.top >= 0 && heading.bottom <= innerHeight && element.contains(document.activeElement);
+      })).toBe(true);
+    };
+    await first.click();
+    await assertEditorVisible();
+    expect(await panel.getByRole('heading').innerText()).toBe('fixture read 0');
+    if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) {
+      mkdirSync(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, { recursive: true });
+      await page.screenshot({ path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `command-details-open-${width}.png`) });
+    }
+
+    // Clicking the same command again after scrolling back to the list must
+    // produce visible feedback even while its editor is already selected.
+    await first.click();
+    await assertEditorVisible();
+    await panel.getByRole('button', { name: '关闭详情', exact: true }).click();
+    await expect.poll(() => panel.count()).toBe(0);
+    await expect.poll(() => first.evaluate(element => document.activeElement === element)).toBe(true);
+    await page.getByRole('button', { name: '查看 / 编辑: fixture.read.1', exact: true }).click();
+    await assertEditorVisible();
+    expect(await panel.getByRole('heading').innerText()).toBe('fixture read 1');
+    await panel.getByRole('button', { name: '关闭详情', exact: true }).click();
+    await page.getByRole('button', { name: '新增命令', exact: true }).click();
+    await assertEditorVisible();
+    expect(await panel.getByLabel('命令 ID', { exact: true }).inputValue()).toBe('new.command');
+    expect(writes).toBe(0); expect(errors).toEqual([]);
+    if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) {
+      mkdirSync(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, { recursive: true });
+      await page.screenshot({ path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `command-details-long-list-${width}.png`) });
+    }
+    await context.close();
+  } finally { await browser.close(); }
+}, 30_000);

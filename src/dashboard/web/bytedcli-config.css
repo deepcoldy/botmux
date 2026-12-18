@@ -24,6 +24,7 @@
 .bytedcli-config-table tbody tr:last-child td { border-bottom: 0; }
 .bytedcli-config-details, .bytedcli-config-diff, .bytedcli-config-history, .bytedcli-config-advanced { margin-top: 24px; padding: 20px; border: 1px solid var(--border); border-radius: 10px; }
 .bytedcli-config-details > * + * { margin-top: 16px; }
+.bytedcli-config-details:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
 .bytedcli-config-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .bytedcli-config-parameters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .bytedcli-config-parameters h4 { grid-column: 1 / -1; margin: 0; }

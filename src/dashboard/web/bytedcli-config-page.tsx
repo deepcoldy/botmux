@@ -12,21 +12,26 @@ import './bytedcli-config.css';
 const format = (value: unknown) => JSON.stringify(value, null, 2);
 type Validation = { draft: string; changes: Array<{ kind: string; id: string; detail: string }> };
 
-function CommandDetails({ command, disabled, onChange, onDelete, onClose }: {
-  command: BytedcliConfigCommand; disabled: boolean;
+function CommandDetails({ command, openVersion, disabled, onChange, onDelete, onClose }: {
+  command: BytedcliConfigCommand; openVersion: number; disabled: boolean;
   onChange(value: Record<string, unknown>): void; onDelete(): void; onClose(): void;
 }) {
   const tr = useT();
   const [json, setJson] = useState(() => format(command.value));
   const [flagDrafts, setFlagDrafts] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
+  const panel = useRef<HTMLElement>(null);
   useEffect(() => { setJson(format(command.value)); setError(''); }, [command.value]);
+  useEffect(() => {
+    panel.current?.scrollIntoView({ behavior: 'instant', block: 'start', inline: 'nearest' });
+    panel.current?.focus({ preventScroll: true });
+  }, [command.key, openVersion]);
   const flags = command.source === 'business' && command.value.flags && typeof command.value.flags === 'object'
     ? Object.entries(command.value.flags as Record<string, unknown>) : [];
   const change = (patch: Record<string, unknown>) => onChange(command.source === 'custom' && !Object.hasOwn(patch, 'id')
     ? { ...command.value, declaration: { ...(command.value.declaration as Record<string, unknown>), ...patch } }
     : { ...command.value, ...patch });
-  return <section className="bytedcli-config-details" aria-label={tr('bytedcliConfig.edit')}>
+  return <section ref={panel} tabIndex={-1} className="bytedcli-config-details" aria-label={tr('bytedcliConfig.edit')}>
     <div className="bytedcli-config-heading"><h3>{command.path.join(' ') || command.id}</h3>
       <button type="button" onClick={onClose} disabled={disabled}>{tr('bytedcliConfig.close')}</button></div>
     <div className="bytedcli-config-fields">
@@ -90,8 +95,11 @@ export function BytedcliConfigPage() {
   const [source, setSource] = useState<BytedcliConfigSource | ''>('');
   const [limit, setLimit] = useState(50);
   const [selected, setSelected] = useState<string>();
+  const [openVersion, setOpenVersion] = useState(0);
   const [rollback, setRollback] = useState<string>();
   const importInput = useRef<HTMLInputElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null), editTrigger = useRef<HTMLButtonElement | null>(null);
+  const restoreEditorFocus = useRef(false);
   const alive = useRef(true), submitting = useRef(false);
   const registry = useMemo(() => parseBytedcliConfigDraft(draft), [draft]);
   const dirty = !!snapshot && (registry ? JSON.stringify(registry) !== JSON.stringify(snapshot.registry) : draft !== format(snapshot.registry));
@@ -100,6 +108,19 @@ export function BytedcliConfigPage() {
   const filtered = rows.filter(row => (!source || row.source === source)
     && terms.every(term => `${row.id} ${row.path.join(' ')}`.toLowerCase().includes(term)));
   const command = rows.find(row => row.key === selected);
+  function openCommand(key: string, trigger: HTMLButtonElement | null): void {
+    editTrigger.current = trigger; restoreEditorFocus.current = false;
+    setSelected(key); setOpenVersion(value => value + 1);
+  }
+  function closeCommand(): void {
+    restoreEditorFocus.current = true; setSelected(undefined);
+  }
+  useEffect(() => {
+    if (selected !== undefined || !restoreEditorFocus.current) return;
+    restoreEditorFocus.current = false;
+    const target = editTrigger.current?.isConnected ? editTrigger.current : addButton.current;
+    target?.focus();
+  }, [selected]);
   const updateDraft = (value: string) => { setDraft(value); setValidation(undefined); setNotice(''); setError(''); setRollback(undefined); };
   const accept = (value: BytedcliConfigSnapshot) => {
     if (!value?.registry || typeof value.revision !== 'string' || !Array.isArray(value.history)) throw Error('invalid_response');
@@ -172,7 +193,7 @@ export function BytedcliConfigPage() {
       : target === 'grammar' ? { id: 'new.command', path: ['new-command'], aliases: [], effect: 'read', flags: [] }
         : { id: 'new.command', path: ['new-command'], aliases: [], effect: 'read', execution: 'isolated-native', flags: {}, required: [], positional: [], condition: 'Configured command', inputFlags: [] };
     const commands = target === 'grammar' ? next.grammar.entries : next[target] ?? (next[target] = []);
-    commands.push(value); setRegistry(next); setQuery(''); setSelected(`${target}:${commands.length - 1}`);
+    commands.push(value); setRegistry(next); setQuery(''); openCommand(`${target}:${commands.length - 1}`, addButton.current);
   }
   return <section className="bytedcli-config-page">
     <div className="bytedcli-config-heading"><div><h2>{tr('bytedcliConfig.title')}</h2><p className="muted">{tr('bytedcliConfig.subtitle')}</p></div>
@@ -211,21 +232,21 @@ export function BytedcliConfigPage() {
         <label>{tr('bytedcliConfig.source')}<select aria-label={tr('bytedcliConfig.source')} value={source} onChange={event => { setSource(event.currentTarget.value as BytedcliConfigSource | ''); setLimit(50); }}>
           <option value="">{tr('bytedcliConfig.source.all')}</option>
           {(['grammar', 'business', 'apis', 'custom'] as const).map(value => <option key={value} value={value}>{tr(`bytedcliConfig.source.${value}`)}</option>)}
-        </select></label><button type="button" disabled={busy || !registry} onClick={addCommand}>{tr('bytedcliConfig.add')}</button></div>
+        </select></label><button ref={addButton} type="button" disabled={busy || !registry} onClick={addCommand}>{tr('bytedcliConfig.add')}</button></div>
       <div className="bytedcli-config-table"><table><thead><tr>
         {['command', 'source', 'effect', 'execution', 'edit'].map(column => <th key={column}>{tr(`bytedcliConfig.${column}`)}</th>)}
       </tr></thead><tbody>{filtered.slice(0, limit).map(row => <tr key={row.key} data-source={row.source} data-command-id={row.id}>
         <td><code>{row.path.length ? `bytedcli ${row.path.join(' ')}` : row.id}</code></td>
         <td>{tr(`bytedcliConfig.source.${row.source}`)}{typeof row.value.botAppId === 'string' ? <small className="muted">{row.value.botAppId}</small> : null}</td><td>{tr(`bytedcliConfig.effect.${row.effect}`)}</td>
         <td>{tr(`bytedcliConfig.execution.${row.execution}`)}</td>
-        <td><button type="button" disabled={busy} aria-label={`${tr('bytedcliConfig.edit')}: ${row.id}`}
-          onClick={() => setSelected(row.key)}>{tr('bytedcliConfig.edit')}</button></td>
+        <td><button type="button" disabled={busy} aria-expanded={selected === row.key} aria-label={`${tr('bytedcliConfig.edit')}: ${row.id}`}
+          onClick={event => openCommand(row.key, event.currentTarget)}>{tr('bytedcliConfig.edit')}</button></td>
       </tr>)}{!filtered.length ? <tr><td colSpan={5}>{tr('bytedcliConfig.empty')}</td></tr> : null}</tbody></table></div>
       <div className="bytedcli-config-toolbar"><span>{tr('bytedcliConfig.count', { shown: Math.min(limit, filtered.length), total: filtered.length })}</span>
         {limit < filtered.length ? <button type="button" onClick={() => setLimit(value => value + 50)}>{tr('bytedcliConfig.more')}</button> : null}</div>
-      {command && registry ? <CommandDetails key={command.key} command={command} disabled={busy}
-        onClose={() => setSelected(undefined)} onChange={value => setRegistry(updateBytedcliConfigCommand(registry, command, value))}
-        onDelete={() => { setRegistry(updateBytedcliConfigCommand(registry, command, undefined)); setSelected(undefined); }} /> : null}
+      {command && registry ? <CommandDetails key={command.key} command={command} openVersion={openVersion} disabled={busy}
+        onClose={closeCommand} onChange={value => setRegistry(updateBytedcliConfigCommand(registry, command, value))}
+        onDelete={() => { setRegistry(updateBytedcliConfigCommand(registry, command, undefined)); closeCommand(); }} /> : null}
       <details className="bytedcli-config-advanced"><summary>{tr('bytedcliConfig.advanced')}</summary>
         <p className="muted">{tr('bytedcliConfig.advancedHelp')}</p>
         <label>{tr('bytedcliConfig.json')}<textarea className="bytedcli-config-json" value={draft} spellCheck={false} disabled={busy}
