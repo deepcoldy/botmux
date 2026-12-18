@@ -16,6 +16,7 @@ export function legacyProtectedResultPolicies(): GatewayResultEgressPolicyInput 
       tools: {
         validate_sql_for_user: {
           mode: 'projected-status',
+          projectCapability: 'validation_sql_identifiers_v1',
           project: (result, args) => projectLegacyDataMcpValidationStatus(
             result, typeof args?.sql === 'string' ? args.sql : undefined,
           ),

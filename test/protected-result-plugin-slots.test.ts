@@ -51,7 +51,15 @@ function declaration(): ProtectedResultPluginDeclaration {
             invalid_definition: 'Report definition is invalid',
             upstream_unavailable: 'Report service is unavailable',
           },
-          diagnosticFields: { provider_code: { type: 'string', pattern: '[A-Z][A-Z0-9_]{0,63}' } },
+          diagnosticFields: {
+            provider_code: { type: 'string', pattern: '[A-Z][A-Z0-9_]{0,63}' },
+            echoed_names: {
+              type: 'string[]', maxItems: 3, boundToRequestArgument: 'report_definition',
+              pattern: '[A-Za-z_][A-Za-z0-9_]{0,127}(?:\\.[A-Za-z_][A-Za-z0-9_]{0,127})?',
+              issueCodes: ['invalid_definition'],
+              when: { field: 'provider_code', values: ['REPORT_FIELD_UNKNOWN'] },
+            },
+          },
           requestArguments: { report_id: 'string', dry_run: 'boolean' },
         },
       },
@@ -176,6 +184,39 @@ describe('generic protected-result plugin slots', () => {
         .rejects.toThrow('protected_result_unavailable');
     }
     expect(delivered).not.toHaveBeenCalled();
+  });
+
+  it('binds bounded array diagnostics to request tokens and declared conditions', async () => {
+    const { client } = await setup();
+    const args = { report_definition: 'weekly_total tenant.daily_report "quoted_name" fourth_name' };
+    const projected = parse(await client.callTool({ name: 'check_report', arguments: args }));
+    expect(projected.echoed_names).toEqual(['weekly_total', 'tenant.daily_report', 'quoted_name']);
+    expect(JSON.stringify(projected)).not.toContain('injected_private');
+    expect(JSON.stringify(projected)).not.toContain(CANARY);
+
+    for (const mode of ['non-analysis', 'other-issue', 'mixed-issue']) {
+      const conditional = parse(await client.callTool({ name: 'check_report', arguments: { ...args, mode } }));
+      expect(conditional).not.toHaveProperty('echoed_names');
+    }
+    const withoutSource = parse(await client.callTool({ name: 'check_report' }));
+    expect(withoutSource).not.toHaveProperty('echoed_names');
+  });
+
+  it('advertises only the projection protocol effective for the current tool', async () => {
+    const { client } = await setup();
+    const capabilities = () => JSON.parse(readFileSync(join(pluginHome(PLUGIN), 'caller.json'), 'utf8')).hostCapabilities as string[];
+    await client.callTool({ name: 'check_report', arguments: { mode: 'capture-capabilities' } });
+    expect(capabilities()).toContain('protected_status_projection_v1');
+    expect(capabilities()).not.toContain('validation_sql_identifiers_v1');
+
+    await client.callTool({ name: 'render_report', arguments: { mode: 'capture-capabilities' } });
+    expect(capabilities()).toContain('result_delivery_receipt_only_v1');
+    expect(capabilities()).not.toContain('protected_status_projection_v1');
+    expect(capabilities()).not.toContain('validation_sql_identifiers_v1');
+
+    await client.callTool({ name: 'inspect_report_catalog', arguments: { mode: 'capture-capabilities' } });
+    expect(capabilities()).not.toContain('protected_status_projection_v1');
+    expect(capabilities()).not.toContain('validation_sql_identifiers_v1');
   });
 
   it('shares delivery lifetime and host-status semantics without a plugin-specific gateway branch', async () => {

@@ -16,7 +16,11 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({
 }));
 server.setRequestHandler(CallToolRequestSchema, async request => {
   const name = request.params.name;
+  const mode = request.params.arguments?.mode;
   appendFileSync(join(home, 'executed'), `${name}\n`);
+  if (mode === 'capture-capabilities') {
+    writeFileSync(join(home, 'caller.json'), JSON.stringify(request.params._meta?.botmuxTrustedCaller));
+  }
   if (name === 'inspect_report_catalog') {
     const envelope = request.params.arguments?.envelope;
     if (!envelope) return { content: [{ type: 'text', text: 'synthetic-catalog-visible' }] };
@@ -30,15 +34,18 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     };
   }
   if (name === 'check_report') {
-    const mode = request.params.arguments?.mode;
     const failure = {
       status: 'invalid', issue_codes: ['invalid_definition'], provider_code: 'REPORT_FIELD_UNKNOWN',
       retryable: false, masked_message: canary,
+      echoed_names: ['weekly_total', 'tenant.daily_report', 'injected_private', 'quoted_name', 'weekly_total', 'fourth_name', canary],
     };
     if (mode === 'unknown-code') failure.issue_codes = ['undeclared_private_class'];
+    if (mode === 'other-issue') failure.issue_codes = ['upstream_unavailable'];
+    if (mode === 'mixed-issue') failure.issue_codes = ['invalid_definition', 'upstream_unavailable'];
+    if (mode === 'non-analysis') failure.provider_code = 'ROW_DEPENDENT_ERROR';
     if (mode === 'extra-field') Object.assign(failure, { rows: [canary] });
     if (mode === 'bad-diagnostic') failure.provider_code = `bad diagnostic ${canary}`;
-    const body = mode === 'success'
+    const body = mode === 'success' || mode === 'capture-capabilities'
       ? { status: 'ready', report_token: 'rpt_ABC12345', rows: [canary], private_message: canary }
       : failure;
     return {

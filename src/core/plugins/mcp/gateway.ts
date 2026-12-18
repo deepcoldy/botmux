@@ -71,7 +71,7 @@ import {
   type GatewayResultEgressPolicy,
   type GatewayResultEgressPolicyInput,
 } from './result-egress-policy.js';
-import { projectProtectedStatus } from './protected-validation-format.js';
+import { PROTECTED_STATUS_PROJECTION_CAPABILITY, projectProtectedStatus } from './protected-validation-format.js';
 export type { GatewayResultEgressPolicy, GatewayResultEgressPolicyInput } from './result-egress-policy.js';
 import {
   MCP_GATEWAY_REQUIRED_ENV,
@@ -758,7 +758,7 @@ export class PluginMcpGateway {
     return principal;
   }
 
-  private trustedTurnMeta(identity: GatewayTrustedTurnIdentity | undefined): Record<string, unknown> | undefined {
+  private trustedTurnMeta(identity: GatewayTrustedTurnIdentity | undefined, projectionCapability?: string): Record<string, unknown> | undefined {
     const caller = identity?.caller;
     if (identity?.internalTask || identity?.internalAuthority || identity?.internalExecution) {
       const principal = this.internalPrincipal(identity);
@@ -775,11 +775,14 @@ export class PluginMcpGateway {
       };
     }
     if (!caller && !identity?.turnId) return undefined;
+    const protectedStatusAvailable = !!this.trustedResultStatus && this.protectedResultDeliveryAvailable?.() === true;
     const hostCapabilities = this.trustedResultDelivery
-      ? ['result_delivery_v1', ...(this.trustedResultStatus && this.protectedResultDeliveryAvailable?.()
-        // Plugins may send sql_identifiers only to hosts that project them;
-        // older hosts fail closed on unknown validation fields.
-        ? ['result_delivery_receipt_only_v1', 'validation_sql_identifiers_v1'] : [])] : [];
+      ? ['result_delivery_v1',
+        ...(protectedStatusAvailable ? ['result_delivery_receipt_only_v1'] : []),
+        // Projection capabilities are tool-specific so legacy and generic
+        // sessions can coexist behind one plugin version.
+        ...(protectedStatusAvailable && projectionCapability ? [projectionCapability] : [])]
+      : [];
     return {
       ...(caller?.requestUserOpenId ? { requestUserOpenId: caller.requestUserOpenId } : {}),
       ...(caller?.requestUserUnionId ? { requestUserUnionId: caller.requestUserUnionId } : {}),
@@ -870,6 +873,7 @@ export class PluginMcpGateway {
     params: T,
     identity: GatewayTrustedTurnIdentity | undefined,
     connection: GatewayConnection,
+    projectionCapability?: string,
   ): T {
     // Invalid internal work is denied even for ordinary/unprotected tools; never
     // fall back to the immediate bot's owner, session owner or last human.
@@ -879,7 +883,7 @@ export class PluginMcpGateway {
     // it in a streamable-http JSON-RPC _meta would disclose that authority to an
     // unrelated remote server even though the trusted HTTP headers are clean.
     const trusted = connection.server.transport === 'stdio'
-      ? this.trustedTurnMeta(identity)
+      ? this.trustedTurnMeta(identity, projectionCapability)
       : undefined;
     const grant = this.protectedTurnGrant(connection, identity);
     const cleanedMeta = Object.fromEntries(
@@ -1251,6 +1255,9 @@ export class PluginMcpGateway {
               name: route.originalName },
             identity,
             route.connection,
+            projectedStatusOnly
+              ? toolPolicy!.projection ? PROTECTED_STATUS_PROJECTION_CAPABILITY : toolPolicy!.projectCapability
+              : undefined,
           ),
           undefined,
           this.requestOptions(request, extra, downstreamTimeoutMs, isolatedConnection),

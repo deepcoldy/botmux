@@ -67,7 +67,15 @@
             },
             "multipleIssuesSummary": "Report validation failed with multiple issue classes",
             "diagnosticFields": {
-              "provider_code": { "type": "string", "pattern": "[A-Z][A-Z0-9_]{0,63}" }
+              "provider_code": { "type": "string", "pattern": "[A-Z][A-Z0-9_]{0,63}" },
+              "echoed_names": {
+                "type": "string[]",
+                "maxItems": 3,
+                "pattern": "[A-Za-z_][A-Za-z0-9_]{0,127}(\\.[A-Za-z_][A-Za-z0-9_]{0,127})?",
+                "boundToRequestArgument": "report_definition",
+                "issueCodes": ["invalid_definition"],
+                "when": { "field": "provider_code", "values": ["REPORT_FIELD_UNKNOWN"] }
+              }
             },
             "requestArguments": { "report_id": "string", "dry_run": "boolean" }
           }
@@ -95,7 +103,7 @@
 
 ### 锁定与显式迁移
 
-- 缺省合并是单调的：同名工具默认保留宿主兼容声明，状态/回读策略位只能保持或增强，普通对象追加声明不能降级或改类默认模式。唯一例外是旧数组形式：每个名字是显式投递授权，当兼容默认只把该工具分类为 `metadata` 时，数组成员把它升级为 `delivery`（复刻数组时代「列入即强制隔离，即使硬编码模式是 metadata」的语义，原始明文结果会被拒并走失败卡）；数组列出 `projected-status`/`host-status` 工具时仍保留其专用路径，不被 `delivery` 覆盖。需要完全重分类时只能用 `replaceHostDefaults: true`。
+- 缺省合并是单调的：兼容默认的同名工具优先，状态/回读策略位只能保持或增强，普通追加声明不能降级。
 - `replaceHostDefaults: true` 是唯一的兼容默认退出机制。它只存在于 `bots.json` → 冻结 Session → worker init 的宿主配置链，不存在于插件 manifest 或 MCP 协议。使用它时必须给出完整替代 `tools`；未列工具仍然 deny。
 - `project` 函数是仅供宿主兼容代码使用的内部投影器。JSON 配置校验拒绝函数和内部归一化字段；通用插件只能声明 `projection` 数据。
 - 修改 live bots 配置不改写已创建会话；fork/recovery 继续复制同一份声明。策略归一化还会深冻结嵌套工具与投影字段，防止后续对象 mutation 改变已接纳行为。
@@ -107,11 +115,22 @@
 - `successStatus` / `failureStatus` 缺省分别为 `success` / `validation_error`，可声明为插件协议使用的其它受限 snake_case 常量；
 - 成功时必须包含全部 `successFields`，额外上游字段（例如 rows）被整体忽略；字符串按完整正则匹配，整数必须是 safe integer，布尔值必须严格为 boolean；
 - 失败时 `issue_codes` 必须非空、最多 32 个且全部在 `issueSummaries` 中，去重并排序；单码使用对应宿主文案，多码使用 `multipleIssuesSummary` 或通用固定文案；
-- 失败输入拒绝未声明字段。`masked_message` 即使存在也只用于兼容性校验，绝不会复制其内容；`diagnosticFields` 是唯一可透传的下游诊断标量集合；
+- 失败输入拒绝未声明字段。`masked_message` 即使存在也只用于兼容性校验，绝不会复制其内容；`diagnosticFields` 是唯一可透传的下游诊断标量或有界字符串数组集合；
+- `string[]` 诊断必须声明 `maxItems`（1–32）、单项全匹配 `pattern` 和 `boundToRequestArgument`。宿主从本次实际转发的该字符串参数提取通用字母/数字/下划线词元（参数最多 64K，不解释查询语言的注释、字符串或标识符规则），数组项按 `.` 分段逐一核对，单项最长 128；不匹配项直接丢弃，去重后最多保留 `maxItems`，空数组不输出。`issueCodes` 可限制全部错误码必须落入指定集合，`when` 可要求另一个已声明标量诊断精确等于给定值之一，两个条件都满足才可输出；
 - `requestArguments` 是可选的模型请求参数白名单，输出位于 `request_arguments`。宿主从本次实际转发参数取值，而不是相信下游回显；未声明参数不会输出。字符串有长度上限，整数和布尔值严格校验；
 - 任一结构、枚举、字段或请求白名单校验失败都 fail closed，由 Gateway 返回既有 `protected_result_unavailable`，不会退回原始下游结果。
 
-该协议刻意不包含 SQL 词法器、引擎错误名列表或表/列标识符推断。需要暴露领域标识符时，插件应先归约为宿主声明的诊断码；确实需要回显模型自己已经提交的参数时，使用最小化的 `requestArguments`，不要把整段查询文本作为默认诊断出口。
+该协议刻意不包含 SQL 词法器、引擎错误名列表或表/列标识符推断。需要暴露领域标识符时，插件应先归约为宿主声明的诊断码；确实需要回显模型自己已经提交的参数时，使用最小化的 `requestArguments`，不要把整段查询文本作为默认诊断出口。`boundToRequestArgument` 只证明下游数组项中的词元来自模型本次请求，不证明它们是某种查询语言的合法标识符，也不会把绑定参数全文额外返回。
+
+### 调用级协议能力标记
+
+Gateway 在每次本地 stdio 工具调用的 `_meta.botmuxTrustedCaller.hostCapabilities` 中按**当前工具实际生效的投影器**注入协议标记：
+
+- 对象式 `projection` 调用注入 `protected_status_projection_v1`；
+- 宿主兼容 `project` 投影器只能由其 host-only `projectCapability` 声明标记，现有 data-mcp 的 `validation_sql_identifiers_v1` 因而保留在兼容层；
+- 两类投影标记互斥，delivery、metadata 和其它非投影工具不携带任何投影标记；既有 `result_delivery_v1` / `result_delivery_receipt_only_v1` 能力保持不变。
+
+插件只读取宿主注入的可信标记来选择本次响应字段集，不能从模型参数或下游 `_meta` 推断协议。由此旧话题的冻结兼容配置与新话题的通用声明可以在同一插件版本下并存，不需要停机或按机器整批切换。
 
 ## 5. data-mcp 平滑迁移与兼容层移除
 
@@ -125,8 +144,8 @@ Gateway、通用策略归一化、通用投影和 Store 主判断不包含这些
 
 迁移步骤：
 
-1. **插件仓先行**：在独立 data-mcp 插件仓把 SQL/ClickHouse/DLC 错误归约为通用 issue codes 与有界诊断字段，完成插件侧兼容性测试。不要在宿主新增领域错误码。
-2. **灰度配置**：在目标 bot 的 `protectedResultTools["data-mcp"]` 写完整的对象式通用声明，并显式设置 `replaceHostDefaults: true`。先在新会话验证 delivery、状态、失败投影和未声明工具拒绝；旧会话继续使用其冻结策略。**前置限制：在迁移协议缺口（有界数组诊断、按工具协议注入能力标记，跟踪 #5569）落地前，受管 data-mcp 不得启用 `replaceHostDefaults: true`**；在此之前只使用默认兼容声明或旧数组形式（旧数组对 metadata 工具的投递升级由合并强度规则保留）。
+1. **插件仓先行**：在独立 data-mcp 插件仓把 SQL/ClickHouse/DLC 错误归约为通用 issue codes、有界诊断字段和请求绑定的字符串数组，按本次调用的能力标记选择旧/新响应字段，完成插件侧兼容性测试。不要在宿主新增领域错误码。
+2. **灰度配置**：在目标 bot 的 `protectedResultTools["data-mcp"]` 写完整的对象式通用声明，并显式设置 `replaceHostDefaults: true`。先在新会话验证 delivery、状态、失败投影和未声明工具拒绝；旧会话继续使用其冻结策略。
 3. **保留旧索引保护**：迁移不会重写既有 protected-results-v1。缺少 `context.readProtection` 的旧 data-mcp 记录继续由兼容 fallback 保持 resourceOpaque/cardTitleOnly，不能因切换新协议而放开历史消息。
 4. **全量切流**：确认所有受管部署均已显式声明并切换到新会话后，移除 `legacyProtectedResultPolicies()` 的默认注入和旧 SQL 投影器。此步骤不再改变已显式迁移部署的行为。
 5. **最终清理**：只有当运维确认不再有需要读取的旧格式 data-mcp 索引后，才删除旧索引 read fallback。若仍需读取历史结果，可以长期保留这个无 SQL 语义的极小 fallback；不得为了删代码而降低历史记录保护。
@@ -135,7 +154,7 @@ Gateway、通用策略归一化、通用投影和 Store 主判断不包含这些
 
 ## 6. 回归与验收
 
-- 使用与 data-mcp 无关的 `custom-report-mcp` 合成插件，经真实 stdio MCP Gateway 覆盖五种模式、默认 deny、状态可见性、成功/失败投影、请求参数白名单和宿主配置防降级；
+- 使用与 data-mcp 无关的 `custom-report-mcp` 合成插件，经真实 stdio MCP Gateway 覆盖五种模式、默认 deny、状态可见性、成功/失败投影、请求参数白名单、请求绑定的有界数组诊断、调用级能力标记和宿主配置防降级；
 - 经真实 `deliverProtectedResult` 与 `ProtectedResultStore` 验证附件、标题遮蔽、授权后 resourceOpaque 以及新建 Store 后的持久策略；
 - 经 daemon worker-pool 投递路径验证通用 `readProtection` 确实由宿主写入，而不是测试自行按插件 ID 特判；
 - 既有 data-mcp 兼容测试继续覆盖 SQL 词法对抗样例、qplan 格式、工具分类、定时 turn、失败交付和旧索引标题/资源行为；

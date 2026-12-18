@@ -34,6 +34,8 @@ export type ProtectedResultToolsConfig = Record<string, string[] | ProtectedResu
 export interface GatewayProtectedResultToolPolicy extends ProtectedResultToolDeclaration {
   /** Trusted host code only; unavailable in bots.json and plugin manifests. */
   project?: ProtectedStatusProjector;
+  /** Capability advertised only while invoking this host-owned projector. */
+  projectCapability?: string;
 }
 
 export interface GatewayProtectedResultPluginPolicy {
@@ -54,6 +56,7 @@ export type GatewayResultEgressPolicyInput = Record<string,
 
 const PLUGIN_ID = /^[a-z0-9][a-z0-9-]{0,99}$/;
 const TOOL_NAME = /^[A-Za-z0-9_.-]{1,200}$/;
+const HOST_CAPABILITY = /^[a-z][a-z0-9_]{0,127}$/;
 const MODES: readonly ProtectedResultToolMode[] = ['metadata', 'delivery', 'host-status', 'projected-status', 'deny'];
 const DENY = Object.freeze({ mode: 'deny' as const });
 
@@ -81,14 +84,16 @@ function snapshotTool(value: unknown, allowHostExtensions: boolean): GatewayProt
   }
   if (!isRecord(value) || !MODES.includes(value.mode as ProtectedResultToolMode)
     || !exactKeys(value, allowHostExtensions
-      ? ['mode', 'hostStatusVisible', 'projection', 'project']
+      ? ['mode', 'hostStatusVisible', 'projection', 'project', 'projectCapability']
       : ['mode', 'hostStatusVisible', 'projection'])) invalid();
   const hostStatusVisible = boolean(value.hostStatusVisible);
   if (value.mode !== 'host-status' && value.hostStatusVisible !== undefined) invalid();
   if (value.project !== undefined && (!allowHostExtensions || typeof value.project !== 'function')) invalid();
+  if (value.projectCapability !== undefined && (!allowHostExtensions || value.project === undefined
+    || typeof value.projectCapability !== 'string' || !HOST_CAPABILITY.test(value.projectCapability))) invalid();
   if (value.mode === 'projected-status') {
     if ((value.projection === undefined) === (value.project === undefined)) invalid();
-  } else if (value.projection !== undefined || value.project !== undefined) invalid();
+  } else if (value.projection !== undefined || value.project !== undefined || value.projectCapability !== undefined) invalid();
   return Object.freeze({
     mode: value.mode as ProtectedResultToolMode,
     ...(value.mode === 'host-status' ? { hostStatusVisible } : {}),
@@ -96,6 +101,7 @@ function snapshotTool(value: unknown, allowHostExtensions: boolean): GatewayProt
       ? { projection: snapshotProtectedStatusProjection(value.projection) }
       : {}),
     ...(value.project !== undefined ? { project: value.project as ProtectedStatusProjector } : {}),
+    ...(value.projectCapability !== undefined ? { projectCapability: value.projectCapability as string } : {}),
   });
 }
 
@@ -134,12 +140,11 @@ function snapshotPlugin(value: unknown, allowHostExtensions: boolean): GatewayPr
 
 export function snapshotResultEgressPolicy(
   policy: GatewayResultEgressPolicyInput | undefined,
-  allowHostExtensions = true,
 ): GatewayResultEgressPolicy {
   if (policy !== undefined && (!isRecord(policy))) invalid();
   return Object.freeze(Object.fromEntries(Object.entries(policy ?? {}).map(([pluginId, declaration]) => {
     if (!PLUGIN_ID.test(pluginId)) invalid();
-    return [pluginId, snapshotPlugin(declaration, allowHostExtensions)];
+    return [pluginId, snapshotPlugin(declaration, true)];
   })));
 }
 
@@ -188,36 +193,9 @@ export function requiresResultIsolation(
   return mode === 'delivery' || mode === 'host-status' || mode === 'projected-status';
 }
 
-/** Merge host defaults with session additions. The locked host default wins
- * duplicate tool names so a session/object declaration can never reclassify or
- * weaken the boundary. The sole exception reproduces the pre-slots legacy-array
- * semantics: a legacy array entry is an explicit delivery grant, so when the host
- * default only classifies the tool as plain `metadata`, that `delivery` grant
- * upgrades it to protected delivery (otherwise the raw result would leak).
- * Special `projected-status`/`host-status` defaults are never overridden. */
-function mergeToolPolicy(
-  previous: GatewayProtectedResultToolPolicy,
-  extra: GatewayProtectedResultToolPolicy,
-): GatewayProtectedResultToolPolicy {
-  if (previous.mode === 'metadata' && extra.mode === 'delivery') return extra;
-  return previous;
-}
-
-function mergeToolMaps(
-  previous: Readonly<Record<string, GatewayProtectedResultToolPolicy>>,
-  extra: Readonly<Record<string, GatewayProtectedResultToolPolicy>>,
-): Record<string, GatewayProtectedResultToolPolicy> {
-  const merged: Record<string, GatewayProtectedResultToolPolicy> = { ...extra };
-  for (const [name, previousTool] of Object.entries(previous)) {
-    const extraTool = merged[name];
-    merged[name] = extraTool ? mergeToolPolicy(previousTool, extraTool) : previousTool;
-  }
-  return merged;
-}
-
-/** Merge host defaults with session additions. Tool modes stay locked except
- * the legacy-array metadata→delivery upgrade above; read/status flags are
- * monotonic, so a session or plugin update cannot downgrade the boundary. */
+/** Merge host defaults with session additions. Existing defaults win duplicate
+ * tool names and their read/status flags are monotonic, so a session or plugin
+ * update cannot downgrade the previously locked boundary. */
 export function mergeResultEgressPolicies(
   base: GatewayResultEgressPolicy,
   addition: GatewayResultEgressPolicy,
@@ -226,7 +204,7 @@ export function mergeResultEgressPolicies(
   for (const [pluginId, extra] of Object.entries(addition)) {
     const previous = combined[pluginId];
     combined[pluginId] = previous && !extra.replaceHostDefaults ? Object.freeze({
-      tools: Object.freeze(mergeToolMaps(previous.tools, extra.tools)),
+      tools: Object.freeze({ ...extra.tools, ...previous.tools }),
       hostStatusVisible: previous.hostStatusVisible || extra.hostStatusVisible,
       resourceOpaque: previous.resourceOpaque || extra.resourceOpaque,
       cardTitleOnly: previous.cardTitleOnly || extra.cardTitleOnly,
