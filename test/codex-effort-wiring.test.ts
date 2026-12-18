@@ -112,6 +112,54 @@ describe('codex-app adapter buildArgs — runner flags', () => {
     expect(i).toBeGreaterThan(0);
     expect(args[i + 1]).toBe('priority');
   });
+
+  it('emits --resume-pin model/effort only for a non-fork resume with an explicit pin and model', () => {
+    for (const pin of ['model', 'model-effort'] as const) {
+      const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+        ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
+        model: 'gpt-5.6-terra', codexAppResumePin: pin,
+      });
+      const i = args.indexOf('--resume-pin');
+      expect(i).toBeGreaterThan(0);
+      expect(args[i + 1]).toBe(pin);
+    }
+  });
+
+  it('forwards the structured gate verdict only alongside an emitted resume-pin', () => {
+    const gateDrop = { effort: 'ultra', model: 'gpt-5.5', supported: ['low', 'medium', 'high', 'xhigh'], catalog: false };
+    const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
+      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinGateDrop: gateDrop,
+    });
+    const i = args.indexOf('--resume-pin-gate-drop');
+    expect(i).toBeGreaterThan(0);
+    expect(JSON.parse(args[i + 1])).toEqual(gateDrop);
+    // Never on a fresh launch or fork (the resume-pin gate itself is absent).
+    const fresh = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, model: 'gpt-5.5', codexAppResumePinGateDrop: gateDrop,
+    });
+    expect(fresh).not.toContain('--resume-pin-gate-drop');
+    const fork = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, resume: true, resumeSessionId: 't', forkSession: true,
+      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinGateDrop: gateDrop,
+    });
+    expect(fork).not.toContain('--resume-pin');
+    expect(fork).not.toContain('--resume-pin-gate-drop');
+  });
+
+  it.each([
+    { label: 'fresh launch', patch: { resume: false, resumeSessionId: undefined } },
+    { label: 'fork', patch: { forkSession: true } },
+    { label: 'missing pin marker', patch: { codexAppResumePin: undefined } },
+    { label: 'missing model', patch: { model: undefined } },
+    { label: 'missing resume thread id', patch: { resumeSessionId: undefined } },
+  ])('omits --resume-pin for $label', ({ patch }) => {
+    const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
+      model: 'gpt-5.6-terra', codexAppResumePin: 'model', ...patch,
+    } as Parameters<ReturnType<typeof createCodexAppAdapter>['buildArgs']>[0]);
+    expect(args).not.toContain('--resume-pin');
+  });
 });
 
 describe('Codex profile argv', () => {
