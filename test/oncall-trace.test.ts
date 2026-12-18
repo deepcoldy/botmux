@@ -11,7 +11,10 @@ import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.
 import { botHomePath } from '../src/adapters/cli/read-isolation.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import type { DaemonSession } from '../src/core/types.js';
-import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot, type BotConfig } from '../src/bot-registry.js';
+import { __testOnly_resetBotRegistry, getBotClient, loadBotConfigs, registerBot, type BotConfig } from '../src/bot-registry.js';
+import { getCachedChatName, getChatNameAndMode } from '../src/im/lark/client.js';
+import { oncallReportHint } from '../src/im/lark/oncall-trace-origin.js';
+import { DEFAULT_TRACE_GROUP_NAME_REGEX } from '../src/utils/trace-group-regex.js';
 import {
   captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceClosedBestEffort, recordOncallTraceTurn, recordOncallTraceTurnBestEffort,
   suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
@@ -240,6 +243,94 @@ describe('Oncall trace selection and path validation', () => {
     expect(isOncallTraceEligible({ ...bot, defaultOncall: { ...defaultOncall, enabled: false } }, session)).toBe(false);
     expect(isOncallTraceEligible({ ...bot, defaultOncall: { ...defaultOncall, traceDir: ' ' } }, session)).toBe(false);
     expect(ensureSessionOncallTraceDir({ bot, session: { ...session, chatType: 'p2p' }, protection })).toBeUndefined();
+  });
+});
+
+describe('ordinary group trace recording', () => {
+  beforeEach(() => {
+    bot.defaultOncall = { enabled: false, since: 1, workingDir: '', traceDir: join(dir, 'trace'),
+      traceGroupNameRegexEnabled: true, traceGroupNameRegex: DEFAULT_TRACE_GROUP_NAME_REGEX };
+    session.chatId = 'oc_unbound';
+    session.chatDisplayName = '服务告警';
+  });
+
+  it('keeps simultaneous alerts in separate thread archives, then lists, reads and expires them', async () => {
+    const other = { ...session, sessionId: 'second01-alert', rootMessageId: 'om_second' };
+    const paths = [prepare(session), prepare(other)];
+    expect(paths[0]).not.toEqual(paths[1]);
+    await Promise.all([record('om_first'), record('om_second', 1, other)]);
+    const rows = [session, other];
+    for (const [index, row] of rows.entries()) {
+      expect(readMeta(paths[index])).toMatchObject({ sessionId: row.sessionId, rootMessageId: row.rootMessageId,
+        chatName: '服务告警', turnCount: 1 });
+      expect(readEvents(paths[index])).toMatchObject([{ turnId: row.rootMessageId }]);
+      expect(await readOncallTraces(bot, rows, protection, row.sessionId)).toMatchObject({ row: { sessionId: row.sessionId } });
+    }
+    expect(await readOncallTraces(bot, rows, protection)).toMatchObject({ rows: expect.arrayContaining(
+      rows.map(row => expect.objectContaining({ sessionId: row.sessionId }))) });
+    await recordOncallTraceClosed({ bot, session, reason: 'closed', now: later });
+    const closed = { ...session, status: 'closed' as const, closedAt: later.toISOString() };
+    bot.defaultOncall!.traceRetentionDays = 7;
+    await expireOncallTraces(bot, [closed, other], () => closed, later.getTime() + 8 * 86400000);
+    expect(existsSync(join(paths[0], 'events.jsonl'))).toBe(false);
+    expect(readMeta(paths[0]).expired).toBe(true);
+    expect(readEvents(paths[1])).toHaveLength(1);
+  });
+
+  it.each([['服务值班', DEFAULT_TRACE_GROUP_NAME_REGEX], ['Core P0', DEFAULT_TRACE_GROUP_NAME_REGEX],
+    ['Ops-42', '^ops-\\d+$']])('records %s without an Oncall binding', (name, pattern) => {
+    bot.defaultOncall!.traceGroupNameRegex = pattern;
+    session.chatDisplayName = name;
+    expect(readMeta(prepare()).chatName).toBe(name);
+  });
+
+  it('never uses a message title, private display name or unsafe pattern to allocate a directory', () => {
+    session.title = 'P0 告警';
+    for (const patch of [{ chatDisplayName: '日常讨论' }, { chatDisplayName: undefined }, { chatType: 'p2p' }] as const) {
+      expect(ensureSessionOncallTraceDir({ bot, session: { ...session, ...patch }, protection })).toBeUndefined();
+    }
+    for (const pattern of ['[', '(告警+)+', undefined]) {
+      bot.defaultOncall!.traceGroupNameRegex = pattern;
+      expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBeUndefined();
+    }
+    expect(readdirSync(join(dir, 'trace'))).toEqual([]);
+  });
+
+  it('leaves legacy unbound groups excluded and keeps bound groups eligible despite a broken filter', () => {
+    bot.defaultOncall = { enabled: true, workingDir: join(dir, 'project'), since: 1, traceDir: join(dir, 'trace') };
+    expect(isOncallTraceEligible(bot, session)).toBe(false);
+    bot.defaultOncall.traceGroupNameRegexEnabled = true;
+    bot.defaultOncall.traceGroupNameRegex = '[';
+    expect(isOncallTraceEligible(bot, { ...session, chatId: 'oc_traced' })).toBe(true);
+    expect(isOncallTraceEligible(bot, session)).toBe(false);
+    bot.defaultOncall.traceGroupNameRegex = '告警';
+    expect(isOncallTraceEligible(bot, session)).toBe(true);
+  });
+
+  it('shares cold lookups by app and chat, prefers the durable name and ignores stale cache entries', async () => {
+    const app = bot.larkAppId;
+    const chatId = 'oc_cold';
+    const target = { chatId, chatType: 'group' as const };
+    const request = vi.spyOn(getBotClient(app), 'request').mockResolvedValue({
+      code: 0, data: { name: '  服务告警  ', group_message_type: 'thread' },
+    });
+    expect(isOncallTraceEligible(bot, target)).toBe(false);
+    const lookups = await Promise.all([getChatNameAndMode(app, chatId), getChatNameAndMode(app, chatId)]);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(lookups).toEqual(Array(2).fill({ name: '服务告警', mode: 'topic' }));
+    expect(getCachedChatName('another_app', chatId)).toBeUndefined();
+    expect(isOncallTraceEligible(bot, target)).toBe(true);
+    expect(isOncallTraceEligible(bot, { ...target, chatDisplayName: '日常' })).toBe(false);
+    expect(oncallReportHint(bot, chatId, 'group')).toBeTruthy();
+    session.chatId = chatId;
+    session.chatDisplayName = undefined;
+    expect(readMeta(prepare()).chatName).toBe('服务告警');
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
+    expect(isOncallTraceEligible(bot, target)).toBe(false);
+    expect(isOncallTraceEligible(bot, session)).toBe(true);
+    expect(oncallReportHint(bot, chatId, 'group', true, '服务告警')).toBeTruthy();
+    await getChatNameAndMode(app, chatId);
+    expect(request).toHaveBeenCalledTimes(2);
   });
 });
 

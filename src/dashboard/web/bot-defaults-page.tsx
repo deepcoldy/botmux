@@ -1068,7 +1068,12 @@ export function resolveBotDefaultsTarget(
   // 形状（按钮 / 输入框 / aria-label、无规则时的新增按钮）查找落点。
   const automation = (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id)
     || isOncallAutomationField(link.field);
-  const fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
+  let fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
+  if (!fieldLabel && section.id === 'oncall-traces') {
+    // A deep link can point to an input behind either switch. Focus the switch without enrolling the bot.
+    fieldLabel = (link.field === 'ocTrace.groupRegex' && findLabeledElement(sectionEl, label('ocTrace.groupRegexEnabled')))
+      || findLabeledElement(sectionEl, label('ocTrace.record'));
+  }
   if (automation) {
     // When no rule exists yet, take the user to the action that creates one.
     const addRule = !fieldLabel && OWNER_GROUP_FOLLOW_RULE_FIELDS.has(link.field)
@@ -2348,7 +2353,9 @@ export function BotDefaultsCard(props: {
               {(!bot.provider || bot.provider === 'lark') && <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />}
             </section>:null}
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
-              <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent} onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined} />
+              <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
+                onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
+                onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined} />
             </section>:null}
             {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
           </BdTabGrid>
@@ -2385,11 +2392,11 @@ export function BotDefaultsCard(props: {
                 </section>
                 <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'traces'} id={botDefaultsSectionDomId('oncall-traces')}>
                   <TraceViewer bot={bot} active={activeTab === 'oncall' && page === 'traces'}
-                    expand={page === 'search' || props.oncallTarget?.field === 'botDefaults.oncallTraceDirField'}
-                    setup={() => props.onLocate('working-dir')}>
+                    expand={page === 'search' || (props.oncallTarget?.section?.id === 'oncall-traces' && !!props.oncallTarget.field)}>
                     {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
                       <TraceSettings bot={bot} usage={usage}
-                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceRetentionDays])}
+                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.enabled, bot.defaultOncall?.traceDir,
+                          bot.defaultOncall?.traceRetentionDays, bot.defaultOncall?.traceGroupNameRegex, bot.defaultOncall?.traceGroupNameRegexEnabled])}
                         saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
                     </AgentManagedLock>}
                   </TraceViewer>
@@ -8070,6 +8077,7 @@ export function WorkingDirSection(props: {
   putCardPref(patch: CardPrefPatch): Promise<JsonResponse>;
   lock?: AgentLockInfo | null;
   onOpenOncall?(): void;
+  onOpenTraces?(): void;
 }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
@@ -8172,6 +8180,10 @@ export function WorkingDirSection(props: {
       {mode === 'oncall' && props.onOpenOncall && !bot.apiOnly && bot.brand !== 'lark' && <div className="oncall-wd-link">
         <div><strong>{tr('botDefaults.oncallV2Entry')}</strong><p>{tr('botDefaults.oncallV2EntryHelp')}</p></div>
         <button type="button" className="btn-sm btn-primary" onClick={props.onOpenOncall}>{tr('botDefaults.oncallV2Enter')}</button>
+      </div>}
+      {mode !== 'oncall' && props.onOpenTraces && <div className="oncall-wd-link">
+        <div><strong>{tr('oncallBoard.traces')}</strong><p>{tr('ocTrace.entryHelp')}</p></div>
+        <button type="button" className="btn-sm" data-action="open-traces" onClick={props.onOpenTraces}>{tr('ocTrace.settings')}</button>
       </div>}
       </AgentManagedLock>
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
