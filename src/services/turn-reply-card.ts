@@ -552,7 +552,7 @@ export class TurnReplyCardStore {
           // final must not lock the phase to completed before a failed terminal
           // arrives. Only an already-published queued card is a zombie display
           // being repaired by a late final.
-          || (record.phase === 'queued' && !!record.messageId)
+          || (record.phase === 'queued' && record.finalDelivered !== true && !!record.messageId)
           || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
       if (event.kind === 'final' && record.finalDelivered && event.source === 'explicit'
         && record.finalText !== event.text) {
