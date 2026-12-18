@@ -45,10 +45,12 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
       await context.addInitScript(() => localStorage.setItem('botmux.dashboard.locale', 'zh'));
       const original = bytedcliConfigBrowserFixture();
-      let registry = structuredClone(original), revision = 'revision-1', failedRead = true, conflict = true, forbidden = false;
+      let registry = structuredClone(original), revision = 'control-1', storeRevision = 'store-1', failedRead = true, conflict = true, forbidden = false;
       const saved: any[] = [], restored: any[] = [], csrfHeaders: string[] = [];
-      const snapshot = () => ({ registry, revision, migration: { state: 'migrated' }, storeRevision: revision, history: [
-        { revision, createdAt: '2026-12-17T08:00:00.000Z' }, { revision: 'revision-0', createdAt: '2026-12-16T08:00:00.000Z' },
+      // The control CAS revision and the raw content revision are distinct
+      // namespaces in the real API; history rows are keyed by the latter.
+      const snapshot = () => ({ registry, revision, storeRevision, migration: { state: 'migrated' }, history: [
+        { revision: storeRevision, createdAt: '2026-12-17T08:00:00.000Z' }, { revision: 'store-0', createdAt: '2026-12-16T08:00:00.000Z' },
       ] });
       await context.route('http://bytedcli-config.test/**', async route => {
         const request = route.request(), path = new URL(request.url()).pathname;
@@ -109,6 +111,13 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       expect(await page.locator('textarea:visible').count()).toBe(0);
       expect(await page.locator('tbody tr[data-source="custom"]').innerText()).toContain('cli_fixture');
       expect(await page.getByRole('button', { name: '保存配置', exact: true }).isDisabled()).toBe(true);
+      // Control CAS revision (control-1) and raw content revision (store-1) are
+      // different namespaces; the active HISTORY row is keyed by the latter and
+      // must show 当前 with no rollback action, while the older row offers one.
+      const currentHistoryRow = page.locator('.bytedcli-config-history-row', { hasText: 'store-1' });
+      await currentHistoryRow.getByText('当前', { exact: true }).waitFor();
+      expect(await currentHistoryRow.getByRole('button', { name: '恢复此版本: store-1' }).count()).toBe(0);
+      await page.getByRole('button', { name: '恢复此版本: store-0', exact: true }).waitFor();
       const geometry = await page.locator('.bytedcli-config-filters').evaluate(element => ({
         width: document.documentElement.scrollWidth, viewport: innerWidth,
         clipped: [...element.querySelectorAll('input,select')].some(field => field.getBoundingClientRect().right > innerWidth),
@@ -152,10 +161,10 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       const imported = structuredClone(original); (imported as any).business[0].effect = 'write';
       await page.getByLabel('导入 JSON', { exact: true }).setInputFiles({ name: 'registry.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(imported)) });
       await expect.poll(() => page.locator('tbody tr[data-command-id="slardar.web.data.get"]').innerText()).toContain('写入');
-      await page.getByRole('button', { name: '恢复此版本: revision-0', exact: true }).click();
+      await page.getByRole('button', { name: '恢复此版本: store-0', exact: true }).click();
       await page.getByRole('button', { name: '确认恢复', exact: true }).click();
       await page.getByText('历史版本已恢复。', { exact: true }).waitFor();
-      expect(restored).toEqual([{ revision: 'revision-0', expectedRevision: 'revision-3' }]);
+      expect(restored).toEqual([{ revision: 'store-0', expectedRevision: 'revision-3' }]);
       await page.getByLabel('声明类型', { exact: true }).selectOption('custom');
       await page.getByRole('button', { name: '新增命令', exact: true }).click();
       await page.getByLabel('命令 ID', { exact: true }).fill('custom.new-inspect');
