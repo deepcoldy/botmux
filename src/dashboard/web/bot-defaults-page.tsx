@@ -1005,8 +1005,12 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
 export type BotDefaultsDeepLink = { tab: BotDefaultsTab; section: BotDefaultsSection | null; field: string | null };
 
 export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
-  const field = hashQueryParam('field');
+  const requestedField = hashQueryParam('field');
   const sectionId = hashQueryParam('section');
+  const field = requestedField === 'ocTrace.groupRegexEnabled'
+    && (sectionId === 'working-dir' || sectionId === 'oncall-traces')
+    ? 'ocTrace.scope'
+    : requestedField;
   // 显式指向企微 / 钉钉的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
   // 保留 common + working-dir 落点（这些平台的自动接待控件受能力表 autoStart:false 关闭，找不到时
   // 由落点逻辑给出「当前 Bot 不显示」提示，与重构前行为一致）。
@@ -1107,8 +1111,9 @@ export function resolveBotDefaultsTarget(
     || isOncallAutomationField(link.field);
   let fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
   if (!fieldLabel && section.id === 'oncall-traces') {
-    // A deep link can point to an input behind either switch. Focus the switch without enrolling the bot.
-    fieldLabel = (link.field === 'ocTrace.groupRegex' && findLabeledElement(sectionEl, label('ocTrace.groupRegexEnabled')))
+    // A deep link can point to an input behind the scope selector or recording switch. Focus it without enrolling the bot.
+    fieldLabel = ((link.field === 'ocTrace.groupRegex' || link.field === 'ocTrace.includePrivate')
+      && findLabeledElement(sectionEl, label('ocTrace.scope')))
       || findLabeledElement(sectionEl, label('ocTrace.record'));
   }
   if (automation) {
@@ -2435,7 +2440,8 @@ export function BotDefaultsCard(props: {
                     {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
                       <TraceSettings bot={bot} usage={usage}
                         key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.enabled, bot.defaultOncall?.traceDir,
-                          bot.defaultOncall?.traceRetentionDays, bot.defaultOncall?.traceGroupNameRegex, bot.defaultOncall?.traceGroupNameRegexEnabled])}
+                          bot.defaultOncall?.traceRetentionDays, bot.defaultOncall?.traceGroupNameRegex, bot.defaultOncall?.traceGroupNameRegexEnabled,
+                          bot.defaultOncall?.traceScope, bot.defaultOncall?.traceScopeInvalid, bot.defaultOncall?.traceIncludePrivate])}
                         saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
                     </AgentManagedLock>}
                   </TraceViewer>

@@ -1596,7 +1596,9 @@ import { handleProtectedToolObjects, hasExplicitOwnerTransferRequest, type Prote
 import { ensureProtectedObjectReader } from './services/protected-object-reader.js';
 import { deliverProtectedObjectLink } from './services/protected-object-link.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
-import { oncallReportHint, stageOncallOrigin } from './im/lark/oncall-trace-origin.js';
+import { canRememberOncallOrigin, oncallReportHint, stageOncallOrigin } from './im/lark/oncall-trace-origin.js';
+import { shouldResolveGroupChatNameForTrace } from './services/oncall-trace.js';
+import { needsGroupNameForTraceScope } from './utils/trace-group-regex.js';
 import { PROTECTED_TOOL_CHALLENGE_HEADER, PROTECTED_TOOL_RESPONSE_HEADER, validProtectedToolChallenge, signProtectedToolResponse } from './services/protected-tool-confirmation-auth.js';
 import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from './services/codex-async-user-input.js';
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
@@ -5197,9 +5199,7 @@ async function resolveGroupChatNameForOncallTrace(
   larkAppId: string, chatId: string, chatType: 'group' | 'p2p' | undefined,
 ): Promise<string | undefined> {
   if (chatType !== 'group' || !chatId) return undefined;
-  const settings = getBot(larkAppId).config.defaultOncall;
-  if (!settings?.traceDir?.trim() || (settings.traceGroupNameRegexEnabled !== true
-    && !(settings.enabled === true && findOncallChat(larkAppId, chatId)))) return undefined;
+  if (!shouldResolveGroupChatNameForTrace(getBot(larkAppId).config, chatId, chatType)) return undefined;
   let timer: number | undefined;
   const timeout = new Promise<undefined>(resolve => { timer = setTimeout(resolve, NATIVE_TITLE_CHAT_NAME_TIMEOUT_MS); });
   try {
@@ -5330,7 +5330,7 @@ function receivedReactionEmojiFor(ds: DaemonSession, fallbackEmoji?: string): st
 }
 
 function rememberOncallOrigin(ds: DaemonSession, data: Parameters<typeof parseEventMessage>[0], ctx: RoutingContext) {
-  if (ds.chatType !== 'group' || ctx.crossChatThreadFollowUp || ctx.completionProposalContinuation || ctx.oncallPrivateIntake) return;
+  if (!canRememberOncallOrigin(ds.chatType, ctx)) return;
   const bot = getBot(ds.larkAppId).config;
   if (!bot.defaultOncall?.traceDir) return;
   stageOncallOrigin(ds, { bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir) },
@@ -32953,7 +32953,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const codexAppApplicationContext = vcMeetingApplicationContext(ctx)
     + (zeroPromptInjectionForBot(larkAppId) || ctx.oncallPrivateIntake ? '' : oncallReportHint(botCfg, chatId, chatType,
-      false, botCfg.defaultOncall?.traceGroupNameRegexEnabled === true ? await traceChatNamePromise : undefined))
+      false, needsGroupNameForTraceScope(botCfg.defaultOncall) ? await traceChatNamePromise : undefined))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, chatId, parsed, zeroPromptInjectionForBot(larkAppId))
     + await secretaryV2ApplicationContext(larkAppId, chatId, scope, anchor, data, zeroPromptInjectionForBot(larkAppId));
@@ -35567,7 +35567,7 @@ async function handleThreadReplyAdmittedInner(
   );
   const reportHint = zeroInjection ? '' : buildReportReplyContext(inputSession?.session.reportReplyReferences);
   const openingTraceName = !inputSession && ctxChatId && ctxChatType === 'group' && !ctx.crossChatThreadFollowUp
-    && getBot(larkAppId).config.defaultOncall?.traceGroupNameRegexEnabled === true
+    && needsGroupNameForTraceScope(getBot(larkAppId).config.defaultOncall)
     ? resolveGroupChatNameForOncallTrace(larkAppId, ctxChatId, ctxChatType) : undefined;
   const initialCodexAppApplicationContext = vcMeetingApplicationContext(ctx)
     + (zeroInjection || !ctxChatId || ctx.crossChatThreadFollowUp || ctx.oncallPrivateIntake || inputSession?.session.protectedResults

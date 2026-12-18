@@ -27,6 +27,7 @@ import {
 } from '../src/services/oncall-trace-runtime.js';
 import * as sessions from '../src/services/session-store.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
+import { hasExplicitOncallMetaMarker, resolveStoredTraceMode } from '../src/utils/trace-group-regex.js';
 import type { Session } from '../src/types.js';
 
 function makePlugin(id: string, observations: PluginObservationsContribution): InstalledPluginRecord {
@@ -542,13 +543,49 @@ describe('trace.settled plugin observation source', () => {
     const unboundBot = { ...bot, oncallChats: [] };
     __testOnly_resetBotRegistry();
     registerBot(unboundBot);
+    // #5599 persists an explicit traceMode into freshly recorded meta. This
+    // case exercises a true legacy meta without any mode field, so strip the
+    // mode the bound fixture setup wrote; an explicit historical mode is
+    // authoritative and would correctly resolve to 'oncall' even if unbound now.
     writeFileSync(metaPath, JSON.stringify({
       ...original,
+      traceMode: undefined,
+      mode: undefined,
       status: 'closed',
       closedAt: '2026-12-19T01:30:00.000Z',
     }, null, 2) + '\n');
     notifyOncallTraceSettled(unboundBot, session, 'closed', { protection });
     expect(unboundObserved).toEqual(['unknown']);
+  });
+
+  it('keeps the settled and stored/CLI mode resolvers aligned on the same meta', () => {
+    const table: Array<[{
+      traceMode?: unknown; mode?: unknown; chatType?: unknown;
+      oncallBound?: unknown; traceSource?: unknown; isOncall?: unknown;
+    }, boolean, string]> = [
+      [{ traceMode: 'unknown', chatType: 'group' }, true, 'unknown'],
+      [{ traceMode: 'unknown', chatType: 'p2p' }, false, 'unknown'],
+      [{ mode: 'oncall', chatType: 'group' }, false, 'oncall'],
+      [{ mode: 'general', chatType: 'group' }, false, 'general'],
+      [{ traceMode: 'oncall', chatType: 'group' }, false, 'oncall'],
+      [{ traceMode: 'general', mode: 'oncall', chatType: 'group' }, true, 'general'],
+      [{ mode: 'bogus', chatType: 'group' }, true, 'unknown'],
+      [{ chatType: 'p2p' }, false, 'general'],
+      [{ chatType: 'group' }, true, 'oncall'],
+      [{ chatType: 'group' }, false, 'unknown'],
+      // Persisted oncall markers survive current unbinding on both surfaces.
+      [{ oncallBound: true, chatType: 'group' }, false, 'oncall'],
+      [{ traceSource: 'oncall', chatType: 'group' }, false, 'oncall'],
+      [{ isOncall: true, chatType: 'group' }, false, 'oncall'],
+    ];
+    for (const [meta, bound, expected] of table) {
+      expect(resolveTraceSettledMode(meta, bound)).toBe(expected);
+      expect(resolveStoredTraceMode({
+        ...meta,
+        isBoundOncallChat: bound,
+        hasExplicitOncallMarker: hasExplicitOncallMetaMarker(meta),
+      })).toBe(expected);
+    }
   });
 
   it('strips all six raw Feishu ID prefixes from textPreview while preserving raw channelRef routing', () => {

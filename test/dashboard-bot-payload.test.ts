@@ -9,7 +9,8 @@ import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-remind
 describe('dashboard bot payload helpers', () => {
   it('preserves group trace settings without enabling Oncall', () => {
     const defaultOncall = { enabled: false, workingDir: '', traceDir: '/trace',
-      traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^incident' };
+      traceScope: 'all_chats' as const, traceIncludePrivate: true,
+      traceGroupNameRegexEnabled: false, traceGroupNameRegex: '^incident' };
     expect(botDefaultsPayload({ larkAppId: 'app' }, { defaultOncall }).defaultOncall).toEqual(defaultOncall);
   });
 

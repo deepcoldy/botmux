@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, realpathSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import type { BotConfig } from '../bot-registry.js';
+import { findOncallChat, type BotConfig } from '../bot-registry.js';
 import type { Session } from '../types.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
-import { hasTraceRecordingConfigured } from '../utils/trace-group-regex.js';
+import {
+  hasExplicitOncallMetaMarker, hasTraceRecordingConfigured, resolveStoredTraceMode, type TraceDisplayMode,
+} from '../utils/trace-group-regex.js';
 import { reverseTraceEvents } from './oncall-trace-events.js';
 import { maxArtifactBytes, traceLabel } from './oncall-trace-artifact.js';
 import { parseBytedcliTrace } from './oncall-trace-bytedcli.js';
@@ -18,7 +20,11 @@ import type { ProtectedResultStore } from './protected-result-store.js';
 export interface TraceRow {
   sessionId: string;
   chatId: string;
+  chatType?: 'group' | 'p2p';
   chatName: string;
+  traceMode?: TraceDisplayMode;
+  status?: 'active' | 'closed' | 'unknown';
+  skills?: string[];
   topic?: string;
   signal?: string;
   problem?: string;
@@ -178,7 +184,8 @@ export async function readOncallTraces(
   if (!hasTraceRecordingConfigured(settings)) return target ? undefined : list;
   const root = validateOncallTraceDir(settings.traceDir);
   if (!root.ok) throw new Error(root.error);
-  const candidates = sessions.filter(s => s.oncallTraceDir && s.chatType === 'group' && (!s.larkAppId || s.larkAppId === bot.larkAppId)
+  const candidates = sessions.filter(s => s.oncallTraceDir && (s.chatType === 'group' || s.chatType === 'p2p')
+    && (!s.larkAppId || s.larkAppId === bot.larkAppId)
     && (!target || target === s.sessionId) && dirname(dirname(s.oncallTraceDir)) === root.resolvedPath)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   let fileLimit = 10000;
@@ -189,9 +196,22 @@ export async function readOncallTraces(
       const detail = withStoredOncallTrace(bot, session, root.resolvedPath, (files, meta) => {
         if (meta.expired) return;
         const hidden = bot.protectedResults || session.protectedResults || protection.sessionHasProtection(bot.larkAppId, session.sessionId);
+        const traceMode: TraceDisplayMode = resolveStoredTraceMode({
+          traceMode: meta.traceMode,
+          mode: (meta as { mode?: unknown }).mode,
+          chatType: meta.chatType ?? session.chatType,
+          scope: meta.scope ?? session.scope,
+          isBoundOncallChat: (meta.chatType ?? session.chatType) === 'group' && !!findOncallChat(bot.larkAppId, session.chatId),
+          hasExplicitOncallMarker: hasExplicitOncallMetaMarker(meta as unknown as Record<string, unknown>),
+        });
+        const skills = hidden ? undefined : Array.from(new Set(skillVersions(meta.loadedSkills).map(item => item.name))).slice(0, 64);
         const row: TraceRow = {
           sessionId: session.sessionId, chatId: session.chatId,
+          chatType: meta.chatType === 'p2p' || meta.chatType === 'group' ? meta.chatType : session.chatType,
           chatName: label(meta.chatName || session.chatDisplayName) || session.chatId,
+          traceMode,
+          status: meta.status === 'closed' ? 'closed' : meta.status === 'active' ? 'active' : 'unknown',
+          ...(skills?.length ? { skills } : {}),
           topic: hidden ? undefined : topicName(session), createdAt: meta.createdAt,
           restricted: hidden, turnCount: meta.turnCount,
         };
@@ -229,10 +249,12 @@ export async function readOncallTraces(
   if (target) return;
   // An earlier row can become protected while the scan yields for later sessions.
   for (const row of list.rows) {
-    if (!row.restricted && (row.signal || row.problem || row.topic) && (bot.protectedResults || protection.sessionHasProtection(bot.larkAppId, row.sessionId))) {
+    if (!row.restricted && (row.signal || row.problem || row.topic || row.skills?.length)
+      && (bot.protectedResults || protection.sessionHasProtection(bot.larkAppId, row.sessionId))) {
       delete row.signal;
       delete row.problem;
       delete row.topic;
+      delete row.skills;
       row.restricted = true;
     }
   }
@@ -293,7 +315,7 @@ export async function expireOncallTraces(
   const closed = (s?: Stored) => s?.status === 'closed' && s.closedAt && Date.parse(s.closedAt) <= cutoff;
   for (const session of sessions) {
     if (!closed(session) || !session.oncallTraceDir || dirname(dirname(session.oncallTraceDir)) !== root.resolvedPath ||
-        session.chatType !== 'group' || session.larkAppId && session.larkAppId !== bot.larkAppId) continue;
+        (session.chatType !== 'group' && session.chatType !== 'p2p') || session.larkAppId && session.larkAppId !== bot.larkAppId) continue;
     await yieldTurn();
     if (settings !== bot.defaultOncall || !hasTraceRecordingConfigured(settings)
       || settings.traceDir !== configuredDir || settings.traceRetentionDays !== days) break;

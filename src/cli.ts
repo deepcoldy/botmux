@@ -10028,6 +10028,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   token create|list|revoke
               管理可吊销的细粒度 API Bearer Token（仅宿主终端；AI CLI 会话/沙箱内拒绝）
   wiki init|inbox|lint|index  管理 Compiled Wiki 知识库（初始化、便签写入、Lint 与 L1 索引；会话/沙箱内仅允许只读）
+  trace export|import|stats   导出脱敏 Trace 包、导入聚合到团队 Hub 与查看统计（会话/沙箱内仅允许 stats）
   device enroll|status|logout
               在宿主终端注册、查看或清除 desktop device 凭证（AI CLI 会话内拒绝）
   agy-accounts list|save|login|use|next|enable|disable|remove|clear-cooldown|auto-rotate|sync
@@ -27162,6 +27163,18 @@ switch (command) {
       });
     } catch (error) {
       console.error(`botmux wiki: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 2;
+    }
+    break;
+  }
+  case 'trace': {
+    try {
+      const { runTraceCommand } = await import('./cli/trace-command.js');
+      process.exitCode = await runTraceCommand(process.argv.slice(3), {
+        isBlockedInSession: isolatedCliProcess() || isSessionScopedCliProcess(),
+      });
+    } catch (error) {
+      console.error(`botmux trace: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 2;
     }
     break;

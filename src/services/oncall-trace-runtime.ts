@@ -8,7 +8,7 @@ import type { TraceSettledMode, TraceSettledObservationInput } from '../core/plu
 import { getMessageDetail, listChatMessagesUntil, listMessagesByThreadId } from '../im/lark/client.js';
 import type { Session } from '../types.js';
 import { logger } from '../utils/logger.js';
-import { hasTraceRecordingConfigured } from '../utils/trace-group-regex.js';
+import { hasExplicitOncallMetaMarker, hasTraceRecordingConfigured, resolveStoredTraceMode } from '../utils/trace-group-regex.js';
 import type { FeedbackStore } from './feedback-storage-types.js';
 import { scrubSecrets } from './insight/scrub.js';
 import { isOncallTraceEligible, setRecoveredTraceCloseHook, withOncallTraceSupplement, withStoredOncallTrace } from './oncall-trace.js';
@@ -132,20 +132,27 @@ export function setTraceSettledObserver(observer: TraceSettledObserver | undefin
  *    -> `'oncall'`; otherwise `'unknown'` (never silently coerced to `'oncall'`).
  */
 export function resolveTraceSettledMode(
-  meta: { traceMode?: unknown; mode?: unknown; chatType?: unknown },
+  meta: {
+    traceMode?: unknown;
+    mode?: unknown;
+    chatType?: unknown;
+    oncallBound?: unknown;
+    traceSource?: unknown;
+    isOncall?: unknown;
+  },
   isBoundOncallChat: boolean,
 ): TraceSettledMode {
-  for (const candidate of [meta.traceMode, meta.mode]) {
-    if (candidate === undefined || candidate === null) continue;
-    if (typeof candidate !== 'string') return 'unknown';
-    const trimmed = candidate.trim();
-    if (!trimmed) continue;
-    if (trimmed === 'oncall' || trimmed === 'general' || trimmed === 'unknown') return trimmed;
-    return 'unknown';
-  }
-  if (meta.chatType === 'p2p') return 'general';
-  if (isBoundOncallChat) return 'oncall';
-  return 'unknown';
+  // Single source of truth with the Dashboard/CLI stored resolver so the same
+  // persisted meta cannot classify differently across surfaces. Persisted
+  // oncall markers are historical facts and must count even when the chat is
+  // no longer in the current oncall binding.
+  return resolveStoredTraceMode({
+    traceMode: meta.traceMode,
+    mode: meta.mode,
+    chatType: meta.chatType,
+    isBoundOncallChat,
+    hasExplicitOncallMarker: hasExplicitOncallMetaMarker(meta as Record<string, unknown>),
+  });
 }
 
 function formatTraceSummarySignal(summary: Report | undefined): string | undefined {
@@ -402,7 +409,7 @@ export async function collectOncallTraceFollowup(
   collecting.add(key);
   try {
     const session = getSessionFresh(id);
-    if (!session?.oncallTraceDir || session.status !== 'closed') return;
+    if (!session?.oncallTraceDir || session.status !== 'closed' || session.chatType !== 'group') return;
     const chat = session.scope === 'chat';
     if (chat ? session.lastTurn?.outcome !== 'delivered' : !session.rootMessageId) return;
     const field = chat ? 'chatFollowup' : 'threadFollowup';
