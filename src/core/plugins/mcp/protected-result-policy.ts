@@ -134,11 +134,12 @@ function snapshotPlugin(value: unknown, allowHostExtensions: boolean): GatewayPr
 
 export function snapshotResultEgressPolicy(
   policy: GatewayResultEgressPolicyInput | undefined,
+  allowHostExtensions = true,
 ): GatewayResultEgressPolicy {
   if (policy !== undefined && (!isRecord(policy))) invalid();
   return Object.freeze(Object.fromEntries(Object.entries(policy ?? {}).map(([pluginId, declaration]) => {
     if (!PLUGIN_ID.test(pluginId)) invalid();
-    return [pluginId, snapshotPlugin(declaration, true)];
+    return [pluginId, snapshotPlugin(declaration, allowHostExtensions)];
   })));
 }
 

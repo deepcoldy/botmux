@@ -55,7 +55,11 @@ export function protectedResultEgressPolicy(
 ): GatewayResultEgressPolicy | undefined {
   if (!enabled) return undefined;
   const defaults = snapshotResultEgressPolicy(legacyProtectedResultPolicies());
-  return mergeResultEgressPolicies(defaults, snapshotResultEgressPolicy(configured));
+  // User configuration crosses the JSON/bots.json boundary and must not carry
+  // host-only normalization keys (denyUnlisted/readProtectionDeclared/project);
+  // reject those at the runtime composition point rather than trusting the caller.
+  const userConfig = snapshotResultEgressPolicy(configured, false);
+  return mergeResultEgressPolicies(defaults, userConfig);
 }
 
 function resultDeliveryKey(dataDir: string): Buffer {

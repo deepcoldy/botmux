@@ -61,16 +61,21 @@ function safeSummary(value: unknown): value is string {
     && /^[\x20-\x7e]+$/.test(value);
 }
 
+const SCALAR_TYPES = ['string', 'integer', 'boolean'] as const;
+function isScalarType(value: unknown): value is ProtectedProjectionScalarType {
+  return typeof value === 'string' && (SCALAR_TYPES as readonly string[]).includes(value);
+}
+
 function snapshotField(value: unknown): ProtectedProjectionField {
   if (!isRecord(value) || !exactKeys(value, ['type', 'pattern'])
-    || !['string', 'integer', 'boolean'].includes(String(value.type))
+    || !isScalarType(value.type)
     || (value.pattern !== undefined && (value.type !== 'string'
       || typeof value.pattern !== 'string' || value.pattern.length > 256))) invalid();
   if (value.type === 'string') {
     if (typeof value.pattern !== 'string') invalid();
     try { new RegExp(`^(?:${value.pattern})$`); } catch { invalid(); }
   }
-  return Object.freeze({ type: value.type as ProtectedProjectionScalarType,
+  return Object.freeze({ type: value.type,
     ...(value.pattern !== undefined ? { pattern: value.pattern as string } : {}) });
 }
 
@@ -97,7 +102,7 @@ export function snapshotProtectedStatusProjection(value: unknown): ProtectedStat
   const diagnosticFields = snapshotFields(value.diagnosticFields);
   if (value.requestArguments !== undefined && (!isRecord(value.requestArguments)
     || Object.entries(value.requestArguments).some(([name, type]) => !FIELD_NAME.test(name)
-      || !['string', 'integer', 'boolean'].includes(String(type))))) invalid();
+      || !isScalarType(type)))) invalid();
   return Object.freeze({
     schemaVersion: 1 as const,
     ...(value.successStatus !== undefined ? { successStatus: value.successStatus as string } : {}),
