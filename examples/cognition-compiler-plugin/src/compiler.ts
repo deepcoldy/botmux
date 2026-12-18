@@ -62,7 +62,6 @@ import {
   execGit,
   getCurrentGitHead,
   getGitSymbolicHeadRef,
-  gitModeToFsMode,
   isGitRepo,
   parseSafeFrontmatter,
   publishWikiFiles,
@@ -933,10 +932,6 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         const prevEntry = prePublishIndexEntries.get(w.relPath);
         const gitMode: SupportedGitFileMode = prevEntry?.mode ?? '100644';
         w.gitMode = gitMode;
-        w.mode = gitModeToFsMode(gitMode);
-        if (prevEntry) {
-          w.prevMode = gitModeToFsMode(prevEntry.mode);
-        }
       }
       for (const d of actualDeletes) {
         const prevEntry = prePublishIndexEntries.get(d);

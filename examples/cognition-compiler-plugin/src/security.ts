@@ -969,12 +969,31 @@ function ensureParentUnderTrustedRoot(trustedRoot: string, targetPath: string, d
   return ensureSafeSubdir(canonicalRoot, segments.slice(0, -1), dirMode);
 }
 
+export type AtomicWriteModePolicy = boolean | 'ensure-owner-exec';
+
+function applyAtomicWriteModePolicy(fd: number, mode: number, exactMode: AtomicWriteModePolicy): void {
+  if (!exactMode || process.platform === 'win32') return;
+  const cur = fstatSync(fd).mode & 0o777;
+  if (exactMode === true) {
+    const desired = mode & 0o777;
+    if (cur !== desired) {
+      fchmodSync(fd, desired);
+    }
+    return;
+  }
+  if ((mode & 0o100) !== 0 && (cur & 0o100) === 0) {
+    fchmodSync(fd, cur | 0o100);
+  } else if ((mode & 0o100) === 0 && (cur & 0o111) !== 0) {
+    fchmodSync(fd, cur & 0o666);
+  }
+}
+
 export function atomicWriteFile(
   targetPath: string,
   content: string | Buffer,
   mode = 0o600,
   trustedRoot?: string,
-  exactMode = false,
+  exactMode: AtomicWriteModePolicy = false,
 ): void {
   const rawAbs = resolve(targetPath);
   const dirMode = (mode & 0o044) !== 0 ? 0o755 : 0o700;
@@ -1015,13 +1034,8 @@ export function atomicWriteFile(
     while (offset < buf.length) {
       offset += writeSync(fd, buf, offset, buf.length - offset);
     }
+    applyAtomicWriteModePolicy(fd, mode, exactMode);
     fsyncSync(fd);
-    if (exactMode && process.platform !== 'win32') {
-      const desired = mode & 0o777;
-      if ((fstatSync(fd).mode & 0o777) !== desired) {
-        fchmodSync(fd, desired);
-      }
-    }
   } catch (err) {
     try { closeSync(fd); } catch { /* ignore */ }
     try { unlinkSync(tmpPath); } catch { /* ignore */ }
@@ -1049,7 +1063,7 @@ export function writeFileExclusiveAtomic(
   content: string | Buffer,
   mode = 0o600,
   trustedRoot?: string,
-  exactMode = false,
+  exactMode: AtomicWriteModePolicy = false,
 ): boolean {
   const rawAbs = resolve(targetPath);
   const dirMode = (mode & 0o044) !== 0 ? 0o755 : 0o700;
@@ -1088,13 +1102,8 @@ export function writeFileExclusiveAtomic(
     while (offset < buf.length) {
       offset += writeSync(fd, buf, offset, buf.length - offset);
     }
+    applyAtomicWriteModePolicy(fd, mode, exactMode);
     fsyncSync(fd);
-    if (exactMode && process.platform !== 'win32') {
-      const desired = mode & 0o777;
-      if ((fstatSync(fd).mode & 0o777) !== desired) {
-        fchmodSync(fd, desired);
-      }
-    }
     closeSync(fd);
     fd = undefined;
     linkSync(tmpPath, abs);

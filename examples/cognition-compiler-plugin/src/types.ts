@@ -806,5 +806,7 @@ export interface CompilerDriverOutput {
   consumedInboxPaths: string[];
   processedTraceKeys: string[];
   summary: string;
+  /** True when additional inputs remained outside this batch (not acknowledged; deferred to a later run) without triggering convergence on legitimately empty in-batch items. */
+  hasMoreInput?: boolean;
   truncatedOrFiltered?: boolean;
 }

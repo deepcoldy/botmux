@@ -802,10 +802,12 @@ function syncFileExecBitIfNeeded(targetAbs: string, desiredMode: number): void {
   if (process.platform === 'win32') return;
   const st = tryLstat(targetAbs);
   if (!st || st.isSymbolicLink() || !st.isFile()) return;
-  const curExec = st.mode & 0o111;
-  const wantExec = desiredMode & 0o111;
-  if (curExec !== wantExec) {
-    chmodSync(targetAbs, desiredMode & 0o777);
+  const cur = st.mode & 0o777;
+  const wantExec = (desiredMode & 0o100) !== 0;
+  if (wantExec && (cur & 0o100) === 0) {
+    chmodSync(targetAbs, cur | 0o100);
+  } else if (!wantExec && (cur & 0o111) !== 0) {
+    chmodSync(targetAbs, cur & 0o666);
   }
 }
 
@@ -936,12 +938,13 @@ export function publishWikiFiles(params: {
       backupAbs = join(backupDir, ...w.relPath.split('/'));
       atomicWriteFile(backupAbs, currentBuf, 0o600, backupTrustedRoot);
     }
-    const fileMode = w.mode ?? (w.gitMode ? gitModeToFsMode(w.gitMode) : 0o644);
-    const needExactMode = w.gitMode !== undefined || w.mode !== undefined;
     const publishedSha256 = w.publishedSha256 ?? sha256Hex(w.buf);
-    if (currentBuf === undefined) {
+    let targetMode: number;
+    if (currentBuf === undefined || currentMode === undefined) {
       // Strictly exclusive atomic creation for new/restored paths so ignored or concurrently created files are never overwritten.
-      const created = writeFileExclusiveAtomic(targetAbs, w.buf, fileMode, canonicalRoot, needExactMode);
+      targetMode = w.gitMode !== undefined ? gitModeToFsMode(w.gitMode) : (w.mode ?? 0o644);
+      const modePolicy = w.gitMode !== undefined ? 'ensure-owner-exec' : false;
+      const created = writeFileExclusiveAtomic(targetAbs, w.buf, targetMode, canonicalRoot, modePolicy);
       if (!created) {
         throw new SecurityError(
           'concurrent_modification',
@@ -950,7 +953,12 @@ export function publishWikiFiles(params: {
         );
       }
     } else {
-      atomicWriteFile(targetAbs, w.buf, fileMode, canonicalRoot, needExactMode);
+      if (w.gitMode !== undefined) {
+        targetMode = w.gitMode === '100755' ? (currentMode | 0o100) : (currentMode & ~0o111);
+      } else {
+        targetMode = w.mode ?? currentMode;
+      }
+      atomicWriteFile(targetAbs, w.buf, targetMode, canonicalRoot, true);
     }
     // Register strictly AFTER write succeeds and BEFORE any post-publish mode sync or callback,
     // so a failure in mode sync or callback always triggers rollback of this published file.
@@ -960,10 +968,10 @@ export function publishWikiFiles(params: {
       ...(backupAbs ? { backupAbs } : {}),
       publishedSha256,
       ...(w.gitMode ? { gitMode: w.gitMode } : {}),
-      restoreMode: w.prevMode ?? currentMode ?? fileMode,
+      restoreMode: currentMode ?? w.prevMode ?? targetMode,
     });
-    if (needExactMode) {
-      (syncFileMode ?? syncFileExecBitIfNeeded)(targetAbs, fileMode);
+    if (w.gitMode !== undefined || w.mode !== undefined) {
+      (syncFileMode ?? syncFileExecBitIfNeeded)(targetAbs, targetMode);
     }
     onFileWritten?.(w.relPath);
   }
@@ -984,7 +992,7 @@ export function publishWikiFiles(params: {
     appliedDeletes.push({
       relPath,
       backupAbs,
-      restoreMode: deleteRestoreModes?.get(relPath) ?? currentMode ?? deleteRestoreMode,
+      restoreMode: currentMode ?? deleteRestoreModes?.get(relPath) ?? deleteRestoreMode,
     });
   }
 }
@@ -1338,7 +1346,6 @@ export function rollbackPublishedWikiChanges(params: {
         const backupBuf = readBoundedFileNoFollow(entry.backupAbs, maxFileBytes);
         const restoreMode = entry.restoreMode ?? 0o644;
         atomicWriteFile(targetAbs, backupBuf, restoreMode, canonicalRoot, true);
-        syncFileExecBitIfNeeded(targetAbs, restoreMode);
         restoredPaths.add(entry.relPath);
       } else if (!entry.existed) {
         unlinkSync(targetAbs);
@@ -1365,7 +1372,6 @@ export function rollbackPublishedWikiChanges(params: {
         rollbackErrors.push(`rollback conflict: ${entry.relPath} was recreated concurrently; preserving live entry`);
         continue;
       }
-      syncFileExecBitIfNeeded(targetAbs, restoreMode);
       restoredPaths.add(entry.relPath);
     } catch (rbErr) {
       rollbackErrors.push(`restore delete ${entry.relPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
@@ -1707,8 +1713,6 @@ export function revertWikiCommit(
       buf: Buffer;
       publishedSha256: string;
       gitMode: SupportedGitFileMode;
-      mode: number;
-      prevMode?: number;
     }> = [];
     const actualDeletes: string[] = [];
     // Bind pre-publish verification strictly to prevHead OIDs/modes (never to live working-tree bytes),
@@ -1762,7 +1766,6 @@ export function revertWikiCommit(
           buf: blobRes.stdout,
           publishedSha256: sha256Hex(blobRes.stdout),
           gitMode: newGitMode,
-          mode: gitModeToFsMode(newGitMode),
         });
       } else if (kind === 'M') {
         const oldGitMode = parseSupportedGitFileMode(item.oldMode, item.relPath);
@@ -1783,8 +1786,6 @@ export function revertWikiCommit(
           buf: blobRes.stdout,
           publishedSha256: sha256Hex(blobRes.stdout),
           gitMode: newGitMode,
-          mode: gitModeToFsMode(newGitMode),
-          prevMode: gitModeToFsMode(oldGitMode),
         });
       } else if (kind === 'D') {
         if (item.newMode !== '000000') {

@@ -3833,9 +3833,9 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
     }
   });
 
-  // [R2-4-03] P2-1: heuristic driver marks truncatedOrFiltered=true whenever 40-inbox (non-business)
-  // or 30-trace input batch slicing drops overflow items, even when all in-batch items are empty.
-  it('[R2-4-03] sets truncatedOrFiltered=true when heuristic slices >30 empty traces or >40 inbox notes', async () => {
+  // [R2-4-03] P1-B: heuristic driver marks hasMoreInput=true (NOT truncatedOrFiltered) when 40-inbox (non-business)
+  // or 30-trace input batch slicing leaves overflow items for a later round, avoiding head-of-line blocking on empty items.
+  it('[R2-4-03] sets hasMoreInput=true (without truncatedOrFiltered) when heuristic slices >30 empty traces or >40 inbox notes', async () => {
     const driver = new HeuristicCompilerDriver();
     const baseWiki: WikiConfig = {
       id: 'team',
@@ -3863,7 +3863,7 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
       metrics: { toolCallCount: 0, errorCount: 0 },
     });
 
-    // 31 empty traces on wiki track -> sliced to 30, truncatedOrFiltered must be true.
+    // 31 empty traces on wiki track -> sliced to 30, hasMoreInput=true and truncatedOrFiltered=false.
     const traces31 = Array.from({ length: 31 }, (_, i) => makeEmptyTrace(i + 1));
     const res31Traces = await driver.compile({
       wiki: baseWiki,
@@ -3876,10 +3876,11 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
       businessSkillContents: [],
       nowIso: '2026-12-19T00:10:00.000Z',
     });
-    expect(res31Traces.truncatedOrFiltered).toBe(true);
+    expect(res31Traces.hasMoreInput).toBe(true);
+    expect(Boolean(res31Traces.truncatedOrFiltered)).toBe(false);
     expect(res31Traces.processedTraceKeys?.length).toBe(30);
 
-    // 41 minimal inbox notes on wiki track -> sliced to 40, truncatedOrFiltered must be true.
+    // 41 minimal inbox notes on wiki track -> sliced to 40, hasMoreInput=true and truncatedOrFiltered=false.
     const inbox41 = Array.from({ length: 41 }, (_, i) => ({
       filename: `note-${String(i + 1).padStart(3, '0')}.md`,
       relPath: `inbox/note-${String(i + 1).padStart(3, '0')}.md`,
@@ -3900,11 +3901,12 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
       businessSkillContents: [],
       nowIso: '2026-12-19T00:10:00.000Z',
     });
-    expect(res41Inbox.truncatedOrFiltered).toBe(true);
-    expect((res41Inbox.consumedInboxPaths?.length ?? 0)).toBeLessThanOrEqual(40);
+    expect(res41Inbox.hasMoreInput).toBe(true);
+    expect(Boolean(res41Inbox.truncatedOrFiltered)).toBe(false);
+    expect(res41Inbox.consumedInboxPaths?.length).toBe(40);
 
-    // Business track ignores inboxNotes (inbox belongs only to wiki track), so 41 inbox + 2 empty traces is NOT truncated;
-    // whereas 31 eligible oncall traces on business track IS truncated.
+    // Business track ignores inboxNotes (inbox belongs only to wiki track), so 41 inbox + 2 empty traces has neither flag;
+    // whereas 31 eligible oncall traces on business track sets hasMoreInput=true without truncatedOrFiltered.
     const resBizInboxOnly = await driver.compile({
       wiki: baseWiki,
       compileTrack: 'business',
@@ -3916,6 +3918,7 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
       businessSkillContents: [],
       nowIso: '2026-12-19T00:10:00.000Z',
     });
+    expect(Boolean(resBizInboxOnly.hasMoreInput)).toBe(false);
     expect(Boolean(resBizInboxOnly.truncatedOrFiltered)).toBe(false);
 
     const resBiz31Traces = await driver.compile({
@@ -3929,7 +3932,8 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
       businessSkillContents: [],
       nowIso: '2026-12-19T00:10:00.000Z',
     });
-    expect(resBiz31Traces.truncatedOrFiltered).toBe(true);
+    expect(resBiz31Traces.hasMoreInput).toBe(true);
+    expect(Boolean(resBiz31Traces.truncatedOrFiltered)).toBe(false);
     expect(resBiz31Traces.processedTraceKeys?.length).toBe(30);
   });
 
@@ -4059,5 +4063,481 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
     expect(ctrlRec?.meta?.eventsUnverifiable).toBeUndefined();
     expect(isProtectedTraceRecord(ctrlRec!)).toBe(false);
     expect(loadedSafeOnly.find((t) => t.traceId === ctrlId)).toBeDefined();
+  });
+
+  // [R2-5-01] P1-A: decouple Git mode (100644/100755) from POSIX group/other bits so publishing,
+  // creating, reverting, and rolling back never widen 0600/0640/0700 or violate restrictive umask.
+  it('[R2-5-01] preserves exact 0600/0640/0700 permissions on publish, rollback, restrictive umask creation, and revert', async () => {
+    if (process.platform === 'win32') return;
+
+    const wikiRoot = join(tmp, 'wiki-r25-01');
+    const stateDir = join(tmp, 'state-r25-01');
+    const wiki = createGitWiki(wikiRoot);
+    const priv600Rel = 'topics/private-600.md';
+    const grp640Rel = 'topics/group-640.md';
+    const exec700Rel = 'topics/exec-700.md';
+    const priv600Abs = join(wikiRoot, priv600Rel);
+    const grp640Abs = join(wikiRoot, grp640Rel);
+    const exec700Abs = join(wikiRoot, exec700Rel);
+
+    const origPriv600 = '---\ntitle: "Private 600"\ntype: topic\nupdated: 2026-12-18\nsummary: "Private page"\n---\n\n# Private 600\n\nSecret body.\n';
+    const origGrp640 = '---\ntitle: "Group 640"\ntype: topic\nupdated: 2026-12-18\nsummary: "Group page"\n---\n\n# Group 640\n\nGroup body.\n';
+    const origExec700 = '---\ntitle: "Exec 700"\ntype: topic\nupdated: 2026-12-18\nsummary: "Exec page"\n---\n\n# Exec 700\n\nExec body.\n';
+
+    writeFileSync(priv600Abs, origPriv600, 'utf8');
+    writeFileSync(grp640Abs, origGrp640, 'utf8');
+    writeFileSync(exec700Abs, origExec700, 'utf8');
+    chmodSync(priv600Abs, 0o600);
+    chmodSync(grp640Abs, 0o640);
+    chmodSync(exec700Abs, 0o700);
+    const baseIdx = readFileSync(join(wikiRoot, 'index.md'), 'utf8').trimEnd();
+    writeFileSync(
+      join(wikiRoot, 'index.md'),
+      `${baseIdx}\n- [Exec 700](${exec700Rel}) — Exec page\n- [Group 640](${grp640Rel}) — Group page\n- [Private 600](${priv600Rel}) — Private page\n`,
+      'utf8',
+    );
+    git(wikiRoot, ['add', '-A']);
+    git(wikiRoot, ['update-index', '--chmod=+x', exec700Rel]);
+    git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'add 0600, 0640, and 0700 pages']);
+    // Ensure live modes match the exact test preconditions after commit.
+    chmodSync(priv600Abs, 0o600);
+    chmodSync(grp640Abs, 0o640);
+    chmodSync(exec700Abs, 0o700);
+    expect(realLint(wiki).ok).toBe(true);
+
+    const storage = new PluginStorage(stateDir, 'L0');
+    const prevUmask = process.umask(0o077);
+    try {
+      // 1. Successful update of 0600, 0640 (100644) and 0700 (100755) under umask 0077 preserves exact modes.
+      const okDriver = new MockCompilerDriver(() => ({
+        wikiUpdates: [
+          {
+            path: priv600Rel,
+            type: 'topic',
+            title: 'Private 600',
+            summary: 'Private page updated',
+            body: 'Updated secret body.',
+            sources: ['trace:t-perm-ok'],
+            mode: 'merge',
+          },
+          {
+            path: grp640Rel,
+            type: 'topic',
+            title: 'Group 640',
+            summary: 'Group page updated',
+            body: 'Updated group body.',
+            sources: ['trace:t-perm-ok'],
+            mode: 'merge',
+          },
+          {
+            path: exec700Rel,
+            type: 'topic',
+            title: 'Exec 700',
+            summary: 'Exec page updated',
+            body: 'Updated exec body.',
+            sources: ['trace:t-perm-ok'],
+            mode: 'merge',
+          },
+        ],
+        consumedInboxPaths: [],
+        processedTraceKeys: ['t-perm-ok'],
+        skillProposals: [],
+        openLoops: [],
+        summary: 'update private/group/exec pages',
+      }));
+      const okRes = await runSingleWriterCompile({
+        wiki,
+        storage,
+        driver: okDriver,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        lintRunner: realLint,
+        newTraces: [makeTrace({ traceId: 't-perm-ok', mode: 'oncall', summary: { signal: 'perm ok' } })],
+        businessRepoSummaries: [],
+      });
+      expect(okRes.status).toBe('completed');
+      expect(lstatSync(priv600Abs).mode & 0o777).toBe(0o600);
+      expect(lstatSync(grp640Abs).mode & 0o777).toBe(0o640);
+      expect(lstatSync(exec700Abs).mode & 0o777).toBe(0o700);
+      expect(git(wikiRoot, ['ls-files', '--stage', priv600Rel]).startsWith('100644 ')).toBe(true);
+      expect(git(wikiRoot, ['ls-files', '--stage', grp640Rel]).startsWith('100644 ')).toBe(true);
+      expect(git(wikiRoot, ['ls-files', '--stage', exec700Rel]).startsWith('100755 ')).toBe(true);
+      expect(git(wikiRoot, ['status', '--porcelain'])).toBe('');
+
+      // 2. EPERM injected in syncFileMode during update of 0600 & 0640 rolls back exact 0600/0640, HEAD, index, and bytes.
+      const headBeforeFail = git(wikiRoot, ['rev-parse', 'HEAD']);
+      const privBytesBeforeFail = readFileSync(priv600Abs, 'utf8');
+      const grpBytesBeforeFail = readFileSync(grp640Abs, 'utf8');
+      const idxBeforeFail = git(wikiRoot, ['ls-files', '--stage', priv600Rel, grp640Rel]);
+      const failDriver = new MockCompilerDriver(() => ({
+        wikiUpdates: [
+          {
+            path: priv600Rel,
+            type: 'topic',
+            title: 'Private 600',
+            summary: 'Should roll back',
+            body: 'Should not persist.',
+            sources: ['trace:t-perm-fail'],
+            mode: 'merge',
+          },
+          {
+            path: grp640Rel,
+            type: 'topic',
+            title: 'Group 640',
+            summary: 'Should roll back',
+            body: 'Should not persist.',
+            sources: ['trace:t-perm-fail'],
+            mode: 'merge',
+          },
+        ],
+        consumedInboxPaths: [],
+        processedTraceKeys: ['t-perm-fail'],
+        skillProposals: [],
+        openLoops: [],
+        summary: 'fail on syncFileMode',
+      }));
+      let failThrown = false;
+      const failRes = await runSingleWriterCompile({
+        wiki,
+        storage,
+        driver: failDriver,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        lintRunner: realLint,
+        newTraces: [makeTrace({ traceId: 't-perm-fail', mode: 'oncall', summary: { signal: 'perm fail' } })],
+        businessRepoSummaries: [],
+        syncFileMode: (targetAbs) => {
+          if (targetAbs.endsWith('private-600.md')) {
+            failThrown = true;
+            throw Object.assign(new Error('EPERM: simulated chmod failure on 0600'), { code: 'EPERM' });
+          }
+        },
+      });
+      expect(failThrown).toBe(true);
+      expect(failRes.status).toBe('failed');
+      expect(failRes.error).toContain('EPERM');
+      expect(failRes.error).not.toContain('rollback incomplete');
+      expect(lstatSync(priv600Abs).mode & 0o777).toBe(0o600);
+      expect(lstatSync(grp640Abs).mode & 0o777).toBe(0o640);
+      expect(readFileSync(priv600Abs, 'utf8')).toBe(privBytesBeforeFail);
+      expect(readFileSync(grp640Abs, 'utf8')).toBe(grpBytesBeforeFail);
+      expect(git(wikiRoot, ['rev-parse', 'HEAD'])).toBe(headBeforeFail);
+      expect(git(wikiRoot, ['ls-files', '--stage', priv600Rel, grp640Rel])).toBe(idxBeforeFail);
+      expect(git(wikiRoot, ['status', '--porcelain'])).toBe('');
+
+      // 3a. New 100644 file created under umask 0077 has mode 0600 (never widened to 0644).
+      const new100644Rel = 'topics/new-umask-600.md';
+      const new100644Abs = join(wikiRoot, new100644Rel);
+      const newFileDriver = new MockCompilerDriver(() => ({
+        wikiUpdates: [{
+          path: new100644Rel,
+          type: 'topic',
+          title: 'New Umask 600',
+          summary: 'Created under umask 0077',
+          body: 'Private by umask.',
+          sources: ['trace:t-new-600'],
+          mode: 'replace',
+        }],
+        consumedInboxPaths: [],
+        processedTraceKeys: ['t-new-600'],
+        skillProposals: [],
+        openLoops: [],
+        summary: 'create new file under umask 0077',
+      }));
+      const newRes = await runSingleWriterCompile({
+        wiki,
+        storage,
+        driver: newFileDriver,
+        botmuxBin: 'botmux',
+        botmuxArgs: [],
+        lintRunner: realLint,
+        newTraces: [makeTrace({ traceId: 't-new-600', mode: 'oncall', summary: { signal: 'new file 0077' } })],
+        businessRepoSummaries: [],
+      });
+      expect(newRes.status).toBe('completed');
+      expect(lstatSync(new100644Abs).mode & 0o777).toBe(0o600);
+      expect(git(wikiRoot, ['ls-files', '--stage', new100644Rel]).startsWith('100644 ')).toBe(true);
+
+      // 3b. New 100755 file created under umask 0177 gets owner exec 0700 while keeping group/other bits 000.
+      const umask177Dir = join(tmp, 'umask-177-r25-01');
+      mkdirSync(umask177Dir, { recursive: true });
+      process.umask(0o177);
+      const exclExec177 = join(umask177Dir, 'new-exec-177.sh');
+      const exclNonExec177 = join(umask177Dir, 'new-plain-177.md');
+      expect(writeFileExclusiveAtomic(exclExec177, '#!/bin/sh\n', 0o755, umask177Dir, 'ensure-owner-exec')).toBe(true);
+      expect(writeFileExclusiveAtomic(exclNonExec177, '# plain\n', 0o644, umask177Dir, 'ensure-owner-exec')).toBe(true);
+      const exec177Mode = lstatSync(exclExec177).mode & 0o777;
+      const nonExec177Mode = lstatSync(exclNonExec177).mode & 0o777;
+      expect(exec177Mode).toBe(0o700);
+      expect(exec177Mode & 0o077).toBe(0);
+      expect(nonExec177Mode).toBe(0o600);
+      expect(nonExec177Mode & 0o077).toBe(0);
+
+      // 4. Revert a 0600 file back to Git 100755: EPERM rollback restores exact 0600; clean revert yields 0700 (0077 === 0).
+      process.umask(0o077);
+      const revRoot = join(tmp, 'wiki-rev-r25-01');
+      const revStateDir = join(tmp, 'state-rev-r25-01');
+      mkdirSync(revStateDir, { recursive: true });
+      const revWiki = createGitWiki(revRoot);
+      const revTargetRel = 'topics/revert-exec-600.md';
+      const revTargetAbs = join(revRoot, revTargetRel);
+      const revV1 = '---\ntitle: "Revert Exec"\ntype: topic\nupdated: 2026-12-18\nsummary: "Exec v1"\n---\n\n# Revert Exec\n\nExec v1 body.\n';
+      const revV2 = '---\ntitle: "Revert Exec"\ntype: topic\nupdated: 2026-12-19\nsummary: "Plain v2"\n---\n\n# Revert Exec\n\nPlain v2 body.\n';
+      writeFileSync(revTargetAbs, revV1, 'utf8');
+      chmodSync(revTargetAbs, 0o700);
+      const revBaseIdx = readFileSync(join(revRoot, 'index.md'), 'utf8').trimEnd();
+      writeFileSync(join(revRoot, 'index.md'), `${revBaseIdx}\n- [Revert Exec](${revTargetRel}) — Exec v1\n`, 'utf8');
+      git(revRoot, ['add', '-A']);
+      git(revRoot, ['update-index', '--chmod=+x', revTargetRel]);
+      git(revRoot, ['commit', '--no-gpg-sign', '-m', 'v1 executable']);
+      expect(realLint(revWiki).ok).toBe(true);
+
+      writeFileSync(revTargetAbs, revV2, 'utf8');
+      chmodSync(revTargetAbs, 0o600);
+      writeFileSync(join(revRoot, 'index.md'), `${revBaseIdx}\n- [Revert Exec](${revTargetRel}) — Plain v2\n`, 'utf8');
+      git(revRoot, ['add', '-A']);
+      git(revRoot, ['update-index', '--chmod=-x', revTargetRel]);
+      git(revRoot, ['commit', '--no-gpg-sign', '-m', 'v2 non-executable']);
+      chmodSync(revTargetAbs, 0o600);
+      expect(realLint(revWiki).ok).toBe(true);
+
+      const shaToRevert = git(revRoot, ['rev-parse', 'HEAD']);
+      const idxBeforeRev = git(revRoot, ['ls-files', '--stage', revTargetRel]);
+
+      // 4a. EPERM on syncFileMode rolls back to exact 0600 (never widened to 0644).
+      let revPermThrown = false;
+      expect(() => revertWikiCommit(revWiki, shaToRevert, realLint, {
+        stateDir: revStateDir,
+        syncFileMode: (targetAbs) => {
+          if (targetAbs.endsWith('revert-exec-600.md')) {
+            revPermThrown = true;
+            throw Object.assign(new Error('EPERM: revert 0600 -> 100755 failure'), { code: 'EPERM' });
+          }
+        },
+      })).toThrow(/EPERM: revert 0600 -> 100755 failure/);
+      expect(revPermThrown).toBe(true);
+      expect(lstatSync(revTargetAbs).mode & 0o777).toBe(0o600);
+      expect(readFileSync(revTargetAbs, 'utf8')).toBe(revV2);
+      expect(git(revRoot, ['rev-parse', 'HEAD'])).toBe(shaToRevert);
+      expect(git(revRoot, ['ls-files', '--stage', revTargetRel])).toBe(idxBeforeRev);
+      expect(git(revRoot, ['status', '--porcelain'])).toBe('');
+
+      // 4b. Successful revert turns 0600 into 0700 (owner exec added, group/other bits stay 0).
+      const reverted = revertWikiCommit(revWiki, shaToRevert, realLint, { stateDir: revStateDir });
+      expect(reverted.newSha).not.toBe(shaToRevert);
+      const afterRevMode = lstatSync(revTargetAbs).mode & 0o777;
+      expect(afterRevMode).toBe(0o700);
+      expect(afterRevMode & 0o077).toBe(0);
+      expect(readFileSync(revTargetAbs, 'utf8')).toBe(revV1);
+      expect(git(revRoot, ['ls-files', '--stage', revTargetRel]).startsWith('100755 ')).toBe(true);
+      expect(git(revRoot, ['status', '--porcelain'])).toBe('');
+    } finally {
+      process.umask(prevUmask);
+    }
+  });
+
+  // [R2-5-02] P1-B: real runSingleWriterCompile across two consecutive rounds advances past 40 empty inbox notes,
+  // 30 empty-signal traces without prematurely acknowledging out-of-batch items, and still narrows on MAX_PAGES overflow.
+  it('[R2-5-02] advances 41 inbox notes, 31 traces, and MAX_PAGES overflow across consecutive compile rounds without head-of-line blocking', async () => {
+    const okLint = () => ({
+      ok: true,
+      errors: [],
+      warnings: [],
+      stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
+    });
+    const driver = new HeuristicCompilerDriver();
+
+    // 1. 41 inbox notes sorted by name: first 40 H1-only empty notes + 41st valid note.
+    const inboxWikiRoot = join(tmp, 'wiki-r25-02-inbox');
+    const inboxStateDir = join(tmp, 'state-r25-02-inbox');
+    const inboxWiki = createGitWiki(inboxWikiRoot);
+    const inboxStorage = new PluginStorage(inboxStateDir, 'L0');
+    const inboxDir = join(inboxWikiRoot, 'inbox');
+    mkdirSync(inboxDir, { recursive: true });
+    for (let i = 1; i <= 40; i += 1) {
+      const num = String(i).padStart(3, '0');
+      writeFileSync(
+        join(inboxDir, `${num}-empty.md`),
+        `---\ntitle: Empty Note ${num}\nkind: topic\nconfidence: high\n---\n\n# Empty Note ${num}\n`,
+        'utf8',
+      );
+    }
+    writeFileSync(
+      join(inboxDir, '041-valid.md'),
+      '---\ntitle: Payment Gateway Runbook\nkind: entity\nentity: payment-gateway\nconfidence: high\n---\n\n# Payment Gateway Runbook\n\n- Always verify connection pool limits before restarting payment-gateway pods.\n',
+      'utf8',
+    );
+
+    const inboxRun1 = await runSingleWriterCompile({
+      wiki: inboxWiki,
+      storage: inboxStorage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: okLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    expect(inboxRun1.status).toBe('completed');
+    expect(inboxRun1.inboxConsumed).toBe(40);
+    expect(listInboxNotes(inboxWikiRoot)).toEqual(['041-valid.md']);
+
+    const inboxRun2 = await runSingleWriterCompile({
+      wiki: inboxWiki,
+      storage: inboxStorage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: okLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    expect(inboxRun2.status).toBe('completed');
+    expect(inboxRun2.inboxConsumed).toBe(1);
+    expect(inboxRun2.wikiPagesCreated + inboxRun2.wikiPagesUpdated).toBeGreaterThanOrEqual(1);
+    expect(listInboxNotes(inboxWikiRoot)).toEqual([]);
+    const pgPage = join(inboxWikiRoot, 'entities', 'payment-gateway.md');
+    expect(existsSync(pgPage)).toBe(true);
+    expect(readFileSync(pgPage, 'utf8')).toContain('connection pool limits');
+
+    // 2. 31 traces: first 30 empty-signal traces + 31st valid trace with content.
+    const traceWikiRoot = join(tmp, 'wiki-r25-02-trace');
+    const traceStateDir = join(tmp, 'state-r25-02-trace');
+    const traceWiki = createGitWiki(traceWikiRoot);
+    const traceStorage = new PluginStorage(traceStateDir, 'L0');
+    const traces31: ExportedTraceRecord[] = [];
+    const nextCursor31: Record<string, { mtimeMs: number; updatedAt: string; size: number; traceId: string }> = {};
+    const keysById31: Record<string, string> = {};
+    for (let i = 1; i <= 30; i += 1) {
+      const id = `trace-r25-empty-${String(i).padStart(3, '0')}`;
+      const key = `hub:${id}`;
+      traces31.push({
+        schemaVersion: 1,
+        traceId: id,
+        sessionId: `sess-${id}`,
+        mode: 'oncall',
+        scope: 'chat',
+        status: 'closed',
+        createdAt: '2026-12-19T00:00:00.000Z',
+        updatedAt: '2026-12-19T00:05:00.000Z',
+        turnCount: 1,
+        loadedSkills: [],
+        summary: {},
+        origin: {},
+        events: [],
+        metrics: { toolCallCount: 0, errorCount: 0 },
+      });
+      keysById31[id] = key;
+      nextCursor31[key] = { mtimeMs: 1000 + i, updatedAt: '2026-12-19T00:05:00.000Z', size: 120, traceId: id };
+    }
+    const validTraceId = 'trace-r25-valid-031';
+    const validTraceKey = `hub:${validTraceId}`;
+    const validTrace = makeTrace({
+      traceId: validTraceId,
+      mode: 'oncall',
+      summary: {
+        signal: 'checkout-service elevated 502 latency',
+        finding: 'Restart stale checkout-service worker pool after Redis failover.',
+      },
+    });
+    traces31.push(validTrace);
+    keysById31[validTraceId] = validTraceKey;
+    nextCursor31[validTraceKey] = { mtimeMs: 2031, updatedAt: '2026-12-19T01:10:00.000Z', size: 420, traceId: validTraceId };
+
+    const traceRun1 = await runSingleWriterCompile({
+      wiki: traceWiki,
+      storage: traceStorage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: okLint,
+      newTraces: traces31,
+      traceKeysById: keysById31,
+      nextTraceCursor: nextCursor31,
+      businessRepoSummaries: [],
+    });
+    expect(traceRun1.status).toBe('noop');
+    const cursorAfterRun1 = traceStorage.loadTraceCursor(traceWiki.id);
+    expect(Object.keys(cursorAfterRun1).length).toBe(30);
+    expect(cursorAfterRun1[validTraceKey]).toBeUndefined();
+    for (let i = 1; i <= 30; i += 1) {
+      expect(cursorAfterRun1[`hub:trace-r25-empty-${String(i).padStart(3, '0')}`]).toBeDefined();
+    }
+
+    const remainingTraces = traces31.filter((t) => !cursorAfterRun1[keysById31[t.traceId]!]);
+    expect(remainingTraces.map((t) => t.traceId)).toEqual([validTraceId]);
+    const traceRun2 = await runSingleWriterCompile({
+      wiki: traceWiki,
+      storage: traceStorage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: okLint,
+      newTraces: remainingTraces,
+      traceKeysById: keysById31,
+      nextTraceCursor: nextCursor31,
+      businessRepoSummaries: [],
+    });
+    expect(traceRun2.status).toBe('completed');
+    expect(traceRun2.wikiPagesCreated + traceRun2.wikiPagesUpdated).toBeGreaterThanOrEqual(1);
+    const cursorAfterRun2 = traceStorage.loadTraceCursor(traceWiki.id);
+    expect(Object.keys(cursorAfterRun2).length).toBe(31);
+    expect(cursorAfterRun2[validTraceKey]).toBeDefined();
+    const checkoutPage = join(traceWikiRoot, 'entities', 'checkout-service.md');
+    expect(existsSync(checkoutPage)).toBe(true);
+    expect(readFileSync(checkoutPage, 'utf8')).toContain('Redis failover');
+
+    // 3. 41 distinct valid entity inbox notes triggering MAX_WIKI_UPDATES=25 overflow:
+    // round 1 narrows via truncatedOrFiltered to only the 25 notes that entered pages; round 2 consumes remaining 16.
+    const capWikiRoot = join(tmp, 'wiki-r25-02-cap');
+    const capStateDir = join(tmp, 'state-r25-02-cap');
+    const capWiki = createGitWiki(capWikiRoot);
+    const capStorage = new PluginStorage(capStateDir, 'L0');
+    const capInboxDir = join(capWikiRoot, 'inbox');
+    mkdirSync(capInboxDir, { recursive: true });
+    for (let i = 1; i <= 41; i += 1) {
+      const num = String(i).padStart(3, '0');
+      writeFileSync(
+        join(capInboxDir, `${num}-entity.md`),
+        `---\ntitle: Service Alpha ${num}\nkind: entity\nentity: svc-alpha-${num}\nconfidence: high\n---\n\n# Service Alpha ${num}\n\n- Service svc-alpha-${num} requires health check timeout 5s.\n`,
+        'utf8',
+      );
+    }
+
+    const capRun1 = await runSingleWriterCompile({
+      wiki: capWiki,
+      storage: capStorage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: okLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    expect(capRun1.status).toBe('completed');
+    expect(capRun1.wikiPagesCreated).toBe(25);
+    expect(capRun1.inboxConsumed).toBe(25);
+    const remainingInboxAfterCap1 = [...listInboxNotes(capWikiRoot)].sort();
+    expect(remainingInboxAfterCap1).toEqual(
+      Array.from({ length: 16 }, (_, i) => `${String(26 + i).padStart(3, '0')}-entity.md`),
+    );
+
+    const capRun2 = await runSingleWriterCompile({
+      wiki: capWiki,
+      storage: capStorage,
+      driver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: okLint,
+      newTraces: [],
+      businessRepoSummaries: [],
+    });
+    expect(capRun2.status).toBe('completed');
+    expect(capRun2.wikiPagesCreated).toBe(16);
+    expect(capRun2.inboxConsumed).toBe(16);
+    expect(listInboxNotes(capWikiRoot)).toEqual([]);
+    expect(existsSync(join(capWikiRoot, 'entities', 'svc-alpha-001.md'))).toBe(true);
+    expect(existsSync(join(capWikiRoot, 'entities', 'svc-alpha-026.md'))).toBe(true);
+    expect(existsSync(join(capWikiRoot, 'entities', 'svc-alpha-041.md'))).toBe(true);
   });
 });
