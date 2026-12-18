@@ -9400,6 +9400,26 @@ export function LarkToolBindingSection(props: { bot: BotDefaultsRow; patchBot: P
     });
   }
 
+  // 内核追溯不到会话进程的后台调用（nohup/setsid、被改挂父进程的子线程、proc 扫描超时）
+  // 凭会话绑定密钥证明成员。默认关；开启即把同 UID 视为同一信任域。依赖应用绑定文件。
+  const sessionKeyProof = bot.sessionKeyProof === true;
+  const [keyProofBusy, setKeyProofBusy] = useState(false);
+  const [keyProofStatus, setKeyProofStatus] = useState<StatusMessage>(null);
+
+  async function saveSessionKeyProof(next: boolean): Promise<void> {
+    const previous = sessionKeyProof;
+    patchBot(bot.larkAppId, { sessionKeyProof: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/session-key-proof`, {
+        enabled: next,
+      }),
+      setStatus: setKeyProofStatus,
+      setBusy: setKeyProofBusy,
+      saved: tr('botDefaults.sessionKeyProofSaved'),
+      rollback: () => patchBot(bot.larkAppId, { sessionKeyProof: previous }),
+    });
+  }
+
   return (
     <section className="bd-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionLarkToolBinding')}</h3>
@@ -9429,6 +9449,20 @@ export function LarkToolBindingSection(props: { bot: BotDefaultsRow; patchBot: P
       ) : null}
       <div className="actions">
         <StatusSpan status={fallbackStatus} attr={{ 'data-lark-user-owner-fallback-status': '' }} />
+      </div>
+      <ToggleRow
+        checked={sessionKeyProof}
+        disabled={keyProofBusy || !bound}
+        dataAction="toggle-session-key-proof"
+        title={tr('botDefaults.sessionKeyProofToggle')}
+        help={tr('botDefaults.sessionKeyProofHelp')}
+        onChange={checked => void saveSessionKeyProof(checked)}
+      />
+      {!bound ? (
+        <p className="bd-section-note" data-session-key-proof-note="unbound">{tr('botDefaults.sessionKeyProofUnbound')}</p>
+      ) : null}
+      <div className="actions">
+        <StatusSpan status={keyProofStatus} attr={{ 'data-session-key-proof-status': '' }} />
       </div>
     </section>
   );
