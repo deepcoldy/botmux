@@ -273,6 +273,31 @@ describe('host-required MCP result isolation', () => {
     expect(merged['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
   });
 
+  it('merges duplicate tool modes by protection strength matching pre-slots array semantics', () => {
+    // Legacy array entries are explicit delivery grants. They upgrade a default
+    // metadata tool to delivery, but never override the dedicated projection or
+    // host-status paths (which master preserved via hardcoded data-mcp modes).
+    const arrayMerge = protectedResultEgressPolicy(true, { 'data-mcp': [
+      'data_mcp_query_plan', 'validate_sql_for_user', 'get_query_delivery_status_for_user',
+      'run_query_for_user',
+    ] })!;
+    expect(arrayMerge['data-mcp']!.tools.data_mcp_query_plan?.mode).toBe('delivery');
+    expect(arrayMerge['data-mcp']!.tools.validate_sql_for_user?.mode).toBe('projected-status');
+    expect(arrayMerge['data-mcp']!.tools.get_query_delivery_status_for_user?.mode).toBe('host-status');
+    expect(arrayMerge['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
+    // An object declaration may only strengthen, never weaken, a default mode.
+    const objectMerge = protectedResultEgressPolicy(true, { 'data-mcp': {
+      tools: {
+        data_mcp_query_plan: { mode: 'deny' },
+        validate_sql_for_user: 'metadata',
+        run_query_for_user: 'metadata',
+      },
+    } })!;
+    expect(objectMerge['data-mcp']!.tools.data_mcp_query_plan?.mode).toBe('deny');
+    expect(objectMerge['data-mcp']!.tools.validate_sql_for_user?.mode).toBe('projected-status');
+    expect(objectMerge['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
+  });
+
   it('allows an explicit host migration to replace compatibility defaults with a complete generic declaration', () => {
     const migrated = protectedResultEgressPolicy(true, { 'data-mcp': {
       replaceHostDefaults: true, resourceOpaque: true, cardTitleOnly: true,
@@ -603,6 +628,23 @@ describe('host-required MCP result isolation', () => {
     expect(JSON.parse((result.content[0] as { text: string }).text)).toMatchObject({
       delivered: true, deliveryId: 'delivery_canary_001', fileCount: 7, messageIds: ['om_safe'],
     });
+  });
+
+  it('upgrades a legacy-array-listed built-in metadata tool to protected delivery (no plaintext leak)', async () => {
+    // Master semantics: listing a tool in the legacy array forces isolation even
+    // when the hardcoded data-mcp mode is metadata; the raw result is rejected
+    // and a fail-closed failure card is delivered, so the canary never reaches
+    // the model. The declarative merge must not let the built-in metadata mode
+    // overwrite that explicit delivery grant.
+    const policy = protectedResultEgressPolicy(true, { 'data-mcp': ['data_mcp_query_plan'] })!;
+    expect(policy['data-mcp']!.tools.data_mcp_query_plan?.mode).toBe('delivery');
+    const { client, delivered } = await setup({ resultEgressPolicy: policy }, ['data-mcp']);
+    const result = await client.callTool({ name: 'data_mcp_query_plan' });
+    const text = (result.content[0] as { text: string }).text;
+    expect(JSON.parse(text)).toEqual({ status: 'submitted' });
+    expect(text).not.toContain(CANARY);
+    expect(text).not.toContain('metadata:');
+    expect(delivered).toHaveBeenCalledTimes(1);
   });
 
   it('does not retain turns for validation, metadata or another plugin', async () => {

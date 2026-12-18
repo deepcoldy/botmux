@@ -95,7 +95,8 @@
 
 ### 锁定与显式迁移
 
-- 缺省合并是单调的：兼容默认的同名工具优先，状态/回读策略位只能保持或增强，普通追加声明不能降级。
+- 缺省合并是单调的：工具模式按保护强度取强（`metadata < delivery < host-status < projected-status < deny`），同名冲突时不允许任何声明把已锁定的模式减弱；同强度保留宿主兼容默认（保留旧 `project` 回调与可见性）。状态/回读策略位只能保持或增强，普通追加声明不能降级。
+- 旧数组形式的每个名字是显式投递授权：当兼容默认只把该工具分类为 `metadata` 时，数组成员把它升级为 `delivery`（复刻数组时代「列入即强制隔离，即使硬编码模式是 metadata」的语义，原始明文结果会被拒并走失败卡）；数组列出 `projected-status`/`host-status` 工具时仍保留其专用路径，不被 `delivery` 覆盖。
 - `replaceHostDefaults: true` 是唯一的兼容默认退出机制。它只存在于 `bots.json` → 冻结 Session → worker init 的宿主配置链，不存在于插件 manifest 或 MCP 协议。使用它时必须给出完整替代 `tools`；未列工具仍然 deny。
 - `project` 函数是仅供宿主兼容代码使用的内部投影器。JSON 配置校验拒绝函数和内部归一化字段；通用插件只能声明 `projection` 数据。
 - 修改 live bots 配置不改写已创建会话；fork/recovery 继续复制同一份声明。策略归一化还会深冻结嵌套工具与投影字段，防止后续对象 mutation 改变已接纳行为。
@@ -126,7 +127,7 @@ Gateway、通用策略归一化、通用投影和 Store 主判断不包含这些
 迁移步骤：
 
 1. **插件仓先行**：在独立 data-mcp 插件仓把 SQL/ClickHouse/DLC 错误归约为通用 issue codes 与有界诊断字段，完成插件侧兼容性测试。不要在宿主新增领域错误码。
-2. **灰度配置**：在目标 bot 的 `protectedResultTools["data-mcp"]` 写完整的对象式通用声明，并显式设置 `replaceHostDefaults: true`。先在新会话验证 delivery、状态、失败投影和未声明工具拒绝；旧会话继续使用其冻结策略。
+2. **灰度配置**：在目标 bot 的 `protectedResultTools["data-mcp"]` 写完整的对象式通用声明，并显式设置 `replaceHostDefaults: true`。先在新会话验证 delivery、状态、失败投影和未声明工具拒绝；旧会话继续使用其冻结策略。**前置限制：在迁移协议缺口（有界数组诊断、按工具协议注入能力标记，跟踪 #5569）落地前，受管 data-mcp 不得启用 `replaceHostDefaults: true`**；在此之前只使用默认兼容声明或旧数组形式（旧数组对 metadata 工具的投递升级由合并强度规则保留）。
 3. **保留旧索引保护**：迁移不会重写既有 protected-results-v1。缺少 `context.readProtection` 的旧 data-mcp 记录继续由兼容 fallback 保持 resourceOpaque/cardTitleOnly，不能因切换新协议而放开历史消息。
 4. **全量切流**：确认所有受管部署均已显式声明并切换到新会话后，移除 `legacyProtectedResultPolicies()` 的默认注入和旧 SQL 投影器。此步骤不再改变已显式迁移部署的行为。
 5. **最终清理**：只有当运维确认不再有需要读取的旧格式 data-mcp 索引后，才删除旧索引 read fallback。若仍需读取历史结果，可以长期保留这个无 SQL 语义的极小 fallback；不得为了删代码而降低历史记录保护。
