@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
-import { findOnlineDaemon } from '../utils/daemon-discovery.js';
+import { findOnlineDaemon, parseDaemonIpcPort } from '../utils/daemon-discovery.js';
 import {
   darwinReadLiveProcessBsdInfo,
   darwinReadProcessArgsAndEnv,
@@ -212,7 +212,11 @@ export function resolveBotmuxAncestorContext(
   // A daemon restarted from another managed session can legitimately retain
   // that outer session id above the current worker. Select the nearest complete
   // session; resolveCurrentActor then binds it to the live process marker.
-  const livePort = findOnlineDaemon(nearest.larkAppId)?.ipcPort;
+  // The descriptor is a routing hint like the env port; only a valid loopback
+  // port may replace the already-valid ancestor port. An out-of-range value in
+  // a corrupt descriptor falls back to the kernel-held env port instead of
+  // routing at an unusable endpoint.
+  const livePort = parseDaemonIpcPort(findOnlineDaemon(nearest.larkAppId)?.ipcPort);
   return livePort === undefined ? nearest : { ...nearest, ipcPort: livePort };
 }
 

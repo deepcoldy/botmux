@@ -64,6 +64,32 @@ describe('current actor client contract', () => {
     } finally {
       vi.unstubAllEnvs();
       rmSync(dataDir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps the ancestor env port when the online descriptor carries an invalid port', () => {
+    const root = mkdtempSync(join(tmpdir(), 'actor-env-'));
+    const env = {
+      BOTMUX: '1', BOTMUX_SESSION_ID: 's1', BOTMUX_LARK_APP_ID: 'cli_app',
+      BOTMUX_DAEMON_IPC_PORT: '7956',
+    };
+    writeProcEnv(root, 20, 10, env);
+    writeProcEnv(root, 10, 1, env);
+    const dataDir = mkdtempSync(join(tmpdir(), 'actor-data-'));
+    mkdirSync(join(dataDir, 'dashboard-daemons'));
+    writeFileSync(join(dataDir, 'dashboard-daemons', 'app.json'), JSON.stringify({
+      larkAppId: 'cli_app', ipcPort: 70_000, pid: 1, lastHeartbeat: Date.now(),
+    }));
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    try {
+      expect(resolveBotmuxAncestorContext(20, root)).toEqual({
+        sessionId: 's1', larkAppId: 'cli_app', ipcPort: 7956,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
