@@ -9818,7 +9818,11 @@ const server = createServer(async (req, res) => {
       daemons: () => registry.list(),
       proxyToDaemon,
       readJsonBody: body => readJsonBody(body),
-      applyGlobalOps: ops => applyGlobalSessionEnvOps(ops),
+      applyGlobalOps: ops => applyGlobalSessionEnvOps(ops, {
+        botsPath: resolveBotsConfigFile(),
+        loadBots: () => existsSync(resolveBotsConfigFile()) ? loadBotConfigs() : [],
+        daemonBackendType: config.daemon.backendType,
+      }),
       jsonRes,
     })) return;
 

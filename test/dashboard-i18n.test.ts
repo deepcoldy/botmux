@@ -18,6 +18,16 @@ function expectCliListed(text: string, cliId: string): void {
 }
 
 describe('dashboard i18n helpers', () => {
+  it('localizes both dynamically selected trace empty states in Chinese and English', () => {
+    const zh = createDashboardTranslator('zh');
+    const en = createDashboardTranslator('en');
+    for (const key of ['ocTrace.empty', 'ocTrace.emptyHint', 'ocTrace.off', 'ocTrace.offHint']) {
+      expect(zh(key)).not.toBe(key);
+      expect(en(key)).not.toBe(key);
+      expect(zh(key)).not.toBe(en(key));
+    }
+  });
+
   it('defines every literal tr() key used by the Dashboard UI', () => {
     const root = fileURLToPath(new URL('../src/dashboard/web/', import.meta.url));
     const keys = new Set<string>();
