@@ -35,11 +35,69 @@ describe('protectedResultTools setup validation', () => {
     expect(validateBotConfigEntries([{ ...entry,
       protectedResultTools: { 'data-plugin': ['query', 'export.v1'] } }])).toEqual({ ok: true, count: 1 });
   });
+  it('accepts generic host-locked tool modes and status projection declarations', () => {
+    expect(validateBotConfigEntries([{ ...entry, protectedResultTools: {
+      'custom-report-mcp': {
+        hostStatusVisible: true, resourceOpaque: true, cardTitleOnly: true,
+        tools: {
+          catalog: 'metadata', render: 'delivery', status: { mode: 'host-status', hostStatusVisible: true },
+          validate: { mode: 'projected-status', projection: {
+            schemaVersion: 1, successStatus: 'ready', failureStatus: 'invalid',
+            successFields: { token: { type: 'string', pattern: 'rpt_[a-z0-9]+' } },
+            issueSummaries: { invalid_definition: 'Report definition is invalid' },
+            diagnosticFields: {
+              provider_code: { type: 'string', pattern: '[A-Z][A-Z0-9_]+' },
+              echoed_names: { type: 'string[]', pattern: '[A-Za-z_][A-Za-z0-9_]*', maxItems: 3,
+                boundToRequestArgument: 'report_definition', issueCodes: ['invalid_definition'],
+                when: { field: 'provider_code', values: ['REPORT_FIELD_UNKNOWN'] } },
+            },
+            requestArguments: { report_id: 'string' },
+          } },
+        },
+      },
+    } }])).toEqual({ ok: true, count: 1 });
+  });
+  const declarationWithDiagnostics = (diagnosticFields: Record<string, unknown>) => ({
+    protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status' as const, projection: {
+      schemaVersion: 1 as const, issueSummaries: { invalid: 'Invalid request' }, diagnosticFields,
+    } } } } },
+  });
   it.each([
     { protectedResults: false, protectedResultTools: { 'data-plugin': ['query'] } },
     { protectedResultTools: { 'data-plugin': [] } },
     { protectedResultTools: { 'bad/plugin': ['query'] } },
     { protectedResultTools: { 'data-plugin': ['*'] } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: 'metadata' }, denyUnlisted: false } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: 'unknown-mode' } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status' } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: 'projected-status' } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'delivery', hostStatusVisible: true } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status', projection: {
+      schemaVersion: 1, successStatus: 'validation_error', issueSummaries: { invalid: 'Invalid request' },
+    } } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status', projection: {
+      schemaVersion: 1, successFields: { status: { type: 'string', pattern: '.*' } },
+      issueSummaries: { invalid: 'Invalid request' },
+    } } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status', projection: {
+      schemaVersion: 1, issueSummaries: { invalid: 'Invalid request' },
+      diagnosticFields: { code: { type: ['string'] } },
+    } } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status', projection: {
+      schemaVersion: 1, issueSummaries: { invalid: 'Invalid request' },
+      requestArguments: { ids: ['string'] },
+    } } } } } },
+    declarationWithDiagnostics({ names: { type: 'string[]', pattern: '[a-z]+', maxItems: 0,
+      boundToRequestArgument: 'text' } }),
+    declarationWithDiagnostics({ names: { type: 'string[]', pattern: '[a-z]+', maxItems: 3,
+      boundToRequestArgument: 'text', issueCodes: ['missing'] } }),
+    declarationWithDiagnostics({ names: { type: 'string[]', pattern: '[a-z]+', maxItems: 3,
+      boundToRequestArgument: 'text', when: { field: 'missing', values: ['x'] } } }),
+      declarationWithDiagnostics({ code: { type: 'string', pattern: '(a+)+' } }),
+      declarationWithDiagnostics({ code: { type: 'string', pattern: '(a+){2}' } }),
+      declarationWithDiagnostics({ code: { type: 'string', pattern: '(a|a){16}' } }),
+      declarationWithDiagnostics({ names: { type: 'string[]', pattern: '(a|a)*', maxItems: 3,
+        boundToRequestArgument: 'text' } }),
   ])('rejects malformed isolation configuration before daemon startup: %j', change => {
     expect(validateBotConfigEntries([{ ...entry, ...change }])).toMatchObject({ ok: false });
   });

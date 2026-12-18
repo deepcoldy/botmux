@@ -24288,10 +24288,22 @@ dialog select[multiple]:hover:not(:disabled) {
 }
 
 .sect-sort-pop[data-menu~="bd-field-menu"] {
-  width: var(--anchor-width);
-  min-width: var(--anchor-width);
+  /* 不再锁死成触发器宽度：触发器可能只显示短选项（如「停止发送」），而另一个选项
+     更长（「改发到群顶层（默认）」），锁宽会把长选项裁成省略号。按选项内容自然
+     展开，同时不窄于触发器与全局最小宽度；窄屏用视口宽度兜底，长列表仍可纵向滚动。 */
+  width: max-content;
+  min-width: max(var(--dropdown-popover-min-width), var(--anchor-width, 0px));
+  max-width: min(480px, calc(100vw - 16px));
   max-height: min(280px, 42vh, var(--available-height, 100vh));
   overflow-y: auto;
+}
+
+/* 话题策略下方的场景说明：<small> 默认 inline，纵向 margin 不生效，会紧贴下拉；
+   弹层与触发器之间有 8px 间隙，inline 文字的字顶会露进这条缝、被弹层切成残线。
+   改成 block 并留出 12px，让首行文字整体落在不透明弹层之下。 */
+.bot-defaults-page .bd-subsection > .bd-section-note[data-topic-unavailable-scene] {
+  display: block;
+  margin-top: 12px;
 }
 
 /* 下拉选项的第二行说明（hint）：标题单行省略，副文案可折行，整块按钮变高、
@@ -35513,8 +35525,20 @@ a.card-menu-item {
 /* ── 管理 → 终端（宿主网页终端）──────────────────────────────────────────────
    终端区本身固定深色（与会话终端页同一套 Tokyo Night 底色），外框跟随 dashboard 主题。
    终端节点由 host-terminal-client.ts 命令式挂进 .terminal-host，React 不管它的子节点。 */
+.chrome-body:has(.terminal-page) {
+  padding: 0;
+  gap: 0;
+}
+
+.workspace:has(.terminal-page) {
+  margin-left: var(--sidebar-w, 248px);
+  padding: 0;
+}
+
 main:has(.terminal-page) {
-  padding-bottom: 12px;
+  width: 100%;
+  margin-right: 0;
+  padding: 0;
   overflow: hidden;
 }
 
@@ -35524,10 +35548,10 @@ main:has(.terminal-page) {
   gap: 0;
   height: 100%;
   min-height: 0;
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   overflow: hidden;
   background: #1a1b26;
-  box-shadow: var(--sh-md);
+  box-shadow: none;
   animation: none;
 }
 
@@ -35726,7 +35750,7 @@ main:has(.terminal-page) {
 
 .terminal-host {
   position: absolute;
-  inset: 6px 4px 4px 10px;
+  inset: 0;
   /* xterm 内部层（WebGL 的 link-layer 画布、helpers、滚动条）各自带 z-index，不隔离会
      越过下面的退出提示条，把按钮点击吃掉。 */
   z-index: 0;
@@ -35747,6 +35771,15 @@ main:has(.terminal-page) {
 
 .host-terminal-view .xterm {
   height: 100%;
+}
+
+.host-terminal-view.is-fixed-grid {
+  overflow: auto;
+}
+
+.host-terminal-view.is-fixed-grid .xterm {
+  height: auto;
+  min-height: 100%;
 }
 
 .host-terminal-view .xterm-viewport {
@@ -36070,15 +36103,17 @@ html.terminal-immersive-lock body {
     padding: 0 8px;
   }
 
-  .terminal-host {
-    inset: 4px 2px 2px 6px;
-  }
-
   .terminal-picker {
     top: 38px;
     width: calc(100% - 12px);
     /* 选择器挂在顶栏里，百分比会按顶栏高度算；按可视区（沉浸时随软键盘变）给上限。 */
     max-height: min(560px, calc(var(--vv-height, 100dvh) - 56px));
+  }
+}
+
+@media (max-width: 980px) {
+  .workspace:has(.terminal-page) {
+    margin-left: 0;
   }
 }
 

@@ -11,6 +11,7 @@ import { normalizeCodexBrowserConfig } from '../core/codex-browser-config.js';
 import { normalizeEnvPolicy } from '../core/env-policy.js';
 import { normalizeExistingAppServerConfig } from '../core/existing-app-server.js';
 import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
+import { isProtectedResultToolsConfig } from '../core/plugins/mcp/protected-result-policy.js';
 import { normalizeCredentialsSourceDir } from '../services/cli-credential-source.js';
 import { normalizeClaudeCodeBotConfig } from '../services/claude-mcp-isolation-policy.js';
 import { normalizeCodexInstancePool, validateCodexInstanceRoster } from '../services/codex-instance-pool.js';
@@ -197,12 +198,8 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
         throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
       }
       if (entry.protectedResultTools !== undefined) {
-        if (entry.protectedResults !== true || !entry.protectedResultTools
-          || typeof entry.protectedResultTools !== 'object' || Array.isArray(entry.protectedResultTools)
-          || Object.entries(entry.protectedResultTools).some(([pluginId, tools]) =>
-            !/^[a-z0-9][a-z0-9-]{0,99}$/.test(pluginId) || !Array.isArray(tools) || !tools.length
-            || tools.some(tool => typeof tool !== 'string' || !/^[A-Za-z0-9_.-]{1,200}$/.test(tool)))) {
-          throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and explicit plugin tool names`);
+        if (entry.protectedResults !== true || !isProtectedResultToolsConfig(entry.protectedResultTools)) {
+          throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and valid legacy tool lists or protected plugin declarations`);
         }
       }
       if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {

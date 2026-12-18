@@ -23,8 +23,15 @@ describe("TraeX auto-model input queue and worker restart real Worker and PTY", 
     }
     const sendFollowUp = () => f.sendInput('second request that was queued', 'om_second');
     if (arrival === 'while busy') sendFollowUp();
+    // The unconfirmed/quarantined head is governed by the worker's 30s bounded
+    // submit-verification lease (this fixture only shortens the confirmed-start
+    // grace to 1.5s), and the quarantine release + prune + IPC emit + poll need
+    // extra wall time on a saturated host. Give the exact-event wait room
+    // above that lease; the predicate is unchanged (exact turn + reason), so
+    // a real attribution regression still fails — just after the bounded wait.
     await f.wait(() => f.messages.some(message => message.type === 'turn_input_superseded'
-      && message.turnId === 'om_first' && message.reason === 'structured_pre_start_expired'), 'first attribution expired');
+      && message.turnId === 'om_first' && message.reason === 'structured_pre_start_expired'),
+      'first attribution expired', 50_000);
     // Give post-retirement flush retries a chance to run while the stale
     // composer is visible but native working still owns the session.
     if (arrival === 'while busy') await new Promise(resolveWait => setTimeout(resolveWait, 800));
@@ -46,7 +53,9 @@ describe("TraeX auto-model input queue and worker restart real Worker and PTY", 
       'first request with delayed rollout', 'second request that was queued',
     ]);
     expect(rows(f.launches).map(row => row.model)).toEqual(['core']);
-  }, 65_000);
+    // 90s covers the 50s attribution wait plus cold fixture startup and the
+    // bounded 8s successor-terminal wait on a starved self-hosted slot.
+  }, 90_000);
 
   it('adopts positive native completion observed before attribution retirement', async () => {
     const f = await fixture(true, false, false, undefined, false, undefined, false, 'delayed-first-rollout',
@@ -58,13 +67,14 @@ describe("TraeX auto-model input queue and worker restart real Worker and PTY", 
     await new Promise(resolve => setTimeout(resolve, 1_500));
     f.sendInput('second request after early completion', 'om_second');
     await f.wait(() => f.messages.some(message => message.type === 'turn_input_superseded'
-      && message.turnId === 'om_first' && message.reason === 'structured_pre_start_expired'), 'first attribution expired');
+      && message.turnId === 'om_first' && message.reason === 'structured_pre_start_expired'),
+      'first attribution expired', 50_000);
     await f.wait(() => f.messages.some(message => message.type === 'turn_terminal'
       && message.turnId === 'om_second' && message.status === 'completed'), 'successor uses the retained completion proof', 8_000);
     expect(rows(f.submissions).map(row => row.text.split(/[\r\n]/)[0])).toEqual([
       'first request completes before retirement', 'second request after early completion',
     ]);
-  }, 65_000);
+  }, 90_000);
 
   it('buffers rapid fresh-start follow-ups until capacity switches to a working model', async () => {
     const f = await fixture(true, 'ordered', false, undefined, false, undefined, true, 'delayed-first-queue');
@@ -93,7 +103,18 @@ describe("TraeX auto-model input queue and worker restart real Worker and PTY", 
     f.child.send({ type: 'message', content: 'healthy correction two', turnId: 'om_two' } satisfies DaemonToWorker);
     await f.wait(() => rows(f.submissions).length === 3, 'both running corrections');
     const elapsedMs = performance.now() - started;
-    expect(elapsedMs).toBeLessThan(1_500);
+    // Promptness canary for two healthy type-ahead writes. The warm burst is
+    // 0.25-0.76s alone, but under the self-hosted pool's 30/30 whole-host
+    // saturation scheduler starvation alone stretched it to 2.5-4.1s
+    // (issue #5518, run 50168543004) without any queue/attribution wait. The
+    // suites run in the Bun serial tail, removing the in-shard cold-start herd;
+    // the ceiling still has to tolerate residual cross-shard host contention,
+    // so it is deliberately a gross-stall tripwire (~2x the observed 4.1s
+    // worst case) rather than a tight latency bound. It cannot distinguish a
+    // single extra 2s deferred recheck from noise (2s < 8s); that band is not
+    // gated here. Real correctness/order regressions are caught by the exact
+    // submission-text/model assertions below and by the attribution tests.
+    expect(elapsedMs).toBeLessThan(8_000);
     expect(rows(f.submissions).map(row => row.text.split(/[\r\n]/)[0])).toEqual([
       'original working ask', 'healthy correction one', 'healthy correction two',
     ]);
