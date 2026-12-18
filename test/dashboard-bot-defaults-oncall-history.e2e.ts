@@ -83,7 +83,10 @@ describe('Oncall workbench browser history', () => {
       await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
       await expect.poll(() => new URL(page.url()).hash)
         .toBe('#/bot-defaults?bot=cli_project&tab=oncall');
-      await expect.poll(() => page.locator('#bd-tab-oncall').getAttribute('aria-selected')).toBe('true');
+      // Oncall 入口已不是 tab：激活态用 aria-current 表达，且不在 tablist 内。
+      await expect.poll(() => page.locator('#bd-tab-oncall').getAttribute('aria-current')).toBe('page');
+      expect(await page.locator('[role="tablist"] #bd-tab-oncall').count()).toBe(0);
+      expect(await page.locator('#bd-tab-oncall').getAttribute('role')).toBeNull();
       expect(await shellRouteCalls(page)).toBe(0);
     } finally {
       await page.close();

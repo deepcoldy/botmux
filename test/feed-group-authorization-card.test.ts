@@ -76,12 +76,17 @@ import { tagSessionGroup } from '../src/services/feed-group-tagger.js';
 import '../src/im/lark/event-dispatcher.js';
 import { initSessionGroups, registerSessionGroup } from '../src/services/session-groups-store.js';
 import {
+  buildUserAuthorizationCard,
   handleUserAuthorizationCardAction,
   restoreUserAuthorizationCards,
   USER_OAUTH_RESTART_ACTION,
   __testOnly_resetUserAuthorizationCards,
 } from '../src/core/user-authorization-card.js';
 import { sendUserMessage, updateMessage } from '../src/im/lark/client.js';
+import {
+  BOTMUX_CALLBACK_MARKER_KEY,
+  stampBotmuxCallbackMarkers,
+} from '../src/im/lark/callback-button-marker.js';
 
 let tempDir: string;
 
@@ -97,6 +102,62 @@ function restartAction(cardId: string, state: string, openId = OWNER, messageId 
     action: { value: { action: USER_OAUTH_RESTART_ACTION, state, card_id: cardId } },
     context: { open_message_id: messageId },
   };
+}
+
+/** Real egress stamp + Feishu round-trip: extract the restart button value. */
+function stampedRestartAction(cardJsonText: string, markerShape: 1 | '1' = 1) {
+  const card = JSON.parse(stampBotmuxCallbackMarkers(cardJsonText)) as unknown;
+  const walk = (node: unknown): Record<string, any> | undefined => {
+    if (!node || typeof node !== 'object') return undefined;
+    const n = node as Record<string, any>;
+    const callbackBehavior = Array.isArray(n.behaviors)
+      ? n.behaviors.find((b: any) => b && typeof b === 'object' && b.type === 'callback')
+      : undefined;
+    const candidate = callbackBehavior?.value ?? n.value;
+    if (candidate && typeof candidate === 'object' && candidate.action === USER_OAUTH_RESTART_ACTION) {
+      return candidate as Record<string, any>;
+    }
+    for (const child of Object.values(n)) {
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          const found = walk(item);
+          if (found) return found;
+        }
+      } else if (child && typeof child === 'object') {
+        const found = walk(child);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+  const value = walk(card);
+  if (!value) throw new Error('stamped feed-group card has no restart button');
+  if (markerShape === '1') value[BOTMUX_CALLBACK_MARKER_KEY] = '1';
+  return {
+    operator: { open_id: OWNER },
+    action: { value },
+    context: { open_message_id: 'om_feed_card' },
+  };
+}
+
+/**
+ * Build the real terminal restart card for a delivered binding (the same
+ * production builder the watcher patches in after expiry), then stamp it.
+ * Avoids fake-clock driving in this file so the marker chain is deterministic
+ * on both Vitest and Bun; the expiry transition itself is covered by the
+ * existing clock-based test above.
+ */
+function expiredRestartCardJson(cardId: string, authorization: UserAuthorizationRequest): string {
+  return JSON.stringify(buildUserAuthorizationCard({
+    appId: APP,
+    botName: 'Premium',
+    openId: OWNER,
+    locale: 'zh',
+    authorization,
+    terminal: { kind: 'expired' },
+    canRetry: true,
+    cardId,
+  }));
 }
 
 async function flushNudge(): Promise<string> {
@@ -500,5 +561,50 @@ describe('feed-group interactive authorization card', () => {
     expect(cache.lastAuthNudgeAt).toBeUndefined();
     expect(cache.lastAuthNudgeState).toBeUndefined();
     expect(cache.groupId).toBe('ofg_active');
+  });
+
+  it.each([
+    { label: 'numeric marker', shape: 1 as const },
+    { label: 'stringified marker', shape: '1' as const },
+  ])('accepts the real egress-stamped restart value ($label) after a cross-restart recovery', async ({ shape }) => {
+    await tagSessionGroup(APP, CHAT, OWNER);
+    const card = await flushNudge();
+    const oldState = state.authorizations[0]!.state!;
+    const cardId = cardIdOf(card);
+    // The durable binding resumes the original grant; its watcher already saw
+    // expiry, matching the post-TTL restart click in production.
+    vi.mocked(state.authorizations[0]!.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    __testOnly_resetUserAuthorizationCards();
+
+    const expiredCard = expiredRestartCardJson(cardId, state.authorizations[0]!);
+    const action = stampedRestartAction(expiredCard, shape);
+    expect((action.action.value as Record<string, unknown>).state).toBe(oldState);
+
+    const result = await handleUserAuthorizationCardAction(action, APP);
+    expect(state.generate).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(result.card.data)).toContain(state.authorizations[1]!.state);
+    expect(state.generate.mock.calls[1]).toEqual([APP, 'feed-secret', 'feishu', FEED_SCOPES, OWNER, undefined, ASSERTION]);
+  });
+
+  it('rejects injected keys and non-canonical marker values on the stamped feed restart payload', async () => {
+    await tagSessionGroup(APP, CHAT, OWNER);
+    const card = await flushNudge();
+    const cardId = cardIdOf(card);
+    const expiredCard = expiredRestartCardJson(cardId, state.authorizations[0]!);
+
+    const tamperedKey = stampedRestartAction(expiredCard);
+    (tamperedKey.action.value as Record<string, unknown>).scopes = ['admin:write'];
+    expect((await handleUserAuthorizationCardAction(tamperedKey, APP)).toast.type).toBe('error');
+
+    const badMarker = stampedRestartAction(expiredCard);
+    (badMarker.action.value as Record<string, unknown>)[BOTMUX_CALLBACK_MARKER_KEY] = '0';
+    expect((await handleUserAuthorizationCardAction(badMarker, APP)).toast.type).toBe('error');
+
+    const zeroMarker = stampedRestartAction(expiredCard);
+    (zeroMarker.action.value as Record<string, unknown>)[BOTMUX_CALLBACK_MARKER_KEY] = 0;
+    expect((await handleUserAuthorizationCardAction(zeroMarker, APP)).toast.type).toBe('error');
+
+    // Rejected clicks never reach the feed recovery/issuance path.
+    expect(state.generate).toHaveBeenCalledTimes(1);
   });
 });

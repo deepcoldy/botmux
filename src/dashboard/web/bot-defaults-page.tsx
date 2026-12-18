@@ -22,7 +22,7 @@ import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-deliver
 import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 import { WecomBotDefaultsCard } from './wecom-bot-defaults-card.js';
-import { botCliDisplayOptions, BotProfileLayout, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
+import { botCliDisplayOptions, BotProfileLayout, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection, StartupBlockedNotice } from './bot-profile-ui.js';
 import {
   botProfileCapabilities,
   botProfileSectionProps,
@@ -105,6 +105,7 @@ import {
 } from '../../services/trigger-user-auth.js';
 import {
   BOT_DEFAULTS_TABS,
+  BOT_DEFAULTS_CONFIG_TABS,
   BOT_DEFAULTS_TAB_LABEL_KEYS,
   agentSelectionKey,
   cliIdOf,
@@ -466,7 +467,12 @@ export function BotDefaultsTabs(props: {
   onChange(tab: BotDefaultsTab): void;
 }) {
   const tr = useT();
-  const tabs=props.tabs??BOT_DEFAULTS_TABS;
+  const allTabs=props.tabs??BOT_DEFAULTS_TABS;
+  // 只有纯页内配置分类进 role="tablist"：按登记表的固定顺序取与当前能力集合的交集；
+  // Oncall 是独立工作台，渲染成导航末端的动作入口。
+  const tabs = BOT_DEFAULTS_CONFIG_TABS.filter(tab => allTabs.includes(tab));
+  const showOncallEntry = allTabs.includes('oncall');
+  const oncallActive = props.active === 'oncall';
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const labels = Object.fromEntries(
     tabs.map(tab => [tab, tr(BOT_DEFAULTS_TAB_LABEL_KEYS[tab])]),
@@ -482,7 +488,7 @@ export function BotDefaultsTabs(props: {
 
   return (
     <nav className="bd-tab-bar" aria-label={tr('botDefaults.tabNavigation')}>
-      <div className="bd-tabs" role="tablist">
+      <div className="bd-tabs" role="tablist" aria-label={tr('botDefaults.tabNavigation')}>
         {tabs.map((tab, index) => (
           <button
             ref={node => { tabRefs.current[index] = node; }}
@@ -512,11 +518,34 @@ export function BotDefaultsTabs(props: {
               }
             }}
           >
-            {labels[tab]}{tab === 'oncall' && props.oncallStatus && <i className={`oncall-v2-dot is-${props.oncallStatus.tone}`} aria-hidden="true" />}
+            {labels[tab]}
           </button>
         ))}
       </div>
-      <small className="bd-tab-hint">{tr('botDefaults.tabHint')}</small>
+      <div className="bd-tab-bar-end">
+        <small className="bd-tab-hint">{tr('botDefaults.tabHint')}</small>
+        {showOncallEntry ? <>
+          <span className="bd-oncall-divider" aria-hidden="true" />
+          <button
+            type="button"
+            id="bd-tab-oncall"
+            className={`bd-oncall-entry${oncallActive ? ' active' : ''}`}
+            aria-current={oncallActive ? 'page' : undefined}
+            aria-label={tr('botDefaults.oncallEntryOpen')}
+            title={tr('botDefaults.oncallEntryOpen')}
+            data-bd-tab="oncall"
+            data-bd-oncall-entry="true"
+            onClick={() => props.onChange('oncall')}
+          >
+            {props.oncallStatus && <i className={`oncall-v2-dot is-${props.oncallStatus.tone}`} aria-hidden="true" />}
+            <span className="bd-oncall-entry-label">{tr('botDefaults.oncallEntry')}</span>
+            <svg className="bd-oncall-entry-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M7 17 17 7" /><path d="M8 7h9v9" />
+            </svg>
+          </button>
+        </> : null}
+      </div>
     </nav>
   );
 }
@@ -2249,6 +2278,9 @@ export function BotDefaultsCard(props: {
     reviewerWarnings: feedbackReviewerWarnings, onReviewerWarnings: setFeedbackReviewerWarnings,
   };
   const activeTab = tabs.includes(props.activeTab) ? props.activeTab : tabs[0];
+  // Oncall 工作台是整幅工作台视图（自带面包屑/吸顶栏与 Agent 锁定提示），
+  // Bot 档案级横幅不能露在它顶栏上方；切回配置页签时照常渲染。
+  const showProfileBanners = activeTab !== 'oncall';
   const oncallPanel = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (activeTab !== 'oncall') return;
@@ -2328,18 +2360,8 @@ export function BotDefaultsCard(props: {
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
               {activeTab !== 'oncall' && filterBar}
             </>}>
-      {bot.startupBlocked?.reason === 'quota_fallback_cycle' ? (
-        <div className="bd-startup-blocked" role="alert" data-startup-blocked>
-          <strong>{tr('botDefaults.startupBlockedTitle')}</strong>
-          <span>{tr('botDefaults.startupBlockedHelp', { cycle: bot.startupBlocked.cycle.join(' → ') })}</span>
-        </div>
-      ) : bot.startupBlocked?.reason === 'retired_cli' ? (
-        <div className="bd-startup-blocked" role="alert" data-startup-blocked>
-          <strong>{tr('botDefaults.retiredCliTitle', { cliId: bot.startupBlocked.cliId })}</strong>
-          <span>{tr('botDefaults.retiredCliHelp', { cliId: bot.startupBlocked.cliId, replacement: bot.startupBlocked.replacement })}</span>
-        </div>
-      ) : null}
-      {props.linkedAgent ? (
+      {showProfileBanners && bot.startupBlocked ? <StartupBlockedNotice block={bot.startupBlocked} /> : null}
+      {showProfileBanners && props.linkedAgent ? (
         <div className="bd-agent-linked" data-agent-linked={props.linkedAgent.id}>
           <span>{tr('botDefaults.agentLinkedBanner', { name: props.linkedAgent.name })}</span>
           <a href="#/agents">{tr('botDefaults.agentLinkedOpen')}</a>
@@ -2362,7 +2384,8 @@ export function BotDefaultsCard(props: {
           </BdTabGrid>
         </LazyTabPanel>
         </>:null}
-        {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}>
+        {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}
+          role="region" ariaLabel={tr('oncallBoard.title')}>
           <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
             onSummary={setOncallStatus} onEditAnalyzer={() => props.onLocate('oncall-self-improve', 'botDefaults.oncallImproveAnalyzer')}
             renderWorkspace={review => <OncallWorkbench bot={bot} review={review}
@@ -11714,9 +11737,15 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
   }
   return (
     <div className="bd-subsection" data-topic-unavailable-policy>
+      {/* 与本页其它 DropdownField + InfoTip 行一致：标题和问号在标题行，下拉框在
+          独立控件行；不要把 DropdownField 塞进 .bd-field-title（那是两列标题网格，
+          会把触发器压到只剩选中项两三个字宽，弹层又被锚定宽度锁死而裁切选项）。 */}
       <div className="bd-row">
-        <span>{tr('botDefaults.topicUnavailablePolicy')}</span>
-        <div className="bd-field-title">
+        <div className="bd-field">
+          <FieldTitle help={tr(props.bot.topicUnavailablePolicy === 'stop'
+            ? 'botDefaults.topicUnavailableStopHelp' : 'botDefaults.topicUnavailableHelp')}>
+            {tr('botDefaults.topicUnavailablePolicy')}
+          </FieldTitle>
           <DropdownField<'legacy' | 'stop'>
             dataInput="topic-unavailable-policy"
             ariaLabel={tr('botDefaults.topicUnavailablePolicy')}
@@ -11728,10 +11757,11 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
             ]}
             onChange={value => void save(value)}
           />
-          <InfoTip>{tr(props.bot.topicUnavailablePolicy === 'stop'
-            ? 'botDefaults.topicUnavailableStopHelp' : 'botDefaults.topicUnavailableHelp')}</InfoTip>
         </div>
       </div>
+      <small className="bd-section-note" data-topic-unavailable-scene>
+        {tr('botDefaults.topicUnavailableScene')}
+      </small>
       <StatusSpan status={status} />
     </div>
   );
@@ -12036,6 +12066,9 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   const [busy, setBusy] = useState(false);
   const supported = props.bot.replyDeliverySupported === true;
   const defaultMode = props.bot.replyDeliveryDefault === 'transcript' ? 'transcript' : 'send';
+  // 主说明只给小白白话：默认值显示「开启 / 关闭」，不裸露 transcript / send 字面量。
+  const defaultModeLabel = tr(defaultMode === 'transcript'
+    ? 'botDefaults.replyDeliveryDefaultOn' : 'botDefaults.replyDeliveryDefaultOff');
 
   useEffect(() => setTranscript(props.bot.replyDelivery === 'transcript'), [props.bot.replyDelivery]);
 
@@ -12059,7 +12092,8 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   return (
     <section className="bd-section" data-reply-delivery>
       <h3 className="bd-section-title">{tr('botDefaults.replyDelivery')}</h3>
-      {wecom ? null : <TopicUnavailablePolicySection {...props} />}
+      {/* 核心开关紧接标题：先讲「自动转发最终回复」，再把发送兜底策略收口为下方子项，
+          避免标题下直接悬一条空分割线。 */}
       <ToggleRow
         checked={transcript}
         disabled={busy || !supported || zeroInjectionLocked}
@@ -12071,11 +12105,12 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
       <small className="bd-section-note">
         {zeroInjectionLocked ? tr('botDefaults.replyDeliveryZeroPrompt')
           : !supported ? tr('botDefaults.replyDeliveryUnsupported')
-          : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode })}
+          : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode: defaultModeLabel })}
       </small>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-reply-delivery-status': '' }} />
       </div>
+      {wecom ? null : <TopicUnavailablePolicySection {...props} />}
     </section>
   );
 }

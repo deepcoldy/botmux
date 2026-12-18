@@ -10989,6 +10989,18 @@ describe('handleCommand', () => {
         expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['im:resource'], 'ou_sender', undefined);
       });
 
+      // 高敏的「以本人身份发消息」权限同样只走显式按需授权：不在默认 user 桶，
+      // 但 `/login --scope im:message.send_as_user` 的名称校验必须放行。
+      it('accepts the high-sensitivity send_as_user scope only on explicit request', async () => {
+        const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
+        await handleCommand(
+          '/login', ROOT_ID, makeLarkMessage('/login --scope im:message.send_as_user'), deps, LARK_APP_ID,
+        );
+        expect(generateAuthUrl).toHaveBeenCalledWith(
+          'app-1', 'secret-1', 'feishu', ['im:message.send_as_user'], 'ou_sender', undefined,
+        );
+      });
+
       // A typo does not degrade — Feishu rejects the whole authorize URL with
       // 20043 and the person is handed a link that just fails to open, with no
       // hint which word was wrong. Catch it here where we can name it.

@@ -139,7 +139,7 @@ async function expired() {
 
 
 import * as atomicIo from '../src/utils/atomic-write.js';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 function churnRejected(b: DaemonSession, count = 140, startAt = 1000) {
   const p = policy({ maxWaitMs: 1000 });
   for (let i = 0; i < count; i++) {
@@ -309,7 +309,15 @@ describe('independent exact async terminal adversarial controls', () => {
       if (stronger === 'completed') asyncTriggers.recordCompletedStrict(b.session.sessionId, 'turn-2', 'authoritative completion', Date.now(), APP);
       else if (stronger === 'interrupted') asyncTriggers.recordInterruptedStrict(b.session.sessionId, 'turn-2', Date.now(), APP);
       else if (stronger === 'worker-failed') asyncTriggers.recordTerminalFailureStrict(b.session.sessionId, 'turn-2', Date.now(), APP, 'provider_authentication_failed');
-      else asyncTriggers.recordPending(b.session.sessionId, 'turn-2', Date.now(), 'different-owner');
+      else {
+        // recordPending now rejects a mismatched owner instead of re-stamping
+        // the file, so seed the foreign-owned authority directly to keep
+        // covering the capacity writer's own owner-mismatch guard.
+        const foreignPath = asyncFile(b);
+        const foreignFile = JSON.parse(readFileSync(foreignPath, 'utf8')) as { ownerLarkAppId?: string };
+        foreignFile.ownerLarkAppId = 'different-owner';
+        writeFileSync(foreignPath, JSON.stringify(foreignFile, null, 2));
+      }
       const before = readFileSync(asyncFile(b), 'utf8');
       await vi.advanceTimersByTimeAsync(2000);
       expect(readFileSync(asyncFile(b), 'utf8')).toBe(before);

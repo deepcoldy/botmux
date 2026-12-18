@@ -123,6 +123,24 @@ describe('cmdSend hook context wiring', () => {
     expect(body).not.toContain('MEMORY.md:10-12');
   }, 40_000);
 
+  it('strips a trailing trae-mem-citation before the direct send renders the reply', () => {
+    const citation = [
+      '<trae-mem-citation>', '<citation_entries>', 'MEMORY.md:10-12|note=[routing context]',
+      '</citation_entries>', '<rollout_ids>', '019c1234', '</rollout_ids>', '</trae-mem-citation>',
+    ].join('\n');
+    const result = runCapturedSend(
+      ['--no-mention', '--response-kind', 'final', `Visible answer.\n\n${citation}`],
+      {},
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
+    const body = JSON.stringify(result.requests[0].body);
+    expect(body).toContain('Visible answer.');
+    expect(body).not.toContain('trae-mem-citation');
+    expect(body).not.toContain('oai-mem-citation');
+    expect(body).not.toContain('MEMORY.md:10-12');
+  }, 40_000);
+
   // #750: --mention-back @s the sender of the EXACT current turn. An evicted
   // exact-turn record must resolve to no sender — never the global latest slot,
   // which may already belong to a different turn B.

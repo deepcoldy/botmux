@@ -5,6 +5,7 @@ import type { BotDefaultsRow } from './bot-defaults.js';
 import type { BotDefaultsDeepLink, ImprovementView } from './bot-defaults-page.js';
 import { fetchGroupsSnapshot, type GroupsSnapshot } from './groups-api.js';
 import { ModalDialog } from './modal-dialog.js';
+import { StartupBlockedNotice } from './bot-profile-ui.js';
 import { useT } from './react-hooks.js';
 import { botAvatarHtml, ownLabel } from './ui.js';
 
@@ -390,6 +391,9 @@ export function OncallWorkbench(props: {
         {icon(key)}{tr(BOARD_PAGE_KEY[key])}{key === 'review' && badge}
       </button>)}</nav>
     </div>
+    {/* 启动阻断是 Bot 级硬状态：Oncall 隐藏了档案横幅，这里在工作台内保留同一条告警与修复指引；
+        切换到受阻 Bot 时随 bot 属性更新，不会因留在 Oncall 页签而消失。 */}
+    {bot.startupBlocked ? <StartupBlockedNotice block={bot.startupBlocked} className="oc-startup-blocked" /> : null}
     {active && (search || props.filtering) && props.filterBar}
     {page === 'home' && <>
       {setup && <section className="oc-card oc-welcome">
