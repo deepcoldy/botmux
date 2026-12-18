@@ -1101,8 +1101,9 @@ export function resolveBotDefaultsTarget(
     || isOncallAutomationField(link.field);
   let fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
   if (!fieldLabel && section.id === 'oncall-traces') {
-    // A deep link can point to an input behind either switch. Focus the switch without enrolling the bot.
-    fieldLabel = (link.field === 'ocTrace.groupRegex' && findLabeledElement(sectionEl, label('ocTrace.groupRegexEnabled')))
+    // A deep link can point to an input behind the scope selector or recording switch. Focus it without enrolling the bot.
+    fieldLabel = ((link.field === 'ocTrace.groupRegex' || link.field === 'ocTrace.includePrivate')
+      && findLabeledElement(sectionEl, label('ocTrace.scope')))
       || findLabeledElement(sectionEl, label('ocTrace.record'));
   }
   if (automation) {
@@ -2429,7 +2430,8 @@ export function BotDefaultsCard(props: {
                     {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
                       <TraceSettings bot={bot} usage={usage}
                         key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.enabled, bot.defaultOncall?.traceDir,
-                          bot.defaultOncall?.traceRetentionDays, bot.defaultOncall?.traceGroupNameRegex, bot.defaultOncall?.traceGroupNameRegexEnabled])}
+                          bot.defaultOncall?.traceRetentionDays, bot.defaultOncall?.traceGroupNameRegex, bot.defaultOncall?.traceGroupNameRegexEnabled,
+                          bot.defaultOncall?.traceScope, bot.defaultOncall?.traceScopeInvalid, bot.defaultOncall?.traceIncludePrivate])}
                         saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
                     </AgentManagedLock>}
                   </TraceViewer>

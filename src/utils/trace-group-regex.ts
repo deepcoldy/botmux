@@ -3,6 +3,68 @@ import { isSafeRegex } from '../services/owner-group-follow-policy.js';
 import { BoundedMap } from './bounded-map.js';
 
 export const DEFAULT_TRACE_GROUP_NAME_REGEX = 'oncall|p0|p1|告警|报警|值班|故障|应急|incident';
+export const TRACE_SCOPES = ['oncall_only', 'group_regex', 'all_chats'] as const;
+export type TraceScope = (typeof TRACE_SCOPES)[number];
+export type TraceMode = 'oncall' | 'general';
+export type TraceDisplayMode = TraceMode | 'unknown';
+export type TraceScopeDiagnostic = 'invalid_trace_scope';
+
+export function isTraceScope(value: unknown): value is TraceScope {
+  return value === 'oncall_only' || value === 'group_regex' || value === 'all_chats';
+}
+
+export function isTraceDisplayMode(value: unknown): value is TraceDisplayMode {
+  return value === 'oncall' || value === 'general' || value === 'unknown';
+}
+
+export function hasInvalidTraceScope(
+  settings?: Pick<BotDefaultOncall, 'traceScope' | 'traceScopeInvalid'>,
+): boolean {
+  return settings?.traceScopeInvalid === true
+    || (settings?.traceScope !== undefined && !isTraceScope(settings.traceScope));
+}
+
+export interface TraceScopeInspection {
+  scope: TraceScope;
+  valid: boolean;
+  invalidRaw?: unknown;
+  diagnostic?: TraceScopeDiagnostic;
+}
+
+export function inspectTraceScope(
+  settings?: Pick<BotDefaultOncall, 'traceScope' | 'traceScopeInvalid' | 'traceGroupNameRegexEnabled'>,
+): TraceScopeInspection {
+  if (settings?.traceScopeInvalid === true) {
+    return { scope: 'oncall_only', valid: false, diagnostic: 'invalid_trace_scope' };
+  }
+  if (settings?.traceScope !== undefined) {
+    if (isTraceScope(settings.traceScope)) return { scope: settings.traceScope, valid: true };
+    return {
+      scope: 'oncall_only',
+      valid: false,
+      invalidRaw: settings.traceScope,
+      diagnostic: 'invalid_trace_scope',
+    };
+  }
+  if (settings?.traceGroupNameRegexEnabled === true) return { scope: 'group_regex', valid: true };
+  return { scope: 'oncall_only', valid: true };
+}
+
+export function resolveEffectiveTraceScope(
+  settings?: Pick<BotDefaultOncall, 'traceScope' | 'traceScopeInvalid' | 'traceGroupNameRegexEnabled'>,
+): TraceScope {
+  return inspectTraceScope(settings).scope;
+}
+
+export function hasConflictingTraceScope(
+  traceScope: unknown,
+  traceGroupNameRegexEnabled: unknown,
+): boolean {
+  return traceScope !== undefined
+    && isTraceScope(traceScope)
+    && typeof traceGroupNameRegexEnabled === 'boolean'
+    && traceGroupNameRegexEnabled !== (traceScope === 'group_regex');
+}
 
 // Eligibility is rechecked on each write. Cache both accepted and rejected
 // patterns, keyed by value so a settings change takes effect immediately.
@@ -26,13 +88,109 @@ export function validateTraceGroupNameRegex(pattern: unknown): pattern is string
 }
 
 // Preserve explicit false across reloads and changes of working directory mode.
-export function normalizeTraceGroupSettings(settings?: BotDefaultOncall) {
+// When an explicit traceScope is invalid, fail closed without falling back to
+// legacy traceGroupNameRegexEnabled or traceIncludePrivate.
+export function normalizeTraceGroupSettings(
+  settings?: BotDefaultOncall,
+  onInvalid?: (diagnostic: TraceScopeDiagnostic, rawValue: unknown) => void,
+) {
   const pattern = settings?.traceGroupNameRegex;
   const enabled = settings?.traceGroupNameRegexEnabled;
+  const scope = settings?.traceScope;
+  const includePrivate = settings?.traceIncludePrivate;
+  const scopeInvalid = hasInvalidTraceScope(settings);
+  if (scopeInvalid) {
+    if (scope !== undefined && !isTraceScope(scope)) onInvalid?.('invalid_trace_scope', scope);
+    return {
+      ...(validateTraceGroupNameRegex(pattern) ? { traceGroupNameRegex: pattern.trim() } : {}),
+      traceScopeInvalid: true as const,
+    };
+  }
   return {
     ...(validateTraceGroupNameRegex(pattern) ? { traceGroupNameRegex: pattern.trim() } : {}),
     ...(typeof enabled === 'boolean' ? { traceGroupNameRegexEnabled: enabled } : {}),
+    ...(isTraceScope(scope) ? { traceScope: scope } : {}),
+    ...(typeof includePrivate === 'boolean' ? { traceIncludePrivate: includePrivate } : {}),
   };
+}
+
+export interface TraceScopeWritePatch {
+  traceScope?: unknown;
+  traceIncludePrivate?: unknown;
+  traceGroupNameRegex?: unknown;
+  traceGroupNameRegexEnabled?: unknown;
+  requireRegexIfGroupScope: boolean;
+  rejectUnrepairedInvalidPrior?: boolean;
+}
+
+export function validateTraceScopePatchTypes(
+  patch: Pick<TraceScopeWritePatch, 'traceScope' | 'traceIncludePrivate' | 'traceGroupNameRegex' | 'traceGroupNameRegexEnabled'>,
+): string | undefined {
+  if (patch.traceScope !== undefined && !isTraceScope(patch.traceScope)) return 'invalid_trace_scope';
+  if (patch.traceIncludePrivate !== undefined && typeof patch.traceIncludePrivate !== 'boolean') {
+    return 'invalid_trace_include_private';
+  }
+  if (patch.traceGroupNameRegexEnabled !== undefined && typeof patch.traceGroupNameRegexEnabled !== 'boolean') {
+    return 'invalid_trace_group_regex';
+  }
+  if (patch.traceGroupNameRegex !== undefined && typeof patch.traceGroupNameRegex !== 'string') {
+    return 'invalid_trace_group_regex';
+  }
+  if (hasConflictingTraceScope(patch.traceScope, patch.traceGroupNameRegexEnabled)) {
+    return 'conflicting_trace_scope';
+  }
+  return undefined;
+}
+
+export function applyTraceScopePatch(
+  next: BotDefaultOncall,
+  prior: BotDefaultOncall | undefined,
+  patch: TraceScopeWritePatch,
+): { ok: true } | { ok: false; error: string } {
+  const typeError = validateTraceScopePatchTypes(patch);
+  if (typeError) return { ok: false, error: typeError };
+  const priorInvalid = hasInvalidTraceScope(prior);
+
+  if (patch.traceScope !== undefined && isTraceScope(patch.traceScope)) {
+    next.traceScope = patch.traceScope;
+    next.traceGroupNameRegexEnabled = patch.traceScope === 'group_regex';
+    delete next.traceScopeInvalid;
+  } else if (typeof patch.traceGroupNameRegexEnabled === 'boolean') {
+    next.traceGroupNameRegexEnabled = patch.traceGroupNameRegexEnabled;
+    if (prior?.traceScope !== undefined && isTraceScope(prior.traceScope)) {
+      // Legacy callers toggle only the regex switch; never leave all_chats silently active.
+      next.traceScope = patch.traceGroupNameRegexEnabled ? 'group_regex' : 'oncall_only';
+    } else if (priorInvalid) {
+      delete next.traceScope;
+    }
+    delete next.traceScopeInvalid;
+  } else if (priorInvalid) {
+    if (patch.rejectUnrepairedInvalidPrior) return { ok: false, error: 'invalid_trace_scope' };
+    delete next.traceScope;
+    delete next.traceGroupNameRegexEnabled;
+    delete next.traceIncludePrivate;
+    next.traceScopeInvalid = true;
+  }
+
+  if (typeof patch.traceIncludePrivate === 'boolean') {
+    next.traceIncludePrivate = patch.traceIncludePrivate;
+  }
+
+  if (typeof patch.traceGroupNameRegex === 'string') {
+    const pattern = patch.traceGroupNameRegex.trim();
+    if (pattern && !validateTraceGroupNameRegex(pattern)) return { ok: false, error: 'invalid_trace_group_regex' };
+    if (pattern) next.traceGroupNameRegex = pattern;
+    else delete next.traceGroupNameRegex;
+  }
+
+  if (
+    resolveEffectiveTraceScope(next) === 'group_regex'
+    && (patch.requireRegexIfGroupScope || patch.traceScope === 'group_regex' || patch.traceGroupNameRegex !== undefined)
+    && !validateTraceGroupNameRegex(next.traceGroupNameRegex)
+  ) {
+    return { ok: false, error: 'invalid_trace_group_regex' };
+  }
+  return { ok: true };
 }
 
 export function matchesTraceGroupNameRegex(pattern: unknown, name: string | undefined): boolean {
@@ -40,9 +198,42 @@ export function matchesTraceGroupNameRegex(pattern: unknown, name: string | unde
   return !!groupName && checkedRegex(pattern)?.test(groupName) === true;
 }
 
+export function needsGroupNameForTraceScope(
+  settings: Pick<BotDefaultOncall, 'traceScope' | 'traceScopeInvalid' | 'traceGroupNameRegexEnabled' | 'traceGroupNameRegex'> | undefined,
+): boolean {
+  return resolveEffectiveTraceScope(settings) === 'group_regex'
+    && validateTraceGroupNameRegex(settings?.traceGroupNameRegex);
+}
+
 export function hasTraceRecordingConfigured(
   settings: BotDefaultOncall | undefined,
 ): settings is BotDefaultOncall & { traceDir: string } {
-  return !!settings?.traceDir?.trim() && (settings.enabled === true ||
-    (settings.traceGroupNameRegexEnabled === true && validateTraceGroupNameRegex(settings.traceGroupNameRegex)));
+  if (!settings?.traceDir?.trim()) return false;
+  if (settings.enabled === true) return true;
+  const scope = resolveEffectiveTraceScope(settings);
+  if (scope === 'all_chats') return true;
+  if (scope === 'group_regex') {
+    return validateTraceGroupNameRegex(settings.traceGroupNameRegex);
+  }
+  return false;
+}
+
+export interface StoredTraceModeInput {
+  traceMode?: unknown;
+  chatType?: unknown;
+  scope?: unknown;
+  isBoundOncallChat?: boolean;
+  hasExplicitOncallMarker?: boolean;
+}
+
+export function hasExplicitOncallMetaMarker(meta: Record<string, unknown> | undefined): boolean {
+  if (!meta) return false;
+  return meta.oncallBound === true || meta.traceSource === 'oncall' || meta.isOncall === true;
+}
+
+export function resolveStoredTraceMode(input: StoredTraceModeInput): TraceDisplayMode {
+  if (input.traceMode === 'oncall' || input.traceMode === 'general') return input.traceMode;
+  if (input.chatType === 'p2p' || input.scope === 'p2p') return 'general';
+  if (input.isBoundOncallChat === true || input.hasExplicitOncallMarker === true) return 'oncall';
+  return 'unknown';
 }

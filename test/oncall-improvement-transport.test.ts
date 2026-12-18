@@ -197,9 +197,40 @@ it.each(['bound', 'ordinary'])('loads and updates an unpaired %s Bot archive thr
         expect(response.status).toBe(400);
         expect(await response.json()).toMatchObject({ error: 'invalid_trace_group_regex' });
       }
+      for (const badScope of ['invalid', 123, null]) {
+        const response = await put({ traceScope: badScope, traceGroupNameRegex: '^incident' });
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ error: 'invalid_trace_scope' });
+      }
+      const badPrivate = await put({ traceScope: 'all_chats', traceIncludePrivate: 'yes' });
+      expect(badPrivate.status).toBe(400);
+      expect(await badPrivate.json()).toMatchObject({ error: 'invalid_trace_include_private' });
+      const conflictScope = await put({ traceScope: 'group_regex', traceGroupNameRegexEnabled: false, traceGroupNameRegex: '^incident' });
+      expect(conflictScope.status).toBe(400);
+      expect(await conflictScope.json()).toMatchObject({ error: 'conflicting_trace_scope' });
+      const badWdMissingRegex = await fetchDaemonIpc(ipc.port, '/api/bot-working-dir-mode', {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'off', workingDir: '', traceScope: 'group_regex' }),
+      }, secret);
+      expect(badWdMissingRegex.status).toBe(400);
+      expect(await badWdMissingRegex.json()).toMatchObject({ ok: false, reason: 'invalid_trace_group_regex' });
+      const mixedPrompts = await fetch(endpoint, {
+        method: 'PUT', headers: { origin: base, 'x-botmux-csrf': csrf },
+        body: JSON.stringify({ prompts: { initial: 'hi' }, traceScope: 'all_chats' }),
+      });
+      expect(mixedPrompts.status).toBe(400);
+      const badWdScope = await fetchDaemonIpc(ipc.port, '/api/bot-working-dir-mode', {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'off', workingDir: '', traceScope: 'bogus' }),
+      }, secret);
+      expect(badWdScope.status).toBe(400);
+      expect(await badWdScope.json()).toMatchObject({ error: 'invalid_trace_scope' });
       expect(bot.defaultOncall).toBeUndefined();
-      expect(await (await put({ traceGroupNameRegex: '  ^incident ' })).json()).toMatchObject({
-        ok: true, defaultOncall: { enabled: false, workingDir: '', traceGroupNameRegex: '^incident', traceGroupNameRegexEnabled: true },
+      expect(await (await put({ traceScope: 'all_chats', traceIncludePrivate: true, traceGroupNameRegexEnabled: false })).json()).toMatchObject({
+        ok: true, defaultOncall: { enabled: false, workingDir: '', traceScope: 'all_chats', traceIncludePrivate: true },
+      });
+      expect(await (await put({ traceScope: 'group_regex', traceIncludePrivate: false, traceGroupNameRegex: '  ^incident ' })).json()).toMatchObject({
+        ok: true, defaultOncall: { enabled: false, workingDir: '', traceScope: 'group_regex', traceIncludePrivate: false, traceGroupNameRegex: '^incident', traceGroupNameRegexEnabled: true },
       });
     }
     const session = sessionStore.createSession('oc_traced', 'om_root', 'Incident', 'group', 'thread');
@@ -208,11 +239,12 @@ it.each(['bound', 'ordinary'])('loads and updates an unpaired %s Bot archive thr
     expect(path).toBeDefined();
     sessionStore.updateSession({ ...session, oncallTraceDir: path, oncallTraceRoot: traceDir });
     const marker = 'x-botmux-oncall-trace-app';
+    const expectedMode = kind === 'bound' ? 'oncall' : 'general';
     const list = await fetch(endpoint, { headers: { [marker]: 'forged_target' } });
-    expect(await list.json()).toMatchObject({ ok: true, rows: [{ sessionId: session.sessionId }] });
+    expect(await list.json()).toMatchObject({ ok: true, rows: [{ sessionId: session.sessionId, traceMode: expectedMode }] });
     expect(new Headers(proxy.mock.calls.at(-1)![2].headers).get(marker)).toBe(appId);
     const detail = await fetch(endpoint + '?' + new URLSearchParams({ session: session.sessionId }));
-    expect(await detail.json()).toMatchObject({ ok: true, row: { sessionId: session.sessionId } });
+    expect(await detail.json()).toMatchObject({ ok: true, row: { sessionId: session.sessionId, traceMode: expectedMode } });
     expect(await (await fetch(endpoint + '?prompts=1')).json()).toHaveProperty('prompts.initial');
 
     const settings = { traceDir, days: 7, confirmExpiry: true };

@@ -133,7 +133,7 @@ export async function collectOncallTraceFollowup(
   collecting.add(key);
   try {
     const session = getSessionFresh(id);
-    if (!session?.oncallTraceDir || session.status !== 'closed') return;
+    if (!session?.oncallTraceDir || session.status !== 'closed' || session.chatType !== 'group') return;
     const chat = session.scope === 'chat';
     if (chat ? session.lastTurn?.outcome !== 'delivered' : !session.rootMessageId) return;
     const field = chat ? 'chatFollowup' : 'threadFollowup';

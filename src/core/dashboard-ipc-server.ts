@@ -252,7 +252,7 @@ import * as oncallStore from '../services/oncall-store.js';
 import { readOncallTraces } from '../services/oncall-trace-view.js';
 import { traceReportRequest } from '../services/oncall-trace-report.js';
 import { captureOncallBytedcliTrace, validateOncallTraceDir } from '../services/oncall-trace.js';
-import { validateTraceGroupNameRegex } from '../utils/trace-group-regex.js';
+import { isTraceScope, validateTraceGroupNameRegex, validateTraceScopePatchTypes, type TraceScope } from '../utils/trace-group-regex.js';
 import { ONCALL_BYTEDCLI_TRACE_ROUTE, parseBytedcliTrace } from '../services/oncall-trace-bytedcli.js';
 import { maxArtifactBytes } from '../services/oncall-trace-artifact.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
@@ -18454,7 +18454,8 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
   try {
     if ('prompts' in body) {
       if ('traceDir' in body || 'days' in body || 'traceBytedcli' in body || 'traceThreadFollowup' in body || 'traceChatFollowup' in body
-        || 'traceGroupNameRegex' in body || 'traceGroupNameRegexEnabled' in body) throw new Error('invalid_trace_settings');
+        || 'traceGroupNameRegex' in body || 'traceGroupNameRegexEnabled' in body
+        || 'traceScope' in body || 'traceIncludePrivate' in body) throw new Error('invalid_trace_settings');
       const snapshot = await oncallStore.setOncallTracePrompts(appId, body.prompts, body.revision, current);
       if (!current()) throw new Error('owner_required');
       return jsonRes(res, 200, { ok: true, ...snapshot });
@@ -18462,11 +18463,18 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
     if ((body.traceBytedcli !== undefined && typeof body.traceBytedcli !== 'boolean') ||
       typeof body.traceDir !== 'string' || typeof body.days !== 'number' || (body.days && body.confirmExpiry !== true))
       throw new Error('invalid_trace_settings');
-    const { traceGroupNameRegex, traceGroupNameRegexEnabled } = body;
-    if ((traceGroupNameRegexEnabled !== undefined && typeof traceGroupNameRegexEnabled !== 'boolean')
-      || (traceGroupNameRegex !== undefined && typeof traceGroupNameRegex !== 'string'))
-      throw new Error('invalid_trace_group_regex');
-    if (traceGroupNameRegex !== undefined && (traceGroupNameRegex.trim() || traceGroupNameRegexEnabled)
+    const { traceGroupNameRegex, traceGroupNameRegexEnabled, traceScope, traceIncludePrivate } = body;
+    const scopeTypeError = validateTraceScopePatchTypes({
+      traceScope,
+      traceIncludePrivate,
+      traceGroupNameRegex,
+      traceGroupNameRegexEnabled,
+    });
+    if (scopeTypeError) throw new Error(scopeTypeError);
+    const needsGroupRegex = traceScope !== undefined
+      ? traceScope === 'group_regex'
+      : traceGroupNameRegexEnabled === true;
+    if (typeof traceGroupNameRegex === 'string' && (traceGroupNameRegex.trim() || needsGroupRegex)
       && !validateTraceGroupNameRegex(traceGroupNameRegex))
       throw new Error('invalid_trace_group_regex');
     const traceDir = body.traceDir.trim();
@@ -18476,7 +18484,10 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
     }
     const defaultOncall = await oncallStore.setOncallTraceSettings(
       appId, traceDir, body.days, current, body.traceBytedcli, body.traceThreadFollowup, body.traceChatFollowup,
-      traceGroupNameRegex, traceGroupNameRegexEnabled,
+      typeof traceGroupNameRegex === 'string' ? traceGroupNameRegex : undefined,
+      typeof traceGroupNameRegexEnabled === 'boolean' ? traceGroupNameRegexEnabled : undefined,
+      traceScope as TraceScope | undefined,
+      typeof traceIncludePrivate === 'boolean' ? traceIncludePrivate : undefined,
     );
     return jsonRes(res, 200, { ok: true, defaultOncall, traceBytedcli: defaultOncall.traceBytedcli === true });
   } catch (error) {
@@ -20002,6 +20013,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown;
     autoWorktreeFailClosed?: unknown;
     traceDir?: unknown; createTraceDir?: unknown; traceBytedcli?: unknown;
+    traceScope?: unknown; traceIncludePrivate?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
 
@@ -20027,6 +20039,12 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   if (body.traceBytedcli !== undefined && typeof body.traceBytedcli !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_trace_bytedcli' });
   }
+  if (body.traceScope !== undefined && !isTraceScope(body.traceScope)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trace_scope' });
+  }
+  if (body.traceIncludePrivate !== undefined && typeof body.traceIncludePrivate !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trace_include_private' });
+  }
 
   // 非「关闭」模式必须给一个真实存在的目录。
   let resolvedPath = '';
@@ -20044,7 +20062,10 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     if (!v.ok) return jsonRes(res, 400, { ok: false, error: v.error });
     resolvedTraceDir = v.resolvedPath;
   }
-  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli, body.autoWorktreeFailClosed);
+  const r = await oncallStore.setWorkingDirMode(
+    cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli,
+    body.autoWorktreeFailClosed, body.traceScope as TraceScope | undefined, body.traceIncludePrivate,
+  );
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,

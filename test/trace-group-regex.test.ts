@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
-  DEFAULT_TRACE_GROUP_NAME_REGEX, hasTraceRecordingConfigured, matchesTraceGroupNameRegex, validateTraceGroupNameRegex,
+  DEFAULT_TRACE_GROUP_NAME_REGEX, applyTraceScopePatch, hasConflictingTraceScope, hasExplicitOncallMetaMarker,
+  hasInvalidTraceScope, hasTraceRecordingConfigured, inspectTraceScope, isTraceDisplayMode, isTraceScope,
+  matchesTraceGroupNameRegex, needsGroupNameForTraceScope, normalizeTraceGroupSettings, resolveEffectiveTraceScope,
+  resolveStoredTraceMode, validateTraceGroupNameRegex,
 } from '../src/utils/trace-group-regex.js';
 
 describe('group-name trace filter', () => {
@@ -32,5 +35,75 @@ describe('group-name trace filter', () => {
     expect(hasTraceRecordingConfigured({ ...traceOnly, traceGroupNameRegexEnabled: undefined })).toBe(false);
     expect(hasTraceRecordingConfigured({ ...traceOnly, traceGroupNameRegex: '(a+)+$' })).toBe(false);
     expect(hasTraceRecordingConfigured({ ...traceOnly, enabled: true, workingDir: '/repo', traceGroupNameRegex: '[' })).toBe(true);
+  });
+
+  it('derives traceScope backward-compatibly and validates scope and traceIncludePrivate', () => {
+    expect(isTraceScope('oncall_only')).toBe(true);
+    expect(isTraceScope('group_regex')).toBe(true);
+    expect(isTraceScope('all_chats')).toBe(true);
+    expect(isTraceScope('invalid')).toBe(false);
+    expect(resolveEffectiveTraceScope(undefined)).toBe('oncall_only');
+    expect(resolveEffectiveTraceScope({ traceGroupNameRegexEnabled: true })).toBe('group_regex');
+    expect(resolveEffectiveTraceScope({ traceScope: 'oncall_only', traceGroupNameRegexEnabled: true })).toBe('oncall_only');
+    expect(resolveEffectiveTraceScope({ traceScope: 'all_chats', traceGroupNameRegexEnabled: false })).toBe('all_chats');
+    expect(resolveEffectiveTraceScope({ traceScope: 'group_regex' })).toBe('group_regex');
+    expect(normalizeTraceGroupSettings({ enabled: false, workingDir: '', since: 1, traceScope: 'all_chats', traceIncludePrivate: true }))
+      .toEqual({ traceScope: 'all_chats', traceIncludePrivate: true });
+    const diagnostics: Array<[string, unknown]> = [];
+    expect(normalizeTraceGroupSettings(
+      { enabled: false, workingDir: '', since: 1, traceScope: 'bogus' as any, traceIncludePrivate: 'yes' as any, traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops' },
+      (diag, raw) => diagnostics.push([diag, raw]),
+    )).toEqual({ traceGroupNameRegex: '^ops', traceScopeInvalid: true });
+    expect(diagnostics).toEqual([['invalid_trace_scope', 'bogus']]);
+    expect(hasTraceRecordingConfigured({ enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScope: 'all_chats' })).toBe(true);
+    expect(hasTraceRecordingConfigured({ enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScope: 'oncall_only', traceIncludePrivate: true })).toBe(false);
+    // group_regex without a valid regex must fail closed even when traceIncludePrivate is true.
+    expect(hasTraceRecordingConfigured({ enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScope: 'group_regex', traceIncludePrivate: true })).toBe(false);
+    expect(hasTraceRecordingConfigured({ enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScope: 'group_regex', traceGroupNameRegex: '^ops', traceIncludePrivate: true })).toBe(true);
+  });
+
+  it('distinguishes omitted vs invalid traceScope, detects conflicts, and infers stored trace modes consistently', () => {
+    const invalidMixed = {
+      enabled: false, workingDir: '', since: 1, traceDir: '/trace',
+      traceScope: 'invalid' as any, traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops', traceIncludePrivate: true,
+    };
+    expect(hasInvalidTraceScope(invalidMixed)).toBe(true);
+    expect(inspectTraceScope(invalidMixed)).toMatchObject({ scope: 'oncall_only', valid: false, diagnostic: 'invalid_trace_scope' });
+    expect(resolveEffectiveTraceScope(invalidMixed)).toBe('oncall_only');
+    expect(hasTraceRecordingConfigured(invalidMixed)).toBe(false);
+    expect(hasTraceRecordingConfigured({ ...invalidMixed, enabled: true })).toBe(true);
+    expect(needsGroupNameForTraceScope(invalidMixed)).toBe(false);
+    expect(needsGroupNameForTraceScope({ traceScope: 'group_regex', traceGroupNameRegex: '^ops' })).toBe(true);
+    expect(needsGroupNameForTraceScope({ traceScope: 'group_regex' })).toBe(false);
+    expect(needsGroupNameForTraceScope({ traceScope: 'all_chats', traceGroupNameRegex: '^ops' })).toBe(false);
+
+    expect(hasConflictingTraceScope('group_regex', false)).toBe(true);
+    expect(hasConflictingTraceScope('oncall_only', true)).toBe(true);
+    expect(hasConflictingTraceScope('all_chats', true)).toBe(true);
+    expect(hasConflictingTraceScope('all_chats', false)).toBe(false);
+    expect(hasConflictingTraceScope('group_regex', true)).toBe(false);
+
+    // Legacy client toggling on all_chats must narrow rather than silently keep all_chats.
+    const narrowedToRegex: any = { enabled: false, workingDir: '', since: 1, traceScope: 'all_chats' };
+    expect(applyTraceScopePatch(narrowedToRegex, { ...narrowedToRegex }, {
+      traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops', requireRegexIfGroupScope: true,
+    })).toEqual({ ok: true });
+    expect(narrowedToRegex).toMatchObject({ traceScope: 'group_regex', traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops' });
+
+    const narrowedToOncall: any = { enabled: false, workingDir: '', since: 1, traceScope: 'all_chats' };
+    expect(applyTraceScopePatch(narrowedToOncall, { ...narrowedToOncall }, {
+      traceGroupNameRegexEnabled: false, requireRegexIfGroupScope: true,
+    })).toEqual({ ok: true });
+    expect(narrowedToOncall).toMatchObject({ traceScope: 'oncall_only', traceGroupNameRegexEnabled: false });
+
+    expect(isTraceDisplayMode('unknown')).toBe(true);
+    expect(hasExplicitOncallMetaMarker({ oncallBound: true })).toBe(true);
+    expect(resolveStoredTraceMode({ traceMode: 'general', isBoundOncallChat: true })).toBe('general');
+    expect(resolveStoredTraceMode({ chatType: 'p2p' })).toBe('general');
+    expect(resolveStoredTraceMode({ scope: 'p2p' })).toBe('general');
+    expect(resolveStoredTraceMode({ chatType: 'group', isBoundOncallChat: true })).toBe('oncall');
+    expect(resolveStoredTraceMode({ hasExplicitOncallMarker: true })).toBe('oncall');
+    expect(resolveStoredTraceMode({ chatType: 'group' })).toBe('unknown');
+    expect(resolveStoredTraceMode({})).toBe('unknown');
   });
 });

@@ -40203,6 +40203,15 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .oc-board :is(.oc-filters,.oc-storage,.oc-meta) { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px 0; }
 .oc-board .oc-filters { border-bottom: 1px solid var(--border-soft); }
 .oc-board :is(.oc-filters,.oc-storage) .bd-field-menu { width: auto; min-width: 100px; max-width: min(280px,100%); }
+.oc-board .oc-trace-search {
+  height: 34px; min-width: 160px; flex: 0 1 220px; box-sizing: border-box;
+  border: 1px solid var(--border-soft); border-radius: 8px; padding: 6px 10px;
+  background: var(--surface); color: var(--fg); font: inherit; font-size: 12px;
+}
+.oc-board .oc-session-mode {
+  display: inline-block; padding: 0 5px; border-radius: 4px;
+  font-size: 11px; line-height: 1.5; background: var(--surface-muted); color: var(--fg);
+}
 .oc-board .oc-session {
   width: 100%; display: grid; grid-template-columns: 36px minmax(0,1fr) auto 14px; align-items: center;
   gap: 18px; font: inherit; font-variant-numeric: tabular-nums; color: var(--muted); text-align: left;

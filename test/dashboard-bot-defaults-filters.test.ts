@@ -27,9 +27,16 @@ const maple: BotDefaultsRow = {
 
 describe('Bot settings summaries', () => {
   it('keeps retained trace rules discoverable without marking the working directory modified', () => {
-    for (const rule of [{ traceGroupNameRegexEnabled: true }, { traceGroupNameRegex: 'incident', traceGroupNameRegexEnabled: false }]) {
+    for (const rule of [
+      { traceGroupNameRegexEnabled: true },
+      { traceGroupNameRegex: 'incident', traceGroupNameRegexEnabled: false },
+      { traceScope: 'all_chats' as const },
+      { traceIncludePrivate: true },
+    ]) {
       expect(botModifiedSectionIds({ ...maple, defaultOncall: { enabled: false, ...rule } })).toEqual(new Set(['oncall-traces']));
     }
+    expect(botModifiedSectionIds({ ...maple, defaultOncall: { enabled: false, traceScope: 'oncall_only', traceIncludePrivate: false } }))
+      .toEqual(new Set());
   });
 
   it('keeps dormant document delivery discoverable as a modified identity setting', () => {

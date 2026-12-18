@@ -177,13 +177,16 @@ async function mountGeneralTraces(settings?: typeof bot.defaultOncall) {
   })); });
   const root = mounted!.root;
   const input = (name: string) => root.findByProps({ 'data-input': name });
+  const choose = (name: string, val: string) => act(async () => {
+    root.findAllByType(DropdownField).find(field => field.props.dataInput === name)!.props.onChange(val);
+  });
   const change = (name: string, value: string | boolean) => act(async () => {
     const target = typeof value === 'boolean' ? { checked: value } : { value };
     input(name).props.onChange({ target, currentTarget: target });
   });
   const click = (action: string) => act(async () => root.findByProps({ 'data-action': action }).props.onClick());
   const submitted = () => JSON.parse(String(fetcher.mock.calls.at(-1)![1]?.body));
-  return { root, saved, fetcher, input, change, click, submitted };
+  return { root, saved, fetcher, input, choose, change, click, submitted };
 }
 
 it('lets a bot without Oncall configure trace recording directly and restore the suggested group rule', async () => {
@@ -195,8 +198,9 @@ it('lets a bot without Oncall configure trace recording directly and restore the
   expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
   await change('traceEnabled', true);
   const suggested = 'oncall|p0|p1|告警|报警|值班|故障|应急|incident';
-  expect(input('oncallTraceGroupRegexEnabled').props.checked).toBe(true);
+  expect(input('oncallTraceScope').props.value).toBe('group_regex');
   expect(input('oncallTraceGroupRegex').props.value).toBe(suggested);
+  expect(input('oncallTraceIncludePrivate').props.checked).toBe(false);
   await change('oncallTraceGroupRegex', '^test');
   await click('reset-trace-group-regex');
   expect(input('oncallTraceGroupRegex').props.value).toBe(suggested);
@@ -205,7 +209,7 @@ it('lets a bot without Oncall configure trace recording directly and restore the
   await click('save-traces');
   expect(fetcher).toHaveBeenCalledWith('/api/bots/cli_fixture/oncall-self-improvement/traces', expect.objectContaining({ method: 'PUT' }));
   expect(submitted()).toEqual({ traceDir: '/traces', days: 0, confirmExpiry: false,
-    traceGroupNameRegexEnabled: true, traceGroupNameRegex: suggested });
+    traceScope: 'group_regex', traceIncludePrivate: false, traceGroupNameRegexEnabled: true, traceGroupNameRegex: suggested });
   expect(saved).toHaveBeenCalledWith(expect.objectContaining({ enabled: false, traceDir: '/traces' }));
 });
 
@@ -247,18 +251,31 @@ it('reads matching group traces without Oncall, hides prompt editing and preserv
   expect(submitted().traceDir).toBe('');
   expect(submitted()).not.toHaveProperty('traceGroupNameRegex');
   expect(submitted()).not.toHaveProperty('traceGroupNameRegexEnabled');
+  expect(submitted()).not.toHaveProperty('traceScope');
+  expect(submitted()).not.toHaveProperty('traceIncludePrivate');
 });
 
 it('does not read dormant non-Oncall directories and saves a regex-only opt-in with the retained pattern', async () => {
-  const { fetcher, input, change, click, submitted } = await mountGeneralTraces({
+  const { root, fetcher, input, choose, change, click, submitted } = await mountGeneralTraces({
     enabled: false, traceDir: '/traces', traceGroupNameRegexEnabled: false, traceGroupNameRegex: '^incident',
   });
   expect(fetcher).not.toHaveBeenCalled();
-  expect(input('oncallTraceGroupRegexEnabled').props.checked).toBe(false);
-  await change('oncallTraceGroupRegexEnabled', true);
+  expect(input('oncallTraceScope').props.value).toBe('oncall_only');
+  expect(root.findAllByProps({ 'data-input': 'oncallTraceIncludePrivate' })).toHaveLength(0);
+  await choose('oncallTraceScope', 'group_regex');
   expect(input('oncallTraceGroupRegex').props.value).toBe('^incident');
+  await change('oncallTraceIncludePrivate', true);
   await click('save-traces');
-  expect(submitted()).toMatchObject({ traceDir: '/traces', traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^incident' });
+  expect(submitted()).toMatchObject({
+    traceDir: '/traces', traceScope: 'group_regex', traceIncludePrivate: true,
+    traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^incident',
+  });
+  await choose('oncallTraceScope', 'all_chats');
+  expect(root.findAllByProps({ 'data-input': 'oncallTraceGroupRegex' })).toHaveLength(0);
+  await click('save-traces');
+  expect(submitted()).toMatchObject({
+    traceDir: '/traces', traceScope: 'all_chats', traceIncludePrivate: true, traceGroupNameRegexEnabled: false,
+  });
 });
 
 it('requires explicit repair of an enabled rule missing its pattern before reading a non-Oncall directory', async () => {
@@ -291,7 +308,7 @@ it('edits recording in the trace list without resubmitting the bot working direc
   await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
   expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
   expect(root.findByProps({ 'data-input': 'oncallTraceDir' }).props.value).toBe('/custom');
-  expect(root.findByProps({ 'data-input': 'oncallTraceGroupRegexEnabled' }).props.checked).toBe(false);
+  expect(root.findByProps({ 'data-input': 'oncallTraceScope' }).props.value).toBe('oncall_only');
   await act(async () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' }).props.onClick());
   await act(async () => root.findByProps({ 'data-input': 'oncallTraceBytedcli' }).props.onChange({ currentTarget: { checked: true } }));
   await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
@@ -299,7 +316,7 @@ it('edits recording in the trace list without resubmitting the bot working direc
   for (const [, init] of fetcher.mock.calls) expect(new Headers(init.headers).has('x-botmux-oncall-browser')).toBe(false);
   expect(fetcher.mock.calls[1][0]).toBe('/api/bots/cli_fixture/oncall-self-improvement/traces');
   expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toEqual({ traceDir: '/repo-oncall-trace', days: 0, confirmExpiry: false,
-    traceBytedcli: true, traceGroupNameRegexEnabled: false, traceGroupNameRegex: '' });
+    traceBytedcli: true, traceScope: 'oncall_only', traceIncludePrivate: false, traceGroupNameRegexEnabled: false, traceGroupNameRegex: '' });
   expect(saved).toHaveBeenCalledWith(expect.objectContaining({ traceDir: '/repo-oncall-trace' }));
 });
 
@@ -524,6 +541,60 @@ it('resets trace pagination and dismisses the reader on filter and bot changes',
   })));
   expectPage(1, 1, 10, 91);
   expect(root.findAllByType('dialog')).toHaveLength(0);
+});
+
+it('filters trace rows by mode, status, skill and keyword without exposing restricted metadata or querying groups for p2p', async () => {
+  const nowIso = new Date().toISOString();
+  const rows: TraceRow[] = [
+    { sessionId: 's-oncall', chatId: 'oc_ops', chatType: 'group', chatName: 'Ops', traceMode: 'oncall', status: 'closed', skills: ['triage'], topic: 'DB timeout', createdAt: nowIso, restricted: false, turnCount: 2 },
+    { sessionId: 's-general', chatId: 'oc_dm99', chatType: 'p2p', chatName: 'oc_dm99', traceMode: 'general', status: 'active', skills: ['deploy', 'triage'], topic: 'Release prep', createdAt: nowIso, restricted: false, turnCount: 1 },
+    { sessionId: 's-secret', chatId: 'oc_priv', chatType: 'group', chatName: 'Private', traceMode: 'general', status: 'active', skills: ['hidden-skill'], topic: 'Classified', signal: 'Secret signal', problem: 'Secret problem', createdAt: nowIso, restricted: true, turnCount: 3 },
+    { sessionId: 's-legacy', chatId: 'oc_legacy', chatType: 'group', chatName: 'Legacy', traceMode: 'unknown', status: 'closed', topic: 'Old thread', createdAt: nowIso, restricted: false, turnCount: 1 },
+  ];
+  const { root, fetcher, sessions, choose, click } = await mountTraceList(rows);
+  // p2p row must not trigger a group directory lookup.
+  expect(fetcher.mock.calls.some(([url]) => String(url).includes('/api/groups'))).toBe(false);
+  expect(sessions()).toHaveLength(4);
+  const rendered = JSON.stringify(mounted!.toJSON());
+  for (const hiddenText of ['Classified', 'Secret signal', 'Secret problem', 'hidden-skill']) {
+    expect(rendered, hiddenText).not.toContain(hiddenText);
+  }
+  const skillOptions = root.findAllByType(DropdownField).find(f => f.props.dataInput === 'traceSkill')!.props.options.map((o: { value: string }) => o.value);
+  expect(skillOptions).toEqual(['', 'deploy', 'triage']);
+
+  await choose('traceMode', 'unknown');
+  expect(sessions()).toHaveLength(1);
+  expect(sessions()[0].findByType('strong').children).toEqual(['Old thread']);
+  await choose('traceMode', 'general');
+  expect(sessions()).toHaveLength(2);
+  await choose('traceMode', 'oncall');
+  expect(sessions()).toHaveLength(1);
+  expect(sessions()[0].findByType('strong').children).toEqual(['DB timeout']);
+
+  await choose('traceMode', 'all');
+  await choose('traceStatus', 'closed');
+  expect(sessions()).toHaveLength(2);
+  await choose('traceStatus', 'active');
+  expect(sessions()).toHaveLength(2);
+
+  await choose('traceStatus', '');
+  await choose('traceSkill', 'deploy');
+  expect(sessions()).toHaveLength(1);
+  expect(sessions()[0].findByType('strong').children).toEqual(['Release prep']);
+
+  await choose('traceSkill', '');
+  const search = (value: string) => act(async () => {
+    root.findByProps({ 'data-input': 'traceSearch' }).props.onChange({ currentTarget: { value } });
+  });
+  await search('timeout');
+  expect(sessions()).toHaveLength(1);
+  // Restricted topic/skill must not be searchable.
+  await search('Classified');
+  expect(sessions()).toHaveLength(0);
+  const clear = root.findAllByType('button').find(node => node.children.includes(t('ocTrace.clear')))!;
+  await click(clear);
+  expect(sessions()).toHaveLength(4);
+  expect(root.findByProps({ 'data-input': 'traceSearch' }).props.value).toBe('');
 });
 
 it('returns to the page and focuses the row reached in the inline trace reader', async () => {
