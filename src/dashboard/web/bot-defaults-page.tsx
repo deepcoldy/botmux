@@ -105,6 +105,7 @@ import {
 } from '../../services/trigger-user-auth.js';
 import {
   BOT_DEFAULTS_TABS,
+  BOT_DEFAULTS_CONFIG_TABS,
   BOT_DEFAULTS_TAB_LABEL_KEYS,
   agentSelectionKey,
   cliIdOf,
@@ -466,7 +467,12 @@ export function BotDefaultsTabs(props: {
   onChange(tab: BotDefaultsTab): void;
 }) {
   const tr = useT();
-  const tabs=props.tabs??BOT_DEFAULTS_TABS;
+  const allTabs=props.tabs??BOT_DEFAULTS_TABS;
+  // 只有纯页内配置分类进 role="tablist"：按登记表的固定顺序取与当前能力集合的交集；
+  // Oncall 是独立工作台，渲染成导航末端的动作入口。
+  const tabs = BOT_DEFAULTS_CONFIG_TABS.filter(tab => allTabs.includes(tab));
+  const showOncallEntry = allTabs.includes('oncall');
+  const oncallActive = props.active === 'oncall';
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const labels = Object.fromEntries(
     tabs.map(tab => [tab, tr(BOT_DEFAULTS_TAB_LABEL_KEYS[tab])]),
@@ -482,7 +488,7 @@ export function BotDefaultsTabs(props: {
 
   return (
     <nav className="bd-tab-bar" aria-label={tr('botDefaults.tabNavigation')}>
-      <div className="bd-tabs" role="tablist">
+      <div className="bd-tabs" role="tablist" aria-label={tr('botDefaults.tabNavigation')}>
         {tabs.map((tab, index) => (
           <button
             ref={node => { tabRefs.current[index] = node; }}
@@ -512,11 +518,34 @@ export function BotDefaultsTabs(props: {
               }
             }}
           >
-            {labels[tab]}{tab === 'oncall' && props.oncallStatus && <i className={`oncall-v2-dot is-${props.oncallStatus.tone}`} aria-hidden="true" />}
+            {labels[tab]}
           </button>
         ))}
       </div>
-      <small className="bd-tab-hint">{tr('botDefaults.tabHint')}</small>
+      <div className="bd-tab-bar-end">
+        <small className="bd-tab-hint">{tr('botDefaults.tabHint')}</small>
+        {showOncallEntry ? <>
+          <span className="bd-oncall-divider" aria-hidden="true" />
+          <button
+            type="button"
+            id="bd-tab-oncall"
+            className={`bd-oncall-entry${oncallActive ? ' active' : ''}`}
+            aria-current={oncallActive ? 'page' : undefined}
+            aria-label={tr('botDefaults.oncallEntryOpen')}
+            title={tr('botDefaults.oncallEntryOpen')}
+            data-bd-tab="oncall"
+            data-bd-oncall-entry="true"
+            onClick={() => props.onChange('oncall')}
+          >
+            {props.oncallStatus && <i className={`oncall-v2-dot is-${props.oncallStatus.tone}`} aria-hidden="true" />}
+            <span className="bd-oncall-entry-label">{tr('botDefaults.oncallEntry')}</span>
+            <svg className="bd-oncall-entry-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M7 17 17 7" /><path d="M8 7h9v9" />
+            </svg>
+          </button>
+        </> : null}
+      </div>
     </nav>
   );
 }
@@ -2347,7 +2376,8 @@ export function BotDefaultsCard(props: {
           </BdTabGrid>
         </LazyTabPanel>
         </>:null}
-        {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}>
+        {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}
+          role="region" ariaLabel={tr('oncallBoard.title')}>
           <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
             onSummary={setOncallStatus} onEditAnalyzer={() => props.onLocate('oncall-self-improve', 'botDefaults.oncallImproveAnalyzer')}
             renderWorkspace={review => <OncallWorkbench bot={bot} review={review}

@@ -36,7 +36,7 @@ import {
   buildBotmuxShellHints,
   buildBotmuxSystemPromptText,
 } from '../src/adapters/cli/shared-hints.js';
-import { renderBotmuxSendSkill } from '../src/skills/reply-style-guide.js';
+import { readSendReference } from '../src/skills/reply-style-guide.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const workerSource = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
@@ -141,12 +141,12 @@ describe('XPI switch — agent-facing `--as` guidance', () => {
 
   it('drops the `--as` section from the botmux-send skill only when OFF', () => {
     process.env.BOTMUX_XPI_ENABLED = 'true';
-    const on = renderBotmuxSendSkill({});
+    const on = readSendReference('routing.md', {})!;
     expect(on).toContain('### 对方正在执行任务时');
     expect(on).toContain('--as independent');
 
     process.env.BOTMUX_XPI_ENABLED = 'false';
-    const off = renderBotmuxSendSkill({});
+    const off = readSendReference('routing.md', {})!;
     expect(off).not.toContain('### 对方正在执行任务时');
     expect(off).not.toContain('--as independent');
     // The surrounding skill is intact — the section after it still renders, so
