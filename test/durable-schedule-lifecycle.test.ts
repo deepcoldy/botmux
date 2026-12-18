@@ -10,6 +10,7 @@ import {
   durableUntilDoneTerminalKey,
   durableScheduleFireKey,
   scheduleOccurrenceKey,
+  parseDurableScheduleFireRecord,
 } from '../src/services/durable-schedule-coordinator.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
@@ -188,9 +189,168 @@ describe('durable schedule lifecycle settlement', () => {
       finishRead.resolve();
       const second = await pendingSecond;
       expect(first.kind).toBe('claimed');
-      // Only A may own the repeated wall time. B observes A's exact run rather
-      // than committing a second UTC occurrence after its earlier empty read.
-      expect(second).toMatchObject({ kind: 'already_claimed', record: { runId: 'run-a' } });
+      // Only A may own the repeated wall time. B's inner re-read detects the
+      // same cron wall time and never writes or executes the second UTC key.
+      expect(second.kind).toBe('fold_claimed');
+      const secondKey = durableScheduleFireKey(APP, secondTask.id, scheduleOccurrenceKey({
+        task: secondTask, deadlineDue: false, nextRunAt: secondAt,
+      }));
+      expect(await store.readAuxiliaryState(secondKey)).toBeUndefined();
+    } finally {
+      finishRead.resolve();
+      spy.mockRestore();
+    }
+  });
+
+  it('honors an old second-pass record before creating a new fold fence', async () => {
+    const schedule = '30 1 * * *';
+    const firstAt = '2027-11-07T05:30:00.000Z';
+    const secondAt = '2027-11-07T06:30:00.000Z';
+    const value = task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: secondAt });
+    const firstOccurrence = scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: firstAt });
+    const secondOccurrence = scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: secondAt });
+    const firstKey = durableScheduleFireKey(APP, value.id, firstOccurrence);
+    const secondKey = durableScheduleFireKey(APP, value.id, secondOccurrence);
+    const oldRecord = parseDurableScheduleFireRecord({
+      version: 1, type: 'botmux.schedule-fire', larkAppId: APP, taskId: value.id,
+      occurrenceKey: secondOccurrence, ownerReplicaId: 'old-replica', runId: 'run-old-second',
+      claimedAt: Date.now(), expiresAt: Date.now() + 60_000,
+      occurrenceRunAt: secondAt, cronWallTime: Date.UTC(2027, 10, 7, 1, 30),
+      plannedNextRunAt: '2027-11-08T06:30:00.000Z',
+    });
+    const lease = await store.acquireSessionLease({ sessionKey: secondKey, ownerId: 'legacy-writer', leaseDurationMs: 15_000 });
+    if (lease.kind !== 'acquired') throw new Error('legacy fixture lease unavailable');
+    try {
+      const written = await store.writeAuxiliaryState({ lease: lease.lease, expectedRevision: null, value: oldRecord as any });
+      expect(written.kind).toBe('written');
+    } finally {
+      await store.releaseSessionLease(lease.lease);
+    }
+    const result = await coords.b.claimOccurrence({
+      task: value, larkAppId: APP, deadlineDue: false, nextRunAt: secondAt,
+      firstFoldAt: firstAt, cronWallTime: Date.UTC(2027, 10, 7, 1, 30),
+      plannedNextRunAt: '2027-11-08T06:30:00.000Z', runId: 'run-new-second',
+    });
+    expect(result).toMatchObject({ kind: 'already_claimed', record: { runId: 'run-old-second' } });
+    expect(await store.readAuxiliaryState(firstKey)).toBeUndefined();
+  });
+
+  it('defers to an in-flight legacy second claim and never writes a competing first fence', async () => {
+    const schedule = '30 1 * * *';
+    const firstAt = '2027-11-07T05:30:00.000Z';
+    const secondAt = '2027-11-07T06:30:00.000Z';
+    const value = task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: secondAt });
+    const firstKey = durableScheduleFireKey(APP, value.id,
+      scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: firstAt }));
+    const secondKey = durableScheduleFireKey(APP, value.id,
+      scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: secondAt }));
+    const lease = await store.acquireSessionLease({ sessionKey: secondKey, ownerId: 'legacy-inflight', leaseDurationMs: 15_000 });
+    if (lease.kind !== 'acquired') throw new Error('legacy in-flight fixture lease unavailable');
+    const input = (runId: string) => ({
+      task: value, larkAppId: APP, deadlineDue: false, nextRunAt: secondAt,
+      firstFoldAt: firstAt, cronWallTime: Date.UTC(2027, 10, 7, 1, 30),
+      plannedNextRunAt: '2027-11-08T06:30:00.000Z', runId,
+    });
+    try {
+      // The new replica cannot acquire the old writer's second lease, so it does
+      // not publish a first fence or run while the old write is in flight.
+      expect((await coords.b.claimOccurrence(input('run-new-inflight'))).kind).toBe('unavailable');
+      expect(await store.readAuxiliaryState(firstKey)).toBeUndefined();
+      const oldRecord = parseDurableScheduleFireRecord({
+        version: 1, type: 'botmux.schedule-fire', larkAppId: APP, taskId: value.id,
+        occurrenceKey: scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: secondAt }),
+        ownerReplicaId: 'legacy-inflight', runId: 'run-old-inflight',
+        claimedAt: Date.now(), expiresAt: Date.now() + 60_000,
+        occurrenceRunAt: secondAt, cronWallTime: Date.UTC(2027, 10, 7, 1, 30),
+        plannedNextRunAt: '2027-11-08T06:30:00.000Z',
+      });
+      expect((await store.writeAuxiliaryState({ lease: lease.lease, expectedRevision: null, value: oldRecord as any })).kind)
+        .toBe('written');
+    } finally {
+      await store.releaseSessionLease(lease.lease);
+    }
+    expect(await coords.b.claimOccurrence(input('run-new-after-old')))
+      .toMatchObject({ kind: 'already_claimed', record: { runId: 'run-old-inflight' } });
+    expect(await store.readAuxiliaryState(firstKey)).toBeUndefined();
+  });
+
+  it('recovers a pending fold pair after the first fence write fails', async () => {
+    const schedule = '30 1 * * *';
+    const firstAt = '2027-11-07T05:30:00.000Z';
+    const secondAt = '2027-11-07T06:30:00.000Z';
+    const value = task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: secondAt });
+    const firstOccurrence = scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: firstAt });
+    const firstKey = durableScheduleFireKey(APP, value.id, firstOccurrence);
+    const input = (runId: string) => ({
+      task: value, larkAppId: APP, deadlineDue: false, nextRunAt: secondAt,
+      firstFoldAt: firstAt, cronWallTime: Date.UTC(2027, 10, 7, 1, 30),
+      plannedNextRunAt: '2027-11-08T06:30:00.000Z', runId,
+    });
+    const write = store.writeAuxiliaryState.bind(store);
+    let failFirstFence = true;
+    const spy = vi.spyOn(store, 'writeAuxiliaryState').mockImplementation(async input => {
+      if (failFirstFence && input.lease.sessionKey === firstKey) {
+        failFirstFence = false;
+        throw new Error('first fence unavailable');
+      }
+      return write(input);
+    });
+    try {
+      expect((await coords.b.claimOccurrence(input('run-first-attempt'))).kind).toBe('unavailable');
+      const secondKey = durableScheduleFireKey(APP, value.id,
+        scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: secondAt }));
+      const pending = parseDurableScheduleFireRecord((await store.readAuxiliaryState(secondKey))!.value);
+      expect(pending.foldPairPending).toBe(true);
+      const recovered = await coords.b.claimOccurrence(input('run-recovered'));
+      expect(recovered).toMatchObject({ kind: 'claimed', record: { runId: 'run-recovered' } });
+      const first = parseDurableScheduleFireRecord((await store.readAuxiliaryState(firstKey))!.value);
+      expect(first.runId).toBe('run-recovered');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('executes a different wall time after a real first-fold insertion instead of treating it as a duplicate', async () => {
+    const schedule = '30 0,22,23 * * *';
+    const firstAt = '2027-04-04T02:30:00.000Z'; // New York 22:30
+    const secondAt = '2027-04-04T03:30:00.000Z'; // Santiago's second 23:30
+    const value = task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: secondAt,
+      nextRunTimeZone: 'America/Santiago' });
+    const firstKey = durableScheduleFireKey(APP, value.id,
+      scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: firstAt }));
+    const read = store.readAuxiliaryState.bind(store);
+    const peerRead = Promise.withResolvers<void>();
+    const finishRead = Promise.withResolvers<void>();
+    let intercepted = false;
+    const spy = vi.spyOn(store, 'readAuxiliaryState').mockImplementation(async key => {
+      const result = await read(key);
+      if (!intercepted && key === firstKey) {
+        intercepted = true;
+        peerRead.resolve();
+        await finishRead.promise;
+      }
+      return result;
+    });
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/Santiago');
+    installBoth(value);
+    vi.setSystemTime(Date.parse(secondAt) + 1000);
+    try {
+      const pendingSecond = tick('b');
+      await peerRead.promise;
+      const first = await coords.a.claimOccurrence({
+        task: { ...value, nextRunAt: firstAt }, larkAppId: APP, deadlineDue: false, nextRunAt: firstAt,
+        cronWallTime: Date.UTC(2027, 3, 3, 22, 30), plannedNextRunAt: '2027-04-04T04:30:00.000Z', runId: 'run-new-york',
+      });
+      expect(first.kind).toBe('claimed');
+      finishRead.resolve();
+      await pendingSecond;
+      expect(executions).toEqual(['b']);
+      const secondKey = durableScheduleFireKey(APP, value.id,
+        scheduleOccurrenceKey({ task: value, deadlineDue: false, nextRunAt: secondAt }));
+      expect(parseDurableScheduleFireRecord((await store.readAuxiliaryState(secondKey))!.value))
+        .toMatchObject({ occurrenceRunAt: secondAt, cronWallTime: Date.UTC(2027, 3, 3, 23, 30) });
     } finally {
       finishRead.resolve();
       spy.mockRestore();

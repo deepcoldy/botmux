@@ -30,6 +30,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
   let uncertain: boolean;
   let nextCreateFailure: 'uncertain' | 'network' | 'invalid_time' | undefined;
   let failedLogReads = 0;
+  let permanentLogFailure = false;
   const created = new Map<string, WecomScheduleRequest>();
   const requests: { path: string; csrf?: string; data: WecomScheduleRequest }[] = [];
   const unexpected: string[] = [];
@@ -76,6 +77,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     uncertain = true;
     nextCreateFailure = undefined;
     failedLogReads = 0;
+    permanentLogFailure = false;
     created.clear();
     let mixed = false;
     page = await browser.newPage({ viewport: { width: 1280, height: 920 }, timezoneId: 'America/Los_Angeles', locale: 'zh-CN' });
@@ -121,6 +123,9 @@ describe('Dashboard WeCom schedules in Chromium', () => {
         }
         requests.push({ path, csrf: request.headers()['x-botmux-csrf'], data });
         if (data.action === 'logs') {
+          if (permanentLogFailure) {
+            return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_not_found' } });
+          }
           if (failedLogReads > 0) {
             failedLogReads -= 1;
             return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_unavailable' } });
@@ -657,10 +662,20 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     const logReads = () => requests.filter(request => request.data.action === 'logs').length;
     await expect.poll(logReads).toBe(2);
     await page.clock.install();
-    await page.clock.runFor(10_100);
+    await page.clock.runFor(12_100);
     // One of the two initial reads failed. The retry adds exactly that one read;
     // the healthy row is not re-fetched merely because the list polled again.
     await expect.poll(logReads).toBe(3);
+  });
+
+  it('does not keep retrying a permanently refused WeCom history preview', async () => {
+    permanentLogFailure = true;
+    await page.goto(`${origin}/?mixed`);
+    const logReads = () => requests.filter(request => request.data.action === 'logs').length;
+    await expect.poll(logReads).toBe(2);
+    await page.clock.install();
+    await page.clock.runFor(120_100);
+    expect(logReads()).toBe(2);
   });
 
   it('edits an explicit-offset one-shot relative to the browser-local instant in Chromium', async () => {

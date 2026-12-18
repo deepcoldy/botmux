@@ -40,6 +40,8 @@ export interface DurableScheduleFireRecord {
   plannedNextRunAt?: string;
   lifecycle?: 'repeat' | 'until_done';
   occurrenceRunAt?: string;
+  /** The second UTC claim cannot run before its first-fold fence is durable. */
+  foldPairPending?: true;
   /** Local cron date and time encoded as UTC milliseconds (not an instant). */
   cronWallTime?: number;
   admittedAt?: number;
@@ -295,6 +297,10 @@ export function parseDurableScheduleFireRecord(
   if (cronWallTime !== undefined && (typeof cronWallTime !== 'number' || !Number.isSafeInteger(cronWallTime))) {
     throw new Error('schedule fire wall time is invalid');
   }
+  if (raw.foldPairPending !== undefined && raw.foldPairPending !== true) {
+    throw new Error('schedule fire fold pair marker is invalid');
+  }
+  const foldPairPending = raw.foldPairPending === true;
   if (raw.admittedAt !== undefined) nonNegativeInt(raw.admittedAt, 'admittedAt');
   const admittedAt = raw.admittedAt as number | undefined;
   if (expected?.larkAppId && larkAppId !== expected.larkAppId) {
@@ -320,6 +326,7 @@ export function parseDurableScheduleFireRecord(
     ...(lifecycle !== undefined ? { lifecycle } : {}),
     ...(occurrenceRunAt !== undefined ? { occurrenceRunAt } : {}),
     ...(cronWallTime !== undefined ? { cronWallTime } : {}),
+    ...(foldPairPending ? { foldPairPending: true as const } : {}),
     ...(admittedAt !== undefined ? { admittedAt } : {}),
     ...(settlement !== undefined ? { settlement } : {}),
   };
@@ -557,39 +564,42 @@ export function createDurableScheduleCoordinator(input: {
       const ts = now();
       const larkAppId = safeSegment(claimInput.larkAppId, 'larkAppId');
       const taskId = safeSegment(claimInput.task.id, 'taskId');
-      let occurrenceKey = scheduleOccurrenceKey({
+      const occurrenceKey = scheduleOccurrenceKey({
         task: claimInput.task,
         deadlineDue: claimInput.deadlineDue,
         nextRunAt: claimInput.nextRunAt,
         now: ts,
       });
-      let key = durableScheduleFireKey(larkAppId, taskId, occurrenceKey);
+      const key = durableScheduleFireKey(larkAppId, taskId, occurrenceKey);
       const lifecycle = lifecycleFor(claimInput.task, claimInput.deadlineDue);
+      let foldPair: { firstKey: string; firstOccurrenceKey: string } | undefined;
+      let recoverPendingFoldPair = false;
 
       try {
         // A replica may have been offline during the first pass. Observe its
         // exact key read-only: claimOccurrence can replace expired admissions.
         if (claimInput.firstFoldAt && !lifecycle && claimInput.task.parsed.kind === 'cron') {
-          const firstKey = scheduleOccurrenceKey({ task: claimInput.task, deadlineDue: false, nextRunAt: claimInput.firstFoldAt });
-          const first = await input.store.readAuxiliaryState(durableScheduleFireKey(larkAppId, taskId, firstKey));
+          const firstOccurrenceKey = scheduleOccurrenceKey({
+            task: claimInput.task, deadlineDue: false, nextRunAt: claimInput.firstFoldAt,
+          });
+          const firstKey = durableScheduleFireKey(larkAppId, taskId, firstOccurrenceKey);
+          const first = await input.store.readAuxiliaryState(firstKey);
           if (first) {
-            const peer = parseDurableScheduleFireRecord(first.value, { larkAppId, taskId, occurrenceKey: firstKey });
+            const peer = parseDurableScheduleFireRecord(first.value, {
+              larkAppId, taskId, occurrenceKey: firstOccurrenceKey,
+            });
             // The same instant can be 00:30 in the old zone and 01:30 in
             // the new one. Older peers only recorded their next occurrence.
             const repeated = peer.cronWallTime !== undefined
               ? peer.cronWallTime === claimInput.cronWallTime
               : peer.plannedNextRunAt !== claimInput.nextRunAt;
             if (repeated) return { kind: 'fold_claimed' };
+            // A different wall time is a valid occurrence, not a fold replay.
+            // If an earlier paired write stopped halfway, its current-key marker
+            // is recoverable below; no first-fold alias was committed for it.
+            recoverPendingFoldPair = true;
           } else {
-            // Both passes of one wall time must contend for the SAME key. If the
-            // second pass claimed its own UTC key after this empty read, a replica
-            // recovering inside the catch-up window could still claim firstKey
-            // between the read and that write. Claim firstKey instead: a late first
-            // pass and every concurrent second pass now serialize on one lease/CAS.
-            occurrenceKey = scheduleOccurrenceKey({
-              task: claimInput.task, deadlineDue: false, nextRunAt: claimInput.firstFoldAt,
-            });
-            key = durableScheduleFireKey(larkAppId, taskId, firstKey);
+            foldPair = { firstKey, firstOccurrenceKey };
           }
         }
         if (lifecycle === 'repeat') {
@@ -618,6 +628,100 @@ export function createDurableScheduleCoordinator(input: {
             return { kind: 'terminated', untilDone: terminal.untilDone };
           }
         }
+        if (foldPair) {
+          // Recheck both UTC keys while holding both leases. The first lease fences
+          // a late first pass; the second lease also fences an OLD replica whose
+          // in-flight second-pass claim does not know this new protocol.
+          const firstAcquired = await input.store.acquireSessionLease({
+            sessionKey: foldPair.firstKey, ownerId, leaseDurationMs,
+          });
+          if (firstAcquired.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+          try {
+            const firstExisting = await input.store.readAuxiliaryState(foldPair.firstKey);
+            if (firstExisting) {
+              const peer = parseDurableScheduleFireRecord(firstExisting.value, {
+                larkAppId, taskId, occurrenceKey: foldPair.firstOccurrenceKey,
+              });
+              const repeated = peer.cronWallTime !== undefined
+                ? peer.cronWallTime === claimInput.cronWallTime
+                : peer.plannedNextRunAt !== claimInput.nextRunAt;
+              if (repeated) return { kind: 'fold_claimed' };
+              recoverPendingFoldPair = true;
+            } else {
+              const secondAcquired = await input.store.acquireSessionLease({
+                sessionKey: key, ownerId, leaseDurationMs,
+              });
+              if (secondAcquired.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+              try {
+                const secondExisting = await input.store.readAuxiliaryState(key);
+                if (secondExisting) {
+                  const previous = parseDurableScheduleFireRecord(secondExisting.value, {
+                    larkAppId, taskId, occurrenceKey,
+                  });
+                  // An old second-pass record has no pending marker and is always
+                  // authoritative. A marked record cannot have run while its first
+                  // fence is absent, so only that case is safe to retry with a new id.
+                  if (previous.foldPairPending !== true
+                    || previous.cronWallTime !== claimInput.cronWallTime) {
+                    return { kind: 'already_claimed', record: previous };
+                  }
+                }
+                const secondRecord = parseDurableScheduleFireRecord({
+                  version: DURABLE_SCHEDULE_FIRE_VERSION, type: 'botmux.schedule-fire',
+                  larkAppId, taskId, occurrenceKey, ownerReplicaId: replicaId, runId: claimInput.runId,
+                  claimedAt: ts, expiresAt: ts + retentionMs, foldPairPending: true,
+                  ...(claimInput.nextRunAt ? { occurrenceRunAt: claimInput.nextRunAt } : {}),
+                  ...(claimInput.cronWallTime !== undefined ? { cronWallTime: claimInput.cronWallTime } : {}),
+                  ...(claimInput.plannedNextRunAt !== undefined
+                    ? { plannedNextRunAt: claimInput.plannedNextRunAt } : {}),
+                });
+                const secondWritten = await input.store.writeAuxiliaryState({
+                  lease: secondAcquired.lease,
+                  expectedRevision: secondExisting?.revision ?? null,
+                  value: secondRecord as unknown as DurableJson,
+                });
+                if (secondWritten.kind !== 'written') {
+                  if (secondWritten.kind === 'conflict' && secondWritten.current) {
+                    const current = parseDurableScheduleFireRecord(secondWritten.current.value, {
+                      larkAppId, taskId, occurrenceKey,
+                    });
+                    return { kind: 'already_claimed', record: current };
+                  }
+                  return { kind: 'unavailable', reason: secondWritten.kind };
+                }
+                const firstRecord = parseDurableScheduleFireRecord({
+                  version: DURABLE_SCHEDULE_FIRE_VERSION, type: 'botmux.schedule-fire',
+                  larkAppId, taskId, occurrenceKey: foldPair.firstOccurrenceKey,
+                  ownerReplicaId: replicaId, runId: claimInput.runId,
+                  claimedAt: ts, expiresAt: ts + retentionMs,
+                  ...(claimInput.nextRunAt ? { occurrenceRunAt: claimInput.nextRunAt } : {}),
+                  ...(claimInput.cronWallTime !== undefined ? { cronWallTime: claimInput.cronWallTime } : {}),
+                  ...(claimInput.plannedNextRunAt !== undefined
+                    ? { plannedNextRunAt: claimInput.plannedNextRunAt } : {}),
+                });
+                const firstWritten = await input.store.writeAuxiliaryState({
+                  lease: firstAcquired.lease, expectedRevision: null,
+                  value: firstRecord as unknown as DurableJson,
+                });
+                if (firstWritten.kind !== 'written') {
+                  if (firstWritten.kind === 'conflict' && firstWritten.current) {
+                    const current = parseDurableScheduleFireRecord(firstWritten.current.value, {
+                      larkAppId, taskId, occurrenceKey: foldPair.firstOccurrenceKey,
+                    });
+                    return { kind: 'already_claimed', record: current };
+                  }
+                  return { kind: 'unavailable', reason: firstWritten.kind };
+                }
+                maybeTriggerBackgroundPrune();
+                return { kind: 'claimed', record: secondRecord };
+              } finally {
+                await input.store.releaseSessionLease(secondAcquired.lease).catch(() => undefined);
+              }
+            }
+          } finally {
+            await input.store.releaseSessionLease(firstAcquired.lease).catch(() => undefined);
+          }
+        }
         const acquired = await input.store.acquireSessionLease({
           sessionKey: key,
           ownerId,
@@ -635,6 +739,31 @@ export function createDurableScheduleCoordinator(input: {
                 taskId,
                 occurrenceKey,
               });
+              if (recoverPendingFoldPair && parsed.foldPairPending === true
+                && parsed.cronWallTime === claimInput.cronWallTime) {
+                // A different first wall time cannot conflict with this occurrence.
+                // The pending marker proves its writer never got a first-fold fence,
+                // hence never reached execution; replace only that recoverable claim.
+                const recovered = parseDurableScheduleFireRecord({
+                  ...parsed, ownerReplicaId: replicaId, runId: claimInput.runId,
+                  claimedAt: ts, expiresAt: ts + retentionMs, foldPairPending: undefined,
+                });
+                const rewritten = await input.store.writeAuxiliaryState({
+                  lease: acquired.lease, expectedRevision: existing.revision,
+                  value: recovered as unknown as DurableJson,
+                });
+                if (rewritten.kind === 'written') {
+                  maybeTriggerBackgroundPrune();
+                  return { kind: 'claimed', record: recovered };
+                }
+                if (rewritten.kind === 'conflict' && rewritten.current) {
+                  const current = parseDurableScheduleFireRecord(rewritten.current.value, {
+                    larkAppId, taskId, occurrenceKey,
+                  });
+                  return { kind: 'already_claimed', record: current };
+                }
+                return { kind: 'unavailable', reason: rewritten.kind };
+              }
               const releasedUntilDone = parsed.settlement?.untilDone?.status === 'open'
                 && !parsed.settlement.untilDone.finalRetryAt;
               const unadmittedExpired = !!parsed.lifecycle && !parsed.settlement && !parsed.admittedAt

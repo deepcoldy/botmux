@@ -1437,6 +1437,7 @@ function ScheduleRowCard(props: {
     let activeController: AbortController | null = null;
     let disposed = false;
     let retryTimer: number | undefined;
+    let retryDelay = 10_000;
     const loadHistory = async (): Promise<void> => {
       activeController?.abort();
       const controller = new AbortController();
@@ -1446,12 +1447,20 @@ function ScheduleRowCard(props: {
         if (!disposed && !controller.signal.aborted) setRunHistory(preview);
       } catch (error) {
         if (disposed || controller.signal.aborted) return;
-        console.warn(
-          `[schedule-run-history] Failed to load task ${s.id}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        // WeCom has no Lark log-change subscription. Retry only a failed preview;
-        // successful rows do not re-read their history on every list poll.
-        if (s.wecom) retryTimer = window.setTimeout(() => { void loadHistory(); }, 10_000);
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[schedule-run-history] Failed to load task ${s.id}: ${message}`);
+        const permanent = [
+          'wecom_schedule_not_found', 'wecom_schedule_connection_not_found',
+          'wecom_schedule_invalid_request', 'wecom_host_admin_required', 'control_csrf_invalid',
+        ].includes(message);
+        // Only transient failures retry, with per-card capped backoff and jitter.
+        // A permanent refusal or a deleted row must not poll forever.
+        if (s.wecom && !permanent) {
+          const base = retryDelay;
+          retryDelay = Math.min(120_000, retryDelay * 2);
+          retryTimer = window.setTimeout(() => { void loadHistory(); },
+            Math.round(base * (0.8 + Math.random() * 0.4)));
+        }
       }
     };
     void loadHistory();
