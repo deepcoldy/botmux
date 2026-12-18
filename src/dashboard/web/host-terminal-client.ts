@@ -345,17 +345,14 @@ export class HostTerminalView {
       }
       this.fixedGridFollow = this.element.scrollHeight - this.element.clientHeight - this.element.scrollTop <= 2;
     });
-    // 固定原生网格超高时，滚轮必须滚外层容器。xterm 在鼠标模式（?1002/?1006）下会把
+    // 固定原生网格超高时，滚轮优先滚外层容器。xterm 在鼠标模式（?1002/?1006）下会把
     // wheel 编码成鼠标上报发给 PTY 并 preventDefault，外层收不到滚动——真实滚轮回看失效。
-    // 在捕获阶段、xterm 之前分流：自己按像素滚外层并拦住事件；网格放得下时不拦截，照常给 TUI。
+    // 在捕获阶段、xterm 之前分流，但只在主轴滚动位置确实变化时才消费：到边界 / 网格放得下
+    // 时放行给 xterm/TUI（继续滚菜单），Ctrl/Cmd+wheel 一律放行（浏览器缩放 / 捏合）。
     this.element.addEventListener('wheel', (e) => {
       if (!this.info?.fixedSize) return;
+      if (e.ctrlKey || e.metaKey) return;
       const el = this.element;
-      const canY = el.scrollHeight > el.clientHeight + 1;
-      const canX = el.scrollWidth > el.clientWidth + 1;
-      if (!canY && !canX) return;
-      e.preventDefault();
-      e.stopPropagation();
       let dy = e.deltaY;
       let dx = e.deltaX;
       if (e.deltaMode === 1) {
@@ -366,8 +363,17 @@ export class HostTerminalView {
         dy *= el.clientHeight;
         dx *= el.clientWidth;
       }
-      if (dy) el.scrollTop += dy;
-      if (dx) el.scrollLeft += dx;
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+      const nextTop = Math.min(maxTop, Math.max(0, el.scrollTop + dy));
+      const nextLeft = Math.min(maxLeft, Math.max(0, el.scrollLeft + dx));
+      const movedY = nextTop !== el.scrollTop;
+      const movedX = nextLeft !== el.scrollLeft;
+      if (!movedY && !movedX) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (movedY) el.scrollTop = nextTop;
+      if (movedX) el.scrollLeft = nextLeft;
     }, { capture: true, passive: false });
     // 点到这个终端 = 开始用它：抢回 PTY 尺寸（别的端可能正按它们的尺寸在用）。
     this.element.addEventListener('pointerdown', () => this.claimSize(), { capture: true, passive: true });
@@ -525,10 +531,16 @@ export class HostTerminalView {
       if (Math.abs(dy) < 1) return;
       this.touchY = t.clientY;
       e.preventDefault();
-      // 固定原生网格：单指滑动直接滚外层容器（与滚轮同一条分流），不转成 TUI 鼠标事件。
+      // 固定原生网格：能滚动时单指滑动直接滚外层容器（与滚轮同一条分流）；若已到边界或
+      // 网格无溢出（滚动位置不变），不消费，回退到下面的 touchScroll 转发给 TUI。
       if (this.info?.fixedSize) {
-        if (this.element.scrollHeight > this.element.clientHeight + 1) this.element.scrollTop += dy;
-        return;
+        const el = this.element;
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        const nextTop = Math.min(maxTop, Math.max(0, el.scrollTop + dy));
+        if (nextTop !== el.scrollTop) {
+          el.scrollTop = nextTop;
+          return;
+        }
       }
       // 按行累积：一次滑动换算成整行滚轮，避免亚像素抖动刷屏。
       const cell = Math.max(8, this.element.clientHeight / Math.max(1, this.term.rows));

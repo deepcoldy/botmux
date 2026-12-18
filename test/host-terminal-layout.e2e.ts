@@ -201,4 +201,96 @@ describe('management terminal layout', () => {
     const binaryAfter = await page.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
     expect(binaryAfter).toBe(binaryBefore);
   });
+
+  it('hands wheel back to the TUI once the outer grid is at the boundary', async () => {
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.evaluate(() => (window as any).createFixedView('dom'));
+    const output = '\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H' + 'LINE\r\n'.repeat(49) + 'LAST';
+    await page.evaluate(async data => {
+      (window as any).socket.output(data);
+      await (window as any).flush();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, output);
+    // 自动跟随到底部。
+    await expect.poll(() => page.evaluate(() => {
+      const el = (window as any).view.element;
+      return el.scrollHeight - el.clientHeight - el.scrollTop;
+    })).toBeLessThanOrEqual(2);
+    const atBottom = await page.evaluate(() => (window as any).view.element.scrollTop);
+    const binaryBefore = await page.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+    const box = await page.evaluate(() => { const r = (window as any).view.element.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    // 已在底部继续向下滚：外层无法再动，事件必须交还 xterm/TUI（鼠标模式 → PTY 收到滚轮）。
+    await page.mouse.move(box.x, box.y);
+    await page.mouse.wheel(0, 300);
+    await page.waitForTimeout(200);
+    const binaryAfter = await page.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+    const scrollAfter = await page.evaluate(() => (window as any).view.element.scrollTop);
+    expect(scrollAfter).toBe(atBottom);
+    expect(binaryAfter).toBeGreaterThan(binaryBefore);
+  });
+
+  it('does not swallow Ctrl+wheel (browser zoom / trackpad pinch)', async () => {
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.evaluate(() => (window as any).createFixedView('dom'));
+    const output = '\x1b[2J\x1b[H' + 'LINE\r\n'.repeat(49) + 'LAST';
+    await page.evaluate(async data => {
+      (window as any).socket.output(data);
+      await (window as any).flush();
+    }, output);
+    const prevented = await page.evaluate(() => {
+      const el = (window as any).view.element as HTMLElement;
+      const ev = new WheelEvent('wheel', { deltaY: 100, ctrlKey: true, bubbles: true, cancelable: true });
+      el.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    expect(prevented).toBe(false);
+  });
+
+  it('falls back to touchScroll when a fixed grid does not overflow', async () => {
+    // 触摸手势需要 hasTouch 上下文（IS_TOUCH 才会装 touchmove 监听）。
+    const context = await browser.newContext({ hasTouch: true, viewport: { width: 1200, height: 1600 } });
+    const tpage = await context.newPage();
+    try {
+      await tpage.route('http://localhost/**', route => route.fulfill({
+        contentType: 'text/html',
+        body: '<div class="app-shell"><header class="topbar">Botmux Dashboard</header>'
+          + '<div class="chrome-body"><aside class="sidebar">Terminal</aside>'
+          + '<div class="workspace"><main id="root"></main></div></div></div>',
+      }));
+      await tpage.goto('http://localhost/');
+      await tpage.addStyleTag({ content: readFileSync('src/dashboard/web/style.css', 'utf8') });
+      await tpage.addStyleTag({ content: readFileSync('node_modules/@xterm/xterm/css/xterm.css', 'utf8') });
+      await tpage.addScriptTag({ content: script });
+      await tpage.waitForFunction(() => (window as any).workspace.inventoryState === 'ready');
+      await tpage.evaluate(() => (window as any).createFixedView('dom'));
+      await tpage.evaluate(async () => {
+        (window as any).socket.output('\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H' + 'LINE\r\n'.repeat(40));
+        await (window as any).flush();
+      });
+      const fits = await tpage.evaluate(() => {
+        const el = (window as any).view.element;
+        return el.scrollHeight <= el.clientHeight + 2;
+      });
+      expect(fits).toBe(true);
+      const binaryBefore = await tpage.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+      await tpage.evaluate(() => {
+        const el = (window as any).view.element as HTMLElement;
+        const touch = (y: number) => new Touch({ identifier: 1, target: el, clientX: 600, clientY: y });
+        const ev = (type: string, y: number) => new TouchEvent(type, {
+          touches: type === 'touchend' ? [] : [touch(y)],
+          targetTouches: type === 'touchend' ? [] : [touch(y)],
+          changedTouches: [touch(y)], bubbles: true, cancelable: true,
+        });
+        el.dispatchEvent(ev('touchstart', 900));
+        for (let y = 900; y >= 500; y -= 40) el.dispatchEvent(ev('touchmove', y));
+        el.dispatchEvent(ev('touchend', 500));
+      });
+      await tpage.waitForTimeout(200);
+      const binaryAfter = await tpage.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+      // 无溢出时外层不消费手势，必须回退 touchScroll → 鼠标模式下向 PTY 发滚轮字节。
+      expect(binaryAfter).toBeGreaterThan(binaryBefore);
+    } finally {
+      await context.close();
+    }
+  });
 });

@@ -144,6 +144,8 @@ interface HostTerminal {
   idleTimer: NodeJS.Timeout | null;
   /** 固定原生网格的窗口尺寸轮询句柄（仅 fixedSize）。 */
   sizeTimer: NodeJS.Timeout | null;
+  /** 一轮尺寸查询未完成时为 true：interval 重叠触发直接跳过，避免慢旧结果乱序覆盖新尺寸。 */
+  sizePollInFlight: boolean;
   /** 轮询 tmux 窗口尺寸所需的探测目标（仅 fixedSize）。 */
   sizeProbe: NativeSizeProbe | null;
   lastRedrawAt: number;
@@ -183,6 +185,8 @@ export interface HostTerminalDeps {
   loginShell?: string;
   /** 测试注入：固定原生网格的尺寸轮询间隔（ms），生产默认 FIXED_SIZE_POLL_MS。 */
   fixedSizePollMs?: number;
+  /** 测试注入：读取托管窗口尺寸原始结果；生产走 `tmux display-message`。 */
+  readManagedSize?: (probe: NativeSizeProbe) => Promise<{ ok: boolean; stdout: string }>;
 }
 
 const PASSWD_SHELL_TTL_MS = 60_000;
@@ -693,6 +697,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       stallTimer: null,
       idleTimer: null,
       sizeTimer: null,
+      sizePollInFlight: false,
       sizeProbe: spec.sizeProbe ?? null,
       lastRedrawAt: 0,
       exited: false,
@@ -722,13 +727,22 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
 
   async function pollFixedSize(term: HostTerminal): Promise<void> {
     const probe = term.sizeProbe;
-    if (term.exited || !probe) return;
-    const r = await run(probe.bin, [...probe.prefix, 'display-message', '-p', '-t', probe.targetArg, NATIVE_SIZE_FORMAT], tmuxListEnv());
-    if (term.exited) return;
-    const next = r.ok ? parseManagedTmuxSize(r.stdout) : null;
-    // 读不到 / 尺寸越界：保留当前网格，下一轮再试（窗口可能正在 resize 中途）。
-    if (!next || (next.cols === term.cols && next.rows === term.rows)) return;
-    applyFixedSize(term, next.cols, next.rows);
+    // 间隔（2s）可能短于查询超时（3s）：上一轮未结束就跳过本次，保证查询串行、
+    // 不会出现「慢旧 A 在快新 B 之后才返回」把网格改回旧尺寸。
+    if (term.exited || !probe || term.sizePollInFlight) return;
+    term.sizePollInFlight = true;
+    try {
+      const read = deps.readManagedSize
+        ?? ((p: NativeSizeProbe) => run(p.bin, [...p.prefix, 'display-message', '-p', '-t', p.targetArg, NATIVE_SIZE_FORMAT], tmuxListEnv()));
+      const r = await read(probe);
+      if (term.exited) return;
+      const next = r.ok ? parseManagedTmuxSize(r.stdout) : null;
+      // 读不到 / 尺寸越界：保留当前网格，下一轮再试（窗口可能正在 resize 中途）。
+      if (!next || (next.cols === term.cols && next.rows === term.rows)) return;
+      applyFixedSize(term, next.cols, next.rows);
+    } finally {
+      term.sizePollInFlight = false;
+    }
   }
 
   /** 把固定网格推进到新的原生尺寸：先排空旧网格输出，再改 PTY 并广播，顺序与手动 resize 一致。 */
