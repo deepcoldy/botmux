@@ -260,7 +260,8 @@ describe('benchmark runner', () => {
       candidateSnapshot: goodSnapshot,
     });
     expect(passRes.caseCount).toBe(0);
-    expect(passRes.gate).toBe('pass');
+    expect(passRes.gate).toBe('insufficient_data');
+    expect(passRes.gateReasons.length).toBeGreaterThan(0);
     expect(passRes.baseline.accuracy).toBe(0);
     expect(passRes.candidate.avgPromptTokens).toBe(0);
     expect(passRes.comparisons).toEqual([]);

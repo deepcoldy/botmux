@@ -357,7 +357,30 @@ describe('security primitives and HTTP auth boundaries', () => {
       });
       expect(loosened.status).toBe(401);
 
-      // Chunked /card-actions > 64 KiB without Content-Length is also rejected with 413.
+      // Chunked /card-actions within 256 KiB cap passes the body-size check (aligned with host protocol).
+      const withinCapStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+        const req = httpRequest({
+          hostname: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/card-actions',
+          headers: {
+            Authorization: 'Bearer card-tok-xyz',
+            'Content-Type': 'application/json',
+            'Transfer-Encoding': 'chunked',
+          },
+        }, (res) => {
+          res.resume();
+          resolveStatus(res.statusCode ?? 0);
+        });
+        req.on('error', rejectStatus);
+        req.write('{"x":"');
+        req.write('a'.repeat(100_000));
+        req.end('"}');
+      });
+      expect(withinCapStatus).not.toBe(413);
+
+      // Chunked /card-actions > 256 KiB without Content-Length is rejected with 413.
       const chunkedStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
         const req = httpRequest({
           hostname: '127.0.0.1',
@@ -379,7 +402,7 @@ describe('security primitives and HTTP auth boundaries', () => {
           else rejectStatus(err);
         });
         req.write('{"x":"');
-        req.write('a'.repeat(70_000));
+        req.write('a'.repeat(270_000));
         req.end('"}');
       });
       expect(chunkedStatus).toBe(413);

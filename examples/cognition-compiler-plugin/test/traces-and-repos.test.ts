@@ -107,12 +107,24 @@ describe('traces redaction/import/export and read-only business repo scanning', 
     // Valid import writes records and deduplicates on second import.
     const targetHub = join(tmp, 'target-hub');
     const imp1 = verifyAndImportTraceBundle({ bundle, hubDir: targetHub, salt: 's2' });
-    expect(imp1).toEqual({ imported: 2, skipped: 0, total: 2 });
+    expect(imp1).toEqual({
+      imported: 2,
+      skipped: 0,
+      total: 2,
+      envelopeVerified: true,
+      claimsUnauthenticated: true,
+    });
     expect(existsSync(join(targetHub, 'records', 'sess-001.json'))).toBe(true);
     expect(existsSync(join(targetHub, 'index.jsonl'))).toBe(true);
 
     const imp2 = verifyAndImportTraceBundle({ bundle, hubDir: targetHub, salt: 's2' });
-    expect(imp2).toEqual({ imported: 0, skipped: 2, total: 2 });
+    expect(imp2).toEqual({
+      imported: 0,
+      skipped: 2,
+      total: 2,
+      envelopeVerified: true,
+      claimsUnauthenticated: true,
+    });
 
     // Hub traces load cleanly.
     const fromHub = loadAllTraces({ traceDirs: [], traceHubDir: targetHub, salt: 's2' });
@@ -268,7 +280,13 @@ describe('traces redaction/import/export and read-only business repo scanning', 
       hubDir,
       salt: 'hub-salt',
     });
-    expect(imp1).toEqual({ imported: 2, skipped: 0, total: 2 });
+    expect(imp1).toEqual({
+      imported: 2,
+      skipped: 0,
+      total: 2,
+      envelopeVerified: false,
+      claimsUnauthenticated: true,
+    });
 
     // Second import with 1 new + 1 duplicate must return total = 3 (hub total, not bundle length 2).
     const imp2 = verifyAndImportTraceBundle({
@@ -276,7 +294,13 @@ describe('traces redaction/import/export and read-only business repo scanning', 
       hubDir,
       salt: 'hub-salt',
     });
-    expect(imp2).toEqual({ imported: 1, skipped: 1, total: 3 });
+    expect(imp2).toEqual({
+      imported: 1,
+      skipped: 1,
+      total: 3,
+      envelopeVerified: false,
+      claimsUnauthenticated: true,
+    });
 
     const loaded = loadAllTraces({ traceDirs: [], traceHubDir: hubDir, salt: 'hub-salt' });
     const byId = new Map(loaded.map((t) => [t.traceId, t]));

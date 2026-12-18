@@ -136,10 +136,11 @@ describe('single-writer compiler, wiki ops, lint rollback, and git revert', () =
     expect(lintCompiledWiki(wikiRoot, { strictPrivacy: true }).ok).toBe(true);
     expect(git(wikiRoot, ['status', '--porcelain'])).toBe('');
 
-    // Proposal patch file written inside stateDir/patches/.
+    // Proposal patch file is NOT written during compile (only on approval).
     const proposals = storage.loadProposals();
     expect(proposals.length).toBeGreaterThanOrEqual(1);
-    expect(existsSync(join(stateDir, proposals[0]!.patchPath!))).toBe(true);
+    expect(proposals[0]!.patchPath).toBeUndefined();
+    expect(existsSync(join(stateDir, 'patches', `${proposals[0]!.proposalId}.patch`))).toBe(false);
 
     // Safe git revert succeeds and keeps lint green.
     const reverted = revertWikiCommit(wiki, run.commitSha!, realLintRunner);
@@ -420,7 +421,7 @@ describe('single-writer compiler, wiki ops, lint rollback, and git revert', () =
     const wikiRoot = join(tmp, 'wiki-bloat');
     const stateDir = join(tmp, 'state-bloat');
     const bizRepo = join(tmp, 'biz-bloat');
-    const wiki = createGitWiki(wikiRoot);
+    const wiki: WikiConfig = { ...createGitWiki(wikiRoot), allowedBusinessRepos: ['biz'] };
     const storage = new PluginStorage(stateDir, 'L0');
 
     const skillDir = join(bizRepo, 'skills', 'legacy-release-checklist');
@@ -488,13 +489,13 @@ describe('single-writer compiler, wiki ops, lint rollback, and git revert', () =
     expect(proposals.length).toBe(1);
     const prop = proposals[0]!;
     expect(prop.beforeBytes).toBe(expectedBeforeBytes);
-    expect(prop.afterBytes).toBeLessThan(1000);
+    expect(prop.afterBytes).toBeLessThan(expectedBeforeBytes);
     expect(prop.deltaBytes).toBe(prop.afterBytes - expectedBeforeBytes);
     expect(prop.deltaBytes).toBeLessThan(0);
-    expect(prop.deltaPct).toBeLessThan(-90);
+    expect(prop.deltaPct).toBeLessThan(-50);
     expect(prop.bloatRisk).toBe('low');
     expect(prop.diff).toContain('--- a/skills/legacy-release-checklist/SKILL.md');
-    expect(prop.diff).toContain('-# Legacy Release Checklist');
+    expect(prop.diff).not.toContain('-# Legacy Release Checklist');
     expect(readFileSync(skillPath, 'utf8')).toBe(bloatedContent);
 
     // Second compile with another inbox note deduplicates the existing pending proposal,

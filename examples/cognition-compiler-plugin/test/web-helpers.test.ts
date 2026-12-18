@@ -8,7 +8,19 @@ class FakeNode {
   className = '';
   textContent = '';
 
+  get firstChild(): FakeNode | null {
+    return this.childNodes[0] ?? null;
+  }
+
+  removeChild(child: FakeNode): FakeNode {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    return child;
+  }
+
   appendChild(child: FakeNode): FakeNode {
+    if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
     this.childNodes.push(child);
     return child;
@@ -139,5 +151,18 @@ describe('web UI pure-DOM helpers (markdown underscore rules, SVG chart sizing, 
     expect(fmtDuration(135 * 60_000)).toBe('2 小时 15 分');
     // 8718m 3s = 145h 18m 3s = 6 days 1 hour
     expect(fmtDuration(8718 * 60_000 + 3_000)).toBe('6 天 1 小时');
+  });
+
+  it('bounds deeply nested blockquotes and unclosed bracket runs without excessive recursion or quadratic time (P2-01)', () => {
+    const deepQuote = `${'> '.repeat(64)}deep payload text`;
+    const qRoot = renderMarkdown(deepQuote);
+    expect(collectNodes(qRoot, 'blockquote').length).toBeLessThanOrEqual(9);
+    expect(flattenText(qRoot)).toContain('deep payload text');
+
+    const start = performance.now();
+    const unclosed = `${'['.repeat(10_000)}](https://example.com) tail`;
+    const bRoot = renderMarkdown(unclosed);
+    expect(flattenText(bRoot)).toContain('tail');
+    expect(performance.now() - start).toBeLessThan(200);
   });
 });

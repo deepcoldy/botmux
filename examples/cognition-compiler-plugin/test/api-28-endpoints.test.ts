@@ -80,7 +80,7 @@ describe('all 4 upstream endpoints, all 28 Console REST APIs, static hosting, an
       stateDir: join(tmp, 'state'),
       botmuxBin: 'botmux',
       botmuxArgs: [],
-      wikis: [{ id: 'team', label: 'Team Wiki', root: wikiRoot, template: 'team', strictPrivacy: true }],
+      wikis: [{ id: 'team', label: 'Team Wiki', root: wikiRoot, template: 'team', strictPrivacy: true, allowedBusinessRepos: ['biz'] }],
       traceDirs: [traceDir],
       traceHubDir: join(tmp, 'hub'),
       evalDir: join(tmp, 'eval'),
@@ -131,6 +131,8 @@ describe('all 4 upstream endpoints, all 28 Console REST APIs, static hosting, an
     // Favicon returns 204 No Content (zero 404 console errors)
     const favGet = await fetch(`${baseUrl}/favicon.ico`);
     expect(favGet.status).toBe(204);
+    expect(favGet.headers.get('cross-origin-resource-policy')).toBe('same-origin');
+    expect(favGet.headers.get('cache-control')).toBe('no-store');
     const favHead = await fetch(`${baseUrl}/favicon.ico`, { method: 'HEAD' });
     expect(favHead.status).toBe(204);
 
@@ -248,7 +250,13 @@ describe('all 4 upstream endpoints, all 28 Console REST APIs, static hosting, an
 
     // 15. POST /api/traces/import
     const impRes = await (await postWrite('/api/traces/import', expRes.data)).json() as any;
-    expect(impRes.data).toEqual({ imported: 1, skipped: 0, total: 1 });
+    expect(impRes.data).toEqual({
+      imported: 1,
+      skipped: 0,
+      total: 1,
+      envelopeVerified: true,
+      claimsUnauthenticated: true,
+    });
 
     // 16. POST /api/traces/:traceId/distill-eval
     const distillRes = await (await postWrite('/api/traces/tr-01/distill-eval')).json() as any;
@@ -257,7 +265,8 @@ describe('all 4 upstream endpoints, all 28 Console REST APIs, static hosting, an
     // 17. GET /api/loops
     const loopsRes = await (await fetch(`${baseUrl}/api/loops?status=active`)).json() as any;
     expect(loopsRes.data.items.length).toBeGreaterThanOrEqual(1);
-    const loopId = loopsRes.data.items[0].loopId as string;
+    const teamLoop = loopsRes.data.items.find((l: any) => l.wikiId === 'team');
+    const loopId = (teamLoop ?? loopsRes.data.items[0]).loopId as string;
 
     // 23. POST /api/settings/trust-level
     const trustRes = await (await postWrite('/api/settings/trust-level', { trustLevel: 'L1' })).json() as any;
@@ -337,6 +346,9 @@ describe('all 4 upstream endpoints, all 28 Console REST APIs, static hosting, an
     // 27. POST /api/eval/run
     const evalRunRes = await (await postWrite('/api/eval/run', { wikiId: 'team' })).json() as any;
     expect(evalRunRes.data.caseCount).toBe(1);
+    expect(evalRunRes.data.baselineLabel).toBe('empty-wiki');
+    expect(evalRunRes.data.candidateLabel).toMatch(/^current-wiki \(/);
+    expect(evalRunRes.data.skillsCompared).toBe(false);
     expect(evalRunRes.data.candidate.accuracy).toBeGreaterThanOrEqual(evalRunRes.data.baseline.accuracy);
     const runId = evalRunRes.data.runId as string;
 
@@ -399,7 +411,7 @@ describe('all 4 upstream endpoints, all 28 Console REST APIs, static hosting, an
         };
       }
     `);
-    const bridge = await loadEvalBridge({ evalDir: join(tmp, 'eval-ext'), evalModulePath: extEvalPath });
+    const bridge = await loadEvalBridge({ evalDir: join(tmp, 'eval-ext'), stateDir: tmp, evalModulePath: extEvalPath });
     expect(bridge.isExternalModule).toBe(true);
     expect(bridge.engine.computeAnalytics([]).totalTraces).toBe(42);
     expect(readFileSync(extEvalPath, 'utf8')).toContain('createEvalEngine');
