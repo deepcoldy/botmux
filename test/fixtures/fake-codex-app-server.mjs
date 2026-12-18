@@ -825,6 +825,10 @@ function handle(request) {
       respond(request.id, { thread: { id: 'thread-unexpected' } });
       return;
     }
+    if (behavior === 'resume-preserves-effort') {
+      respond(request.id, { thread: { id: request.params.threadId }, model: 'gpt-5.5', reasoningEffort: 'high' });
+      return;
+    }
     respond(request.id, { thread: { id: request.params.threadId }, model: 'gpt-6-astra' });
     return;
   }

@@ -80,6 +80,9 @@ interface Args {
   threadId?: string;
   strictResume?: boolean;
   resumePin?: 'model' | 'model-effort';
+  /** Pinned effort the worker live gate rejected; emitted in a post-resume
+   *  downgrade marker so the notice can name it and the preserved level. */
+  resumePinDroppedEffort?: string;
   forkThread?: boolean;
   disableCliBypass?: boolean;
   botName?: string;
@@ -307,6 +310,7 @@ function parseArgs(argv: string[]): Args {
     else if (key === '--thread-id' && val !== undefined) { out.threadId = val; i++; }
     else if (key === '--fork-thread') out.forkThread = true;
     else if (key === '--resume-pin' && (val === 'model' || val === 'model-effort')) { out.resumePin = val; i++; }
+    else if (key === '--resume-pin-dropped-effort' && val !== undefined) { out.resumePinDroppedEffort = val; i++; }
     else if (key === '--strict-resume') out.strictResume = true;
     else if (key === '--disable-cli-bypass') out.disableCliBypass = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
@@ -2342,6 +2346,19 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       if (args.groupJoinPrompt) pendingThreadTitle = { threadId: resumedThreadId, attempts: 0 };
       emitMarker('thread', { threadId: resumedThreadId });
       reportThreadRuntime(resumedThreadId, pinnedModel && effort ? { reasoningEffort: effort } : resumed);
+      // The worker live gate rejected the pinned effort. Report only after a
+      // successful resume so a failed resume cannot produce a false notice;
+      // include the thread's actual preserved level. One-shot (cleared for
+      // idle reconnects).
+      if (args.resumePinDroppedEffort) {
+        emitMarker('pin_effort_downgraded', {
+          threadId: resumedThreadId,
+          wanted: args.resumePinDroppedEffort,
+          ...(typeof resumed.model === 'string' ? { model: resumed.model } : {}),
+          ...(typeof resumed.reasoningEffort === 'string' ? { actual: resumed.reasoningEffort } : {}),
+        });
+        args.resumePinDroppedEffort = undefined;
+      }
       return resumedThreadId;
     } catch (err: any) {
       // A transport error or timeout is an ambiguous acceptance boundary. It

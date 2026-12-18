@@ -443,7 +443,7 @@ import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.j
 import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from './services/env-policy-stamp.js';
 import { writeSessionEnvStamp } from './services/session-env-stamp.js';
 import { resumeFallbackNotice } from './services/resume-fallback-notice.js';
-import { cliModelSupportsReasoningEffort, codexAppResumeAppliesPinnedEffort, codexAppResumeRestoresReasoningEffort, codexReasoningEffortDroppedNotice, isCodexReasoningEffort, resolveCodexLaunchReasoningEffort } from './services/codex-reasoning-effort.js';
+import { cliModelSupportsReasoningEffort, codexAppResumeAppliesPinnedEffort, codexAppResumeEffortPreservedNotice, codexAppResumeRestoresReasoningEffort, codexReasoningEffortDroppedNotice, isCodexReasoningEffort, resolveCodexLaunchReasoningEffort } from './services/codex-reasoning-effort.js';
 import { isQoderReasoningEffort } from './services/qoder-model-catalog.js';
 import { normalizeExistingAppServerEndpoint } from './core/existing-app-server.js';
 import { resolveChildBotsConfig } from './core/config-dir.js';
@@ -2239,6 +2239,7 @@ async function codexLaunchReasoningEffort(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   cliBin: string,
   env: NodeJS.ProcessEnv,
+  opts: { notify?: boolean } = {},
 ): Promise<Extract<DaemonToWorker, { type: 'init' }>['reasoningEffort']> {
   const customWrapper = cfg.wrapperCli && selectionKeyForBot(cfg.cliId, cfg.wrapperCli) === cfg.cliId;
   const ttadkCodex = cfg.cliId === 'codex' && !cfg.codexProfile && !isRemoteBackendType(cfg.backendType)
@@ -2263,11 +2264,15 @@ async function codexLaunchReasoningEffort(
       + ` per the ${decision.dropped.catalog ? 'live catalog' : 'static table'}`
       + ` (supported: ${decision.dropped.supported.join('/') || 'none'}); launching without it`);
     // The saved setting is kept, so say why this launch does not honour it.
-    send({
-      type: 'user_notify',
-      turnId: currentBotmuxTurnId,
-      message: codexReasoningEffortDroppedNotice(cfg.model, decision.dropped),
-    });
+    // The codex-app resume-pin path suppresses this pre-resume notice: the
+    // runner emits an accurate, post-success resume-specific notice instead.
+    if (opts.notify !== false) {
+      send({
+        type: 'user_notify',
+        turnId: currentBotmuxTurnId,
+        message: codexReasoningEffortDroppedNotice(cfg.model, decision.dropped),
+      });
+    }
   }
   return decision.effort;
 }
@@ -36501,6 +36506,24 @@ async function handleTrustedCodexAppMarker(
     });
     return true;
   }
+  if (kind === 'pin_effort_downgraded' && isCodexAppCliId(lastInitConfig?.cliId)) {
+    // Emitted by the runner only AFTER a successful thread/resume where the
+    // live gate rejected the pinned effort; the thread keeps its own level.
+    if (typeof payload.wanted !== 'string' || !isCodexReasoningEffort(payload.wanted)) return false;
+    if (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256)) return false;
+    if (payload.actual !== undefined && (typeof payload.actual !== 'string' || payload.actual.length > 32)) return false;
+    log(`Codex App resume pin effort ${payload.wanted} not supported by model=${String(payload.model ?? '')}; preserved thread effort=${String(payload.actual ?? 'native')}`);
+    send({
+      type: 'user_notify',
+      turnId: currentBotmuxTurnId,
+      message: codexAppResumeEffortPreservedNotice({
+        model: typeof payload.model === 'string' ? payload.model : undefined,
+        wanted: payload.wanted,
+        actual: typeof payload.actual === 'string' ? payload.actual : undefined,
+      }),
+    });
+    return true;
+  }
   if (kind === 'compact_result' && control?.socket && isCodexAppCliId(lastInitConfig?.cliId)) {
     if (typeof payload.requestId === 'string') finishCodexAppCompact(control.socket, payload.requestId, payload.ok === true);
     return true;
@@ -51159,6 +51182,7 @@ async function spawnCliBody(
   // thread is resumed. Model-only/no-pin resumes keep the native effort.
   const codexAppResumePinsEffort = codexAppResumeAppliesPinnedEffort({
     cliId: cfg.cliId, resume: effectiveResume, cliSessionId: effectiveCliSessionId,
+    forkSession: cfg.forkSession,
     codexAppResumePin: cfg.codexAppResumePin,
   });
   const launchReasoningEffort = isCodexFamilyCliId(cfg.cliId) && cfg.reasoningEffort && !remoteWsUrl
@@ -51176,12 +51200,20 @@ async function spawnCliBody(
         instanceBinding: cfg.cliInstanceBinding,
         frozenCodexHome: configuredCodexHome ?? cfg.codexProfileHome,
       }),
+      // For a resume-pin the generic pre-resume "CLI default" notice is wrong
+      // (the thread keeps its own level) and would fire before resume succeeds;
+      // the runner emits the accurate notice after a successful resume.
+      { notify: !codexAppResumePinsEffort },
     )
     : cfg.reasoningEffort;
   // If the live gate dropped the pinned effort, do not advertise
   // model-effort to the runner: it would have no level to send. The model
-  // pin still applies (marker downgrades to model-only); the drop notice is
-  // emitted by codexLaunchReasoningEffort.
+  // pin still applies (marker downgrades to model-only). The rejected wanted
+  // level is forwarded so the runner can report it after resume with the
+  // thread's actual preserved level.
+  const codexAppResumePinDroppedEffort = codexAppResumePinsEffort && cfg.reasoningEffort && !launchReasoningEffort
+    ? cfg.reasoningEffort
+    : undefined;
   const codexAppResumePinForArgs = cfg.adoptMode || remoteWsUrl
     ? undefined
     : cfg.codexAppResumePin === 'model-effort' && !launchReasoningEffort
@@ -51499,6 +51531,7 @@ async function spawnCliBody(
     // dsh runner only; other adapters ignore the field.
     dshProfile: cfg.dshProfile,
     codexAppResumePin: codexAppResumePinForArgs,
+    codexAppResumePinDroppedEffort: codexAppResumePinDroppedEffort,
     reasoningEffort: launchReasoningEffort,
     qoderReasoningEffort: cfg.qoderReasoningEffort,
     reasoningEffortOptional: cfg.reasoningEffortOptional,

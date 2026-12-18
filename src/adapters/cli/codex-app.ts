@@ -55,7 +55,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       return [(cachedCodexBin ??= resolveCommandEntry(rawCodexBin))];
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
+    buildArgs({ sessionId, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinDroppedEffort, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
       const args = [
         runnerArgv0('codex-app-runner', resolveRunnerPath('codex-app-runner.js', { testOverrideEnv: 'BOTMUX_TEST_CODEX_APP_RUNNER_PATH' })),
         '--session-id', sessionId,
@@ -86,6 +86,9 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       pushOpt(args, '--reasoning-effort', reasoningEffort);
       if (resume && resumeSessionId && !forkSession && model && codexAppResumePin) {
         args.push('--resume-pin', codexAppResumePin);
+        // The worker live gate rejected the pinned effort; the runner surfaces
+        // an accurate post-resume notice instead of sending the level.
+        if (codexAppResumePinDroppedEffort) args.push('--resume-pin-dropped-effort', codexAppResumePinDroppedEffort);
       }
       // Only a missing-thread resume fallback probes in the runner. Fresh
       // starts were already judged by the worker; successful resumes use the

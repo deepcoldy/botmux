@@ -113,9 +113,8 @@ describe('codex-app adapter buildArgs — runner flags', () => {
     expect(args[i + 1]).toBe('priority');
   });
 
-  it.each(['model', 'model-effort'] as const)(
-    'emits --resume-pin %s only for a non-fork resume carrying an explicit pin and model',
-    pin => {
+  it('emits --resume-pin model/effort only for a non-fork resume with an explicit pin and model', () => {
+    for (const pin of ['model', 'model-effort'] as const) {
       const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
         ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
         model: 'gpt-5.6-terra', codexAppResumePin: pin,
@@ -123,10 +122,29 @@ describe('codex-app adapter buildArgs — runner flags', () => {
       const i = args.indexOf('--resume-pin');
       expect(i).toBeGreaterThan(0);
       expect(args[i + 1]).toBe(pin);
-      // The pin rides with the resume thread id, never on a fresh start.
-      expect(args[args.indexOf('--thread-id') + 1]).toBe('thread-existing-1');
-    },
-  );
+    }
+  });
+
+  it('forwards the gate-rejected effort only alongside an emitted resume-pin', () => {
+    const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
+      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinDroppedEffort: 'ultra',
+    });
+    const i = args.indexOf('--resume-pin-dropped-effort');
+    expect(i).toBeGreaterThan(0);
+    expect(args[i + 1]).toBe('ultra');
+    // Never on a fresh launch or fork (the resume-pin gate itself is absent).
+    const fresh = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, model: 'gpt-5.5', codexAppResumePinDroppedEffort: 'ultra',
+    });
+    expect(fresh).not.toContain('--resume-pin-dropped-effort');
+    const fork = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, resume: true, resumeSessionId: 't', forkSession: true,
+      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinDroppedEffort: 'ultra',
+    });
+    expect(fork).not.toContain('--resume-pin');
+    expect(fork).not.toContain('--resume-pin-dropped-effort');
+  });
 
   it.each([
     { label: 'fresh launch', patch: { resume: false, resumeSessionId: undefined } },

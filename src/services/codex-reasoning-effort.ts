@@ -144,15 +144,33 @@ export function codexAppResumeRestoresReasoningEffort(input: {
  * resume-pin settings/update path (the explicit model-effort marker). Such a
  * resume does not purely restore the persisted triple, so it must run the same
  * live-catalogue launch gate as a fresh launch; a model-only pin or no pin
- * leaves the native effort untouched and keeps the historical skip. */
+ * leaves the native effort untouched and keeps the historical skip. Forks are
+ * excluded: the adapter never sends --resume-pin for a fork and the runner
+ * never applies settings/update there, so probing/notifying would be spurious. */
 export function codexAppResumeAppliesPinnedEffort(input: {
   cliId: string | undefined;
   resume: boolean;
   cliSessionId: string | undefined;
+  forkSession?: boolean;
   codexAppResumePin?: 'model' | 'model-effort' | null;
 }): boolean {
   return input.cliId === 'codex-app' && input.resume && !!input.cliSessionId
-    && input.codexAppResumePin === 'model-effort';
+    && !input.forkSession && input.codexAppResumePin === 'model-effort';
+}
+
+/** Resume-specific downgrade notice: the pinned level was rejected by the
+ * catalogue and the resumed thread keeps its own persisted level (which may
+ * differ from the CLI default). Unlike {@link codexReasoningEffortDroppedNotice}
+ * this must only be shown AFTER a successful thread/resume. */
+export function codexAppResumeEffortPreservedNotice(input: {
+  model?: string;
+  wanted: string;
+  actual?: string;
+}): string {
+  const name = input.model?.trim() || '当前模型';
+  const actual = input.actual?.trim();
+  const preserved = actual ? `保留线程原有的思考强度 ${actual}` : '保留线程原有的思考强度';
+  return `固定的思考强度 ${input.wanted} 不适用于 ${name}，本次恢复未应用该固定值，${preserved}；固定设置未改动。`;
 }
 
 /** Backend variants are a TraeX launch capability, either local or delegated

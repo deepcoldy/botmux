@@ -4272,6 +4272,46 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it('emits the post-resume pin-effort downgrade marker with the preserved level', async () => {
+    // R3 P2: after a successful resume whose pinned effort the live gate
+    // rejected, the runner reports the wanted level and the thread's actual
+    // preserved level — not a "CLI default" claim.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-downgrade-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(
+      fakeCodex,
+      dir,
+      logPath,
+      '0.153.4',
+      'resume-preserves-effort',
+      control.bootstrap.path,
+      {
+        threadId: 'thread-existing',
+        extraArgs: ['--model', 'gpt-5.5', '--resume-pin', 'model', '--resume-pin-dropped-effort', 'ultra'],
+      },
+    );
+    try {
+      await waitFor(harness, () => control.markers.some(m => m.kind === 'pin_effort_downgraded'));
+      const marker = control.markers.find(m => m.kind === 'pin_effort_downgraded');
+      expect(marker?.payload).toMatchObject({
+        threadId: 'thread-existing', wanted: 'ultra', actual: 'high', model: 'gpt-5.5',
+      });
+      // The rejected level must never be written via settings/update.
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'thread/settings/update').map(r => r.params.effort)).toEqual([]);
+      expect(requests.filter(r => r.method === 'turn/start')).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('preserves the full legacy prompt on codex < 0.135 even if the server ignores new fields', async () => {
     const result = await exerciseRunner({ version: '0.134.9' });
     const turns = result.requests.filter(request => request.method === 'turn/start');

@@ -17,6 +17,7 @@ import {
   CODEX_REASONING_EFFORTS,
   cliModelMayKeepReasoningEffort,
   codexAppResumeAppliesPinnedEffort,
+  codexAppResumeEffortPreservedNotice,
   codexAppResumeRestoresReasoningEffort,
   codexReasoningEffortDroppedNotice,
   codexReasoningEffortsForModel,
@@ -229,7 +230,15 @@ describe('launch-time gate', () => {
     expect(codexAppResumeAppliesPinnedEffort({ ...base, codexAppResumePin: null })).toBe(false);
     expect(codexAppResumeAppliesPinnedEffort({ ...base, resume: false, codexAppResumePin: 'model-effort' })).toBe(false);
     expect(codexAppResumeAppliesPinnedEffort({ ...base, cliSessionId: undefined, codexAppResumePin: 'model-effort' })).toBe(false);
+    // Forks never carry --resume-pin / settings-update, so they must not probe or notify.
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, forkSession: true, codexAppResumePin: 'model-effort' })).toBe(false);
     expect(codexAppResumeAppliesPinnedEffort({ cliId: 'codex', resume: true, cliSessionId: 't', codexAppResumePin: 'model-effort' })).toBe(false);
+  });
+
+  it('builds a resume-specific preserved-effort notice', () => {
+    expect(codexAppResumeEffortPreservedNotice({ model: 'gpt-5.5', wanted: 'ultra', actual: 'high' }))
+      .toContain('ultra').toContain('gpt-5.5').toContain('high');
+    expect(codexAppResumeEffortPreservedNotice({ wanted: 'ultra' })).toContain('保留线程原有的思考强度');
   });
 
   it('drops ultra for gpt-5.5 at the launch gate even though the keep-rule is permissive', async () => {
