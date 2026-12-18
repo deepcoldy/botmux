@@ -506,7 +506,10 @@ describe('doubao 2.41.1 Tab indentation normalization', () => {
 
       const result = await adapter.writeInput(harness.pty, 'foo bar');
 
-      expect(result).not.toMatchObject({ submitted: true, ownershipProven: true });
+      // Engine-safe negation (Bun's expect rejects .not.toMatchObject on null):
+      // the peer must never be claimed as a confirmed, ownership-proven submit.
+      expect(result?.submitted === true).toBe(false);
+      expect(result?.ownershipProven === true).toBe(false);
       expect(result?.cliSessionId).not.toBe(PEER);
     } finally {
       if (oldHome === undefined) delete process.env.HOME;
