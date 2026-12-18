@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_ROUTE, BYTEDCLI_EXEC_SCHEMA,
   decodeBytedcliBase64, parseBytedcliExecRequest, parseBytedcliExecResponse,
   type BytedcliExecInputs } from './bytedcli-exec-protocol.js';
-import { parseBytedcliOperation, isBytedcliWriteLike, BytedcliOperationPolicyError } from '../core/bytedcli-operation-policy.js';
+import { parseBytedcliOperation, parseBytedcliOperationForRequest, hasBytedcliRemoteFileSelector, isBytedcliWriteLike, BytedcliOperationPolicyError } from '../core/bytedcli-operation-policy.js';
 import {bytedcliCustomCommandMatches,parseBytedcliCustomCommandPath} from '../core/bytedcli-custom-commands.js';
 import {bytedcliCommandFlagArity} from '../core/bytedcli-command-declaration.js';
 export interface BytedcliExecClientOptions {
@@ -37,10 +37,9 @@ async function snapshotStdin(stream:NodeJS.ReadableStream,signal:AbortSignal,lim
 }
 async function snapshotInputs(argv:readonly string[],stdin:NodeJS.ReadableStream|undefined,signal:AbortSignal){
   const result=[...argv];const files:{id:string;dataBase64:string}[]=[];let stdinBase64:string|undefined,total=0;
-  // Reviewed legacy --file is a remote diff selector. A snapshot-taking
-  // operation cannot parse without its wire bytes and follows the file path.
-  let remoteFileSelector=false;
-  try{remoteFileSelector=parseBytedcliOperation(argv).execution==='audited-native';}catch{/* snapshot bytes not yet available */}
+  // A registered remote diff selector stays remote even when a host-side
+  // declaration adds parameters that the worker's default parser cannot parse.
+  const remoteFileSelector=hasBytedcliRemoteFileSelector(argv);
   for(let index=0;index<result.length;index++){
     const arg=result[index]!;const fileFlag=arg==='--attachment'||arg.startsWith('--attachment=')?'--attachment':arg==='--file'||arg.startsWith('--file=')?'--file':'--body-file';let path:string|undefined,valueIndex:number|undefined;
     if(fileFlag==='--file'&&remoteFileSelector)continue;
@@ -73,6 +72,13 @@ function send(port:number,body:string,signal:AbortSignal):Promise<Buffer>{
     });req.once('error',reject);req.end(body);
   });
 }
+function reportOperationDiagnostic(error: unknown, stderr: (buffer: Buffer) => void, context = ''): void {
+  if (!(error instanceof BytedcliOperationPolicyError) || !error.diagnostic) return;
+  const { operationId, missingFlags, invalidFlags } = error.diagnostic;
+  const reasons = [missingFlags.length ? `missing flags: ${missingFlags.join(', ')}` : '',
+    invalidFlags.length ? `invalid flags: ${invalidFlags.join(', ')}` : ''].filter(Boolean);
+  stderr(Buffer.from(`bytedcli: ${context}${operationId} rejected${reasons.length ? ` (${reasons.join('; ')})` : ''}\n`));
+}
 /** No secret, caller PID, account, HOME, cwd or executable crosses the wire.
  * Routing hints are untrusted; the daemon proves the actual TCP socket holder. */
 export async function runBytedcliExecClient(options:BytedcliExecClientOptions):Promise<number>{
@@ -83,16 +89,27 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
   try{
     if(!Number.isSafeInteger(options.port)||options.port<1||options.port>65535)throw new Error('invalid_request');
     const snapshot=options.inputs ? { argv: options.argv, inputs: options.inputs } : await snapshotInputs(options.argv,options.stdin,controller.signal);
-    const operation=parseBytedcliOperation(snapshot.argv,snapshot.inputs);effect=operation.effect;
+    const operation=parseBytedcliOperationForRequest(snapshot.argv,snapshot.inputs);
+    // Business declarations may change a read into a write. Until the host sends
+    // its frozen policy proof, a lost response must remain outcome-unknown.
+    effect=['read','write','unknown'].includes(operation.effect)?'unknown':operation.effect;
     const request=parseBytedcliExecRequest({schema:BYTEDCLI_EXEC_SCHEMA,sessionId:options.sessionId,requestId,argv:snapshot.argv,...(snapshot.inputs?{inputs:snapshot.inputs}:{})});
     const body=JSON.stringify(request);if(Buffer.byteLength(body)>BYTEDCLI_EXEC_LIMITS.httpBodyBytes)throw new Error('input_limit');
     submitted=true;
     const response=parseBytedcliExecResponse(await send(options.port,body,controller.signal));
-    if(response.requestId!==requestId||(response.operationId!==operation.id&&response.operationId!=='unparsed'))throw new Error('response_unverified');
-    if (response.commandDeclarations?.some(c=>!bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)))) throw new Error('response_unverified');
+    if(response.requestId!==requestId)throw new Error('response_unverified');
     response.commandDeclarations?.forEach(c=>parseBytedcliCustomCommandPath(c.path));
-    const verified = response.commandDeclarations ? parseBytedcliOperation(snapshot.argv,snapshot.inputs,response.commandDeclarations) : operation;
-    if(verified.id !== operation.id || response.operationEffect!==undefined&&response.operationEffect!==verified.effect)throw new Error('response_unverified');
+    const preflightRefusal=response.outcome==='rejected'&&!!response.errorCode&&!response.commandDeclarations
+      &&response.operationId===operation.id;
+    if(response.operationId==='unparsed'){
+      if(response.outcome!=='rejected'||!response.errorCode||response.commandDeclarations)throw new Error('response_unverified');
+    }else if(!preflightRefusal){
+      const verified = parseBytedcliOperation(snapshot.argv,snapshot.inputs,response.commandDeclarations);
+      // Bind proof to the independently reparsed form of the submitted bytes.
+      // Alias normalization may need declaration arity unavailable at preflight.
+      if (response.commandDeclarations?.some(c=>!bytedcliCustomCommandMatches(c.path,verified.argv,bytedcliCommandFlagArity(c)))) throw new Error('response_unverified');
+      if(response.operationId!==verified.id||response.operationEffect!==undefined&&response.operationEffect!==verified.effect)throw new Error('response_unverified');
+    }
     if (operation.execution === 'host-git' && response.outcome !== 'rejected' && response.effectiveIdentity.kind !== 'actor') throw new Error('response_unverified');
     options.stdout(decodeBytedcliBase64(response.stdoutBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
     options.stderr(decodeBytedcliBase64(response.stderrBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
@@ -103,6 +120,12 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
         ...(response.upstream?.businessCode !== undefined ? [`businessCode=${response.upstream.businessCode}`] : []),
         ...(response.upstream?.logId !== undefined ? [`logId=${response.upstream.logId}`] : []) ];
       if(details.length)options.stderr(Buffer.from(`bytedcli: ${details.join(' ')}\n`));
+      if (response.errorCode === 'unsupported_operation' && response.outcome === 'rejected' && !response.commandDeclarations) {
+        // The host chooses active declarations. These hints describe only the
+        // default grammar and never override an accepted manual declaration.
+        try { parseBytedcliOperation(snapshot.argv, snapshot.inputs); }
+        catch (error) { reportOperationDiagnostic(error, options.stderr, 'default grammar: '); }
+      }
     }
     return operation.execution==='host-git' && response.outcome==='write_outcome_unknown'?75:response.exitCode;
   }catch(error){
@@ -112,12 +135,7 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
     const code = !submitted && error instanceof BytedcliOperationPolicyError
       ? error.code : unknown ? 'write_outcome_unknown' : 'broker_request_failed';
     options.stderr(Buffer.from(`bytedcli: ${code} (requestId=${requestId})\n`));
-    if (!submitted && error instanceof BytedcliOperationPolicyError && error.diagnostic) {
-      const { operationId, missingFlags, invalidFlags } = error.diagnostic;
-      const reasons = [missingFlags.length ? `missing flags: ${missingFlags.join(', ')}` : '',
-        invalidFlags.length ? `invalid flags: ${invalidFlags.join(', ')}` : ''].filter(Boolean);
-      options.stderr(Buffer.from(`bytedcli: ${operationId} rejected${reasons.length ? ` (${reasons.join('; ')})` : ''}\n`));
-    }
+    if (!submitted) reportOperationDiagnostic(error, options.stderr);
     return unknown?75:77;
   }finally{clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
 }
