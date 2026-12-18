@@ -443,7 +443,12 @@ function finish(options: ApplyOptions, id: string, from: ImprovementProposal['st
 
 export const WIKI_INBOX_SOURCE = 'oncall-improvement';
 const WIKI_INBOX_MAX_READ_BYTES = 256 * 1024;
-const WIKI_INBOX_SOURCE_FILENAME_RE = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${WIKI_INBOX_SOURCE}-.+\\.md$`);
+// Case-insensitive so an out-of-band rename / cloud-sync / macOS case-insensitive
+// volume cannot hide an otherwise-identical note from proposal/fact deduplication.
+const WIKI_INBOX_SOURCE_FILENAME_RE = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${WIKI_INBOX_SOURCE}-.+\\.md$`, 'i');
+function hasSameSourceDatePrefix(filename: string, proposalDatePrefix: string): boolean {
+  return filename.toLowerCase().startsWith(proposalDatePrefix.toLowerCase());
+}
 
 export function wikiNoteDigest(proposalId: string, note: ImprovementWikiNote): string {
   return sha256(JSON.stringify([proposalId, note.kind, note.entity, note.title, note.body]));
@@ -756,7 +761,7 @@ function scanInboxForNote(
     let firstReadError: string | undefined;
     for (const entry of entries) {
       if (!WIKI_INBOX_SOURCE_FILENAME_RE.test(entry.name)) continue;
-      const sameDate = entry.name.startsWith(proposalDatePrefix);
+      const sameDate = hasSameSourceDatePrefix(entry.name, proposalDatePrefix);
       if (entry.isSymbolicLink() || !entry.isFile()) {
         if (sameDate && !firstReadError) firstReadError = entry.name;
         continue;

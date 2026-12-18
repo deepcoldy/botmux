@@ -1219,6 +1219,38 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
     expect(listInboxFiles(orphanWiki)).toEqual([staged.filename]);
   });
 
+  it('deduplicates a same-fact note whose source segment was renamed to uppercase', () => {
+    const fact = makeNote({ entity: 'Case-Service', title: 'Uppercase source collision', body: 'Same fact body.' });
+    // Simulate an out-of-band rename / cloud-sync / case-insensitive volume that
+    // upper-cases the source segment while leaving the note content intact.
+    const staged = writeWikiInboxNote(wikiDir, {
+      source: 'oncall-improvement',
+      entity: fact.entity,
+      kind: fact.kind,
+      title: fact.title,
+      body: fact.body,
+      confidence: 'high',
+      refs: ['proposal:old-case', `fact:${wikiNoteFactDigest(fact).slice(0, 16)}`],
+      createdAt: '2026-12-19T00:00:00.000Z',
+    });
+    const inboxDir = join(wikiDir, 'inbox');
+    const uppercaseName = staged.filename.replace('oncall-improvement', 'ONCALL-IMPROVEMENT');
+    renameSync(join(inboxDir, staged.filename), join(inboxDir, uppercaseName));
+
+    seed({ id: 'p-case-upper', state: 'approved', edits: [], wikiNotes: [fact], includeWikiNotes: true });
+    applyImprovement({
+      store, appId, dataDir, current: () => true, allowedSkills: () => new Set<string>(),
+      wikiInbox: () => ({ root: wikiDir, homeDir }),
+    }, 'p-case-upper');
+    const after = store.readProposal('p-case-upper')!;
+    expect(after.state).toBe('applied');
+    expect(after.wikiInbox?.status).toBe('skipped');
+    expect(after.wikiInbox?.error).toBe('duplicate_fact');
+    expect(after.wikiInbox?.duplicates?.[0]?.existingFilename).toBe(uppercaseName);
+    // The case-variant must be recognized, so no second canonical note is written.
+    expect(listInboxFiles()).toEqual([uppercaseName]);
+  });
+
   it('reports conflict without duplicating when recovery scans a published note with corrupted frontmatter JSON or oversized body', () => {
     const baseOpts = () => ({
       store, appId, dataDir, current: () => true, allowedSkills: () => new Set<string>(),
