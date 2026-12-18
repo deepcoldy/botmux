@@ -25,6 +25,7 @@ export function historyStateFromPage(sessionId: string, body: any): HistoryState
     loadingMore: false,
     messages: body.messages,
     deferredCardCount: typeof body.deferredCardCount === 'number' ? body.deferredCardCount : 0,
+    ...(Array.isArray(body.deferredCardIds) ? { deferredCardIds: body.deferredCardIds } : {}),
     ...(typeof body.ownerOpenId === 'string' ? { ownerOpenId: body.ownerOpenId } : {}),
     scope: body.scope === 'chat' ? 'chat' : 'thread',
     hasMore: Boolean(body.hasMore && body.pageToken),

@@ -78,8 +78,13 @@ export function useSessionHistoryState() {
     startTransition(() => {
       setHistoryState(prev => {
         if (!prev || prev.sessionId !== sessionId) return prev;
-        const messages = mergeHydratedCards(prev.messages, hydrated, baseVersionById, replaceIds);
-        return messages === prev.messages ? prev : { ...prev, messages };
+        const { messages, appliedIds } = mergeHydratedCards(prev.messages, hydrated, baseVersionById, replaceIds);
+        if (messages === prev.messages && appliedIds.length === 0) return prev;
+        // Successfully hydrated ids no longer need deferred re-hydration, so the
+        // LRU projection does not carry stale deferred ids across a reopen.
+        const applied = new Set(appliedIds);
+        const deferredCardIds = (prev.deferredCardIds ?? []).filter(id => !applied.has(id));
+        return { ...prev, messages, deferredCardIds };
       });
     });
   }, []);

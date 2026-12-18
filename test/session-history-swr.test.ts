@@ -332,6 +332,51 @@ describe('session history SWR controller', () => {
     await flush();
   });
 
+  it('re-hydrates an older partial card via LRU-restored deferredCardIds and clears it', async () => {
+    const partialCard = { schema: '1.0', elements: [[{ tag: 'text', text: { content: 'simplified' } }]] };
+    const cached: HistoryState = {
+      sessionId: 's-lru-deferred',
+      loading: false,
+      hasMore: true,
+      pageToken: 'next-tok',
+      deferredCardIds: ['om_old_partial'],
+      messages: [
+        // PreservedOlder segment: already carries a partial card, so the plain
+        // `!card` scan would skip it; only deferredCardIds revives it.
+        { messageId: 'om_old_partial', msgType: 'interactive', content: 'format-a', card: partialCard as any, createTime: 1 },
+        { messageId: 'om_latest', msgType: 'text', content: 'latest', createTime: 2 },
+      ],
+    };
+    sessionHistoryLruCache.put('s-lru-deferred', cached, true);
+
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-lru-deferred'));
+    await flush();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+    const ids = new URL(router.cards[0]!.url, 'http://x').searchParams.get('messageIds')?.split(',') ?? [];
+    expect(ids).toContain('om_old_partial');
+
+    const fullCard = { schema: '2.0', elements: [{ tag: 'markdown', content: 'full' }] };
+    await act(async () => {
+      router.cards[0]!.resolve(cardsResponse({ om_old_partial: { card: fullCard } }));
+    });
+    await flush();
+    const msg = api.historyState?.messages.find(m => m.messageId === 'om_old_partial');
+    expect(msg?.card?.schema).toBe('2.0');
+    // The successfully hydrated id is cleared from deferredCardIds and survives
+    // the LRU projection (stateForCache) on the next cache write.
+    expect(api.historyState?.deferredCardIds).not.toContain('om_old_partial');
+    const persisted = sessionHistoryLruCache.get('s-lru-deferred');
+    expect(persisted?.state.deferredCardIds ?? []).not.toContain('om_old_partial');
+
+    await act(async () => { router.history[0]?.resolve(response(cached.messages)); });
+    await flush();
+  });
+
   it('retries a failed card batch and patches once the retry succeeds', async () => {
     vi.useFakeTimers();
     const router = routedFetch();

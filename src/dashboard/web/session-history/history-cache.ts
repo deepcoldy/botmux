@@ -41,6 +41,9 @@ function stateForCache(
     loading: false,
     loadingMore: false,
     deferredCardCount: state.deferredCardCount ?? 0,
+    ...(Array.isArray(state.deferredCardIds) && state.deferredCardIds.length > 0
+      ? { deferredCardIds: state.deferredCardIds }
+      : {}),
     messages,
     ...(state.ownerOpenId ? { ownerOpenId: state.ownerOpenId } : {}),
     ...(state.scope ? { scope: state.scope } : {}),

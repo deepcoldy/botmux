@@ -42,7 +42,13 @@ import { stripTrailingGroupContextCardPurposeMarker } from '../im/lark/group-con
 import { REPLY_CARD_FOOTER_MARKER } from '../im/lark/reply-card-footer-signature.js';
 import { enrichHistorySenders, type HistoryMessage } from './history-senders.js';
 import { seedSessionHistoryIdentity, type SessionHistorySelfIdentity } from './session-history-identity.js';
-import { deleteCardSnapshot, getCardSnapshotEntry, recordCardSnapshot, type CardSnapshotEntry } from './session-history-card-cache.js';
+import {
+  deleteCardSnapshot,
+  getCardSnapshotEntry,
+  peekCardSnapshotRevision,
+  recordResolvedCardSnapshot,
+  type CardSnapshotEntry,
+} from './session-history-card-cache.js';
 import { getDaemonSessionHistoryCache, type DaemonSessionHistoryCache } from './session-history-cache.js';
 
 // ─── Structured AST Types ────────────────────────────────────────────────────
@@ -1906,6 +1912,9 @@ export async function handleSessionHistoryGet(
           const remainingMs = deadline - Date.now();
           if (remainingMs <= 0) break;
           const signal = AbortSignal.timeout(remainingMs);
+          // Request-level CAS token: a concurrent resolution that writes first
+          // bumps the revision, so this stale write is rejected afterwards.
+          const expectedRevision = peekCardSnapshotRevision(mid);
           const resolved = await resolveCard(appId, mid, undefined, {
             timeoutMs: remainingMs,
             signal,
@@ -1914,10 +1923,10 @@ export async function handleSessionHistoryGet(
           // Do not positively cache the upgrade placeholder (including its JSON
           // B-face): pinning it would suppress later real resolution. The
           // structural test keeps legitimate cards that merely quote the notice.
-          // Thread the message version so a stale concurrent resolution cannot
-          // roll back a newer snapshot (server-side version CAS).
+          // Strict revision + message-version CAS prevents stale concurrent
+          // resolutions from rolling back a newer snapshot.
           if (resolved?.structuredContent && !isUpgradeFallbackCardContent(resolved.structuredContent)) {
-            recordCardSnapshot(mid, resolved.structuredContent, {
+            recordResolvedCardSnapshot(mid, resolved.structuredContent, {
               larkAppId: appId,
               chatId: session.chatId,
               ...(resolved.updateTime !== undefined
@@ -1925,7 +1934,7 @@ export async function handleSessionHistoryGet(
                 : messageUpdateTimeById.has(mid)
                   ? { messageUpdateTime: messageUpdateTimeById.get(mid) }
                   : {}),
-            });
+            }, expectedRevision);
           }
         }
       }));
@@ -2123,6 +2132,7 @@ export async function handleSessionHistoryCardsGet(
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) break;
       const signal = AbortSignal.timeout(remainingMs);
+      const expectedRevision = peekCardSnapshotRevision(mid);
       const resolved = await resolveCard(appId, mid, undefined, {
         timeoutMs: remainingMs,
         signal,
@@ -2134,11 +2144,11 @@ export async function handleSessionHistoryCardsGet(
       const parsed = tryParseCardJson(resolved.structuredContent);
       const card = parsed ? normalizeCardData(parsed, 'merged', resolved.text) : null;
       if (!card) continue;
-      recordCardSnapshot(mid, resolved.structuredContent, {
+      recordResolvedCardSnapshot(mid, resolved.structuredContent, {
         larkAppId: appId,
         chatId: session.chatId,
         ...(resolved.updateTime !== undefined ? { messageUpdateTime: resolved.updateTime } : {}),
-      });
+      }, expectedRevision);
       cardsByMessageId[mid] = { card, content: resolved.text };
     }
   }));

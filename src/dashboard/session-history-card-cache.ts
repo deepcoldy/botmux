@@ -40,6 +40,8 @@ interface StoredCardSnapshot {
   json: string;
   bytes: number;
   updatedAt: number;
+  /** Monotonic per-entry write revision; used for request-level CAS. */
+  rev: number;
   larkAppId?: string;
   chatId?: string;
   cardId?: string;
@@ -135,6 +137,7 @@ export class SessionHistoryCardCache {
   private readonly entries = new Map<string, StoredCardSnapshot>();
   private readonly cardIdToMessageId = new Map<string, string>();
   private totalBytes = 0;
+  private revisionCounter = 0;
 
   constructor(options: SessionHistoryCardCacheOptions = {}) {
     this.maxEntries = Math.max(1, Math.floor(options.maxEntries ?? DEFAULT_CARD_CACHE_MAX_ENTRIES));
@@ -219,6 +222,51 @@ export class SessionHistoryCardCache {
     return this.storeObject(messageId, parsed, meta);
   }
 
+  /** Current write revision for a message, or 0 when no snapshot exists. */
+  peekRevision(messageId: string): number {
+    return this.entries.get(messageId)?.rev ?? 0;
+  }
+
+  /**
+   * Strict CAS for history-resolution writes (list + /cards), separate from the
+   * last-writer-wins `record` path used by intentional card actions.
+   *
+   * `expectedRevision` is captured by the caller immediately before resolution;
+   * if another resolution wrote the same id in between, the revision differs and
+   * this stale write is rejected. Version ordering additionally prevents an
+   * older `update_time` (or an unversioned resolution) from downgrading a
+   * versioned snapshot.
+   */
+  recordResolved(
+    messageId: string,
+    cardJson: string,
+    meta: CardSnapshotRecordMeta | undefined,
+    expectedRevision: number,
+  ): boolean {
+    if (!messageId || typeof messageId !== 'string') return false;
+    const parsed = parseCardJsonObject(cardJson);
+    if (!parsed) {
+      this.removeInternal(messageId);
+      return false;
+    }
+    const existing = this.entries.get(messageId);
+    const currentRevision = existing?.rev ?? 0;
+    if (expectedRevision !== currentRevision) return false;
+    const incomingVersion = meta?.messageUpdateTime;
+    const existingVersion = existing?.messageUpdateTime;
+    if (
+      incomingVersion !== undefined
+      && existingVersion !== undefined
+      && Number.isFinite(incomingVersion)
+      && incomingVersion < existingVersion
+    ) {
+      return false;
+    }
+    // A versioned snapshot must not be downgraded by an unversioned resolution.
+    if (incomingVersion === undefined && existingVersion !== undefined) return false;
+    return this.storeObject(messageId, parsed, meta);
+  }
+
   private storeObject(
     messageId: string,
     card: Record<string, unknown>,
@@ -250,6 +298,7 @@ export class SessionHistoryCardCache {
       json,
       bytes,
       updatedAt: this.now(),
+      rev: ++this.revisionCounter,
       ...(mergedAppId ? { larkAppId: mergedAppId } : {}),
       ...(mergedChatId ? { chatId: mergedChatId } : {}),
       ...(mergedCardId ? { cardId: mergedCardId } : {}),
@@ -448,6 +497,27 @@ export function recordCardSnapshot(
 ): boolean {
   try {
     return sessionHistoryCardCache.record(messageId, cardJson, meta);
+  } catch {
+    return false;
+  }
+}
+
+export function peekCardSnapshotRevision(messageId: string): number {
+  try {
+    return sessionHistoryCardCache.peekRevision(messageId);
+  } catch {
+    return 0;
+  }
+}
+
+export function recordResolvedCardSnapshot(
+  messageId: string,
+  cardJson: string,
+  meta: CardSnapshotRecordMeta | undefined,
+  expectedRevision: number,
+): boolean {
+  try {
+    return sessionHistoryCardCache.recordResolved(messageId, cardJson, meta, expectedRevision);
   } catch {
     return false;
   }

@@ -11,6 +11,12 @@ export interface CardBaseVersion {
   updateTime?: number;
 }
 
+export interface HydratedCardMergeResult {
+  messages: HistoryMessageItem[];
+  /** Ids whose card was actually written (CAS matched and card applied). */
+  appliedIds: string[];
+}
+
 /**
  * Patch card fields from an id-based `/history/cards` response into messages
  * already rendered by a list page.
@@ -25,16 +31,14 @@ export interface CardBaseVersion {
  * - Only `card` is written; the list/refresh owns `content`, so an older batch
  *   can never clobber newer text. Client-only fields (reactions, optimistic
  *   markers) are preserved.
- *
- * Returns the same array reference when nothing was patched.
  */
 export function mergeHydratedCards(
   current: readonly HistoryMessageItem[],
   hydrated: Readonly<Record<string, HydratedCardEntry>>,
   baseVersionById?: ReadonlyMap<string, CardBaseVersion>,
   replaceIds?: ReadonlySet<string>,
-): HistoryMessageItem[] {
-  let changed = false;
+): HydratedCardMergeResult {
+  const appliedIds: string[] = [];
   const next = current.map((existing) => {
     const id = existing.messageId;
     if (!id) return existing;
@@ -48,8 +52,8 @@ export function mergeHydratedCards(
         return existing;
       }
     }
-    changed = true;
+    appliedIds.push(id);
     return { ...existing, card: incoming.card };
   });
-  return changed ? next : (current as HistoryMessageItem[]);
+  return { messages: appliedIds.length > 0 ? next : (current as HistoryMessageItem[]), appliedIds };
 }
