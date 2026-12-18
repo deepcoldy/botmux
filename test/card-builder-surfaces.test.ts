@@ -302,6 +302,22 @@ describe('streaming execution activity', () => {
     expect(render(0)).not.toContain(hint);
   });
 
+  it.each(['codex-app', 'codex'] as const)('uses a compact elapsed time and only reports observed %s progress', cli => {
+    const line = (age?: number, locale: 'zh' | 'en' = 'zh', elapsedSeconds = 222) => {
+      const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+        undefined, undefined, false, false, locale, undefined, undefined, false, undefined, undefined, undefined,
+        { activity: 'working', elapsedSeconds, progressAgeSeconds: age, workerAlive: true }));
+      return card.elements.find((element: any) => element.element_id === 'botmux_stream_activity').content;
+    };
+    expect(line(0)).toBe("<font color='grey'>已运行 3 分 42 秒 · 刚刚有进展</font>");
+    expect(line(0, 'en')).toContain('Running for 3m 42s · Progress just now');
+    expect(line(12, 'en', 3600)).toContain('Running for 1h · Last progress 12s ago');
+    expect(line(89)).toContain('1 分 29 秒前有进展');
+    expect(line(90)).toContain('1 分 30 秒前有进展 · 暂无新输出');
+    expect(line()).toContain('已运行 3 分 42 秒 · 工作进程在线');
+    expect(line()).not.toContain('刚刚有进展');
+  });
+
   it.each(['zh', 'en'] as const)('renders phase and running time with output collapsed (%s)', locale => {
     function card(activity: ActivityCardLabel, status: 'working' | 'idle' = 'working') {
       return JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', status, 'traex', 'hidden',
@@ -312,8 +328,8 @@ describe('streaming execution activity', () => {
     const running = card(activity);
     expect(running.header.title.content).toContain(t('card.status.tool_running', undefined, locale));
     const line = running.elements.find((element: any) => element.element_id === 'botmux_stream_activity');
-    expect(line.content).toContain(t('card.status.activity_elapsed', { seconds: 64 }, locale));
-    expect(line.content).toContain(t('card.status.activity_progress_age', { seconds: 12 }, locale));
+    expect(line.content).toContain(locale === 'en' ? '1m 4s' : '1 分 4 秒');
+    expect(line.content).toContain(locale === 'en' ? 'Last progress 12s ago' : '12 秒前有进展');
     const drained = card({ ...activity, queuedMessages: 0 });
     expect(drained.elements.find((e: any) => e.element_id === 'botmux_stream_activity').content).toBe(line.content);
     const withQueue = card({ ...activity, queuedMessages: 2 });

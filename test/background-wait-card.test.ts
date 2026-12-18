@@ -376,7 +376,7 @@ describe('activity-triggered refresh boundaries', () => {
       const card = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
       const line = card.elements.find((element: any) => element.element_id === 'botmux_stream_activity').content;
       expect(line).toContain(t('card.status.worker_alive', undefined, 'zh'));
-      expect(line).toContain(t('card.status.activity_elapsed', { seconds: 30 }, 'zh'));
+      expect(line).toContain(cliId === 'codex' ? '已运行 30 秒' : t('card.status.activity_elapsed', { seconds: 30 }, 'zh'));
       expect(streamCardLabel(ds)).not.toHaveProperty('progressAgeSeconds');
       vi.setSystemTime(firstPatchAt + 29_999);
       expect(sweep()).toBe(0);
@@ -410,7 +410,7 @@ describe('activity-triggered refresh boundaries', () => {
       await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
       const content = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
       const line = content.elements.find((element: any) => element.element_id === 'botmux_stream_activity').content;
-      expect(line).toContain(t('card.status.activity_progress_age', { seconds: 36 }, 'zh'));
+      expect(line).toContain('36 秒前有进展');
       expect(refreshElapsedCards(activeSessions)).toBe(0);
 
       registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'codex', usageDisplay: 'off' });

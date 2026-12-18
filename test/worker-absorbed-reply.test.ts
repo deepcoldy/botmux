@@ -1078,8 +1078,23 @@ describe('worker: Codex mid-turn replies', () => {
       observe(toolCall(`${uuid}-tool`), turn);
       return sent;
     };
-    return { answer: (turn = steered()) => say(turn, 'm1', '可以关闭下载窗口。'), say };
+    return { answer: (turn = steered()) => say(turn, 'm1', '可以关闭下载窗口。'), say, observe, sent };
   }
+
+  it('only forwards live public TraeX commentary for the bound IM turn as display information', () => {
+    const ev: CodexBridgeEvent = { uuid: 'm1', timestampMs: 5, kind: 'cot', text: '', sourceTurnId: 'live', publicCommentary: '核对 CI' };
+    const turn = ordinary({ sourceTurnId: 'live', dispatchAttempt: 2 });
+    const o = observer({ cliId: 'traex' }, 'send', 4);
+    o.observe({ ...ev, timestampMs: 3 }, turn);
+    o.observe({ ...ev, sourceTurnId: 'old' }, turn);
+    o.observe(ev, ordinary());
+    o.observe(ev, { ...turn, isLocal: true });
+    o.observe(ev, turn);
+    expect(o.sent).toEqual([{ type: 'codex_commentary', text: '核对 CI', turnId: 'om_task', dispatchAttempt: 2 }]);
+    const adopted = observer({ cliId: 'traex', adoptMode: true });
+    adopted.observe(ev, turn);
+    expect(adopted.sent).toEqual([]);
+  });
 
   it('answers the steered message once the model goes back to work, then posts what it says next as progress', () => {
     const o = observer({});
