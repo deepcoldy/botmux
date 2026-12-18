@@ -1284,6 +1284,15 @@ function handle(request) {
     reject(request.id, -32000, 'model overloaded');
     return;
   }
+  if (behavior === 'upgrade-final-started') {
+    const threadId = request.params.threadId;
+    const turnId = 'turn-final';
+    activeTurn = { threadId, turnId };
+    respond(request.id, { turn: { id: turnId } });
+    notify('turn/started', { threadId, turn: { id: turnId } });
+    notify('item/started', { threadId, turnId, item: { id: 'answer', type: 'agentMessage', phase: 'final_answer' } });
+    return;
+  }
   if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-429' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
     const threadId = request.params.threadId;
     const turnId = `turn-fake-${turnAttempt}`;

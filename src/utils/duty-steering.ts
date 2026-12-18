@@ -5,6 +5,7 @@ interface Input {
   replyTurnId?: string;
   codexAppInput?: CodexAppTurnInput;
   codexAppSteerable?: boolean;
+  upgradeSteerToken?: string;
 }
 
 export function isHistoryInput(id?: string): boolean {
@@ -16,6 +17,8 @@ function publicMention(input: Input): boolean {
 }
 
 function conversationInput(input: Input): boolean {
+  // A targeted frame that missed its turn must never enter a manual batch.
+  if (input.upgradeSteerToken) return false;
   const substitute = input.replyTurnId?.startsWith('om_') && input.codexAppInput?.additionalContext?.botmux_substitute_policy?.kind === 'application';
   // Publishing permission belongs to one private turn and must never be merged.
   return (publicMention(input) || substitute === true || isHistoryInput(input.replyTurnId))

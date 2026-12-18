@@ -19,6 +19,10 @@ import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedMode
 import { bytedcliLoopbackServices, managedSessionLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
+import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
+import { resolveDetachedSubstituteChatTrust as resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
+import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
@@ -1327,6 +1331,7 @@ import {
   writeCredentialSourceStamp,
   writeFileAtomic0600,
 } from './services/cli-credential-source.js';
+import { readSubstituteClaudeProviderEnv } from './services/substitute-claude-env.js';
 
 // A worker must never trust an INHERITED session-level CLI home pointer
 // (CLAUDE_CONFIG_DIR / CODEX_HOME): a stale pm2 dump can resurrect the daemon
@@ -1351,7 +1356,7 @@ import {
   CodexAppTurnLiveness,
 } from './utils/codex-app-turn-liveness.js';
 import { CodexAppTurnDispatchQueue } from './utils/codex-app-turn-dispatch.js';
-import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verifyCodexAppProcessIdentity, type CodexAppProcessIdentity } from './services/codex-app-process-attestation.js';
+import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, readDarwinCodexAppThread, verifyCodexAppProcessIdentity, type CodexAppProcessIdentity } from './services/codex-app-process-attestation.js';
 import { captureDshProcessIdentity, type DshProcessIdentity } from './services/dsh-process-attestation.js';
 import {
   committedCodexAppSequence,
@@ -3130,7 +3135,9 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
   if (nativeIdentity) return owned() ? nativeIdentity : opaque();
   const remote = (observedBackend as { getBackendState?(): { provider?: string; generation?: number; remoteSessionId?: string; agentThreadId?: string } } | null)?.getBackendState?.();
   if (remote?.generation !== undefined) return owned() ? { backend: backendType, physicalId: `${remote.provider ?? 'remote'}:${remote.remoteSessionId ?? binding.physicalId}`, nativeSessionId: remote.agentThreadId, nativeGeneration: String(remote.generation), proof: remote.remoteSessionId ? 'native_generation' : 'opaque' } : opaque();
-  const childPid = (observedBackend as { cliPid?: number } | null)?.cliPid ?? observedBackend?.getChildPid?.() ?? codexRpcEngine?.appServerPid;
+  // A launcher can rewire cliPid in place while its old process is still alive.
+  const currentPid = () => (observedBackend as { cliPid?: number } | null)?.cliPid ?? observedBackend?.getChildPid?.() ?? codexRpcEngine?.appServerPid;
+  const childPid = currentPid();
   if (relayOwnership && childPid === relayOwnership.panePid) return opaque();
   const start = childPid ? readProcessStartIdentity(childPid) : undefined;
   if (childPid && start) {
@@ -3210,13 +3217,19 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
       // with what the process holds open.
       nativeSessionId = readClaudeLiveSessionId(childPid, bridgeDataDir);
     }
-    if (owned() && readProcessStartIdentity(childPid) === start) return { backend: backendType, physicalId: `${childPid}:${start}`, proof: 'process_start', ...(nativeSessionId ? { nativeSessionId } : {}) };
+    if (readProcessStartIdentity(childPid) === start && currentPid() === childPid && owned()) {
+      return { backend: backendType, physicalId: `${childPid}:${start}`, proof: 'process_start', ...(nativeSessionId ? { nativeSessionId } : {}) };
+    }
   }
   return opaque();
 }
-async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessionId?: string): Promise<void> {
+async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessionId?: string, expectedProcess?: RuntimeIdentity): Promise<void> {
   if (!workerSessionEventScope || workerSessionEventScope.currentBinding() !== binding) return;
   const observed = runtimeIdentityForContract(binding);
+  // A recovered thread was read from a particular process. Unlike a fresh
+  // launcher handoff, it cannot follow a replacement observed at publication.
+  if (expectedProcess && (observed.proof !== expectedProcess.proof || observed.backend !== expectedProcess.backend
+      || observed.physicalId !== expectedProcess.physicalId)) return;
   const identity = { ...observed,
     ...(binding.configuredExecutable ? { configuredExecutable: binding.configuredExecutable } : {}),
     ...(nativeSessionId ? { nativeSessionId } : {}) };
@@ -4169,6 +4182,36 @@ function resolvePluginGenerationBot(
   return bot;
 }
 
+function readOnlyMcpToolsForInit(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+  global: ReturnType<typeof readGlobalConfig>,
+) {
+  const approved = global.bytedcliBroker?.hostReadOnlyMcpTools;
+  return cfg.substituteReadOnly
+    ? substituteReadOnlyMcpTools(approved, cfg.substituteReadOnly, readPluginRegistry())
+    : cfg.bytedcliContainment?.hostReadOnlyMcpTools;
+}
+
+async function refreshSubstituteReadOnlyTrustForLaunch(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+): Promise<void> {
+  const resolved = await resolveSubstituteReadOnlyLaunchPolicy(
+    cfg.substituteReadOnly,
+    () => resolveSubstituteChatTrust(cfg.larkAppId, cfg.chatId),
+  );
+  cfg.substituteReadOnly = resolved.marker;
+  if (resolved.downgraded) log(`[substitute] cold launch downgraded internal snapshot to trust=${resolved.marker?.trust ?? 'unknown'}`);
+}
+
+async function assertSubstituteReadOnlyExecutionTrust(): Promise<void> {
+  const cfg = lastInitConfig;
+  if (!cfg) return;
+  await assertSubstituteReadOnlyExecutionPolicy(
+    cfg.substituteReadOnly,
+    () => resolveSubstituteChatTrust(cfg.larkAppId, cfg.chatId),
+  );
+}
+
 function refreshCliPluginGeneration(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   adapter: CliAdapter,
@@ -4179,6 +4222,12 @@ function refreshCliPluginGeneration(
    *  instead of the cfg-env-resolved host dir. */
   isolatedDataHome?: string,
 ): void {
+  if (cfg.substituteReadOnly) {
+    const reason = substituteReadOnlySupportReason(cfg);
+    if (reason || cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.codexRpcInput) {
+      throw new Error(`substitute read-only launch refused: ${reason ?? 'runtime_unsupported'}`);
+    }
+  }
   if (cfg.promptInjection === 'none' && (!supportsZeroPromptInjection(cfg.cliId, cfg)
     || process.env[GOAL_ENV.V3_MARKER] === '1')) {
     throw new Error('零注入需要本地 CLI 支持自动获取最终回复；暂不支持远端后端、v3 workflow；Cursor/Antigravity/Doubao 暂不支持 scratch 全根 COW 沙箱（oncall 沙箱可用），Antigravity 暂不支持 zmx 后端（其静默终态确认依赖视口证据）');
@@ -4221,10 +4270,11 @@ function refreshCliPluginGeneration(
         }
       : undefined;
   cfg.wikiEffectiveDenyRoots = wikiDenySnapshot ? [...wikiDenySnapshot.extraDenyRoots] : undefined;
+  const generationGlobal = readGlobalConfig();
   const generation = prepareCliPluginGeneration({
     sessionId: cfg.sessionId,
     bot,
-    global: readGlobalConfig(),
+    global: generationGlobal,
     dataDir: config.session.dataDir,
     cliId: cfg.cliId as CliId,
     adapter,
@@ -4233,9 +4283,9 @@ function refreshCliPluginGeneration(
     prompt: cfg.prompt,
     turnId: cfg.turnId,
     replacesPriorGeneration: cfg.resume === true,
-    hostMcpEnabled: !cfg.bytedcliContainment,
-    hostReadOnlyMcpTools: cfg.bytedcliContainment?.hostReadOnlyMcpTools,
-    protectedMcpPolicy: cfg.protectedMcpPolicy,
+    hostMcpEnabled: !(cfg.bytedcliContainment || cfg.substituteReadOnly),
+    hostReadOnlyMcpTools: readOnlyMcpToolsForInit(cfg, generationGlobal),
+    protectedMcpPolicy: cfg.substituteReadOnly ? undefined : cfg.protectedMcpPolicy,
     promptInjection: cfg.promptInjection,
     compactCatalog: cfg.cliId === 'traex'
       && codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() }),
@@ -4250,6 +4300,7 @@ function refreshCliPluginGeneration(
   });
   for (const diagnostic of generation.diagnostics) log(`Plugin generation: ${diagnostic}`);
   if (cfg.bytedcliContainment) log('ByteCloud mixed mode: only host-approved read-only MCP tools enabled; plugin Skills retained');
+  if (cfg.substituteReadOnly) log(`[substitute] read-only MCP snapshot trust=${cfg.substituteReadOnly.trust} external=${cfg.substituteReadOnly.external}`);
   if (generation.fatal) {
     const reason = generation.diagnostics.join(', ') || 'unknown';
     // Init errors are now user-visible through one structured `error` IPC.
@@ -4371,6 +4422,7 @@ async function prepareCliPluginGenerationAndGateway(
   forRpc = false,
   isolatedDataHome?: string,
 ): Promise<SessionMcpRuntimeManifest | null> {
+  if (cfg.substituteReadOnly) await refreshSubstituteReadOnlyTrustForLaunch(cfg);
   const isolatedRpcHome = forRpc && cfg.cliId === 'codex' ? prepareIsolatedCodexRpcHome(cfg) : undefined;
   if (isolatedRpcHome && adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
     const gateway = adapter.mcpGateway;
@@ -4399,7 +4451,9 @@ async function prepareCliPluginGenerationAndGateway(
   }
   refreshCliPluginGeneration(cfg, adapter, preserveUnchangedCatalog, isolatedDataHome);
   const manifest = readSessionMcpRuntimeManifest(cfg.sessionId, config.session.dataDir);
-  if (cfg.bytedcliContainment && manifest?.entries.length) assertHostRestrictedMcpRuntime(manifest, cfg.bytedcliContainment.hostReadOnlyMcpTools, cfg.protectedMcpPolicy);
+  if ((cfg.bytedcliContainment || cfg.substituteReadOnly) && manifest) {
+    assertHostRestrictedMcpRuntime(manifest, readOnlyMcpToolsForInit(cfg, readGlobalConfig()), cfg.substituteReadOnly ? undefined : cfg.protectedMcpPolicy);
+  }
   stopSessionMcpGatewayHost();
   if (cfg.protectedHttpEgressPolicy) {
     try {
@@ -4494,8 +4548,11 @@ function beginProtectedMcpCallLifetime(call: ProtectedMcpCallLifetime) {
  *  wired here so BOTH the fresh/resumed host and the re-served reattach host
  *  inject the per-turn host-signed caller — the reattach path must not lose it. */
 async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<void> {
-  const strictConfig = lastInitConfig?.bytedcliContainment;
-  if (strictConfig) assertHostRestrictedMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools, lastInitConfig?.protectedMcpPolicy);
+  const strictInit = lastInitConfig;
+  const strictConfig = strictInit && (strictInit.bytedcliContainment || strictInit.substituteReadOnly)
+    ? { hostReadOnlyMcpTools: readOnlyMcpToolsForInit(strictInit, readGlobalConfig({ fresh: true })) }
+    : undefined;
+  if (strictConfig) assertHostRestrictedMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools, strictInit?.substituteReadOnly ? undefined : strictInit?.protectedMcpPolicy);
   const ownerSendSignature = createLiveOwnerSendSignatureProvider({
     loadBot: () => {
       const current = lastInitConfig;
@@ -4519,13 +4576,13 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
           const global = readGlobalConfig({ fresh: true });
           const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
           return !!bot && resolveEffectivePluginIds(bot, global).includes(pluginId)
-            && approvedReadOnlyTools(global.bytedcliBroker?.hostReadOnlyMcpTools, pluginId).includes(toolName);
+            && approvedReadOnlyTools(readOnlyMcpToolsForInit(cfg, global), pluginId).includes(toolName);
         } catch { return false; }
       },
       authorizeProtected: (pluginId: string, capabilityId: string, identity: GatewayTrustedTurnIdentity): boolean => {
         try {
           const cfg = lastInitConfig;
-          if (!cfg || !isCurrentReadOnlyMcpExecution(identity, workerSessionEventScope)) return false;
+          if (!cfg || cfg.substituteReadOnly || !isCurrentReadOnlyMcpExecution(identity, workerSessionEventScope)) return false;
           const frozen = cfg.protectedMcpPolicy?.capabilities.find(capability => capability.id === capabilityId
             && capability.allowedPluginIds.includes(pluginId));
           const global = readGlobalConfig({ fresh: true });
@@ -4559,7 +4616,7 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
     } : {}),
     linkRefRegistration: registerMcpLinkRefsThroughHost,
     requestProtectedSecretChannel: requestProtectedSecretChannel,
-    protectedMcpPolicy: lastInitConfig?.protectedMcpPolicy,
+    protectedMcpPolicy: lastInitConfig?.substituteReadOnly ? undefined : lastInitConfig?.protectedMcpPolicy,
     protectedEgressSocketPath: sessionProtectedHttpEgressHost?.socketPath,
     onError: error => log(`[mcp-gateway] host error: ${error.message}`),
   });
@@ -9937,6 +9994,9 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
     // remain held; false there means their raw/adopt command may write now.
     return item === undefined;
   }
+  // Fresh CLI generations use ordinary input admission; a busy empty composer
+  // is not evidence of a rename surviving a previous worker.
+  if (!lastSpawnPersistentReattach) return false;
   // A native model can still be working in a surviving pane whose composer
   // is already empty. Admit only this fresh human input; administrative
   // recovery remains pending and the native turn remains busy. If the same
@@ -9950,7 +10010,6 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
       try { viewport = (target.captureInputState?.() ?? { viewport: captureBackendScreen(target) }).viewport; }
       catch { /* unknown evidence is handled by the ordinary recovery below */ }
       if (traexActiveEmptyComposerReady(viewport)) {
-        notifySessionRenameInputHeld();
         armSessionRenameReattachRecoveryRetry();
         return true;
       }
@@ -9969,7 +10028,6 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
   // into a fictional rename in flight. Keep their recovery pending; only an
   // individually authorized ordinary input can use the steering lease above.
   if (lastInitConfig?.cliId === 'traex' && traexPersistentReattachBusyComposerFence()) {
-    notifySessionRenameInputHeld();
     armSessionRenameReattachRecoveryRetry();
     return true;
   }
@@ -14422,6 +14480,9 @@ function requestCodexAppCompact(input: AppCompactInput): void {
 }
 
 type CodexAppBtwInput = Extract<DaemonToWorker, { type: 'codex_app_btw' }>;
+let codexAppUpgradeSteer: {
+  socket: Socket; challenge: string; threadId: string; turnId: string; token: string;
+} | undefined;
 let codexAppBtwCapability: { socket: Socket; threadId: string; supportsCompact?: boolean } | undefined;
 let codexAppBtwPending: { socket: Socket; requestId: string; input: CodexAppBtwInput; timer: NodeJS.Timeout } | undefined;
 
@@ -14634,34 +14695,44 @@ function restoreCodexAppContractNativeSession(): void {
   const scope = workerSessionEventScope;
   const previous = scope?.currentBinding();
   if (!scope || !previous || previous.identity?.proof !== 'process_start'
-      || previous.identity.nativeSessionId || !codexAppControlProven
-      || !codexAppRecoveredDispatches.some(entry => entry.state === 'prepared')
-      || !lastInitConfig) return;
+      || !codexAppControlProven || !lastInitConfig) return;
+  const runner = previous.identity;
+  // The local binding can acquire its thread before the host checkpoints and
+  // returns the observer grant. A warm reconnect may retry that same binding.
+  const needsGrant = scope.run(previous, () => codexAppRecoveredDispatches.some(entry =>
+    entry.state === 'prepared' && (!runner.nativeSessionId
+      || !scope.provesExecutionEvent(entry.turnId, entry.dispatchAttempt))));
+  if (!needsGrant) return;
   // The original thread marker may already be ACKed. A resume argument is not
   // live ownership proof: use the authenticated runner's uniquely attested
   // app-server and its sole open rollout instead.
   const observedBackend = backend;
   const backendPid = observedBackend?.getChildPid?.() ?? undefined;
   const backendStart = backendPid ? readProcessStartIdentity(backendPid) : undefined;
-  if (!backendStart) return;
-  const processIdentity = captureAttachedCodexAppProcessIdentity(
-    backendPid, lastInitConfig.sessionId, process.execPath,
-  );
-  if (!processIdentity) return;
-  const rollouts = findCodexRolloutSetByPid(processIdentity.enginePid);
-  const liveSid = typeof readCodexLiveSessionId === 'function'
-    ? readCodexLiveSessionId(processIdentity.enginePid)
-    : undefined;
-  const enrichedSid = liveSid ?? (rollouts?.size === 1 ? findCodexRolloutByPid(processIdentity.enginePid)?.cliSessionId : undefined);
-  if (!enrichedSid || !rollouts?.has(enrichedSid.toLowerCase())
-      || readProcessStartIdentity(processIdentity.enginePid) !== processIdentity.engineProcStart
+  if (!backendPid || !backendStart) return;
+  let thread: string | undefined;
+  if (process.platform === 'darwin') {
+    if (runner.physicalId !== `${backendPid}:${backendStart}`) return;
+    thread = readDarwinCodexAppThread(backendPid, lastInitConfig.sessionId, process.execPath, readCodexLiveSessionId);
+  } else {
+    const processIdentity = captureAttachedCodexAppProcessIdentity(backendPid, lastInitConfig.sessionId, process.execPath);
+    if (!processIdentity) return;
+    const rollouts = findCodexRolloutSetByPid(processIdentity.enginePid);
+    const liveSid = typeof readCodexLiveSessionId === 'function'
+      ? readCodexLiveSessionId(processIdentity.enginePid)
+      : undefined;
+    thread = liveSid ?? (rollouts?.size === 1 ? findCodexRolloutByPid(processIdentity.enginePid)?.cliSessionId : undefined);
+    if (!thread || !rollouts?.has(thread.toLowerCase())
+        || readProcessStartIdentity(processIdentity.enginePid) !== processIdentity.engineProcStart) return;
+  }
+  if (!thread || (runner.nativeSessionId && runner.nativeSessionId !== thread)
       || backend !== observedBackend || backend?.getChildPid?.() !== backendPid
-      || readProcessStartIdentity(backendPid!) !== backendStart
+      || readProcessStartIdentity(backendPid) !== backendStart
       || scope.currentBinding() !== previous) return;
   // Enrich the bare binding without moving attempts that may already belong
   // to it. The host separately grants historical result observation for exact
   // recovered executions of this proven surviving native session.
-  scope.run(previous, () => { void publishRuntimeContract(previous, enrichedSid); });
+  scope.run(previous, () => { void publishRuntimeContract(previous, thread, runner); });
 }
 
 function activateCodexAppControlConnection(
@@ -14990,6 +15061,7 @@ function acceptCodexAppControlSocket(
     connection.pendingLines.length = 0;
     if (nativeCompact?.socket === socket) finishCodexAppCompact(socket, nativeCompact.requestId, false);
     if (codexAppBtwCapability?.socket === socket) codexAppBtwCapability = undefined;
+    if (codexAppUpgradeSteer?.socket === socket) codexAppUpgradeSteer = undefined;
     if (codexAppBtwPending?.socket === socket) {
       finishCodexAppBtw(socket, codexAppBtwPending.requestId, { reason: 'unconfirmed' });
     }
@@ -35940,12 +36012,12 @@ function restoreCodexAppAttestedTurn(
   const reservations = codexAppTurnDispatchQueue.recoveredPrefix();
   if (prepared.length !== 1 || reservations.length !== 1) return;
   const entry = prepared[0];
-  const sender = entry.replyTargetSenderOpenId;
+  const sender = entry.requesterOpenId;
   if (entry.turnId !== signedTurnId || entry.dispatchId !== reservations[0].dispatchId
       || entry.turnId !== reservations[0].turnId
       || entry.dispatchAttempt !== reservations[0].dispatchAttempt
       || entry.crossChatOrigin
-      || entry.codexAppSteerable !== true || entry.replyTargetSenderIsBot !== false
+      || entry.codexAppSteerable !== true || entry.requesterIsBot !== false
       || typeof sender !== 'string' || !sender.startsWith('ou_') || !lastInitConfig?.larkAppId) return;
   const caller: TrustedCaller = {
     requestLarkAppId: lastInitConfig.larkAppId, requestUserOpenId: sender, senderType: 'user',
@@ -36901,9 +36973,18 @@ async function handleTrustedCodexAppMarker(
     // Old surviving runners omit this signed capability, so the worker
     // does not send a control record they cannot parse.
     const sideThreadId = payload.sideQuestionThreadId;
+    codexAppUpgradeSteer = undefined;
     if (control?.socket && isCodexAppCliId(lastInitConfig?.cliId)
         && typeof sideThreadId === 'string' && sideThreadId && sideThreadId.length <= 128) {
       codexAppBtwCapability = { socket: control.socket, threadId: sideThreadId, supportsCompact: payload.supportsCompact === true };
+      if (state.busy && payload.tracksTurn !== false && payload.acceptingInput === true
+          && typeof payload.activeReplyTurnId === 'string' && typeof payload.upgradeSteerChallenge === 'string'
+          && typeof payload.upgradeSteerV1 === 'string' && /^[a-f0-9]{64}$/.test(payload.upgradeSteerV1)) {
+        codexAppUpgradeSteer = {
+          socket: control.socket, challenge: payload.upgradeSteerChallenge, threadId: sideThreadId,
+          turnId: payload.activeReplyTurnId, token: payload.upgradeSteerV1,
+        };
+      }
     }
     // This is the first actual readiness proof. Authentication alone cannot
     // clear startup/reconnect failure detection or release queued input.
@@ -41829,6 +41910,39 @@ function observeUnconfirmedQueuedActivation(
   return settled;
 }
 
+// A stale runner may receive one supplemental message, never a normal submit.
+// Require the same signed connection, thread and exact recovered human dispatch.
+// This check grants no execution identity and never bypasses the serial gates.
+function pendingCodexUpgradeSteer(): string | undefined {
+  const cap = codexAppUpgradeSteer;
+  const cfg = lastInitConfig;
+  const next = pendingMessages[0];
+  if (codexRunnerFreshness !== 'stale_waiting_idle' || !cap || !next || pendingRawInputs.length
+      || !cfg?.persistedRunnerBuildId || !cfg.runnerBuildId || cfg.runnerBuildId === cfg.persistedRunnerBuildId
+      || cfg.cliSessionId !== cap.threadId || !cfg.larkAppId || !codexAppRuntimeTypeAheadReady()
+      || codexAppControlFatal || codexAppControlStopping || codexAppCompletionAwaitingFinal
+      || !codexAppTurnLiveness.hasActiveTurn() || cap.socket !== codexAppControlActiveSocket || cap.socket.destroyed
+      || !next.turnId?.startsWith('om_') || next.turnId === cap.turnId || !next.codexAppDispatchId
+      || !next.codexAppSteerable || next.queueAfterActiveTurn || next.dispatchAttempt !== undefined
+      || next.scheduledRun || next.durablePrimaryInbox || next.vcMeetingImTurnOrigin || activeTurnBlocks(next)) return;
+  const connection = codexAppControlConnections.get(cap.socket);
+  if (!connection?.authenticated || connection.challenge !== cap.challenge) return;
+  const caller = next.trustedCaller;
+  if (caller?.senderType !== 'user' || caller.requestLarkAppId !== cfg.larkAppId) return;
+  // Recovered accepted entries can inherit the init caller. Never use that
+  // identity to steer a backlog on behalf of its original sender.
+  const [entry] = codexAppRecoveredDispatches;
+  const [reservation] = codexAppTurnDispatchQueue.recoveredPrefix();
+  if (codexAppRecoveredDispatches.length !== 1 || entry.state !== 'prepared'
+      || codexAppTurnDispatchQueue.size() !== 1 || !reservation?.codexAppSteerable) return;
+  if (entry.turnId !== cap.turnId || entry.turnId !== reservation.turnId || entry.dispatchId !== reservation.dispatchId
+      || entry.dispatchAttempt !== undefined || reservation.dispatchAttempt !== undefined || entry.crossChatOrigin
+      || !entry.codexAppSteerable || entry.requesterIsBot !== false
+      || typeof entry.requesterOpenId !== 'string' || !entry.requesterOpenId.startsWith('ou_')
+      || entry.requesterOpenId !== caller.requestUserOpenId) return;
+  return cap.token;
+}
+
 function codexAppRuntimeTypeAheadReady(): boolean {
   return isCodexAppCliId(lastInitConfig?.cliId)
     && codexAppControlProven
@@ -42424,7 +42538,7 @@ async function flushPending(): Promise<void> {
   // backend's idle/task-done callback) write across that restart boundary.
   if (cliRestartInProgress) return;
   if (initialInputOwnershipPending) return;
-  if (shouldHoldCodexRunnerInput(codexRunnerFreshness)) return;
+  if (shouldHoldCodexRunnerInput(codexRunnerFreshness) && !pendingCodexUpgradeSteer()) return;
   // Static type-ahead support and the terminal startup timeout cannot prove
   // that a recovered runner has republished its signed engine identity. Keep
   // input outside the runner until this connection's state is authenticated.
@@ -42840,6 +42954,29 @@ async function flushPending(): Promise<void> {
   }
 
   try {
+    const trustQueue = rawInputReady ? pendingRawInputs
+      : adoptInputReady ? pendingAdoptMessages
+        : pendingMessages;
+    const trustHead = trustQueue[0];
+    if (trustHead && lastInitConfig?.substituteReadOnly) {
+      try {
+        // This is the actual dequeue/write boundary, after any daemon or worker
+        // queue wait. Every turn in an internal read-only session is checked,
+        // not only new substitute triggers.
+        await assertSubstituteReadOnlyExecutionTrust();
+      } catch (error) {
+        trustQueue.shift();
+        keepPromptReadyAfterHold();
+        log(`[substitute] rejected input before CLI write: ${error instanceof Error ? error.message : String(error)}`);
+        if (trustHead.turnId) send({
+          type: 'turn_input_rejected', turnId: trustHead.turnId,
+          ...('dispatchAttempt' in trustHead && trustHead.dispatchAttempt !== undefined ? { dispatchAttempt: trustHead.dispatchAttempt } : {}),
+          reason: 'substitute_chat_trust_changed', rejectedBeforeAdmission: true,
+        });
+        queueMicrotask(() => { void flushPending(); });
+        return;
+      }
+    }
     // Launch-failure guard, run ONCE per spawn on the first flush, BEFORE startup
     // commands or any user prompt: if the pane leaf is a bare shell (the CLI never
     // launched — e.g. a user rcfile that `exec`-trampolines into another shell, or
@@ -43318,7 +43455,8 @@ async function flushPending(): Promise<void> {
         // With any other head, retain a live turn-bound reorder for a later edge.
         pendingInterruptionPromotion = null;
       }
-      const item = freshnessInputQueue.takeNormal();
+      const upgradeSteerToken = codexRunnerFreshness === 'stale_waiting_idle' ? pendingCodexUpgradeSteer() : undefined;
+      const item = freshnessInputQueue.takeNormal(upgradeSteerToken ? pendingMessages[0] : undefined);
       if (!item) break;
       // A follow-up turn must never be written onto a degraded model while the
       // pool is exhausted and the preferred-model reset is still pending. This
@@ -44205,6 +44343,7 @@ async function flushPending(): Promise<void> {
                 turnId: item.turnId,
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
                 ...(item.codexAppSteerable ? { codexAppSteerable: true } : {}),
+                ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
               },
             ), recordScheduledHold),
             settleVerifiableSubmissionForJournal,
@@ -44386,6 +44525,7 @@ async function flushPending(): Promise<void> {
                   ? { correlateTranscript: true as const } : {}),
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
                 ...(item.codexAppSteerable ? { codexAppSteerable: true } : {}),
+                ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
                 ...(submitGuard ? { submitGuard } : {}),
               },
             ), recordScheduledHold),
@@ -45653,13 +45793,19 @@ function sendToPty(
     if (!isFlushing) flushPending();
     return true;
   }
+  const upgradeSteer = codexRunnerFreshness === 'stale_waiting_idle' && pendingCodexUpgradeSteer();
+  if (codexRunnerFreshness === 'stale_waiting_idle' && (!upgradeSteer || pendingMessages[0] !== next)
+      && next.turnId?.startsWith('om_') && next.trustedCaller?.senderType === 'user' && !next.scheduledRun
+      && next.dispatchAttempt === undefined && !mergedQueued) {
+    send({ type: 'user_notify', turnId: next.turnId, message: t('codex.upgrade_queue') });
+  }
   if (!recoverSessionRenameAfterPersistentReattach(next) && !sessionRenameInFlight() && commandLineWritesPending === 0 && shouldWriteNow({
     isPromptReady,
     isFlushing,
     supportsTypeAhead,
     awaitingFirstPrompt,
     startupComplete: reattachSteerReady || idleDetector?.isStartupComplete() || argvFirstTurnBooted,
-    holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
+    holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness) && !upgradeSteer,
     holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   })) {
     if (!mergedQueued) {
@@ -49073,6 +49219,7 @@ async function spawnCliBody(
   // JSONL/pid/bridge gate below keys off it instead of `cliId === 'claude-code'`,
   // so a fork inherits the whole submit-confirm + bridge-fallback machinery.
   let claudeDataDir = cliAdapter.claudeDataDir;
+  const claudeProfileSettingsDir = cfg.cliConfigDir && claudeDataDir ? claudeDataDir : join(homedir(), '.claude');
   let effectiveReadyHookInstall: HookInstallConfig | undefined = cliAdapter.hookInstall;
   // ── UNIFIED file sandbox (fs-policy, 2026-07-16 refactor) ──
   // ONE toggle, BOTH platforms, identical three-tier deny-by-default semantics
@@ -50214,8 +50361,8 @@ async function spawnCliBody(
     );
   }
   let willReattachPersistent = selectedBackend.isReattach === true;
-  if (cfg.bytedcliContainment && willReattachPersistent) {
-    throw new Error('ByteCloud broker refuses warm reattachment; a cold managed process is required');
+  if ((cfg.bytedcliContainment || cfg.substituteReadOnly) && willReattachPersistent) {
+    throw new Error('Restricted MCP sessions refuse warm reattachment; a cold managed process is required');
   }
   if (cliAdapter.mcpGateway && mcpRuntimeManifest?.entries.length && persistentSessionName && effectiveBackendType !== 'pty') {
     const persistentTarget = selectedBackend.persistentBackendTarget;
@@ -51115,7 +51262,13 @@ async function spawnCliBody(
 
     }
   }
-  const perBotInjectEnv = botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy);
+  const perBotInjectEnv = cfg.substituteReadOnly
+    ? readSubstituteClaudeProviderEnv({
+        settingsPath: join(claudeProfileSettingsDir, 'settings.json'),
+        botEnv: botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy),
+        ...(credentialSourceFiles ? { exclude: CLAUDE_AUTH_OVERRIDE_ENV_KEYS } : {}),
+      })
+    : botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy);
   if (isolatedAtomcodeHome) delete perBotInjectEnv.ATOMCODE_HOME;
   if (isolatedQoderHome) {
     // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder;
@@ -51535,6 +51688,7 @@ async function spawnCliBody(
     promptCacheTtl: cfg.promptCacheTtl,
     claudeCodeIsolation: cfg.claudeCodeIsolation,
     solo: cfg.solo,
+    substituteReadOnly: !!cfg.substituteReadOnly,
     leadOnly: cfg.leadOnly,
     locale: cfg.locale,
     model: ttadkGateway ? undefined : cfg.model,
@@ -51570,6 +51724,7 @@ async function spawnCliBody(
     cliVersion: cfg.cliId === 'opencode2' && cfg.wrapperCli?.trim() ? undefined : cfg.cliVersion,
     settingsEnv: perBotSettingsEnv,
     settingsFilePath: perBotSettingsFilePath,
+    ...(willRedirectCliData && claudeDataDir ? { claudeStateJsonPath: join(claudeDataDir, '.claude.json') } : {}),
     codexBrowser: cfg.codexBrowser,
     // Codex-family hook-trust bypass: global toggle (default ON) so a headless
     // plain-TUI launch doesn't wedge on codex 0.14x's "Press t to trust" gate.
@@ -63622,7 +63777,8 @@ function publishLocalProcessAttestation(
     && (deferredNativeRelayOwnership.payloadPid === undefined || cliPid === deferredNativeRelayOwnership.panePid)) return false;
   const scope = workerSessionEventScope;
   const live = scope?.currentBinding(); const observer = scope?.contextBinding();
-  if (lastInitConfig?.cliId === 'codex' && lastInitConfig.cliRuntime?.source === 'configured'
+  if (lastInitConfig?.cliId === 'codex'
+    && (lastInitConfig.cliRuntime?.source === 'configured' || lastInitConfig.cliRuntime?.source === 'official')
     && !lastInitConfig.adoptMode && !lastInitConfig.codexRpcInput && !lastInitConfig.existingAppServerEndpoint
     && enginePid === undefined && scope && live && observer && observer !== live
     && scope.bindingSharesCurrentProcess(observer.bindingId)) {
