@@ -632,7 +632,7 @@ export function createDurableScheduleCoordinator(input: {
             const repeated = peer.cronWallTime !== undefined
               ? peer.cronWallTime === claimInput.cronWallTime
               : peer.plannedNextRunAt !== claimInput.nextRunAt;
-            if (repeated) return finalizePendingFoldPair(peer);
+            if (repeated) return await finalizePendingFoldPair(peer);
             // A different wall time is a valid occurrence, not a fold replay.
             // If an earlier paired write stopped halfway, its current-key marker
             // is recoverable below; no first-fold alias was committed for it.
@@ -684,7 +684,7 @@ export function createDurableScheduleCoordinator(input: {
               const repeated = peer.cronWallTime !== undefined
                 ? peer.cronWallTime === claimInput.cronWallTime
                 : peer.plannedNextRunAt !== claimInput.nextRunAt;
-              if (repeated) return finalizePendingFoldPair(peer);
+              if (repeated) return await finalizePendingFoldPair(peer);
               recoverPendingFoldPair = true;
             } else {
               const secondAcquired = await input.store.acquireSessionLease({

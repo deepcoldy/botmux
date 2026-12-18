@@ -379,6 +379,72 @@ describe('durable schedule lifecycle settlement', () => {
     }
   });
 
+  it('contains a finalization storage fault to its task and recovers it next tick', async () => {
+    const schedule = '30 1 * * *';
+    const secondAt = '2027-11-07T06:30:00.000Z';
+    const failed = task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: secondAt,
+      nextRunTimeZone: 'America/New_York' });
+    const other = task({ id: 'task-other', name: 'other', schedule: 'every 1m',
+      parsed: { kind: 'interval', minutes: 1 }, nextRunAt: secondAt });
+    const secondOccurrence = scheduleOccurrenceKey({ task: failed, deadlineDue: false, nextRunAt: secondAt });
+    const firstOccurrence = scheduleOccurrenceKey({ task: failed, deadlineDue: false,
+      nextRunAt: '2027-11-07T05:30:00.000Z' });
+    const secondKey = durableScheduleFireKey(APP, failed.id, secondOccurrence);
+    const firstKey = durableScheduleFireKey(APP, failed.id, firstOccurrence);
+    vi.setSystemTime(Date.parse(secondAt) + 1000);
+    for (const [occurrenceKey, key, foldPairPending] of [
+      [firstOccurrence, firstKey, undefined], [secondOccurrence, secondKey, true],
+    ] as const) {
+      const record = parseDurableScheduleFireRecord({
+        version: 1, type: 'botmux.schedule-fire', larkAppId: APP, taskId: failed.id,
+        occurrenceKey, ownerReplicaId: 'fixture', runId: 'run-pending', claimedAt: Date.now(),
+        expiresAt: Date.now() + 60_000, occurrenceRunAt: secondAt,
+        cronWallTime: Date.UTC(2027, 10, 7, 1, 30), foldPairPending,
+        plannedNextRunAt: '2027-11-08T06:30:00.000Z',
+      });
+      const lease = await store.acquireSessionLease({ sessionKey: key, ownerId: 'fixture', leaseDurationMs: 15_000 });
+      if (lease.kind !== 'acquired') throw new Error('pending fixture lease unavailable');
+      try {
+        expect((await store.writeAuxiliaryState({ lease: lease.lease, expectedRevision: null, value: record as any })).kind)
+          .toBe('written');
+      } finally {
+        await store.releaseSessionLease(lease.lease);
+      }
+    }
+    for (const side of ['a', 'b'] as const) {
+      useReplica(side);
+      scheduleStore.importTasks(APP, [[failed.id, failed], [other.id, other]]);
+    }
+    const executions: string[] = [];
+    scheduler.setExecuteCallback(async current => { executions.push(current.id); });
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/New_York');
+    let failFinalization = true;
+    const write = store.writeAuxiliaryState.bind(store);
+    const spy = vi.spyOn(store, 'writeAuxiliaryState').mockImplementation(async input => {
+      if (failFinalization && input.lease.sessionKey === secondKey
+        && (input.value as any).foldPairPending === undefined) {
+        failFinalization = false;
+        throw new Error('finalization unavailable before commit');
+      }
+      return write(input);
+    });
+    try {
+      // A rejected helper promise must not escape claimOccurrence and abort the
+      // whole tick: the unrelated due task still runs, and failed stays pending.
+      await tick('b');
+      expect(executions).toEqual([other.id]);
+      expect(parseDurableScheduleFireRecord((await store.readAuxiliaryState(secondKey))!.value).foldPairPending)
+        .toBe(true);
+      vi.setSystemTime(Date.parse(secondAt) + 2000);
+      await tick('b');
+      expect(executions).toEqual([other.id, failed.id]);
+      expect(parseDurableScheduleFireRecord((await store.readAuxiliaryState(secondKey))!.value).foldPairPending)
+        .toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('executes a different wall time after a real first-fold insertion instead of treating it as a duplicate', async () => {
     const schedule = '30 0,22,23 * * *';
     const firstAt = '2027-04-04T02:30:00.000Z'; // New York 22:30
