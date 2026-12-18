@@ -9931,6 +9931,9 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
     // remain held; false there means their raw/adopt command may write now.
     return item === undefined;
   }
+  // Fresh CLI generations use ordinary input admission; a busy empty composer
+  // is not evidence of a rename surviving a previous worker.
+  if (!lastSpawnPersistentReattach) return false;
   // A native model can still be working in a surviving pane whose composer
   // is already empty. Admit only this fresh human input; administrative
   // recovery remains pending and the native turn remains busy. If the same
@@ -9944,7 +9947,6 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
       try { viewport = (target.captureInputState?.() ?? { viewport: captureBackendScreen(target) }).viewport; }
       catch { /* unknown evidence is handled by the ordinary recovery below */ }
       if (traexActiveEmptyComposerReady(viewport)) {
-        notifySessionRenameInputHeld();
         armSessionRenameReattachRecoveryRetry();
         return true;
       }
@@ -9963,7 +9965,6 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
   // into a fictional rename in flight. Keep their recovery pending; only an
   // individually authorized ordinary input can use the steering lease above.
   if (lastInitConfig?.cliId === 'traex' && traexPersistentReattachBusyComposerFence()) {
-    notifySessionRenameInputHeld();
     armSessionRenameReattachRecoveryRetry();
     return true;
   }
