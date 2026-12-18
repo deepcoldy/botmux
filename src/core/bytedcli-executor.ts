@@ -181,6 +181,8 @@ function provesExplicitMachineWrite(request: BytedcliExecutionRequest): boolean 
   const selected = resolveBytedcliOperationRule(request.operation.id, policy.globalPolicy, policy.botPolicy, request.operation.argv);
   return selected.enabled && selected.identity === 'machine'
     && (/^unknown\.[a-f0-9]{64}$/.test(request.operation.id)
+      || [...policy.globalPolicy?.customCommands ?? [], ...policy.botPolicy?.customCommands ?? []].some(row => row.rule === 'machine'
+        && bytedcliCustomCommandMatches(row.path, request.operation.argv, bytedcliCommandFlagArity(row)))
       || policy.globalPolicy?.rules[request.operation.id] === 'machine' || policy.botPolicy?.rules[request.operation.id] === 'machine');
 }
 function snapshotOperation(operation: BytedcliOperation, policy?: BytedcliFrozenOperationPolicy): BytedcliOperation {
@@ -276,11 +278,11 @@ export class BytedcliExecutor {
       if (overflow && ![...this.entries.values()].some(old => this.retirable(old, authority, tuple))) {
         throw new BytedcliBrokerError('busy');
       }
-      const manual=/^unknown\.[a-f0-9]{64}$/.test(operation.id);
-      const allCustom=manual?[...authority.operationPolicy?.globalPolicy?.customCommands??[],...authority.operationPolicy?.botPolicy?.customCommands??[]]:[];
+      const allCustom=[...authority.operationPolicy?.globalPolicy?.customCommands??[],...authority.operationPolicy?.botPolicy?.customCommands??[]];
       // Reuse the pooled schema arity so an option interleaved before the path
       // words is resolved exactly as it was in authority, not re-guessed blind.
       const declarations=allCustom.filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)));
+      const manual=/^unknown\.[a-f0-9]{64}$/.test(operation.id)||declarations.length>0;
       const entry: Entry = { digest, tuple, execution, requestId: request.requestId, effect: operation.effect, manual,
         ...(declarations.length?{commandDeclarations:Object.freeze(declarations)}:{}), sessionId: authority.sessionId, workerGeneration:authority.workerGeneration, promise: Promise.resolve(rejectResponse(request, 'internal_error')),
         settled: false, outputBytes: 0, overflow };
@@ -551,6 +553,7 @@ export class BytedcliExecutor {
       const response: BytedcliExecResponse = Object.freeze({ schema: BYTEDCLI_EXEC_SCHEMA, requestId: request.requestId,
         operationId: request.operation.id, effectiveIdentity: identity, outcome: result.exitCode === 0 ? 'completed' : 'failed',
         operationEffect: request.operation.effect,
+        ...(entry.commandDeclarations ? {commandDeclarations:entry.commandDeclarations} : {}),
         stdoutBase64: stdout.toString('base64'), stderrBase64: stderr.toString('base64'), exitCode: Math.max(0, Math.min(255, result.exitCode)),
         ...(result.exitCode !== 0 ? { errorCode: 'upstream_failed' as const } : {}) });
       enterStage('result_audit');
@@ -587,7 +590,7 @@ export class BytedcliExecutor {
           ...(response.upstream ? { upstream: response.upstream } : {}),
           durationMs: Date.now() - started, exitCode: 77 })); } catch { /* persisted intent remains authoritative */ }
       }
-      return response;
+      return entry.commandDeclarations ? Object.freeze({...response,commandDeclarations:entry.commandDeclarations}) : response;
     } finally {
       try { controller.abort(); clearTimeout(timer); request.signal?.removeEventListener('abort', abort); }
       finally {

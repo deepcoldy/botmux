@@ -1,3 +1,6 @@
+import { createBytedcliRegistrySeed } from '../src/core/bytedcli-registry-seed.js';
+import { parseBytedcliCommandRegistry } from '../src/core/bytedcli-command-registry.js';
+import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { describe, expect, it } from 'vitest';
 import { BYTEDCLI_BUSINESS_COMMAND_SEED, compileBytedcliBusinessCatalog, matchBytedcliBusinessCommand,
   matchBytedcliBusinessHelp, matchBytedcliConfiguredBusinessCommand as match, tokenizeBytedcliBusiness } from '../src/core/bytedcli-business-command-catalog.js';
@@ -15,6 +18,23 @@ const registry = (business: readonly BytedcliConfiguredBusinessCommand[]): Byted
   schema: 'botmux.bytedcli-command-registry.v3', cliVersion: 'future', catalogVersion: 'custom', grammar: {}, business, apis: [], unmatched: { effect: 'unknown', identity: 'actor' },
 });
 describe('configured business command execution', () => {
+  it('configures the semantic read proof for future command declarations', () => {
+    const argv = ['future', 'lookup', '--kind', 'second'];
+    const overlay = [{ path: ['future', 'lookup'], rule: 'machine' as const,
+      parameters: { flags: [{ name: '--kind', type: 'string' as const, required: true }], positionals: [] }, effect: 'read' as const }];
+    for (const proof of [undefined, true, false]) {
+      const row = declaration({ flags: { '--kind': { type: 'string', enum: ['first'] } }, required: ['--kind'], positional: [],
+        validate: op('eq', get('values', '--kind'), 'first'), ...(proof !== undefined ? { readRequiresCatalogProof: proof } : {}) });
+      const data = parseBytedcliCommandRegistry({ ...createBytedcliRegistrySeed(), business: [row], custom: [] });
+      withBytedcliRegistrySync(data, () => {
+        if (proof === false) expect(parseBytedcliOperation(argv, undefined, overlay)).toMatchObject({ effect: 'read', execution: 'isolated-native' });
+        else expect(() => parseBytedcliOperation(argv, undefined, overlay)).toThrow();
+      });
+    }
+    expect(() => parseBytedcliCommandRegistry({ ...createBytedcliRegistrySeed(),
+      business: [declaration({ readRequiresCatalogProof: 'false' as any })] })).toThrow('invalid_command_registry');
+  });
+
   it('adds future paths, values, aliases, boolean flags and effects without changing code', () => {
     const data = [declaration({ effect: 'write' })];
     expect(compileBytedcliBusinessCatalog(data)[0]).toMatchObject({ id: 'custom.future.lookup', effect: 'write' });

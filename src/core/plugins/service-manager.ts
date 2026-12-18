@@ -21,6 +21,7 @@ import {
 import {
   getOrCreatePluginCardActionToken,
   getOrCreatePluginImUserBridgeToken,
+  getOrCreatePluginObservationsToken,
   getOrCreatePluginSubstituteIntentToken,
   getOrCreatePluginWebhookToken,
 } from './card-actions/auth.js';
@@ -31,11 +32,19 @@ import {
 import { PLUGIN_COMMANDS_ENDPOINT_ENV } from './commands/protocol.js';
 import { PLUGIN_IM_USER_BRIDGE_TOKEN_ENV } from './im-user-bridge/protocol.js';
 import {
+  PLUGIN_OBSERVATIONS_ENDPOINT_ENV,
+  PLUGIN_OBSERVATIONS_TOKEN_ENV,
+} from './observations/protocol.js';
+import {
   PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV,
   PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV,
 } from './substitute-intent/protocol.js';
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
+import {
+  NATIVE_GATEWAY_CORE_LAUNCH_ENV,
+} from '../native-gateway-contract.js';
+import { resolveNativeGatewayCoreLaunch } from './native-gateway-launch.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from './service-runtime.js';
 import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, supervisorIdentityConflict, type PluginProcessInfo } from './supervisor-client.js';
 import {
@@ -128,7 +137,9 @@ const hostCallbackContributions = (record: InstalledPluginRecord): boolean =>
   || !!record.contributions?.commands
   || !!record.contributions?.substituteIntent
   || !!record.contributions?.webhooks
-  || !!record.contributions?.imUserBridge;
+  || !!record.contributions?.imUserBridge
+  || !!record.contributions?.observations
+  || !!record.contributions?.dashboard?.some(entry => entry.summary !== undefined);
 
 const assertHostCallbackServicePort = (
   record: InstalledPluginRecord,
@@ -141,6 +152,10 @@ const assertHostCallbackServicePort = (
     if (record.contributions?.commands) throw new Error(`plugin_commands_fixed_port_required:${record.id}`);
     if (record.contributions?.webhooks) throw new Error(`plugin_webhooks_fixed_port_required:${record.id}`);
     if (record.contributions?.imUserBridge) throw new Error(`plugin_im_user_bridge_fixed_port_required:${record.id}`);
+    if (record.contributions?.observations) throw new Error(`plugin_observations_fixed_port_required:${record.id}`);
+    if (record.contributions?.dashboard?.some(entry => entry.summary !== undefined)) {
+      throw new Error(`plugin_dashboard_summary_fixed_port_required:${record.id}`);
+    }
     throw new Error(`plugin_substitute_intent_fixed_port_required:${record.id}`);
   }
   return fixedPort;
@@ -164,6 +179,13 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   delete env[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV];
   delete env[PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV];
   delete env[PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV];
+  delete env[PLUGIN_OBSERVATIONS_TOKEN_ENV];
+  delete env[PLUGIN_OBSERVATIONS_ENDPOINT_ENV];
+  // The launch descriptor is host-derived internal env, never a pm2.env value
+  // that urls() can observe or a plugin can replace.
+  if (record.manifest.service?.nativeGateway === 1) {
+    delete env[NATIVE_GATEWAY_CORE_LAUNCH_ENV];
+  }
   if (process.env.SESSION_DATA_DIR?.trim()) {
     env.SESSION_DATA_DIR = dataDir;
   }
@@ -175,6 +197,9 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   }
   if (record.contributions?.substituteIntent) {
     env[PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV] = record.contributions.substituteIntent.endpoint;
+  }
+  if (record.contributions?.observations) {
+    env[PLUGIN_OBSERVATIONS_ENDPOINT_ENV] = record.contributions.observations.endpoint;
   }
   if (fixedPort !== undefined) env.PORT = String(fixedPort);
   return env;
@@ -198,6 +223,15 @@ const definitionEnv = (record: InstalledPluginRecord, definition: PluginServiceD
   }
   if (record.contributions?.substituteIntent) {
     out[PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV] = getOrCreatePluginSubstituteIntentToken(record.id);
+  }
+  if (record.contributions?.observations) {
+    out[PLUGIN_OBSERVATIONS_TOKEN_ENV] = getOrCreatePluginObservationsToken(record.id);
+  }
+  // Apply after every configurable env merge so neither pm2.env nor inherited
+  // parent env can forge the host's launch path. This is only a path descriptor;
+  // native credentials and Dashboard secrets are deliberately not added here.
+  if (record.manifest.service?.nativeGateway === 1) {
+    out[NATIVE_GATEWAY_CORE_LAUNCH_ENV] = JSON.stringify(resolveNativeGatewayCoreLaunch());
   }
   return out;
 };

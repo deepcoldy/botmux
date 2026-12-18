@@ -264,29 +264,24 @@ describe('SessionGroupTagRow — redirect 白名单修复', () => {
     act(() => renderer.unmount());
   });
 
-  it('勾上「顺便补齐其它 bot」后，修复请求不带 appIds（服务端按全量处理）', async () => {
+  it('不提供「顺便补齐其它 bot」；修复按钮始终只点名当前 bot', async () => {
     const repairBodies: any[] = [];
     stubFetch({
       repairBodies,
       repair: () => jsonResponse({
         ok: true,
-        results: [
-          { appId: 'cli_repairtest', status: 'fixed' },
-          { appId: 'cli_other', status: 'fixed' },
-        ],
+        results: [{ appId: 'cli_repairtest', status: 'fixed' }],
         wanted: [],
       }),
     });
 
     const renderer = renderRow();
     await flush();
-    const checkbox = () => renderer.root.findByProps({ 'data-input': 'sessionGroupTagRepairAll' });
-    act(() => { checkbox().props.onChange({ currentTarget: { checked: true } }); });
+    expect(renderer.root.findAllByProps({ 'data-input': 'sessionGroupTagRepairAll' })).toHaveLength(0);
     await flush(() => { repairButton(renderer).props.onClick(); });
 
-    // 空 appIds 数组在服务端等于「一个都不修」，所以全量必须是**整个字段缺席**。
-    expect(repairBodies).toEqual([{}]);
-    expect(renderer.root.findAllByProps({ 'data-sg-tag-repair-item': 'fixed' })).toHaveLength(2);
+    expect(repairBodies).toEqual([{ appIds: ['cli_repairtest'] }]);
+    expect(renderer.root.findAllByProps({ 'data-sg-tag-repair-item': 'fixed' })).toHaveLength(1);
     act(() => renderer.unmount());
   });
 
@@ -322,8 +317,11 @@ describe('SessionGroupTagRow — redirect 白名单修复', () => {
     // FeishuLoginModal 在 status=success 后延时 900ms 调 onSuccess；这里直接放行。
     await flush(() => { timeouts.forEach(cb => cb()); });
 
-    // 扫完自动重跑：第二次修复成功，扫码框关闭，结果回显。
-    expect(repairBodies).toHaveLength(2);
+    // 扫完自动重跑：第二次仍严格只修当前 bot，扫码框关闭，结果回显。
+    expect(repairBodies).toEqual([
+      { appIds: ['cli_repairtest'] },
+      { appIds: ['cli_repairtest'] },
+    ]);
     expect(renderer.root.findAllByProps({ className: 'feishu-login-title' })).toHaveLength(0);
     expect(renderer.root.findByProps({ 'data-sg-tag-repair-item': 'fixed' })).toBeTruthy();
     act(() => renderer.unmount());

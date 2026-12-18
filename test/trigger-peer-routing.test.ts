@@ -30,6 +30,7 @@ interface SimulatedReplica {
   server: Server;
   router: TriggerPeerRouter;
   executed: TriggerRequest[];
+  receivedWebhookWorkingDir: Array<boolean | undefined>;
   liveSessions: Set<string>;
   localBots: Set<string>;
   shuttingDown: boolean;
@@ -70,19 +71,27 @@ async function createSimulatedReplica(input: {
   });
 
   const executed: TriggerRequest[] = [];
+  const receivedWebhookWorkingDir: Array<boolean | undefined> = [];
   const liveSessions = new Set<string>(input.liveSessions ?? []);
   const localBots = new Set<string>(input.bots ?? ['cli_bot_a']);
   const asyncResults = new Map<string, { status: number; body: TriggerResponse }>();
   let shuttingDown = false;
   let hangDispatch = false;
 
-  const dispatchLocal = async (request: TriggerRequest): Promise<{ status: number; body: TriggerResponse }> => {
+  const dispatchLocal = async (
+    request: TriggerRequest,
+    _logContext?: unknown,
+    _webhookUser?: unknown,
+    _connectorAgent?: unknown,
+    webhookWorkingDir?: boolean,
+  ): Promise<{ status: number; body: TriggerResponse }> => {
     if (hangDispatch) {
       await new Promise<void>(() => {
         // Intentionally hang to verify ambiguous timeout safety.
       });
     }
     executed.push(request);
+    receivedWebhookWorkingDir.push(webhookWorkingDir);
     const sid = request.target.sessionId ?? (request.options?.asyncReturnSessionId ? `sess_${input.replicaId}_${executed.length}` : undefined);
     const triggerId = `trg_${input.replicaId}_${executed.length}`;
     if (sid && request.options?.asyncReturnSessionId) {
@@ -196,6 +205,7 @@ async function createSimulatedReplica(input: {
     server,
     router,
     executed,
+    receivedWebhookWorkingDir,
     liveSessions,
     localBots,
     get shuttingDown() { return shuttingDown; },
@@ -366,6 +376,25 @@ describe('multi-replica trigger peer routing', () => {
     expect(missingBotRes.status).toBe(200);
     expect(missingBotRes.headers.get(PEER_FORWARD_EXECUTED_REPLICA_HEADER)).toBe('replica-b');
     expect(replicaB.executed).toHaveLength(3);
+  });
+
+  it('forwards a root-confined webhook working directory with its signed authority', async () => {
+    const store = createTestStore();
+    const replicaA = await createSimulatedReplica({ store, replicaId: 'replica-a', bots: [] });
+    const replicaB = await createSimulatedReplica({ store, replicaId: 'replica-b' });
+    await publishReplicaBotState({ store, replicaId: 'replica-b', larkAppId: 'cli_bot_a', activeSessions: 0 });
+
+    const result = await replicaA.router.dispatch({
+      request: makeTriggerBody({ options: { workingDir: '/srv/connector/wt-patrol-1' } }),
+      allowOwnerActor: false,
+      webhookWorkingDir: true,
+    });
+
+    expect(result).toMatchObject({ status: 200, forwarded: true, executedReplicaId: 'replica-b' });
+    expect(replicaA.executed).toHaveLength(0);
+    expect(replicaB.executed).toHaveLength(1);
+    expect(replicaB.executed[0]?.options?.workingDir).toBe('/srv/connector/wt-patrol-1');
+    expect(replicaB.receivedWebhookWorkingDir).toEqual([true]);
   });
 
   it('routes existing-session follow-ups to the live owner replica even during drain', async () => {

@@ -475,6 +475,66 @@ export function attestCurrentExecutionLoopbackPeer(
   };
 }
 
+/**
+ * Prove only that the socket peer still belongs to this session's attested
+ * process tree. Unlike a live-turn proof this needs no turn snapshot or
+ * capability, so a tool from a replaced/ended turn can use the session-principal
+ * fallback. It never makes an unresolved peer or an unrelated process eligible.
+ */
+export function attestSessionProcessLoopbackPeer(
+  input: Pick<CurrentTurnPeerAttestationInput, 'sessionId' | 'peer' | 'findSession' | 'procRoot' | 'onRefusal'>,
+): DaemonSession | null {
+  const procRoot = input.procRoot ?? '/proc';
+  const ds = input.findSession(input.sessionId);
+  const generation = ds?.workerGeneration;
+  const attestation = ds?.localProcessAttestation;
+  const cliPid = attestation?.cliPid;
+  const cliProcStart = attestation?.cliProcStart;
+  const enginePid = attestation?.enginePid;
+  const engineProcStart = attestation?.engineProcStart;
+  const workerPid = ds?.worker?.pid;
+  const workerProcStart = workerPid ? readProcStart(workerPid, procRoot) : undefined;
+  const refuse = (reason: string): null => { input.onRefusal?.(reason); return null; };
+  if (!ds || ds.session.sessionId !== input.sessionId) return refuse('no exact session');
+  if (ds.session.status !== 'active') return refuse('session not active');
+  if (!larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: ds.initConfig?.apiOnly, headless: ds.session.headless })) {
+    return refuse('lark tool identity disabled');
+  }
+  if (generation === undefined) return refuse('no worker generation');
+  if (!workerPid || !workerProcStart || ds.worker?.killed === true || ds.worker?.connected === false) {
+    return refuse('worker not live');
+  }
+  if (attestation?.workerGeneration !== generation) {
+    return refuse(`attestation generation mismatch (attested ${attestation?.workerGeneration}, live ${generation})`);
+  }
+  if (((cliPid === undefined) !== (cliProcStart === undefined))
+    || ((enginePid === undefined) !== (engineProcStart === undefined))
+    || (cliPid === undefined && enginePid === undefined)) {
+    return refuse('no complete cli or engine attestation');
+  }
+  if (cliPid !== undefined && readProcStart(cliPid, procRoot) !== cliProcStart) {
+    return refuse(`cli pid ${cliPid} start mismatch`);
+  }
+  if (enginePid !== undefined && readProcStart(enginePid, procRoot) !== engineProcStart) {
+    return refuse(`engine pid ${enginePid} start mismatch`);
+  }
+  const trustedRootPids = new Set([
+    ...(cliPid !== undefined ? [cliPid] : []),
+    ...(enginePid !== undefined ? [enginePid] : []),
+  ]);
+  const roots = `trusted roots ${[...trustedRootPids].join(',')}`;
+  // No pre-existing-turn snapshot is consulted here: reaching the exact daemon-
+  // attested root is sufficient for session membership, never for turn identity.
+  if (!peerBelongsToCurrentTurn({
+    peer: input.peer, trustedRootPids, procRoot, preexistingProcessIdentities: new Set(), codexCli: false,
+    onRefusal: reason => input.onRefusal?.(`${reason}; ${roots}`),
+  })) return null;
+  if (readProcStart(input.peer.pid, procRoot) !== input.peer.procStart) {
+    return refuse(`peer pid ${input.peer.pid} start mismatch; ${roots}`);
+  }
+  return ds;
+}
+
 /** A separate proof used only to retain ordinary Git for pre-existing tasks. */
 export function attestPreDispatchGitPeer(
   input: CurrentTurnPeerAttestationInput,

@@ -52,7 +52,7 @@ it.each([{ v3Ephemeral: false }, { v3Ephemeral: true }])('a real direct Trae wor
       backendType:'pty', prompt:'', larkAppId:'cli_current_app', larkAppSecret:'', sandbox:false,
       ...(v3Ephemeral ? { v3EphemeralLarkIdentity: true, larkToolBinding: true } : {}),
       env:{PATH:botBin + ':' + process.env.PATH} });
-    const deadline = Date.now()+25000;
+    const deadline = Date.now()+60_000;
     while (!existsSync(output) && child.exitCode === null && Date.now()<deadline) await new Promise(r=>setTimeout(r,50));
     expect(existsSync(output),logs).toBe(true);
     const result = JSON.parse(readFileSync(output,'utf8'));
@@ -64,7 +64,7 @@ it.each([{ v3Ephemeral: false }, { v3Ephemeral: true }])('a real direct Trae wor
     const timer=setTimeout(()=>child.kill('SIGKILL'),5000);
     await exit;clearTimeout(timer);rmSync(root,{recursive:true,force:true});
   }
-},35000);
+},120_000);
 
 // Each case boots a real worker and CLI. A CI runner (4 cores, several such files in parallel) has taken over 25s
 // here; under 4-core load on max one case took 14.7s against 1.4-2.3s alone. Allow 60s so load does not read as failure.

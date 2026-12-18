@@ -31,6 +31,9 @@ interface FooterRun { card: any; raw: string; stderr: string }
 
 function runSend(input: {
   args: string[];
+  responseKind?: 'final' | 'auxiliary';
+  replyFooterSession?: boolean;
+  replyFooterRecipients?: boolean;
   requireMentionDecision?: boolean;
   body?: { text: string; source: 'stdin' | 'file' };
   binding?: 'verified' | 'forged' | 'absent';
@@ -58,6 +61,7 @@ function runSend(input: {
     }));
     writeFileSync(join(root, 'bots.json'), JSON.stringify([{
       larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'dsh', replyCardMode: 'legacy',
+      replyFooterSession: input.replyFooterSession, replyFooterRecipients: input.replyFooterRecipients,
       ...(input.ownerOpenId ? { allowedUsers: [input.ownerOpenId] } : {}),
     }]));
     // This bot app sees the dispatcher as a known bot. `crossRef` models the
@@ -132,7 +136,7 @@ function runSend(input: {
       writeFileSync(contentPath, input.body.text);
       bodyArgs.push('--content-file', contentPath);
     }
-    const result = spawnSyncTsScript(fixture, ['send', '--response-kind', 'final', ...uploadArgs, ...bodyArgs, ...input.args], {
+    const result = spawnSyncTsScript(fixture, ['send', '--response-kind', input.responseKind ?? 'final', ...uploadArgs, ...bodyArgs, ...input.args], {
       cwd: repoRoot,
       env: {
         PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
@@ -355,6 +359,15 @@ describe('explicit-only addressing keeps prose literal', () => {
     expect(raw).toContain('@Dispatcher');
     expect(raw).not.toContain(`<at id=${DISPATCHER}>`);
   });
+
+  it('leaves auxiliary v1 cards unchanged with or without a mention when recipients are hidden', () => {
+    const card = { schema: '1.0', elements: [{ tag: 'markdown', content: 'Progress' }] };
+    for (const args of [['--mention', HUMAN + ':Reviewer', '--no-auto-mention'], ['--no-mention']]) {
+      const sent = runSend({ args: [...args, '--card-json', JSON.stringify(card)], binding: 'absent',
+        responseKind: 'auxiliary', replyFooterSession: true, replyFooterRecipients: false });
+      expect(sent.card).toEqual(card);
+    }
+  }, 60_000);
 
   it('keeps custom-card Markdown literal and mentions the explicit recipient only in the footer', () => {
     const custom = JSON.stringify({ schema: '2.0', body: { elements: [

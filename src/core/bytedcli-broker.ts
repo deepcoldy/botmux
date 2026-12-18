@@ -1,3 +1,4 @@
+import { withBytedcliRegistrySync } from './bytedcli-registry-context.js';
 import { createSkillMcpRunner } from './bytedcli-skill-mcp.js';
 import { createBytedcliHostApiRunner } from './bytedcli-skill-api-transport.js';
 import { createGitPushHostRunner } from './git-push-host.js';
@@ -8,7 +9,7 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_SCHEMA, BYTEDCLI_EXEC_ERROR_CODES, parseBytedcliExecRequest,
   type BytedcliExecErrorCode, type BytedcliExecResponse, type BytedcliEffectiveIdentity, type BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
-import { parseBytedcliOperation, applyBytedcliOperationDeclarations, isBytedcliWriteLike, BytedcliOperationPolicyError } from './bytedcli-operation-policy.js';
+import { parseBytedcliOperation, parseBytedcliOperationForRequest, applyBytedcliOperationDeclarations, isBytedcliWriteLike, BytedcliOperationPolicyError } from './bytedcli-operation-policy.js';
 import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
 import {bytedcliCommandFlagArity,type BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
 import { resolveProtectedExecutionPeer } from './bytedcli-protected-loopback.js';
@@ -183,7 +184,7 @@ export class BytedcliBroker {
       requestId=request.requestId;owner.sessionId=request.sessionId;
       owner.workerGeneration=this.deps.currentWorkerGeneration?.(request.sessionId);
       if(owner.workerGeneration!==undefined&&!this.freezeGeneration(owner,owner.workerGeneration))return answer(res,403,failed('execution_stale'));
-      let operation=parseBytedcliOperation(request.argv,request.inputs);operationId=operation.id;write=isBytedcliWriteLike(operation.effect);
+      let operation=parseBytedcliOperationForRequest(request.argv,request.inputs);operationId=operation.id;write=isBytedcliWriteLike(operation.effect);
       operationEffect=operation.effect;
       const peer=await resolveProtectedExecutionPeer(req,rawBody,request.sessionId,'bytedcli-exec',this.deps.findSession ?? (() => undefined));
       if(controller.signal.aborted)return answer(res,408,failed(deadline?'timeout':'cancelled'));
@@ -194,11 +195,13 @@ export class BytedcliBroker {
         operationPolicySnapshot:snapshot,
         freezeGeneration:generation=>this.freezeGeneration(owner,generation)});
       if(!result.ok)return answer(res,403,failed(result.errorCode));
+      const declarations = [...result.authority.operationPolicy?.globalPolicy?.customCommands??[],...result.authority.operationPolicy?.botPolicy?.customCommands??[]];
+      operation=withBytedcliRegistrySync(result.authority.operationPolicy?.registry, () => parseBytedcliOperation(request.argv,request.inputs,declarations));
+      operationId=operation.id;operationEffect=operation.effect;write=isBytedcliWriteLike(operation.effect);
+      const matches = declarations.filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)));
+      if (matches.length) commandDeclarations = Object.freeze(matches);
       auditBase = bytedcliExecutionAuditBase({ requestId, operation, authority: result.authority, signal: controller.signal });
       if (/^unknown\.[a-f0-9]{64}$/.test(operation.id)) {
-        const allCustom = [...result.authority.operationPolicy?.globalPolicy?.customCommands??[],...result.authority.operationPolicy?.botPolicy?.customCommands??[]];
-        const matches = allCustom.filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)));
-        if (matches.length) commandDeclarations = Object.freeze(matches);
         operation=applyBytedcliOperationDeclarations(operation,matches);
         operationEffect=operation.effect;write=isBytedcliWriteLike(operation.effect);
       }

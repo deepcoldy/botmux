@@ -75,9 +75,10 @@ export function parseBytedcliCommandRegistry(raw: unknown): BytedcliCommandRegis
     if(adapter.effect!=='write'||adapter.execution!=='host-git'||list(adapter.allowedFlags,64).some(f=>!['--repo','--branch','--commit','--body-file'].includes(f)))throw new Error('invalid_command_registry');
   }
   for (const entry of list(row.business)) {
-    fields(entry, ['id','path','aliases','effect','execution','flags','flagAliases','required','positional','match','validate','normalize','condition','inputFlags','requiredRuntime'],
+    fields(entry, ['id','path','aliases','effect','execution','flags','flagAliases','required','positional','match','validate','normalize','condition','inputFlags','requiredRuntime','readRequiresCatalogProof'],
       ['id','path','aliases','effect','execution','flags','required','positional','condition','inputFlags']);
     identifier(entry.id); path(entry.path); for (const p of list(entry.aliases)) path(p);
+    if(entry.readRequiresCatalogProof !== undefined && typeof entry.readRequiresCatalogProof !== 'boolean') throw new Error('invalid_command_registry');
     if (!['read','write'].includes(entry.effect) || !['isolated-native','host-api'].includes(entry.execution) || !text(entry.condition,4096)
       || entry.requiredRuntime !== undefined && !['db-cli','python3'].includes(entry.requiredRuntime)) throw new Error('invalid_command_registry');
     schemas(entry.flags);

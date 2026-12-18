@@ -282,6 +282,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('long-task-reminder'),
   // sessionTag is deliberately Dashboard-only; the daemon validates commands.
   putBotConfig('session-tag'),
+  // compiledWiki is deliberately Dashboard-only; the daemon validates host root boundaries.
+  putBotConfig('compiled-wiki', { kind: 'json', maxBytes: 4096 }),
   // 成员授权 / 黑名单 / 整群授权：管理写路径，不在 PUBLIC_READ_PATHS，非 manager 已在
   // resolveDashboardRequestGate 被 deny401。
   {

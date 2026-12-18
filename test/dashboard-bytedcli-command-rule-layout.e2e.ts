@@ -99,7 +99,7 @@ it('creates, edits and deletes undeclared commands with failure recovery on desk
         }
         await control('bytedcli-rule-add').click();
         await expect.poll(() => control('bytedcli-rule-command').evaluate(node => node === document.activeElement)).toBe(true);
-        await control('bytedcli-rule-command').fill('codebase mr list');
+        await control('bytedcli-rule-command').fill('auth status');
         expect(await control('bytedcli-rule-save').isEnabled()).toBe(false);
         expect(await control('bytedcli-rule-validation').count()).toBe(1);
         await control('bytedcli-rule-command').fill('bytedcli new-service inspect');

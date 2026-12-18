@@ -16,6 +16,7 @@
  *    covered in identity-decision-flip.test.ts).
  */
 import { type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -32,6 +33,9 @@ import {
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
+import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { preferredManagedTmuxSocket } from '../src/adapters/backend/tmux-socket.js';
+import { killPrivateTmuxServerSettled } from '../scripts/test-process-reaper.mjs';
 
 /** Extract the REAL handleIdentityDecisionFlip from daemon.ts so the
  *  composition (purge → live gate → proven memory) is production code, not a
@@ -52,12 +56,20 @@ function extractFlipHandler() {
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
+const tmuxRoots = new Set<string>();
 
 afterEach(() => {
   for (const child of children) {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   }
   children.clear();
+  for (const root of tmuxRoots) {
+    const env = privateTmuxEnv(root);
+    for (const name of new Set(['default', preferredManagedTmuxSocket(env) ?? 'default'])) {
+      killPrivateTmuxServerSettled('tmux', join(root, `tmux-${process.getuid?.() ?? 0}`, name), { env });
+    }
+  }
+  tmuxRoots.clear();
   for (const dir of tempDirs) rmSandboxScratch(dir);
   tempDirs.clear();
 });
@@ -73,9 +85,11 @@ interface WorkerHandle {
   fakeBin: string;
 }
 
-function spawnIdentityWorker(opts: { apiOnly: boolean }): WorkerHandle {
-  const root = mkdtempSync(join(tmpdir(), 'botmux-first-turn-'));
+function spawnIdentityWorker(opts: { apiOnly: boolean; backend?: 'pty' | 'tmux'; restartFrom?: WorkerHandle }): WorkerHandle {
+  const root = opts.restartFrom?.root
+    ?? mkdtempSync(opts.backend === 'tmux' ? '/tmp/bmx-first-turn-' : join(tmpdir(), 'botmux-first-turn-'));
   tempDirs.add(root);
+  if (opts.backend === 'tmux') tmuxRoots.add(root);
   const fakeCli = join(root, 'fake-dsh-tui');
   writeFileSync(fakeCli, '#!/bin/sh\nexec sleep 300\n');
   chmodSync(fakeCli, 0o755);
@@ -87,13 +101,12 @@ function spawnIdentityWorker(opts: { apiOnly: boolean }): WorkerHandle {
     chmodSync(join(fakeBin, name), 0o755);
   }
 
-  const sessionId = `firstturn${Date.now().toString(36)}${process.pid.toString(36)}`;
+  const sessionId = opts.restartFrom?.sessionId ?? `firstturn${Date.now().toString(36)}${process.pid.toString(36)}`;
   const logs: string[] = [];
   const messages: WorkerToDaemon[] = [];
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
-    env: {
-      ...process.env,
+    env: privateTmuxEnv(root, {
       PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
       HOME: root,
       USERPROFILE: root,
@@ -101,7 +114,7 @@ function spawnIdentityWorker(opts: { apiOnly: boolean }): WorkerHandle {
       BOTMUX_SESSION_ID: sessionId,
       LARK_APP_ID: 'app_first_turn',
       LARK_APP_SECRET: 'secret',
-    },
+    }),
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   children.add(child);
@@ -109,13 +122,15 @@ function spawnIdentityWorker(opts: { apiOnly: boolean }): WorkerHandle {
   child.stderr?.on('data', chunk => logs.push(chunk.toString()));
   child.on('message', raw => messages.push(raw as WorkerToDaemon));
 
-  // Simulate the daemon's ACCEPT-time publication, which lands BEFORE the
-  // fork: a single root file, no identity-layout marker yet.
-  writeSessionIdentity(root, sessionId, {
-    tool: 'bytedcli', cloudJwt: 'OPENING-TURN-JWT', turnId: 'first-turn', openId: 'ou_opener',
-  }, 'single');
-  const dataDir = sessionIdentityDataDir(root, sessionId);
-  expect(existsSync(join(dataDir, 'identity-layout'))).toBe(false);
+  if (!opts.restartFrom) {
+    // Simulate the daemon's ACCEPT-time publication, which lands BEFORE the
+    // fork: a single root file, no identity-layout marker yet.
+    writeSessionIdentity(root, sessionId, {
+      tool: 'bytedcli', cloudJwt: 'OPENING-TURN-JWT', turnId: 'first-turn', openId: 'ou_opener',
+    }, 'single');
+    const dataDir = sessionIdentityDataDir(root, sessionId);
+    expect(existsSync(join(dataDir, 'identity-layout'))).toBe(false);
+  }
 
   child.send({
     type: 'init',
@@ -125,7 +140,7 @@ function spawnIdentityWorker(opts: { apiOnly: boolean }): WorkerHandle {
     workingDir: root,
     cliId: 'dsh-tui',
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: opts.backend ?? 'pty',
     prompt: '',
     turnId: 'first-turn',
     larkAppId: 'app_first_turn',
@@ -149,7 +164,23 @@ async function waitForDecision(h: WorkerHandle, model: 'single' | 'proven'): Pro
   throw new Error(`no ${model} session_identity_decision\n${h.logs.join('')}`);
 }
 
-describe.skipIf(process.platform !== 'linux')('opening-turn identity survives the real worker spawn (N1)', () => {
+// Bun's test runner has no vitest-only `expect.poll` (the bun-runner selector
+// self-check fails the whole Bun leg on it), so poll the message log directly.
+async function waitForAttestation(
+  h: WorkerHandle,
+  predicate: (m: WorkerToDaemon) => boolean,
+  timeoutMs = 30_000,
+): Promise<WorkerToDaemon> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const found = h.messages.find(predicate);
+    if (found) return found;
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for local_process_attestation\n${h.logs.join('')}`);
+    await delay(100);
+  }
+}
+
+describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('opening-turn identity survives the real worker spawn (N1)', () => {
   it('single init keeps the accept-time root file so the first turn is not denied', async () => {
     // apiOnly ⇒ structurally single on every platform path; no sandbox involved.
     const h = spawnIdentityWorker({ apiOnly: true });
@@ -211,5 +242,31 @@ describe.skipIf(process.platform !== 'linux')('opening-turn identity survives th
     expect(existsSync(sessionIdentityPath(h.root, h.sessionId, 'bytedcli'))).toBe(false);
     expect(recallProvenIdentityContent(h.root, h.sessionId, 'first-turn', 'bytedcli'))
       .toContain('OPENING-TURN-JWT');
+  }, 45_000);
+
+  it.skipIf(process.platform !== 'darwin')('reports proven and attests the actual Darwin tmux CLI process', async () => {
+    const h = spawnIdentityWorker({ apiOnly: false, backend: 'tmux' });
+    await waitForDecision(h, 'proven');
+    const tmuxAttestation = await waitForAttestation(h, m => m.type === 'local_process_attestation'
+      && m.backendType === 'tmux' && !!m.cliProcStart);
+    expect(tmuxAttestation).toMatchObject({ cliPid: expect.any(Number) });
+    expect(existsSync(sessionIdentityPath(h.root, h.sessionId, 'bytedcli'))).toBe(false);
+  }, 45_000);
+
+  it.skipIf(process.platform !== 'darwin')('keeps proven on a Darwin PTY replacement worker for the same session', async () => {
+    const first = spawnIdentityWorker({ apiOnly: false });
+    await waitForDecision(first, 'proven');
+    const firstAttestation = await waitForAttestation(first, m => m.type === 'local_process_attestation' && !!m.cliProcStart);
+    expect(firstAttestation).toMatchObject({ cliPid: expect.any(Number) });
+    const exited = once(first.child, 'exit');
+    first.child.kill('SIGKILL');
+    await exited;
+
+    const replacement = spawnIdentityWorker({ apiOnly: false, restartFrom: first });
+    expect(replacement.child.pid).not.toBe(first.child.pid);
+    await waitForDecision(replacement, 'proven');
+    const replacementAttestation = await waitForAttestation(replacement, m => m.type === 'local_process_attestation' && !!m.cliProcStart);
+    expect(replacementAttestation).toMatchObject({ cliPid: expect.any(Number) });
+    expect(existsSync(sessionIdentityPath(replacement.root, replacement.sessionId, 'bytedcli'))).toBe(false);
   }, 45_000);
 });

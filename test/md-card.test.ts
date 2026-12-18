@@ -1199,7 +1199,7 @@ describe('buildMarkdownCard', () => {
       },
     )!;
     expect(seg).toContain('**\\[very-long-');
-    expect(seg).toContain('…** \\*xhigh\\*');
+    expect(seg).toContain('**… \\*xhigh\\*');
     expect(seg).not.toContain('<at id=ou_fake>');
     expect(seg.length).toBeLessThan(100);
   });

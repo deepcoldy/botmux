@@ -28,8 +28,7 @@ import type { PlatformBinding } from '../platform/binding.js';
 
 export interface DashboardRequestIdentity extends TerminalDashboardActor {
   kind: 'legacy-dashboard' | 'platform-dashboard' | DashboardAuthIdentity['kind'];
-  previewCapability: 'operate' | 'readonly';
-  /**
+  previewCapability: 'operate' | 'readonly';  /**
    * 本机管理能力（settings / schedules / groups 的读写与不脱敏）。
    *
    * 与 `legacy-dashboard` 身份的区别刻意保留：本机管理 cookie 之外，**平台授予
@@ -43,6 +42,16 @@ export interface DashboardRequestIdentity extends TerminalDashboardActor {
   canManageHost: boolean;
   /** Cross-app stable human identity. Absent for legacy/local-only sessions. */
   principalUnionId?: string;
+}
+
+/** The narrow authority historically required by private IM connection management.
+ * `kind` is assigned only after the gate proves legacyAuthed. A platform
+ * co-manager may have canManageHost, but is not the host administrator. */
+export function isLegacyDashboardHostAdmin(
+  identity: DashboardRequestIdentity | null | undefined,
+): identity is DashboardRequestIdentity {
+  return identity?.kind === 'legacy-dashboard'
+    && identity.canManageHost === true;
 }
 
 export interface DashboardIdentityInput {

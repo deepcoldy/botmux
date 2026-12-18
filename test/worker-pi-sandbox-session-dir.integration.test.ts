@@ -38,6 +38,7 @@ const scratchRuntime = bwrapRuntime && scratchMountRuntimeAvailable(scratchStora
 const hasTmux = process.platform === 'linux' && spawnSync('tmux', ['-V']).status === 0;
 
 const SID = '7d1f3c2a-5b6e-4f80-9a1b-2c3d4e5f6a7b';
+const ROTATED_SID = '22222222-2222-4222-8222-222222222222';
 
 let child: ChildProcess | undefined;
 let root: string | undefined;
@@ -91,6 +92,7 @@ done
   if cat '${sibling}' >/dev/null 2>&1; then echo "sibling:READ"; else echo "sibling:HIDDEN"; fi
   if cat '${siblingOwn}' >/dev/null 2>&1; then echo "siblingOwn:READ"; else echo "siblingOwn:HIDDEN"; fi
   if [ -n "$dir" ] && echo probe > "$dir/probe-${SID}.jsonl" 2>/dev/null; then echo "own:WROTE"; else echo "own:NONE"; fi
+  if [ -n "$dir" ] && cat "$dir"/*_${ROTATED_SID}.jsonl >/dev/null 2>&1; then echo "rotatedHistory:READ"; else echo "rotatedHistory:NONE"; fi
 } > '${report}.tmp' && mv '${report}.tmp' '${report}'
 echo '> '
 exec sleep 600
@@ -109,7 +111,7 @@ exec sleep 600
   return {
     home, dataDir, sessions, workDir, report, fakePi,
     ownDir: join(sessions, 'botmux', SID),
-    start(opts: { sandbox: boolean | 'scratch'; resume?: boolean; reasoningEffort?: 'high' | 'xhigh'; botEnv?: Record<string, string>; backend?: 'pty' | 'tmux' }) {
+    start(opts: { sandbox: boolean | 'scratch'; resume?: boolean; cliSessionId?: string; reasoningEffort?: 'high' | 'xhigh'; botEnv?: Record<string, string>; backend?: 'pty' | 'tmux' }) {
       scratchUsed ||= opts.sandbox === 'scratch';
       if (opts.backend === 'tmux') {
         env.TMUX_TMPDIR = home;
@@ -134,7 +136,7 @@ exec sleep 600
         ...(opts.backend === 'tmux' ? { launchShell: '/bin/bash' } : {}),
         apiOnly: true, larkAppId: 'app_pi', larkAppSecret: '', ownerOpenId: 'ou_owner',
         loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded', promptInjection: 'none',
-        ...(opts.resume ? { resume: true, cliSessionId: SID } : {}),
+        ...(opts.resume ? { resume: true, cliSessionId: opts.cliSessionId ?? SID } : {}),
         ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
         ...(opts.botEnv ? { env: opts.botEnv } : {}),
         ...(opts.sandbox ? {
@@ -193,6 +195,20 @@ describe('Pi transcript dir under the allowlist file sandbox (real worker)', () 
     // The scratch launch has no host profile directory. Its undefined bridge
     // directory must not erase what a later oncall resume needs for adoption.
     expect(piPreviousTranscriptDir(l.dataDir, SID)).toBe(previousDir);
+  }, 60_000);
+
+  it.skipIf(!scratchRuntime)('cold scratch resume keeps the rotated own-dir transcript readable inside the sandbox', async () => {
+    const l = lab();
+    mkdirSync(l.ownDir, { recursive: true });
+    writeFileSync(
+      join(l.ownDir, `2026-12-16T00-00-00-000Z_${ROTATED_SID}.jsonl`),
+      JSON.stringify({ type: 'session', version: 3, id: ROTATED_SID, cwd: l.workDir }) + '\n',
+    );
+    const logs = l.start({ sandbox: 'scratch', resume: true, cliSessionId: ROTATED_SID });
+    // Scratch writes land in its merged COW view, not the host work dir.
+    const report = await readReport(join(l.dataDir, 'sandboxes', SID, 'root', l.report), logs);
+    expect(report.argv).toContain(`--session-dir ${l.ownDir}`);
+    expect(report.rotatedHistory, JSON.stringify(report)).toBe('READ');
   }, 60_000);
 
   it.skipIf(!bwrapRuntime || process.getuid?.() !== 0)('sandboxed, root worker: the bot\'s own TAR_OPTIONS reaches the CLI extended with --no-same-owner', async () => {

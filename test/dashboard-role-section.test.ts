@@ -22,10 +22,12 @@ async function flush() {
 
 async function mount(getReplies: Reply[], putReplies: Reply[] = [], teamRole = 'cached') {
   const calls: Call[] = [];
+  const profileCalls: string[] = [];
   const fetchMock = vi.fn(async (input: any, init?: any) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
-    if (url === '/api/role-profiles') {
+    if (url === `/api/role-profiles?bot=${appId}`) {
+      profileCalls.push(url);
       return { ok: true, status: 200, json: async () => ({ ok: true, profiles: [] }) } as Response;
     }
     if (url !== roleUrl) throw new Error(`unexpected fetch: ${method} ${url}`);
@@ -56,7 +58,7 @@ async function mount(getReplies: Reply[], putReplies: Reply[] = [], teamRole = '
     await act(async () => { node.props.onClick(); await flush(); });
   };
   return {
-    renderer, calls, patchBot, textarea, save, edit, click,
+    renderer, calls, profileCalls, patchBot, textarea, save, edit, click,
     text: () => JSON.stringify(renderer.toJSON()),
   };
 }
@@ -68,6 +70,11 @@ afterEach(() => {
 });
 
 describe('RoleSection compare-and-set', () => {
+  it('scopes profile discovery to the current bot', async () => {
+    const h = await mount([{ body: { ok: true, role: 'original', injectMode: 'once' } }]);
+    expect(h.profileCalls).toEqual([`/api/role-profiles?bot=${appId}`]);
+  });
+
   it('uses one same-origin GET snapshot and advances expectedRole from the persisted PUT value', async () => {
     const h = await mount([
       { body: { ok: true, role: 'original', injectMode: 'once' } },

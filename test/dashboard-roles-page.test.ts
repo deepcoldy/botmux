@@ -7,7 +7,7 @@ import { t } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-const mount = vi.hoisted(() => ({ node: null as React.ReactNode }));
+const mount = { node: null as React.ReactNode };
 vi.mock('../src/dashboard/web/react-mount.js', () => ({
   mountReactPage: (_root: HTMLElement, node: React.ReactNode) => { mount.node = node; return () => {}; },
 }));

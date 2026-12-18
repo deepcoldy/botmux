@@ -140,6 +140,7 @@ describe('TraeX Worker independent-turn preflight seams', () => {
       traexAutoModelRuntimeEligible: () => true, traexAutoModelSwitching: false,
       traexQuotaPending: undefined, traexAutoModelPreflightPending: undefined,
       isPromptReady: true, queuedTypeAheadTurns: [], activeTurnAuthority: new ActiveTurnAuthority(),
+      retiredTurnIds: new Set<string>(),
       traexAutoModelInputHold: () => false, traexAutoModelPreflightEnabled,
       selectTraexQuotaModelBeforeTurn: vi.fn(), selectTraexCapacityModelBeforeTurn: vi.fn(() => true),
       executeTraexAutoModelSwitch: vi.fn(), lastInitConfig: { cliSessionId: 'native' },

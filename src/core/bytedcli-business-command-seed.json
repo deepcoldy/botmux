@@ -883,7 +883,8 @@
           ]
         }
       ]
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "api-test.rpc-call.picko-size-ticket",
@@ -1456,7 +1457,8 @@
           ]
         }
       ]
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "api-test.rpc-call.picko-is-online-ticket",
@@ -2030,7 +2032,8 @@
           ]
         }
       ]
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "api-test.rpc-call.picko-export-pids-ticket",
@@ -2621,7 +2624,8 @@
           ]
         }
       ]
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "api-test.rpc-call.picko-user-email-ticket",
@@ -3308,7 +3312,8 @@
           ]
         }
       }
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "api-test.rpc-call.picko-membership-ticket",
@@ -4005,7 +4010,8 @@
           ]
         }
       }
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "api-test.rpc-call.picko-package-info-ticket",
@@ -4526,7 +4532,8 @@
           ]
         }
       ]
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "api-test.rpc-call.assign-info-ticket",
@@ -4845,7 +4852,8 @@
           ]
         }
       ]
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "api-test.http-call.picko-membership",
@@ -4998,7 +5006,8 @@
           ]
         }
       ]
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "tcc.config.get.picko-rules",
@@ -5244,7 +5253,8 @@
         }
       ]
     },
-    "requiredRuntime": "db-cli"
+    "requiredRuntime": "db-cli",
+    "readRequiresCatalogProof": true
   },
   {
     "id": "cache.execute-command.picko-hget",
@@ -5327,7 +5337,8 @@
           ]
         }
       ]
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "bam.method.get",
@@ -5918,7 +5929,8 @@
           ]
         }
       ]
-    }
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "iam.permission.apply.submit",

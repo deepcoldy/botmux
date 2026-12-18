@@ -105,10 +105,17 @@ export function generateToken(): string {
  * can replace the credential directory, letting them forge CLI HMAC headers
  * and mint dashboard tokens.
  */
-export function loadDashboardSecret(secretPath: string): string | null {
-  const secret = readSecureHostFileSync(secretPath, 256)?.trim();
-  return secret ? secret : null;
+export function createDashboardSecretLoader(io: {
+  read?: (secretPath: string) => string | null;
+} = {}): (secretPath: string) => string | null {
+  const read = io.read ?? (path => readSecureHostFileSync(path, 256));
+  // The secret is at most 256 bytes. Metadata stamps cannot prove content
+  // identity on filesystems whose mtime/ctime granularity hides fast in-place
+  // rewrites, so every authentication reads the strictly validated bytes.
+  return secretPath => read(secretPath)?.trim() || null;
 }
+
+export const loadDashboardSecret = createDashboardSecretLoader();
 
 /**
  * Load the dashboard HMAC secret, creating a fresh 0600 secret when absent or

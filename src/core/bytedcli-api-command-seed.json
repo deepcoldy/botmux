@@ -5,14 +5,19 @@
     "realm": "bytecloud",
     "input": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "view": {
+          "type": "string",
+          "enum": ["draft"]
+        }
+      },
       "required": [],
       "additionalProperties": false
     },
     "request": {
       "effect": "read",
       "realm": "bytecloud",
-      "url": "https://selfdo.bytedance.net/api/auth/me",
+      "url": "https://selfdo.bytedance.net/api/auth/me?view=draft",
       "method": "GET",
       "headers": {
         "accept": "application/json",

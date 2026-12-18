@@ -9,6 +9,17 @@ type Check = (value: string) => boolean;
 type Fields = Readonly<Record<string, Check | true>>;
 export interface BytedcliBusinessTokens { readonly words: readonly string[]; readonly values: ReadonlyMap<string, string> }
 type Tokens = BytedcliBusinessTokens;
+export interface BytedcliBusinessCommandDiagnostic {
+  readonly operationId: string;
+  readonly missingFlags: readonly string[];
+  readonly invalidFlags: readonly string[];
+}
+export class BytedcliBusinessCommandValidationError extends Error {
+  constructor(readonly diagnostic: BytedcliBusinessCommandDiagnostic) {
+    super('unsupported_operation');
+    this.name = 'BytedcliBusinessCommandValidationError';
+  }
+}
 export interface BytedcliBusinessCommand {
   readonly id: string; readonly path: readonly string[]; readonly aliases: readonly (readonly string[])[];
   readonly effect: 'read' | 'write'; readonly execution: 'isolated-native' | 'host-api';
@@ -16,6 +27,7 @@ export interface BytedcliBusinessCommand {
   readonly flagAliases?: Readonly<Record<string, string>>;
   readonly matches?: (tokens: Tokens) => boolean; readonly validate?: (tokens: Tokens) => boolean;
   readonly condition: string; readonly inputFlags: readonly string[];
+  readonly readRequiresCatalogProof?: boolean;
   readonly requiredRuntime?: 'db-cli' | 'python3';
 }
 function freeze<T>(value: T): T {
@@ -68,6 +80,7 @@ export function compileBytedcliBusinessCatalog(data: readonly BytedcliConfigured
     assertDeclaration(declaration);
     return {
       ...declaration,
+      ...(declaration.effect === 'read' && declaration.readRequiresCatalogProof === true ? { readRequiresCatalogProof: true as const } : {}),
       flags: Object.fromEntries(Object.entries(declaration.flags).map(([flag, schema]) => [flag,
         schema === true ? true : (value: string) => validateBytedcliConfigValue(schema, value)])) as Fields,
       positional: declaration.positional.map(schema => (value: string) => validateBytedcliConfigValue(schema, value)),
@@ -152,7 +165,12 @@ export function matchBytedcliConfiguredBusinessCommand(argv: readonly string[], 
   const { declaration, path } = selected;
   const entry = entries[selected.index]!;
   let tokens = selected.tokens;
-  const fail = (): never => { throw new Error('unsupported_operation'); };
+  const fail = (): never => {
+    const missingFlags = entry.required.filter(flag => !tokens.values.has(flag)).sort();
+    const invalidFlags = Object.entries(entry.flags).filter(([flag, check]) =>
+      tokens.values.has(flag) && check !== true && !check(tokens.values.get(flag) ?? '')).map(([flag]) => flag).sort();
+    throw new BytedcliBusinessCommandValidationError({ operationId: entry.id, missingFlags, invalidFlags });
+  };
   if (selected.invalid) fail();
   let positionals = tokens.words.slice(path.length);
   if ([...tokens.values.keys()].some(key => !Object.hasOwn(declaration.flags, key) && !['--json', '--site', '--no-auto-upgrade'].includes(key))

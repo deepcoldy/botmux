@@ -515,8 +515,12 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
     height: 100%;
     min-height: 0;
     display: grid;
-    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
     overflow: hidden;
+  }
+
+  main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(> .bd-page-utilities) {
+    grid-template-rows: auto auto minmax(0, 1fr);
   }
 
   main:has(.page.bot-defaults-page) .bd-layout {
@@ -5640,33 +5644,6 @@ input.row-select,
   width: min(520px, calc(100vw - 32px));
 }
 
-.bd-hosted-transport {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin: 16px 20px 0;
-  padding: 12px 14px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-lg);
-  background: var(--surface-muted);
-}
-
-.bd-hosted-transport > div {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-
-.bd-hosted-transport small {
-  color: var(--muted);
-  line-height: 1.5;
-}
-
-.bd-hosted-transport > button {
-  flex: 0 0 auto;
-}
-
 .revert-direct-console-link {
   width: fit-content;
 }
@@ -5683,13 +5660,6 @@ input.row-select,
 .revert-direct-force input {
   flex: 0 0 auto;
   margin-top: 3px;
-}
-
-@media (max-width: 560px) {
-  .bd-hosted-transport {
-    align-items: stretch;
-    flex-direction: column;
-  }
 }
 
 .onboarding-card {
@@ -9864,16 +9834,20 @@ body.theme-menu-open .topbar-status-pop {
   opacity: 0.65;
   transition: transform 140ms ease;
 }
-body:not(.theme-menu-open) .topbar-status-menu.topbar-status-auto-open .connection-status::after,
 body:not(.theme-menu-open) .topbar-status-menu.is-open .connection-status::after {
   transform: translateY(-35%) rotate(225deg);
 }
+/* 弹层 portal 到 body：fixed + 行内 top/left 由 getBoundingClientRect 计算并夹紧，
+   不再挂在 .topbar-status-menu 的绝对定位上下文里，避免被移动端顶栏下方的导航栏
+   堆叠上下文遮挡或被 overflow 裁切。max-height 同样由 JS 按视口剩余高度给出。 */
 .topbar-status-pop {
-  position: absolute;
-  top: calc(100% + 10px);
-  left: 50%;
-  z-index: 70;
+  position: fixed;
+  z-index: 2000;
   width: 300px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 78px;
   align-items: center;
@@ -9888,30 +9862,27 @@ body:not(.theme-menu-open) .topbar-status-menu.is-open .connection-status::after
   transform-origin: top right;
   opacity: 0;
   pointer-events: none;
-  translate: -50% 0;
   transform: translateY(4px) scale(.98);
   transition:
     opacity var(--t-fast),
     transform var(--t-fast);
 }
-body:not(.theme-menu-open) .topbar-status-menu.topbar-status-auto-open .topbar-status-pop,
-body:not(.theme-menu-open) .topbar-status-menu.is-open .topbar-status-pop {
+body:not(.theme-menu-open) .topbar-status-pop.is-open {
   opacity: 1;
   pointer-events: auto;
   transform: none;
 }
-@media (hover: hover) {
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):hover .connection-status::after,
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):has(.topbar-status-pop:hover) .connection-status::after {
-    transform: translateY(-35%) rotate(225deg);
-  }
-
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):hover .topbar-status-pop,
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):has(.topbar-status-pop:hover) .topbar-status-pop {
-    opacity: 1;
-    pointer-events: auto;
-    transform: none;
-  }
+/* 触发按钮上的无打扰 attention 指示点：不再自动弹层，只在有待处理项时给一个安静信号。 */
+.topbar-status-attention-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--warning);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 70%, transparent);
+  flex: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .topbar-status-pop { transition: none; }
 }
 .topbar-attention-notice {
   grid-column: 1 / -1;
@@ -11394,6 +11365,136 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
   border-color: color-mix(in srgb, var(--danger) 35%, var(--border-soft));
   background: color-mix(in srgb, var(--danger) 10%, var(--surface));
   color: var(--danger);
+}
+/* 档案头 meta 行的紧凑状态胶囊（平台托管 / Oncall 值班），与 ● 在线 胶囊同一视觉语言。
+   取代原先占整行的 .bd-hosted-transport 大横幅和两段长计数文案。 */
+.bd-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  max-width: 100%;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-full);
+  background: var(--surface-muted);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+.bot-defaults-page .bd-meta-chip {
+  min-height: 24px;
+  padding: 0 6px 0 9px;
+  font-size: 10.5px;
+}
+.bd-meta-chip-label {
+  min-width: 0;
+}
+/* 极窄屏（320px 档）英文长文案 + 动作可能超过单行：允许胶囊内部换行而不是溢出，
+   动作按钮保持不拆词；meta 行本身也会把整颗胶囊折到下一行。 */
+@media (max-width: 480px) {
+  .bd-meta-chip {
+    flex-wrap: wrap;
+    row-gap: 3px;
+    white-space: normal;
+  }
+  .bd-meta-chip-label {
+    white-space: normal;
+  }
+  .bd-meta-chip-action {
+    white-space: nowrap;
+  }
+}
+.bd-meta-chip .ui-info-tip {
+  width: 14px;
+  height: 14px;
+}
+.bd-meta-chip .ui-info-mark {
+  width: 13px;
+  height: 13px;
+  font-size: 9px;
+}
+/* 胶囊内的轻量文字动作：不占整块按钮面积，hover/focus 才有淡底。
+   选择器必须带 .bd-meta-chip 祖先：后置的通用 `.page :where(button:not(...))`
+   规则与单类 `.bd-meta-chip-action` 同为 (0,1,0) 且位置更靠后，会用
+   min-height/padding 把动作撑成 32px 通用按钮、把胶囊撑到 34px。提到 (0,2,0)
+   才能稳定压过它（真实浏览器 computed style 回归见
+   dashboard-meta-chip-geometry.e2e.ts）。 */
+.bd-meta-chip .bd-meta-chip-action {
+  flex: 0 0 auto;
+  margin: 0 -2px 0 1px;
+  padding: 3px 7px;
+  min-height: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--accent-strong);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1.2;
+  cursor: pointer;
+}
+.bd-meta-chip .bd-meta-chip-action:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.bd-meta-chip .bd-meta-chip-action:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+/* 正常托管：accent 轻染，能被注意到但不抢在线状态的绿色。 */
+.bd-hosted-chip {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  color: var(--accent-strong);
+}
+/* 恢复未完成：警示色胶囊，保证在 meta 行里不漏提醒。
+   浅色主题下 #b7791f 压在 12% 琥珀底上只有 ~3.2:1（小字不达 AA 4.5），
+   文字改用更深的 #8a5a00（~5.2:1）；深色主题沿用亮琥珀（~6.8:1）。 */
+.bd-hosted-chip.is-pending {
+  --bd-pending-ink: #8a5a00;
+  border-color: color-mix(in srgb, var(--warning) 42%, var(--border-soft));
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface));
+  color: var(--bd-pending-ink);
+}
+:root[data-theme="dark"] .bd-hosted-chip.is-pending {
+  --bd-pending-ink: var(--warning);
+}
+.bd-hosted-chip.is-pending .bd-meta-chip-action {
+  color: var(--bd-pending-ink);
+}
+.bd-hosted-chip.is-pending .bd-meta-chip-action:hover {
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+.bd-hosted-chip.is-pending .bd-meta-chip-action:focus-visible {
+  outline-color: color-mix(in srgb, var(--warning) 60%, transparent);
+}
+/* InfoTip 浮层里的结构化明细（标题 + 多行说明）。 */
+.bd-meta-tip-body {
+  display: grid;
+  gap: 6px;
+}
+.bd-meta-tip-title {
+  font-size: 12.5px;
+}
+.bd-meta-tip-line {
+  display: block;
+}
+.bd-meta-tip-help {
+  color: color-mix(in srgb, var(--fg) 78%, var(--muted));
+  font-weight: 500;
+}
+/* bot.error 降级卡的 header 没有 meta 行，给胶囊一点与错误文案的间距。 */
+.bd-profile-error-meta {
+  margin: 10px 20px 2px;
+}
+@media (max-width: 560px) {
+  .bd-profile-error-meta {
+    margin-left: 14px;
+    margin-right: 14px;
+  }
 }
 .bd-startup-blocked {
   display: flex;
@@ -18633,6 +18734,37 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .settings-group-ops .settings-group-card {
   grid-template-columns: minmax(360px, 5fr) minmax(0, 7fr);
+  /* 左列两行（开机自启 / 版本与更新），右列维护卡跨两行。第二行用 1fr：
+     维护卡比左列两张卡高时，多出的高度被吸收到「版本与更新」行的下方，
+     而不是撑高第一行把自启卡和更新卡拉开。旧布局靠自动放置把三张卡排成
+     「自启/维护」「更新」，再加 align-items: stretch + height:100%，第一行被
+     维护卡拉到同高，自启卡内留下数百 px 空白、更新卡被挤到维护卡下方。 */
+  grid-template-rows: auto 1fr;
+  grid-template-areas:
+    "autostart maintenance"
+    "update maintenance";
+  align-items: start;
+}
+
+.settings-group-ops #settings-autostart {
+  grid-area: autostart;
+}
+
+.settings-group-ops #settings-maintenance {
+  grid-area: maintenance;
+}
+
+.settings-group-ops #settings-update {
+  grid-area: update;
+}
+
+/* 收回通用的 height:100%：左列两张卡按内容取高，不被所在轨道（含 1fr 行）拉伸。
+   维护卡仍可填满跨两行的区域，但内部 align-content:start，内容顶部对齐。 */
+.settings-group-ops #settings-autostart,
+.settings-group-ops #settings-update,
+.settings-group-ops #settings-autostart .settings-card,
+.settings-group-ops #settings-update .settings-card {
+  height: auto;
 }
 
 .settings-group-card > .settings-block {
@@ -19210,6 +19342,15 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
   .settings-group-ops .settings-group-card {
     grid-template-columns: 1fr;
+    grid-template-rows: auto;
+    grid-template-areas: none;
+  }
+
+  /* 单列时取消命名区域放置，按 DOM 顺序自然堆叠（自启 → 维护 → 更新）。 */
+  .settings-group-ops #settings-autostart,
+  .settings-group-ops #settings-maintenance,
+  .settings-group-ops #settings-update {
+    grid-area: auto;
   }
 
   .settings-group-main .settings-vc-block {
@@ -22498,7 +22639,35 @@ dialog select[multiple]:hover:not(:disabled) {
 }
 
 .bot-defaults-page .bd-layout {
-  grid-template-columns: 232px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.bot-defaults-page .bd-heading-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  min-width: 0;
+}
+.bot-defaults-page .bd-bot-selector {
+  --dropdown-align: start;
+  width: 280px;
+  max-width: 100%;
+  min-width: 0;
+}
+.bd-bot-selector .sect-sort-trigger { width: 100%; min-height: 38px; }
+.bd-bot-selector .sect-sort-value { flex: 1; min-width: 0; max-width: none; }
+.bd-bot-choice { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bd-bot-choice .orb-avatar { width: 24px; height: 24px; flex: none; }
+.bd-bot-choice strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-bot-choice small { flex: none; margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.sect-sort-pop[data-menu~="bd-bot-selector"] {
+  width: min(420px, calc(100vw - 24px));
+  min-width: min(280px, calc(100vw - 24px));
+}
+@media (max-width: 600px) {
+  .bot-defaults-page .bd-heading-title { width: 100%; }
+  .bot-defaults-page .bd-bot-selector { flex: 1 1 200px; width: auto; }
 }
 
 .bot-defaults-page .bd-detail {
@@ -22513,13 +22682,27 @@ dialog select[multiple]:hover:not(:disabled) {
   background-image: none;
 }
 
+.bot-defaults-page .bd-profile-overview {
+  border: 1px solid var(--border-soft);
+  border-bottom: 0;
+  border-radius: 14px 14px 0 0;
+  background: var(--workspace-card-bg);
+}
+/* 没有分类/筛选导航时，概览自身就是完整卡片：补回底边与下圆角。 */
+.bot-defaults-page .bd-profile-no-nav .bd-profile-overview {
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 14px;
+  box-shadow: var(--sh-sm);
+}
+
+/* Keep only navigation sticky; the identity and summary must not cover the form. */
 .bot-defaults-page .bd-profile-chrome {
   position: sticky;
   top: 0;
   z-index: 40;
   overflow: hidden;
   border: 1px solid var(--border-soft);
-  border-radius: 14px;
+  border-radius: 0 0 14px 14px;
   background: var(--workspace-card-bg);
   box-shadow: var(--sh-sm);
 }
@@ -22590,11 +22773,6 @@ dialog select[multiple]:hover:not(:disabled) {
   font-size: 10.5px;
 }
 
-.bot-defaults-page .bd-profile-meta small[data-oncall-chat-counts] {
-  gap: 5px;
-  padding-right: 4px;
-}
-
 .bot-defaults-page .bd-name-edit {
   width: 28px;
   min-width: 28px;
@@ -22634,7 +22812,7 @@ dialog select[multiple]:hover:not(:disabled) {
   justify-content: stretch;
   justify-items: start;
   min-width: 0;
-  min-height: 52px;
+  min-height: 46px;
   padding: 7px 10px;
   border: 1px solid var(--border-soft);
   border-radius: 10px;
@@ -31571,7 +31749,10 @@ button.skills-issue-badge:hover {
    内边距是关键：它把**裁切框**（padding box）撑得比行框大，净空不再取决于字体度量，
    换任何一套中文字体都还剩 ≥1px。改这些数之前先跑 glyphscan 逐像素体检。 */
 .wb-session-title { overflow: hidden; color: var(--wb-text); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.wb-session-meta { display: flex; justify-content: space-between; gap: 6px; min-width: 0; color: var(--text-3); font-size: 11px; }
+.wb-session-meta { display: flex; align-items: center; min-width: 0; color: var(--text-3); font-size: 11px; line-height: 16px; }
+.wb-session-meta > :is(.wb-session-kind, .wb-session-reason) { margin-inline-end: 8px; }
+.wb-session-meta > time { padding-inline-start: 8px; }
+.wb-session-meta > :is(.wb-session-chat, .wb-session-agent, .wb-session-runtime):has(+ .wb-unread-dot) { margin-inline-end: 8px; }
 /* meta 行每一格都是 flex 拉伸项，高度由行里最高的那个（徽标 18px）定；给它们加
    1px 上下内边距只是把行框在**既有高度内**往里缩，meta 行总高不变，不吃预算。 */
 .wb-session-meta > span:not(.wb-session-kind) {
@@ -31580,8 +31761,18 @@ button.skills-issue-badge:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.wb-session-meta time { flex: none; padding-block: 1px; }
-.wb-session-reason { color: var(--wb-warning); }
+.wb-session-meta time { flex: none; padding-block: 1px; margin-left: auto; }
+.wb-session-reason { color: var(--wb-warning); max-width: 42%; }
+.wb-session-chat { color: var(--text-2); font-weight: 500; }
+.wb-session-meta .wb-session-runtime { flex-shrink: 0; max-width: 52%; }
+.wb-session-meta > :is(.wb-session-chat, .wb-session-agent) + :is(.wb-session-agent, .wb-session-runtime)::before {
+  content: ' · ';
+  white-space: pre;
+}
+/* The virtualizer adds 18px when the rail is narrow. Share the two gaps. */
+.wb-session-row .wb-session-copy:has(.wb-session-extra) { gap: 2px; }
+.wb-session-meta.wb-session-extra { min-height: 18px; }
+.wb-session-extra .wb-session-runtime { max-width: 78%; }
 .wb-session-empty { position: absolute; inset: 60px 8px auto; color: var(--wb-faint); text-align: center; }
 
 /* 分栏带整条透明，只留中间一颗握把。原来这 5px 是一条实色带（比会话栏底色还亮，
@@ -32461,9 +32652,6 @@ body:has(.workbench-route-host) { min-width: 0; }
      净空恒 ≥1px。nowrap 仍要保留：两个字的徽标不能折行。 */
   white-space: nowrap;
 }
-/* meta 行是 space-between 的两栏（描述 | 时间）。插进徽标就变成三栏，自由空间
-   会被均分到徽标和描述之间。让描述吃掉剩余空间，恢复「左对齐 + 时间靠右」。 */
-.wb-session-kind + span { margin-right: auto; }
 
 /* 定位成功后的短暂确认态 */
 .wb-session-row-action.is-locate.is-located { color: var(--ok); }
@@ -32484,11 +32672,9 @@ body:has(.workbench-route-host) { min-width: 0; }
   border-radius: 50%;
   background: var(--wb-accent);
 }
-/* meta 行原本靠 space-between 撑成「描述 | 时间」两栏，插进未读点就成了三栏，
-   没有类型徽标的行会把点甩到行中间。让第一栏（没有徽标时就是描述本身）吃掉
-   剩余空间，点和时间就永远贴在右边。有徽标的行由上面的 .wb-session-kind + span
-   规则负责，两条规则互斥，任何一行都只会有一个 auto 外边距。 */
-.wb-session-meta > span:first-child:not(.wb-session-kind) { margin-right: auto; }
+/* 未读点和时间一起靠右。 */
+.wb-session-meta .wb-unread-dot { margin-left: auto; }
+.wb-session-meta .wb-unread-dot + time { margin-left: 0; }
 
 /* 分组维度下拉：和栏头的收起按钮同一套线条语言（透明底 + 1px 描边 + 24px 高）。
    全站的 select 基线规则（min-height 34px / padding 7px 11px / 右侧 30px 留给箭头）
@@ -32699,6 +32885,13 @@ body:has(.workbench-route-host) { min-width: 0; }
     border-radius: 0;
     font-size: 12px;
   }
+  /* 选中时操作按钮常驻，给最下面的模型和思考强度留出完整一行。 */
+  .wb-session-row:has(.wb-session-extra) .wb-session-row-actions {
+    top: 3px;
+    transform: none;
+    height: 44px;
+  }
+  .wb-session-row:has(.wb-session-extra) .wb-session-row-actions > * { height: 44px; }
 }
 
 /* ⋯ 菜单：`⋯` 是单按钮，不套容器底板 —— 给一个按钮加一个盒子只是多一块噪声。
@@ -38888,7 +39081,10 @@ dialog.workspace-agents-dialog.is-fullscreen {
 .entry-stats th { color: var(--muted); white-space: nowrap; }
 .entry-stats td:nth-last-child(-n+2), .entry-stats th:nth-last-child(-n+2) { text-align: end; font-variant-numeric: tabular-nums; }
 /* Oncall workspace and the compact entry on the Common tab. */
-.bd-summary-strip { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
+.bd-summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container (min-width: 700px) {
+  .bd-summary-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 .bd-summary-strip > [data-bd-summary="oncall-self-improve"] {
   background: color-mix(in srgb, var(--accent) 7%, var(--surface));
   border-color: color-mix(in srgb, var(--accent) 27%, var(--border-soft));
@@ -39213,7 +39409,7 @@ dialog.workspace-agents-dialog.is-fullscreen {
 /* Only expand a mounted, active Feishu Oncall workspace. */
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) > :is(.page-heading,.bd-page-utilities),
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) .bd-layout > .bd-roster,
-.bd-profile:has(#bd-panel-oncall:not([hidden])) > .bd-profile-chrome { display: none; }
+.bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome) { display: none; }
 main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) {
   grid-template-rows: minmax(0,1fr); gap: 0;
 }
@@ -40082,10 +40278,3 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .session-injection-update > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }
 .session-injection-result { margin-top: 12px; }
 .session-injection-result p { margin: 6px 0; }
-
-.session-injection-fleet { margin: 8px 0 16px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
-.session-injection-fleet-all { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-.session-injection-fleet-bots { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 16px; margin: 8px 0; max-height: 220px; overflow-y: auto; }
-.session-injection-fleet-bots label { display: flex; align-items: center; gap: 8px; font-weight: 400; }
-.session-injection-fleet-mode { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
-.session-injection-fleet > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }

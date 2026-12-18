@@ -13,6 +13,7 @@ import { BytedcliBroker } from '../src/core/bytedcli-broker.js';
 import {request as httpRequest} from 'node:http';
 import { spawnTsEval } from './helpers/ts-runner.js';
 import { BYTEDCLI_EXEC_SCHEMA } from '../src/cli/bytedcli-exec-protocol.js';
+import {parseBytedcliOperationPolicy} from '../src/core/bytedcli-operation-policy-config.js';
 let ipc: IpcServerHandle | undefined;
 import {readProcessStartIdentity} from '../src/utils/process-identity.js';
 afterEach(async () => { await ipc?.close(); ipc = undefined;vi.restoreAllMocks(); });
@@ -66,6 +67,24 @@ async function post(value: unknown, extraHeaders: Record<string,string> = {}) {
   return fetch(`http://127.0.0.1:${ipc!.port}/api/bytedcli-exec`, { method:'POST', headers:{'content-type':'application/json', ...extraHeaders}, body:JSON.stringify(value) });
 }
 describe('credential-free broker HTTP boundary', () => {
+  it('loads native command declarations before dispatch and returns their frozen proof',async()=>{
+    const policy=parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v2',cliVersion:'0.199.0',catalogVersion:'2026-11-27.2',rules:{},
+      customCommands:[{path:['codebase','repo','list'],rule:'machine',parameters:{flags:[{name:'--include-archived',type:'boolean'}],positionals:[]},effect:'read'}]})!;
+    const operations:any[]=[];
+    const authority:any={daemonBootId:'boot',botAppId:'app',sessionId:'s-broker',turnId:'turn',workerGeneration:1,
+      dispatchAttempt:0,policyFingerprint:'policy',executionIdentity:'machine',operationPolicy:Object.freeze({globalRevision:'test',botPolicy:policy}),recheck:async()=>undefined};
+    const broker=new BytedcliBroker({authority:async()=>({ok:true,authority}),executor:{execute:async(request:any)=>{
+      operations.push(request.operation);return {schema:BYTEDCLI_EXEC_SCHEMA,requestId:request.requestId,operationId:request.operation.id,
+        operationEffect:request.operation.effect,effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0};
+    },retireSession:async()=>{},close:async()=>{}}} as any);
+    ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:broker});
+    const response=await (await post({...body,argv:['codebase','repo','list','--include-archived']})).json();
+    expect(response).toMatchObject({outcome:'completed',operationEffect:'read',commandDeclarations:policy.customCommands});
+    expect(operations).toHaveLength(1);expect(operations[0]).toMatchObject({execution:'isolated-native',effect:'read'});
+    expect(await (await post({...body,requestId:'invalid',argv:['codebase','repo','list','--extra']})).json())
+      .toMatchObject({outcome:'rejected',errorCode:'unsupported_operation'});
+    expect(operations).toHaveLength(1);
+  });
   it('gives a safe broker refusal through the narrow outer-auth aperture', async () => {
     ipc = await startIpcServer({ port:0, host:'127.0.0.1', authRequired:true });
     const response = await post(body);

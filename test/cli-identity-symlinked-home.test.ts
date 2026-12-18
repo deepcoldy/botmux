@@ -153,7 +153,7 @@ describe('trigger-user identity paths on a symlinked home', () => {
 
     const askpass = readFileSync(env.GIT_ASKPASS!, 'utf8');
     expect(askpass).toContain(join(binDir, 'bytedcli'));
-    const wrapper = readFileSync(join(binDir, 'bytedcli'), 'utf8');
+    const wrapper = readFileSync(join(binDir, '.bytedcli-identity'), 'utf8');
     expect(wrapper).toContain(join(layout.stubBin, 'bytedcli'));
     for (const body of [askpass, wrapper]) expect(body).not.toContain(layout.alias);
   });
@@ -161,7 +161,7 @@ describe('trigger-user identity paths on a symlinked home', () => {
   it('writes the proven-model resolver data dir by realpath', () => {
     if (!linux) return;
     prepare(true, 'proven');
-    const wrapper = readFileSync(join(sessionIdentityBinDir(layout.canonicalDataDir, SESSION), 'bytedcli'), 'utf8');
+    const wrapper = readFileSync(join(sessionIdentityBinDir(layout.canonicalDataDir, SESSION), '.bytedcli-identity'), 'utf8');
     expect(wrapper).toContain(`'--data-dir' '${layout.canonicalDataDir}'`);
     expect(wrapper).not.toContain(layout.alias);
   });
@@ -201,7 +201,7 @@ describe('trigger-user identity paths on a symlinked home', () => {
     // Both forms name the same directory, so read each wrapper before the next write.
     const wrapperFor = (canonicalPaths: boolean) => {
       prepare(canonicalPaths, 'proven');
-      return readFileSync(join(sessionIdentityBinDir(layout.canonicalDataDir, SESSION), 'bytedcli'), 'utf8');
+      return readFileSync(join(sessionIdentityBinDir(layout.canonicalDataDir, SESSION), '.bytedcli-identity'), 'utf8');
     };
     let sandboxed: string, unsandboxed: string;
     try {
@@ -257,7 +257,7 @@ describe.skipIf(!canRunBwrap)('identity helper inside a bwrap root that only mou
     const execDirs = execFiles.map(file => dirname(realpathSync(file)));
     return {
       rules: [
-        ...['/usr', '/etc', realpathSync(env.BOTMUX_IDENTITY_BIN!), layout.stubBin, ...execDirs]
+        ...['/usr', '/etc', realpathSync(env.BOTMUX_IDENTITY_BIN!), layout.stubBin, dirname(realpathSync(process.execPath)), process.cwd(), ...execDirs]
           .map(path => ({ path, access: 'readOnly' as const, source: 'internal' as const })),
         { path: join(layout.root, 'work'), access: 'readWrite' as const, source: 'internal' as const },
       ],

@@ -1,9 +1,9 @@
+import { currentBytedcliRegistry } from './bytedcli-registry-context.js';
 import {
   BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION, getBytedcliOperationCatalog,
 } from './bytedcli-operation-catalog.js';
-import { currentBytedcliRegistry } from './bytedcli-registry-context.js';
-import { bytedcliClassifyCommandPath, bytedcliPolicyArray, parseBytedcliCustomCommandPath } from './bytedcli-custom-commands.js';
-import { parseBytedcliCommandDeclaration, bytedcliCommandFlagArity, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
+import { bytedcliClassifyCommandPath, bytedcliPolicyArray, parseBytedcliCustomCommandPath, bytedcliCustomCommandMatches } from './bytedcli-custom-commands.js';
+import { parseBytedcliCommandDeclaration, bytedcliCommandFlagArity, bytedcliDeclaredEffectSummary, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 export type { BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 
 export const BYTEDCLI_OPERATION_POLICY_SCHEMA = 'botmux.bytedcli-operation-policy.v2' as const;
@@ -113,8 +113,17 @@ export function parseBytedcliOperationPolicy(raw: unknown): BytedcliOperationPol
     try {
       const seen = new Set<string>();
       customCommands = Object.freeze(bytedcliPolicyArray(rec.customCommands, 128).map(raw => {
-        const row = parseBytedcliCommandDeclaration(raw);
-        parseBytedcliCustomCommandPath(row.path);
+        let row = parseBytedcliCommandDeclaration(raw);
+        const path = parseBytedcliCustomCommandPath(row.path);
+        if (path.join(' ') !== row.path.join(' ')) row = parseBytedcliCommandDeclaration({...row, path});
+        // A known mutation keeps its write classification: the declaration may
+        // tighten parameters or upgrade a read to write, but never downgrade a
+        // catalog write (native or managed API) to read. Git keeps its own
+        // adapter and is not a configurable path.
+        const knownWrite = getBytedcliOperationCatalog().some(entry => entry.effect === 'write' && entry.execution !== 'host-git'
+          && entry.path.length === path.length && entry.path.every((word,i) => word === path[i]));
+        if (knownWrite && (row.effect === 'read' || typeof row.effect === 'object'
+          && (row.effect.default === 'read' || row.effect.rules.some(rule => rule.effect === 'read')))) invalid();
         const key = row.path.join(' ');
         if (seen.has(key)) invalid();
         seen.add(key);
@@ -151,6 +160,16 @@ export function parseBytedcliOperationPolicy(raw: unknown): BytedcliOperationPol
   return policy;
 }
 
+/** Identity-only rows inherit the catalog effect. Parameterized rows and an
+ * explicit unknown remain write-like unless a declaration proves otherwise. */
+export function projectBytedcliCustomCommandEffect(path: readonly string[], declarations: readonly BytedcliCustomCommandRule[]): ReturnType<typeof bytedcliDeclaredEffectSummary> {
+  if (declarations.some(row => row.parameters || row.effect !== undefined)) return bytedcliDeclaredEffectSummary(declarations);
+  const effects = new Set(getBytedcliOperationCatalog().filter(row => (row.effect === 'read' || row.effect === 'write')
+    && [row.path, ...row.aliases].some(registered => registered.length === path.length
+      && registered.every((word, index) => word === path[index]))).map(row => row.effect as 'read' | 'write'));
+  return effects.size === 1 ? [...effects][0]! : effects.size ? 'conditional' : 'unknown';
+}
+
 /** Explicit deny > actor > machine. Audited defaults apply only without identity rules. */
 export function resolveBytedcliCustomCommandRule(
   canonicalArgv: readonly string[], globalPolicy?: BytedcliOperationPolicy, botPolicy?: BytedcliOperationPolicy,
@@ -164,7 +183,17 @@ export function resolveBytedcliCustomCommandRule(
     if (classification === 'ambiguous') throw new BytedcliAmbiguousCommandPathError();
     if (classification === 'match') rules.push(row.rule);
   }
-  return Object.freeze({ effect: 'unknown', enabled: !rules.includes('deny') && (rules.length>0 || currentBytedcliRegistry()?.unmatched.identity!=='deny'),
+  // Replacing native parameter defaults cannot evade an existing host/Bot
+  // identity restriction on that command or any of its catalog aliases.
+  for (const entry of getBytedcliOperationCatalog()) {
+    if (![entry.path, ...entry.aliases].some(path => path.length && rows.some(row =>
+      row.path.length === path.length && row.path.every((word,i) => word === path[i])
+      && bytedcliCustomCommandMatches(row.path, canonicalArgv, bytedcliCommandFlagArity(row))))) continue;
+    const globalRule = globalPolicy?.rules[entry.id], botRule = botPolicy?.rules[entry.id];
+    if (globalRule) rules.push(globalRule);
+    if (botRule) rules.push(botRule);
+  }
+  return Object.freeze({ effect: 'unknown', enabled: !rules.includes('deny') && (rules.length > 0 || currentBytedcliRegistry()?.unmatched.identity !== 'deny'),
     identity: rules.includes('actor') || !rules.includes('machine') ? 'actor' : 'machine' });
 }
 
@@ -179,11 +208,12 @@ export function resolveBytedcliOperationRule(
   if (!operation || (operation.effect !== 'read' && operation.effect !== 'write')) invalid();
   const globalRule = globalPolicy?.rules[operationId];
   const botRule = botPolicy?.rules[operationId];
-  const manual=canonicalArgv?[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]].filter(command=>
-    bytedcliClassifyCommandPath(command.path,canonicalArgv,bytedcliCommandFlagArity(command))==='match').map(row=>row.rule):[];
-  return Object.freeze({ operationId, effect: operation.effect, enabled: globalRule !== 'deny' && botRule !== 'deny'&&!manual.includes('deny'),
-    identity: globalRule === 'actor' || botRule === 'actor'||manual.includes('actor') ? 'actor'
-      : globalRule === 'machine' || botRule === 'machine'||manual.includes('machine') ? 'machine'
+  const manualRules = canonicalArgv ? [...globalPolicy?.customCommands ?? [], ...botPolicy?.customCommands ?? []]
+    .filter(row => bytedcliCustomCommandMatches(row.path, canonicalArgv, bytedcliCommandFlagArity(row))).map(row => row.rule) : [];
+  const rules = [...manualRules, ...(globalRule ? [globalRule] : []), ...(botRule ? [botRule] : [])];
+  return Object.freeze({ operationId, effect: operation.effect, enabled: !rules.includes('deny'),
+    identity: rules.includes('actor') ? 'actor'
+      : rules.includes('machine') ? 'machine'
       : operation.effect === 'read' ? 'machine' : 'actor' });
 }
 
@@ -195,6 +225,7 @@ export interface BytedcliOperationPolicyStatus {
   readonly active: boolean;
   readonly customCommandsSupported: true;
   readonly commandDeclarationsSupported: true;
+  readonly builtinCommandDeclarationsSupported?: true;
   readonly global: {
     readonly state: 'default' | 'valid' | 'invalid';
     readonly revision: string;
@@ -214,7 +245,7 @@ export function projectBytedcliOperationPolicyStatus(
 ): BytedcliOperationPolicyStatus {
   const invalid = snapshot.errorCode === 'operation_policy_invalid';
   return Object.freeze({ schema: BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, cliVersion: currentBytedcliRegistry()?.cliVersion??BYTEDCLI_AUDITED_RELEASE,
-    catalogVersion: currentBytedcliRegistry()?.catalogVersion??BYTEDCLI_OPERATION_CATALOG_VERSION, active, customCommandsSupported: true, commandDeclarationsSupported: true,
+    catalogVersion: currentBytedcliRegistry()?.catalogVersion??BYTEDCLI_OPERATION_CATALOG_VERSION, active, customCommandsSupported: true, commandDeclarationsSupported: true, builtinCommandDeclarationsSupported: true,
     global: Object.freeze(invalid ? { state: 'invalid' as const, revision: snapshot.revision, errorCode: 'operation_policy_invalid' as const }
       : { state: snapshot.policy ? 'valid' as const : 'default' as const, revision: snapshot.revision, rules: snapshot.policy?.rules ?? Object.freeze({}),
         customCommands: snapshot.policy?.customCommands ?? Object.freeze([]) }),

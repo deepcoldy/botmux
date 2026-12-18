@@ -2,8 +2,8 @@ import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Forward to the real filesystem first so renameSync stays spyable. Without a
 // vi.mock boundary the ESM namespace is non-configurable and vi.spyOn throws.
-vi.mock('node:fs', async (original) => ({
-  ...(await original<typeof import('node:fs')>()),
+vi.mock('node:fs', () => ({
+  ...require('node:fs') as typeof import('node:fs'),
 }));
 import * as fs from 'node:fs';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';

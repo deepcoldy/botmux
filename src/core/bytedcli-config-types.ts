@@ -3,6 +3,7 @@ export type BytedcliConfigExpression = unknown;
 export type BytedcliConfigValueSchema = Readonly<Record<string, unknown>>;
 
 export interface BytedcliConfiguredBusinessCommand {
+  readonly readRequiresCatalogProof?: boolean;
   readonly id: string;
   readonly path: readonly string[];
   readonly aliases: readonly (readonly string[])[];

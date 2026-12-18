@@ -8,7 +8,7 @@ import { BytedcliCredentialResolver } from '../src/core/bytedcli-broker-credenti
 import { BytedcliBrokerError } from '../src/core/bytedcli-broker-process.js';
 import { createBytedcliHostOperationPolicyReader } from '../src/core/bytedcli-host-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
-import { parseBytedcliOperation, applyBytedcliOperationDeclarations } from '../src/core/bytedcli-operation-policy.js';
+import { parseBytedcliOperation, parseBytedcliOperationForRequest, reparseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { runBytedcliSafeCommand } from '../src/core/bytedcli-safe-commands.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 const cleanups: (() => Promise<void>)[] = [];
@@ -41,7 +41,7 @@ async function setup() {
   run:async invocation=>{invocations.push([...invocation.argv]);const jwt=readFileSync(invocation.argv[invocation.argv.indexOf('--bytecloud-user-jwt-file')+1]!,'utf8');const who=JSON.parse(Buffer.from(jwt.split('.')[1]!,'base64url').toString()).account;dispatches.push(who);return onRun?onRun():{...empty,stdout:Buffer.from(who)};}});
  cleanups.push(async()=>{await executor.close();rmSync(root,{recursive:true,force:true});});
  const authority=async(op=read())=>{const result=await resolveBytedcliAuthority(deps,'runtime',{pid:process.pid,procStart:start},op);if(!result.ok)throw new BytedcliBrokerError(result.errorCode);return result.authority;};
- const execute=async(op=read(),requestId='request')=>{try{const auth=await authority(op);return await executor.execute({operation:applyBytedcliOperationDeclarations(op,
+ const execute=async(op=read(),requestId='request')=>{try{const auth=await authority(op);return await executor.execute({operation:reparseBytedcliOperation(op,
   [...auth.operationPolicy?.globalPolicy?.customCommands??[],...auth.operationPolicy?.botPolicy?.customCommands??[]]),requestId,authority:auth});}catch(error){return {outcome:'rejected',errorCode:(error as BytedcliBrokerError).code,stdoutBase64:''};}};
  const setGlobal=(rules:Record<string,string>,atomic=false)=>{reader();const target=atomic?join(privateRoot,'policy','next'):file;writeFileSync(target,JSON.stringify(config(rules)),{mode:0o600});if(atomic)renameSync(target,file);};
  return {root,privateRoot,file,reader,executor,authority,execute,dispatches,invocations,audit,ds,minted,identityLookups:()=>identityLookups,
@@ -52,6 +52,51 @@ async function setup() {
   official:(value:string)=>official=value,onMint:(hook:()=>Promise<void>)=>onMint=hook,onRun:(hook:()=>Promise<typeof empty>)=>onRun=hook};
 }
 describe('hot host policy through real authority, credentials and executor', () => {
+ it('executes configured native parameters through real authority and executor with their declared effect',async()=>{
+  const s=await setup();
+  const declaration={path:['codebase','repo','list'],rule:'machine',parameters:{flags:[{name:'--include-archived',type:'boolean'}],positionals:[]},effect:'read'};
+  s.setCustom('bot',[declaration]);
+  const operation=parseBytedcliOperationForRequest(['codebase','repo','list','--include-archived']);
+  expect(await s.execute(operation,'configured-read')).toMatchObject({outcome:'completed',operationEffect:'read',effectiveIdentity:{kind:'machine'}});
+  expect(s.invocations[0]).toContain('--include-archived');
+  s.setCustom('bot',[{...declaration,effect:'write'}]);
+  expect(await s.execute(parseBytedcliOperation(['codebase','repo','list']),'configured-write'))
+   .toMatchObject({outcome:'completed',operationEffect:'write',effectiveIdentity:{kind:'machine'}});
+  expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['intent','read'],['result','read'],['intent','write'],['result','write']]);
+ });
+ it('denies configured native calls before mint when the original host identity rule forbids them',async()=>{
+  const s=await setup();s.setGlobal({'codebase.repo.list':'deny'});
+  s.setCustom('bot',[{path:['codebase','repo','list'],rule:'machine',parameters:{flags:[{name:'--include-archived',type:'boolean'}],positionals:[]},effect:'read'}]);
+  expect(await s.execute(parseBytedcliOperationForRequest(['codebase','repo','list','--include-archived'])))
+   .toMatchObject({outcome:'rejected',errorCode:'operation_disabled'});
+  expect(s.minted).toEqual([]);expect(s.dispatches).toEqual([]);
+ });
+ it('blocks argument-dependent native mutations before mint while preserving proved reads',async()=>{
+  const s=await setup();
+  const cache={path:['cache','execute-command'],rule:'machine',parameters:{flags:[
+   {name:'--service-id',type:'string',required:true,choices:['15479']},{name:'--command',type:'string',required:true},
+   {name:'--args',type:'string',required:true}],positionals:[]},effect:'read'};
+  s.setCustom('bot',[cache]);
+  const argv=(command:string)=>['cache','execute-command','--service-id','15479','--command',command,'--args','ecom_activity_product_1 1'];
+  expect(await s.execute(parseBytedcliOperationForRequest(argv('DEL')),'cache-delete'))
+   .toMatchObject({outcome:'rejected',errorCode:'unsupported_operation'});
+  expect(s.minted).toEqual([]);expect(s.dispatches).toEqual([]);expect(s.audit).toEqual([]);
+  expect(await s.execute(parseBytedcliOperationForRequest(argv('HGET')),'cache-hget'))
+   .toMatchObject({outcome:'completed',operationEffect:'read',effectiveIdentity:{kind:'machine'}});
+  expect(s.dispatches).toEqual(['machine']);expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['intent','read'],['result','read']]);
+
+  s.setCustom('bot',[{path:['rds','db','query'],rule:'machine',parameters:{flags:[{name:'--region',type:'string',required:true,choices:['cn']}],
+   positionals:[{name:'database',type:'string',required:true},{name:'sql',type:'string',required:true}]},effect:'read'}]);
+  expect(await s.execute(parseBytedcliOperationForRequest(['rds','db','query','--region','cn','ecom_market_pick','DELETE FROM items']),'rds-delete'))
+   .toMatchObject({outcome:'rejected',errorCode:'unsupported_operation'});
+  expect(s.minted).toEqual(['machine']);expect(s.dispatches).toEqual(['machine']);expect(s.audit).toHaveLength(2);
+ });
+ it('audits an effect-only unknown declaration as write-like without replacing the native grammar',async()=>{
+  const s=await setup();s.setCustom('bot',[{path:['codebase','repo','list'],rule:'machine',effect:'unknown'}]);
+  expect(await s.execute(parseBytedcliOperationForRequest(['codebase','repo','list']),'effect-only-unknown'))
+   .toMatchObject({outcome:'completed',operationId:'codebase.repo.list',operationEffect:'unknown',effectiveIdentity:{kind:'machine'}});
+  expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['intent','unknown'],['result','unknown']]);
+ });
  const schema = {path:['new-service','inspect'],rule:'machine',parameters:{flags:[{name:'--id',type:'integer',required:true,min:1,max:100},
   {name:'--check-only',type:'boolean'}],positionals:[]},effect:{default:'write',rules:[{flag:'--check-only',equals:'true',effect:'read'}]}};
  it('enforces manual parameters before mint and audits the resolved effect',async()=>{

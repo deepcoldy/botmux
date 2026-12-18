@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFiles,
+  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFilesByDuration,
   parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
 } from '../scripts/bun-test-batch.mjs';
 import {
@@ -84,6 +84,31 @@ describe('conservative Bun batch classification', () => {
     expect(classifyBunTestFile('test/pure.test.ts', source).batchable).toBe(true);
   });
 
+  it.each([
+    'clearPlatformBinding();',
+    'removePlatformBinding();',
+    'unbindPlatformAtomic({ mode: "all" });',
+    'writePlatformBinding(binding);',
+    'upsertPlatformBinding(binding);',
+    'setPrimaryPlatformBinding("https://p.example.com");',
+    'setPlatformTeams([]);',
+    'bindingStore.upsertPlatformBinding(binding);',
+  ])('isolates the process-global platform binding mutation: %s', source => {
+    const result = classifyBunTestFile('test/binding-writer.test.ts', source);
+    expect(result.batchable).toBe(false);
+    expect(result.reasons).toEqual(expect.arrayContaining([
+      expect.stringMatching(/^stateful call .*(clearPlatformBinding|removePlatformBinding|unbindPlatformAtomic|writePlatformBinding|upsertPlatformBinding|setPrimaryPlatformBinding|setPlatformTeams)\(\)$/),
+    ]));
+  });
+
+  it('keeps platform binding READS batchable (positive control for the mutator rule)', () => {
+    const source = [
+      "import { readPlatformBinding, readPlatformBindingRevision } from '../src/platform/binding.js';",
+      "it('reads only', () => { readPlatformBinding(); expect(readPlatformBindingRevision()).toBe(0); });",
+    ].join('\n');
+    expect(classifyBunTestFile('test/binding-reader.test.ts', source)).toEqual(expect.objectContaining({ batchable: true, reasons: [] }));
+  });
+
   it('does not classify comments, strings, local functions, or reads as mutations', () => {
     const source = `
       // vi.mock("comment-only");
@@ -112,12 +137,28 @@ describe('conservative Bun batch classification', () => {
 });
 
 describe('Bun batch execution evidence and timings', () => {
-  it('validates batch sizes and creates deterministic bounded groups', () => {
+  it('validates batch sizes', () => {
     expect(resolveBunTestBatchSize(undefined)).toBe(50);
     expect(resolveBunTestBatchSize('1')).toBe(1);
     expect(resolveBunTestBatchSize('60')).toBe(60);
     for (const invalid of ['0', '-1', '1.5', 'abc', '201']) expect(() => resolveBunTestBatchSize(invalid)).toThrow();
-    expect(chunkBunTestFiles(['a', 'b', 'c', 'd', 'e'], 2)).toEqual([['a', 'b'], ['c', 'd'], ['e']]);
+  });
+
+  it('caps batches by recorded duration without dropping files or splitting a heavy file', () => {
+    const durations: Record<string, number> = { a: 6, b: 4, c: 8, d: 2, e: 1, heavy: 20 };
+    const input = ['a', 'b', 'c', 'd', 'e', 'heavy'];
+    const groups = chunkBunTestFilesByDuration(input, 50, file => durations[file]!, 10);
+    expect(groups).toEqual([['a', 'b'], ['c', 'd'], ['e'], ['heavy']]);
+    expect(groups.flat()).toEqual(input);
+    for (const group of groups) {
+      const seconds = group.reduce((sum, file) => sum + durations[file]!, 0);
+      expect(seconds <= 10 || group.length === 1).toBe(true);
+    }
+    // The count cap still applies even when every file is tiny.
+    expect(chunkBunTestFilesByDuration(input, 2, () => 0.1, 100)).toEqual([['a', 'b'], ['c', 'd'], ['e', 'heavy']]);
+    expect(chunkBunTestFilesByDuration([], 50, () => 1)).toEqual([]);
+    expect(() => chunkBunTestFilesByDuration(['a'], 50, () => 0)).toThrow(/invalid Bun batch duration/);
+    expect(() => chunkBunTestFilesByDuration(['a'], 50, () => 1, 0)).toThrow(/duration target/);
   });
 
   it('requires collected tests per file while accepting legitimate conditional skips', () => {

@@ -21,7 +21,7 @@ import { CONSTRAINED_CODEX_CONFIG } from '../constrained-invocation/codex-profil
 import { buildSeededQoderSettings, QODER_PAT_ENV_KEYS } from '../qoder-isolated-home.js';
 import { buildOneShotEnv, hostRequiresCredentialIsolation, oneShotProfileEnv } from '../session-group-title.js';
 import { isCurrentBotCliFailure, type CurrentBotCliFailure } from './cli-diagnostics.js';
-import { canonicalReviewPath, reviewSandboxArgs, withinReviewPath } from './review-sandbox.js';
+import { canonicalReviewPath, createReviewSandboxLauncher, withinReviewPath, type ReviewSandboxLaunch } from './review-sandbox.js';
 import { claudeKeychainLookup, inspectDarwinBinary, readDarwinProfile, runDarwinClaude, sandboxArgs } from './darwin-review.js';
 import { ANALYZER_TIMEOUT_MS, readRegular, runNative, withAnalyzerTimeout, type AnalyzerProvider } from './review-process.js';
 
@@ -310,8 +310,8 @@ async function macCodexReview(launch: ReviewLaunch, dataDir: string, checkCurren
       if (!isDeepStrictEqual(initial, inspectMacCodex(launch, dataDir))) throw new Error('authority_changed');
     };
     verify();
-    return await appServerReview({ launch: { ...launch, model }, source, bin: native.sandbox, work, cliWork: work, childEnv,
-      launchArgs: async () => [...sandboxArgs(native, scratch), ...codexReviewOverrides],
+    return await appServerReview({ launch: { ...launch, model }, source, work, cliWork: work, childEnv,
+      launchArgs: async () => ({ bin: native.sandbox, args: [...sandboxArgs(native, scratch), ...codexReviewOverrides] }),
       catalogHostPath: catalogPath, catalogPath, system, input, signal, checkCurrent: verify });
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
@@ -336,13 +336,13 @@ function currentCodexAnalyzer(launch: ReviewLaunch, dataDir: string,
         const profileCopy = join(scratch, 'profile');
         const childEnv = { ...launch.env, ...(sandbox ? { HOME: home, CODEX_HOME: source } : {}) };
         applySessionOwnerEnv(childEnv, undefined);
-        const bin = sandbox || executable;
-        const launchArgs = async (catalog?: string) => sandbox
-          ? [...await reviewSandboxArgs({
+        const reviewSandbox = sandbox ? createReviewSandboxLauncher(sandbox) : undefined;
+        const launchArgs = async (catalog?: string): Promise<ReviewSandboxLaunch> => reviewSandbox
+          ? reviewSandbox.launch({
             cliId: launch.cliId, executable: realpathSync(executable), home, botmuxRoot: canonicalReviewPath(dirname(dataDir)),
             profile: source, profileCopy, scratch, work, paths: launch.paths, catalog,
-          }), realpathSync(executable), ...codexReviewOverrides]
-          : codexReviewOverrides;
+          }, [realpathSync(executable), ...codexReviewOverrides])
+          : { bin: executable, args: codexReviewOverrides };
         if (sandbox) {
           await mkdir(profileCopy, { mode: 0o700 });
           if (profile?.config !== undefined) await writeFile(join(profileCopy, 'config.toml'), profile.config, { mode: 0o600 });
@@ -351,7 +351,7 @@ function currentCodexAnalyzer(launch: ReviewLaunch, dataDir: string,
         }
         const catalogPath = join(scratch, 'models.json');
         return await appServerReview({
-          launch, source, bin, work, cliWork: work, childEnv, launchArgs, catalogHostPath: catalogPath,
+          launch, source, work, cliWork: work, childEnv, launchArgs, catalogHostPath: catalogPath,
           catalogPath, system, input, signal, checkCurrent,
         });
       } finally {
@@ -365,11 +365,10 @@ function currentCodexAnalyzer(launch: ReviewLaunch, dataDir: string,
 interface AppServerReviewInput {
   launch: ReviewLaunch;
   source: string;
-  bin: string;
   work: string;
   cliWork: string;
   childEnv: NodeJS.ProcessEnv;
-  launchArgs: (catalog?: string) => Promise<string[]>;
+  launchArgs: (catalog?: string) => Promise<ReviewSandboxLaunch>;
   catalogHostPath: string;
   catalogPath: string;
   system: string;
@@ -379,10 +378,11 @@ interface AppServerReviewInput {
 }
 
 async function appServerReview(options: AppServerReviewInput): Promise<string> {
-  const { launch, source, bin, work, cliWork, childEnv, launchArgs, catalogHostPath, catalogPath,
+  const { launch, source, work, cliWork, childEnv, launchArgs, catalogHostPath, catalogPath,
     system, input, signal, checkCurrent } = options;
-  const catalog = JSON.parse(await runNative(bin, [...await launchArgs(), 'debug', 'models'], '', signal,
-    undefined, { cwd: work, env: childEnv }));
+  const catalogLaunch = await launchArgs();
+  const catalog = JSON.parse(await runNative(catalogLaunch.bin, [...catalogLaunch.args, 'debug', 'models'], '', signal,
+    undefined, { cwd: work, env: childEnv, seccompFilter: catalogLaunch.seccompFilter }));
   // Model metadata can advertise tools independently of the feature flags.
   // Keep the model IDs and transport metadata from this Bot's catalog.
   for (const model of catalog.models) {
@@ -393,7 +393,9 @@ async function appServerReview(options: AppServerReviewInput): Promise<string> {
   await writeFile(catalogHostPath, JSON.stringify(catalog), { mode: 0o600 });
   signal.throwIfAborted();
   checkCurrent();
-  const client = new CodexAppServerProbe(bin, work, childEnv, signal, true, undefined, await launchArgs(catalogHostPath));
+  const appServerLaunch = await launchArgs(catalogHostPath);
+  const client = new CodexAppServerProbe(appServerLaunch.bin, work, childEnv, signal, true, undefined,
+    appServerLaunch.args, appServerLaunch.seccompFilter);
   try {
     await client.initialize(ANALYZER_TIMEOUT_MS);
     const { requirements } = await client.request('configRequirements/read', {});
@@ -568,13 +570,14 @@ function inspectSandboxedLaunch(driver: SandboxedDriver, launch: ReviewLaunch, d
 }
 
 function prepareReviewSandbox(command: string, profileSpec: ReviewCliDriver['profile'], launch: ReviewLaunch,
-  dataDir: string, scratch: string, work: string, executable: string, source: string, profile: ReviewProfile) {
+  dataDir: string, scratch: string, work: string, executable: string, source: string, profile: ReviewProfile, sandbox: string) {
   const home = resolve(launch.home);
   const profilePath = source === canonicalReviewPath(home) ? join(home, profileSpec.dir) : resolve(launch.source);
+  const reviewSandbox = createReviewSandboxLauncher(sandbox);
   const extraExecutables = [...new Set([command, 'node', 'bun'])]
     .map(command => locateExecutable(command, { PATH: launch.searchPath }))
     .filter((path): path is string => !!path && isAbsolute(path));
-  const argsFor = async (name: string, files: ReviewProfile['files'], argv: string[], mountWork = work, stdinFile?: string) => {
+  const launchFor = async (name: string, files: ReviewProfile['files'], argv: string[], mountWork = work, stdinFile?: string) => {
     const profileCopy = join(scratch, name);
     await mkdir(profileCopy, { mode: 0o700 });
     for (const [file, contents] of files) {
@@ -582,19 +585,19 @@ function prepareReviewSandbox(command: string, profileSpec: ReviewCliDriver['pro
       if (dirname(dest) !== profileCopy) await mkdir(dirname(dest), { mode: 0o700, recursive: true });
       await writeFile(dest, contents, { mode: 0o600, flag: 'wx' });
     }
-    return [...await reviewSandboxArgs({
+    return reviewSandbox.launch({
       cliId: launch.cliId, executable, home, botmuxRoot: canonicalReviewPath(dirname(dataDir)), scratch,
       profile: profilePath, profileCopy, work: mountWork, paths: launch.paths,
       isolated: { profileSource: source, hostHome: canonicalReviewPath(homedir()), executables: extraExecutables,
         stdinFile },
-    }), executable, ...argv];
+    }, [executable, ...argv]);
   };
   const childEnv = { PATH: launch.searchPath || '/usr/bin:/bin', HOME: home, LANG: 'C.UTF-8',
     XDG_CONFIG_HOME: '/tmp/config', XDG_CACHE_HOME: '/tmp/cache', XDG_DATA_HOME: '/tmp/data',
     ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1', DISABLE_UPDATES: '1',
     ...launch.env, ...profile.env, [profileSpec.env]: profilePath };
   applySessionOwnerEnv(childEnv, undefined);
-  return { argsFor, childEnv };
+  return { launchFor, childEnv };
 }
 
 function inspectMacReview(driver: PrintDriver, launch: ReviewLaunch, dataDir: string, probe = false) {
@@ -652,11 +655,12 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
             const probeWork = join(scratch, 'probe-work');
             await mkdir(work, { mode: 0o700 });
             await mkdir(probeWork, { mode: 0o700 });
-            const { argsFor, childEnv } = prepareReviewSandbox(driver.command, driver.profile, launch, dataDir,
-              scratch, work, executable, source, profile);
+            const { launchFor, childEnv } = prepareReviewSandbox(driver.command, driver.profile, launch, dataDir,
+              scratch, work, executable, source, profile, sandbox);
             const argv = driver.args(system, launch.model);
-            const help = await runNative(sandbox, await argsFor('probe', profile.files, ['--help'], probeWork), '', signal,
-              undefined, { cwd: work, env: childEnv, maxOutputBytes: 300_000 });
+            const helpLaunch = await launchFor('probe', profile.files, ['--help'], probeWork);
+            const help = await runNative(helpLaunch.bin, helpLaunch.args, '', signal,
+              undefined, { cwd: work, env: childEnv, maxOutputBytes: 300_000, seccompFilter: helpLaunch.seccompFilter });
             const requiredFlags = launch.model ? [...driver.requiredFlags, '--model'] : driver.requiredFlags;
             if (requiredFlags.some(flag => !hasHelpFlag(help, flag))) {
               throw new Error('isolated_cli_no_tool_mode_unverified');
@@ -668,15 +672,17 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
               || !isDeepStrictEqual(executableIdentity, current.executableIdentity) || !isDeepStrictEqual(profile, current.profile)) {
               throw new Error('authority_changed');
             }
-            const runArgs = await argsFor('profile', profile.files, argv, work, driver.promptFile);
+            const runLaunch = await launchFor('profile', profile.files, argv, work, driver.promptFile);
             signal.throwIfAborted();
             checkCurrent();
             // AtomCode opens a file path, while Node's child stdio can be a
             // socket that cannot be reopened via /dev/stdin. Let bwrap copy
-            // fd 3 into its private tmpfs so evidence stays off host disk.
+            // fd 5 (fd 3 carries the inherited seccomp filter) into its private
+            // tmpfs so evidence stays off host disk.
             const file = driver.promptFile ? { inputFile: system + '\n\n' + input } : undefined;
-            return await runNative(sandbox, runArgs, file ? '' : input, signal, file, {
+            return await runNative(runLaunch.bin, runLaunch.args, file ? '' : input, signal, file, {
               cwd: work, env: childEnv, maxOutputBytes: 300_000, answer: driver.answer,
+              seccompFilter: runLaunch.seccompFilter,
             });
           } finally { await rm(scratch, { recursive: true, force: true }); }
         },
@@ -881,15 +887,16 @@ const traex: ReviewCliDriver = {
         try {
           const work = join(scratch, 'work');
           await mkdir(work, { mode: 0o700 });
-          const { argsFor, childEnv } = prepareReviewSandbox(traeProfile.command, traeProfile.profile, launch, dataDir,
-            scratch, work, executable, source, profile);
+          const { launchFor, childEnv } = prepareReviewSandbox(traeProfile.command, traeProfile.profile, launch, dataDir,
+            scratch, work, executable, source, profile, sandbox);
           // Codex-family forks can silently ignore unknown RPC fields. Require
           // the native protocol schema to advertise the no-environment and
           // no-capability-root controls before starting a thread.
           try {
-            await runNative(sandbox, await argsFor('protocol', new Map(),
-              ['app-server', 'generate-json-schema', '--out', '/work/protocol']), '', signal,
-            undefined, { cwd: work, env: childEnv });
+            const protocolLaunch = await launchFor('protocol', new Map(),
+              ['app-server', 'generate-json-schema', '--out', '/work/protocol']);
+            await runNative(protocolLaunch.bin, protocolLaunch.args, '', signal,
+            undefined, { cwd: work, env: childEnv, seccompFilter: protocolLaunch.seccompFilter });
             for (const [request, fields] of [
               ['ThreadStartParams', ['ephemeral', 'environments', 'runtimeWorkspaceRoots', 'selectedCapabilityRoots']],
               ['TurnStartParams', ['environments', 'runtimeWorkspaceRoots']],
@@ -905,8 +912,8 @@ const traex: ReviewCliDriver = {
           }
           checkCurrent();
           return await appServerReview({
-            launch, source, bin: sandbox, work, cliWork: '/work', childEnv,
-            launchArgs: catalog => argsFor(catalog ? 'app-server' : 'model-catalog', profile.files, codexReviewOverrides),
+            launch, source, work, cliWork: '/work', childEnv,
+            launchArgs: catalog => launchFor(catalog ? 'app-server' : 'model-catalog', profile.files, codexReviewOverrides),
             catalogHostPath: join(work, 'models.json'), catalogPath: '/work/models.json', system, input, signal, checkCurrent,
           });
         } finally { await rm(scratch, { recursive: true, force: true }); }

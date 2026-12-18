@@ -1,14 +1,14 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { parseBytedcliCommandPath } from '../../core/bytedcli-command-path.js';
-import { parseBytedcliCustomCommandPath } from '../../core/bytedcli-custom-commands.js';
-import { resolveBytedcliCustomCommandRule, type BytedcliCustomCommandRule, type BytedcliOperationPolicy,
+import { parseBytedcliCustomCommandPath, isBytedcliConfigurableCommandPath } from '../../core/bytedcli-custom-commands.js';
+import { resolveBytedcliCustomCommandRule, projectBytedcliCustomCommandEffect, type BytedcliCustomCommandRule, type BytedcliOperationPolicy,
   type BytedcliOperationRule } from '../../core/bytedcli-operation-policy-config.js';
 import { BotFieldTitle } from './bot-profile-ui.js';
 import { useT } from './react-hooks.js';
 import { afterNextPaint } from './deferred-task.js';
 import {BytedcliCommandDeclarationEditor,type BytedcliDeclarationFields} from './bytedcli-command-declaration-editor.js';
-import {bytedcliDeclaredEffectSummary} from '../../core/bytedcli-command-declaration.js';
 import {BYTEDCLI_COMMAND_DISCOVERY_SCHEMA, type BytedcliCommandDiscovery} from '../../core/bytedcli-command-discovery-protocol.js';
+import {BYTEDCLI_OPERATION_CATALOG} from '../../core/bytedcli-operation-catalog.js';
 
 /** Custom paths are persisted through the same validated policy save path. */
 export function BytedcliCommandRuleEditor(props: {
@@ -58,6 +58,10 @@ export function BytedcliCommandRuleEditor(props: {
   ]} : undefined;
   const effective = path && !validation && previewPolicy && props.globalPolicy
     ? resolveBytedcliCustomCommandRule(['--site', 'cn', ...path], props.globalPolicy, previewPolicy) : undefined;
+  const previewEffect = path ? projectBytedcliCustomCommandEffect(path, [
+    ...props.globalPolicy?.customCommands?.filter(row => row.path.every((word, index) => path![index] === word)) ?? [],
+    ...(nextCommand ? [nextCommand] : []),
+  ]) : 'unknown';
   useEffect(() => {
     if (!open && !locked && restoreFocus.current) return afterNextPaint(() => {
       if (!addButton.current || addButton.current.disabled) return;
@@ -103,7 +107,11 @@ export function BytedcliCommandRuleEditor(props: {
     if (locked || open) return;
     setDraft(path?.join(' ') ?? ''); setPreviousPath(path);
     const command=commands.find(row => row.path.join(' ') === path?.join(' '))
-      ??props.globalPolicy?.customCommands?.find(row=>row.path.join(' ')===path?.join(' '));
+      ??props.globalPolicy?.customCommands?.find(row=>row.path.join(' ')===path?.join(' '))
+      ??(path && isBytedcliConfigurableCommandPath(path) ? {path,rule:'actor' as const,
+        parameters:{flags:BYTEDCLI_OPERATION_CATALOG.find(entry => entry.execution === 'host-api' && entry.path.join(' ') === path.join(' '))
+          ?.allowedFlags.filter(name => !['--json','--site','--no-auto-upgrade'].includes(name)).map(name => ({name,type:'string' as const})) ?? [],
+          positionals:[]},effect:'unknown' as const}:undefined);
     setRule(command?.rule ?? 'actor');setInitialCommand(command);
     setDeclaration({...(command?.parameters?{parameters:command.parameters}:{}),...(command?.effect!==undefined?{effect:command.effect}:{})});
     lastValidPathKey.current = path?.join(' ');
@@ -187,11 +195,11 @@ export function BytedcliCommandRuleEditor(props: {
       <BytedcliCommandDeclarationEditor key={declarationRevision} path={path} initial={initialCommand} disabled={locked || discovering} supported={props.declarationsSupported===true} onChange={setDeclaration}/>
       </> : null}
       {effective ? <div className="bd-command-rule-preview" data-action="bytedcli-rule-preview" aria-live="polite"
-        data-effect={bytedcliDeclaredEffectSummary([...props.globalPolicy?.customCommands?.filter(row=>path&&row.path.every((word,i)=>path[i]===word))??[],...(nextCommand?[nextCommand]:[])])}
+        data-effect={previewEffect}
         data-identity={effective.identity} data-enabled={effective.enabled}>
         <code>bytedcli {path!.join(' ')} …</code>
         <p>{tr('botDefaults.bytedcliPolicyEffective')}: {tr(`botDefaults.bytedcliPolicyRule.${effective.enabled ? effective.identity : 'deny'}`)}</p>
-        <p>{tr(nextCommand?.effect&&nextCommand.effect!=='unknown'?'botDefaults.bytedcliParameters.classifiedHelp':'botDefaults.bytedcliRuleUnknownHelp')}</p>
+        <p>{tr(['read','write','conditional'].includes(previewEffect)?'botDefaults.bytedcliParameters.classifiedHelp':'botDefaults.bytedcliRuleUnknownHelp')}</p>
       </div> : null}
       {failed ? <p role="alert" data-action="bytedcli-rule-error">{props.errorText ?? tr('botDefaults.bytedcliRuleFailed')}</p> : null}
       <div className="actions">

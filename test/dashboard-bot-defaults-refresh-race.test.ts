@@ -603,6 +603,23 @@ describe('SessionGroupTagRow (标签名输入框)', () => {
     act(() => renderer.unmount());
   });
 
+  it('标签名按 60 Unicode 码点截断，60 个 emoji 不会被 UTF-16 提前限制', async () => {
+    const { puts } = stubServer();
+    const renderer = renderRow('app_unicode_tag');
+    await flush();
+    const input = () => renderer.root.findByProps({ 'data-input': 'sessionGroupTagName' });
+    const expected = '🤖'.repeat(60);
+
+    await flush(() => { input().props.onChange({ currentTarget: { value: `${expected}🤖` } }); });
+
+    expect(input().props.value).toBe(expected);
+    expect(input().props.maxLength).toBeGreaterThanOrEqual(expected.length);
+    expect(Array.from(input().props.value)).toHaveLength(60);
+    await flush(() => { input().props.onBlur(); });
+    expect(puts).toEqual([{ name: expected }]);
+    act(() => renderer.unmount());
+  });
+
   it('off 模式不渲染输入框（不打标签，名字没有意义）', async () => {
     stubServer({ tagMode: 'off' });
     const renderer = renderRow('app_name');

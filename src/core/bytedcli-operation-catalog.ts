@@ -61,6 +61,7 @@ export interface BytedcliOperationCatalogEntry {
   readonly execution: BytedcliOperationExecution;
   readonly condition?: string;
   readonly inputFlags?: readonly string[];
+  readonly readRequiresCatalogProof?: true;
   readonly requiredRuntime?: 'db-cli';
 }
 
@@ -198,6 +199,7 @@ export const BYTEDCLI_OPERATION_CATALOG: readonly BytedcliOperationCatalogEntry[
   ...BYTEDCLI_BUSINESS_COMMAND_CATALOG.map(entry => ({ id: entry.id, path: entry.path, aliases: entry.aliases,
     effect: entry.effect, allowedFlags: [...Object.keys(entry.flags), '--json', '--site', '--no-auto-upgrade'],
     cliVersion: BYTEDCLI_AUDITED_RELEASE, execution: entry.execution, condition: entry.condition, inputFlags: entry.inputFlags,
+    ...(entry.readRequiresCatalogProof ? { readRequiresCatalogProof: true as const } : {}),
     ...(entry.requiredRuntime ? { requiredRuntime: entry.requiredRuntime } : {}) }))],
 );
 
@@ -213,7 +215,8 @@ export function getBytedcliOperationCatalog(): readonly BytedcliOperationCatalog
     ...grammar.entries.map(e=>({id:e.id,path:e.path,aliases:e.aliases,effect:e.effect,allowedFlags:e.flags.map(f=>f.name),
       cliVersion:registry.cliVersion,execution:e.effect==='auth'||e.effect==='help'?'host-api':'audited-native'})),
     ...registry.business.map(e=>({id:e.id,path:e.path,aliases:e.aliases,effect:e.effect,allowedFlags:Object.keys(e.flags),
-      cliVersion:registry.cliVersion,execution:e.execution,condition:e.condition,inputFlags:e.inputFlags,requiredRuntime:e.requiredRuntime})),
+      cliVersion:registry.cliVersion,execution:e.execution,condition:e.condition,inputFlags:e.inputFlags,requiredRuntime:e.requiredRuntime,
+      ...(e.effect === 'read' && (e.readRequiresCatalogProof ?? (e.match !== undefined || e.validate !== undefined)) ? {readRequiresCatalogProof:true as const}: {})})),
     ...registry.apis.filter(e=>!registry.business.some(b=>b.id===e.id)).map(e=>({id:e.id,path:e.invocations[0]?.path??['skill-api',e.id.replace(/^skill-api\./,'')],
       aliases:e.invocations.flatMap(i=>[i.path,...i.aliases??[]]).slice(1),effect:e.effect,
       allowedFlags:[...new Set(e.invocations.flatMap(i=>Object.keys(i.flags)))],cliVersion:registry.cliVersion,execution:'host-api'})),

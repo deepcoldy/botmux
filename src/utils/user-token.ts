@@ -20,7 +20,7 @@
  * OAuth login via /login command writes to botmux's own token file.
  * Auto-refreshes expired access_token using refresh_token.
  */
-import { readFileSync, mkdirSync, existsSync, unlinkSync, readdirSync } from 'node:fs';
+import { readFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, renameSync } from 'node:fs';
 import { atomicWriteFileSync } from './atomic-write.js';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
@@ -59,11 +59,24 @@ export class HostedDeviceFlowUnsupportedError extends Error {
 
 // ─── Token paths ──────────────────────────────────────────────────────────────
 
-const TOKEN_DIR = join(homedir(), '.botmux', 'data');
-const PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
-const CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
+const DEFAULT_TOKEN_HOME = homedir();
+let TOKEN_DIR = join(DEFAULT_TOKEN_HOME, '.botmux', 'data');
+let PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
+let CLAIM_DIR = join(TOKEN_DIR, 'oauth-claims');
+let CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
+let FAILURE_DIR = join(TOKEN_DIR, 'oauth-failed');
 /** 旧版单文件（升级前都是单 feishu bot）。仅作向后兼容读取，不再写入。 */
-const LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
+let LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
+
+/** Bind every token/pending/claim/cancel/failure path to one test HOME; null restores import-time defaults. */
+export function __testOnly_setUserTokenHome(home: string | null): void {
+  TOKEN_DIR = join(home ?? DEFAULT_TOKEN_HOME, '.botmux', 'data');
+  PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
+  CLAIM_DIR = join(TOKEN_DIR, 'oauth-claims');
+  CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
+  FAILURE_DIR = join(TOKEN_DIR, 'oauth-failed');
+  LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
+}
 const BUFFER_MS = 60_000; // 60s safety margin before expiry
 
 // open_id 形状校验的实现移至零依赖叶子 ./open-id.js，以切断
@@ -219,6 +232,11 @@ interface PendingLogin {
 
 const pendingLogins = new Map<string, PendingLogin>(); // keyed by state
 
+/** Emulate a daemon with no in-memory pending state; disk state is untouched. */
+export function __testOnly_forgetPendingUserTokenLogins(): void {
+  pendingLogins.clear();
+}
+
 function pendingPath(state: string): string | null {
   return /^[a-f0-9]{64}$/.test(state) ? join(PENDING_DIR, `${state}.json`) : null;
 }
@@ -233,9 +251,7 @@ function savePendingLogin(pending: PendingLogin): void {
   atomicWriteFileSync(path, JSON.stringify(pending), { mode: 0o600 });
 }
 
-function loadPendingLogin(state: string): PendingLogin | null {
-  const path = pendingPath(state);
-  if (!path) return null;
+function loadPendingLoginAtPath(path: string, state: string): PendingLogin | null {
   try {
     const pending = JSON.parse(readFileSync(path, 'utf8')) as PendingLogin;
     if (pending.state !== state || Date.now() - pending.createdAt > 5 * 60_000) return null;
@@ -245,22 +261,67 @@ function loadPendingLogin(state: string): PendingLogin | null {
   }
 }
 
+function loadPendingLogin(state: string): PendingLogin | null {
+  const path = pendingPath(state);
+  return path ? loadPendingLoginAtPath(path, state) : null;
+}
+
 function removePendingLogin(state: string): void {
   const path = pendingPath(state);
   if (!path) return;
   try { unlinkSync(path); } catch { /* already absent */ }
 }
 
-/** Memory and disk pending entries share the same five-minute validity rule. */
+/** The persisted file is authoritative across processes. A memory entry must
+ * not resurrect a state another process already consumed or cancelled. */
 function readValidPendingLogin(state: string): PendingLogin | null {
-  const memory = pendingLogins.get(state);
-  const pending = memory ?? loadPendingLogin(state);
-  if (!pending || Date.now() - pending.createdAt > 5 * 60_000) {
+  const pending = loadPendingLogin(state);
+  if (!pending) {
     pendingLogins.delete(state);
     removePendingLogin(state);
     return null;
   }
   return pending;
+}
+
+type PendingLoginClaim =
+  | { status: 'claimed'; pending: PendingLogin }
+  | { status: 'missing' }
+  | { status: 'mismatch' };
+
+/** Atomically move the authoritative file out of the shared pending namespace.
+ * Exactly one process can win this rename, including when an issuer still has
+ * a stale in-memory copy. A mismatched claimant restores the file untouched. */
+function claimPendingLogin(state: string, expectedAppId?: string): PendingLoginClaim {
+  const path = pendingPath(state);
+  if (!path) return { status: 'missing' };
+  const claimPath = join(CLAIM_DIR, `${state}-${process.pid}-${randomBytes(6).toString('hex')}`);
+  try {
+    mkdirSync(CLAIM_DIR, { recursive: true, mode: 0o700 });
+    renameSync(path, claimPath);
+  } catch {
+    return { status: 'missing' };
+  }
+  const pending = loadPendingLoginAtPath(claimPath, state);
+  if (!pending) {
+    pendingLogins.delete(state);
+    try { unlinkSync(claimPath); } catch { /* already absent */ }
+    return { status: 'missing' };
+  }
+  if (expectedAppId && pending.appId !== expectedAppId) {
+    try { renameSync(claimPath, path); }
+    catch (error) {
+      // Keep the claimed file for recovery rather than destroying another app's state.
+      logger.warn(`[user-token] failed to restore OAuth pending for ${state.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return { status: 'mismatch' };
+  }
+  pendingLogins.delete(state);
+  try { unlinkSync(claimPath); }
+  catch (error) {
+    logger.warn(`[user-token] failed to remove OAuth claim for ${state.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return { status: 'claimed', pending };
 }
 
 function cancellationPath(state: string): string | null {
@@ -316,6 +377,73 @@ function cleanupAuthorizationCancellations(): void {
         const record = JSON.parse(readFileSync(path, 'utf8')) as { cancelledAt?: number };
         if (!Number.isFinite(record.cancelledAt) || Date.now() - record.cancelledAt! > 24 * 60 * 60_000) unlinkSync(path);
       } catch { /* retain malformed entries: fail closed for their exact state */ }
+    }
+  } catch { /* directory absent */ }
+}
+
+/**
+ * Terminal callback failures are state-keyed, secret-free completion signals.
+ * The token file remains the success signal; this parallel file lets a waiter
+ * in the issuing process settle after code exchange or identity verification
+ * fails in another process. Pre-exchange local preflight failures never write it.
+ */
+function authorizationFailurePath(state: string): string | null {
+  return /^[a-f0-9]{64}$/.test(state) ? join(FAILURE_DIR, `${state}.json`) : null;
+}
+
+function recordAuthorizationCodeFailure(state: string, error: string): void {
+  const path = authorizationFailurePath(state);
+  if (!path) return;
+  try {
+    mkdirSync(FAILURE_DIR, { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(path, JSON.stringify({ state, error, failedAt: Date.now() }), { mode: 0o600 });
+  } catch (writeError) {
+    logger.warn(`[user-token] failed to persist OAuth failure for ${state.slice(0, 8)}: ${writeError instanceof Error ? writeError.message : String(writeError)}`);
+  }
+}
+
+function readAuthorizationCodeFailure(state: string): string | null {
+  const path = authorizationFailurePath(state);
+  if (!path) return null;
+  try {
+    const record = JSON.parse(readFileSync(path, 'utf8')) as { state?: string; error?: string; failedAt?: number };
+    if (record.state !== state || typeof record.error !== 'string' || !record.error) return null;
+    if (!Number.isFinite(record.failedAt) || Date.now() - record.failedAt! > 24 * 60 * 60_000) return null;
+    return record.error;
+  } catch {
+    return null;
+  }
+}
+
+function removeAuthorizationCodeFailure(state: string): void {
+  const path = authorizationFailurePath(state);
+  if (!path) return;
+  try { unlinkSync(path); } catch { /* already absent */ }
+}
+
+function cleanupAuthorizationFailures(): void {
+  try {
+    for (const name of readdirSync(FAILURE_DIR)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const path = join(FAILURE_DIR, name);
+      try {
+        const record = JSON.parse(readFileSync(path, 'utf8')) as { failedAt?: number };
+        if (!Number.isFinite(record.failedAt) || Date.now() - record.failedAt! > 24 * 60 * 60_000) unlinkSync(path);
+      } catch { /* malformed terminal markers are not trusted */ }
+    }
+  } catch { /* directory absent */ }
+}
+
+function cleanupAuthorizationClaims(): void {
+  try {
+    for (const name of readdirSync(CLAIM_DIR)) {
+      if (!/^[a-f0-9]{64}-\d+-[a-f0-9]{12}$/.test(name)) continue;
+      const path = join(CLAIM_DIR, name);
+      // Claimed files keep the original five-minute authorization lifetime.
+      // A process crash cannot make them a fresh retry or a permanent secret residue.
+      if (!loadPendingLoginAtPath(path, name.slice(0, 64))) {
+        try { unlinkSync(path); } catch { /* already absent */ }
+      }
     }
   } catch { /* directory absent */ }
 }
@@ -1369,20 +1497,24 @@ export function generateAuthUrl(
     createdAt: Date.now(),
   });
   savePendingLogin(pendingLogins.get(state)!);
+  removeAuthorizationCodeFailure(state);
 
   // Clean up stale pending logins
   for (const [s, p] of pendingLogins) {
     if (Date.now() - p.createdAt > 5 * 60_000) pendingLogins.delete(s);
   }
   cleanupPendingLogins();
+  cleanupAuthorizationClaims();
   cleanupAuthorizationCancellations();
+  cleanupAuthorizationFailures();
 
   return { authUrl, state, expiresAt: pendingLogins.get(state)!.createdAt + 5 * 60_000 };
 }
 
 /** Watch the per-user token produced by one exact authorization_code state.
- * The token file is the cross-process completion signal: Dashboard, loopback
- * and chat paste-back all converge here without importing daemon memory. */
+ * The token file is the cross-process success signal and oauth-failed/<state>.json
+ * the terminal failure signal: Dashboard, loopback and chat paste-back converge
+ * here without importing daemon memory. */
 export function trackAuthorizationCodeRequest(input: {
   appId: string;
   appSecret: string;
@@ -1390,13 +1522,18 @@ export function trackAuthorizationCodeRequest(input: {
   openId: string;
   state: string;
   authUrl: string;
+  /** Durable card recovery can outlive the five-minute pending file. */
+  scopes?: string[];
+  expiresAt?: number;
   isCurrent?: () => boolean;
   openApiBaseUrl?: string;
   clientAssertion?: LarkClientAssertionConfig;
 }): UserAuthorizationRequest {
   const pending = readValidPendingLogin(input.state);
-  const scopes = pending?.scopes ?? [];
-  const expiresAt = (pending?.createdAt ?? Date.now()) + 300_000;
+  const scopes = pending?.scopes ?? input.scopes ?? [];
+  const expiresAt = pending
+    ? pending.createdAt + 300_000
+    : input.expiresAt ?? Date.now() + 300_000;
   const expiresIn = Math.max(1, Math.ceil((expiresAt - Date.now()) / 1_000));
   const isCurrent = input.isCurrent ?? (() => true);
   authorizationOriginChecks.set(input.state, isCurrent);
@@ -1411,12 +1548,20 @@ export function trackAuthorizationCodeRequest(input: {
     }
     if (terminal) return Promise.resolve(terminal);
     if (inFlight) return inFlight;
-    if (Date.now() >= expiresAt) {
-      authorizationOriginChecks.delete(input.state);
-      return Promise.resolve({ status: 'failed', error: 'expired_token' });
-    }
     const loaded = loadTokenForApp(input.appId, input.brand, input.openId);
-    if (!loaded || loaded.token.authorizationState !== input.state) return Promise.resolve({ status: 'pending' });
+    if (!loaded || loaded.token.authorizationState !== input.state) {
+      const failure = readAuthorizationCodeFailure(input.state);
+      if (failure) {
+        authorizationOriginChecks.delete(input.state);
+        terminal = { status: 'failed', error: failure };
+        return Promise.resolve(terminal);
+      }
+      if (Date.now() >= expiresAt) {
+        authorizationOriginChecks.delete(input.state);
+        return Promise.resolve({ status: 'failed', error: 'expired_token' });
+      }
+      return Promise.resolve({ status: 'pending' });
+    }
     if (loaded.token.openId !== input.openId || !loaded.token.access_token) {
       return Promise.resolve({ status: 'failed', error: 'authorization_user_mismatch' });
     }
@@ -1425,7 +1570,9 @@ export function trackAuthorizationCodeRequest(input: {
         cancelAuthorizationCodeState(input.state);
         return { status: 'failed', error: 'authorization_origin_changed' };
       }
-      if (Date.now() >= expiresAt) return { status: 'failed', error: 'expired_token' };
+      // A matching token proves this exact state completed through the original
+      // pending request. Recognize it even when a daemon restart delayed this
+      // poll past the deadline; callback exchange itself still enforces that deadline.
       const granted = new Set(splitScopes(loaded.token.scope));
       const missingScopes = scopes.filter(scope => !granted.has(scope));
       if (missingScopes.length > 0) {
@@ -1532,23 +1679,31 @@ export interface CallbackHandleResult {
 
 /**
  * Structured variant of handleCallbackUrl. Returns null when the URL is not a
- * callback at all; `{matched:false}` when the state is not pending in THIS
- * process (another daemon may own it).
+ * callback at all; `{matched:false}` when the state is not pending or belongs
+ * to another app, so the caller can try the next daemon.
  */
-export async function tryHandleCallbackUrl(url: string): Promise<CallbackHandleResult | null> {
+export async function tryHandleCallbackUrl(
+  url: string,
+  options?: { expectedAppId?: string },
+): Promise<CallbackHandleResult | null> {
   const hasCode = /[?&]code=([^&]+)/.test(url);
   const hasState = /[?&]state=([^&]+)/.test(url);
   if (!hasCode || !hasState) return null;
   const state = decodeURIComponent(/[?&]state=([^&]+)/.exec(url)![1]);
-  // Match-check from the SAME sources handleCallbackUrl consumes: in-memory
-  // pending map OR the persisted pending-login file. The auth link may have
-  // been generated by another process / module instance (dashboard broadcast
-  // fans the callback out to every daemon), so a memory-only precheck would
-  // reject perfectly valid disk-backed states (PR review).
-  if (!readValidPendingLogin(state)) {
+  // The persisted pending file is authoritative across processes. The auth
+  // link may have been generated by another process / module instance, while a
+  // local memory entry alone can be stale after a cross-process consumption.
+  const pending = readValidPendingLogin(state);
+  if (!pending) {
     return { matched: false, ok: false, message: 'state not pending for this app' };
   }
-  const detailed = await handleCallbackUrlDetailed(url);
+  // A same-host daemon can read every Bot's pending file. Reading is not
+  // ownership: leave both memory and disk untouched so Dashboard can ask the
+  // daemon whose bound app actually issued this state.
+  if (options?.expectedAppId && pending.appId !== options.expectedAppId) {
+    return { matched: false, ok: false, message: 'state belongs to another app' };
+  }
+  const detailed = await handleCallbackUrlDetailed(url, options);
   if (detailed === null) return null;
   return {
     matched: true,
@@ -1707,7 +1862,7 @@ export async function handleCallbackUrlDetailed(
   const code = decodeURIComponent(match[1]);
   const state = decodeURIComponent(stateMatch[1]);
 
-  const pending = readValidPendingLogin(state);
+  let pending = readValidPendingLogin(state);
   if (!pending) {
     return { message: '❌ 授权失败：state 不匹配或已过期，请重新发起授权' };
   }
@@ -1718,14 +1873,29 @@ export async function handleCallbackUrlDetailed(
     return { message: '❌ 授权失败：该回调链接不属于当前机器人，请核对后重试' };
   }
 
-  pendingLogins.delete(state);
-  removePendingLogin(state);
+  let consumed = false;
+  const failed = (message: string, error: string) => {
+    // A missing local transport is a retryable preflight failure: the code has
+    // not been offered to any token endpoint, so both pending and waiter stay
+    // alive. Once consumption starts, terminal outcomes must wake the issuer.
+    if (consumed) recordAuthorizationCodeFailure(state, error);
+    return { message };
+  };
 
   // Exchange code for token
   try {
     const assertionConfig = effectiveClientAssertion(pending.appId, pending.clientAssertion);
     const hostedTransport = hostedOAuthRequired(pending.appId, pending.appSecret, assertionConfig)
       ? requireHostedOAuthTransport(pending.appId) : undefined;
+    const claim = claimPendingLogin(state, options?.expectedAppId);
+    if (claim.status === 'missing') {
+      return { message: '❌ 授权失败：state 不匹配或已过期，请重新发起授权' };
+    }
+    if (claim.status === 'mismatch') {
+      return { message: '❌ 授权失败：该回调链接不属于当前机器人，请核对后重试' };
+    }
+    pending = claim.pending;
+    consumed = true;
     let responseOK: boolean;
     let responseStatus: number;
     let data: TokenResponse;
@@ -1774,10 +1944,10 @@ export async function handleCallbackUrlDetailed(
     }
 
     if (!responseOK) {
-      return { message: `❌ 授权失败：Token 端点返回 HTTP ${responseStatus}` };
+      return failed(`❌ 授权失败：Token 端点返回 HTTP ${responseStatus}`, 'authorization_token_failed');
     }
     if (data.error || !data.access_token) {
-      return { message: `❌ 授权失败：${data.error_description || data.error || 'unknown error'}` };
+      return failed(`❌ 授权失败：${data.error_description || data.error || 'unknown error'}`, 'authorization_token_failed');
     }
 
     const now = new Date();
@@ -1792,10 +1962,11 @@ export async function handleCallbackUrlDetailed(
     // 存错了没有任何报错，只是之后 A 的每次操作都在用 B 的权限。
     if (!authorized.ok) {
       logger.warn(`[user-token] 放弃保存：无法确认授权人（${authorized.reason}）`);
-      return {
-        message: `❌ 授权未完成：拿到了 token，但无法确认是谁完成的授权（${authorized.reason}），`
+      return failed(
+        `❌ 授权未完成：拿到了 token，但无法确认是谁完成的授权（${authorized.reason}），`
           + `为避免记到错误的人名下，本次没有保存。请重新 /login。`,
-      };
+        'authorization_identity_unverified',
+      );
     }
 
     const ownerOpenId = authorized.openId;
@@ -1845,20 +2016,21 @@ export async function handleCallbackUrlDetailed(
     afterCallbackOwnerEpochReadForTest?.(ownerOpenId, authEpoch ?? 0);
     const replacement = replaceTokenForApp(
       token, pending.appId, pending.brand, ownerOpenId, undefined, 'authorization', authEpoch,
-      () => Date.now() - pending.createdAt <= 5 * 60_000 && !authorizationCodeStateBlocked(state),
+      () => Date.now() - claim.pending.createdAt <= 5 * 60_000 && !authorizationCodeStateBlocked(state),
     );
     if (replacement.guardRefused) {
-      return { message: '❌ 授权已取消或已过期，本次没有保存。请由本人重新发起授权。' };
+      return failed('❌ 授权已取消或已过期，本次没有保存。请由本人重新发起授权。', 'authorization_origin_changed');
     }
     if (!replacement.saved && replacement.absent) {
-      return { message: '❌ 授权已撤销，本次没有保存。请重新 /login。' };
+      return failed('❌ 授权已撤销，本次没有保存。请重新 /login。', 'authorization_revoked');
     }
     if (!replacement.saved) {
       logger.warn(`[user-token] 放弃保存：新 token 缺少旧 scope（${replacement.droppedScopes.join(', ')}）`);
-      return {
-        message: `❌ 授权未完成：新 token 缺少已有权限 ${replacement.droppedScopes.join(' ')}，`
+      return failed(
+        `❌ 授权未完成：新 token 缺少已有权限 ${replacement.droppedScopes.join(' ')}，`
           + '为避免覆盖后降权，本次没有保存。请由本人重新发起授权。',
-      };
+        'authorization_scope_stale',
+      );
     }
     logger.info(`[user-token] OAuth login successful, token saved for ${pending.appId} (per-user)`);
 
@@ -1872,7 +2044,7 @@ export async function handleCallbackUrlDetailed(
     const warning = await describeCallbackMissingScopes(pending, data.scope);
     return { message: saved, ...(warning ? { warning } : {}) };
   } catch (err: any) {
-    return { message: `❌ 授权失败：${err.message}` };
+    return failed(`❌ 授权失败：${err.message}`, 'authorization_failed');
   }
 }
 
@@ -1880,8 +2052,11 @@ export async function handleCallbackUrlDetailed(
  * 把回调结果拼成一段文字（粘贴回调网址回话题、Dashboard 粘贴兜底等只显示一段文字的入口）。
  * 缺权限的补充说明接在成功说明后面，不能丢。
  */
-export async function handleCallbackUrl(url: string): Promise<string | null> {
-  const detailed = await handleCallbackUrlDetailed(url);
+export async function handleCallbackUrl(
+  url: string,
+  options?: { expectedAppId?: string },
+): Promise<string | null> {
+  const detailed = await handleCallbackUrlDetailed(url, options);
   if (detailed === null) return null;
   return detailed.warning ? `${detailed.message}\n${detailed.warning}` : detailed.message;
 }

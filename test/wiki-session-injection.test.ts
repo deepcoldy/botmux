@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,7 +12,13 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { CliAdapter } from '../src/adapters/cli/types.js';
-import { accessForPath, buildFsPolicy, type FsPolicyContext } from '../src/adapters/cli/fs-policy.js';
+import {
+  accessForPath,
+  buildFsPolicy,
+  compileToSeatbelt,
+  resolveLarkCliLinuxStoreDir,
+  type FsPolicyContext,
+} from '../src/adapters/cli/fs-policy.js';
 import { isolationPanePolicyDigest } from '../src/adapters/cli/read-isolation.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
 import { loadBotConfigs } from '../src/bot-registry.js';
@@ -37,6 +45,10 @@ import { withCodexAppContext } from '../src/utils/codex-app-context.js';
 import { resolveInitEffectivePrompt } from '../src/utils/pending-input-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { protectedMcpHomePaths } from '../src/core/protected-mcp-capabilities.js';
+import {
+  collectCompiledWikiCliCredentialRoots,
+  COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+} from '../src/core/wiki/cli-credential-roots.js';
 
 describe('Compiled Wiki SessionStart injection and runtime integration', () => {
   let home: string;
@@ -279,15 +291,23 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     expect(denied.diagnostics).toContain('wiki_pointer:wiki_root_denied');
 
     // Host extraDenyRoots (botmux home + loaded bots.json dir) reject botmux-internal paths.
-    const resolveExtraDenyRoots = loadWorkerFunction<
-      (d: string | undefined, botsPath?: string, h?: string) => string[]
-    >('resolveWorkerWikiExtraDenyRoots', {
+    const extraDenyScope: Record<string, any> = {
       homedir: () => home,
       realpathSync,
       resolve,
       dirname,
       join,
-    });
+      resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
+    };
+    extraDenyScope.resolveWorkerEffectiveWikiDenySnapshot = loadWorkerFunction(
+      'resolveWorkerEffectiveWikiDenySnapshot',
+      extraDenyScope,
+    );
+    const resolveExtraDenyRoots = loadWorkerFunction<
+      (d: string | undefined, botsPath?: string, h?: string) => string[]
+    >('resolveWorkerWikiExtraDenyRoots', extraDenyScope);
     const customConfigDir = join(home, 'srv-botmux-cfg');
     const siblingBotDir = join(home, '.botmux', 'bots', 'cli_sibling');
     mkdirSync(customConfigDir, { recursive: true });
@@ -529,16 +549,24 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     const secretSubdir = join(wikiDir, 'bytedcli-creds');
     mkdirSync(secretSubdir, { recursive: true });
 
-    const resolveDenyRoots = loadWorkerFunction<
-      (dataDir: string | undefined, botsConfig: string | undefined, home: string, cfg: unknown) => string[]
-    >('resolveWorkerWikiExtraDenyRoots', {
+    const denyScope: Record<string, any> = {
       homedir: () => home,
       resolve,
       dirname,
       realpathSync,
       join,
       protectedMcpHomePaths,
-    });
+      resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
+    };
+    denyScope.resolveWorkerEffectiveWikiDenySnapshot = loadWorkerFunction(
+      'resolveWorkerEffectiveWikiDenySnapshot',
+      denyScope,
+    );
+    const resolveDenyRoots = loadWorkerFunction<
+      (dataDir: string | undefined, botsConfig: string | undefined, home: string, cfg: unknown) => string[]
+    >('resolveWorkerWikiExtraDenyRoots', denyScope);
 
     const cfg = {
       sandboxPaths: { deny: [secretSubdir] },
@@ -809,14 +837,25 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       resolve,
       dirname,
       join,
+      resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
     };
+    digestScope.resolveWorkerEffectiveWikiDenySnapshot = loadWorkerFunction(
+      'resolveWorkerEffectiveWikiDenySnapshot',
+      digestScope,
+    );
     digestScope.resolveWorkerWikiExtraDenyRoots = loadWorkerFunction('resolveWorkerWikiExtraDenyRoots', digestScope);
     digestScope.resolvePluginGenerationBot = (cfg: any) => ({
       larkAppId: cfg.larkAppId,
       compiledWiki: cfg.compiledWiki,
     });
     digestScope.resolveWorkerDarwinWikiReadonlyRoots = loadWorkerFunction('resolveWorkerDarwinWikiReadonlyRoots', digestScope);
-    const buildDigest = loadWorkerFunction<(opts: any) => string>('buildWorkerDarwinIsolationPolicyDigest', digestScope);
+    // #5419 makes the worker digest builder return { current, additional } so
+    // the one released #5410 scratch generation can be accepted as an alias.
+    // This case asserts the current digest string's invalidation semantics.
+    const buildDigestSet = loadWorkerFunction<(opts: any) => { current: string; additional: readonly string[] }>('buildWorkerDarwinIsolationPolicyDigest', digestScope);
+    const buildDigest = (opts: any) => buildDigestSet(opts).current;
 
     const canonicalPolicyPath = (p: string | undefined): string => {
       if (!p) return '';
@@ -927,6 +966,10 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       resolve,
       dirname,
       join,
+      protectedMcpHomePaths,
+      resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
       resolvePluginGenerationBot: () => ({
         larkAppId: 'cli_worker_wiki',
         compiledWiki: { root: wikiDir },
@@ -940,6 +983,10 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       log: vi.fn(),
       send: vi.fn(),
     };
+    scope.resolveWorkerEffectiveWikiDenySnapshot = loadWorkerFunction(
+      'resolveWorkerEffectiveWikiDenySnapshot',
+      scope,
+    );
     scope.resolveWorkerWikiExtraDenyRoots = loadWorkerFunction('resolveWorkerWikiExtraDenyRoots', scope);
 
     const refresh = loadWorkerFunction<(cfg: any, adapter: any, preserve?: boolean) => void>('refreshCliPluginGeneration', scope);
@@ -1008,4 +1055,390 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     expect(preservedResumeCfg.wikiReadonlyRoots).toEqual([canonicalWikiDir]);
     expect(scope.deferredWikiIndex).toBeNull();
   });
+
+  it('computes one shared effective deny snapshot in refreshCliPluginGeneration and reuses it across pointer, Darwin digest, and buildWorkerSandboxFsPolicy', () => {
+    const realHome = realpathSync(home);
+    const realDataDir = join(realHome, '.botmux', 'data');
+    mkdirSync(realDataDir, { recursive: true });
+
+    const wikiWithEnvSecret = join(realHome, 'env-overlap-wiki');
+    initCompiledWiki(wikiWithEnvSecret, { template: 'personal' });
+    const canonicalOverlapWiki = realpathSync(wikiWithEnvSecret);
+    const customClaudeDir = join(wikiWithEnvSecret, 'claude-config');
+    mkdirSync(customClaudeDir, { recursive: true });
+    vi.stubEnv('CLAUDE_CONFIG_DIR', customClaudeDir);
+
+    const wikiWithMcpSecret = join(realHome, 'mcp-overlap-wiki');
+    initCompiledWiki(wikiWithMcpSecret, { template: 'personal' });
+    const canonicalMcpWiki = realpathSync(wikiWithMcpSecret);
+    writeFileSync(join(wikiWithMcpSecret, 'secret-token.json'), '{"token":"secret"}', 'utf8');
+
+    const wikiWithAdapterSecret = join(realHome, 'adapter-overlap-wiki');
+    initCompiledWiki(wikiWithAdapterSecret, { template: 'personal' });
+    const canonicalAdapterWiki = realpathSync(wikiWithAdapterSecret);
+    const adapterDataDir = join(wikiWithAdapterSecret, 'adapter-data');
+    const adapterSpawnHome = join(wikiWithAdapterSecret, 'adapter-spawn-home');
+    const adapterProfileDir = join(wikiWithAdapterSecret, 'adapter-profile');
+    const adapterCredential = join(wikiWithAdapterSecret, 'adapter-auth.json');
+    mkdirSync(adapterDataDir, { recursive: true });
+    mkdirSync(adapterSpawnHome, { recursive: true });
+    mkdirSync(adapterProfileDir, { recursive: true });
+    writeFileSync(adapterCredential, '{"fake":"probe"}\n');
+
+    const snapshotCalls: unknown[] = [];
+    const baseScope: Record<string, any> = {
+      homedir: () => realHome,
+      realpathSync,
+      resolve,
+      dirname,
+      join,
+      protectedMcpHomePaths,
+      resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
+    };
+    const realSnapshot = loadWorkerFunction<
+      (
+        dataDir: string | undefined,
+        loadedBotsConfigPath?: string,
+        homeDir?: string,
+        sessionCfg?: unknown,
+        env?: NodeJS.ProcessEnv,
+      ) => { readonly extraDenyRoots: readonly string[] }
+    >('resolveWorkerEffectiveWikiDenySnapshot', baseScope);
+
+    const countedSnapshot = (...args: Parameters<typeof realSnapshot>) => {
+      const snap = realSnapshot(...args);
+      snapshotCalls.push(snap);
+      return snap;
+    };
+
+    const scope: Record<string, any> = {
+      ...baseScope,
+      lastInitConfig: { cliId: 'codex', adoptMode: false },
+      sessionId: 'wiki-shared-snapshot',
+      traexAutoModelRuntimeEligible: () => false,
+      deliveredPluginSkillCatalogFingerprint: undefined,
+      deferredPluginSkillCatalog: null,
+      deferredPluginSkillCatalogDigest: undefined,
+      deferredPluginSkillCatalogFingerprint: undefined,
+      pendingInitialSkillCatalogFingerprint: undefined,
+      pluginSkillCatalogWriteSequence: 0,
+      deliveredPluginSkillCatalogWriteSequence: 0,
+      pluginSkillCatalogWriteSequences: new WeakMap(),
+      deferredWikiIndex: null,
+      deliveredWikiIndexFingerprint: undefined,
+      deferredWikiIndexFingerprint: undefined,
+      pendingInitialWikiIndexFingerprint: undefined,
+      wikiIndexWriteSequence: 0,
+      deliveredWikiIndexWriteSequence: 0,
+      pendingItemWikiIndexFingerprints: new WeakMap(),
+      pendingItemWikiIndexWriteSequences: new WeakMap(),
+      parkedTraexWikiIndex: new WeakMap(),
+      codexRpcEngine: undefined,
+      resolveWorkerEffectiveWikiDenySnapshot: countedSnapshot,
+      resolvePluginGenerationBot: (cfg: any) => ({
+        larkAppId: cfg.larkAppId,
+        compiledWiki: cfg.compiledWiki,
+      }),
+      readGlobalConfig: () => ({}),
+      prepareCliPluginGeneration,
+      prepareSessionWikiPointer,
+      withCodexAppContext,
+      config: { session: { dataDir: realDataDir } },
+      codexRpcEligible: () => false,
+      sandboxEnabled: () => false,
+      log: vi.fn(),
+      send: vi.fn(),
+    };
+
+    const refresh = loadWorkerFunction<(cfg: any, adapter: any, preserve?: boolean) => void>(
+      'refreshCliPluginGeneration',
+      scope,
+    );
+    const resolveDarwinRoots = loadWorkerFunction<
+      (cfg: any, dataDir: string | undefined, prepared?: boolean) => string[]
+    >('resolveWorkerDarwinWikiReadonlyRoots', scope);
+    const buildWorkerPolicy = loadWorkerFunction<
+      (
+        baseCtx: Omit<FsPolicyContext, 'wikiReadonlyRoots' | 'wikiExtraDenyRoots'>,
+        cfg: { wikiReadonlyRoots?: string[]; wikiEffectiveDenyRoots?: string[] },
+        keepExistingFn: (paths: readonly (string | undefined)[]) => string[],
+      ) => ReturnType<typeof buildFsPolicy>
+    >('buildWorkerSandboxFsPolicy', { buildFsPolicy });
+
+    const cfg: any = {
+      sessionId: 'wiki-shared-snapshot',
+      larkAppId: 'cli_shared_snap',
+      cliId: 'codex',
+      workingDir: join(realHome, 'proj'),
+      prompt: 'Check wiki',
+      compiledWiki: { root: wikiWithEnvSecret },
+      protectedMcpPolicy: { protectedHomePaths: ['mcp-overlap-wiki/secret-token.json'] },
+      resume: false,
+    };
+
+    refresh(cfg, { id: 'codex' }, false);
+
+    // Computed once and persisted directly onto cfg.wikiEffectiveDenyRoots.
+    expect(snapshotCalls.length).toBe(1);
+    expect(cfg.wikiEffectiveDenyRoots).toBeDefined();
+    expect(cfg.wikiEffectiveDenyRoots).toContain(realpathSync(customClaudeDir));
+    expect(cfg.wikiEffectiveDenyRoots).toContain(join(canonicalMcpWiki, 'secret-token.json'));
+    // Host pointer loader denied the overlapping wiki using the shared snapshot.
+    expect(cfg.wikiReadonlyRoots).toBeUndefined();
+    expect(cfg.prompt).toBe('Check wiki');
+
+    // Darwin wiki root resolver reuses cfg.wikiEffectiveDenyRoots when pluginGenerationPrepared=true
+    // without recomputing the snapshot.
+    expect(resolveDarwinRoots(cfg, realDataDir, true)).toEqual([]);
+    expect(snapshotCalls.length).toBe(1);
+
+    // Even if hostile/stale wikiReadonlyRoots were passed into buildWorkerSandboxFsPolicy,
+    // forwarding cfg.wikiEffectiveDenyRoots -> buildFsPolicy.wikiExtraDenyRoots drops BOTH
+    // the custom-env-overlapping wiki and the protected-MCP-overlapping wiki identically.
+    const policy = buildWorkerPolicy(
+      {
+        platform: 'linux',
+        homeDir: realHome,
+        botmuxHome: join(realHome, '.botmux'),
+        defaultBotmuxHome: join(realHome, '.botmux'),
+        sessionDataDir: realDataDir,
+        sessionId: 'wiki-shared-snapshot',
+        workingDir: join(realHome, 'proj'),
+        currentAppId: 'cli_shared_snap',
+        botHome: join(realHome, '.botmux', 'bots', 'cli_shared_snap'),
+        redirectedCliData: true,
+        larkTransportEnabled: true,
+      },
+      {
+        wikiReadonlyRoots: [canonicalOverlapWiki, canonicalMcpWiki],
+        wikiEffectiveDenyRoots: cfg.wikiEffectiveDenyRoots,
+      },
+      (paths) => paths.filter((p): p is string => typeof p === 'string' && p.length > 0),
+    );
+    expect(accessForPath(policy.rules, join(canonicalOverlapWiki, 'index.md')).access).toBe('none');
+    expect(accessForPath(policy.rules, join(canonicalMcpWiki, 'index.md')).access).toBe('none');
+
+    // Adapter/profile credential sources all enter the same snapshot, not only inherited env.
+    cfg.cliConfigDir = adapterProfileDir;
+    cfg.compiledWiki = { root: wikiWithAdapterSecret };
+    cfg.sandboxPaths = { deny: ['../adapter-overlap-wiki'] };
+    refresh(cfg, {
+      id: 'codex',
+      claudeDataDir: adapterDataDir,
+      spawnEnv: { CODEX_HOME: adapterSpawnHome },
+      authPaths: [adapterCredential],
+    }, false);
+    for (const expectedRoot of [adapterDataDir, adapterSpawnHome, adapterProfileDir, adapterCredential, canonicalAdapterWiki]) {
+      expect(cfg.wikiEffectiveDenyRoots).toContain(realpathSync(expectedRoot));
+    }
+    expect(cfg.wikiReadonlyRoots).toBeUndefined();
+    const adapterPolicy = buildWorkerPolicy(
+      {
+        platform: 'linux',
+        homeDir: realHome,
+        botmuxHome: join(realHome, '.botmux'),
+        defaultBotmuxHome: join(realHome, '.botmux'),
+        sessionDataDir: realDataDir,
+        sessionId: 'wiki-shared-snapshot',
+        workingDir: join(realHome, 'proj'),
+        currentAppId: 'cli_shared_snap',
+        botHome: join(realHome, '.botmux', 'bots', 'cli_shared_snap'),
+        redirectedCliData: true,
+        larkTransportEnabled: true,
+      },
+      {
+        wikiReadonlyRoots: [canonicalAdapterWiki],
+        wikiEffectiveDenyRoots: cfg.wikiEffectiveDenyRoots,
+      },
+      (paths) => paths.filter((p): p is string => typeof p === 'string' && p.length > 0),
+    );
+    expect(accessForPath(adapterPolicy.rules, adapterCredential).access).toBe('none');
+  });
+
+  it('resolves nearest existing ancestor and workingDir-relative paths for wikiExtraDenyRoots in buildFsPolicy (P2-4)', () => {
+    const realHome = realpathSync(home);
+    const botmuxHome = join(realHome, '.botmux');
+    const realDataDir = join(botmuxHome, 'data');
+    const workDir = join(realHome, 'proj');
+    const symlinkRealWiki = join(realHome, 'real-vault-wiki');
+    const symlinkAlias = join(realHome, 'vault-alias');
+    const relativeWiki = join(workDir, 'nested-wiki');
+    const parentRelativeWiki = join(realHome, 'sibling-rel-wiki');
+    const safeWiki = join(realHome, 'unrelated-safe-wiki');
+
+    mkdirSync(realDataDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    initCompiledWiki(symlinkRealWiki, { template: 'personal' });
+    initCompiledWiki(relativeWiki, { template: 'personal' });
+    initCompiledWiki(parentRelativeWiki, { template: 'personal' });
+    initCompiledWiki(safeWiki, { template: 'personal' });
+
+    const canonicalRealWiki = realpathSync(symlinkRealWiki);
+    const canonicalRelativeWiki = realpathSync(relativeWiki);
+    const canonicalParentRelativeWiki = realpathSync(parentRelativeWiki);
+    const canonicalSafeWiki = realpathSync(safeWiki);
+
+    // resolveRealPath returns undefined for nonexistent leaf `vault-alias/future/secret.json`,
+    // and resolves the symlinked ancestor `vault-alias` -> `canonicalRealWiki`.
+    const resolveRealPath = (candidate: string): string | undefined => {
+      if (candidate === symlinkAlias) return canonicalRealWiki;
+      if (candidate.startsWith(`${symlinkAlias}/`)) return undefined;
+      return candidate;
+    };
+
+    const policy = buildFsPolicy({
+      platform: 'linux',
+      homeDir: realHome,
+      botmuxHome,
+      defaultBotmuxHome: botmuxHome,
+      sessionDataDir: realDataDir,
+      sessionId: 'wiki-p2-4-deny-resolution',
+      workingDir: workDir,
+      currentAppId: 'cli_self',
+      botHome: join(botmuxHome, 'bots', 'cli_self'),
+      redirectedCliData: true,
+      larkTransportEnabled: true,
+      resolveRealPath,
+      wikiReadonlyRoots: [
+        canonicalRealWiki,
+        canonicalRelativeWiki,
+        canonicalParentRelativeWiki,
+        canonicalSafeWiki,
+      ],
+      wikiExtraDenyRoots: [
+        // Nonexistent child under symlinked ancestor -> must resolve to canonicalRealWiki/future/secret.json
+        `${symlinkAlias}/future/secret.json`,
+        // Relative path under workingDir -> must resolve to workDir/nested-wiki/secrets
+        'nested-wiki/secrets',
+        // Parent-relative path from workingDir -> must resolve to realHome/sibling-rel-wiki/secrets
+        '../sibling-rel-wiki/secrets',
+      ],
+    });
+
+    // Symlinked ancestor + nonexistent leaf denied canonicalRealWiki.
+    expect(accessForPath(policy.rules, join(canonicalRealWiki, 'index.md')).access).toBe('none');
+    // Relative path under workingDir denied canonicalRelativeWiki as a wikiReadonlyRoot
+    // (it is NOT emitted as a wiki readOnly ceiling; workingDir's ordinary rule remains).
+    expect(policy.rules.some((r) => r.path === canonicalRelativeWiki && r.access === 'readOnly')).toBe(
+      false,
+    );
+    // Parent-relative path denied canonicalParentRelativeWiki outright.
+    expect(
+      accessForPath(policy.rules, join(canonicalParentRelativeWiki, 'index.md')).access,
+    ).toBe('none');
+    // Unrelated wiki remains read-only with source='user'.
+    const safeDecision = accessForPath(policy.rules, join(canonicalSafeWiki, 'index.md'));
+    expect(safeDecision.access).toBe('readOnly');
+    expect(safeDecision.rule?.source).toBe('user');
+  });
 });
+
+describe.skipIf(process.platform !== 'darwin')(
+  'Compiled Wiki macOS Seatbelt ancestor-chain rename/write enforcement (real sandbox-exec)',
+  () => {
+    let tempRoot: string;
+
+    beforeEach(() => {
+      tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-wiki-seatbelt-')));
+    });
+
+    afterEach(() => {
+      if (tempRoot) {
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('blocks wiki writes, wiki renames, and intermediate ancestor renames while preserving ordinary workingDir writes', () => {
+      const fakeHome = join(tempRoot, 'home');
+      const botmuxHome = join(fakeHome, '.botmux');
+      const sessionDataDir = join(botmuxHome, 'data');
+      const botHome = join(botmuxHome, 'bots', 'cli_seatbelt_wiki');
+      const workingDir = join(tempRoot, 'workspace');
+      const nestedAncestor = join(workingDir, 'nested');
+      const wikiDir = join(nestedAncestor, 'wiki');
+
+      mkdirSync(sessionDataDir, { recursive: true });
+      mkdirSync(botHome, { recursive: true });
+      mkdirSync(nestedAncestor, { recursive: true });
+      initCompiledWiki(wikiDir, { template: 'team' });
+
+      const canonicalHome = realpathSync(fakeHome);
+      const canonicalWorkingDir = realpathSync(workingDir);
+      const canonicalNested = realpathSync(nestedAncestor);
+      const canonicalWikiDir = realpathSync(wikiDir);
+      const indexPath = join(canonicalWikiDir, 'index.md');
+      const entityPath = join(canonicalWikiDir, 'entities', 'team-charter.md');
+      const originalIndex = readFileSync(indexPath, 'utf8');
+
+      const policy = buildFsPolicy({
+        platform: 'darwin',
+        homeDir: canonicalHome,
+        botmuxHome: realpathSync(botmuxHome),
+        defaultBotmuxHome: realpathSync(botmuxHome),
+        sessionDataDir: realpathSync(sessionDataDir),
+        sessionId: 'wiki-darwin-real-seatbelt',
+        workingDir: canonicalWorkingDir,
+        currentAppId: 'cli_seatbelt_wiki',
+        botHome: realpathSync(botHome),
+        redirectedCliData: true,
+        larkTransportEnabled: true,
+        wikiReadonlyRoots: [canonicalWikiDir],
+      });
+      const profile = compileToSeatbelt(policy);
+
+      const runSandboxed = (script: string, ...args: string[]) =>
+        spawnSync('/usr/bin/sandbox-exec', ['-p', profile, '/bin/sh', '-c', script, '--', ...args], {
+          encoding: 'utf8',
+          timeout: 10_000,
+        });
+
+      // 1. Reading index.md and formal entity page under workingDir/nested/wiki SUCCEEDS.
+      const readIndex = runSandboxed('/bin/cat "$1"', indexPath);
+      expect(readIndex.status, readIndex.stderr).toBe(0);
+      expect(readIndex.stdout).toContain('Compiled Wiki Index (team)');
+
+      const readEntity = runSandboxed('/bin/cat "$1"', entityPath);
+      expect(readEntity.status, readEntity.stderr).toBe(0);
+      expect(readEntity.stdout).toContain('Team Charter');
+
+      // 2. Writing a new file or modifying index.md inside workingDir/nested/wiki FAILS.
+      const evilFile = join(canonicalWikiDir, 'evil.md');
+      const createInWiki = runSandboxed('printf "hacked\\n" > "$1"', evilFile);
+      expect(createInWiki.status).not.toBe(0);
+      expect(existsSync(evilFile)).toBe(false);
+
+      const modifyIndex = runSandboxed('printf "tampered\\n" >> "$1"', indexPath);
+      expect(modifyIndex.status).not.toBe(0);
+      expect(readFileSync(indexPath, 'utf8')).toBe(originalIndex);
+
+      // 3. Renaming workingDir/nested/wiki itself FAILS.
+      const movedWiki = join(canonicalNested, 'wiki-moved');
+      const renameWiki = runSandboxed('/bin/mv "$1" "$2"', canonicalWikiDir, movedWiki);
+      expect(renameWiki.status).not.toBe(0);
+      expect(existsSync(canonicalWikiDir)).toBe(true);
+      expect(existsSync(movedWiki)).toBe(false);
+
+      // 4. Renaming the intermediate ancestor workingDir/nested (inside writable workingDir!) FAILS.
+      const movedNested = join(canonicalWorkingDir, 'nested-moved');
+      const renameAncestor = runSandboxed('/bin/mv "$1" "$2"', canonicalNested, movedNested);
+      expect(renameAncestor.status).not.toBe(0);
+      expect(existsSync(canonicalNested)).toBe(true);
+      expect(existsSync(movedNested)).toBe(false);
+      expect(existsSync(indexPath)).toBe(true);
+
+      // 5. Creating, writing into, and renaming a sibling directory inside workingDir STILL SUCCEEDS.
+      const siblingDir = join(canonicalWorkingDir, 'scratch-ok');
+      const siblingRenamed = join(canonicalWorkingDir, 'scratch-ok-renamed');
+      const siblingOps = runSandboxed(
+        '/bin/mkdir -p "$1" && printf "hello-scratch\\n" > "$1/note.txt" && /bin/mv "$1" "$2"',
+        siblingDir,
+        siblingRenamed,
+      );
+      expect(siblingOps.status, siblingOps.stderr).toBe(0);
+      expect(existsSync(siblingDir)).toBe(false);
+      expect(readFileSync(join(siblingRenamed, 'note.txt'), 'utf8')).toBe('hello-scratch\n');
+    });
+  },
+);

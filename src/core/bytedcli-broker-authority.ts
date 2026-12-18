@@ -16,7 +16,7 @@ import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, parseScheduled
   trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import type { BytedcliFrozenAuthority } from './bytedcli-executor.js';
-import { isBytedcliWriteLike, applyBytedcliOperationDeclarations, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
+import { isBytedcliWriteLike, reparseBytedcliOperation, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
 import type { DaemonSession } from './types.js';
 import { scheduledTaskExecutionChatMatches } from './schedule-execution-target.js';
@@ -119,7 +119,7 @@ async function resolveConfiguredBytedcliAuthority(deps:BytedcliAuthorityDependen
     operationPolicy = Object.freeze({ globalRevision: globalSnapshot.revision,
       ...(globalSnapshot.registry?{registry:globalSnapshot.registry,registryRevision:globalSnapshot.registryRevision}:{}),
       ...(globalPolicy ? { globalPolicy } : {}), ...(botPolicy ? { botPolicy } : {}) });
-    operation = applyBytedcliOperationDeclarations(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
+    operation = reparseBytedcliOperation(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
     if (operation.effect === 'read' || isBytedcliWriteLike(operation.effect)) {
       const selected = resolveBytedcliOperationRule(operation.id, globalPolicy, botPolicy, operation.argv);
       if (!selected.enabled) return fail('operation_disabled');
