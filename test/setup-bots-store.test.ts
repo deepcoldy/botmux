@@ -78,6 +78,14 @@ describe('protectedResultTools setup validation', () => {
       schemaVersion: 1, successFields: { status: { type: 'string', pattern: '.*' } },
       issueSummaries: { invalid: 'Invalid request' },
     } } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status', projection: {
+      schemaVersion: 1, issueSummaries: { invalid: 'Invalid request' },
+      diagnosticFields: { code: { type: ['string'] } },
+    } } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status', projection: {
+      schemaVersion: 1, issueSummaries: { invalid: 'Invalid request' },
+      requestArguments: { ids: ['string'] },
+    } } } } } },
     declarationWithDiagnostics({ names: { type: 'string[]', pattern: '[a-z]+', maxItems: 0,
       boundToRequestArgument: 'text' } }),
     declarationWithDiagnostics({ names: { type: 'string[]', pattern: '[a-z]+', maxItems: 3,

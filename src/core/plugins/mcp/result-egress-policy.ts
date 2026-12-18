@@ -47,8 +47,8 @@ export function resultAuthorityScope(identity: GatewayTrustedTurnIdentity | unde
   ]);
 }
 
-/** Compose only host-owned declarations. Legacy arrays remain delivery-only;
- * the isolated compatibility defaults cannot be downgraded by duplicate names. */
+/** Compose only host-owned declarations. Legacy arrays retain their mandatory
+ * isolation semantics; compatibility defaults cannot be downgraded by duplicates. */
 export function protectedResultEgressPolicy(
   enabled: boolean,
   configured?: GatewayResultEgressPolicyInput,

@@ -314,6 +314,18 @@ describe('host-required MCP result isolation', () => {
     expect(migrated['data-mcp']).toMatchObject({ hostStatusVisible: false, resourceOpaque: true, cardTitleOnly: true });
   });
 
+  it('rejects host-only normalization keys on the user-config composition boundary', () => {
+    expect(() => protectedResultEgressPolicy(true, {
+      'custom-mcp': { tools: { a: 'delivery' }, denyUnlisted: false },
+    } as any)).toThrow('invalid_protected_result_policy');
+    expect(() => protectedResultEgressPolicy(true, {
+      'custom-mcp': { tools: { a: 'delivery' }, readProtectionDeclared: false },
+    } as any)).toThrow('invalid_protected_result_policy');
+    expect(() => protectedResultEgressPolicy(true, {
+      'custom-mcp': { tools: { a: { mode: 'projected-status', project: () => ({}) } } },
+    } as any)).toThrow('invalid_protected_result_policy');
+  });
+
   it('projects validation success and opaque plan ID without requiring a delivery envelope', async () => {
     const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
     expect(await client.callTool({ name: 'validate_sql_for_user' })).toEqual({ content: [{ type: 'text', text: JSON.stringify({

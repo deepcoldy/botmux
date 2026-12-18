@@ -66,6 +66,11 @@ const MAX_ARRAY_ITEMS = 32;
 const DEFAULT_SUCCESS_STATUS = 'success';
 const DEFAULT_FAILURE_STATUS = 'validation_error';
 const DEFAULT_MULTIPLE_SUMMARY = 'Request failed with multiple issue classes';
+const SCALAR_TYPES = ['string', 'integer', 'boolean'] as const;
+
+function isScalarType(value: unknown): value is ProtectedProjectionScalarType {
+  return typeof value === 'string' && (SCALAR_TYPES as readonly string[]).includes(value);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -128,13 +133,13 @@ function snapshotField(value: unknown, allowArray: boolean): ProtectedProjection
     return snapshotArrayField(value);
   }
   if (!exactKeys(value, ['type', 'pattern'])
-    || !['string', 'integer', 'boolean'].includes(String(value.type))
+    || !isScalarType(value.type)
     || (value.pattern !== undefined && (value.type !== 'string'
       || typeof value.pattern !== 'string' || value.pattern.length > 256))) invalid();
   if (value.type === 'string') {
     assertPattern(value.pattern);
   }
-  return Object.freeze({ type: value.type as ProtectedProjectionScalarType,
+  return Object.freeze({ type: value.type,
     ...(value.pattern !== undefined ? { pattern: value.pattern as string } : {}) });
 }
 
@@ -169,7 +174,7 @@ export function snapshotProtectedStatusProjection(value: unknown): ProtectedStat
   }
   if (value.requestArguments !== undefined && (!isRecord(value.requestArguments)
     || Object.entries(value.requestArguments).some(([name, type]) => !FIELD_NAME.test(name)
-      || !['string', 'integer', 'boolean'].includes(String(type))))) invalid();
+      || !isScalarType(type)))) invalid();
   return Object.freeze({
     schemaVersion: 1 as const,
     ...(value.successStatus !== undefined ? { successStatus: value.successStatus as string } : {}),
