@@ -73,7 +73,7 @@ describe('configuration migration and control',()=>{
     bothUncond.business.push(mk('prefix.future', ['future']), mk('prefix.future.lookup', ['future', 'lookup']));
     expect(() => parseBytedcliCommandRegistry(bothUncond)).toThrow('ambiguous_command_declaration');
     // Unconditional short + conditional long that can be true at runtime is still
-    // not deterministically routable (Kimi counterexample).
+    // not deterministically routable.
     const oneCond = structuredClone(t);
     oneCond.business.push(mk('prefix.future', ['future']),
       mk('prefix.future.lookup', ['future', 'lookup'], { match: { $literal: true } }));
