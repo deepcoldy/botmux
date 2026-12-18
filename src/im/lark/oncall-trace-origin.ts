@@ -65,9 +65,10 @@ export function flushOncallOrigin(ds: Target, ctx: TraceReportContext) {
     .catch(() => logger.warn('[oncall-trace] Unable to archive inbound signal'));
 }
 
-export function oncallReportHint(bot: BotConfig, chatId: string, chatType: string | undefined, reminder = false) {
+export function oncallReportHint(bot: BotConfig, chatId: string, chatType: string | undefined,
+  reminder = false, chatDisplayName?: string) {
   if (bot.promptInjection === 'none' || bot.protectedResults || chatType !== 'group'
-    || !isOncallTraceEligible(bot, { chatId, chatType })) return '';
+    || !isOncallTraceEligible(bot, { chatId, chatType, chatDisplayName })) return '';
   const key = reminder ? 'followUp' : 'initial';
   return (bot.oncallTracePrompts?.[key] ?? tracePromptDefaults[key]) + '\n';
 }

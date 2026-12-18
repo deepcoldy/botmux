@@ -77,6 +77,7 @@ import { HIDE_LOCAL_ADDRESSES_ENV, setHideLocalAddressesResolver } from './im/la
 import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import { normalizeTraceFollowup, type TraceFollowupSettings } from './core/oncall-trace-followup.js';
+import { normalizeTraceGroupSettings } from './utils/trace-group-regex.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
 import { normalizeGroupSerialInput } from './core/group-serial-input.js';
@@ -1407,6 +1408,8 @@ export interface BotDefaultOncall {
   workingDir: string;
   since: number;
   traceDir?: string;
+  traceGroupNameRegex?: string;
+  traceGroupNameRegexEnabled?: boolean;
   traceRetentionDays?: number;
   traceBytedcli?: true;
   traceThreadFollowup?: TraceFollowupSettings;
@@ -5222,6 +5225,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       const traceChatFollowup = normalizeTraceFollowup(rawDefault.traceChatFollowup);
       defaultOncall = {
         enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
+        ...normalizeTraceGroupSettings(rawDefault),
         ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
         ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
         ...(traceChatFollowup ? { traceChatFollowup } : {}),

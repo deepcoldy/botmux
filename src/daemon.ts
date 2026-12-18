@@ -5190,15 +5190,16 @@ async function resolveGroupChatNameForNativeTitle(
   }
 }
 /**
- * The group's name for an oncall chat whose sessions are traced: the trace
- * directory is named after it, so it should not depend on whether the native
- * title lookup above happened to run. Bounded like that lookup.
+ * Resolve the group name before trace admission, independent of CLI title
+ * generation. A name filter needs the lookup even for an unbound group.
  */
 async function resolveGroupChatNameForOncallTrace(
   larkAppId: string, chatId: string, chatType: 'group' | 'p2p' | undefined,
 ): Promise<string | undefined> {
-  if (chatType !== 'group' || !chatId || !getBot(larkAppId).config.defaultOncall?.traceDir
-    || !findOncallChat(larkAppId, chatId)) return undefined;
+  if (chatType !== 'group' || !chatId) return undefined;
+  const settings = getBot(larkAppId).config.defaultOncall;
+  if (!settings?.traceDir?.trim() || (settings.traceGroupNameRegexEnabled !== true
+    && !(settings.enabled === true && findOncallChat(larkAppId, chatId)))) return undefined;
   let timer: number | undefined;
   const timeout = new Promise<undefined>(resolve => { timer = setTimeout(resolve, NATIVE_TITLE_CHAT_NAME_TIMEOUT_MS); });
   try {
@@ -5989,9 +5990,11 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     throw new Error('scheduled turn target does not match its authority');
   }
   // The claimant from the claim card, else the creator (scheduledTaskRunAs).
-  // open_id is app-scoped. An ownerless/legacy task may use the session principal
-  // only while that person passes the live operate gate. A revoked creator or
-  // claimant receives a denial; their access loss never promotes another person.
+  // open_id is app-scoped. An ownerless/legacy task falls back only to the
+  // current bot owner while that owner can operate; the latest talk-only
+  // session speaker never acquires a scheduled identity here. A revoked
+  // creator or claimant receives a denial; their access loss never promotes
+  // another person.
   // A talker-created task is different: its creator never had operate access,
   // so it is re-admitted on talk access + membership instead, and a lapse
   // refuses the turn outright rather than offering the task to a claimant.
@@ -6014,8 +6017,10 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   if (ds.session.failedTurnRecovery?.scheduleReplay) {
     assertScheduledReplayPrincipal(ds.session, turnId, identity.ok ? identity : undefined);
   }
-  const senderOpenId = identity.ok ? identity.openId
-    : identity.reason === 'no_creator' ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId) : undefined;
+  const principalFallback = !identity.ok && identity.reason === 'no_creator';
+  const ownerOpenId = principalFallback ? getOwnerOpenId(ds.larkAppId) : undefined;
+  const ownerFallback = ownerOpenId && canOperate(ds.larkAppId, ds.chatId, ownerOpenId) ? ownerOpenId : undefined;
+  const senderOpenId = identity.ok ? identity.openId : ownerFallback;
   // A scheduled run has no inbound event to learn the union_id from; the host
   // authority recorded it with the creator or the claim.
   if (identity.ok) {
@@ -6039,6 +6044,11 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     turnId,
     storageModel: identityModelForPublication(ds),
     privateChat: ds.chatType === 'p2p',
+    ...(ownerFallback ? { validateBeforeWrite: () =>
+      ds.workerGeneration === principalWorkerGeneration
+      && getOwnerOpenId(ds.larkAppId) === ownerFallback
+      && canOperate(ds.larkAppId, ds.chatId, ownerFallback),
+    } : {}),
   });
   if (senderOpenId) clearRestoredLapses({ appId: ds.larkAppId, taskId, openId: senderOpenId, outcomes });
   if (isTalkerScheduledTask(task)) {
@@ -6421,18 +6431,26 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     // A notification turn without a caller does not erase the latest human principal.
     return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
   });
+  const fallbackSenderOpenId = turnSenderOpenId === undefined && !delegatedIdentity && !delegationBlocked
+    ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) : undefined;
+  const fallbackValidation = fallbackSenderOpenId ? () =>
+    ds.workerGeneration === principalWorkerGeneration
+    && sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) === fallbackSenderOpenId
+    : undefined;
+  const publicationValidation = validateBeforeWrite || fallbackValidation
+    ? () => (validateBeforeWrite?.() ?? true) && (fallbackValidation?.() ?? true) : undefined;
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
-    senderOpenId: turnSenderOpenId ?? (delegatedIdentity || delegationBlocked ? undefined : sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId)),
+    senderOpenId: turnSenderOpenId ?? fallbackSenderOpenId,
     ...(delegatedIdentity ? { delegatedIdentity } : {}),
     locale: localeForBot(ds.larkAppId),
     turnId,
     storageModel,
     privateChat: ds.chatType === 'p2p',
-    ...(validateBeforeWrite ? { validateBeforeWrite } : {}),
+    ...(publicationValidation ? { validateBeforeWrite: publicationValidation } : {}),
   });
   if (validateBeforeWrite && !validateBeforeWrite()) {
     // The write fence already removed any partial publication. Clear its
@@ -32950,8 +32968,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const codexAppQuoteContext = tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId));
+  const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const codexAppApplicationContext = vcMeetingApplicationContext(ctx)
-    + (zeroPromptInjectionForBot(larkAppId) || ctx.oncallPrivateIntake ? '' : oncallReportHint(botCfg, chatId, chatType))
+    + (zeroPromptInjectionForBot(larkAppId) || ctx.oncallPrivateIntake ? '' : oncallReportHint(botCfg, chatId, chatType,
+      false, botCfg.defaultOncall?.traceGroupNameRegexEnabled === true ? await traceChatNamePromise : undefined))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, chatId, parsed, zeroPromptInjectionForBot(larkAppId))
     + await secretaryV2ApplicationContext(larkAppId, chatId, scope, anchor, data, zeroPromptInjectionForBot(larkAppId));
@@ -32983,7 +33003,6 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     parsed.content,
     parsed.mentions,
   );
-  const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const newTopicSender = await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
 
   refreshCliVersion(botCfg);
@@ -35565,9 +35584,13 @@ async function handleThreadReplyAdmittedInner(
     localeForBot(larkAppId),
   );
   const reportHint = zeroInjection ? '' : buildReportReplyContext(inputSession?.session.reportReplyReferences);
+  const openingTraceName = !inputSession && ctxChatId && ctxChatType === 'group' && !ctx.crossChatThreadFollowUp
+    && getBot(larkAppId).config.defaultOncall?.traceGroupNameRegexEnabled === true
+    ? resolveGroupChatNameForOncallTrace(larkAppId, ctxChatId, ctxChatType) : undefined;
   const initialCodexAppApplicationContext = vcMeetingApplicationContext(ctx)
     + (zeroInjection || !ctxChatId || ctx.crossChatThreadFollowUp || ctx.oncallPrivateIntake || inputSession?.session.protectedResults
-      ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession))
+      ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession,
+        inputSession?.session.chatDisplayName ?? (openingTraceName && await openingTraceName)))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
     + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, data, zeroInjection);
@@ -36989,7 +37012,7 @@ async function handleThreadReplyAdmittedInner(
       parsed.content,
       parsed.mentions,
     );
-    const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, autoCreateChatId, autoCreateChatType);
+    const traceChatNamePromise = openingTraceName ?? resolveGroupChatNameForOncallTrace(larkAppId, autoCreateChatId, autoCreateChatType);
     logger.info(`No active session for ${scope}-scope ${anchor}, auto-creating new session...`);
     refreshCliVersion(botCfg);
     const senderOId = data.sender?.sender_id?.open_id;

@@ -13414,7 +13414,9 @@ function syncQueuedTurnsFromMarkerDisk(): boolean {
         // IM delivery can advance the marker before the native runner has
         // accepted a steer or emitted its host final. Only the live runner
         // owns this transition. Reattach still imports its initial identity.
-        if (typeof lastInitConfig !== 'undefined' && lastInitConfig?.cliId === 'onlyloops'
+        if (typeof lastInitConfig !== 'undefined'
+          && (lastInitConfig?.cliId === 'onlyloops'
+            || (lastInitConfig?.cliId === 'antigravity' && typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true))
           && currentBotmuxTurnId && parsed?.turnId !== currentBotmuxTurnId
           && !isPromptReady && !turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt)
           && queuedTypeAheadTurns.some(t => t.turnId === parsed?.turnId)) return;
@@ -36693,7 +36695,10 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
 
-  if (kind === 'turn_started' && lastInitConfig?.cliId === 'onlyloops') {
+  const isSteerableAcpRunner = lastInitConfig?.cliId === 'onlyloops'
+    || (lastInitConfig?.cliId === 'antigravity' && typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true);
+
+  if (kind === 'turn_started' && isSteerableAcpRunner) {
     const startedTurnId = typeof payload.turnId === 'string' && payload.turnId ? payload.turnId : undefined;
     const startedAttempt = typeof payload.dispatchAttempt === 'number' && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
       ? payload.dispatchAttempt : undefined;
@@ -36708,28 +36713,43 @@ async function handleTrustedCodexAppMarker(
     if (!matchesCurrent && !matchedQueued) return false;
     const resolvedAttempt = matchesCurrent ? currentBotmuxDispatchAttempt : matchedQueued!.dispatchAttempt;
     if (matchedQueued && typeof promoteOnlyLoopsQueuedTurn === 'function') {
-      promoteOnlyLoopsQueuedTurn(matchedQueued.turnId, matchedQueued.dispatchAttempt, 'onlyloops_turn_started');
+      promoteOnlyLoopsQueuedTurn(
+        matchedQueued.turnId,
+        matchedQueued.dispatchAttempt,
+        lastInitConfig?.cliId === 'antigravity' ? 'antigravity_acp_turn_started' : 'onlyloops_turn_started',
+      );
     }
     if (typeof onlyloopsRunnerState !== 'undefined') {
+      const existing = onlyloopsRunnerState.activeTurn;
+      const sameHost = existing && existing.turnId === startedTurnId && existing.dispatchAttempt === resolvedAttempt;
       onlyloopsRunnerState.activeTurn = {
+        ...(sameHost ? existing : {}),
         turnId: startedTurnId,
-        nativeSessionId: startedNativeSessionId,
+        nativeSessionId: startedNativeSessionId ?? (sameHost ? existing.nativeSessionId : undefined),
         ...(resolvedAttempt !== undefined ? { dispatchAttempt: resolvedAttempt } : {}),
       };
     }
     return true;
   }
 
-  if (kind === 'onlyloops_consumed' && lastInitConfig?.cliId === 'onlyloops') {
+  if ((kind === 'onlyloops_consumed' && lastInitConfig?.cliId === 'onlyloops')
+    || (kind === 'antigravity_acp_consumed' && lastInitConfig?.cliId === 'antigravity'
+      && typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true)) {
     const host = onlyloopsRunnerState.activeTurn;
     if (!host || host.consumed || payload.turnId !== host.turnId || payload.dispatchAttempt !== host.dispatchAttempt
       || !host.nativeSessionId || payload.nativeSessionId !== host.nativeSessionId) return false;
     host.consumed = true;
-    acknowledgeNativeInputConsumed(host.turnId, 'onlyloops_acp_prompt', host.nativeSessionId, undefined, host.dispatchAttempt);
+    acknowledgeNativeInputConsumed(
+      host.turnId,
+      kind === 'antigravity_acp_consumed' ? 'antigravity_acp_prompt' : 'onlyloops_acp_prompt',
+      host.nativeSessionId,
+      undefined,
+      host.dispatchAttempt,
+    );
     return true;
   }
 
-  if (kind === 'steer_accepted' && lastInitConfig?.cliId === 'onlyloops') {
+  if (kind === 'steer_accepted' && isSteerableAcpRunner) {
     const steeredTurnId = typeof payload.turnId === 'string' && payload.turnId ? payload.turnId : undefined;
     const hostTurnId = typeof payload.hostTurnId === 'string' && payload.hostTurnId ? payload.hostTurnId : undefined;
     const steeredAttempt = typeof payload.dispatchAttempt === 'number' && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
@@ -36785,7 +36805,7 @@ async function handleTrustedCodexAppMarker(
     }
     acknowledgeNativeInputConsumed(
       steeredTurnId,
-      'onlyloops_acp_steer',
+      lastInitConfig?.cliId === 'antigravity' ? 'antigravity_acp_steer' : 'onlyloops_acp_steer',
       steeredNativeSessionId,
       undefined,
       resolvedSteeredAttempt,
@@ -37292,7 +37312,7 @@ async function handleTrustedCodexAppMarker(
         : undefined;
       if (!identity.ok) {
         let reconciledTurnId: string | undefined;
-        if (lastInitConfig?.cliId === 'onlyloops') {
+        if (isSteerableAcpRunner) {
           const markerTurnId = identity.markerTurnId;
           // Case 1: runner completed a queued turn whose turn_started had not
           // yet advanced currentBotmuxTurnId.
@@ -37301,7 +37321,11 @@ async function handleTrustedCodexAppMarker(
               q.turnId === markerTurnId && (markerDispatchAttempt === undefined || q.dispatchAttempt === markerDispatchAttempt))
             : undefined;
           if (matchedQueued && typeof promoteOnlyLoopsQueuedTurn === 'function'
-            && promoteOnlyLoopsQueuedTurn(matchedQueued.turnId, matchedQueued.dispatchAttempt, 'onlyloops_final')) {
+            && promoteOnlyLoopsQueuedTurn(
+              matchedQueued.turnId,
+              matchedQueued.dispatchAttempt,
+              lastInitConfig?.cliId === 'antigravity' ? 'antigravity_acp_final' : 'onlyloops_final',
+            )) {
             reconciledTurnId = matchedQueued.turnId;
             nativeTurnId = markerTurnId;
             dispatchAttempt = matchedQueued.dispatchAttempt;
@@ -37371,7 +37395,7 @@ async function handleTrustedCodexAppMarker(
       suppressDelivery = true;
     }
     let onlyloopsSteeredAttributionStartMs: number | undefined;
-    if (lastInitConfig?.cliId === 'onlyloops'
+    if (isSteerableAcpRunner
       && deliverableContent
       && !suppressDelivery
       && outcome.status === 'completed'
@@ -37688,7 +37712,7 @@ async function handleTrustedCodexAppMarker(
       finalContent, status: outcome.status, nativeGatewayCore: isNativeGatewayCoreProcess(), cliId: lastInitConfig?.cliId,
     });
     const onlyloopsSteeredMembers: Array<{ turnId: string; dispatchAttempt?: number }> = [];
-    if (lastInitConfig?.cliId === 'onlyloops') {
+    if (isSteerableAcpRunner) {
       const priorOnlyloopsSteered = typeof onlyloopsRunnerState !== 'undefined'
         ? onlyloopsRunnerState.activeTurn?.steeredTurns
         : undefined;
@@ -40100,7 +40124,8 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (cliEmitsExplicitTurnTerminal && displacedTurnsTracked) {
     promptReadyDisplacedTurns.length = 0;
   }
-  const onlyloopsIdleScreenConfirmed = lastInitConfig?.cliId === 'onlyloops'
+  const onlyloopsIdleScreenConfirmed = (lastInitConfig?.cliId === 'onlyloops'
+    || (lastInitConfig?.cliId === 'antigravity' && typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true))
     && source === 'screen'
     && !durableTurnInFlight;
   // A screen prompt is emitted between queued runner turns too; it cannot
@@ -43317,9 +43342,11 @@ async function flushPending(): Promise<void> {
         }
         break;
       }
-      // Keep excess OnlyLoops messages in pendingMessages until prompt-ready
-      // drains them. Blocking the runner's reader would also block raw Ctrl+C.
-      if (lastInitConfig?.cliId === 'onlyloops' && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
+      // Keep excess steerable ACP runner messages in pendingMessages until
+      // prompt-ready drains them. Blocking the runner's reader would also block raw Ctrl+C.
+      if ((lastInitConfig?.cliId === 'onlyloops'
+        || (lastInitConfig?.cliId === 'antigravity' && typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true))
+        && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
         && queuedTypeAheadTurns.filter(turn => !turn.inputConsumed).length >= 16) break;
       // A serial / non-type-ahead head (e.g. a queued schedule left behind a
       // promoted interactive message, or a head revealed after an async gate)
@@ -43757,7 +43784,8 @@ async function flushPending(): Promise<void> {
         //   host `final` (`turn_started`).
         // - Durable / serial turns must not steer into an active host or rotate
         //   capture over its eventual ACP `final`; wait for native completion.
-        const onlyloopsHostPromptBusy = lastInitConfig?.cliId === 'onlyloops'
+        const onlyloopsHostPromptBusy = (lastInitConfig?.cliId === 'onlyloops'
+          || (lastInitConfig?.cliId === 'antigravity' && typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true))
           && !!currentBotmuxTurnId
           && !!item.turnId
           && item.turnId !== currentBotmuxTurnId
@@ -62259,7 +62287,7 @@ function turnInactivityWatchdogForConfig(): TurnInactivityWatchdog | undefined {
   // These adapters own a native turnTimeoutMs / runner watchdog. Remote backends
   // have no local PTY heartbeat here; applying the local quiet clock to either
   // would double-settle or falsely kill a healthy remote task.
-  const nativeTimeoutCli = ['dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops']
+  const nativeTimeoutCli = ['dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
     .includes(lastInitConfig?.cliId ?? '');
   if (!timeoutMs || nativeTimeoutCli
     || (lastInitConfig && isRemoteBackendType(lastInitConfig.backendType))) {

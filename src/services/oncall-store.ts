@@ -21,6 +21,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { findOncallChat, getBot, listOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
+import { normalizeTraceGroupSettings, validateTraceGroupNameRegex } from '../utils/trace-group-regex.js';
 import { expandHomePath } from '../utils/working-dir.js';
 
 // ─── Manual binding ───────────────────────────────────────────────────────
@@ -190,6 +191,7 @@ export async function updateBotDefaultOncall(
     const traceThreadFollowup = normalizeTraceFollowup(prior?.traceThreadFollowup);
     const traceChatFollowup = normalizeTraceFollowup(prior?.traceChatFollowup);
     next = {
+      ...normalizeTraceGroupSettings(prior),
       ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
       ...(traceChatFollowup ? { traceChatFollowup } : {}),
       enabled: !!patch.enabled,
@@ -280,6 +282,7 @@ export async function setWorkingDirMode(
       nextWorkingDir = mode === 'default' ? dir : null;
     }
     const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
+    Object.assign(nextOncall, normalizeTraceGroupSettings(prior));
     if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
     if (nextTraceDir && nextTraceDir === prior?.traceDir && prior.traceRetentionDays) nextOncall.traceRetentionDays = prior.traceRetentionDays;
     // Explicit Dashboard value wins; an omitted value (older callers) keeps the
@@ -476,15 +479,34 @@ export function _readRawConfigSyncForTesting(path: string): any[] {
 
 /** Saving trace preferences must never advance the auto-bind cutoff. */
 export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean,
-  traceBytedcli?: boolean, traceThreadFollowup?: unknown, traceChatFollowup?: unknown) {
+  traceBytedcli?: boolean, traceThreadFollowup?: unknown, traceChatFollowup?: unknown,
+  traceGroupNameRegex?: string, traceGroupNameRegexEnabled?: boolean) {
   const bot = getBot(appId);
+  traceDir = traceDir.trim();
   if (![0, 7, 30, 90].includes(days) || (!traceDir && days)) throw new Error('invalid_trace_retention');
   const check = () => { if (!current()) throw new Error('owner_required'); };
   let next: BotDefaultOncall;
   const result = await rmwBotEntry(appId, entry => {
     check();
-    if (entry.defaultOncall?.enabled !== true) throw new Error('oncall_required');
-    next = { ...entry.defaultOncall };
+    const prior: BotDefaultOncall | undefined = entry.defaultOncall;
+    const workingDir = typeof prior?.workingDir === 'string' ? prior.workingDir : '';
+    next = {
+      ...prior, enabled: prior?.enabled === true && !!workingDir, workingDir,
+      since: prior ? prior.since ?? 0 : Date.now(),
+    };
+    if (traceGroupNameRegexEnabled !== undefined) {
+      if (typeof traceGroupNameRegexEnabled !== 'boolean') throw new Error('invalid_trace_group_regex');
+      next.traceGroupNameRegexEnabled = traceGroupNameRegexEnabled;
+    }
+    if (traceGroupNameRegex !== undefined) {
+      if (typeof traceGroupNameRegex !== 'string') throw new Error('invalid_trace_group_regex');
+      const pattern = traceGroupNameRegex.trim();
+      if (pattern && !validateTraceGroupNameRegex(pattern)) throw new Error('invalid_trace_group_regex');
+      if (pattern) next.traceGroupNameRegex = pattern;
+      else delete next.traceGroupNameRegex;
+    }
+    if (next.traceGroupNameRegexEnabled === true && (traceDir || traceGroupNameRegex !== undefined)
+      && !validateTraceGroupNameRegex(next.traceGroupNameRegex)) throw new Error('invalid_trace_group_regex');
     const followup = traceThreadFollowup === undefined
       ? normalizeTraceFollowup(next.traceThreadFollowup) : parseTraceFollowup(traceThreadFollowup);
     if (followup) next.traceThreadFollowup = followup;

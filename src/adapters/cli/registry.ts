@@ -50,6 +50,7 @@ import { createNcaAdapter, ncaBridgeSpec } from './nca.js';
 import { createAtomcodeAdapter } from './atomcode.js';
 import { createQodercliAdapter } from './qodercli.js';
 import { createOnlyLoopsAdapter } from './onlyloops.js';
+import { createLinboAdapter } from './linbo.js';
 import { retiredCli, retiredCliNotice } from './retired-cli.js';
 
 /**
@@ -119,6 +120,8 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   qodercli: 'qodercli',
   // OnlyLoops — generic ACP v1 stdio server (`onlyloops acp`), wrapped by onlyloops-runner.
   onlyloops: 'onlyloops',
+  // Linbo CLI — NDJSON print mode (`linbo -p - --json`), wrapped by linbo-runner.
+  linbo: 'linbo',
 };
 
 /**
@@ -193,6 +196,7 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   codebuddy: ['cbc'],
   qodercli: ['qoder'],
   onlyloops: [],
+  linbo: ['lb'],
 };
 
 /** Every non-id name of each CLI: its program name, then its short aliases. */
@@ -433,7 +437,7 @@ export async function createCliAdapter(id: CliId, pathOverride?: string, opts?: 
   return adapter;
 }
 
-export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter };
+export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };
 
 /** The CLI id a session actually runs with.
  *
@@ -495,6 +499,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'codebuddy': return createCodebuddyAdapter(pathOverride);
     case 'qodercli': return createQodercliAdapter(pathOverride);
     case 'onlyloops': return createOnlyLoopsAdapter(pathOverride);
+    case 'linbo': return createLinboAdapter(pathOverride);
     default:
       // A session persisted on a removed CLI (e.g. switched with `/cli gemini`)
       // fails with the migration notice, not a bare "unknown adapter".

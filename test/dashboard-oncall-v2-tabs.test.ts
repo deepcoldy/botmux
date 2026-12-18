@@ -24,6 +24,8 @@ it.each([
   ['botDefaults.ownerGroupFollowTestName', 'oncall-owner-group-follow'],
   ['botDefaults.autoStartExcludedChats', 'oncall-auto-start'],
   ['botDefaults.groupJoinCommandField', 'oncall-auto-start'],
+  ['ocTrace.groupRegexEnabled', 'oncall-traces'],
+  ['ocTrace.groupRegex', 'oncall-traces'],
 ])('takes %s to its Oncall card, including older Working Directory links', (field, id) => {
   const section = findBotDefaultsSection(id)!;
   expect(section.fieldKeys).toContain(field);

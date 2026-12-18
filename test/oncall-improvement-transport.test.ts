@@ -152,7 +152,7 @@ it.each(['platform-dashboard', 'legacy-dashboard'] as const)('uses %s management
   for (const [, , init] of proxy.mock.calls) expect(init.headers[marker]).toBe('cli_test');
 });
 
-it('loads and updates an unpaired local Bot archive through signed IPC with no browser proof', async () => {
+it.each(['bound', 'ordinary'])('loads and updates an unpaired %s Bot archive through signed IPC with no browser proof', async kind => {
   const { loadBotConfigs, registerBot, getStrictOwnerOpenId, __testOnly_resetBotRegistry } = await import('../src/bot-registry.js');
   const { config } = await import('../src/config.js');
   const { fetchDaemonIpc } = await import('../src/core/daemon-ipc-auth.js');
@@ -175,24 +175,42 @@ it('loads and updates an unpaired local Bot archive through signed IPC with no b
     vi.stubEnv('BOTS_CONFIG', configPath);
     writeFileSync(configPath, JSON.stringify([{
       larkAppId: appId, larkAppSecret: 'fake', cliId: 'codex',
-      defaultOncall: { enabled: true, workingDir: root, traceDir },
-      oncallChats: [{ chatId: 'oc_traced', workingDir: root }],
+      ...(kind === 'bound' ? {
+        defaultOncall: { enabled: true, workingDir: root, traceDir },
+        oncallChats: [{ chatId: 'oc_traced', workingDir: root }],
+      } : {}),
     }]));
     const [bot] = loadBotConfigs();
     registerBot(bot);
     expect(getStrictOwnerOpenId(appId)).toBeUndefined();
     sessionStore.init(appId);
+    proxy.mockImplementation((_appId, route, init) => fetchDaemonIpc(ipc.port, route, init, secret));
+    const endpoint = base + '/api/bots/' + appId + '/oncall-self-improvement/traces';
+    if (kind === 'ordinary') {
+      const put = (patch: object) => fetch(endpoint, {
+        method: 'PUT', headers: { origin: base, 'x-botmux-csrf': csrf },
+        body: JSON.stringify({ traceDir, days: 0, traceGroupNameRegexEnabled: true, ...patch }),
+      });
+      for (const invalid of [{}, { traceGroupNameRegex: 42 }, { traceGroupNameRegexEnabled: 'true' },
+        { traceGroupNameRegex: ' ' }, { traceGroupNameRegex: '[' }, { traceGroupNameRegex: '(a+)+$' }]) {
+        const response = await put(invalid);
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ error: 'invalid_trace_group_regex' });
+      }
+      expect(bot.defaultOncall).toBeUndefined();
+      expect(await (await put({ traceGroupNameRegex: '  ^incident ' })).json()).toMatchObject({
+        ok: true, defaultOncall: { enabled: false, workingDir: '', traceGroupNameRegex: '^incident', traceGroupNameRegexEnabled: true },
+      });
+    }
     const session = sessionStore.createSession('oc_traced', 'om_root', 'Incident', 'group', 'thread');
+    if (kind === 'ordinary') session.chatDisplayName = 'Incident response';
     const path = ensureSessionOncallTraceDir({ bot, session, protection: new ProtectedResultStore(config.session.dataDir) });
     expect(path).toBeDefined();
     sessionStore.updateSession({ ...session, oncallTraceDir: path, oncallTraceRoot: traceDir });
-    proxy.mockImplementation((_appId, route, init) => fetchDaemonIpc(ipc.port, route, init, secret));
-
-    const endpoint = base + '/api/bots/' + appId + '/oncall-self-improvement/traces';
     const marker = 'x-botmux-oncall-trace-app';
     const list = await fetch(endpoint, { headers: { [marker]: 'forged_target' } });
     expect(await list.json()).toMatchObject({ ok: true, rows: [{ sessionId: session.sessionId }] });
-    expect(new Headers(proxy.mock.calls[0][2].headers).get(marker)).toBe(appId);
+    expect(new Headers(proxy.mock.calls.at(-1)![2].headers).get(marker)).toBe(appId);
     const detail = await fetch(endpoint + '?' + new URLSearchParams({ session: session.sessionId }));
     expect(await detail.json()).toMatchObject({ ok: true, row: { sessionId: session.sessionId } });
     expect(await (await fetch(endpoint + '?prompts=1')).json()).toHaveProperty('prompts.initial');
