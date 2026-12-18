@@ -50,7 +50,14 @@ async function waitFor(
   predicate: () => boolean,
   logs: string[],
   description: string,
-  timeoutMs = 12_000,
+  // These are IPC/rollout synchronization barriers, not the desync race
+  // itself (the no-replay assertions are final-state). The 12s default was
+  // exceeded by pure scheduler starvation on the saturated self-hosted pool
+  // (issue #3745, PR #5560 run 50254785585: an 8s model-load helper RPC
+  // timed out and two migrating 12s barriers failed); the file now also runs
+  // in the Bun serial tail, and 30s keeps a load-tolerant margin while the
+  // 90s per-test outer budget still bounds a real hang.
+  timeoutMs = 30_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
