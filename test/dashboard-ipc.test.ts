@@ -10575,6 +10575,9 @@ describe('PUT /api/bot-substitute-mode', () => {
           targets: [{ userId: 'u_alice', name: 'Alice' }],
           disclosure: 'prefix',
           replyMode: 'quote',
+          replyAsOwner: true,
+          readOnlyTools: true,
+          ownerSendSignature: '— owner',
           excludedChats: ['oc_x', ' oc_y ', '', 'oc_x'],
           keywords: [' incident ', 'Oncall', '', 'incident'],
         }),
@@ -10583,12 +10586,18 @@ describe('PUT /api/bot-substitute-mode', () => {
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({
         ok: true,
-        substituteMode: { replyMode: 'quote', excludedChats: ['oc_x', 'oc_y'], keywords: ['incident', 'Oncall'] },
+        substituteMode: {
+          replyMode: 'quote', replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— owner',
+          excludedChats: ['oc_x', 'oc_y'], keywords: ['incident', 'Oncall'],
+        },
       });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).toMatchObject({
         ignoreMentionsBetweenTargets: true,
         ignoredSenderOpenIds: ['ou_colleague'],
         replyMode: 'quote',
+        replyAsOwner: true,
+        readOnlyTools: true,
+        ownerSendSignature: '— owner',
         excludedChats: ['oc_x', 'oc_y'],
         keywords: ['incident', 'Oncall'],
       });

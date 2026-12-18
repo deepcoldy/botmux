@@ -845,6 +845,9 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       bridgePluginId?: string;
       signal?: AbortSignal;
       timeoutMs?: number;
+      /** Last authority fence after status selection and immediately before the
+       * upstream plugin /send request. Throwing proves no send was started. */
+      beforeSend?: () => void | Promise<void>;
     },
   ): Promise<ImUserBridgeSendOutcome> => {
     const hasAttachments = (payload.attachments?.length ?? 0) > 0;
@@ -1018,6 +1021,9 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
+    // Candidate probing can take seconds. Re-check authority here, after all
+    // probes/validation and before the actual upstream send request exists.
+    if (opts.beforeSend) await opts.beforeSend();
     const sendBudgetMs = remainingMs();
     if (opts.signal?.aborted || sendBudgetMs <= 0) {
       return {

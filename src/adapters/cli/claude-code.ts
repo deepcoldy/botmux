@@ -1306,7 +1306,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1419,6 +1419,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // env 仍经进程 env 传递，与旧行为一致。
       }
       const disallowedTools = ['EnterPlanMode', 'ExitPlanMode'];
+      if (substituteReadOnly === true) {
+        // This is a hard CLI deny list, not prompt guidance. In particular Bash
+        // stays denied even when bypassPermissions is used for unattended reads.
+        disallowedTools.push(
+          'Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit',
+          'Agent', 'Task', 'CronCreate', 'CronDelete', 'Workflow',
+        );
+      }
       if (process.env[GOAL_ENV.V3_MARKER] === '1') {
         disallowedTools.push('AskUserQuestion');
       }
@@ -1445,8 +1453,11 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // Opt-in MCP isolation (bots.json `claudeCode.isolation`). Only for
       // claude-code itself, never for family variants. The process-level
       // --settings above is untouched: hooks still load from it.
-      if (variant.id === 'claude-code' && claudeCodeIsolation) {
-        args.push(...strictMcpConfigArgs(variant.stateJsonPath, claudeCodeIsolation));
+      const effectiveClaudeCodeIsolation = substituteReadOnly === true
+        ? { strictMcpConfig: true as const, allowedMcpServers: [] }
+        : claudeCodeIsolation;
+      if (variant.id === 'claude-code' && effectiveClaudeCodeIsolation) {
+        args.push(...strictMcpConfigArgs(variant.stateJsonPath, effectiveClaudeCodeIsolation));
       }
       // Inject botmux's built-in skills as a plugin scoped to THIS session only.
       // Keeps them out of the user's global ~/.claude/skills so a standalone

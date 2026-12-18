@@ -47,6 +47,17 @@ const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', de
 const settleCodexAppBtwQuotaMock = vi.hoisted(() => vi.fn(async () => true));
 vi.mock('../src/services/codex-app-btw-quota.js', () => ({ settleCodexAppBtwQuota: settleCodexAppBtwQuotaMock }));
 const updateMessageMock = vi.fn(async () => {});
+const substituteOwnerMocks = vi.hoisted(() => {
+  class SubstituteOwnerSendError extends Error {
+    code: string;
+    constructor(code: string) { super(`substitute_owner_send_failed:${code}`); this.code = code; }
+  }
+  return { send: vi.fn(), SubstituteOwnerSendError };
+});
+vi.mock('../src/core/substitute-owner-reply.js', () => ({
+  sendSubstituteOwnerFinal: substituteOwnerMocks.send,
+  SubstituteOwnerSendError: substituteOwnerMocks.SubstituteOwnerSendError,
+}));
 const uploadReplyFile = vi.fn(async (_appId: string, _file: { name: string; bytes: Buffer }) => 'file_reply');
 const uploadImageMock = vi.fn(async (_appId: string, _image: string | Buffer) => 'img_v3_uploaded_preview');
 const addReactionMock = vi.fn(async () => 'reaction_id');
@@ -383,6 +394,85 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     clearMessageListenerRunPreviewStore();
     linkRefRuntime.current = undefined;
     vi.useRealTimers();
+  });
+
+  it('routes a substitute final through the owner bridge without a duplicate Bot card', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.replyTargets = {
+      'turn-1': { rootMessageId: 'om_root', quoteOnly: true, substitute: true, substituteOwnerDelivery: true, substituteOwnerQuote: true, updatedAt: new Date().toISOString() },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', substituteMode: { replyAsOwner: true, replyMode: 'quote' } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_owner', pluginId: 'generic_bridge' });
+    const sessionReply = vi.fn(async () => 'om_bot_should_not_exist');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, finalOutputMsg(), 'tag', 0, complete);
+    await vi.runAllTimersAsync();
+    expect(substituteOwnerMocks.send).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'final answer',
+      target: { mode: 'quote', rootMessageId: 'om_root' },
+    }));
+    expect(sessionReply).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner'));
+  });
+
+  it('surfaces owner-bridge failure as an explicit auxiliary Bot notice without delivering the answer as a Bot final', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.replyTargets = {
+      'turn-1': { rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true, updatedAt: new Date().toISOString() },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', substituteMode: { replyAsOwner: true } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockRejectedValue(new substituteOwnerMocks.SubstituteOwnerSendError('bridge_not_ready'));
+    const sessionReply = vi.fn(async () => 'om_owner_failure_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    // Start at the last attempt: retry scheduling is covered extensively above;
+    // this case isolates the terminal degradation contract.
+    deliver(ds, finalOutputMsg(), 'tag', 2, complete);
+    await vi.runAllTimersAsync();
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(sessionReply.mock.calls[0][1]).toContain('bridge_not_ready');
+    expect(sessionReply.mock.calls[0][5]).toMatchObject({ responseKind: 'auxiliary' });
+    expect(sessionReply.mock.calls[0][1]).not.toContain('final answer');
+    expect(complete).toHaveBeenCalledWith(false);
+  });
+
+  it('fails closed when an owner session has lost the exact turn policy', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.substituteOwnerSession = true;
+    ds.session.replyTargets = {};
+    const sessionReply = vi.fn(async () => 'om_policy_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, finalOutputMsg(), 'tag', 2, complete);
+    await vi.runAllTimersAsync();
+    expect(substituteOwnerMocks.send).not.toHaveBeenCalled();
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(sessionReply.mock.calls[0][1]).toContain('turn_policy_unavailable');
+    expect(sessionReply.mock.calls[0][1]).not.toContain('final answer');
+    expect(sessionReply.mock.calls[0][5]).toMatchObject({ responseKind: 'auxiliary' });
+    expect(complete).toHaveBeenCalledWith(false);
   });
 
   it.each(['final', 'failure', 'live failure'])('persists a private %s before acknowledging worker delivery', async outcome => {

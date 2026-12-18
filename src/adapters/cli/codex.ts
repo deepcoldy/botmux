@@ -30,6 +30,9 @@ import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInput
 import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
 import { userPromptHookCommand } from '../hook-command.js';
 import { codexVersionAtLeast, parseCodexVersion } from './codex-app-turn.js';
+import { defaultGatewayEntry } from '../../core/plugins/mcp/gateway-installer.js';
+import { MCP_GATEWAY_FORWARDED_ENV_KEYS } from '../../core/plugins/mcp/environment.js';
+import { effectiveMcpGatewayMaxToolTimeoutMs } from '../../core/plugins/mcp/runtime-options.js';
 
 /** First codex-cli release that emits OSC 7501 program status (see the
  *  adapter's supportsProgramStatus note). */
@@ -37,6 +40,26 @@ export const CODEX_PROGRAM_STATUS_MIN_VERSION = '0.163.0';
 /** First release whose UserPromptSubmit additionalContext was verified end-to-end
  * against the native hook protocol by Botmux. Older/unknown versions stay inline. */
 export const CODEX_INVISIBLE_PROMPT_HOOK_MIN_VERSION = '0.177.4';
+
+/** Process-scoped, default-deny Codex launch for a dedicated substitute
+ * session. The only MCP server reconstructed below is Botmux's restricted
+ * gateway snapshot; unrelated configured MCP servers are replaced. */
+export function codexSubstituteReadOnlyArgs(entry = defaultGatewayEntry()): string[] {
+  return [
+    '--sandbox', 'read-only',
+    '-c', 'approval_policy="never"',
+    '-c', 'sandbox_mode="read-only"',
+    '-c', 'tools.shell=false',
+    '-c', 'tools.unified_exec=false',
+    '-c', 'features.shell_tool=false',
+    '-c', 'features.unified_exec=false',
+    '-c', 'mcp_servers={}',
+    '-c', `mcp_servers.botmux.command=${JSON.stringify(entry.command)}`,
+    '-c', `mcp_servers.botmux.args=${JSON.stringify(entry.args)}`,
+    '-c', `mcp_servers.botmux.env_vars=${JSON.stringify(MCP_GATEWAY_FORWARDED_ENV_KEYS)}`,
+    '-c', `mcp_servers.botmux.tool_timeout_sec=${Math.ceil(effectiveMcpGatewayMaxToolTimeoutMs(entry.maxToolTimeoutMs) / 1_000)}`,
+  ];
+}
 
 const invisiblePromptHookVersionCache = new Map<string, {
   at: number;
@@ -394,7 +417,10 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       };
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection, substituteReadOnly }) {
+      if (substituteReadOnly === true && (remoteWsUrl || remoteThreadId)) {
+        throw new Error('substitute read-only mode requires a direct Codex process; RPC/remote viewers cannot enforce the tool policy');
+      }
       if (promptInjection === 'none') {
         assertNoGlobalBotmuxSkills(join(dataHome(), 'skills'));
       }
@@ -448,7 +474,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // is OFF and the outer Seatbelt profile is the sole enforcer.
       const baseArgs = [
         ...(codexProfile ? (codexProfile.startsWith('-') ? [`--profile=${codexProfile}`] : ['--profile', codexProfile]) : []),
-        ...(!disableCliBypass ? ['--dangerously-bypass-approvals-and-sandbox'] : []),
+        ...(!disableCliBypass && substituteReadOnly !== true ? ['--dangerously-bypass-approvals-and-sandbox'] : []),
         // Codex 0.14x added a second interactive gate AFTER folder trust: the
         // botmux-installed UserPromptSubmit + Stop hooks in ~/.codex/hooks.json
         // must be manually trusted ("Press t to trust"), and every botmux upgrade
@@ -463,7 +489,8 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
         // is gated by its own global toggle `bypassHookTrust` (default ON, operator can
         // disable) — expressing "approvals bypassed, hook-trust review kept". Still
         // ANDed with `!disableCliBypass`: a restricted bot never gets it regardless.
-        ...(!disableCliBypass && bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
+        ...(!disableCliBypass && substituteReadOnly !== true && bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
+        ...(substituteReadOnly === true ? codexSubstituteReadOnlyArgs() : []),
         '--no-alt-screen',
         '-c',
         `shell_environment_policy.set.BOTMUX_SESSION_ID=${JSON.stringify(shellSubprocessEnv?.BOTMUX_SESSION_ID ?? sessionId)}`,

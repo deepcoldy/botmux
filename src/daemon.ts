@@ -640,7 +640,7 @@ import {
 } from './core/types.js';
 import { assertMessageTopicAvailable, assertSendTopicsAvailable, TopicSendError } from './cli/topic-send-guard.js';
 import { getMessageDetail as getTopicMessageDetail } from './im/lark/client.js';
-import { computeSoloSessionForBot, effectiveReplyDelivery } from './core/reply-delivery.js';
+import { computeSoloSessionForBot, effectiveReplyDelivery, supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
 import {
   bindPrincipalLaneAdmissionKeys,
   principalLanePendingAdmissionKey,
@@ -1397,6 +1397,8 @@ import type { WorkflowDaemonMutation } from './workflows/v3/daemon-ipc-client.js
 import type { SavedWorkflowActorContext } from './workflows/v3/library-service.js';
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
+import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
 import { pluginCommandGateway } from './core/plugins/commands/runtime.js';
 import type { PluginCommandTable } from './core/plugins/commands/gateway.js';
 import { runPluginSlashCommand } from './core/plugins/commands/execute.js';
@@ -5336,6 +5338,73 @@ function observeAdmittedSubstituteTurn(ds: DaemonSession, turnId: string): void 
   if (origin?.sourceMessageId && !origin.crossChatOrigin && ds.chatId) {
     admitSubstituteRoute(config.session.dataDir, ds.larkAppId, ds.chatId, origin.sourceMessageId, ds.session.sessionId, turnId);
   }
+}
+
+async function prepareSubstituteModeAdmission(
+  larkAppId: string,
+  chatId: string,
+  trigger: NonNullable<RoutingContext['substituteTrigger']>,
+  effectiveBot = getBot(larkAppId).config,
+): Promise<string | undefined> {
+  const bot = effectiveBot;
+  const mode = bot.substituteMode;
+  delete trigger.readOnly;
+  trigger.replyAsOwner = mode?.replyAsOwner === true;
+  if ((trigger.replyAsOwner || mode?.readOnlyTools === true)
+    && !supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox: bot.sandbox })) {
+    return 'owner_reply_transcript_unsupported';
+  }
+  if (mode?.readOnlyTools !== true) return undefined;
+  const unsupported = substituteReadOnlySupportReason({
+    ...bot,
+    codexRpcInput: resolveBotCodexRpcInput(bot, config.codexRpcInputDefault),
+  });
+  if (unsupported) return `read_only_${unsupported}`;
+  trigger.readOnly = await resolveSubstituteChatTrust(larkAppId, chatId);
+  return undefined;
+}
+
+async function validateCurrentReadOnlySessionTrust(
+  ds: DaemonSession,
+  trigger?: RoutingContext['substituteTrigger'],
+): Promise<string | undefined> {
+  const marker = ds.session.substituteReadOnly;
+  if (!marker || marker.external) return undefined;
+  const current = trigger?.readOnly ?? await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId);
+  const admission = substituteReadOnlySessionAdmission(marker, current);
+  return admission.ok ? undefined : admission.reason;
+}
+
+function validateExistingSubstituteSession(
+  ds: DaemonSession,
+  trigger: NonNullable<RoutingContext['substituteTrigger']>,
+): string | undefined {
+  if (trigger.readOnly) {
+    const admission = substituteReadOnlySessionAdmission(ds.session.substituteReadOnly, trigger.readOnly);
+    if (!admission.ok) return admission.reason;
+  }
+  if (trigger.replyAsOwner && ds.session.substituteOwnerSession !== true) {
+    return 'owner_reply_existing_send_session';
+  }
+  return undefined;
+}
+
+function freezeSubstituteSessionPolicy(
+  session: DaemonSession['session'],
+  trigger: RoutingContext['substituteTrigger'],
+): void {
+  if (!trigger) return;
+  if (trigger.readOnly) session.substituteReadOnly = { schemaVersion: 1, ...trigger.readOnly };
+  if (trigger.replyAsOwner || trigger.readOnly) session.substituteTranscriptDelivery = true;
+  if (trigger.replyAsOwner) session.substituteOwnerSession = true;
+}
+
+async function rejectSubstituteAdmission(ctx: RoutingContext, reason: string): Promise<void> {
+  logger.warn(`[substitute:${ctx.larkAppId}] admission refused reason=${reason} message=${ctx.messageId}`);
+  await replyMessage(ctx.larkAppId, ctx.messageId,
+    tr('daemon.substitute_policy_rejected', { reason }, localeForBot(ctx.larkAppId)), 'text')
+    .catch(error => logger.warn(`[substitute] rejection notice failed: ${error instanceof Error ? error.message : String(error)}`));
+  markIngressAdmitted(ctx);
 }
 
 export async function noteTurnReceived(
@@ -30539,6 +30608,7 @@ async function runPassthroughCascade(args: {
   senderOpenId?: string;
   senderIsBot: boolean;
   substitute: boolean;
+  substituteReplyAsOwner?: boolean;
 }): Promise<void> {
   const { ds, items, anchor, larkAppId, data, ctx, parsed } = args;
   const loc = localeForBot(larkAppId);
@@ -30598,6 +30668,7 @@ async function runPassthroughCascade(args: {
           senderOpenId: args.senderOpenId,
           senderIsBot: args.senderIsBot,
           substitute: args.substitute,
+          substituteReplyAsOwner: args.substituteReplyAsOwner,
           inThread: !!parsed.threadId,
           // 最后一条沿用真实 messageId（与单条透传逐字相同）；之前的用派生 id。
           ...(last ? {} : { turnId: `${parsed.messageId}#c${i + 1}` }),
@@ -30686,6 +30757,8 @@ function deliverPassthroughToExistingSession(
     senderOpenId?: string;
     senderIsBot: boolean;
     substitute: boolean;
+    /** Frozen owner-identity choice for this exact inbound turn. */
+    substituteReplyAsOwner?: boolean;
     /** The inbound message carried a Lark thread_id (see
      *  FrozenSessionReplyContext.inThread). */
     inThread?: boolean;
@@ -30777,6 +30850,7 @@ function deliverPassthroughToExistingSession(
     beginReplyTargetTurn(ds, turn.replyRootId, turnId, new Date().toISOString(), {
       quoteOnly: substituteReplyMode === 'quote',
       substitute: turn.substitute,
+      substituteReplyAsOwner: turn.substituteReplyAsOwner === true,
       senderOpenId: turn.senderOpenId,
       participants: passthroughWindow.participants,
       participantsIncomplete: passthroughWindow.incomplete,
@@ -30880,6 +30954,7 @@ async function startInitialPassthroughSession(args: {
   commandContent: string;
   senderOpenId?: string;
   substitute: boolean;
+  substituteReplyAsOwner?: boolean;
   /** Bot-locked union_id (quota gate's teamBot leg — bot senders only). */
   senderUnionId?: string;
   /** Feishu-stamped bot app_id paired with senderUnionId for external roster entries. */
@@ -30915,7 +30990,7 @@ async function startInitialPassthroughSession(args: {
 }): Promise<void> {
   const {
     larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId,
-    parsed, promptResources, commandContent, senderOpenId, substitute, senderUnionId, senderAppId,
+    parsed, promptResources, commandContent, senderOpenId, substitute, substituteReplyAsOwner, senderUnionId, senderAppId,
     memberUnionId, ownerOpenId, ownerUnionId, creatorOpenId, botSender,
     senderIsBot, cardlessForceTopicSeed, onDurablyAdmitted,
     routeToCanonicalOwner, lifecycle,
@@ -31033,7 +31108,7 @@ async function startInitialPassthroughSession(args: {
   const substituteReplyMode = substitute
     ? (getBot(larkAppId).config.substituteMode?.replyMode ?? 'thread')
     : 'thread';
-  beginReplyTargetTurn(ds, replyRootId, messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute, senderOpenId, participants: initialWindow.participants, participantsIncomplete: initialWindow.incomplete, inThread: !!parsed.threadId, sourceMessageId: parsed.messageId });
+  beginReplyTargetTurn(ds, replyRootId, messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute, substituteReplyAsOwner: substitute && substituteReplyAsOwner === true, senderOpenId, participants: initialWindow.participants, participantsIncomplete: initialWindow.incomplete, inThread: !!parsed.threadId, sourceMessageId: parsed.messageId });
   sessionStore.updateSession(ds.session);
   const registration = await claimNewDaemonSession(activeSessions, ds);
   if (!registration.accepted) {
@@ -32626,6 +32701,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 斜杠命令执行段已搬到 executeNewTopicSlash（输入全部显式）；true = 已处理。
   if (!forceTopic) cliLaunchSnapshot = openingSnapshot(cmdContent);
   const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
+  if (substituteTrigger) {
+    const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg);
+    if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
+  }
   const tmatesOpening = isTMatesSelection(botCfg.cliId, botCfg.wrapperCli);
   // A listener observed the sender. That person did not request a TMates run.
   if (tmatesOpening && messageListener) return;
@@ -32980,6 +33059,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     ...(messageListener ? { messageListenerExecution: retargetMessageListenerExecution(replyAnchorId, messageListener.execution) } : {}),
   });
   if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
+  freezeSubstituteSessionPolicy(session, substituteTrigger);
   if (messageListener?.autoCloseAfterCompletion === true) session.messageListenerAutoClose = true;
   if (messageListener) rememberMessageListenerExecution(session, retargetMessageListenerExecution(replyAnchorId, messageListener.execution));
   const now = Date.now();
@@ -33117,7 +33197,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // Turn key is the reply anchor (== messageId outside session-group births) so
   // the per-turn reply context and currentReplyTarget.turnId line up with the
   // worker's turn id — current-turn provenance requires that equality.
-  beginReplyTargetTurn(ds, replyRootId, replyAnchorId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, senderOpenId, participants: newTopicWindow.participants, participantsIncomplete: newTopicWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
+  beginReplyTargetTurn(ds, replyRootId, replyAnchorId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, senderOpenId, participants: newTopicWindow.participants, participantsIncomplete: newTopicWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
   sessionStore.updateSession(ds.session);
   const registration = await claimNewDaemonSession(activeSessions, ds);
   if (!registration.accepted) {
@@ -33626,7 +33706,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
           cmd,
           commandContent,
           senderOpenId,
-          substitute: !!substituteTrigger,
+          substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
           memberUnionId: senderUnionId, // 原始 union（人腿），不锁 bot
@@ -35843,6 +35923,15 @@ async function handleThreadReplyAdmittedInner(
   // `dsPre` only until the continuity step below may resume a closed session;
   // `ds` is then const so TypeScript keeps its narrowing in later closures.
   let dsPre = workflowGate ? workflowGate.session.current : activeSessions.get(runtimeSessionKey);
+  if (substituteTrigger) {
+    const rejection = await prepareSubstituteModeAdmission(larkAppId, ctxChatId, substituteTrigger)
+      ?? (dsPre ? validateExistingSubstituteSession(dsPre, substituteTrigger) : undefined);
+    if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
+  }
+  if (dsPre?.session.substituteReadOnly) {
+    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
+    if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
+  }
   let pendingTopicContinuity: Omit<TopicContinuityRecord, 'at'> | undefined;
   let announceFreshTopicSession = false;
   if (!workflowGate && effortSessionIsCurrent && !effortSessionIsCurrent()) return;
@@ -35952,7 +36041,7 @@ async function handleThreadReplyAdmittedInner(
       );
       beginReplyTargetTurn(dsPre, replyRootId, parsed.messageId, new Date().toISOString(), {
         quoteOnly: substituteReplyMode === 'quote',
-        substitute: !!substituteTrigger,
+        substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
         senderOpenId: callerOpenId,
         participants: window.participants,
         participantsIncomplete: window.incomplete,
@@ -36199,6 +36288,15 @@ async function handleThreadReplyAdmittedInner(
     dsPre = activeSessions.get(runtimeSessionKey);
   }
 
+  if (dsPre?.session.substituteReadOnly) {
+    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
+    if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
+  }
+  if (substituteTrigger && dsPre) {
+    const rejection = validateExistingSubstituteSession(dsPre, substituteTrigger);
+    if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
+  }
+
   const ds = dsPre;
   // Continuity can change the target. Only now can a fresh opening consume
   // the entry selection. Neither quoted nor report hints work on TMates.
@@ -36349,7 +36447,7 @@ async function handleThreadReplyAdmittedInner(
     const existingWindow = buildTurnParticipants(larkAppId, callerOpenId, senderIsBotTriState(parsed.senderType, isForeignBot), parsed.mentions, undefined, existingPostAt);
     beginReplyTargetTurn(ds, replyRootId, parsed.messageId, new Date().toISOString(), {
       quoteOnly: substituteReplyMode === 'quote',
-      substitute: !!substituteTrigger,
+      substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
       senderOpenId: callerOpenId,
       participants: existingWindow.participants,
       participantsIncomplete: existingWindow.incomplete,
@@ -36817,6 +36915,7 @@ async function handleThreadReplyAdmittedInner(
     });
     if (ctx.messageListener) rememberMessageListenerExecution(session,
       retargetMessageListenerExecution(parsed.messageId, ctx.messageListener.execution));
+    freezeSubstituteSessionPolicy(session, substituteTrigger);
     if (pendingTopicContinuity) {
       session.continuity = { ...pendingTopicContinuity, at: new Date().toISOString() };
       sessionStore.updateSession(session);
@@ -36957,7 +37056,7 @@ async function handleThreadReplyAdmittedInner(
       : 'thread';
     const autoCreatePostAt = prepared?.postParticipantMentions ?? collectPostAtMentions(data?.message, ctx.forwardSeedData?.message);
     const autoCreateWindow = buildTurnParticipants(larkAppId, senderOId, senderIsBotTriState(parsed.senderType, isForeignBot), parsed.mentions, autoCreateSender?.name, autoCreatePostAt);
-    beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, senderOpenId: senderOId, participants: autoCreateWindow.participants, participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
+    beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, senderOpenId: senderOId, participants: autoCreateWindow.participants, participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
     sessionStore.updateSession(newDs.session);
     const registration = await claimNewDaemonSession(activeSessions, newDs);
     if (!registration.accepted) {
@@ -38302,7 +38401,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       replyRootId,
       senderOpenId: senderOpenId,
       senderIsBot: isForeignBotSender,
-      substitute: !!substituteTrigger,
+      substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
     }).catch(err => {
       logger.error(`[${anchor.substring(0, 12)}] cascade failed: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -38517,7 +38616,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           cmd,
           commandContent,
           senderOpenId: senderOpenId,
-          substitute: !!substituteTrigger,
+          substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
           memberUnionId: senderUnionId, // 原始 union（人腿），不锁 bot
@@ -38586,7 +38685,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           replyRootId,
           senderOpenId: senderOpenId,
           senderIsBot: isForeignBotSender,
-          substitute: !!substituteTrigger,
+          substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           inThread: !!parsed.threadId,
           onDelivered: () => markIngressAdmitted(ctx),
         });

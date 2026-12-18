@@ -380,6 +380,9 @@ export interface CliAdapter {
      *  the identity routing_rules (no other bot to route to). Ignored for
      *  'send'. */
     solo?: boolean;
+    /** Dedicated substitute read-only session. Adapters that cannot hard-enforce
+     * the policy reject it at admission; no adapter may silently ignore it. */
+    substituteReadOnly?: boolean;
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;

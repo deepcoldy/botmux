@@ -1446,6 +1446,15 @@ export interface SubstituteModeConfig {
   excludedChats?: string[];
   /** When true, do not automatically DM the owner a control card for substitute-mode sessions. */
   disableControlCard?: boolean;
+  /** Send the generated final answer through an enabled im-user-bridge as the
+   *  authenticated owner. Default false preserves bot-identity delivery. */
+  replyAsOwner?: boolean;
+  /** Optional substitute-specific owner-send signature; absent inherits the
+   *  steward signature. One idempotent append layer prevents duplicate suffixes. */
+  ownerSendSignature?: string;
+  /** Hard read-only tool policy for dedicated substitute sessions. Default false
+   *  keeps the existing CLI/tool behaviour. */
+  readOnlyTools?: boolean;
   /** How the bot replies to a substitute-mode trigger:
    *  - 'thread' (default): reply in a Lark thread under the trigger message.
    *  - 'quote': quote-reply the trigger message without creating a new topic.

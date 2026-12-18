@@ -2623,6 +2623,7 @@ export const messages: Record<string, string> = {
   // fail closed：任一项不合法就整条不生效，所以这条回复是用户唯一的反馈，
   // 必须指名道姓说清哪一项错了。
   'daemon.cascade_unsupported': '⚠️ 当前会话的后端（远端沙箱 / 接管的外部会话）不支持在一条消息里级联多条命令，请分条发送。',
+  'daemon.substitute_policy_rejected': '⚠️ 替身模式的安全约束无法在本会话硬执行，本条未交给 CLI（{reason}）。请新开替身话题/会话，或检查 CLI、后端、transcript 投递与只读配置；不会降级为全权限运行。',
   'daemon.cascade_timeout': '⚠️ CLI 在 {seconds}s 内没有空闲下来，级联里剩余的 {n} 条已按原样直接发出。',
   'daemon.cascade_worker_gone': '⚠️ 会话在级联执行中途结束了，剩余的 {n} 条没有发送。',
   'daemon.cascade_busy': '⚠️ 上一条级联还在执行，这条请等它完成后再发。',
@@ -3281,6 +3282,7 @@ export const messages: Record<string, string> = {
   'worker.final_output_undelivered': '⚠️ 这一轮的回复没有发到群里：botmux 无法确认它出自本话题当前在运行的那个 CLI 进程（CLI 进程可能已经更换，比如 botmux 或会话重启前后；或者这个会话已被别的进程接管）。为免把不属于本话题的内容发进来，这段回复被拦下了。{recovery}',
   'worker.final_output_undelivered_archived': '回复原文已保存在 bot 所在机器的 {dir} 下，文件名以拦下的时间 {stamp} 开头（`find {dir} -name "{stamp}*"` 可找到）；也可以在网页终端查看完整输出，需要时请重新发送消息。',
   'worker.final_output_undelivered_unarchived': '请在网页终端查看完整输出，需要时请重新发送消息。',
+  'worker.substitute_owner_send_failed': '⚠️ 本人身份代答失败（{code}）。本条由 Bot 明确提示：原答复没有以本人身份发送，也不会由 Bot 冒充本人补发；原文保留在未投递恢复流程中，请检查 im-user-bridge 插件的就绪与登录状态后重试。',
   'worker.coco_session_dir_gone': '⚠️ 当前 CoCo 进程的会话目录已被删除（可能是 e2e 测试清理或手动 rm），写到 events.jsonl 的内容会落到一个失效 inode 上，桥接读不到。请重启 CoCo 后重新 /adopt。',
   'worker.opencode_auto_needs_upgrade': '本次使用 {cliName} {version}，该版本不支持 {flag}。如果工具操作等待确认，请在此会话的可写终端中处理，或请有操作权限的同事协助。升级到 {minVersion} 或更高版本即可使用这个启动选项。',
   'worker.cli_flag_needs_upgrade': '⚠️ 本机 {cliName} 是 {version}，低于 {minVersion}，不支持启动参数 {flag}，这次启动已经去掉了它（旧版本没有 hooks 信任确认这一步，启动不受影响）。建议升级到 {minVersion} 或更新的版本；PATH 上装了多份时，请确认 bot 实际用的是哪一份（`which -a traex traecli`）。',
