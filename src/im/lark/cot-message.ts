@@ -1408,12 +1408,15 @@ function buildToolCallResultContent(
   ds: DaemonSession,
   basePayload: Record<string, unknown>,
   script: string | undefined,
-  resultText: string,
+  entry: Extract<CotEntry, { kind: 'tool_result' }>,
   language: string | undefined,
   showToolResult: boolean,
 ): string {
+  const resultText = entry.result;
   if (!showToolResult || (!script && resultText.length === 0)) {
-    return JSON.stringify({ type: 'text', text: t('cot.tool.result_done', undefined, localeForBot(ds.larkAppId)) });
+    const marker = entry.compactStatus === 'failed' ? 'cot.compact.failed'
+      : entry.compactStatus === 'unknown' ? 'cot.compact.unknown' : 'cot.tool.result_done';
+    return JSON.stringify({ type: 'text', text: t(marker, undefined, localeForBot(ds.larkAppId)) });
   }
   const localCtx = localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
   const safeScript = script ? sanitizeLocalAddressText(script, localCtx) : undefined;
@@ -1673,7 +1676,7 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
   return [
     ev('TOOL_CALL_RESULT', {
       ...basePayload,
-      content: buildToolCallResultContent(ds, basePayload, script, entry.result, language, showToolResult),
+      content: buildToolCallResultContent(ds, basePayload, script, entry, language, showToolResult),
     }, state),
   ];
 }

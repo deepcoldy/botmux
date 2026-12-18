@@ -52,6 +52,7 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { CompactCodexProgress } from '../../src/services/codex-app-progress.js';
 import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
@@ -615,9 +616,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }
-    // Real spawn paths validate request env even when no overrides are present.
-    // Share the caller's scope so environment policy checks stay executable.
-    if (key === 'validatedLaunchEnv') {
+    if (key === 'CompactCodexProgress') return CompactCodexProgress;
+    // Both helpers need the caller's live state, including the current turn's
+    // mutable accumulator when the timer or terminal flush fires.
+    if (key === 'validatedLaunchEnv' || key === 'appendThinkingEntries') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }

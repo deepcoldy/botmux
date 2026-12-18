@@ -694,6 +694,23 @@ describe('handleCotThinkingUpdate', () => {
     expect(JSON.parse(result.content.content)).toEqual({ type: 'text', text: '✓ 已完成' });
   });
 
+  it.each([true, false])('keeps compact failures and missing results distinct from success (show results: %s)', async show => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
+    handleCotThinkingUpdate(makeDs(), upd([
+      { kind: 'tool_call', id: 'first', name: 'shell', args: '', compact: true },
+      { kind: 'tool_result', id: 'first', result: '✗ 3s\nError: private', compactStatus: 'failed' },
+      { kind: 'tool_call', id: 'second', name: 'shell', args: '', compact: true },
+      { kind: 'tool_result', id: 'second', result: '', compactStatus: 'unknown' },
+    ]));
+    await flush();
+    const results = pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT').map(e => e.content.content);
+    expect(results).toHaveLength(2);
+    expect(results[0]).toContain('✗');
+    expect(results[0].includes('private')).toBe(show);
+    expect(results[1]).toContain('未收到执行结果');
+    expect(results.join('')).not.toContain('✓');
+  });
+
   it('coalesces bursts to the latest entry list (single in-flight pump)', async () => {
     const ds = makeDs();
     let release: () => void = () => {};

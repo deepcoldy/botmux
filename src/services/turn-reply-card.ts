@@ -45,7 +45,11 @@ export interface ReplyCardDeliveryEvidence {
 }
 
 export type ReplyCardPhase = 'queued' | 'working' | 'waiting' | 'stopping' | 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded';
-export interface ReplyCardTool { id: string; name: string; subject: string; completed?: boolean; result?: string }
+export interface ReplyCardTool {
+  id: string; name: string; subject: string; completed?: boolean; result?: string;
+  /** Compact summaries can represent several calls. Preserve the outcome even with result bodies off. */
+  compactStatus?: 'pending' | 'done' | 'succeeded' | 'failed' | 'unknown';
+}
 export type ReplyCardActivity =
   | { kind: 'thinking' | 'progress'; id: string; text: string }
   | { kind: 'tool' | 'ask'; id: string };

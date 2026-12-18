@@ -5,7 +5,8 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { stripTrailingBridgeSentinelLine } from '../src/services/bridge-fallback-gate.js';
-import { publicReplyCardTools } from '../src/im/lark/turn-reply-card.js';
+import { CodexAppCotCollector } from '../src/services/codex-app-cot.js';
+import { buildTurnReplyCard, publicReplyCardTools } from '../src/im/lark/turn-reply-card.js';
 import type { CotEntry } from '../src/types.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
@@ -51,6 +52,173 @@ it.each(['codex-app', 'antigravity'])('reports only redacted activity stages for
   w.observeCotEntries([{ kind: 'thinking', text: 'secret' }], turn);
   expect(w.send.mock.calls).toEqual(['tool_started', 'tool_returned', 'model_output'].map(stage =>
     [{ type: 'turn_progress', ...turn, stage }]));
+});
+
+describe('Codex App progress before the shared cap', () => {
+  const turn = { turnId: 'om_task', dispatchAttempt: 1 };
+  function app(mode?: string) {
+    const w = worker(true);
+    w.lastInitConfig = { cliId: 'codex-app', codexAppProgress: mode, locale: 'zh' };
+    w.THINKING_ACCUMULATED_CAP = 60_000;
+    return w;
+  }
+  const call = (id: string, command = 'rg private-query src'): CotEntry =>
+    ({ kind: 'tool_call', id, name: 'shell', args: JSON.stringify({ command }) });
+  const result = (id: string, value = '✓ 2s\nprivate-output'): CotEntry =>
+    ({ kind: 'tool_result', id, result: value });
+
+  it('keeps late public updates while grouping successful routine commands across batches', () => {
+    const w = app();
+    const collector = new CodexAppCotCollector();
+    for (let i = 1; i <= 80; i++) {
+      const item = { type: 'commandExecution', command: 'rg private-query src', id: 'tool-' + i };
+      w.observeCotEntries(collector.observe('item/started', { item }), turn);
+      w.observeCotEntries(collector.observe('item/completed', {
+        item: { ...item, exitCode: 0, aggregatedOutput: 'private-output'.repeat(80) },
+      }), turn);
+      if (i % 10 === 0) w.observeCotEntries([{ kind: 'text', text: 'checkpoint ' + i }], turn);
+    }
+    w.flushThinkingUpdate(true);
+    const tools = publicReplyCardTools(w.thinkingEntries, true);
+    expect(tools.map(t => t.subject)).toEqual(Array(8).fill('× 10'));
+    expect(tools.every(t => t.completed)).toBe(true);
+    expect(JSON.stringify(w.thinkingEntries)).not.toMatch(/private-query|private-output/);
+    expect(w.thinkingEntries.filter((e: CotEntry) => e.kind === 'text')).toHaveLength(8);
+    expect(w.thinkingEntries.at(-1)).toEqual({ kind: 'text', text: 'checkpoint 80' });
+    expect(w.send.mock.calls.filter(([m]: any[]) => m.type === 'turn_progress')).toHaveLength(168);
+  });
+
+  it('counts grouped records, distinguishes failures and respects both card visibility switches', () => {
+    const w = app();
+    w.observeCotEntries([call('a'), result('a'), call('b'), result('b'), call('c', 'bun run build'),
+      result('c', '✗ 8s\ncompiling\nError: incomplete')], turn);
+    const render = (showTools = true, showToolResults = true) => buildTurnReplyCard({
+      version: 1, mode: 'unified', larkAppId: 'app_test', sessionId: 's', turnId: turn.turnId, chatId: 'oc_chat', rootId: 'om_root',
+      phase: 'working', createdAtMs: 1, progress: [], tools: publicReplyCardTools(w.thinkingEntries, true),
+    }, { showProcess: true, showTools, showToolResults, canStop: true });
+    expect(render()).toContain('2 条工具记录');
+    expect(render()).toContain('× 2');
+    expect(render()).toContain('构建');
+    expect(render()).toContain('Error: incomplete');
+    expect(render()).not.toContain('✓');
+    expect(render(true, false)).toContain('✗');
+    expect(publicReplyCardTools(w.thinkingEntries, false).at(-1)).toMatchObject({ compactStatus: 'failed' });
+    expect(render(true, false)).not.toMatch(/incomplete|8s/);
+    expect(render(false)).not.toMatch(/× 2|构建|incomplete|工具记录/);
+  });
+
+  it('preserves an actionable failure after routine details stop and still bounds repeated errors', () => {
+    const w = app();
+    w.THINKING_ACCUMULATED_CAP = 800;
+    w.observeCotEntries([{ kind: 'thinking', text: 'x'.repeat(600) }], turn);
+    for (let i = 0; i < 20; i++) w.observeCotEntries([call(String(i)), result(String(i), '✗ 2s\nError: inaccessible')], turn);
+    const progress = { kind: 'text', text: 'next steps'.repeat(10) };
+    w.observeCotEntries([progress], turn);
+    expect(publicReplyCardTools(w.thinkingEntries, true)[0].result).toContain('inaccessible');
+    expect(w.thinkingEntries.at(-1)).toEqual(progress);
+  });
+
+  it('shows progress during an uninterrupted series of tools and drains the remainder once', () => {
+    const w = app();
+    for (let i = 0; i < 12; i++) w.observeCotEntries([call(String(i)), result(String(i))], turn);
+    w.flushThinkingUpdate();
+    expect(publicReplyCardTools(w.thinkingEntries, true).map(t => t.subject)).toEqual(['× 10']);
+    w.flushThinkingUpdate(true);
+    w.flushThinkingUpdate(true);
+    expect(publicReplyCardTools(w.thinkingEntries, true).map(t => t.subject)).toEqual(['× 10', '× 2']);
+  });
+
+  it('keeps file edits, tests, and failures separate, without copying command lines or successful output', () => {
+    const w = app('compact');
+    w.observeCotEntries([call('test', 'bun run test -- private-query'),
+      { kind: 'tool_call', id: 'edit', name: 'apply_patch', args: '{"path":"/private/path/view.ts"}' }], turn);
+    expect(publicReplyCardTools(w.thinkingEntries, true).map(t => t.id)).toEqual(['test', 'edit']);
+    w.observeCotEntries([result('edit'), result('test', '✗ 3s\nError: invalid format ' + 'x'.repeat(900)),
+      call('read'), result('read', '✗ 20ms\nENOENT')], turn);
+    w.flushThinkingUpdate(true);
+    const tools = publicReplyCardTools(w.thinkingEntries, true);
+    expect(tools.find(t => t.id === 'edit')).toMatchObject({ subject: 'view.ts', completed: true, result: '✓ 2s' });
+    expect(tools.find(t => t.id === 'test')?.result).toContain('invalid format');
+    expect(tools.find(t => t.id === 'read')?.result).toContain('ENOENT');
+    expect(JSON.stringify(w.thinkingEntries)).not.toMatch(/private-|\/private\/|x{300}/);
+    expect(JSON.stringify(publicReplyCardTools(w.thinkingEntries, false))).not.toContain('invalid format');
+  });
+
+  it('keeps narration between groups and never marks an unfinished build as successful', () => {
+    const w = app();
+    const progress = { kind: 'text', text: 'starting verification' };
+    w.observeCotEntries([call('a'), result('a'), progress, call('b'), result('b'), call('c', 'npm run build')], turn);
+    w.flushThinkingUpdate(true);
+    expect(w.thinkingEntries[2]).toEqual(progress);
+    expect(publicReplyCardTools(w.thinkingEntries, true)).toMatchObject([
+      { subject: '× 1' }, { subject: '× 1' }, { id: 'c', completed: true, compactStatus: 'unknown' },
+    ]);
+  });
+
+  it('reserves room for public text even after a long stream of tool details and summaries', () => {
+    const w = app();
+    w.THINKING_ACCUMULATED_CAP = 500;
+    for (let i = 0; i < 50; i++) {
+      w.observeCotEntries([{ kind: 'thinking', text: 'x'.repeat(80) }, call(String(i), 'bun run build'), result(String(i))], turn);
+    }
+    const progress = { kind: 'text', text: 'last checkpoint' };
+    w.observeCotEntries([progress], turn);
+    w.flushThinkingUpdate(true);
+    expect(w.thinkingEntries).toContainEqual(progress);
+    expect(w.thinkingTotalChars).toBeLessThanOrEqual(500);
+    expect(publicReplyCardTools(w.thinkingEntries, true).every(t => t.completed)).toBe(true);
+  });
+
+  it('retains the file count when the runner truncates a long edit list', () => {
+    const w = app();
+    const item = { id: 'many', type: 'fileChange',
+      changes: Array.from({ length: 20 }, (_, i) => ({ path: '/private/' + 'a'.repeat(60) + '/' + i + '.ts' })) };
+    w.observeCotEntries(new CodexAppCotCollector().observe('item/started', { item }), turn);
+    expect(publicReplyCardTools(w.thinkingEntries, true)[0].subject).toBe('20 个文件');
+    expect(JSON.stringify(w.thinkingEntries)).not.toContain('/private/');
+  });
+
+  it('keeps append-only snapshots for search, multi-file edits and a capped unfinished build', () => {
+    const w = app();
+    w.THINKING_ACCUMULATED_CAP = 120;
+    w.observeCotEntries([
+      { kind: 'tool_call', id: 's', name: 'web_search', args: 'private-query' },
+      { kind: 'tool_call', id: 'e', name: 'apply_patch', args: '{"path":"2 files: /a, /b"}' },
+      result('e'), call('b', "/bin/zsh -lc 'bun run build'"),
+    ], turn);
+    w.flushThinkingUpdate();
+    expect(publicReplyCardTools(w.thinkingEntries, true).map(t => t.subject)).toEqual(['× 1', '2 个文件', '构建']);
+    w.observeCotEntries([{ kind: 'text', text: 'x'.repeat(120) }], turn);
+    w.flushThinkingUpdate();
+    w.flushThinkingUpdate(true);
+    w.flushThinkingUpdate(true);
+    const updates = w.send.mock.calls.map(([m]: any[]) => m).filter((m: any) => m.type === 'thinking_update');
+    expect(updates).toHaveLength(3);
+    const [first, second, last] = updates.map((m: any) => m.entries);
+    expect(second.slice(0, first.length)).toEqual(first);
+    expect(last.slice(0, second.length)).toEqual(second);
+    expect(last.slice(-2)).toEqual([{ ...result('b', ''), compactStatus: 'unknown' }, ellipsis]);
+    expect(w.thinkingTotalChars).toBe(120);
+  });
+
+  it('flushes short groups before switching attempts, without repeating or carrying them over', () => {
+    const w = app();
+    w.observeCotEntries([call('first'), result('first')], turn);
+    w.observeCotEntries([{ kind: 'text', text: 'retry' }], { ...turn, dispatchAttempt: 2 });
+    w.flushThinkingUpdate(true);
+    const updates = w.send.mock.calls.map(([m]: any[]) => m).filter((m: any) => m.type === 'thinking_update');
+    expect(updates.map((m: any) => m.dispatchAttempt)).toEqual([1, 2]);
+    expect(publicReplyCardTools(updates[0].entries, true)).toHaveLength(1);
+    expect(updates[1].entries).toEqual([{ kind: 'text', text: 'retry' }]);
+  });
+
+  it.each([['codex-app', 'detailed'], ['claude-code', undefined]])('preserves raw entries in %s / %s', (cliId, mode) => {
+    const w = app(mode);
+    w.lastInitConfig.cliId = cliId;
+    const entries = [call('debug'), result('debug')];
+    w.observeCotEntries(entries, turn);
+    expect(w.thinkingEntries).toEqual(entries);
+  });
 });
 
 describe('worker CoT accumulated cap', () => {

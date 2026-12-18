@@ -15,3 +15,27 @@ erasing CLI transcripts or historical data.
 This adds an optional body-verbosity preference to the single-switch design
 introduced in #1477. It intentionally keeps the master switch, defaults and tool
 completion events unchanged, at the cost of one additional bot preference.
+
+## Codex App progress detail
+
+Codex App defaults to `codexAppProgress: "compact"`. Existing bot configurations
+need no migration. To inspect command arguments and output during debugging,
+run `/botconfig set codexAppProgress detailed`. Use
+`/botconfig unset codexAppProgress` to restore the default. The setting applies
+when the bot next starts a worker. It does not rewrite a running timeline.
+
+Compact mode groups routine activity in batches of up to ten, flushing at
+progress messages, milestones, failures and the end of each attempt. It shows
+file names or a file count, recognizes common build and test commands, and
+keeps status and elapsed time when available. Failures can include one short
+line from the output. This is a display preference and does not redact secrets.
+
+The worker counts activity before grouping. Both modes keep the 60,000-character
+limit per attempt. In compact mode, ordinary details stop at 45,000 characters
+and failures can use up to 52,500, reserving the rest for public updates. Both
+modes respect the existing process, thinking, tool and result visibility settings.
+
+The same simulated task in compact mode (left) and detailed mode (right)
+illustrates the expanded activity panel.
+
+![Codex App activity panel preview](assets/codex-app-progress-preview.png)
