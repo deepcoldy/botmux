@@ -454,6 +454,17 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // preferred-model relaunch; both go green on a single-job rerun.
   'test/traex-auto-model-capacity-policy.integration.test.ts',
   'test/traex-auto-model-capacity-recovery.integration.test.ts',
+  // traex-terminal-pty-desync.repro spawns the same real Worker + node-pty +
+  // fake TraeX tree with several long restart/reselect cases (~98s measured)
+  // and tight 12s IPC-delivery barriers. On PR #5560 head c66bfaf its parallel
+  // shard failed twice under the 30/30 self-hosted saturation with migrating
+  // barrier timeouts (run 50254785585 jobs 155003222362 / rerun 155023520854,
+  // issue #3745): "timed out waiting for type-ahead into an already-started
+  // native successor" and "healthy corrections delivered before the active
+  // turn completes", alongside an 8s model-load helper RPC timeout. The final
+  // quarantine/no-replay assertions never failed; this is cold-start herd
+  // starvation, so remove sibling overlap with the same serial tail.
+  'test/traex-terminal-pty-desync.repro.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
