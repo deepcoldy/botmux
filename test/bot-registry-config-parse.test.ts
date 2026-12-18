@@ -24,6 +24,20 @@ describe('Bot document delivery config parsing', () => {
   });
 });
 
+describe('Session key proof config parsing', () => {
+  const parse = (extra: Record<string, unknown>) => parseBotConfigsFromText(JSON.stringify([
+    { larkAppId: 'session-key', larkAppSecret: 'secret', cliId: 'codex', ...extra },
+  ]))[0];
+  it('stays off unless explicitly enabled', () => {
+    expect(parse({}).sessionKeyProof).toBeUndefined();
+    expect(parse({ sessionKeyProof: false }).sessionKeyProof).toBe(false);
+    expect(parse({ sessionKeyProof: true }).sessionKeyProof).toBe(true);
+  });
+  it.each(['true', 1, null, {}])('rejects a non-boolean session key proof choice %j', value => {
+    expect(() => parse({ sessionKeyProof: value })).toThrow(/sessionKeyProof/);
+  });
+});
+
 describe('collaboration config validation at parse time', () => {
   const entry = (sessionGroup: unknown) => ({
     larkAppId: 'cli_collab_parse', larkAppSecret: 'secret', cliId: 'claude-code', p2pMode: 'group', sessionGroup,
