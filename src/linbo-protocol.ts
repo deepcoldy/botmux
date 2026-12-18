@@ -125,9 +125,15 @@ export class LinboStreamAccumulator {
   private errorCode?: string;
   private errorDetail?: string;
   private sawStructuredEvent = false;
+  private terminalEventReceived = false;
   private readonly plainFallbackLines: string[] = [];
 
   constructor(private readonly callbacks: LinboStreamEventCallbacks = {}) {}
+
+  /** Whether a native terminal event has already been consumed at this instant. */
+  hasTerminalEvent(): boolean {
+    return this.terminalEventReceived;
+  }
 
   pushLine(rawLine: string): void {
     const trimmed = rawLine.trim();
@@ -179,6 +185,7 @@ export class LinboStreamAccumulator {
         }
         break;
       case 'turn_done':
+        this.terminalEventReceived = true;
         if (typeof obj.text === 'string') this.doneText = obj.text;
         if (obj.state === 'cancelled') {
           this.state = 'cancelled';
@@ -194,6 +201,7 @@ export class LinboStreamAccumulator {
         }
         break;
       case 'error':
+        this.terminalEventReceived = true;
         this.state = 'failed';
         this.errorCode = typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim() : 'execution_failed';
         if (typeof obj.detail === 'string' && obj.detail.trim()) {

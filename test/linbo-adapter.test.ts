@@ -2,7 +2,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createLinboAdapter } from '../src/adapters/cli/linbo.js';
@@ -383,6 +383,25 @@ describe('Linbo per-group default model support', () => {
 });
 
 describe('linbo-runner end-to-end', () => {
+  const waitForRunnerCondition = async (
+    child: ChildProcessWithoutNullStreams,
+    condition: () => boolean,
+    label: string,
+    output: () => string,
+    timeoutMs = 15_000,
+  ): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!condition()) {
+      if (Date.now() > deadline || child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`Timed out waiting for ${label}; runner exit=${child.exitCode}/${child.signalCode}\n${output()}`);
+      }
+      await new Promise(r => setTimeout(r, 25));
+    }
+  };
+  const sendRunnerFrame = (child: ChildProcessWithoutNullStreams, payload: Record<string, unknown>): void => {
+    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+    child.stdin.write(`::botmux-linbo:${encoded}\n`);
+  };
   it('captures chatId on turn 1 and forwards --resume, --model, --thinking, and -a attachments on turn 2', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-runner-'));
     tempDirs.push(dir);
@@ -540,5 +559,159 @@ setTimeout(() => process.stdout.write(Buffer.concat([buf.subarray(cut), Buffer.f
     expect(content).toBe('中文回复');
     expect(content).not.toContain('\uFFFD');
     expect((final.payload as any).errorCode).toBeUndefined();
+  });
+
+  it('emits a cancelled final on Ctrl-C, stays alive, and resumes the next turn', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-cancel-'));
+    tempDirs.push(dir);
+    const fakeBin = join(dir, 'fake-linbo-cancel.mjs');
+    const logPath = join(dir, 'invocations.jsonl');
+    const signalPath = join(dir, 'signals.txt');
+    writeFileSync(fakeBin, `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+const stdin = readFileSync(0, 'utf8');
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv, stdin }) + '\\n');
+if (!argv.includes('--resume')) {
+  process.on('SIGINT', () => {
+    appendFileSync(${JSON.stringify(signalPath)}, 'SIGINT\\n');
+    // A CLI is allowed to acknowledge SIGINT with exit 0 and no terminal event.
+    // The runner must still settle the user-requested stop as cancelled.
+    process.exit(0);
+  });
+  process.stdout.write(JSON.stringify({ type: 'opened', chatId: 'chat_cancel' }) + '\\n');
+  setInterval(() => {}, 1000);
+} else {
+  process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 'turn_after_cancel', state: 'completed', text: 'after cancel' }) + '\\n');
+}
+`, 'utf8');
+    chmodSync(fakeBin, 0o755);
+
+    const child = spawnTsScript(RUNNER_SCRIPT, [
+      '--session-id', 'linbo-cancel-1', '--linbo-bin', fakeBin, '--cwd', dir,
+    ], {
+      env: { ...process.env, NODE_ENV: 'test' }, stdio: ['pipe', 'pipe', 'pipe'],
+    }) as ChildProcessWithoutNullStreams;
+    children.push(child);
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    const output = () => `stdout:\n${stdout}\nstderr:\n${stderr}`;
+    const finalFor = (turnId: string) => decodeOscMarkers(stdout).find(marker =>
+      marker.kind === 'final' && (marker.payload as any)?.turnId === turnId);
+
+    await waitForRunnerCondition(child, () => stdout.includes('Linbo CLI runner ready.'), 'runner ready', output);
+    sendRunnerFrame(child, { type: 'message', content: 'stop this turn', replyTurnId: 'bt-cancel', replyDispatchAttempt: 1 });
+    await waitForRunnerCondition(child, () => existsSync(logPath) && readJsonLines(logPath).length === 1, 'first invocation', output);
+    child.stdin.write('\x03');
+    await waitForRunnerCondition(child, () => finalFor('bt-cancel') !== undefined, 'cancelled final', output);
+
+    expect(finalFor('bt-cancel')?.payload).toMatchObject({
+      turnId: 'bt-cancel', dispatchAttempt: 1, errorCode: 'cancelled',
+    });
+    expect(child.exitCode).toBeNull();
+    expect(child.signalCode).toBeNull();
+    expect(readFileSync(signalPath, 'utf8')).toContain('SIGINT');
+
+    sendRunnerFrame(child, { type: 'message', content: 'next turn', replyTurnId: 'bt-after-cancel', replyDispatchAttempt: 1 });
+    await waitForRunnerCondition(child, () => finalFor('bt-after-cancel') !== undefined, 'post-cancel final', output);
+    expect(finalFor('bt-after-cancel')?.payload).toMatchObject({ content: 'after cancel' });
+    expect((finalFor('bt-after-cancel')?.payload as any).errorCode).toBeUndefined();
+    const invocations = readJsonLines(logPath) as Array<{ argv: string[] }>;
+    expect(invocations).toHaveLength(2);
+    expect(invocations[1]!.argv).toEqual(['-p', '-', '--json', '--resume', 'chat_cancel']);
+  });
+
+  it('preserves a native completion consumed before Ctrl-C', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-complete-before-cancel-'));
+    tempDirs.push(dir);
+    const fakeBin = join(dir, 'fake-linbo-complete-before-cancel.mjs');
+    writeFileSync(fakeBin, `#!/usr/bin/env node
+process.on('SIGINT', () => process.exit(130));
+process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 'native_complete', state: 'completed', text: 'completed answer' }) + '\\n');
+// This progress line is an ordering acknowledgement: seeing it on the runner
+// proves that the preceding turn_done has already been consumed.
+process.stdout.write(JSON.stringify({ type: 'tool_start', tool: 'native_done_observed' }) + '\\n');
+setInterval(() => {}, 1000);
+`, 'utf8');
+    chmodSync(fakeBin, 0o755);
+
+    const child = spawnTsScript(RUNNER_SCRIPT, [
+      '--session-id', 'linbo-complete-before-cancel-1', '--linbo-bin', fakeBin, '--cwd', dir,
+    ], {
+      env: { ...process.env, NODE_ENV: 'test' }, stdio: ['pipe', 'pipe', 'pipe'],
+    }) as ChildProcessWithoutNullStreams;
+    children.push(child);
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    const output = () => `stdout:\n${stdout}\nstderr:\n${stderr}`;
+    const completedFinal = () => decodeOscMarkers(stdout).find(marker =>
+      marker.kind === 'final' && (marker.payload as any)?.turnId === 'bt-complete-before-cancel');
+
+    await waitForRunnerCondition(child, () => stdout.includes('Linbo CLI runner ready.'), 'runner ready', output);
+    sendRunnerFrame(child, { type: 'message', content: 'complete before stop', replyTurnId: 'bt-complete-before-cancel', replyDispatchAttempt: 1 });
+    await waitForRunnerCondition(child, () => stdout.includes('· native_done_observed'), 'native terminal consumption', output);
+    child.stdin.write('\x03');
+    await waitForRunnerCondition(child, () => completedFinal() !== undefined, 'completed final', output);
+
+    expect(completedFinal()?.payload).toMatchObject({
+      nativeTurnId: 'native_complete', content: 'completed answer', turnId: 'bt-complete-before-cancel', dispatchAttempt: 1,
+    });
+    expect((completedFinal()?.payload as any).errorCode).toBeUndefined();
+    expect(child.exitCode).toBeNull();
+    expect(child.signalCode).toBeNull();
+  });
+
+  it('force-kills a child that ignores SIGINT and still settles the stop as cancelled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-cancel-force-'));
+    tempDirs.push(dir);
+    const fakeBin = join(dir, 'fake-linbo-ignore-sigint.mjs');
+    const pidPath = join(dir, 'child.pid');
+    const signalPath = join(dir, 'signals.txt');
+    writeFileSync(fakeBin, `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+process.on('SIGINT', () => appendFileSync(${JSON.stringify(signalPath)}, 'SIGINT\\n'));
+process.stdout.write(JSON.stringify({ type: 'opened', chatId: 'chat_force_cancel' }) + '\\n');
+setInterval(() => {}, 1000);
+// Bound probe lifetime even if the implementation loses its SIGKILL fallback.
+setTimeout(() => process.exit(0), 15_000);
+`, 'utf8');
+    chmodSync(fakeBin, 0o755);
+
+    const child = spawnTsScript(RUNNER_SCRIPT, [
+      '--session-id', 'linbo-cancel-force-1', '--linbo-bin', fakeBin, '--cwd', dir,
+    ], {
+      env: { ...process.env, NODE_ENV: 'test' }, stdio: ['pipe', 'pipe', 'pipe'],
+    }) as ChildProcessWithoutNullStreams;
+    children.push(child);
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    const output = () => `stdout:\n${stdout}\nstderr:\n${stderr}`;
+    const cancelledFinal = () => decodeOscMarkers(stdout).find(marker =>
+      marker.kind === 'final' && (marker.payload as any)?.turnId === 'bt-force-cancel');
+
+    await waitForRunnerCondition(child, () => stdout.includes('Linbo CLI runner ready.'), 'runner ready', output);
+    sendRunnerFrame(child, { type: 'message', content: 'ignore soft cancellation', replyTurnId: 'bt-force-cancel', replyDispatchAttempt: 1 });
+    await waitForRunnerCondition(child, () => existsSync(pidPath), 'child pid', output);
+    const nativePid = Number(readFileSync(pidPath, 'utf8'));
+    child.stdin.write('\x03');
+    try {
+      // The fake exits by itself at 15s; reaching the final here therefore
+      // requires the runner's earlier SIGKILL fallback, not a cooperative exit.
+      await waitForRunnerCondition(child, () => cancelledFinal() !== undefined, 'forced cancelled final', output, 12_000);
+      expect(cancelledFinal()?.payload).toMatchObject({ errorCode: 'cancelled' });
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+      expect(readFileSync(signalPath, 'utf8')).toContain('SIGINT');
+      expect(() => process.kill(nativePid, 0)).toThrow();
+    } finally {
+      try {
+        process.kill(nativePid, 0);
+        process.kill(nativePid, 'SIGKILL');
+      } catch { /* already reaped */ }
+    }
   });
 });

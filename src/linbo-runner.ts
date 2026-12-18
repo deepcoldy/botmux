@@ -4,7 +4,7 @@
  * session continuity (`--resume`), model/thinking overrides, and image/file
  * attachments (`-a`), emitting structured BotMux OSC control markers.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -86,7 +86,7 @@ function stripAnsi(text: string): string {
 
 class LinboRunnerClient {
   private nativeChatId?: string;
-  private activeChild: ChildProcess | null = null;
+  private activeCancel: (() => void) | null = null;
   private readonly linboBin?: string;
   private readonly cwd: string;
   private readonly model?: string;
@@ -109,9 +109,7 @@ class LinboRunnerClient {
   }
 
   cancelActive(): void {
-    if (this.activeChild && !this.activeChild.killed) {
-      this.activeChild.kill('SIGINT');
-    }
+    this.activeCancel?.();
   }
 
   runTurn(turn: QueuedTurn): Promise<{
@@ -136,10 +134,12 @@ class LinboRunnerClient {
         env: { ...process.env, PATH: localPathEnv() },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
-      this.activeChild = child;
 
       let closed = false;
       let timedOut = false;
+      let cancelRequested = false;
+      let cancelRequestedWithoutTerminal = false;
+      let cancelForceTimer: NodeJS.Timeout | undefined;
       let stdoutBuf = '';
       let stderr = '';
       // A multibyte character can be split across two pipe chunks; per-chunk
@@ -172,6 +172,30 @@ class LinboRunnerClient {
       }, this.timeoutMs);
       timer.unref();
 
+      const cancel = (): void => {
+        if (closed || cancelRequested) return;
+        cancelRequested = true;
+        // A native terminal observed before Ctrl-C owns the outcome. Otherwise
+        // the user's cancellation wins, even if the CLI later exits 0 or emits
+        // a late completion while unwinding.
+        cancelRequestedWithoutTerminal = !accumulator.hasTerminalEvent();
+        child.kill('SIGINT');
+        // Keep the runner alive to emit the cancelled final, but do not let a
+        // child that ignores SIGINT survive the user's stop indefinitely.
+        cancelForceTimer = setTimeout(() => {
+          if (!closed) child.kill('SIGKILL');
+        }, 5_000);
+        cancelForceTimer.unref();
+      };
+      const clearActiveCancel = (): void => {
+        if (this.activeCancel === cancel) this.activeCancel = null;
+        if (cancelForceTimer) {
+          clearTimeout(cancelForceTimer);
+          cancelForceTimer = undefined;
+        }
+      };
+      this.activeCancel = cancel;
+
       child.stdout.on('data', chunk => {
         stdoutBuf += stdoutDecoder.write(chunk as Buffer);
         let nl: number;
@@ -188,14 +212,14 @@ class LinboRunnerClient {
 
       child.on('error', err => {
         clearTimeout(timer);
-        if (this.activeChild === child) this.activeChild = null;
+        clearActiveCancel();
         reject(new Error(`Failed to start linbo (${bin}): ${errorMessage(err)}. Ensure Linbo CLI is installed or set LINBO_BIN.`));
       });
 
       child.on('close', (code, signal) => {
         closed = true;
         clearTimeout(timer);
-        if (this.activeChild === child) this.activeChild = null;
+        clearActiveCancel();
         stdoutBuf += stdoutDecoder.end();
         stderr += stderrDecoder.end();
         if (stdoutBuf.trim()) {
@@ -206,8 +230,9 @@ class LinboRunnerClient {
         const summary = accumulator.finish();
         const cleanStderr = stripAnsi(stderr).trim();
         const turnId = summary.turnId || `linbo-${startedAt}`;
+        const nativeTerminalBeforeCancel = cancelRequested && !cancelRequestedWithoutTerminal;
 
-        if (summary.state === 'cancelled' || code === 130) {
+        if (cancelRequestedWithoutTerminal || summary.state === 'cancelled' || (code === 130 && !nativeTerminalBeforeCancel)) {
           resolve({
             finalText: summary.finalText || 'Linbo turn cancelled.',
             turnId,
@@ -216,7 +241,7 @@ class LinboRunnerClient {
           return;
         }
 
-        if (code === 0 && summary.state === 'completed') {
+        if (summary.state === 'completed' && (code === 0 || nativeTerminalBeforeCancel)) {
           resolve({
             finalText: summary.finalText || cleanStderr,
             turnId,
@@ -352,7 +377,7 @@ function handleInput(data: Buffer): void {
     const code = ch.charCodeAt(0);
     if (code === 3) {
       client.cancelActive();
-      process.exit(130);
+      inputBuffer = '';
     } else if (ch === '\r' || ch === '\n') {
       const line = inputBuffer;
       inputBuffer = '';
