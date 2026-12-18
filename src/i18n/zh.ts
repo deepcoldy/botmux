@@ -203,6 +203,7 @@ export const messages: Record<string, string> = {
   // ─── Card buttons ────────────────────────────────────────────────────────
   'card.btn.open_terminal': '🖥️ 打开 Web 终端',
   'card.btn.open_writable_terminal': '🖥️ 打开可操作 Web 终端',
+  'card.btn.open_session_workspace': '打开会话工作台',
   'card.btn.open_local_cli': '💻 打开 {cliName}',
   'card.btn.open_local_codex': '打开 Codex',
   'card.btn.open_local_trae': '打开 TRAE',

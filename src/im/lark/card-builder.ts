@@ -568,6 +568,13 @@ function directMultiUrl(url: string): Record<string, string> {
   };
 }
 
+function sessionHistoryButtonRow(url: string, locale?: Locale) {
+  return {
+    tag: 'action',
+    actions: [urlButton(t('card.btn.open_session_workspace', undefined, locale), 'default', directMultiUrl(url))],
+  };
+}
+
 /** Shared terminal multi-url behavior for streaming and dashboard cards. */
 export function terminalMultiUrl(url: string): Record<string, string> {
   return readGlobalConfigBestEffort().dashboard?.openTerminalInFeishu === true
@@ -1502,7 +1509,7 @@ function pushStreamBody(
 export const STREAMING_CARD_PATCH_VERSION = '1';
 
 export function buildStreamingCard(
-  sessionId: string,
+  session: string | { sessionId: string; historyUrl?: string },
   rootId: string,
   terminalUrl: string,
   title: string,
@@ -1550,6 +1557,7 @@ export function buildStreamingCard(
   /** Display policy is kept separate from native usage facts. */
   footerPreferences?: ReplyFooterPreferences,
 ): string {
+  const { sessionId, historyUrl } = typeof session === 'string' ? { sessionId: session, historyUrl: undefined } : session;
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
   const actionBase = {
@@ -1918,6 +1926,8 @@ export function buildStreamingCard(
       elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: advisorScope }] });
     }
   }
+
+  if (historyUrl) elements.push(sessionHistoryButtonRow(historyUrl, locale));
 
   // ── Writable terminal link (opt-in) ─────────────────────────────────────
   // When the bot enables `writableTerminalLinkInCard`, embed the token-bearing
