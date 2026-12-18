@@ -130,7 +130,7 @@ import { isHookPermissionAsk } from './ask-hook/types.js';
 import { captureCodexCleanupRelease, type CodexCleanupReleaseTicket } from '../services/codex-cleanup-release.js';
 import { removeP2pForceTopicRoot } from '../services/p2p-force-topic-store.js';
 import { archiveCodexForCleanup, codexCleanupArchiveEnabled, ownedLocalCodex } from '../services/codex-cleanup-archive.js';
-import { trackStartingCardPublication } from './starting-card-publication.js';
+import { pendingStartingCardPublication, trackStartingCardPublication } from './starting-card-publication.js';
 import {
   abortUnissuedStreamingCardPostAttempt,
   acquireLegacyMigrationStreamingCardPostSlot,
@@ -407,7 +407,10 @@ import { doubaoWorkspaceForSession } from '../services/doubao-transcript.js';
 import { getSessionUsageSnapshot, getSessionUsageWithContext } from './cost-calculator.js';
 import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
-import { handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled } from '../im/lark/cot-message.js';
+import {
+  handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
+  cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails,
+} from '../im/lark/cot-message.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
@@ -1361,6 +1364,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
     ...(taskProgress ? { taskProgress } : {}),
+    ...(resolvedCli === 'codex-app' ? { executionDetails: codexAppDetailsButton(ds) } : {}),
     ...(commandButtons ? { commandButtons } : {}),
     ...(advisorNote ? { advisorNote } : {}),
     ...(advisorControl ? { advisorControl } : {}),
@@ -7709,6 +7713,40 @@ function isStreamingCardParkedOrPending(ds: DaemonSession): boolean {
     ds.streamCardPending
     || (ds.streamCardNonce && ds.parkedStreamCardNonce === ds.streamCardNonce),
   );
+}
+
+/** Defer Codex App's native bubble only when a usable main card can offer it. */
+function deferToStreamingCard(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'thinking_update' }>,
+  owns: () => boolean,
+): boolean {
+  if (!owns() || streamingCardDisabled(ds, msg.turnId)) return false;
+  const hasCard = () => isRealStreamingCardId(ds.streamCardId) && !!ds.streamCardNonce && !isStreamingCardParkedOrPending(ds);
+  const posting = ds.streamCardId === CARD_POSTING_SENTINEL
+    || (ds.streamCardPending && ds.streamCardPendingTurnId === msg.turnId);
+  if (!posting && !hasCard()) return false;
+  const display = deferCodexAppDetails(ds, msg);
+  if (display !== 'refresh') return display === 'deferred';
+
+  // The first POST may already have rendered without the button. Don't
+  // block IPC or let a late POST repaint a successor card.
+  const pending = posting && pendingStartingCardPublication(ds);
+  if (!pending) {
+    refreshStreamingCardUsage(ds, { stateChange: true });
+    return true;
+  }
+  const token = codexAppDetailsButton(ds)?.token;
+  void pending.then(() => {
+    if (!owns() || !token || codexAppDetailsButton(ds)?.token !== token) return;
+    if (hasCard()) return refreshStreamingCardUsage(ds, { stateChange: true });
+    // A failed POST leaves a cardless turn. Fall back to the live snapshot.
+    const latest = ds.lastThinkingUpdate;
+    if (latest?.turnId === msg.turnId && latest.dispatchAttempt === msg.dispatchAttempt) {
+      handleCotThinkingUpdate(ds, { type: 'thinking_update', ...latest });
+    }
+  }).catch(error => logger.warn(`[${tag(ds)}] execution details refresh skipped: ${String(error)}`));
+  return true;
 }
 
 function parkLiveStreamCardIfUnparked(ds: DaemonSession): void {
@@ -37192,9 +37230,11 @@ function setupWorkerHandlers(
           }
           break;
         }
+        const deferred = effectiveCliId === 'codex-app' && deferToStreamingCard(ds, msg,
+          () => ownsLifecycleMutation() && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt));
         // Grok public activity is enabled for dynamic replies. Preserve its
         // legacy message layout unless the user explicitly requests /cot show.
-        if (effectiveCliId !== 'grok' || ds.cotForced) {
+        if (!deferred && (effectiveCliId !== 'grok' || ds.cotForced)) {
           handleCotThinkingUpdate(ds, msg);
         }
         if (isBotTaskProgressEnabled(ds.larkAppId) && usageRefreshShouldRun(ds)) {

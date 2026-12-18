@@ -44,6 +44,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
+  getBotBrand: () => 'feishu',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex', noProgressNotify: policy, ...progressConfig },
     resolvedAllowedUsers: [],
@@ -51,6 +52,7 @@ vi.mock('../src/bot-registry.js', () => ({
     botName: 'TestBot',
   })),
   getAllBots: vi.fn(() => []),
+  getBotClient: vi.fn(),
 }));
 
 vi.mock('../src/config.js', () => ({
@@ -120,6 +122,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 import {
   __testOnly_setSuspendBackingVerifier,
   __testOnly_setupWorkerHandlers,
+  getDaemonStreamingCardUsageSnapshot as detailsSnapshot,
   initWorkerPool,
   notePublicCommentary,
 } from '../src/core/worker-pool.js';
@@ -128,6 +131,10 @@ import { createWorkflowHandoffBinding, recordWorkflowHandoffBinding, revokeWorkf
 import { updateSession } from '../src/services/session-store.js';
 import { TurnReplyCardStore, type TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
 import { updateMessage } from '../src/im/lark/client.js';
+import { getBotClient } from '../src/bot-registry.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
+import { trackStartingCardPublication } from '../src/core/starting-card-publication.js';
+import { openCodexAppDetails } from '../src/im/lark/cot-message.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkflowNodeSessionMarker } from '../src/types.js';
 
@@ -602,6 +609,79 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(updateMessage).toHaveBeenCalledTimes(1);
     expect(vi.mocked(updateMessage).mock.calls[0][2]).not.toContain('<at');
     expect(h.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes Codex App activity into its current status card without auto-posting the native stream', async () => {
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'nonce', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start();
+    vi.mocked(getBotClient).mockClear();
+    vi.mocked(buildStreamingCard).mockClear();
+    const emit = (n: number) => h.worker.emit('message', {
+      type: 'thinking_update', turnId: 'om_turn', sessionId: h.ds.session.sessionId,
+      entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: 'private' })),
+    });
+    emit(1);
+    const button = detailsSnapshot(h.ds, 'codex-app').executionDetails;
+    expect(button?.count).toBe(1);
+    expect(buildStreamingCard).toHaveBeenCalled();
+    emit(2);
+    expect(detailsSnapshot(h.ds, 'codex-app').executionDetails).toEqual({ token: button!.token, count: 2 });
+    expect(detailsSnapshot(h.ds, 'codex').executionDetails).toBeUndefined();
+    expect(getBotClient).not.toHaveBeenCalled();
+    h.worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'completed' });
+    await advance(1_000);
+    expect(h.ds.lastThinkingUpdate).toBeUndefined();
+    expect(detailsSnapshot(h.ds, 'codex-app').executionDetails?.token).toBe(button!.token);
+    const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_visible' } }));
+    vi.mocked(getBotClient).mockReturnValue({ request } as any);
+    expect(openCodexAppDetails(h.ds, button!.token)).toBe('opening');
+    await advance(1_000);
+    expect(JSON.stringify(request.mock.calls)).toContain('RUN_FINISHED');
+  });
+
+  it('does not race an in-flight main card POST with an automatic native bubble', async () => {
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: '__posting__', workerReady: true,
+    });
+    h.start();
+    let posted!: () => void;
+    const pending = trackStartingCardPublication(h.ds, new Promise<void>(resolve => { posted = resolve; }));
+    vi.mocked(getBotClient).mockClear();
+    vi.mocked(buildStreamingCard).mockClear();
+    h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+      entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }] });
+    h.ds.streamCardId = 'om_ready';
+    posted();
+    await pending;
+    await advance(1_000);
+    expect(getBotClient).not.toHaveBeenCalled();
+    expect(buildStreamingCard).toHaveBeenCalled();
+    expect(detailsSnapshot(h.ds, 'codex-app').executionDetails?.count).toBe(1);
+  });
+
+  it('keeps native delivery when the starting status card fails to post', async () => {
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: '__posting__', workerReady: true,
+    });
+    h.start();
+    const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+    vi.mocked(getBotClient).mockReturnValue({ request } as any);
+    let fail!: () => void;
+    trackStartingCardPublication(h.ds, new Promise<void>((_, reject) => { fail = () => reject(new Error('POST failed')); }));
+    for (const n of [1, 2]) {
+      h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: '{}' })) });
+    }
+    h.ds.streamCardId = undefined;
+    fail();
+    await advance(1_000);
+    expect(request.mock.calls.filter((args: any[]) => args[0].method === 'POST')).toHaveLength(1);
+    expect(JSON.stringify(request.mock.calls)).toContain('TOOL_CALL_START');
+    h.worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'completed' });
+    await advance(1_000);
+    expect(JSON.stringify(request.mock.calls)).toContain('RUN_FINISHED');
   });
 
   it.each([
