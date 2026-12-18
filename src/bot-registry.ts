@@ -1838,6 +1838,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * `additionalContext`, so the desktop user bubble stays clean. Missing/false
    * preserves the legacy XML-ish prompt byte-for-byte. Codex App only. */
   codexAppCleanInput?: boolean;
+  /** Feishu timeline detail for Codex and TraeX. Keep the original configuration key. */
+  codexAppProgress?: 'compact' | 'detailed';
   /** Opt-in Codex model-capacity continuation. Missing/false is off. Each
    * admitted task may inject up to two recovery inputs into native history. */
   codexCapacityRecovery?: boolean;
@@ -5733,6 +5735,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       disableCliBypass: entry.disableCliBypass === true,
       codexAppCleanInput: entry.codexAppCleanInput === true || undefined,
+      codexAppProgress: entry.codexAppProgress === 'detailed' || entry.codexAppProgress === 'compact' ? entry.codexAppProgress : undefined,
       // 显式 send / transcript 都保留；缺省按 defaultReplyDeliveryFor 解析。
       topicUnavailablePolicy: entry.topicUnavailablePolicy === 'stop' ? 'stop' : undefined,
       replyDelivery: entry.replyDelivery === 'transcript' || entry.replyDelivery === 'send' ? entry.replyDelivery : undefined,

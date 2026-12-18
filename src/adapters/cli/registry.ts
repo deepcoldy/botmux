@@ -43,6 +43,8 @@ import { createMinimaxAdapter } from './minimax.js';
 import { createRemoteRunnerAdapter } from './remote-runner.js';
 import { createZcodeAdapter } from './zcode.js';
 import { createDoubaoAdapter, doubaoBridgeSpec } from './doubao.js';
+import { createDoubaoAcpAdapter } from './doubao-acp.js';
+import { doubaoTransport } from '../../services/doubao-transport.js';
 import { codebuddyBridgeSpec, createCodebuddyAdapter } from './codebuddy.js';
 import { createNcaAdapter, ncaBridgeSpec } from './nca.js';
 import { createAtomcodeAdapter } from './atomcode.js';
@@ -407,6 +409,8 @@ const adapterCache = new Map<string, CliAdapter>();
 export interface CliAdapterOptions {
   /** Opt-in ACP transport; absent retains the native Antigravity terminal. */
   readonly antigravityTransport?: 'terminal' | 'acp';
+  /** Opt-in ACP transport; absent retains the native Doubao terminal. */
+  readonly doubaoTransport?: 'terminal' | 'acp';
   /**
    * CLI config profile dir (`cliConfigDir`). Claude Code is launched with
    * `CLAUDE_CONFIG_DIR=<dir>`, and the adapter's data root, hook target,
@@ -422,14 +426,18 @@ export interface CliAdapterOptions {
 export async function createCliAdapter(id: CliId, pathOverride?: string, opts?: CliAdapterOptions): Promise<CliAdapter> {
   const normalized = id.toLowerCase() as CliId;
   const configDir = cliSupportsConfigDir(normalized) ? opts?.configDir : undefined;
-  const key = `${normalized}:${pathOverride ?? ''}:${configDir ?? ''}:${normalized === 'antigravity' ? opts?.antigravityTransport ?? 'terminal' : ''}`;
+  const key = `${normalized}:${pathOverride ?? ''}:${configDir ?? ''}:${normalized === 'antigravity' ? opts?.antigravityTransport ?? 'terminal' : ''}:${normalized === 'doubao' ? opts?.doubaoTransport ?? 'terminal' : ''}`;
   if (adapterCache.has(key)) return adapterCache.get(key)!;
-  const adapter = createCliAdapterSync(normalized, pathOverride, { configDir, antigravityTransport: opts?.antigravityTransport });
+  const adapter = createCliAdapterSync(normalized, pathOverride, {
+    configDir,
+    antigravityTransport: opts?.antigravityTransport,
+    doubaoTransport: opts?.doubaoTransport,
+  });
   adapterCache.set(key, adapter);
   return adapter;
 }
 
-export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };
+export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };
 
 /** The CLI id a session actually runs with.
  *
@@ -484,7 +492,8 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'minimax': return createMinimaxAdapter(pathOverride);
     case 'remote-runner': return createRemoteRunnerAdapter(pathOverride);
     case 'zcode': return createZcodeAdapter(pathOverride);
-    case 'doubao': return createDoubaoAdapter(pathOverride);
+    case 'doubao': return opts?.doubaoTransport === 'acp'
+      ? createDoubaoAcpAdapter(pathOverride) : createDoubaoAdapter(pathOverride);
     case 'nca': return createNcaAdapter(pathOverride);
     case 'atomcode': return createAtomcodeAdapter(pathOverride);
     case 'codebuddy': return createCodebuddyAdapter(pathOverride);
@@ -512,10 +521,11 @@ export function cliAdapterHasReliableTurnTerminal(
   try {
     const normalized = cliId.toLowerCase() as CliId;
     const agyTransport = normalized === 'antigravity' ? antigravityTransport(env) : undefined;
+    const dbTransport = normalized === 'doubao' ? doubaoTransport(env) : undefined;
     return createCliAdapterSync(
       normalized,
       cliPathOverride,
-      agyTransport ? { antigravityTransport: agyTransport } : undefined,
+      agyTransport || dbTransport ? { antigravityTransport: agyTransport, doubaoTransport: dbTransport } : undefined,
     ).reliableTurnTerminal === true;
   } catch {
     return false;

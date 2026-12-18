@@ -651,6 +651,23 @@ export interface DurableCoordinationQueueStats {
   };
 }
 
+export interface PruneTerminalCoordinationRecordsInput {
+  /** Cluster-wide GC lease fencing this maintenance call (validated inside the store transaction). */
+  lease: SessionLease;
+  /** Delete `durable_inbox` rows in `completed` state whose `completed_at` and `updated_at` are `<= cutoff`. */
+  inboxCompletedBefore?: number;
+  /** Bounded maximum candidate deletions per call (1..5000). */
+  limitPerTable: number;
+}
+
+export type PruneTerminalCoordinationRecordsResult =
+  | {
+      kind: 'pruned';
+      inboxDeleted: number;
+      hasMore: boolean;
+    }
+  | { kind: 'stale_lease' };
+
 export interface DurableCoordinationStore
   extends DurableSessionLeaseStore,
     DurableSessionStateStore,
@@ -664,5 +681,23 @@ export interface DurableCoordinationStore
    * and Prometheus alerting. Negotiated via external provider `hello.capabilities`.
    */
   readCoordinationQueueStats?(): Promise<DurableCoordinationQueueStats>;
+  /**
+   * Optional lease-fenced bounded retention compaction for completed rows in
+   * `durable_inbox` (plus their order rows). Negotiated via external provider
+   * `hello.capabilities`.
+   *
+   * Implementations MUST atomically retain compact permanent event-ID seen /
+   * tombstone evidence when removing a payload row. A later enqueue of that
+   * event ID must never return `inserted`; when `readInboxStatus` is supported,
+   * the compacted event remains `completed` so auxiliary evidence GC can finish.
+   * Payloads may be dropped, but stable event identity cannot be reused.
+   *
+   * Delivered outbox and completed control rows are intentionally excluded:
+   * they remain authoritative idempotency/recovery evidence while any source
+   * inbox producer can still replay.
+   */
+  pruneTerminalCoordinationRecords?(
+    input: PruneTerminalCoordinationRecordsInput,
+  ): Promise<PruneTerminalCoordinationRecordsResult>;
   close(): Promise<void>;
 }

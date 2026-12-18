@@ -25631,6 +25631,7 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'antigravity-runner') await import('./antigravity-runner.js');
   else if (__entrySubcommand === 'onlyloops-runner') await import('./onlyloops-runner.js');
   else if (__entrySubcommand === 'linbo-runner') await import('./linbo-runner.js');
+  else if (__entrySubcommand === 'doubao-runner') await import('./doubao-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
   else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');
   else if (__entrySubcommand === 'mir-runner') await import('./mir-runner.js');
