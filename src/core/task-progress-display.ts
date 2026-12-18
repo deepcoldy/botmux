@@ -67,10 +67,11 @@ export function codexPlanStart(ds: DaemonSession, cliId: string | undefined,
   key?: { turnId: string; dispatchAttempt?: number }): number | null | undefined {
   if (cliId !== 'codex' && cliId !== 'codex-app') return;
   const turnId = executionDisplayTurnId(ds);
+  if (!turnId) return null;
   const source = sessionExecutionSource(ds);
   const high = ds.turnDispatchAttemptHighWater;
   const attempt = high?.turnId === turnId ? high.dispatchAttempt : source?.dispatchAttempt;
-  if (!turnId || (key && (key.turnId !== turnId || key.dispatchAttempt !== attempt))
+  if ((key && (key.turnId !== turnId || key.dispatchAttempt !== attempt))
     || (source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
     || ds.lastScreenStatusFromSuppressedFrame || ds.session.hiddenThinkingTurns?.includes(turnId)) return null;
   const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));

@@ -26,6 +26,17 @@ function fixture() {
   return { ds, config, execution, snapshot, add };
 }
 
+it.each(['codex-app', 'codex'] as const)('omits plans and notes without a display turn for %s', cli => {
+  const { ds, add } = fixture();
+  expect(add('previous turn')).toBe(true);
+  ds.currentTurnId = undefined;
+  ds.turnDispatchAttemptHighWater = undefined;
+  Object.assign(ds.session, { rootMessageId: undefined });
+  const snapshot = getDaemonStreamingCardUsageSnapshot(ds, cli);
+  expect(snapshot.commentary).toBeUndefined();
+  expect(snapshot.taskProgress?.todos).toBeFalsy();
+});
+
 it.each(['codex-app', 'codex'] as const)('never summarizes a %s plan written while this attempt was still queued', cli => {
   const home = mkdtempSync(join(tmpdir(), 'codex-summary-'));
   const prior = process.env.CODEX_HOME;

@@ -556,6 +556,15 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.reply).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['codex', 'onlyloops'])('starts monitoring a %s turn opted in after startup', async cliId => {
+    policy.cliEnabled = false;
+    const h = setup('p2p', cliId);
+    policy.cliEnabled = true;
+    h.start();
+    await advance(300_000);
+    expect(h.reply).toHaveBeenCalledOnce();
+  });
+
   it('keeps the timer available for new App turns when unmuted after worker startup', async () => {
     policy.enabled = false;
     const h = setup('p2p', 'codex-app');

@@ -1258,10 +1258,11 @@ function onlyLoopsCardModels(ds: DaemonSession): readonly string[] | undefined {
 // the reusable streaming card is an owner of a previous turn's narration.
 function commentaryExecution(ds: DaemonSession) {
   const turnId = executionDisplayTurnId(ds);
+  if (!turnId) return;
   const source = sessionExecutionSource(ds);
   const high = ds.turnDispatchAttemptHighWater;
   const attempt = high?.turnId === turnId ? high.dispatchAttempt : source?.dispatchAttempt;
-  if (!turnId || (source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
+  if ((source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
     || ds.lastScreenStatusFromSuppressedFrame || ds.streamCardDisplayTarget?.mode === 'waiting-exact-turn') return;
   const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
   if (!execution || execution.completed || execution.workerGeneration !== ds.workerGeneration
@@ -31827,7 +31828,7 @@ function setupWorkerHandlers(
   const noticeCli = sessionCliId(ds, botCfg);
   const cliNoticeEnabled = () => {
     const policy = getBot(ds.larkAppId).config.noProgressNotify;
-    return policy?.enabled !== false && (noticeCli === 'codex-app'
+    return policy?.enabled !== false && (isCodexAppCliId(noticeCli)
       || ((noticeCli === 'codex' || noticeCli === 'onlyloops') && policy?.cliEnabled === true));
   };
   // A retiring owner may only finish known cards during its bounded drain.
@@ -31869,7 +31870,7 @@ function setupWorkerHandlers(
         { dispatchAttempt: r.attempt, owns }).catch(error => logger.debug(`[${t}] Quiet status update skipped: ${error.message}`));
     },
     summary: r => {
-      if ((noticeCli !== 'codex' && noticeCli !== 'codex-app') || ds.chatId !== handlerChatId
+      if (!isCodexFamilyCliId(noticeCli) || ds.chatId !== handlerChatId
         || (r.target?.mode === 'plain' && r.target.chatId !== ds.chatId)) return;
       try {
         const current = commentaryExecution(ds);
@@ -31880,7 +31881,7 @@ function setupWorkerHandlers(
           cwd: ds.workingDir ?? ds.session.workingDir, fresh: true,
         }, current.execution.startedAtMs) : null;
         const plan = todos && todos.total >= resolveBotTaskProgressConfig(ds.larkAppId).minSteps ? todos : null;
-        let notes = noticeCli === 'codex-app' || getBot(ds.larkAppId).config.followUpReply
+        let notes = isCodexAppCliId(noticeCli) || getBot(ds.larkAppId).config.followUpReply
           ? current.execution.commentary?.notes : undefined;
         if (!plan && !notes?.length && noticeCli === 'codex' && !replyCardSandboxBlocked(ds)) {
           const card = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, r.turnId, r.attempt));
@@ -31920,6 +31921,7 @@ function setupWorkerHandlers(
     const caller = existing?.caller ?? (frozen?.replyTargetSenderIsBot === false ? frozen.replyTargetSenderOpenId : undefined);
     if (!caller || !/^ou_[a-zA-Z0-9]+$/.test(caller)) return;
     cliNotices.begin(turnId, attempt, caller, workerGeneration, existing?.target ?? frozen?.target);
+    ensureCliNoticeTimer();
   };
   const pollCliNotices = () => {
     void cliNotices.poll().catch(() => logger.warn(`[${t}] CLI progress notice state could not be persisted`));
@@ -31933,11 +31935,17 @@ function setupWorkerHandlers(
       logger.warn(`[${t}] Could not persist execution fault notification`);
     }
   };
-  const cliNoticeTimer = noticeCli === 'codex-app' || noticeCli === 'codex' || cliNoticeEnabled() ? setInterval(() => {
-    if (!ownsLifecycleMutation()) { clearInterval(cliNoticeTimer); cliNotices.dispose(); return; }
-    pollCliNotices();
-  }, 15_000) : undefined;
-  cliNoticeTimer?.unref();
+  let cliNoticeTimer: ReturnType<typeof setInterval> | undefined;
+  // A worker can outlive a configuration change. Start polling on later admission too.
+  const ensureCliNoticeTimer = () => {
+    if (cliNoticeTimer) return;
+    cliNoticeTimer = setInterval(() => {
+      if (!ownsLifecycleMutation()) { clearInterval(cliNoticeTimer); cliNotices.dispose(); return; }
+      pollCliNotices();
+    }, 15_000);
+    cliNoticeTimer.unref();
+  };
+  if (cliNoticeEnabled()) ensureCliNoticeTimer();
   /** final_output is the sole exception: listener_thread and exact IM replies
    * may proceed into the durable action ledger; silent/stale attempts do not. */
   const managedFinalOutputSuppressed = (
@@ -34616,7 +34624,7 @@ function setupWorkerHandlers(
         break;
       }
       case 'codex_app_activity': {
-        if (!ownsLifecycleMutation() || noticeCli !== 'codex-app') break;
+        if (!ownsLifecycleMutation() || !isCodexAppCliId(noticeCli)) break;
         if (msg.event === 'disconnected') {
           reportNoticeFault(msg.turnId, msg.dispatchAttempt, 'disconnected');
         } else if (msg.event === 'reconnected') {
@@ -37764,7 +37772,7 @@ function setupWorkerHandlers(
           && (ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'stalled')) {
           void updateTurnReplyCard(ds, screenTurnId,
             { kind: 'phase', phase: ds.lastScreenStatus === 'stalled' ? 'waiting' : 'working',
-              existingOnly: noticeCli === 'codex-app' && ds.lastScreenStatus === 'stalled' },
+              existingOnly: isCodexAppCliId(noticeCli) && ds.lastScreenStatus === 'stalled' },
             (body, type, uuid, beforeWrite) => scopedReply(body, type, screenTurnId, { uuid, beforeWrite }),
             { owns: ownsLifecycleMutation }).catch(error => logger.warn(`[${t}] reply-card status: ${error.message}`));
         }
@@ -37792,7 +37800,7 @@ function setupWorkerHandlers(
         // (same-turn PATCH below) — otherwise a card left at 「工作中」 by the
         // restart stays there until the next human message.
         // A quiet App frame may refresh an existing card, never start a POST.
-        if ((ds.suppressRecoveryCard || (noticeCli === 'codex-app' && ds.lastScreenStatus === 'stalled'))
+        if ((ds.suppressRecoveryCard || (isCodexAppCliId(noticeCli) && ds.lastScreenStatus === 'stalled'))
           && (ds.streamCardPending || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL)) {
           syncUsageRefreshTimer(ds);
           break;
@@ -39239,7 +39247,7 @@ function setupWorkerHandlers(
           });
         }
         if (decision.shouldRestart) {
-          if ((noticeCli === 'codex-app' || noticeCli === 'codex') && msg.turnId && !suppressExitUi
+          if (isCodexFamilyCliId(noticeCli) && msg.turnId && !suppressExitUi
             && !msg.startupFailure && !restartAtExit && (msg.signal || msg.code !== 0)) {
             reportNoticeFault(msg.turnId, msg.dispatchAttempt, 'exited');
           }
