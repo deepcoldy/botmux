@@ -1878,7 +1878,7 @@ function buildCompactTraexRoutingHints(
         "For multiline text or any body containing backticks/`$` (even single-line), use quoted heredoc (`<<'EOF'`)/stdin or UTF-8 `--content-file` (never put backticks/`$` inside double quotes, never pass literal \\n or JSON-escaped text). Attach with `--images`, `--files`, or `--videos` plus `--video-covers`.",
         "Example:\n```bash\nbotmux send <<'EOF'\nline 1\nline 2\nEOF\n```",
         'Helpers: `botmux history`; `botmux quoted <message_id>` only when the prompt says a message was quoted; `botmux bots list`.',
-        'Every `botmux send` must choose exactly one: `--mention <open_id:name>`, `--mention-back`, or `--no-mention`; collaboration with another bot requires `--mention`.',
+        'Ordinary text/card finals in the original group location default to the verified human requester when there are no other recipients. Otherwise choose one: `--mention <open_id:name>`, `--mention-back`, or `--no-mention`; collaboration with another bot requires `--mention`.',
         'Respond to addressed messages at least once via `botmux send`; only unrelated messages use final `BOTMUX_NOTHING_TO_SEND`.',
       ]
     : [
@@ -1886,7 +1886,7 @@ function buildCompactTraexRoutingHints(
         "多行或含反引号/`$` 的正文（哪怕只有一行）用单引号 heredoc（`<<'EOF'`）/stdin 或 UTF-8 `--content-file`，禁止把反引号/`$` 放进双引号参数，不得传字面量 `\\n` 或 JSON 转义文本；附件用 `--images`/`--files`/`--videos` 及 `--video-covers`。",
         "示例：\n```bash\nbotmux send <<'EOF'\n第一行\n第二行\nEOF\n```",
         '辅助：`botmux history`；仅在 prompt 提示引用时用 `botmux quoted <message_id>`；查群内 bot 用 `botmux bots list`。',
-        '每次 `botmux send` 必须三选一：`--mention <open_id:名字>` / `--mention-back` / `--no-mention`；与其他 bot 协作必须 `--mention`。',
+        '原群原位置普通文本或卡片 final 可默认提醒已确认的本轮真人发起人（无其他收件人时）。其他情况显式三选一：`--mention <open_id:名字>` / `--mention-back` / `--no-mention`；与其他 bot 协作必须 `--mention`。',
         '发给你的消息至少用 `botmux send` 回应一次；只有完全无关的消息才在 final 输出 `BOTMUX_NOTHING_TO_SEND`。',
       ];
   return [...compact.map(escapeXmlTagLikeTokens), ...preservedConditionalHints];

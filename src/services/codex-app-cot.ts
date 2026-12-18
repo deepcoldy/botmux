@@ -1,4 +1,4 @@
-import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from './bridge-fallback-gate.js';
+import { containsMemoryCitationOpenTag, stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from './bridge-fallback-gate.js';
 import type { CotEntry } from '../types.js';
 import { CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES } from '../utils/codex-app-control.js';
 
@@ -277,7 +277,10 @@ export function prepareCodexCommentaryMarker(turnId: string, method: string, ite
 
 export function boundedPublicCommentary(input: string): string | undefined {
   const prose = stripTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.trim()));
-  if (prose.includes('<oai-mem-citation>')) return;
+  // Residual envelope (inline/malformed/cross-family) must never reach the
+  // public CoT card. Covers both Codex <oai-mem-citation> and TRAE 0.223.0+
+  // <trae-mem-citation>.
+  if (containsMemoryCitationOpenTag(prose)) return;
   // Cap by code point before the byte budget so a surrogate pair stays intact.
   const prefix = Array.from(prose.trim().slice(0, 802));
   return boundedUtf8(prefix.length > 400 ? prefix.slice(0, 399).join('') + '…' : prefix.join(''), 800, 1200);
