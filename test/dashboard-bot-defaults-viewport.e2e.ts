@@ -261,4 +261,28 @@ describe('Bot configuration viewport', () => {
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
+
+  it('keeps the scene hint out of the 8px anchor gap when the popup opens downward', async () => {
+    // 回归：场景说明是 inline <small>，纵向 margin 不生效时首行字顶会露进触发器与
+    // 弹层之间的 8px 缝隙，被弹层边缘切成残字线。高视口强制弹层向下展开。
+    const {page, errors} = await openPage(1280, 1400);
+    try {
+      await page.locator('#bd-tab-advanced').click();
+      const trigger = page.locator('#bd-menu-topic-unavailable-policy .sect-sort-trigger');
+      await trigger.scrollIntoViewIfNeeded();
+      await trigger.click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-field-menu"]').last();
+      await popup.waitFor({state: 'visible'});
+
+      const triggerBox = await trigger.boundingBox();
+      const popupBox = await popup.boundingBox();
+      const sceneBox = await page.locator('[data-topic-unavailable-scene]').boundingBox();
+      expect(triggerBox && popupBox && sceneBox).toBeTruthy();
+      // 前置条件：本用例必须真的向下展开，否则测不到缝隙碰撞。
+      expect(popupBox!.y).toBeGreaterThan(triggerBox!.y + triggerBox!.height - 1);
+      // 场景说明盒子不得伸进弹层上缘之上的缝隙带（其文字因此不会被切成残线）。
+      expect(sceneBox!.y).toBeGreaterThanOrEqual(popupBox!.y - 1);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
 });
