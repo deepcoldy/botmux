@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import * as darwin from '../src/utils/darwin-libproc.js';
+import * as attestation from '../src/services/codex-app-process-attestation.js';
 import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
@@ -307,6 +309,165 @@ describe('warm superseded final recovery after completed activity was already AC
   });
 });
 
+describe('macOS Codex App upgrade during a running turn', () => {
+  function upgraded(npm = false, unlinked = false, engineExecPath = '/app/codex') {
+    vi.useFakeTimers();
+    const h = harness('native-recovery', true);
+    h.env.process.platform = 'darwin';
+    h.env.process.execPath = '/bin/botmux';
+    h.env.lastInitConfig.cliSessionId = 'native-conversation';
+    h.env.captureAttachedCodexAppProcessIdentity.mockReturnValue(undefined); // Linux /proc is absent
+    h.env.readDarwinCodexAppThread = attestation.readDarwinCodexAppThread;
+    h.env.readCodexLiveSessionId = vi.fn((pid: number) => pid === 222 ? 'native-conversation' : undefined);
+    const runner: darwin.DarwinExecutableImage = { pid: 111, dev: '1', ino: '2', procStart: '111.001000', path: '/bin/botmux.prev' };
+    const launch = { execPath: '/bin/botmux' };
+    const engine = { pid: 222, dev: '1', ino: '3', procStart: '222.001000', path: unlinked ? '/update/old/codex' : '/app/codex' };
+    const args = ['/bin/botmux', '__codex-app-runner', '--session-id', h.ref.sessionId];
+    const engineArgs = [engineExecPath, 'app-server', '--listen', 'stdio://'];
+    const parents = [{ pid: 111, ppid: 10 }, { pid: 222, ppid: 111 }];
+    const launcher = { pid: 333, dev: '1', ino: '4', procStart: '121.001000', path: '/bin/node' };
+    const launcherArgs = ['/bin/node', '/bin/codex', 'app-server', '--listen', 'stdio://'];
+    if (npm) {
+      args.push('--codex-bin', '/bin/codex');
+      parents[1].ppid = 333;
+      parents.push({ pid: 333, ppid: 111 });
+    }
+    vi.spyOn(darwin, 'darwinListLiveProcessParents').mockImplementation(() => parents);
+    vi.spyOn(darwin, 'darwinReadExecutableImage').mockImplementation((pid, options) => {
+      if (pid === 111 && runner.unlinked && !options?.allowUnlinked) return;
+      if (pid === 222 && unlinked) return options?.allowUnlinked ? { ...engine, unlinked: true } : undefined;
+      return pid === 111 ? { ...runner } : pid === 222 ? { ...engine } : npm && pid === 333 ? { ...launcher } : undefined;
+    });
+    vi.spyOn(darwin, 'darwinReadProcessArgsAndEnv').mockImplementation(pid => ({
+      execPath: pid === 111 ? launch.execPath : pid === 333 ? launcher.path : engineExecPath,
+      argv: pid === 111 ? args : pid === 333 ? launcherArgs : engineArgs, env: {},
+    }));
+    resources.push(() => vi.restoreAllMocks());
+    return { h, runner, launch, engine, args, engineArgs, parents, launcher, launcherArgs };
+  }
+
+  it.each(['intact', 'foreign-exec', 'foreign-argv', 'foreign-image', 'changed-inode'])(
+    'checks the original runner after another upgrade replaces .prev (%s)', async condition => {
+      const { h, runner, args, launch } = upgraded();
+      runner.unlinked = true;
+      if (condition === 'foreign-exec') launch.execPath = '/other/botmux';
+      if (condition === 'foreign-argv') args[0] = '/other/botmux';
+      if (condition === 'foreign-image') runner.path = '/other/botmux.prev';
+      if (condition === 'changed-inode') h.env.readCodexLiveSessionId.mockImplementation(() => {
+        runner.ino = '55';
+        return 'native-conversation';
+      });
+      h.restoreNative(); await h.drainBindings();
+      expect(h.store.authorizedExecutionObserver(h.ref, h.historicalRuntime, h.scope.worker, h.execution)).toBe(condition === 'intact');
+    });
+
+  it.each(['intact', 'wrong-exec', 'changed-inode', 'relative', 'foreign'])(
+    'checks the mapped app-server after a desktop update unlinks its executable (%s)', async condition => {
+      const exec = condition === 'relative' ? 'codex' : condition === 'foreign' ? '/app/other' : '/app/codex';
+      const { h, engine, engineArgs } = upgraded(false, true, exec);
+      if (condition === 'wrong-exec') engineArgs[0] = '/other/codex';
+      if (condition === 'changed-inode') h.env.readCodexLiveSessionId.mockImplementation(() => {
+        engine.ino = '123';
+        return 'native-conversation';
+      });
+      h.restoreNative(); await h.drainBindings();
+      expect(h.store.authorizedExecutionObserver(h.ref, h.historicalRuntime, h.scope.worker, h.execution)).toBe(condition === 'intact');
+    });
+
+  it.each(['intact', 'foreign-script', 'wrong-mode', 'changed-launcher', 'second-child', 'reparented'])(
+    'checks the npm app-server launcher across the thread lookup (%s)', async condition => {
+      const { h, launcher, launcherArgs, parents } = upgraded(true);
+      if (condition === 'foreign-script') launcherArgs[1] = '/other/codex';
+      if (condition === 'wrong-mode') launcherArgs[2] = 'debug';
+      if (condition === 'second-child') parents.push({ pid: 444, ppid: launcher.pid });
+      h.env.readCodexLiveSessionId.mockImplementation((pid: number) => {
+        if (condition === 'changed-launcher') launcher.ino = '55';
+        if (condition === 'reparented') parents[2].ppid = 1;
+        return pid === 222 ? 'native-conversation' : undefined;
+      });
+      h.restoreNative(); await h.drainBindings();
+      expect(h.store.authorizedExecutionObserver(h.ref, h.historicalRuntime, h.scope.worker, h.execution)).toBe(condition === 'intact');
+    });
+
+  it('binds the surviving thread before a replayed final, settles once and leaves the next input queued', async () => {
+    const { h } = upgraded();
+    h.queue.reserve('next', 2, 'next-dispatch');
+    h.restoreNative(); await h.drainBindings();
+    expect(h.store.authorizedExecutionObserver(h.ref, h.historicalRuntime, h.scope.worker, h.execution)).toBe(true);
+    const final = h.final(); await vi.advanceTimersByTimeAsync(30_001); await final;
+    await h.final({}, h.reconnect());
+    expect(h.wire.filter(m => m.type === 'final_output')).toHaveLength(1);
+    expect(h.store.execution(h.ref, h.execution.executionId)?.phase).toBe('succeeded');
+    expect(h.queue.size()).toBe(1);
+    expect(h.queue.findByTurnId('next')).toBeDefined();
+  });
+
+  it('does not grant historical output to a different conversation on the surviving process', async () => {
+    const { h } = upgraded();
+    h.env.readCodexLiveSessionId.mockReturnValue('other-thread');
+    h.restoreNative(); await h.drainBindings();
+    expect(h.store.authorizedExecutionObserver(h.ref, h.historicalRuntime, h.scope.worker, h.execution)).toBe(false);
+    expect(h.store.execution(h.ref, h.execution.executionId)?.phase).toBe('reconciling');
+  });
+
+  it('retries a lost observer assignment only on the same proven thread, then settles once', async () => {
+    const { h } = upgraded(true);
+    vi.spyOn(h.controller, 'flushPrimary').mockRejectedValueOnce(new Error('checkpoint failed'));
+    h.restoreNative(); await h.drainBindings();
+    const reports = () => h.wire.filter(m => m.type === 'runtime_binding').map(m => m.bindingId);
+    expect(reports()).toEqual([h.startup.bindingId]);
+    const first = h.final(); await vi.advanceTimersByTimeAsync(30_100); await first;
+    expect(h.store.execution(h.ref, h.execution.executionId)?.phase).toBe('reconciling');
+    expect(h.queue.size()).toBe(1);
+
+    h.env.readCodexLiveSessionId.mockReturnValueOnce('different-thread');
+    h.restoreNative(); await h.drainBindings();
+    expect(reports()).toEqual([h.startup.bindingId]);
+    expect(h.scope.currentBinding()).toBe(h.startup);
+
+    const retry = h.reconnect();
+    h.restoreNative(); await h.drainBindings();
+    h.restoreNative(); await h.drainBindings(); // Already observed; no more registrations.
+    expect(reports()).toEqual([h.startup.bindingId, h.startup.bindingId]);
+    const final = h.final({}, retry); await vi.advanceTimersByTimeAsync(30_100); await final;
+    await h.final({}, h.reconnect());
+    expect(h.wire.filter(m => m.type === 'turn_terminal')).toHaveLength(1);
+    expect(h.store.execution(h.ref, h.execution.executionId)?.phase).toBe('succeeded');
+    expect(h.queue.size()).toBe(0);
+  });
+
+  it.each(['unsigned', 'no-prepared', 'foreign-session', 'wrong-runner', 'wrong-engine', 'wrong-argv',
+    'extra-child', 'missing-thread', 'runner-replaced', 'engine-reused', 'reparented', 'wrong-birth',
+    'backend-swapped', 'replaced-at-publication'])(
+    'refuses to recover a previous execution on %s', async failure => {
+      const { h, runner, engine, args, engineArgs, parents } = upgraded();
+      if (failure === 'unsigned') h.env.codexAppControlProven = false;
+      if (failure === 'no-prepared') h.env.codexAppRecoveredDispatches[0].state = 'accepted';
+      if (failure === 'foreign-session') args[3] = 'another-session';
+      if (failure === 'wrong-runner') runner.path = '/tmp/botmux';
+      if (failure === 'wrong-engine') engine.path = '/app/other';
+      if (failure === 'wrong-argv') engineArgs[3] = 'tcp://';
+      if (failure === 'extra-child') parents.push({ pid: 333, ppid: 111 });
+      if (failure === 'wrong-birth') h.env.readProcessStartIdentity.mockReturnValue('changed-before-lookup');
+      if (failure === 'replaced-at-publication') {
+        h.env.readProcessStartIdentity.mockReturnValueOnce('start111').mockReturnValueOnce('start111').mockReturnValue('new-birth');
+      }
+      h.env.readCodexLiveSessionId.mockImplementation(() => {
+        if (failure === 'missing-thread') return undefined;
+        if (failure === 'runner-replaced') runner.ino = '77';
+        if (failure === 'engine-reused') engine.procStart = '222.002000';
+        if (failure === 'reparented') parents[1].ppid = 1;
+        if (failure === 'backend-swapped') h.env.backend = { ...h.env.backend };
+        return 'native-conversation';
+      });
+      h.restoreNative(); await h.drainBindings();
+      if (failure === 'wrong-birth') expect(h.env.readCodexLiveSessionId).not.toHaveBeenCalled();
+      expect(h.wire.filter(m => m.type === 'runtime_binding')).toHaveLength(0);
+      expect(h.store.execution(h.ref, h.execution.executionId)?.phase).toBe('reconciling');
+      expect(h.store.authorizedExecutionObserver(h.ref, h.historicalRuntime, h.scope.worker, h.execution)).toBe(false);
+    });
+});
+
 describe('authenticated native proof recovery across a bare intermediate observation', () => {
   it('carries signed timing for display after replacement without inventing a settlement duration', async () => {
     vi.useFakeTimers();
@@ -334,7 +495,7 @@ describe('authenticated native proof recovery across a bare intermediate observa
     expect(h.store.execution(h.ref, h.execution.executionId)?.phase).toBe('succeeded');
     expect(h.queue.size()).toBe(0); expect(h.store.executions(h.ref)).toHaveLength(1);
   });
-  it.each(['unproven', 'ambiguous', 'process-gone', 'engine-process-gone', 'missing-attestation', 'rollout-mismatch', 'backend-replacement', 'backend-birth-drift', 'backend-pid-drift'])(
+  it.each(['unproven', 'ambiguous', 'process-gone', 'engine-process-gone', 'missing-attestation', 'rollout-mismatch', 'backend-replacement', 'backend-birth-drift', 'backend-pid-drift', 'publication-birth-drift'])(
     'does not claim the old native identity from %s evidence', async failure => {
       vi.useFakeTimers(); const h = harness('native-recovery');
       if (failure === 'unproven') h.env.codexAppControlProven = false;
@@ -343,6 +504,7 @@ describe('authenticated native proof recovery across a bare intermediate observa
       if (failure === 'engine-process-gone') h.env.readProcessStartIdentity.mockImplementation((pid: number) => pid === 111 ? 'start111' : undefined);
       if (failure === 'backend-replacement') h.env.findCodexRolloutByPid.mockImplementation(() => { h.env.backend = { ...h.env.backend }; return { cliSessionId: 'native-conversation' }; });
       if (failure === 'backend-birth-drift') { let reads = 0; h.env.readProcessStartIdentity.mockImplementation((pid: number) => pid === 111 ? (++reads === 1 ? 'start111' : 'reused111') : 'engine222'); }
+      if (failure === 'publication-birth-drift') { let reads = 0; h.env.readProcessStartIdentity.mockImplementation((pid: number) => pid === 111 ? (++reads <= 2 ? 'start111' : 'reused111') : 'engine222'); }
       if (failure === 'backend-pid-drift') h.env.findCodexRolloutByPid.mockImplementation(() => { h.env.backend.getChildPid = () => 333; return { cliSessionId: 'native-conversation' }; });
       if (failure === 'missing-attestation') h.env.captureAttachedCodexAppProcessIdentity.mockReturnValue(undefined);
       if (failure === 'rollout-mismatch') h.env.findCodexRolloutByPid.mockReturnValue({ cliSessionId: 'other' });

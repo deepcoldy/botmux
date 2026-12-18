@@ -55,6 +55,7 @@ vi.mock('../src/services/session-store.js', () => ({
   getOwnedSession: vi.fn(),
   getSession: vi.fn(),
   listSessions: vi.fn(() => []),
+  listSessionsStrict: vi.fn(() => []),
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({

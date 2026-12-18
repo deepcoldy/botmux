@@ -28,7 +28,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao export o
     const s = startScenario({ fresh: true, exportOnly: true });
     await finishFirstTurn(s);
     s.control('paste-hold');
-    s.sendMessage('om_turn_2', 'stopped while waiting\tfor clipboard');
+    s.sendMessage('om_turn_2', 'stopped while waiting\u0001for clipboard');
     await s.waitUntil(() => s.pastes('stopped while waiting') === 1, 'pending paste bytes delivered');
     child!.send({ type: 'interrupt_turn', requestId: 'stop-paste', turnId: 'om_turn_2' } satisfies DaemonToWorker);
     await s.waitUntil(() => s.messages.some(msg => msg.type === 'turn_interrupt_result' && msg.requestId === 'stop-paste'), 'stop handled');

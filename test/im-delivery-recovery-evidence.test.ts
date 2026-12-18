@@ -208,14 +208,25 @@ describe('recovery evidence from original IM and native receipts', () => {
         internal_chat_message_metadata_passthrough: { turn_id: owner },
         content: [{ type: 'output_text', text, annotations: [] }], ...changes });
     const final = '配置差异已确认，两个版本采用不同的默认值。';
+    const traeCitation = [
+      '<trae-mem-citation>',
+      '<citation_entries>MEMORY.md:10-12|note=[routing context]</citation_entries>',
+      '<rollout_ids>019c1234</rollout_ids>',
+      '</trae-mem-citation>',
+    ].join('\n');
     const before = message('preamble', '先检查配置差异。');
     const answer = message('answer', final);
+    const answerWithTraeCitation = message('answer-trae', `${final}\n\n${traeCitation}`);
+    const inlineTraeAnswer = message('unsafe-trae', `结论见 ${traeCitation} 附件说明`);
     const tool = record('response_item', { type: 'function_call', name: 'exec_command', call_id: 'call-1', arguments: '{}' });
     const cases: Array<{ rows: unknown[]; terminal?: unknown; expected?: string }> = [
       { rows: [tool, answer], expected: final },
       { rows: [before, tool, answer] },
       { rows: [before, answer] },
       { rows: [answer, answer], expected: final },
+      // A complete trailing <trae-mem-citation> is stripped by bridgePostText
+      // before the unsafe-pattern gate, so the plain answer is still recovered.
+      { rows: [answerWithTraeCitation], expected: final },
       { rows: [answer, event('item_completed', nativeId, { item: { type: 'AgentMessage', id: 'answer',
         content: [{ type: 'Text', text: final }] } })], expected: final },
       { rows: [answer, event('item_completed', nativeId, { item: { type: 'AgentMessage', id: 'answer' } })], expected: final },
@@ -225,6 +236,10 @@ describe('recovery evidence from original IM and native receipts', () => {
       { rows: [before, tool] },
       { rows: [before, message('comment', '仍在检查。', nativeId, { phase: 'commentary' })] },
       { rows: [before, message('unsafe', 'Authorization: Bearer private')] },
+      // A single residual inline trae envelope survives stripping and must be
+      // rejected by unsafeFinalPatterns exactly like the oai family (isolated:
+      // one unique assistant message, so rejection is attributable to the tag).
+      { rows: [inlineTraeAnswer] },
       { rows: [message('explicit', final, nativeId, { phase: 'final_answer' }), message('unsafe', 'Authorization: Bearer private')] },
       { rows: [message('foreign', final, 'another-turn')] },
       { rows: [answer], terminal: event('turn_aborted', nativeId) },

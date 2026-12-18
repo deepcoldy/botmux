@@ -8,6 +8,9 @@ import { scanPluginContributions } from '../src/core/plugins/convention-scanner.
 import { parsePluginBytedcliOperationPresets, readPluginBytedcliOperationPresets, selectPluginBytedcliOperationPreset } from '../src/core/plugins/bytedcli-operation-presets.js';
 import { globalConfigPath, invalidateGlobalConfigCache, readGlobalConfig } from '../src/global-config.js';
 import { pluginRegistryPath } from '../src/core/plugins/paths.js';
+import { createBytedcliRegistrySeed } from '../src/core/bytedcli-registry-seed.js';
+import { parseBytedcliCommandRegistry } from '../src/core/bytedcli-command-registry.js';
+import { withBytedcliRegistrySync } from '../src/core/bytedcli-registry-context.js';
 const roots: string[] = [];
 afterEach(() => { invalidateGlobalConfigCache(); vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const policy = (rules: Record<string, string> = { 'codebase.mr.close': 'machine', 'codebase.mr.list': 'actor' }) => ({
@@ -76,6 +79,48 @@ it('discovers only effective installed plugins and validates references against 
   expect(() => selectPluginBytedcliOperationPreset(changed, ref)).toThrow('bytedcli_operation_preset_changed');
   expect(() => selectPluginBytedcliOperationPreset(snapshot, { ...ref, policy: policy() })).toThrow('invalid_bytedcli_operation_preset_reference');
   expect(Object.isFrozen(row.policy.rules)).toBe(true);
+});
+it('projects machine write exceptions from the current configured command effect', () => {
+  const s = fixture(), seed = createBytedcliRegistrySeed();
+  const command = { id: 'configured.report.publish', path: ['reports', 'publish'], aliases: [], effect: 'write', execution: 'isolated-native',
+    flags: {}, required: [], positional: [], condition: 'Configured report publication', inputFlags: [] };
+  const configured = parseBytedcliCommandRegistry({ ...seed, business: [...seed.business, command] });
+  writeFileSync(s.file, JSON.stringify(declaration([{ id: 'support', title: 'Report publication', policy: policy({ [command.id]: 'machine' }) }])));
+  const ref = withBytedcliRegistrySync(configured, () => {
+    installLocalPlugin(s.source);
+    const snapshot = readPluginBytedcliOperationPresets({ plugins: ['support'] }, {});
+    expect(snapshot.issues).toEqual([]);
+    expect(snapshot.presets[0]!.machineWriteExceptions).toEqual([command.id]);
+    const row = snapshot.presets[0]!;
+    const ref = { pluginId: row.pluginId, presetId: row.id, revision: row.revision };
+    expect(selectPluginBytedcliOperationPreset(snapshot, ref).policy.rules[command.id]).toBe('machine');
+    return ref;
+  });
+  const readOnly = parseBytedcliCommandRegistry({ ...configured, business: configured.business.map(row => row.id === command.id ? { ...row, effect: 'read' } : row) });
+  withBytedcliRegistrySync(readOnly, () => {
+    const snapshot = readPluginBytedcliOperationPresets({ plugins: ['support'] }, {});
+    expect(snapshot.issues).toEqual([]);
+    expect(selectPluginBytedcliOperationPreset(snapshot, ref).machineWriteExceptions).toEqual([]);
+  });
+});
+it('does not resurrect a removed packaged command from an installed preset', () => {
+  const s = fixture(); installLocalPlugin(s.source);
+  const seed = createBytedcliRegistrySeed();
+  const original = withBytedcliRegistrySync(seed, () => readPluginBytedcliOperationPresets({ plugins: ['support'] }, {}));
+  expect(original.presets[0]!.machineWriteExceptions).toEqual(['codebase.mr.close']);
+  const row = original.presets[0]!, ref = { pluginId: row.pluginId, presetId: row.id, revision: row.revision };
+  const before = readFileSync(pluginRegistryPath(), 'utf8');
+  const grammar = seed.grammar as { entries: readonly { id: string }[] };
+  const removed = parseBytedcliCommandRegistry({ ...seed, grammar: { ...grammar, entries: grammar.entries.filter(entry => entry.id !== 'codebase.mr.close') } });
+  withBytedcliRegistrySync(removed, () => {
+    const snapshot = readPluginBytedcliOperationPresets({ plugins: ['support'] }, {});
+    expect(snapshot.presets).toEqual([]);
+    expect(snapshot.issues).toEqual([{ pluginId: 'support', code: 'invalid_contribution' }]);
+    expect(() => selectPluginBytedcliOperationPreset(snapshot, ref)).toThrow('bytedcli_operation_preset_unavailable');
+  });
+  expect(readFileSync(pluginRegistryPath(), 'utf8')).toBe(before);
+  expect(withBytedcliRegistrySync(seed, () => readPluginBytedcliOperationPresets({ plugins: ['support'] }, {})).presets[0]!.machineWriteExceptions)
+    .toEqual(['codebase.mr.close']);
 });
 it('namespaces identical preset IDs and isolates corrupted metadata without exposing its raw values', () => {
   const s = fixture(); installLocalPlugin(s.source); const registry = readPluginRegistry(); const original = registry.plugins.support!;

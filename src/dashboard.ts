@@ -197,6 +197,8 @@ import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from './dashboard
 import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
+import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
+import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
 import { handleFederationApi } from './dashboard/federation-api.js';
@@ -556,6 +558,11 @@ import {
   resolveDurableSessionRetentionConfig,
   startDurableSessionRetentionRuntime,
 } from './services/durable-session-retention.js';
+import {
+  createDurableQueueRetentionOwnerId,
+  resolveDurableQueueRetentionConfig,
+  startDurableQueueRetentionRuntime,
+} from './services/durable-queue-retention.js';
 import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
 import {
   createDurableApiTokenStore,
@@ -1375,6 +1382,20 @@ const sessionRetentionRuntime = dashboardCoordinationRuntime?.mode === 'primary'
       criticalRatio: sessionRetentionConfig.criticalRatio,
       intervalMs: sessionRetentionConfig.intervalMs,
       onWarn: message => logger.warn(`[session-retention] ${message}`),
+    })
+  : undefined;
+const queueRetentionConfig = resolveDurableQueueRetentionConfig(process.env);
+for (const warning of queueRetentionConfig.warnings) {
+  logger.warn(`[queue-retention] ${warning}`);
+}
+const queueRetentionRuntime = dashboardCoordinationRuntime?.mode === 'primary' && queueRetentionConfig.enabled
+  ? startDurableQueueRetentionRuntime({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: createDurableQueueRetentionOwnerId(replicaPoolConfig.replicaId),
+      inboxRetentionMs: queueRetentionConfig.inboxRetentionMs,
+      intervalMs: queueRetentionConfig.intervalMs,
+      batchLimit: queueRetentionConfig.batchLimit,
+      onWarn: message => logger.warn(`[queue-retention] ${message}`),
     })
   : undefined;
 const durableWebhookIdempotency = dashboardCoordinationRuntime?.mode === 'primary'
@@ -5751,7 +5772,9 @@ const server = createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
       if (hostAdmin && req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity!)) return;
-      await wecom.handleConnectionsApi(req, res, url, { hostAdmin, csrfValid: hostAdmin, readBody: async () => await readJsonBody(req) as Record<string, unknown> });
+      await wecom.handleConnectionsApi(req, res, url, {
+        hostAdmin, csrfValid: hostAdmin, readBody: async maxBytes => await readJsonBody(req, maxBytes) as Record<string, unknown>,
+      });
       return;
     }
     if (url.pathname.startsWith('/api/feedback/storage')) {
@@ -5759,6 +5782,15 @@ const server = createServer(async (req, res) => {
       if (req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity)) return;
       await handleFeedbackStorageApi(req, res, url, { dataDir: config.session.dataDir, isHostAdmin: true, csrfValid: true });
       return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/bytedcli-audit') {
+      handleBytedcliAuditApi(res, url, config.session.dataDir, legacyAuthed && requestIdentity?.kind === 'legacy-dashboard');
+      return;
+    }
+    if(url.pathname==='/api/bytedcli-config'||url.pathname.startsWith('/api/bytedcli-config/')) {
+      const hostAdmin=legacyAuthed&&requestIdentity?.kind==='legacy-dashboard';
+      if(hostAdmin&&req.method!=='GET'&&!enforceControlCsrf(req,res,requestIdentity!))return;
+      await handleBytedcliConfigApi(req,res,url,{hostAdmin,csrfValid:hostAdmin,readBody:readJsonBody});return;
     }
     if (url.pathname.startsWith('/api/feedback/extensions')) {
       if (!authed || !requestIdentity) return jsonRes(res, 403, { error: 'feedback_extension_forbidden' });
@@ -9797,7 +9829,11 @@ const server = createServer(async (req, res) => {
       daemons: () => registry.list(),
       proxyToDaemon,
       readJsonBody: body => readJsonBody(body),
-      applyGlobalOps: ops => applyGlobalSessionEnvOps(ops),
+      applyGlobalOps: ops => applyGlobalSessionEnvOps(ops, {
+        botsPath: resolveBotsConfigFile(),
+        loadBots: () => existsSync(resolveBotsConfigFile()) ? loadBotConfigs() : [],
+        daemonBackendType: config.daemon.backendType,
+      }),
       jsonRes,
     })) return;
 
@@ -10699,6 +10735,7 @@ async function shutdown(): Promise<void> {
   durableApiTokenStore?.stop();
   await auxiliaryGcRuntime?.stop();
   await sessionRetentionRuntime?.stop();
+  await queueRetentionRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();

@@ -73,6 +73,7 @@ import {
 // without importing this whole client graph. Re-exported for existing callers.
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
 import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
+import { sessionHistoryThreadIdCache } from './session-history-thread-cache.js';
 import { assertExistingAncestorWithinRoot, assertWithinRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { assertDownloadDirUnchanged, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { larkGet, type LarkRequestOptions };
@@ -1390,17 +1391,38 @@ interface ChatInfoCacheEntry { name: string | null; mode: ChatMode; cachedAt: nu
 // stops the entry count growing with every distinct chat the bot ever touches.
 const chatInfoCache = new BoundedMap<string, ChatInfoCacheEntry>(1000);
 const CHAT_INFO_TTL_MS = 5 * 60 * 1000;
+const chatInfoInFlight = new Map<string, Promise<Pick<ChatInfoCacheEntry, 'name' | 'mode'>>>();
+
+function cachedChatInfo(key: string) {
+  const cached = chatInfoCache.get(key);
+  return cached && Date.now() - cached.cachedAt < CHAT_INFO_TTL_MS ? cached : undefined;
+}
+
+export function getCachedChatName(appId: string, chatId: string): string | undefined {
+  return cachedChatInfo(`${appId}::${chatId}`)?.name ?? undefined;
+}
 
 export async function getChatNameAndMode(
   larkAppId: string,
   chatId: string,
 ): Promise<{ name: string | null; mode: ChatMode }> {
   const cacheKey = `${larkAppId}::${chatId}`;
-  const cached = chatInfoCache.get(cacheKey);
-  if (cached && Date.now() - cached.cachedAt < CHAT_INFO_TTL_MS) {
-    return { name: cached.name, mode: cached.mode };
+  const cached = cachedChatInfo(cacheKey);
+  if (cached) return { name: cached.name, mode: cached.mode };
+  const active = chatInfoInFlight.get(cacheKey);
+  if (active) return active;
+  const request = fetchChatNameAndMode(larkAppId, chatId);
+  chatInfoInFlight.set(cacheKey, request);
+  try {
+    const info = await request;
+    chatInfoCache.set(cacheKey, { ...info, cachedAt: Date.now() });
+    return info;
+  } finally {
+    chatInfoInFlight.delete(cacheKey);
   }
+}
 
+async function fetchChatNameAndMode(larkAppId: string, chatId: string) {
   let name: string | null = null;
   let mode: ChatMode = 'group';
   try {
@@ -1420,7 +1442,6 @@ export async function getChatNameAndMode(
   } catch {
     /* keep safe defaults */
   }
-  chatInfoCache.set(cacheKey, { name, mode, cachedAt: Date.now() });
   return { name, mode };
 }
 
@@ -3715,7 +3736,11 @@ export async function listSessionMessagesPage(
       // Fail closed: never widen a thread-scoped session missing rootMessageId to the full chat.
       return { messages: [], hasMore: false };
     }
-    const resolvedThreadId = await resolveThreadId(c, options.rootMessageId);
+    const resolvedThreadId = await sessionHistoryThreadIdCache.resolve({
+      larkAppId,
+      chatId: options.chatId,
+      rootMessageId: options.rootMessageId,
+    }, () => resolveThreadId(c, options.rootMessageId!));
     if (resolvedThreadId) {
       containerType = 'thread';
       containerId = resolvedThreadId;
@@ -4583,16 +4608,23 @@ export async function listChatBotMembers(
 /** Current application only. Throws on missing scope/unknown membership. */
 /** Strict chat facts for an authorization gate: throws on any provider failure
  *  or an unclassifiable chat, never guesses a default. */
-export async function getChatRoutingFacts(
-  larkAppId: string,
+export async function getChatRoutingFactsWithClient(
+  client: ReturnType<typeof getBotClient>,
   chatId: string,
 ): Promise<{ external: boolean; mode: 'group' | 'p2p' }> {
-  const res: any = await larkGet(getBotClient(larkAppId), `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+  const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
   if (res.code !== 0) throw larkApiError('get chat', res);
   const rawMode = String(res.data?.chat_mode ?? '').toLowerCase();
   const mode = rawMode === 'p2p' ? 'p2p' : rawMode === 'group' || rawMode === 'topic' ? 'group' : null;
   if (!mode || typeof res.data?.external !== 'boolean') throw new Error('chat_facts_unknown');
   return { external: res.data.external, mode };
+}
+
+export async function getChatRoutingFacts(
+  larkAppId: string,
+  chatId: string,
+): Promise<{ external: boolean; mode: 'group' | 'p2p' }> {
+  return getChatRoutingFactsWithClient(getBotClient(larkAppId), chatId);
 }
 
 /** Native invite links let non-members join without BotMux user authorization. */

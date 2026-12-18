@@ -14,6 +14,20 @@ import { formatBytes } from './update-action.js';
 
 type Settings = NonNullable<BotDefaultsRow['defaultOncall']>;
 type Props = { bot: BotDefaultsRow };
+const DEFAULT_TRACE_GROUP_NAME_REGEX = 'oncall|p0|p1|告警|报警|值班|故障|应急|incident';
+
+// The server also checks regex safety. Never run the pattern against group names here.
+function validGroupRegex(pattern: string): boolean {
+  if (!pattern || pattern.length > 256) return false;
+  try { new RegExp(pattern, 'i'); return true; }
+  catch { return false; }
+}
+
+function recordingConfigured(settings?: Settings): boolean {
+  return !!settings?.traceDir?.trim() && (settings.enabled === true ||
+    (settings.traceGroupNameRegexEnabled === true && validGroupRegex(settings.traceGroupNameRegex?.trim() ?? '')));
+}
+
 const endpoint = (bot: BotDefaultsRow) => '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/oncall-self-improvement/traces';
 
 // Keep every dynamic label reachable as a complete literal key so the
@@ -47,7 +61,7 @@ function useTraceRead<T>({ bot }: Props, active: boolean, query = '') {
   const [error, setError] = useState<'' | TraceError>('');
   const [revision, setRevision] = useState(0);
   const url = endpoint(bot) + query;
-  const dir = bot.defaultOncall?.enabled && bot.defaultOncall.traceDir;
+  const dir = bot.defaultOncall?.traceDir?.trim();
   useEffect(() => {
     setData(undefined);
     setError('');
@@ -218,10 +232,18 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const tr = useT();
   const { bot } = props;
   const write = useOncallWrite();
-  const settings = bot.defaultOncall!;
+  const settings = bot.defaultOncall ?? {};
   const data = props.usage;
-  const [enabled, setEnabled] = useState(!!settings.traceDir);
-  const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(settings.workingDir || ''));
+  const [enabled, setEnabled] = useState(!!settings.traceDir?.trim());
+  const suggestedWorkingDir = settings.workingDir || bot.defaultWorkingDir || '';
+  const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(suggestedWorkingDir));
+  // Only a fresh recording gets the opt-in. A dormant Oncall directory alone must not expand capture.
+  const initialRegexEnabled = settings.traceGroupNameRegexEnabled ?? (!settings.enabled && !settings.traceDir?.trim());
+  const initialRegex = settings.traceGroupNameRegex ?? (settings.traceGroupNameRegexEnabled ? '' : DEFAULT_TRACE_GROUP_NAME_REGEX);
+  const [regexEnabled, setRegexEnabled] = useState(initialRegexEnabled);
+  const [regex, setRegex] = useState(initialRegex);
+  const invalidRegex = enabled && regexEnabled && !validGroupRegex(regex.trim());
+  const regexChanged = regexEnabled !== initialRegexEnabled || (regexEnabled && regex.trim() !== initialRegex);
   const [bytedcli, setBytedcli] = useState(settings.traceBytedcli === true);
   const [days, setDays] = useState(settings.traceRetentionDays || 0);
   const threadFf = useFollowupForm(settings.traceThreadFollowup);
@@ -231,9 +253,10 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const ffDirty = threadFf.dirty || chatFf.dirty;
   const changed = (enabled && bytedcli !== (settings.traceBytedcli === true)) ||
     (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0)
-    || (enabled && ffDirty);
+    || (enabled && (ffDirty || regexChanged));
+  const cannotSave = busy || (enabled && !dir.trim()) || invalidRegex;
   async function save() {
-    if (busy || (enabled && !dir.trim())) return;
+    if (cannotSave) return;
     if (enabled && days && !window.confirm(tr('ocTrace.confirm', { days }))) return;
     const threadPayload = threadFf.payload();
     const chatPayload = chatFf.payload();
@@ -248,10 +271,16 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
         ...(enabled && bytedcli !== (settings.traceBytedcli === true) ? { traceBytedcli: bytedcli } : {}),
         ...(threadPayload ? { traceThreadFollowup: threadPayload } : {}),
         ...(chatPayload ? { traceChatFollowup: chatPayload } : {}),
+        // Leave the saved rule intact when stopping recording, even if the draft is invalid.
+        ...(enabled ? {
+          traceGroupNameRegexEnabled: regexEnabled,
+          traceGroupNameRegex: regexEnabled ? regex.trim() : settings.traceGroupNameRegex ?? '',
+        } : {}),
         traceDir: enabled ? dir.trim() : '', days: enabled ? days : 0, confirmExpiry: enabled && !!days,
       });
       if (!ok || !body?.ok || !body.defaultOncall) {
         setNotice(tr(body?.error === 'control_csrf_invalid' ? 'workspaceAgents.error.control_csrf_invalid'
+          : body?.error === 'invalid_trace_group_regex' ? 'ocTrace.groupRegexInvalid'
           : body?.error === 'owner_required' ? 'ocTrace.owner' : 'ocTrace.saveError'));
         return;
       }
@@ -267,7 +296,7 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
     <label className="toggle-row">
       <input type="checkbox" data-input="traceEnabled" checked={enabled} disabled={busy} onChange={e => { setEnabled(e.target.checked); setNotice(''); }} />
       <span className="switch" aria-hidden="true" /><span className="toggle-tx"><strong>{tr('ocTrace.record')}</strong>
-        <small>{tr('ocTrace.hint')}</small></span>
+        <small>{!settings.enabled && !enabled ? tr('ocTrace.entryHelp') : tr('ocTrace.hint')}</small></span>
     </label>
     {enabled && <>
       <div className="oc-path">
@@ -275,8 +304,23 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
           <input type="text" value={dir} data-input="oncallTraceDir" disabled={busy} onChange={e => setDir(e.target.value)} />
         </label>
         <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir" disabled={busy}
-          onClick={() => setDir(suggestOncallTraceDir(settings.workingDir || ''))}>{tr('botDefaults.oncallTraceDirSuggest')}</button>
+          onClick={() => setDir(suggestOncallTraceDir(suggestedWorkingDir))}>{tr('botDefaults.oncallTraceDirSuggest')}</button>
       </div>
+      <label className="toggle-row">
+        <input type="checkbox" data-input="oncallTraceGroupRegexEnabled" checked={regexEnabled} disabled={busy}
+          onChange={event => { setRegexEnabled(event.currentTarget.checked); setNotice(''); }} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx"><strong>{tr('ocTrace.groupRegexEnabled')}</strong>
+          <small>{settings.enabled ? tr('ocTrace.groupRegexOncallHelp') : tr('ocTrace.groupRegexHelp')}</small></span>
+      </label>
+      {regexEnabled && <div className="oc-path">
+        <label><span>{tr('ocTrace.groupRegex')}</span>
+          <input type="text" data-input="oncallTraceGroupRegex" value={regex} disabled={busy} spellCheck={false}
+            aria-invalid={invalidRegex} onChange={event => { setRegex(event.target.value); setNotice(''); }} />
+        </label>
+        <button type="button" className="btn-sm" data-action="reset-trace-group-regex" disabled={busy}
+          onClick={() => { setRegex(DEFAULT_TRACE_GROUP_NAME_REGEX); setNotice(''); }}>{tr('ocTrace.groupRegexReset')}</button>
+      </div>}
       <label className="toggle-row" data-input="oncallTraceBytedcliRow">
         <input type="checkbox" data-input="oncallTraceBytedcli" checked={bytedcli} disabled={busy}
           onChange={event => setBytedcli(event.currentTarget.checked)} />
@@ -297,12 +341,12 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
       <FollowupBlock prefix="traceChatFollowup" titleKey="ocTrace.followup.chatTitle"
         helpKey="ocTrace.followup.chatHelp" form={chatFf} busy={busy} />
     </>}
-    {changed && <div className="oc-actions">
-      <span role="alert">{notice}</span>
-      <button type="button" className="btn-sm btn-primary" disabled={busy || (enabled && !dir.trim())} data-action="save-traces"
+    {(changed || invalidRegex) && <div className="oc-actions">
+      <span role="alert">{invalidRegex ? tr('ocTrace.groupRegexInvalid') : notice}</span>
+      <button type="button" className="btn-sm btn-primary" disabled={cannotSave} data-action="save-traces"
         onClick={() => void save()}>{tr('botDefaults.save')}</button>
     </div>}
-    {settings.traceDir && <div hidden={!enabled}><TracePromptSettings bot={bot} /></div>}
+    {settings.enabled && settings.traceDir && <div hidden={!enabled}><TracePromptSettings bot={bot} /></div>}
   </section>;
 }
 
@@ -509,12 +553,12 @@ function TraceMetadata(props: Props & {
 }
 
 export function TraceViewer(props: Props & {
-  active: boolean; expand: boolean; setup(): void;
+  active: boolean; expand: boolean;
   children(usage?: TraceList): ReactNode;
 }) {
   const tr = useT();
   const { bot } = props;
-  const enabled = !!(bot.defaultOncall?.enabled && bot.defaultOncall.traceDir);
+  const enabled = recordingConfigured(bot.defaultOncall);
   const { data, error, refresh } = useTraceRead<TraceList>(props, props.active && enabled);
   const [expanded, setExpanded] = useState(props.expand || !enabled);
   useEffect(() => { if (props.expand) setExpanded(true); }, [props.expand]);
@@ -615,20 +659,20 @@ export function TraceViewer(props: Props & {
       </div>)}
       <div className="oc-actions">
         {enabled && <button type="button" className="oc-link" onClick={refresh}>{tr('oncallBoard.refresh')}</button>}
-        {bot.defaultOncall?.enabled && <button type="button" className="oc-link" aria-expanded={expanded} aria-controls="oc-record-settings"
+        <button type="button" className="oc-link" aria-expanded={expanded} aria-controls="oc-record-settings"
           onClick={() => setExpanded(!expanded)}>{tr('ocTrace.settings')}
           <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={expanded ? 'M4 10l4-4 4 4' : 'M4 6l4 4 4-4'} fill="none" stroke="currentColor" strokeWidth="1.5" /></svg>
-        </button>}
+        </button>
       </div>
     </header>
-    {bot.defaultOncall?.enabled && <div id="oc-record-settings" hidden={inline || !expanded}>{props.children(data)}</div>}
+    <div id="oc-record-settings" hidden={inline || !expanded}>{props.children(data)}</div>
     {error && <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>}
     {!data && enabled && !error && <p role="status">{tr('ocTrace.loading')}</p>}
-    {((!enabled && (!bot.defaultOncall?.enabled || !expanded)) || (data && !rows.length)) && <div className="oc-blank">
+    {((!enabled && !expanded) || (data && !rows.length)) && <div className="oc-blank">
       <span className="oc-symbol"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
         <path d="M2 12h5l3-8 4 16 3-8h5" strokeLinejoin="round" strokeLinecap="round" /></svg></span>
       <strong>{tr(EMPTY_KEY[empty])}</strong><small>{tr(EMPTY_HINT_KEY[empty])}</small>
-      {!bot.defaultOncall?.enabled && <button type="button" className="btn-sm" onClick={props.setup}>{tr('botDefaults.oncallV2ChooseDirectory')}</button>}
+      {!enabled && <button type="button" className="btn-sm" onClick={() => setExpanded(true)}>{tr('ocTrace.settings')}</button>}
     </div>}
     {!!rows.length && !inline && <div className="oc-trace-list">
       {!filtered.length && <div className="oc-blank">{tr('ocTrace.noMatch')}<button type="button" className="oc-link"

@@ -92,6 +92,35 @@ describe('Bot configuration viewport', () => {
     } finally { await page.close(); }
   });
 
+  it('shows owner-reply safety controls and applies the read-only recommendation', async () => {
+    const {page, errors} = await openPage(1280, 900);
+    try {
+      await page.route('**/api/im-user-bridge/status?**', route => route.fulfill({
+        status: 200, contentType: 'application/json', body: JSON.stringify({
+          ok: true, available: true,
+          bridges: [{pluginId: 'bridge-demo', ready: true, authenticated: true, capabilities: ['status', 'send']}],
+        }),
+      }));
+      await page.locator('#bd-tab-sessions').click();
+      const section = page.locator(`#${botDefaultsSectionDomId('substitute')}`);
+      await section.scrollIntoViewIfNeeded();
+      const owner = page.locator('[data-action="toggle-substitute-reply-as-owner"]');
+      await owner.scrollIntoViewIfNeeded();
+      await owner.locator('..').click();
+      await expect.poll(() => page.locator('[data-action="toggle-substitute-read-only-tools"]').isChecked()).toBe(true);
+      await page.locator('[data-substitute-bridge-status="ready"]').waitFor({state: 'visible'});
+      await page.locator('[data-substitute-external-policy]').waitFor({state: 'visible'});
+      await section.scrollIntoViewIfNeeded();
+      if (process.env.BOTMUX_SUBSTITUTE_SCREENSHOT) {
+        const box = await section.boundingBox();
+        if (box) await page.screenshot({path: process.env.BOTMUX_SUBSTITUTE_SCREENSHOT, clip: {
+          x: box.x, y: box.y, width: box.width, height: Math.min(box.height, 760),
+        }});
+      }
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it('keeps mobile fields reachable without horizontal page overflow', async () => {
     const {page, errors} = await openPage(390, 844);
     try {
@@ -143,6 +172,47 @@ describe('Bot configuration viewport', () => {
     } finally { await page.close(); }
   });
 
+  it('renders a fixed-size avatar on every selector option without squeezing the text', async () => {
+    const {page, errors} = await openPage(1280, 800);
+    try {
+      await page.locator('#bd-bot-selector .sect-sort-trigger').click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-bot-selector"]');
+      await popup.waitFor({state: 'visible'});
+      const items = popup.locator('.sect-sort-item');
+      expect(await items.count()).toBe(2);
+      for (let i = 0; i < await items.count(); i++) {
+        const item = items.nth(i);
+        const avatar = item.locator('.sect-sort-option-leading .orb-avatar');
+        expect(await avatar.count()).toBe(1);
+        const avatarBox = await avatar.boundingBox();
+        expect(Math.round(avatarBox!.width)).toBe(24);
+        expect(Math.round(avatarBox!.height)).toBe(24);
+        // 文字列保留足够宽度，短名字不被头像挤成省略号。
+        const fits = await item.locator('.sect-sort-option-title').evaluate(
+          el => el.scrollWidth <= el.clientWidth + 1);
+        expect(fits).toBe(true);
+      }
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('keeps avatar options inside the viewport on a narrow screen', async () => {
+    const {page, errors} = await openPage(390, 844);
+    try {
+      await page.locator('#bd-bot-selector .sect-sort-trigger').click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-bot-selector"]');
+      await popup.waitFor({state: 'visible'});
+      const box = await popup.boundingBox();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+      const avatarBox = await popup.locator('.sect-sort-option-leading .orb-avatar').first().boundingBox();
+      expect(avatarBox).not.toBeNull();
+      expect(avatarBox!.width).toBeGreaterThan(0);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it('supports a keyboard choice on mobile without a clipped dropdown', async () => {
     const {page} = await openPage(390, 844);
     try {
@@ -157,6 +227,132 @@ describe('Bot configuration viewport', () => {
       expect(box!.x + box!.width).toBeLessThanOrEqual(390);
       await search.press('Enter');
       await expect.poll(() => page.locator('[data-bot-name]').textContent()).toBe('项目助理');
+    } finally { await page.close(); }
+  });
+
+  it('puts the auto-forward switch right under 回复投递 and keeps the topic policy subgroup below it without a dangling divider', async () => {
+    const {page, errors} = await openPage(1280, 900);
+    try {
+      await page.locator('#bd-tab-advanced').click();
+      const section = page.locator('[data-reply-delivery]');
+      await section.scrollIntoViewIfNeeded();
+      await section.waitFor({state: 'visible'});
+
+      const order = await page.evaluate(() => {
+        const root = document.querySelector('[data-reply-delivery]')!;
+        const title = root.querySelector('.bd-section-title')!;
+        const toggle = root.querySelector('.toggle-row')!;
+        const topic = root.querySelector('[data-topic-unavailable-policy]')!;
+        return {
+          titleBottom: title.getBoundingClientRect().bottom,
+          toggleTop: toggle.getBoundingClientRect().top,
+          toggleBottom: toggle.getBoundingClientRect().bottom,
+          topicTop: topic.getBoundingClientRect().top,
+          // 标题之后的第一个元素节点应当是开关行，而不是带顶部分割线的子区块。
+          firstAfterTitle: title.nextElementSibling?.className ?? null,
+        };
+      });
+      expect(order.firstAfterTitle).toContain('toggle-row');
+      expect(order.toggleTop).toBeGreaterThanOrEqual(order.titleBottom - 2);
+      // 分割线所在的子区块必须完整落在开关行下方，不能紧贴标题。
+      expect(order.topicTop).toBeGreaterThan(order.toggleBottom);
+
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('renders the topic-unavailable dropdown options in full and inside the viewport, desktop and narrow mobile', async () => {
+    for (const width of [1280, 390]) {
+      const {page, errors} = await openPage(width, 844);
+      try {
+        await page.locator('#bd-tab-advanced').click();
+        const section = page.locator('[data-reply-delivery]');
+        await section.scrollIntoViewIfNeeded();
+        const trigger = page.locator('#bd-menu-topic-unavailable-policy .sect-sort-trigger');
+        await trigger.scrollIntoViewIfNeeded();
+        await trigger.click();
+        const popup = page.locator('.sect-sort-pop[data-menu~="bd-field-menu"]').last();
+        await popup.waitFor({state: 'visible'});
+
+        const metrics = await popup.evaluate((pop, viewportWidth) => {
+          const box = pop.getBoundingClientRect();
+          const triggerBox = document.querySelector('#bd-menu-topic-unavailable-policy .sect-sort-trigger')!.getBoundingClientRect();
+          const items = [...pop.querySelectorAll<HTMLElement>('.sect-sort-item')].map(item => ({
+            text: item.textContent?.trim() ?? '',
+            // nowrap + ellipsis：文本被裁时 scrollWidth 会明显大于 clientWidth。
+            clipped: item.scrollWidth > item.clientWidth + 1,
+          }));
+          return {
+            popupLeft: box.left, popupRight: box.right, popupWidth: box.width,
+            triggerWidth: triggerBox.width, viewportWidth, items,
+          };
+        }, width);
+
+        expect(metrics.popupWidth).toBeGreaterThanOrEqual(metrics.triggerWidth - 1);
+        expect(metrics.popupWidth).toBeGreaterThanOrEqual(156 - 1);
+        expect(metrics.popupLeft).toBeGreaterThanOrEqual(0);
+        expect(metrics.popupRight).toBeLessThanOrEqual(width + 1);
+        expect(metrics.items).toHaveLength(2);
+        for (const item of metrics.items) {
+          expect(item.clipped, `option clipped: ${item.text}`).toBe(false);
+          expect(item.text.length).toBeGreaterThan(0);
+        }
+        // 存在一个足够长的选项且完整不裁切（回归长选项被锁宽裁成残字）；不钉具体措辞。
+        expect(Math.max(...metrics.items.map(item => item.text.length))).toBeGreaterThanOrEqual(10);
+        expect(errors).toEqual([]);
+      } finally { await page.close(); }
+    }
+  });
+
+  it('lets the field menu popup grow past a squeezed trigger so options never clip', async () => {
+    // 复现旧缺陷的几何形状：触发器被标题网格压到 ~70px。弹层必须按选项内容展开，
+    // 而不是被 width/min-width: var(--anchor-width) 锁成同样窄。
+    const {page, errors} = await openPage(1280, 900);
+    try {
+      await page.locator('#bd-tab-advanced').click();
+      const trigger = page.locator('#bd-menu-topic-unavailable-policy .sect-sort-trigger');
+      await trigger.scrollIntoViewIfNeeded();
+      await page.locator('#bd-menu-topic-unavailable-policy').evaluate(el => { (el as HTMLElement).style.width = '88px'; });
+      await trigger.click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-field-menu"]').last();
+      await popup.waitFor({state: 'visible'});
+      const metrics = await popup.evaluate(pop => {
+        const box = pop.getBoundingClientRect();
+        const triggerBox = document.querySelector('#bd-menu-topic-unavailable-policy .sect-sort-trigger')!.getBoundingClientRect();
+        const items = [...pop.querySelectorAll<HTMLElement>('.sect-sort-item')].map(item => ({
+          text: item.textContent?.trim() ?? '',
+          clipped: item.scrollWidth > item.clientWidth + 1,
+        }));
+        return {popupWidth: box.width, triggerWidth: triggerBox.width, items};
+      });
+      expect(metrics.triggerWidth).toBeLessThan(120);
+      expect(metrics.popupWidth).toBeGreaterThan(metrics.triggerWidth + 40);
+      for (const item of metrics.items) expect(item.clipped, `option clipped: ${item.text}`).toBe(false);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('keeps the scene hint out of the 8px anchor gap when the popup opens downward', async () => {
+    // 回归：场景说明是 inline <small>，纵向 margin 不生效时首行字顶会露进触发器与
+    // 弹层之间的 8px 缝隙，被弹层边缘切成残字线。高视口强制弹层向下展开。
+    const {page, errors} = await openPage(1280, 1400);
+    try {
+      await page.locator('#bd-tab-advanced').click();
+      const trigger = page.locator('#bd-menu-topic-unavailable-policy .sect-sort-trigger');
+      await trigger.scrollIntoViewIfNeeded();
+      await trigger.click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-field-menu"]').last();
+      await popup.waitFor({state: 'visible'});
+
+      const triggerBox = await trigger.boundingBox();
+      const popupBox = await popup.boundingBox();
+      const sceneBox = await page.locator('[data-topic-unavailable-scene]').boundingBox();
+      expect(triggerBox && popupBox && sceneBox).toBeTruthy();
+      // 前置条件：本用例必须真的向下展开，否则测不到缝隙碰撞。
+      expect(popupBox!.y).toBeGreaterThan(triggerBox!.y + triggerBox!.height - 1);
+      // 场景说明盒子不得伸进弹层上缘之上的缝隙带（其文字因此不会被切成残线）。
+      expect(sceneBox!.y).toBeGreaterThanOrEqual(popupBox!.y - 1);
+      expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
 });

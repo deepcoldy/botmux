@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
+import { sessionAccessKeyHeader } from '../core/lark-tool-binding.js';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
 import { findOnlineDaemon, parseDaemonIpcPort } from '../utils/daemon-discovery.js';
 import {
@@ -304,7 +305,7 @@ async function requestCurrentActor(
       `http://127.0.0.1:${ipcPort}${CURRENT_ACTOR_ROUTE}`,
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...sessionAccessKeyHeader(options.sessionId) },
         body: JSON.stringify({
           sessionId: options.sessionId,
           ...(options.expectedScheduledTurnId

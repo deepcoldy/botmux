@@ -4639,6 +4639,7 @@ td code,
   border-radius: 8px;
   background: var(--surface-muted);
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .plugin-tab-button {
@@ -6644,6 +6645,7 @@ dialog.onboarding-dialog::backdrop {
   padding: 0 14px;
   border-bottom: 1px solid var(--border-soft);
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 #g-drawer .g-manage-tabs button {
@@ -16330,6 +16332,7 @@ form.dashboard-toolbar > input[type="text"]:focus {
   background: var(--surface);
   box-shadow: none;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .page :where(.roles-subnav, .team-subnav, .connectors-subnav).insight-tabs .itab {
@@ -17199,6 +17202,7 @@ form.dashboard-toolbar > input[type="text"]:focus {
   border-radius: var(--radius-full);
   background: var(--surface);
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .skills-segmented button {
@@ -21592,6 +21596,7 @@ main:has(.workflows-page .v3r-runs-section) .v3r-run-list {
   background: var(--surface);
   box-shadow: none;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 .insights-page .itab {
   display: inline-flex;
@@ -22797,6 +22802,12 @@ dialog select[multiple]:hover:not(:disabled) {
   padding: 0 12px;
   border-top: 1px solid var(--border-soft);
   background: var(--workspace-card-bg);
+  /* 单行横向导航：只允许横向滚动，纵向一律不滚动（下划线伪元素严格收在盒内），
+     避免窄窗下 1–2px 的独立纵向滚动吃掉页面纵向手势。不设 touch-action：默认 auto
+     会把纵向平移穿透给外层滚动容器，同时保留双指缩放。 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
 }
 
 .bd-summary-strip {
@@ -22958,7 +22969,7 @@ dialog select[multiple]:hover:not(:disabled) {
 .bot-defaults-page .bd-tab::after {
   position: absolute;
   right: 9px;
-  bottom: -1px;
+  bottom: 0;
   left: 9px;
   height: 2px;
   border-radius: 2px 2px 0 0;
@@ -23001,6 +23012,76 @@ dialog select[multiple]:hover:not(:disabled) {
   font-size: 10.5px;
   line-height: 1.3;
   white-space: nowrap;
+}
+
+/* 导航条右端：键盘提示 + Oncall 工作台动作入口。 */
+.bot-defaults-page .bd-tab-bar-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  min-width: 0;
+}
+
+.bot-defaults-page .bd-oncall-divider {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  background: var(--border-soft);
+}
+
+/* Oncall 值班是独立工作台入口，用轻量胶囊动作按钮与下划线配置 Tab 区分。 */
+.bot-defaults-page .bd-oncall-entry {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-full);
+  background: var(--surface-muted);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+}
+
+.bot-defaults-page .bd-oncall-entry:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  color: var(--fg);
+}
+
+.bot-defaults-page .bd-oncall-entry.active,
+.bot-defaults-page .bd-oncall-entry[aria-current="page"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.bot-defaults-page .bd-oncall-entry:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 66%, transparent);
+  outline-offset: 2px;
+}
+
+.bot-defaults-page .bd-oncall-entry .oncall-v2-dot {
+  margin: 0;
+}
+
+.bot-defaults-page .bd-oncall-entry-arrow {
+  flex: none;
+  opacity: 0.72;
+  transition: transform var(--t-fast), opacity var(--t-fast);
+}
+
+.bot-defaults-page .bd-oncall-entry:hover .bd-oncall-entry-arrow {
+  opacity: 1;
+  transform: translate(1px, -1px);
 }
 
 .bot-defaults-page .bd-tab-panels {
@@ -23246,12 +23327,23 @@ dialog select[multiple]:hover:not(:disabled) {
     padding-right: 0;
     padding-left: 0;
     overflow-x: auto;
+    overflow-y: hidden;
     overscroll-behavior-x: contain;
   }
 
   .bot-defaults-page .bd-tabs {
     flex: 0 0 auto;
     padding: 0 6px;
+  }
+
+  .bot-defaults-page .bd-tab-bar-end {
+    flex: 0 0 auto;
+    gap: 8px;
+    padding-right: 8px;
+  }
+
+  .bot-defaults-page .bd-oncall-entry {
+    min-height: 32px;
   }
 
   .bot-defaults-page .bd-tab-hint {
@@ -24196,10 +24288,22 @@ dialog select[multiple]:hover:not(:disabled) {
 }
 
 .sect-sort-pop[data-menu~="bd-field-menu"] {
-  width: var(--anchor-width);
-  min-width: var(--anchor-width);
+  /* 不再锁死成触发器宽度：触发器可能只显示短选项（如「停止发送」），而另一个选项
+     更长（「改发到群顶层（默认）」），锁宽会把长选项裁成省略号。按选项内容自然
+     展开，同时不窄于触发器与全局最小宽度；窄屏用视口宽度兜底，长列表仍可纵向滚动。 */
+  width: max-content;
+  min-width: max(var(--dropdown-popover-min-width), var(--anchor-width, 0px));
+  max-width: min(480px, calc(100vw - 16px));
   max-height: min(280px, 42vh, var(--available-height, 100vh));
   overflow-y: auto;
+}
+
+/* 话题策略下方的场景说明：<small> 默认 inline，纵向 margin 不生效，会紧贴下拉；
+   弹层与触发器之间有 8px 间隙，inline 文字的字顶会露进这条缝、被弹层切成残线。
+   改成 block 并留出 12px，让首行文字整体落在不透明弹层之下。 */
+.bot-defaults-page .bd-subsection > .bd-section-note[data-topic-unavailable-scene] {
+  display: block;
+  margin-top: 12px;
 }
 
 /* 下拉选项的第二行说明（hint）：标题单行省略，副文案可折行，整块按钮变高、
@@ -24243,6 +24347,70 @@ dialog select[multiple]:hover:not(:disabled) {
 
 .sect-sort-pop .sect-sort-item[data-selected] .sect-sort-option-hint {
   color: color-mix(in srgb, var(--accent-strong) 72%, var(--muted));
+}
+
+/* ── 选项前置头像 / 图标（DropdownOption.leading）─────────────────────────
+   只有传了 leading 的选项才带 .sect-sort-item-leading，普通选项的单行 /
+   两行卡片布局逐字不变。头像固定 24px 不收缩，右侧文字列 min-width:0 正常
+   截断 / 换行；这里用更高特异性覆盖上面 :has(.sect-sort-option) 的纵向排列。 */
+.sect-sort-pop .sect-sort-item.sect-sort-item-leading:has(.sect-sort-option-leading) {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+.sect-sort-pop .sect-sort-item .sect-sort-option-leading {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+}
+.sect-sort-pop .sect-sort-item .sect-sort-option-leading .orb-avatar {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.sect-sort-pop .sect-sort-item-leading .sect-sort-option {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.sect-sort-pop .sect-sort-item .sect-sort-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* DropdownField 收起态里选中项的前置头像（Oncall 顶栏 Bot 切换等）。 */
+.dropdown-field-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.dropdown-field-choice .orb-avatar {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.dropdown-field-choice-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Oncall 顶栏 Bot 切换的触发器很窄（面包屑 max-width 220px），而 bd-field-menu
+   弹层默认锁死锚点宽度；加了头像后文字列会被挤到把短名字截成「值班…」。
+   这个菜单的弹层改为按需加宽，移动端仍收进视口。 */
+.sect-sort-pop[data-menu~="oncall-bot-menu"] {
+  width: min(280px, calc(100vw - 24px));
+  min-width: min(210px, calc(100vw - 24px));
+}
+.oncall-bot-menu {
+  --dropdown-align: start;
 }
 /* ═══ 会话/目录模式：紧凑选项组 + 独立示例侧栏（mode-diagrams.tsx） ═══
    主页只放「单选钮 + 名称 + 一句机制说明」，大图收进「查看示例」侧栏。
@@ -24640,6 +24808,7 @@ dialog select[multiple]:hover:not(:disabled) {
   gap: 8px;
   padding: 2px 16px 12px;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
 }
 
@@ -34421,7 +34590,7 @@ a.card-menu-item {
 .message-listener-tab::after {
   position: absolute;
   right: 10px;
-  bottom: -1px;
+  bottom: 0;
   left: 10px;
   height: 2px;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
@@ -34866,7 +35035,7 @@ a.card-menu-item {
      the same specificity and comes later, so it would otherwise squeeze the
      workspace into a sliver on phones. */
   .message-listener-page .roles-layout { grid-template-columns: minmax(0, 1fr); }
-  .message-listener-tab-bar { padding: 0 8px; overflow-x: auto; overscroll-behavior-x: contain; }
+  .message-listener-tab-bar { padding: 0 8px; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; }
   .message-listener-panel-head { padding: 12px 16px; }
   .message-listener-split { margin: 0 12px 16px; }
   .message-listener-banner { margin: 0 12px 12px; }
@@ -35420,8 +35589,20 @@ a.card-menu-item {
 /* ── 管理 → 终端（宿主网页终端）──────────────────────────────────────────────
    终端区本身固定深色（与会话终端页同一套 Tokyo Night 底色），外框跟随 dashboard 主题。
    终端节点由 host-terminal-client.ts 命令式挂进 .terminal-host，React 不管它的子节点。 */
+.chrome-body:has(.terminal-page) {
+  padding: 0;
+  gap: 0;
+}
+
+.workspace:has(.terminal-page) {
+  margin-left: var(--sidebar-w, 248px);
+  padding: 0;
+}
+
 main:has(.terminal-page) {
-  padding-bottom: 12px;
+  width: 100%;
+  margin-right: 0;
+  padding: 0;
   overflow: hidden;
 }
 
@@ -35431,10 +35612,10 @@ main:has(.terminal-page) {
   gap: 0;
   height: 100%;
   min-height: 0;
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   overflow: hidden;
   background: #1a1b26;
-  box-shadow: var(--sh-md);
+  box-shadow: none;
   animation: none;
 }
 
@@ -35462,6 +35643,7 @@ main:has(.terminal-page) {
   align-items: flex-end;
   gap: 2px;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
 }
 
@@ -35632,7 +35814,7 @@ main:has(.terminal-page) {
 
 .terminal-host {
   position: absolute;
-  inset: 6px 4px 4px 10px;
+  inset: 0;
   /* xterm 内部层（WebGL 的 link-layer 画布、helpers、滚动条）各自带 z-index，不隔离会
      越过下面的退出提示条，把按钮点击吃掉。 */
   z-index: 0;
@@ -35653,6 +35835,15 @@ main:has(.terminal-page) {
 
 .host-terminal-view .xterm {
   height: 100%;
+}
+
+.host-terminal-view.is-fixed-grid {
+  overflow: auto;
+}
+
+.host-terminal-view.is-fixed-grid .xterm {
+  height: auto;
+  min-height: 100%;
 }
 
 .host-terminal-view .xterm-viewport {
@@ -35909,6 +36100,7 @@ html.terminal-immersive-lock body {
   gap: 6px;
   padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
   overflow-x: auto;
+  overflow-y: hidden;
   background: #15161e;
   scrollbar-width: none;
   -webkit-user-select: none;
@@ -35975,15 +36167,17 @@ html.terminal-immersive-lock body {
     padding: 0 8px;
   }
 
-  .terminal-host {
-    inset: 4px 2px 2px 6px;
-  }
-
   .terminal-picker {
     top: 38px;
     width: calc(100% - 12px);
     /* 选择器挂在顶栏里，百分比会按顶栏高度算；按可视区（沉浸时随软键盘变）给上限。 */
     max-height: min(560px, calc(var(--vv-height, 100dvh) - 56px));
+  }
+}
+
+@media (max-width: 980px) {
+  .workspace:has(.terminal-page) {
+    margin-left: 0;
   }
 }
 
@@ -36189,6 +36383,7 @@ dialog.command-palette-dialog::backdrop {
   gap: 4px;
   padding: 8px 12px;
   overflow-x: auto;
+  overflow-y: hidden;
   border-bottom: 1px solid var(--border-soft);
   scrollbar-width: none;
 }
@@ -36564,6 +36759,7 @@ dialog.command-palette-dialog::backdrop {
   background: var(--surface);
   max-width: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 .dboard-tabs > button {
   display: inline-flex;
@@ -39311,7 +39507,7 @@ dialog.workspace-agents-dialog.is-fullscreen {
   font: inherit; border: 0; box-shadow: none; padding: 0; border-radius: 0; cursor: pointer;
   background: transparent; text-align: start; color: var(--muted);
 }
-.oc-board .oc-top nav { gap: 24px; border-bottom: 1px solid var(--border-soft); overflow-x: auto; scrollbar-width: thin; }
+.oc-board .oc-top nav { gap: 24px; border-bottom: 1px solid var(--border-soft); overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
 .oc-board .oc-top nav button { white-space: nowrap; padding: 4px 0 12px; border-bottom: 2px solid transparent; font-weight: 550; }
 .oc-board .oc-top nav button[aria-current] { color: var(--accent); border-bottom-color: currentColor; }
 .oc-board .oc-top nav button:hover, .oc-board .oc-link:hover, .oc-board :is(.oc-rule,.oc-row):hover strong { color: var(--accent); }
@@ -39409,13 +39605,14 @@ dialog.workspace-agents-dialog.is-fullscreen {
 /* Only expand a mounted, active Feishu Oncall workspace. */
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) > :is(.page-heading,.bd-page-utilities),
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) .bd-layout > .bd-roster,
-.bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome) { display: none; }
+/* 档案级横幅（Agent 关联 / 启动阻断）同样收进配置页，不能露在工作台顶栏上方：
+   JSX 在 oncall 页签不渲染它们，这里再兜底任何仍挂载的入口。 */
+.bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome, .bd-agent-linked, .bd-startup-blocked) { display: none; }
 main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) {
   grid-template-rows: minmax(0,1fr); gap: 0;
 }
-.page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) .bd-layout {
-  grid-template-columns: minmax(0,1fr); max-width: 1140px; width: 100%; margin-inline: auto;
-}
+/* 宽度与普通 Bot 配置完全一致：.bd-layout 沿用全站 max-width:1680px 与全宽网格，
+   不再单独收到 1140px 居中——否则从配置页切入 Oncall 时整块突然内缩、跳变突兀。 */
 .bd-profile:has(#bd-panel-oncall:not([hidden])) > .bd-tab-panels { margin: 0; }
 .oc-board { gap: 20px; padding-bottom: 8px; }
 .oc-board .oc-top { display: grid; gap: 19px; min-width: 0; }
@@ -39506,6 +39703,13 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .oc-board .oc-layout [data-oc-section="history"] { margin-bottom: 14px; }
 .oc-board .oc-layout [data-oc-section="history"] + .oncall-improve { margin-top: 0; }
 .oc-board .oc-layout .oc-content { min-width: 0; }
+/* 带左侧亚导航的表单页（自动化 / 自我改进）在超宽屏保持可读行长：去掉外层
+   1140 收缩后，单列表单会被拉到 1500px+。这里只收内容列（≤1080px，窄于该值
+   时不生效，1440 档与全宽一致）；轨迹、反馈等无亚导航、依赖全宽的数据页不受影响。 */
+.oc-board .oc-layout .oc-menu + .oc-content { max-width: 1080px; }
+/* 工作台内的启动阻断告警复用 .bd-startup-blocked 视觉，但去掉档案横幅的外边距，
+   改由 .oc-board 的 grid gap 控制间距。 */
+.oc-board > .bd-startup-blocked { margin: 0; }
 .oc-board .oc-layout .oncall-v2-automation .bd-section-title[data-oc-section] {
   color: var(--fg); font-size: 15px; line-height: 22px; margin: 0 0 14px;
 }
@@ -39542,7 +39746,7 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 @container oncall (max-width: 760px) {
   .oc-board .oc-split, .oc-board .oc-layout { grid-template-columns: minmax(0,1fr); gap: 12px; }
   .oc-board .oc-menu {
-    flex-direction: row; overflow-x: auto; white-space: nowrap; scrollbar-width: none;
+    flex-direction: row; overflow-x: auto; overflow-y: hidden; white-space: nowrap; scrollbar-width: none;
     top: var(--oc-head-height,130px); z-index: 3; background: var(--workspace-bg); padding-block: 7px;
   }
   .oc-board .oc-menu button[data-oc-option] { flex: none; }

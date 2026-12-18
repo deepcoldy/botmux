@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { generateKeyPairSync } from 'node:crypto';
 import {
+  boundedPublicCommentary,
   CodexAppCotCollector,
   normalizeCodexAppCotMarker,
   prepareCodexAppCotMarker,
@@ -42,6 +43,59 @@ describe('CodexAppCotCollector', () => {
     expect(collector.observe('item/completed', {
       item: { id: 'm1', type: 'agentMessage', phase: 'commentary', text: '正在读取。后续处理' },
     })).toEqual([{ kind: 'text', text: '后续处理' }]);
+  });
+
+  it.each(['3.79.0', '0.25', '127.0.0.1'])('keeps %s intact when a commentary delta ends at a dot', value => {
+    const collector = new CodexAppCotCollector();
+    const item = { type: 'agentMessage', phase: 'commentary', id: 'm' };
+    collector.observe('item/started', { item });
+    const text = `当前值是 ${value}，继续检查。`;
+    const entries = text.split(/(?<=\.)/).flatMap(delta =>
+      collector.observe('item/agentMessage/delta', { itemId: item.id, delta }));
+    expect(entries).toEqual([{ kind: 'text', text }]);
+    expect(collector.observe('item/completed', { item: { ...item, text } })).toEqual([]);
+  });
+
+  it.each(['3.79.0', 'v3.79.0', 'V3.79.0', '-0.25', '+0.25', '120V', 'C+', 'C++', 'rev3.79.0'])(
+    'keeps %s intact across unspaced progress chunks', value => {
+      for (let length = 1; length < 200; length++) {
+        const prefix = '长'.repeat(length);
+        for (let offset = value.length; offset > 0; offset--) {
+          const collector = new CodexAppCotCollector();
+          const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+          const text = prefix + value + '，继续。结束';
+          const entries = [
+            ...send(prefix + value.slice(0, offset)),
+            ...send(value.slice(offset) + '，继续。'),
+            ...collector.observe('item/completed', { item: { type: 'reasoning', id: 'r', summary: [text] } }),
+          ];
+          const parts = entries.map(entry => entry.kind === 'thinking' ? entry.text : '');
+          expect(parts.join('')).toBe(text);
+          expect(parts.filter(part => part.includes(value))).toHaveLength(1);
+        }
+      }
+    },
+  );
+
+  it('keeps a numeric suffix intact even after an unbroken ASCII identifier', () => {
+    for (let length = 1; length < 200; length++) {
+      const collector = new CodexAppCotCollector();
+      const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+      const entries = [...send('x'.repeat(length) + 'v'), ...send('3.79.0'), ...send('，继续。')];
+      expect(entries.some(entry => entry.kind === 'thinking' && entry.text.includes('v3.79.0'))).toBe(true);
+    }
+  });
+
+  it('streams complete sentences and flushes a final numeric period exactly once', () => {
+    const collector = new CodexAppCotCollector();
+    const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+    expect(send('Ready.')).toEqual([{ kind: 'thinking', text: 'Ready.' }]);
+    expect(send(' Step 1.')).toEqual([]);
+    expect(send(' ')).toEqual([{ kind: 'thinking', text: 'Step 1.' }]);
+    expect(send('Step 2.')).toEqual([]);
+    expect(collector.observe('item/completed', {
+      item: { type: 'reasoning', id: 'r', summary: ['Ready. Step 1. Step 2.'] },
+    })).toEqual([{ kind: 'thinking', text: 'Step 2.' }]);
   });
 
   it('maps commentary and tool lifecycle notifications in display order', () => {
@@ -251,4 +305,39 @@ it('promotes only complete public commentary, independent of streamed fragments'
   const long = marker({ text: '进展'.repeat(2000) });
   expect(long).toBeDefined();
   expect(Buffer.byteLength(JSON.stringify(long))).toBeLessThanOrEqual(CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES);
+});
+
+describe('boundedPublicCommentary memory-citation filtering', () => {
+  const oaiCitation = [
+    '<oai-mem-citation>',
+    '<citation_entries>MEMORY.md:10</citation_entries>',
+    '<rollout_ids>019c1234</rollout_ids>',
+    '</oai-mem-citation>',
+  ].join('\n');
+  const traeCitation = [
+    '<trae-mem-citation>',
+    '<citation_entries>MEMORY.md:10</citation_entries>',
+    '<rollout_ids>019c1234</rollout_ids>',
+    '</trae-mem-citation>',
+  ].join('\n');
+
+  it('strips a complete trailing citation of either family and keeps the prose', () => {
+    expect(boundedPublicCommentary(`进展如下。\n\n${oaiCitation}`)).toBe('进展如下。');
+    expect(boundedPublicCommentary(`进展如下。\n\n${traeCitation}`)).toBe('进展如下。');
+  });
+
+  it('omits commentary when a residual citation tag survives stripping', () => {
+    // Inline / malformed envelopes are preserved by the conservative suffix
+    // stripper and must still fail closed out of the public CoT card.
+    expect(boundedPublicCommentary(`见记忆引用 ${oaiCitation} 末尾`)).toBeUndefined();
+    expect(boundedPublicCommentary(`见记忆引用 ${traeCitation} 末尾`)).toBeUndefined();
+    expect(boundedPublicCommentary('<trae-mem-citation><citation_entries>x</citation_entries>'))
+      .toBeUndefined();
+    expect(boundedPublicCommentary('<oai-mem-citation>'))
+      .toBeUndefined();
+  });
+
+  it('keeps ordinary commentary without citation tags', () => {
+    expect(boundedPublicCommentary('正在核对配置差异。')).toBe('正在核对配置差异。');
+  });
 });

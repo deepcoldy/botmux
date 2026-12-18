@@ -56,6 +56,10 @@ const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join',
   // contract scenarios never launch Antigravity; inert values make every
   // Antigravity branch short-circuit before its other free variables.
   'agyTransport', 'effectiveCliId',
+  // Doubao ACP transport guard (PR #5578) sits in the same extracted slice.
+  // These scenarios never launch Doubao; an inert value skips both transport
+  // verify branches before their imported helper is touched.
+  'dbTransport',
   // The Herdr resume-target wiring (PR #4287) added an unconditional
   // `let nativeResumeTarget = effectiveCliSessionId;` inside this slice; the
   // spawn-local native id is inert for these shell-env contract scenarios.
@@ -84,6 +88,8 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     undefined,
     // Inert Antigravity spawn locals (see the Function parameter list).
     undefined, undefined,
+    // Inert Doubao transport local (PR #5578).
+    undefined,
     // Inert spawn-local native resume id for the PR #4287 slice line.
     undefined,
     // PR #4757 slice-tail bindings (see the Function parameter list).
@@ -189,7 +195,7 @@ describe('worker trigger-user shell contract', () => {
 });
 
 describe('wrapper rendering model (review gate: no resolver argv on legacy paths)', () => {
-  function install(model: 'single' | 'proven', execution?: { appId: string; ipcPort?: number }): string {
+  function install(model: 'single' | 'proven', execution?: { appId: string; ipcPort?: number }): { outer: string; identity: string } {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-wrapper-model-'));
     const realTool = join(dataDir, 'bytedcli');
     writeFileSync(realTool, '#!/bin/sh\nprintf ok\n', { mode: 0o755 });
@@ -199,27 +205,39 @@ describe('wrapper rendering model (review gate: no resolver argv on legacy paths
       shellEnv, dataDir, 'gate-session',
       { enabled: true, tools: ['bytedcli'] } as any, log, model, execution,
     );
-    const wrapper = join(shellEnv.BOTMUX_IDENTITY_BIN!, 'bytedcli');
-    return readFileSync(wrapper, 'utf8');
+    const binDir = shellEnv.BOTMUX_IDENTITY_BIN!;
+    // The governed `bytedcli` entry is the invocation-audit supervisor; the
+    // identity renderer is layered behind it as `.bytedcli-identity`.
+    return {
+      outer: readFileSync(join(binDir, 'bytedcli'), 'utf8'),
+      identity: readFileSync(join(binDir, '.bytedcli-identity'), 'utf8'),
+    };
   }
 
   it('renders NO cli-identity-runner argv and NO --ipc-port for the single model', () => {
-    const text = install('single');
-    expect(text).not.toContain('cli-identity-runner');
-    expect(text).not.toContain('--ipc-port');
+    const { outer, identity } = install('single');
+    // The identity model contract lives in the inner identity wrapper.
+    expect(identity).not.toContain('cli-identity-runner');
+    expect(identity).not.toContain('--ipc-port');
     // It uses the legacy single-file source block instead.
-    expect(text).toContain('.data"');
+    expect(identity).toContain('.data"');
+    // The outer entry is the audit supervisor chaining that inner wrapper.
+    expect(outer).toContain('bytedcli-audit-runner');
+    expect(outer).toContain('.bytedcli-identity');
   });
 
   it('renders the runner argv and eval block for the proven model', () => {
-    const text = install('proven', { appId: 'cli_app', ipcPort: 12345 });
-    expect(text).toContain('cli-identity-runner');
-    expect(text).toContain('--ipc-port');
-    expect(text).toContain('12345');
-    expect(text).toContain('eval "$__botmux_cred_body"');
+    const { outer, identity } = install('proven', { appId: 'cli_app', ipcPort: 12345 });
+    expect(identity).toContain('cli-identity-runner');
+    expect(identity).toContain('--ipc-port');
+    expect(identity).toContain('12345');
+    expect(identity).toContain('eval "$__botmux_cred_body"');
     // Proven wrapper must never name a turns/ path or source a disk file.
-    expect(text).not.toContain('turns/');
-    expect(text).not.toContain('. "$__botmux_cred"');
+    expect(identity).not.toContain('turns/');
+    expect(identity).not.toContain('. "$__botmux_cred"');
+    // The audit supervisor sits in front of the proven identity wrapper.
+    expect(outer).toContain('bytedcli-audit-runner');
+    expect(outer).toContain('.bytedcli-identity');
   });
 });
 

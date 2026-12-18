@@ -26,6 +26,12 @@ const maple: BotDefaultsRow = {
 };
 
 describe('Bot settings summaries', () => {
+  it('keeps retained trace rules discoverable without marking the working directory modified', () => {
+    for (const rule of [{ traceGroupNameRegexEnabled: true }, { traceGroupNameRegex: 'incident', traceGroupNameRegexEnabled: false }]) {
+      expect(botModifiedSectionIds({ ...maple, defaultOncall: { enabled: false, ...rule } })).toEqual(new Set(['oncall-traces']));
+    }
+  });
+
   it('keeps dormant document delivery discoverable as a modified identity setting', () => {
     expect(botModifiedSectionIds({ ...maple, larkBotDocumentDelivery: true, triggerUserAuth: { enabled: false } }))
       .toEqual(new Set(['trigger-user-auth']));
@@ -290,6 +296,15 @@ describe('BotDefaultsPage summary and filters', () => {
     expect(request.mock.calls.some(([url]) => String(url).includes('/oncall-self-improvement'))).toBe(true);
   });
 
+  it('opens trace settings from Common for an ordinary Feishu bot without saving a working directory', async () => {
+    await mount();
+    await click({ 'data-action': 'open-traces' });
+    expect(tile('oncall-traces').props.hidden).toBe(false);
+    expect(tile('oncall-traces').findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
+    expect(tile('oncall-traces').findByProps({ 'data-input': 'traceEnabled' }).props.checked).toBe(false);
+    expect(vi.mocked(globalThis.fetch).mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+  });
+
   it('shows automation, feedback and traces only on their respective Oncall pages', async () => {
     await mount();
     await click({ id: 'bd-tab-oncall' });
@@ -333,7 +348,10 @@ describe('BotDefaultsPage summary and filters', () => {
     });
     vi.stubGlobal('document', { getElementById, querySelector: () => null });
     await mount();
-    expect(renderer.root.findByProps({ id: 'bd-tab-oncall' }).props['aria-selected']).toBe(true);
+    // Oncall 已是导航末端的工作台入口（非 role="tab"），激活态用 aria-current 表达。
+    const oncallEntry = renderer.root.findByProps({ id: 'bd-tab-oncall' });
+    expect(oncallEntry.props.role).toBeUndefined();
+    expect(oncallEntry.props['aria-current']).toBe('page');
     await act(async () => { for (const frame of frames) frame(0); });
     expect(tabButton.classList.add).toHaveBeenCalledWith('palette-target-flash');
     expect(scrollIntoView).not.toHaveBeenCalled();

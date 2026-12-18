@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { config } from '../config.js';
+import type { ScheduledTask } from '../types.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 
@@ -306,17 +307,57 @@ export function appendScheduleRunLog(
   dataDir: string = config.session.dataDir,
 ): ScheduleRunLogEntry {
   const normalized = normalizeEntry(entry);
-  const path = scheduleRunLogPath(normalized.taskId, appId, dataDir);
+  appendEntries(normalized.taskId, [normalized], appId, dataDir, false);
+  return normalized;
+}
+
+/** If clearing a committed batch keeps failing, never insert a trimmed
+ * receipt again. Native claims are serial and always settle as dispatched or
+ * failed. Their ordinal, unlike wall time, survives a host clock reset. */
+export function retainedNativeScheduleLogs(task: ScheduledTask, entry?: ScheduleRunLogEntry) {
+  const completed = (task.runStats?.dispatched ?? 0) + (task.runStats?.failed ?? 0);
+  const runNumber = completed + (task.lastStatus === 'running' ? 1 : 0);
+  const pending = (task.nativePendingLogs ?? []).filter(row => row.runNumber > runNumber - MAX_SCHEDULE_RUN_LOG_ENTRIES);
+  if (entry && !pending.some(row => row.id === entry.id)) pending.push({ ...entry, runNumber });
+  return pending;
+}
+
+/** Recover a single task's oldest-first receipts in one locked rewrite.
+ * A crash between committing the file and clearing the pending batch must
+ * neither duplicate a receipt nor displace newer retained records. */
+export function appendMissingScheduleRunLogs(
+  taskId: string,
+  pending: readonly ScheduleRunLogEntry[],
+  appId: string,
+  dataDir: string = config.session.dataDir,
+): void {
+  const batch = pending.map(entry => {
+    if (entry.taskId !== taskId) throw new Error('[schedule-run-log] task mismatch');
+    return normalizeEntry(entry);
+  });
+  appendEntries(taskId, batch, appId, dataDir, true);
+}
+
+function appendEntries(
+  taskId: string, incoming: ScheduleRunLogEntry[], appId: string, dataDir: string, deduplicate: boolean,
+): void {
+  const path = scheduleRunLogPath(taskId, appId, dataDir);
   ensurePrivateDirectory(dirname(path));
-  return withFileLockSync(path, () => {
-    const entries = readEntries(path, normalized.taskId);
-    entries.push(normalized);
+  withFileLockSync(path, () => {
+    const entries = readEntries(path, taskId);
+    const known = deduplicate ? new Set(entries.map(entry => entry.id)) : undefined;
+    const before = entries.length;
+    for (const entry of incoming) {
+      if (known?.has(entry.id)) continue;
+      entries.push(entry);
+      known?.add(entry.id);
+    }
+    if (before === entries.length) return;
     const retained = entries.slice(-MAX_SCHEDULE_RUN_LOG_ENTRIES);
     atomicWriteFileSync(path, serialize(retained), {
       mode: 0o600,
       followTargetSymlink: false,
     });
-    return normalized;
   });
 }
 

@@ -4,6 +4,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { jsonRes } from '../http.js';
 import { WecomDashboardManager } from './manager.js';
 import { WECOM_SESSIONS_PATH } from './session-observer.js';
+import type { WecomDashboardSessions } from './sessions.js';
+import { isWecomScheduleRequest } from '../../im/wecom/contract/gateway-control.js';
 import { readWecomConfigPaths, wecomRoot } from '../../im/wecom/config/discovery.js';
 const configuration = new WecomDashboardConfig();
 const manager = new WecomDashboardManager();
@@ -23,7 +25,8 @@ export function wecomConnectionCount(root = wecomRoot()): number {
 export async function handleWecomConnectionsApi(req: IncomingMessage, res: ServerResponse, url: URL, deps: {
   hostAdmin: boolean;
   csrfValid: boolean;
-  readBody?: () => Promise<Record<string, unknown>>;
+  readBody?: (maxBytes?: number) => Promise<Record<string, unknown>>;
+  schedules?: Pick<WecomDashboardSessions, 'listSchedules' | 'schedule'>;
   configuration?: Pick<WecomDashboardConfig, 'get' | 'patch'>
     & Partial<Pick<WecomDashboardConfig, 'codexProfiles' | 'environment' | 'cliProbe' | 'commandTriggers' | 'fallbackPeers'>>;
   manager?: Pick<WecomDashboardManager, 'list' | 'start' | 'stop' | 'restart'>;
@@ -49,6 +52,23 @@ export async function handleWecomConnectionsApi(req: IncomingMessage, res: Serve
     }
     if (req.method === 'GET' && url.pathname === WECOM_SESSIONS_PATH && deps.sessions) {
       jsonRes(res, 200, await deps.sessions());
+      return true;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/wecom/schedules' && deps.schedules) {
+      res.setHeader('cache-control', 'no-store');
+      jsonRes(res, 200, await deps.schedules.listSchedules());
+      return true;
+    }
+    const schedule = /^\/api\/wecom\/schedules\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (req.method === 'POST' && schedule && deps.schedules) {
+      res.setHeader('cache-control', 'no-store');
+      const request = await deps.readBody?.(64 * 1024).catch(() => undefined);
+      if (!isWecomScheduleRequest(request) || request.action === 'list') {
+        jsonRes(res, 400, { ok: false, error: 'wecom_schedule_invalid_request' });
+        return true;
+      }
+      const result = await deps.schedules.schedule(schedule[1], request);
+      jsonRes(res, result.ok ? 200 : 409, result);
       return true;
     }
     const fallbackPeers = /^\/api\/wecom\/connections\/([a-f0-9]{64})\/fallback-peers$/.exec(url.pathname);
