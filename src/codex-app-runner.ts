@@ -2371,9 +2371,15 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       writeLine(`[codex-app] resume failed, starting a fresh thread: ${err?.message ?? err}`);
       threadId = undefined;
       threadReady = false;
-      // The worker deliberately skipped its gate for this resume. Now that the
-      // fallback is known to be a REAL fresh start, judge the level before the
-      // thread/start below consumes it.
+      // The worker ran the launch gate for a model-effort resume pin and, on
+      // rejection, stripped the level from argv and forwarded the wanted value
+      // via --resume-pin-dropped-effort. This is a REAL fresh start now, so
+      // feed that wanted level into the fallback gate: it emits the
+      // fresh-thread downgrade notice (launch_reasoning_dropped) and clears the
+      // level when unsupported, instead of starting silently without it.
+      if (!args.reasoningEffort && args.resumePinDroppedEffort) {
+        args.reasoningEffort = args.resumePinDroppedEffort;
+      }
       await gateMissingThreadFallbackReasoningEffort();
     }
   }

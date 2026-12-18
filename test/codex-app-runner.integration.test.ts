@@ -4318,6 +4318,42 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it('reports the rejected pin effort when a dropped-effort resume falls back to a fresh thread', async () => {
+    // R4 P2 residual: the worker live gate stripped the rejected effort and
+    // forwarded it via --resume-pin-dropped-effort. If the resumed thread is
+    // missing and the runner commits a fresh thread/start, the user still needs
+    // the fresh-thread downgrade notice (launch_reasoning_dropped), not silence.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-fresh-notice-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(
+      fakeCodex, dir, logPath, '0.153.4', 'resume-not-found', control.bootstrap.path,
+      {
+        threadId: 'thread-missing',
+        extraArgs: ['--model', 'gpt-5.5', '--resume-pin', 'model', '--resume-pin-dropped-effort', 'ultra'],
+      },
+    );
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      const dropped = control.markers.filter(m => m.kind === 'launch_reasoning_dropped').map(m => m.payload);
+      expect(dropped).toContainEqual(expect.objectContaining({ effort: 'ultra', model: 'gpt-5.5' }));
+      const requests = readRequests(logPath);
+      const start = requests.filter(r => r.method === 'thread/start');
+      expect(start).toHaveLength(1);
+      expect(start[0].params.config?.model_reasoning_effort).toBeUndefined();
+      // The resume-success-only marker must not fire on the fresh path.
+      expect(control.markers.filter(m => m.kind === 'pin_effort_downgraded')).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('preserves the full legacy prompt on codex < 0.135 even if the server ignores new fields', async () => {
     const result = await exerciseRunner({ version: '0.134.9' });
     const turns = result.requests.filter(request => request.method === 'turn/start');
