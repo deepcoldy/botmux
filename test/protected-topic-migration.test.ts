@@ -218,6 +218,9 @@ describe('stop window: mutual exclusion with daemon start', () => {
       protectedResults: true,
       protectedResultTools: { 'report-plugin': ['sensitive_report'] },
     });
+    // The post-commit cache sync must also adopt the merged protected policy.
+    expect(getSession(SID)?.protectedResults).toBe(true);
+    expect(getSession(SID)?.protectedResultTools).toEqual({ 'report-plugin': ['sensitive_report'] });
     expect(ledger()).toMatchObject([{ state: 'applied' }]);
   });
 
@@ -237,6 +240,11 @@ describe('stop window: mutual exclusion with daemon start', () => {
     expect(restored.title).toBe('renamed-by-daemon');
     expect('protectedResults' in restored).toBe(false);
     expect('protectedResultTools' in restored).toBe(false);
+    // The live cache must drop the rolled-back keys too, otherwise a later
+    // fork/init would keep dispatching protectedResults:true.
+    const live = getSession(SID)!;
+    expect('protectedResults' in live).toBe(false);
+    expect('protectedResultTools' in live).toBe(false);
     expect(ledger()).toMatchObject([{ state: 'rolled_back' }]);
   });
 

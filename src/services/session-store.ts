@@ -3697,6 +3697,12 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
   if (row.modelPin === undefined) delete session.modelPin;
   if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
   if (row.sessionTag === undefined) delete session.sessionTag;
+  // The offline protected-topic rollback can remove the frozen policy behind a
+  // lease-less daemon's back. persistRow already writes the durable-absent
+  // value; the live object must drop the stale keys too so a later fork/init
+  // does not keep dispatching protectedResults:true.
+  if (row.protectedResults === undefined) delete session.protectedResults;
+  if (row.protectedResultTools === undefined) delete session.protectedResultTools;
   sessions.set(session.sessionId, session);
 }
 

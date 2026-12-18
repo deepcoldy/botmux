@@ -7498,18 +7498,10 @@ async function cmdDelete(): Promise<void> {
 }
 
 /**
- * `botmux suspend` — 手动挂起活跃会话：杀掉 worker + CLI/pane，但会话保持
- * active，下条消息从 transcript 冷恢复（--resume 续上下文）。与 idle-worker
- * sweeper 超额挂起是同一语义（daemon 侧 /api/sessions/:id/suspend 复用
- * suspendWorker）。主要用途：`botmux suspend --isolated` —— 凭证轮换
- * （如 `claude /login`）后冷重启全部读隔离 bot，让下次 spawn 的 provisioning
- * 自动同步最新凭证。
- */
-/**
  * `botmux protected-topic enable|rollback|check` — migrate ONE existing topic
- * of a protected (dual-model) bot to protected result delivery, or roll one
- * committed migration back. Host-only; the owning bot must be stopped (the
- * store must not be held). See services/protected-topic-migration.ts.
+ * to the generic protected-result plugin-slot delivery, or roll one committed
+ * migration back. Host-only; the owning bot must be stopped (the store must not
+ * be held). See services/protected-topic-migration.ts.
  */
 async function cmdProtectedTopic(argv: string[]): Promise<void> {
   const usage = [
@@ -7518,6 +7510,7 @@ async function cmdProtectedTopic(argv: string[]): Promise<void> {
     '  botmux protected-topic enable   --bot <appId> --session <完整会话ID>',
     '  botmux protected-topic rollback --bot <appId> --session <完整会话ID> --migration <迁移编号>',
     '  会话所属机器人必须已停止（botmux stop-bot），一次只处理一个话题。',
+    '  注意：enable 只改变该话题迁移之后的结果投递，不会回溯、清除或隔离此前已进入模型上下文/会话记录的历史内容；rollback 仅还原策略字段。',
   ].join('\n');
   const sub = argv[0];
   const flag = (name: string): string | undefined => {
@@ -7561,6 +7554,12 @@ async function cmdProtectedTopic(argv: string[]): Promise<void> {
     console.log(JSON.stringify(r));
     process.exit(ok ? 0 : 2);
   };
+  // The operator-facing warning must not live only in --help/PR text: this
+  // migration changes future delivery only and can never retroactively isolate
+  // or remove history already in the model transcript.
+  if (sub === 'enable' || sub === 'rollback') {
+    console.error('⚠ 该操作只改变此话题之后的受保护结果投递策略，不会回溯、清除或隔离此前已进入模型上下文/会话记录的历史内容。');
+  }
   if (sub === 'check') {
     // Read-only: no locks, no schema bootstrap, no lease claim.
     const read = readSessionRowSnapshot({ sessionId: sessionId!, larkAppId: appId! }, dataDir);
@@ -7579,6 +7578,14 @@ async function cmdProtectedTopic(argv: string[]): Promise<void> {
   report(migration.rollbackProtectedTopic({ appId: appId!, sessionId: sessionId!, migrationId: migrationId!, dataDir, window }) as { outcome: string });
 }
 
+/**
+ * `botmux suspend` — 手动挂起活跃会话：杀掉 worker + CLI/pane，但会话保持
+ * active，下条消息从 transcript 冷恢复（--resume 续上下文）。与 idle-worker
+ * sweeper 超额挂起是同一语义（daemon 侧 /api/sessions/:id/suspend 复用
+ * suspendWorker）。主要用途：`botmux suspend --isolated` —— 凭证轮换
+ * （如 `claude /login`）后冷重启全部读隔离 bot，让下次 spawn 的 provisioning
+ * 自动同步最新凭证。
+ */
 async function cmdSuspend(): Promise<void> {
   const argv = process.argv.slice(3);
   const dryRun = argv.includes('--dry-run');

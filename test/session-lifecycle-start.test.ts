@@ -15486,3 +15486,29 @@ describe('frozen oncall launch shape', () => {
     expect(init.sandbox).toBe(expected);
   });
 });
+
+describe('protected rollback live-cache fork projection', () => {
+  it('omits protected init fields after the rollback cache sync drops them', () => {
+    // Regression: updateSession's Object.assign used to keep stale
+    // protectedResults/protectedResultTools keys on the live object when the
+    // durable row (an offline protected-topic rollback) no longer had them.
+    const ds = makeDs();
+    ds.session.sandbox = true;
+    ds.session.sandboxWithholdBotSecret = true;
+    ds.session.protectedResults = true;
+    ds.session.protectedResultTools = { 'custom-report-mcp': ['render_report'] };
+    forkWorker(ds, 'probe', 'probe-turn');
+    const before = vi.mocked(forkMock.mock.results.at(-1)!.value.send).mock.calls[0][0];
+    expect(before.protectedResults).toBe(true);
+    expect(before.protectedResultTools).toEqual({ 'custom-report-mcp': ['render_report'] });
+
+    // The fixed updateSession cache sync deletes the keys; model the rolled-back
+    // live shape and confirm the next fork init no longer carries the policy.
+    delete ds.session.protectedResults;
+    delete ds.session.protectedResultTools;
+    forkWorker(ds, 'probe', 'probe-turn-2');
+    const after = vi.mocked(forkMock.mock.results.at(-1)!.value.send).mock.calls[0][0];
+    expect(after.protectedResults).toBeUndefined();
+    expect(after.protectedResultTools).toBeUndefined();
+  });
+});
