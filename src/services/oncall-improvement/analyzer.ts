@@ -8,6 +8,7 @@ import { bwrapUsernsSeal, systemBwrapPath } from '../../core/system-bwrap.js';
 import { locateExecutable } from '../../utils/executable.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
+import { isRoleInjectMode } from '../../core/role-inject-mode.js';
 import { scrubSecrets } from '../insight/scrub.js';
 import type { BotConfig } from '../../bot-registry.js';
 import type { ImprovementTarget } from './apply.js';
@@ -526,7 +527,7 @@ function validateEdit(e: Record<string, unknown>, lookup: Map<string, Improvemen
       target: { kind: 'skill', path: target.path!, oldSha256: target.sha256! }, content: reviewable.content,
       rationale, evidenceIds, diff: reviewDiff(target.id, target.content, reviewable.content) } };
   }
-  if (e.injectMode !== undefined && e.injectMode !== 'every' && e.injectMode !== 'once') throw new Error('invalid_inject_mode');
+  if (e.injectMode !== undefined && !isRoleInjectMode(e.injectMode)) throw new Error('invalid_inject_mode');
   const oldMode = target.mode ?? 'every';
   const newMode = e.injectMode ?? oldMode;
   const content = normalizeRoleContent(reviewable.content);

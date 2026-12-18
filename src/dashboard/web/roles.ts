@@ -6,6 +6,7 @@ import { effectiveRoleKey, loadEffectiveRoleMap } from './role-batch.js';
 import { readJson, requestJson } from './dashboard-api.js';
 import type { GroupDefaultModels } from '../../core/group-default-models.js';
 import type { RoleCompositionMode } from '../../core/role-resolver.js';
+import type { RoleInjectMode } from '../../core/role-inject-mode.js';
 import type { ListenerContentPolicy } from '../../services/message-listener-content-policy.js';
 
 export interface BotInfo {
@@ -35,9 +36,15 @@ export interface GroupInfo {
   memberBots: BotInfo[];
 }
 
-export type RoleInjectMode = 'every' | 'once';
+export type { RoleCompositionMode, RoleInjectMode };
 
-export type { RoleCompositionMode };
+export function roleInjectOptions(tr: (key: string) => string, compact = true): Array<{ value: RoleInjectMode; label: string }> {
+  return [
+    { value: 'every', label: tr('roles.injectModeEvery') },
+    { value: 'once', label: tr('roles.injectModeOnce') },
+    ...(compact ? [{ value: 'compact' as const, label: tr('roles.injectModeCompact') }] : []),
+  ];
+}
 
 export interface RoleData {
   chatId: string;

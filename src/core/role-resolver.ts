@@ -20,6 +20,8 @@ import { join, dirname } from 'node:path';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { sha256Hex } from '../utils/canonical-input-hash.js';
+import { encodeTeamRoleMode, isRoleInjectMode, type RoleInjectMode } from './role-inject-mode.js';
+export type { RoleInjectMode } from './role-inject-mode.js';
 
 // Upper bound on a role definition. Raised from the original 4 KB to give room
 // for richer personas; kept as a (generous) safety cap rather than removed
@@ -305,7 +307,7 @@ export function updateTeamRole(larkAppId: string, update: Partial<TeamRoleValue>
       invalidateTeamRoleCache(larkAppId);
     }
     if (update.injectMode !== undefined) {
-      setTeamRoleFile(paths.meta, update.injectMode === 'once' ? JSON.stringify({ inject: 'once' }) : null);
+      setTeamRoleFile(paths.meta, encodeTeamRoleMode(update.injectMode));
     }
     const role = update.role === undefined ? readTeamRoleText(paths.role) ?? '' : normalizeRoleContent(update.role);
     const injectMode = update.injectMode ?? readTeamRoleInjectMode(larkAppId, dataDir);
@@ -372,14 +374,13 @@ ${chat}`;
 // Controls how often the resolved <role> block is injected into the CLI prompt
 // for a given chat:
 //   'every' (default) — inject on every turn (unchanged legacy behavior)
-//   'once'            — inject only on the opening / refork turn, skip follow-ups
+//   'once'            — inject only on the opening turn, skip follow-ups
+//   'compact'         — opening and after observed native compaction
 // Stored as a small sidecar next to the chat role file so it travels with the
 // rest of session state. It is keyed on (larkAppId, chatId) and applies to
 // whatever role is effective for the chat — a per-chat override OR the team
 // default — because it is a property of *this chat's* injection, not of the
 // role text's source.
-
-export type RoleInjectMode = 'every' | 'once';
 
 interface RoleMeta {
   inject?: RoleInjectMode;
@@ -419,7 +420,7 @@ function readRoleMeta(larkAppId: string, chatId: string): RoleMeta {
   try {
     const raw = readRoleMetaStrict(larkAppId, chatId);
     return {
-      ...(raw.inject === 'once' || raw.inject === 'every' ? { inject: raw.inject } : {}),
+      ...(isRoleInjectMode(raw.inject) ? { inject: raw.inject } : {}),
       ...(raw.replyPrivately === true ? { replyPrivately: true as const } : {}),
       ...(typeof raw.privateReplyNotice === 'string' ? { privateReplyNotice: raw.privateReplyNotice.trim() } : {}),
       ...(raw.dispatchCompletionEnabled === true ? { dispatchCompletionEnabled: true as const } : {}),
@@ -489,7 +490,7 @@ function decodeTeamRoleMode(raw: string | null): RoleInjectMode {
     throw new Error('invalid team role inject mode metadata');
   }
   const inject = (parsed as { inject?: unknown }).inject;
-  if (inject === 'once' || inject === 'every') return inject;
+  if (isRoleInjectMode(inject)) return inject;
   throw new Error('invalid team role inject mode metadata');
 }
 
@@ -513,7 +514,7 @@ export function readTeamRoleInjectMode(larkAppId: string, dataDir = config.sessi
  * Read the injection mode for a (bot, chat). A chat that set its own mode via
  * 角色管理 wins; otherwise we fall back to the
  * bot-level default (readTeamRoleInjectMode), which itself defaults to 'every'
- * — so legacy behavior is unchanged until an operator opts a bot into 'once'.
+ * — so legacy behavior is unchanged until an operator opts in.
  */
 export function readRoleInjectMode(larkAppId: string, chatId: string): RoleInjectMode {
   if (!larkAppId || !chatId || !isValidRoleChatId(chatId)) return 'every';

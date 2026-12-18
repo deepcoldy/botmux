@@ -15467,3 +15467,48 @@ describe('shared resume-import replacement generation', () => {
     },
   );
 });
+
+describe('frozen oncall launch shape', () => {
+  // protected-topic migration admits only the boolean representation because
+  // this fork boundary drops string 'oncall'. If the string case changes,
+  // migration eligibility must be revisited in the same change.
+  it.each([
+    { persisted: true as const, expected: true },
+    { persisted: 'oncall' as const, expected: undefined },
+  ])('passes persisted sandbox=$persisted through the real forkWorker init', ({ persisted, expected }) => {
+    const ds = makeDs();
+    ds.session.sandbox = persisted;
+    ds.session.protectedResults = true;
+    ds.session.sandboxWithholdBotSecret = true;
+    forkWorker(ds, 'probe', 'probe-turn');
+    const worker = forkMock.mock.results.at(-1)!.value;
+    const init = vi.mocked(worker.send).mock.calls[0][0];
+    expect(init.sandbox).toBe(expected);
+  });
+});
+
+describe('protected rollback live-cache fork projection', () => {
+  it('omits protected init fields after the rollback cache sync drops them', () => {
+    // Regression: updateSession's Object.assign used to keep stale
+    // protectedResults/protectedResultTools keys on the live object when the
+    // durable row (an offline protected-topic rollback) no longer had them.
+    const ds = makeDs();
+    ds.session.sandbox = true;
+    ds.session.sandboxWithholdBotSecret = true;
+    ds.session.protectedResults = true;
+    ds.session.protectedResultTools = { 'custom-report-mcp': ['render_report'] };
+    forkWorker(ds, 'probe', 'probe-turn');
+    const before = vi.mocked(forkMock.mock.results.at(-1)!.value.send).mock.calls[0][0];
+    expect(before.protectedResults).toBe(true);
+    expect(before.protectedResultTools).toEqual({ 'custom-report-mcp': ['render_report'] });
+
+    // The fixed updateSession cache sync deletes the keys; model the rolled-back
+    // live shape and confirm the next fork init no longer carries the policy.
+    delete ds.session.protectedResults;
+    delete ds.session.protectedResultTools;
+    forkWorker(ds, 'probe', 'probe-turn-2');
+    const after = vi.mocked(forkMock.mock.results.at(-1)!.value.send).mock.calls[0][0];
+    expect(after.protectedResults).toBeUndefined();
+    expect(after.protectedResultTools).toBeUndefined();
+  });
+});

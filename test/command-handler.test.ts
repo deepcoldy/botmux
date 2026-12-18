@@ -9528,6 +9528,7 @@ describe('handleCommand', () => {
         pendingPrompt: '',
         pendingRawInput: '/goal 发布 onboarding',
         pendingFollowUps: ['对了顺手看下 CI', '别忘了更新 changelog'],
+        pendingFollowUpTurnIds: ['om_first', 'om_last'],
       });
       const deps = makeDeps(ds);
       // The real builder attaches displayText for onlyloops from the joined raw
@@ -9536,6 +9537,7 @@ describe('handleCommand', () => {
       vi.mocked(buildNewTopicCliInput).mockReturnValueOnce({
         content: 'WRAPPED:',
         displayText: '对了顺手看下 CI\n\n别忘了更新 changelog',
+        compactRole: { cliId: 'claude-code', count: 2 },
       } as any);
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo'), deps, LARK_APP_ID);
@@ -9547,8 +9549,13 @@ describe('handleCommand', () => {
       expect(ensureSessionWhiteboard).toHaveBeenCalledWith(ds);
       expect((buildNewTopicCliInput as ReturnType<typeof vi.fn>).mock.calls[0][7])
         .toEqual(['对了顺手看下 CI', '别忘了更新 changelog']);
-      expect((buildNewTopicCliInput as ReturnType<typeof vi.fn>).mock.calls[0][11]).toMatchObject({ whiteboardId: 'wb_test' });
+      // Dispatch owns this identity. Giving it to the builder would bind
+      // shared group history and a hook sidecar to a buffered input.
+      expect(vi.mocked(buildNewTopicCliInput).mock.calls[0][11]?.turnId).toBeUndefined();
+      expect(vi.mocked(buildNewTopicCliInput).mock.calls[0][11]?.whiteboardId).toBe('wb_test');
       expect(ds.pendingFollowUpInput).toEqual({
+        turnId: 'om_last',
+        compactRole: { cliId: 'claude-code', count: 2 },
         userPrompt: '对了顺手看下 CI\n\n别忘了更新 changelog',
         cliInput: 'WRAPPED:',
         displayText: '对了顺手看下 CI\n\n别忘了更新 changelog',

@@ -12,6 +12,7 @@
  * Who the credentials belong to is decided HERE, from the sender the daemon
  * saw, never from anything the CLI passes in.
  */
+import { normalizeActorEmail } from '../cli/current-actor.js';
 import { readPlatformBinding, readPlatformBindingByUrl } from '../platform/binding.js';
 import {
   requestCredentialGrant,
@@ -293,6 +294,14 @@ function rememberPersonEmail(unionId: string, email: string): void {
   }
 }
 
+/** The email in the person's own ByteCloud JWT, for a grant whose directory entry the platform could not read. */
+function cloudJwtEmail(identity: LarkCliIdentity | BytedCliIdentity): string | undefined {
+  if (!('cloudJwt' in identity)) return undefined;
+  const email = jwtClaims(identity.cloudJwt)?.email;
+  if (typeof email !== 'string' || !email || /[\x00-\x1f\x7f]/.test(email)) return undefined;
+  try { return normalizeActorEmail(email); } catch { return undefined; }
+}
+
 /** The email the platform reported for this app's open_id, known once any of their credentials was issued. */
 export function platformEmailFor(larkAppId: string, openId: string): string | undefined {
   const person = personOf(openId);
@@ -349,7 +358,8 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
       logger.warn(`[trigger-user-auth] platform ${args.tool} grant malformed: required variable missing`);
       return { state: 'unavailable', detail: 'malformed grant' };
     }
-    if (result.value.person?.email) rememberPersonEmail(unionId, result.value.person.email);
+    const email = result.value.person?.email || cloudJwtEmail(identity);
+    if (email) rememberPersonEmail(unionId, email);
     return { state: 'granted', identity, expiresAt: result.value.expiresAt, unionId, bindingKey: platformBindingKey(binding), ...(result.value.grantedScopes!==undefined?{grantedScopes:result.value.grantedScopes}:{}) };
   }
   const detail = describeCredentialGrantFailure(result);

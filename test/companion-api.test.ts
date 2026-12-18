@@ -88,12 +88,12 @@ describe('closed companion API', () => {
     expect(await response.json()).toEqual({ ok: true, version: 'botmux.companion.v1', capabilities: ['role.read', 'role.write', 'runtime.read', 'runtime.write'] });
   }));
 
-  it('returns bounded team role text and sanitized write readback without identifiers', () => listening(async (port, secret) => {
+  it.each(['once', 'compact'])('round-trips a bounded %s team role without identifiers', injectMode => listening(async (port, secret) => {
     const read = await request(port, secret, 'GET', '/__companion/v1/role');
     expect(await read.json()).toEqual({ ok: true, value: { role: 'reviewer', injectMode: 'every', revision: null } });
-    const raw = JSON.stringify({ requestId: 'request_123', role: '  builder  ', injectMode: 'once' });
+    const raw = JSON.stringify({ requestId: 'request_123', role: '  builder  ', injectMode });
     const write = await request(port, secret, 'PUT', '/__companion/v1/role', raw);
-    expect(await write.json()).toEqual({ ok: true, requestId: 'request_123', value: { role: 'builder', injectMode: 'once', revision: null } });
+    expect(await write.json()).toEqual({ ok: true, requestId: 'request_123', value: { role: 'builder', injectMode, revision: null } });
   }));
 
   it('deduplicates concurrent writes by requestId before performing the side effect', () => listening(async (port, secret, calls) => {

@@ -553,7 +553,7 @@ describe('Claude Code open-turn hold, authority retention, and Scenario 3 recove
     };
     await cardStore.update(identity, { kind: 'terminal', phase: 'completed' }, transport);
     expect(posted).toHaveLength(1);
-    expect(posted[0]).toContain('本轮没有提供最终答复');
+    expect(posted[0]).toContain('本轮未产出任何回复');
     await cardStore.update(identity, {
       kind: 'final',
       text: 'Late recovered answer!',

@@ -1,4 +1,5 @@
 import { t } from './ui.js';
+import { isRoleInjectMode } from '../../core/role-inject-mode.js';
 import {
   emptyGroupsSnapshot,
   fetchGroupsSnapshot,
@@ -225,7 +226,7 @@ function roleCopyPayload(content: string, source: any): Record<string, unknown> 
   const mode: unknown = source?.compositionMode;
   if (mode === 'replace' || mode === 'append') payload.compositionMode = mode;
   else if (mode !== undefined) throw new Error('source_role_unconfirmed');
-  if (source?.injectMode === 'once' || source?.injectMode === 'every') payload.injectMode = source.injectMode;
+  if (isRoleInjectMode(source?.injectMode)) payload.injectMode = source.injectMode;
   if (typeof source?.dispatchCompletionEnabled === 'boolean') payload.dispatchCompletionEnabled = source.dispatchCompletionEnabled;
   if (typeof source?.replyPrivately === 'boolean') payload.replyPrivately = source.replyPrivately;
   if (typeof source?.privateReplyNotice === 'string' && source.privateReplyNotice) payload.privateReplyNotice = source.privateReplyNotice;

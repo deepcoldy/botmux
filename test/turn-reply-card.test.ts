@@ -373,13 +373,172 @@ describe('one reply card per turn', () => {
     expect(io.send).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['failed', 'cancelled', 'superseded', 'ambiguous'] as const)('preserves a real %s terminal after final publication and display retirement', async phase => {
+  it.each(['failed', 'cancelled', 'superseded'] as const)('preserves a real %s terminal after final publication and display retirement', async phase => {
     await store.update(key, { kind: 'start' }, io);
     await store.update(key, { kind: 'terminal', phase }, io);
     await store.update(key, finalEvent('Partial answer'), io);
     await store.update(key, { kind: 'display_retired', notice: 'Capture unavailable' }, io);
     expect(store.read(key)?.phase).toBe(phase);
     expect(store.read(key)?.displayRetired).not.toBe(true);
+  });
+
+  it.each(['ambiguous', 'queued'] as const)('converges an interrupted %s card when an explicit final arrives later', async phase => {
+    const lateKey = { ...key, turnId: `om_late_final_${phase}` };
+    await store.prepare(lateKey, input);
+    if (phase === 'ambiguous') {
+      await store.update(lateKey, { kind: 'start' }, io);
+      await store.update(lateKey, { kind: 'terminal', phase, disconnected: true }, io);
+    } else {
+      // A queued zombie is already visible; an unpublished first final is the
+      // normal fast-turn shape and must not be treated as recovery evidence.
+      await store.update(lateKey, { kind: 'refresh' }, io);
+      expect(store.read(lateKey)?.messageId).toBeDefined();
+    }
+    await store.update(lateKey, finalEvent('Late recovered answer'), io);
+    expect(store.read(lateKey)).toMatchObject({ phase: 'completed', finalDelivered: true, finalText: 'Late recovered answer' });
+    expect(store.read(lateKey)?.disconnected).toBeUndefined();
+  });
+
+  it('keeps a later failed terminal authoritative when the first final arrives before start', async () => {
+    await store.update(key, finalEvent('Failure explanation'), io);
+    expect(store.read(key)?.phase).toBe('queued');
+    await store.update(key, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(key)?.phase).toBe('failed');
+  });
+
+  it('reconciles an already-delivered final on an ambiguous card during recovery', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    await store.update(key, finalEvent('Answer already acknowledged'), io);
+    await store.update(key, { kind: 'terminal', phase: 'ambiguous' }, io);
+    expect(store.read(key)).toMatchObject({ phase: 'ambiguous', finalDelivered: true });
+    await new TurnReplyCardStore(dir).update(key, { kind: 'recover' }, io);
+    expect(store.read(key)).toMatchObject({ phase: 'completed', finalDelivered: true });
+    expect(store.read(key)?.disconnected).toBeUndefined();
+  });
+
+  it('does not eagerly complete a queued card on a failure final; the failed terminal owns the outcome', async () => {
+    const failFinalKey = { ...key, turnId: 'om_failure_final' };
+    await store.prepare(failFinalKey, input);
+    await store.update(failFinalKey, { ...finalEvent('tool image upload failed'), failure: true }, io);
+    // The failure final is still recorded as the carrier, but must not flip the
+    // phase to completed before the authoritative failed terminal arrives.
+    const afterFinal = store.read(failFinalKey)!;
+    expect(afterFinal.finalDelivered).toBe(true);
+    expect(afterFinal.phase).toBe('queued');
+    await store.update(failFinalKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(failFinalKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
+  });
+
+  it('does not complete a failure final during recovery before its failed terminal', async () => {
+    const recoveryKey = { ...key, turnId: 'om_failure_final_recovery' };
+    await store.prepare(recoveryKey, input);
+    await store.update(recoveryKey, { ...finalEvent('failure diagnostic', 'bridge'), failure: true }, io);
+    expect(store.read(recoveryKey)).toMatchObject({ phase: 'queued', finalDelivered: true, failureFinal: true });
+
+    await new TurnReplyCardStore(dir).update(recoveryKey, { kind: 'recover' }, io);
+    expect(store.read(recoveryKey)).toMatchObject({ phase: 'ambiguous', disconnected: true, finalDelivered: true, failureFinal: true });
+
+    await store.update(recoveryKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(recoveryKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
+  });
+
+  it('lets an authoritative failed terminal settle an ambiguous failure-final card', async () => {
+    const ambiguousKey = { ...key, turnId: 'om_failure_final_ambiguous' };
+    await store.prepare(ambiguousKey, input);
+    await store.update(ambiguousKey, { kind: 'start' }, io);
+    await store.update(ambiguousKey, { kind: 'terminal', phase: 'ambiguous' }, io);
+    await store.update(ambiguousKey, { ...finalEvent('failure diagnostic', 'bridge'), failure: true }, io);
+    expect(store.read(ambiguousKey)).toMatchObject({ phase: 'ambiguous', finalDelivered: true });
+
+    await store.update(ambiguousKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(ambiguousKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
+  });
+
+  it('does not upgrade an ambiguous failure-final card to completed on a bare completed terminal', async () => {
+    const bareKey = { ...key, turnId: 'om_failure_final_bare_completed' };
+    await store.prepare(bareKey, input);
+    await store.update(bareKey, { kind: 'start' }, io);
+    await store.update(bareKey, { kind: 'terminal', phase: 'ambiguous' }, io);
+    await store.update(bareKey, { ...finalEvent('failure diagnostic', 'bridge'), failure: true }, io);
+    await store.update(bareKey, { kind: 'terminal', phase: 'completed' }, io);
+    expect(store.read(bareKey)).toMatchObject({ phase: 'ambiguous', failureFinal: true });
+
+    await store.update(bareKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(bareKey)).toMatchObject({ phase: 'failed', failureFinal: true });
+  });
+
+  it('does not let a late normal final upgrade a failure-final card or mask its failed terminal', async () => {
+    const lateKey = { ...key, turnId: 'om_failure_final_late_normal' };
+    await store.prepare(lateKey, input);
+    await store.update(lateKey, { kind: 'start' }, io);
+    await store.update(lateKey, { kind: 'terminal', phase: 'ambiguous' }, io);
+    await store.update(lateKey, { ...finalEvent('FAILURE-DIAGNOSTIC', 'bridge'), failure: true }, io);
+    await store.update(lateKey, finalEvent('delayed normal answer', 'bridge'), io);
+    expect(store.read(lateKey)).toMatchObject({ phase: 'ambiguous', failureFinal: true, finalText: 'FAILURE-DIAGNOSTIC' });
+
+    await store.update(lateKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(lateKey)).toMatchObject({ phase: 'failed', failureFinal: true, finalText: 'FAILURE-DIAGNOSTIC' });
+  });
+
+  it('settles an authoritative failed terminal together with its queued-count update', async () => {
+    const queuedKey = { ...key, turnId: 'om_failure_with_queued_count' };
+    await store.prepare(queuedKey, input);
+    await store.update(queuedKey, { kind: 'start' }, io);
+    await store.update(queuedKey, { kind: 'terminal', phase: 'ambiguous', unprocessedQueuedCount: 1 }, io);
+    await store.update(queuedKey, {
+      kind: 'terminal', phase: 'failed', unprocessedQueuedCount: 2,
+      durationMs: 1_200, completedAtMs: 2_200,
+    }, io);
+    expect(store.read(queuedKey)).toMatchObject({
+      phase: 'failed', unprocessedQueuedCount: 2, durationMs: 1_200, completedAtMs: 2_200,
+    });
+  });
+
+  it('does not upgrade an ambiguous card to completed from a bare completed terminal without a final receipt', async () => {
+    const bareKey = { ...key, turnId: 'om_bare_completed_no_final' };
+    await store.prepare(bareKey, input);
+    await store.update(bareKey, { kind: 'start' }, io);
+    // The inactivity timeout settles ambiguous WITHOUT disconnected; that is the
+    // case the finalDelivered guard protects.
+    await store.update(bareKey, {
+      kind: 'terminal', phase: 'ambiguous', durationMs: 1000, completedAtMs: 2000,
+    }, io);
+    await store.update(bareKey, {
+      kind: 'terminal', phase: 'completed', durationMs: 1200, completedAtMs: 2200,
+    }, io);
+    expect(store.read(bareKey)).toMatchObject({ phase: 'ambiguous' });
+    expect(store.read(bareKey)?.finalDelivered).not.toBe(true);
+  });
+
+  it('keeps progressDelivered monotonic: an explicit false after real progress cannot downgrade it', async () => {
+    const monoKey = { ...key, turnId: 'om_progress_monotonic' };
+    await store.prepare(monoKey, input);
+    await store.update(monoKey, { kind: 'start' }, io);
+    await store.update(monoKey, { kind: 'progress', text: '已经完成一半分析' }, io);
+    await store.update(monoKey, { kind: 'terminal', phase: 'ambiguous', progressDelivered: true }, io);
+    expect(store.read(monoKey)?.progressDelivered).toBe(true);
+    // A repeated/replayed terminal whose daemon-side evidence read missed the
+    // progress must not flip the durable flag back to false.
+    await store.update(monoKey, { kind: 'terminal', phase: 'ambiguous', progressDelivered: false }, io);
+    expect(store.read(monoKey)?.progressDelivered).toBe(true);
+    const rendered = progressElements(store.read(monoKey)!);
+    expect(rendered.some(element => String(element.content).includes(
+      t('worker.turn_terminal_receipt.missing_final_progress', undefined, 'zh'),
+    ))).toBe(true);
+    expect(rendered.some(element => String(element.content).includes('已经完成一半分析'))).toBe(true);
+  });
+
+  it('does not append the generic missing-final warning when the terminal carried its own notice', async () => {
+    const noticeKey = { ...key, turnId: 'om_terminal_notice' };
+    await store.prepare(noticeKey, input);
+    await store.update(noticeKey, { kind: 'start' }, io);
+    await store.update(noticeKey, {
+      kind: 'terminal', phase: 'ambiguous', notice: '⌛ 已按配置收敛并尝试中断',
+    }, io);
+    const rendered = progressElements(store.read(noticeKey)!);
+    expect(rendered.some(element => String(element.content).includes('已按配置收敛'))).toBe(true);
+    expect(rendered.some(element => String(element.content).includes('本轮未产出任何回复'))).toBe(false);
+    expect(rendered.some(element => String(element.content).includes('已发出阶段结果'))).toBe(false);
   });
 
   it('replays the same PATCH after its remote acceptance was not acknowledged', async () => {
@@ -1012,6 +1171,36 @@ describe('one reply card per turn', () => {
     expect(bodies).toHaveLength(1);
     expect(bodies[0].content.trim().length).toBeGreaterThan(0);
     expect(buildTurnReplyCard(saved, presentation)).not.toContain(silentReceipt());
+  });
+
+  it('shows the worktree preparation stage instead of a generic waiting label', async () => {
+    const stageKey = { ...key, turnId: 'om_worktree_stage' };
+    await store.prepare(stageKey, input);
+    await store.update(stageKey, { kind: 'stage', stage: 'worktree_preparing' }, io);
+    const saved = store.read(stageKey)!;
+    expect(saved).toMatchObject({ phase: 'working', stage: 'worktree_preparing' });
+    const bodies = progressElements(saved);
+    expect(bodies.some(element => String(element.content).includes(
+      t('worker.turn_reply_stage.worktree_preparing', undefined, 'zh'),
+    ))).toBe(true);
+  });
+
+  it('distinguishes delivered partial progress from a turn that produced no reply', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    await store.update(key, { kind: 'progress', text: '已完成截图，正在上传' }, io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    const withProgress = progressElements(store.read(key)!);
+    expect(withProgress.some(element => String(element.content).includes(
+      t('worker.turn_terminal_receipt.missing_final_progress', undefined, 'zh'),
+    ))).toBe(true);
+
+    const emptyKey = { ...key, turnId: 'om_no_progress_at_all' };
+    await store.prepare(emptyKey, input);
+    await store.update(emptyKey, { kind: 'terminal', phase: 'completed', progressDelivered: false }, io);
+    const withoutProgress = progressElements(store.read(emptyKey)!);
+    expect(withoutProgress.some(element => String(element.content).includes(
+      t('worker.turn_terminal_receipt.missing_final_no_output', undefined, 'zh'),
+    ))).toBe(true);
   });
 
   it('renders no reply-status body when the final was delivered as a separate message, even with a silent terminal', async () => {

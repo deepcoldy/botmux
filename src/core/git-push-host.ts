@@ -95,7 +95,7 @@ export function createGitPushHostRunner(options: { readonly git: BytedcliTrusted
     if (input.lease.kind !== 'actor' || input.lease.region !== 'cn') throw new BytedcliBrokerError('actor_required');
     const { repo, branch, commit } = input.operation.resources;
     if (input.operation.execution !== 'host-git' || !validGitPushRepo(repo!) || !validGitPushBranch(branch!) || !/^[a-f0-9]{40}$/.test(commit!)) throw new BytedcliBrokerError('invalid_request');
-    const bundle = input.operation.stagedInputs.length ? input.argv[9] : undefined;
+    const bundle = input.operation.stagedInputs.length ? input.argv[input.operation.stagedInputs[0]!.argvIndex] : undefined;
     const prerequisites = bundle ? bundlePrerequisites(bundle, input.requestRoot, commit!) : [commit!];
     const stage = (name: string, data: Buffer | string, mode = 0o600) => {
       const path = join(input.requestRoot, name), fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);

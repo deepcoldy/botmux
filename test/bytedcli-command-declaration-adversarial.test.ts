@@ -138,7 +138,7 @@ describe('manual command classification independent adversarial sequences', () =
     expect(s.mints).toEqual(['machine']);
     expect(s.runs).toHaveLength(1);
     expect(s.runs[0]!.argv).toEqual(expect.arrayContaining(['byteconf', 'conf', 'get', '--version', '7']));
-    expect(s.recorded.map(record => [record.effect, record.source])).toEqual([['read', 'machine']]);
+    expect(s.recorded.map(record => [record.phase, record.effect, record.source])).toEqual([['intent','read','machine'],['result','read','machine']]);
     s.setGlobalCommand({ path: row.path, rule: 'actor' });
     expect(await send('byteconf-actor', invocation)).toMatchObject({ exitCode: 0, stdout: 'business-result' });
     expect(s.mints).toEqual(['machine', 'actor']);
@@ -229,10 +229,10 @@ describe('manual command classification independent adversarial sequences', () =
     vi.useFakeTimers();
     const s = await fixture(); s.setBot('read'); const send = await s.startHttp();
     expect(await send('http-read')).toMatchObject({ exitCode: 0, stdout: 'business-result' });
-    expect(s.recorded.map(r => [r.phase, r.effect])).toEqual([['result', 'read']]);
+    expect(s.recorded.map(r => [r.phase, r.effect])).toEqual([['intent','read'],['result', 'read']]);
     s.setBot('write');
     expect(await send('http-write')).toMatchObject({ exitCode: 0, stdout: 'business-result' });
-    expect(s.recorded.slice(1).map(r => [r.phase, r.effect])).toEqual([['intent', 'write'], ['result', 'write']]);
+    expect(s.recorded.slice(2).map(r => [r.phase, r.effect])).toEqual([['intent', 'write'], ['result', 'write']]);
     expect(await send('http-invalid', ['adversarial-service', 'modify', '--id', '0'])).toMatchObject({ exitCode: 77, stdout: '' });
     expect(s.runs).toHaveLength(2);
   });

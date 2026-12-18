@@ -308,6 +308,24 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     }
   });
 
+  it('keeps the unified stage notation alongside the codex summary after the card-state merge', () => {
+    const record = makeTurnRecord({
+      progress: ['first milestone', 'second milestone', 'third milestone'],
+      stage: 'model_running',
+    });
+    const unified = JSON.parse(buildTurnReplyCard(record, {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    }));
+    const ids = (unified.body.elements as Array<{ element_id?: string }>)
+      .map(element => element.element_id)
+      .filter((id): id is string => typeof id === 'string');
+    expect(ids).toContain(`${TASK_PROGRESS_TURN_ELEMENT_ID}_summary`);
+    expect(ids).toContain('botmux_turn_stage');
+    expect(new Set(ids).size).toBe(ids.length);
+    // The summary replaces the per-progress body carrier, not the stage line.
+    expect(ids).not.toContain('botmux_turn_progress_1');
+  });
+
   it('retains completed rows in the expanded long plan and flags failed subtasks in its header', () => {
     const progress = sampleRunningProgress();
     progress.children[0].state = 'failed';
