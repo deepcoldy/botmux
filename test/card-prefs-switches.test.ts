@@ -276,6 +276,47 @@ describe('independent native CoT preference', () => {
   });
 });
 
+describe('cotShowThinking card preference', () => {
+  const fixture = () => createBotsFixture('cot-show-thinking-store-', [
+    { larkAppId: 'cli_think_one', larkAppSecret: 'fixture', cliId: 'claude-code' },
+    { larkAppId: 'cli_think_two', larkAppSecret: 'fixture', cliId: 'codex', cotShowThinking: false },
+  ]);
+
+  it('defaults to on, persists only explicit false, updates live config, and stays per bot', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(true);
+    expect(getBotCardPrefs('cli_think_two').cotShowThinking).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_think_one', { cotShowThinking: false })).ok).toBe(true);
+    expect(getBot('cli_think_one').config.cotShowThinking).toBe(false);
+    expect(f.read()[0].cotShowThinking).toBe(false);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(false);
+
+    // Restoring default (true) strips the key sparsely from bots.json.
+    expect((await updateBotCardPrefs('cli_think_one', { cotShowThinking: true })).ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('cotShowThinking');
+    expect(getBot('cli_think_one').config.cotShowThinking).toBeUndefined();
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(true);
+    // Sibling bot stays unaffected.
+    expect(getBotCardPrefs('cli_think_two').cotShowThinking).toBe(false);
+  });
+
+  it('supports /config round-trip via findConfigField("cotShowThinking")', async () => {
+    const f = fixture();
+    const field = findConfigField('cotShowThinking')!;
+    expect(field).toBeDefined();
+    expect((await applyConfigField('cli_think_one', field, false)).ok).toBe(true);
+    expect(f.read()[0].cotShowThinking).toBe(false);
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(false);
+
+    expect((await applyConfigField('cli_think_one', field, true)).ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('cotShowThinking');
+    expect(getBot('cli_think_one').config.cotShowThinking).toBeUndefined();
+    expect(getBotCardPrefs('cli_think_one').cotShowThinking).toBe(true);
+  });
+});
+
 describe('showUsageQuota card preference', () => {
   const fixture = () => createBotsFixture('show-usage-quota-store-', [
     { larkAppId: 'cli_quota_on', larkAppSecret: 'fixture', cliId: 'antigravity' },

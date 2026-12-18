@@ -20,9 +20,10 @@ import { hasMeegoLogin, type MeegoTenant } from '../services/bytedcli-home.js';
 import { capabilityOn, credentialSourceOf, TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import type { ToolIdentityOutcome } from './turn-cli-identity.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
-import { platformAuthorizeUrl } from './platform-credential-source.js';
+import { platformAuthorizeUrl, platformBindingUrlForTransport } from './platform-credential-source.js';
 import { askPlatformToAuthorize } from './platform-authorization-request.js';
-import { userTokenAuthState } from '../utils/user-token.js';
+import { userTokenAuthState, generateAuthUrl } from '../utils/user-token.js';
+import { botAppUserOAuthConfigured } from './lark-tool-platform-credential.js';
 import * as scheduler from './scheduler.js';
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
@@ -67,7 +68,7 @@ export type UnattendedProvider = TriggerUserAuthTool | 'meego';
 function platformBacked(botConfig: BotConfig, provider: UnattendedProvider): boolean {
   return provider !== 'meego'
     && credentialSourceOf(botConfig.triggerUserAuth, capabilityOfTool(provider)) !== 'local'
-    && !!platformAuthorizeUrl();
+    && !!platformAuthorizeUrl(platformBindingUrlForTransport(botConfig.larkTransport));
 }
 
 /**
@@ -94,7 +95,8 @@ async function localLoginState(tool: TriggerUserAuthTool, botConfig: BotConfig, 
 /** Whether the person definitely has no credentials. The platform has no read-only probe, so where credentials can come from it nothing is judged. */
 async function definitelyUnauthorized(tool: TriggerUserAuthTool, botConfig: BotConfig, openId: string): Promise<boolean> {
   const source = credentialSourceOf(botConfig.triggerUserAuth, capabilityOfTool(tool));
-  if (source === 'platform' || (source === 'auto' && platformAuthorizeUrl())) return false;
+  if (source === 'platform'
+    || (source === 'auto' && platformAuthorizeUrl(platformBindingUrlForTransport(botConfig.larkTransport)))) return false;
   return await localLoginState(tool, botConfig, openId) === 'needs-login';
 }
 
@@ -103,7 +105,14 @@ export const definitelyNotAuthorized = (text: string | undefined): boolean => ha
 
 /** One enabled capability whose credential is missing. `platform`: the platform
  *  sends the person its own authorization card, so there is no link here. */
-export interface AuthorizationEntry { provider: UnattendedProvider; url?: string; platform?: true }
+export interface AuthorizationEntry {
+  provider: UnattendedProvider;
+  url?: string;
+  platform?: true;
+  /** Converted from a definite platform scope refusal, with its own challenge TTL. */
+  scopeFallback?: true;
+  expiresAt?: number;
+}
 
 /**
  * The one builder of authorization entries, used by the creation offer, the
@@ -165,8 +174,39 @@ async function deliverPlatformEntries(args: {
     botConfig: args.botConfig, openId: args.openId, scopes: args.scopes, isCurrent: args.isCurrent,
   });
   if (result.kind === 'legacy') {
-    const url = platformAuthorizeUrl() ?? undefined;
+    const url = platformAuthorizeUrl(platformBindingUrlForTransport(args.botConfig.larkTransport)) ?? undefined;
     return { rest: [...args.entries.filter(e => e.platform).map(({ provider }) => ({ provider, url })), ...rest], platform: 'none' };
+  }
+  if (result.kind === 'scope_not_enabled') {
+    const other = result.otherToolsResult;
+    const otherRest = other?.kind === 'legacy'
+      ? args.entries.filter(e => e.platform && e.provider !== 'lark-cli')
+        .map(({ provider }): AuthorizationEntry => ({ provider, url: platformAuthorizeUrl() ?? undefined }))
+      : [];
+    let platform: 'none' | 'sent' | 'ready' | 'failed' = other?.kind === 'sent' || other?.kind === 'ready'
+      ? other.kind : other ? 'failed' : 'none';
+    if (credentialSourceOf(args.botConfig.triggerUserAuth, 'lark-user') === 'auto'
+      && botAppUserOAuthConfigured(args.botConfig)) {
+      try {
+        // This unattended entry needs the exact requested scopes, so use the
+        // existing Bot-app authorization-code flow rather than lark-cli's fixed
+        // scope device login. The non-Lark platform result remains independent.
+        const { authUrl, expiresAt } = generateAuthUrl(
+          args.botConfig.larkAppId, args.botConfig.larkAppSecret, normalizeBrand(args.botConfig.brand),
+          [...(args.scopes ?? [])], args.openId, args.botConfig.openApiBaseUrl, args.botConfig.clientAssertion,
+        );
+        logger.info(`[unattended-auth] using bot-app OAuth after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
+        return { rest: [{ provider: 'lark-cli', url: authUrl, scopeFallback: true, expiresAt }, ...otherRest, ...rest], platform };
+      } catch (error) {
+        logger.warn(`[unattended-auth] local scope fallback unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    logger.warn(`[unattended-auth] platform app has not enabled scopes: ${result.notEnabledScopes.join(' ')}`);
+    // Lark did not get a local entry: never let a successful ByteCloud follow-up
+    // masquerade as completion of the whole atomic request. Its card was still
+    // requested, but the combined notice remains failed until Lark is resolved.
+    platform = 'failed';
+    return { rest: [...otherRest, ...rest], platform };
   }
   if (result.kind === 'sent' || result.kind === 'ready') return { rest, platform: result.kind };
   logger.warn(`[unattended-auth] platform authorization card not sent: ${result.kind}`);
@@ -239,6 +279,10 @@ interface OfferRecord {
 interface LastSentRecord {
   marker: string;
   at: number;
+  /** Actual local OAuth challenge expiry, when a platform entry was converted. */
+  expiresAt?: number;
+  /** Revalidate immediately when the credential-source policy changes. */
+  policyKey?: string;
   openId: string;
   provider: UnattendedProvider;
   tenant: NoticeTenantKey;
@@ -499,20 +543,25 @@ export async function deliverUnattendedLapse(args: {
   const generation = args.noticeGeneration ?? snapshotNoticeGeneration(openId);
   const now = Date.now();
   const scopesMarker = [...(args.scopes ?? [])].sort().join(',');
+  const policyKey = args.botConfig?.triggerUserAuth ? JSON.stringify(args.botConfig.triggerUserAuth) : undefined;
   const marker = (e: AuthorizationEntry) => e.platform ? `platform:${Math.floor(now / DAY_MS)}:${scopesMarker}` : e.url ?? '';
   const tenantOf = (e: AuthorizationEntry) => noticeTenantKey(e.provider, args.tenant);
   const keyOf = (e: AuthorizationEntry) => lapseKey(appId, taskId, openId, e.provider, tenantOf(e));
   const due = entries.filter(e => {
     if (!noticeGenerationCurrent(generation, e.provider, tenantOf(e))) return false;
     const last = lastSent.get(keyOf(e));
-    return !last || (last.marker !== marker(e) && (e.platform || now - last.at >= LINK_NOTICE_INTERVAL_MS));
+    if (!last) return true;
+    if (last.policyKey !== policyKey) return true;
+    if (last.expiresAt !== undefined) return last.expiresAt <= now;
+    return last.marker !== marker(e) && (e.platform || now - last.at >= LINK_NOTICE_INTERVAL_MS);
   });
   if (!due.length) return 'delivered';
 
   const claimed = new Map<string, LastSentRecord>();
   for (const e of due) {
     const key = keyOf(e);
-    const record: LastSentRecord = { marker: marker(e), at: now, openId, provider: e.provider, tenant: tenantOf(e) };
+    const record: LastSentRecord = { marker: marker(e), at: now, openId, provider: e.provider, tenant: tenantOf(e),
+      policyKey, ...(e.expiresAt !== undefined ? { expiresAt: e.expiresAt } : {}) };
     claimed.set(key, record);
     lastSent.set(key, record);
   }
@@ -532,10 +581,25 @@ export async function deliverUnattendedLapse(args: {
     for (const e of due) rollback(e);
     throw error;
   }
+  // The claim was made before a platform entry could become a local OAuth
+  // entry. Store the actual delivered marker and its challenge expiry, or the
+  // daily platform marker would suppress a replacement after the link expires.
+  for (const e of rest) {
+    if (!e.scopeFallback) continue;
+    const rec = claimed.get(keyOf(e));
+    if (!rec) continue;
+    rec.marker = marker(e);
+    rec.policyKey = policyKey;
+    if (e.expiresAt === undefined) delete rec.expiresAt;
+    else rec.expiresAt = e.expiresAt;
+  }
   for (const e of due) {
     if (!noticeGenerationCurrent(generation, e.provider, tenantOf(e))) rollback(e);
   }
-  if (platform === 'ready' || platform === 'failed') for (const e of due.filter(e => e.platform)) rollback(e);
+  const directRestKeys = new Set(rest.filter(e => !!e.url).map(e => keyOf(e)));
+  if (platform === 'ready' || platform === 'failed') {
+    for (const e of due.filter(e => e.platform)) if (!directRestKeys.has(keyOf(e))) rollback(e);
+  }
   const outcome = platform === 'failed' ? 'platform_undelivered' : 'delivered';
   const currentRest: AuthorizationEntry[] = [];
   for (const e of rest) {

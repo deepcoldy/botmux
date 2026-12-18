@@ -1,14 +1,13 @@
 import { Buffer } from 'node:buffer';
 import { loopbackFetch, type LoopbackFetchInit } from '../../loopback-fetch.js';
 import { logger } from '../../../utils/logger.js';
-import { isBotmuxCardAction } from '../../card-action-namespace.js';
 import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
 import { readPluginServiceState } from '../service-manager.js';
 import { readPluginCardActionToken } from '../card-actions/auth.js';
 import {
   assertServicePort,
+  createPluginCardCallbackPolicy,
   readResponseBodyLimited,
-  resolvePluginCardActionRoute,
 } from '../card-actions/gateway.js';
 import type {
   InstalledPluginRecord,
@@ -197,13 +196,7 @@ export const createPluginCommandGateway = (options: PluginCommandGatewayOptions)
       }
       // A reply card may only carry callbacks this plugin itself handles.
       return parsePluginCommandResponse(parsed, {
-        callbackPolicy: {
-          allowsAction(candidate) {
-            if (isBotmuxCardAction(candidate)) return false;
-            const route = resolvePluginCardActionRoute(records, candidate);
-            return route.kind === 'matched' && route.record.id === record.id;
-          },
-        },
+        callbackPolicy: createPluginCardCallbackPolicy(records, record.id),
       });
     } finally {
       clearTimeout(timeout);

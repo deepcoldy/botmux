@@ -6,7 +6,7 @@
  * machine HOME would be a directory every person's turns share.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -129,6 +129,67 @@ describe('bytedcli per-person HOME', () => {
     const bobHome = bytedcliTurnHome(dataDir(), SESSION, { openId: 'ou_bob' });
     expect(runWrapper(wrapperPath, ['x'])).toBe(`${bobHome}|jwt-b|x`);
     expect(existsSync(join(bobHome, '.local/share/bytedcli/data/userinfo.json'))).toBe(true);
+  });
+
+  it('the person HOME uses the machine HOME\'s installed bytedcli helper CLIs and their upgrade record', () => {
+    ensureSessionTempDir(dataDir(), SESSION);
+    const machineShare = join(process.env.HOME!, '.local/share/bytedcli');
+    mkdirSync(join(machineShare, 'dependency/slardar-app-cli'), { recursive: true });
+    mkdirSync(join(machineShare, 'data'), { recursive: true });
+    writeFileSync(join(machineShare, 'dependency/slardar-app-cli/installed'), 'machine');
+    writeFileSync(join(machineShare, 'data/slardar_app_cli_version_check.json'), 'old');
+    const stub = join(dir, 'real-bytedcli-dep.sh');
+    writeFileSync(stub, [
+      '#!/bin/sh',
+      'cat "$HOME/.local/share/bytedcli/dependency/slardar-app-cli/installed"',
+      'echo checked > "$HOME/.local/share/bytedcli/data/slardar_app_cli_version_check.json"',
+      '',
+    ].join('\n'));
+    chmodSync(stub, 0o755);
+    const wrapperPath = join(dir, 'bytedcli-dep');
+    writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', stub, 'single'));
+    writeSessionIdentity(dataDir(), SESSION, { tool: 'bytedcli', cloudJwt: 'jwt-a', openId: 'ou_alice' }, 'single');
+
+    expect(runWrapper(wrapperPath, ['slardar', 'app-cli'])).toBe('machine');
+    expect(runWrapper(wrapperPath, ['slardar', 'app-cli'])).toBe('machine');
+    expect(readFileSync(join(machineShare, 'data/slardar_app_cli_version_check.json'), 'utf8')).toBe('checked\n');
+  });
+
+  it('two first-use linkers interleaved never nest a link inside the shared machine dependency tree', () => {
+    // Deterministic TOCTOU regression: two execs both pass the existence
+    // guard before either links. A then creates the correct symlink; B's `ln`
+    // runs against A's symlink-to-directory. Without `ln -n` B descends into it
+    // and writes `dependency/dependency` into the SHARED machine tree.
+    const machineShare = join(process.env.HOME!, '.local/share/bytedcli');
+    const srcDep = join(machineShare, 'dependency');
+    mkdirSync(join(srcDep, 'slardar-app-cli'), { recursive: true });
+    writeFileSync(join(srcDep, 'slardar-app-cli/installed'), 'machine');
+
+    const rendered = renderIdentityWrapper('bytedcli', stubTool(), 'single');
+    const linkLine = rendered.split('\n').find((line) =>
+      line.includes('ln -s')
+      && line.includes('__botmux_bc_src/dependency')
+      && line.includes('__botmux_bc_dst/dependency'));
+    expect(linkLine, 'wrapper emits the dependency link statement').toBeDefined();
+
+    const personShare = join(dir, 'race-person', '.local', 'share', 'bytedcli');
+    mkdirSync(personShare, { recursive: true });
+    // Run the exact generated statement twice in the A-links/B-loses order.
+    // The loser's ln may fail on the existing link (suppressed); `exit 0` keeps
+    // the driver focused on the filesystem invariant, not that expected error.
+    execFileSync('/bin/sh', ['-c', `${linkLine}\n${linkLine}\nexit 0\n`], {
+      env: {
+        PATH: '/usr/bin:/bin',
+        __botmux_bc_src: machineShare,
+        __botmux_bc_dst: personShare,
+      },
+    });
+
+    const linkPath = join(personShare, 'dependency');
+    expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(linkPath)).toBe(srcDep);
+    // The shared machine tree must not have gained a nested self-link.
+    expect(existsSync(join(srcDep, 'dependency'))).toBe(false);
   });
 
   it('an identity published without a HOME (before this change) keeps the machine HOME', () => {

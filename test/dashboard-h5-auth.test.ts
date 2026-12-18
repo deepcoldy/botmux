@@ -1,4 +1,7 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createDashboardH5AuthController,
@@ -14,6 +17,7 @@ import {
   resolveDashboardH5AuthConfig,
   safeDashboardH5ReturnTo,
   type DashboardH5AuthConfig,
+  type DashboardH5SessionSync,
   type FeishuH5CodeExchanger,
 } from '../src/dashboard/h5-auth.js';
 import type { ControlAuditRecord, ControlAuditSink } from '../src/dashboard/control-audit.js';
@@ -28,6 +32,17 @@ import {
 import { PREVIEW_CONTENT_SEGMENT } from '../src/core/session-preview.js';
 import { parseNamedCookie } from '../src/dashboard/h5-auth.js';
 import { logger } from '../src/utils/logger.js';
+import {
+  __testOnly_resetHostedOAuthClient,
+  syncHostedOAuthTransports,
+  type HostedOAuthConfig,
+} from '../src/im/lark/hosted/hosted-oauth-client.js';
+import {
+  hostedOAuthAppMarked,
+  hostedOAuthTransportFor,
+  setHostedOAuthTransport,
+  type HostedOAuthTransport,
+} from '../src/utils/hosted-oauth-transport.js';
 
 const config: DashboardH5AuthConfig = {
   enabled: true,
@@ -62,10 +77,19 @@ class BrokenAudit implements ControlAuditSink {
 }
 
 let server: Server | null = null;
+const tempDirs: string[] = [];
+
+function testTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dashboard-h5-authority-'));
+  tempDirs.push(dir);
+  return dir;
+}
 
 afterEach(async () => {
   if (server) await new Promise<void>(resolve => server!.close(() => resolve()));
   server = null;
+  __testOnly_resetHostedOAuthClient();
+  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
 async function startController(
@@ -78,6 +102,9 @@ async function startController(
     /** 注入别的 sink（如 {@link BrokenAudit}）时，返回的 `audit` 就是空的，
      *  断言请用调用方自己持有的那个实例。 */
     audit?: ControlAuditSink;
+    loadConfigs?: () => readonly HostedOAuthConfig[];
+    authorityDataDir?: string;
+    sessionSync?: DashboardH5SessionSync;
   } = {},
 ): Promise<{
   base: string;
@@ -102,11 +129,15 @@ async function startController(
       return token;
     },
   });
+  const authorityDataDir = opts.authorityDataDir ?? (opts.loadConfigs ? testTempDir() : undefined);
   const controller = createDashboardH5AuthController({
     config: opts.config ?? config,
     sessions,
     audit: opts.audit ?? audit,
     exchangeGate: opts.exchangeGate,
+    loadConfigs: opts.loadConfigs,
+    authorityDataDir,
+    sessionSync: opts.sessionSync,
     exchanger: opts.exchanger ?? {
       exchange: vi.fn(async () => {
         if (openIdOrError instanceof Error) throw openIdOrError;
@@ -137,6 +168,38 @@ function postExchange(base: string, code: string, headers: Record<string, string
 
 function cookiePair(setCookie: string): string {
   return setCookie.split(';')[0];
+}
+
+function registerReadyHostedH5App(): void {
+  // Establish real config ownership without needing a platform request, then
+  // install a ready transport as the startup reconciler would for valid hbt.
+  syncHostedOAuthTransports([{
+    larkAppId: config.appId,
+    larkTransport: {
+      mode: 'hosted', platformUrl: 'https://platform.example.test',
+      credentialRef: '/definitely-missing-h5-credential.json', hostedBotId: 'hb_h5_test',
+    },
+  }]);
+  const transport: HostedOAuthTransport = {
+    refresh: vi.fn(), exchangeCode: vi.fn(), beginDevice: vi.fn(), pollDevice: vi.fn(),
+    exchangeH5Code: vi.fn(),
+  };
+  setHostedOAuthTransport(config.appId, transport);
+}
+
+function validHostedH5Config(dataDir: string): HostedOAuthConfig {
+  const credentialRef = join(dataDir, 'hosted-credential.json');
+  writeFileSync(credentialRef, JSON.stringify({
+    hbt: 'hbt_h5_test', hostedBotId: 'hb_h5_test', generation: 1, incarnation: 1,
+  }), { mode: 0o600 });
+  chmodSync(credentialRef, 0o600);
+  return {
+    larkAppId: config.appId,
+    larkTransport: {
+      mode: 'hosted', platformUrl: 'https://platform.example.test',
+      credentialRef, hostedBotId: 'hb_h5_test',
+    },
+  };
 }
 
 describe('Feishu H5 passwordless dashboard auth', () => {
@@ -292,6 +355,104 @@ describe('Feishu H5 passwordless dashboard auth', () => {
     nowRef.value = 61_000;
     expect(sessions.liveAuthSession(b.authSessionId)).toBe(false);
     expect(ended).toBe(1);
+  });
+
+  it('reconciles a removed hosted app before the route gate instead of exchanging with stale authority', async () => {
+    registerReadyHostedH5App();
+    const exchanger: FeishuH5CodeExchanger = {
+      exchange: vi.fn(async () => ({ openId: 'ou_allowed' })),
+    };
+    const { base } = await startController('ou_allowed', undefined, {
+      exchanger,
+      loadConfigs: () => [],
+    });
+    const response = await postExchange(base, 'removed-before-route-gate');
+    expect(response.status).toBe(503);
+    expect(exchanger.exchange).not.toHaveBeenCalled();
+    expect(hostedOAuthAppMarked(config.appId)).toBe(true);
+    expect(hostedOAuthTransportFor(config.appId)).toBeNull();
+  });
+
+  it('lets an explicit direct transition clear an unavailable hosted marker at the route gate', async () => {
+    registerReadyHostedH5App();
+    setHostedOAuthTransport(config.appId, null);
+    const exchanger: FeishuH5CodeExchanger = {
+      exchange: vi.fn(async () => ({ openId: 'ou_allowed' })),
+    };
+    const { base } = await startController('ou_allowed', undefined, {
+      exchanger,
+      loadConfigs: () => [{ larkAppId: config.appId, larkTransport: { mode: 'direct' } }],
+    });
+    const response = await postExchange(base, 'explicit-direct-transition');
+    expect(response.status).toBe(200);
+    expect(exchanger.exchange).toHaveBeenCalledTimes(1);
+    expect(hostedOAuthAppMarked(config.appId)).toBe(false);
+  });
+
+  it('does not join or mint a session across hosted/direct authority generations', async () => {
+    const authorityDataDir = testTempDir();
+    let currentConfigs: readonly HostedOAuthConfig[] = [{
+      larkAppId: config.appId, larkTransport: { mode: 'direct' },
+    }];
+    let configLoads = 0;
+    let releaseFirst!: (identity: { openId: string }) => void;
+    const firstIdentity = new Promise<{ openId: string }>(resolve => { releaseFirst = resolve; });
+    const exchanger: FeishuH5CodeExchanger = {
+      exchange: vi.fn()
+        .mockImplementationOnce(() => firstIdentity)
+        .mockImplementation(async () => ({ openId: 'ou_allowed' })),
+    };
+    const { base, minted } = await startController('ou_allowed', undefined, {
+      exchanger,
+      authorityDataDir,
+      loadConfigs: () => { configLoads += 1; return currentConfigs; },
+    });
+
+    const firstResponse = postExchange(base, 'same-code-across-authority');
+    await vi.waitFor(() => expect(exchanger.exchange).toHaveBeenCalledTimes(1));
+    currentConfigs = [validHostedH5Config(authorityDataDir)];
+    const secondResponse = postExchange(base, 'same-code-across-authority');
+    await vi.waitFor(() => expect(configLoads).toBeGreaterThanOrEqual(2));
+    releaseFirst({ openId: 'ou_allowed' });
+    const [first, second] = await Promise.all([firstResponse, secondResponse]);
+
+    expect(first.status).not.toBe(200);
+    expect(first.headers.get('set-cookie')).toBeNull();
+    expect(second.status).toBe(200);
+    expect(second.headers.get('set-cookie')).toBeTruthy();
+    expect(exchanger.exchange).toHaveBeenCalledTimes(2);
+    expect(minted).toHaveLength(1);
+  });
+
+  it('revokes rather than returns a session when authority changes during durable persistence', async () => {
+    const authorityDataDir = testTempDir();
+    let currentConfigs: readonly HostedOAuthConfig[] = [{
+      larkAppId: config.appId, larkTransport: { mode: 'direct' },
+    }];
+    let releasePersist!: () => void;
+    const persistSession = vi.fn(() => new Promise<void>(resolve => { releasePersist = resolve; }));
+    const revokeSession = vi.fn(async () => {});
+    const sessionSync: DashboardH5SessionSync = {
+      persistSession,
+      revokeSession,
+      hydrateToken: vi.fn(async () => {}),
+    };
+    const { base, sessions } = await startController('ou_allowed', undefined, {
+      authorityDataDir,
+      sessionSync,
+      loadConfigs: () => currentConfigs,
+    });
+
+    const responsePromise = postExchange(base, 'authority-change-during-persist');
+    await vi.waitFor(() => expect(persistSession).toHaveBeenCalledTimes(1));
+    currentConfigs = [validHostedH5Config(authorityDataDir)];
+    releasePersist();
+    const response = await responsePromise;
+
+    expect(response.status).not.toBe(200);
+    expect(response.headers.get('set-cookie')).toBeNull();
+    expect(revokeSession).toHaveBeenCalledTimes(1);
+    expect(sessions.authSessionIds()).toHaveLength(0);
   });
 
   it('supports a fully mocked Feishu exchange and discards provider access tokens', async () => {

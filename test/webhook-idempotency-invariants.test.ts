@@ -33,6 +33,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { __testOnly_resetWebhookRouteState } from '../src/dashboard/webhook-routes.js';
 
 let server: Server | null = null;
 let baseUrl = '';
@@ -58,7 +59,7 @@ async function waitForRequests(n: number): Promise<void> {
 }
 
 async function startWebhookServer(): Promise<void> {
-  vi.resetModules();
+  __testOnly_resetWebhookRouteState();
   const { handleWebhookRoute } = await import('../src/dashboard/webhook-routes.js');
   const { __testOnly_resetWebhookIdempotency } = await import('../src/services/webhook-idempotency.js');
   __testOnly_resetWebhookIdempotency();

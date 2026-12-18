@@ -11,6 +11,9 @@ import { join } from 'node:path';
 
 vi.mock('../src/utils/user-token.js', () => ({
   resolveUserToken: vi.fn(async () => null),
+  resolveUserTokenWithScopes: vi.fn(async () => null),
+  generateAuthUrl: vi.fn(() => ({ authUrl: 'https://local-bot.example.test/authorize', state: 'local-state',
+    expiresAt: Date.now() + 5 * 60_000 })),
   userTokenAuthState: vi.fn((): { state: string } => ({ state: 'needs-login' })),
   lookupAuthorizedUserName: vi.fn(() => undefined),
   isUsableOpenId: (openId: unknown) => typeof openId === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(openId),
@@ -70,6 +73,8 @@ const { requestMeegoLogin, confirmMeegoLoginLinkDelivery } = await import('../sr
 const { requestUnattendedAuthorization, noticeUnattendedLapse, missingAuthorizationEntries, clearRestoredLapses, offerAuthorizationAtCreation, clearAuthorizationNoticesForUser, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
 const { __setPlatformCredentialDepsForTest } = await import('../src/core/platform-credential-source.js');
 const { __resetPlatformAuthorizationRequestForTest } = await import('../src/core/platform-authorization-request.js');
+const { __resetPlatformScopeFallbackForTest } = await import('../src/core/lark-scope-fallback.js');
+const { generateAuthUrl: generateBotAuthUrl } = await import('../src/utils/user-token.js');
 const credentialRequestClient = await import('../src/platform/credential-request-client.js');
 const { renewExpiringBytedcliIdentities, forgetBytedcliIdentityRenewals } = await import('../src/core/bytedcli-identity-renewal.js');
 
@@ -81,6 +86,8 @@ let dir: string;
 beforeEach(async () => {
   renewed = null;
   __resetUnattendedNoticesForTest();
+  __resetPlatformScopeFallbackForTest();
+  vi.mocked(generateBotAuthUrl).mockClear();
   (await import('../src/services/person-directory.js')).__resetPersonDirectoryForTest();
   vi.mocked(beginBytedcliLogin).mockClear();
   vi.mocked(requestMeegoLogin).mockClear();
@@ -462,6 +469,62 @@ describe('unattended turns (scheduled and background)', () => {
       expect(await notice()).toBe('delivered');
       expect(platformRequest).toHaveBeenCalledTimes(2);
       expect(platformRequest.mock.calls[1][0]).toEqual({ unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli'], scopes: ['im:chat:read'] });
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('an auto disabled-scope response delivers a local Bot OAuth link without another platform card', async () => {
+      bindPlatform();
+      platformRequest.mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['im:chat:read'] });
+      const outcome = await noticeUnattendedLapse({
+        appId: 'cli_bot', taskId: 't1', taskName: 'nightly', openId: ALICE, locale: 'zh', provider: 'lark-cli', url: null,
+        scopes: ['im:chat:read'], sendDirect: send,
+        botConfig: { larkAppId: 'cli_bot', larkAppSecret: 'bot-secret', larkToolBinding: true, triggerUserAuth: parseTriggerUserAuthConfig({
+          enabled: true, capabilities: ['lark-user'], credentialSource: 'auto' }) } as any,
+      });
+      expect(outcome).toBe('delivered');
+      expect(platformRequest).toHaveBeenCalledTimes(1);
+      expect(generateBotAuthUrl).toHaveBeenCalledWith(
+        'cli_bot', 'bot-secret', 'feishu', ['im:chat:read'], ALICE, undefined, undefined,
+      );
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][1]).toContain('https://local-bot.example.test/authorize');
+    });
+
+    it('suppresses a valid local link but regenerates it after its challenge expires', async () => {
+      bindPlatform();
+      platformRequest.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['im:chat:read'] });
+      const notice = () => noticeUnattendedLapse({
+        appId: 'cli_bot', taskId: 't1', taskName: 'nightly', openId: ALICE, locale: 'zh', provider: 'lark-cli', url: null,
+        scopes: ['im:chat:read'], sendDirect: send,
+        botConfig: { larkAppId: 'cli_bot', larkAppSecret: 'bot-secret', larkToolBinding: true, triggerUserAuth: parseTriggerUserAuthConfig({
+          enabled: true, capabilities: ['lark-user'], credentialSource: 'auto' }) } as any,
+      });
+      expect(await notice()).toBe('delivered');
+      expect(send).toHaveBeenCalledTimes(1);
+      later(60_000);
+      expect(await notice()).toBe('delivered');
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(generateBotAuthUrl).toHaveBeenCalledTimes(1);
+      expect(platformRequest).toHaveBeenCalledTimes(1);
+
+      later(6 * 60_000);
+      expect(await notice()).toBe('delivered');
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(generateBotAuthUrl).toHaveBeenCalledTimes(2);
+      expect(platformRequest).toHaveBeenCalledTimes(2);
+    });
+
+    it('an explicit-platform disabled-scope response stays failed and never mints a local link', async () => {
+      bindPlatform();
+      platformRequest.mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['im:chat:read'] });
+      const outcome = await noticeUnattendedLapse({
+        appId: 'cli_bot', taskId: 't1', taskName: 'nightly', openId: ALICE, locale: 'zh', provider: 'lark-cli', url: null,
+        scopes: ['im:chat:read'], sendDirect: send,
+        botConfig: { larkAppId: 'cli_bot', larkAppSecret: 'bot-secret', larkToolBinding: true, triggerUserAuth: parseTriggerUserAuthConfig({
+          enabled: true, capabilities: ['lark-user'], credentialSource: 'platform' }) } as any,
+      });
+      expect(outcome).toBe('platform_undelivered');
+      expect(generateBotAuthUrl).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
     });
 
@@ -908,5 +971,37 @@ describe('unattended turns (scheduled and background)', () => {
       expect(requestGrant).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('multi-binding auto authorization entries (#5323)', () => {
+  afterEach(() => { __setPlatformCredentialDepsForTest(null); bytedcliJwts.clear(); });
+
+  it('offers a local device link for a hosted bot whose own platform is unbound while primary is bound', async () => {
+    const PRIMARY = 'https://platform-primary.example.test';
+    const HOSTED = 'https://platform-hosted.example.test';
+    bytedcliJwts.clear();
+    __setPlatformCredentialDepsForTest({
+      readBinding: (platformUrl?: string) => (
+        platformUrl === undefined
+          ? { platformUrl: PRIMARY, machineToken: 'mt-a', machineId: 'm-primary' }
+          : null
+      ),
+    });
+    const botConfig = {
+      larkAppId: 'cli_bot',
+      larkTransport: { mode: 'hosted', platformUrl: HOSTED },
+      triggerUserAuth: parseTriggerUserAuthConfig({
+        enabled: true, capabilities: ['bytecloud'], credentialSource: 'auto',
+      }),
+    } as any;
+
+    const entries = await missingAuthorizationEntries(botConfig, ALICE, { except: 'lark-cli' });
+    const byted = entries.find(e => e.provider === 'bytedcli');
+    expect(byted).toBeDefined();
+    // The bot's own platform B is unbound: fall back to the local device link,
+    // not a platform card addressed to the primary platform A.
+    expect(byted?.platform).toBeUndefined();
+    expect(byted?.url).toContain('cloud.example.test/auth');
   });
 });

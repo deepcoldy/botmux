@@ -235,7 +235,10 @@ describe('independent execution retirement probes', () => {
 });
 
 describe('non-turn-terminal PTY execution lifecycle settlement', () => {
-  it.each(['antigravity', 'kimi', 'opencode'] as const)(
+  // opencode moved to the structured SQLite turn-terminal class (same as
+  // opencode2) when its transcript bridge was enabled; its idle settlement is
+  // covered in the turn-terminal group below.
+  it.each(['antigravity', 'kimi'] as const)(
     '%s (default terminal mode): retires execution on idle screen so completed turns never fire reminders',
     async cliId => {
       const h = lifecycle({ cliId });
@@ -377,6 +380,7 @@ describe('non-turn-terminal PTY execution lifecycle settlement', () => {
   it.each([
     { label: 'claude-code', opts: { cliId: 'claude-code' } },
     { label: 'codex', opts: { cliId: 'codex' } },
+    { label: 'opencode', opts: { cliId: 'opencode' } },
     { label: 'antigravity ACP', opts: { cliId: 'antigravity', env: { AGY_BOTMUX_TRANSPORT: 'acp' } } },
     { label: 'antigravity zero-prompt', opts: { cliId: 'antigravity', promptInjection: 'none' as const } },
   ])('$label (turn-terminal CLI): transient idle screen does not prematurely retire execution before turn_terminal', async ({ opts }) => {

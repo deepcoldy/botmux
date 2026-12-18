@@ -37,6 +37,7 @@ describe('dashboard history pagination in Chromium', () => {
         class Stream { addEventListener() {} close() {} }
         window.EventSource = Stream;
         ui.authed = location.search === '?operator';
+        if (ui.authed) ui.hostTerminal = true;
         renderSessionsPage(document.getElementById('root'));
         void bootstrap({ canReadSchedules: () => false });
         window.fixtureStore = store;

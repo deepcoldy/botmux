@@ -13,6 +13,7 @@ declare module '@byted/tsp-creds-provider' {
   };
 
   export const LarkCredentialsProvider: {
+    new (options: Record<string, unknown>): LarkCredentialsProviderInstance;
     createWithSD(options: Record<string, unknown>): Promise<LarkCredentialsProviderInstance>;
   };
 }

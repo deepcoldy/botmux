@@ -3,12 +3,25 @@
 type Check = (value: string) => boolean;
 type Fields = Readonly<Record<string, Check | true>>;
 interface Tokens { readonly words: readonly string[]; readonly values: ReadonlyMap<string, string> }
+export interface BytedcliBusinessCommandDiagnostic {
+  readonly operationId: string;
+  readonly missingFlags: readonly string[];
+  readonly invalidFlags: readonly string[];
+}
+export class BytedcliBusinessCommandValidationError extends Error {
+  constructor(readonly diagnostic: BytedcliBusinessCommandDiagnostic) {
+    super('unsupported_operation');
+    this.name = 'BytedcliBusinessCommandValidationError';
+  }
+}
 export interface BytedcliBusinessCommand {
   readonly id: string; readonly path: readonly string[]; readonly aliases: readonly (readonly string[])[];
   readonly effect: 'read' | 'write'; readonly execution: 'isolated-native' | 'host-api';
   readonly flags: Fields; readonly required: readonly string[]; readonly positional: readonly Check[];
   readonly matches?: (tokens: Tokens) => boolean; readonly validate?: (tokens: Tokens) => boolean;
   readonly condition: string; readonly inputFlags: readonly string[];
+  /** Read is proved by the closed arguments, not by the command name alone. */
+  readonly readRequiresCatalogProof?: true;
   readonly requiredRuntime?: 'db-cli' | 'python3';
 }
 const text: Check = value => value.length > 0 && value.length <= 16_384 && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value);
@@ -123,10 +136,17 @@ export function isBytedcliReadOnlySql(sql: string): boolean {
   return true;
 }
 const rows: BytedcliBusinessCommand[] = [];
+/** Generic execution mechanisms whose read effect exists only under the
+ * reviewed route/command/SQL/check-only constraints. Other catalog reads name
+ * intrinsically non-mutating get/list/search/watch/diff operations. */
+const argumentDependentReadPaths = new Set([
+  'api-test rpc-call', 'api-test http-call', 'cache execute-command', 'rds db query', 'iam permission apply',
+]);
 function add(id: string, path: string, effect: 'read' | 'write', flags: Fields = {}, required: readonly string[] = [],
   positional: readonly Check[] = [], extra: Partial<Pick<BytedcliBusinessCommand, 'aliases' | 'matches' | 'validate' | 'condition' | 'inputFlags' | 'requiredRuntime' | 'execution'>> = {}) {
   rows.push({ id, path: path.split(' '), aliases: [], effect, execution: 'isolated-native', flags, required, positional,
-    condition: 'Closed arguments; CN; isolated native process', inputFlags: [], ...extra });
+    condition: 'Closed arguments; CN; isolated native process', inputFlags: [], ...extra,
+    ...(effect === 'read' && argumentDependentReadPaths.has(path) ? { readRequiresCatalogProof: true as const } : {}) });
 }
 const get = (tokens: Tokens, flag: string) => tokens.values.get(flag) ?? '';
 const bodyOf = (tokens: Tokens) => jsonObject(get(tokens, '--body'));
@@ -333,7 +353,14 @@ export function matchBytedcliBusinessCommand(argv: readonly string[]): { readonl
   const selected = candidates.find(({ entry }) => !entry.matches || entry.matches(tokens));
   if (!selected) return undefined;
   const { entry, path } = selected;
-  const fail = () => { throw new Error('unsupported_operation'); };
+  const fail = (): never => {
+    // Only catalog-owned names cross this boundary; values can contain private
+    // selectors, credentials or arbitrary text and never belong in feedback.
+    const missingFlags = entry.required.filter(flag => !tokens.values.has(flag)).sort();
+    const invalidFlags = Object.entries(entry.flags).filter(([flag, check]) =>
+      tokens.values.has(flag) && check !== true && !check(get(tokens, flag))).map(([flag]) => flag).sort();
+    throw new BytedcliBusinessCommandValidationError({ operationId: entry.id, missingFlags, invalidFlags });
+  };
   const rpcKind = entry.id === 'api-test.rpc-call.picko-membership' || entry.id === 'api-test.rpc-call.picko-membership-ticket' ? 'membership'
     : entry.id === 'api-test.rpc-call.picko-package-info' || entry.id === 'api-test.rpc-call.picko-package-info-ticket' ? 'package-info' : undefined;
   let rpcBody: Record<string, unknown> | undefined;

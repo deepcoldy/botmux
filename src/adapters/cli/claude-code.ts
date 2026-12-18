@@ -1884,8 +1884,8 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       stopFailureCommand: variant.id === 'claude-code' ? claudeStopFailureHookCommand() : undefined,
     },
     // Claude Code 把 UserPromptSubmit 的 additionalContext 注入为不可见的
-    // system-reminder（TUI transcript 不可见，仅落 JSONL）。codex 会渲染成可见的
-    // developer message，不适用本机制。
+    // system-reminder（TUI transcript 不可见，仅落 JSONL）。Codex 在独立
+    // adapter 中用同一 stdout 协议注入 developer context，也不污染用户正文。
     supportsInvisiblePromptHook: variant.id === 'claude-code',
     asksViaHook: true,
   };

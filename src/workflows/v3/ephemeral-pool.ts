@@ -59,6 +59,7 @@ import {
   readV3AttemptWorkerFence,
   removeV3AttemptWorkerFence,
 } from './worker-fence.js';
+import { registerV3EphemeralLarkIdentity, v3EphemeralRunInitiatorOpenId, type V3EphemeralLarkIdentityRegistration } from './ephemeral-lark-identity.js';
 
 type WorkerEvent = WorkerToDaemon;
 
@@ -81,6 +82,9 @@ export interface EphemeralPoolDeps {
    *  layers, core/session-env.ts) are never persisted in snapshots. Defaults
    *  to this daemon's bot registry, then live bots.json. */
   resolveBot?: (larkAppId: string) => SessionEnvBotInput | undefined;
+  /** Set only by daemon-run. Standalone pools and other workflow workers keep
+   *  the historical unwrapped lark-cli behavior. */
+  daemonManagedLarkIdentity?: boolean;
   factory?: WorkerProcessFactory;
   executionCapacity?: ExecutionCapacityPort;
   workerPath?: string;
@@ -157,6 +161,23 @@ function rejectAssistantModeBot(larkAppId: string, live: BotConfig | undefined):
   if (live?.assistantMode === true) throw new Error(`v3 workflow does not support personal-assistant mode; bot ${larkAppId} has assistantMode=true`);
 }
 
+type V3NodeLarkBotInput = SessionEnvBotInput & {
+  brand?: BotConfig['brand'];
+  openApiBaseUrl?: string;
+  clientAssertion?: BotConfig['clientAssertion'];
+};
+
+interface V3NodeLaunchConfig {
+  env?: Record<string, string>;
+  envUnset?: string[];
+  larkClientAssertion?: BotConfig['clientAssertion'];
+  larkIdentity?: {
+    triggerUserAuth?: SessionEnvBotInput['triggerUserAuth'];
+    brand?: BotConfig['brand'];
+    openApiBaseUrl?: string;
+  };
+}
+
 /** The launch-time verdict for a node bot from ONE live config read: presence
  *  (default path), assistant mode, and the session env overlay handed to the
  *  worker. An explicit resolver still owns the env lookup outright, including
@@ -164,24 +185,55 @@ function rejectAssistantModeBot(larkAppId: string, live: BotConfig | undefined):
 function v3NodeLaunchConfig(
   larkAppId: string,
   resolveBot: EphemeralPoolDeps['resolveBot'],
-): { env?: Record<string, string>; envUnset?: string[] } {
+  managedLarkIdentity: boolean,
+): V3NodeLaunchConfig {
   // A bots.json read failure, or a default-path node bot removed from it
   // mid-run, fails this node instead of starting it without its env overlay.
   const live = liveBotConfig(larkAppId, !resolveBot);
   rejectAssistantModeBot(larkAppId, live);
-  let bot: SessionEnvBotInput | undefined;
+  let bot: V3NodeLarkBotInput | undefined;
   if (resolveBot) {
     try { bot = resolveBot(larkAppId); } catch { bot = undefined; }
   } else {
     bot = live;
   }
   if (!bot) return {};
-  // Workflow workers never install the identity wrappers (usesLarkToolBinding).
-  const resolved = resolveSessionEnv({ bot, backendType: v3WorkerBackendType(), facts: { unwrapped: true } });
+  const larkIdentity = managedLarkIdentity && bot.larkToolBinding !== false && bot.apiOnly !== true
+    ? {
+        ...(bot.triggerUserAuth ? { triggerUserAuth: bot.triggerUserAuth } : {}),
+        ...(bot.brand ? { brand: bot.brand } : {}),
+        ...(bot.openApiBaseUrl ? { openApiBaseUrl: bot.openApiBaseUrl } : {}),
+      }
+    : undefined;
+  // v3 manages only the lark entry. Do not activate unrelated trigger-user
+  // wrappers in an ephemeral attempt; their daemon session lifecycle is not
+  // present here. The lark lock itself mirrors workflowLarkBindingMode.
+  const resolved = resolveSessionEnv({
+    bot: { ...bot, triggerUserAuth: undefined },
+    backendType: v3WorkerBackendType(),
+    facts: larkIdentity ? { larkBindingOff: false } : { unwrapped: true },
+  });
   return {
     ...(resolved.env ? { env: resolved.env } : {}),
     ...(resolved.envUnset ? { envUnset: resolved.envUnset } : {}),
+    ...(bot.clientAssertion ? { larkClientAssertion: bot.clientAssertion } : {}),
+    ...(larkIdentity ? { larkIdentity } : {}),
   };
+}
+
+/** clientAssertion is resolved live like the app secret and never persisted in
+ * the run snapshot. This non-required read preserves the legacy missing-secret
+ * failure shape when the whole bot has disappeared. */
+function v3NodeClientAssertion(
+  larkAppId: string,
+  resolveBot: EphemeralPoolDeps['resolveBot'],
+): BotConfig['clientAssertion'] | undefined {
+  const live = liveBotConfig(larkAppId, false);
+  let bot: V3NodeLarkBotInput | undefined = live;
+  if (resolveBot) {
+    try { bot = resolveBot(larkAppId); } catch { bot = undefined; }
+  }
+  return bot?.clientAssertion;
 }
 
 export function createEphemeralPool(deps: EphemeralPoolDeps): { runNode: RunNode } {
@@ -207,7 +259,7 @@ export function createEphemeralPool(deps: EphemeralPoolDeps): { runNode: RunNode
 }
 
 type RunNodeInternalDeps = Required<Pick<EphemeralPoolDeps, 'factory' | 'workerPath' | 'quiesceMs' | 'cancelGraceMs' | 'manifestPollMs' | 'manifestSettleMs'>> &
-  Pick<EphemeralPoolDeps, 'resolveLarkAppSecret' | 'resolveBot' | 'executionCapacity'>;
+  Pick<EphemeralPoolDeps, 'resolveLarkAppSecret' | 'resolveBot' | 'executionCapacity' | 'daemonManagedLarkIdentity'>;
 
 async function runNodeWithCapacity(req: RunNodeRequest, deps: RunNodeInternalDeps): Promise<RunNodeResult> {
   if (!req.executionCapacityGrant) {
@@ -311,7 +363,8 @@ async function runNodeWithLogs(
     closeV3ArmedFenceWithoutSpawn(req.attemptDir, armedFence, 'pre_aborted');
     return { status: 'cancelled', manifestPath, cancelReason: cancelSignal.reason };
   }
-  if (!secret && !req.botSnapshot.larkHosted) {
+  const clientAssertion = v3NodeClientAssertion(req.botSnapshot.larkAppId, deps.resolveBot);
+  if (!secret && !req.botSnapshot.larkHosted && !clientAssertion) {
     closeV3ArmedFenceWithoutSpawn(req.attemptDir, armedFence, 'secret_missing');
     return { status: 'fail', manifestPath, failureDetail: `no Lark app secret available for ${req.botSnapshot.larkAppId}` };
   }
@@ -352,7 +405,7 @@ async function runNodeWithLogs(
     BOTMUX_WORKFLOW_NODE_ID: req.node.id,
   };
   for (const key of protectedEnvKeys) delete workerEnv[key];
-  if (req.botSnapshot.larkHosted) {
+  if (req.botSnapshot.larkHosted || clientAssertion) {
     delete workerEnv.BOTMUX_LARK_APP_SECRET;
     delete workerEnv.LARK_APP_SECRET;
   }
@@ -375,16 +428,28 @@ async function runNodeWithLogs(
   // read at entry. Re-read it once after the last await and launch with
   // exactly that verdict; there is no await between here and spawn, so a
   // cancellation observed above still wins.
+  // Where the worker writes this attempt's skill manifest + snapshot (its own
+  // SESSION_DATA_DIR, i.e. config.session.dataDir unless req.env overrides it).
+  const workerDataDir = workerEnv.SESSION_DATA_DIR || config.session.dataDir;
+  const managedLarkIdentity = deps.daemonManagedLarkIdentity === true
+    && !!workerEnv.BOTMUX_DAEMON_IPC_PORT;
+  // The worker's workflowLarkBindingMode gate reads the literal
+  // process.env.SESSION_DATA_DIR; config.session.dataDir is only a getter that
+  // falls back to the canonical data dir without exporting it. A daemon launched
+  // without SESSION_DATA_DIR (e.g. `bun src/index-daemon.ts`) therefore passes
+  // the daemon-side gate above but would leave the worker unwrapped, silently
+  // falling back to the host lark login. Pin the resolved root into the spawn
+  // env so both gates agree; it is the same path the worker's own getter resolves.
+  if (managedLarkIdentity) workerEnv.SESSION_DATA_DIR = workerDataDir;
   let workerSessionEnv: ReturnType<typeof v3NodeLaunchConfig>;
   try {
-    workerSessionEnv = v3NodeLaunchConfig(req.botSnapshot.larkAppId, deps.resolveBot);
+    workerSessionEnv = v3NodeLaunchConfig(req.botSnapshot.larkAppId, deps.resolveBot, managedLarkIdentity);
   } catch (err) {
     closeV3ArmedFenceWithoutSpawn(req.attemptDir, armedFence, 'setup_failed');
     throw err;
   }
-  // Where the worker writes this attempt's skill manifest + snapshot (its own
-  // SESSION_DATA_DIR, i.e. config.session.dataDir unless req.env overrides it).
-  const workerDataDir = workerEnv.SESSION_DATA_DIR || config.session.dataDir;
+  const { larkIdentity, ...workerSessionOverlay } = workerSessionEnv;
+  let larkIdentityRegistration: V3EphemeralLarkIdentityRegistration | undefined;
   let worker: WorkerHandle;
   try {
     if (capacityGrant) {
@@ -417,6 +482,9 @@ async function runNodeWithLogs(
     worker.on('close', () => {
       outerCloseSeen = true;
       if (capacityGrant) capacity!.outerClosed(capacityGrant);
+      // Revoke the synthetic lark identity on every outer-close outcome. The
+      // registry is attempt-local; no chat session row is created or closed.
+      larkIdentityRegistration?.close();
       // The attempt's synthetic session has no persistent row, so
       // sessionStore.closeSession() never runs for it: reclaim its skill
       // manifest + runtime-skills snapshot here, once the worker process
@@ -479,21 +547,22 @@ async function runNodeWithLogs(
   worker.stderr?.on('data', (chunk: Buffer | string) => stderr.write(chunk));
 
   // Real chat binding (when the run was born in chat) over synthetic ids: the
-  // worker forwards chatId/chatType/rootMessageId/ownerOpenId into the CLI
-  // child's BOTMUX_* env, which custom CLI wrappers consume for per-user
-  // permission isolation (BOTMUX_OWNER_OPEN_ID is daemon-authenticated at run
-  // birth — a CLI child cannot forge it).  Standalone/dev runs keep synthetic
-  // values and get no owner env at all.
+  // worker forwards chatId/chatType/rootMessageId and a same-app ownerOpenId
+  // into the CLI child's BOTMUX_* env, which custom CLI wrappers consume for
+  // per-user permission isolation (ownerOpenId is daemon-authenticated at run
+  // birth and is never copied across apps). Standalone/dev runs and cross-app
+  // nodes get no owner env at all.
   for (const key of protectedEnvKeys) {
-    if (workerSessionEnv.env) delete workerSessionEnv.env[key];
+    if (workerSessionOverlay.env) delete workerSessionOverlay.env[key];
   }
+  const runInitiatorOpenId = v3EphemeralRunInitiatorOpenId(req.chatBinding, req.botSnapshot.larkAppId);
   const init = {
     type: 'init' as const,
     sessionId,
     chatId: req.chatBinding?.chatId ?? `v3-chat-${req.runId}`,
     ...(req.chatBinding?.chatType ? { chatType: req.chatBinding.chatType } : {}),
     rootMessageId: req.chatBinding?.rootMessageId ?? `v3-root-${req.attemptId}`,
-    ...(req.chatBinding?.ownerOpenId ? { ownerOpenId: req.chatBinding.ownerOpenId } : {}),
+    ...(runInitiatorOpenId ? { ownerOpenId: runInitiatorOpenId } : {}),
     workingDir: cwd,
     cliId: req.botSnapshot.cliId,
     cliInstanceBinding: req.botSnapshot.cliInstanceBinding,
@@ -509,7 +578,14 @@ async function runNodeWithLogs(
     reasoningEffort: req.botSnapshot.reasoningEffort,
     modelBackendVariant: req.botSnapshot.modelBackendVariant,
     envPolicy: req.botSnapshot.envPolicy,
-    ...workerSessionEnv,
+    ...workerSessionOverlay,
+    ...(larkIdentity ? {
+      v3EphemeralLarkIdentity: true as const,
+      larkToolBinding: true,
+      ...(larkIdentity.triggerUserAuth ? { larkToolTriggerUserAuth: larkIdentity.triggerUserAuth } : {}),
+      ...(larkIdentity.brand ? { brand: larkIdentity.brand } : {}),
+      ...(larkIdentity.openApiBaseUrl ? { openApiBaseUrl: larkIdentity.openApiBaseUrl } : {}),
+    } : {}),
     // Workflow nodes receive no write capability or secret channel, but must
     // still deny every machine-configured secret file in their sandbox.
     protectedMcpPolicy: {
@@ -538,8 +614,9 @@ async function runNodeWithLogs(
     prompt: '',
     resume: false,
     larkAppId: req.botSnapshot.larkAppId,
-    larkAppSecret: req.botSnapshot.larkHosted ? '' : secret,
+    larkAppSecret: req.botSnapshot.larkHosted || clientAssertion ? '' : secret ?? '',
     ...(req.botSnapshot.larkHosted ? { larkHosted: true as const } : {}),
+    ...(!req.botSnapshot.larkHosted && clientAssertion ? { larkClientAssertion: clientAssertion } : {}),
     botName: req.node.bot,
     locale: 'zh' as const,
   };
@@ -677,6 +754,7 @@ async function runNodeWithLogs(
         ...(outcome.error ? { error: outcome.error } : {}),
       };
       if (capacityGrant) capacity!.mainTerminal(capacityGrant);
+      larkIdentityRegistration?.close();
       stderr.writeLine(`[v3] worker outcome claimed status=${status} reason=${reason}; waiting for worker exit`);
       requestWorkerExit();
     }
@@ -685,6 +763,7 @@ async function runNodeWithLogs(
       if (settled || cancelRequested) return;
       cancelRequested = true;
       cancelReason = cancelSignal?.reason;
+      larkIdentityRegistration?.close();
       pendingResult = undefined;
       clearTimeout(hardDeadline);
       if (quiesceTimer) {
@@ -807,6 +886,14 @@ async function runNodeWithLogs(
         }
         const admission = controller.ingest(event as unknown as import('../../core/session-controller.js').ControlledWorkerMessage, bootstrap.worker);
         if (admission.kind === 'reject' || admission.kind === 'defer') return;
+        if (event.type === 'managed_turn_origin' || event.type === 'managed_turn_origin_revoked') {
+          // The registry must consume the gateway-authenticated order, never a
+          // worker-supplied wire field. Match ordinary worker-pool's private
+          // marker so delayed origin publications and revocations are fenced.
+          Object.defineProperty(event, 'botmuxAuthenticatedContractSequence', {
+            value: admission.context.sequence, enumerable: false,
+          });
+        }
         if (event.sessionContract) controller.store.acknowledgeDeferred(controller.ref, event.sessionContract.eventId);
         if (admission.kind === 'historical' && event.type !== 'final_output') return;
       }
@@ -825,6 +912,12 @@ async function runNodeWithLogs(
       }
       if (pendingResult) return;
       switch (event.type) {
+        case 'local_process_attestation':
+        case 'managed_turn_origin':
+        case 'managed_turn_origin_revoked':
+        case 'session_identity_decision':
+          larkIdentityRegistration?.update(event);
+          break;
         case 'ready':
           webPort = event.port;
           token = event.token;
@@ -896,6 +989,25 @@ async function runNodeWithLogs(
           break;
       }
     };
+    if (larkIdentity) {
+      try {
+        larkIdentityRegistration = registerV3EphemeralLarkIdentity({
+          dataDir: workerDataDir,
+          sessionId,
+          runId: req.runId,
+          attemptId: req.attemptId,
+          worker,
+          workerGeneration: generation,
+          backendType: v3WorkerBackendType(),
+          botSnapshot: req.botSnapshot,
+          ...(req.chatBinding ? { chatBinding: req.chatBinding } : {}),
+        });
+      } catch (error) {
+        finish('fail', 'lark-identity-registration', {
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     worker.on('message', handleMessage);
 
     forwardWorkerError = (err) => {
@@ -969,7 +1081,7 @@ async function runNodeWithLogs(
       onLogLimit();
       return;
     }
-    try {
+    if (!pendingResult) try {
       const authorization = sendInit();
       if (authorization) void authorization.catch(() => finish('fail', 'init-send-failed'));
     } catch {

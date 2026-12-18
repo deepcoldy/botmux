@@ -39,7 +39,7 @@ describe('custom business command policy', () => {
     [command('machine'), command('deny')], [command('inherit')], [command('machine', [])],
     [command('machine', ['auth', 'status'])], [command('machine', ['new-service', 'login'])],
     [command('machine', ['config', 'get'])], [command('machine', ['codebase'])],
-    [command('machine', ['codebase', 'pr', 'list'])], [command('machine', ['codebase', 'mr', 'list', 'extra'])],
+    [command('machine', ['codebase', 'pr'])], [command('machine', ['codebase', 'mr', 'list', 'extra'])],
     [command('machine', ['new-service', '--token'])], [command('machine', ['new-service', '*'])],
     [command('machine', ['new-service', 'get;echo'])], [command('machine', Array(9).fill('word'))],
     [command('machine', ['a'.repeat(65)])], [{...command('machine'), effect: 'read'}], {},

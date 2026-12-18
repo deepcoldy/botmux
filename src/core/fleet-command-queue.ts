@@ -52,6 +52,8 @@ export interface FleetCommand {
   botIndex: number;
   /** ISO enqueue time (caller-supplied; scripts have no Date in this codebase). */
   at: string;
+  /** Opt-in fresh-incarnation acknowledgment for hosted→direct recovery. */
+  startCommandId?: string;
 }
 
 interface FleetCommandFile {
@@ -81,6 +83,7 @@ function coerce(raw: unknown): FleetCommandFile {
       appId: q.appId,
       botIndex: q.botIndex as number,
       at: typeof q.at === 'string' ? q.at : '',
+      ...(typeof q.startCommandId === 'string' ? { startCommandId: q.startCommandId } : {}),
     });
   }
   return { commands };

@@ -84,6 +84,19 @@ describe('emitTurnTerminal stops the structured-limit replay (#4501)', () => {
     expect(tracker.classify('', 'idle')).toEqual({ status: 'idle' });
   });
 
+  it('a newer completed terminal never reuses a cached ambiguous payload', () => {
+    const { scope, emitTurnTerminal } = setup('om_B');
+    scope.send.mockImplementation(() => { throw new Error('terminal IPC failed'); });
+    expect(() => emitTurnTerminal('om_B', 'ambiguous', 'commit_unknown')).toThrow('terminal IPC failed');
+
+    scope.send.mockReset();
+    emitTurnTerminal('om_B', 'completed');
+    expect(scope.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: 'turn_terminal', turnId: 'om_B', status: 'completed',
+    }));
+    expect(scope.send.mock.calls[0]![0]).not.toHaveProperty('errorCode');
+  });
+
   it('local binding requires explicit live transcript provenance even at the same timestamp', () => {
     const tracker = new DirectSubmitBindingTracker();
     tracker.noteSubmission('submit-live-same-ms', 100);

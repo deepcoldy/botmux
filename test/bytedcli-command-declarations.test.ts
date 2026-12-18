@@ -80,8 +80,9 @@ describe('manually registered command declarations', () => {
   ])('rejects inconsistent or unsafe declaration %j', row => {
     expect(() => policy([row])).toThrow();
   });
-  it('cannot reclassify built-ins or credential controls and retains old identity-only behavior', () => {
-    expect(() => policy([{...declaration,path:['codebase','mr','list']}])).toThrow();
+  it('allows native leaf declarations while rejecting credential controls and retaining old identity-only behavior', () => {
+    expect(policy([{...declaration,path:['codebase','mr','list']}]).customCommands).toHaveLength(1);
+    expect(() => policy([{...declaration,path:['auth','status']}])).toThrow();
     expect(parse(['thing','--id','3'],[{path:declaration.path,rule:'machine'}]).effect).toBe('unknown');
     expect(() => parse(['thing','--id','3','--profile','other'])).toThrow();
     // Command-local flags between path words must not hide a registered command.

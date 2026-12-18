@@ -8,7 +8,7 @@
  */
 import { describe, it, expect } from 'vitest';
 
-import { extractCotEntries, type TranscriptEvent } from '../src/services/claude-transcript.js';
+import { ClaudeCotNarrationBuffer, extractCotEntries, type TranscriptEvent } from '../src/services/claude-transcript.js';
 import { BridgeTurnQueue, type BridgePendingTurn } from '../src/services/bridge-turn-queue.js';
 
 function user(uuid: string, content: string): TranscriptEvent {
@@ -193,5 +193,52 @@ describe('BridgeTurnQueue ingest observer', () => {
     const ready = q.drainEmittable();
     expect(ready.length).toBe(1);
     expect(ready[0].assistantUuids).toEqual(['a1']);
+  });
+});
+
+describe('ClaudeCotNarrationBuffer', () => {
+  it('holds trailing text until a subsequent non-text entry confirms it is mid-turn narration', () => {
+    const buf = new ClaudeCotNarrationBuffer();
+    // Plain Q&A: trailing text stays buffered so the closing answer does not duplicate into CoT.
+    expect(buf.push('turn-1', [{ kind: 'text', text: '这是最终回复' }])).toEqual([]);
+
+    // Switching turns drops the unconfirmed closing text from turn-1.
+    expect(buf.push('turn-2', [{ kind: 'thinking', text: '先思考一下' }])).toEqual([
+      { kind: 'thinking', text: '先思考一下' },
+    ]);
+
+    // Text emitted before a tool call is flushed in order the moment tool_call arrives.
+    expect(buf.push('turn-2', [{ kind: 'text', text: '我先查看配置文件' }])).toEqual([]);
+    expect(buf.push('turn-2', [{ kind: 'tool_call', id: 'tu_1', name: 'Read', args: '{}' }])).toEqual([
+      { kind: 'text', text: '我先查看配置文件' },
+      { kind: 'tool_call', id: 'tu_1', name: 'Read', args: '{}' },
+    ]);
+
+    // Text after the last tool call stays buffered and is dropped on clear().
+    expect(buf.push('turn-2', [
+      { kind: 'tool_result', id: 'tu_1', result: 'ok' },
+      { kind: 'text', text: '全部完成了' },
+    ])).toEqual([
+      { kind: 'tool_result', id: 'tu_1', result: 'ok' },
+    ]);
+    buf.clear();
+    expect(buf.push('turn-2', [{ kind: 'thinking', text: '下一轮' }])).toEqual([
+      { kind: 'thinking', text: '下一轮' },
+    ]);
+  });
+
+  it('flushes buffered narration immediately within a single mixed batch', () => {
+    const buf = new ClaudeCotNarrationBuffer();
+    const out = buf.push('turn-1', [
+      { kind: 'thinking', text: '分析需求' },
+      { kind: 'text', text: '开始检索代码' },
+      { kind: 'tool_call', id: 'tu_1', name: 'Grep', args: '{"pattern":"cot"}' },
+      { kind: 'text', text: '尾段待确认文本' },
+    ]);
+    expect(out).toEqual([
+      { kind: 'thinking', text: '分析需求' },
+      { kind: 'text', text: '开始检索代码' },
+      { kind: 'tool_call', id: 'tu_1', name: 'Grep', args: '{"pattern":"cot"}' },
+    ]);
   });
 });

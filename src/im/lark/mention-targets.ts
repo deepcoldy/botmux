@@ -13,7 +13,7 @@
  * 从 grant-command.ts 提炼泛化（2026-07 /invite 落地时）；grant 的对外导出
  * （parseGrantTargets / isGrantTargetOnly / stripAllMentions）保持原样委托到这里。
  */
-import { mentionIdentity } from './message-parser.js';
+import { mentionIdentity, mentionAppId } from './message-parser.js';
 
 /** 命令正则必须带 `\b` 边界、不带 g 标志（exec/index 语义依赖）。 */
 export type CommandPattern = RegExp;
@@ -27,7 +27,7 @@ export type CommandPattern = RegExp;
  * parseGrantTargets 过滤掉——grant 行为与历史 byte-parity（app_id 形态过去被
  * mentionOpenId 直接 drop，本就不在 grant 目标里）。
  */
-export interface MentionTarget { openId: string; name: string; appId?: string }
+export interface MentionTarget { openId: string; name: string; appId?: string; unresolved?: true }
 
 /**
  * 从 mention 列表取「cmdPattern 匹配的命令词之后」出现的所有非本 bot @，按
@@ -54,11 +54,11 @@ export function parseTargetsAfterCommand(
   const seen = new Set<string>();
   const out: MentionTarget[] = [];
   for (const x of (message?.mentions ?? [])) {
-    const { openId: oid, appId } = mentionIdentity(x);
+    const { openId: oid, appId } = resolveMentionIdentity(x);
     const dedup = oid || appId;                 // app_id 形态无 open_id，用 appId 去重
     if (!dedup || oid === botOpenId || appId === botOpenId || seen.has(dedup)) continue;
     seen.add(dedup);
-    out.push({ openId: oid ?? '', name: x.name ?? oid ?? appId ?? '', appId });
+    out.push({ openId: oid ?? '', name: x.name ?? oid ?? appId ?? '', ...(appId ? { appId } : {}) });
   }
   return out;
 }
@@ -73,7 +73,7 @@ function parseTextTargetsAfterCommand(
   const seen = new Set<string>();
   const out: MentionTarget[] = [];
   for (const m of mentions) {
-    const { openId: oid, appId } = mentionIdentity(m);
+    const { openId: oid, appId } = resolveMentionIdentity(m);
     const dedup = oid || appId;                 // app_id 形态（群外 bot）无 open_id，用 appId 去重
     if (!dedup || oid === botOpenId || appId === botOpenId || seen.has(dedup)) continue;
     const key = m?.key;
@@ -82,13 +82,77 @@ function parseTextTargetsAfterCommand(
       if (km && km.index <= cmdIdx) continue;   // 命令词之前 = 操作 bot 点名，剔除
     }
     seen.add(dedup);
-    out.push({ openId: oid ?? '', name: m.name ?? oid ?? appId ?? '', appId });
+    out.push({ openId: oid ?? '', name: m.name ?? oid ?? appId ?? '', ...(appId ? { appId } : {}) });
   }
   return out;
 }
 
+/**
+ * 归一化一条 mention 的权威身份，覆盖飞书各链路的多种形态：
+ *  - WS 原始：id 为对象 `{open_id, app_id}` 或字符串 + id_type；
+ *  - parseEventMessage 归一化 / substitute-app-mentions：顶层 `openId` / `appId` / `app_id`。
+ * 识别范围与共享 @ 门 messageMentionsBot / mentionAppId 对齐，避免有效身份被误判 unresolved。
+ * openId 与 appId 可能同时存在（同一 bot 既有本 app 视角的 open_id，又有 cli_ app_id），
+ * 必须同时保留：/grant 只用 openId，/invite 优先用 appId 直接拉人、绝不按名字兜底。
+ */
+function resolveMentionIdentity(m: any): { openId?: string; appId?: string } {
+  const id = mentionIdentity(m);
+  const openId = id.openId || (typeof m?.openId === 'string' ? m.openId : undefined);
+  const appId = id.appId || mentionAppId(m);
+  return { openId: openId || undefined, appId: appId || undefined };
+}
+
+/** post `at` 节点 user_id → 真实身份（openId/appId 可同时有）。
+ *  非占位真实 id：cli_ 归 appId、其余归 openId（历史行为）；占位 key 经 mentions 按 key 精确映射。
+ *  找不到对应 mention 条目返回 undefined；有条目但无身份时返回两个空字段（调用方判 unresolved）。 */
+function resolvePostAtIdentity(
+  userId: string, mentions: any[] | undefined,
+): { openId?: string; appId?: string } | undefined {
+  if (!userId.startsWith('@_')) {
+    return /^cli_/.test(userId) ? { appId: userId } : { openId: userId };
+  }
+  const m = (mentions ?? []).find(x => x?.key === userId);
+  if (!m) return undefined;
+  return resolveMentionIdentity(m);
+}
+
+/** post 命令首字符所在的 text 节点 seq（节点序跨段落连续）。 */
+interface PostCommandSpan { startSeq: number }
+
+/**
+ * 在 post 文档的【拼接 text 文本】里定位命令词，并把匹配起点的字符偏移映射回节点 seq。
+ * 与路由层 extractMessageTextForRouting 的拼接一致：跨段落、只取 tag==='text' 节点、
+ * 直接 join('')。富文本局部加粗/样式会把一个命令拆到相邻 text 节点（如 '/gr' + 'ant '），
+ * 逐节点 cmdPattern.test 会漏判，导致位置语义三处不一致；统一用本定位。
+ * 调用方以 startSeq 为「命令开始」边界：节点序在它之前的 at 是命令前点名，其后（含夹在
+ * 命令片段之间的 at）都属命令开始之后。拼接文本无命令时返回 null。
+ */
+function locatePostCommand(inner: any, cmdPattern: CommandPattern): PostCommandSpan | null {
+  if (!Array.isArray(inner?.content)) return null;
+  let joined = '';
+  const spans: Array<{ seq: number; start: number; end: number }> = [];
+  let seq = 0;
+  for (const para of inner.content) {
+    if (!Array.isArray(para)) continue;
+    for (const node of para) {
+      if (node?.tag === 'text' && typeof node.text === 'string') {
+        const start = joined.length;
+        joined += node.text;
+        spans.push({ seq, start, end: joined.length });
+      }
+      seq++;
+    }
+  }
+  const m = cmdPattern.exec(joined);
+  if (!m || m.index < 0 || m[0].length === 0) return null;
+  for (const sp of spans) {
+    if (m.index >= sp.start && m.index < sp.end) return { startSeq: sp.seq };
+  }
+  return null;
+}
+
 /** 从 post inline `at` 节点取非本 bot 的目标（user_name 兜 name），按 user_id 去重、保持顺序。
- *  同 text 形态：只收「命令词文本节点之后」的 `at` 节点（前导 @ 是操作 bot 点名，剔除）。 */
+ *  同 text 形态：只收「命令词文本之后」的 `at` 节点（前导 @ 是操作 bot 点名，剔除）。 */
 function parsePostAtMentions(message: any, botOpenId: string | undefined, cmdPattern: CommandPattern): MentionTarget[] {
   const seen = new Set<string>();
   const out: MentionTarget[] = [];
@@ -96,25 +160,38 @@ function parsePostAtMentions(message: any, botOpenId: string | undefined, cmdPat
   try { content = JSON.parse(message?.content ?? '{}'); } catch { return out; }
   const inner = content?.zh_cn ?? content?.en_us ?? content;
   if (!Array.isArray(inner?.content)) return out;
-  // 先定位命令词文本节点的序号，再只收其后的 at 节点。
-  let seq = 0, cmdSeq = -1;
-  const ats: Array<{ id: string; name: string; seq: number }> = [];
+  // 命令可能被样式拆到相邻 text 节点：在拼接文本上定位，得到命令覆盖的末节点 seq。
+  const cmdSpan = locatePostCommand(inner, cmdPattern);
+  let seq = 0;
+  const ats: Array<{ openId: string; appId: string; raw: string; name: string; seq: number }> = [];
   for (const para of inner.content) {
     if (!Array.isArray(para)) continue;
     for (const node of para) {
-      if (cmdSeq < 0 && node?.tag === 'text' && cmdPattern.test(node.text ?? '')) cmdSeq = seq;
-      if (node?.tag === 'at' && node.user_id) ats.push({ id: node.user_id, name: node.user_name ?? node.user_id, seq });
+      if (node?.tag === 'at' && node.user_id) {
+        // post 的 at.user_id 常是 mention 占位 key（@_user_N），真实身份在 message.mentions 里；
+        // 查不到对应 mention 或条目无身份时不给身份（openId/appId 皆空），绝不把占位 key 当身份写入授权。
+        // 完整保留 openId + appId（同一目标可二者并存）：/grant 取 openId，/invite 优先按 appId 直邀。
+        const ident = resolvePostAtIdentity(node.user_id, message?.mentions);
+        const openId = ident?.openId ?? '';
+        const appId = ident?.appId ?? '';
+        ats.push({
+          openId, appId, raw: node.user_id,
+          name: node.user_name ?? (openId || appId || node.user_id), seq,
+        });
+      }
       seq++;
     }
   }
   for (const a of ats) {
-    if (a.id === botOpenId || seen.has(a.id)) continue;
-    if (cmdSeq >= 0 && a.seq <= cmdSeq) continue;   // 命令词之前 = 操作 bot 点名，剔除
-    seen.add(a.id);
-    // 群外 bot 的 at 节点 user_id 是 `cli_` 前缀 app_id（open_id 恒为 `ou_`，不冲突）→
-    // 归到 appId 让 /invite 直接拿去拉人；否则按 open_id（/grant、群内 bot）。
-    const isAppId = /^cli_/.test(a.id);
-    out.push(isAppId ? { openId: '', name: a.name, appId: a.id } : { openId: a.id, name: a.name });
+    const dedup = a.openId || a.appId || a.raw;
+    if ((a.openId && a.openId === botOpenId) || seen.has(dedup)) continue;
+    // 命令首字符所在节点之前的 at = 命令前点名，剔除。用 startSeq 而非 endSeq：命令被拆成
+    // 多个 text 片段时，夹在片段之间的 at（如 '/gr' @x 'ant'）也在命令开始之后，应作为
+    // 显式目标保留，避免被位置边界漏掉后掏空成整群授权。单节点命令 startSeq===cmdSeq。
+    if (cmdSpan && a.seq <= cmdSpan.startSeq) continue;
+    seen.add(dedup);
+    if (!a.openId && !a.appId) { out.push({ openId: '', name: a.name, unresolved: true }); continue; }
+    out.push({ openId: a.openId, name: a.name, ...(a.appId ? { appId: a.appId } : {}) });
   }
   return out;
 }
@@ -181,9 +258,9 @@ export function isCommandTargetOnly(
   message: any, botOpenId: string | undefined, cmdPattern: CommandPattern, botAppId?: string,
 ): boolean {
   if (!botOpenId && !botAppId) return false;
-  /** 该 mention 是否指向本 bot（open_id 或 app_id 任一命中）。 */
+  /** 该 mention 是否指向本 bot（open_id 或 app_id 任一命中；含归一化顶层形态）。 */
   const isMe = (m: any): boolean => {
-    const { openId, appId } = mentionIdentity(m);
+    const { openId, appId } = resolveMentionIdentity(m);
     return (!!botOpenId && openId === botOpenId) || (!!botAppId && appId === botAppId);
   };
   let content: any;
@@ -200,17 +277,76 @@ export function isCommandTargetOnly(
 
   const inner = content?.zh_cn ?? content?.en_us ?? content;
   if (Array.isArray(inner?.content)) {
-    let seq = 0, cmdSeq = -1, mySeq = -1;
+    // 命令可能被样式拆到相邻 text 节点：在拼接文本上定位，取命令覆盖的末节点 seq。
+    const cmdSpan = locatePostCommand(inner, cmdPattern);
+    let seq = 0, mySeq = -1;
     for (const para of inner.content) {
       if (!Array.isArray(para)) continue;
       for (const node of para) {
-        if (cmdSeq < 0 && node?.tag === 'text' && cmdPattern.test(node.text ?? '')) cmdSeq = seq;
-        // post at 节点：user_id 可能是本 bot 的 open_id（群内）或 app_id（cli_ 前缀，群外形态）。
-        if (mySeq < 0 && node?.tag === 'at' && node.user_id && (node.user_id === botOpenId || node.user_id === botAppId)) mySeq = seq;
+        // post at 节点：user_id 可能是本 bot 的 open_id（群内）或 app_id（cli_ 前缀，群外形态），
+        // 也可能是占位 key（@_user_N）经 mentions 映射；同一 mention 可同时带两种身份，分别比较。
+        if (mySeq < 0 && node?.tag === 'at' && node.user_id) {
+          const ident = resolvePostAtIdentity(node.user_id, message?.mentions);
+          if (ident && ((!!ident.openId && ident.openId === botOpenId)
+              || (!!ident.appId && ident.appId === botAppId))) {
+            mySeq = seq;
+          }
+        }
         seq++;
       }
     }
-    return cmdSeq >= 0 && mySeq > cmdSeq;
+    return !!cmdSpan && mySeq > cmdSpan.startSeq;
+  }
+  return false;
+}
+
+/**
+ * 命令词【之后】是否出现指向本 bot 的 @（open_id 或 app_id 任一命中）。
+ * 与 isCommandTargetOnly 不同：不要求「首个 self 在命令后」——`@本Bot /grant @本Bot`
+ * 前导 @ 是操作 bot、尾部 @ 是 self 目标时，parseTargetsAfterCommand 会把尾部 self
+ * 过滤掉，导致目标被掏空、误落裸 /grant 整群分支。本谓词单独保留「命令后有 self」事实，
+ * 供 grant/revoke 空目标分支 fail closed。命令词之前的 self（操作点名）不计。
+ */
+export function hasSelfTargetAfterCommand(
+  message: any, botOpenId: string | undefined, cmdPattern: CommandPattern, botAppId?: string,
+): boolean {
+  if (!botOpenId && !botAppId) return false;
+  const isSelfIdentity = (openId?: string, appId?: string): boolean =>
+    (!!botOpenId && openId === botOpenId) || (!!botAppId && appId === botAppId);
+  let content: any;
+  try { content = JSON.parse(message?.content ?? '{}'); } catch { return false; }
+
+  if (typeof content?.text === 'string') {
+    const cmdIdx = content.text.search(cmdPattern);
+    if (cmdIdx < 0) return false;
+    for (const m of (message?.mentions ?? [])) {
+      const { openId, appId } = resolveMentionIdentity(m);
+      if (!isSelfIdentity(openId, appId)) continue;
+      const key = m?.key;
+      if (typeof key !== 'string' || !key) continue;   // 无 key 无法在正文定位，保守不计
+      const km = new RegExp(`${escapeRe(key)}(?!\\d)`).exec(content.text);
+      if (km && km.index > cmdIdx) return true;
+    }
+    return false;
+  }
+
+  const inner = content?.zh_cn ?? content?.en_us ?? content;
+  if (Array.isArray(inner?.content)) {
+    // 命令可能被样式拆到相邻 text 节点：用拼接定位得到命令覆盖的末节点 seq。
+    const cmdSpan = locatePostCommand(inner, cmdPattern);
+    if (!cmdSpan) return false;
+    let seq = 0;
+    for (const para of inner.content) {
+      if (!Array.isArray(para)) continue;
+      for (const node of para) {
+        // 用 startSeq：命令片段之间夹的 self at 也算命令指向的目标，不能漏到整群分支。
+        if (node?.tag === 'at' && node.user_id && seq > cmdSpan.startSeq) {
+          const ident = resolvePostAtIdentity(node.user_id, message?.mentions);
+          if (ident && isSelfIdentity(ident.openId, ident.appId)) return true;
+        }
+        seq++;
+      }
+    }
   }
   return false;
 }

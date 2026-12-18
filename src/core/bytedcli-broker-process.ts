@@ -2,13 +2,13 @@ import { spawn } from 'node:child_process';
 import { constants, accessSync, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, delimiter, relative, resolve } from 'node:path';
 import { BYTEDCLI_AUDITED_RELEASE, assertBytedcliAuditedRelease } from './bytedcli-operation-policy.js';
-import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
+import type { BytedcliExecErrorCode, BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
 import { snapshotBytedcliDbCodeCopy, snapshotBytedcliRuntimeTrees, snapshotBytedcliTrustedFiles } from './bytedcli-runtime-integrity.js';
 import { BYTEDCLI_HOST_NETWORK_KEYS } from './bytedcli-host-network.js';
 import type { BytedcliTrustedPythonRuntime } from './bytedcli-python-runtime.js';
 
 export class BytedcliBrokerError extends Error {
-  constructor(readonly code: BytedcliExecErrorCode) { super(code); this.name = 'BytedcliBrokerError'; }
+  constructor(readonly code: BytedcliExecErrorCode, readonly upstream?: BytedcliUpstreamDiagnostics) { super(code); this.name = 'BytedcliBrokerError'; }
 }
 export interface BytedcliTrustedCli {
   readonly executable: string; readonly path: string; readonly version: string; readonly stillCurrent: () => boolean;

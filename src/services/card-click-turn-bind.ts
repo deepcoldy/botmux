@@ -9,6 +9,7 @@ import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssist
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isCodexAppCliId } from '../adapters/cli/types.js';
 import { getBot } from '../bot-registry.js';
 import { config } from '../config.js';
 import { cardClickTurnDir, cardClickTurnSecret } from './card-click-turn-secret.js';
@@ -26,6 +27,8 @@ import { getIdentity, resolveSender } from '../im/lark/identity-cache.js';
 import { sendMessage } from '../im/lark/client.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { beginReplyTargetTurn } from '../core/reply-target.js';
+import { isSilentMessageListenerSession } from '../core/message-listener-silence.js';
+import { isSerialGroupInput } from '../core/trusted-session-controller.js';
 import { activeSessionKey, sessionAnchorId, sessionKey, type DaemonSession } from '../core/types.js';
 import { sessionPromptInjection } from '../core/prompt-injection.js';
 import { plannedOpeningBackendType } from '../core/opening-backend.js';
@@ -37,6 +40,7 @@ import { forkWorker, getCurrentCliVersion, sendWorkerInput, withActiveSessionKey
 import { ensureQueue } from './message-queue.js';
 import { claimInitialUserTurn, releaseInitialUserTurn } from '../core/initial-user-turn.js';
 import * as sessionStore from './session-store.js';
+import { computeCodexAppSteerable } from '../utils/codex-app-steerable.js';
 import { logger } from '../utils/logger.js';
 import {
   buildCardClickTurnCard,
@@ -386,8 +390,21 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
         caller: { ...trustedCaller },
         userPrompt: args.prompt,
       };
+      // The verified clicker starts a human turn. Live workers read the
+      // admission flag from options, while a fork reads it from the payload.
+      // An opening has no active turn to cut into. Each follow-up still checks
+      // the group's serial setting at its own admission.
+      const steerable = isCodexAppCliId(cliId) && (opening || !isSerialGroupInput(ds, trustedCaller))
+        && !ds.session.workflowNode && computeCodexAppSteerable({
+          humanSender: true, adopted: !!(ds.adoptedFrom || ds.session.adoptedFrom),
+          isForeignBot: false, isBotSenderType: false, explicitBotSteer: false,
+          substituteTrigger: false, controlRewrite: false, crossChatFollowUp: false,
+          messageListener: !!ds.session.messageListenerRun || isSilentMessageListenerSession(ds.session),
+          vcMeetingReceiver: !!ds.session.vcMeetingReceiver, vcMeetingImTurnOrigin: false,
+        });
+      if (steerable) input.codexAppSteerable = true;
       sent = live
-        ? sendWorkerInput(ds, input, turnId, { trustedCaller })
+        ? sendWorkerInput(ds, input, turnId, { trustedCaller, ...(steerable ? { codexAppSteerable: true } : {}) })
         : forkWorker(ds, input, { resume: openingResume, turnId, trustedCaller });
       if (!sent) {
         rollback();

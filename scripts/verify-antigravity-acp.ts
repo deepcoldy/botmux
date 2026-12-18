@@ -16,7 +16,7 @@ if (process.env.BOTMUX_FENCED_RUN !== '1' || !basename(home).startsWith('bmx-fen
   throw new Error('Use fenced-run with --agy-bin, --auth-dir (disposable snapshot), and --report.');
 }
 const root = join(home, '.gemini', 'antigravity-cli');
-for (const name of ['antigravity-oauth-token', 'installation_id', 'jetski_state.pbtxt', 'cache/default_project_id.txt', 'cache/onboarding.json']) {
+for (const name of ['antigravity-oauth-token', 'antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session', 'installation_id', 'jetski_state.pbtxt', 'cache/default_project_id.txt', 'cache/onboarding.json']) {
   const source = join(resolve(values['auth-dir']), name);
   if (!existsSync(source)) continue;
   const target = join(root, name); mkdirSync(dirname(target), { recursive: true }); copyFileSync(source, target);

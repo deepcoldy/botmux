@@ -60,6 +60,7 @@ export interface BytedcliOperationCatalogEntry {
   readonly execution: BytedcliOperationExecution;
   readonly condition?: string;
   readonly inputFlags?: readonly string[];
+  readonly readRequiresCatalogProof?: true;
   readonly requiredRuntime?: 'db-cli';
 }
 
@@ -197,5 +198,6 @@ export const BYTEDCLI_OPERATION_CATALOG: readonly BytedcliOperationCatalogEntry[
   ...BYTEDCLI_BUSINESS_COMMAND_CATALOG.map(entry => ({ id: entry.id, path: entry.path, aliases: entry.aliases,
     effect: entry.effect, allowedFlags: [...Object.keys(entry.flags), '--json', '--site', '--no-auto-upgrade'],
     cliVersion: BYTEDCLI_AUDITED_RELEASE, execution: entry.execution, condition: entry.condition, inputFlags: entry.inputFlags,
+    ...(entry.readRequiresCatalogProof ? { readRequiresCatalogProof: true as const } : {}),
     ...(entry.requiredRuntime ? { requiredRuntime: entry.requiredRuntime } : {}) }))],
 );

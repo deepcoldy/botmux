@@ -74,6 +74,9 @@ function idleQueue(worker: ReturnType<typeof rawWorker>) {
     settleRestartAttemptOnReady: noop, shouldFlushInjectionsFirst: off,
     nativeSessionForkPending: off, codexModelMigrationCheckNeeded: off, shouldHoldCodexRunnerInput: off,
     resetTraexAutoModelBeforePendingTurn: off, sessionRenameInFlight: off, shouldDeferUserFlush: off,
+    // flushPending's TraeX admission-cycle flag reads this predicate at its
+    // prologue; MiniMax is never TraeX, matching production's cliId check.
+    traexAutoModelRuntimeEligible: off,
     refreshHookReviewInputHold: noop, hookReviewHoldsQueuedWrite: off, pendingInputMayFlush: () => true,
     rpcLifecycleFailClosedOwners: new Set(), codexBridgeFallbackActive: off,
     runtimePtyInputPolicy: () => ({ supportsTypeAhead: false, allowBackToBackWrites: false }),

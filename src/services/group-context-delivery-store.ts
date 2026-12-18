@@ -66,7 +66,9 @@ export type GroupContextNativeInputProofKind =
   | 'codex_rpc_turn_start'
   | 'codex_rpc_turn_steer'
   | 'claude_transcript_user_record'
-  | 'antigravity_transcript_user_input';
+  | 'antigravity_transcript_user_input'
+  | 'onlyloops_acp_prompt'
+  | 'onlyloops_acp_steer';
 
 export interface GroupContextNativeInputProof {
   kind: GroupContextNativeInputProofKind;
@@ -76,7 +78,7 @@ export interface GroupContextNativeInputProof {
 
 export const GROUP_CONTEXT_NATIVE_INPUT_PROOF_KINDS: readonly GroupContextNativeInputProofKind[] = [
   'codex_history_match', 'codex_rpc_turn_start', 'codex_rpc_turn_steer', 'claude_transcript_user_record',
-  'antigravity_transcript_user_input',
+  'antigravity_transcript_user_input', 'onlyloops_acp_prompt', 'onlyloops_acp_steer',
 ];
 
 interface StoredContext {

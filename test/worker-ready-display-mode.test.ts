@@ -70,7 +70,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'Claude'),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code' },
     resolvedAllowedUsers: [],
@@ -1856,6 +1856,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
       pendingFollowUpInput: {
         userPrompt: '另外帮我顺手看下 CI',
         cliInput: '<user_message>另外帮我顺手看下 CI</user_message>',
+        displayText: '另外帮我顺手看下 CI',
         enqueuedAt: 1_700_000_002_000,
         turnId: 'om_followup_turn',
       },
@@ -1875,6 +1876,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
       enqueuedAt: 1_700_000_001_000,
       turnId: 'om_goal_turn',
       followUpContent: '<user_message>另外帮我顺手看下 CI</user_message>',
+      followUpDisplayText: '另外帮我顺手看下 CI',
       followUpEnqueuedAt: 1_700_000_002_000,
       followUpTurnId: 'om_followup_turn',
     });

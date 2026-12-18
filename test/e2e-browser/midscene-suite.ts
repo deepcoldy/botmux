@@ -30,6 +30,7 @@ const BASE_SCENARIOS = [
   'bot-ohmypi-basic',
   'bot-kimi-basic',
   'bot-antigravity-basic',
+  'bot-antigravity-multiturn',
   'bot-grok-basic',
   'bot-reply-smoke',
   'bot-collaboration',
@@ -108,6 +109,11 @@ const BASE_TARGETS: Record<(typeof BASE_SCENARIOS)[number], ScenarioTarget> = {
     module: 'feishu-bot-antigravity.e2e.ts',
     suite: 'Antigravity basic flow',
     test: 'sends hello, receives streaming card and actual reply from Antigravity',
+  },
+  'bot-antigravity-multiturn': {
+    module: 'feishu-bot-antigravity.e2e.ts',
+    suite: 'Antigravity multi-turn continuity',
+    test: 'recalls the first turn marker in a follow-up in the same topic',
   },
   'bot-grok-basic': {
     module: 'feishu-bot-grok.e2e.ts',

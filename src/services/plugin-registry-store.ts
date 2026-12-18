@@ -54,6 +54,27 @@ function parsePluginRegistry(): PluginRegistryFile {
   }
 }
 
+/** Strict read for owner-signing decisions: a damaged registry is UNKNOWN, never an empty install. */
+export function readPluginRegistryStrictSnapshot(): PluginRegistryFile {
+  let text: string;
+  try {
+    text = readFileSync(pluginRegistryPath(), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { schemaVersion: 1, plugins: {} };
+    throw error;
+  }
+  const raw = JSON.parse(text) as { schemaVersion?: unknown; plugins?: Record<string, unknown> };
+  if (raw?.schemaVersion !== 1 || !raw.plugins || typeof raw.plugins !== 'object' || Array.isArray(raw.plugins)) {
+    throw new Error('invalid_plugin_registry');
+  }
+  const parsed = parsePluginRegistryText(text);
+  const ids = Object.keys(raw.plugins);
+  if (ids.length !== Object.keys(parsed.plugins).length || ids.some(id => !Object.hasOwn(parsed.plugins, id))) {
+    throw new Error('invalid_plugin_registry_record');
+  }
+  return parsed;
+}
+
 /** Read-only preflight for destructive cleanup, before a lazy migration can discard invalid records. */
 export function isPluginRegistryCompleteForCleanup(): boolean {
   try {

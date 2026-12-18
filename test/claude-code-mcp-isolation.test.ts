@@ -1,11 +1,16 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { rmSync, writeFileSync } from 'node:fs';
 
-vi.mock('../src/adapters/cli/registry.js', async (orig) => {
-  const actual = await orig<typeof import('../src/adapters/cli/registry.js')>();
-  return { ...actual, resolveCommand: (bin: string) => bin };
+vi.mock('../src/adapters/cli/registry.js', function () {
+  type Registry = typeof import('../src/adapters/cli/registry.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/adapters/cli/registry.js') as Registry,
+    { resolveCommand: (bin: string) => bin },
+  );
 });
 
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { getBotCardPrefs, updateBotCardPrefs } from '../src/services/card-prefs-store.js';
 import { BotDefaultsCard, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { ReactionEmojiField } from '../src/dashboard/web/reaction-emoji-field.js';
 import { store } from '../src/dashboard/web/store.js';
 import { createDurableConfigCoordinator } from '../src/services/durable-config-coordinator.js';
@@ -43,7 +44,7 @@ describe('reaction emoji configuration interleavings', () => {
       input,
       save: () => renderer!.root.findByProps({ 'data-action': 'save-doneReactionEmoji' }).props.onClick(),
       refresh: () => renderer!.root.findByProps({ id: 'bd-refresh', type: 'button' }).props.onClick(),
-      select: (appId: string) => renderer!.root.findByProps({ role: 'button', 'data-appid': appId }).props.onClick(),
+      select: (appId: string) => renderer!.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!.props.onChange(`lark:${appId}`),
       row: () => renderer!.root.findByType(BotDefaultsCard).props.bot,
       done: () => input('doneReactionEmoji'),
       markerGroup: () => renderer!.root.findByProps({ 'data-card-off-options': true }),

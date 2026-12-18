@@ -278,6 +278,41 @@ describe('cursor CoT mapping', () => {
     expect(got).toEqual([{ kind: 'thinking', text: 'after table ready' }]);
   });
 
+  it('omits closing text on a tool-less assistant blob while keeping mid-turn narration alongside tool-calls', async () => {
+    const { chatsRoot, dbPath, chatId } = setupStore();
+    const init = await openRealStore(dbPath);
+    init.close();
+
+    const collector = startCollector(chatsRoot, chatId);
+    const db = await openDatabaseSync(dbPath);
+    // 1. Mid-turn blob with reasoning + narration + tool-call: text is kept.
+    db.prepare('INSERT INTO blobs (id, data) VALUES (?, ?)').run('pk-mid', JSON.stringify({
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: '思考一下步骤' },
+        { type: 'text', text: '我先列出文件' },
+        { type: 'tool-call', toolCallId: 'tc_1', toolName: 'Shell', args: { command: 'ls' } },
+      ],
+    }));
+    // 2. Final closing blob without tool-call: reasoning is kept, closing text is omitted.
+    db.prepare('INSERT INTO blobs (id, data) VALUES (?, ?)').run('pk-final', JSON.stringify({
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: '整理结论' },
+        { type: 'text', text: '这是最终答案，不应重复出现在 CoT 里' },
+      ],
+    }));
+    db.close();
+
+    await collector.waitFor(4);
+    expect(collector.got).toEqual([
+      { kind: 'thinking', text: '思考一下步骤' },
+      { kind: 'text', text: '我先列出文件' },
+      expect.objectContaining({ kind: 'tool_call', id: 'tc_1', name: 'Shell' }),
+      { kind: 'thinking', text: '整理结论' },
+    ]);
+  });
+
   it('returns false when the store cannot be resolved', () => {
     const ok = startCursorCot('missing-chat-id', () => {}, { chatsRoot: join(tmpdir(), 'no-such-root') });
     expect(ok).toBe(false);

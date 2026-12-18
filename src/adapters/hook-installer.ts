@@ -18,7 +18,7 @@ import { shellQuote } from '../core/cli-launch-mode.js';
 
 export interface HookInstallConfig {
   readonly configPath: string;
-  readonly format: 'claude-settings' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
+  readonly format: 'claude-settings' | 'codex-hooks' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
   /** Claude read-isolation: merge the shared settings `env` map into a
    *  per-bot settings file before installing hooks. Shared values win so
    *  rotated auth/provider/proxy settings refresh on every cold spawn; global
@@ -36,7 +36,7 @@ export interface HookInstallConfig {
   /** 仅原生 Claude：PreCompact 维护事件，复用 session-ready 的作用域认证。 */
   readonly preCompactCommand?: string;
   /** 可选：UserPromptSubmit per-turn 上下文 hook 命令（#794）。
-   *  仅 claude-settings：写全局 settings.json 的 hooks.UserPromptSubmit。 */
+   *  claude-settings 写 settings.json；codex-hooks 写 hooks.json 的同名事件。 */
   readonly userPromptSubmitCommand?: string;
   /** 可选：StopFailure hook 命令。
    *  仅 claude-settings：写全局 settings.json 的 hooks.StopFailure。 */
@@ -283,9 +283,22 @@ function isBotmuxPromptHookGroup(group: ClaudeHookGroup): boolean {
 
 function removeBotmuxPromptHookGroups(hooks: Record<string, ClaudeHookGroup[]>, eventName: string): void {
   const existing = hooks[eventName] ?? [];
-  const filtered = existing.filter((g) => !isBotmuxPromptHookGroup(g));
-  if (filtered.length === 0) delete hooks[eventName];
-  else hooks[eventName] = filtered;
+  const retainedGroups: ClaudeHookGroup[] = [];
+  for (const group of existing) {
+    if (!Array.isArray(group?.hooks)) {
+      retainedGroups.push(group);
+      continue;
+    }
+    // Filter at ENTRY level: a user may keep their own command (including the
+    // Codex notifier) in the same matcher group as Botmux. Only an emptied
+    // group is removed; matcher and unrelated group fields survive verbatim.
+    const retainedEntries = group.hooks.filter(entry =>
+      !(entry?.type === 'command' && typeof entry.command === 'string'
+        && isBotmuxHookCommand(entry.command, 'user-prompt-hook')));
+    if (retainedEntries.length > 0) retainedGroups.push({ ...group, hooks: retainedEntries });
+  }
+  if (retainedGroups.length === 0) delete hooks[eventName];
+  else hooks[eventName] = retainedGroups;
 }
 
 /** 判断某 hook group 是否是 botmux StopFailure hook（用于幂等替换），同上结构化识别。 */
@@ -338,7 +351,7 @@ export function hasInstalledSessionReadyHook(hookInstall: HookInstallConfig): bo
  */
 export function hasInstalledPromptHook(hookInstall: HookInstallConfig): boolean {
   if (!hookInstall.userPromptSubmitCommand) return false;
-  if (hookInstall.format !== 'claude-settings') return false;
+  if (hookInstall.format !== 'claude-settings' && hookInstall.format !== 'codex-hooks') return false;
   return hasInstalledPromptHookAtPath(hookInstall.configPath);
 }
 
@@ -553,6 +566,36 @@ function installClaudeSettings(
   } else {
     logger.info(`[hook] Claude hook 已是最新，跳过写入 → ${configPath}`);
   }
+}
+
+// ─── Codex hooks.json 格式 ─────────────────────────────────────────────────────
+
+/** Merge only Botmux's user-prompt-hook entry. The Codex notifier owns a separate
+ * codex-watch-hook command in the same event; both coexist with user groups. */
+function installCodexHooks(configPath: string, userPromptSubmitCommand?: string): void {
+  if (!userPromptSubmitCommand) return;
+  let settings: ClaudeSettings = {};
+  if (existsSync(configPath)) {
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
+    if (!isRecord(parsed)) throw new Error('hooks_config_invalid_root');
+    settings = parsed as ClaudeSettings;
+  }
+  if (settings.hooks !== undefined && !isRecord(settings.hooks)) {
+    throw new Error('hooks_config_invalid_hooks');
+  }
+  const existingHooks = (settings.hooks ?? {}) as Record<string, ClaudeHookGroup[]>;
+  if (existingHooks.UserPromptSubmit !== undefined && !Array.isArray(existingHooks.UserPromptSubmit)) {
+    throw new Error('hooks_config_invalid_userpromptsubmit');
+  }
+  removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
+  existingHooks.UserPromptSubmit = [
+    ...(existingHooks.UserPromptSubmit ?? []),
+    { matcher: '*', hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: 10 }] },
+  ];
+  settings.hooks = existingHooks;
+  const changed = writeIfChanged(configPath, JSON.stringify(settings, null, 2) + '\n', 0o600);
+  invalidatePromptHookPreflightCache(configPath);
+  logger.info(`[hook] ${changed ? '已写入' : '已是最新，跳过写入'} Codex UserPromptSubmit hook → ${configPath}`);
 }
 
 // ─── OpenCode plugin 格式 ─────────────────────────────────────────────────────
@@ -1263,6 +1306,9 @@ export function installHook(
           hookInstall.stopFailureCommand,
           hookInstall.preCompactCommand,
         );
+        break;
+      case 'codex-hooks':
+        installCodexHooks(configPath, hookInstall.userPromptSubmitCommand);
         break;
       case 'opencode-plugin':
         // OpenCode 插件走 argv parts（异步 spawn），不复用 shell 字符串，避免被 split 拆坏。

@@ -141,6 +141,7 @@ export async function readRegistrationScopes(identity: RegistrationIdentity, wan
   assertClientAssertionCustomBaseSupported({
     clientAssertionActive: identity.larkTransport?.mode !== 'hosted' && !!identity.clientAssertion,
     openApiBaseUrl: effectiveOpenApi,
+    hasOauthBaseUrl: Boolean(identity.clientAssertion?.oauthBaseUrl),
   });
   const executor = registrationExecutor(identity);
   const ready = await registrationReady(executor, identity.larkTransport?.mode === 'hosted');

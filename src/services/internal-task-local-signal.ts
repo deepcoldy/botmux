@@ -12,7 +12,7 @@ import {
 export const LOCAL_SIGNAL_ROUTE = '/api/internal-tasks/local-signal';
 const method = 'POST', pathWithQuery = LOCAL_SIGNAL_ROUTE;
 const maxBytes = 16_384;
-export interface SignalPeer { appId: string; secret: string }
+export interface SignalPeer { appId: string; secret: string; revision?: string }
 interface Options {
   appId: string;
   chatId: string;
@@ -75,8 +75,12 @@ export function createInternalSignalReceiver(opts: Options & {
     const event: unknown = JSON.parse(verified.bodyRaw);
     if (!isInternalTaskEnvelope(event) || !isInternalSignal(event) || event.targetAppId !== opts.appId
       || event.sourceAppId === opts.appId || event.sourceAppId !== verified.sourceLarkAppId
-      || event.executionChatId !== opts.chatId || source?.appId !== event.sourceAppId
-      || !source.secret || opts.peer(event.sourceAppId)?.secret !== source.secret) return;
+      || event.executionChatId !== opts.chatId || source?.appId !== event.sourceAppId || !source.secret) return;
+    // Re-resolve both halves of the source identity after the request body has
+    // been read. A hosted transport replacement can keep the same derived key,
+    // so comparing only the secret would admit an in-flight revoked snapshot.
+    const currentSource = opts.peer(event.sourceAppId);
+    if (currentSource?.secret !== source.secret || currentSource.revision !== source.revision) return;
     const body = internalTaskFingerprint(event);
     const accepted = opts.persist(event, body);
     if (accepted !== 'new' && accepted !== 'duplicate') return;

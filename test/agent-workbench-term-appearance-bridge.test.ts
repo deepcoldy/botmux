@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { WEB_TERMINAL_APPEARANCE } from '../src/core/web-terminal-appearance.js';
 import {
   WORKBENCH_CLASSIC_TERM_THEME,
   WORKBENCH_READER_TERM_THEMES,
@@ -34,10 +35,12 @@ function bootTerminalConstructor(width = 1440, autoFontSize: (width: number) => 
   expect(start, 'worker.ts 里找不到终端页的 new Terminal').toBeGreaterThan(-1);
   const end = source.indexOf('\n});', start);
   expect(end, 'new Terminal 没有正常闭合').toBeGreaterThan(-1);
+  const constructorSource = source.slice(start, end + '\n});'.length)
+    .replace('${JSON.stringify(WEB_TERMINAL_APPEARANCE)}', JSON.stringify(WEB_TERMINAL_APPEARANCE));
   function Terminal(this: { options: unknown }, options: unknown) { this.options = options; }
   return new Function(
     'Terminal', 'isTouch', '_wbAutoFontSize', '_wbTerminalWidth',
-    `${source.slice(start, end + '\n});'.length)}\nreturn term;`,
+    `${constructorSource}\nreturn term;`,
   )(Terminal, false, autoFontSize, () => width);
 }
 

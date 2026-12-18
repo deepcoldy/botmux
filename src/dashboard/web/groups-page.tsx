@@ -39,6 +39,12 @@ import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { FeedGroupPicker } from './feed-group-picker.js';
 import { FeedGroupAuthOverlay, FeedGroupAuthPrompt, useFeedGroups } from './feed-groups.js';
+import {
+  dashboardAuthDenialText,
+  loadFailureText,
+  readJsonBody,
+  workbenchScopeDenialText,
+} from './load-failure.js';
 import { BotMultiSelect } from './bot-multi-select.js';
 import {
   CreateActionButton,
@@ -484,7 +490,20 @@ export function CreateDialog(props: {
           feedGroupAppId: (feed.selectedId || feed.newName) ? feed.appId : undefined,
         }),
       });
-      const respBody = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+      // 鉴权层的 401 是 HTML 页：SyntaxError 时保留 parsed=undefined 交给分类；
+      // body 流中途断开是网络失败，不能折叠成空 body 误报成登录失效。
+      const read = await readJsonBody(r);
+      if ('streamFailure' in read) {
+        // workbench scope 由响应头权威标识，断流也保留工作台指引；其余按网络失败。
+        const workbenchText = workbenchScopeDenialText(r);
+        setError(workbenchText
+          ? { title: '创建失败', reason: workbenchText }
+          : { title: '网络错误', reason: loadFailureText({ kind: 'network' }) });
+        setSubmitting(false);
+        return;
+      }
+      const parsed: unknown = read.body;
+      const respBody: any = parsed && typeof parsed === 'object' ? parsed : { ok: false, error: `HTTP ${r.status}` };
       if (respBody.ok && respBody.chatId) {
         props.onCreated(respBody, ids, name);
         let roleCopy: CopyChatRolesResult | null = null;
@@ -498,7 +517,7 @@ export function CreateDialog(props: {
         }
         setSuccess({ ...respBody, roleCopy });
       } else {
-        setError({ title: '创建失败', reason: respBody.error ?? `HTTP ${r.status}` });
+        setError({ title: '创建失败', reason: dashboardAuthDenialText(r, parsed) ?? respBody.error ?? `HTTP ${r.status}` });
         setSubmitting(false);
       }
     } catch (err) {

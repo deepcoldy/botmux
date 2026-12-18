@@ -27,11 +27,16 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveBotmuxConfigDir } from '../core/config-dir.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import {
+  ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME,
+  resolveAntigravityCredentialLayout,
+  selectAntigravityTokenPath,
+} from './antigravity-credentials.js';
 
 export const ANTIGRAVITY_ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export const DEFAULT_ANTIGRAVITY_COOLDOWN_MS = 30 * 60 * 1000;
@@ -178,19 +183,37 @@ interface ResolvedPaths {
   tokensDir: string;
   statePath: string;
   unmanagedBackupPath: string;
+  /** Token file this operation reads/writes (legacy or agy>=1.5.30 unified). */
   liveTokenPath: string;
+  /** Which agy credential slot `liveTokenPath` belongs to. */
+  liveSlot: 'legacy' | 'unified';
+  legacyTokenPath: string;
+  unifiedTokenPath: string;
+  /** File-backed unified selector flag inside the CLI dir. */
+  unifiedSessionFlagPath: string;
 }
 
 function resolvePaths(opts: AntigravityAccountStoreOptions = {}): ResolvedPaths {
   const home = opts.homeDir ?? homedir();
   const botmuxDir = opts.botmuxConfigDir ?? resolveBotmuxConfigDir({ homeDir: home });
   const vaultDir = join(botmuxDir, 'antigravity-accounts');
+  const layout = resolveAntigravityCredentialLayout(home);
+  // The explicit seam is used by tests/worker harnesses and always points at a
+  // concrete token file; honor it verbatim and infer its slot from the name.
+  const liveTokenPath = opts.liveTokenPath ?? selectAntigravityTokenPath(layout);
+  const liveSlot: ResolvedPaths['liveSlot'] = opts.liveTokenPath
+    ? (basename(opts.liveTokenPath) === ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME ? 'unified' : 'legacy')
+    : (liveTokenPath === layout.unifiedTokenPath ? 'unified' : 'legacy');
   return {
     vaultDir,
     tokensDir: join(vaultDir, 'tokens'),
     statePath: join(vaultDir, 'state.json'),
     unmanagedBackupPath: join(vaultDir, 'last-unmanaged-token.json'),
-    liveTokenPath: opts.liveTokenPath ?? join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+    liveTokenPath,
+    liveSlot,
+    legacyTokenPath: layout.legacyTokenPath,
+    unifiedTokenPath: layout.unifiedTokenPath,
+    unifiedSessionFlagPath: layout.unifiedSessionFlagPath,
   };
 }
 
@@ -428,32 +451,89 @@ function writeStateLocked(paths: ResolvedPaths, state: AntigravityAccountStateV1
   }
 }
 
-function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): void {
+/**
+ * On a unified-slot write, make sure the file-backed selector flag exists so
+ * agy actually reads `antigravity-oauth-token-unified`. Real 1.5.30 logins
+ * already create it; this only repairs a missing flag during managed
+ * restore/switch. An existing marker (regular file or symlink) is never
+ * replaced — its presence is the whole selection signal.
+ */
+function ensureUnifiedSessionFlagLocked(paths: ResolvedPaths): void {
+  if (paths.liveSlot !== 'unified') return;
+  try {
+    lstatSync(paths.unifiedSessionFlagPath);
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  ensurePrivateDir(dirname(paths.unifiedSessionFlagPath));
+  atomicWriteFileSync(paths.unifiedSessionFlagPath, '', {
+    mode: 0o600,
+    durable: true,
+    followTargetSymlink: false,
+  });
+}
+
+/**
+ * agy 1.5.30's unified slot is the native StoredToken shape and carries
+ * `unified: true`. Accounts saved by older botmux store the legacy envelope
+ * without that discriminator; restoring one verbatim into the unified file can
+ * make 1.5.30 briefly/fully reject it at the sign-in gate (verified against
+ * agy 1.5.30). Stamp the discriminator only on the LIVE unified write; the vault
+ * snapshot keeps the exact source bytes. Idempotent and best-effort on
+ * unparseable input (the token is validated JSON before reaching here).
+ */
+function normalizeLiveTokenForSlot(paths: ResolvedPaths, rawJson: string): string {
+  if (paths.liveSlot !== 'unified') return rawJson;
+  try {
+    const obj = JSON.parse(rawJson) as unknown;
+    if (obj && typeof obj === 'object' && !Array.isArray(obj) && (obj as Record<string, unknown>).unified !== true) {
+      return JSON.stringify({ ...(obj as Record<string, unknown>), unified: true });
+    }
+  } catch { /* keep the original bytes; validation already rejected bad JSON */ }
+  return rawJson;
+}
+
+function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): string {
+  const diskRaw = normalizeLiveTokenForSlot(paths, rawJson);
   ensurePrivateDir(dirname(paths.liveTokenPath));
   // Never follow a leaf symlink at the live token path.
   try {
     const st = lstatSync(paths.liveTokenPath);
     if (st.isSymbolicLink()) {
-      throw new Error('live antigravity-oauth-token is a symlink; refusing to overwrite through symlink');
+      throw new Error('live antigravity oauth token is a symlink; refusing to overwrite through symlink');
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
   }
+  let committed = false;
   try {
-    atomicWriteFileSync(paths.liveTokenPath, rawJson, {
+    atomicWriteFileSync(paths.liveTokenPath, diskRaw, {
       mode: 0o600,
       durable: true,
       followTargetSymlink: false,
     });
+    committed = true;
   } catch (err) {
     // The live rename may already have committed before directory fsync failed.
     // Continue only when read-your-writes proves the exact intended content;
     // otherwise keep the failure and never overwrite a racing credential.
     try {
-      if (readLiveTokenRawForRollback(paths) === rawJson) return;
+      if (readLiveTokenRawForRollback(paths) === diskRaw) committed = true;
     } catch { /* preserve the original write failure */ }
-    throw err;
+    if (!committed) throw err;
   }
+  if (committed) {
+    // The token is the authoritative committed credential. The selector flag
+    // is a best-effort publication marker: on the flag-selected path it already
+    // exists (no-op), and a failure here must not turn a durable token commit
+    // into a failed transaction that skips the state commit. The next reconcile
+    // retries the repair and the worker's force-file env covers the spawn.
+    try {
+      ensureUnifiedSessionFlagLocked(paths);
+    } catch { /* selector marker repair is retried by reconcile */ }
+  }
+  return diskRaw;
 }
 
 function writeVaultTokenLocked(paths: ResolvedPaths, id: string, rawJson: string): void {
@@ -492,10 +572,10 @@ function readLiveTokenRawForRollback(paths: ResolvedPaths): string | undefined {
     throw err;
   }
   if (st.isSymbolicLink()) {
-    throw new Error('live antigravity-oauth-token is a symlink; refusing to overwrite through symlink');
+    throw new Error('live antigravity oauth token is a symlink; refusing to overwrite through symlink');
   }
   if (!st.isFile()) {
-    throw new Error('live antigravity-oauth-token is not a regular file');
+    throw new Error('live antigravity oauth token is not a regular file');
   }
   return readFileSync(paths.liveTokenPath, 'utf8');
 }
@@ -522,12 +602,12 @@ function writeLiveThenStateLocked(
   rawJson: string,
 ): void {
   const previousRaw = readLiveTokenRawForRollback(paths);
-  writeLiveTokenLocked(paths, rawJson);
+  const writtenRaw = writeLiveTokenLocked(paths, rawJson);
   try {
     writeStateLocked(paths, state);
   } catch (err) {
     try {
-      rollbackLiveTokenIfUnchanged(paths, previousRaw, rawJson);
+      rollbackLiveTokenIfUnchanged(paths, previousRaw, writtenRaw);
     } catch (rollbackErr) {
       throw new AggregateError([err, rollbackErr], 'Antigravity state write and live-token rollback both failed');
     }
@@ -713,7 +793,10 @@ export function detectAntigravityKeyringRisk(opts: AntigravityAccountStoreOption
   const platform = opts.platform ?? process.platform;
   const env = opts.env ?? process.env;
   const paths = resolvePaths(opts);
-  const liveExists = existsSync(paths.liveTokenPath);
+  // A unified 1.5.30 host may have an empty legacy file; either flavor counts.
+  const liveExists = existsSync(paths.liveTokenPath)
+    || existsSync(paths.legacyTokenPath)
+    || existsSync(paths.unifiedTokenPath);
 
   if (platform === 'darwin') {
     return {
@@ -724,7 +807,7 @@ export function detectAntigravityKeyringRisk(opts: AntigravityAccountStoreOption
   if (platform === 'linux' && env.DBUS_SESSION_BUS_ADDRESS && !liveExists) {
     return {
       status: 'linux-dbus-possible',
-      warning: '检测到 DBUS_SESSION_BUS_ADDRESS 且本地尚无 antigravity-oauth-token 文件，若桌面开启了 Secret Service (gnome-keyring)，agy 可能优先读取 Keyring。',
+      warning: '检测到 DBUS_SESSION_BUS_ADDRESS 且本地尚无 Antigravity OAuth 凭据文件（antigravity-oauth-token 或 -unified），若桌面开启了 Secret Service (gnome-keyring)，agy 可能优先读取 Keyring。',
     };
   }
   if (!liveExists) {
@@ -739,7 +822,16 @@ export function inspectAntigravityAccounts(
 ): AntigravityAccountsInspection {
   const paths = resolvePaths(opts);
   const nowMs = (opts.now ?? Date.now)();
-  const live = readValidatedTokenFile(paths.liveTokenPath);
+  // Prefer the selector-chosen slot; fall back to the other flavor so an empty
+  // legacy leftover beside a valid unified token (agy 1.5.30) still reports in.
+  let live = readValidatedTokenFile(paths.liveTokenPath);
+  if (!live.ok) {
+    const alternatePath = paths.liveTokenPath === paths.unifiedTokenPath
+      ? paths.legacyTokenPath
+      : paths.unifiedTokenPath;
+    const alternate = readValidatedTokenFile(alternatePath);
+    if (alternate.ok) live = alternate;
+  }
   const keyringRisk = detectAntigravityKeyringRisk(opts);
 
   let state: AntigravityAccountStateV1 | undefined;
@@ -888,8 +980,7 @@ export function saveAntigravityAccount(
         previousLiveRaw = readLiveTokenRawForRollback(paths);
         const synced = syncLiveTokenBackLocked(paths, state);
         backupUnmanagedLiveTokenLocked(paths, state, synced.liveToken, synced.matchedId);
-        writeLiveTokenLocked(paths, parsed.token.rawJson);
-        writtenLiveRaw = parsed.token.rawJson;
+        writtenLiveRaw = writeLiveTokenLocked(paths, parsed.token.rawJson);
       }
 
       previousVaultRaw = readVaultTokenRawForRollback(paths, id);

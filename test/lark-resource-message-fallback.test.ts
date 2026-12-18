@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Readable } from 'node:stream';
 import { createServer } from 'node:http';
@@ -267,13 +267,127 @@ describe('resource fallback classification and identity', () => {
     expect(mocks.userToken).not.toHaveBeenCalled();
   });
 
-  it('preserves genuine permission fallback without trying a different message', async () => {
-    mocks.request.mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+  it('retries a timed out app GET on the same message without borrowing a user token', async () => {
+    const { extraResources } = await forwardedResource();
+    mocks.request.mockRejectedValueOnce(Object.assign(new Error('timeout'), { code: 'ECONNABORTED' }));
+    mocks.request.mockResolvedValueOnce(bytes);
+
+    const result = await downloadResources('cli_test', 'om_root', extraResources, 'ou_sender');
+
+    expect(result.needLogin).toBe(false);
+    expect(result.attachments).toHaveLength(1);
+    expect(await readFile(result.attachments[0].path)).toEqual(bytes);
+    expect(requestedMessages()).toEqual(['om_root', 'om_root']);
+    expect(mocks.userToken).not.toHaveBeenCalled();
+  });
+
+  it('stops after a second timeout without prompting the sender to log in', async () => {
+    const { extraResources } = await forwardedResource();
+    mocks.request.mockRejectedValue(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }));
+
+    const result = await downloadResources('cli_test', 'om_root', extraResources, 'ou_sender');
+
+    expect(result).toEqual({ attachments: [], needLogin: false });
+    expect(requestedMessages()).toEqual(['om_root', 'om_root']);
+    expect(mocks.userToken).not.toHaveBeenCalled();
+  });
+
+  it('keeps the previous file and never retries a timeout while reading the response body', async () => {
+    const output = await outputPath();
+    await writeFile(output, 'original');
+    const timeout = Object.assign(new Error('stream timed out'), { code: 'ETIMEDOUT' });
+    async function* interruptedBody() {
+      yield Buffer.from('partial');
+      throw timeout;
+    }
+    mocks.request.mockResolvedValueOnce(interruptedBody());
+
+    await expect(downloadMessageResource('cli_test', 'om_root', 'file_test', 'file', output, 'ou_sender'))
+      .rejects.toBe(timeout);
+    expect(requestedMessages()).toEqual(['om_root']);
+    expect(mocks.userToken).not.toHaveBeenCalled();
+    expect(await readFile(output, 'utf8')).toBe('original');
+    expect(await readdir(dirname(output))).toEqual(['attachment']);
+  });
+
+  it('propagates a failure without HTTP status instead of looking up user credentials', async () => {
+    const error = new Error('no response');
+    mocks.request.mockRejectedValue(error);
+
+    await expect(downloadMessageResource('cli_test', 'om_root', 'file_test', 'file', await outputPath(), 'ou_sender'))
+      .rejects.toBe(error);
+    expect(requestedMessages()).toEqual(['om_root']);
+    expect(mocks.userToken).not.toHaveBeenCalled();
+  });
+
+  it('does not retry a timeout after the caller cancels the download', async () => {
+    const controller = new AbortController();
+    mocks.request.mockImplementationOnce(async () => {
+      controller.abort();
+      throw Object.assign(new Error('timeout'), { code: 'ECONNABORTED' });
+    });
+
+    await expect(downloadMessageResource('cli_test', 'om_root', 'img_test', 'image', await outputPath(), 'ou_sender', {
+      signal: controller.signal,
+    })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(requestedMessages()).toEqual(['om_root']);
+    expect(mocks.userToken).not.toHaveBeenCalled();
+  });
+
+  it('uses the owning message when the retry after a timeout reports 234003', async () => {
+    const output = await outputPath();
+    mocks.request.mockRejectedValueOnce(Object.assign(new Error('timeout'), { code: 'ECONNABORTED' }));
+    mocks.request.mockRejectedValueOnce(mismatch());
+    mocks.request.mockResolvedValueOnce(bytes);
+
+    await downloadMessageResource('cli_test', 'om_root', 'img_test', 'image', output, 'ou_sender', {
+      fallbackMessageIds: ['om_child'],
+    });
+
+    expect(await readFile(output)).toEqual(bytes);
+    expect(requestedMessages()).toEqual(['om_root', 'om_root', 'om_child']);
+    expect(mocks.userToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [400, 99991400], [400, 230020], [400, 230011], [403, 230110],
+  ])('does not borrow credentials for rate limits or unavailable messages (HTTP %i, code %i)', async (status, code) => {
+    const error = Object.assign(new Error('resource unavailable'), {
+      response: { status, data: Readable.from([JSON.stringify({ code })]) },
+    });
+    mocks.request.mockRejectedValueOnce(error);
+
+    await expect(downloadMessageResource('cli_test', 'om_root', 'img_test', 'image', await outputPath(), 'ou_sender'))
+      .rejects.toBe(error);
+    expect(requestedMessages()).toEqual(['om_root']);
+    expect(mocks.userToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { hostedProxyError: 'denied', response: { status: 403 } },
+    { response: { status: 400, headers: { 'x-botmux-proxy-error': 'denied' } } },
+  ])('does not treat a hosted proxy refusal as a Lark permission failure (HTTP $response.status)', async fields => {
+    const error = Object.assign(new Error('proxy refused request'), fields);
+    mocks.request.mockRejectedValueOnce(error);
+
+    await expect(downloadMessageResource('cli_test', 'om_root', 'img_test', 'image', await outputPath(), 'ou_sender'))
+      .rejects.toBe(error);
+    expect(mocks.userToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 403, afterTimeout: false },
+    { status: 403, afterTimeout: true },
+    { status: 400, afterTimeout: false },
+  ])('preserves permission fallback on HTTP $status without switching messages (after timeout=$afterTimeout)', async ({ status, afterTimeout }) => {
+    if (afterTimeout) mocks.request.mockRejectedValueOnce(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }));
+    mocks.request.mockRejectedValueOnce(Object.assign(new Error('forbidden'), status === 400
+      ? { response: { status, data: { code: 234002 } } } : { status }));
 
     await expect(downloadMessageResource('cli_test', 'om_root', 'img_test', 'image', await outputPath(), 'ou_sender', {
       fallbackMessageIds: ['om_child'],
     })).rejects.toBeInstanceOf(UserTokenMissingError);
-    expect(requestedMessages()).toEqual(['om_root']);
+    expect(requestedMessages()).toEqual(afterTimeout ? ['om_root', 'om_root'] : ['om_root']);
     expect(mocks.userToken).toHaveBeenCalledWith('cli_test', 'test-only', 'feishu', 'ou_sender', undefined, undefined);
   });
 

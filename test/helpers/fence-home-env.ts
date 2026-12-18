@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { delimiter, join, sep } from 'node:path';
 
 /**
  * Neutralise the env vars that point DIRECTLY at a live Botmux/CLI home, so a
@@ -64,6 +64,23 @@ export function fenceHomeRootedEnv(fencedHome: string, env: NodeJS.ProcessEnv = 
     'MIRAMCP_PID_FILE',
   ];
   for (const name of exactPathOverrides) delete env[name];
+
+  // A Botmux session puts its identity wrappers (git, bytedcli, lark-cli, …) first on
+  // PATH and its shell hooks restore them in every child shell. The wrappers ask the
+  // live daemon whether the session's current turn may run them, so a fixture
+  // `git commit` fails with exit 77 once that turn has ended. Tests run the real tools.
+  const identityBin = env.BOTMUX_IDENTITY_BIN;
+  if (identityBin) {
+    const inIdentityBin = (value: string | undefined) => !!value && (value === identityBin || value.startsWith(identityBin + sep));
+    if (env.PATH) env.PATH = env.PATH.split(delimiter).filter(dir => !inIdentityBin(dir)).join(delimiter);
+    for (const name of ['BASH_ENV', 'ZDOTDIR']) if (inIdentityBin(env[name])) delete env[name];
+    if (inIdentityBin(env.SHELL)) {
+      if (env.BOTMUX_IDENTITY_ORIG_SHELL && !inIdentityBin(env.BOTMUX_IDENTITY_ORIG_SHELL)) env.SHELL = env.BOTMUX_IDENTITY_ORIG_SHELL;
+      else delete env.SHELL;
+    }
+  }
+  delete env.BOTMUX_IDENTITY_BIN;
+  delete env.BOTMUX_IDENTITY_ORIG_SHELL;
 
   // Per-CLI config homes that production reads directly (verified present in
   // `src/`: codex, claude, grok, traex, hermes, relay, lark-cli). Each bypasses

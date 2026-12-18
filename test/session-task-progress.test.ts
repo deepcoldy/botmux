@@ -434,7 +434,7 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     ]);
 
     // The live card can render before the provider appends a new native turn.
-    expect(readSessionTaskProgress({ ...session, codexTurnReceivedAtMs: second }).children)
+    expect(readSessionTaskProgress({ ...session, turnReceivedAtMs: second }).children)
       .toMatchObject([{ id: waiting, state: "running" }]);
     append(
       event(second + 1_000, { type: "task_started", turn_id: "second" }),
@@ -705,6 +705,41 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(isTaskProgressSettled(finished)).toBe(true);
   });
 
+  it("scopes Antigravity reports to user turns while carrying live children through cached reads", () => {
+    const oldHome = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const session = { sessionId: "agy-turns", cliId: "antigravity" as const, cliSessionId: "01234567-89ab-4def-8123-456789abce00" };
+      const logs = join(root, ".gemini", "antigravity-cli", "brain", session.cliSessionId, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      const append = (...entries: unknown[]) => writeFileSync(join(logs, "transcript_full.jsonl"),
+        entries.map(entry => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
+      const ids = ["11111111-2222-3333-4444-555555555555", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"];
+      const report = (sender: string, created_at: string) => ({
+        type: "USER_INPUT", source: "SYSTEM", created_at,
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${sender} content=Done\n</SYSTEM_MESSAGE>`,
+      });
+      append(
+        { type: "PLANNER_RESPONSE", tool_calls: ids.map(Role => ({ name: "invoke_subagent", args: { Role } })) },
+        ...ids.map(conversationId => ({ type: "GENERIC", content: JSON.stringify({ conversationId }) })),
+        report(ids[0], "2026-12-16T07:11:13Z"),
+      );
+      expect(readSessionTaskProgress(session).children).toMatchObject([{ state: "reported" }, { state: "running" }]);
+      const next = { ...session, turnReceivedAtMs: Date.parse("2026-12-16T07:36:14.500Z") };
+      // The first card can precede the native USER_INPUT.
+      expect(readSessionTaskProgress(next).children).toMatchObject([{ id: ids[1], state: "running" }]);
+      append({ type: "USER_INPUT", source: "USER_EXPLICIT" }, report(ids[1], "2026-12-16T07:36:14Z"));
+      expect(readSessionTaskProgress(next).children).toMatchObject([{ id: ids[1], state: "reported" }]);
+      expect(readSessionTaskProgress(session).children).toEqual(readSessionTaskProgress(next).children);
+      append({ type: "USER_INPUT" });
+      expect(readSessionTaskProgress(session).children).toEqual([]);
+      expect(readSessionTaskProgress({ ...session, fresh: true }).children).toEqual([]);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+    }
+  });
+
   it("extracts Antigravity invoke_subagent lifecycle including message completion and kill", () => {
     const conv1 = "11111111-2222-3333-4444-555555555555";
     const conv2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -746,6 +781,7 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
       { kind: "subagent", id: conv1, title: "Codebase Researcher", assignee: "research", state: "reported" },
       { kind: "subagent", id: conv2, title: "Test Runner", assignee: "self", state: "closed" },
     ]);
+    expect(parseNativeSubagents([...entries, { type: "USER_INPUT", source: "USER_EXPLICIT" }], "antigravity")).toEqual([]);
   });
 
   it("tracks Antigravity child reports from system messages without treating the reported result as success", () => {
