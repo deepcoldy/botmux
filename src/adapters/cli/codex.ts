@@ -49,8 +49,11 @@ export function codexSubstituteReadOnlyArgs(entry = defaultGatewayEntry()): stri
     '--sandbox', 'read-only',
     '-c', 'approval_policy="never"',
     '-c', 'sandbox_mode="read-only"',
-    '-c', 'tools.shell=false',
-    '-c', 'tools.unified_exec=false',
+    // `tools.shell` / `tools.unified_exec` -c overrides were rejected as unknown
+    // fields by codex 0.177.x (the same keys still parse in config.toml, but the
+    // -c dotted override path fatals and prevents launch). The features gates are
+    // the accepted switch across 0.172–0.177; --sandbox read-only is the hard
+    // write boundary regardless.
     '-c', 'features.shell_tool=false',
     '-c', 'features.unified_exec=false',
     '-c', 'mcp_servers={}',

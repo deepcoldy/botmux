@@ -30,12 +30,14 @@ describe('substitute read-only CLI enforcement', () => {
     expect(flag(args, '--sandbox')).toBe('read-only');
     expect(args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
     expect(args).toEqual(expect.arrayContaining([
-      'tools.shell=false',
-      'tools.unified_exec=false',
       'features.shell_tool=false',
       'features.unified_exec=false',
       'mcp_servers={}',
     ]));
+    // codex 0.177 rejects `tools.shell`/`tools.unified_exec` as -c overrides and
+    // fatals at launch; the feature gates are the supported switch.
+    expect(args).not.toContain('tools.shell=false');
+    expect(args).not.toContain('tools.unified_exec=false');
     expect(args.some(value => value.startsWith('mcp_servers.botmux.command='))).toBe(true);
   });
 
