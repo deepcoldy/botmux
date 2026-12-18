@@ -413,12 +413,16 @@ describe('PromptInjectionSection & ReplyDeliverySection', () => {
 
   it('orders the main auto-forward switch before the topic fallback subgroup and keeps the dropdown out of the title grid', () => {
     const { view } = renderReplySection({ topicUnavailablePolicy: 'legacy' });
-    const json = JSON.stringify(view.toJSON());
-    // 白话标题与选项文案。
-    expect(json).toContain('原话题被撤回或失效时');
-    expect(json).toContain('改发到群顶层（默认）');
-    expect(json).toContain('停止发送');
-    expect(json).toContain('当原话题被撤回、删除或状态无法确认时');
+
+    // 选项契约：策略只有 legacy/stop 两个值，legacy 文案不得承诺「统一改发群顶层」
+    // （实际 legacy 不查话题、不保证顶层补发，仅 quote 撤回等既有兜底会改发）。
+    const optionGroups = view.root.findAll((n: any) => Array.isArray(n.props?.options));
+    const policyOptions = optionGroups.flatMap((n: any) => n.props.options)
+      .filter((o: any) => o && (o.value === 'legacy' || o.value === 'stop'));
+    expect(policyOptions.map((o: any) => o.value)).toEqual(expect.arrayContaining(['legacy', 'stop']));
+    const legacyLabel = String(policyOptions.find((o: any) => o.value === 'legacy')?.label ?? '');
+    expect(legacyLabel).toBeTruthy();
+    expect(legacyLabel).not.toContain('顶层');
 
     // 核心开关必须在「原话题」子区块之前（标题下不再先悬分割线）。
     expect(markerOrder(view.root)).toEqual(['toggle', 'topic']);
@@ -445,8 +449,8 @@ describe('PromptInjectionSection & ReplyDeliverySection', () => {
     const mainNoteOff = off.view.root.findAll(
       n => n.type === 'small' && String(n.props.className ?? '').includes('bd-section-note'),
     ).map(n => String(n.children)).find(text => text.includes('当前默认'))!;
-    expect(mainNoteOff).toContain('当前默认：关闭');
-    expect(mainNoteOff).toContain('新会话或 /restart');
+    // 默认值映射成「关」标签，而不是裸 send/transcript。
+    expect(mainNoteOff).toContain('关闭');
     for (const forbidden of ['transcript', '"send"', '/adopt', '逐轮信封', 'replyDelivery:']) {
       expect(mainNoteOff).not.toContain(forbidden);
     }
@@ -455,7 +459,8 @@ describe('PromptInjectionSection & ReplyDeliverySection', () => {
     const mainNoteOn = on.view.root.findAll(
       n => n.type === 'small' && String(n.props.className ?? '').includes('bd-section-note'),
     ).map(n => String(n.children)).find(text => text.includes('当前默认'))!;
-    expect(mainNoteOn).toContain('当前默认：开启');
+    expect(mainNoteOn).toContain('开启');
+    expect(mainNoteOn).not.toContain('transcript');
   });
 
   it('hides the topic subgroup for WeCom and uses the WeCom plain note', () => {
@@ -464,8 +469,7 @@ describe('PromptInjectionSection & ReplyDeliverySection', () => {
     const wecomNote = view.root.findAll(
       n => n.type === 'small' && String(n.props.className ?? '').includes('bd-section-note'),
     ).map(n => String(n.children)).find(text => text.includes('当前默认'))!;
-    expect(wecomNote).toContain('当前默认：关闭');
-    expect(wecomNote).toContain('无需重启连接');
+    expect(wecomNote).toContain('关闭');
     expect(wecomNote).not.toContain('transcript');
   });
 

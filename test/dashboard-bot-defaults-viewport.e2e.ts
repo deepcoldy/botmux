@@ -227,8 +227,8 @@ describe('Bot configuration viewport', () => {
           expect(item.clipped, `option clipped: ${item.text}`).toBe(false);
           expect(item.text.length).toBeGreaterThan(0);
         }
-        // 长选项必须完整出现（回归「停止发」被裁成三个字的缺陷）。
-        expect(metrics.items.some(item => item.text.includes('改发到群顶层'))).toBe(true);
+        // 存在一个足够长的选项且完整不裁切（回归长选项被锁宽裁成残字）；不钉具体措辞。
+        expect(Math.max(...metrics.items.map(item => item.text.length))).toBeGreaterThanOrEqual(10);
         expect(errors).toEqual([]);
       } finally { await page.close(); }
     }
