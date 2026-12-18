@@ -307,22 +307,50 @@ export function scanBusinessReposReadOnly(
 
 const NO_NEWLINE_MARKER = '\\ No newline at end of file';
 
-function splitDiffLines(text: string): { lines: string[]; hasTrailingNewline: boolean } {
-  if (text === '') return { lines: [], hasTrailingNewline: false };
-  const norm = text.replace(/\r\n?/g, '\n');
-  const hasTrailingNewline = norm.endsWith('\n');
-  const stripped = hasTrailingNewline ? norm.slice(0, -1) : norm;
-  return { lines: stripped.split('\n'), hasTrailingNewline };
+interface DiffLine {
+  text: string;
+  hasNewline: boolean;
+}
+
+export function detectDominantEol(text: string): '\r\n' | '\n' {
+  if (!text) return '\n';
+  let crlf = 0;
+  let lf = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      if (i > 0 && text.charCodeAt(i - 1) === 13) crlf += 1;
+      else lf += 1;
+    }
+  }
+  return crlf > lf ? '\r\n' : '\n';
+}
+
+function splitDiffLines(text: string): DiffLine[] {
+  if (text === '') return [];
+  const lines: DiffLine[] = [];
+  let start = 0;
+  while (start < text.length) {
+    const lfIdx = text.indexOf('\n', start);
+    if (lfIdx === -1) {
+      lines.push({ text: text.slice(start), hasNewline: false });
+      break;
+    }
+    // Preserve trailing '\r' (for CRLF files) inside line text so unified diff matches exact original bytes.
+    lines.push({ text: text.slice(start, lfIdx), hasNewline: true });
+    start = lfIdx + 1;
+  }
+  return lines;
 }
 
 export function buildUnifiedDiff(targetPath: string, before: string, after: string): string {
   const cleanPath = targetPath.replace(/^\/+/, '').replace(/\\/g, '/');
-  const oldSplit = splitDiffLines(before);
-  const newSplit = splitDiffLines(after);
-  const oldLines = oldSplit.lines;
-  const newLines = newSplit.lines;
-  const oldHasNl = oldSplit.hasTrailingNewline;
-  const newHasNl = newSplit.hasTrailingNewline;
+  // Preserve original CRLF line endings when the incoming `after` text only uses LF.
+  let effectiveAfter = after;
+  if (before !== '' && detectDominantEol(before) === '\r\n' && effectiveAfter.includes('\n') && !effectiveAfter.includes('\r\n')) {
+    effectiveAfter = effectiveAfter.replace(/\r?\n/g, '\r\n');
+  }
+  const oldLines = splitDiffLines(before);
+  const newLines = splitDiffLines(effectiveAfter);
   const m = oldLines.length;
   const n = newLines.length;
   const header = `--- ${m === 0 ? '/dev/null' : `a/${cleanPath}`}\n+++ ${n === 0 ? '/dev/null' : `b/${cleanPath}`}`;
@@ -333,13 +361,17 @@ export function buildUnifiedDiff(targetPath: string, before: string, after: stri
 
   const body: string[] = [];
   const pushDel = (idx: number) => {
-    body.push(`-${oldLines[idx]}`);
-    if (idx === m - 1 && !oldHasNl) body.push(NO_NEWLINE_MARKER);
+    const line = oldLines[idx]!;
+    body.push(`-${line.text}`);
+    if (!line.hasNewline) body.push(NO_NEWLINE_MARKER);
   };
   const pushAdd = (idx: number) => {
-    body.push(`+${newLines[idx]}`);
-    if (idx === n - 1 && !newHasNl) body.push(NO_NEWLINE_MARKER);
+    const line = newLines[idx]!;
+    body.push(`+${line.text}`);
+    if (!line.hasNewline) body.push(NO_NEWLINE_MARKER);
   };
+  const linesEqual = (a: DiffLine, b: DiffLine): boolean =>
+    a.hasNewline === b.hasNewline && a.text === b.text;
 
   // Simple bounded LCS for concise readable hunks; fallback to full replace hunk if very large.
   if (m * n <= 250_000) {
@@ -347,7 +379,7 @@ export function buildUnifiedDiff(targetPath: string, before: string, after: stri
     const stride = n + 1;
     for (let i = m - 1; i >= 0; i -= 1) {
       for (let j = n - 1; j >= 0; j -= 1) {
-        if (oldLines[i] === newLines[j]) {
+        if (linesEqual(oldLines[i]!, newLines[j]!)) {
           dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)]! + 1;
         } else {
           dp[i * stride + j] = Math.max(dp[(i + 1) * stride + j]!, dp[i * stride + (j + 1)]!);
@@ -357,15 +389,10 @@ export function buildUnifiedDiff(targetPath: string, before: string, after: stri
     let i = 0;
     let j = 0;
     while (i < m && j < n) {
-      if (oldLines[i] === newLines[j]) {
-        const bothLast = i === m - 1 && j === n - 1;
-        if (bothLast && oldHasNl !== newHasNl) {
-          pushDel(i);
-          pushAdd(j);
-        } else {
-          body.push(` ${oldLines[i]}`);
-          if (bothLast && !oldHasNl && !newHasNl) body.push(NO_NEWLINE_MARKER);
-        }
+      if (linesEqual(oldLines[i]!, newLines[j]!)) {
+        const line = oldLines[i]!;
+        body.push(` ${line.text}`);
+        if (!line.hasNewline) body.push(NO_NEWLINE_MARKER);
         i += 1;
         j += 1;
       } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {

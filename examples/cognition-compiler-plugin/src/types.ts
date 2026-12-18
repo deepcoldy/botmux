@@ -172,6 +172,7 @@ export interface FeedbackIdempotencyRecord {
   inboxWritten: boolean;
   inboxFilename?: string;
   inboxWikiId?: string;
+  inboxPrivacyDomain?: PrivacyDomain;
   snoozeMinutes?: number;
   correctionText?: string;
   resultTrustLevel?: TrustLevel;
@@ -392,6 +393,7 @@ export interface CompilerRunSummary {
   commitSha?: string;
   summary: string;
   error?: string;
+  warnings?: string[];
 }
 
 export type ProposalKind =
@@ -804,4 +806,5 @@ export interface CompilerDriverOutput {
   consumedInboxPaths: string[];
   processedTraceKeys: string[];
   summary: string;
+  truncatedOrFiltered?: boolean;
 }

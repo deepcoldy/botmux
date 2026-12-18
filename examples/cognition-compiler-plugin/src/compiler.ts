@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import {
-  mkdirSync,
   readdirSync,
   realpathSync,
   rmSync,
   unlinkSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { buildUnifiedDiff, computeBloatMetrics, type ScannedBusinessSkillContent } from './business-repos.js';
 import {
+  collectReferencedInputs,
   getInboxNoteRelPath,
   getTraceCursorKey,
   isHashFallbackSlug,
@@ -20,6 +20,7 @@ import {
   atomicWriteFile,
   CompileBusyError,
   countLines,
+  ensureSafeSubdir,
   isPathInsideRoot,
   readBoundedFileNoFollow,
   resolveSafePath,
@@ -31,6 +32,7 @@ import {
   toSlug,
   truncateUtf8Bytes,
   tryLstat,
+  type ScrubOptions,
 } from './security.js';
 import type { PluginStorage, TraceCursorMap } from './storage.js';
 import { isProtectedTraceRecord } from './traces.js';
@@ -51,11 +53,19 @@ import {
   type WikiPageType,
 } from './types.js';
 import {
+  commitPublishedWikiChanges,
   execGit,
+  getCurrentGitHead,
+  getGitSymbolicHeadRef,
   isGitRepo,
   parseSafeFrontmatter,
+  publishWikiFiles,
+  readGitIndexOids,
   readWikiTree,
+  rollbackPublishedWikiChanges,
   runBotmuxWikiLint,
+  type PublishedDeleteEntry,
+  type PublishedWriteEntry,
   type WikiLintRunner,
 } from './wiki-ops.js';
 
@@ -65,7 +75,7 @@ const INDEX_HARD_MAX_LINES = 200;
 const INDEX_HARD_MAX_BYTES = 16 * 1024;
 const MAX_STAGE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_WIKI_PAGE_BYTES = 1024 * 1024;
-const ZERO_GIT_OID = '0000000000000000000000000000000000000000';
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -75,25 +85,29 @@ function copyTreeToStagingAndHash(
   srcDir: string,
   dstDir: string,
   canonicalSrcRoot: string,
+  canonicalDstRoot: string,
   relPrefix: string,
   initialHashes: Map<string, string>,
 ): void {
-  mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+  const relSegments = relPrefix ? relPrefix.split('/') : [];
+  const safeDstDir = relSegments.length > 0
+    ? ensureSafeSubdir(canonicalDstRoot, relSegments, 0o700)
+    : dstDir;
   const entries = readdirSync(srcDir, { withFileTypes: true }).sort((a, b) => compareAscii(a.name, b.name));
   for (const entry of entries) {
     if (entry.name === '.git' || entry.name === 'node_modules') continue;
     if (entry.isSymbolicLink()) continue;
     const srcPath = join(srcDir, entry.name);
-    const dstPath = join(dstDir, entry.name);
+    const dstPath = join(safeDstDir, entry.name);
     const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
       const real = realpathSync(srcPath);
       if (!isPathInsideRoot(real, canonicalSrcRoot)) continue;
-      copyTreeToStagingAndHash(real, dstPath, canonicalSrcRoot, relPath, initialHashes);
+      copyTreeToStagingAndHash(real, dstPath, canonicalSrcRoot, canonicalDstRoot, relPath, initialHashes);
     } else if (entry.isFile()) {
       const buf = readBoundedFileNoFollow(srcPath, MAX_STAGE_FILE_BYTES);
       initialHashes.set(relPath, sha256Hex(buf));
-      atomicWriteFile(dstPath, buf, 0o600);
+      atomicWriteFile(dstPath, buf, 0o600, canonicalDstRoot);
     }
   }
 }
@@ -240,7 +254,7 @@ function appendLogEntry(rootDir: string, dateStr: string, runId: string, entryLi
   } else {
     next = `${existing.trimEnd()}\n\n${heading}\n\n${bullet}\n`;
   }
-  atomicWriteFile(logPath, next.endsWith('\n') ? next : `${next}\n`, 0o644);
+  atomicWriteFile(logPath, next.endsWith('\n') ? next : `${next}\n`, 0o644, rootDir);
 }
 
 function resolvePrivacyDomain(
@@ -265,50 +279,79 @@ function isHashFallbackSkillTarget(targetPath: string): boolean {
   return isHashFallbackSlug(match[1]);
 }
 
+function isBusinessTargetingProposal(draft: Pick<CompilerSkillProposalDraft, 'kind' | 'repoName'>): boolean {
+  return (
+    draft.kind === 'business_skill'
+    || draft.kind === 'business_knowledge'
+    || Boolean(draft.repoName)
+  );
+}
+
+function sanitizeEvidenceRefs(
+  raw: readonly unknown[],
+  scrubOpts: ScrubOptions,
+  maxItems = 16,
+  maxLen = 256,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = sanitizeSingleLine(scrubText(item, { ...scrubOpts, redactImIds: true, stripHostPaths: true }), maxLen);
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 function isProposalAllowedForWiki(
   draft: CompilerSkillProposalDraft,
   wiki: WikiConfig,
   allowedRepoSet: ReadonlySet<string>,
+  allowedOncallTraceIds: ReadonlySet<string>,
+  scannedRepoFiles: ReadonlyMap<string, ReadonlySet<string>>,
   tracesById: ReadonlyMap<string, ExportedTraceRecord>,
-  hasNonOncallTrace: boolean,
 ): boolean {
-  const targetsBusiness =
-    draft.kind === 'business_skill'
-    || draft.kind === 'business_knowledge'
-    || Boolean(draft.repoName);
-
-  if (!targetsBusiness) {
+  if (!isBusinessTargetingProposal(draft)) {
     return true;
   }
 
   if (wiki.template !== 'team') return false;
   if (!draft.repoName || !allowedRepoSet.has(draft.repoName)) return false;
+  if (!Array.isArray(draft.evidenceIds) || draft.evidenceIds.length === 0) return false;
 
-  let hasRepoBloatEvidence = false;
-  for (const ref of draft.evidenceIds) {
-    if (ref.startsWith(`repo:${draft.repoName}:`)) {
-      hasRepoBloatEvidence = true;
+  const repoFiles = scannedRepoFiles.get(draft.repoName);
+  for (const rawRef of draft.evidenceIds) {
+    if (typeof rawRef !== 'string') return false;
+    const ref = rawRef.trim();
+    if (!ref || ref.length > 256 || CONTROL_CHAR_RE.test(ref)) return false;
+    if (ref.startsWith('repo:')) {
+      const rest = ref.slice('repo:'.length);
+      const colonIdx = rest.indexOf(':');
+      if (colonIdx <= 0) return false;
+      const refRepo = rest.slice(0, colonIdx);
+      const refRelPath = rest.slice(colonIdx + 1);
+      if (refRepo !== draft.repoName || !allowedRepoSet.has(refRepo)) return false;
+      if (!refRelPath || !repoFiles?.has(refRelPath)) return false;
       continue;
     }
-    if (ref.startsWith('repo:')) {
-      return false;
-    }
     const id = ref.startsWith('trace:') ? ref.slice('trace:'.length) : ref;
-    const trace = tracesById.get(id);
-    if (trace) {
-      if (trace.mode !== 'oncall' || trace.scope === 'p2p' || isProtectedTraceRecord(trace)) {
-        return false;
-      }
+    if (!allowedOncallTraceIds.has(id)) {
+      return false;
     }
   }
 
-  if (!hasRepoBloatEvidence) {
-    if (draft.evidenceIds.length === 0 && hasNonOncallTrace) {
-      return false;
-    }
-    if (draft.kind === 'business_skill' && !draft.beforeContent && isHashFallbackSkillTarget(draft.targetPath)) {
-      return false;
-    }
+  if (resolvePrivacyDomain(wiki, draft.evidenceIds, tracesById) !== 'team') {
+    return false;
+  }
+
+  const normalizedTarget = draft.targetPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  const targetExistsInScannedRepo = repoFiles?.has(normalizedTarget) === true;
+  // Hash-fallback slug targets cannot be created as new business skills; neither beforeContent nor repo: evidence bypasses this.
+  if (!targetExistsInScannedRepo && draft.kind === 'business_skill' && isHashFallbackSkillTarget(normalizedTarget)) {
+    return false;
   }
 
   return true;
@@ -350,11 +393,8 @@ export interface RunCompileOptions {
   businessSkillContents?: readonly ScannedBusinessSkillContent[];
   dryRun?: boolean;
   now?: Date;
-}
-
-function getCurrentGitHead(canonicalRoot: string): string | undefined {
-  const res = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
-  return res.status === 0 ? res.stdout.trim() : undefined;
+  onFileWritten?: (relPath: string) => void;
+  onBeforeCommit?: () => void;
 }
 
 export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<CompilerRunSummary> {
@@ -371,19 +411,13 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
     throw new SecurityError('wiki_root_invalid', `Wiki root does not exist or is unsafe: ${wiki.id}`, 404);
   }
   const canonicalRoot = realpathSync(absRoot);
-  const releaseLock = acquireWikiLock(canonicalRoot, wiki.id, { locksDir: storage.locksDir() });
-
-  const stagingRoot = storage.stagingDir(wiki.id);
-  const stagingDir = join(stagingRoot, runId);
-  const tmpIndexPath = join(stagingRoot, `${runId}.index`);
-  const backupDir = join(storage.backupsDir(wiki.id), runId);
-  const consumedRunDir = join(storage.consumedInboxDir(wiki.id), runId);
   const scrubOpts = { salt: storage.redactionSalt, redactImIds: wiki.strictPrivacy, stripHostPaths: true };
-
-  // Filter protected traces and scope business repos strictly to wiki.allowedBusinessRepos (team only).
   const safeTraces = opts.newTraces.filter((t) => !isProtectedTraceRecord(t));
   const traceKeysById = resolveTraceKeysMap(safeTraces, opts.traceKeysById, opts.nextTraceCursor);
+  const traceIdToKeyMap = new Map<string, string>(Object.entries(traceKeysById));
   const tracesById = new Map<string, ExportedTraceRecord>(safeTraces.map((t) => [t.traceId, t]));
+  const oncallNonP2pTraces = safeTraces.filter((t) => t.mode === 'oncall' && t.scope !== 'p2p');
+  const allowedOncallTraceIds = new Set(oncallNonP2pTraces.map((t) => t.traceId));
   const hasNonOncallTrace = safeTraces.some((t) => t.mode !== 'oncall' || t.scope === 'p2p');
 
   const allowedRepoSet = new Set(
@@ -391,36 +425,68 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
   );
   const scopedBusinessRepoSummaries = opts.businessRepoSummaries.filter((r) => allowedRepoSet.has(r.name));
   const scopedBusinessSkillContents = (opts.businessSkillContents ?? []).filter((sc) => allowedRepoSet.has(sc.repoName));
+  const scannedRepoFiles = new Map<string, Set<string>>();
+  for (const repo of scopedBusinessRepoSummaries) {
+    const set = scannedRepoFiles.get(repo.name) ?? new Set<string>();
+    for (const item of repo.items) set.add(item.path);
+    scannedRepoFiles.set(repo.name, set);
+  }
+  for (const sc of scopedBusinessSkillContents) {
+    const set = scannedRepoFiles.get(sc.repoName) ?? new Set<string>();
+    set.add(sc.path);
+    scannedRepoFiles.set(sc.repoName, set);
+  }
 
-  const appliedWrites: Array<{ relPath: string; existed: boolean; backupAbs?: string }> = [];
-  const appliedDeletes: Array<{ relPath: string; backupAbs: string }> = [];
+  const appliedWrites: PublishedWriteEntry[] = [];
+  const appliedDeletes: PublishedDeleteEntry[] = [];
+  let stagingDir: string | undefined;
+  let tmpIndexPath: string | undefined;
+  let backupDir: string | undefined;
+  let consumedRunDir: string | undefined;
   let publishedCommitSha: string | undefined;
   let headBefore: string | undefined;
+  let headSymRefBefore: string | undefined;
   let preserveBackupDir = false;
   let touchedRealWiki = false;
-
+  let cursorSnapshotBefore: TraceCursorMap | undefined;
+  let cursorAdvanced = false;
   const isRepo = isGitRepo(canonicalRoot);
 
-  const advanceCursorKeys = (keys: readonly string[]) => {
+  const advanceCursorKeysWithSnapshot = (keys: readonly string[]): void => {
     if (dryRun || !opts.nextTraceCursor || keys.length === 0) return;
-    storage.updateTraceCursor(wiki.id, (cur) => {
-      for (const key of keys) {
-        const entry = opts.nextTraceCursor![key];
-        if (entry) {
-          cur[key] = entry;
+    storage.withStateLock(() => {
+      cursorSnapshotBefore = structuredClone(storage.loadTraceCursor(wiki.id));
+      cursorAdvanced = true;
+      storage.updateTraceCursor(wiki.id, (cur) => {
+        for (const key of keys) {
+          const entry = opts.nextTraceCursor![key];
+          if (entry) {
+            cur[key] = entry;
+          }
         }
-      }
+      });
     });
   };
 
+  // Acquire wiki lock immediately before entering try/finally so no directory creation can leak the lock.
+  const releaseLock = acquireWikiLock(canonicalRoot, wiki.id, { locksDir: storage.locksDir() });
   try {
+    const stagingRoot = storage.stagingDir(wiki.id);
+    stagingDir = ensureSafeSubdir(stagingRoot, [runId], 0o700);
+    tmpIndexPath = join(stagingRoot, `${runId}.index`);
+    const backupsRoot = storage.backupsDir(wiki.id);
+    backupDir = join(backupsRoot, runId);
+    const consumedRoot = storage.consumedInboxDir(wiki.id);
+    consumedRunDir = join(consumedRoot, runId);
+
     if (isRepo) {
       headBefore = getCurrentGitHead(canonicalRoot);
+      headSymRefBefore = getGitSymbolicHeadRef(canonicalRoot);
     }
 
     // Build an isolated staging copy and record initial SHA-256 hashes of every regular file.
     const initialHashes = new Map<string, string>();
-    copyTreeToStagingAndHash(canonicalRoot, stagingDir, canonicalRoot, '', initialHashes);
+    copyTreeToStagingAndHash(canonicalRoot, stagingDir, canonicalRoot, stagingDir, '', initialHashes);
     const stagingWiki: WikiConfig = { ...wiki, root: stagingDir };
     const stagingTree = readWikiTree(stagingWiki);
 
@@ -429,36 +495,139 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
     );
     const knownTraceKeys = new Set(safeTraces.map((t) => getTraceCursorKey(t, traceKeysById)));
 
-    const driverOutput = await driver.compile({
-      wiki,
-      inboxNotes: stagingTree.inbox,
-      newTraces: safeTraces,
-      traceKeysById,
-      existingIndex: stagingTree.indexMd,
-      relevantPages: stagingTree.pages,
-      businessRepoSummaries: scopedBusinessRepoSummaries,
-      businessSkillContents: scopedBusinessSkillContents,
-      salt: storage.redactionSalt,
-    });
+    // Input-side business privacy isolation: when a team wiki with allowedBusinessRepos receives any
+    // non-business trace (general/p2p/unknown), split into two isolated driver calls so non-business
+    // trace text never enters the same LLM/driver request that can emit business proposals.
+    const isTeamWithBizRepos = wiki.template === 'team' && allowedRepoSet.size > 0;
+    const hasScopedBizRepos = isTeamWithBizRepos && scopedBusinessRepoSummaries.length > 0;
+    const hasBloatedBizSkill = scopedBusinessRepoSummaries.some((r) => r.bloatItems > 0);
+    const shouldSplitBusinessTrack = isTeamWithBizRepos && hasNonOncallTrace;
+
+    let rawWikiUpdates: CompilerWikiUpdate[];
+    let rawOpenLoops: CompilerOpenLoopDraft[];
+    let candidateProposals: CompilerSkillProposalDraft[];
+    let rawConsumedInboxPaths: string[];
+    let rawProcessedTraceKeys: string[];
+    let driverSummary: string;
+    let driverTruncatedOrFiltered = false;
+    let rejectedOutputCount = 0;
+
+    if (shouldSplitBusinessTrack) {
+      const wikiPassOut = await driver.compile({
+        wiki,
+        inboxNotes: stagingTree.inbox,
+        newTraces: safeTraces,
+        traceKeysById,
+        existingIndex: stagingTree.indexMd,
+        relevantPages: stagingTree.pages,
+        businessRepoSummaries: [],
+        businessSkillContents: [],
+        salt: storage.redactionSalt,
+        compileTrack: 'wiki',
+        allowBusinessProposals: false,
+      });
+      if (wikiPassOut.truncatedOrFiltered) driverTruncatedOrFiltered = true;
+
+      const nonBizProposals: CompilerSkillProposalDraft[] = [];
+      for (const draft of wikiPassOut.skillProposals) {
+        if (isBusinessTargetingProposal(draft)) {
+          rejectedOutputCount += 1;
+          continue;
+        }
+        nonBizProposals.push(draft);
+      }
+
+      const bizProposals: CompilerSkillProposalDraft[] = [];
+      const bizProcessedTraceKeys: string[] = [];
+      if (
+        hasScopedBizRepos
+        && (oncallNonP2pTraces.length > 0 || (hasBloatedBizSkill && (stagingTree.inbox.length > 0 || safeTraces.length > 0)))
+      ) {
+        const oncallKeysById: Record<string, string> = {};
+        for (const t of oncallNonP2pTraces) {
+          oncallKeysById[t.traceId] = getTraceCursorKey(t, traceKeysById);
+        }
+        const bizPassOut = await driver.compile({
+          wiki,
+          inboxNotes: [],
+          newTraces: oncallNonP2pTraces,
+          traceKeysById: oncallKeysById,
+          existingIndex: '',
+          relevantPages: [],
+          businessRepoSummaries: scopedBusinessRepoSummaries,
+          businessSkillContents: scopedBusinessSkillContents,
+          salt: storage.redactionSalt,
+          compileTrack: 'business',
+          allowBusinessProposals: true,
+        });
+        if (bizPassOut.truncatedOrFiltered) driverTruncatedOrFiltered = true;
+        for (const draft of bizPassOut.skillProposals) {
+          if (!isBusinessTargetingProposal(draft)) {
+            rejectedOutputCount += 1;
+            continue;
+          }
+          bizProposals.push(draft);
+        }
+        for (const k of bizPassOut.processedTraceKeys ?? []) {
+          bizProcessedTraceKeys.push(k);
+        }
+      }
+
+      rawWikiUpdates = wikiPassOut.wikiUpdates;
+      rawOpenLoops = wikiPassOut.openLoops;
+      candidateProposals = [...nonBizProposals, ...bizProposals];
+      rawConsumedInboxPaths = wikiPassOut.consumedInboxPaths ?? [];
+      rawProcessedTraceKeys = [...(wikiPassOut.processedTraceKeys ?? []), ...bizProcessedTraceKeys];
+      driverSummary = wikiPassOut.summary;
+    } else {
+      const allowBizSingle = hasScopedBizRepos && !hasNonOncallTrace;
+      const singleOut = await driver.compile({
+        wiki,
+        inboxNotes: stagingTree.inbox,
+        newTraces: safeTraces,
+        traceKeysById,
+        existingIndex: stagingTree.indexMd,
+        relevantPages: stagingTree.pages,
+        businessRepoSummaries: allowBizSingle ? scopedBusinessRepoSummaries : [],
+        businessSkillContents: allowBizSingle ? scopedBusinessSkillContents : [],
+        salt: storage.redactionSalt,
+        compileTrack: allowBizSingle ? 'both' : 'wiki',
+        allowBusinessProposals: allowBizSingle,
+      });
+      if (singleOut.truncatedOrFiltered) driverTruncatedOrFiltered = true;
+      rawWikiUpdates = singleOut.wikiUpdates;
+      rawOpenLoops = singleOut.openLoops;
+      candidateProposals = [];
+      for (const draft of singleOut.skillProposals) {
+        if (!allowBizSingle && isBusinessTargetingProposal(draft)) {
+          rejectedOutputCount += 1;
+          continue;
+        }
+        candidateProposals.push(draft);
+      }
+      rawConsumedInboxPaths = singleOut.consumedInboxPaths ?? [];
+      rawProcessedTraceKeys = singleOut.processedTraceKeys ?? [];
+      driverSummary = singleOut.summary;
+    }
 
     // Reconcile explicit consumedInboxPaths and processedTraceKeys against the actual staged snapshot.
-    const validConsumedInboxPaths: string[] = [];
-    for (const rawPath of driverOutput.consumedInboxPaths ?? []) {
+    let validConsumedInboxPaths: string[] = [];
+    for (const rawPath of rawConsumedInboxPaths) {
       const norm = rawPath.replace(/\\/g, '/').startsWith('inbox/') ? rawPath.replace(/\\/g, '/') : `inbox/${rawPath}`;
       if (stagingInboxByPath.has(norm) && !validConsumedInboxPaths.includes(norm)) {
         validConsumedInboxPaths.push(norm);
       }
     }
 
-    const validProcessedTraceKeys: string[] = [];
-    for (const rawKey of driverOutput.processedTraceKeys ?? []) {
+    let validProcessedTraceKeys: string[] = [];
+    for (const rawKey of rawProcessedTraceKeys) {
       const resolvedKey = knownTraceKeys.has(rawKey) ? rawKey : traceKeysById[rawKey];
       if (resolvedKey && knownTraceKeys.has(resolvedKey) && !validProcessedTraceKeys.includes(resolvedKey)) {
         validProcessedTraceKeys.push(resolvedKey);
       }
     }
 
-    // Enforce privacy-domain and target-path diff boundaries across ALL drivers before any persistence.
+    // Enforce privacy-domain, real-scan binding, and target-path diff boundaries across ALL drivers before any persistence.
     const skillContentByKey = new Map<string, ScannedBusinessSkillContent>();
     for (const sc of scopedBusinessSkillContents) {
       skillContentByKey.set(`${sc.repoName}:${sc.path}`, sc);
@@ -471,24 +640,34 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       scrubbedDiff: string;
       privacyDomain: PrivacyDomain;
     }> = [];
-    for (const draft of driverOutput.skillProposals) {
-      if (!isProposalAllowedForWiki(draft, wiki, allowedRepoSet, tracesById, hasNonOncallTrace)) {
+    for (const draft of candidateProposals) {
+      if (!isProposalAllowedForWiki(draft, wiki, allowedRepoSet, allowedOncallTraceIds, scannedRepoFiles, tracesById)) {
+        rejectedOutputCount += 1;
         continue;
       }
+      const isBiz = isBusinessTargetingProposal(draft);
+      const normalizedTarget = draft.targetPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+      const targetExistsInScannedRepo = Boolean(draft.repoName && scannedRepoFiles.get(draft.repoName)?.has(normalizedTarget));
       const matchedSkill = draft.repoName
-        ? skillContentByKey.get(`${draft.repoName}:${draft.targetPath}`)
+        ? skillContentByKey.get(`${draft.repoName}:${normalizedTarget}`)
         : undefined;
-      const effectiveBeforeContent = draft.beforeContent || matchedSkill?.content || '';
-      const beforeBytes = draft.beforeBytes !== undefined && Number.isFinite(draft.beforeBytes) && draft.beforeBytes >= 0
-        ? Math.floor(draft.beforeBytes)
-        : effectiveBeforeContent
-          ? Buffer.byteLength(effectiveBeforeContent, 'utf8')
-          : matchedSkill?.bytes ?? 0;
+      // For new business repo targets (not in real scan), never trust model-supplied beforeContent/beforeBytes.
+      const effectiveBeforeContent = isBiz && !targetExistsInScannedRepo
+        ? ''
+        : (draft.beforeContent || matchedSkill?.content || '');
+      const beforeBytes = isBiz && !targetExistsInScannedRepo
+        ? 0
+        : draft.beforeBytes !== undefined && Number.isFinite(draft.beforeBytes) && draft.beforeBytes >= 0
+          ? Math.floor(draft.beforeBytes)
+          : effectiveBeforeContent
+            ? Buffer.byteLength(effectiveBeforeContent, 'utf8')
+            : matchedSkill?.bytes ?? 0;
       const afterBytes = Buffer.byteLength(draft.afterContent, 'utf8');
-      const rawDiff = draft.diff?.trim() && validateUnifiedDiffTarget(draft.diff, draft.targetPath)
+      const rawDiff = draft.diff?.trim() && validateUnifiedDiffTarget(draft.diff, draft.targetPath) && !(isBiz && !targetExistsInScannedRepo && draft.beforeContent)
         ? draft.diff
         : buildUnifiedDiff(draft.targetPath, effectiveBeforeContent, draft.afterContent);
       if (!validateUnifiedDiffTarget(rawDiff, draft.targetPath)) {
+        rejectedOutputCount += 1;
         continue;
       }
       allowedProposals.push({
@@ -500,14 +679,30 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       });
     }
 
+    // Whenever ANY truncation, invalid-output filtering, or privacy rejection occurred, narrow acknowledged
+    // inputs strictly to those referenced by the final retained outputs.
+    const hadOutputDropped = driverTruncatedOrFiltered || rejectedOutputCount > 0;
+    if (hadOutputDropped) {
+      const retainedRefs = collectReferencedInputs(
+        {
+          wikiUpdates: rawWikiUpdates,
+          skillProposals: allowedProposals.map((p) => p.draft),
+          openLoops: rawOpenLoops,
+        },
+        traceIdToKeyMap,
+        knownTraceKeys,
+      );
+      validConsumedInboxPaths = validConsumedInboxPaths.filter((p) => retainedRefs.inboxPaths.has(p));
+      validProcessedTraceKeys = validProcessedTraceKeys.filter((k) => retainedRefs.traceKeys.has(k));
+    }
+
     if (
-      driverOutput.wikiUpdates.length === 0
+      rawWikiUpdates.length === 0
       && validConsumedInboxPaths.length === 0
       && allowedProposals.length === 0
-      && driverOutput.openLoops.length === 0
+      && rawOpenLoops.length === 0
     ) {
       const lint = runBotmuxWikiLint(stagingWiki, opts.botmuxBin, opts.botmuxArgs, opts.lintRunner);
-      advanceCursorKeys(validProcessedTraceKeys);
       const summary: CompilerRunSummary = {
         runId,
         wikiId: wiki.id,
@@ -525,7 +720,12 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         lintOk: lint.ok,
         summary: 'No changes detected.',
       };
-      storage.appendCompilerRun(summary);
+      storage.withStateLock(() => {
+        storage.appendCompilerRun(summary);
+        if (!dryRun && lint.ok) {
+          advanceCursorKeysWithSnapshot(validProcessedTraceKeys);
+        }
+      });
       return summary;
     }
 
@@ -535,7 +735,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
     let pagesCreated = 0;
     let pagesUpdated = 0;
 
-    for (const update of driverOutput.wikiUpdates) {
+    for (const update of rawWikiUpdates) {
       const applied = applyWikiUpdate(stagingDir, update, dateStr, scrubOpts);
       stagedWrites.add(update.path);
       if (applied === 'created') pagesCreated += 1;
@@ -568,7 +768,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         wiki.indexMaxLines ?? INDEX_HARD_MAX_LINES,
         INDEX_HARD_MAX_BYTES,
       );
-      atomicWriteFile(join(stagingDir, 'index.md'), nextIndex, 0o644);
+      atomicWriteFile(join(stagingDir, 'index.md'), nextIndex, 0o644, stagingDir);
       stagedWrites.add('index.md');
       appendLogEntry(
         stagingDir,
@@ -616,7 +816,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         finishedAt: new Date().toISOString(),
         dryRun: true,
         driver: driver.name,
-        status: pagesCreated > 0 || pagesUpdated > 0 || inboxConsumed > 0 || allowedProposals.length > 0 || driverOutput.openLoops.length > 0
+        status: pagesCreated > 0 || pagesUpdated > 0 || inboxConsumed > 0 || allowedProposals.length > 0 || rawOpenLoops.length > 0
           ? 'completed'
           : 'noop',
         tracesScanned: safeTraces.length,
@@ -624,21 +824,21 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         wikiPagesUpdated: pagesUpdated,
         wikiPagesCreated: pagesCreated,
         skillProposalsCreated: allowedProposals.length,
-        openLoopsCreated: driverOutput.openLoops.length,
+        openLoopsCreated: rawOpenLoops.length,
         lintOk: true,
-        summary: `[dry-run] ${driverOutput.summary}`,
+        summary: `[dry-run] ${driverSummary}`,
       };
       storage.appendCompilerRun(summary);
       return summary;
     }
 
     // Compute the exact minimal file list to publish to the real wiki.
-    const actualWrites: Array<{ relPath: string; buf: Buffer }> = [];
+    const actualWrites: Array<{ relPath: string; buf: Buffer; publishedSha256: string }> = [];
     for (const relPath of [...stagedWrites].sort(compareAscii)) {
       const stagedBuf = readBoundedFileNoFollow(resolveSafePath(stagingDir, relPath, { mustExist: true }).absPath, MAX_STAGE_FILE_BYTES);
       const stagedHash = sha256Hex(stagedBuf);
       if (initialHashes.get(relPath) !== stagedHash) {
-        actualWrites.push({ relPath, buf: stagedBuf });
+        actualWrites.push({ relPath, buf: stagedBuf, publishedSha256: stagedHash });
       }
     }
     const actualDeletes = [...stagedDeletes]
@@ -647,6 +847,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
     const changedPaths = [...actualWrites.map((w) => w.relPath), ...actualDeletes];
 
     // Pre-flight verification before touching the live wiki.
+    let prePublishIndexOids = new Map<string, string>();
     if (isRepo && changedPaths.length > 0) {
       const currentHead = getCurrentGitHead(canonicalRoot);
       if (currentHead !== headBefore) {
@@ -658,7 +859,22 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       }
       if (headBefore) {
         const stagedConflict = execGit(canonicalRoot, ['diff', '--cached', '--name-only', headBefore, '--', ...changedPaths]);
-        if (stagedConflict.status === 0 && stagedConflict.stdout.trim().length > 0) {
+        if (stagedConflict.status !== 0) {
+          throw new Error(`git diff --cached failed: ${stagedConflict.stderr.trim()}`);
+        }
+        if (stagedConflict.stdout.trim().length > 0) {
+          throw new SecurityError(
+            'concurrent_staged_conflict',
+            `Wiki index already has staged changes overlapping compiler paths: ${stagedConflict.stdout.trim().split('\n').join(', ')}`,
+            409,
+          );
+        }
+      } else {
+        const stagedConflict = execGit(canonicalRoot, ['ls-files', '--cached', '--', ...changedPaths]);
+        if (stagedConflict.status !== 0) {
+          throw new Error(`git ls-files --cached failed: ${stagedConflict.stderr.trim()}`);
+        }
+        if (stagedConflict.stdout.trim().length > 0) {
           throw new SecurityError(
             'concurrent_staged_conflict',
             `Wiki index already has staged changes overlapping compiler paths: ${stagedConflict.stdout.trim().split('\n').join(', ')}`,
@@ -666,347 +882,219 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
           );
         }
       }
+      prePublishIndexOids = readGitIndexOids(canonicalRoot, changedPaths);
     }
 
-    const verifyLiveFileMatchesInitial = (relPath: string): { targetAbs: string; currentBuf?: Buffer } => {
-      const resolved = resolveSafePath(canonicalRoot, relPath, { mustExist: false });
-      const st = tryLstat(resolved.absPath);
-      const initialHash = initialHashes.get(relPath);
-      if (st && (st.isSymbolicLink() || !st.isFile())) {
-        throw new SecurityError('symlink_rejected', `Live wiki path became unsafe: ${relPath}`, 409);
-      }
-      if (initialHash === undefined) {
-        if (st) {
-          throw new SecurityError('concurrent_modification', `File was created concurrently: ${relPath}`, 409);
-        }
-        return { targetAbs: resolved.absPath };
-      }
-      if (!st) {
-        throw new SecurityError('concurrent_modification', `File was removed concurrently: ${relPath}`, 409);
-      }
-      const currentBuf = readBoundedFileNoFollow(resolved.absPath, MAX_STAGE_FILE_BYTES);
-      if (sha256Hex(currentBuf) !== initialHash) {
-        throw new SecurityError('concurrent_modification', `File was modified concurrently: ${relPath}`, 409);
-      }
-      return { targetAbs: resolved.absPath, currentBuf };
-    };
-
-    for (const w of actualWrites) verifyLiveFileMatchesInitial(w.relPath);
-    for (const d of actualDeletes) verifyLiveFileMatchesInitial(d);
-
-    // Publish exact file edits and inbox removals with per-file backups.
+    // Publish exact file edits and inbox removals with per-file backups (registering strictly after success).
     if (changedPaths.length > 0) {
       touchedRealWiki = true;
-      for (const w of actualWrites) {
-        const { targetAbs, currentBuf } = verifyLiveFileMatchesInitial(w.relPath);
-        if (currentBuf !== undefined) {
-          const backupAbs = join(backupDir, ...w.relPath.split('/'));
-          atomicWriteFile(backupAbs, currentBuf, 0o600);
-          appliedWrites.push({ relPath: w.relPath, existed: true, backupAbs });
-        } else {
-          appliedWrites.push({ relPath: w.relPath, existed: false });
-        }
-        atomicWriteFile(targetAbs, w.buf, 0o644);
-      }
-
-      for (const relPath of actualDeletes) {
-        const { targetAbs, currentBuf } = verifyLiveFileMatchesInitial(relPath);
-        if (currentBuf === undefined) {
-          throw new SecurityError('concurrent_modification', `Inbox note disappeared concurrently: ${relPath}`, 409);
-        }
-        const backupAbs = join(backupDir, ...relPath.split('/'));
-        atomicWriteFile(backupAbs, currentBuf, 0o600);
-        const subRel = relPath.startsWith('inbox/') ? relPath.slice('inbox/'.length) : relPath;
-        atomicWriteFile(join(consumedRunDir, ...subRel.split('/')), currentBuf, 0o600);
-        unlinkSync(targetAbs);
-        appliedDeletes.push({ relPath, backupAbs });
-      }
+      publishWikiFiles({
+        canonicalRoot,
+        initialHashes,
+        actualWrites,
+        actualDeletes,
+        backupDir,
+        backupTrustedRoot: storage.stateDir,
+        consumedRunDir,
+        consumedTrustedRoot: storage.stateDir,
+        appliedWrites,
+        appliedDeletes,
+        deleteRestoreMode: 0o600,
+        maxFileBytes: MAX_STAGE_FILE_BYTES,
+        onFileWritten: opts.onFileWritten,
+      });
     }
 
-    // Commit ONLY the exact compiler-owned paths using an isolated GIT_INDEX_FILE and atomic HEAD CAS.
+    // Commit exact in-memory published bytes via hash-object + isolated GIT_INDEX_FILE + atomic HEAD CAS.
     let commitSha: string | undefined;
     let gitChanged = changedPaths.length > 0;
+    let indexSyncWarnings: string[] = [];
     if (isRepo && changedPaths.length > 0) {
-      const idxEnv = { GIT_INDEX_FILE: tmpIndexPath };
-      if (headBefore) {
-        const rt = execGit(canonicalRoot, ['read-tree', headBefore], { env: idxEnv });
-        if (rt.status !== 0) {
-          throw new Error(`git read-tree failed: ${rt.stderr.trim()}`);
-        }
-      }
-      if (actualWrites.length > 0) {
-        const addRes = execGit(canonicalRoot, ['add', '--', ...actualWrites.map((w) => w.relPath)], { env: idxEnv });
-        if (addRes.status !== 0) {
-          throw new Error(`git add failed: ${addRes.stderr.trim()}`);
-        }
-      }
-      if (actualDeletes.length > 0) {
-        const rmRes = execGit(
-          canonicalRoot,
-          ['rm', '--cached', '--ignore-unmatch', '--', ...actualDeletes],
-          { env: idxEnv },
-        );
-        if (rmRes.status !== 0) {
-          throw new Error(`git rm --cached failed: ${rmRes.stderr.trim()}`);
-        }
-      }
-      const treeRes = execGit(canonicalRoot, ['write-tree'], { env: idxEnv });
-      if (treeRes.status !== 0) {
-        throw new Error(`git write-tree failed: ${treeRes.stderr.trim()}`);
-      }
-      const newTreeSha = treeRes.stdout.trim();
-
-      let headTreeSha: string | undefined;
-      if (headBefore) {
-        const ht = execGit(canonicalRoot, ['rev-parse', '--verify', `${headBefore}^{tree}`]);
-        if (ht.status === 0) headTreeSha = ht.stdout.trim();
-      }
-
-      if (headTreeSha && newTreeSha === headTreeSha) {
-        gitChanged = false;
-      } else {
-        const preCommitHead = getCurrentGitHead(canonicalRoot);
-        if (preCommitHead !== headBefore) {
-          throw new SecurityError(
-            'concurrent_git_head_changed',
-            'Wiki repository HEAD changed concurrently before commit',
-            409,
-          );
-        }
-        const commitMsg = sanitizeSingleLine(
-          `chore(wiki): compile ${wiki.id} (+${pagesCreated}/~${pagesUpdated}, inbox=${inboxConsumed})`,
-          180,
-        );
-        const commitTreeArgs = [
-          '-c', 'commit.gpgsign=false',
-          'commit-tree',
-          newTreeSha,
-          ...(headBefore ? ['-p', headBefore] : []),
-          '-m',
-          commitMsg,
-        ];
-        const ctRes = execGit(canonicalRoot, commitTreeArgs, {
-          env: {
-            GIT_AUTHOR_NAME: 'cognition-compiler',
-            GIT_AUTHOR_EMAIL: 'cognition-compiler@local',
-            GIT_COMMITTER_NAME: 'cognition-compiler',
-            GIT_COMMITTER_EMAIL: 'cognition-compiler@local',
-          },
-        });
-        if (ctRes.status !== 0) {
-          throw new Error(`git commit-tree failed: ${ctRes.stderr.trim()}`);
-        }
-        const newCommitSha = ctRes.stdout.trim();
-        const casRes = execGit(canonicalRoot, [
-          'update-ref',
-          '-m',
-          commitMsg,
-          'HEAD',
-          newCommitSha,
-          headBefore ?? ZERO_GIT_OID,
-        ]);
-        if (casRes.status !== 0) {
-          throw new SecurityError(
-            'concurrent_git_head_changed',
-            `Failed to advance HEAD atomically (concurrent update): ${casRes.stderr.trim()}`,
-            409,
-          );
-        }
-        commitSha = newCommitSha;
-        publishedCommitSha = newCommitSha;
-        gitChanged = true;
-
-        // Sync ONLY the compiler-owned paths in the repository's real index so unrelated staged files remain intact.
-        execGit(canonicalRoot, ['reset', '--quiet', newCommitSha, '--', ...changedPaths]);
-      }
+      const commitMsg = sanitizeSingleLine(
+        `chore(wiki): compile ${wiki.id} (+${pagesCreated}/~${pagesUpdated}, inbox=${inboxConsumed})`,
+        180,
+      );
+      const committed = commitPublishedWikiChanges({
+        canonicalRoot,
+        tmpIndexPath,
+        headBefore,
+        prePublishIndexOids,
+        actualWrites,
+        actualDeletes,
+        appliedWrites,
+        appliedDeletes,
+        commitMessage: commitMsg,
+        maxFileBytes: MAX_STAGE_FILE_BYTES,
+        onBeforeCommit: opts.onBeforeCommit,
+      });
+      commitSha = committed.commitSha;
+      publishedCommitSha = committed.commitSha;
+      gitChanged = committed.gitChanged;
+      indexSyncWarnings = committed.warnings;
     }
 
     const finishedAt = new Date().toISOString();
 
-    // Persist new skill proposals under shared state lock; do NOT write .patch files until approved (P1-09).
-    let proposalsCreated = 0;
-    if (allowedProposals.length > 0) {
-      proposalsCreated = storage.updateProposals((existingProposals) => {
-        const pendingKeys = new Set(
-          existingProposals
-            .filter((p) => p.status === 'pending')
-            .map((p) => `${p.wikiId ?? ''}:${p.kind}:${p.repoName ?? ''}:${p.targetPath}`),
-        );
-        let added = 0;
-        for (const item of allowedProposals) {
-          const { draft, beforeBytes, afterBytes, scrubbedDiff, privacyDomain } = item;
-          const key = `${wiki.id}:${draft.kind}:${draft.repoName ?? ''}:${draft.targetPath}`;
-          if (pendingKeys.has(key)) continue;
-          pendingKeys.add(key);
-          const proposalId = `prop-${dateStr.replace(/-/g, '')}-${randomUUID().slice(0, 8)}`;
-          const metrics = computeBloatMetrics(beforeBytes, afterBytes);
-          const proposal: EvolutionProposal = {
-            proposalId,
-            createdAt: finishedAt,
-            status: 'pending',
-            wikiId: wiki.id,
-            privacyDomain,
-            kind: draft.kind,
-            ...(draft.repoName ? { repoName: draft.repoName } : {}),
-            targetPath: draft.targetPath,
-            title: sanitizeSingleLine(scrubText(draft.title, scrubOpts), 160),
-            rationale: sanitizeMultiline(scrubText(draft.rationale, scrubOpts), 2000),
-            evidenceIds: draft.evidenceIds,
-            diff: scrubbedDiff,
-            beforeBytes,
-            afterBytes,
-            ...metrics,
-            evalGateStatus: 'not_run',
-          };
-          existingProposals.unshift(proposal);
-          added += 1;
-        }
-        return added;
-      });
-    }
-
-    // Persist new open loops under shared state lock, carrying wikiId and privacyDomain.
-    let loopsCreated = 0;
-    if (driverOutput.openLoops.length > 0) {
-      loopsCreated = storage.updateOpenLoops((existingLoops) => {
-        const activeLoopKeys = new Set(
-          existingLoops
-            .filter((l) => l.status !== 'resolved' && l.status !== 'dismissed')
-            .map((l) => `${l.wikiId ?? ''}:${l.kind}:${l.title.toLowerCase()}`),
-        );
-        let added = 0;
-        for (const draft of driverOutput.openLoops as CompilerOpenLoopDraft[]) {
-          const cleanTitle = sanitizeSingleLine(scrubText(draft.title, scrubOpts), 180);
-          const key = `${wiki.id}:${draft.kind}:${cleanTitle.toLowerCase()}`;
-          if (activeLoopKeys.has(key)) continue;
-          activeLoopKeys.add(key);
-          const privacyDomain = resolvePrivacyDomain(wiki, draft.evidenceRefs, tracesById);
-          const loop: OpenLoopRecord = {
-            schemaVersion: 1,
-            loopId: `loop-${toSlug(cleanTitle, 20, 'item-')}-${randomUUID().slice(0, 6)}`,
-            wikiId: wiki.id,
-            privacyDomain,
-            kind: draft.kind,
-            title: cleanTitle,
-            entities: draft.entities.map((e) => toSlug(e, 40, 'item-')),
-            status: 'watching',
-            openedAt: finishedAt,
-            updatedAt: finishedAt,
-            ...(draft.dueAt ? { dueAt: draft.dueAt } : {}),
-            lastEvidenceAt: finishedAt,
-            ...(draft.hypothesis ? { hypothesis: sanitizeSingleLine(scrubText(draft.hypothesis, scrubOpts), 400) } : {}),
-            evidenceRefs: draft.evidenceRefs,
-          };
-          existingLoops.unshift(loop);
-          added += 1;
-        }
-        return added;
-      });
-    }
-
-    // Update persisted wiki lint status & ONLY the processed trace cursor keys.
-    storage.updateState((st) => {
-      st.wikiStatus[wiki.id] = {
-        lastCompiledAt: finishedAt,
-        lastLintAt: finishedAt,
-        lintStatus: 'pass',
-        lintErrorCount: 0,
-        lintWarningCount: lint.warnings.length,
-      };
-      if (validProcessedTraceKeys.length > 0) {
-        st.traces.lastIngestedAt = finishedAt;
+    // Persist proposals, openLoops, wikiStatus, and compiler-runs.json under .state.lock FIRST,
+    // and advance trace-cursor.json LAST so any earlier failure leaves the cursor untouched.
+    const summary = storage.withStateLock(() => {
+      let proposalsCreated = 0;
+      if (allowedProposals.length > 0) {
+        proposalsCreated = storage.updateProposals((existingProposals) => {
+          const pendingKeys = new Set(
+            existingProposals
+              .filter((p) => p.status === 'pending')
+              .map((p) => `${p.wikiId ?? ''}:${p.kind}:${p.repoName ?? ''}:${p.targetPath}`),
+          );
+          let added = 0;
+          for (const item of allowedProposals) {
+            const { draft, beforeBytes, afterBytes, scrubbedDiff, privacyDomain } = item;
+            const key = `${wiki.id}:${draft.kind}:${draft.repoName ?? ''}:${draft.targetPath}`;
+            if (pendingKeys.has(key)) continue;
+            pendingKeys.add(key);
+            const proposalId = `prop-${dateStr.replace(/-/g, '')}-${randomUUID().slice(0, 8)}`;
+            const metrics = computeBloatMetrics(beforeBytes, afterBytes);
+            const proposal: EvolutionProposal = {
+              proposalId,
+              createdAt: finishedAt,
+              status: 'pending',
+              wikiId: wiki.id,
+              privacyDomain,
+              kind: draft.kind,
+              ...(draft.repoName ? { repoName: draft.repoName } : {}),
+              targetPath: draft.targetPath,
+              title: sanitizeSingleLine(scrubText(draft.title, scrubOpts), 160),
+              rationale: sanitizeMultiline(scrubText(draft.rationale, scrubOpts), 2000),
+              evidenceIds: sanitizeEvidenceRefs(draft.evidenceIds, scrubOpts),
+              diff: scrubbedDiff,
+              beforeBytes,
+              afterBytes,
+              ...metrics,
+              evalGateStatus: 'not_run',
+            };
+            existingProposals.unshift(proposal);
+            added += 1;
+          }
+          return added;
+        });
       }
+
+      let loopsCreated = 0;
+      if (rawOpenLoops.length > 0) {
+        loopsCreated = storage.updateOpenLoops((existingLoops) => {
+          const activeLoopKeys = new Set(
+            existingLoops
+              .filter((l) => l.status !== 'resolved' && l.status !== 'dismissed')
+              .map((l) => `${l.wikiId ?? ''}:${l.kind}:${l.title.toLowerCase()}`),
+          );
+          let added = 0;
+          for (const draft of rawOpenLoops) {
+            const cleanTitle = sanitizeSingleLine(scrubText(draft.title, scrubOpts), 180);
+            const key = `${wiki.id}:${draft.kind}:${cleanTitle.toLowerCase()}`;
+            if (activeLoopKeys.has(key)) continue;
+            activeLoopKeys.add(key);
+            const privacyDomain = resolvePrivacyDomain(wiki, draft.evidenceRefs, tracesById);
+            const loop: OpenLoopRecord = {
+              schemaVersion: 1,
+              loopId: `loop-${toSlug(cleanTitle, 20, 'item-')}-${randomUUID().slice(0, 6)}`,
+              wikiId: wiki.id,
+              privacyDomain,
+              kind: draft.kind,
+              title: cleanTitle,
+              entities: draft.entities.map((e) => toSlug(e, 40, 'item-')),
+              status: 'watching',
+              openedAt: finishedAt,
+              updatedAt: finishedAt,
+              ...(draft.dueAt ? { dueAt: draft.dueAt } : {}),
+              lastEvidenceAt: finishedAt,
+              ...(draft.hypothesis ? { hypothesis: sanitizeSingleLine(scrubText(draft.hypothesis, scrubOpts), 400) } : {}),
+              evidenceRefs: sanitizeEvidenceRefs(draft.evidenceRefs, scrubOpts),
+            };
+            existingLoops.unshift(loop);
+            added += 1;
+          }
+          return added;
+        });
+      }
+
+      storage.updateState((st) => {
+        st.wikiStatus[wiki.id] = {
+          lastCompiledAt: finishedAt,
+          lastLintAt: finishedAt,
+          lintStatus: 'pass',
+          lintErrorCount: 0,
+          lintWarningCount: lint.warnings.length,
+        };
+        if (validProcessedTraceKeys.length > 0) {
+          st.traces.lastIngestedAt = finishedAt;
+        }
+      });
+
+      const runStatus: CompilerRunSummary['status'] =
+        gitChanged || proposalsCreated > 0 || loopsCreated > 0 ? 'completed' : 'noop';
+      const wikiUpdatesApplied = pagesCreated + pagesUpdated;
+      const postDedupSummary = runStatus === 'noop'
+        ? `No new changes after deduplication (${inboxConsumed} inbox note(s), ${validProcessedTraceKeys.length} trace(s) processed).`
+        : driver.name === 'heuristic' || proposalsCreated !== allowedProposals.length || loopsCreated !== rawOpenLoops.length
+          ? `${driver.name === 'heuristic' ? 'Heuristic' : driver.name} compile produced ${wikiUpdatesApplied} wiki update(s) (+${pagesCreated}/~${pagesUpdated}), ${proposalsCreated} proposal(s), ${loopsCreated} open loop(s) from ${inboxConsumed} inbox note(s) and ${validProcessedTraceKeys.length} trace(s).`
+          : driverSummary;
+      const warnSuffix = indexSyncWarnings.length > 0
+        ? ` [${indexSyncWarnings.length} index sync warning(s)]`
+        : '';
+
+      const runSummary: CompilerRunSummary = {
+        runId,
+        wikiId: wiki.id,
+        startedAt,
+        finishedAt,
+        dryRun: false,
+        driver: driver.name,
+        status: runStatus,
+        tracesScanned: safeTraces.length,
+        inboxConsumed,
+        wikiPagesUpdated: pagesUpdated,
+        wikiPagesCreated: pagesCreated,
+        skillProposalsCreated: proposalsCreated,
+        openLoopsCreated: loopsCreated,
+        lintOk: true,
+        ...(commitSha ? { commitSha } : {}),
+        summary: sanitizeSingleLine(scrubText(`${postDedupSummary}${warnSuffix}`, scrubOpts), 300),
+        ...(indexSyncWarnings.length > 0 ? { warnings: indexSyncWarnings } : {}),
+      };
+      storage.appendCompilerRun(runSummary);
+      advanceCursorKeysWithSnapshot(validProcessedTraceKeys);
+      return runSummary;
     });
-    advanceCursorKeys(validProcessedTraceKeys);
-
-    const runStatus: CompilerRunSummary['status'] =
-      gitChanged || proposalsCreated > 0 || loopsCreated > 0 ? 'completed' : 'noop';
-
-    const wikiUpdatesApplied = pagesCreated + pagesUpdated;
-    const postDedupSummary = runStatus === 'noop'
-      ? `No new changes after deduplication (${inboxConsumed} inbox note(s), ${validProcessedTraceKeys.length} trace(s) processed).`
-      : driver.name === 'heuristic' || proposalsCreated !== allowedProposals.length || loopsCreated !== driverOutput.openLoops.length
-        ? `${driver.name === 'heuristic' ? 'Heuristic' : driver.name} compile produced ${wikiUpdatesApplied} wiki update(s) (+${pagesCreated}/~${pagesUpdated}), ${proposalsCreated} proposal(s), ${loopsCreated} open loop(s) from ${inboxConsumed} inbox note(s) and ${validProcessedTraceKeys.length} trace(s).`
-        : driverOutput.summary;
-
-    const summary: CompilerRunSummary = {
-      runId,
-      wikiId: wiki.id,
-      startedAt,
-      finishedAt,
-      dryRun: false,
-      driver: driver.name,
-      status: runStatus,
-      tracesScanned: safeTraces.length,
-      inboxConsumed,
-      wikiPagesUpdated: pagesUpdated,
-      wikiPagesCreated: pagesCreated,
-      skillProposalsCreated: proposalsCreated,
-      openLoopsCreated: loopsCreated,
-      lintOk: true,
-      ...(commitSha ? { commitSha } : {}),
-      summary: sanitizeSingleLine(scrubText(postDedupSummary, scrubOpts), 300),
-    };
-    storage.appendCompilerRun(summary);
     return summary;
   } catch (err) {
     if (err instanceof CompileBusyError) throw err;
     const rollbackErrors: string[] = [];
     if (touchedRealWiki && (appliedWrites.length > 0 || appliedDeletes.length > 0 || publishedCommitSha)) {
-      if (isRepo && publishedCommitSha) {
-        try {
-          const curHead = getCurrentGitHead(canonicalRoot);
-          if (curHead === publishedCommitSha && headBefore) {
-            const cas = execGit(canonicalRoot, ['update-ref', '-m', 'cognition-compiler rollback', 'HEAD', headBefore, publishedCommitSha]);
-            if (cas.status !== 0) {
-              rollbackErrors.push(`HEAD rollback rejected: ${cas.stderr.trim()}`);
-            } else {
-              const allPaths = [...appliedWrites.map((w) => w.relPath), ...appliedDeletes.map((d) => d.relPath)];
-              if (allPaths.length > 0) {
-                execGit(canonicalRoot, ['reset', '--quiet', headBefore, '--', ...allPaths]);
-              }
-            }
-          } else if (curHead !== publishedCommitSha) {
-            rollbackErrors.push(`HEAD moved concurrently (${curHead ?? 'none'} !== ${publishedCommitSha}); left HEAD untouched`);
-          }
-        } catch (rbErr) {
-          rollbackErrors.push(`git rollback failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
-        }
-      }
-
-      for (let i = appliedWrites.length - 1; i >= 0; i -= 1) {
-        const entry = appliedWrites[i]!;
-        try {
-          const targetAbs = resolveSafePath(canonicalRoot, entry.relPath, { mustExist: false }).absPath;
-          if (entry.existed && entry.backupAbs) {
-            const buf = readBoundedFileNoFollow(entry.backupAbs, MAX_STAGE_FILE_BYTES);
-            atomicWriteFile(targetAbs, buf, 0o644);
-          } else {
-            const st = tryLstat(targetAbs);
-            if (st && st.isFile() && !st.isSymbolicLink()) {
-              unlinkSync(targetAbs);
-            }
-          }
-        } catch (rbErr) {
-          rollbackErrors.push(`restore write ${entry.relPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
-        }
-      }
-
-      for (let i = appliedDeletes.length - 1; i >= 0; i -= 1) {
-        const entry = appliedDeletes[i]!;
-        try {
-          const targetAbs = resolveSafePath(canonicalRoot, entry.relPath, { mustExist: false }).absPath;
-          const buf = readBoundedFileNoFollow(entry.backupAbs, MAX_STAGE_FILE_BYTES);
-          atomicWriteFile(targetAbs, buf, 0o600);
-        } catch (rbErr) {
-          rollbackErrors.push(`restore delete ${entry.relPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
-        }
-      }
-
+      rollbackErrors.push(
+        ...rollbackPublishedWikiChanges({
+          canonicalRoot,
+          isRepo,
+          headBefore,
+          headSymRefBefore,
+          publishedCommitSha,
+          appliedWrites,
+          appliedDeletes,
+          maxFileBytes: MAX_STAGE_FILE_BYTES,
+        }),
+      );
       if (rollbackErrors.length > 0) {
         preserveBackupDir = true;
-      } else {
+      } else if (consumedRunDir) {
         try { rmSync(consumedRunDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
+
+    if (cursorAdvanced && cursorSnapshotBefore !== undefined) {
+      try {
+        storage.saveTraceCursor(cursorSnapshotBefore, wiki.id);
+      } catch (curErr) {
+        rollbackErrors.push(`restore trace cursor: ${curErr instanceof Error ? curErr.message : String(curErr)}`);
+        preserveBackupDir = true;
       }
     }
 
@@ -1015,8 +1103,9 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       : err instanceof Error
         ? err.message
         : 'Unknown compile error';
+    const backupNote = backupDir ? `backup preserved at ${backupDir}` : 'backup path unavailable';
     const fullErr = rollbackErrors.length > 0
-      ? `${baseErr}; rollback incomplete (backup preserved at ${backupDir}): ${rollbackErrors.join(' | ')}`
+      ? `${baseErr}; rollback incomplete (${backupNote}): ${rollbackErrors.join(' | ')}`
       : baseErr;
 
     const summary: CompilerRunSummary = {
@@ -1035,7 +1124,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       openLoopsCreated: 0,
       lintOk: false,
       summary: rollbackErrors.length > 0
-        ? `Compile failed; rollback incomplete — backup preserved at ${backupDir}.`
+        ? `Compile failed; rollback incomplete — ${backupNote}.`
         : touchedRealWiki
           ? 'Compile failed; published files restored from per-file backup.'
           : 'Compile failed in staging; live wiki was not modified.',
@@ -1048,9 +1137,13 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
     }
     return summary;
   } finally {
-    try { rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
-    try { rmSync(tmpIndexPath, { force: true }); } catch { /* ignore */ }
-    if (!preserveBackupDir) {
+    if (stagingDir) {
+      try { rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    if (tmpIndexPath) {
+      try { rmSync(tmpIndexPath, { force: true }); } catch { /* ignore */ }
+    }
+    if (backupDir && !preserveBackupDir) {
       try { rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
     releaseLock();
@@ -1068,7 +1161,6 @@ function applyWikiUpdate(
     throw new SecurityError('invalid_wiki_update_path', `Path ${update.path} does not match type ${update.type}`, 400);
   }
   const resolved = resolveSafePath(stagingRoot, update.path, { mustExist: false });
-  mkdirSync(dirname(resolved.absPath), { recursive: true, mode: 0o755 });
 
   const cleanTitle = sanitizeSingleLine(scrubText(update.title, scrubOpts), 160);
   const cleanSummary = sanitizeSingleLine(scrubText(update.summary, scrubOpts), 240) || cleanTitle;
@@ -1094,7 +1186,7 @@ function applyWikiUpdate(
       sources: mergedSources,
       body: mergedBody,
     });
-    atomicWriteFile(resolved.absPath, rendered, 0o644);
+    atomicWriteFile(resolved.absPath, rendered, 0o644, stagingRoot);
     return 'updated';
   }
 
@@ -1106,6 +1198,6 @@ function applyWikiUpdate(
     sources: [...new Set(cleanSources)],
     body: cleanBody,
   });
-  atomicWriteFile(resolved.absPath, rendered, 0o644);
+  atomicWriteFile(resolved.absPath, rendered, 0o644, stagingRoot);
   return existingStat ? 'updated' : 'created';
 }

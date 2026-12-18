@@ -1,4 +1,4 @@
-import { buildUnifiedDiff, type ScannedBusinessSkillContent } from './business-repos.js';
+import { buildUnifiedDiff, detectDominantEol, type ScannedBusinessSkillContent } from './business-repos.js';
 import {
   ENV_VAR_NAME_RE,
   isPlainRecord,
@@ -31,6 +31,8 @@ import {
   type WikiPageType,
 } from './types.js';
 
+export type CompilerTrack = 'both' | 'wiki' | 'business';
+
 export interface CompilerDriverInput {
   wiki: WikiConfig;
   inboxNotes: WikiInboxNoteItem[];
@@ -41,6 +43,8 @@ export interface CompilerDriverInput {
   businessRepoSummaries: BusinessRepoSnapshot[];
   businessSkillContents?: readonly ScannedBusinessSkillContent[];
   salt: string;
+  compileTrack?: CompilerTrack;
+  allowBusinessProposals?: boolean;
 }
 
 export interface CompilerDriver {
@@ -172,7 +176,7 @@ interface ValidatedCompilerOutputMeta {
   output: CompilerDriverOutput;
   hasExplicitConsumedInbox: boolean;
   hasExplicitProcessedTraces: boolean;
-  wikiUpdatesTruncated: boolean;
+  anyOutputTruncatedOrFiltered: boolean;
 }
 
 function validateCompilerOutputWithMeta(raw: unknown): ValidatedCompilerOutputMeta {
@@ -180,18 +184,28 @@ function validateCompilerOutputWithMeta(raw: unknown): ValidatedCompilerOutputMe
     throw new SecurityError('invalid_compiler_output', 'Compiler driver must return a JSON object', 500);
   }
   const rawWikiUpdates = Array.isArray(raw.wikiUpdates) ? raw.wikiUpdates : [];
-  const wikiUpdatesTruncated = rawWikiUpdates.length > MAX_WIKI_UPDATES;
+  let anyOutputTruncatedOrFiltered = (raw.wikiUpdates !== undefined && !Array.isArray(raw.wikiUpdates))
+    || rawWikiUpdates.length > MAX_WIKI_UPDATES;
   const wikiUpdates: CompilerWikiUpdate[] = [];
   for (const item of rawWikiUpdates.slice(0, MAX_WIKI_UPDATES)) {
-    if (!isPlainRecord(item)) continue;
+    if (!isPlainRecord(item)) {
+      anyOutputTruncatedOrFiltered = true;
+      continue;
+    }
     const type = typeof item.type === 'string' && VALID_PAGE_TYPES.has(item.type)
       ? (item.type as WikiPageType)
       : undefined;
-    if (!type) continue;
+    if (!type) {
+      anyOutputTruncatedOrFiltered = true;
+      continue;
+    }
     const expectedDir = WIKI_PAGE_DIRS[type];
     let relPath = typeof item.path === 'string' ? item.path.trim().replace(/\\/g, '/') : '';
     const title = sanitizeSingleLine(item.title, 160);
-    if (!title) continue;
+    if (!title) {
+      anyOutputTruncatedOrFiltered = true;
+      continue;
+    }
     if (!relPath) {
       relPath = `${expectedDir}/${toSlug(title, 40, slugPrefixForPageType(type))}.md`;
     }
@@ -205,7 +219,10 @@ function validateCompilerOutputWithMeta(raw: unknown): ValidatedCompilerOutputMe
     }
     const summary = sanitizeSingleLine(item.summary, 240) || title;
     const body = sanitizeMultiline(item.body, 32768);
-    if (!body) continue;
+    if (!body) {
+      anyOutputTruncatedOrFiltered = true;
+      continue;
+    }
     const sources = Array.isArray(item.sources)
       ? item.sources.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 32)
       : [];
@@ -214,17 +231,31 @@ function validateCompilerOutputWithMeta(raw: unknown): ValidatedCompilerOutputMe
   }
 
   const skillProposals: CompilerSkillProposalDraft[] = [];
-  if (Array.isArray(raw.skillProposals)) {
+  if (raw.skillProposals !== undefined && !Array.isArray(raw.skillProposals)) {
+    anyOutputTruncatedOrFiltered = true;
+  } else if (Array.isArray(raw.skillProposals)) {
+    if (raw.skillProposals.length > MAX_PROPOSALS) {
+      anyOutputTruncatedOrFiltered = true;
+    }
     for (const item of raw.skillProposals.slice(0, MAX_PROPOSALS)) {
-      if (!isPlainRecord(item)) continue;
+      if (!isPlainRecord(item)) {
+        anyOutputTruncatedOrFiltered = true;
+        continue;
+      }
       const kind = typeof item.kind === 'string' && VALID_PROPOSAL_KINDS.has(item.kind)
         ? (item.kind as ProposalKind)
         : 'skill';
       const targetPath = sanitizeSingleLine(item.targetPath, 256).replace(/\\/g, '/');
-      if (!targetPath || targetPath.includes('..') || targetPath.startsWith('/')) continue;
+      if (!targetPath || targetPath.includes('..') || targetPath.startsWith('/')) {
+        anyOutputTruncatedOrFiltered = true;
+        continue;
+      }
       const title = sanitizeSingleLine(item.title, 160);
       const rationale = sanitizeMultiline(item.rationale, 2000);
-      if (!title || !rationale) continue;
+      if (!title || !rationale) {
+        anyOutputTruncatedOrFiltered = true;
+        continue;
+      }
       const beforeContent = typeof item.beforeContent === 'string' ? item.beforeContent : '';
       const afterContent = typeof item.afterContent === 'string' ? item.afterContent : '';
       const rawDiff = typeof item.diff === 'string' && item.diff.trim() ? item.diff : '';
@@ -249,14 +280,25 @@ function validateCompilerOutputWithMeta(raw: unknown): ValidatedCompilerOutputMe
   }
 
   const openLoops: CompilerOpenLoopDraft[] = [];
-  if (Array.isArray(raw.openLoops)) {
+  if (raw.openLoops !== undefined && !Array.isArray(raw.openLoops)) {
+    anyOutputTruncatedOrFiltered = true;
+  } else if (Array.isArray(raw.openLoops)) {
+    if (raw.openLoops.length > MAX_OPEN_LOOPS) {
+      anyOutputTruncatedOrFiltered = true;
+    }
     for (const item of raw.openLoops.slice(0, MAX_OPEN_LOOPS)) {
-      if (!isPlainRecord(item)) continue;
+      if (!isPlainRecord(item)) {
+        anyOutputTruncatedOrFiltered = true;
+        continue;
+      }
       const kind = typeof item.kind === 'string' && VALID_LOOP_KINDS.has(item.kind)
         ? (item.kind as OpenLoopKind)
         : 'question';
       const title = sanitizeSingleLine(item.title, 180);
-      if (!title) continue;
+      if (!title) {
+        anyOutputTruncatedOrFiltered = true;
+        continue;
+      }
       const entities = Array.isArray(item.entities)
         ? item.entities.filter((e): e is string => typeof e === 'string' && e.trim().length > 0).slice(0, 12)
         : [];
@@ -299,10 +341,18 @@ function validateCompilerOutputWithMeta(raw: unknown): ValidatedCompilerOutputMe
     || `Compiled ${wikiUpdates.length} wiki updates, ${skillProposals.length} proposals, ${openLoops.length} open loops.`;
 
   return {
-    output: { wikiUpdates, skillProposals, openLoops, consumedInboxPaths, processedTraceKeys, summary },
+    output: {
+      wikiUpdates,
+      skillProposals,
+      openLoops,
+      consumedInboxPaths,
+      processedTraceKeys,
+      summary,
+      ...(anyOutputTruncatedOrFiltered ? { truncatedOrFiltered: true } : {}),
+    },
     hasExplicitConsumedInbox,
     hasExplicitProcessedTraces,
-    wikiUpdatesTruncated,
+    anyOutputTruncatedOrFiltered,
   };
 }
 
@@ -310,14 +360,16 @@ export function validateCompilerOutput(raw: unknown): CompilerDriverOutput {
   return validateCompilerOutputWithMeta(raw).output;
 }
 
-function collectReferencedInputs(
-  output: CompilerDriverOutput,
+export function collectReferencedInputs(
+  output: Pick<CompilerDriverOutput, 'wikiUpdates' | 'openLoops' | 'skillProposals'>,
   traceIdToKey: ReadonlyMap<string, string>,
+  allowedTraceKeys?: ReadonlySet<string>,
 ): { inboxPaths: Set<string>; traceKeys: Set<string> } {
   const inboxPaths = new Set<string>();
   const traceKeys = new Set<string>();
   const inspectRef = (ref: string) => {
     const trimmed = ref.trim();
+    if (!trimmed) return;
     if (trimmed.startsWith('inbox:')) {
       inboxPaths.add(normalizeInboxPathEntry(trimmed.slice('inbox:'.length)));
     } else if (trimmed.startsWith('inbox/')) {
@@ -327,6 +379,8 @@ function collectReferencedInputs(
       traceKeys.add(traceIdToKey.get(id) ?? id);
     } else if (traceIdToKey.has(trimmed)) {
       traceKeys.add(traceIdToKey.get(trimmed)!);
+    } else if (allowedTraceKeys?.has(trimmed)) {
+      traceKeys.add(trimmed);
     }
   };
   for (const u of output.wikiUpdates) {
@@ -349,8 +403,8 @@ function reconcileAcknowledgedInputs(params: {
   defaultWhenOmitted: boolean;
 }): { consumedInboxPaths: string[]; processedTraceKeys: string[] } {
   const { meta, allowedInboxPaths, allowedTraceKeys, traceIdToKey, defaultWhenOmitted } = params;
-  const referenced = meta.wikiUpdatesTruncated
-    ? collectReferencedInputs(meta.output, traceIdToKey)
+  const referenced = meta.anyOutputTruncatedOrFiltered
+    ? collectReferencedInputs(meta.output, traceIdToKey, allowedTraceKeys)
     : null;
 
   const filterInbox = (items: Iterable<string>): string[] => {
@@ -500,7 +554,13 @@ export class HttpLlmCompilerDriver implements CompilerDriver {
   }
 
   async compile(input: CompilerDriverInput): Promise<CompilerDriverOutput> {
-    if (input.inboxNotes.length === 0 && input.newTraces.length === 0) {
+    const track = input.compileTrack ?? 'both';
+    const allowBusiness = input.allowBusinessProposals !== false
+      && track !== 'wiki'
+      && input.wiki.template === 'team'
+      && input.businessRepoSummaries.length > 0;
+    const hasBloatedBiz = allowBusiness && input.businessRepoSummaries.some((r) => r.bloatItems > 0);
+    if (input.inboxNotes.length === 0 && input.newTraces.length === 0 && !(track === 'business' && hasBloatedBiz)) {
       return {
         wikiUpdates: [],
         skillProposals: [],
@@ -519,8 +579,11 @@ export class HttpLlmCompilerDriver implements CompilerDriver {
       );
     }
 
-    const batchInbox = input.inboxNotes.slice(0, MAX_INBOX_BATCH);
-    const batchTraces = input.newTraces.slice(0, MAX_TRACE_BATCH);
+    const batchInbox = track === 'business' ? [] : input.inboxNotes.slice(0, MAX_INBOX_BATCH);
+    const eligibleTraces = track === 'business'
+      ? input.newTraces.filter((t) => t.mode === 'oncall' && t.scope !== 'p2p' && !isProtectedTraceRecord(t))
+      : input.newTraces;
+    const batchTraces = eligibleTraces.slice(0, MAX_TRACE_BATCH);
     const allowedInboxPaths = new Set(batchInbox.map(getInboxNoteRelPath));
     const traceIdToKey = new Map<string, string>();
     const allowedTraceKeys = new Set<string>();
@@ -537,13 +600,15 @@ export class HttpLlmCompilerDriver implements CompilerDriver {
     };
     const payload = {
       wiki: { id: input.wiki.id, template: input.wiki.template, strictPrivacy: input.wiki.strictPrivacy },
-      existingIndex: scrubText(input.existingIndex, scrubOpts).slice(0, 8192),
-      relevantPages: input.relevantPages.slice(0, 30).map((p) => ({
-        path: p.path,
-        type: p.type,
-        title: scrubText(p.title, scrubOpts),
-        summary: scrubText(p.summary, scrubOpts),
-      })),
+      existingIndex: track === 'business' ? '' : scrubText(input.existingIndex, scrubOpts).slice(0, 8192),
+      relevantPages: track === 'business'
+        ? []
+        : input.relevantPages.slice(0, 30).map((p) => ({
+            path: p.path,
+            type: p.type,
+            title: scrubText(p.title, scrubOpts),
+            summary: scrubText(p.summary, scrubOpts),
+          })),
       inboxNotes: batchInbox.map((n) => ({
         path: getInboxNoteRelPath(n),
         filename: n.filename,
@@ -566,19 +631,35 @@ export class HttpLlmCompilerDriver implements CompilerDriver {
         summary: t.summary ? scrubValue(t.summary, scrubOpts) : null,
         title: scrubText(deriveTraceTitle(t), scrubOpts),
       })),
-      businessRepos: input.businessRepoSummaries.map((r) => ({
-        name: scrubText(r.name, scrubOpts),
-        skillsCount: r.skillsCount,
-        bloatItems: r.bloatItems,
-        coverage: r.coverage,
-      })),
+      businessRepos: allowBusiness
+        ? input.businessRepoSummaries.map((r) => ({
+            name: scrubText(r.name, scrubOpts),
+            skillsCount: r.skillsCount,
+            bloatItems: r.bloatItems,
+            coverage: r.coverage,
+            items: r.items.slice(0, 100).map((it) => ({
+              path: it.path,
+              kind: it.kind,
+              status: it.status,
+              lines: it.lines,
+              bytes: it.bytes,
+            })),
+          }))
+        : [],
     };
+
+    const trackGuidance = track === 'business'
+      ? 'This is an isolated business-proposal pass. Leave wikiUpdates and openLoops empty. Only emit business_skill or business_knowledge proposals grounded in the provided oncall non-P2P trace IDs or repo:<repoName>:<relPath> entries from businessRepos.items.'
+      : allowBusiness
+        ? 'Any business_skill or business_knowledge proposal MUST cite non-empty evidenceIds from the provided oncall non-P2P trace IDs or repo:<repoName>:<relPath> entries from businessRepos.items.'
+        : 'Do NOT emit business_skill or business_knowledge proposals and do NOT set repoName.';
 
     const systemPrompt = [
       'You are a single-writer Compiled Wiki compiler.',
       'Return ONLY a valid JSON object matching:',
       '{"wikiUpdates":[{"path":"entities/foo.md","title":"...","type":"entity|topic|decision|preference|pattern","summary":"...","body":"markdown","sources":["..."],"mode":"merge|create|replace"}],"skillProposals":[{"kind":"skill|role|business_skill|business_knowledge|wiki_policy","repoName?":"...","targetPath":"...","title":"...","rationale":"...","evidenceIds":["..."],"beforeContent":"","afterContent":"..."}],"openLoops":[{"kind":"commitment|question|contradiction|watch|opportunity","title":"...","entities":["..."],"hypothesis":"...","evidenceRefs":["..."]}],"consumedInboxPaths":["inbox/..."],"processedTraceKeys":["..."],"summary":"..."}',
-      'Only include inbox paths and trace keys that you actually processed and incorporated.',
+      trackGuidance,
+      'You MUST explicitly list only the inbox paths and trace keys that you actually processed and incorporated; omitting them acknowledges nothing.',
       'Never include secrets, tokens, host paths, or raw platform IDs.',
       'Never emit broken relative markdown links.',
     ].join('\n');
@@ -638,16 +719,12 @@ export class HttpLlmCompilerDriver implements CompilerDriver {
     }
     const parsedContent = safeJsonParse<unknown>(first.message.content);
     const meta = validateCompilerOutputWithMeta(parsedContent);
-    const hasOutputs =
-      meta.output.wikiUpdates.length > 0
-      || meta.output.skillProposals.length > 0
-      || meta.output.openLoops.length > 0;
     const ack = reconcileAcknowledgedInputs({
       meta,
       allowedInboxPaths,
       allowedTraceKeys,
       traceIdToKey,
-      defaultWhenOmitted: hasOutputs,
+      defaultWhenOmitted: false,
     });
     return {
       ...meta.output,
@@ -662,7 +739,8 @@ const DECISION_RE = /\b(decided|decision|migrate[ds]? to|switch(?:ed)? to|adopt(
 const PREFERENCE_RE = /\b(prefer|preference|convention|always use|avoid using|do not)\b|偏好|约定|不要使用|默认使用/i;
 const CONTRADICTION_RE = /\b(conflict|contradict|inconsistent|rollback|reverted|disagree)\b|冲突|不一致|矛盾|回滚|推翻/i;
 const PATTERN_RE = /\b(root cause|timeout|oom|deadlock|retry|backoff|circuit breaker|rate limit|leak|cache miss|workaround|runbook)\b|根因|超时|死锁|重试|限流|泄漏|排查|绕过/i;
-const FACTUAL_SECTION_RE = /\b(history|background|changelog|incident|incidents|architecture|facts|reference|context|timeline|appendix|overview)\b|历史|背景|架构|故障|变更记录|参考|事实|附录|事件/i;
+const PROTECTED_SOP_SECTION_RE = /\b(sop|runbook|steps?|procedure|playbook|rollback|revert|verify|verification|validation|troubleshoot(?:ing)?|remediation|mitigation|how[\s-]?to)\b|步骤|SOP|排查|回滚|验证|操作|手册|处置|核验/i;
+const PRUNABLE_FACTUAL_SECTION_RE = /\b(history|historical|background|changelog|change[\s-]?log|release[\s-]?notes?|case[\s-]?stud(?:y|ies)|cases?|examples?|incident|incidents|postmortem|architecture|facts|reference|references|context|timeline|appendix|overview|legacy|archive)\b|历史|背景|变更记录|变更日志|案例|示例|故障|架构|参考|事实|附录|事件|回顾|复盘/i;
 
 function extractEntitiesFromText(text: string): string[] {
   const found: string[] = [];
@@ -698,33 +776,27 @@ function mapInboxKindToPageType(kind: string | undefined): WikiPageType {
   return 'topic';
 }
 
-function trimLineWithEllipsis(line: string, maxChars: number): string {
-  if (line.length <= maxChars) return line;
-  return `${line.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-}
-
 /**
- * Produce a skeleton-preserving slimming draft for a bloated SKILL.md:
- * retains frontmatter, headings, and concise SOP steps while marking verbose/factual
- * sections for manual extraction into Compiled Wiki L2 pages.
+ * Produce a non-destructive slimming draft for a bloated SKILL.md:
+ * - Only prunes explicitly historical/background/changelog/case/factual sections into review comments.
+ * - Preserves frontmatter, all headings, all fenced code blocks, and all operational SOP/steps/verify/rollback
+ *   (and neutral) sections verbatim without truncating them to TODO.
+ * - If no safe reduction is possible, returns the original content unchanged (caller skips emitting a proposal).
  */
 export function buildSkeletonSlimmedSkill(
-  title: string,
+  _title: string,
   beforeContent: string,
   beforeBytes: number,
   beforeLineCount: number,
 ): string {
-  const norm = beforeContent.replace(/\r\n?/g, '\n');
-  if (!norm.trim()) {
-    return [
-      `# ${title}`,
-      '',
-      `<!-- Review note: original skill (${beforeBytes} B / ${beforeLineCount} L) could not be read for inline skeleton preservation. Move static facts into Compiled Wiki L2 pages and keep SOP steps concise (<= 180 lines / <= 6000 bytes). -->`,
-      '',
-    ].join('\n');
+  if (!beforeContent.trim()) {
+    return beforeContent;
   }
-
+  const eol = detectDominantEol(beforeContent);
+  const hadTrailingNewline = beforeContent.endsWith('\n');
+  const norm = beforeContent.replace(/\r\n/g, '\n');
   const allLines = norm.endsWith('\n') ? norm.slice(0, -1).split('\n') : norm.split('\n');
+
   const frontmatter: string[] = [];
   let bodyStart = 0;
   if (allLines[0]?.trim() === '---') {
@@ -739,24 +811,21 @@ export function buildSkeletonSlimmedSkill(
 
   const bodyLines = allLines.slice(bodyStart);
   const out: string[] = [...frontmatter];
-  const headerComment = `<!-- Slimming suggestion: original ${beforeBytes} bytes / ${beforeLineCount} lines. Original headings and SOP skeleton are preserved below; extract verbose factual/historical blocks into Compiled Wiki L2 pages (target <= 180 lines / <= 6000 bytes). -->`;
+  const headerComment = `<!-- Slimming suggestion: original ${beforeBytes} bytes / ${beforeLineCount} lines. Operational SOP sections and fenced code blocks are preserved verbatim; only historical/background/factual prose blocks are collapsed for extraction into Compiled Wiki L2 pages. -->`;
 
   let insertedHeaderComment = false;
-  let headingCount = 0;
-  let sectionKeptItems = 0;
-  let sectionFactual = false;
+  let sectionMode: 'neutral' | 'protected' | 'prunable' = 'neutral';
   let omittedLines = 0;
   let omittedBytes = 0;
+  let totalOmittedLines = 0;
   let inFence = false;
-  let fenceLinesKept = 0;
-  let totalBodyKept = 0;
-  const maxBodyKept = 80;
-  const byteBudget = Math.max(400, Math.min(4800, Math.floor(beforeBytes * 0.5)));
+  let fenceChar = '';
+  let fenceLen = 0;
 
   const flushOmitted = () => {
     if (omittedLines > 0) {
-      const hint = sectionFactual ? 'factual/historical' : 'verbose/excess';
-      out.push(`<!-- TODO(review): inspect and move ~${omittedLines} ${hint} line(s) (~${omittedBytes} B) into Compiled Wiki L2 pages -->`);
+      out.push(`<!-- TODO(review): inspect and move ~${omittedLines} factual/historical line(s) (~${omittedBytes} B) into Compiled Wiki L2 pages -->`);
+      totalOmittedLines += omittedLines;
       omittedLines = 0;
       omittedBytes = 0;
     }
@@ -764,112 +833,82 @@ export function buildSkeletonSlimmedSkill(
 
   for (const line of bodyLines) {
     const trimmed = line.trim();
-    if (/^(?:```|~~~)/.test(trimmed)) {
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
       if (!inFence) {
+        flushOmitted();
         inFence = true;
-        fenceLinesKept = 0;
-        if (totalBodyKept < maxBodyKept && Buffer.byteLength(out.join('\n'), 'utf8') < byteBudget) {
-          flushOmitted();
-          out.push(line);
-          totalBodyKept += 1;
-        } else {
-          omittedLines += 1;
-          omittedBytes += Buffer.byteLength(line, 'utf8') + 1;
-        }
-      } else {
-        inFence = false;
-        if (fenceLinesKept > 0 || (out[out.length - 1] ?? '').trim().startsWith('```')) {
-          out.push(line);
-          totalBodyKept += 1;
-        }
+        fenceChar = marker[0]!;
+        fenceLen = marker.length;
+        out.push(line);
+        continue;
       }
-      continue;
+      if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed.slice(marker.length).trim() === '') {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+        out.push(line);
+        continue;
+      }
     }
 
+    // Never truncate fenced code blocks in any section.
     if (inFence) {
-      if (fenceLinesKept < 4 && totalBodyKept < maxBodyKept && Buffer.byteLength(out.join('\n'), 'utf8') < byteBudget) {
-        out.push(trimLineWithEllipsis(line, 120));
-        fenceLinesKept += 1;
-        totalBodyKept += 1;
-      } else {
-        if (fenceLinesKept === 4) {
-          out.push('# ... (code block omitted; trim or move reference snippet to Wiki)');
-          fenceLinesKept += 1;
-        }
-        omittedLines += 1;
-        omittedBytes += Buffer.byteLength(line, 'utf8') + 1;
-      }
+      out.push(line);
       continue;
     }
 
     const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
       flushOmitted();
-      sectionKeptItems = 0;
-      sectionFactual = FACTUAL_SECTION_RE.test(headingMatch[2]!);
-      if (headingCount < 24 && Buffer.byteLength(out.join('\n'), 'utf8') < byteBudget) {
-        out.push(trimLineWithEllipsis(line, 140));
-        headingCount += 1;
-        totalBodyKept += 1;
-        if (!insertedHeaderComment && headingMatch[1] === '#') {
-          out.push('', headerComment);
-          insertedHeaderComment = true;
-        }
+      const headingText = headingMatch[2]!;
+      if (PROTECTED_SOP_SECTION_RE.test(headingText)) {
+        sectionMode = 'protected';
+      } else if (PRUNABLE_FACTUAL_SECTION_RE.test(headingText)) {
+        sectionMode = 'prunable';
       } else {
-        omittedLines += 1;
-        omittedBytes += Buffer.byteLength(line, 'utf8') + 1;
+        sectionMode = 'neutral';
+      }
+      out.push(line);
+      if (!insertedHeaderComment && headingMatch[1] === '#') {
+        out.push('', headerComment);
+        insertedHeaderComment = true;
       }
       continue;
     }
 
+    if (sectionMode !== 'prunable') {
+      out.push(line);
+      continue;
+    }
+
+    // Inside a prunable factual/historical section (outside fenced code blocks).
     if (!trimmed) {
-      if (out.length > 0 && out[out.length - 1] !== '' && omittedLines === 0) {
+      if (omittedLines === 0 && out.length > 0 && out[out.length - 1] !== '') {
         out.push('');
       }
       continue;
     }
-
-    const isStepOrBullet = /^\s*(?:\d+[.)]|[-*+])\s+/.test(line);
-    const maxItems = sectionFactual ? 1 : 4;
-    const withinBudget =
-      totalBodyKept < maxBodyKept
-      && Buffer.byteLength(out.join('\n'), 'utf8') + Math.min(line.length, 140) < byteBudget;
-
-    if (isStepOrBullet && sectionKeptItems < maxItems && withinBudget) {
-      out.push(trimLineWithEllipsis(line, 140));
-      sectionKeptItems += 1;
-      totalBodyKept += 1;
-    } else if (!isStepOrBullet && sectionKeptItems === 0 && !sectionFactual && line.length <= 160 && withinBudget) {
-      out.push(line);
-      sectionKeptItems += 1;
-      totalBodyKept += 1;
-    } else {
-      omittedLines += 1;
-      omittedBytes += Buffer.byteLength(line, 'utf8') + 1;
-    }
+    omittedLines += 1;
+    omittedBytes += Buffer.byteLength(line, 'utf8') + 1;
   }
   flushOmitted();
 
-  if (!insertedHeaderComment) {
-    const insertIdx = frontmatter.length;
-    out.splice(insertIdx, 0, headerComment, '');
+  if (totalOmittedLines === 0) {
+    return beforeContent;
   }
 
-  let result = `${out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
-  if (Buffer.byteLength(result, 'utf8') >= beforeBytes) {
-    const headingsOnly = bodyLines
-      .filter((l) => /^#{1,6}\s+/.test(l.trim()))
-      .slice(0, 12)
-      .map((l) => trimLineWithEllipsis(l, 100));
-    if (headingsOnly.length === 0) headingsOnly.push(`# ${title}`);
-    result = `${[
-      ...frontmatter,
-      ...headingsOnly,
-      '',
-      `<!-- TODO(review): original ${beforeBytes} B / ${beforeLineCount} L; extract factual content to Wiki and retain concise SOP steps -->`,
-    ].join('\n').trimEnd()}\n`;
+  if (!insertedHeaderComment) {
+    out.splice(frontmatter.length, 0, headerComment, '');
   }
-  return result;
+
+  const joined = out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
+  const withEol = (hadTrailingNewline ? `${joined}\n` : joined).replace(/\n/g, eol);
+  if (Buffer.byteLength(withEol, 'utf8') >= Buffer.byteLength(beforeContent, 'utf8')) {
+    return beforeContent;
+  }
+  return withEol;
 }
 
 function extractTraceText(trace: ExportedTraceRecord): {
@@ -950,7 +989,18 @@ export class HeuristicCompilerDriver implements CompilerDriver {
   readonly name = 'heuristic';
 
   async compile(input: CompilerDriverInput): Promise<CompilerDriverOutput> {
-    if (input.inboxNotes.length === 0 && input.newTraces.length === 0) {
+    const track = input.compileTrack ?? 'both';
+    const allowBusiness = input.allowBusinessProposals !== false
+      && track !== 'wiki'
+      && input.wiki.template === 'team';
+    const allowedRepoSet = new Set(
+      allowBusiness ? (input.wiki.allowedBusinessRepos ?? []) : [],
+    );
+    const eligibleBusinessRepos = allowBusiness
+      ? input.businessRepoSummaries.filter((r) => allowedRepoSet.has(r.name))
+      : [];
+    const hasBloatedBiz = eligibleBusinessRepos.some((r) => r.bloatItems > 0);
+    if (input.inboxNotes.length === 0 && input.newTraces.length === 0 && !(track === 'business' && hasBloatedBiz)) {
       return {
         wikiUpdates: [],
         skillProposals: [],
@@ -1012,8 +1062,11 @@ export class HeuristicCompilerDriver implements CompilerDriver {
       return bucket;
     };
 
-    const batchInbox = input.inboxNotes.slice(0, MAX_INBOX_BATCH);
-    const batchTraces = input.newTraces.slice(0, MAX_TRACE_BATCH);
+    const batchInbox = track === 'business' ? [] : input.inboxNotes.slice(0, MAX_INBOX_BATCH);
+    const eligibleInputTraces = track === 'business'
+      ? input.newTraces.filter((t) => t.mode === 'oncall' && t.scope !== 'p2p' && !isProtectedTraceRecord(t))
+      : input.newTraces;
+    const batchTraces = eligibleInputTraces.slice(0, MAX_TRACE_BATCH);
 
     // 1. Ingest bounded inbox notes without silently dropping overflow past page/bucket/loop caps.
     for (const note of batchInbox) {
@@ -1092,10 +1145,8 @@ export class HeuristicCompilerDriver implements CompilerDriver {
     }
 
     // 2. Process bounded incremental traces, tracking only traces fully accepted into this pass.
-    const allowedRepoSet = new Set(
-      input.wiki.template === 'team' ? (input.wiki.allowedBusinessRepos ?? []) : [],
-    );
-    const eligibleBusinessRepos = input.businessRepoSummaries.filter((r) => allowedRepoSet.has(r.name));
+    const teamHasConfiguredBizRepos =
+      input.wiki.template === 'team' && (input.wiki.allowedBusinessRepos?.length ?? 0) > 0;
 
     const uncoveredByTopic = new Map<string, {
       slugSeed: string;
@@ -1194,75 +1245,87 @@ export class HeuristicCompilerDriver implements CompilerDriver {
         });
       }
 
-      const newPaths = new Set<string>();
-      for (const pw of plannedWrites) {
-        if (!updatesByPath.has(pw.relPath)) newPaths.add(pw.relPath);
-      }
-      if (updatesByPath.size + newPaths.size > MAX_WIKI_UPDATES) {
-        continue;
-      }
-
-      let overflowsBullets = false;
-      const addedCounts = new Map<string, number>();
-      for (const pw of plannedWrites) {
-        const existingBucket = updatesByPath.get(pw.relPath);
-        if (!existingBucket || existingBucket.bullets.length === 0) continue;
-        const extra = pw.bullets.filter((b) => !existingBucket.bullets.includes(b)).length;
-        const nextTotal = existingBucket.bullets.length + (addedCounts.get(pw.relPath) ?? 0) + extra;
-        if (nextTotal > MAX_BULLETS_PER_PAGE) {
-          overflowsBullets = true;
-          break;
+      if (track !== 'business') {
+        const newPaths = new Set<string>();
+        for (const pw of plannedWrites) {
+          if (!updatesByPath.has(pw.relPath)) newPaths.add(pw.relPath);
         }
-        addedCounts.set(pw.relPath, (addedCounts.get(pw.relPath) ?? 0) + extra);
-      }
-      if (overflowsBullets) {
-        continue;
-      }
+        if (updatesByPath.size + newPaths.size > MAX_WIKI_UPDATES) {
+          continue;
+        }
 
-      const isContradiction = CONTRADICTION_RE.test(combined);
-      const isWatch = !isContradiction && (trace.status === 'failed' || trace.turnCount >= 6 || trace.metrics.errorCount >= 3);
-      if ((isContradiction || isWatch) && openLoops.length >= MAX_OPEN_LOOPS) {
-        continue;
-      }
+        let overflowsBullets = false;
+        const addedCounts = new Map<string, number>();
+        for (const pw of plannedWrites) {
+          const existingBucket = updatesByPath.get(pw.relPath);
+          if (!existingBucket || existingBucket.bullets.length === 0) continue;
+          const extra = pw.bullets.filter((b) => !existingBucket.bullets.includes(b)).length;
+          const nextTotal = existingBucket.bullets.length + (addedCounts.get(pw.relPath) ?? 0) + extra;
+          if (nextTotal > MAX_BULLETS_PER_PAGE) {
+            overflowsBullets = true;
+            break;
+          }
+          addedCounts.set(pw.relPath, (addedCounts.get(pw.relPath) ?? 0) + extra);
+        }
+        if (overflowsBullets) {
+          continue;
+        }
 
-      for (const pw of plannedWrites) {
-        const bucket = upsertBucket(pw.type, pw.slugBase, pw.title, pw.summary);
-        bucket.sources.add(sourceRef);
-        for (const bullet of pw.bullets) {
-          if (!bucket.bullets.includes(bullet) && bucket.bullets.length < MAX_BULLETS_PER_PAGE) {
-            bucket.bullets.push(bullet);
+        const isContradiction = CONTRADICTION_RE.test(combined);
+        const isWatch = !isContradiction && (trace.status === 'failed' || trace.turnCount >= 6 || trace.metrics.errorCount >= 3);
+        if ((isContradiction || isWatch) && openLoops.length >= MAX_OPEN_LOOPS) {
+          continue;
+        }
+
+        for (const pw of plannedWrites) {
+          const bucket = upsertBucket(pw.type, pw.slugBase, pw.title, pw.summary);
+          bucket.sources.add(sourceRef);
+          for (const bullet of pw.bullets) {
+            if (!bucket.bullets.includes(bullet) && bucket.bullets.length < MAX_BULLETS_PER_PAGE) {
+              bucket.bullets.push(bullet);
+            }
           }
         }
-      }
 
-      if (isContradiction) {
-        openLoops.push({
-          kind: 'contradiction',
-          title: cleanLine(`检测到冲突/回滚信号：${traceTitle}`, 160),
-          entities,
-          hypothesis: primaryFinding,
-          evidenceRefs: [sourceRef],
-        });
-      } else if (isWatch) {
-        openLoops.push({
-          kind: 'watch',
-          title: cleanLine(`高返工/异常会话：${traceTitle}`, 160),
-          entities,
-          hypothesis: `turns=${trace.turnCount}, errors=${trace.metrics.errorCount}, status=${trace.status}`,
-          evidenceRefs: [sourceRef],
-        });
+        if (isContradiction) {
+          openLoops.push({
+            kind: 'contradiction',
+            title: cleanLine(`检测到冲突/回滚信号：${traceTitle}`, 160),
+            entities,
+            hypothesis: primaryFinding,
+            evidenceRefs: [sourceRef],
+          });
+        } else if (isWatch) {
+          openLoops.push({
+            kind: 'watch',
+            title: cleanLine(`高返工/异常会话：${traceTitle}`, 160),
+            entities,
+            hypothesis: `turns=${trace.turnCount}, errors=${trace.metrics.errorCount}, status=${trace.status}`,
+            evidenceRefs: [sourceRef],
+          });
+        }
       }
 
       // Track uncovered traces for skill gap detection, separating shared business track from local/personal track.
       if (trace.loadedSkills.length === 0 && (info.finding || trace.metrics.errorCount >= 2 || trace.turnCount >= 4)) {
         const hasExplicitEntity = Boolean(entities[0]);
         const slugSeed = entities[0] ?? toSlug(traceTitle, 28, 'topic-');
-        const businessEligible =
-          input.wiki.template === 'team'
-          && trace.mode === 'oncall'
+        const isOncallBusinessCandidate =
+          trace.mode === 'oncall'
           && trace.scope !== 'p2p'
-          && hasExplicitEntity
+          && hasExplicitEntity;
+        const businessEligible =
+          allowBusiness
+          && isOncallBusinessCandidate
           && eligibleBusinessRepos.length > 0;
+        if (track === 'wiki' && teamHasConfiguredBizRepos && isOncallBusinessCandidate) {
+          processedTraceKeys.push(traceKey);
+          continue;
+        }
+        if (track === 'business' && !businessEligible) {
+          processedTraceKeys.push(traceKey);
+          continue;
+        }
         const groupKey = `${businessEligible ? 'biz' : 'local'}:${slugSeed}`;
         const entry = uncoveredByTopic.get(groupKey) ?? {
           slugSeed,
@@ -1281,11 +1344,19 @@ export class HeuristicCompilerDriver implements CompilerDriver {
     }
 
     // 3. Generate missing skill proposals from repeated/high-rework uncovered traces.
+    let droppedTraceProposal = false;
+    const droppedProposalTraceKeys = new Set<string>();
     for (const group of uncoveredByTopic.values()) {
-      if (skillProposals.length >= MAX_PROPOSALS) break;
       const hasRepeated = group.traces.length >= 2;
       const hasHeavyRework = group.traces.some((t) => t.metrics.errorCount >= 2 || t.turnCount >= 6);
       if (!hasRepeated && !hasHeavyRework) continue;
+      if (skillProposals.length >= MAX_PROPOSALS) {
+        droppedTraceProposal = true;
+        for (const t of group.traces) {
+          droppedProposalTraceKeys.add(getTraceCursorKey(t, input.traceKeysById));
+        }
+        continue;
+      }
 
       const skillSlug = toSlug(group.slugSeed, 32, 'topic-');
       const targetPath = `skills/${skillSlug}/SKILL.md`;
@@ -1328,7 +1399,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
       });
     }
 
-    // 4. Generate skeleton-preserving slimming proposals ONLY for explicitly bound team business repos.
+    // 4. Generate non-destructive slimming proposals ONLY for explicitly bound team business repos.
     const skillContentByKey = new Map<string, ScannedBusinessSkillContent>();
     for (const sc of input.businessSkillContents ?? []) {
       if (allowedRepoSet.has(sc.repoName)) {
@@ -1340,22 +1411,24 @@ export class HeuristicCompilerDriver implements CompilerDriver {
         if (skillProposals.length >= MAX_PROPOSALS) break;
         if (item.status !== 'bloated') continue;
         const existingSkill = skillContentByKey.get(`${repo.name}:${item.path}`);
-        const realBeforeContent = existingSkill?.content ?? '';
-        const realBeforeBytes = existingSkill?.bytes ?? item.bytes;
+        if (!existingSkill?.content) continue;
+        const realBeforeContent = existingSkill.content;
+        const realBeforeBytes = existingSkill.bytes;
         const slimmedContent = buildSkeletonSlimmedSkill(item.title, realBeforeContent, realBeforeBytes, item.lines);
-        const diffBefore = realBeforeContent
-          || `# ${item.title}\n(Existing bloated skill file: ${realBeforeBytes} bytes, ${item.lines} lines)\n`;
+        if (Buffer.byteLength(slimmedContent, 'utf8') >= realBeforeBytes) {
+          continue;
+        }
         skillProposals.push({
           kind: 'business_skill',
           repoName: repo.name,
           targetPath: item.path,
           title: `Slim bloated skill ${item.title} (${realBeforeBytes}B / ${item.lines}L)`,
-          rationale: `Skill exceeds bloat threshold (${realBeforeBytes} bytes, ${item.lines} lines). Extract factual knowledge to Compiled Wiki while keeping headings and SOP skeleton intact.`,
+          rationale: `Skill exceeds bloat threshold (${realBeforeBytes} bytes, ${item.lines} lines). Collapses historical/background prose for extraction to Compiled Wiki while keeping operational SOP sections and fenced code blocks verbatim.`,
           evidenceIds: [`repo:${repo.name}:${item.path}`],
           beforeContent: realBeforeContent,
           beforeBytes: realBeforeBytes,
           afterContent: slimmedContent,
-          diff: buildUnifiedDiff(item.path, diffBefore, slimmedContent),
+          diff: buildUnifiedDiff(item.path, realBeforeContent, slimmedContent),
         });
       }
     }
@@ -1382,13 +1455,18 @@ export class HeuristicCompilerDriver implements CompilerDriver {
       });
     }
 
+    const finalProcessedTraceKeys = droppedProposalTraceKeys.size > 0
+      ? processedTraceKeys.filter((k) => !droppedProposalTraceKeys.has(k))
+      : processedTraceKeys;
+
     return {
       wikiUpdates,
       skillProposals,
       openLoops,
       consumedInboxPaths,
-      processedTraceKeys,
-      summary: `Heuristic compile produced ${wikiUpdates.length} wiki update(s), ${skillProposals.length} proposal(s), ${openLoops.length} open loop(s) from ${consumedInboxPaths.length} inbox note(s) and ${processedTraceKeys.length} trace(s).`,
+      processedTraceKeys: finalProcessedTraceKeys,
+      summary: `Heuristic compile produced ${wikiUpdates.length} wiki update(s), ${skillProposals.length} proposal(s), ${openLoops.length} open loop(s) from ${consumedInboxPaths.length} inbox note(s) and ${finalProcessedTraceKeys.length} trace(s).`,
+      ...(droppedTraceProposal ? { truncatedOrFiltered: true } : {}),
     };
   }
 }
@@ -1402,14 +1480,26 @@ export class MockCompilerDriver implements CompilerDriver {
   }
 
   async compile(input: CompilerDriverInput): Promise<CompilerDriverOutput> {
+    const track = input.compileTrack ?? 'both';
     if (this.handler) {
-      const raw = await this.handler(input);
+      const scopedInput: CompilerDriverInput = track === 'business'
+        ? {
+            ...input,
+            inboxNotes: [],
+            existingIndex: '',
+            relevantPages: [],
+            newTraces: input.newTraces.filter((t) => t.mode === 'oncall' && t.scope !== 'p2p' && !isProtectedTraceRecord(t)),
+          }
+        : input.allowBusinessProposals === false || track === 'wiki'
+          ? { ...input, businessRepoSummaries: [], businessSkillContents: [] }
+          : input;
+      const raw = await this.handler(scopedInput);
       const meta = validateCompilerOutputWithMeta(raw);
-      const allowedInboxPaths = new Set(input.inboxNotes.map(getInboxNoteRelPath));
+      const allowedInboxPaths = new Set(scopedInput.inboxNotes.map(getInboxNoteRelPath));
       const traceIdToKey = new Map<string, string>();
       const allowedTraceKeys = new Set<string>();
-      for (const t of input.newTraces) {
-        const key = getTraceCursorKey(t, input.traceKeysById);
+      for (const t of scopedInput.newTraces) {
+        const key = getTraceCursorKey(t, scopedInput.traceKeysById);
         traceIdToKey.set(t.traceId, key);
         allowedTraceKeys.add(key);
       }
@@ -1426,7 +1516,7 @@ export class MockCompilerDriver implements CompilerDriver {
         processedTraceKeys: ack.processedTraceKeys,
       };
     }
-    if (input.inboxNotes.length === 0 && input.newTraces.length === 0) {
+    if (track === 'business' || (input.inboxNotes.length === 0 && input.newTraces.length === 0)) {
       return {
         wikiUpdates: [],
         skillProposals: [],

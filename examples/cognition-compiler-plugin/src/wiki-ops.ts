@@ -1,35 +1,43 @@
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   closeSync,
   constants,
   fsyncSync,
   linkSync,
-  mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   realpathSync,
+  rmSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import {
   acquireWikiLock,
+  atomicWriteFile,
+  buildCleanGitEnv,
   countLines,
+  ensureSafeSubdir,
   FORBIDDEN_OBJECT_KEYS,
   isPathInsideRoot,
   isPlainRecord,
   readBoundedFileNoFollow,
+  resolveGitCommonDir,
   resolveSafePath,
   safeJsonParse,
   sanitizeMultiline,
   sanitizeSingleLine,
   scrubText,
   SecurityError,
+  sha256Hex,
   toSlug,
   tryLstat,
   validateGitSha,
   validateSafeFilenameId,
+  writeFileExclusiveAtomic,
 } from './security.js';
 import {
   WIKI_DIR_TO_PAGE_TYPE,
@@ -462,17 +470,14 @@ export function writeWikiInboxNoteSafe(
   }
 
   const finalContent = `${[...headerLines, ...bodyLines].slice(0, MAX_INBOX_LINES).join('\n')}\n`;
-  const inboxDir = join(canonicalRoot, 'inbox');
-  const inboxStat = tryLstat(inboxDir);
-  if (inboxStat) {
-    if (inboxStat.isSymbolicLink() || !inboxStat.isDirectory()) {
-      throw new SecurityError('unsafe_inbox_dir', 'Wiki inbox directory is unsafe', 400);
+  let inboxDir: string;
+  try {
+    inboxDir = ensureSafeSubdir(canonicalRoot, ['inbox'], 0o755);
+  } catch (err) {
+    if (err instanceof SecurityError) {
+      throw new SecurityError('unsafe_inbox_dir', `Wiki inbox directory is unsafe: ${err.message}`, err.statusCode);
     }
-    if (!isPathInsideRoot(realpathSync(inboxDir), canonicalRoot)) {
-      throw new SecurityError('unsafe_inbox_dir', 'Wiki inbox escapes root', 403);
-    }
-  } else {
-    mkdirSync(inboxDir, { recursive: true, mode: 0o755 });
+    throw err;
   }
 
   const baseStem = `${datePrefix}-${toSlug(source, 32, 'src-')}-${toSlug(entity, 32, 'item-')}`;
@@ -679,26 +684,14 @@ export function runBotmuxWikiLint(
   }
 }
 
-const STRIPPED_GIT_ENV_KEYS = new Set([
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_INDEX_FILE',
-  'GIT_COMMON_DIR',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_SSH_COMMAND',
-  'GIT_SSH',
-  'GIT_EXEC_PATH',
-  'GIT_TEMPLATE_DIR',
-  'GIT_NAMESPACE',
-  'GIT_SUPER_PREFIX',
-  'GIT_ASKPASS',
-  'GIT_EDITOR',
-]);
+export const ZERO_GIT_OID = '0000000000000000000000000000000000000000';
+const GIT_OID_RE = /^[0-9a-f]{40,64}$/;
+const DEFAULT_MAX_PUBLISH_FILE_BYTES = 16 * 1024 * 1024;
 
 export interface ExecGitOptions {
   maxBuffer?: number;
   env?: Record<string, string>;
+  input?: string | Buffer;
 }
 
 export function execGit(
@@ -715,18 +708,7 @@ export function execGit(
     : maxBufferOrOpts;
   const maxBuffer = opts.maxBuffer ?? 4 * 1024 * 1024;
   const nullDev = process.platform === 'win32' ? 'NUL' : '/dev/null';
-  const cleanEnv: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue;
-    if (STRIPPED_GIT_ENV_KEYS.has(k) || k.startsWith('GIT_CONFIG')) continue;
-    cleanEnv[k] = v;
-  }
-  cleanEnv.GIT_TERMINAL_PROMPT = '0';
-  cleanEnv.GIT_CONFIG_NOSYSTEM = '1';
-  cleanEnv.GIT_CONFIG_GLOBAL = nullDev;
-  if (opts.env) {
-    Object.assign(cleanEnv, opts.env);
-  }
+  const cleanEnv = buildCleanGitEnv(opts.env);
 
   const res = spawnSync('git', ['-C', cwd, '-c', `core.hooksPath=${nullDev}`, ...args], {
     shell: false,
@@ -734,6 +716,7 @@ export function execGit(
     timeout: GIT_TIMEOUT_MS,
     maxBuffer,
     env: cleanEnv,
+    ...(opts.input !== undefined ? { input: opts.input } : {}),
   });
   if (res.error) {
     throw new SecurityError('git_exec_failed', `git command failed: ${res.error.message}`, 500);
@@ -743,6 +726,585 @@ export function execGit(
     stdout: res.stdout ?? '',
     stderr: res.stderr ?? '',
   };
+}
+
+export function execGitBuffer(
+  cwd: string,
+  args: readonly string[],
+  opts: ExecGitOptions = {},
+): {
+  status: number;
+  stdout: Buffer;
+  stderr: string;
+} {
+  const maxBuffer = opts.maxBuffer ?? DEFAULT_MAX_PUBLISH_FILE_BYTES;
+  const nullDev = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  const cleanEnv = buildCleanGitEnv(opts.env);
+  const res = spawnSync('git', ['-C', cwd, '-c', `core.hooksPath=${nullDev}`, ...args], {
+    shell: false,
+    encoding: 'buffer',
+    timeout: GIT_TIMEOUT_MS,
+    maxBuffer,
+    env: cleanEnv,
+    ...(opts.input !== undefined ? { input: opts.input } : {}),
+  });
+  if (res.error) {
+    throw new SecurityError('git_exec_failed', `git command failed: ${res.error.message}`, 500);
+  }
+  return {
+    status: res.status ?? 1,
+    stdout: res.stdout ?? Buffer.alloc(0),
+    stderr: (res.stderr ?? Buffer.alloc(0)).toString('utf8'),
+  };
+}
+
+export function getCurrentGitHead(canonicalRoot: string): string | undefined {
+  const res = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
+  return res.status === 0 ? res.stdout.trim() : undefined;
+}
+
+export function getGitSymbolicHeadRef(canonicalRoot: string): string | undefined {
+  const res = execGit(canonicalRoot, ['symbolic-ref', '-q', 'HEAD']);
+  if (res.status !== 0) return undefined;
+  const ref = res.stdout.trim();
+  return ref.startsWith('refs/') ? ref : undefined;
+}
+
+export function readGitIndexOids(canonicalRoot: string, relPaths: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  if (relPaths.length === 0) return out;
+  const res = execGit(canonicalRoot, ['ls-files', '--stage', '-z', '--', ...relPaths]);
+  if (res.status !== 0) {
+    throw new SecurityError('git_index_read_failed', `git ls-files --stage failed: ${res.stderr.trim()}`, 500);
+  }
+  for (const record of res.stdout.split('\0')) {
+    if (!record) continue;
+    const tabIdx = record.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const meta = record.slice(0, tabIdx).split(' ');
+    const relPath = record.slice(tabIdx + 1);
+    const oid = meta[1];
+    const stage = meta[2];
+    if (!oid || !relPath) continue;
+    out.set(relPath, stage === '0' ? oid : `${stage}:${oid}`);
+  }
+  return out;
+}
+
+export interface PublishedWriteEntry {
+  relPath: string;
+  existed: boolean;
+  backupAbs?: string;
+  publishedSha256: string;
+  blobOid?: string;
+  prevIndexOid?: string;
+  restoreMode?: number;
+}
+
+export interface PublishedDeleteEntry {
+  relPath: string;
+  backupAbs: string;
+  restoreMode?: number;
+  prevIndexOid?: string;
+}
+
+export function publishWikiFiles(params: {
+  canonicalRoot: string;
+  initialHashes: ReadonlyMap<string, string>;
+  actualWrites: ReadonlyArray<{ relPath: string; buf: Buffer; mode?: number; publishedSha256?: string }>;
+  actualDeletes: readonly string[];
+  backupDir: string;
+  backupTrustedRoot: string;
+  consumedRunDir?: string;
+  consumedTrustedRoot?: string;
+  appliedWrites: PublishedWriteEntry[];
+  appliedDeletes: PublishedDeleteEntry[];
+  deleteRestoreMode?: number;
+  maxFileBytes?: number;
+  onFileWritten?: (relPath: string) => void;
+}): void {
+  const {
+    canonicalRoot,
+    initialHashes,
+    actualWrites,
+    actualDeletes,
+    backupDir,
+    backupTrustedRoot,
+    consumedRunDir,
+    consumedTrustedRoot,
+    appliedWrites,
+    appliedDeletes,
+    deleteRestoreMode = 0o600,
+    maxFileBytes = DEFAULT_MAX_PUBLISH_FILE_BYTES,
+    onFileWritten,
+  } = params;
+
+  const verifyLiveFileMatchesInitial = (relPath: string): { targetAbs: string; currentBuf?: Buffer } => {
+    const resolved = resolveSafePath(canonicalRoot, relPath, { mustExist: false });
+    const st = tryLstat(resolved.absPath);
+    const initialHash = initialHashes.get(relPath);
+    if (st && (st.isSymbolicLink() || !st.isFile())) {
+      throw new SecurityError('symlink_rejected', `Live wiki path became unsafe: ${relPath}`, 409);
+    }
+    if (initialHash === undefined) {
+      if (st) {
+        throw new SecurityError('concurrent_modification', `File was created concurrently: ${relPath}`, 409);
+      }
+      return { targetAbs: resolved.absPath };
+    }
+    if (!st) {
+      throw new SecurityError('concurrent_modification', `File was removed concurrently: ${relPath}`, 409);
+    }
+    const currentBuf = readBoundedFileNoFollow(resolved.absPath, maxFileBytes);
+    if (sha256Hex(currentBuf) !== initialHash) {
+      throw new SecurityError('concurrent_modification', `File was modified concurrently: ${relPath}`, 409);
+    }
+    return { targetAbs: resolved.absPath, currentBuf };
+  };
+
+  for (const w of actualWrites) verifyLiveFileMatchesInitial(w.relPath);
+  for (const d of actualDeletes) verifyLiveFileMatchesInitial(d);
+
+  for (const w of actualWrites) {
+    const { targetAbs, currentBuf } = verifyLiveFileMatchesInitial(w.relPath);
+    let backupAbs: string | undefined;
+    if (currentBuf !== undefined) {
+      backupAbs = join(backupDir, ...w.relPath.split('/'));
+      atomicWriteFile(backupAbs, currentBuf, 0o600, backupTrustedRoot);
+    }
+    const fileMode = w.mode ?? 0o644;
+    const publishedSha256 = w.publishedSha256 ?? sha256Hex(w.buf);
+    atomicWriteFile(targetAbs, w.buf, fileMode, canonicalRoot);
+    // Register strictly AFTER atomicWriteFile succeeds so failed writes are never mis-recorded.
+    appliedWrites.push({
+      relPath: w.relPath,
+      existed: currentBuf !== undefined,
+      ...(backupAbs ? { backupAbs } : {}),
+      publishedSha256,
+      restoreMode: fileMode,
+    });
+    onFileWritten?.(w.relPath);
+  }
+
+  for (const relPath of actualDeletes) {
+    const { targetAbs, currentBuf } = verifyLiveFileMatchesInitial(relPath);
+    if (currentBuf === undefined) {
+      throw new SecurityError('concurrent_modification', `File disappeared concurrently: ${relPath}`, 409);
+    }
+    const backupAbs = join(backupDir, ...relPath.split('/'));
+    atomicWriteFile(backupAbs, currentBuf, 0o600, backupTrustedRoot);
+    if (consumedRunDir && consumedTrustedRoot) {
+      const subRel = relPath.startsWith('inbox/') ? relPath.slice('inbox/'.length) : relPath;
+      atomicWriteFile(join(consumedRunDir, ...subRel.split('/')), currentBuf, 0o600, consumedTrustedRoot);
+    }
+    unlinkSync(targetAbs);
+    // Register strictly AFTER unlinkSync succeeds.
+    appliedDeletes.push({ relPath, backupAbs, restoreMode: deleteRestoreMode });
+  }
+}
+
+export function commitPublishedWikiChanges(params: {
+  canonicalRoot: string;
+  tmpIndexPath: string;
+  headBefore: string | undefined;
+  prePublishIndexOids: ReadonlyMap<string, string>;
+  actualWrites: ReadonlyArray<{ relPath: string; buf: Buffer; publishedSha256: string }>;
+  actualDeletes: readonly string[];
+  appliedWrites: PublishedWriteEntry[];
+  appliedDeletes: PublishedDeleteEntry[];
+  commitMessage: string;
+  maxFileBytes?: number;
+  onBeforeCommit?: () => void;
+}): { commitSha?: string; gitChanged: boolean; warnings: string[] } {
+  const {
+    canonicalRoot,
+    tmpIndexPath,
+    headBefore,
+    prePublishIndexOids,
+    actualWrites,
+    actualDeletes,
+    appliedWrites,
+    appliedDeletes,
+    commitMessage,
+    maxFileBytes = DEFAULT_MAX_PUBLISH_FILE_BYTES,
+    onBeforeCommit,
+  } = params;
+  const warnings: string[] = [];
+  const changedPaths = [...actualWrites.map((w) => w.relPath), ...actualDeletes];
+  if (changedPaths.length === 0) {
+    return { gitChanged: false, warnings };
+  }
+
+  const idxEnv = { GIT_INDEX_FILE: tmpIndexPath };
+  if (headBefore) {
+    const rt = execGit(canonicalRoot, ['read-tree', headBefore], { env: idxEnv });
+    if (rt.status !== 0) {
+      throw new Error(`git read-tree failed: ${rt.stderr.trim()}`);
+    }
+  }
+
+  const appliedWriteByPath = new Map(appliedWrites.map((e) => [e.relPath, e]));
+  const appliedDeleteByPath = new Map(appliedDeletes.map((e) => [e.relPath, e]));
+  const blobOids = new Map<string, string>();
+  const indexInfoParts: string[] = [];
+
+  // Hash exact in-memory published bytes directly into the Git object store instead of re-reading the live working tree.
+  for (const w of actualWrites) {
+    if (w.relPath.includes('\0') || w.relPath.includes('\n') || w.relPath.includes('\r')) {
+      throw new SecurityError('invalid_path', `Unsafe path for git index: ${w.relPath}`, 400);
+    }
+    const hashRes = execGit(canonicalRoot, ['hash-object', '-w', '--stdin'], { input: w.buf });
+    if (hashRes.status !== 0) {
+      throw new Error(`git hash-object failed for ${w.relPath}: ${hashRes.stderr.trim()}`);
+    }
+    const oid = hashRes.stdout.trim();
+    if (!GIT_OID_RE.test(oid)) {
+      throw new Error(`git hash-object returned invalid OID for ${w.relPath}`);
+    }
+    blobOids.set(w.relPath, oid);
+    const entry = appliedWriteByPath.get(w.relPath);
+    if (entry) {
+      entry.blobOid = oid;
+      entry.prevIndexOid = prePublishIndexOids.get(w.relPath);
+    }
+    indexInfoParts.push(`100644 ${oid}\t${w.relPath}\0`);
+  }
+
+  for (const d of actualDeletes) {
+    const entry = appliedDeleteByPath.get(d);
+    if (entry) {
+      entry.prevIndexOid = prePublishIndexOids.get(d);
+    }
+  }
+
+  if (indexInfoParts.length > 0) {
+    const uiRes = execGit(canonicalRoot, ['update-index', '-z', '--index-info'], {
+      env: idxEnv,
+      input: Buffer.from(indexInfoParts.join(''), 'utf8'),
+    });
+    if (uiRes.status !== 0) {
+      throw new Error(`git update-index --index-info failed: ${uiRes.stderr.trim()}`);
+    }
+  }
+
+  if (actualDeletes.length > 0) {
+    const rmRes = execGit(canonicalRoot, ['update-index', '--force-remove', '-z', '--stdin'], {
+      env: idxEnv,
+      input: Buffer.from(actualDeletes.map((p) => `${p}\0`).join(''), 'utf8'),
+    });
+    if (rmRes.status !== 0) {
+      throw new Error(`git update-index --force-remove failed: ${rmRes.stderr.trim()}`);
+    }
+  }
+
+  const treeRes = execGit(canonicalRoot, ['write-tree'], { env: idxEnv });
+  if (treeRes.status !== 0) {
+    throw new Error(`git write-tree failed: ${treeRes.stderr.trim()}`);
+  }
+  const newTreeSha = treeRes.stdout.trim();
+
+  let headTreeSha: string | undefined;
+  if (headBefore) {
+    const ht = execGit(canonicalRoot, ['rev-parse', '--verify', `${headBefore}^{tree}`]);
+    if (ht.status === 0) headTreeSha = ht.stdout.trim();
+  }
+
+  if (headTreeSha && newTreeSha === headTreeSha) {
+    return { gitChanged: false, warnings };
+  }
+
+  onBeforeCommit?.();
+  const preCommitHead = getCurrentGitHead(canonicalRoot);
+  if (preCommitHead !== headBefore) {
+    throw new SecurityError(
+      'concurrent_git_head_changed',
+      'Wiki repository HEAD changed concurrently before commit',
+      409,
+    );
+  }
+
+  const commitTreeArgs = [
+    '-c', 'commit.gpgsign=false',
+    'commit-tree',
+    newTreeSha,
+    ...(headBefore ? ['-p', headBefore] : []),
+    '-m',
+    commitMessage,
+  ];
+  const ctRes = execGit(canonicalRoot, commitTreeArgs, {
+    env: {
+      GIT_AUTHOR_NAME: 'cognition-compiler',
+      GIT_AUTHOR_EMAIL: 'cognition-compiler@local',
+      GIT_COMMITTER_NAME: 'cognition-compiler',
+      GIT_COMMITTER_EMAIL: 'cognition-compiler@local',
+    },
+  });
+  if (ctRes.status !== 0) {
+    throw new Error(`git commit-tree failed: ${ctRes.stderr.trim()}`);
+  }
+  const newCommitSha = ctRes.stdout.trim();
+  const reflogMsg = sanitizeSingleLine(commitMessage.split('\n')[0] ?? 'cognition-compiler update', 180);
+  const casRes = execGit(canonicalRoot, [
+    'update-ref',
+    '-m',
+    reflogMsg,
+    'HEAD',
+    newCommitSha,
+    headBefore ?? ZERO_GIT_OID,
+  ]);
+  if (casRes.status !== 0) {
+    throw new SecurityError(
+      'concurrent_git_head_changed',
+      `Failed to advance HEAD atomically (concurrent update): ${casRes.stderr.trim()}`,
+      409,
+    );
+  }
+
+  // Synchronize the real index ONLY for paths whose index entry and live working tree still match our published bytes.
+  try {
+    const postCasIndexOids = readGitIndexOids(canonicalRoot, changedPaths);
+    const realIndexUpdates: string[] = [];
+    const realIndexRemoves: string[] = [];
+    for (const w of actualWrites) {
+      if (postCasIndexOids.get(w.relPath) !== prePublishIndexOids.get(w.relPath)) {
+        warnings.push(`Skipped real index sync for ${w.relPath}: index modified concurrently`);
+        continue;
+      }
+      try {
+        const targetAbs = resolveSafePath(canonicalRoot, w.relPath, { mustExist: true }).absPath;
+        const st = tryLstat(targetAbs);
+        if (!st || st.isSymbolicLink() || !st.isFile()) {
+          warnings.push(`Skipped real index sync for ${w.relPath}: working tree entry is no longer a regular file`);
+          continue;
+        }
+        const liveBuf = readBoundedFileNoFollow(targetAbs, maxFileBytes);
+        if (sha256Hex(liveBuf) !== w.publishedSha256) {
+          warnings.push(`Skipped real index sync for ${w.relPath}: working tree modified concurrently`);
+          continue;
+        }
+        realIndexUpdates.push(`100644 ${blobOids.get(w.relPath)!}\t${w.relPath}\0`);
+      } catch (err) {
+        warnings.push(`Skipped real index sync for ${w.relPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    for (const d of actualDeletes) {
+      if (postCasIndexOids.get(d) !== prePublishIndexOids.get(d)) {
+        warnings.push(`Skipped real index removal for ${d}: index modified concurrently`);
+        continue;
+      }
+      try {
+        const targetAbs = resolveSafePath(canonicalRoot, d, { mustExist: false }).absPath;
+        if (tryLstat(targetAbs) !== undefined) {
+          warnings.push(`Skipped real index removal for ${d}: file recreated concurrently`);
+          continue;
+        }
+        realIndexRemoves.push(`${d}\0`);
+      } catch (err) {
+        warnings.push(`Skipped real index removal for ${d}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (realIndexUpdates.length > 0) {
+      const syncRes = execGit(canonicalRoot, ['update-index', '-z', '--index-info'], {
+        input: Buffer.from(realIndexUpdates.join(''), 'utf8'),
+      });
+      if (syncRes.status !== 0) {
+        warnings.push(`git update-index sync exited with ${syncRes.status}: ${syncRes.stderr.trim()}`);
+      }
+    }
+    if (realIndexRemoves.length > 0) {
+      const rmSyncRes = execGit(canonicalRoot, ['update-index', '--force-remove', '-z', '--stdin'], {
+        input: Buffer.from(realIndexRemoves.join(''), 'utf8'),
+      });
+      if (rmSyncRes.status !== 0) {
+        warnings.push(`git update-index --force-remove sync exited with ${rmSyncRes.status}: ${rmSyncRes.stderr.trim()}`);
+      }
+    }
+  } catch (err) {
+    warnings.push(`Failed to sync real git index: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  return { commitSha: newCommitSha, gitChanged: true, warnings };
+}
+
+export function rollbackPublishedWikiChanges(params: {
+  canonicalRoot: string;
+  isRepo: boolean;
+  headBefore: string | undefined;
+  headSymRefBefore: string | undefined;
+  publishedCommitSha: string | undefined;
+  appliedWrites: readonly PublishedWriteEntry[];
+  appliedDeletes: readonly PublishedDeleteEntry[];
+  maxFileBytes?: number;
+}): string[] {
+  const {
+    canonicalRoot,
+    isRepo,
+    headBefore,
+    headSymRefBefore,
+    publishedCommitSha,
+    appliedWrites,
+    appliedDeletes,
+    maxFileBytes = DEFAULT_MAX_PUBLISH_FILE_BYTES,
+  } = params;
+  const rollbackErrors: string[] = [];
+  let headRolledBack = false;
+
+  if (isRepo && publishedCommitSha) {
+    try {
+      if (headBefore) {
+        const curHead = getCurrentGitHead(canonicalRoot);
+        if (curHead === publishedCommitSha) {
+          const cas = execGit(canonicalRoot, [
+            'update-ref',
+            '-m',
+            'cognition-compiler rollback',
+            'HEAD',
+            headBefore,
+            publishedCommitSha,
+          ]);
+          if (cas.status !== 0) {
+            rollbackErrors.push(`HEAD rollback rejected: ${cas.stderr.trim()}`);
+          } else {
+            headRolledBack = true;
+          }
+        } else {
+          rollbackErrors.push(`HEAD moved concurrently (${curHead ?? 'none'} !== ${publishedCommitSha}); left HEAD untouched`);
+        }
+      } else if (headSymRefBefore && headSymRefBefore.startsWith('refs/')) {
+        // Initial commit rollback: delete the branch ref ONLY if it still points to publishedCommitSha.
+        const curRefRes = execGit(canonicalRoot, ['rev-parse', '--verify', headSymRefBefore]);
+        const curRef = curRefRes.status === 0 ? curRefRes.stdout.trim() : undefined;
+        if (curRef === publishedCommitSha) {
+          const delRes = execGit(canonicalRoot, [
+            'update-ref',
+            '-d',
+            headSymRefBefore,
+            publishedCommitSha,
+          ]);
+          if (delRes.status !== 0) {
+            rollbackErrors.push(`Initial commit ref delete rejected (${headSymRefBefore}): ${delRes.stderr.trim()}`);
+          } else {
+            headRolledBack = true;
+          }
+        } else {
+          rollbackErrors.push(`Initial commit ref ${headSymRefBefore} moved concurrently (${curRef ?? 'none'} !== ${publishedCommitSha}); left untouched`);
+        }
+      } else {
+        rollbackErrors.push('Initial commit created on detached HEAD could not be safely deleted automatically');
+      }
+    } catch (rbErr) {
+      rollbackErrors.push(`git rollback failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+    }
+  }
+
+  const restoredPaths = new Set<string>();
+  for (let i = appliedWrites.length - 1; i >= 0; i -= 1) {
+    const entry = appliedWrites[i]!;
+    try {
+      const targetAbs = resolveSafePath(canonicalRoot, entry.relPath, { mustExist: false }).absPath;
+      const st = tryLstat(targetAbs);
+      if (!st) {
+        if (entry.existed) {
+          rollbackErrors.push(`rollback conflict: ${entry.relPath} was removed concurrently after publish; preserving absence`);
+        } else {
+          restoredPaths.add(entry.relPath);
+        }
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isFile()) {
+        rollbackErrors.push(`rollback conflict: ${entry.relPath} is no longer a regular file; preserving live entry`);
+        continue;
+      }
+      const curBuf = readBoundedFileNoFollow(targetAbs, maxFileBytes);
+      if (sha256Hex(curBuf) !== entry.publishedSha256) {
+        rollbackErrors.push(`rollback conflict: ${entry.relPath} was modified concurrently after publish; preserving live file`);
+        continue;
+      }
+      if (entry.existed && entry.backupAbs) {
+        const backupBuf = readBoundedFileNoFollow(entry.backupAbs, maxFileBytes);
+        atomicWriteFile(targetAbs, backupBuf, entry.restoreMode ?? 0o644, canonicalRoot);
+        restoredPaths.add(entry.relPath);
+      } else if (!entry.existed) {
+        unlinkSync(targetAbs);
+        restoredPaths.add(entry.relPath);
+      }
+    } catch (rbErr) {
+      rollbackErrors.push(`restore write ${entry.relPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+    }
+  }
+
+  for (let i = appliedDeletes.length - 1; i >= 0; i -= 1) {
+    const entry = appliedDeletes[i]!;
+    try {
+      const targetAbs = resolveSafePath(canonicalRoot, entry.relPath, { mustExist: false }).absPath;
+      const st = tryLstat(targetAbs);
+      if (st !== undefined) {
+        rollbackErrors.push(`rollback conflict: ${entry.relPath} was recreated concurrently; preserving live entry`);
+        continue;
+      }
+      const backupBuf = readBoundedFileNoFollow(entry.backupAbs, maxFileBytes);
+      const created = writeFileExclusiveAtomic(targetAbs, backupBuf, entry.restoreMode ?? 0o600, canonicalRoot);
+      if (!created) {
+        rollbackErrors.push(`rollback conflict: ${entry.relPath} was recreated concurrently; preserving live entry`);
+        continue;
+      }
+      restoredPaths.add(entry.relPath);
+    } catch (rbErr) {
+      rollbackErrors.push(`restore delete ${entry.relPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+    }
+  }
+
+  if (isRepo && headRolledBack && restoredPaths.size > 0) {
+    try {
+      const curIndexOids = readGitIndexOids(canonicalRoot, [...restoredPaths]);
+      const restoreUpdates: string[] = [];
+      const restoreRemoves: string[] = [];
+      for (const entry of appliedWrites) {
+        if (!restoredPaths.has(entry.relPath)) continue;
+        const curOid = curIndexOids.get(entry.relPath);
+        if (curOid !== entry.blobOid && curOid !== entry.prevIndexOid) {
+          rollbackErrors.push(`rollback index conflict: ${entry.relPath} index entry changed concurrently`);
+          continue;
+        }
+        if (entry.prevIndexOid && GIT_OID_RE.test(entry.prevIndexOid)) {
+          restoreUpdates.push(`100644 ${entry.prevIndexOid}\t${entry.relPath}\0`);
+        } else if (!entry.prevIndexOid && curOid !== undefined) {
+          restoreRemoves.push(`${entry.relPath}\0`);
+        }
+      }
+      for (const entry of appliedDeletes) {
+        if (!restoredPaths.has(entry.relPath)) continue;
+        const curOid = curIndexOids.get(entry.relPath);
+        if (curOid !== undefined && curOid !== entry.prevIndexOid) {
+          rollbackErrors.push(`rollback index conflict: ${entry.relPath} index entry changed concurrently`);
+          continue;
+        }
+        if (entry.prevIndexOid && GIT_OID_RE.test(entry.prevIndexOid)) {
+          restoreUpdates.push(`100644 ${entry.prevIndexOid}\t${entry.relPath}\0`);
+        }
+      }
+      if (restoreUpdates.length > 0) {
+        const res = execGit(canonicalRoot, ['update-index', '-z', '--index-info'], {
+          input: Buffer.from(restoreUpdates.join(''), 'utf8'),
+        });
+        if (res.status !== 0) {
+          rollbackErrors.push(`git update-index rollback failed (${res.status}): ${res.stderr.trim()}`);
+        }
+      }
+      if (restoreRemoves.length > 0) {
+        const res = execGit(canonicalRoot, ['update-index', '--force-remove', '-z', '--stdin'], {
+          input: Buffer.from(restoreRemoves.join(''), 'utf8'),
+        });
+        if (res.status !== 0) {
+          rollbackErrors.push(`git update-index --force-remove rollback failed (${res.status}): ${res.stderr.trim()}`);
+        }
+      }
+    } catch (rbErr) {
+      rollbackErrors.push(`git index rollback failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+    }
+  }
+
+  return rollbackErrors;
 }
 
 export function isGitRepo(canonicalRoot: string): boolean {
@@ -851,21 +1413,72 @@ export function getWikiDiff(wiki: WikiConfig, rawSha: unknown, salt: string): {
 export class RevertLintFailedError extends SecurityError {
   readonly lint: NormalizedLintReport;
   constructor(lint: NormalizedLintReport) {
-    super('revert_lint_failed', 'Reverting commit broke wiki lint gates; repository restored to previous HEAD', 422);
+    super('revert_lint_failed', 'Reverting commit broke wiki lint gates; live repository was not modified', 422);
     this.name = 'RevertLintFailedError';
     this.lint = lint;
   }
+}
+
+export interface RevertWikiOptions {
+  locksDir?: string;
+  stateDir?: string;
+  stagingDir?: string;
+  backupsDir?: string;
+  onFileWritten?: (relPath: string) => void;
+}
+
+function parseRawDiffTreeZ(stdout: string): Array<{
+  oldMode: string;
+  newMode: string;
+  oldOid: string;
+  newOid: string;
+  status: string;
+  relPath: string;
+}> {
+  const parts = stdout.split('\0');
+  const entries: Array<{
+    oldMode: string;
+    newMode: string;
+    oldOid: string;
+    newOid: string;
+    status: string;
+    relPath: string;
+  }> = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const header = parts[i]!;
+    const relPath = parts[i + 1]!;
+    if (!header || !relPath) continue;
+    const cleanHeader = header.startsWith(':') ? header.slice(1) : header;
+    const fields = cleanHeader.split(' ');
+    if (fields.length < 5) continue;
+    entries.push({
+      oldMode: fields[0]!,
+      newMode: fields[1]!,
+      oldOid: fields[2]!,
+      newOid: fields[3]!,
+      status: fields[4]!,
+      relPath,
+    });
+  }
+  return entries;
 }
 
 export function revertWikiCommit(
   wiki: WikiConfig,
   rawSha: unknown,
   runLint: WikiLintRunner,
-  opts: { locksDir?: string } = {},
-): { newSha: string; lint: NormalizedLintReport } {
+  opts: RevertWikiOptions = {},
+): { newSha: string; lint: NormalizedLintReport; warnings?: string[] } {
   const canonicalRoot = getCanonicalWikiRoot(wiki);
   const sha = assertCommitExistsInRepo(canonicalRoot, rawSha);
+  const fullShaRes = execGit(canonicalRoot, ['rev-parse', '--verify', `${sha}^{commit}`]);
+  const fullSha = fullShaRes.status === 0 ? fullShaRes.stdout.trim() : sha;
   const releaseLock = acquireWikiLock(canonicalRoot, wiki.id, { locksDir: opts.locksDir });
+
+  let stagingRunDir: string | undefined;
+  let backupDir: string | undefined;
+  let ephemeralRoot: string | undefined;
+  let preserveBackupDir = false;
 
   try {
     const statusRes = execGit(canonicalRoot, ['status', '--porcelain', '--']);
@@ -873,45 +1486,236 @@ export function revertWikiCommit(
       throw new SecurityError('dirty_working_tree', 'Wiki working tree has uncommitted changes; aborting revert', 409);
     }
 
-    const headRes = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
-    if (headRes.status !== 0) {
+    const prevHead = getCurrentGitHead(canonicalRoot);
+    if (!prevHead) {
       throw new SecurityError('no_head_commit', 'Repository has no HEAD commit', 400);
     }
-    const prevHead = headRes.stdout.trim();
-
-    const revertRes = execGit(canonicalRoot, [
-      '-c', 'user.name=cognition-compiler',
-      '-c', 'user.email=cognition-compiler@local',
-      'revert',
-      '--no-edit',
-      '--no-gpg-sign',
-      sha,
-    ]);
-    if (revertRes.status !== 0) {
-      execGit(canonicalRoot, ['revert', '--abort']);
-      throw new SecurityError('git_revert_failed', 'git revert failed due to conflict or invalid commit', 409);
+    const headSymRefBefore = getGitSymbolicHeadRef(canonicalRoot);
+    const gitCommonDir = resolveGitCommonDir(canonicalRoot);
+    if (!gitCommonDir) {
+      throw new SecurityError('not_a_git_repo', 'Wiki directory is not a valid git repository', 400);
     }
 
-    const revertHeadRes = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
-    const revertHead = revertHeadRes.status === 0 ? revertHeadRes.stdout.trim() : '';
+    const safeWikiId = validateSafeFilenameId(wiki.id || 'wiki', 'wiki_id');
+    const runId = `revert-${randomUUID().slice(0, 12)}`;
+    let backupTrustedRoot: string;
+    if (opts.stateDir) {
+      const stagingBase = ensureSafeSubdir(opts.stateDir, ['staging', safeWikiId], 0o700);
+      stagingRunDir = ensureSafeSubdir(stagingBase, [runId], 0o700);
+      const backupsBase = ensureSafeSubdir(opts.stateDir, ['backups', safeWikiId], 0o700);
+      backupDir = join(backupsBase, runId);
+      backupTrustedRoot = opts.stateDir;
+    } else if (opts.stagingDir && opts.backupsDir) {
+      const stagingBase = ensureSafeSubdir(opts.stagingDir, [], 0o700);
+      stagingRunDir = ensureSafeSubdir(stagingBase, [runId], 0o700);
+      const backupsBase = ensureSafeSubdir(opts.backupsDir, [], 0o700);
+      backupDir = join(backupsBase, runId);
+      backupTrustedRoot = opts.backupsDir;
+    } else {
+      ephemeralRoot = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-wiki-revert-')));
+      stagingRunDir = ensureSafeSubdir(ephemeralRoot, ['staging'], 0o700);
+      backupDir = join(ephemeralRoot, 'backup');
+      backupTrustedRoot = ephemeralRoot;
+    }
 
-    const lint = runLint(wiki);
-    if (!lint.ok) {
-      const currentHeadRes = execGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
-      const currentHead = currentHeadRes.status === 0 ? currentHeadRes.stdout.trim() : '';
-      if (!revertHead || currentHead !== revertHead) {
-        throw new SecurityError(
-          'concurrent_head_moved',
-          'Revert failed lint and HEAD moved concurrently; leaving repository untouched for manual inspection',
-          409,
-        );
+    // Compute the revert strictly inside an isolated scratch repository using read-only alternates.
+    const scratchRepo = ensureSafeSubdir(stagingRunDir, ['repo'], 0o700);
+    const tmpIndexPath = join(stagingRunDir, 'revert.index');
+    const initRes = execGit(scratchRepo, ['init', '-q', '-b', 'main']);
+    if (initRes.status !== 0) {
+      throw new Error(`git init scratch repo failed: ${initRes.stderr.trim()}`);
+    }
+    const symCfg = execGit(scratchRepo, ['config', 'core.symlinks', 'false']);
+    if (symCfg.status !== 0) {
+      throw new Error(`git config core.symlinks failed: ${symCfg.stderr.trim()}`);
+    }
+    atomicWriteFile(
+      join(scratchRepo, '.git', 'objects', 'info', 'alternates'),
+      `${join(gitCommonDir, 'objects')}\n`,
+      0o600,
+      scratchRepo,
+    );
+    const coRes = execGit(scratchRepo, ['checkout', '--detach', '--quiet', prevHead]);
+    if (coRes.status !== 0) {
+      throw new Error(`git checkout in scratch repo failed: ${coRes.stderr.trim()}`);
+    }
+    const revertRes = execGit(scratchRepo, ['revert', '--no-edit', '--no-gpg-sign', fullSha], {
+      env: {
+        GIT_AUTHOR_NAME: 'cognition-compiler',
+        GIT_AUTHOR_EMAIL: 'cognition-compiler@local',
+        GIT_COMMITTER_NAME: 'cognition-compiler',
+        GIT_COMMITTER_EMAIL: 'cognition-compiler@local',
+      },
+    });
+    if (revertRes.status !== 0) {
+      throw new SecurityError('git_revert_failed', 'git revert failed due to conflict or invalid commit', 409);
+    }
+    const revertedHead = getCurrentGitHead(scratchRepo);
+    if (!revertedHead) {
+      throw new Error('Failed to resolve reverted commit in scratch repo');
+    }
+    const msgRes = execGit(scratchRepo, ['log', '-1', '--format=%B', revertedHead]);
+    const revertMsg = (msgRes.status === 0 && msgRes.stdout.trim())
+      ? msgRes.stdout.trim()
+      : `Revert ${fullSha.slice(0, 8)}`;
+
+    const diffRes = execGit(scratchRepo, [
+      'diff-tree',
+      '-r',
+      '--root',
+      '--no-commit-id',
+      '--raw',
+      '--no-renames',
+      '-z',
+      prevHead,
+      revertedHead,
+    ]);
+    if (diffRes.status !== 0) {
+      throw new Error(`git diff-tree failed in scratch repo: ${diffRes.stderr.trim()}`);
+    }
+
+    const actualWrites: Array<{ relPath: string; buf: Buffer; publishedSha256: string }> = [];
+    const actualDeletes: string[] = [];
+    for (const item of parseRawDiffTreeZ(diffRes.stdout)) {
+      if (
+        item.oldMode === '120000'
+        || item.newMode === '120000'
+        || item.oldMode === '160000'
+        || item.newMode === '160000'
+      ) {
+        throw new SecurityError('unsafe_revert_entry', `Refusing to revert symlink or submodule path: ${item.relPath}`, 403);
       }
-      execGit(canonicalRoot, ['reset', '--hard', prevHead]);
+      resolveSafePath(canonicalRoot, item.relPath, { mustExist: false });
+      const kind = item.status[0];
+      if (kind === 'D') {
+        actualDeletes.push(item.relPath);
+      } else if (kind === 'A' || kind === 'M' || kind === 'T') {
+        const blobRes = execGitBuffer(scratchRepo, ['cat-file', 'blob', item.newOid], {
+          maxBuffer: DEFAULT_MAX_PUBLISH_FILE_BYTES,
+        });
+        if (blobRes.status !== 0) {
+          throw new Error(`git cat-file blob failed for ${item.relPath}: ${blobRes.stderr.trim()}`);
+        }
+        actualWrites.push({
+          relPath: item.relPath,
+          buf: blobRes.stdout,
+          publishedSha256: sha256Hex(blobRes.stdout),
+        });
+      }
+    }
+    actualWrites.sort((a, b) => compareAscii(a.relPath, b.relPath));
+    actualDeletes.sort(compareAscii);
+
+    // Run lint strictly on the isolated scratch checkout BEFORE touching the live wiki.
+    const lint = runLint({ ...wiki, root: scratchRepo });
+    if (!lint.ok) {
       throw new RevertLintFailedError(lint);
     }
 
-    return { newSha: revertHead || prevHead, lint };
+    if (actualWrites.length === 0 && actualDeletes.length === 0) {
+      return { newSha: prevHead, lint };
+    }
+
+    // Re-verify live HEAD and clean working tree right before publishing.
+    const currentHead = getCurrentGitHead(canonicalRoot);
+    if (currentHead !== prevHead) {
+      throw new SecurityError(
+        'concurrent_head_moved',
+        'Repository HEAD moved concurrently during revert; leaving repository untouched',
+        409,
+      );
+    }
+    const postLintStatus = execGit(canonicalRoot, ['status', '--porcelain', '--']);
+    if (postLintStatus.status !== 0 || postLintStatus.stdout.trim().length > 0) {
+      throw new SecurityError(
+        'dirty_working_tree',
+        'Wiki working tree changed concurrently during revert; aborting without modifying files',
+        409,
+      );
+    }
+
+    const changedPaths = [...actualWrites.map((w) => w.relPath), ...actualDeletes];
+    const initialHashes = new Map<string, string>();
+    for (const relPath of changedPaths) {
+      const targetAbs = resolveSafePath(canonicalRoot, relPath, { mustExist: false }).absPath;
+      const st = tryLstat(targetAbs);
+      if (st) {
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new SecurityError('symlink_rejected', `Live wiki path is unsafe: ${relPath}`, 409);
+        }
+        initialHashes.set(relPath, sha256Hex(readBoundedFileNoFollow(targetAbs, DEFAULT_MAX_PUBLISH_FILE_BYTES)));
+      }
+    }
+    const prePublishIndexOids = readGitIndexOids(canonicalRoot, changedPaths);
+
+    const appliedWrites: PublishedWriteEntry[] = [];
+    const appliedDeletes: PublishedDeleteEntry[] = [];
+    let publishedCommitSha: string | undefined;
+
+    try {
+      publishWikiFiles({
+        canonicalRoot,
+        initialHashes,
+        actualWrites,
+        actualDeletes,
+        backupDir,
+        backupTrustedRoot,
+        appliedWrites,
+        appliedDeletes,
+        deleteRestoreMode: 0o644,
+        onFileWritten: opts.onFileWritten,
+      });
+
+      const committed = commitPublishedWikiChanges({
+        canonicalRoot,
+        tmpIndexPath,
+        headBefore: prevHead,
+        prePublishIndexOids,
+        actualWrites,
+        actualDeletes,
+        appliedWrites,
+        appliedDeletes,
+        commitMessage: revertMsg,
+      });
+      publishedCommitSha = committed.commitSha;
+      return {
+        newSha: committed.commitSha ?? prevHead,
+        lint,
+        ...(committed.warnings.length > 0 ? { warnings: committed.warnings } : {}),
+      };
+    } catch (pubErr) {
+      const rollbackErrors = rollbackPublishedWikiChanges({
+        canonicalRoot,
+        isRepo: true,
+        headBefore: prevHead,
+        headSymRefBefore,
+        publishedCommitSha,
+        appliedWrites,
+        appliedDeletes,
+      });
+      if (rollbackErrors.length > 0) {
+        preserveBackupDir = true;
+        const base = pubErr instanceof Error ? pubErr.message : String(pubErr);
+        const code = pubErr instanceof SecurityError ? pubErr.code : 'revert_publish_failed';
+        const statusCode = pubErr instanceof SecurityError ? pubErr.statusCode : 500;
+        throw new SecurityError(
+          code,
+          `${base}; rollback incomplete (backup preserved at ${backupDir}): ${rollbackErrors.join(' | ')}`,
+          statusCode,
+        );
+      }
+      throw pubErr;
+    }
   } finally {
+    if (stagingRunDir) {
+      try { rmSync(stagingRunDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    if (backupDir && !preserveBackupDir) {
+      try { rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    if (ephemeralRoot && !preserveBackupDir) {
+      try { rmSync(ephemeralRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
     releaseLock();
   }
 }
