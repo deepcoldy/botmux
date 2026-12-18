@@ -82,6 +82,13 @@ describe('configuration migration and control',()=>{
     const selfPrefix = structuredClone(t);
     selfPrefix.business.push(mk('self.future', ['future'], { aliases: [['future', 'lookup']] }));
     expect(() => parseBytedcliCommandRegistry(selfPrefix)).toThrow('ambiguous_command_declaration');
+    // Same id AND both sides conditional: the dedicated same-id guard must reject
+    // it even though the generic "either side unconditional" guard would not.
+    const selfPrefixCond = structuredClone(t);
+    selfPrefixCond.business.push(mk('self.future.cond', ['sfuture'], {
+      aliases: [['sfuture', 'lookup']], match: { $literal: true },
+    }));
+    expect(() => parseBytedcliCommandRegistry(selfPrefixCond)).toThrow('ambiguous_command_declaration');
     // Two conditional distinct ids are allowed (author-provided exclusive gates),
     // mirroring the exact-path guard.
     const bothCond = structuredClone(t);
