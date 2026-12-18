@@ -1443,6 +1443,20 @@ describe('buildStreamingCard', () => {
   const TITLE = 'Stream Task';
   const CONTENT = '```\n$ npm test\nAll passed\n```';
 
+  it.each([true, false])('keeps the pin and guarded unpin inside More (adopt=%s)', adopted => {
+    const modelPin = { model: 'test-pin', setAt: 'pin-revision', source: 'command', active: true };
+    const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle', 'codex-app', 'hidden',
+      'nonce', undefined, adopted, false, 'zh', undefined, undefined, false, { modelPin } as any));
+    const panel = card.elements.find((el: any) => el.tag === 'collapsible_panel'
+      && el.elements.some((item: any) => item.text?.content?.includes(modelPin.model)));
+    expect(panel.expanded).toBe(false);
+    expect(card.elements.filter((el: any) => el !== panel).some((el: any) =>
+      el.text?.content?.includes(modelPin.model) || el.actions?.some((a: any) => a.value?.action === 'session_model_unpin'))).toBe(false);
+    const unpin = panel.elements.filter((item: any) => item.value?.action === 'session_model_unpin');
+    expect(unpin).toHaveLength(adopted ? 0 : 1);
+    if (!adopted) expect(unpin[0].value.expected_pin_set_at).toBe(modelPin.setAt);
+  });
+
   it('should return valid JSON', () => {
     const json = buildStreamingCard(SID, ROOT, URL, TITLE, CONTENT, 'working');
     expect(() => JSON.parse(json)).not.toThrow();
