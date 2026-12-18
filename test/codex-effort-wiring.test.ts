@@ -112,6 +112,35 @@ describe('codex-app adapter buildArgs — runner flags', () => {
     expect(i).toBeGreaterThan(0);
     expect(args[i + 1]).toBe('priority');
   });
+
+  it.each(['model', 'model-effort'] as const)(
+    'emits --resume-pin %s only for a non-fork resume carrying an explicit pin and model',
+    pin => {
+      const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+        ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
+        model: 'gpt-5.6-terra', codexAppResumePin: pin,
+      });
+      const i = args.indexOf('--resume-pin');
+      expect(i).toBeGreaterThan(0);
+      expect(args[i + 1]).toBe(pin);
+      // The pin rides with the resume thread id, never on a fresh start.
+      expect(args[args.indexOf('--thread-id') + 1]).toBe('thread-existing-1');
+    },
+  );
+
+  it.each([
+    { label: 'fresh launch', patch: { resume: false, resumeSessionId: undefined } },
+    { label: 'fork', patch: { forkSession: true } },
+    { label: 'missing pin marker', patch: { codexAppResumePin: undefined } },
+    { label: 'missing model', patch: { model: undefined } },
+    { label: 'missing resume thread id', patch: { resumeSessionId: undefined } },
+  ])('omits --resume-pin for $label', ({ patch }) => {
+    const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
+      model: 'gpt-5.6-terra', codexAppResumePin: 'model', ...patch,
+    } as Parameters<ReturnType<typeof createCodexAppAdapter>['buildArgs']>[0]);
+    expect(args).not.toContain('--resume-pin');
+  });
 });
 
 describe('Codex profile argv', () => {
