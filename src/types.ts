@@ -1373,6 +1373,16 @@ export interface Session {
   /** Persisted streaming-card state — allows the existing card to be PATCHed
    *  (rather than a fresh POST) after daemon restart. */
   streamCardId?: string;
+  /** Durable group-join card intent, retained from before the first POST until
+   *  its terminal PATCH is confirmed. messageId may still be unknown. */
+  pendingGroupJoinStatusCard?: {
+    turnId: string;
+    /** Caller-owned Feishu idempotency key; absent only on legacy receipts. */
+    uuid?: string;
+    messageId?: string;
+    customBody?: string;
+    outcome?: 'completed' | 'incomplete';
+  };
   streamCardNonce?: string;
   /** Stable visible destination of the persisted live streaming card. */
   streamCardReplyTargetKey?: string;
