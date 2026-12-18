@@ -42,6 +42,14 @@ export async function runBytedcliAuditRunner(args: readonly string[]): Promise<n
     child.once('close', (code, signal) => { if (spawnError) resolve({ code, signal }); });
   });
   signals.forEach((signal, index) => process.off(signal, handlers[index]!));
+  // Only the governed ('user') chain emits the fd3 identity marker; native
+  // calls never do. Bun can deliver an already-buffered fd3 'data' event after
+  // child 'exit' for commands finishing within one turn (e.g. instant --help).
+  // The marker is written before exec, so one real macrotask yield lets the
+  // deterministic identity signal land before the result record is built.
+  // Node orders these events first; setImmediate is not faked by unit timers.
+  // Must run before destroy(), which discards the pending event.
+  if (mode === 'user' && !selected) await new Promise<void>(resolve => setImmediate(resolve));
   child.stdio[3]?.destroy();
   const exitCode = result.code ?? (result.signal ? 128 + (constants.signals[result.signal] ?? 0) : 127);
   try {
