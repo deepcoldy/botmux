@@ -545,6 +545,9 @@ export function writeWikiInboxNote(
     };
     verifyPinnedDirs();
 
+    // Residual Darwin TOCTOU boundary: Node/Bun lacks native openat/linkat (avoiding fragile FFI);
+    // Linux anchors via /proc/self/fd/<fd>, while Darwin relies on O_NOFOLLOW plus pre/post fstat dev+ino checks.
+    // Cross-process recovery intentionally avoids persisting dev/ino because they change across remounts/reboots.
     const inboxAnchor = process.platform === 'linux' ? `/proc/self/fd/${inboxFd}` : inboxPath;
     const openFlags = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollowFlag;
 

@@ -565,6 +565,77 @@ function parseInboxNoteMarkdown(text: string): ParsedInboxNote | undefined {
   return { entity, kind, title, truncated, refs, body };
 }
 
+const FRONTMATTER_MARKER_SCAN_LIMIT = 8192;
+
+function extractFrontmatterHeader(text: string): string | undefined {
+  let start: number;
+  if (text.startsWith('---\n')) {
+    start = 4;
+  } else if (text.startsWith('---\r\n')) {
+    start = 5;
+  } else {
+    return undefined;
+  }
+  const normalized = text.slice(start, start + FRONTMATTER_MARKER_SCAN_LIMIT).replace(/\r\n/g, '\n');
+  const endIdx = normalized.indexOf('\n---\n');
+  if (endIdx >= 0) return normalized.slice(0, endIdx);
+  if (normalized.endsWith('\n---')) return normalized.slice(0, -4);
+  return normalized;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasExactRefTokenInBlock(block: string, ref: string): boolean {
+  const escapedJson = escapeRegExp(JSON.stringify(ref));
+  const jsonRe = new RegExp(`(?:^|[\\s\\[,:])${escapedJson}(?=$|[\\s\\],])`, 'm');
+  if (jsonRe.test(block)) return true;
+
+  const escapedSingle = escapeRegExp(`'${ref.replace(/'/g, "''")}'`);
+  const singleRe = new RegExp(`(?:^|[\\s\\[,:])${escapedSingle}(?=$|[\\s\\],])`, 'm');
+  if (singleRe.test(block)) return true;
+
+  const escapedBare = escapeRegExp(ref);
+  const bareRe = new RegExp(`(?:^|[\\s\\[,:])${escapedBare}(?=$|[\\s\\],#])`, 'm');
+  return bareRe.test(block);
+}
+
+function frontmatterHasProposalMarkers(text: string, proposalRef: string, noteRef: string): boolean {
+  const fm = extractFrontmatterHeader(text);
+  if (!fm) return false;
+  let inRefs = false;
+  const refLines: string[] = [];
+  for (const line of fm.split('\n')) {
+    if (/^refs\s*:/.test(line)) {
+      const rest = line.slice(line.indexOf(':') + 1).trim();
+      if (rest.length > 0) {
+        try {
+          const parsed = JSON.parse(rest);
+          if (Array.isArray(parsed)) {
+            return parsed.includes(proposalRef) && parsed.includes(noteRef);
+          }
+        } catch {
+          // Fall through to exact token inspection on malformed refs line.
+        }
+        refLines.push(rest);
+      }
+      inRefs = true;
+      continue;
+    }
+    if (inRefs) {
+      if (/^\S/.test(line)) {
+        inRefs = false;
+      } else {
+        refLines.push(line);
+      }
+    }
+  }
+  if (refLines.length === 0) return false;
+  const refsBlock = refLines.join('\n');
+  return hasExactRefTokenInBlock(refsBlock, proposalRef) && hasExactRefTokenInBlock(refsBlock, noteRef);
+}
+
 type InboxScanResult =
   | { kind: 'not_found' }
   | { kind: 'matched'; filename: string; contentSha256: string }
@@ -572,58 +643,84 @@ type InboxScanResult =
   | { kind: 'conflict'; filename: string }
   | { kind: 'read_error'; error: 'wiki_inbox_read_failed' | 'wiki_root_changed' | 'wiki_inbox_write_failed'; filename?: string };
 
-function openPinnedInboxForScan(
+export interface PinnedInboxScanFs {
+  openSync: typeof openSync;
+  fstatSync: typeof fstatSync;
+  lstatSync: typeof lstatSync;
+  closeSync: typeof closeSync;
+  canonicalWikiRealpath: typeof canonicalWikiRealpath;
+}
+
+const DEFAULT_PINNED_INBOX_SCAN_FS: PinnedInboxScanFs = {
+  openSync,
+  fstatSync,
+  lstatSync,
+  closeSync,
+  canonicalWikiRealpath,
+};
+
+export function openPinnedInboxForScan(
   canonicalRoot: string,
   expectedRoot: { dev: number; ino: number },
+  fsOps: PinnedInboxScanFs = DEFAULT_PINNED_INBOX_SCAN_FS,
 ):
   | { ok: true; rootFd: number; inboxFd: number; inboxAnchor: string; inboxPath: string }
   | { ok: false; missing: boolean; error: 'wiki_inbox_read_failed' | 'wiki_root_changed' | 'wiki_inbox_write_failed' } {
   const dirFlags = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
-  let rootFd: number;
+  let rootFd: number | undefined;
+  let inboxFd: number | undefined;
+  let transferred = false;
   try {
-    rootFd = openSync(canonicalRoot, dirFlags);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    return { ok: false, missing: false, error: code === 'ENOENT' || code === 'ELOOP' ? 'wiki_root_changed' : 'wiki_inbox_read_failed' };
-  }
-  try {
-    const rootStat = fstatSync(rootFd);
+    try {
+      rootFd = fsOps.openSync(canonicalRoot, dirFlags);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      return { ok: false, missing: false, error: code === 'ENOENT' || code === 'ELOOP' ? 'wiki_root_changed' : 'wiki_inbox_read_failed' };
+    }
+    const rootStat = fsOps.fstatSync(rootFd);
     if (!rootStat.isDirectory() || rootStat.dev !== expectedRoot.dev || rootStat.ino !== expectedRoot.ino) {
-      closeSync(rootFd);
       return { ok: false, missing: false, error: 'wiki_root_changed' };
     }
     const rootAnchor = process.platform === 'linux' ? `/proc/self/fd/${rootFd}` : canonicalRoot;
     const inboxPath = join(canonicalRoot, 'inbox');
     const inboxInput = join(rootAnchor, 'inbox');
-    let inboxFd: number;
     try {
-      inboxFd = openSync(inboxInput, dirFlags);
+      inboxFd = fsOps.openSync(inboxInput, dirFlags);
     } catch (error) {
-      closeSync(rootFd);
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') return { ok: false, missing: true, error: 'wiki_inbox_read_failed' };
       if (code === 'ELOOP' || code === 'ENOTDIR') return { ok: false, missing: false, error: 'wiki_inbox_write_failed' };
       return { ok: false, missing: false, error: 'wiki_inbox_read_failed' };
     }
-    const inboxStat = fstatSync(inboxFd);
-    const inboxLstat = lstatSync(inboxPath);
+    const inboxStat = fsOps.fstatSync(inboxFd);
+    const inboxLstat = fsOps.lstatSync(inboxPath);
     if (
       !inboxStat.isDirectory() ||
       inboxLstat.isSymbolicLink() ||
       !inboxLstat.isDirectory() ||
       inboxLstat.dev !== inboxStat.dev ||
       inboxLstat.ino !== inboxStat.ino ||
-      !sameCanonicalWikiPath(canonicalWikiRealpath(inboxPath), inboxPath)
+      !sameCanonicalWikiPath(fsOps.canonicalWikiRealpath(inboxPath), inboxPath)
     ) {
-      closeSync(inboxFd);
-      closeSync(rootFd);
       return { ok: false, missing: false, error: 'wiki_root_changed' };
     }
+    // Residual Darwin TOCTOU boundary: Node/Bun lacks native openat/linkat (avoiding fragile FFI);
+    // Linux anchors via /proc/self/fd/<fd>, while Darwin relies on O_NOFOLLOW plus pre/post fstat dev+ino checks.
+    // Cross-process recovery intentionally avoids persisting dev/ino because they change across remounts/reboots.
     const inboxAnchor = process.platform === 'linux' ? `/proc/self/fd/${inboxFd}` : inboxPath;
+    transferred = true;
     return { ok: true, rootFd, inboxFd, inboxAnchor, inboxPath };
   } catch {
-    try { closeSync(rootFd); } catch { /* ignore */ }
     return { ok: false, missing: false, error: 'wiki_inbox_read_failed' };
+  } finally {
+    if (!transferred) {
+      if (inboxFd !== undefined) {
+        try { fsOps.closeSync(inboxFd); } catch { /* ignore */ }
+      }
+      if (rootFd !== undefined) {
+        try { fsOps.closeSync(rootFd); } catch { /* ignore */ }
+      }
+    }
   }
 }
 
@@ -687,6 +784,12 @@ function scanInboxForNote(
           }
           // File carries our proposal/note markers, but its bytes diverge from the
           // approved deterministic serialization: preserve it and report conflict.
+          return { kind: 'conflict', filename: entry.name };
+        }
+        if (sameDate && (!parsed || !Array.isArray(refs) || tooLarge) && frontmatterHasProposalMarkers(text, proposalRef, noteRef)) {
+          // Frontmatter could not be parsed cleanly (or file exceeded read budget),
+          // yet still carries exact proposal/note markers: preserve it as conflict
+          // rather than mistaking it for not_found and writing a duplicate.
           return { kind: 'conflict', filename: entry.name };
         }
         if (!tooLarge && !duplicateFilename && parsed && parsed.kind && parsed.entity && parsed.title) {

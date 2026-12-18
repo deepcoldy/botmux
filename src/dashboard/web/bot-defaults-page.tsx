@@ -8142,10 +8142,12 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
           {proposal.state === 'pending' && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm" disabled={disabled} onClick={reject}>{tr('botDefaults.oncallV2Reject')}</button>
             <button type="button" className="btn-sm btn-primary" disabled={approveAllDisabled} title={approveReason}
-              onClick={() => approve(all, wikiOnly ? includeWiki : true)}>
+              onClick={() => approve(all, includeWiki)}>
               {wikiOnly
                 ? tr('botDefaults.oncallV2ApplyAllWiki', { count: wikiNotes.length })
-                : tr('botDefaults.oncallV2ApplyAll')}
+                : (hasWikiNotes && !includeWiki
+                  ? tr('botDefaults.oncallV2ApplyChangesOnly')
+                  : tr('botDefaults.oncallV2ApplyAll'))}
             </button>
           </div>}
         </div>
@@ -8257,8 +8259,19 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         <p>{hasWikiNotes
           ? tr('botDefaults.oncallV2FeishuTotalWithWiki', { edits: proposal.edits.length, notes: wikiNotes.length })
           : tr('botDefaults.oncallV2FeishuTotal', { count: proposal.edits.length })}</p>
-        {proposal.state === 'pending' && <div className="oncall-v2-preview-actions" aria-hidden="true"><span>{tr('botDefaults.oncallV2ApplyAll')}</span><span>{tr('botDefaults.oncallV2Reject')}</span></div>}
-      </div></div><p>{tr('botDefaults.oncallV2FeishuHelp')}</p>
+        {proposal.state === 'pending' && <div className="oncall-v2-preview-actions" aria-hidden="true">
+          {wikiOnly ? <>
+            <span>{tr('botDefaults.oncallV2FeishuViewFullMarkdown')}</span>
+            <span>{tr('botDefaults.oncallV2Reject')}</span>
+          </> : hasWikiNotes ? <>
+            <span>{tr('botDefaults.oncallV2ApplyChangesOnly')}</span>
+            <span>{tr('botDefaults.oncallV2Reject')}</span>
+          </> : <>
+            <span>{tr('botDefaults.oncallV2ApplyAll')}</span>
+            <span>{tr('botDefaults.oncallV2Reject')}</span>
+          </>}
+        </div>}
+      </div></div><p>{hasWikiNotes ? tr('botDefaults.oncallV2FeishuHelpWithWiki') : tr('botDefaults.oncallV2FeishuHelp')}</p>
     </aside>
   </div>;
 }

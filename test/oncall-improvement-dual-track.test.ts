@@ -29,11 +29,13 @@ import {
 import {
   applyImprovement,
   formatWikiInboxNotePreview,
+  openPinnedInboxForScan,
   recoverImprovement,
   rollbackImprovement,
   validateWikiInboxTarget,
   wikiNoteDigest,
   type ImprovementTarget,
+  type PinnedInboxScanFs,
 } from '../src/services/oncall-improvement/apply.js';
 import type { Evidence } from '../src/services/oncall-improvement/collector.js';
 import { normalizeOncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
@@ -1215,5 +1217,150 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
     expect(orphanAfter.wikiInbox?.error).toBe('duplicate_fact');
     expect(orphanAfter.wikiInbox?.duplicates?.[0]?.existingFilename).toBe(staged.filename);
     expect(listInboxFiles(orphanWiki)).toEqual([staged.filename]);
+  });
+
+  it('reports conflict without duplicating when recovery scans a published note with corrupted frontmatter JSON or oversized body', () => {
+    const baseOpts = () => ({
+      store, appId, dataDir, current: () => true, allowedSkills: () => new Set<string>(),
+      wikiInbox: () => ({ root: wikiDir, homeDir }),
+    });
+    const note = makeNote({ entity: 'svc-corrupt', title: 'Valid original title', body: 'Original approved body' });
+    seed({ id: 'p-corrupt-1', state: 'approved', edits: [], wikiNotes: [note], includeWikiNotes: true });
+    applyImprovement(baseOpts(), 'p-corrupt-1');
+    const filename = store.readProposal('p-corrupt-1')!.wikiInbox!.notes[0]!.filename;
+    const filePath = join(wikiDir, 'inbox', filename);
+    const original = readFileSync(filePath, 'utf8');
+    // Corrupt title JSON while preserving exact proposalRef + noteRef in frontmatter refs.
+    const corrupted = original.replace(/^title: .*$/m, 'title: {invalid-json');
+    expect(corrupted).not.toBe(original);
+    writeFileSync(filePath, corrupted, 'utf8');
+
+    store.transaction(state => {
+      const p = state.proposals.find(item => item.id === 'p-corrupt-1')!;
+      p.state = 'applying';
+      p.wikiInbox = { status: 'pending', notes: [] };
+      return { value: undefined };
+    });
+    recoverImprovement(baseOpts(), 'p-corrupt-1');
+    const afterCorrupt = store.readProposal('p-corrupt-1')!;
+    expect(afterCorrupt.state).toBe('conflict');
+    expect(afterCorrupt.wikiInbox?.status).toBe('failed');
+    expect(afterCorrupt.wikiInbox?.error).toBe('wiki_inbox_content_conflict');
+    expect(readFileSync(filePath, 'utf8')).toBe(corrupted);
+    expect(listInboxFiles()).toEqual([filename]);
+
+    // Oversized file (> 256 KiB) with corrupted frontmatter still reports conflict and preserves file.
+    const oversized = corrupted + '\n' + 'x'.repeat(300_000);
+    writeFileSync(filePath, oversized, 'utf8');
+    store.transaction(state => {
+      const p = state.proposals.find(item => item.id === 'p-corrupt-1')!;
+      p.state = 'applying';
+      p.wikiInbox = { status: 'pending', notes: [] };
+      return { value: undefined };
+    });
+    recoverImprovement(baseOpts(), 'p-corrupt-1');
+    const afterOversized = store.readProposal('p-corrupt-1')!;
+    expect(afterOversized.state).toBe('conflict');
+    expect(afterOversized.wikiInbox?.error).toBe('wiki_inbox_content_conflict');
+    expect(listInboxFiles()).toEqual([filename]);
+
+    // Exact token boundary check: a corrupted file for `proposal:p-prefix-10` must NOT
+    // falsely conflict with recovery for `proposal:p-prefix-1` on the same date.
+    const prefixWiki = join(homeDir, 'prefix-boundary-wiki');
+    initCompiledWiki(prefixWiki, { template: 'team' });
+    const prefixNote = makeNote({ entity: 'svc-prefix', title: 'Prefix boundary', body: 'Unique prefix body' });
+    const noteRef = `note:${wikiNoteDigest('p-prefix-1', prefixNote).slice(0, 16)}`;
+    const otherFile = join(prefixWiki, 'inbox', '2026-12-19-oncall-improvement-svc-prefix.md');
+    writeFileSync(
+      otherFile,
+      `---\ntitle: {broken\nrefs: ["proposal:p-prefix-10","${noteRef}"]\n---\n\nbody\n`,
+      'utf8',
+    );
+    seed({
+      id: 'p-prefix-1', state: 'applying', edits: [], wikiNotes: [prefixNote],
+      includeWikiNotes: true, wikiInbox: { status: 'pending', notes: [] },
+    });
+    recoverImprovement({
+      store, appId, dataDir, current: () => true, allowedSkills: () => new Set(),
+      wikiInbox: () => ({ root: prefixWiki, homeDir }),
+    }, 'p-prefix-1');
+    const afterPrefix = store.readProposal('p-prefix-1')!;
+    expect(afterPrefix.state).toBe('applied');
+    expect(afterPrefix.wikiInbox?.status).toBe('applied');
+    expect(afterPrefix.wikiInbox?.notes).toHaveLength(1);
+    expect(listInboxFiles(prefixWiki)).toHaveLength(2);
+
+    // YAML block-list refs with broken title still matches exact proposalRef + noteRef as conflict.
+    const yamlWiki = join(homeDir, 'yaml-refs-wiki');
+    initCompiledWiki(yamlWiki, { template: 'team' });
+    const yamlNote = makeNote({ entity: 'svc-yaml', title: 'YAML refs', body: 'YAML body' });
+    const yamlNoteRef = `note:${wikiNoteDigest('p-yaml-1', yamlNote).slice(0, 16)}`;
+    const yamlFile = join(yamlWiki, 'inbox', '2026-12-19-oncall-improvement-svc-yaml.md');
+    const yamlContent = `---\ntitle: {broken\nrefs:\n  - proposal:p-yaml-1\n  - ${yamlNoteRef}\n---\n\nbody\n`;
+    writeFileSync(yamlFile, yamlContent, 'utf8');
+    seed({
+      id: 'p-yaml-1', state: 'applying', edits: [], wikiNotes: [yamlNote],
+      includeWikiNotes: true, wikiInbox: { status: 'pending', notes: [] },
+    });
+    recoverImprovement({
+      store, appId, dataDir, current: () => true, allowedSkills: () => new Set(),
+      wikiInbox: () => ({ root: yamlWiki, homeDir }),
+    }, 'p-yaml-1');
+    const afterYaml = store.readProposal('p-yaml-1')!;
+    expect(afterYaml.state).toBe('conflict');
+    expect(afterYaml.wikiInbox?.error).toBe('wiki_inbox_content_conflict');
+    expect(readFileSync(yamlFile, 'utf8')).toBe(yamlContent);
+    expect(listInboxFiles(yamlWiki)).toEqual(['2026-12-19-oncall-improvement-svc-yaml.md']);
+  });
+
+  it('closes both rootFd and inboxFd in openPinnedInboxForScan when post-open verification throws', () => {
+    const dirStat = (dev: number, ino: number) => ({
+      dev,
+      ino,
+      isDirectory: () => true,
+      isSymbolicLink: () => false,
+    }) as unknown as ReturnType<typeof statSync>;
+
+    const runFailureCase = (failAt: 'fstatInbox' | 'lstatInbox' | 'realpath') => {
+      const closed: number[] = [];
+      let openCount = 0;
+      const fsOps: PinnedInboxScanFs = {
+        openSync: () => (++openCount === 1 ? 101 : 102),
+        fstatSync: ((fd: number) => {
+          if (fd === 101) return dirStat(1, 10);
+          if (failAt === 'fstatInbox') throw new Error('EIO on inbox fstat');
+          return dirStat(1, 20);
+        }) as PinnedInboxScanFs['fstatSync'],
+        lstatSync: (() => {
+          if (failAt === 'lstatInbox') throw new Error('ENOENT on inbox lstat');
+          return dirStat(1, 20);
+        }) as PinnedInboxScanFs['lstatSync'],
+        closeSync: (fd: number) => { closed.push(fd); },
+        canonicalWikiRealpath: (p: string) => {
+          if (failAt === 'realpath') throw new Error('EACCES on realpath');
+          return p;
+        },
+      };
+      const res = openPinnedInboxForScan('/tmp/fake-wiki', { dev: 1, ino: 10 }, fsOps);
+      expect(res).toEqual({ ok: false, missing: false, error: 'wiki_inbox_read_failed' });
+      expect(closed).toEqual([102, 101]);
+    };
+
+    runFailureCase('fstatInbox');
+    runFailureCase('lstatInbox');
+    runFailureCase('realpath');
+
+    // On success, ownership is transferred to caller and neither fd is closed prematurely.
+    const closedOnSuccess: number[] = [];
+    let openCount = 0;
+    const okRes = openPinnedInboxForScan('/tmp/fake-wiki', { dev: 1, ino: 10 }, {
+      openSync: () => (++openCount === 1 ? 201 : 202),
+      fstatSync: ((fd: number) => dirStat(1, fd === 201 ? 10 : 20)) as PinnedInboxScanFs['fstatSync'],
+      lstatSync: (() => dirStat(1, 20)) as PinnedInboxScanFs['lstatSync'],
+      closeSync: (fd: number) => { closedOnSuccess.push(fd); },
+      canonicalWikiRealpath: (p: string) => p,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(closedOnSuccess).toEqual([]);
   });
 });

@@ -1758,11 +1758,24 @@ it('renders full wikiNotes with truncation badge and rollback notice, supports d
   expect(root.findAllByProps({ 'data-oncall-wiki-truncated': true })).toHaveLength(1);
   expect(root.findAllByProps({ 'data-oncall-wiki-rollback-notice': true }).length).toBeGreaterThan(0);
 
-  // Checked by default for smooth one-click approval.
+  // Feishu preview card for mixed proposal aligns with real card: "Apply edits only" + Reject + Dashboard Wiki hint.
+  const mixedPreviewActions = collectText(root.findByProps({ className: 'oncall-v2-preview-actions' }).children).join(' ');
+  expect(mixedPreviewActions).toContain(t('botDefaults.oncallV2ApplyChangesOnly'));
+  expect(mixedPreviewActions).toContain(t('botDefaults.oncallV2Reject'));
+  expect(mixedPreviewActions).not.toContain(t('botDefaults.oncallV2ApplyAll'));
+  const mixedFeishuAside = collectText(root.findByProps({ className: 'oncall-v2-feishu' }).children).join(' ');
+  expect(mixedFeishuAside).toContain(t('botDefaults.oncallV2FeishuHelpWithWiki'));
+  expect(mixedFeishuAside).toContain(t('botDefaults.oncallV2FeishuTotalWithWiki', { edits: 1, notes: 2 }));
+
+  // Checked by default for smooth one-click approval: top "Apply all" sends includeWikiNotes: true.
   const includeBox = () => root.findByProps({ 'data-oncall-wiki-include': true });
   expect(includeBox().props.checked).toBe(true);
+  await act(async () => improvementButton(root, 'oncallV2ApplyAll').props.onClick());
+  expect(approveBodies.at(-1)).toEqual({
+    id: 'prop-mixed', version: 'v-mixed', selected: ['team-role'], includeWikiNotes: true,
+  });
 
-  // Unchecking applies edits only (includeWikiNotes: false).
+  // Unchecking makes BOTH bottom approve and top approve respect includeWikiNotes: false.
   await act(async () => includeBox().props.onChange({ currentTarget: { checked: false } }));
   const approveSelected = root.findAllByType('button').find(btn => collectText(btn.children).join('').includes(t('botDefaults.oncallImproveApprove')))!;
   await act(async () => approveSelected.props.onClick());
@@ -1770,10 +1783,10 @@ it('renders full wikiNotes with truncation badge and rollback notice, supports d
     id: 'prop-mixed', version: 'v-mixed', selected: ['team-role'], includeWikiNotes: false,
   });
 
-  // Top "Apply all" sends includeWikiNotes: true alongside all edits.
-  await act(async () => improvementButton(root, 'oncallV2ApplyAll').props.onClick());
+  // Top primary button reflects "Apply edits only" and sends includeWikiNotes: false when unchecked.
+  await act(async () => improvementButton(root, 'oncallV2ApplyChangesOnly').props.onClick());
   expect(approveBodies.at(-1)).toEqual({
-    id: 'prop-mixed', version: 'v-mixed', selected: ['team-role'], includeWikiNotes: true,
+    id: 'prop-mixed', version: 'v-mixed', selected: ['team-role'], includeWikiNotes: false,
   });
   await act(async () => mounted?.unmount());
   mounted = undefined;
@@ -1794,6 +1807,13 @@ it('renders full wikiNotes with truncation badge and rollback notice, supports d
     }));
   });
   const woRoot = mounted!.root;
+  const woPreviewActions = collectText(woRoot.findByProps({ className: 'oncall-v2-preview-actions' }).children).join(' ');
+  expect(woPreviewActions).toContain(t('botDefaults.oncallV2FeishuViewFullMarkdown'));
+  expect(woPreviewActions).toContain(t('botDefaults.oncallV2Reject'));
+  expect(woPreviewActions).not.toContain(t('botDefaults.oncallV2ApplyAll'));
+  expect(woPreviewActions).not.toContain(t('botDefaults.oncallV2ApplyChangesOnly'));
+  expect(collectText(woRoot.findByProps({ className: 'oncall-v2-feishu' }).children).join(' '))
+    .toContain(t('botDefaults.oncallV2FeishuHelpWithWiki'));
   const woInclude = () => woRoot.findByProps({ 'data-oncall-wiki-include': true });
   const woApplyAll = () => woRoot.findAllByType('button').find(btn => collectText(btn.children).join('').includes(t('botDefaults.oncallV2ApplyAllWiki', { count: 2 })))!;
   const woApprove = () => woRoot.findAllByType('button').find(btn => collectText(btn.children).join('').includes(t('botDefaults.oncallImproveApprove')))!;
@@ -1809,4 +1829,23 @@ it('renders full wikiNotes with truncation badge and rollback notice, supports d
   await act(async () => woInclude().props.onChange({ currentTarget: { checked: false } }));
   expect(woApplyAll().props.disabled).toBe(true);
   expect(woApprove().props.disabled).toBe(true);
+  await act(async () => mounted?.unmount());
+  mounted = undefined;
+
+  // Edits-only proposal (no Wiki notes): Feishu preview keeps "Apply all" + Reject + standard help.
+  const editsOnlyProposal = { ...proposals[0]!, id: 'prop-edits-only', version: 'v-eo', wikiNotes: [] };
+  vi.stubGlobal('fetch', vi.fn(async () => (
+    Response.json({ config, candidates: [], proposals: [editsOnlyProposal], readiness: { state: 'ready', checkedAt: 1 } })
+  )));
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(),
+    }));
+  });
+  const eoRoot = mounted!.root;
+  const eoPreviewActions = collectText(eoRoot.findByProps({ className: 'oncall-v2-preview-actions' }).children).join(' ');
+  expect(eoPreviewActions).toContain(t('botDefaults.oncallV2ApplyAll'));
+  expect(eoPreviewActions).toContain(t('botDefaults.oncallV2Reject'));
+  expect(collectText(eoRoot.findByProps({ className: 'oncall-v2-feishu' }).children).join(' '))
+    .toContain(t('botDefaults.oncallV2FeishuHelp'));
 });
