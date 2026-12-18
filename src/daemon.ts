@@ -5185,15 +5185,16 @@ async function resolveGroupChatNameForNativeTitle(
   }
 }
 /**
- * The group's name for an oncall chat whose sessions are traced: the trace
- * directory is named after it, so it should not depend on whether the native
- * title lookup above happened to run. Bounded like that lookup.
+ * Resolve the group name before trace admission, independent of CLI title
+ * generation. A name filter needs the lookup even for an unbound group.
  */
 async function resolveGroupChatNameForOncallTrace(
   larkAppId: string, chatId: string, chatType: 'group' | 'p2p' | undefined,
 ): Promise<string | undefined> {
-  if (chatType !== 'group' || !chatId || !getBot(larkAppId).config.defaultOncall?.traceDir
-    || !findOncallChat(larkAppId, chatId)) return undefined;
+  if (chatType !== 'group' || !chatId) return undefined;
+  const settings = getBot(larkAppId).config.defaultOncall;
+  if (!settings?.traceDir?.trim() || (settings.traceGroupNameRegexEnabled !== true
+    && !(settings.enabled === true && findOncallChat(larkAppId, chatId)))) return undefined;
   let timer: number | undefined;
   const timeout = new Promise<undefined>(resolve => { timer = setTimeout(resolve, NATIVE_TITLE_CHAT_NAME_TIMEOUT_MS); });
   try {
@@ -32962,8 +32963,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const codexAppQuoteContext = tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId));
+  const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const codexAppApplicationContext = vcMeetingApplicationContext(ctx)
-    + (zeroPromptInjectionForBot(larkAppId) || ctx.oncallPrivateIntake ? '' : oncallReportHint(botCfg, chatId, chatType))
+    + (zeroPromptInjectionForBot(larkAppId) || ctx.oncallPrivateIntake ? '' : oncallReportHint(botCfg, chatId, chatType,
+      false, botCfg.defaultOncall?.traceGroupNameRegexEnabled === true ? await traceChatNamePromise : undefined))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, chatId, parsed, zeroPromptInjectionForBot(larkAppId))
     + await secretaryV2ApplicationContext(larkAppId, chatId, scope, anchor, data, zeroPromptInjectionForBot(larkAppId));
@@ -32995,7 +32998,6 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     parsed.content,
     parsed.mentions,
   );
-  const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const newTopicSender = await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
 
   refreshCliVersion(botCfg);
@@ -35577,9 +35579,13 @@ async function handleThreadReplyAdmittedInner(
     localeForBot(larkAppId),
   );
   const reportHint = zeroInjection ? '' : buildReportReplyContext(inputSession?.session.reportReplyReferences);
+  const openingTraceName = !inputSession && ctxChatId && ctxChatType === 'group' && !ctx.crossChatThreadFollowUp
+    && getBot(larkAppId).config.defaultOncall?.traceGroupNameRegexEnabled === true
+    ? resolveGroupChatNameForOncallTrace(larkAppId, ctxChatId, ctxChatType) : undefined;
   const initialCodexAppApplicationContext = vcMeetingApplicationContext(ctx)
     + (zeroInjection || !ctxChatId || ctx.crossChatThreadFollowUp || ctx.oncallPrivateIntake || inputSession?.session.protectedResults
-      ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession))
+      ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession,
+        inputSession?.session.chatDisplayName ?? (openingTraceName && await openingTraceName)))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
     + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, data, zeroInjection);
@@ -37001,7 +37007,7 @@ async function handleThreadReplyAdmittedInner(
       parsed.content,
       parsed.mentions,
     );
-    const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, autoCreateChatId, autoCreateChatType);
+    const traceChatNamePromise = openingTraceName ?? resolveGroupChatNameForOncallTrace(larkAppId, autoCreateChatId, autoCreateChatType);
     logger.info(`No active session for ${scope}-scope ${anchor}, auto-creating new session...`);
     refreshCliVersion(botCfg);
     const senderOId = data.sender?.sender_id?.open_id;

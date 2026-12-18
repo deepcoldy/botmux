@@ -23,8 +23,6 @@ const SID = 's-principal-boundary';
 const ALICE = 'ou_alice';
 const BOB = 'ou_bobby';
 const OWNER = 'ou_owner';
-const cloudJwt = (who: string) =>
-  `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600, who })).toString('base64url')}.fixture`;
 
 type Route = 'identity' | 'actor' | 'lark';
 const routes: Route[] = ['identity', 'actor', 'lark'];
@@ -40,8 +38,13 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
   let grants: CredentialGrantRequest[];
   let revokePrincipalDuringGrant: boolean;
   let grantHook: () => void;
+  let grantExpiresAt: number;
+  const cloudJwt = (who: string) =>
+    `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(grantExpiresAt / 1000), who })).toString('base64url')}.fixture`;
 
   beforeEach(async () => {
+    // Mint and check the same fixture even when the IPC call crosses a second.
+    grantExpiresAt = Date.now() + 3_600_000;
     dataDir = mkdtempSync(join(tmpdir(), 'session-principal-peer-'));
     previousDataDir = config.session.dataDir;
     config.session.dataDir = dataDir;
@@ -88,7 +91,7 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
           botConfig.allowedUsers = [BOB, OWNER];
         }
         return { ok: true, value: {
-          tool: req.tool, unionId: req.unionId, expiresAt: Date.now() + 3_600_000,
+          tool: req.tool, unionId: req.unionId, expiresAt: grantExpiresAt,
           variables: req.tool === 'lark-cli'
             ? { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: `uat-${req.unionId}` }
             : { BYTEDCLI_USER_CLOUD_JWT: cloudJwt(req.unionId), BYTEDCLI_USER_CODE_JWT: cloudJwt(`${req.unionId}-code`) },

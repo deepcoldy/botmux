@@ -164,7 +164,9 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.groupJoinCommandSave',
     ],
   },
-  { id: 'oncall-traces', tab: 'oncall', titleKey: 'oncallBoard.traces', fieldKeys: ['botDefaults.oncallTraceDirField', 'botDefaults.oncallTraceBytedcli'] },
+  { id: 'oncall-traces', tab: 'oncall', titleKey: 'oncallBoard.traces', fieldKeys: [
+    'ocTrace.record', 'botDefaults.oncallTraceDirField', 'ocTrace.groupRegexEnabled', 'ocTrace.groupRegex', 'botDefaults.oncallTraceBytedcli',
+  ] },
   { id: 'oncall-feedback', tab: 'oncall', titleKey: 'botDefaults.oncallFeedbackTitle', fieldKeys: FEEDBACK_FIELD_KEYS },
   { id: 'oncall-self-improve', tab: 'oncall', titleKey: 'botDefaults.oncallV2Daily', fieldKeys: [
     'botDefaults.oncallImproveEnabled', 'botDefaults.oncallV2Time', 'botDefaults.oncallImproveTimezone',
@@ -685,6 +687,7 @@ export type BotDefaultsRow = {
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR); null/absent = CLI default. */
   cliConfigDir?: string | null;
   defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number; traceDir?: string; traceRetentionDays?: number; traceBytedcli?: boolean;
+    traceGroupNameRegex?: string; traceGroupNameRegexEnabled?: boolean;
     traceThreadFollowup?: import('../../core/oncall-trace-followup.js').TraceFollowupSettings;
     traceChatFollowup?: import('../../core/oncall-trace-followup.js').TraceFollowupSettings };
   defaultWorkingDir?: string | null;
@@ -1067,7 +1070,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || text(bot.groupJoinStatusCardBody) || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],
-    ['oncall-traces', !!bot.defaultOncall?.traceDir],
+    ['oncall-traces', text(bot.defaultOncall?.traceDir) || text(bot.defaultOncall?.traceGroupNameRegex)
+      || bot.defaultOncall?.traceGroupNameRegexEnabled === true],
     ['oncall-feedback', fields(bot.feedback)],
     ['oncall-self-improve', bot.oncallSelfImprovement != null],
     ['session-mode', (bot.p2pMode != null && bot.p2pMode !== 'chat') || bot.chatManagerEnabled

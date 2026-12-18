@@ -58,6 +58,57 @@ describe('default-oncall store persistence', () => {
     return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
   }
 
+  const saveFilter = (pattern?: string, enabled?: boolean, dir = '/trace') =>
+    store.setOncallTraceSettings('app_default', dir, 0, () => true, undefined, undefined, undefined, pattern, enabled);
+
+  it('persists trace-only settings without a binding, a working directory or access to Oncall prompts', async () => {
+    writeConfig();
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    const saved = await saveFilter('  ^infra-告警  ', true);
+    expect(saved).toEqual({
+      enabled: false, workingDir: '', since: Date.now(), traceDir: '/trace',
+      traceGroupNameRegex: '^infra-告警', traceGroupNameRegexEnabled: true,
+    });
+    expect(live.defaultOncall).toEqual(saved);
+    expect(registry.loadBotConfigs()[0].defaultOncall).toEqual(saved);
+    expect(await store.ensureDefaultOncallBound('app_default', 'oc_new', 'group')).toBeUndefined();
+    expect(registry.findOncallChat('app_default', 'oc_new')).toBeUndefined();
+    expect(readConfig()).not.toHaveProperty('oncallChats');
+    const { prompts, revision } = store.getOncallTracePrompts('app_default');
+    await expect(store.setOncallTracePrompts('app_default', prompts, revision, () => true)).rejects.toThrow('oncall_required');
+    vi.advanceTimersByTime(1000);
+    await saveFilter(undefined, undefined, '');
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceDir');
+    expect(await saveFilter()).toEqual(saved);
+    await saveFilter(undefined, false);
+    for (const mode of ['default', 'oncall', 'off'] as const) {
+      await store.setWorkingDirMode('app_default', mode, '/repo');
+      expect(live.defaultOncall).toMatchObject({ enabled: mode === 'oncall',
+        traceGroupNameRegex: '^infra-告警', traceGroupNameRegexEnabled: false });
+    }
+    await store.updateBotDefaultOncall('app_default', { enabled: false, workingDir: '' });
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({
+      traceGroupNameRegex: '^infra-告警', traceGroupNameRegexEnabled: false,
+    });
+    await saveFilter('   ', false);
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceGroupNameRegex');
+  });
+
+  it('rejects invalid, missing and unsafe filters atomically and never restores one from disk', async () => {
+    const prior = { enabled: false, workingDir: '/saved', since: 12 };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    for (const pattern of [undefined, '   ', '(', '(a+)+$', 'x'.repeat(257)]) {
+      await expect(saveFilter(pattern, true)).rejects.toThrow('invalid_trace_group_regex');
+    }
+    await expect(saveFilter('([a-z]+)+', false)).rejects.toThrow('invalid_trace_group_regex');
+    expect(readConfig().defaultOncall).toEqual(prior);
+    expect(registry.getBot('app_default').config.defaultOncall).toEqual(prior);
+    writeConfig({ defaultOncall: { ...prior, traceDir: '/trace', traceGroupNameRegex: '(a+)+$', traceGroupNameRegexEnabled: true } });
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceGroupNameRegex).toBeUndefined();
+  });
+
   it('updates only trace settings without advancing the group cutoff or applying a stale owner edit', async () => {
     const prior = { enabled: true, workingDir: '/repo', since: 123 };
     writeConfig({ defaultOncall: prior });
