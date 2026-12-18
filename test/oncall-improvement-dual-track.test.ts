@@ -1313,6 +1313,71 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
     expect(listInboxFiles(yamlWiki)).toEqual(['2026-12-19-oncall-improvement-svc-yaml.md']);
   });
 
+  it('reports conflict without duplicating when recovery scans broken frontmatter with unindented YAML list refs', () => {
+    const unindentedWiki = join(homeDir, 'yaml-unindented-refs-wiki');
+    initCompiledWiki(unindentedWiki, { template: 'team' });
+    const yamlNote = makeNote({ entity: 'svc-yaml-unindented', title: 'Unindented YAML refs', body: 'Unindented YAML body' });
+    const yamlNoteRef = `note:${wikiNoteDigest('p-yaml-unindented-1', yamlNote).slice(0, 16)}`;
+    const yamlFile = join(unindentedWiki, 'inbox', '2026-12-19-oncall-improvement-svc-yaml-unindented.md');
+    const yamlContent = `---\ntitle: {broken\nrefs:\n- proposal:p-yaml-unindented-1\n- ${yamlNoteRef}\n---\n\nbody\n`;
+    writeFileSync(yamlFile, yamlContent, 'utf8');
+    seed({
+      id: 'p-yaml-unindented-1',
+      state: 'applying',
+      edits: [],
+      wikiNotes: [yamlNote],
+      includeWikiNotes: true,
+      wikiInbox: { status: 'pending', notes: [] },
+    });
+    recoverImprovement({
+      store,
+      appId,
+      dataDir,
+      current: () => true,
+      allowedSkills: () => new Set(),
+      wikiInbox: () => ({ root: unindentedWiki, homeDir }),
+    }, 'p-yaml-unindented-1');
+    const afterYaml = store.readProposal('p-yaml-unindented-1')!;
+    expect(afterYaml.state).toBe('conflict');
+    expect(afterYaml.wikiInbox?.status).toBe('failed');
+    expect(afterYaml.wikiInbox?.error).toBe('wiki_inbox_content_conflict');
+    expect(readFileSync(yamlFile, 'utf8')).toBe(yamlContent);
+    expect(listInboxFiles(unindentedWiki)).toEqual(['2026-12-19-oncall-improvement-svc-yaml-unindented.md']);
+
+    // A subsequent top-level key still terminates the unindented refs list.
+    const nextKeyWiki = join(homeDir, 'yaml-next-key-wiki');
+    initCompiledWiki(nextKeyWiki, { template: 'team' });
+    const nextKeyNote = makeNote({ entity: 'svc-yaml-next-key', title: 'Next key exits refs', body: 'Next key body' });
+    const nextKeyNoteRef = `note:${wikiNoteDigest('p-yaml-unindented-2', nextKeyNote).slice(0, 16)}`;
+    const nextKeyFile = join(nextKeyWiki, 'inbox', '2026-12-19-oncall-improvement-svc-yaml-next-key.md');
+    writeFileSync(
+      nextKeyFile,
+      `---\ntitle: {broken\nrefs:\n- ev-1\nother:\n- proposal:p-yaml-unindented-2\n- ${nextKeyNoteRef}\n---\n\nbody\n`,
+      'utf8',
+    );
+    seed({
+      id: 'p-yaml-unindented-2',
+      state: 'applying',
+      edits: [],
+      wikiNotes: [nextKeyNote],
+      includeWikiNotes: true,
+      wikiInbox: { status: 'pending', notes: [] },
+    });
+    recoverImprovement({
+      store,
+      appId,
+      dataDir,
+      current: () => true,
+      allowedSkills: () => new Set(),
+      wikiInbox: () => ({ root: nextKeyWiki, homeDir }),
+    }, 'p-yaml-unindented-2');
+    const afterNextKey = store.readProposal('p-yaml-unindented-2')!;
+    expect(afterNextKey.state).toBe('applied');
+    expect(afterNextKey.wikiInbox?.status).toBe('applied');
+    expect(afterNextKey.wikiInbox?.notes).toHaveLength(1);
+    expect(listInboxFiles(nextKeyWiki)).toHaveLength(2);
+  });
+
   it('closes both rootFd and inboxFd in openPinnedInboxForScan when post-open verification throws', () => {
     const dirStat = (dev: number, ino: number) => ({
       dev,

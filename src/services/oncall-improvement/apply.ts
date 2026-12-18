@@ -624,7 +624,7 @@ function frontmatterHasProposalMarkers(text: string, proposalRef: string, noteRe
       continue;
     }
     if (inRefs) {
-      if (/^\S/.test(line)) {
+      if (/^\S/.test(line) && !/^-(?:\s|$)/.test(line)) {
         inRefs = false;
       } else {
         refLines.push(line);
