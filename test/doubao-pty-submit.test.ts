@@ -485,4 +485,35 @@ describe('doubao 2.41.1 Tab indentation normalization', () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it('never binds a peer session whose prompt only matches across line boundaries', async () => {
+    // A peer assignment containing "foo\nbar" must not satisfy a new
+    // single-line "foo bar" fingerprint after newline-preserving normalisation.
+    const PEER = '38450922917357571';
+    const home = mkdtempSync(join(tmpdir(), 'doubao-crossline-peer-'));
+    const oldHome = process.env.HOME;
+    const oldXdg = process.env.XDG_DATA_HOME;
+    process.env.HOME = home;
+    process.env.XDG_DATA_HOME = join(home, '.local', 'share');
+    const peerDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+      'workspace', '.sessions', PEER, 'agents', 'main', 'system');
+    mkdirSync(peerDir, { recursive: true });
+    writeFileSync(join(peerDir, 'assignment.md'), '## [2026-12-18T00:00:00Z] 需求\nfoo\nbar\n');
+    try {
+      const harness = rawHarness(() => EMPTY_ROWS, HINT_ENTER);
+      const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: virtualClock() });
+      adapter.buildArgs({});
+
+      const result = await adapter.writeInput(harness.pty, 'foo bar');
+
+      expect(result).not.toMatchObject({ submitted: true, ownershipProven: true });
+      expect(result?.cliSessionId).not.toBe(PEER);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldXdg;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });

@@ -312,6 +312,17 @@ describe('doubao session capture', () => {
     expect(findDoubaoSessionForSubmit('\tindented', since, [root])).toBe(SID);
   });
 
+  it('does not bind a single-line fingerprint to a peer split across lines', () => {
+    // Newline boundaries must survive whitespace normalisation: folding them
+    // would turn the peer's two-line "foo\nbar" into "foo bar" and falsely bind
+    // a brand-new single-line "foo bar" submission to that peer before the own
+    // assignment is on disk.
+    const root = makeSessionsRoot();
+    const since = Date.now() - 1000;
+    writeAssignment(root, OTHER_SID, 'foo\nbar', since + 100);
+    expect(findDoubaoSessionForSubmit('foo bar', since, [root])).toBeUndefined();
+  });
+
   it('parses the owning botmux session id from the prompt envelope', () => {
     expect(doubaoSessionMarkerFromContent('<session_id>bmx-first</session_id>\n正文')).toBe('bmx-first');
     expect(doubaoSessionMarkerFromContent('plain prompt without envelope')).toBeUndefined();

@@ -96,6 +96,15 @@ class DoubaoToolState {
   getDescriptions(): readonly string[] {
     return [...this.descriptions];
   }
+
+  /** Drop export-scoped accumulation for a finished/earlier turn. The question
+   *  wait map and id dedupe are intentionally untouched: those keep their own
+   *  cross-occurrence replay semantics, while the export strip bound must count
+   *  only the target occurrence's status paragraphs. */
+  resetExportAccumulation(): void {
+    this.totalCount = 0;
+    this.descriptions.length = 0;
+  }
 }
 
 /** The live CLI can keep appending while we recover. Only publish a complete
@@ -181,6 +190,9 @@ export class DoubaoTurnTools {
       // can already contain progress from the current turn.
       const request = turn.nativeInputText;
       let opening = start === mark ? undefined : start;
+      // Offset of the last matching request row, used to tell a genuinely later
+      // user occurrence from an `opening` pre-set by a native proof cot row.
+      let userOpening: number | undefined;
       // Probe one delimiter byte so a complete row exactly at the window
       // boundary is not discarded as a partial line.
       const complete = scanQuestionWindow(path, start === mark ? start : start - 1, frontier, stat,
@@ -192,14 +204,27 @@ export class DoubaoTurnTools {
             // A match can be an echo in a later poll. Preserve any already
             // attributed waits, but let a reused ID start a new question.
             if (request && userRowOpens(event.userRow, request)) {
-              if (opening === undefined) state = new DoubaoToolState();
+              if (userOpening === undefined && opening === undefined) {
+                // First matching request: discard calls that precede it.
+                state = new DoubaoToolState();
+              } else if (userOpening !== undefined) {
+                // A later submitted occurrence of the same request: isolate the
+                // export strip to this occurrence; the previous turn's calls
+                // must not inflate the bound. Question waits are preserved.
+                state.resetExportAccumulation();
+              }
+              userOpening = offset;
               opening = offset;
             }
             return;
           }
           if (event.kind === 'cot' && turn.nativeUserProof) opening ??= offset;
-          if (event.kind === 'assistant_final' && !exportOnly) state.questions.clear();
-          else if (event.cotEntries) state.record(event.cotEntries, deadline, opening);
+          if (event.kind === 'assistant_final') {
+            // Terminal boundary: an earlier finalized turn's status paragraphs
+            // belong to that turn only.
+            state.resetExportAccumulation();
+            if (!exportOnly) state.questions.clear();
+          } else if (event.cotEntries) state.record(event.cotEntries, deadline, opening);
         });
       // Keep seen IDs even for answered or expired asks replayed past the cursor.
       if (complete) this.states.set(turn, state);

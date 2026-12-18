@@ -249,16 +249,19 @@ export function findDoubaoSessionForSubmit(
   }
   const fingerprint = doubaoSubmitFingerprint(content);
   if (!fingerprint) return undefined;
-  // Match whitespace-insensitively: the literal delivery path expands Tab to
-  // tab-stop spaces before writing (and the native assignment records those
-  // bytes), while the pasted path may keep a raw Tab. Collapsing runs on both
-  // sides makes the last-line fingerprint correlate either delivery form, the
-  // same equivalence the bound-session receipt uses. Ambiguity still fails
-  // closed via the unique-SID requirement below.
-  const wantedFingerprint = fingerprint.replace(/\s+/g, ' ');
+  // Match horizontal-whitespace-insensitively: the literal delivery path expands
+  // Tab to tab-stop spaces before writing (and the native assignment records
+  // those bytes), while the pasted path may keep a raw Tab. Collapse runs of
+  // spaces/tabs on both sides so either form correlates. Newlines MUST stay
+  // boundaries: the fingerprint is one last line, and folding line breaks would
+  // let a single-line prompt match a peer session's unrelated two-line text
+  // (e.g. "foo bar" vs "foo\nbar") and bind the wrong SID. The unique-SID rule
+  // still fails closed on any remaining ambiguity.
+  const collapseHorizontal = (text: string): string => text.replace(/[^\S\r\n]+/g, ' ');
+  const wantedFingerprint = collapseHorizontal(fingerprint);
   const matches = new Set<string>();
   const complete = forEachDoubaoAssignment(roots, sinceMs, (sid, assignment, st) => {
-    const tail = readTail(assignment, window, st.size).replace(/\s+/g, ' ');
+    const tail = collapseHorizontal(readTail(assignment, window, st.size));
     if (tail.includes(wantedFingerprint)) matches.add(sid);
   });
   return complete && matches.size === 1 ? [...matches][0] : undefined;

@@ -222,6 +222,40 @@ describe('Doubao export recovery authority', () => {
     }
   });
 
+  it('isolates export counts to the current occurrence when the same request was finalized and repeated', () => {
+    // Regression: a prior turn with the identical request text already reached
+    // assistant_final, then the user submits the same request again and the
+    // current turn has one call. The restore window can contain both; the export
+    // strip bound must count only the current occurrence, otherwise the too-large
+    // count trips the all-or-nothing guard and leaks the current status line.
+    const root = mkdtempSync(join(tmpdir(), 'doubao-repeat-turn-'));
+    const trajectory = join(root, 'trajectory.jsonl');
+    const request = { role: 'user', content: '同一个请求' };
+    const oldCall = {
+      role: 'assistant', content: '',
+      tool_calls: [{ id: 'c-old', type: 'function', function: { name: 'Bash', arguments: JSON.stringify({ description: '旧轮描述' }) } }],
+    };
+    const oldFinal = { role: 'assistant', content: '旧轮最终回答' };
+    const currentCall = {
+      role: 'assistant', content: '',
+      tool_calls: [{ id: 'c-cur', type: 'function', function: { name: 'Bash', arguments: JSON.stringify({ description: '当前轮描述' }) } }],
+    };
+    const rows = [JSON.stringify(request), JSON.stringify(oldCall), JSON.stringify(oldFinal),
+      JSON.stringify(request), JSON.stringify(currentCall), ''].join('\n');
+    writeFileSync(trajectory, rows);
+    const old = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, old, old);
+
+    const turn = { turnId: 't-repeat', started: true, nativeInputText: '同一个请求' } as unknown as CodexPendingTurn;
+    const tools = new DoubaoTurnTools();
+    tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(rows));
+
+    expect(tools.totalCount(turn)).toBe(1);
+    expect(tools.descriptions(turn)).toEqual(['当前轮描述']);
+    const currentExport = '当前轮描述\n\n当前轮最终回答';
+    expect(stripDoubaoExportToolStatus(currentExport, tools.totalCount(turn), tools.descriptions(turn))).toBe('当前轮最终回答');
+  });
+
   it('mixes exact 2.41.1 descriptions with legacy 2.39/2.40 template paragraphs', () => {
     const d1 = '查看 botmux skill、lark-cli 路径及身份绑定变量（只读）';
     const mixed = `已使用相关工具\n\n${d1}\n\n正在阅读内容: https://example.com/a\n\n最终回答`;
