@@ -85,6 +85,7 @@ import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.j
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
 import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
+import { reapplySilentNextStepRevocation } from '../core/silent-schedule-turns.js';
 export type { HolderReason } from './session-store-copy.js';
 
 let sessions: Map<string, Session> = new Map();
@@ -3610,6 +3611,7 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
       for (const target of new Set([session, cached].filter((s): s is Session => !!s))) {
         for (const key of Object.keys(target)) delete (target as unknown as Record<string, unknown>)[key];
         Object.assign(target, durable);
+        reapplySilentNextStepRevocation(target);
       }
     }
     throw error;

@@ -26,7 +26,7 @@ import {
 } from './session-task-status.js';
 import { emitSessionTaskEvent } from './session-task-events.js';
 import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
-import { isSilentScheduledTurn } from './silent-schedule-turns.js';
+import { isSilentScheduledTurn, retireSilentNextStep } from './silent-schedule-turns.js';
 import type { DaemonSession } from './types.js';
 
 /** 等本轮 daemon 兜底最终回复投递完成的上限，覆盖现有 0/5/15 秒重试序列。 */
@@ -93,15 +93,29 @@ function remember<V>(store: WeakMap<DaemonSession, Map<string, V>>, ds: DaemonSe
 
 // Overlapping silent fires can settle out of order. Once one has notified
 // the user, a later no-output terminal must not revive the old button.
-function invalidateScheduledNextStep(ds: DaemonSession, turnId: string): void {
+function invalidateScheduledNextStep(ds: DaemonSession, turnId?: string): boolean {
   const held = ds.session.silentScheduleNextStep;
-  if (held && turnId !== held.replyTurnId && isSilentScheduledTurn(ds, turnId)) {
-    delete ds.session.silentScheduleNextStep;
+  if (!held || turnId === held.replyTurnId) return false;
+  if (turnId !== undefined && turnId !== held.scheduledTurnId && !isSilentScheduledTurn(ds, turnId)) return false;
+  retireSilentNextStep(ds.session);
+  return true;
+}
+
+/** A final receipt or human takeover can precede terminal settlement indefinitely. */
+export function revokeScheduledNextStep(ds: DaemonSession, turnId?: string): void {
+  if (!invalidateScheduledNextStep(ds, turnId)) return;
+  const { sessionId, status } = ds.session;
+  try {
+    if (status === 'active' && sessionStore.getSession(sessionId)?.status === 'active') {
+      sessionStore.updateSession(ds.session);
+    }
+  } catch (error) {
+    logger.warn(`[${sessionId.slice(0, 8)}] next step revocation save failed: ${String(error)}`);
   }
 }
 
 function noteAnswered(ds: DaemonSession, turnId: string): void {
-  invalidateScheduledNextStep(ds, turnId);
+  revokeScheduledNextStep(ds, turnId);
   if (turnId && !isTurnBlocked(ds, turnId)) remember(finalKinds, ds, turnId, { kind: 'answer' });
 }
 
@@ -411,6 +425,9 @@ export function noteTurnInputActivity(ds: DaemonSession, turnId: string, order =
   remember(admittedInputs, ds, turnId, order);
   if (latest && latest.order > order) return;
   latestInput.set(ds, { turnId, order, displacedTurnId: ds.currentTurnId });
+  if (ds.session.silentScheduleNextStep && turnId !== ds.session.silentScheduleNextStep.replyTurnId) {
+    revokeScheduledNextStep(ds);
+  }
 }
 
 /** daemon 开始一轮（把输入交给 CLI）时调用。 */
@@ -544,9 +561,8 @@ function readSendMarkerTail(dataDir: string, sessionId: string): BridgeSendMarke
   }
 }
 
-/** Rehydrate the durable blocker overlay after a Session-store write failed.
- * The append-only send markers survive that failure; only the map is restored,
- * never a terminal outcome or delivery claim. */
+/** Recover blockers and retire superseded suggestions from send markers after
+ * a failed session write. Never infer a terminal outcome or delivery claim. */
 export function recoverTurnDeliveryBlocksFromMarkers(
   session: DaemonSession['session'],
   dataDir: string,
@@ -560,6 +576,12 @@ export function recoverTurnDeliveryBlocksFromMarkers(
     const at = marker.sentAtMs;
     if (!turnId || !messageId || typeof at !== 'number' || !Number.isFinite(at)
       || marker.deliveryKind !== 'current_session_send' || isMaintenanceTurnId(turnId)) continue;
+    const held = session.silentScheduleNextStep;
+    if (held && (marker.responseKind === 'final' || marker.taskDelivery === 'blocked')
+      && (turnId === held.scheduledTurnId || (at >= held.since && session.scheduledRuns?.[turnId]?.silent))) {
+      retireSilentNextStep(session);
+      changed = true;
+    }
     const old = blocks?.[turnId];
     if (marker.taskDelivery === 'blocked') {
       const differentAttempt = !!old && old.dispatchAttempt !== undefined && marker.dispatchAttempt !== undefined
@@ -691,6 +713,9 @@ export async function recordTurnOutcome(
   const seq = (outcomeSeq.get(ds) ?? 0) + 1;
   outcomeSeq.set(ds, seq);
   remember(terminalStatuses, ds, terminal.turnId, terminal);
+  // Cancelled and recovery-handled turns can fold into no_output, or skip
+  // writing lastTurn altogether. Preserve the distinction across restart.
+  if (terminal.status !== 'completed') revokeScheduledNextStep(ds, terminal.turnId);
   const fallbackTurnId = opts.fallbackTurnId && opts.fallbackTurnId !== terminal.turnId
     ? opts.fallbackTurnId
     : undefined;

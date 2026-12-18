@@ -241,7 +241,7 @@ import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } fro
 import { createCardClickTurnBinder } from '../src/services/card-click-turn-bind.js';
 import { nextStepIo } from '../src/core/next-step-io.js';
 import { markSessionActivity } from '../src/core/session-activity.js';
-import { noteTurnBlockedAndSettle, noteTurnInputActivity, recordTurnOutcome } from '../src/core/turn-outcome.js';
+import { noteTurnBlockedAndSettle, noteTurnInputActivity, recordTurnOutcome, recoverTurnDeliveryBlocksFromMarkers } from '../src/core/turn-outcome.js';
 import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
 import { executeScheduledTaskWithPrecondition } from '../src/services/schedule-precondition-gate.js';
 import { recordDispatchInputCommit, foldableChatSessionAppIds } from '../src/core/dispatch.js';
@@ -1433,6 +1433,39 @@ describe('executeScheduledTask — live-session injection', () => {
     if (mode === 'lost silence') ds.session.scheduledRuns![last].silent = false;
     expect(await accept()).toMatchObject({ ok: false, reason: 'stale_next_step' });
     expect(sendWorkerInputMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects a signed suggestion when a human message is admitted in the same millisecond as the fire', async () => {
+    const { ds, fire, accept } = scheduledNextStep();
+    await fire('first');
+    noteTurnInputActivity(ds, 'om_new');
+    markSessionActivity(ds, ds.lastMessageAt, { human: true });
+    expect(await accept()).toMatchObject({ ok: false, reason: 'stale_next_step' });
+  });
+
+  it.each([-10, 10])('checks final markers against the first quiet fire on restart (offset %i ms)', async offset => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const root = mkdtempSync(join(tmpdir(), 'botmux-schedule-marker-'));
+    try {
+      const { ds, fire, finish, activeSessions, accept } = scheduledNextStep();
+      await fire('first');
+      mkdirSync(join(root, 'turn-sends'));
+      writeFileSync(join(root, 'turn-sends', `${ds.session.sessionId}.jsonl`), JSON.stringify({
+        turnId: ds.session.lastCliInputTurnId, messageId: 'om_visible', responseKind: 'final',
+        deliveryKind: 'current_session_send', sentAtMs: Date.now() + offset,
+      }));
+      vi.setSystemTime(Date.now() + 30 * 60 * 1000);
+      await fire('second');
+      await finish(ds.session.lastCliInputTurnId!);
+      const session = structuredClone(ds.session);
+      recoverTurnDeliveryBlocksFromMarkers(session, root);
+      activeSessions.set(sessionKey(ROOT, APP), { ...liveSession('idle'), session,
+        lastMessageAt: Date.parse(session.lastMessageAt!), lastCliInputTurnId: session.lastCliInputTurnId });
+      expect(await accept()).toMatchObject(offset < 0 ? { ok: true } : { ok: false, reason: 'stale_next_step' });
+    } finally {
+      vi.useRealTimers();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it.each(['blocked', 'delivered'])('does not revive the button when a quiet fire overwrites a late %s outcome', async outcome => {

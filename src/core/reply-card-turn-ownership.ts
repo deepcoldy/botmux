@@ -6,7 +6,7 @@
 import type { DaemonSession } from './types.js';
 import { normalizeLastTurn } from './session-task-status.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
-import { isTurnBlocked } from './turn-outcome.js';
+import { isTurnBlocked, revokeScheduledNextStep } from './turn-outcome.js';
 
 interface ReplyCardTurnOwner {
   turnId: string;
@@ -17,7 +17,7 @@ const owners = new WeakMap<DaemonSession, ReplyCardTurnOwner>();
 
 export function noteReplyCardTurnOwner(ds: DaemonSession, turnId: string): void {
   if (ds.session.silentScheduleNextStep && ds.session.silentScheduleNextStep.replyTurnId !== turnId) {
-    delete ds.session.silentScheduleNextStep;
+    revokeScheduledNextStep(ds);
   }
   const previous = owners.get(ds);
   if (previous?.turnId === turnId) return;

@@ -1394,7 +1394,7 @@ export interface Session {
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
   lastCliInputTurnId?: string;
   /** Reply still eligible for an editable next step before this silent fire took over the replay input. */
-  silentScheduleNextStep?: { replyTurnId: string; scheduledTurnId: string; at: number };
+  silentScheduleNextStep?: { replyTurnId: string; scheduledTurnId: string; at: number; since: number };
   /** Structured companion for lastCliInput so retry_last_task can preserve a
    * clean Codex App turn. The legacy string remains authoritative fallback. */
   lastCodexAppInput?: CodexAppTurnInput;

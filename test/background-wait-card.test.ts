@@ -46,6 +46,8 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { composeRowFromActive } from '../src/core/dashboard-rows.js';
 import { armSilentScheduledTurn, noteNonSilentTurnActivity } from '../src/core/silent-schedule-turns.js';
+import { currentNextStepTurnId } from '../src/core/reply-card-turn-ownership.js';
+import { noteFinalOutputReceipt, recordTurnOutcome, recoverTurnDeliveryBlocksFromMarkers } from '../src/core/turn-outcome.js';
 import { markSessionActivity } from '../src/core/session-activity.js';
 import { normalizeExecutionActivity } from '../src/core/execution-activity.js';
 import { sessionLastActivityAt } from '../src/dashboard/web/sessions.js';
@@ -1374,6 +1376,102 @@ describe('away-summary pending on screen_update', () => {
     expect(ds.awaySummaryPending).toBe(true);
     await screenUpdate('idle', 1, { awaySummaryPending: false });
     expect(ds.awaySummaryPending).toBe(false);
+  });
+});
+
+describe('editable next step after a silent schedule', () => {
+  const turnId = 'schedule:poll:1';
+
+  function restoredOwner() {
+    const session = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    return currentNextStepTurnId({ session, lastMessageAt: Date.parse(session.lastMessageAt!),
+      lastCliInputTurnId: session.lastCliInputTurnId } as DaemonSession);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const at = Date.now();
+    ds.session.lastTurn = { turnId: 'om_turn', outcome: 'delivered', at: at - 1, startedAt: at - 2 };
+    ds.session.scheduledRun = { taskId: 'poll', runId: '1', turnId, silent: true };
+    ds.session.silentScheduleNextStep = { replyTurnId: 'om_turn', scheduledTurnId: turnId, at, since: at };
+    ds.session.lastCliInputTurnId = turnId;
+    ds.lastMessageAt = at;
+    ds.session.lastMessageAt = new Date(at).toISOString();
+    sessionStore.updateSession(ds.session);
+    expect(currentNextStepTurnId(ds)).toBe('om_turn');
+    expect(restoredOwner()).toBe('om_turn');
+  });
+  afterEach(() => {
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    vi.useRealTimers();
+  });
+
+  it.each(['cancelled', 'failed', 'ambiguous'] as const)('does not restore %s as quiet success', async status => {
+    const result = await recordTurnOutcome(ds, { turnId, status, errorCode: 'codex_turn_aborted' },
+      { recoveryHandled: status === 'failed', isFinalDelivered: () => false });
+    expect(result?.outcome).toBe('no_output');
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it.each([0, 5000])('persists direct terminal takeover at +%i ms', async delay => {
+    vi.setSystemTime(ds.lastMessageAt + delay);
+    await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() });
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it('persists a final receipt before the terminal arrives', () => {
+    noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it('keeps a revocation through another failed session write before storage recovers', () => {
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    expect(() => sessionStore.updateSession(ds.session)).toThrow('offline');
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    sessionStore.updateSession(ds.session);
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it.each(['direct_submit_started', 'screen_update'] as const)('recognizes a direct submit via %s alone', async type => {
+    if (type === 'screen_update') await screenUpdate('working', undefined, { directSubmit: true, turnId: undefined });
+    else await worker.listeners('message')[0]({ type, directSubmitId: 'submit' });
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it('recovers only a current-session final marker when the receipt write was lost', () => {
+    const dir = join(config.session.dataDir, 'turn-sends');
+    mkdirSync(dir, { recursive: true });
+    const session = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const path = join(dir, `${session.sessionId}.jsonl`);
+    const marker = { turnId, messageId: 'om_visible', responseKind: 'final', sentAtMs: Date.now() };
+    writeFileSync(path, JSON.stringify({ ...marker, deliveryKind: 'detoured_send' }));
+    expect(recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)).toBe(false);
+    writeFileSync(path, JSON.stringify({ ...marker, deliveryKind: 'current_session_send' }));
+    expect(recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)).toBe(true);
+    sessionStore.updateSession(session);
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it.each(['terminal only', 'both', 'cancelled', 'direct input'])('persists revocation after SQLite rollback (%s)', async mode => {
+    const fail = () => { throw new Error('injected write failure'); };
+    if (mode !== 'terminal only') sessionStore.__testOnly_setBeforeRowPersist(fail);
+    if (mode === 'direct input') {
+      await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() });
+    } else {
+      const status = mode === 'cancelled' ? 'cancelled' : 'completed';
+      if (status === 'completed') noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+      sessionStore.__testOnly_setBeforeRowPersist(fail);
+      expect(await recordTurnOutcome(ds, { turnId, status },
+        { recoveryHandled: false, isFinalDelivered: () => status === 'completed' })).toBeUndefined();
+    }
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    if (mode === 'terminal only') expect(restoredOwner()).toBeUndefined();
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    sessionStore.updateSession(ds.session);
+    expect(restoredOwner()).toBeUndefined();
   });
 });
 

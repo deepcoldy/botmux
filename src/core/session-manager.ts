@@ -7047,8 +7047,12 @@ export async function executeScheduledTask(
         // still-current reply across consecutive silent fires, never a stale one.
         const replyTurnId = silent ? currentNextStepTurnId(existing) : undefined;
         const activityAt = Date.now();
-        if (replyTurnId) existing.session.silentScheduleNextStep = { replyTurnId, scheduledTurnId, at: activityAt };
-        else delete existing.session.silentScheduleNextStep;
+        if (replyTurnId) {
+          // A missed final receipt can leave a marker between two quiet fires.
+          const prior = existing.session.silentScheduleNextStep;
+          const since = prior?.replyTurnId === replyTurnId ? prior.since : activityAt;
+          existing.session.silentScheduleNextStep = { replyTurnId, scheduledTurnId, at: activityAt, since };
+        } else delete existing.session.silentScheduleNextStep;
         // Persist the activity stamp and route together with the replay input.
         // A restart must not pair the previous input with the next fire's owner.
         existing.session.lastMessageAt = new Date(activityAt).toISOString();

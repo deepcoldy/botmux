@@ -1,5 +1,21 @@
 import type { DaemonSession } from './types.js';
 
+// A visible receipt or takeover cannot be undone by rolling the session row
+// back. Keep only the exact revoked reply, so a newer suggestion is unaffected.
+const revokedReplies = new WeakMap<DaemonSession['session'], string>();
+
+export function retireSilentNextStep(session: DaemonSession['session']): void {
+  if (!session.silentScheduleNextStep) return;
+  revokedReplies.set(session, session.silentScheduleNextStep.replyTurnId);
+  delete session.silentScheduleNextStep;
+}
+
+export function reapplySilentNextStepRevocation(session: DaemonSession['session']): void {
+  if (session.silentScheduleNextStep && revokedReplies.get(session) === session.silentScheduleNextStep.replyTurnId) {
+    delete session.silentScheduleNextStep;
+  }
+}
+
 // Silent schedule turn ids are intentionally retained past turn_terminal: a
 // worker can still emit a trailing idle/screenshot event after its terminal
 // receipt. Unique ids make retention safe, while TTL + size bounds prevent a
