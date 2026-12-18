@@ -17,10 +17,11 @@ import type { ScheduledTask } from '../src/types.js';
 function makeTask(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
   return {
     id: 'task-daily-01',
+    workingDir: tmpdir(),
     name: 'Daily Report',
     prompt: 'generate daily report',
     schedule: 'every day at 09:00',
-    parsed: { kind: 'cron', expr: '0 9 * * *' },
+    parsed: { kind: 'cron', expr: '0 9 * * *', display: '09:00' },
     chatId: 'oc_chat_1',
     chatType: 'group',
     larkAppId: 'cli_sched_a',
@@ -51,31 +52,31 @@ describe('durable schedule coordinator', () => {
     expect(k1).toBe(`due:${Math.floor(Date.parse('2026-12-02T09:00:00.000Z') / 1_000)}`);
 
     const onceTask = makeTask({
-      parsed: { kind: 'once', runAt: '2026-12-02T10:30:00.000Z' },
+      parsed: { kind: 'once', runAt: '2026-12-02T10:30:00.000Z', display: 'once' },
       nextRunAt: '2026-12-02T10:30:00.000Z',
     });
     expect(scheduleOccurrenceKey({ task: onceTask, deadlineDue: false }))
       .toBe(`once:${Math.floor(Date.parse('2026-12-02T10:30:00.000Z') / 1_000)}`);
 
     const deadlineTask = makeTask({
-      untilDone: { status: 'open', deadline: '2026-12-02T18:00:00.000Z' },
+      untilDone: { status: 'open', attempts: 0, deadline: '2026-12-02T18:00:00.000Z' },
     });
     expect(scheduleOccurrenceKey({ task: deadlineTask, deadlineDue: true }))
       .toBe(`deadline:${Math.floor(Date.parse('2026-12-02T18:00:00.000Z') / 1_000)}`);
     const deadlineRetryTask = makeTask({
-      untilDone: { status: 'open', deadline: '2026-12-02T18:00:00.000Z', finalFailures: 1 },
+      untilDone: { status: 'open', attempts: 0, deadline: '2026-12-02T18:00:00.000Z', finalFailures: 1 },
     });
     expect(scheduleOccurrenceKey({ task: deadlineRetryTask, deadlineDue: true }))
       .toBe(`deadline:${Math.floor(Date.parse('2026-12-02T18:00:00.000Z') / 1_000)}:retry:1`);
 
     // Interval tasks map to a deterministic anchor-grid slot independent of sub-period phase skew.
     const intervalA = makeTask({
-      parsed: { kind: 'interval', minutes: 5 },
+      parsed: { kind: 'interval', minutes: 5, display: '5m' },
       createdAt: '2026-12-02T12:00:00.000Z',
       nextRunAt: '2026-12-02T12:05:05.000Z',
     });
     const intervalB = makeTask({
-      parsed: { kind: 'interval', minutes: 5 },
+      parsed: { kind: 'interval', minutes: 5, display: '5m' },
       createdAt: '2026-12-02T12:00:00.000Z',
       nextRunAt: '2026-12-02T12:05:35.000Z',
     });
@@ -254,10 +255,11 @@ describe('durable schedule coordinator', () => {
       const dueIso = new Date(Date.now() - 2_000).toISOString();
       const task: ScheduledTask = {
         id: 'task-once-e2e',
+        workingDir: config.session.dataDir,
         name: 'One-shot migration check',
         prompt: 'check once',
         schedule: 'once',
-        parsed: { kind: 'once', runAt: dueIso },
+        parsed: { kind: 'once', runAt: dueIso, display: 'once' },
         chatId: 'oc_chat_e2e',
         chatType: 'group',
         larkAppId: 'cli_sched_e2e',
@@ -312,7 +314,7 @@ describe('durable schedule coordinator', () => {
       expect(aligned?.nextRunAt).toBeUndefined();
 
       // 4. Manual run bypasses automatic occurrence dedupe so operator force-run still works.
-      scheduleStore.requestRunNow(task.id, 'cli_sched_e2e');
+      scheduleStore.requestRunNow(task.id, undefined, 'cli_sched_e2e');
       await scheduler.runSchedulerTickNow();
       expect(executedOn).toEqual(['pod-a:task-once-e2e']);
 
@@ -343,13 +345,13 @@ describe('durable schedule coordinator', () => {
     // Bootstrap skew: Replica A at +0.995s, Replica B 30s out of phase at +30.500s.
     let taskA = makeTask({
       id: 'task-interval-5m',
-      parsed: { kind: 'interval', minutes: 5 },
+      parsed: { kind: 'interval', minutes: 5, display: '5m' },
       createdAt: new Date(createdMs).toISOString(),
       nextRunAt: new Date(createdMs + 5 * 60_000 + 995).toISOString(),
     });
     let taskB = makeTask({
       id: 'task-interval-5m',
-      parsed: { kind: 'interval', minutes: 5 },
+      parsed: { kind: 'interval', minutes: 5, display: '5m' },
       createdAt: new Date(createdMs).toISOString(),
       nextRunAt: new Date(createdMs + 5 * 60_000 + 30_500).toISOString(),
     });
@@ -411,10 +413,11 @@ describe('durable schedule coordinator', () => {
       const createdIso = new Date(nowMs - 10 * 60_000).toISOString();
       const task: ScheduledTask = {
         id: 'task-until-done-deadline',
+        workingDir: config.session.dataDir,
         name: 'Watch PR until merged',
         prompt: 'check PR status',
         schedule: '1m',
-        parsed: { kind: 'interval', minutes: 1 },
+        parsed: { kind: 'interval', minutes: 1, display: '1m' },
         chatId: 'oc_chat_ud',
         chatType: 'group',
         larkAppId: 'cli_sched_ud',

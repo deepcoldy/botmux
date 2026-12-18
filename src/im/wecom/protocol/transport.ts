@@ -212,10 +212,17 @@ export class WecomTransport {
       if (id && !frame.cmd) {
         const queue = this.queues.get(id), job = queue?.[0];
         if (!job) return;
+        // A malformed frame proves neither acceptance nor rejection. Keep
+        // waiting for a valid ACK or the original uncertain-delivery timeout.
+        // Advancing now could apply a later ACK to the next stream update.
+        if (!Number.isSafeInteger(frame.errcode)) return;
         if (job.timer) clearTimeout(job.timer);
         queue!.shift();
         if (frame.errcode === 0) job.resolve();
-        else job.reject(new Error(`WeCom request rejected (${frame.errcode}): ${frame.errmsg ?? ''}`));
+        else {
+          const reason = typeof frame.errmsg === 'string' ? frame.errmsg : '';
+          job.reject(new Error(`WeCom request rejected (${frame.errcode}): ${reason}`));
+        }
         if (queue!.length) this.dispatch(id); else this.queues.delete(id);
       }
     });

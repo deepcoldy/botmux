@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
+import { sessionAccessKeyHeader } from '../core/lark-tool-binding.js';
 import {
   darwinReadLiveProcessBsdInfo,
   darwinReadProcessArgsAndEnv,
@@ -260,7 +261,7 @@ export async function resolveCurrentActor(
       `http://127.0.0.1:${options.ipcPort}${CURRENT_ACTOR_ROUTE}`,
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...sessionAccessKeyHeader(options.sessionId) },
         body: JSON.stringify({
           sessionId: options.sessionId,
           ...(options.expectedScheduledTurnId

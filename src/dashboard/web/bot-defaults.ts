@@ -110,6 +110,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.agentModel', 'botDefaults.agentReasoningEffort', 'botDefaults.agentServiceTier',
       'botDefaults.agentModelBackendVariant', 'botDefaults.agentTurnTimeout', 'botDefaults.minimaxTurnBudget',
+      'botDefaults.agentInactivityTimeout',
       'botDefaults.cliConfigDir',
       'botDefaults.skillInjection', 'botDefaults.nativeSubagentTitle', 'botDefaults.runtimeTitle',
       'botDefaults.runtimeId', 'botDefaults.runtimeExecutable', 'botDefaults.runtimePackageName',
@@ -129,7 +130,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   {
     id: 'working-dir', tab: 'common', titleKey: 'botDefaults.sectionWorkingDir',
-    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.workingDirField'],
+    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.autoWorktreeFailClosed', 'botDefaults.workingDirField'],
+    aliasKeys: ['botDefaults.autoWorktreeFailClosedHelp'],
   },
   {
     id: 'oncall-owner-group-follow', tab: 'oncall', titleKey: 'botDefaults.oncallV2FollowSection',
@@ -154,7 +156,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     id: 'oncall-auto-start', tab: 'oncall', titleKey: 'botDefaults.oncallV2AutoStartSection',
     aliasKeys: ['botDefaults.sectionAutoStart'],
     fieldKeys: [
-      'botDefaults.autoStartJoin', 'botDefaults.autoStartJoinPrompt',
+      'botDefaults.autoStartJoin', 'botDefaults.groupJoinStatusCard', 'botDefaults.groupJoinStatusCardBody',
+      'botDefaults.autoStartJoinPrompt',
       'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.autoInviteOwnerOnGroupAdd',
       'botDefaults.groupJoinCommand', 'botDefaults.groupJoinCommandField', 'botDefaults.autoStartExcludedChats',
       'botDefaults.autoStartJoinPromptSave', 'botDefaults.autoStartJoinSeedSave',
@@ -235,6 +238,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
       'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
       'botDefaults.substituteTopicSessions', 'botDefaults.substituteIntentPlugin',
+      'botDefaults.substituteReplyAsOwner', 'botDefaults.substituteReadOnlyTools', 'botDefaults.substituteOwnerSendSignature',
     ],
   },
   {
@@ -300,7 +304,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.triggerUserAuthToggle',
     'botDefaults.bytecloudExecution',
   ] },
-  { id: 'lark-tool-binding', tab: 'security', titleKey: 'botDefaults.sectionLarkToolBinding', fieldKeys: ['botDefaults.larkToolBindingToggle', 'botDefaults.larkUserOwnerFallbackToggle'] },
+  { id: 'lark-tool-binding', tab: 'security', titleKey: 'botDefaults.sectionLarkToolBinding', fieldKeys: ['botDefaults.larkToolBindingToggle', 'botDefaults.larkUserOwnerFallbackToggle', 'botDefaults.sessionKeyProofToggle'] },
   { id: 'approval-compat', tab: 'security', titleKey: 'botDefaults.sectionApprovalCompat', fieldKeys: ['botDefaults.autoAvoidApprovalToggle'] },
   {
     id: 'grant',
@@ -384,7 +388,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: ['botDefaults.cliProgressNotify'],
   },
   { id: 'prompt-injection', tab: 'advanced', titleKey: 'botDefaults.promptInjection', fieldKeys: ['botDefaults.promptInjectionToggle'] },
-  { id: 'reply-delivery', tab: 'advanced', titleKey: 'botDefaults.replyDelivery', tile: 'prompt-injection', fieldKeys: ['botDefaults.replyDeliveryTranscript'] },
+  { id: 'reply-delivery', tab: 'advanced', titleKey: 'botDefaults.replyDelivery', tile: 'prompt-injection', fieldKeys: ['botDefaults.replyDeliveryTranscript', 'botDefaults.topicUnavailablePolicy'] },
   {
     id: 'compiled-wiki',
     tab: 'advanced',
@@ -619,6 +623,9 @@ export type BotSubstituteMode = {
   excludedChats?: string[];
   replyMode?: 'thread' | 'quote';
   disableControlCard?: boolean;
+  replyAsOwner?: boolean;
+  readOnlyTools?: boolean;
+  ownerSendSignature?: string;
   /** 话题群支持（缺省 true；显式 false 关）。 */
   topicGroups?: boolean;
   /** 话题里已有本 bot 活跃会话时是否仍触发替身（缺省 true）。 */
@@ -649,6 +656,7 @@ export type BotDefaultsRow = {
   wrapperCli?: string | null;
   localLauncherConfigSupported?: boolean;
   antigravityTransport?: 'terminal' | 'acp';
+  doubaoTransport?: 'terminal' | 'acp';
   cliLaunchMode?: 'forge-traex' | null;
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;
@@ -663,6 +671,8 @@ export type BotDefaultsRow = {
   nativeSubagentRuntime?: NativeSubagentRuntimePolicy;
   /** dsh runner turn timeout (ms); rendered as a dsh-only field. */
   turnTimeoutMs?: number;
+  /** Opt-in quiet-time inactivity watchdog (ms) for CLIs without a native turn timeout. */
+  turnInactivityTimeoutMs?: number;
   /** dsh runtime variant: 'official' (JSON-RPC runner) or 'tui' (dsh-tui PTY). */
   dshRuntime?: 'official' | 'tui' | null;
   /** dsh profile name; rendered as a dsh-only field. */
@@ -682,6 +692,7 @@ export type BotDefaultsRow = {
   workingDir?: string | null;
   defaultWorkingDirAutoWorktree?: boolean;
   defaultWorkingDirAutoWorktreeNotify?: boolean;
+  defaultWorkingDirAutoWorktreeFailClosed?: boolean;
   /** 自动绑定机会已用过的群数（含已解绑 / 切模式释放的），不是当前绑定数。 */
   autoboundChatCount?: number;
   /** 当前 oncall 绑定数；null = daemon 太旧没报。 */
@@ -758,6 +769,8 @@ export type BotDefaultsRow = {
   larkBotDocumentDelivery?: boolean;
   /** 没有发起人时 lark-cli --as user 用主人的飞书身份（默认开启）；false 回到只认发起人的严格行为。 */
   larkUserOwnerFallback?: boolean;
+  /** 会话密钥证明（默认关闭）：开启后内核追溯不到进程的后台调用可凭绑定密钥按会话主体取凭据；开启即把同 UID 视为同一信任域。 */
+  sessionKeyProof?: boolean;
   /** 飞书开放平台预判卡审批时草稿态自动二分跳过需审权限（默认开启；设为 false 关闭）。 */
   autoAvoidApproval?: boolean;
   /** Opt-in policy, configured for future sessions; absence retains legacy behavior. */
@@ -955,6 +968,9 @@ export type BotDefaultsRow = {
   commandTriggersConfigured?: boolean;
   blockedUsersConfigured?: boolean;
   autoStartOnGroupJoin?: boolean;
+  groupJoinStatusCard?: boolean;
+  groupJoinStatusCardBody?: string;
+  groupJoinStatusCardBodyDefault?: string;
   autoStartOnGroupJoinPrompt?: string;
   autoStartOnGroupJoinSeed?: string;
   /** 内置默认 seed 文案（按 bot locale），供留空时 placeholder 展示。 */
@@ -1038,16 +1054,17 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
   const nonDefault = [
     ['agent', text(bot.model) || bot.reasoningEffort || bot.serviceTier || bot.modelBackendVariant != null
       || bot.codexProfile || bot.codexRpcInput != null || bot.wrapperCli || bot.cliLaunchMode || bot.cliRuntime
-      || bot.cliPathOverride || bot.cliConfigDir || bot.dshProfile || bot.dshRuntime === 'tui' || bot.qoderPermissionMode != null || bot.turnTimeoutMs != null
+      || bot.cliPathOverride || bot.cliConfigDir || bot.dshProfile || bot.dshRuntime === 'tui' || bot.qoderPermissionMode != null || bot.turnTimeoutMs != null || bot.turnInactivityTimeoutMs != null
       || fields(bot.nativeSubagentRuntime) || fields(bot.traexAutoModel) || fields(bot.riff)
       || (bot.skillInjection != null && bot.skillInjection !== (bot.skillInjectionDefault ?? 'prompt'))],
     ['working-dir', text(bot.defaultWorkingDir) || text(bot.workingDir) || bot.defaultOncall?.enabled
       || text(bot.defaultOncall?.workingDir)
-      || bot.defaultWorkingDirAutoWorktree || bot.defaultWorkingDirAutoWorktreeNotify === false],
+      || bot.defaultWorkingDirAutoWorktree || bot.defaultWorkingDirAutoWorktreeNotify === false
+      || bot.defaultWorkingDirAutoWorktreeFailClosed === true],
     [legacyAutomation ? 'working-dir' : 'oncall-owner-group-follow', follow?.enabled || follow?.includeRules?.length || follow?.excludeRules?.length || follow?.excludeChatIds?.length
       || follow?.maxOncallChatMembers != null || (follow?.pollIntervalSeconds != null && follow.pollIntervalSeconds !== 60)],
-    [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length
-      || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
+    [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.groupJoinStatusCard || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length
+      || text(bot.groupJoinStatusCardBody) || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],
     ['oncall-traces', !!bot.defaultOncall?.traceDir],
@@ -1078,7 +1095,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['sandbox-paths', bot.sandboxPaths?.readWrite.length || bot.sandboxPaths?.readOnly.length || bot.sandboxPaths?.deny.length],
     ['codex-auth', bot.codexAuthSync === 'isolated'],
     ['trigger-user-auth', bot.triggerUserAuth?.enabled || bot.larkBotDocumentDelivery],
-    ['lark-tool-binding', bot.larkToolBinding === false || bot.larkUserOwnerFallback === false],
+    ['lark-tool-binding', bot.larkToolBinding === false || bot.larkUserOwnerFallback === false || bot.sessionKeyProof === true],
     ['approval-compat', bot.autoAvoidApproval === false],
     ['grant', bot.allowArbitraryMention || bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
       || bot.autoApprovePermissionRequests || bot.restrictGrantCommands || bot.autoGrantRequestCards === false

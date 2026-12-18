@@ -503,6 +503,20 @@ export interface DaemonSession {
    *  chat metadata this is trusted routing context and cannot be reconstructed
    *  from group text. In-memory only; cleared with the opening buffers. */
   pendingGroupJoinContext?: GroupJoinContext;
+  groupJoinStatusCard?: {
+    turnId: string;
+    /** Durable intent identity, used to fence retries and receipt cleanup. */
+    uuid?: string;
+    /** First observed terminal outcome; retained even if its SQLite write fails. */
+    outcome?: 'completed' | 'incomplete';
+    delivery?: Promise<string | undefined>;
+    /** The terminal PATCH is currently in flight; a failure releases this. */
+    settlement?: Promise<void>;
+    retryTimer?: ReturnType<typeof setTimeout>;
+    retryAttempts?: number;
+    /** Set only after a confirmed terminal write, or to veto pre-publication. */
+    settled?: true;
+  };
   /** Exact host-signed caller paired with pendingGroupJoinContext while repo or
    *  worktree setup delays the first fork. Never persisted or reconstructed. */
   pendingTrustedCaller?: TrustedCaller;
@@ -1459,6 +1473,9 @@ export interface DaemonSession {
     usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreateTokens: number };
   }>;
   latestAsyncTriggerId?: string;
+  /** Boot-local proof of the one fresh turn owned by a gateway schedule.
+   * Kept through admission rejection until the disposable session closes. */
+  nativeScheduleRegistration?: { idempotencyKey: string; triggerId: string };
   /** Set on a fresh async virtual turn dispatched under an at-most-once
    *  idempotency lease (options.idempotencyKey). Lets the worker-exit handler
    *  converge an INCOMPLETE idempotent async turn to a durable

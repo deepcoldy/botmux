@@ -1,15 +1,18 @@
 import { closeResidualClause, parseCloseResidual } from '../../../core/close-residual.js';
 import {
+  NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS,
   NATIVE_GATEWAY_TRIGGER_PATH,
   nativeGatewayAskCallbackPath,
   nativeGatewayAsksPath,
   nativeGatewayInterruptPath,
   nativeGatewayProgressPath,
   nativeGatewayReminderStatePath,
+  nativeGatewayScheduleRegistrationPath,
   nativeGatewaySendsPath,
   nativeGatewaySendSettlePath,
   type NativeGatewaySendSettleResponse,
   type NativeGatewaySendSettlement,
+  type NativeGatewayScheduleRegistration,
   type NativeGatewaySendSnapshot,
   type NativeGatewaySendsResponse,
   nativeGatewaySessionActionPath,
@@ -24,6 +27,7 @@ import type { CoreOnlyReminderState } from '../../../core/core-only-reminder-sta
 import type { TriggerRequest, TriggerResponse } from '../../../services/trigger-types.js';
 import { validateWecomCoreUrl } from '../config/core-url.js';
 import type { WecomCore } from './bridge.js';
+import type { WecomTriggerGuard } from './bridge/types.js';
 import type { WecomProgress } from './presentation.js';
 
 /**
@@ -148,13 +152,14 @@ export class WecomHttpCore implements WecomCore {
     }
   }
 
-  private async json(path: string, body?: unknown): Promise<TriggerResponse> {
+  private async json<T = TriggerResponse>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    const timeout = AbortSignal.timeout(NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS);
     const response = await this.request(`${this.base}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
       redirect: 'error',
       headers: { 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(15000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (!response.ok) {
       if (response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status)) {
@@ -172,16 +177,22 @@ export class WecomHttpCore implements WecomCore {
       }
       throw new Error(`core API HTTP ${response.status}`);
     }
-    return await response.json() as TriggerResponse;
+    return await response.json() as T;
   }
 
-  async trigger(request: TriggerRequest): Promise<TriggerResponse> {
+  async trigger(request: TriggerRequest, guard?: WecomTriggerGuard): Promise<TriggerResponse> {
     await this.options.beforeTrigger?.();
-    return this.json(NATIVE_GATEWAY_TRIGGER_PATH, request);
+    // Profile sync may have waited while a schedule was cancelled or revoked.
+    const dispatch = (signal?: AbortSignal) => this.json(NATIVE_GATEWAY_TRIGGER_PATH, request, signal);
+    return guard ? guard(dispatch) : dispatch();
   }
 
   result(sessionId: string, triggerId: string): Promise<TriggerResponse> {
     return this.json(nativeGatewayTriggerResultPath(sessionId, triggerId));
+  }
+
+  scheduleRegistration(key: string): Promise<NativeGatewayScheduleRegistration> {
+    return this.json<NativeGatewayScheduleRegistration>(nativeGatewayScheduleRegistrationPath(key));
   }
 
   async interrupt(sessionId: string, triggerId: string): Promise<void> {

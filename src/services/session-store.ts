@@ -15,6 +15,7 @@ import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import {
   withChatSessionCreationFenceSync,
   withChatSessionCreationTransactionSync,
@@ -55,7 +56,9 @@ import type {
   PrincipalLaneWorktreeProof,
   Session,
   SessionEntryAgentHit,
+  SubstituteTrigger,
 } from '../types.js';
+import { freezeSubstituteSessionPolicy } from '../core/substitute-mode-policy.js';
 import {
   decideLegacySourceMigration,
   lanePrincipalKey,
@@ -85,6 +88,7 @@ import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.j
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
 import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
+import { reapplySilentNextStepRevocation, retireSilentNextStep } from '../core/silent-schedule-turns.js';
 export type { HolderReason } from './session-store-copy.js';
 
 let sessions: Map<string, Session> = new Map();
@@ -1249,6 +1253,42 @@ function getDbPath(): string {
   return storeDbPath(requireCurrentAppId(), config.session.dataDir);
 }
 
+// Direct terminal submissions have no delivery marker. If SQLite rejects a
+// revocation, retain the bounded reply IDs independently of SQLite readback.
+function nextStepRevocationPath(sessionId: string): string {
+  return join(dirname(getDbPath()), `next-step-${createHash('sha256').update(sessionId).digest('hex')}.revoked`);
+}
+
+export function saveNextStepRevocations(session: Session): void {
+  if (!session.nextStepRevocations || session.status !== 'active' || !sqliteBootstrapAllowed || !currentAppId
+    || (session.larkAppId && session.larkAppId !== currentAppId)) return;
+  try {
+    // A second failed write may carry a snapshot older than the first failure.
+    // During load failure there is no in-memory store to merge it with.
+    recoverNextStepRevocation(session);
+    atomicWriteFileSync(nextStepRevocationPath(session.sessionId), JSON.stringify(session.nextStepRevocations),
+      { durable: true, followTargetSymlink: false, mode: 0o600 });
+  } catch (error) {
+    logger.warn(`Failed to save next step revocation: ${String(error)}`);
+  }
+}
+
+function recoverNextStepRevocation(session: Session): void {
+  if (session.status !== 'active') return;
+  try {
+    const path = nextStepRevocationPath(session.sessionId);
+    if (!existsSync(path)) return;
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    if (!Number.isSafeInteger(saved?.revision) || !Array.isArray(saved.replyIds)
+      || !saved.replyIds.every((id: unknown) => typeof id === 'string')) throw new Error('invalid next step revocations');
+    reapplySilentNextStepRevocation(session, saved);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      retireSilentNextStep(session, session.silentScheduleNextStep?.replyTurnId ?? session.lastTurn?.turnId);
+    }
+  }
+}
+
 function ensureDir(): void {
   const dir = config.session.dataDir;
   if (!existsSync(dir)) {
@@ -1981,6 +2021,7 @@ function load(): void {
     sessions = new Map();
     throw err;
   }
+  for (const session of sessions.values()) recoverNextStepRevocation(session);
   logger.info(`Loaded ${sessions.size} sessions from ${dbFp}`);
   loaded = true;
 }
@@ -2239,7 +2280,7 @@ export function persistActiveRemoteLineagesExactBatch(
             ...fresh.session,
             riffParentTaskId: u.targetTaskId ?? undefined,
           };
-          const json = JSON.stringify(next);
+          const json = serializeOwnedSessionUpdate(next);
           if (json !== fresh.raw) {
             update.run(sessionStatusText(next), json, u.sessionId);
             changed = true;
@@ -2299,6 +2340,12 @@ export function persistActiveRemoteLineagesExactBatch(
   }
 }
 
+// Exact metadata writers bypass persistRow but still rewrite the entire row.
+function serializeOwnedSessionUpdate(row: Session): string {
+  reapplySilentNextStepRevocation(row, sessions.get(row.sessionId)?.nextStepRevocations);
+  return JSON.stringify(row);
+}
+
 /** Persist ONE changed row: a dirty-row upsert. A redundant update that leaves
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
@@ -2311,7 +2358,7 @@ function persistRow(session: Session, options: {
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
   legacyCodexInstanceBindingRepair?: true;
-} = {}): void {
+} = {}): string {
   const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
@@ -2322,11 +2369,15 @@ function persistRow(session: Session, options: {
   // Retirement is a terminal invariant even when the durable row has no marker yet.
   if (session.workspaceRetirement && session.status !== 'closed') throw new Error('workspace_retired');
   testOnlyBeforeRowPersist?.(session.sessionId);
+  // A fresh transaction row can predate a failed revocation. Strip the held
+  // reply before either the durable write or the post-commit cache refresh.
+  reapplySilentNextStepRevocation(session, sessions.get(session.sessionId)?.nextStepRevocations);
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
   let durableWasActive = false;
   let durableChatId: string | undefined;
   if (existing) {
     const durable = JSON.parse(existing.row) as Session;
+    reapplySilentNextStepRevocation(session, durable.nextStepRevocations);
     durableWasActive = durable.status === 'active';
     durableChatId = durable.chatId;
     // Attribution belongs to the first insert. Keep the in-memory row canonical
@@ -2456,8 +2507,8 @@ function persistRow(session: Session, options: {
     }
   }
   const store = ownStore;
+  const json = JSON.stringify(session);
   const writeRow = (): void => {
-    const json = JSON.stringify(session);
     if (existing?.row === json) return;
     // Compare-and-set across the read/merge/write boundary. An offline writer
     // must not install a binding between our SELECT and an unconditional UPSERT.
@@ -2475,9 +2526,8 @@ function persistRow(session: Session, options: {
     );
     // Test hook: after the fenced row write, but still inside any outer transaction.
     testOnlyAfterChatCreationFence?.(session.sessionId);
-    return;
-  }
-  writeRow();
+  } else writeRow();
+  return json;
 }
 
 interface SessionCreationIntent {
@@ -2510,6 +2560,9 @@ function initialEntryAgentHit(
 
 export interface SessionBirthIntent extends SessionCreationIntent {
   triggerEnvDigest?: string;
+  /** Substitute launch/delivery authority frozen in the same transaction as the
+   * initial row; a later updateSession is not part of the safety boundary. */
+  substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner'>;
   /** Internal receiving component only; public ingress bodies never map these fields. */
   freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
 }
@@ -2767,6 +2820,7 @@ function buildNewSession(
     const models = resolveGroupDefaultModels?.(chatId);
     if (models && Object.keys(models).length) session.groupDefaultModels = structuredClone(models);
   }
+  freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
   return session;
 }
 
@@ -3471,6 +3525,7 @@ export function closeSession(
     // user-visible, so workerless/forced closes must apply the same cleanup;
     // otherwise closed sessions retain private reply text indefinitely.
     if (opts.cleanupBridgeMarkers !== false) cleanupSessionBridgeSendMarkers(sessionId);
+    try { unlinkSync(nextStepRevocationPath(sessionId)); } catch { /* absent/best effort */ }
     try {
       cleanupSessionTurns(config.session.dataDir, sessionId);
     } catch {
@@ -3600,13 +3655,21 @@ export function clearSessionPidsIfUnchanged(
 }
 
 export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
-  loadForWrite();
-  try { persistRow(session, options); }
+  try { loadForWrite(); }
   catch (error) {
+    saveNextStepRevocations(session);
+    throw error;
+  }
+  let committed: string;
+  try { committed = persistRow(session, options); }
+  catch (error) {
+    const cached = sessions.get(session.sessionId);
+    reapplySilentNextStepRevocation(session, cached?.nextStepRevocations);
+    saveNextStepRevocations(session);
     const row = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
     if (row) {
       const durable = JSON.parse(row.row) as Session;
-      const cached = sessions.get(session.sessionId);
+      reapplySilentNextStepRevocation(durable, session.nextStepRevocations);
       for (const target of new Set([session, cached].filter((s): s is Session => !!s))) {
         for (const key of Object.keys(target)) delete (target as unknown as Record<string, unknown>)[key];
         Object.assign(target, durable);
@@ -3614,18 +3677,14 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
     }
     throw error;
   }
-  const durable = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
-  if (durable) {
-    const row = JSON.parse(durable.row) as Session;
-    Object.assign(session, row);
-    // Object.assign does not remove a key the durable row lacks; drop an
-    // in-memory pin explicitly instead of leaving a lingering own `undefined`.
-    if (row.modelPin === undefined) delete session.modelPin;
-    else session.modelPin = row.modelPin;
-    if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
-    if (row.sessionTag === undefined) delete session.sessionTag;
-    else session.sessionTag = row.sessionTag;
-  }
+  // Use the exact CAS payload. A failed SELECT after commit would report a
+  // successful replay write as failed, releasing an already updated target.
+  const row = JSON.parse(committed) as Session;
+  Object.assign(session, row);
+  // Object.assign does not remove a key the durable row lacks.
+  if (row.modelPin === undefined) delete session.modelPin;
+  if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
+  if (row.sessionTag === undefined) delete session.sessionTag;
   sessions.set(session.sessionId, session);
 }
 
@@ -3654,7 +3713,7 @@ export function recordNativeStatusRelayWitness(
 
   if (!isDeepStrictEqual(witness, durable.nativeStatusRelayWitness)) {
     durable.nativeStatusRelayWitness = witness;
-    const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+    const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
     if (Number(result.changes) !== 1) return false;
   }
   session.nativeStatusRelayWitness = structuredClone(witness);
@@ -3686,7 +3745,7 @@ export function replaceRetiredNativeStatusRelayTarget(
 
   delete durable.nativeStatusRelayWitness;
   durable.persistentBackendTarget = target;
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) return false;
   delete session.nativeStatusRelayWitness;
   session.persistentBackendTarget = structuredClone(target);
@@ -3714,7 +3773,7 @@ export function updateDeploymentContinuation(
     throw new Error('continuation authority changed');
   }
   durable.deploymentContinuation = structuredClone(session.deploymentContinuation);
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) throw new Error('continuation session changed concurrently');
   const cached = sessions.get(session.sessionId);
   if (cached) cached.deploymentContinuation = structuredClone(durable.deploymentContinuation);
@@ -4356,6 +4415,7 @@ export function ensurePrincipalLaneSource(args: {
     const hit = store.selectRow.get(args.sourceSessionId) as { row: string } | undefined;
     if (!hit) throw new Error(`principal-lane source session not found: ${args.sourceSessionId}`);
     const sourceSession = JSON.parse(hit.row) as Session;
+    reapplySilentNextStepRevocation(sourceSession, sessions.get(args.sourceSessionId)?.nextStepRevocations);
     if (sourceSession.status !== 'active') throw new Error('principal-lane source session is not active');
     if (sourceSession.principalLaneDisabledReason) {
       return { status: 'disabled', reason: sourceSession.principalLaneDisabledReason };
@@ -5581,6 +5641,8 @@ export function ensureShadowPrincipalLane(args: {
         'UPDATE principal_lane_aliases SET canonical_principal_key = ?, updated_at = ? '
         + 'WHERE source_session_id = ? AND lane_id = ?',
       ).run(binding.principalKey, now, args.sourceSessionId, laneId);
+      // Re-entering an unchanged lane also replaces its cached session.
+      if (reapplySilentNextStepRevocation(child, sessions.get(child.sessionId)?.nextStepRevocations)) persistRow(child);
       return { status: 'ready', created: false, lane: binding, session: child, worktree };
     }
 
@@ -6590,7 +6652,7 @@ export function persistActiveRemoteLineageExact(
       inTxn = true;
       const hit = select.get(sessionId) as { row: string } | undefined;
       const next = applyChecksAndBuildNext(hit ? JSON.parse(hit.row) as Session : undefined);
-      const json = JSON.stringify(next);
+      const json = serializeOwnedSessionUpdate(next);
       if (json !== hit!.row) {
         testOnlyBeforeRowPersist?.(sessionId);
         db.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')

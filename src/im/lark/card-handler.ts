@@ -110,6 +110,7 @@ import {
   sensitiveCardActionMeta,
 } from './card-action-routes.js';
 import { handleAskCardAction, isAskCardAction } from './ask-card.js';
+import { readDropdownFormButton } from './ask-form-elements.js';
 import {
   handleCompletionProposalAction,
   isCompletionProposalAction,
@@ -1354,6 +1355,16 @@ export async function runAutoWorktreeCommit(deps: {
     redactPaths ? scrubWorktreeNoticeText(larkAppId, message, baseDir, undefined, literalPaths) : message;
   const notifyForAudience = async (message: string, ...literalPaths: Array<string | undefined>): Promise<unknown> =>
     notify(scrubForAudience(message, ...literalPaths));
+  const preparationTurnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
+  const publishPreparationStage = async (stage: 'worktree_preparing' | 'session_starting'): Promise<boolean> => {
+    if (!preparationTurnId) return false;
+    try {
+      const { updateTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+      return await updateTurnReplyPreparationStage(ds, preparationTurnId, stage, anchor);
+    } catch {
+      return false; // preparation visuals never block session startup
+    }
+  };
   // Freeze the worker's sandbox decision on the session BEFORE the first
   // git/notice await: the fail-closed gate below and the later fork must consume
   // ONE snapshot. A dashboard `PUT /api/bot-sandbox` toggle landing during the
@@ -1374,8 +1385,20 @@ export async function runAutoWorktreeCommit(deps: {
   // during the up-to-30s build) — commitRepoSelection's forkWorker is what would
   // otherwise emit session.spawned, far too late.
   announcePendingRepoSession(ds);
+  // Hoisted so the fail-closed catch can terminalize the stage card it created.
+  let worktreeStageVisible = false;
   try {
     const { maybeCreateDefaultWorktree } = await import('../../services/default-worktree.js');
+    // The worktree stage is the unified-card replacement for the ordinary
+    // "creating worktree" notice, so the explicit notify=false opt-out must
+    // suppress it too; the session_starting stage still belongs to the turn card.
+    const worktreeNotifyEnabled = (() => {
+      try { return getBot(larkAppId).config.defaultWorkingDirAutoWorktreeNotify !== false; }
+      catch { return true; }
+    })();
+    worktreeStageVisible = worktreeNotifyEnabled
+      ? await publishPreparationStage('worktree_preparing')
+      : false;
     let committedUnderTargetLock = false;
     const commitCreated = async (creation: { path: string }) => {
       if (!ds.pendingRepo) return;
@@ -1396,6 +1419,8 @@ export async function runAutoWorktreeCommit(deps: {
     const wt = await maybeCreateDefaultWorktree(larkAppId, baseDir, {
       isBotDefaultDir: true, title, prompt, locale: localeForBot(larkAppId), notify: notifyForAudience, force, worktreePath, branch, reuseExisting,
       redactPaths,
+      suppressCreatingNotice: worktreeStageVisible,
+      suppressFailureNotice: worktreeStageVisible,
       ...(reuseExisting && worktreePath ? { commitCreated } : {}),
       // The gate consumes the session's FROZEN decision (recorded above before
       // any await), never live bot config — see freezeSessionSandboxDecision.
@@ -1418,6 +1443,7 @@ export async function runAutoWorktreeCommit(deps: {
       logger.info(`[${tag(ds)}] auto-worktree completion ignored — pendingRepo already consumed (session taken over)`);
       return;
     }
+    await publishPreparationStage('session_starting');
     // Commit even on fallback (wt.dir === baseDir) — the session must still start.
     // commitRepoSelection has its own /close + generation guards and, for a
     // pendingRepo session, folds any messages buffered during creation (pendingPrompt
@@ -1468,12 +1494,36 @@ export async function runAutoWorktreeCommit(deps: {
         logger.info(`[${tag(ds)}] auto-worktree fail-closed ignored — pendingRepo already consumed (session taken over): ${e.reason}`);
         return;
       }
-      logger.warn(`[${tag(ds)}] auto-worktree fail-closed (oncall sandbox, session refused): ${e.reason}`);
+      logger.warn(`[${tag(ds)}] auto-worktree fail-closed (${e.cause}, stage=${e.stage}, reason=${e.reasonCode}, session refused): ${e.reason}`);
       try {
-        await notifyForAudience(redactPaths
-          ? t('worktree.auto_fail_closed_safe', { error: e.reason }, localeForBot(larkAppId))
-          : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, localeForBot(larkAppId)),
-          baseDir, ...attachedWorktreePaths(e));
+        const locale = localeForBot(larkAppId);
+        const stage = t(`worktree.failure_stage.${e.stage ?? 'unknown'}`, undefined, locale);
+        const cause = e.cause ?? 'sandbox';
+        const errorSummary = e.stderrSummary || e.reason;
+        const message = cause === 'bot_config'
+          ? t('worktree.auto_fail_closed_policy', { stage, error: errorSummary }, locale)
+          : cause === 'unknown'
+            ? t('worktree.auto_fail_closed_unknown', { stage, error: errorSummary }, locale)
+            : redactPaths
+              ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
+              : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
+        // If the preparing card was published, terminalize THAT card with the
+        // refusal (one message) instead of leaving it stuck on "preparing" and
+        // posting a second text notice. Fall back to the text notice when no
+        // card is visible or the terminal PATCH fails.
+        let cardSettled = false;
+        if (worktreeStageVisible && preparationTurnId) {
+          try {
+            const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+            const safeMessage = scrubForAudience(message, baseDir, ...attachedWorktreePaths(e));
+            cardSettled = await settleTurnReplyPreparationStage(ds, preparationTurnId, anchor, safeMessage, {
+              owns: () => ds.pendingRepo === true,
+            });
+          } catch { cardSettled = false; }
+        }
+        if (!cardSettled && ds.pendingRepo) {
+          await notifyForAudience(message, baseDir, ...attachedWorktreePaths(e));
+        }
       } catch { /* notices are best-effort — never mask the refusal */ }
       // Re-check AFTER the await: the pendingRepo guard above only proves we
       // owned the session when the notice STARTED. A notifier adoption (etc.)
@@ -1504,6 +1554,23 @@ export async function runAutoWorktreeCommit(deps: {
     // when the forced /tw flow never had a repo picker card.
     const error = e instanceof Error ? e.message : String(e);
     logger.error(`[${tag(ds)}] auto-worktree commit failed (session recoverable on next message): ${error}`);
+    const failureNotice = t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId));
+    let preparationSettled = false;
+    if (worktreeStageVisible && preparationTurnId) {
+      try {
+        // Forced /tw and commit failures use the SAME visible preparation card.
+        // The session remains recoverable, so close the stale stage as ambiguous
+        // rather than leaving "preparing" forever or blocking a later final.
+        const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+        preparationSettled = await settleTurnReplyPreparationStage(
+          ds,
+          preparationTurnId,
+          anchor,
+          scrubForAudience(failureNotice, baseDir, ...attachedWorktreePaths(e)),
+          { phase: 'ambiguous', owns: () => ds.pendingRepo === true },
+        );
+      } catch { preparationSettled = false; }
+    }
     if (force && ds.pendingRepo) {
       // 显式 worktree（`/tw` 或头部 `/repo wt`）失败 fail closed：会话停在 pendingRepo，而这条
       // 路径从没发过选仓卡，所以把下一步说清楚——在话题内发 `/repo …` 选仓即可，消息已暂存。
@@ -1512,10 +1579,12 @@ export async function runAutoWorktreeCommit(deps: {
         // Same known-path list as the fail-closed branch: baseDir (which may
         // contain spaces and appear verbatim in a raw git error) plus any paths
         // structurally attached to the error.
-        await notifyForAudience(
-          t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)),
-          baseDir, ...attachedWorktreePaths(e),
-        );
+        if (!preparationSettled) {
+          await notifyForAudience(
+            failureNotice,
+            baseDir, ...attachedWorktreePaths(e),
+          );
+        }
         await notifyForAudience(t('daemon.choose_repo_no_card', undefined, localeForBot(larkAppId)));
       } catch { /* best-effort */ }
     }
@@ -1758,6 +1827,7 @@ export function nextStepNoticeText(prompt: string): string {
 function cardClickTurnToastKey(reason: string): string {
   switch (reason) {
     case 'invalid_prompt': return 'card.next_step.invalid_prompt';
+    case 'stale_next_step': return 'card.next_step.stale';
     case 'expired': return 'card.click_turn.expired';
     case 'replayed': return 'card.click_turn.replayed';
     case 'no_identity': return 'card.click_turn.no_identity';
@@ -2498,8 +2568,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       toast: { type: 'info', content: t('card.click_turn.pending', undefined, loc) },
       afterAck: () => accepted.run().then(async result => {
         const failed = result && typeof result === 'object' && 'ok' in result && result.ok === false;
-        const failureKey = failed && 'reason' in result && result.reason === 'expired'
-          ? 'card.click_turn.expired' : 'card.click_turn.delivery_failed';
+        const failureKey = failed && 'reason' in result && (result.reason === 'stale_next_step' || result.reason === 'expired')
+          ? cardClickTurnToastKey(result.reason) : 'card.click_turn.delivery_failed';
         try {
           if (nextStep && accepted.anchorId) {
             // Stays in the session's own thread, like the reply it came from.
@@ -2518,7 +2588,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     };
   }
 
-  if (isAskCardAction(value?.action)) {
+  if (isAskCardAction(value?.action) || readDropdownFormButton(action?.name)) {
     return handleAskCardAction(data, { larkAppId });
   }
 

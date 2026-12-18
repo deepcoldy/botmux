@@ -38,7 +38,7 @@ export type BotmuxEntry =
   // process.execPath and the runner is argv[0]). They need the same treatment for
   // the same reason — see RUNNER_ENTRIES below.
   | 'codex-app-runner' | 'dsh-runner' | 'mira-runner' | 'mir-runner'
-  | 'minimax-runner' | 'atomcode-runner' | 'qoder-runner' | 'antigravity-runner' | 'onlyloops-runner' | 'lark-tool-runner' | 'cli-identity-runner'
+  | 'minimax-runner' | 'atomcode-runner' | 'qoder-runner' | 'antigravity-runner' | 'onlyloops-runner' | 'doubao-runner' | 'lark-tool-runner' | 'cli-identity-runner'
   | 'bytedcli-exec-runner' | 'bytedcli-audit-runner' | 'oncall-trace-bytedcli-runner' | 'trae-login-runner';
 
 /** Hidden CLI subcommand that runs a given entry inline (see cli.ts dispatch). */
@@ -66,6 +66,7 @@ const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
   'qoder-runner': '__qoder-runner',
   'antigravity-runner': '__antigravity-runner',
   'onlyloops-runner': '__onlyloops-runner',
+  'doubao-runner': '__doubao-runner',
   'lark-tool-runner': '__lark-tool-runner',
   'cli-identity-runner': '__cli-identity-runner',
   'bytedcli-exec-runner': '__bytedcli-exec-runner',
@@ -99,6 +100,7 @@ const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'qoder-runner': 'qoder-runner.js',
   'antigravity-runner': 'antigravity-runner.js',
   'onlyloops-runner': 'onlyloops-runner.js',
+  'doubao-runner': 'doubao-runner.js',
   'lark-tool-runner': 'lark-tool-runner.js',
   'cli-identity-runner': 'cli-identity-runner.js',
   'bytedcli-exec-runner': 'bytedcli-exec-runner.js',
@@ -126,7 +128,7 @@ const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
  */
 export const RUNNER_ENTRIES: readonly BotmuxEntry[] = [
   'codex-app-runner', 'dsh-runner', 'mira-runner', 'mir-runner', 'minimax-runner',
-  'atomcode-runner', 'qoder-runner', 'antigravity-runner', 'onlyloops-runner', 'lark-tool-runner', 'cli-identity-runner',
+  'atomcode-runner', 'qoder-runner', 'antigravity-runner', 'onlyloops-runner', 'doubao-runner', 'lark-tool-runner', 'cli-identity-runner',
 ] as const;
 
 /**

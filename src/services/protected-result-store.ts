@@ -5,6 +5,12 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { isProtectedResultReadAuthorized, isValidProtectedResultObject, type ProtectedResultObject } from './protected-result-read-authorization.js';
+import { legacyProtectedResultReadPolicy } from '../core/plugins/mcp/compat/data-mcp-read-legacy.js';
+
+export interface ProtectedResultReadPolicy {
+  resourceOpaque: boolean;
+  cardTitleOnly: boolean;
+}
 
 export interface ProtectedResultContext {
   appId: string;
@@ -15,6 +21,8 @@ export interface ProtectedResultContext {
   chatId: string;
   rootMessageId?: string;
   responseKind?: 'final' | 'auxiliary';
+  /** Host-derived at delivery time and persisted with the record. */
+  readProtection?: ProtectedResultReadPolicy;
 }
 export interface ProtectedResultRecord {
   context: ProtectedResultContext;
@@ -49,7 +57,11 @@ function validateContext(context: ProtectedResultContext): void {
     || !/^[A-Za-z0-9._-]{1,200}$/.test(context.sessionId)
     || !/^on_[A-Za-z0-9_-]{1,200}$/.test(context.ownerUnionId)
     || context.rootMessageId !== undefined && !MESSAGE_ID.test(context.rootMessageId)
-    || context.responseKind !== undefined && !['final', 'auxiliary'].includes(context.responseKind)) {
+    || context.responseKind !== undefined && !['final', 'auxiliary'].includes(context.responseKind)
+    || context.readProtection !== undefined && (!context.readProtection
+      || typeof context.readProtection.resourceOpaque !== 'boolean'
+      || typeof context.readProtection.cardTitleOnly !== 'boolean'
+      || Object.keys(context.readProtection).some(key => !['resourceOpaque', 'cardTitleOnly'].includes(key)))) {
     throw new Error('protected_result_invalid_context');
   }
 }
@@ -336,13 +348,18 @@ export class ProtectedResultStore {
     for (const index of this.indices()) {
       for (const record of Object.values(index.deliveries)) {
         if (this.pendingObjectFence(record, object)) throw new Error('protected_result_object_read_denied');
-        if (this.objectMatches(record, object) && (record.context.pluginId === 'data-mcp' && object.kind === 'resource'
+        if (this.objectMatches(record, object) && (this.readProtection(record).resourceOpaque && object.kind === 'resource'
           || record.status !== 'delivered' || !isProtectedResultReadAuthorized({ ...object,
           chatId: object.kind === 'document' ? undefined : record.context.chatId }))) {
           throw new Error('protected_result_object_read_denied');
         }
       }
     }
+  }
+  private readProtection(record: ProtectedResultRecord): ProtectedResultReadPolicy {
+    return record.context.readProtection
+      ?? legacyProtectedResultReadPolicy(record.context.pluginId)
+      ?? { resourceOpaque: false, cardTitleOnly: false };
   }
   private pendingFence(record: ProtectedResultRecord, chatId?: string): boolean {
     return ['pending', 'unknown'].includes(record.status) && (!chatId || record.context.chatId === chatId);
@@ -450,11 +467,11 @@ export class ProtectedResultStore {
       && (!chatId || record.context.chatId === chatId)
       && [...record.resources, ...(record.objects ?? []).filter(object => object.kind === 'resource').map(object => object.id)]
         .some(id => body.includes(id) && !isProtectedResultReadAuthorized({ kind: 'resource', id, chatId: record.context.chatId })));
-    // A Data MCP result remains opaque even after an explicit analysis request.
+    // A title-only result remains opaque even after an explicit analysis request.
     // Only the real card header is public to the outer model; never infer a title
     // from body text, tables, image labels or attachment names.
     const titleOnly = !fenced && originals.length > 0
-      && originals.every(record => record.context.pluginId === 'data-mcp' && record.status === 'delivered');
+      && originals.every(record => this.readProtection(record).cardTitleOnly && record.status === 'delivered');
     let title: string | undefined;
     if (titleOnly && raw.msg_type === 'interactive') {
       try {

@@ -161,4 +161,17 @@ describe('/api/agents zero injection', () => {
     expect((await call('POST', '/api/agents', { agent: { name: 'n', promptInjection: { mode: 'off' } } })).body.error)
       .toBe('promptInjection:invalid_prompt_injection');
   });
+
+  it('defers Doubao scratch zero injection until the target transport is known', async () => {
+    const created = await call('POST', '/api/agents', {
+      agent: {
+        name: 'doubao-acp', exec: { cliId: 'doubao', model: '', reasoningEffort: '' },
+        sandbox: { mode: 'scratch' }, promptInjection: { mode: 'none' },
+      },
+    });
+    expect(created.status).toBe(200);
+    expect(created.body.agent).toMatchObject({
+      exec: { cliId: 'doubao' }, sandbox: { mode: 'scratch' }, promptInjection: { mode: 'none' },
+    });
+  });
 });

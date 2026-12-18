@@ -512,10 +512,10 @@ describe('broker: --timeout-default', () => {
     // The restore gate of the build before this change accepts exactly v2 and v3.
     const olderBuildRestores = (v: number) => v === 2 || v === 3;
     expect(olderBuildRestores(shellRecord.v)).toBe(false);
-    // The same kind of gate in this build reaps a version it does not know (here a future v5).
+    // The same kind of gate in this build reaps an unknown version.
     const file = readdirSync(dir).filter(name => /^[0-9a-f]{64}\.json$/.test(name))
       .find(name => JSON.parse(readFileSync(join(dir, name), 'utf8')).requestId === 'shell-v')!;
-    writeFileSync(join(dir, file), JSON.stringify({ ...shellRecord, v: 5 }));
+    writeFileSync(join(dir, file), JSON.stringify({ ...shellRecord, v: askPersistVersionForQuestions([question()], { layout: 'dropdown' }) + 1 }));
     expect(store.list().map(r => r.requestId)).toEqual(['plain-v']);
     expect(readdirSync(dir)).not.toContain(file);
   });

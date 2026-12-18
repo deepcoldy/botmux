@@ -56,6 +56,10 @@ const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join',
   // contract scenarios never launch Antigravity; inert values make every
   // Antigravity branch short-circuit before its other free variables.
   'agyTransport', 'effectiveCliId',
+  // Doubao ACP transport guard (PR #5578) sits in the same extracted slice.
+  // These scenarios never launch Doubao; an inert value skips both transport
+  // verify branches before their imported helper is touched.
+  'dbTransport',
   // The Herdr resume-target wiring (PR #4287) added an unconditional
   // `let nativeResumeTarget = effectiveCliSessionId;` inside this slice; the
   // spawn-local native id is inert for these shell-env contract scenarios.
@@ -84,6 +88,8 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     undefined,
     // Inert Antigravity spawn locals (see the Function parameter list).
     undefined, undefined,
+    // Inert Doubao transport local (PR #5578).
+    undefined,
     // Inert spawn-local native resume id for the PR #4287 slice line.
     undefined,
     // PR #4757 slice-tail bindings (see the Function parameter list).
