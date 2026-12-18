@@ -11,6 +11,16 @@ export class WorkerOutputJournal {
     return isOutputJournalAppId(appId) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)
       && existsSync(join(dataDir, 'worker-final-outputs', appId, sessionId));
   }
+  /** True when the last readPending() of this directory found no entries and
+   * the directory has not changed since (creating, renaming or unlinking an
+   * entry bumps the directory's mtime/ctime). Lets the periodic cold-session
+   * scan skip the open+readdir of empty journals with a single lstat. */
+  static knownEmpty(dataDir: string, appId: string, sessionId: string): boolean {
+    if (!isOutputJournalAppId(appId) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)) return false;
+    const directory = join(dataDir, 'worker-final-outputs', appId, sessionId);
+    const seen = emptyDirectoryStamps.get(directory);
+    return seen !== undefined && seen === directoryStamp(directory)?.key;
+  }
   readonly directory: string;
   constructor(dataDir: string, readonly appId: string, readonly sessionId: string) {
     if (!isOutputJournalAppId(appId) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)) throw new Error('invalid_output_journal_identity');
@@ -44,7 +54,11 @@ export class WorkerOutputJournal {
   }
   readPending(): OutputSnapshot[] {
     const pending: OutputSnapshot[] = [];
+    const scannedAt = journalClock();
+    const stamp = directoryStamp(this.directory);
+    let entries = 0;
     for (const name of readdirSync(this.directory)) {
+      entries++;
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
       try {
         pending.push(this.read(join(this.directory, name)));
@@ -58,6 +72,14 @@ export class WorkerOutputJournal {
         if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw error;
       }
     }
+    // Directory timestamps can be coarse (Linux uses the jiffy clock): an entry
+    // created in the same tick as the last change would not move mtime. Only
+    // remember stamps that were already settled when we listed the directory,
+    // so any later change necessarily lands on a newer timestamp.
+    if (entries === 0 && stamp !== undefined && scannedAt - stamp.mtimeMs > EMPTY_STAMP_SETTLE_MS) {
+      emptyDirectoryStamps.set(this.directory, stamp.key);
+    }
+    else emptyDirectoryStamps.delete(this.directory);
     return pending.sort((a, b) => a.createdAt - b.createdAt);
   }
   private read(path: string): OutputSnapshot {
@@ -65,4 +87,27 @@ export class WorkerOutputJournal {
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('unsafe_output_journal_record');
     return validateOutputSnapshot(this.appId, JSON.parse(readFileSync(path, 'utf8')));
   }
+}
+
+const emptyDirectoryStamps = new Map<string, string>();
+const EMPTY_STAMP_SETTLE_MS = 2_000;
+let journalClock: () => number = Date.now;
+
+function directoryStamp(directory: string): { key: string; mtimeMs: number } | undefined {
+  try {
+    const stat = lstatSync(directory, { bigint: true });
+    if (!stat.isDirectory()) return undefined;
+    return {
+      key: `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`,
+      mtimeMs: Math.max(Number(stat.mtimeNs / 1_000_000n), Number(stat.ctimeNs / 1_000_000n)),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Test hook: forget every remembered empty-journal stamp. */
+export function _resetWorkerOutputJournalEmptyCacheForTest(clock: () => number = Date.now): void {
+  emptyDirectoryStamps.clear();
+  journalClock = clock;
 }
