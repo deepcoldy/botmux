@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -157,6 +157,46 @@ describe('daemon session-history memory and persistent cache', () => {
     const cache = new DaemonSessionHistoryCache({ directory });
     expect(await cache.read(current, 'cli_history')).toBeUndefined();
     expect(existsSync(file)).toBe(false);
+  });
+
+  it('never serves a snapshot across app/chat/root bindings and removes the mismatched file', async () => {
+    const directory = tempDirectory();
+    const current = session('s-binding-iso');
+    const file = writeSnapshot(directory, current, [text('om_secret')]);
+    const cache = new DaemonSessionHistoryCache({ directory });
+
+    // Same session id, different app: the on-disk binding must not be reused.
+    expect(await cache.read(current, 'cli_other_app')).toBeUndefined();
+    expect(existsSync(file)).toBe(false);
+
+    // A fresh file with the right name but a different chat/root binding is
+    // likewise rejected and purged.
+    const otherChat = { ...current, chatId: 'oc_other_chat' };
+    const file2 = writeSnapshot(directory, current, [text('om_secret_2')]);
+    const cache2 = new DaemonSessionHistoryCache({ directory });
+    expect(await cache2.read(otherChat, 'cli_history')).toBeUndefined();
+    expect(existsSync(file2)).toBe(false);
+
+    const otherRoot = { ...current, rootMessageId: 'om_root_other' };
+    const file3 = writeSnapshot(directory, current, [text('om_secret_3')]);
+    const cache3 = new DaemonSessionHistoryCache({ directory });
+    expect(await cache3.read(otherRoot, 'cli_history')).toBeUndefined();
+    expect(existsSync(file3)).toBe(false);
+  });
+
+  it('removes a snapshot whose file name does not hash its bound session id during index', async () => {
+    const directory = tempDirectory();
+    const bound = session('s-bound-real');
+    // Content is bound to s-bound-real but stored under s-bound-other's hash.
+    const misplaced = cacheFile(directory, 's-bound-other');
+    writeSnapshot(directory, bound, [text('om_misplaced')]);
+    // writeSnapshot names the file after `current`; rename it to the other hash.
+    const correctlyNamed = cacheFile(directory, bound.sessionId);
+    renameSync(correctlyNamed, misplaced);
+
+    const cache = new DaemonSessionHistoryCache({ directory });
+    expect(await cache.read(bound, 'cli_history')).toBeUndefined();
+    expect(existsSync(misplaced)).toBe(false);
   });
 
   it('does not let a late disk read overwrite a newer memory store', async () => {

@@ -249,4 +249,40 @@ describe('session history SWR controller', () => {
     await flush();
     expect(api.historyState?.messages.map(message => message.content)).toEqual(['older', 'latest']);
   });
+
+  it('hydrates the boundary-adjacent newest twelve of an earlier segment, not its oldest', async () => {
+    const reactionUrls: string[] = [];
+    const historyCalls: Array<{ url: string; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes('/history/reactions')) {
+        reactionUrls.push(u);
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, reactionsByMessageId: {} }), { status: 200 }));
+      }
+      return new Promise<Response>(resolve => historyCalls.push({ url: u, resolve }));
+    }));
+    const range = (first: number, last: number): HistoryMessageItem[] => Array.from(
+      { length: last - first + 1 },
+      (_, index) => ({ messageId: `om_${first + index}`, content: `m${first + index}`, createTime: first + index }),
+    );
+
+    await act(async () => api.openHistoryById('s-reaction-direction'));
+    await act(async () => {
+      historyCalls[0]!.resolve(response(range(20, 44), { hasMore: true, pageToken: 'before-20' }));
+    });
+    await flush();
+
+    await act(async () => api.loadMoreSessionHistory());
+    expect(historyCalls).toHaveLength(2);
+    await act(async () => {
+      historyCalls[1]!.resolve(response(range(0, 29), { hasMore: false }));
+    });
+    await flush();
+
+    const olderReactionUrl = reactionUrls.at(-1) ?? '';
+    const ids = new URL(olderReactionUrl, 'http://x').searchParams.get('messageIds')?.split(',') ?? [];
+    // Anchor-preserving prepend makes the newest end of the older segment the
+    // first messages reached while scrolling up from the junction.
+    expect(ids).toEqual(Array.from({ length: 12 }, (_, i) => `om_${18 + i}`));
+  });
 });

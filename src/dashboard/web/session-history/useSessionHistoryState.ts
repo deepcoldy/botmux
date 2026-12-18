@@ -55,11 +55,12 @@ export function useSessionHistoryState() {
     sessionId: string,
     messages: readonly HistoryMessageItem[],
     seq: number,
-    position: 'latest' | 'earliest' = 'latest',
   ): void => {
-    const visible = position === 'latest'
-      ? messages.slice(-REACTIONS_PER_VISIBLE_BATCH)
-      : messages.slice(0, REACTIONS_PER_VISIBLE_BATCH);
+    // Every page is read oldest→newest and prepended above the junction with
+    // the already-visible list. The newest end of a fetched segment is the
+    // first part reached while scrolling up from that junction, so it is the
+    // batch worth hydrating first.
+    const visible = messages.slice(-REACTIONS_PER_VISIBLE_BATCH);
     const ids = [...new Set(visible
       .filter(message => !message.deleted && message.reactions === undefined
         && typeof message.messageId === 'string' && message.messageId.startsWith('om_'))
@@ -322,7 +323,7 @@ export function useSessionHistoryState() {
             };
           });
         });
-        hydrateHistoryReactions(sessionId, older, seq, 'earliest');
+        hydrateHistoryReactions(sessionId, older, seq);
       } catch {
         if (requestGenRef.current !== seq) return;
         setHistoryState(currentState => currentState?.sessionId === sessionId
