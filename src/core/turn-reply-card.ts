@@ -748,8 +748,9 @@ export async function settleTurnReplyCardTerminal(
     logger.warn(`[reply-card] terminal tool flush: ${error.message}`);
   });
   const store = new TurnReplyCardStore(config.session.dataDir);
-  const prior = store.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt))
-    ?? (msg.dispatchAttempt !== undefined ? store.read(replyCardKey(ds, msg.turnId)) : undefined);
+  // Progress evidence is attempt-specific. Never borrow the unattempted card:
+  // doing so would mark a retry with no output as having delivered progress.
+  const prior = store.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
   let progressDelivered = prior?.progress.some(text => text.trim().length > 0) === true;
   if (!progressDelivered) {
     try {

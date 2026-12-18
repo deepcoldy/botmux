@@ -43,6 +43,9 @@ interface Episode {
   /** Last readiness level observed by this episode. An episode armed while its
    *  predecessor is busy must not count that pre-existing busy level as its own. */
   lastPromptReady?: boolean;
+  /** PTY output has no exact-turn attribution. It may establish busy only when
+   *  the episode was armed at an idle prompt, never while a predecessor was busy. */
+  readonly ptyCanProveBusy: boolean;
 }
 
 function episodeKey(turnId: string, dispatchAttempt?: number): string {
@@ -103,6 +106,7 @@ export class TurnInactivityWatchdog {
       warned: false,
       seenBusy: false,
       lastPromptReady: promptReadyAtArm,
+      ptyCanProveBusy: promptReadyAtArm !== false,
     });
     while (this.episodes.size > this.maxEpisodes) {
       const oldest = this.episodes.keys().next().value;
@@ -118,6 +122,7 @@ export class TurnInactivityWatchdog {
     dispatchAttempt?: number,
     nowMs: number = Date.now(),
     stage?: TurnInactivityStage,
+    proveBusy = true,
   ): void {
     if (!turnId || !this.enabled) return;
     const episode = this.episodes.get(episodeKey(turnId, dispatchAttempt));
@@ -126,7 +131,20 @@ export class TurnInactivityWatchdog {
     episode.lastActivityAtMs = Math.max(episode.lastActivityAtMs, nowMs);
     if (stage) episode.lastStage = stage;
     episode.warned = false;
-    episode.seenBusy = true;
+    if (proveBusy) episode.seenBusy = true;
+  }
+
+  /** PTY output always resets the quiet clock, but it can prove a new episode
+   *  busy only when no predecessor was busy at arm time. In particular, a
+   *  predecessor frame cannot donate busy evidence to a type-ahead successor. */
+  notePtyActivity(
+    turnId: string | undefined,
+    dispatchAttempt?: number,
+    nowMs: number = Date.now(),
+  ): void {
+    const episode = turnId ? this.episodes.get(episodeKey(turnId, dispatchAttempt)) : undefined;
+    if (!episode) return;
+    this.noteActivity(turnId, dispatchAttempt, nowMs, 'terminal', episode.ptyCanProveBusy);
   }
 
   /** Observe the current readiness level and return whether it is safe to

@@ -693,7 +693,7 @@ export class TurnReplyCardStore {
             record.phase = 'failed';
             delete record.silentTurn;
             if (queuedCount !== undefined) record.unprocessedQueuedCount = queuedCount;
-          } else if (queuedCountUpgrade) {
+          } else if (queuedCountUpgrade && !authoritativeFailureTerminal) {
             record.unprocessedQueuedCount = queuedCount;
           } else {
             // Publish a retirement notice with its terminal edge under one lock.

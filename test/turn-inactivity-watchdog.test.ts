@@ -127,4 +127,16 @@ describe('TurnInactivityWatchdog', () => {
     watchdog.noteActivity(turn.turnId, turn.dispatchAttempt, 1_000, 'tool');
     expect(watchdog.snapshot(turn.turnId, turn.dispatchAttempt)?.seenBusy).toBe(true);
   });
+
+  it('lets PTY output prove busy only when the episode was armed at an idle prompt', () => {
+    const idle = new TurnInactivityWatchdog(10_000);
+    idle.start(turn.turnId, turn.dispatchAttempt, 0, 'submitting', true);
+    idle.notePtyActivity(turn.turnId, turn.dispatchAttempt, 123);
+    expect(idle.snapshot(turn.turnId, turn.dispatchAttempt)).toMatchObject({ seenBusy: true, lastActivityAtMs: 123 });
+
+    const predecessorBusy = new TurnInactivityWatchdog(10_000);
+    predecessorBusy.start(turn.turnId, turn.dispatchAttempt, 0, 'submitting', false);
+    predecessorBusy.notePtyActivity(turn.turnId, turn.dispatchAttempt, 123);
+    expect(predecessorBusy.snapshot(turn.turnId, turn.dispatchAttempt)).toMatchObject({ seenBusy: false, lastActivityAtMs: 123 });
+  });
 });

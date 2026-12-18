@@ -61989,7 +61989,7 @@ function pollTurnInactivityWatchdog(): void {
   const ptyAt = lastPtyProgressAtMs;
   if (ptyAt > 0 && ptyAt !== lastObservedPtyForInactivity) {
     lastObservedPtyForInactivity = ptyAt;
-    watchdog.noteActivity(turnId, dispatchAttempt, ptyAt, 'terminal');
+    watchdog.notePtyActivity(turnId, dispatchAttempt, ptyAt);
   }
   const locale = lastInitConfig?.locale;
   for (const event of watchdog.poll(Date.now())) {

@@ -424,6 +424,20 @@ describe('one reply card per turn', () => {
     expect(store.read(ambiguousKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
   });
 
+  it('settles an authoritative failed terminal together with its queued-count update', async () => {
+    const queuedKey = { ...key, turnId: 'om_failure_with_queued_count' };
+    await store.prepare(queuedKey, input);
+    await store.update(queuedKey, { kind: 'start' }, io);
+    await store.update(queuedKey, { kind: 'terminal', phase: 'ambiguous', unprocessedQueuedCount: 1 }, io);
+    await store.update(queuedKey, {
+      kind: 'terminal', phase: 'failed', unprocessedQueuedCount: 2,
+      durationMs: 1_200, completedAtMs: 2_200,
+    }, io);
+    expect(store.read(queuedKey)).toMatchObject({
+      phase: 'failed', unprocessedQueuedCount: 2, durationMs: 1_200, completedAtMs: 2_200,
+    });
+  });
+
   it('does not upgrade an ambiguous card to completed from a bare completed terminal without a final receipt', async () => {
     const bareKey = { ...key, turnId: 'om_bare_completed_no_final' };
     await store.prepare(bareKey, input);

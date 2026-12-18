@@ -53,6 +53,35 @@ describe('turn inactivity worker lifecycle wiring', () => {
     expect(watchdog.size()).toBe(0);
   });
 
+  it('does not let predecessor PTY output prove the successor busy', () => {
+    const watchdog = new TurnInactivityWatchdog(60_000);
+    watchdog.start('om_typeahead_pty', undefined, Date.now(), 'submitting', false);
+    const scope: Record<string, unknown> = {
+      currentBotmuxTurnId: 'om_typeahead_pty', currentBotmuxDispatchAttempt: undefined,
+      isPromptReady: false, lastPtyProgressAtMs: 123, lastObservedPtyForInactivity: 0,
+      lastInitConfig: { locale: 'zh' }, turnInactivityWatchdogForConfig: () => watchdog,
+      send: vi.fn(), t: (key: string) => key,
+    };
+    const poll = loadWorkerFunction<() => void>('pollTurnInactivityWatchdog', scope);
+
+    // The predecessor emits one more PTY frame before becoming ready.
+    poll();
+    expect(watchdog.snapshot('om_typeahead_pty')?.seenBusy).toBe(false);
+    scope.isPromptReady = true;
+    poll();
+    poll();
+    expect(watchdog.snapshot('om_typeahead_pty')?.seenBusy).toBe(false);
+    expect(watchdog.size()).toBe(1);
+
+    // A fresh busy edge belongs to the successor; only now may ready settle it.
+    scope.isPromptReady = false;
+    poll();
+    expect(watchdog.snapshot('om_typeahead_pty')?.seenBusy).toBe(true);
+    scope.isPromptReady = true;
+    poll();
+    expect(watchdog.size()).toBe(0);
+  });
+
   it('does not let a rejected stale terminal clear a re-armed episode', () => {
     const watchdog = new TurnInactivityWatchdog(60_000);
     watchdog.start('om_stale_runtime', 2, 0);

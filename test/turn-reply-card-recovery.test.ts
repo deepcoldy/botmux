@@ -346,6 +346,15 @@ describe('reply-card recovery under partial writes and overlapping writers', () 
   await sweepInterruptedReplyCards(key.larkAppId);
   expect(store.read(key)).toMatchObject({phase:'completed',externalFinal:true});
  });
+ it('does not inherit initial-attempt progress into a retry terminal',async()=>{
+  const initialKey={...key,turnId:'om_retry_progress'};const retryKey={...initialKey,dispatchAttempt:1};
+  await store.prepare(initialKey,input);await store.update(initialKey,{kind:'start'},io);
+  await store.update(initialKey,{kind:'progress',text:'initial attempt progress'},io);
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+   session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:retryKey.turnId,dispatchAttempt:1,status:'completed'},io.send,()=>true));
+  expect(store.read(retryKey)?.progressDelivered).toBe(false);
+ });
 });
 
 describe('cardTerminalForRequiredReply fail-closed rule', () => {
