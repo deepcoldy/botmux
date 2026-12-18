@@ -11,6 +11,7 @@ import {
   IDENTITY_NAME_KEYS,
   isPathInsideRoot,
   isPlainRecord,
+  isProtectedTraceRecord,
   PERSON_CONTAINER_KEYS,
   pseudonymizeImId,
   RAW_IM_ID_EXACT_RE,
@@ -36,6 +37,8 @@ import type {
   TraceListItem,
   TraceMode,
 } from './types.js';
+
+export { isProtectedTraceRecord };
 
 const MAX_META_BYTES = 512 * 1024;
 const MAX_REPORT_BYTES = 256 * 1024;
@@ -836,28 +839,6 @@ function deriveMode(meta: Record<string, unknown>): TraceMode {
   return 'unknown';
 }
 
-export function isProtectedTraceRecord(raw: unknown): boolean {
-  if (!isPlainRecord(raw)) return false;
-  const hasFlag = (obj: Record<string, unknown>): boolean => (
-    obj.protectedResults === true
-    || obj.protected === true
-    || obj.restricted === true
-    || obj.unverifiable === true
-    || obj.eventsUnverifiable === true
-    || obj.protectedGap === true
-    || (obj.protectedGap !== undefined && obj.protectedGap !== null && obj.protectedGap !== false && obj.protectedGap !== 0 && obj.protectedGap !== '')
-  );
-  if (hasFlag(raw)) return true;
-  if (isPlainRecord(raw.meta) && hasFlag(raw.meta)) return true;
-  if (Array.isArray(raw.events)) {
-    for (const ev of raw.events) {
-      if (!isPlainRecord(ev)) continue;
-      if (ev.type === 'turn_redacted' || ev.kind === 'turn_redacted') return true;
-    }
-  }
-  return false;
-}
-
 function extractLoadedSkills(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const names: string[] = [];
@@ -1024,6 +1005,8 @@ function readRawTraceDirectory(dirAbs: string): {
   return { record, mtimeMs: maxMtime, size: totalSize, rawHostPaths };
 }
 
+const MAX_COLLECTED_IDENTITY_NAMES = 512;
+
 const GENERIC_NON_PERSON_NAMES = new Set([
   'bot', 'user', 'chat', 'admin', 'system', 'test', 'unknown', 'local', 'anonymous',
   'assistant', 'tool', 'null', 'none', 'oncall', 'general', 'team', 'default',
@@ -1063,6 +1046,14 @@ function collectIdentityNamesForTrace(record: ExportedTraceRecord): Array<{ raw:
     if (trimmed.length < 2 || trimmed.length > 80) return;
     if (excluded.has(trimmed.toLowerCase())) return;
     if (/^[a-z0-9._/-]+$/i.test(trimmed) && !trimmed.includes(' ') && trimmed.length < 4) return;
+    if (found.has(trimmed)) return;
+    if (found.size >= MAX_COLLECTED_IDENTITY_NAMES) {
+      throw new SecurityError(
+        'identity_name_limit',
+        'Trace has too many distinct identity names for complete redaction; refusing partial redaction',
+        400,
+      );
+    }
     found.add(trimmed);
   };
 
@@ -1071,7 +1062,7 @@ function collectIdentityNamesForTrace(record: ExportedTraceRecord): Array<{ raw:
   }
 
   const walk = (val: unknown, parentKey: string, depth: number, jsonDepth: number) => {
-    if (depth > 32 || found.size >= 64) return;
+    if (depth > 32) return;
     if (typeof val === 'string') {
       if (jsonDepth < 4 && val.length >= 2 && val.length <= 16_384) {
         const trimmed = val.trim();
@@ -1218,6 +1209,19 @@ export function redactTraceRecord(
   };
 }
 
+function redactTraceRecordForRead(
+  record: ExportedTraceRecord,
+  opts: Parameters<typeof redactTraceRecord>[1],
+  failOnRedactionError: boolean,
+): ExportedTraceRecord | null {
+  try {
+    return redactTraceRecord(record, opts);
+  } catch (error) {
+    if (failOnRedactionError || !(error instanceof SecurityError)) throw error;
+    return null;
+  }
+}
+
 function discoverRawTraceDirs(traceDirs: readonly string[]): string[] {
   const discovered: string[] = [];
   const seen = new Set<string>();
@@ -1309,9 +1313,16 @@ function readHubTraces(hubDir: string): Array<{ key: string; record: ExportedTra
     try {
       const parsed = safeJsonParse<unknown>(readBoundedFileNoFollow(abs, MAX_HUB_RECORD_BYTES).toString('utf8'));
       if (!isPlainRecord(parsed) || typeof parsed.traceId !== 'string') continue;
+      const record = normalizeImportedRecord(parsed, typeof parsed.contributor === 'string' ? parsed.contributor : 'imported');
+      // Normalize keeps only the display event window; classify the complete
+      // persisted record first so a late marker cannot disappear before checks.
+      if (isProtectedTraceRecord(parsed)) {
+        record.meta.protected = true;
+        if (!record.meta.protectedGap) record.meta.protectedGap = 'hub_record_protected';
+      }
       out.push({
         key: `hub:${entry.name}`,
-        record: normalizeImportedRecord(parsed, typeof parsed.contributor === 'string' ? parsed.contributor : 'imported'),
+        record,
         mtimeMs: fstat.mtimeMs,
         size: fstat.size,
       });
@@ -1374,6 +1385,7 @@ export function loadAllTraces(input: {
   redact?: boolean;
   keepNames?: boolean;
   includeProtected?: boolean;
+  failOnRedactionError?: boolean;
 }): ExportedTraceRecord[] {
   const byId = new Map<string, ExportedTraceRecord>();
   const shouldRedact = input.redact !== false;
@@ -1384,8 +1396,13 @@ export function loadAllTraces(input: {
     if (!read) continue;
     if (!includeProtected && isProtectedTraceRecord(read.record)) continue;
     const rec = shouldRedact
-      ? redactTraceRecord(read.record, { salt: input.salt, keepNames: input.keepNames, extraHostPaths: read.rawHostPaths })
+      ? redactTraceRecordForRead(
+          read.record,
+          { salt: input.salt, keepNames: input.keepNames, extraHostPaths: read.rawHostPaths },
+          input.failOnRedactionError === true,
+        )
       : read.record;
+    if (!rec) continue;
     byId.set(rec.traceId, rec);
   }
 
@@ -1393,12 +1410,13 @@ export function loadAllTraces(input: {
     if (!includeProtected && isProtectedTraceRecord(item.record)) continue;
     if (byId.has(item.record.traceId)) continue;
     const rec = shouldRedact
-      ? redactTraceRecord(item.record, {
+      ? redactTraceRecordForRead(item.record, {
           salt: input.salt,
           keepNames: input.keepNames,
           keepSafeChatLabel: input.keepNames !== false,
-        })
+        }, input.failOnRedactionError === true)
       : item.record;
+    if (!rec) continue;
     byId.set(rec.traceId, rec);
   }
 
@@ -1433,16 +1451,18 @@ export function scanIncrementalTraces(input: {
     if (!read) continue;
     if (isProtectedTraceRecord(read.record)) continue;
     if (!allowedModeSet.has(read.record.mode)) continue;
-    scannedCount += 1;
     const prev = input.cursor[key];
     if (prev && prev.mtimeMs === read.mtimeMs && prev.size === read.size && prev.updatedAt === read.record.updatedAt) {
+      scannedCount += 1;
       continue;
     }
-    const rec = redactTraceRecord(read.record, {
+    const rec = redactTraceRecordForRead(read.record, {
       salt: input.salt,
       keepNames: false,
       extraHostPaths: read.rawHostPaths,
-    });
+    }, false);
+    if (!rec) continue;
+    scannedCount += 1;
     if (!seenIds.has(rec.traceId)) {
       seenIds.add(rec.traceId);
       newTraces.push(rec);
@@ -1459,12 +1479,18 @@ export function scanIncrementalTraces(input: {
   for (const item of readHubTraces(input.traceHubDir)) {
     if (isProtectedTraceRecord(item.record)) continue;
     if (!allowedModeSet.has(item.record.mode)) continue;
-    scannedCount += 1;
     const prev = input.cursor[item.key];
     if (prev && prev.mtimeMs === item.mtimeMs && prev.size === item.size && prev.updatedAt === item.record.updatedAt) {
+      scannedCount += 1;
       continue;
     }
-    const rec = redactTraceRecord(item.record, { salt: input.salt, keepNames: false, keepSafeChatLabel: true });
+    const rec = redactTraceRecordForRead(
+      item.record,
+      { salt: input.salt, keepNames: false, keepSafeChatLabel: true },
+      false,
+    );
+    if (!rec) continue;
+    scannedCount += 1;
     if (!seenIds.has(rec.traceId)) {
       seenIds.add(rec.traceId);
       newTraces.push(rec);
@@ -1654,6 +1680,7 @@ export function exportTraceBundle(input: {
     salt: exportSalt,
     redact,
     keepNames: input.keepNames === true,
+    failOnRedactionError: true,
   });
   const filtered = filterTraces(all, {
     mode: input.mode,

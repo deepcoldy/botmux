@@ -8,6 +8,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { isProtectedTraceRecord } from '../src/security.js';
 import {
   extractOpsIdentifiers,
   matchTerm,
@@ -1249,45 +1250,12 @@ function computeTrustScore(params: {
   return Math.round(Math.min(1, Math.max(0, score)) * 1000) / 1000;
 }
 
-function isProtectedTraceInput(raw: unknown): boolean {
-  const rec = asRecord(raw);
-  if (!rec) return false;
-  const meta = asRecord(rec.meta);
-  const hasFlag = (obj: Record<string, unknown> | null): boolean => {
-    if (!obj) return false;
-    if (
-      obj.protectedResults === true
-      || obj.protected === true
-      || obj.restricted === true
-      || obj.unverifiable === true
-      || obj.eventsUnverifiable === true
-    ) {
-      return true;
-    }
-    const gap = obj.protectedGap;
-    if (gap === true) return true;
-    if (typeof gap === 'string' && gap.trim().length > 0) return true;
-    if (gap && typeof gap === 'object' && Object.keys(gap).length > 0) return true;
-    return false;
-  };
-  if (hasFlag(rec) || hasFlag(meta)) return true;
-  if (Array.isArray(rec.events)) {
-    for (const ev of rec.events) {
-      const evRec = asRecord(ev);
-      if (!evRec) continue;
-      const evType = asNonEmptyString(evRec.type ?? evRec.kind)?.toLowerCase();
-      if (evType === 'turn_redacted' || hasFlag(evRec)) return true;
-    }
-  }
-  return false;
-}
-
 /**
  * Distill an `ExportedTraceRecord` or raw `{ meta, origin, summary, events }`
  * trace into a sanitized, objectively verifiable `EvalCase`.
  */
 export function distillCase(trace: unknown, opts: DistillCaseOptions = {}): EvalCase {
-  if (isProtectedTraceInput(trace)) {
+  if (isProtectedTraceRecord(trace)) {
     throw new Error('Cannot distill protected or restricted trace');
   }
   const norm = normalizeTrace(trace);

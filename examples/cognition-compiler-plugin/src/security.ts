@@ -1350,11 +1350,20 @@ export const IDENTITY_NAME_KEYS = new Set([
   'username', 'user_name',
   'authorname', 'author_name',
   'realname', 'real_name',
+  'fullname', 'full_name',
+  'givenname', 'given_name',
+  'firstname', 'first_name',
+  'familyname', 'family_name',
+  'lastname', 'last_name',
+  'middlename', 'middle_name',
+  'preferredname', 'preferred_name',
   'nickname', 'nick_name',
 ]);
 
 export const PERSON_CONTAINER_KEYS = new Set([
   'sender', 'author', 'operator', 'user', 'actor', 'member', 'owner', 'from', 'assignee', 'creator', 'reporter',
+  'profile', 'person', 'contact', 'participant', 'participants', 'members', 'recipient', 'attendee',
+  'fromuser', 'from_user',
 ]);
 
 const KNOWN_ID_VALUE_KEYS = new Set([
@@ -1363,6 +1372,103 @@ const KNOWN_ID_VALUE_KEYS = new Set([
   'rootmessageid', 'root_message_id', 'threadid', 'thread_id', 'root_id',
   'chatref', 'chat_ref',
 ]);
+
+const NON_SECRET_NUMERIC_TOKEN_KEYS = new Set([
+  'tokens',
+  'maxtoken', 'maxtokens',
+  'inputtoken', 'inputtokens',
+  'outputtoken', 'outputtokens',
+  'prompttoken', 'prompttokens',
+  'completiontoken', 'completiontokens',
+  'totaltoken', 'totaltokens',
+  'tokencount', 'tokencounts', 'tokenlimit', 'tokenlimits',
+  'tokenusage', 'tokenused', 'tokenbudget',
+  'remainingtoken', 'remainingtokens', 'usedtoken', 'usedtokens',
+]);
+
+function isSensitiveValueKey(rawKey: string, value: unknown): boolean {
+  const lowerKey = rawKey.toLowerCase();
+  if (
+    lowerKey === 'authorization'
+    || lowerKey === 'cookie'
+    || lowerKey === 'set-cookie'
+    || lowerKey.endsWith('secret')
+    || lowerKey.endsWith('password')
+    || lowerKey === 'apikey'
+    || lowerKey === 'api_key'
+  ) {
+    return true;
+  }
+
+  const parts = rawKey
+    .replace(/([a-z])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([A-Za-z])([0-9])/g, '$1_$2')
+    .replace(/([0-9])([A-Za-z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[-_]+/)
+    .filter(Boolean);
+  if (!parts.some((part) => part === 'token' || part === 'tokens')) return false;
+
+  const canonicalKey = parts.join('');
+  const isNumericCounter = typeof value === 'number'
+    && Number.isFinite(value)
+    && NON_SECRET_NUMERIC_TOKEN_KEYS.has(canonicalKey);
+  return !isNumericCounter;
+}
+
+function hasTraceProtectionFlag(obj: Record<string, unknown>): boolean {
+  return obj.protectedResults === true
+    || obj.protected === true
+    || obj.restricted === true
+    || obj.unverifiable === true
+    || obj.eventsUnverifiable === true
+    || obj.protectedGap === true
+    || (obj.protectedGap !== undefined && obj.protectedGap !== null && obj.protectedGap !== false && obj.protectedGap !== 0 && obj.protectedGap !== '');
+}
+
+function isTurnRedactedMarker(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'turn_redacted';
+}
+
+/**
+ * Apply the same protection boundary to parsed records and bundles that the
+ * streaming events.jsonl scanner applies to raw event objects. Depth overflow
+ * is protected because an uninspected subtree must not become a fail-open gap.
+ */
+export function isProtectedTraceRecord(raw: unknown): boolean {
+  if (!isPlainRecord(raw)) return false;
+  if (hasTraceProtectionFlag(raw)) return true;
+  if (isPlainRecord(raw.meta) && hasTraceProtectionFlag(raw.meta)) return true;
+  if (Array.isArray(raw.events)) {
+    for (const event of raw.events) {
+      if (isPlainRecord(event) && hasTraceProtectionFlag(event)) return true;
+    }
+  }
+
+  const seen = new WeakSet<object>();
+  const pending: Array<{ value: object; depth: number }> = [{ value: raw, depth: 0 }];
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (current.depth > MAX_JSON_DEPTH) return true;
+    if (seen.has(current.value)) continue;
+    seen.add(current.value);
+
+    if (Array.isArray(current.value)) {
+      for (const item of current.value) {
+        if (item && typeof item === 'object') pending.push({ value: item, depth: current.depth + 1 });
+      }
+      continue;
+    }
+
+    const record = current.value as Record<string, unknown>;
+    if (isTurnRedactedMarker(record.type) || isTurnRedactedMarker(record.kind)) return true;
+    for (const value of Object.values(record)) {
+      if (value && typeof value === 'object') pending.push({ value, depth: current.depth + 1 });
+    }
+  }
+  return false;
+}
 
 const MAX_NESTED_JSON_SCRUB_BYTES = 16_384;
 const MAX_NESTED_JSON_SCRUB_DEPTH = 6;
@@ -1480,17 +1586,7 @@ export function scrubValue(
           continue;
         }
       }
-      if (
-        lowerKey === 'authorization'
-        || lowerKey === 'cookie'
-        || lowerKey === 'set-cookie'
-        || lowerKey.endsWith('secret')
-        || lowerKey.endsWith('password')
-        || lowerKey === 'apikey'
-        || lowerKey === 'api_key'
-        || lowerKey === 'accesstoken'
-        || lowerKey === 'access_token'
-      ) {
+      if (isSensitiveValueKey(k, v)) {
         out[scrubbedKey] = '[REDACTED]';
         continue;
       }

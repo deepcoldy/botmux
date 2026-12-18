@@ -1,6 +1,6 @@
 # Unified Trace × Compiled Wiki × RSI: 统一记忆、双轨编纂与评测门禁架构设计
 
-> 状态：RFC v1.5（承接 [2026-12-16 Proactive Cognition × Compiled Wiki](./2026-12-16-proactive-cognition-and-compiled-wiki.md)，定义 PR-A / PR-B / PR-C 三段增量契约；本文严格区分 **已实现能力**、**设计目标** 与 **已知限制**，不做绝对安全承诺）
+> 状态：RFC v1.6（承接 [2026-12-16 Proactive Cognition × Compiled Wiki](./2026-12-16-proactive-cognition-and-compiled-wiki.md)，定义 PR-A / PR-B / PR-C 三段增量契约；本文严格区分 **已实现能力**、**设计目标** 与 **已知限制**，不做绝对安全承诺）
 
 ## 1. 背景与目标
 
@@ -219,9 +219,9 @@
    - 前端为原生 ES Module + 纯 DOM 构建，经静态扫描无 `innerHTML`、`outerHTML`、`insertAdjacentHTML`、`eval`、`new Function` 及内联脚本/样式；Markdown 渲染限制行数、单行内联长度、token 数、嵌套深度与 blockquote 递归深度，并收紧未闭合 `[` 扫描；链接仅放行白名单协议与安全站内路径。
    - **已知限制**：上述措施用于最小化 XSS 表面，并非绝对「零 XSS」数学保证。
 4. **适度精准脱敏与受保护会话隔离**：
-   - 脱敏聚焦高敏感且精准的目标：私钥、API Key、Bearer/Cookie 头、URL 凭据与敏感查询参数、密钥赋值、6 类平台原始 ID（`cli_`/`ou_`/`oc_`/`on_`/`om_`/`omt_`，1+ 后缀，保留 `on_error`/`cli_session` 等常见代码标识符）、个人主目录/临时目录路径（保留正常业务/运维路径、API 路由与普通正文），以及含 `senderName`/`chatName` 等显式身份字段（含深度与大小有界的嵌套 JSON 字符串与人员对象 `name`，避免误伤 `skill`/`tool` 名）。
+   - 脱敏聚焦高敏感且精准的目标：私钥、API Key、通用 Token 字段（按驼峰/连字符/下划线/数字边界识别独立 `token` / `tokens` 段，覆盖 `token` / `authToken` / `refreshToken` / `x-api-token` / `idToken` / `tokenValue` / `access_tokens` / `myToken2` 等，保留 `maxToken` / `max_tokens` / `inputTokens` / `tokenCount` 等数值型计数指标）、Bearer/Cookie 头、URL 凭据与敏感查询参数、密钥赋值、6 类平台原始 ID（`cli_`/`ou_`/`oc_`/`on_`/`om_`/`omt_`，1+ 后缀，保留 `on_error`/`cli_session` 等常见代码标识符）、个人主目录/临时目录路径（保留正常业务/运维路径、API 路由与普通正文），以及显式身份字段（含 `senderName` / `chatName` / `fullName` / `full_name` / `givenName` / `firstName` / `familyName` / `lastName` 等、`profile` / `person` / `contact` 等人员对象的 `name`、深度与大小有界的嵌套 JSON 字符串，避免误伤 `skill` / `tool` 名）。每条 Trace 最多收集 `512` 个不同姓名用于正文替换；达到上限后又发现新姓名时以 `identity_name_limit` 失败关闭，拒绝用不完整姓名表继续导出或导入。列表与增量扫描则将单条脱敏 `SecurityError` 视为受保护/不可验证记录逐条隔离，健康兄弟记录仍可读取，且不前进失败记录对应的增量游标；`exportTraceBundle` 显式启用严格模式，不会因列表隔离而静默少导出。
    - 导入与脱敏阶段对 Trace 的 `createdAt` / `updatedAt` / `closedAt` 执行严格 ISO-8601（含日历有效性）或有限毫秒时间戳校验并规范化为 ISO 字符串，无效值回退为受控当前时间或 `null`，绝不原样透传任意文本；提案 `evidenceIds` 与 OpenLoop `evidenceRefs` 持久化前逐条校验类型/长度/控制字符并脱敏。
-   - 凡显式带有 `protectedResults === true`、`protected === true`、`restricted === true`、`unverifiable === true`、`eventsUnverifiable === true`、`protectedGap` 或含 `turn_redacted` 事件（含经 `TurnRedactedJsonlScanner` 流式状态机在深度 `≤ 128` 的任意对象 key 位置命中 `"type"`/`"kind"` 等于 `"turn_redacted"`，或在未提前命中保护标记前因非法原始 RFC 3629 UTF-8、畸形/超深 JSONL、禁用原型键 `__proto__`/`constructor`/`prototype`（含 `\uXXXX` 转义）或 I/O 错误 fail-closed 标记为 `unverifiable`）的记录，均拒绝导出、蒸馏与进入编纂。
+   - 凡显式带有 `protectedResults === true`、`protected === true`、`restricted === true`、`unverifiable === true`、`eventsUnverifiable === true`、`protectedGap` 或含 `turn_redacted` 事件（含经 `TurnRedactedJsonlScanner` 流式状态机在深度 `≤ 128` 的任意对象 key 位置命中 `"type"`/`"kind"` 等于 `"turn_redacted"`，或在未提前命中保护标记前因非法原始 RFC 3629 UTF-8、畸形/超深 JSONL、禁用原型键 `__proto__`/`constructor`/`prototype`（含 `\uXXXX` 转义）或 I/O 错误 fail-closed 标记为 `unverifiable`）的记录，均拒绝导出、蒸馏与进入编纂。对已解析 Record / Bundle，`traces.ts` 与 `eval/distiller.ts` 复用同一个有界深遍历判定，覆盖 `events` / `payload` / `origin` / `summary` / `meta` 中嵌套的 `"type"` / `"kind"` 标记；超过 JSON 解析深度边界的未检查子树按受保护处理；hub 在任何 `events` 展示窗口裁剪之前先对完整持久化记录执行该判定，避免第 201 条及之后的标记被裁掉后绕过隔离。正文中的转义示例不作为结构化标记。
    - **已知限制**：基于模式与字段名的脱敏属于**纵深防御（best-effort）**，无法保证拦截任意非结构化自然语言中的未知凭据或隐私信息；`events.jsonl` 的 200 条 / 4 MiB 上限仅用于展示与指标统计，而流式状态机扫描以合法 RFC 8259 JSONL（严格 RFC 3629 原始 UTF-8 编码、嵌套深度 `≤ 128`、拒绝禁用原型键 `__proto__`/`constructor`/`prototype` 含 `\uXXXX` 转义）为精确判定边界（对 JSON 字符串内孤立 `\uXXXX` UTF-16 代理项转义与 JS `JSON.parse` 保持一致，不误匹配 ASCII；扫描器一旦先命中 `turn_redacted` 或已判定 `malformed` 即安全短路提前结束，不保证同时报告后续记录中的非法 UTF-8 或禁用原型键——记录已被标记受保护并阻断，无过滤绕过；对深度 `> 128`、语法畸形、非法原始 UTF-8 或禁用原型键采取 fail-closed 标记为 `unverifiable`，不依赖外部 JSON 解析器）。
 
 ---
