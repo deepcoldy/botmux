@@ -100,10 +100,11 @@ function readTail(path: string, maxBytes: number, size: number): string {
 
 /** Last non-empty line of a submitted prompt — the fingerprint looked up in the
  *  native per-turn log. Bounded so a huge envelope stays a cheap substring test. */
+export const DOUBAO_FINGERPRINT_MAX_CHARS = 200;
 export function doubaoSubmitFingerprint(content: string): string | undefined {
   const lines = content.replace(/\r\n?/g, '\n').split('\n').map(line => line.trim()).filter(Boolean);
   const last = lines.at(-1);
-  return last ? last.slice(-200) : undefined;
+  return last ? last.slice(-DOUBAO_FINGERPRINT_MAX_CHARS) : undefined;
 }
 
 /** Ownership is a standalone envelope line, before per-turn context or user
@@ -249,25 +250,23 @@ export function findDoubaoSessionForSubmit(
   }
   const fingerprint = doubaoSubmitFingerprint(content);
   if (!fingerprint) return undefined;
-  // Correlate the last-line fingerprint against the raw assignment tail with
-  // EXACT substring matching, using the two byte forms the prompt can be stored
-  // in:
-  //   - the original text (bracketed-paste delivery preserves a raw Tab);
-  //   - the Tab-expanded text (the literal delivery path expands Tab to exact
-  //     tab-stop spaces before writing).
-  // We must NOT collapse whitespace: "plain\tfresh" expands to "plain   fresh"
-  // (three spaces) and must not match a peer's genuinely different "plain fresh"
-  // (one space), and folding newlines would let a single-line fingerprint match
-  // a peer's two-line "foo\nbar". Exact candidate matching keeps both boundaries
-  // precise. The unique-SID rule still fails closed on real ambiguity.
-  const fingerprintCandidates = [...new Set([
-    fingerprint,
-    doubaoSubmitFingerprint(expandDoubaoTabsToSpaces(content)),
-  ].filter((candidate): candidate is string => !!candidate))];
+  // `content` is the EXACT bytes this submission was delivered as (the caller
+  // passes the Tab-expanded body for the literal path and the raw body for the
+  // paste path), so we match only that one form — never a candidate that was not
+  // actually written. The fingerprint is the last ≤200 chars of the submitted
+  // last line; it must reach the END of an assignment line (trailing horizontal
+  // whitespace tolerated), not occur mid-line inside a longer peer line. For a
+  // short prompt the fingerprint is the whole line, so require exact equality
+  // after trimming surrounding whitespace rather than a suffix with a prefix.
   const matches = new Set<string>();
   const complete = forEachDoubaoAssignment(roots, sinceMs, (sid, assignment, st) => {
     const tail = readTail(assignment, window, st.size);
-    if (fingerprintCandidates.some(candidate => tail.includes(candidate))) matches.add(sid);
+    if (tail.split('\n').some(rawLine => {
+      const line = rawLine.replace(/[ \t\r]+$/, '');
+      if (!line.endsWith(fingerprint)) return false;
+      return fingerprint.length >= DOUBAO_FINGERPRINT_MAX_CHARS
+        || line.trimStart() === fingerprint;
+    })) matches.add(sid);
   });
   return complete && matches.size === 1 ? [...matches][0] : undefined;
 }
@@ -873,11 +872,17 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       // Receipt source, fixed before any byte is written. A fresh launch finds
       // its session through the per-launch capture id; a bound one checks only
       // what its own assignment.md gains after this baseline.
+      //
+      // `correlationContent` is the exact body the chosen transport delivers:
+      // the literal path expands Tab to spaces, the paste path keeps the raw
+      // body. The fresh fingerprint lookup must match only that delivered form,
+      // never a candidate (raw vs expanded) that was not actually written.
+      let correlationContent = submittedContent;
       let receipt: () => SubmitRecheckResult = () => false;
       if (launchCapture) {
         receipt = () => {
           const sid = findDoubaoSessionForSubmit(
-            submittedContent,
+            correlationContent,
             launchCapture.sinceMs ?? startedAt - 2000,
             undefined,
             launchCapture.windowBytes,
@@ -930,6 +935,9 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       // indentation rides the literal multi-line path (verified on real PTY).
       const deliveryContent = expandDoubaoTabsToSpaces(literalContent);
       if (!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(deliveryContent)) {
+        // Literal transport writes the Tab-expanded bytes; correlate that exact
+        // form so an un-delivered raw-Tab candidate cannot bind a peer session.
+        correlationContent = deliveryContent;
         let sent: void | boolean;
         if (pty.submitUnbracketedText) {
           // tmux-pipe: body and the named submit key in one confirmed backend

@@ -299,40 +299,49 @@ describe('doubao session capture', () => {
     expect(findDoubaoSessionForSubmit('只回复 OK', since, [root])).toBeUndefined();
   });
 
-  it('correlates a zero-envelope inline-Tab prompt after Tab-to-space delivery', () => {
-    // The literal delivery path expands an inline Tab to tab-stop spaces and the
-    // native assignment records those bytes. The fresh zero-injection fingerprint
-    // must match the delivered form (whitespace-normalised), not the raw Tab.
+  it('matches the exact delivered fingerprint and does not try an undelivered form', () => {
+    // The writeInput caller passes the bytes actually delivered: the literal
+    // path sends Tab-expanded spaces. The finder matches only that one form.
     const root = makeSessionsRoot();
     const since = Date.now() - 1000;
     writeAssignment(root, SID, 'plain   fresh', since + 100);
-    expect(findDoubaoSessionForSubmit('plain\tfresh', since, [root])).toBe(SID);
-    // A leading Tab is already neutralised by line trim; keep that covered too.
-    writeAssignment(root, SID, '    indented', since + 100);
-    expect(findDoubaoSessionForSubmit('\tindented', since, [root])).toBe(SID);
-  });
-
-  it('does not bind a single-line fingerprint to a peer split across lines', () => {
-    // Newline boundaries must survive whitespace normalisation: folding them
-    // would turn the peer's two-line "foo\nbar" into "foo bar" and falsely bind
-    // a brand-new single-line "foo bar" submission to that peer before the own
-    // assignment is on disk.
-    const root = makeSessionsRoot();
-    const since = Date.now() - 1000;
-    writeAssignment(root, OTHER_SID, 'foo\nbar', since + 100);
-    expect(findDoubaoSessionForSubmit('foo bar', since, [root])).toBeUndefined();
-  });
-
-  it('matches the exact Tab expansion rather than collapsing whitespace', () => {
-    // "plain<Tab>fresh" is delivered as "plain   fresh" (3 tab-stop spaces).
-    // A peer with a genuinely different single space ("plain fresh") must not
-    // bind; a peer with the exact expanded run must.
-    const root = makeSessionsRoot();
-    const since = Date.now() - 1000;
-    writeAssignment(root, OTHER_SID, 'plain fresh', since + 100);
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBe(SID);
+    // The raw-Tab form is a different byte sequence; the finder no longer bridges
+    // it internally (the adapter owns Tab expansion before calling).
     expect(findDoubaoSessionForSubmit('plain\tfresh', since, [root])).toBeUndefined();
+  });
+
+  it('does not bind a delivered fingerprint to a peer with different whitespace', () => {
+    const root = makeSessionsRoot();
+    const since = Date.now() - 1000;
+    // "plain<Tab>fresh" delivers three tab-stop spaces; a peer with one space
+    // is a genuinely different line.
+    writeAssignment(root, OTHER_SID, 'plain fresh', since + 100);
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBeUndefined();
+  });
+
+  it('anchors the fingerprint to the end of the assignment line', () => {
+    const since = Date.now() - 1000;
+
+    let root = makeSessionsRoot();
+    writeAssignment(root, OTHER_SID, 'not plain   fresh at all', since + 100);
+    // Candidate occurs mid-line inside a longer peer sentence → reject.
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBeUndefined();
+
+    root = makeSessionsRoot();
+    writeAssignment(root, OTHER_SID, 'foo\nbar', since + 100);
+    // A single-line fingerprint cannot match a two-line peer (no newline fold).
+    expect(findDoubaoSessionForSubmit('foo bar', since, [root])).toBeUndefined();
+
+    root = makeSessionsRoot();
+    writeAssignment(root, OTHER_SID, 'prefix plain   fresh', since + 100);
+    // For a short prompt the fingerprint is the whole line; a prefix is a
+    // different line even though it shares the suffix.
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBeUndefined();
+
+    root = makeSessionsRoot();
     writeAssignment(root, SID, 'plain   fresh', since + 100);
-    expect(findDoubaoSessionForSubmit('plain\tfresh', since, [root])).toBe(SID);
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBe(SID);
   });
 
   it('parses the owning botmux session id from the prompt envelope', () => {
@@ -471,7 +480,11 @@ describe('doubao session capture', () => {
     const roots = doubaoSessionRoots(dataRoot);
     expect(roots).toEqual([root]);
     expect(findDoubaoSessionForSubmit(envelope, since, roots)).toBe(SID);
-    expect(findDoubaoSessionForSubmit('request', since, roots)).toBe(SID);
+    // The bare fingerprint is line-anchored: it no longer substring-matches inside
+    // the XML-wrapped envelope line (`<user_message>request</user_message>`). Such
+    // envelope submissions resolve through the capture-id/marker branch above,
+    // so this cross-shape loose match is not a production fingerprint path.
+    expect(findDoubaoSessionForSubmit('request', since, roots)).toBeUndefined();
     // Each site on its own: the account-level file reaches the scan only if
     // the root filter keeps it.
     expect(findDoubaoSessionForSubmit(envelope, since, [...roots, join(dataRoot, 'agent_mode', '.DS_Store', 'workspace', '.sessions')]))

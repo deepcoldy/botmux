@@ -519,4 +519,40 @@ describe('doubao 2.41.1 Tab indentation normalization', () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    ['an undelivered raw-Tab candidate', 'plain\tfresh', 'plain\tfresh'],
+    ['a mid-line substring that is not at line end', 'plain\tfresh', 'not plain   fresh at all'],
+  ])('never binds a peer via %s', async (_label, input, peerPrompt) => {
+    // Fresh zero-envelope submit: the literal path delivers Tab-expanded bytes.
+    // A peer whose assignment only matches the raw-Tab form (never delivered) or
+    // the candidate mid-line must not be claimed before the own assignment lands.
+    const PEER = '38450922917357571';
+    const home = mkdtempSync(join(tmpdir(), 'doubao-sid-peer-'));
+    const oldHome = process.env.HOME;
+    const oldXdg = process.env.XDG_DATA_HOME;
+    process.env.HOME = home;
+    process.env.XDG_DATA_HOME = join(home, '.local', 'share');
+    const peerDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+      'workspace', '.sessions', PEER, 'agents', 'main', 'system');
+    mkdirSync(peerDir, { recursive: true });
+    writeFileSync(join(peerDir, 'assignment.md'), `## [2026-12-18T00:00:00Z] 需求\n${peerPrompt}\n`);
+    try {
+      const harness = rawHarness(() => EMPTY_ROWS, HINT_ENTER);
+      const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: virtualClock() });
+      adapter.buildArgs({});
+
+      const result = await adapter.writeInput(harness.pty, input);
+
+      expect(result?.submitted === true).toBe(false);
+      expect(result?.ownershipProven === true).toBe(false);
+      expect(result?.cliSessionId).not.toBe(PEER);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldXdg;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
