@@ -2350,11 +2350,12 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       // successful resume so a failed resume cannot produce a false notice;
       // include the thread's actual preserved level. One-shot (cleared for
       // idle reconnects).
-      if (args.resumePinDroppedEffort) {
+      if (pinnedModel && args.resumePinDroppedEffort) {
         emitMarker('pin_effort_downgraded', {
           threadId: resumedThreadId,
           wanted: args.resumePinDroppedEffort,
-          ...(typeof resumed.model === 'string' ? { model: resumed.model } : {}),
+          // resumed.model predates the successful settings/update above.
+          model: pinnedModel,
           ...(typeof resumed.reasoningEffort === 'string' ? { actual: resumed.reasoningEffort } : {}),
         });
         args.resumePinDroppedEffort = undefined;
@@ -2406,6 +2407,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
   threadId = startedThreadId;
   currentModel = started.model;
   args.resumePin = undefined;
+  args.resumePinDroppedEffort = undefined;
   threadReady = true;
   pendingThreadTitle = { threadId: startedThreadId, attempts: 0 };
   emitMarker('thread', { threadId: startedThreadId });

@@ -18,6 +18,7 @@ import {
   cliModelMayKeepReasoningEffort,
   codexAppResumeAppliesPinnedEffort,
   codexAppResumeEffortPreservedNotice,
+  isCodexReasoningEffort,
   codexAppResumeRestoresReasoningEffort,
   codexReasoningEffortDroppedNotice,
   codexReasoningEffortsForModel,
@@ -38,7 +39,7 @@ import { resolveDispatchLaunchOverride } from '../src/core/dispatch-launch-contr
 import { isRemoteBackendType } from '../src/core/persistent-backend.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import * as sessionStore from '../src/services/session-store.js';
-import type { CliAdapter } from '../src/adapters/cli/types.js';
+import { isCodexAppCliId, type CliAdapter } from '../src/adapters/cli/types.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const SIX = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -235,10 +236,29 @@ describe('launch-time gate', () => {
     expect(codexAppResumeAppliesPinnedEffort({ cliId: 'codex', resume: true, cliSessionId: 't', codexAppResumePin: 'model-effort' })).toBe(false);
   });
 
-  it('builds a resume-specific preserved-effort notice', () => {
-    expect(codexAppResumeEffortPreservedNotice({ model: 'gpt-5.5', wanted: 'ultra', actual: 'high' }))
-      .toContain('ultra').toContain('gpt-5.5').toContain('high');
-    expect(codexAppResumeEffortPreservedNotice({ wanted: 'ultra' })).toContain('保留线程原有的思考强度');
+  it('defers user notification until the runner confirms the preserved level', async () => {
+    const cfg = { cliId: 'codex-app', model: 'gpt-5.5', reasoningEffort: 'ultra' };
+    const send = vi.fn();
+    const scope = {
+      lastInitConfig: cfg, resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice,
+      codexAppResumeEffortPreservedNotice, isCodexReasoningEffort, isCodexAppCliId,
+      loadCodexServiceTierCatalog: async () => [{ slug: cfg.model, reasoningEfforts: FOUR }],
+      isRemoteBackendType, log: vi.fn(), send, currentBotmuxTurnId: 'turn',
+    };
+    const gate = loadWorkerFunction<(...args: any[]) => Promise<string | undefined>>('codexLaunchReasoningEffort', scope);
+    expect(await gate(cfg, 'codex', {}, { notify: false })).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+    const marker = loadWorkerFunction<(...args: any[]) => Promise<boolean>>('handleTrustedCodexAppMarker', scope);
+    for (const actual of ['high', undefined]) {
+      expect(await marker('pin_effort_downgraded', { model: cfg.model, wanted: 'ultra', actual })).toBe(true);
+      expect(send).toHaveBeenCalledExactlyOnceWith({
+        type: 'user_notify', turnId: 'turn',
+        message: codexAppResumeEffortPreservedNotice({ model: cfg.model, wanted: 'ultra', actual }),
+      });
+      const message = send.mock.calls[0][0].message;
+      for (const value of [cfg.model, 'ultra', actual].filter(Boolean)) expect(message).toContain(value);
+      send.mockClear();
+    }
   });
 
   it('drops ultra for gpt-5.5 at the launch gate even though the keep-rule is permissive', async () => {

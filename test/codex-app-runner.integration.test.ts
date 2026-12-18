@@ -4214,7 +4214,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       '0.153.4',
       'settings-active-writer',
       control.bootstrap.path,
-      { threadId: 'thread-existing', extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', 'model'] },
+      { threadId: 'thread-existing', extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', 'model', '--resume-pin-dropped-effort', 'ultra'] },
     );
     try {
       const exitCode = await new Promise<number | null>(resolvePromise => harness.child.once('exit', resolvePromise));
@@ -4225,6 +4225,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(requests.filter(request => ['thread/start', 'turn/start'].includes(request.method))).toEqual([]);
       expect(harness.stdout).not.toContain('Codex App connected.');
       expect(control.states).toEqual([]);
+      expect(control.markers.filter(m => m.kind === 'pin_effort_downgraded')).toEqual([]);
       expect(control.finals).toEqual([]);
     } finally {
       await stopChild(harness.child);
@@ -4233,7 +4234,10 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
-  it('exits 2 when the resume-pin settings update times out, deterministically under Bun', async () => {
+  it.each([
+    { pin: 'model-effort', level: ['--reasoning-effort', 'medium'] },
+    { pin: 'model', level: ['--resume-pin-dropped-effort', 'ultra'] },
+  ])('exits 2 when the resume-pin settings update times out under Bun ($pin)', async ({ pin, level }) => {
     // P2 regression: the settings timeout used to be wrapped as a plain Error,
     // so the exit code depended on the watchdog/timer order and Bun sometimes
     // exited 1. The typed timeout must survive to the main handler (exit 2).
@@ -4253,7 +4257,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       control.bootstrap.path,
       {
         threadId: 'thread-existing',
-        extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', 'model-effort', '--reasoning-effort', 'medium'],
+        extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', pin, ...level],
         env: { BOTMUX_TEST_CODEX_APP_STARTUP_TIMEOUT_MS: '1200' },
       },
     );
@@ -4264,6 +4268,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(requests.filter(request => request.method === 'thread/resume')).toHaveLength(1);
       expect(requests.filter(request => request.method === 'thread/settings/update')).toHaveLength(1);
       expect(requests.filter(request => ['thread/start', 'turn/start'].includes(request.method))).toEqual([]);
+      expect(control.markers.filter(m => m.kind === 'pin_effort_downgraded')).toEqual([]);
       expect(control.finals).toEqual([]);
     } finally {
       await stopChild(harness.child);
@@ -4272,7 +4277,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
-  it('emits the post-resume pin-effort downgrade marker with the preserved level', async () => {
+  it.each(['gpt-5.5', 'gpt-5.6-sol'])('reports the post-resume pinned model %s and preserved effort', async model => {
     // R3 P2: after a successful resume whose pinned effort the live gate
     // rejected, the runner reports the wanted level and the thread's actual
     // preserved level — not a "CLI default" claim.
@@ -4292,18 +4297,19 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       control.bootstrap.path,
       {
         threadId: 'thread-existing',
-        extraArgs: ['--model', 'gpt-5.5', '--resume-pin', 'model', '--resume-pin-dropped-effort', 'ultra'],
+        extraArgs: ['--model', model, '--resume-pin', 'model', '--resume-pin-dropped-effort', 'ultra'],
       },
     );
     try {
       await waitFor(harness, () => control.markers.some(m => m.kind === 'pin_effort_downgraded'));
       const marker = control.markers.find(m => m.kind === 'pin_effort_downgraded');
       expect(marker?.payload).toMatchObject({
-        threadId: 'thread-existing', wanted: 'ultra', actual: 'high', model: 'gpt-5.5',
+        threadId: 'thread-existing', wanted: 'ultra', actual: 'high', model,
       });
       // The rejected level must never be written via settings/update.
       const requests = readRequests(logPath);
-      expect(requests.filter(r => r.method === 'thread/settings/update').map(r => r.params.effort)).toEqual([]);
+      expect(requests.filter(r => r.method === 'thread/settings/update').map(r => r.params))
+        .toEqual(model === 'gpt-5.5' ? [] : [{ threadId: 'thread-existing', model }]);
       expect(requests.filter(r => r.method === 'turn/start')).toEqual([]);
     } finally {
       await stopChild(harness.child);
