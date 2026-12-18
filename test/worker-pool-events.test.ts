@@ -131,7 +131,9 @@ import {
   initWorkerPool,
   getDaemonStreamingCardUsageSnapshot,
   notePublicCommentary,
+  streamCardLabel,
 } from '../src/core/worker-pool.js';
+import { beginDelivery } from '../src/core/message-delivery.js';
 import { createWorkflowNodeDaemon, type WorkflowNodeDaemonDeps } from '../src/core/workflow-node-daemon.js';
 import { createWorkflowHandoffBinding, recordWorkflowHandoffBinding, revokeWorkflowHandoff } from '../src/core/workflow-handoff-binding.js';
 import { updateSession } from '../src/services/session-store.js';
@@ -402,6 +404,27 @@ describe('CLI progress timer at actual worker IPC seam', () => {
 
   beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.clearAllMocks(); policy.enabled = true; policy.cliEnabled = true; asks.length = 0; });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it('projects a rejected steer on the matching live card without an extra chat reply', async () => {
+    const { ds, worker, reply } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'raw prompt',
+      codexAppDispatchId: 'd', codexAppSteerable: true }, 'thread:om_original', 'run tests');
+    const emit = (event: object) => worker.emit('message', { turnId: 'om_next', ...event });
+    emit({ type: 'type_ahead_queued', writeId: 'w' });
+    emit({ type: 'type_ahead_delivered', writeId: 'w', delivery: { channel: 'adapter-write' } });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written', preview: 'run tests' }] });
+    const steer = { type: 'steer_progress', dispatchId: 'd', appTurnId: 'native' };
+    emit({ ...steer, phase: 'attempt' });
+    emit({ ...steer, phase: 'fallback' });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'fallback' }] });
+    expect(reply).not.toHaveBeenCalled();
+    ds.streamCardReplyTargetKey = 'thread:om_elsewhere';
+    expect(JSON.stringify(streamCardLabel(ds) ?? {})).not.toContain('run tests');
+  });
 
   it.each(['codex', 'codex-app'])('uses one quiet window and two notifications for %s', async cliId => {
     policy.cliEnabled = cliId === 'codex';

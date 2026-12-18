@@ -2795,6 +2795,10 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(diagnostics).toHaveLength(0);
       const rootFinal = control.finals.find(f => f.turnId === 'om_ar_root');
       expect(rootFinal?.content).toBe('buffered canonical answer');
+      const fallback = control.markers.filter(m => m.kind === 'lifecycle'
+        && m.payload.kind === 'steer_rejected_fallback');
+      expect(fallback.map(m => m.payload.replyTurnId)).toEqual(['om_ar_follow']);
+      expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(2);
     } finally {
       await stopChild(harness.child);
       await control.close();

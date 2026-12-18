@@ -24,6 +24,59 @@ import { readJsonLines } from './helpers/read-json-lines.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { buildCredentialOnlySandboxArgs } from '../src/adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityUserMessage } from '../src/adapters/backend/session-backend-selector.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { normalizeCodexAppLifecycleEvent } from '../src/services/codex-app-runner-protocol.js';
+import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
+
+describe('signed steer lifecycle correlation', () => {
+  it.each([
+    ['steer_accepted', 'normal'], ['steer_rejected_fallback', 'normal'], ['unknown_outcome', 'normal'],
+    ['steer_accepted', 'early'], ['steer_accepted', 'ambiguous'],
+  ])('relays %s once for the matching submission only (%s)', async (kind, order) => {
+      const queue = new CodexAppTurnDispatchQueue();
+      const reservation = queue.reserve('om_next', 2, 'dispatch-2', false, 'om_next', true);
+      if (order === 'ambiguous') queue.reserve('om_next', 3, 'dispatch-3', false, 'om_next', true);
+      const send = vi.fn();
+      const scope: Record<string, any> = {
+        lastInitConfig: { cliId: 'codex-app' }, cliName: () => 'codex-app', log: vi.fn(),
+        shortCorrelationId: (id?: string) => id, send, normalizeCodexAppLifecycleEvent,
+        submittedCodexAppReplyTurnIds: new Map(order === 'early' ? [] : [['om_next', reservation.handle]]),
+        pendingCodexAppSteerAckIds: new Map(),
+        acknowledgedCodexAppSteers: new Set(), CODEX_APP_CORRELATION_LIMIT: 256,
+        codexAppTurnDispatchQueue: queue, failCodexAppControlGeneration: vi.fn(),
+      };
+      for (const name of ['rememberBounded', 'rememberBoundedMap', 'flushSteerReceipt']) scope[name] = loadWorkerFunction(name, scope);
+      const handle = loadWorkerFunction<(...args: any[]) => Promise<boolean>>('handleTrustedCodexAppMarker', scope);
+      const common = { replyTurnId: 'om_next', atMs: 1, appTurnId: 'native' };
+      const result = { ...common, kind, ...(kind === 'steer_rejected_fallback' ? { category: 'definite_rejection' } :
+        kind === 'unknown_outcome' ? { operation: 'turn/steer', category: 'transport' } : {}) };
+      await handle('lifecycle', result);
+      await handle('lifecycle', { ...common, kind: 'steer_attempt' });
+      await handle('lifecycle', { ...result, replyTurnId: undefined });
+      await handle('lifecycle', { ...result, appTurnId: 'other' });
+      await handle('lifecycle', result);
+      await handle('lifecycle', result);
+      if (order === 'ambiguous') {
+        expect(send).not.toHaveBeenCalled();
+        return;
+      }
+      if (order === 'early') {
+        expect(send).not.toHaveBeenCalled();
+        scope.submittedCodexAppReplyTurnIds.set('om_next', reservation.handle);
+        scope.flushSteerReceipt('om_next');
+      }
+      const identity = { turnId: 'om_next', appTurnId: 'native', dispatchId: 'dispatch-2', dispatchAttempt: 2 };
+      expect(send.mock.calls.map(([event]) => event)).toEqual([
+        { ...identity, type: 'steer_progress', phase: 'attempt' },
+        kind === 'steer_accepted' ? { ...identity, type: 'steer_accepted' } :
+          { ...identity, type: 'steer_progress', phase: kind === 'unknown_outcome' ? 'unknown' : 'fallback' },
+      ]);
+      if (kind === 'unknown_outcome') {
+        await handle('lifecycle', { kind: 'fatal', operation: 'turn/steer', category: 'transport', atMs: 2 });
+        expect(scope.failCodexAppControlGeneration).toHaveBeenCalledOnce();
+      }
+    });
+});
 
 // 自带私有 tmux 目录，不依赖全局 tmux 围栏。没有它时，TMUX_TMPDIR 为空的运行（例如绕过
 // setupFiles 的全量）会让 worker 的 `-L botmux` 落到宿主 /tmp/tmux-<uid>/botmux，和线上
@@ -1864,6 +1917,14 @@ describe('Codex App worker replacement durable handoff', () => {
       );
       // All three went through the durable settlement path (codexAppSettlement).
       expect(finals.every(f => f.codexAppSettlement !== undefined)).toBe(true);
+      for (const n of [2, 3]) {
+        const id = { turnId: `om_rt_${n}`, dispatchId: `dispatch-rt-${n}` };
+        const receipts = messages.filter(m => (m.type === 'steer_progress' || m.type === 'steer_accepted')
+          && m.turnId === id.turnId);
+        expect(receipts).toMatchObject([
+          { type: 'steer_progress', phase: 'attempt', ...id }, { type: 'steer_accepted', ...id },
+        ]);
+      }
       expect(finals.slice(0, 3).map(f => ({
         turnId: f.turnId,
         disposition: (f as any).disposition,

@@ -2556,13 +2556,14 @@ function fenceUnknown(
   operation: 'turn/start' | 'turn/steer',
   category: 'transport' | 'rpc' | 'protocol',
   turn: ActiveTurn | null,
+  steer?: { appTurnId: string; replyTurnId: string },
 ): void {
   if (generationFenced) return;
   generationFenced = true;
   cancelUserInputRequests();
   cancelAsyncUserInputRequests();
   if (turn) turn.phase = 'fenced';
-  emitLifecycle({ kind: 'unknown_outcome', operation, category });
+  emitLifecycle({ kind: 'unknown_outcome', operation, category, ...steer });
   emitLifecycle({ kind: 'fatal', operation, category });
   writeLine(`[codex-app] fenced generation on unknown ${operation} outcome (${category})`);
 }
@@ -2900,6 +2901,9 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   if (built.structured && requestClientId) built.params.clientUserMessageId = requestClientId;
   // steer_attempt/steer_accepted share appTurnId (the canonical native id) so the
   // worker can correlate them; replyTurnId selects the follow-up's reply routing.
+  // Duty batches and upgrade-only inputs do not have a single serial fallback.
+  const single = !batch && !head.upgradeSteerToken && replyTurnId
+    ? { appTurnId: expectedTurnId, replyTurnId } : undefined;
   emitLifecycle({
     kind: 'steer_attempt',
     appTurnId: expectedTurnId,
@@ -2926,7 +2930,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
       // phrases): the head did NOT land. Do not shift/append. Close steering;
       // once this native turn completes the head starts its own turn.
       turn.steeringClosed = true;
-      emitLifecycle({ kind: 'steer_rejected_fallback', appTurnId: expectedTurnId, category: 'definite_rejection' });
+      emitLifecycle({ kind: 'steer_rejected_fallback', appTurnId: expectedTurnId, ...single, category: 'definite_rejection' });
       // A completion buffered while this steer was in flight must settle now.
       // terminalCompletion may be non-canonical (PR broadened it), so route by
       // identity exactly like resumeBufferedGroupCompletion — but WITHOUT its
@@ -2950,7 +2954,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
     // Unknown outcome (transport/timeout/generic rpc/protocol): fence — never
     // guess a final for a turn whose acceptance is in doubt.
     const category = err instanceof AppServerRpcError ? 'rpc' : 'transport';
-    fenceUnknown('turn/steer', category, turn);
+    fenceUnknown('turn/steer', category, turn, single);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
     return false;
   }
@@ -2958,7 +2962,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   if (result?.turnId !== expectedTurnId) {
     turn.steerInFlight = undefined;
     steerAdmitting = false;
-    fenceUnknown('turn/steer', 'protocol', turn);
+    fenceUnknown('turn/steer', 'protocol', turn, single);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
     return false;
   }
@@ -2969,7 +2973,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   if (batch ? batch.some((item, index) => queue[index] !== item) : queue[0] !== head) {
     turn.steerInFlight = undefined;
     steerAdmitting = false;
-    fenceUnknown('turn/steer', 'protocol', turn);
+    fenceUnknown('turn/steer', 'protocol', turn, single);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
     return false;
   }

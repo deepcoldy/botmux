@@ -318,6 +318,31 @@ describe('streaming execution activity', () => {
     expect(line()).not.toContain('刚刚有进展');
   });
 
+  it.each(['zh', 'en'] as const)('shows one delivery summary and collapses earlier entries (%s)', locale => {
+    const deliveries = (['acceptedInTurn', 'failed', 'queued', 'cancelled', 'fallback'] as const)
+      .map((state, i) => ({ state, ordinal: i + 1, receivedAtMs: 1000, preview: i === 4 ? '<at id=all>hi</at>' : 'private' }));
+    const render = (status: 'working' | 'idle', cli: 'codex' | 'traex' | 'codex-app' | 'pi') =>
+      JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', status, cli, 'hidden',
+        undefined, undefined, false, false, locale, undefined, undefined, false,
+        undefined, undefined, undefined, { activity: 'working', elapsedSeconds: 1, deliveries }));
+    for (const cli of ['codex', 'traex', 'codex-app'] as const) {
+      const elements = render('working', cli).elements;
+      const lines = elements.filter((e: any) => e.element_id === 'botmux_delivery');
+      expect(lines).toHaveLength(1);
+      expect(lines[0].content).toContain(t('card.delivery.fallback', undefined, locale));
+      expect(lines[0].content).not.toContain('<at');
+      expect(lines[0].content).not.toContain('private');
+      const details = elements.find((e: any) => e.element_id === 'botmux_delivery_history');
+      expect(details).toMatchObject({ tag: 'collapsible_panel', expanded: false });
+      expect(details.elements).toHaveLength(4);
+      expect(details.elements[0].content).toContain(t('card.delivery.cancelled', undefined, locale));
+      expect(JSON.stringify(details)).not.toContain(t('card.delivery.fallback', undefined, locale));
+      expect(JSON.stringify(elements)).not.toContain(t('card.status.queued_messages', { count: 0 }, locale));
+      expect(JSON.stringify(render('idle', cli))).not.toContain('botmux_delivery');
+    }
+    expect(JSON.stringify(render('working', 'pi'))).not.toContain('botmux_delivery');
+  });
+
   it.each(['zh', 'en'] as const)('renders phase and running time with output collapsed (%s)', locale => {
     function card(activity: ActivityCardLabel, status: 'working' | 'idle' = 'working') {
       return JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', status, 'traex', 'hidden',
