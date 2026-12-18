@@ -16,12 +16,10 @@ describe('mergeHydratedCards', () => {
     ];
     const hydrated = {
       om_1: { card: goodCard, content: 'resolved-1' },
-      // A slow/stale batch must not overwrite a newer resolved card.
       om_2: { card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'stale' }] }, content: 'stale-2' },
     };
     const next = mergeHydratedCards(current, hydrated);
     expect(next[0]?.card?.schema).toBe('2.0');
-    // Content stays the list/refresh-provided text; the batch content is ignored.
     expect(next[0]?.content).toBe('fallback-1');
     expect(next[0]?.reactions).toHaveLength(1);
     expect(next[1]?.content).toBe('already-good');
@@ -30,16 +28,24 @@ describe('mergeHydratedCards', () => {
 
   it('skips a batch whose base content changed after the batch was built (CAS)', () => {
     const current = [message({ messageId: 'om_1', content: 'newer-useful-fallback' })];
-    const base = new Map([['om_1', 'older-fallback']]);
+    const base = new Map([['om_1', { content: 'older-fallback' }]]);
     const next = mergeHydratedCards(current, { om_1: { card: goodCard, content: 'stale-card' } }, base);
     expect(next).toBe(current);
     expect(next[0]?.card).toBeUndefined();
     expect(next[0]?.content).toBe('newer-useful-fallback');
   });
 
-  it('applies when base content matches and preserves optimistic markers', () => {
-    const current = [message({ messageId: 'om_1', content: 'fb', _optimistic: true } as HistoryMessageItem)];
-    const base = new Map([['om_1', 'fb']]);
+  it('skips a same-text card whose updateTime advanced (version CAS)', () => {
+    const current = [message({ messageId: 'om_1', content: 'same-fallback', updateTime: 2000 })];
+    const base = new Map([['om_1', { content: 'same-fallback', updateTime: 1000 }]]);
+    const next = mergeHydratedCards(current, { om_1: { card: { ...goodCard, elements: [{ tag: 'markdown', content: 'stale-v1' }] } } }, base);
+    expect(next).toBe(current);
+    expect(next[0]?.card).toBeUndefined();
+  });
+
+  it('applies when content and updateTime match and preserves optimistic markers', () => {
+    const current = [message({ messageId: 'om_1', content: 'fb', updateTime: 5, _optimistic: true } as HistoryMessageItem)];
+    const base = new Map([['om_1', { content: 'fb', updateTime: 5 }]]);
     const next = mergeHydratedCards(current, { om_1: { card: goodCard, content: 'c' } }, base);
     expect(next[0]?.card).toBeDefined();
     expect(next[0]?.content).toBe('fb');

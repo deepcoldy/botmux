@@ -5,6 +5,12 @@ export interface HydratedCardEntry {
   content?: string;
 }
 
+/** Version captured when a hydration batch was built, for compare-and-swap. */
+export interface CardBaseVersion {
+  content?: string;
+  updateTime?: number;
+}
+
 /**
  * Patch card fields from an id-based `/history/cards` response into messages
  * already rendered by a list page.
@@ -12,9 +18,9 @@ export interface HydratedCardEntry {
  * Safety properties:
  * - Fill-only: a message that already carries a resolved `card` is never
  *   overwritten, so a slow batch cannot replace a newer resolved card.
- * - Compare-and-swap on the content the batch was built from: if a newer list
- *   refresh changed the message text after the batch started, the stale batch
- *   is skipped entirely (it must not write its older card over the new fallback).
+ * - Compare-and-swap on the content/updateTime the batch was built from: if a
+ *   newer list refresh changed either (including a same-text card version bump),
+ *   the stale batch is skipped entirely.
  * - Only `card` is written; the list/refresh owns `content`, so an older batch
  *   can never clobber newer text. Client-only fields (reactions, optimistic
  *   markers) are preserved.
@@ -24,7 +30,7 @@ export interface HydratedCardEntry {
 export function mergeHydratedCards(
   current: readonly HistoryMessageItem[],
   hydrated: Readonly<Record<string, HydratedCardEntry>>,
-  baseContentById?: ReadonlyMap<string, string | undefined>,
+  baseVersionById?: ReadonlyMap<string, CardBaseVersion>,
 ): HistoryMessageItem[] {
   let changed = false;
   const next = current.map((existing) => {
@@ -32,9 +38,11 @@ export function mergeHydratedCards(
     if (!id) return existing;
     const incoming = hydrated[id];
     if (!incoming?.card || existing.card) return existing;
-    if (baseContentById) {
-      const base = baseContentById.get(id);
-      if (base !== undefined && existing.content !== base) return existing;
+    if (baseVersionById) {
+      const base = baseVersionById.get(id);
+      if (base && (existing.content !== base.content || existing.updateTime !== base.updateTime)) {
+        return existing;
+      }
     }
     changed = true;
     return { ...existing, card: incoming.card };

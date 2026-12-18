@@ -27,7 +27,6 @@ import {
   cardContentHasUpgradeFallback,
   extractAudioMeta,
   extractResources,
-  isPureCardUpgradeFallback,
   isUpgradeFallbackCardContent,
   parseApiMessage,
   postMentionRefs,
@@ -1242,7 +1241,7 @@ export function buildStructuredHistoryMessage(
         card = normalizeCardData(resolvedObj, 'merged', content) ?? undefined;
       }
     }
-    if (!card && liveObj && !isPureCardUpgradeFallback(rawContent)) {
+    if (!card && liveObj && !isUpgradeFallbackCardContent(rawContent)) {
       card = normalizeCardData(liveObj, 'live', content) ?? undefined;
     }
     parts = [{ type: 'card', ...(card ? { card } : {}), fallbackText: content }];

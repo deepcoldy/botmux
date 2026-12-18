@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest';
+import { CARD_UPGRADE_FALLBACK, isUpgradeFallbackCardContent } from '../src/im/lark/message-parser.js';
+
+const marker = CARD_UPGRADE_FALLBACK;
+
+describe('isUpgradeFallbackCardContent', () => {
+  it('recognizes a marker-only Schema 2.0 placeholder', () => {
+    const card = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: marker }] } });
+    expect(isUpgradeFallbackCardContent(card)).toBe(true);
+  });
+
+  it('treats a bare alt-less image line plus the notice as the placeholder', () => {
+    const card = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'img', img_key: 'img_v3_x' }, { tag: 'markdown', content: marker }] },
+    });
+    expect(isUpgradeFallbackCardContent(card)).toBe(true);
+  });
+
+  it('does not swallow a real single-line card that starts with the notice phrase', () => {
+    const sentence = `${marker}后，可在历史页查看审批详情与发布人`;
+    expect(isUpgradeFallbackCardContent(sentence)).toBe(false);
+    const card = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: sentence }] } });
+    expect(isUpgradeFallbackCardContent(card)).toBe(false);
+  });
+
+  it('keeps a rich release card that merely quotes the notice', () => {
+    const card = JSON.stringify({
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '发布单 #123' } },
+      body: {
+        elements: [
+          { tag: 'markdown', content: '发布步骤：构建、灰度、全量' },
+          { tag: 'markdown', content: `旧客户端会显示「${marker}」，但本卡有真实步骤。` },
+        ],
+      },
+    });
+    expect(isUpgradeFallbackCardContent(card)).toBe(false);
+  });
+
+  it('returns false for unrelated content', () => {
+    expect(isUpgradeFallbackCardContent('{"schema":"2.0","body":{"elements":[]}}')).toBe(false);
+    expect(isUpgradeFallbackCardContent('普通文本')).toBe(false);
+  });
+});

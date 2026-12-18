@@ -546,14 +546,29 @@ export function isPureCardUpgradeFallback(content: string): boolean {
   return stripped.startsWith(CARD_UPGRADE_FALLBACK);
 }
 
+/** A line that is only a bare media placeholder (no alt text), e.g. `[图片 1]`. */
+const BARE_MEDIA_PLACEHOLDER_LINE_RE = /^\[(?:图片|文件|视频|语音)(?:\s+\d+)?\]$/;
+
+/**
+ * Strict, exact match for the upgrade notice after removing any leading media
+ * placeholders. Unlike {@link isPureCardUpgradeFallback} this does NOT use a
+ * prefix match, so a real sentence that merely starts with the notice (e.g.
+ * "请升级…后，可在历史页查看审批详情") is not mistaken for the placeholder.
+ */
+function isExactUpgradeNoticeLine(line: string): boolean {
+  const rest = line.replace(/^(?:\s*\[(?:图片|文件|视频|语音)(?:\s+\d+)?\])+/, '').trim();
+  return rest === CARD_UPGRADE_FALLBACK;
+}
+
 /**
  * Structural test for Lark's "upgrade your client" placeholder card, covering
  * the JSON Schema 2.0 / Format A B-face that {@link isPureCardUpgradeFallback}
  * misses because the payload starts with `{`.
  *
- * A real card that merely quotes the notice (e.g. a release step that mentions
- * the phrase) has other rendered text lines and is NOT classified as fallback.
- * The placeholder renders to nothing but the notice line(s).
+ * The placeholder renders to nothing but the notice line(s) (plus optional bare
+ * media placeholders from alt-less images). A real card that quotes the notice
+ * — even on the same line with additional authored text — has other substantive
+ * content and is NOT classified as fallback.
  */
 export function isUpgradeFallbackCardContent(content: string): boolean {
   if (typeof content !== 'string' || !content.includes(CARD_UPGRADE_FALLBACK)) return false;
@@ -561,17 +576,20 @@ export function isUpgradeFallbackCardContent(content: string): boolean {
   try {
     parsed = JSON.parse(content);
   } catch {
-    return isPureCardUpgradeFallback(content);
+    return isExactUpgradeNoticeLine(content.trim());
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return isPureCardUpgradeFallback(content);
+    return isExactUpgradeNoticeLine(content.trim());
   }
   const lines = extractCardContent(content)
     .split('\n')
     .map(line => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return isPureCardUpgradeFallback(content);
-  return lines.every(line => isPureCardUpgradeFallback(line));
+    .filter(Boolean)
+    // Alt-less media in the placeholder renders as a bare `[图片]` line; it is
+    // zero-information and must not defeat the "only the notice" test.
+    .filter(line => !BARE_MEDIA_PLACEHOLDER_LINE_RE.test(line));
+  if (lines.length === 0) return isExactUpgradeNoticeLine(content.trim());
+  return lines.every(isExactUpgradeNoticeLine);
 }
 
 export interface MessageResource {

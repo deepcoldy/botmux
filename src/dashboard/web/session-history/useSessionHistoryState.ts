@@ -68,12 +68,12 @@ export function useSessionHistoryState() {
   const patchHydratedCards = useCallback((
     sessionId: string,
     hydrated: Record<string, { card?: HistoryMessageItem['card']; content?: string }>,
-    baseContentById?: ReadonlyMap<string, string | undefined>,
+    baseVersionById?: ReadonlyMap<string, { content?: string; updateTime?: number }>,
   ): void => {
     startTransition(() => {
       setHistoryState(prev => {
         if (!prev || prev.sessionId !== sessionId) return prev;
-        const messages = mergeHydratedCards(prev.messages, hydrated, baseContentById);
+        const messages = mergeHydratedCards(prev.messages, hydrated, baseVersionById);
         return messages === prev.messages ? prev : { ...prev, messages };
       });
     });
@@ -88,11 +88,15 @@ export function useSessionHistoryState() {
     if (ids.length === 0) return;
 
     ids.forEach(id => cardInflightIdsRef.current.add(id));
-    // Snapshot the content each id had when this batch was built. A newer list
-    // refresh that changes the text invalidates the stale batch's patch (CAS).
+    // Snapshot the content/updateTime each id had when this batch was built.
+    // A newer list refresh that changes either (including a same-text card version
+    // bump) invalidates the stale batch's patch (compare-and-swap).
     const currentMessages = historyStateRef.current?.messages ?? [];
-    const baseContentById = new Map<string, string | undefined>(
-      ids.map(id => [id, currentMessages.find(m => m.messageId === id)?.content]),
+    const baseVersionById = new Map<string, { content?: string; updateTime?: number }>(
+      ids.map(id => {
+        const msg = currentMessages.find(m => m.messageId === id);
+        return [id, { content: msg?.content, updateTime: msg?.updateTime }];
+      }),
     );
     const controller = new AbortController();
     cardControllersRef.current.add(controller);
@@ -106,7 +110,7 @@ export function useSessionHistoryState() {
       if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
       const cardsByMessageId = body?.cardsByMessageId as Record<string, { card?: HistoryMessageItem['card']; content?: string }> | undefined;
       if (cardsByMessageId && typeof cardsByMessageId === 'object') {
-        patchHydratedCards(sessionId, cardsByMessageId, baseContentById);
+        patchHydratedCards(sessionId, cardsByMessageId, baseVersionById);
       }
       // HTTP 200: the server made its bounded best effort. Returned cards are
       // patched; unreturned ids are not hot-retried within this trigger.

@@ -425,6 +425,34 @@ describe('session history SWR controller', () => {
     expect(msg?.card).toBeUndefined();
   });
 
+  it('discards a stale same-text batch whose updateTime advanced (R4 version CAS)', async () => {
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-cas-time'));
+    await act(async () => {
+      router.history[0]!.resolve(response([{ messageId: 'om_a', msgType: 'interactive', content: 'same-fallback', updateTime: 1000 }]));
+    });
+    await flush();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+
+    // Newer refresh keeps identical text but bumps updateTime (card version).
+    await act(async () => { void api.refreshHistoryModal('s-cas-time'); });
+    await act(async () => {
+      router.history[1]!.resolve(response([{ messageId: 'om_a', msgType: 'interactive', content: 'same-fallback', updateTime: 2000 }]));
+    });
+    await flush();
+
+    await act(async () => {
+      router.cards[0]!.resolve(cardsResponse({ om_a: { card: goodCard, content: 'stale-v1' } }));
+    });
+    await flush();
+    const msg = api.historyState?.messages.find(m => m.messageId === 'om_a');
+    expect(msg?.updateTime).toBe(2000);
+    expect(msg?.card).toBeUndefined();
+  });
+
   it('skips deleted interactive messages when collecting card ids (P3)', async () => {
     vi.useFakeTimers();
     const router = routedFetch();
