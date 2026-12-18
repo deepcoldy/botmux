@@ -6,20 +6,35 @@
 import type { DaemonSession } from './types.js';
 import { normalizeLastTurn } from './session-task-status.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
-import { isTurnBlocked, isTurnDisplacedByInput, revokeScheduledNextStep } from './turn-outcome.js';
+import { isTurnBlocked, isTurnDisplacedByInput, revokeScheduledNextStep, turnStartedAt } from './turn-outcome.js';
 
 interface ReplyCardTurnOwner {
   turnId: string;
   epoch: number;
+  startedAt: number;
 }
 
 const owners = new WeakMap<DaemonSession, ReplyCardTurnOwner>();
 
-export function noteNextStepDirectSubmit(ds: DaemonSession): void {
-  // A hook or screen frame can arrive before the first silent fire, when
-  // there is no persisted hold yet and no terminal_input timestamp.
+// A quiet fire can replace lastTurn. Keep the original reply's boundary:
+// a submit between that reply and the first fire still supersedes it.
+export function nextStepReplyStartedAt(ds: DaemonSession, reply: string): number | undefined {
+  const { silentScheduleNextStep: held, lastTurn } = ds.session;
+  const owner = owners.get(ds);
+  return (held?.replyTurnId === reply ? held.replyStartedAt : undefined)
+    ?? turnStartedAt(ds, reply)
+    ?? (lastTurn?.turnId === reply ? lastTurn.startedAt : undefined)
+    ?? (owner?.turnId === reply ? owner.startedAt : undefined);
+}
+
+export function noteNextStepDirectSubmit(ds: DaemonSession, at?: number): void {
   const reply = ds.session.silentScheduleNextStep?.replyTurnId ?? currentReplyCardTurnId(ds) ?? ds.session.lastTurn?.turnId;
-  if (reply) revokeScheduledNextStep(ds, undefined, reply);
+  if (!reply) return;
+  // Settlement cannot prove when ownership began. A submit during the
+  // reply (including the same millisecond) must still revoke it.
+  const startedAt = nextStepReplyStartedAt(ds, reply);
+  if (at !== undefined && startedAt !== undefined && at < startedAt) return;
+  revokeScheduledNextStep(ds, undefined, reply);
 }
 
 export function noteReplyCardTurnOwner(ds: DaemonSession, turnId: string): void {
@@ -28,7 +43,7 @@ export function noteReplyCardTurnOwner(ds: DaemonSession, turnId: string): void 
   }
   const previous = owners.get(ds);
   if (previous?.turnId === turnId) return;
-  owners.set(ds, { turnId, epoch: (previous?.epoch ?? 0) + 1 });
+  owners.set(ds, { turnId, epoch: (previous?.epoch ?? 0) + 1, startedAt: Date.now() });
 }
 
 /** Fall back to the IM cursor after a restart, before any in-memory turn start. */

@@ -34539,7 +34539,7 @@ function setupWorkerHandlers(
         // IDs additionally suppress transport duplicates.
         if (!msg.directSubmitId || newSubmission) {
           ds.usageLimitClearedReplayKey = undefined;
-          noteNextStepDirectSubmit(ds);
+          noteNextStepDirectSubmit(ds, msg.at);
         }
         // Provenance-only: open the live-work episode even when no prompt_ready
         // / working screen frame follows (stuck-after-terminal). No card write.
@@ -37157,7 +37157,7 @@ function setupWorkerHandlers(
           const newSubmission = noteDirectInputSubmission(ds, msg.directSubmitId, now);
           ds.lastDirectSubmitSeenAtMs = now;
           if (!msg.directSubmitId || newSubmission) {
-            noteNextStepDirectSubmit(ds);
+            noteNextStepDirectSubmit(ds, msg.at);
             ds.usageLimitClearedReplayKey = undefined;
             ds.directInputEpoch = (ds.directInputEpoch ?? 0) + 1;
           }
@@ -37275,7 +37275,7 @@ function setupWorkerHandlers(
             // Real hook frames clear the managed turn ID. An earlier submit
             // must not revoke the reply that arrived before its delayed frame.
             if (!msg.turnId && (!msg.directSubmitId || noteDirectInputSubmission(ds, msg.directSubmitId, Date.now()))) {
-              noteNextStepDirectSubmit(ds);
+              noteNextStepDirectSubmit(ds, msg.at);
             }
             noteNonSilentTurnActivity(ds);
           } else if (!msg.turnId) {

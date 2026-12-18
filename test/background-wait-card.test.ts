@@ -46,7 +46,7 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { composeRowFromActive } from '../src/core/dashboard-rows.js';
 import { armSilentScheduledTurn, noteNonSilentTurnActivity, retireSilentNextStep } from '../src/core/silent-schedule-turns.js';
-import { currentNextStepTurnId } from '../src/core/reply-card-turn-ownership.js';
+import { currentNextStepTurnId, noteReplyCardTurnOwner } from '../src/core/reply-card-turn-ownership.js';
 import {
   isTurnBlocked, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteHumanTurnBlockResolved,
   noteTurnBlockedAndSettle, recordTurnOutcome, recoverTurnDeliveryBlocksFromMarkers,
@@ -1597,6 +1597,40 @@ describe('editable next step after a silent schedule', () => {
     expect(currentNextStepTurnId(ds)).toBeUndefined();
     sessionStore.init(APP);
     expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
+  });
+
+  it.each(['terminal_input', 'direct_submit_started', 'screen_update'] as const)(
+    'keeps a newer reply when the first observation of %s arrives late', async type => {
+      const at = Date.now();
+      vi.setSystemTime(at + 5000);
+      holdReply('om_new', '2');
+      const submit = { directSubmitId: 'unseen', at };
+      if (type === 'screen_update') await screenUpdate('working', undefined, { ...submit, directSubmit: true, turnId: undefined });
+      else await worker.listeners('message')[0]({ type, ...submit, submitted: true });
+      expect(currentNextStepTurnId(ds)).toBe('om_new');
+      sessionStore.init(APP);
+      expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBe('om_new');
+    },
+  );
+
+  it('keeps an ordinary reply when an earlier terminal input arrives before the first fire', async () => {
+    delete ds.session.silentScheduleNextStep;
+    delete ds.session.scheduledRun;
+    ds.session.lastCliInputTurnId = ds.currentTurnId = 'om_turn';
+    sessionStore.updateSession(ds.session);
+    await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() - 5000 });
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual(['om_turn', 'om_turn']);
+  });
+
+  it.each([-1, 0])('checks a hook at offset %i ms before the new reply settles', async offset => {
+    const startedAt = Date.now();
+    noteReplyCardTurnOwner(ds, 'om_retry');
+    await worker.listeners('message')[0]({ type: 'direct_submit_started', at: startedAt + offset, directSubmitId: 'retry' });
+    ds.session.lastCliInputTurnId = ds.currentReplyTarget!.turnId = 'om_retry';
+    ds.session.lastTurn = { turnId: 'om_retry', outcome: 'delivered', startedAt, at: startedAt + 1 };
+    sessionStore.updateSession(ds.session);
+    const expected = offset < 0 ? 'om_retry' : undefined;
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([expected, expected]);
   });
 
   it.each(['turn', 'submission'])('ignores a late direct-submit frame identified by its %s', async source => {

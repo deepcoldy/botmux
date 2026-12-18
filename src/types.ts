@@ -1394,7 +1394,7 @@ export interface Session {
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
   lastCliInputTurnId?: string;
   /** Reply still eligible for an editable next step before this silent fire took over the replay input. */
-  silentScheduleNextStep?: { replyTurnId: string; scheduledTurnId: string; at: number; since: number };
+  silentScheduleNextStep?: { replyTurnId: string; replyStartedAt?: number; scheduledTurnId: string; at: number; since: number };
   /** Recent replies superseded by terminal input or a non-quiet scheduled turn. */
   nextStepRevocations?: { revision: number; replyIds: string[] };
   /** Structured companion for lastCliInput so retry_last_task can preserve a
@@ -2919,7 +2919,7 @@ type DaemonToWorkerBase =
    *  identity of the prompt as the hook received it; `keyCandidates` optionally
    *  adds the one-layer `<pasted_content>`-unwrapped identity for candidate
    *  disambiguation in the worker's written-input ledger (raw first). */
-  | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string; keyCandidates?: Array<{ fingerprint: string; prefix?: string }>; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
+  | { type: 'prompt_submitted'; at?: number; fingerprint?: string; prefix?: string; keyCandidates?: Array<{ fingerprint: string; prefix?: string }>; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
   /** Kill the CLI and respawn it with --resume. `updateWorkingDir`（可选）
    *  用于角色切换的 cwd-move respawn：respawn 前把 worker 侧 lastInitConfig
    *  收敛到新目录，让 CLI 在新 cwd 冷启动（新 CLAUDE.md/记忆索引开场注入）
@@ -3394,7 +3394,7 @@ export type WorkerToDaemonBase =
    *  targets): it opens the daemon's live-work episode without depending on a
    *  ready→working screen edge, so a later working frame is never mistaken for
    *  stale residue. Carries no status and never repaints the card by itself. */
-  | { type: 'direct_submit_started'; directSubmitId?: string }
+  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number }
   /** A live native terminal turn in a zero-injection session. Freeze its
    * reply destination before newer IM inputs can replace the sender. */
   | { type: 'terminal_turn_started'; turnId: string; startedAtMs: number; replyContextTurnId?: string }
@@ -3705,6 +3705,8 @@ export type WorkerToDaemonBase =
       directSubmit?: boolean;
       /** Same physical submission as direct_submit_started, even if its working frame arrives late. */
       directSubmitId?: string;
+      /** Direct submission time, independent of when this frame arrives. */
+      at?: number;
       /** The main turn has ended but this many background tasks it launched are
        *  still running (card: 「主回合已结束 · 后台子任务运行中（N）」). Omitted
        *  otherwise. Never changes the reported status; the card shows it and the

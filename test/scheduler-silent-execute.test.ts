@@ -1400,6 +1400,32 @@ describe('executeScheduledTask — live-session injection', () => {
     expect(await accept()).toMatchObject({ ok: false, reason: 'stale_next_step' });
   });
 
+  it('does not use settlement as the start of a reply with unknown start time', async () => {
+    const { ds, fire, finish, accept } = scheduledNextStep();
+    delete ds.session.lastTurn;
+    const submitted = Date.now() - 20;
+    const settled = await finish('om_done', true);
+    expect(settled?.startedAt).toBeUndefined();
+    await fire('first');
+    expect(ds.session.silentScheduleNextStep?.replyTurnId).toBe('om_done');
+    noteNextStepDirectSubmit(ds, submitted);
+    expect(await accept()).toMatchObject({ ok: false, reason: 'stale_next_step' });
+  });
+
+  it.each([899, 1100])('checks a delayed submit at %i against the original reply across quiet fires', async at => {
+    const { ds, fire, accept, activeSessions } = scheduledNextStep();
+    for (const id of ['first', 'second']) {
+      await fire(id);
+      ds.session.lastTurn = { turnId: ds.session.lastCliInputTurnId!, outcome: 'no_output', at: Date.now() };
+    }
+    const session = structuredClone(ds.session);
+    const restored = { ...liveSession('idle'), session,
+      lastMessageAt: Date.parse(session.lastMessageAt!), lastCliInputTurnId: session.lastCliInputTurnId };
+    activeSessions.set(sessionKey(ROOT, APP), restored);
+    noteNextStepDirectSubmit(restored, at);
+    expect(await accept()).toMatchObject(at === 899 ? { ok: true } : { ok: false, reason: 'stale_next_step' });
+  });
+
   it.each(['live', 'restart', 'refused then retried'] as const)('keeps the editable next step across quiet fires (%s)', async mode => {
     const { ds, activeSessions, fire, finish, accept } = scheduledNextStep(mode === 'live' ? 'chat' : 'thread');
     if (mode === 'refused then retried') {

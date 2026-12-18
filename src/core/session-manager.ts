@@ -155,7 +155,7 @@ import { ensureDefaultWhiteboard, getWhiteboard, whiteboardEnabled } from '../se
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
 import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './silent-schedule-turns.js';
-import { currentNextStepTurnId } from './reply-card-turn-ownership.js';
+import { currentNextStepTurnId, nextStepReplyStartedAt } from './reply-card-turn-ownership.js';
 import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName } from './attachment-path.js';
 import { resolveRegularGroupMode } from '../services/chat-reply-mode-store.js';
 import { beginReplyTargetTurn, pickTurnReplyTarget } from './reply-target.js';
@@ -7051,7 +7051,8 @@ export async function executeScheduledTask(
           // A missed final receipt can leave a marker between two quiet fires.
           const prior = existing.session.silentScheduleNextStep;
           const since = prior?.replyTurnId === replyTurnId ? prior.since : activityAt;
-          existing.session.silentScheduleNextStep = { replyTurnId, scheduledTurnId, at: activityAt, since };
+          const replyStartedAt = nextStepReplyStartedAt(existing, replyTurnId);
+          existing.session.silentScheduleNextStep = { replyTurnId, replyStartedAt, scheduledTurnId, at: activityAt, since };
         } else delete existing.session.silentScheduleNextStep;
         // Persist the activity stamp and route together with the replay input.
         // A restart must not pair the previous input with the next fire's owner.

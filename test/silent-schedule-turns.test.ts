@@ -5,6 +5,7 @@ import {
   isActiveTurnSilentSchedule,
   isSilentScheduledTurn,
   noteNonSilentTurnActivity,
+  reapplySilentNextStepRevocation,
 } from '../src/core/silent-schedule-turns.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -23,6 +24,15 @@ function session(hidden = false): DaemonSession {
 }
 
 const now = 100_000_000;
+
+it('keeps the local revocation when merging a newer nonempty revision', () => {
+  const row = session().session;
+  row.nextStepRevocations = { revision: 1, replyIds: ['A'] };
+  row.silentScheduleNextStep = { replyTurnId: 'A', scheduledTurnId: 'schedule:poll:1', at: now, since: now };
+  reapplySilentNextStepRevocation(row, { revision: 2, replyIds: ['B'] });
+  expect(row.silentScheduleNextStep).toBeUndefined();
+  expect(row.nextStepRevocations).toEqual({ revision: 2, replyIds: ['B', 'A'] });
+});
 
 describe('isSilentScheduledTurn', () => {
   it.each(['scheduledRun', 'scheduledRuns'] as const)('retains exact silent policy after JSON restore using %s', field => {

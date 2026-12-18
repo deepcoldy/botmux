@@ -194,7 +194,7 @@ describe('worker prompt_submitted handler', () => {
       // A fingerprint-less submission is a real human direct submit: the working
       // frame carries directSubmit (see the R10 keep-alive cases below).
       expect(publishScreenStatus).toHaveBeenCalledExactlyOnceWith('working', {
-        force: true, clearTurnId: true, directSubmit: true,
+        force: true, clearTurnId: true, directSubmit: true, at: expect.any(Number),
       });
     } else {
       expect(reset).not.toHaveBeenCalled();
@@ -391,7 +391,7 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
       type: 'prompt_submitted', nativeWake: { requestId: 'request-native-1', taskIds: [] },
     });
     expect(scope.__sent).toContainEqual({
-      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1',
+      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1', at: expect.any(Number),
     });
   });
 
@@ -495,15 +495,17 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
     });
     scope.publishScreenStatus = loadWorkerFunction('publishScreenStatus', scope);
 
+    const at = Date.now() - 5000;
     await loadWorkerMessageHandler('prompt_submitted', scope)({
-      type: 'prompt_submitted', fingerprint: humanFingerprint,
+      type: 'prompt_submitted', fingerprint: humanFingerprint, at,
     });
 
     const messages = scope.__sent as WorkerToDaemon[];
     const hook = messages.find(m => m.type === 'direct_submit_started');
+    expect(hook?.at).toBe(at);
     expect(hook?.directSubmitId).toEqual(expect.any(String));
     expect(messages.filter(m => m.type === 'screen_update')).toEqual([
-      expect.objectContaining({ status: 'working', directSubmit: true, directSubmitId: hook?.directSubmitId, turnId: undefined }),
+      expect.objectContaining({ status: 'working', directSubmit: true, directSubmitId: hook?.directSubmitId, at, turnId: undefined }),
     ]);
   });
 });

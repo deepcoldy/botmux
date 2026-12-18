@@ -38856,7 +38856,7 @@ function markPromptReadyFromPty(observedBackend: SessionBackend, source: IdleEvi
 }
 
 /** Push a coarse screen status without waiting for the periodic sampler. */
-function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolean; clearTurnId?: boolean; directSubmit?: boolean; directSubmitId?: string }): void {
+function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolean; clearTurnId?: boolean; directSubmit?: boolean; directSubmitId?: string; at?: number }): void {
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) return;
   if (!renderer) return;
   const { content } = renderer.snapshot();
@@ -38872,7 +38872,7 @@ function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolea
     // Explicit direct-submit provenance: only the clearTurnId caller that
     // represents real new work (prompt_submitted hook) sets this. Keep-alive
     // clears the turn id without this flag, so the daemon can tell them apart.
-    ...(opts?.directSubmit ? { directSubmit: true } : {}),
+    ...(opts?.directSubmit ? { directSubmit: true, at: opts.at } : {}),
     ...(opts?.directSubmitId ? { directSubmitId: opts.directSubmitId } : {}),
   });
 }
@@ -66742,7 +66742,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           directSubmitId = directSubmitBindingTracker.startSubmission(now);
         }
       }
-      if (directSubmit) send({ type: 'direct_submit_started', ...(directSubmitId ? { directSubmitId } : {}) });
+      const at = msg.at ?? now;
+      if (directSubmit) send({ type: 'direct_submit_started', at, ...(directSubmitId ? { directSubmitId } : {}) });
       if (wasPromptReady) {
         idleDetector?.reset();
         log('User prompt submitted via hook — publishing working state');
@@ -66750,7 +66751,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         publishScreenStatus('working', {
           force: true,
           clearTurnId: true,
-          ...(directSubmit ? { directSubmit: true } : {}),
+          ...(directSubmit ? { directSubmit: true, at } : {}),
           ...(directSubmitId ? { directSubmitId } : {}),
         });
       }
