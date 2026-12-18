@@ -1070,17 +1070,21 @@ describe('WorkerSessionEventScope.inspectSubmissionGate & flushPending defense-i
 
 describe('compact role through activation and restart', () => {
   afterEach(() => clearRoleCache());
-  function setup(overrides: Partial<DaemonSession['session']> = {}) {
+  function setup(overrides: Partial<DaemonSession['session']> = {}, transcriptKind: 'claude' | 'codex' = 'claude') {
     const path = join(createIsolatedDataDir(), 'native.jsonl');
     writeFileSync(path, '');
-    vi.spyOn(transcripts, 'resolveSessionTranscriptPath').mockReturnValue({ path, kind: 'claude' });
+    let compactionSeq = 0;
+    const cliId = transcriptKind === 'codex' ? 'codex' as const : 'claude-code' as const;
+    vi.spyOn(transcripts, 'resolveSessionTranscriptPath').mockReturnValue({ path, kind: transcriptKind });
     updateTeamRole(APP, { role: 'QUEUE_ROLE', injectMode: 'compact' });
-    const session = makeSession({ backendType: 'tmux', cliSessionId: 'claude-native', ...overrides });
+    const session = makeSession({ cliId, backendType: 'tmux', cliSessionId: 'claude-native', ...overrides });
     const { sessionId, chatId } = session;
     const identity = { sessionId, chatId, larkAppId: APP };
     const read = () => sessionStore.getSessionFresh(sessionId)!;
-    const follow = (turnId: string) => buildFollowUpCliInput('follow', sessionId, { ...identity, turnId, cliId: 'claude-code' });
-    const compact = () => writeFileSync(path, '{"type":"system","subtype":"compact_boundary"}\n', { flag: 'a' });
+    const follow = (turnId: string) => buildFollowUpCliInput('follow', sessionId, { ...identity, turnId, cliId });
+    const compact = () => writeFileSync(path, `${JSON.stringify(transcriptKind === 'codex'
+      ? { type: 'compacted', id: `boundary-${++compactionSeq}` }
+      : { type: 'system', subtype: 'compact_boundary', uuid: `boundary-${++compactionSeq}` })}\n`, { flag: 'a' });
     const worker = makeFakeWorker();
     const ds = makeDaemonSession(session, { worker, hasHistory: true });
     workerPool.__testOnly_setupWorkerHandlers(ds, worker);
@@ -1154,6 +1158,74 @@ describe('compact role through activation and restart', () => {
     expect(read().compactRoleReceipt?.count).toBe(0);
     compact(); // one genuine new compaction in the reset transcript
     expect(follow('om_next').content).toContain('QUEUE_ROLE');
+  });
+
+  it('delivers a compaction that follows a transcript reset before rebaseline', async () => {
+    const { path, compact, dispatch, start, read, follow } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    writeFileSync(path, '');
+    compact();
+    expect(dispatch('om_first_after_reset').content).toContain('QUEUE_ROLE');
+    await start('om_first_after_reset');
+    expect(read().compactRoleReceipt?.count).toBe(1);
+    expect(follow('om_ordinary').content).not.toContain('QUEUE_ROLE');
+    compact();
+    expect(follow('om_after_second_compaction').content).toContain('QUEUE_ROLE');
+  });
+
+  it('does not consume a post-reset compaction that arrived after an old-epoch dispatch', async () => {
+    const { path, compact, dispatch, start, read, follow } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    for (let i = 0; i < 5; i++) compact();
+    dispatch('om_before_reset');
+    writeFileSync(path, '');
+    compact();
+    await start('om_before_reset');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    expect(follow('om_after_reset').content).toContain('QUEUE_ROLE');
+  });
+
+  it('does not consume a new compaction after a second reset within the same numeric epoch', async () => {
+    const { path, compact, dispatch, start, read, follow } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    writeFileSync(path, '');
+    compact(); compact();
+    dispatch('om_first_reset');
+    writeFileSync(path, '');
+    compact();
+    await start('om_first_reset');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    expect(follow('om_after_second_reset').content).toContain('QUEUE_ROLE');
+  });
+
+  it.each(['claude', 'codex'] as const)('detects a reset even when the replacement regrows to the same count (%s)', async transcriptKind => {
+    const { identity, path, compact, dispatch, start, read, follow } = setup({}, transcriptKind);
+    compact();
+    const input = dispatch('om_before_replacement');
+    expect(input.compactRole?.boundary).toBe('boundary-1');
+    writeFileSync(path, '');
+    compact();
+    expect(costs.getSessionCompactionObservation({
+      cliId: transcriptKind === 'codex' ? 'codex' : 'claude-code',
+      sessionId: identity.sessionId, cliSessionId: 'claude-native', fresh: true,
+    })?.boundaries).toEqual(['boundary-2']);
+    await start('om_before_replacement');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    expect(follow('om_after_replacement').content).toContain('QUEUE_ROLE');
+  });
+
+  it.each(['claude', 'codex'] as const)('rejects an incrementally rebuilt transcript larger than the old offset (%s)', async transcriptKind => {
+    const { path, compact, dispatch, start, read, follow } = setup({}, transcriptKind);
+    compact();
+    dispatch('om_before_large_rebuild');
+    writeFileSync(path, '');
+    compact(); compact();
+    await start('om_before_large_rebuild');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    expect(follow('om_after_large_rebuild').content).toContain('QUEUE_ROLE');
   });
 
   it('does not consume a compaction that happened after dispatch but before execution', async () => {

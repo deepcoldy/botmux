@@ -151,7 +151,7 @@ import { sameUsageLimit } from '../utils/cli-usage-limit.js';
 import { t, localeForBot, getDefaultLocale, type Locale } from '../i18n/index.js';
 import { parseWorkingDirList } from '../utils/working-dir.js';
 import { resolveRoleInjection } from './role-resolver.js';
-import { getSessionCompactionCount } from './cost-calculator.js';
+import { getSessionCompactionObservation } from './cost-calculator.js';
 import { ensureDefaultWhiteboard, getWhiteboard, whiteboardEnabled } from '../services/whiteboard-store.js';
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
@@ -1114,6 +1114,8 @@ interface RoleRenderOptions {
 
 export function compactRoleDecision(larkAppId: string, opts: RoleRenderOptions): {
   include: boolean; observed?: CliTurnPayload['compactRole'];
+  /** Full native boundary sequence for start-time continuity checks only. */
+  boundaries?: Array<string | undefined>;
 } {
   const session = sessionStore.getSession(opts.sessionId);
   const nativeId = session?.cliSessionId;
@@ -1125,19 +1127,42 @@ export function compactRoleDecision(larkAppId: string, opts: RoleRenderOptions):
   if ((cliId !== 'codex' && cliId !== 'claude-code' && cliId !== 'seed' && cliId !== 'relay')
     || (backend && !PROMPT_HOOK_LOCAL_BACKENDS.has(backend)) || opts.isAdoptMode || session?.adoptedFrom
     || (session?.larkAppId && session.larkAppId !== larkAppId)) return { include: opening };
-  let count: number | null = null;
+  let observation: ReturnType<typeof getSessionCompactionObservation> = null;
   if (cliId !== 'codex' || nativeId) {
     try {
-      count = getSessionCompactionCount({
+      observation = getSessionCompactionObservation({
         cliId, sessionId: opts.sessionId, cliSessionId: nativeId, cwd: session?.workingDir, larkAppId, fresh: true,
       });
     } catch { /* A missing transcript is not a compaction. */ }
   }
-  if (count === null && !opening) return { include: false };
-  const observed = { cliId, nativeId, count: count ?? 0 };
+  if (observation === null && !opening) return { include: false };
+  const rawCount = observation?.count ?? 0;
+  const boundaries = observation?.boundaries ?? [];
   const saved = session?.compactRoleReceipt;
   const sameThread = saved?.cliId === cliId && (!saved.nativeId || saved.nativeId === nativeId);
-  return { include: opening || (sameThread && observed.count > saved.count), observed };
+  const savedAnchor = sameThread ? saved?.boundary : undefined;
+  let epoch = 0;
+  let include = opening;
+  if (saved && sameThread) {
+    // A trusted anchor proves append-only continuity. If it disappeared, the
+    // transcript was reset even when the new count grew back past the old one.
+    // Receipts without an anchor migrate once with fail-open delivery.
+    const reset = saved.count > 0 && (rawCount < saved.count
+      || (!!savedAnchor && !boundaries.includes(savedAnchor)));
+    const continuityUnknown = saved.count > 0 && !savedAnchor && !reset;
+    const newEpoch = reset || continuityUnknown;
+    epoch = (saved.epoch ?? 0) + (newEpoch ? 1 : 0);
+    include ||= newEpoch ? rawCount > 0 : rawCount > saved.count;
+  }
+  const anchor = savedAnchor && boundaries.includes(savedAnchor)
+    ? savedAnchor
+    : [...boundaries].reverse().find((value): value is string => typeof value === 'string' && value.length > 0);
+  const observed = {
+    cliId, nativeId, count: rawCount,
+    ...(epoch > 0 ? { epoch } : {}),
+    ...(anchor ? { boundary: anchor } : {}),
+  };
+  return { include, observed, boundaries };
 }
 
 function renderRoleContextBlock(
@@ -1159,7 +1184,14 @@ function renderRoleContextBlock(
 
   const ctx = source === 'team' ? 'team' : 'group';
   const renderedRoleContent = opts.traexRpcContext ? escapeXmlTagLikeTokens(content) : content;
-  return `<role${nativeCompact && opts.followUp ? ' inject="compact"' : ''} context="${ctx}" chat_id="${xmlEscape(chatId)}">\n${renderedRoleContent}\n</role>`;
+  let compactEpochAttribute = '';
+  if (opts.traexRpcContext) {
+    const session = sessionStore.getSession(opts.sessionId);
+    const receipt = session?.traexNativeContextReceipt;
+    const epoch = receipt && receipt.nativeThreadId === session?.cliSessionId ? receipt.compactionEpoch ?? 0 : 0;
+    compactEpochAttribute = ` compact_epoch="${epoch}"`;
+  }
+  return `<role${nativeCompact && opts.followUp ? ' inject="compact"' : ''}${compactEpochAttribute} context="${ctx}" chat_id="${xmlEscape(chatId)}">\n${renderedRoleContent}\n</role>`;
 }
 
 export function renderProjectGroupModeBlock(

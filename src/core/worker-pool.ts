@@ -25977,27 +25977,53 @@ function recordStartedRole(ds: DaemonSession, cliId: CliId, turnId: string, atte
   const role = resolveRoleInjection(ds.larkAppId, s.chatId);
   if (role.content && role.injectMode === 'compact') {
     if (!observed || observed.cliId !== cliId || (observed.nativeId && observed.nativeId !== s.cliSessionId)) return;
-    // Re-read the count at the real start boundary. A payload assembled earlier
-    // can outlive a transcript truncation/rotation that reset the counter; the
-    // frozen observation is then stale-high. Clamping the checkpoint down to the
-    // fresh count keeps an inflated baseline from suppressing the role after
-    // the next genuine compaction. An unavailable read is not proof of a reset.
-    const fresh = compactRoleDecision(ds.larkAppId, {
-      sessionId: s.sessionId, cliId, sessionBackendType: ds.initConfig?.backendType ?? s.backendType, followUp: true,
-    }).observed;
-    const freshSameThread = !!fresh && fresh.cliId === cliId
-      && (!fresh.nativeId || fresh.nativeId === s.cliSessionId);
     const savedSameThread = saved?.cliId === cliId
       && (!saved.nativeId || saved.nativeId === s.cliSessionId);
-    if (savedSameThread && observed.count < saved.count && (!freshSameThread || fresh.count >= saved.count)) {
-      // An older input starting late in an unchanged, monotonic transcript:
-      // keep the newer baseline instead of rolling the checkpoint back.
-      return;
+    const observedEpoch = observed.epoch ?? 0;
+    // A payload from an older reset epoch can neither roll back nor raise the
+    // checkpoint established in the current epoch.
+    if (savedSameThread && observedEpoch < (saved?.epoch ?? 0)) return;
+    // Re-read at the real start boundary. A payload can outlive a transcript
+    // reset; the fresh observation then belongs to a newer epoch. Start that
+    // epoch at zero rather than consuming boundaries observed only after dispatch.
+    const freshDecision = compactRoleDecision(ds.larkAppId, {
+      sessionId: s.sessionId, cliId, sessionBackendType: ds.initConfig?.backendType ?? s.backendType, followUp: true,
+    });
+    const fresh = freshDecision.observed;
+    const freshSameThread = !!fresh && fresh.cliId === cliId
+      && (!fresh.nativeId || fresh.nativeId === s.cliSessionId);
+    // An unavailable start-time read is not proof of a reset (in particular,
+    // a session may have switched to a remote backend since assembly).
+    if (savedSameThread && observed.count < saved.count && !freshSameThread) return;
+    const freshEpoch = fresh?.epoch ?? 0;
+    let checkpoint = { count: observed.count, epoch: observedEpoch, boundary: observed.boundary };
+    if (freshSameThread) {
+      const freshBoundaries = freshDecision.boundaries ?? [];
+      const anchorLost = observed.count > 0
+        && (!observed.boundary || !freshBoundaries.includes(observed.boundary));
+      if (anchorLost) {
+        // The dispatch's native boundary is gone (including count shrink then
+        // regrowth to the same value). Preserve every boundary in the replacement
+        // transcript for the next input instead of consuming a fresh positive count.
+        checkpoint = { count: 0, epoch: Math.max(observedEpoch, freshEpoch), boundary: fresh?.boundary };
+      } else if (freshEpoch > checkpoint.epoch) {
+        checkpoint = { count: 0, epoch: freshEpoch, boundary: fresh?.boundary };
+      } else if (savedSameThread && observedEpoch === (saved?.epoch ?? 0) && observed.count < saved.count) {
+        // The observed anchor is still present, so this is merely an older input
+        // in the same append-only stream; keep the newer saved baseline.
+        return;
+      }
+      // A larger fresh count is deliberately not consumed: those compactions
+      // happened after this payload was assembled.
     }
-    let checkpoint = observed.count;
-    if (freshSameThread && fresh.count < checkpoint) checkpoint = fresh.count;
-    if (saved?.cliId === cliId && saved.nativeId === s.cliSessionId && saved.count === checkpoint) return;
-    s.compactRoleReceipt = { cliId, nativeId: s.cliSessionId, count: checkpoint };
+    if (saved?.cliId === cliId && saved.nativeId === s.cliSessionId
+      && (saved.epoch ?? 0) === checkpoint.epoch && saved.count === checkpoint.count
+      && saved.boundary === checkpoint.boundary) return;
+    s.compactRoleReceipt = {
+      cliId, nativeId: s.cliSessionId, count: checkpoint.count,
+      ...(checkpoint.epoch > 0 ? { epoch: checkpoint.epoch } : {}),
+      ...(checkpoint.boundary ? { boundary: checkpoint.boundary } : {}),
+    };
   } else {
     if (!saved) return;
     delete s.compactRoleReceipt;

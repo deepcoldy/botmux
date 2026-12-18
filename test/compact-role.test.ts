@@ -24,6 +24,7 @@ const originalDir = config.session.dataDir;
 let path: string;
 let nativeId: string | undefined;
 let saved: Session['compactRoleReceipt'];
+let compactionSeq = 0;
 const open = (cliId: CliId) => buildNewTopicCliInput('hello', sessionId, cliId, undefined, undefined, undefined,
   undefined, undefined, undefined, undefined, undefined, { larkAppId, chatId, turnId: 'opening' });
 const follow = (turnId: string, text = '继续', cliId: CliId = 'codex') =>
@@ -35,6 +36,7 @@ beforeEach(() => {
   writeFileSync(path, '');
   nativeId = 'native';
   saved = undefined;
+  compactionSeq = 0;
   vi.spyOn(store, 'getSession').mockImplementation(() => ({
     ...ds.session, larkAppId, cliSessionId: nativeId, compactRoleReceipt: saved, rootMessageId: 'om_root', title: 't',
     createdAt: new Date().toISOString(), status: 'active', backendType: 'tmux',
@@ -51,7 +53,7 @@ afterEach(() => {
   config.session.dataDir = originalDir;
 });
 
-const compact = () => appendFileSync(path, '{"type":"compacted"}\n');
+const compact = () => appendFileSync(path, `${JSON.stringify({ type: 'compacted', id: `codex-${++compactionSeq}` })}\n`);
 const useCodex = () => vi.mocked(transcripts.resolveSessionTranscriptPath).mockReturnValue({ path, kind: 'codex' });
 
 describe('first turn and after compaction', () => {
@@ -77,7 +79,9 @@ describe('first turn and after compaction', () => {
 
   it.each(['claude-code', 'codex'] as const)('uses native %s boundaries before token usage is available without reserving a draft', cliId => {
     const claude = cliId === 'claude-code';
-    const boundary = JSON.stringify(claude ? { type: 'system', subtype: 'compact_boundary' } : { type: 'compacted' });
+    const boundary = JSON.stringify(claude
+      ? { type: 'system', subtype: 'compact_boundary', uuid: `claude-${++compactionSeq}` }
+      : { type: 'compacted', id: `codex-${++compactionSeq}` });
     vi.mocked(transcripts.resolveSessionTranscriptPath).mockReturnValue({ path, kind: claude ? 'claude' : 'codex' });
     const next = (turn: string) => follow(turn, '普通问题', cliId).content;
     expect(open(cliId).content).toContain(role);
@@ -117,6 +121,17 @@ describe('first turn and after compaction', () => {
     expect(follow('first').content).toContain('UPDATED\n\nGROUP');
     saved = follow('first').compactRole;
     expect(follow('next').content).not.toContain('GROUP');
+  });
+
+  it('fails open when a boundary has no stable native identity', () => {
+    useCodex();
+    saved = { cliId: 'codex', nativeId, count: 1, boundary: 'old-boundary' };
+    writeFileSync(path, '{"type":"compacted"}\n');
+    const first = follow('unknown-boundary');
+    expect(first.content).toContain(role);
+    expect(first.compactRole?.boundary).toBeUndefined();
+    saved = first.compactRole;
+    expect(follow('still-unproven').content).toContain(role);
   });
 
   it('rebaselines a truncated transcript without losing its next compaction', () => {
@@ -212,9 +227,12 @@ describe('first turn and after compaction', () => {
 
   it('carries a pending native compaction through a cold TraeX refork but never refreshes once', () => {
     const receipt = { nativeThreadId: nativeId!, status: 'unknown' as const, compacted: true as const,
-      roleDigest: '', skillCatalogDigest: '', turnId: 'old' };
-    const cold = { ...ds, chatId, session: { ...store.getSession(sessionId)!, cliId: 'traex', traexNativeContextReceipt: receipt } };
+      compactionEpoch: 3, roleDigest: '', skillCatalogDigest: '', turnId: 'old' };
+    const coldSession = { ...store.getSession(sessionId)!, cliId: 'traex' as const, traexNativeContextReceipt: receipt };
+    vi.mocked(store.getSession).mockReturnValue(coldSession);
+    const cold = { ...ds, chatId, session: coldSession };
     const build = () => buildReforkCliInput(cold as any, 'hi', { cliId: 'traex', turnId: 'restore' }).content;
+    expect(build()).toContain('compact_epoch="3"');
     expect(prepareTraexNativeContext(build(), nativeId!, receipt).content).toContain(role);
     expect(prepareTraexNativeContext(build(), 'different', receipt).content).not.toContain(role);
     writeRoleInjectMode(larkAppId, chatId, 'once');
@@ -222,6 +240,23 @@ describe('first turn and after compaction', () => {
     expect(build()).not.toContain('EDITED');
     expect(buildFollowUpCliInput('ok', sessionId, { larkAppId, chatId, cliId: 'traex', traexRpcContext: true }).content)
       .not.toContain('EDITED');
+  });
+
+  it('stamps opening and every TraeX roles with the current epoch and strips it at write', () => {
+    const receipt = { nativeThreadId: nativeId!, status: 'accepted' as const, compactionEpoch: 2,
+      roleDigest: '', skillCatalogDigest: '', turnId: 'old' };
+    vi.mocked(store.getSession).mockReturnValue({
+      ...store.getSession(sessionId)!, cliId: 'traex', traexNativeContextReceipt: receipt,
+    });
+    writeRoleInjectMode(larkAppId, chatId, 'every');
+    const opening = buildNewTopicCliInput('hello', sessionId, 'traex', undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { larkAppId, chatId, turnId: 'opening', traexRpcContextEnabled: true });
+    expect(opening.content).toContain('<role compact_epoch="2"');
+    const followUp = buildFollowUpCliInput('next', sessionId, {
+      larkAppId, chatId, cliId: 'traex', traexRpcContext: true, turnId: 'next',
+    });
+    expect(followUp.content).toContain('<role compact_epoch="2"');
+    expect(prepareTraexNativeContext(opening.content, nativeId!, receipt).content).not.toContain('compact_epoch');
   });
 
   it('does not replay old boundaries after a restart, thread switch or temporary read failure', () => {

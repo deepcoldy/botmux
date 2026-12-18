@@ -43427,7 +43427,6 @@ async function flushPending(): Promise<void> {
       // A frozen RPC item can outlive a change of transport or injection policy.
       const traexPaste = lastInitConfig?.cliId === 'traex'
         && (!writeRpcEngine || lastInitConfig.promptInjection === 'none' || lastInitConfig.adoptMode)
-        && cursorWrite.content.includes('<role inject="compact" ')
         ? prepareTraexPasteContext(cursorWrite.content, lastInitConfig.cliSessionId,
           lastInitConfig.promptInjection === 'none' || lastInitConfig.adoptMode ? undefined : lastInitConfig.traexNativeContextReceipt)
         : undefined;
@@ -62819,9 +62818,11 @@ function invalidateTraexNativeContextReceipt(threadId: string | undefined): void
   if (!nativeThreadId || (threadId && nativeThreadId !== threadId)) return;
   // Older sessions may have no fixed-context receipt. A native event is
   // sufficient evidence of compaction, never of an accepted role or digest.
+  const sameThread = receipt?.nativeThreadId === nativeThreadId ? receipt : undefined;
   const invalidated: TraexNativeContextReceipt = {
-    ...(receipt?.nativeThreadId === nativeThreadId ? receipt : { nativeThreadId, turnId: '', roleDigest: '', skillCatalogDigest: '' }),
+    ...(sameThread ?? { nativeThreadId, turnId: '', roleDigest: '', skillCatalogDigest: '' }),
     status: 'unknown', compacted: true,
+    compactionEpoch: (sameThread?.compactionEpoch ?? 0) + 1,
   };
   lastInitConfig.traexNativeContextReceipt = invalidated;
   log(`TraeX native thread ${nativeThreadId} compacted; fixed context will be resent`);

@@ -684,8 +684,10 @@ export interface Session {
   bytecloudBrokerColdStart?: true;
   /** Last settled fixed context for one TraeX native thread. */
   traexNativeContextReceipt?: import('./core/traex-native-context.js').TraexNativeContextReceipt;
-  /** Native compaction count at opt-in or the last submitted role. */
-  compactRoleReceipt?: { cliId: string; nativeId?: string; count: number };
+  /** Native compaction count at opt-in or the last submitted role. The epoch
+   * advances when a same-thread transcript counter resets; missing means 0.
+   * boundary is a trusted native uuid/id/timestamp used to prove continuity. */
+  compactRoleReceipt?: { cliId: string; nativeId?: string; count: number; epoch?: number; boundary?: string };
   nativeGoalStatusCard?: import('./core/goal-status-card.js').GoalStatusCardRecord;
   nativeGoalCardOrigin?: import('./core/goal-status-card.js').GoalStatusCardOrigin;
   sessionLifecycle?: import('./services/session-contract.js').SessionLifecycle;
