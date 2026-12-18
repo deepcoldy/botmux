@@ -33,8 +33,7 @@ import { activeSessionKey, sessionAnchorId, sessionKey, type DaemonSession } fro
 import { sessionPromptInjection } from '../core/prompt-injection.js';
 import { plannedOpeningBackendType } from '../core/opening-backend.js';
 import { markSessionActivity } from '../core/session-activity.js';
-import { normalizeLastTurn } from '../core/session-task-status.js';
-import { currentReplyCardTurnId } from '../core/reply-card-turn-ownership.js';
+import { currentNextStepTurnId, currentReplyCardTurnId } from '../core/reply-card-turn-ownership.js';
 import { buildFollowUpCliInput, buildNewTopicCliInput, rememberLastCliInput } from '../core/session-manager.js';
 import { forkWorker, getCurrentCliVersion, sendWorkerInput, withActiveSessionKeyLock } from '../core/worker-pool.js';
 import { ensureQueue } from './message-queue.js';
@@ -215,31 +214,10 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
 
   function nextStepCurrent(session: CardClickBoundSession, turnId: string): boolean {
     const ds = liveSession(session);
-    const currentTurnId = currentReplyCardTurnId(ds);
-    if (deps.activeSessions.get(activeSessionKey(ds)) !== ds
-      || ds.session.status !== 'active'
-      || (currentTurnId !== undefined && currentTurnId !== turnId)
-      || getBot(ds.larkAppId).config.replyCardNextStep === false) return false;
-    const delivered = normalizeLastTurn(ds.session.lastTurn);
-    const inputLineage = [ds.lastCliInputTurnId, ds.session.lastCliInputTurnId];
-    const routeLineage = [ds.currentReplyTarget?.turnId, ds.session.currentReplyTarget?.turnId];
-    if (inputLineage.some(candidate => candidate !== undefined && candidate !== turnId)
-      || routeLineage.some(candidate => candidate !== undefined && candidate !== turnId)) return false;
-    // Exact input/routing lineage wins because this turn's own activity stamp may
-    // be a few milliseconds later than startedAt. Without that lineage, use the
-    // timestamp only as a conservative fallback for a newer pending input.
-    const hasSameTurnLineage = inputLineage.includes(turnId) || routeLineage.includes(turnId);
-    const hasNewerActivity = delivered?.turnId === turnId && delivered.startedAt !== undefined
-      && !hasSameTurnLineage && ds.lastMessageAt > Math.max(delivered.startedAt, delivered.heldThrough ?? 0);
-    if (hasNewerActivity) return false;
-    const terminalKnown = ds.lastTurnTerminalTurnId !== undefined || ds.lastTurnTerminalStatus !== undefined;
-    const terminalCompleted = ds.lastTurnTerminalTurnId === turnId && ds.lastTurnTerminalStatus === 'completed';
-    if (terminalKnown && !terminalCompleted) return false;
-    if (terminalCompleted && currentTurnId === turnId) return true;
-    // After a restart, a late matching terminal may arrive before currentTurnId
-    // is rebuilt. The durable result must include its dispatch timestamp so an
-    // outcome that settled after newer input cannot authorize the old button.
-    return delivered?.turnId === turnId && delivered.outcome === 'delivered' && delivered.startedAt !== undefined;
+    return deps.activeSessions.get(activeSessionKey(ds)) === ds
+      && ds.session.status === 'active'
+      && getBot(ds.larkAppId).config.replyCardNextStep !== false
+      && currentNextStepTurnId(ds) === turnId;
   }
 
   async function assistantGroupAllowed(larkAppId: string, chatId: string, chatType: 'group' | 'p2p'): Promise<boolean> {
@@ -266,7 +244,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     const turnId = `cct_${randomUUID()}`;
     const sender = await resolveSender(ds.larkAppId, senderOpenId, 'user');
     if (args.responseToTurnId !== undefined && !nextStepCurrent(session, args.responseToTurnId)) {
-      return { ok: false, reason: 'expired' };
+      return { ok: false, reason: 'stale_next_step' };
     }
     const prior = {
       quoteTargetId: ds.session.quoteTargetId,
@@ -331,7 +309,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     }
     if (args.responseToTurnId !== undefined && !nextStepCurrent(session, args.responseToTurnId)) {
       if (mayRollback()) rollback();
-      return { ok: false, reason: 'expired' };
+      return { ok: false, reason: 'stale_next_step' };
     }
     // accept 后可能跨 ACK / 身份准备等待；最终复查后不再 await。
     if (!(await assistantGroupAllowed(ds.larkAppId, ds.chatId, ds.chatType))) {
@@ -340,7 +318,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     }
     if (args.responseToTurnId !== undefined && !nextStepCurrent(session, args.responseToTurnId)) {
       if (mayRollback()) rollback();
-      return { ok: false, reason: 'expired' };
+      return { ok: false, reason: 'stale_next_step' };
     }
     // 等待期间被关闭 / 被其它会话替换时，绝不能继续 fork 到失联 row。
     if (deps.activeSessions.get(activeSessionKey(ds)) !== ds || ds.session.status !== 'active') {

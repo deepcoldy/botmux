@@ -45,6 +45,59 @@ describe('CodexAppCotCollector', () => {
     })).toEqual([{ kind: 'text', text: '后续处理' }]);
   });
 
+  it.each(['3.79.0', '0.25', '127.0.0.1'])('keeps %s intact when a commentary delta ends at a dot', value => {
+    const collector = new CodexAppCotCollector();
+    const item = { type: 'agentMessage', phase: 'commentary', id: 'm' };
+    collector.observe('item/started', { item });
+    const text = `当前值是 ${value}，继续检查。`;
+    const entries = text.split(/(?<=\.)/).flatMap(delta =>
+      collector.observe('item/agentMessage/delta', { itemId: item.id, delta }));
+    expect(entries).toEqual([{ kind: 'text', text }]);
+    expect(collector.observe('item/completed', { item: { ...item, text } })).toEqual([]);
+  });
+
+  it.each(['3.79.0', 'v3.79.0', 'V3.79.0', '-0.25', '+0.25', '120V', 'C+', 'C++', 'rev3.79.0'])(
+    'keeps %s intact across unspaced progress chunks', value => {
+      for (let length = 1; length < 200; length++) {
+        const prefix = '长'.repeat(length);
+        for (let offset = value.length; offset > 0; offset--) {
+          const collector = new CodexAppCotCollector();
+          const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+          const text = prefix + value + '，继续。结束';
+          const entries = [
+            ...send(prefix + value.slice(0, offset)),
+            ...send(value.slice(offset) + '，继续。'),
+            ...collector.observe('item/completed', { item: { type: 'reasoning', id: 'r', summary: [text] } }),
+          ];
+          const parts = entries.map(entry => entry.kind === 'thinking' ? entry.text : '');
+          expect(parts.join('')).toBe(text);
+          expect(parts.filter(part => part.includes(value))).toHaveLength(1);
+        }
+      }
+    },
+  );
+
+  it('keeps a numeric suffix intact even after an unbroken ASCII identifier', () => {
+    for (let length = 1; length < 200; length++) {
+      const collector = new CodexAppCotCollector();
+      const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+      const entries = [...send('x'.repeat(length) + 'v'), ...send('3.79.0'), ...send('，继续。')];
+      expect(entries.some(entry => entry.kind === 'thinking' && entry.text.includes('v3.79.0'))).toBe(true);
+    }
+  });
+
+  it('streams complete sentences and flushes a final numeric period exactly once', () => {
+    const collector = new CodexAppCotCollector();
+    const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+    expect(send('Ready.')).toEqual([{ kind: 'thinking', text: 'Ready.' }]);
+    expect(send(' Step 1.')).toEqual([]);
+    expect(send(' ')).toEqual([{ kind: 'thinking', text: 'Step 1.' }]);
+    expect(send('Step 2.')).toEqual([]);
+    expect(collector.observe('item/completed', {
+      item: { type: 'reasoning', id: 'r', summary: ['Ready. Step 1. Step 2.'] },
+    })).toEqual([{ kind: 'thinking', text: 'Step 2.' }]);
+  });
+
   it('maps commentary and tool lifecycle notifications in display order', () => {
     const collector = new CodexAppCotCollector();
     expect(collector.observe('item/completed', {
