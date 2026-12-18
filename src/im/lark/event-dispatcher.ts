@@ -118,7 +118,7 @@ import { resolveSubstituteAppMentions, substituteMentionIdentities } from './sub
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
-import { openPending, isThrottled, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
+import { openPending, isThrottled, throttleReason, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
 import { resolveGrantApprover, resolveGrantRequestRoute, type GrantRequestRoute } from './grant-owner.js';
 import { localeForBot, t } from '../../i18n/index.js';
 import {
@@ -3997,6 +3997,22 @@ export async function maybeSendGrantRequestCard(
   const target: GrantTarget = { openId: requesterOpenId, ...(name ? { name } : {}), identity };
   const route = await routePromise;
   const approver = route?.approver ?? owner;
+  // 上面的身份/路线解析含多个 await（通讯录、群成员翻页最多 20 页）。并发的更新申请可能
+  // 已在此期间开了 pending，或其卡片已被 owner 拒绝：openPending 会无条件覆盖 denied，
+  // 必须在创建本条 pending 前于同一同步区段复查一次，否则旧解析会把 denied 覆盖回 pending
+  // 并再发一张旧卡（与 /grant 的单调代次护栏是同一类竞态）。
+  const resolvedReason = throttleReason(larkAppId, chatId, requesterOpenId);
+  if (resolvedReason) {
+    if (opts?.notifyThrottledRequester) {
+      const notified = await replyThrottledRequester(larkAppId, message, chatId, requesterOpenId);
+      return notified ? 'throttle_notice_sent' : 'throttled_silent';
+    }
+    if (resolvedReason === 'pending' && messageData !== undefined) {
+      const held = holdPendingMessage(larkAppId, chatId, requesterOpenId, messageData);
+      if (held === 'held' || held === 'duplicate') return 'held';
+    }
+    return 'throttled_silent';
+  }
   // 把原始消息事件挂在 pending 上：授权成功后可重放，用户无需再 @ 一遍。
   const botConfig = getBot(larkAppId).config;
   const quota = botConfig.messageQuota?.defaultLimit ?? DEFAULT_GRANT_QUOTA;

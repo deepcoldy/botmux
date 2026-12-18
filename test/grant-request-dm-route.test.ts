@@ -44,7 +44,7 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => {
 
 import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import { maybeSendGrantRequestCard } from '../src/im/lark/event-dispatcher.js';
-import { checkNonce, isThrottled, OWNER_DM_MAX_PER_WINDOW, tryReserveOwnerDmSlot, _resetForTest as _resetGrantPending, _simulateRestartForTest } from '../src/im/lark/grant-pending.js';
+import { checkNonce, isThrottled, throttleReason, denyPending, OWNER_DM_MAX_PER_WINDOW, tryReserveOwnerDmSlot, _resetForTest as _resetGrantPending, _simulateRestartForTest } from '../src/im/lark/grant-pending.js';
 import { clearChatMemberCache } from '../src/im/lark/grant-owner.js';
 import { replyMessage, sendUserMessage, listChatMemberOpenIds, getChatName, getUserProfile, findChatUserMember } from '../src/im/lark/client.js';
 import { recordObservedBots } from '../src/services/observed-bots-store.js';
@@ -139,6 +139,47 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm off (default)', ()
     expect(sendUserMessage).not.toHaveBeenCalled();
     expect(replyMessage).not.toHaveBeenCalled();
     expect(isThrottled(APP, P2P, REQUESTER)).toBe(false);
+  });
+
+  it('较早的慢身份解析晚于新卡拒绝完成时，不重开 pending、不发第二张卡', async () => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    let releaseOld!: (v: null) => void;
+    vi.mocked(getUserProfile).mockImplementationOnce(() => new Promise<null>(resolve => { releaseOld = resolve; }));
+
+    const oldP = maybeSendGrantRequestCard(APP, groupMsg('om_stale_old'), GROUP, REQUESTER, requestEvent(groupMsg('om_stale_old')));
+    await vi.waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
+
+    await maybeSendGrantRequestCard(APP, groupMsg('om_stale_new'), GROUP, REQUESTER, requestEvent(groupMsg('om_stale_new')));
+    expect(replyMessage).toHaveBeenCalledTimes(1);
+    expect(throttleReason(APP, GROUP, REQUESTER)).toBe('pending');
+
+    // owner 在新卡上拒绝（denyPending 是回调通过 nonce/owner 校验后的同一状态写入）。
+    expect(denyPending(APP, GROUP, [REQUESTER])).toBe(true);
+    expect(throttleReason(APP, GROUP, REQUESTER)).toBe('denied');
+
+    releaseOld(null);
+    await oldP;
+
+    expect(throttleReason(APP, GROUP, REQUESTER)).toBe('denied');
+    expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+  });
+
+  it('较早的慢解析晚于新卡 pending 时不重复发卡', async () => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    let releaseOld!: (v: null) => void;
+    vi.mocked(getUserProfile).mockImplementationOnce(() => new Promise<null>(resolve => { releaseOld = resolve; }));
+
+    const oldP = maybeSendGrantRequestCard(APP, groupMsg('om_stale_old2'), GROUP, REQUESTER, requestEvent(groupMsg('om_stale_old2')));
+    await vi.waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
+
+    await maybeSendGrantRequestCard(APP, groupMsg('om_stale_new2'), GROUP, REQUESTER, requestEvent(groupMsg('om_stale_new2')));
+    expect(replyMessage).toHaveBeenCalledTimes(1);
+
+    releaseOld(null);
+    await oldP;
+
+    expect(throttleReason(APP, GROUP, REQUESTER)).toBe('pending');
+    expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
   });
 });
 
