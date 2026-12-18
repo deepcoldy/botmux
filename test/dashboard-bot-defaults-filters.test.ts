@@ -333,7 +333,10 @@ describe('BotDefaultsPage summary and filters', () => {
     });
     vi.stubGlobal('document', { getElementById, querySelector: () => null });
     await mount();
-    expect(renderer.root.findByProps({ id: 'bd-tab-oncall' }).props['aria-selected']).toBe(true);
+    // Oncall 已是导航末端的工作台入口（非 role="tab"），激活态用 aria-current 表达。
+    const oncallEntry = renderer.root.findByProps({ id: 'bd-tab-oncall' });
+    expect(oncallEntry.props.role).toBeUndefined();
+    expect(oncallEntry.props['aria-current']).toBe('page');
     await act(async () => { for (const frame of frames) frame(0); });
     expect(tabButton.classList.add).toHaveBeenCalledWith('palette-target-flash');
     expect(scrollIntoView).not.toHaveBeenCalled();
