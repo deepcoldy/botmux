@@ -7,7 +7,8 @@ import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '..
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
 import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
-import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
+import type { EvidenceRef, ImprovementCoverage, ImprovementProposal, ImprovementWikiNote, WikiInboxApplyResult } from '../../services/oncall-improvement/store.js';
+import type { WikiInboxNotePreview } from '../../services/oncall-improvement/apply.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
 import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
 import { useDingtalkConnections } from './dingtalk-connections-section.js';
@@ -63,6 +64,7 @@ import {
   WIKI_L1_HARD_MAX_LINES,
   type CompiledWikiConfig,
 } from '../../core/wiki/types.js';
+import { formatWikiInboxMarkdown } from '../../core/wiki/inbox-format.js';
 import {
   DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
   type OwnerGroupFollowConfig, type OwnerGroupFollowMatchResult, type OwnerGroupFollowRule,
@@ -6948,6 +6950,11 @@ export interface ImprovementView {
     dropped?: Array<{ targetId: string; reason: string }>;
     notification: ImprovementProposal['notification']['state'];
     publications?: ImprovementProposal['publications'];
+    includeWikiNotes?: boolean;
+    wikiRoot?: string;
+    wikiNotes?: ImprovementWikiNote[];
+    wikiNotePreviews?: WikiInboxNotePreview[];
+    wikiInbox?: WikiInboxApplyResult;
     snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
     edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
   }>;
@@ -7139,8 +7146,9 @@ function skillRegistryJson(registries: OncallSelfImprovementConfig['skillRegistr
   return `{\n${rows.join(',\n')}\n}`;
 }
 
-function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
+export function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
   return a.playbookSkillName === b.playbookSkillName && a.enabled === b.enabled && a.time === b.time && a.timezone === b.timezone && a.teamRole === b.teamRole
+    && (a.wikiInboxEnabled === true) === (b.wikiInboxEnabled === true)
     && JSON.stringify(a.weekdays ?? null) === JSON.stringify(b.weekdays ?? null)
     && sameReviewPrompt(a.reviewPrompt, b.reviewPrompt)
     && JSON.stringify(a.analyzer) === JSON.stringify(b.analyzer)
@@ -7341,6 +7349,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
             target: result.body.detail.targetLabel,
             line: result.body.detail.line,
           }));
+        } else if (result.body?.error === 'wiki_notes_confirmation_required') {
+          setNotice(tr('botDefaults.oncallV2WikiConfirmRequired'));
         } else {
           setNotice(tr('botDefaults.oncallImproveActionFailed', { reason: String(result.body?.error ?? result.status) }));
         }
@@ -7784,6 +7794,16 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
             <button type="button" className="oncall-v2-text-button" onClick={() => void localRole()}>{tV2('ViewRole')}</button>
             {rolePreview !== undefined && <pre className="oncall-improve-diff">{rolePreview === null ? tr('botDefaults.oncallImproveUnavailable') : rolePreview || tV2('NoRole')}</pre>}
           </div>
+          <div className={`oncall-v2-choice ${draft.wikiInboxEnabled === true ? 'is-current' : ''}`}>
+            <div className="oncall-v2-choice-head"><label><input type="checkbox" checked={draft.wikiInboxEnabled === true} disabled={disabled}
+              data-oncall-wiki-inbox-toggle
+              onChange={event => setDraft({ ...draft, wikiInboxEnabled: event.currentTarget.checked ? true : undefined })} /><strong>{tr('botDefaults.oncallV2WikiInbox')}</strong></label>
+              <small className="oncall-improve-pill">{tr('botDefaults.oncallV2Optional')}</small></div>
+            <p>{tr('botDefaults.oncallV2WikiInboxHelp')}</p>
+            <small>{bot.compiledWiki?.root
+              ? tr('botDefaults.oncallV2WikiInboxConfigured', { root: bot.compiledWiki.root })
+              : tr('botDefaults.oncallV2WikiInboxNeedsWiki')}</small>
+          </div>
         </div>
       </section>
       {renderWorkspace && <h4 data-oc-section="advanced" className="bd-section-title">{tr('oncallBoard.advanced')}</h4>}
@@ -8058,15 +8078,59 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
 }) {
   const tr = useT();
   const [shown, setShown] = useState<string>();
+  const [wikiIncluded, setWikiIncluded] = useState<Record<string, boolean>>({});
   const proposal = view.proposals.find(item => item.id === shown) ?? view.proposals[0];
   if (!proposal) return null;
   const all = proposal.edits.map(edit => edit.targetId);
   const options = selected[proposal.id] ?? all;
-  const approve = (ids: string[]) => void action('approve', { id: proposal.id, version: proposal.version, selected: ids });
+  const wikiNotes = proposal.wikiNotes ?? [];
+  const hasWikiNotes = wikiNotes.length > 0;
+  const wikiKey = `${proposal.id}:${proposal.version}`;
+  // Default checked because the full rendered Markdown is shown inline on this page,
+  // keeping approval one-click while letting users uncheck to apply edits only.
+  const includeWiki = hasWikiNotes && (wikiIncluded[wikiKey] ?? true);
+  const approve = (ids: string[], withWiki?: boolean) => void action(
+    'approve',
+    hasWikiNotes
+      ? { id: proposal.id, version: proposal.version, selected: ids, includeWikiNotes: withWiki ?? includeWiki }
+      : { id: proposal.id, version: proposal.version, selected: ids },
+  );
   const reject = () => void action('reject', { id: proposal.id, version: proposal.version });
-  const approveReason = !working ? tr('botDefaults.oncallImproveEnableFirst') : '';
+  const wikiOnly = hasWikiNotes && all.length === 0;
+  const approveAllDisabled = disabled || !working || (wikiOnly && !includeWiki);
+  const approveReason = !working
+    ? tr('botDefaults.oncallImproveEnableFirst')
+    : (wikiOnly && !includeWiki ? tr('botDefaults.oncallV2WikiConfirmRequired') : '');
   const label = (edit: ImprovementView['proposals'][number]['edits'][number]) => edit.kind === 'role'
     ? tr('botDefaults.oncallV2DefaultRole') : edit.path?.split('/').slice(-2).join('/') ?? 'SKILL.md';
+  const evidenceById = new Map(proposal.evidence.map(ref => [ref.id, ref]));
+  const renderedWikiNotes = wikiNotes.map((note, index) => {
+    const serverPreview = proposal.wikiNotePreviews?.[index];
+    if (serverPreview) return { note, preview: serverPreview };
+    try {
+      const createdAt = Number.isFinite(proposal.createdAt)
+        ? new Date(proposal.createdAt).toISOString()
+        : '1970-01-01T00:00:00.000Z';
+      return {
+        note,
+        preview: formatWikiInboxMarkdown({
+          source: 'oncall-improvement',
+          entity: note.entity,
+          kind: note.kind,
+          title: note.title,
+          body: note.body,
+          confidence: note.confidence,
+          refs: [`proposal:${proposal.id}`, ...note.evidenceIds],
+          createdAt,
+        }),
+      };
+    } catch {
+      return {
+        note,
+        preview: { markdown: note.body, lineCount: note.body.split('\n').length, maxLines: 50, truncated: false },
+      };
+    }
+  });
   const coverage = tr('botDefaults.oncallV2ProposalCoverage', { chats: proposal.coverage.chatsRead, sessions: proposal.coverage.sessionsRead,
     push: tr(`botDefaults.oncallV2Push.${proposal.notification}`) });
   return <div className="oncall-v2-proposals">
@@ -8077,7 +8141,12 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
             <span className="oncall-improve-pill">{formatImprovementProposal(tr, proposal.state)}</span></h4>
           {proposal.state === 'pending' && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm" disabled={disabled} onClick={reject}>{tr('botDefaults.oncallV2Reject')}</button>
-            <button type="button" className="btn-sm btn-primary" disabled={disabled || !working} title={approveReason} onClick={() => approve(all)}>{tr('botDefaults.oncallV2ApplyAll')}</button>
+            <button type="button" className="btn-sm btn-primary" disabled={approveAllDisabled} title={approveReason}
+              onClick={() => approve(all, wikiOnly ? includeWiki : true)}>
+              {wikiOnly
+                ? tr('botDefaults.oncallV2ApplyAllWiki', { count: wikiNotes.length })
+                : tr('botDefaults.oncallV2ApplyAll')}
+            </button>
           </div>}
         </div>
         <p>{new Date(proposal.createdAt).toLocaleString()} · {coverage}</p>
@@ -8115,16 +8184,62 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
             })}</div>}
         </article>;
       })}
+      {hasWikiNotes && <section className="oncall-v2-wiki-notes" data-oncall-wiki-notes>
+        <div className="oncall-v2-bar">
+          <h5>{tr('botDefaults.oncallV2WikiNotesTitle', { count: wikiNotes.length })}</h5>
+          {proposal.wikiRoot && <code>{proposal.wikiRoot}/inbox/</code>}
+        </div>
+        <p className="bd-section-note" data-oncall-wiki-rollback-notice>{tr('botDefaults.oncallV2WikiRollbackNotice')}</p>
+        {renderedWikiNotes.map(({ note, preview }, index) => <article className="oncall-v2-edit oncall-v2-wiki-note" data-oncall-wiki-note={index} key={`${proposal.id}:wiki:${index}:${note.entity}:${note.title}`}>
+          <header className="oncall-v2-bar"><div className="oncall-v2-inline">
+            <strong>📝 {note.title}</strong>
+            <span className="oncall-improve-pill">{note.entity}</span>
+            <span className="oncall-improve-pill">{note.kind}</span>
+            <span className="oncall-improve-pill">{note.confidence}</span>
+            <small>{tr('botDefaults.oncallV2WikiLines', { lines: preview.lineCount, max: preview.maxLines })}</small>
+            {preview.truncated && <span className="oncall-improve-pill is-warn" data-oncall-wiki-truncated>{tr('botDefaults.oncallV2WikiTruncated', { max: preview.maxLines })}</span>}
+          </div></header>
+          <pre className="oncall-improve-diff" data-oncall-wiki-markdown>{preview.markdown}</pre>
+          {!!note.evidenceIds.length && <div className="oncall-v2-inline oncall-v2-evidence">
+            {note.evidenceIds.map(id => {
+              const ref = evidenceById.get(id);
+              const text = ref
+                ? `📎 ${id} · ${ref.chatId ? view.chatNames?.[ref.chatId] ?? ref.messageId : ref.sessionId}`
+                : `📎 ${id}`;
+              return ref?.chatId
+                ? <a key={id} href={`https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(ref.chatId)}`}
+                    target="_blank" rel="noopener noreferrer">{text}</a>
+                : <span key={id}>{text}</span>;
+            })}
+          </div>}
+        </article>)}
+      </section>}
+      {proposal.wikiInbox && <p className="bd-section-note" data-oncall-wiki-inbox-status>
+        {tr('botDefaults.oncallV2WikiInboxStatus', {
+          status: proposal.wikiInbox.status,
+          count: proposal.wikiInbox.notes.length,
+        })}
+        {proposal.wikiInbox.duplicates?.length
+          ? ` · ${tr('botDefaults.oncallV2WikiInboxDuplicates', { count: proposal.wikiInbox.duplicates.length })}`
+          : ''}
+        {proposal.wikiInbox.error ? ` · ${proposal.wikiInbox.error}` : ''}
+      </p>}
       {proposal.state === 'pending' && <section className="oncall-v2-review-options"><h5>{tr('botDefaults.oncallV2SelectEdits')}</h5>
         {proposal.edits.map(edit => <label key={edit.targetId}><input type="checkbox" checked={options.includes(edit.targetId)} disabled={disabled}
           onChange={event => setSelected({ ...selected, [proposal.id]: event.currentTarget.checked ? [...options, edit.targetId] : options.filter(id => id !== edit.targetId) })} /> {label(edit)}</label>)}
-        <button type="button" className="btn-sm" disabled={disabled || !working || options.length === 0} onClick={() => approve(options)}>{tr('botDefaults.oncallImproveApprove')}</button>
+        {hasWikiNotes && <label data-oncall-wiki-include-label><input type="checkbox" data-oncall-wiki-include checked={includeWiki} disabled={disabled}
+          onChange={event => setWikiIncluded({ ...wikiIncluded, [wikiKey]: event.currentTarget.checked })} /> {tr('botDefaults.oncallV2IncludeWikiNotes', { count: wikiNotes.length })}</label>}
+        <button type="button" className="btn-sm" disabled={disabled || !working || (options.length === 0 && !includeWiki)}
+          title={hasWikiNotes && options.length === 0 && !includeWiki ? tr('botDefaults.oncallV2WikiConfirmRequired') : undefined}
+          onClick={() => approve(options, includeWiki)}>{tr('botDefaults.oncallImproveApprove')}</button>
       </section>}
       {proposal.snapshot && <section><h5>{tr('botDefaults.oncallImproveSnapshot')}</h5><ul>
         {proposal.snapshot.map(item => <li key={item.path ?? item.kind}>{item.path ?? tr('botDefaults.oncallV2DefaultRole')} · {tr(item.existed ? 'botDefaults.oncallImproveSnapshotSaved' : 'botDefaults.oncallImproveSnapshotAbsent')}</li>)}
-      </ul></section>}
-      {view.proposals.map(item => item.id !== proposal.id || item.hasSnapshot ? <div className="oncall-v2-history oncall-v2-bar" key={item.id}>
-        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {formatImprovementProposal(tr, item.state)} · {tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
+      </ul>{(proposal.wikiInbox?.notes.length ?? 0) > 0 && <p className="bd-section-note">{tr('botDefaults.oncallV2WikiRollbackNotice')}</p>}</section>}
+      {view.proposals.map(item => item.id !== proposal.id || item.hasSnapshot || !!item.wikiInbox ? <div className="oncall-v2-history oncall-v2-bar" key={item.id}>
+        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {formatImprovementProposal(tr, item.state)} · {item.wikiNotes?.length
+          ? tr('botDefaults.oncallV2EditAndWikiCount', { edits: item.edits.length, notes: item.wikiNotes.length })
+          : tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
         {item.state === 'applied' && item.hasSnapshot && <button type="button" className="btn-sm" disabled={disabled}
           onClick={() => void action('rollback', { id: item.id, version: item.version })}>{tr('botDefaults.oncallV2Rollback')}</button>}
       </div> : null)}
@@ -8138,7 +8253,10 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         <p>{tr('botDefaults.oncallImproveCoverage', { chats: proposal.coverage.chatsRead, sessions: proposal.coverage.sessionsRead,
           gaps: proposal.coverage.chatsSkipped.length, skipped: proposal.coverage.sessionsSkipped })}</p><hr />
         {proposal.edits.map(edit => <div key={edit.targetId}><strong>{label(edit)}</strong><p>{edit.rationale}</p></div>)}
-        <p>{tr('botDefaults.oncallV2FeishuTotal', { count: proposal.edits.length })}</p>
+        {wikiNotes.map((note, index) => <div key={`preview-wiki-${index}-${note.entity}`}><strong>{note.entity} · {note.title}</strong><p>{note.body.slice(0, 220)}{note.body.length > 220 ? '…' : ''}</p></div>)}
+        <p>{hasWikiNotes
+          ? tr('botDefaults.oncallV2FeishuTotalWithWiki', { edits: proposal.edits.length, notes: wikiNotes.length })
+          : tr('botDefaults.oncallV2FeishuTotal', { count: proposal.edits.length })}</p>
         {proposal.state === 'pending' && <div className="oncall-v2-preview-actions" aria-hidden="true"><span>{tr('botDefaults.oncallV2ApplyAll')}</span><span>{tr('botDefaults.oncallV2Reject')}</span></div>}
       </div></div><p>{tr('botDefaults.oncallV2FeishuHelp')}</p>
     </aside>

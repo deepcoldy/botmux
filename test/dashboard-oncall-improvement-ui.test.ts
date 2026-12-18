@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, expect, it, vi } from 'vitest';
-import { OncallImprovementSection, WorkingDirSection } from '../src/dashboard/web/bot-defaults-page.js';
+import { OncallImprovementSection, sameOncallImprovementConfig, WorkingDirSection } from '../src/dashboard/web/bot-defaults-page.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { BotProfileRequestContext } from '../src/dashboard/web/wecom-bot-config.js';
 import { TraceViewer, TraceSettings } from '../src/dashboard/web/oncall-traces.js';
@@ -1653,4 +1653,160 @@ it('keeps a saved isolated analyzer until the user explicitly switches the faile
   await act(async () => root.findByProps({ 'data-action': 'switch-oncall-bot-analyzer' }).props.onClick());
   expect(analyzer.props.value).toBe('bot-cli');
   expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+});
+
+it('tracks wikiInboxEnabled dirty state in sameOncallImprovementConfig and toggles it cleanly on save', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const base: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+  };
+  expect(sameOncallImprovementConfig(base, { ...base, wikiInboxEnabled: false })).toBe(true);
+  expect(sameOncallImprovementConfig(base, { ...base, wikiInboxEnabled: true })).toBe(false);
+  expect(sameOncallImprovementConfig({ ...base, wikiInboxEnabled: true }, { ...base, wikiInboxEnabled: true })).toBe(true);
+
+  let savedConfig: OncallSelfImprovementConfig = base;
+  const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(String(init.body)) as { config: OncallSelfImprovementConfig };
+      savedConfig = body.config;
+      return Response.json({ config: savedConfig, candidates: [], proposals: [], readiness: { state: 'ready', checkedAt: 1 } });
+    }
+    return Response.json({ config: savedConfig, candidates: [], proposals: [], readiness: { state: 'ready', checkedAt: 1 } });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const wikiBot = { ...bot, compiledWiki: { root: '/srv/fixture-wiki' }, oncallSelfImprovement: base };
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: wikiBot, active: true, patchBot: vi.fn(),
+    }));
+  });
+  const root = mounted!.root;
+  const footer = () => root.findByType('footer');
+  const toggle = () => root.findByProps({ 'data-oncall-wiki-inbox-toggle': true });
+  expect(toggle().props.checked).toBe(false);
+  expect(footer().props['data-changed']).toBeUndefined();
+
+  await act(async () => toggle().props.onChange({ currentTarget: { checked: true } }));
+  expect(toggle().props.checked).toBe(true);
+  expect(footer().props['data-changed']).toBe(true);
+
+  await act(async () => improvementButton(root, 'oncallV2SaveEnable').props.onClick());
+  expect(savedConfig.wikiInboxEnabled).toBe(true);
+  expect(footer().props['data-changed']).toBeUndefined();
+
+  await act(async () => toggle().props.onChange({ currentTarget: { checked: false } }));
+  expect(footer().props['data-changed']).toBe(true);
+  await act(async () => improvementButton(root, 'oncallV2SaveEnable').props.onClick());
+  expect(savedConfig.wikiInboxEnabled).toBeUndefined();
+});
+
+it('renders full wikiNotes with truncation badge and rollback notice, supports default-checked one-click and mixed/wiki-only approval', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const collectText = (node: unknown, out: string[] = []): string[] => {
+    if (typeof node === 'string' || typeof node === 'number') out.push(String(node));
+    if (Array.isArray(node)) node.forEach(child => collectText(child, out));
+    else if (node && typeof node === 'object' && 'children' in (node as Record<string, unknown>)) {
+      collectText((node as { children: unknown }).children, out);
+    }
+    return out;
+  };
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [], wikiInboxEnabled: true,
+  };
+  const longMarker = 'TAIL_MARKER_PAST_220_CHARS';
+  const longBody = `${'A'.repeat(240)} ${longMarker}`;
+  const truncatedBody = Array.from({ length: 40 }, (_, i) => `Line ${i + 1}`).join('\n');
+  const approveBodies: Array<Record<string, unknown>> = [];
+  const proposals = [
+    {
+      id: 'prop-mixed',
+      version: 'v-mixed',
+      createdAt: Date.parse('2026-12-19T01:00:00.000Z'),
+      state: 'pending' as const,
+      coverage: { chatsRead: 2, chatsSkipped: [], sessionsRead: 1, sessionsSkipped: 0, truncated: false },
+      evidence: [{ id: 'ev-1', source: 'oncall', at: Date.parse('2026-12-19T00:30:00.000Z'), sessionId: 'sess-1' }],
+      hasSnapshot: false,
+      notification: 'sent' as const,
+      wikiRoot: '/srv/fixture-wiki',
+      edits: [{ targetId: 'team-role', kind: 'role' as const, rationale: 'Tighten SOP', evidenceIds: ['ev-1'], diff: '+Check pool' }],
+      wikiNotes: [
+        { entity: 'order-service', kind: 'entity' as const, title: 'Long note', body: longBody, confidence: 'high' as const, evidenceIds: ['ev-1'] },
+        { entity: 'billing-service', kind: 'pattern' as const, title: 'Truncated note', body: truncatedBody, confidence: 'medium' as const, evidenceIds: ['ev-1'] },
+      ],
+    },
+  ];
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/approve') && init?.method === 'POST') {
+      approveBodies.push(JSON.parse(String(init.body)));
+      return Response.json({ ok: true, state: 'approved' }, { status: 202 });
+    }
+    return Response.json({ config, candidates: [], proposals, readiness: { state: 'ready', checkedAt: 1 } });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(),
+    }));
+  });
+  const root = mounted!.root;
+  const fullText = collectText(mounted!.toJSON()).join(' ');
+  expect(fullText).toContain('order-service');
+  expect(fullText).toContain('billing-service');
+  expect(fullText).toContain('high');
+  expect(fullText).toContain('ev-1');
+  expect(fullText).toContain(longMarker);
+  expect(root.findAllByProps({ 'data-oncall-wiki-truncated': true })).toHaveLength(1);
+  expect(root.findAllByProps({ 'data-oncall-wiki-rollback-notice': true }).length).toBeGreaterThan(0);
+
+  // Checked by default for smooth one-click approval.
+  const includeBox = () => root.findByProps({ 'data-oncall-wiki-include': true });
+  expect(includeBox().props.checked).toBe(true);
+
+  // Unchecking applies edits only (includeWikiNotes: false).
+  await act(async () => includeBox().props.onChange({ currentTarget: { checked: false } }));
+  const approveSelected = root.findAllByType('button').find(btn => collectText(btn.children).join('').includes(t('botDefaults.oncallImproveApprove')))!;
+  await act(async () => approveSelected.props.onClick());
+  expect(approveBodies.at(-1)).toEqual({
+    id: 'prop-mixed', version: 'v-mixed', selected: ['team-role'], includeWikiNotes: false,
+  });
+
+  // Top "Apply all" sends includeWikiNotes: true alongside all edits.
+  await act(async () => improvementButton(root, 'oncallV2ApplyAll').props.onClick());
+  expect(approveBodies.at(-1)).toEqual({
+    id: 'prop-mixed', version: 'v-mixed', selected: ['team-role'], includeWikiNotes: true,
+  });
+  await act(async () => mounted?.unmount());
+  mounted = undefined;
+
+  // Wiki-only proposal: checked by default (one-click); unchecking disables both approve buttons.
+  approveBodies.length = 0;
+  const wikiOnlyProposal = { ...proposals[0]!, id: 'prop-wiki-only', version: 'v-wo', edits: [] };
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/approve') && init?.method === 'POST') {
+      approveBodies.push(JSON.parse(String(init.body)));
+      return Response.json({ ok: true, state: 'approved' }, { status: 202 });
+    }
+    return Response.json({ config, candidates: [], proposals: [wikiOnlyProposal], readiness: { state: 'ready', checkedAt: 1 } });
+  }));
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+      bot: { ...bot, oncallSelfImprovement: config }, active: true, patchBot: vi.fn(),
+    }));
+  });
+  const woRoot = mounted!.root;
+  const woInclude = () => woRoot.findByProps({ 'data-oncall-wiki-include': true });
+  const woApplyAll = () => woRoot.findAllByType('button').find(btn => collectText(btn.children).join('').includes(t('botDefaults.oncallV2ApplyAllWiki', { count: 2 })))!;
+  const woApprove = () => woRoot.findAllByType('button').find(btn => collectText(btn.children).join('').includes(t('botDefaults.oncallImproveApprove')))!;
+  expect(woInclude().props.checked).toBe(true);
+  expect(woApplyAll().props.disabled).toBe(false);
+  expect(woApprove().props.disabled).toBe(false);
+
+  await act(async () => woApplyAll().props.onClick());
+  expect(approveBodies.at(-1)).toEqual({
+    id: 'prop-wiki-only', version: 'v-wo', selected: [], includeWikiNotes: true,
+  });
+
+  await act(async () => woInclude().props.onChange({ currentTarget: { checked: false } }));
+  expect(woApplyAll().props.disabled).toBe(true);
+  expect(woApprove().props.disabled).toBe(true);
 });
