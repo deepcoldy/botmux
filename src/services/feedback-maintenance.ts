@@ -148,15 +148,38 @@ export function writeFeedbackParticipant(dataDir: string, input: Omit<Participan
 }
 export function currentFeedbackMaintenance(dataDir: string): MaintenanceReport | undefined { return readControl(dataDir); }
 
+/** Max age of an unchanged participant report before it is rewritten; well
+ * inside the 10s staleness window used by inspectFeedbackMaintenance. */
+export const PARTICIPANT_REFRESH_MS = 3_000;
+const PARTICIPANTS_DIR = 'feedback-participants';
+
 export function startFeedbackMaintenanceParticipant(
   dataDir: string,
   health: () => { busy: boolean; failed: number; pending: number },
   stopOutbox: () => Promise<void>,
   resumeOutbox: () => Promise<void>,
+  options: { refreshMs?: number } = {},
 ): () => void {
   let running = false;
   let stoppedOutbox = false;
   let reportFailureLogged = false;
+  // The check runs every 500ms, but an unchanged report only needs rewriting
+  // often enough to stay fresh for inspectors (they treat >10s as stale). Each
+  // write is a durable atomic replace (new temp file + fsync + rename), which is
+  // expensive on hosts whose endpoint security vets every file creation.
+  const refreshMs = options.refreshMs ?? PARTICIPANT_REFRESH_MS;
+  let lastReport: { key: string; at: number } | undefined;
+  const report = (input: Omit<Participant, 'processId' | 'processStartId' | 'updatedAt'>): void => {
+    const key = JSON.stringify(input);
+    const now = Date.now();
+    // Skip only while the last report is unchanged, recent and still on disk
+    // (a removed or blocked report directory is rewritten/reported at once).
+    if (lastReport && lastReport.key === key && now - lastReport.at >= 0 && now - lastReport.at < refreshMs
+      && existsSync(join(dataDir, PARTICIPANTS_DIR, `${process.pid}.json`))) return;
+    lastReport = undefined;
+    writeFeedbackParticipant(dataDir, input);
+    lastReport = { key, at: now };
+  };
   const tick = async () => {
     if (running) return;
     running = true;
@@ -195,9 +218,9 @@ export function startFeedbackMaintenanceParticipant(
         await resumeOutbox();
         stoppedOutbox = false;
       }
-      writeFeedbackParticipant(dataDir, { generation: config.generation, migrationId: maintenance?.migrationId, ready, blockers });
+      report({ generation: config.generation, migrationId: maintenance?.migrationId, ready, blockers });
     } catch {
-      writeFeedbackParticipant(dataDir, { generation: -1, ready: false, blockers: ['participant_check_failed'] });
+      report({ generation: -1, ready: false, blockers: ['participant_check_failed'] });
     } finally { running = false; }
     reportFailureLogged = false;
   };
