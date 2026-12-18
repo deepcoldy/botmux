@@ -222,6 +222,8 @@ function restoreUpdatedTaskRow(
     patch.schedule = before.schedule;
     patch.parsed = before.parsed;
     patch.nextRunAt = before.nextRunAt;
+    patch.nextRunTimeZone = before.nextRunTimeZone;
+    patch.cronFoldClaims = before.cronFoldClaims;
     patch.manualRunRequested = before.manualRunRequested;
   }
   if (updates.calendar !== undefined || updates.calendarDayType !== undefined) {

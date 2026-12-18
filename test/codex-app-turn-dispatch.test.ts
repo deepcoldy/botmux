@@ -2,6 +2,19 @@ import { describe, expect, it } from 'vitest';
 import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
 
 describe('CodexAppTurnDispatchQueue', () => {
+  it('only attributes signed activity to a unique reply or a single legacy reservation', () => {
+    const queue = new CodexAppTurnDispatchQueue();
+    expect(queue.noticeOwner()).toBeUndefined();
+    queue.reserve('om_a', 1);
+    expect(queue.noticeOwner()).toEqual({ turnId: 'om_a', dispatchAttempt: 1 });
+    expect(queue.noticeOwner('om_missing')).toBeUndefined();
+    queue.reserve('om_b', 2);
+    expect(queue.noticeOwner()).toBeUndefined();
+    expect(queue.noticeOwner('om_b')).toEqual({ turnId: 'om_b', dispatchAttempt: 2 });
+    queue.reserve('om_b', 3);
+    expect(queue.noticeOwner('om_b')).toBeUndefined();
+  });
+
   it('attributes queued finals to immutable FIFO heads after later writes change worker globals', () => {
     const queue = new CodexAppTurnDispatchQueue();
     queue.reserve('turn-1', 4, undefined, false, undefined, undefined, 'enabled');
