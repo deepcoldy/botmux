@@ -2773,8 +2773,12 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
   const owns = () => !ds.worker && ds.session === session && ds.larkAppId === appId
     && session.status === 'active' && !isSessionTransferring(ds);
   if (!owns() || !WorkerOutputJournal.exists(dataDir, appId, session.sessionId)) return;
-  const producer = new WorkerOutputJournal(dataDir, appId, session.sessionId);
   const journal = outputDeliveryJournal(dataDir, appId);
+  // Runs every 5s for every cold session and nearly all producer journals are
+  // empty: skip the open+readdir while the directory is unchanged since the
+  // last empty read, unless the delivery journal still has unsettled work.
+  if (WorkerOutputJournal.knownEmpty(dataDir, appId, session.sessionId) && !journal.hasUnsettled(session.sessionId)) return;
+  const producer = new WorkerOutputJournal(dataDir, appId, session.sessionId);
   const fileCopy = new Map(producer.readPending().map(snapshot => [snapshot.id, snapshot]));
   if (fileCopy.size === 0 && !journal.hasUnsettled(session.sessionId)) return;
   const removeProducerCopy = (record: OutputDeliveryRecord): void => {
