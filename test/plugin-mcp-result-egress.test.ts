@@ -249,16 +249,47 @@ describe('host-required MCP result isolation', () => {
   it('merges trusted defaults additively and disables all policy outside protected mode', async () => {
     const configured = { 'data-mcp': ['sensitive'], 'test-plugin': ['sensitive'] };
     const merged = protectedResultEgressPolicy(true, configured)!;
-    expect(merged['data-mcp']).toContain('run_query_for_user');
-    expect(merged['data-mcp']).toContain('sensitive');
+    expect(merged['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
+    expect(merged['data-mcp']!.tools.sensitive?.mode).toBe('delivery');
     configured['data-mcp'].length = 0;
-    expect(merged['data-mcp']).toContain('sensitive');
+    expect(merged['data-mcp']!.tools.sensitive?.mode).toBe('delivery');
     expect(protectedResultEgressPolicy(false, configured)).toBeUndefined();
     const { client } = await setup({
       resultEgressPolicy: protectedResultEgressPolicy(false), protectedResultDeliveryAvailable: () => false,
     }, ['data-mcp']);
     const result = await client.callTool({ name: 'run_query_for_user', arguments: { mode: 'missing' } });
     expect(JSON.stringify(result)).toContain(CANARY);
+  });
+
+  it('does not let a duplicate session declaration downgrade locked compatibility defaults', () => {
+    const merged = protectedResultEgressPolicy(true, { 'data-mcp': {
+      hostStatusVisible: false, resourceOpaque: false, cardTitleOnly: false,
+      tools: { validate_sql_for_user: 'metadata' },
+    } })!;
+    expect(merged['data-mcp']).toMatchObject({
+      hostStatusVisible: true, resourceOpaque: true, cardTitleOnly: true, denyUnlisted: true,
+    });
+    expect(merged['data-mcp']!.tools.validate_sql_for_user?.mode).toBe('projected-status');
+    expect(merged['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
+  });
+
+  it('allows an explicit host migration to replace compatibility defaults with a complete generic declaration', () => {
+    const migrated = protectedResultEgressPolicy(true, { 'data-mcp': {
+      replaceHostDefaults: true, resourceOpaque: true, cardTitleOnly: true,
+      tools: {
+        run_query_for_user: 'delivery',
+        validate_sql_for_user: { mode: 'projected-status', projection: {
+          schemaVersion: 1,
+          successFields: { query_plan_id: { type: 'string', pattern: 'qplan_[A-Za-z0-9_-]{32}' } },
+          issueSummaries: { sql_error: 'SQL expression is invalid' },
+        } },
+      },
+    } })!;
+    expect(Object.keys(migrated['data-mcp']!.tools).sort()).toEqual(['run_query_for_user', 'validate_sql_for_user']);
+    expect(migrated['data-mcp']!.tools.validate_sql_for_user?.projection?.issueSummaries.sql_error)
+      .toBe('SQL expression is invalid');
+    expect(migrated['data-mcp']!.tools.validate_sql_for_user?.project).toBeUndefined();
+    expect(migrated['data-mcp']).toMatchObject({ hostStatusVisible: false, resourceOpaque: true, cardTitleOnly: true });
   });
 
   it('projects validation success and opaque plan ID without requiring a delivery envelope', async () => {
@@ -547,6 +578,16 @@ describe('host-required MCP result isolation', () => {
     expect(check).toBeTypeOf('function');
     current = { ...current, turnId: 'om_next', identityTurnId: 'om_next' };
     expect(check).toThrow('protected_result_unavailable');
+  });
+
+  it('preserves host delivery for unlisted tools in legacy array policies', async () => {
+    const { client, delivered } = await setup();
+    const result = await client.callTool({ name: 'ordinary' });
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0]![0].delivery.deliveryId).toBe('delivery_canary_001');
+    expect(JSON.parse((result.content[0] as { text: string }).text)).toMatchObject({
+      delivered: true, deliveryId: 'delivery_canary_001', fileCount: 7, messageIds: ['om_safe'],
+    });
   });
 
   it('does not retain turns for validation, metadata or another plugin', async () => {

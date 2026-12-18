@@ -62,15 +62,17 @@ import type { TrustedCaller } from '../../../types.js';
 import {
   hasTrustedResultPrincipal,
   hostResultDeliveryId,
-  projectProtectedValidationStatus,
   resultAuthorityScope,
-  protectedDataToolMode,
   protectedExecutionSubmission,
+  protectedResultPluginPolicy,
+  protectedResultToolPolicy,
   requiresResultIsolation,
   snapshotResultEgressPolicy,
   type GatewayResultEgressPolicy,
+  type GatewayResultEgressPolicyInput,
 } from './result-egress-policy.js';
-export type { GatewayResultEgressPolicy } from './result-egress-policy.js';
+import { projectProtectedStatus } from './protected-validation-format.js';
+export type { GatewayResultEgressPolicy, GatewayResultEgressPolicyInput } from './result-egress-policy.js';
 import {
   MCP_GATEWAY_REQUIRED_ENV,
   MCP_GATEWAY_SOCKET_ENV,
@@ -456,7 +458,7 @@ export class PluginMcpGateway {
       /** Observe only a scheduled handoff that could not reach the worker. */
       observeScheduledHandoffUnknown?: (identity: GatewayTrustedTurnIdentity | undefined) => void;
       protectedResultDeliveryAvailable?: () => boolean;
-      resultEgressPolicy?: GatewayResultEgressPolicy;
+      resultEgressPolicy?: GatewayResultEgressPolicyInput;
       linkRefRegistration?: GatewayLinkRefRegistrationHandler;
       requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
       protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
@@ -1132,7 +1134,9 @@ export class PluginMcpGateway {
             throw methodUnsupported('protected_result_status_identity_required');
           }
           if (isolatedStatus && resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope) throw protectedResultFailure();
-          if (isolatedStatus && args.plugin_id !== 'data-mcp') return protectedExecutionSubmission();
+          if (isolatedStatus && !protectedResultPluginPolicy(this.resultEgressPolicy, args.plugin_id)?.hostStatusVisible) {
+            return protectedExecutionSubmission();
+          }
           const result = await this.trustedResultStatus({ identity, pluginId: args.plugin_id, deliveryId: args.delivery_id });
           if (isolatedStatus && (resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope
             || !this.protectedResultDeliveryAvailable?.())) throw protectedResultFailure();
@@ -1148,7 +1152,7 @@ export class PluginMcpGateway {
           }
           if (isolatedStatus) return { content: [{ type: 'text', text: JSON.stringify({
             // A persisted pending row is not evidence of a live call after restart.
-            // The in-memory Data MCP status route is the source of live pending.
+            // The in-memory plugin operation status is the source of live pending.
             status: result.status === 'delivered' ? 'delivered' : 'unknown',
           }) }] };
           const safe = {
@@ -1170,13 +1174,16 @@ export class PluginMcpGateway {
       const route = this.toolRoutes.get(request.params.name);
       if (!route) throw methodUnsupported(`tools/call:${request.params.name}`);
       const isolatedConnection = requiresResultIsolation(this.resultEgressPolicy, route.connection.pluginId);
-      const dataMode = isolatedConnection && route.connection.pluginId === 'data-mcp'
-        ? protectedDataToolMode(route.originalName) : undefined;
-      if (dataMode === 'deny') throw protectedResultFailure();
-      const mandatoryIsolation = requiresResultIsolation(this.resultEgressPolicy, route.connection.pluginId, route.originalName)
-        || dataMode === 'validation' || dataMode === 'delivery' || dataMode === 'host-status';
-      const validationStatusOnly = dataMode === 'validation';
-      const protectedExecution = mandatoryIsolation && !validationStatusOnly && dataMode !== 'host-status';
+      const toolPolicy = isolatedConnection
+        ? protectedResultToolPolicy(this.resultEgressPolicy, route.connection.pluginId, route.originalName)
+        : undefined;
+      const toolMode = toolPolicy?.mode;
+      if (toolMode === 'deny') throw protectedResultFailure();
+      const mandatoryIsolation = requiresResultIsolation(
+        this.resultEgressPolicy, route.connection.pluginId, route.originalName,
+      );
+      const projectedStatusOnly = toolMode === 'projected-status';
+      const protectedExecution = mandatoryIsolation && !projectedStatusOnly && toolMode !== 'host-status';
       let downstreamStarted = false;
       let hostDeliveryStarted = false;
       let settleProtectedCall: ProtectedMcpCallLease | undefined;
@@ -1196,8 +1203,8 @@ export class PluginMcpGateway {
       };
       try {
         if (mandatoryIsolation) assertResultIsolation();
-        if (dataMode === 'host-status') {
-          if (route.originalName !== 'get_query_delivery_status_for_user') return protectedExecutionSubmission();
+        if (toolMode === 'host-status') {
+          if (toolPolicy?.hostStatusVisible !== true) return protectedExecutionSubmission();
           if (Object.keys(request.params.arguments ?? {}).length) throw protectedFailure();
           const operation = this.protectedOperations.get(this.protectedOperationKey(route.connection.pluginId, identity!));
           if (operation?.status === 'pending' && operation.current && !operation.current()) {
@@ -1215,7 +1222,7 @@ export class PluginMcpGateway {
             : original.bindingId === latest?.bindingId;
           if (!same) throw methodUnsupported('tools/call:runtime_superseded');
         }
-        if (protectedExecution && route.connection.pluginId === 'data-mcp' && dataMode === 'delivery') {
+        if (protectedExecution && toolMode === 'delivery') {
           const totalTimeoutMs = route.connection.toolTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
           settleProtectedCall = this.protectedCallLifetime?.({
             identity: identity!, signal: extra.signal,
@@ -1226,7 +1233,7 @@ export class PluginMcpGateway {
           if (settleProtectedCall) downstreamTimeoutMs = totalTimeoutMs
             - Math.min(TRUSTED_RESULT_DELIVERY_ACK_TIMEOUT_MS, Math.max(1, Math.floor(totalTimeoutMs / 10)), totalTimeoutMs - 1);
         }
-        if (protectedExecution && dataMode === 'delivery') {
+        if (protectedExecution && toolMode === 'delivery') {
           operation = { status: 'pending', current: () => settleProtectedCall
             ? settleProtectedCall.isCurrent(identity) : resultAuthorityScope(this.trustedTurnIdentity?.()) === authorityScope };
           const key = this.protectedOperationKey(route.connection.pluginId, identity!);
@@ -1251,10 +1258,16 @@ export class PluginMcpGateway {
         const deliveryValue = isRecord(result._meta)
           ? result._meta[BOTMUX_HOST_DELIVERY_META_KEY]
           : undefined;
-        if (validationStatusOnly) {
+        if (projectedStatusOnly) {
           assertResultIsolation();
-          const submittedSql = request.params.arguments?.sql;
-          return projectProtectedValidationStatus(result, typeof submittedSql === 'string' ? submittedSql : undefined);
+          return toolPolicy!.project
+            ? toolPolicy!.project(result, request.params.arguments)
+            : projectProtectedStatus(result, toolPolicy!.projection!, request.params.arguments);
+        }
+        if (toolMode === 'metadata' && deliveryValue !== undefined) {
+          // Metadata is a read-only classification, never an alternate delivery
+          // grant. Legacy arrays' unlisted tools retain their historical behavior.
+          throw protectedFailure();
         }
         if (mandatoryIsolation && (!isRecord(deliveryValue)
           || deliveryValue.readPolicy !== 'receipt-only')) throw protectedFailure();

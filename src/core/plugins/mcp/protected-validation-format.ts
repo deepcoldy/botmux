@@ -1,101 +1,206 @@
-// A closed diagnostic category selects host-owned text. Upstream text, SQL,
-// identifiers and engine names never contribute words to this message. The only
-// names exposed are in the separate sql_identifiers field: analysis-time errors,
-// and only names the host saw in the SQL it forwarded.
-const SUMMARIES: Readonly<Record<string, string>> = Object.freeze({
-  sql_error: 'SQL expression is invalid',
-  parse_error: 'SQL syntax is invalid',
-  permission_denied: 'Query permission denied',
-  datasource_error: 'Data source returned an error',
-  datasource_unreachable: 'Data source connection failed',
-  datasource_timeout: 'Data source request timed out',
-  resource_limit_exceeded: 'Query resource limit exceeded',
-  internal_error: 'Validation service internal error',
-});
-const FIELDS = new Set([
-  'status', 'issue_codes', 'ck_error_name', 'ck_error_code', 'retryable', 'masked_message', 'sql_identifiers',
-]);
-// Engine errors decided while analysing the submitted text, before any row is
-// read. Only for these may the model learn which of its own names failed.
-const ANALYSIS_ERROR_NAMES = new Set([
-  'UNKNOWN_IDENTIFIER', 'UNKNOWN_FUNCTION', 'UNKNOWN_AGGREGATE_FUNCTION', 'UNKNOWN_TABLE',
-  'UNKNOWN_DATABASE', 'NO_SUCH_COLUMN_IN_TABLE', 'MISSING_COLUMNS', 'AMBIGUOUS_COLUMN_NAME',
-]);
-const MAX_SQL_IDENTIFIERS = 3;
-const SQL_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}(?:\.[A-Za-z_][A-Za-z0-9_]{0,127})?$/;
+export type ProtectedProjectionScalarType = 'string' | 'integer' | 'boolean';
 
-/** Names written in the SQL itself: bare words and quoted identifiers, never
- * string literals or comments. The host derives this from the request it sent,
- * so a downstream reply cannot introduce a word the model did not write. */
-export function submittedSqlNames(sql: string): Set<string> {
-  const names = new Set<string>();
-  let index = 0;
-  while (index < sql.length) {
-    const char = sql[index]!;
-    if (sql.startsWith('--', index) || char === '#') {
-      const end = sql.indexOf('\n', index + 1);
-      index = end < 0 ? sql.length : end + 1;
-    } else if (sql.startsWith('/*', index)) {
-      let depth = 1; index += 2;
-      while (index < sql.length && depth) {
-        if (sql.startsWith('/*', index)) { depth += 1; index += 2; } else if (sql.startsWith('*/', index)) { depth -= 1; index += 2; } else index += 1;
-      }
-    } else if (char === "'" || char === '"' || char === '`') {
-      let text = ''; index += 1;
-      while (index < sql.length) {
-        if (sql[index] === '\\') { index += 2; continue; }
-        if (sql[index] === char) {
-          if (sql[index + 1] === char) { text += char; index += 2; continue; }
-          index += 1; break;
-        }
-        text += sql[index]; index += 1;
-      }
-      if (char !== "'" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(text)) names.add(text);
-    } else if (/[A-Za-z_]/.test(char)) {
-      const start = index;
-      while (index < sql.length && /[A-Za-z0-9_]/.test(sql[index]!)) index += 1;
-      names.add(sql.slice(start, index));
-    } else if (/[0-9]/.test(char)) {
-      while (index < sql.length && /[A-Za-z0-9_.]/.test(sql[index]!)) index += 1;
-    } else index += 1;
+export interface ProtectedProjectionField {
+  type: ProtectedProjectionScalarType;
+  /** Full-match JavaScript RegExp source. Only valid for string fields. */
+  pattern?: string;
+}
+
+export interface ProtectedStatusProjection {
+  schemaVersion: 1;
+  /** Upstream status values. Output uses these same host-declared constants. */
+  successStatus?: string;
+  failureStatus?: string;
+  /** Successful replies expose only these declared scalar fields. */
+  successFields?: Readonly<Record<string, ProtectedProjectionField>>;
+  /** Closed diagnostic classes select host-owned text, never upstream wording. */
+  issueSummaries: Readonly<Record<string, string>>;
+  multipleIssuesSummary?: string;
+  /** Optional bounded diagnostics exposed on failures. */
+  diagnosticFields?: Readonly<Record<string, ProtectedProjectionField>>;
+  /** Model-supplied request values that the host may echo back verbatim. */
+  requestArguments?: Readonly<Record<string, ProtectedProjectionScalarType>>;
+}
+
+export interface ProtectedStatusContent {
+  [key: string]: unknown;
+  content: Array<{ type: 'text'; text: string }>;
+}
+
+/** Host-code-only escape hatch used by the explicitly scoped legacy adapter.
+ * JSON configuration can declare ProtectedStatusProjection, never a callback. */
+export type ProtectedStatusProjector = (
+  result: unknown,
+  requestArguments: Record<string, unknown> | undefined,
+) => ProtectedStatusContent;
+
+const FIELD_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const RESERVED_OUTPUT_FIELDS = new Set(['status', 'issue_codes', 'retryable', 'masked_message', 'request_arguments']);
+const ISSUE_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+const STATUS = /^[a-z][a-z0-9_]{0,63}$/;
+const MAX_DIAGNOSTIC_STRING = 128;
+const MAX_REQUEST_STRING = 4096;
+const DEFAULT_SUCCESS_STATUS = 'success';
+const DEFAULT_FAILURE_STATUS = 'validation_error';
+const DEFAULT_MULTIPLE_SUMMARY = 'Request failed with multiple issue classes';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function invalid(): never {
+  throw new Error('invalid_protected_status_projection');
+}
+
+function exactKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every(key => allowed.includes(key));
+}
+
+function safeSummary(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 300
+    && /^[\x20-\x7e]+$/.test(value);
+}
+
+function snapshotField(value: unknown): ProtectedProjectionField {
+  if (!isRecord(value) || !exactKeys(value, ['type', 'pattern'])
+    || !['string', 'integer', 'boolean'].includes(String(value.type))
+    || (value.pattern !== undefined && (value.type !== 'string'
+      || typeof value.pattern !== 'string' || value.pattern.length > 256))) invalid();
+  if (value.type === 'string') {
+    if (typeof value.pattern !== 'string') invalid();
+    try { new RegExp(`^(?:${value.pattern})$`); } catch { invalid(); }
   }
-  return names;
+  return Object.freeze({ type: value.type as ProtectedProjectionScalarType,
+    ...(value.pattern !== undefined ? { pattern: value.pattern as string } : {}) });
 }
 
-function projectSqlIdentifiers(value: Record<string, unknown>, sql: string | undefined): string[] | undefined {
-  if (!Object.hasOwn(value, 'sql_identifiers') || typeof sql !== 'string'
-    || typeof value.ck_error_name !== 'string' || !ANALYSIS_ERROR_NAMES.has(value.ck_error_name)
-    || !Array.isArray(value.sql_identifiers)) return undefined;
-  const names = submittedSqlNames(sql);
-  const kept = [...new Set(value.sql_identifiers.filter((name): name is string => typeof name === 'string'
-    && SQL_NAME.test(name) && name.split('.').every(part => names.has(part))))].slice(0, MAX_SQL_IDENTIFIERS);
-  return kept.length ? kept : undefined;
+function snapshotFields(value: unknown): Readonly<Record<string, ProtectedProjectionField>> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || Object.keys(value).some(key => !FIELD_NAME.test(key) || RESERVED_OUTPUT_FIELDS.has(key))) invalid();
+  return Object.freeze(Object.fromEntries(Object.entries(value).map(([key, field]) => [key, snapshotField(field)])));
 }
 
-export function projectProtectedValidationFailure(
-  value: Record<string, unknown>,
-  submittedSql?: string,
-): Record<string, unknown> {
-  const invalid = () => { throw new Error('invalid_protected_validation_status'); };
-  if (Object.keys(value).some(key => !FIELDS.has(key)) || value.status !== 'validation_error'
-    || !Array.isArray(value.issue_codes) || !value.issue_codes.length || value.issue_codes.length > 32
-    || value.issue_codes.some(code => typeof code !== 'string' || !Object.hasOwn(SUMMARIES, code))
-    || typeof value.retryable !== 'boolean') invalid();
-  if (Object.hasOwn(value, 'ck_error_name') && (typeof value.ck_error_name !== 'string'
-    || !/^[A-Z][A-Z0-9_]{0,63}$/.test(value.ck_error_name))) invalid();
-  if (Object.hasOwn(value, 'ck_error_code') && !Number.isSafeInteger(value.ck_error_code)) invalid();
-  if (Object.hasOwn(value, 'masked_message') && (typeof value.masked_message !== 'string'
-    || value.masked_message.length > 300)) invalid();
+/** Validate and detach a host-owned projection before freezing it into a
+ * session launch snapshot. Unknown keys are rejected so a typo cannot silently
+ * turn a would-be allowlist into a different security contract. */
+export function snapshotProtectedStatusProjection(value: unknown): ProtectedStatusProjection {
+  if (!isRecord(value) || value.schemaVersion !== 1
+    || !exactKeys(value, ['schemaVersion', 'successStatus', 'failureStatus', 'successFields',
+      'issueSummaries', 'multipleIssuesSummary', 'diagnosticFields', 'requestArguments'])
+    || (value.successStatus !== undefined && (typeof value.successStatus !== 'string' || !STATUS.test(value.successStatus)))
+    || (value.failureStatus !== undefined && (typeof value.failureStatus !== 'string' || !STATUS.test(value.failureStatus)))
+    || (value.successStatus ?? DEFAULT_SUCCESS_STATUS) === (value.failureStatus ?? DEFAULT_FAILURE_STATUS)
+    || !isRecord(value.issueSummaries) || !Object.keys(value.issueSummaries).length
+    || Object.entries(value.issueSummaries).some(([code, summary]) => !ISSUE_CODE.test(code) || !safeSummary(summary))
+    || (value.multipleIssuesSummary !== undefined && !safeSummary(value.multipleIssuesSummary))) invalid();
+  const successFields = snapshotFields(value.successFields);
+  const diagnosticFields = snapshotFields(value.diagnosticFields);
+  if (value.requestArguments !== undefined && (!isRecord(value.requestArguments)
+    || Object.entries(value.requestArguments).some(([name, type]) => !FIELD_NAME.test(name)
+      || !['string', 'integer', 'boolean'].includes(String(type))))) invalid();
+  return Object.freeze({
+    schemaVersion: 1 as const,
+    ...(value.successStatus !== undefined ? { successStatus: value.successStatus as string } : {}),
+    ...(value.failureStatus !== undefined ? { failureStatus: value.failureStatus as string } : {}),
+    ...(successFields ? { successFields } : {}),
+    issueSummaries: Object.freeze({ ...value.issueSummaries as Record<string, string> }),
+    ...(value.multipleIssuesSummary !== undefined ? { multipleIssuesSummary: value.multipleIssuesSummary as string } : {}),
+    ...(diagnosticFields ? { diagnosticFields } : {}),
+    ...(value.requestArguments !== undefined ? { requestArguments: Object.freeze({
+      ...value.requestArguments as Record<string, ProtectedProjectionScalarType>,
+    }) } : {}),
+  });
+}
+
+function projectScalar(value: unknown, field: ProtectedProjectionField, request = false): string | number | boolean {
+  if (field.type === 'string') {
+    const limit = request ? MAX_REQUEST_STRING : MAX_DIAGNOSTIC_STRING;
+    if (typeof value !== 'string' || value.length > limit
+      || (!request && !/^[\x20-\x7e]*$/.test(value))
+      || (field.pattern !== undefined && !new RegExp(`^(?:${field.pattern})$`).test(value))) invalid();
+    return value;
+  }
+  if (field.type === 'integer') {
+    if (!Number.isSafeInteger(value)) invalid();
+    return value as number;
+  }
+  if (typeof value !== 'boolean') invalid();
+  return value;
+}
+
+function projectedFields(value: Record<string, unknown>, fields: Readonly<Record<string, ProtectedProjectionField>> | undefined,
+  requireAll: boolean): Record<string, unknown> {
+  const output: Record<string, unknown> = {};
+  for (const [name, field] of Object.entries(fields ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!Object.hasOwn(value, name)) {
+      if (requireAll) invalid();
+      continue;
+    }
+    output[name] = projectScalar(value[name], field);
+  }
+  return output;
+}
+
+function projectedRequestArguments(value: Record<string, unknown> | undefined,
+  declaration: ProtectedStatusProjection): Record<string, unknown> | undefined {
+  if (!declaration.requestArguments) return undefined;
+  const output: Record<string, unknown> = {};
+  for (const [name, type] of Object.entries(declaration.requestArguments)) {
+    if (!Object.hasOwn(value ?? {}, name)) continue;
+    output[name] = projectScalar(value![name], { type }, true);
+  }
+  return Object.keys(output).length ? output : undefined;
+}
+
+/** Versioned host-safe status projection for any protected plugin. Upstream
+ * success rows and failure prose are never copied. Failure replies reject
+ * undeclared fields; success replies ignore them and emit only the allowlist. */
+export function projectProtectedStatus(
+  result: unknown,
+  declaration: ProtectedStatusProjection,
+  requestArguments?: Record<string, unknown>,
+): ProtectedStatusContent {
+  const record = result as { isError?: unknown; content?: Array<{ type?: string; text?: string }> };
+  if (record?.isError || !Array.isArray(record?.content) || record.content.length !== 1
+    || record.content[0]?.type !== 'text' || typeof record.content[0].text !== 'string') invalid();
+  let value: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(record.content[0].text) as unknown;
+    if (!isRecord(parsed)) invalid();
+    value = parsed;
+  } catch (error) {
+    if (error instanceof Error && error.message === 'invalid_protected_status_projection') throw error;
+    invalid();
+  }
+  const successStatus = declaration.successStatus ?? DEFAULT_SUCCESS_STATUS;
+  const failureStatus = declaration.failureStatus ?? DEFAULT_FAILURE_STATUS;
+  const request = projectedRequestArguments(requestArguments, declaration);
+  if (value.status === successStatus) {
+    return { content: [{ type: 'text', text: JSON.stringify({
+      status: successStatus,
+      ...projectedFields(value, declaration.successFields, true),
+      ...(request ? { request_arguments: request } : {}),
+    }) }] };
+  }
+  if (value.status !== failureStatus) invalid();
+  const diagnosticFields = declaration.diagnosticFields ?? {};
+  const allowed = ['status', 'issue_codes', 'retryable', 'masked_message', ...Object.keys(diagnosticFields)];
+  if (!exactKeys(value, allowed) || !Array.isArray(value.issue_codes)
+    || !value.issue_codes.length || value.issue_codes.length > 32
+    || value.issue_codes.some(code => typeof code !== 'string' || !Object.hasOwn(declaration.issueSummaries, code))
+    || typeof value.retryable !== 'boolean'
+    || (Object.hasOwn(value, 'masked_message') && (typeof value.masked_message !== 'string'
+      || value.masked_message.length > 300))) invalid();
   const codes = [...new Set(value.issue_codes as string[])].sort();
-  const summary = codes.length === 1 ? SUMMARIES[codes[0]] : 'Validation failed with multiple issue classes';
-  const sqlIdentifiers = projectSqlIdentifiers(value, submittedSql);
-  return {
-    status: 'validation_error',
+  const summary = codes.length === 1
+    ? declaration.issueSummaries[codes[0]!]!
+    : declaration.multipleIssuesSummary ?? DEFAULT_MULTIPLE_SUMMARY;
+  return { content: [{ type: 'text', text: JSON.stringify({
+    status: failureStatus,
     issue_codes: codes,
-    ...(Object.hasOwn(value, 'ck_error_name') ? { ck_error_name: value.ck_error_name } : {}),
-    ...(Object.hasOwn(value, 'ck_error_code') ? { ck_error_code: value.ck_error_code } : {}),
+    ...projectedFields(value, diagnosticFields, false),
     retryable: value.retryable,
-    ...(sqlIdentifiers ? { sql_identifiers: sqlIdentifiers } : {}),
+    ...(request ? { request_arguments: request } : {}),
     masked_message: summary,
-  };
+  }) }] };
 }

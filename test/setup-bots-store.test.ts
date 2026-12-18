@@ -35,11 +35,38 @@ describe('protectedResultTools setup validation', () => {
     expect(validateBotConfigEntries([{ ...entry,
       protectedResultTools: { 'data-plugin': ['query', 'export.v1'] } }])).toEqual({ ok: true, count: 1 });
   });
+  it('accepts generic host-locked tool modes and status projection declarations', () => {
+    expect(validateBotConfigEntries([{ ...entry, protectedResultTools: {
+      'custom-report-mcp': {
+        hostStatusVisible: true, resourceOpaque: true, cardTitleOnly: true,
+        tools: {
+          catalog: 'metadata', render: 'delivery', status: { mode: 'host-status', hostStatusVisible: true },
+          validate: { mode: 'projected-status', projection: {
+            schemaVersion: 1, successStatus: 'ready', failureStatus: 'invalid',
+            successFields: { token: { type: 'string', pattern: 'rpt_[a-z0-9]+' } },
+            issueSummaries: { invalid_definition: 'Report definition is invalid' },
+            requestArguments: { report_id: 'string' },
+          } },
+        },
+      },
+    } }])).toEqual({ ok: true, count: 1 });
+  });
   it.each([
     { protectedResults: false, protectedResultTools: { 'data-plugin': ['query'] } },
     { protectedResultTools: { 'data-plugin': [] } },
     { protectedResultTools: { 'bad/plugin': ['query'] } },
     { protectedResultTools: { 'data-plugin': ['*'] } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: 'metadata' }, denyUnlisted: false } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: 'unknown-mode' } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status' } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'delivery', hostStatusVisible: true } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status', projection: {
+      schemaVersion: 1, successStatus: 'validation_error', issueSummaries: { invalid: 'Invalid request' },
+    } } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status', projection: {
+      schemaVersion: 1, successFields: { status: { type: 'string', pattern: '.*' } },
+      issueSummaries: { invalid: 'Invalid request' },
+    } } } } } },
   ])('rejects malformed isolation configuration before daemon startup: %j', change => {
     expect(validateBotConfigEntries([{ ...entry, ...change }])).toMatchObject({ ok: false });
   });
