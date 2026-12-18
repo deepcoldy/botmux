@@ -41,7 +41,17 @@ function CommandDetails({ command, openVersion, disabled, onChange, onDelete, on
       {command.source !== 'apis' ? <label>{tr('bytedcliConfig.path')}<input value={command.path.join(' ')} disabled={disabled}
         onChange={event => change({ path: event.currentTarget.value.trim().split(/\s+/).filter(Boolean) })} /></label> : null}
       <label>{tr('bytedcliConfig.effect')}<select aria-label={tr('bytedcliConfig.effect')} value={command.effect} disabled={disabled}
-        onChange={event => change({ effect: event.currentTarget.value })}>
+        onChange={event => {
+          const effect = event.currentTarget.value;
+          // Managed APIs require definition.effect === request.effect; sync both
+          // or the next host validation rejects the otherwise-edited draft.
+          const request = command.value.request;
+          if (command.source === 'apis' && request && typeof request === 'object' && !Array.isArray(request)) {
+            change({ effect, request: { ...(request as Record<string, unknown>), effect } });
+          } else {
+            change({ effect });
+          }
+        }}>
         {(command.source === 'grammar' ? ['read', 'write', 'auth', 'help'] : command.source === 'custom'
           ? ['read', 'write', 'unknown', ...(command.effect === 'conditional' ? ['conditional'] : [])] : ['read', 'write']).map(effect =>
           <option key={effect} value={effect} disabled={effect === 'conditional'}>{tr(`bytedcliConfig.effect.${effect}`)}</option>)}

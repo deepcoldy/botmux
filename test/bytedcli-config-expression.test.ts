@@ -39,6 +39,11 @@ describe('credential-free config expression interpreter', () => {
     const body = evaluate(op('json', raw, options), {});
     expect(body).toEqual({ ids: ['9007199254740993', '123'], size: 2, name: '9007199254740993' });
     expect(evaluate(op('stringify', body, { integerPaths: [['ids', '*']] }), {})).toBe(raw);
+    // Negative integers beyond the safe range must be quoted too, otherwise
+    // JSON.parse silently rounds them (e.g. -9007199254740993 -> -9007199254740992).
+    const negative = evaluate(op('json', '{"ids":[-9007199254740993,-123]}', options), {});
+    expect(negative).toEqual({ ids: ['-9007199254740993', '-123'] });
+    expect(evaluate(op('stringify', negative, { integerPaths: [['ids', '*']] }), {})).toBe('{"ids":[-9007199254740993,-123]}');
     for (const token of ['1e0', '1.0000000000000001', '9007199254740990.5']) {
       expect(evaluate(op('json', `{"ids":[${token}]}`, options), {})).toEqual({ ids: [token] });
     }

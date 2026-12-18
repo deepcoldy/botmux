@@ -61,6 +61,23 @@ describe('actual session bytedcli invocation records', () => {
     writeFileSync(join(path, 'records', 'deadbeef.pending'), JSON.stringify({ ...row, phase: 'result', success: true }));
     expect(queryBytedcliInvocations([path])).toEqual([expect.objectContaining({ outcome: 'unknown', success: null })]);
   });
+  it('refuses non-primitive optional scalars on write and sanitizes crafted legacy records on read', () => {
+    const path = root();
+    const bad: any = { ...row, phase: 'result', actorOpenId: { unexpected: true } };
+    expect(() => appendBytedcliInvocation(path, bad)).toThrow('unsafe_audit_record');
+    // A crafted legacy broker jsonl with an object scalar must not reach query output.
+    const legacy = root();
+    writeFileSync(join(legacy, 'audit.jsonl'), JSON.stringify({
+      phase: 'result', requestId: 'legacy-bad', sessionId: 'session-A', timestamp: row.timestamp,
+      outcome: 'completed', actorOpenId: { unexpected: true }, exitCode: 'not-a-number', command: { bad: true },
+    }) + '\n');
+    const rows = queryBytedcliInvocations([legacy]);
+    expect(rows).toHaveLength(1);
+    expect((rows[0] as any).actorOpenId).toBeUndefined();
+    expect((rows[0] as any).exitCode).toBeUndefined();
+    expect(rows[0].command).toEqual([]);
+    expect(JSON.stringify(rows)).not.toContain('unexpected');
+  });
   it('refuses unsafe audit storage before executing a command', async () => {
     const path = root(), other = root(), audit = join(path, 'audit'), executed = join(path, 'executed'), cli = join(path, 'cli');
     writeFileSync(cli, `#!/bin/sh\ntouch '${executed}'\n`, { mode: 0o755 }); symlinkSync(other, audit);

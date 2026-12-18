@@ -40,9 +40,48 @@ const nodeInvocationIo: BytedcliInvocationIo = { writeFileSync, fsyncSync };
 const invocationKeys = new Set(['schema', 'phase', 'requestId', 'botAppId', 'sessionId', 'turnId', 'timestamp', 'command',
   'executionMode', 'executionIdentity', 'actorOpenId', 'actorUnionId', 'accountUsername', 'accountEmail', 'accountFingerprint','configRevision',
   'source', 'outcome', 'success', 'dispatched', 'exitCode', 'signal', 'durationMs', 'errorCode']);
+const optionalStringKeys = ['turnId', 'actorOpenId', 'actorUnionId', 'accountUsername', 'accountEmail', 'accountFingerprint',
+  'configRevision', 'source', 'outcome', 'errorCode', 'signal'] as const;
+const optionalNumberKeys = ['exitCode', 'durationMs'] as const;
+/** Scalar fields must stay primitives: a nested object/array would be persisted
+ * and later crash a React child render in the audit page. */
+function hasValidScalarFields(record: Record<string, unknown>): boolean {
+  for (const key of optionalStringKeys) {
+    const value = record[key];
+    if (value !== undefined && value !== null && typeof value !== 'string') return false;
+  }
+  for (const key of optionalNumberKeys) {
+    const value = record[key];
+    if (value !== undefined && value !== null && (typeof value !== 'number' || !Number.isFinite(value))) return false;
+  }
+  if (record.success !== undefined && record.success !== null && typeof record.success !== 'boolean') return false;
+  if (record.dispatched !== undefined && typeof record.dispatched !== 'boolean') return false;
+  return true;
+}
+/** Drop (never render) any optional scalar that has the wrong type, so a
+ * tampered/corrupt record cannot cross the query boundary into the UI. */
+function sanitizeInvocationRow<T extends Record<string, unknown>>(row: T): T {
+  if (hasValidScalarFields(row)) return row;
+  const clean: Record<string, unknown> = { ...row };
+  for (const key of [...optionalStringKeys, ...optionalNumberKeys]) {
+    const value = clean[key];
+    const expectedString = (optionalStringKeys as readonly string[]).includes(key);
+    const bad = expectedString
+      ? value !== undefined && value !== null && typeof value !== 'string'
+      : value !== undefined && value !== null && (typeof value !== 'number' || !Number.isFinite(value));
+    if (bad) delete clean[key];
+  }
+  if (clean.success !== undefined && clean.success !== null && typeof clean.success !== 'boolean') delete clean.success;
+  if (clean.dispatched !== undefined && typeof clean.dispatched !== 'boolean') delete clean.dispatched;
+  // The audit page calls row.command.join(' '); a malformed non-string[] from a
+  // hand-edited legacy journal must not reach React as an object.
+  if (!Array.isArray(clean.command) || !clean.command.every(value => typeof value === 'string')) clean.command = [];
+  return clean as T;
+}
 function validInvocation(record: BytedcliInvocationRecord): boolean {
   return !!record && record.schema === 'botmux.bytedcli-invocation.v1'
     && Object.keys(record).every(key => invocationKeys.has(key))
+    && hasValidScalarFields(record as unknown as Record<string, unknown>)
     && ['intent', 'result'].includes(record.phase) && ['mixed', 'user', 'native'].includes(record.executionMode)
     && ['machine', 'actor', 'none'].includes(record.executionIdentity)
     && typeof record.sessionId === 'string' && typeof record.requestId === 'string' && typeof record.botAppId === 'string'
@@ -156,7 +195,9 @@ export function queryBytedcliInvocations(roots: readonly string[], query: Bytedc
           executionIdentity: actual.row.executionIdentity, accountFingerprint: actual.row.accountFingerprint } : {}) } });
     }
   }
-  return [...folded.values()].map(({ row }) => row.phase === 'intent' ? { ...row, outcome: 'unknown', success: null } : row)
+  return [...folded.values()].map(({ row }) => sanitizeInvocationRow(
+    (row.phase === 'intent' ? { ...row, outcome: 'unknown', success: null } : row) as unknown as Record<string, unknown>,
+  ) as unknown as BytedcliInvocationRecord)
     .filter(row => (query.sessionId === undefined || row.sessionId === query.sessionId)
       && (query.botAppId === undefined || row.botAppId === query.botAppId)
       && (query.identity === undefined || row.executionIdentity === query.identity)

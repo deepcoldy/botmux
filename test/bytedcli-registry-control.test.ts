@@ -63,6 +63,20 @@ describe('configuration migration and control',()=>{
     expect(rolled.activationRevision).toBe(before.activationRevision);
   });
 
+  it('rejects unconditional prefix-overlapping declarations that cannot be uniquely routed at runtime', () => {
+    const seed = structuredClone(createBytedcliRegistrySeed()) as any;
+    const template = seed.business[0];
+    seed.business.push(
+      { ...structuredClone(template), id: 'prefix.future', path: ['future'], match: undefined },
+      { ...structuredClone(template), id: 'prefix.future.lookup', path: ['future', 'lookup'], match: undefined },
+    );
+    expect(() => parseBytedcliCommandRegistry(seed)).toThrow('ambiguous_command_declaration');
+    // A conditional prefix is still allowed because its match gates runtime routing.
+    const conditional = structuredClone(seed);
+    conditional.business[conditional.business.length - 2].match = { $op: 'eq', args: [{ $get: ['values', '--x'] }, 'a'] };
+    expect(() => parseBytedcliCommandRegistry(conditional)).not.toThrow();
+  });
+
   it('enforces configured Git parameter restrictions for native and alias bundle inputs',()=>{
     const original=createBytedcliRegistrySeed(),raw=structuredClone(original) as any;
     raw.grammar.adapters[0].allowedFlags=raw.grammar.adapters[0].allowedFlags.filter((flag:string)=>flag!=='--body-file');
@@ -97,7 +111,10 @@ describe('configuration migration and control',()=>{
     withBytedcliRegistrySync(parsed,()=>{
       const inputs={files:[{id:'bundle',dataBase64:'b2s='}]};
       const operation=parseBytedcliOperation(['upload-git','--repo','org/repo','--branch','main','--commit','a'.repeat(40),'--body-file','bundle'],inputs);
-      expect(operation).toMatchObject({id:'git.push',execution:'host-git',argv:expect.arrayContaining(['configured-git','upload','bundle'])});
+      // Bun 1.4.4 的 toMatchObject 内嵌 arrayContaining 会把 matcher 写回接收
+      // 对象、污染后续属性读取；数组断言单独对 operation.argv 做。
+      expect(operation).toMatchObject({id:'git.push',execution:'host-git'});
+      expect(operation.argv).toEqual(expect.arrayContaining(['configured-git','upload','bundle']));
       expect(operation.argv[operation.stagedInputs[0].argvIndex]).toBe('bundle');
       expect(parseBytedcliOperation(operation.argv,inputs)).toEqual(operation);
       expect(()=>parseBytedcliOperation(['botmux-git','push','--repo','org/repo','--branch','main','--commit','a'.repeat(40)])).toThrow();

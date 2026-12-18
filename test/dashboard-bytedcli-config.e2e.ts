@@ -46,7 +46,7 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       await context.addInitScript(() => localStorage.setItem('botmux.dashboard.locale', 'zh'));
       const original = bytedcliConfigBrowserFixture();
       let registry = structuredClone(original), revision = 'control-1', storeRevision = 'store-1', failedRead = true, conflict = true, forbidden = false;
-      const saved: any[] = [], restored: any[] = [], csrfHeaders: string[] = [];
+      const saved: any[] = [], restored: any[] = [], validated: any[] = [], csrfHeaders: string[] = [];
       // The control CAS revision and the raw content revision are distinct
       // namespaces in the real API; history rows are keyed by the latter.
       const snapshot = () => ({ registry, revision, storeRevision, migration: { state: 'migrated' }, history: [
@@ -61,7 +61,9 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
         if (path === '/entry.js') return route.fulfill({ contentType: 'application/javascript', body: bundle.outputFiles[0].text });
         if (path === '/style.css') return route.fulfill({ contentType: 'text/css', body: css });
         if (path === '/api/bytedcli-config/validate') {
-          const candidate = request.postDataJSON().registry;
+          const payload = request.postDataJSON();
+          validated.push(payload);
+          const candidate = payload.registry;
           return route.fulfill({ json: { valid: true, registry: candidate,
             changes: JSON.stringify(candidate) === JSON.stringify(registry) ? [] : [{ kind: 'modified', id: 'slardar.web.data.get', detail: 'event values changed' }] } });
         }
@@ -174,6 +176,17 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       await page.getByRole('button', { name: '保存配置', exact: true }).click();
       await page.getByText('配置已保存并生效。', { exact: true }).waitFor();
       expect(saved[2].registry.custom[1]).toMatchObject({ id: 'custom.new-inspect', declaration: { path: ['new-service', 'inspect'], rule: 'actor', effect: 'unknown' } });
+      // Switching a managed API's effect must sync request.effect; otherwise the
+      // host's assertConfiguredSkillApiDefinitions rejects the draft.
+      await page.getByLabel('声明类型', { exact: true }).selectOption('apis');
+      await page.getByRole('button', { name: '查看 / 编辑: fixture.api.read', exact: true }).click();
+      const apiPanel = page.locator('.bytedcli-config-details');
+      await apiPanel.locator('select[aria-label="读写效果"]').selectOption('write');
+      await page.getByRole('button', { name: '校验并比较', exact: true }).click();
+      await page.getByText('校验通过', { exact: true }).waitFor();
+      const apiPayload = validated.at(-1)!.registry.apis.find((api: any) => api.id === 'fixture.api.read');
+      expect(apiPayload.effect).toBe('write');
+      expect(apiPayload.request.effect).toBe('write');
       forbidden = true;
       await page.getByRole('button', { name: '重新读取', exact: true }).click();
       await page.getByRole('alert').waitFor();

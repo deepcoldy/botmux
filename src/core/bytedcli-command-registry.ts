@@ -123,6 +123,21 @@ export function parseBytedcliCommandRegistry(raw: unknown): BytedcliCommandRegis
   for(const command of adapters??[])for(const p of [command.path,...command.aliases])route(p,command.id,false);
   for(const command of row.business)for(const p of [command.path,...command.aliases])route(p,command.id,command.match!==undefined);
   for(const command of row.apis)for(const invocation of command.invocations)for(const p of [invocation.path,...invocation.aliases??[]])route(p,command.id,invocation.match!==undefined);
+  // An unconditional shorter path that is a strict segment-prefix of a different
+  // unconditional route always matches the longer invocation at runtime and
+  // therefore throws ambiguous_command_declaration. Reject it at save time so
+  // no persisted registry is "valid but impossible to execute". Conditional
+  // prefixes are gated by their match expression at runtime and are allowed.
+  for(const [key,seen]of routes){
+    const words=key.split(' ');
+    for(let length=1;length<words.length;length++){
+      const prefixKey=words.slice(0,length).join(' ');
+      const prefix=routes.get(prefixKey);if(!prefix)continue;
+      for(const longer of seen)for(const shorter of prefix){
+        if(longer.id!==shorter.id&&!longer.conditional&&!shorter.conditional)throw new Error('ambiguous_command_declaration');
+      }
+    }
+  }
   for(const command of row.custom??[])if(routes.has(command.declaration.path.join(' ')))throw new Error('ambiguous_command_declaration');
   if(row.legacyCustomSources!==undefined)for(const [key,value] of Object.entries(ownRecord(row.legacyCustomSources))) {
     if(!/^(?:global|cli_[A-Za-z0-9_-]+)$/.test(key)||typeof value!=='string'||!/^[a-f0-9]{64}$/.test(value))throw new Error('invalid_command_registry');

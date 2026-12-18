@@ -121,7 +121,7 @@ function parseJson(raw: unknown, options: unknown, budget: Budget): unknown {
       } else if (raw[i] === '-' || /[0-9]/.test(raw[i]!)) {
         const token = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(raw.slice(i))?.[0];
         if (!token) throw new Error('config_expression_json');
-        source += /[.eE]/.test(token) || /^[1-9]\d{15,}$/.test(token) ? JSON.stringify(token) : token;
+        source += /[.eE]/.test(token) || /^-?[1-9]\d{15,}$/.test(token) ? JSON.stringify(token) : token;
         i += token.length;
       } else source += raw[i++];
     }
