@@ -246,6 +246,13 @@ function localOffsetString(date: Date): string {
   return `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
 }
 
+/** Browser-local fields for an absolute instant, independent of its source offset. */
+function localDateTimeString(date: Date): string {
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return `${String(local.getUTCFullYear()).padStart(4, '0')}-${pad2(local.getUTCMonth() + 1)}-${pad2(local.getUTCDate())}`
+    + `T${pad2(local.getUTCHours())}:${pad2(local.getUTCMinutes())}`;
+}
+
 export function defaultScheduleBuilderState(nowMs: number = Date.now()): ScheduleBuilderState {
   return {
     mode: 'daily',
@@ -331,13 +338,18 @@ export function parseExpressionToVisual(
 
   const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
   if (isoMatch) {
-    const onceDateTime = `${isoMatch[1]}T${isoMatch[2]}`;
-    const onceSource = Number.isNaN(Date.parse(s))
+    const sourceDateTime = `${isoMatch[1]}T${isoMatch[2]}`;
+    const parsedAt = Date.parse(s);
+    // The editor works in the browser's zone. Convert an existing instant before
+    // editing it; otherwise changing 09:00 to 10:00 would also replace the source
+    // offset with the browser offset and can move the instant by many hours.
+    const onceDateTime = Number.isNaN(parsedAt) ? sourceDateTime : localDateTimeString(new Date(parsedAt));
+    const onceSource = Number.isNaN(parsedAt)
       ? undefined
       : { dateTime: onceDateTime, expression: expr };
     return {
       mode: 'once',
-      time: isoMatch[2]!,
+      time: onceDateTime.slice(11),
       weekdays: [1, 3, 5],
       intervalValue: 30,
       intervalUnit: 'm',

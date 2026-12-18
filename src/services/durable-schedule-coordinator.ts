@@ -557,13 +557,13 @@ export function createDurableScheduleCoordinator(input: {
       const ts = now();
       const larkAppId = safeSegment(claimInput.larkAppId, 'larkAppId');
       const taskId = safeSegment(claimInput.task.id, 'taskId');
-      const occurrenceKey = scheduleOccurrenceKey({
+      let occurrenceKey = scheduleOccurrenceKey({
         task: claimInput.task,
         deadlineDue: claimInput.deadlineDue,
         nextRunAt: claimInput.nextRunAt,
         now: ts,
       });
-      const key = durableScheduleFireKey(larkAppId, taskId, occurrenceKey);
+      let key = durableScheduleFireKey(larkAppId, taskId, occurrenceKey);
       const lifecycle = lifecycleFor(claimInput.task, claimInput.deadlineDue);
 
       try {
@@ -580,6 +580,16 @@ export function createDurableScheduleCoordinator(input: {
               ? peer.cronWallTime === claimInput.cronWallTime
               : peer.plannedNextRunAt !== claimInput.nextRunAt;
             if (repeated) return { kind: 'fold_claimed' };
+          } else {
+            // Both passes of one wall time must contend for the SAME key. If the
+            // second pass claimed its own UTC key after this empty read, a replica
+            // recovering inside the catch-up window could still claim firstKey
+            // between the read and that write. Claim firstKey instead: a late first
+            // pass and every concurrent second pass now serialize on one lease/CAS.
+            occurrenceKey = scheduleOccurrenceKey({
+              task: claimInput.task, deadlineDue: false, nextRunAt: claimInput.firstFoldAt,
+            });
+            key = durableScheduleFireKey(larkAppId, taskId, firstKey);
           }
         }
         if (lifecycle === 'repeat') {

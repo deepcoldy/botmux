@@ -1436,6 +1436,7 @@ function ScheduleRowCard(props: {
     }
     let activeController: AbortController | null = null;
     let disposed = false;
+    let retryTimer: number | undefined;
     const loadHistory = async (): Promise<void> => {
       activeController?.abort();
       const controller = new AbortController();
@@ -1448,6 +1449,9 @@ function ScheduleRowCard(props: {
         console.warn(
           `[schedule-run-history] Failed to load task ${s.id}: ${error instanceof Error ? error.message : String(error)}`,
         );
+        // WeCom has no Lark log-change subscription. Retry only a failed preview;
+        // successful rows do not re-read their history on every list poll.
+        if (s.wecom) retryTimer = window.setTimeout(() => { void loadHistory(); }, 10_000);
       }
     };
     void loadHistory();
@@ -1457,6 +1461,7 @@ function ScheduleRowCard(props: {
     return () => {
       disposed = true;
       activeController?.abort();
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       unsubscribe?.();
     };
   }, [s.id, s.wecom && s.lastRunAt, s.wecom && s.lastStatus]);

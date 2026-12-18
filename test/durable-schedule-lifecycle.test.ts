@@ -9,6 +9,7 @@ import {
   createDurableScheduleCoordinator,
   durableUntilDoneTerminalKey,
   durableScheduleFireKey,
+  scheduleOccurrenceKey,
 } from '../src/services/durable-schedule-coordinator.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
@@ -144,6 +145,56 @@ describe('durable schedule lifecycle settlement', () => {
     await tick('b');
     expect(local('b')?.nextRunAt).toBe('2027-11-08T06:30:00.000Z');
     expect(executions).toEqual([mode === 'unclaimed' ? 'b' : 'a']);
+  });
+
+  it('fences a second fold claim against a late first claim inserted after its empty peer read', async () => {
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/New_York');
+    const schedule = '30 1 * * *';
+    const firstAt = '2027-11-07T05:30:00.000Z';
+    const secondAt = '2027-11-07T06:30:00.000Z';
+    const firstTask = task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: firstAt });
+    const secondTask = { ...firstTask, nextRunAt: secondAt };
+    const firstKey = durableScheduleFireKey(APP, firstTask.id, scheduleOccurrenceKey({
+      task: firstTask, deadlineDue: false, nextRunAt: firstAt,
+    }));
+    const cronWallTime = Date.UTC(2027, 10, 7, 1, 30, 0);
+    vi.setSystemTime(Date.parse(secondAt) + 1000);
+
+    // B observes no first-pass claim. Before its current-key write, A recovers
+    // inside the daily catch-up window and claims that first pass with a fresh lease.
+    const read = store.readAuxiliaryState.bind(store);
+    const peerRead = Promise.withResolvers<void>();
+    const finishRead = Promise.withResolvers<void>();
+    let intercepted = false;
+    const spy = vi.spyOn(store, 'readAuxiliaryState').mockImplementation(async key => {
+      const result = await read(key);
+      if (!intercepted && key === firstKey) {
+        intercepted = true;
+        peerRead.resolve();
+        await finishRead.promise;
+      }
+      return result;
+    });
+    try {
+      const pendingSecond = coords.b.claimOccurrence({
+        task: secondTask, larkAppId: APP, deadlineDue: false, nextRunAt: secondAt,
+        firstFoldAt: firstAt, cronWallTime, plannedNextRunAt: '2027-11-08T06:30:00.000Z', runId: 'run-b',
+      });
+      await peerRead.promise;
+      const first = await coords.a.claimOccurrence({
+        task: firstTask, larkAppId: APP, deadlineDue: false, nextRunAt: firstAt,
+        cronWallTime, plannedNextRunAt: secondAt, runId: 'run-a',
+      });
+      finishRead.resolve();
+      const second = await pendingSecond;
+      expect(first.kind).toBe('claimed');
+      // Only A may own the repeated wall time. B observes A's exact run rather
+      // than committing a second UTC occurrence after its earlier empty read.
+      expect(second).toMatchObject({ kind: 'already_claimed', record: { runId: 'run-a' } });
+    } finally {
+      finishRead.resolve();
+      spy.mockRestore();
+    }
   });
 
   it('distinguishes Panama 00:00 from New York 01:00 even with an intervening half-hour claim', async () => {

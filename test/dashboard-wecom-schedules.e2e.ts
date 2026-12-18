@@ -29,6 +29,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
   let alternateGrant: string;
   let uncertain: boolean;
   let nextCreateFailure: 'uncertain' | 'network' | 'invalid_time' | undefined;
+  let failedLogReads = 0;
   const created = new Map<string, WecomScheduleRequest>();
   const requests: { path: string; csrf?: string; data: WecomScheduleRequest }[] = [];
   const unexpected: string[] = [];
@@ -74,6 +75,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     alternateGrant = '4'.repeat(64);
     uncertain = true;
     nextCreateFailure = undefined;
+    failedLogReads = 0;
     created.clear();
     let mixed = false;
     page = await browser.newPage({ viewport: { width: 1280, height: 920 }, timezoneId: 'America/Los_Angeles', locale: 'zh-CN' });
@@ -119,6 +121,10 @@ describe('Dashboard WeCom schedules in Chromium', () => {
         }
         requests.push({ path, csrf: request.headers()['x-botmux-csrf'], data });
         if (data.action === 'logs') {
+          if (failedLogReads > 0) {
+            failedLogReads -= 1;
+            return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_unavailable' } });
+          }
           const logs = path.endsWith(second) ? [run] : [{ ...run, outcome: 'model_dispatched', error: undefined }];
           return route.fulfill({ json: { ok: true, logs, total: logs.length, hasMore: false } });
         }
@@ -643,5 +649,36 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     await dialog.locator('.schedule-form-submit').click();
     await dialog.waitFor({ state: 'hidden' });
     expect(requests.filter(request => request.data.action === 'create').map(r => r.data.schedule)).toEqual(['2030-01-02T09:00+08:00']);
+  });
+
+  it('retries only the failed WeCom history preview after a transient storage fault', async () => {
+    failedLogReads = 1;
+    await page.goto(`${origin}/?mixed`);
+    const logReads = () => requests.filter(request => request.data.action === 'logs').length;
+    await expect.poll(logReads).toBe(2);
+    await page.clock.install();
+    await page.clock.runFor(10_100);
+    // One of the two initial reads failed. The retry adds exactly that one read;
+    // the healthy row is not re-fetched merely because the list polled again.
+    await expect.poll(logReads).toBe(3);
+  });
+
+  it('edits an explicit-offset one-shot relative to the browser-local instant in Chromium', async () => {
+    const original = '2030-01-02T09:00+08:00';
+    current = { ...task, schedule: original, parsed: { kind: 'once', runAt: '2030-01-02T01:00:00.000Z' } };
+    await page.goto(origin);
+    const row = page.locator('.schedule-list-row').filter({ hasText: definition.name });
+    await row.locator('.schedule-edit-button').click();
+    const dialog = page.locator('.schedule-form-dialog[open]');
+    await dialog.locator('.schedule-builder-toggle').click();
+    const local = dialog.locator('input[type=datetime-local]');
+    expect(await local.inputValue()).toBe('2030-01-01T17:00');
+    await local.fill('2030-01-01T18:00');
+    const expected = '2030-01-01T18:00-08:00';
+    expect(await dialog.locator('input[aria-describedby]').inputValue()).toBe(expected);
+    expect(Date.parse(expected) - Date.parse(original)).toBe(3_600_000);
+    await dialog.locator('.schedule-form-submit').click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(requests.filter(request => request.data.action === 'update').map(request => request.data.schedule)).toEqual([expected]);
   });
 });
