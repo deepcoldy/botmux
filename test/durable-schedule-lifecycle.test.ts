@@ -310,6 +310,29 @@ describe('durable schedule lifecycle settlement', () => {
     }
   });
 
+  it('clears a fresh pair pending marker before a later tick can execute it again', async () => {
+    const schedule = '30 1 * * *';
+    const secondAt = '2027-11-07T06:30:00.000Z';
+    const value = task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: secondAt,
+      nextRunTimeZone: 'America/New_York' });
+    const secondKey = durableScheduleFireKey(APP, value.id, scheduleOccurrenceKey({
+      task: value, deadlineDue: false, nextRunAt: secondAt,
+    }));
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/New_York');
+    installBoth(value);
+    vi.setSystemTime(Date.parse(secondAt) + 1000);
+    await tick('b');
+    expect(executions).toEqual(['b']);
+    expect(parseDurableScheduleFireRecord((await store.readAuxiliaryState(secondKey))!.value).foldPairPending)
+      .toBeUndefined();
+    vi.setSystemTime(Date.parse(secondAt) + 2000);
+    await tick('b');
+    expect(executions).toEqual(['b']);
+    expect(local('b')?.nextRunAt).toBe('2027-11-08T06:30:00.000Z');
+  });
+
   it('finalizes a committed-first/lost-response pair exactly once on the next tick', async () => {
     const schedule = '30 1 * * *';
     const firstAt = '2027-11-07T05:30:00.000Z';
