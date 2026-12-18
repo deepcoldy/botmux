@@ -45,7 +45,7 @@ import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
-import { resolveEntrySpawn } from './self-spawn.js';
+import { resolveEntrySpawn, isStandaloneBinary } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
@@ -2982,22 +2982,41 @@ export function installIdentityWrapper(
   return path;
 }
 
+export interface BytedcliAuditRunnerRuntime {
+  readonly spawn: { command: string; args: string[] };
+  /** Interpreter + source/compiled module surfaces needed by a fresh-root sandbox. */
+  readonly readOnlyPaths: readonly string[];
+}
+
+/** Resolve the audit runner and its sandbox mount contract in one place. */
+export function resolveBytedcliAuditRunnerRuntime(moduleDir = dirname(fileURLToPath(import.meta.url))): BytedcliAuditRunnerRuntime {
+  const runner = moduleDir.endsWith('/src/core')
+    ? { command: process.execPath, args: [...(typeof (globalThis as { Bun?: unknown }).Bun === 'undefined'
+      ? ['--import', createRequire(import.meta.url).resolve('tsx')] : []), resolve(moduleDir, '../bytedcli-audit-runner.ts')] }
+    : resolveEntrySpawn('bytedcli-audit-runner', resolve(moduleDir, '..'));
+  const readOnlyPaths = [canonicalPathNearest(dirname(process.execPath))];
+  if (!isStandaloneBinary()) {
+    // `moduleDir` is <root>/src/core or <root>/dist/core. Mount the real module
+    // root and the real dependency target separately: node_modules may itself be
+    // a symlink outside the source checkout (notably shared worktrees).
+    const installRoot = canonicalPathNearest(resolve(moduleDir, '../..'));
+    readOnlyPaths.push(installRoot, canonicalPathNearest(join(installRoot, 'node_modules')));
+  }
+  return { spawn: runner, readOnlyPaths: [...new Set(readOnlyPaths)] };
+}
+
 /** The helper still execs the real CLI; its supervisor observes exit and identity. */
 function installBytedcliAuditWrapper(binDir: string, dataDir: string, sessionId: string, appId: string,
   real: string, governed: boolean, canonicalPaths: boolean): void {
   const root = canonicalPathNearest(bytedcliInvocationRoot(dataDir, sessionId));
   ensureBytedcliPrivateDirectory(root);
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
-  const runner = moduleDir.endsWith('/src/core')
-    ? { command: process.execPath, args: [...(typeof (globalThis as { Bun?: unknown }).Bun === 'undefined'
-      ? ['--import', createRequire(import.meta.url).resolve('tsx')] : []), resolve(moduleDir, '../bytedcli-audit-runner.ts')] }
-    : resolveEntrySpawn('bytedcli-audit-runner', resolve(moduleDir, '..'));
+  const runtime = resolveBytedcliAuditRunnerRuntime();
   let executable = real;
   if (governed) {
     executable = join(binDir, '.bytedcli-identity');
     atomicWriteFileSync(executable, readFileSync(join(binDir, 'bytedcli'), 'utf8'), { mode: 0o755 });
   }
-  const command = [runner.command, ...runner.args, root, sessionId, appId, governed ? 'user' : 'native', executable]
+  const command = [runtime.spawn.command, ...runtime.spawn.args, root, sessionId, appId, governed ? 'user' : 'native', executable]
     .map(value => sessionVisiblePath(value, canonicalPaths)).map(shellSingleQuote).join(' ');
   atomicWriteFileSync(join(binDir, 'bytedcli'), ['#!/bin/sh', governed ? IDENTITY_WRAPPER_MARKER : '# botmux bytedcli invocation audit wrapper',
     `exec ${command} "$@"`, ''].join('\n'), { mode: 0o755 });
