@@ -53,7 +53,7 @@ const TEXT = {
     missing: '飞书未授予以下权限', review: '应用新版本仍在企业审核，权限需审核通过后才会生效。',
     denied: '这张授权卡不属于当前账号，或已经失效。', invalid: '请粘贴这张授权卡对应、带 code 和 state 的完整回调链接。',
     submitted: '回调链接已提交', switched: '已改用本机回调，请使用新链接授权。',
-    scopeLabels: { 'im:message:readonly': '读取你收到的消息', offline_access: '保持授权并自动续期', 'im:chat:read': '读取群聊信息', 'im:resource': '读取消息中的文件与图片' } as Record<string, string>,
+    scopeLabels: { 'im:message:readonly': '读取你收到的消息', offline_access: '保持授权并自动续期', 'im:chat:read': '读取群聊信息', 'im:resource': '读取消息中的文件与图片', 'im:message.send_as_user': '以你的身份发送消息（高敏）' } as Record<string, string>,
   },
   en: {
     title: 'Lark user authorization', purpose: (bot: string) => `Bot: **${bot}** requests access to Lark as you.`,
@@ -69,7 +69,7 @@ const TEXT = {
     missing: 'Lark did not grant these permissions', review: 'The app version is still under tenant review; these permissions become available only after approval.',
     denied: 'This authorization card belongs to another account or is no longer valid.', invalid: 'Paste the complete callback URL for this card, including its matching code and state.',
     submitted: 'Callback URL submitted', switched: 'Switched to loopback. Use the new link to authorize.',
-    scopeLabels: { 'im:message:readonly': 'Read messages sent to you', offline_access: 'Keep authorization and renew it automatically', 'im:chat:read': 'Read chat information', 'im:resource': 'Read message files and images' } as Record<string, string>,
+    scopeLabels: { 'im:message:readonly': 'Read messages sent to you', offline_access: 'Keep authorization and renew it automatically', 'im:chat:read': 'Read chat information', 'im:resource': 'Read message files and images', 'im:message.send_as_user': 'Send messages as you (sensitive)' } as Record<string, string>,
   },
 };
 
