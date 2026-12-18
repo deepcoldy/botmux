@@ -46,13 +46,16 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       await context.addInitScript(() => localStorage.setItem('botmux.dashboard.locale', 'zh'));
       const original = bytedcliConfigBrowserFixture();
       let registry = structuredClone(original), revision = 'revision-1', failedRead = true, conflict = true, forbidden = false;
-      const saved: any[] = [], restored: any[] = [];
-      const snapshot = () => ({ registry, revision, migration: { state: 'migrated' }, history: [
+      const saved: any[] = [], restored: any[] = [], csrfHeaders: string[] = [];
+      const snapshot = () => ({ registry, revision, migration: { state: 'migrated' }, storeRevision: revision, history: [
         { revision, createdAt: '2026-12-17T08:00:00.000Z' }, { revision: 'revision-0', createdAt: '2026-12-16T08:00:00.000Z' },
       ] });
       await context.route('http://bytedcli-config.test/**', async route => {
         const request = route.request(), path = new URL(request.url()).pathname;
-        if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<html lang="zh" data-theme="light"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script type="module" src="/entry.js"></script></body></html>' });
+        if (request.method() !== 'GET' && path.startsWith('/api/bytedcli-config')) {
+          csrfHeaders.push(request.headers()['x-botmux-csrf'] ?? '');
+        }
+        if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<html lang="zh" data-theme="light"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="botmux-csrf" content="test-csrf-token"><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script type="module" src="/entry.js"></script></body></html>' });
         if (path === '/entry.js') return route.fulfill({ contentType: 'application/javascript', body: bundle.outputFiles[0].text });
         if (path === '/style.css') return route.fulfill({ contentType: 'text/css', body: css });
         if (path === '/api/bytedcli-config/validate') {
@@ -137,6 +140,10 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       await page.getByRole('button', { name: '保存配置', exact: true }).click();
       await page.getByText('配置已保存并生效。', { exact: true }).waitFor();
       expect(saved).toHaveLength(2); expect(saved[1].expectedRevision).toBe('revision-2');
+      // Every mutating request must carry the CSRF ticket the SPA shell minted;
+      // the host rejects missing tokens with control_csrf_invalid.
+      expect(csrfHeaders.length).toBeGreaterThan(0);
+      expect(csrfHeaders.every(header => header === 'test-csrf-token')).toBe(true);
       expect(saved[1].registry.business[0].flags['--ev-type']).toEqual({ type: 'string', minLength: 1, maxLength: 256 });
       expect(saved[1].registry.apis).toEqual(original.apis); expect(saved[1].registry.custom).toEqual((original as any).custom);
       await page.getByLabel('导入 JSON', { exact: true }).setInputFiles({ name: 'broken.json', mimeType: 'application/json', buffer: Buffer.from('{broken') });

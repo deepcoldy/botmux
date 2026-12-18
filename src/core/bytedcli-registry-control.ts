@@ -48,7 +48,10 @@ function controlRevision(snapshot:Pick<ReturnType<BytedcliRegistryStore['read']>
 }
 export function readBytedcliRegistryControl(store=defaultBytedcliRegistryStore()) {
   const snapshot=store.read();const policies=legacyPolicies(store,snapshot.registry);
-  return {...snapshot,registry:effectiveRegistry(snapshot.registry,policies),revision:controlRevision(snapshot,policies),history:store.history()};
+  // `revision` is the control/CAS digest (store content + activation + legacy
+  // policies); history rows are keyed by the raw store content revision, so
+  // expose it separately for the UI's active-version marker.
+  return {...snapshot,storeRevision:snapshot.revision,registry:effectiveRegistry(snapshot.registry,policies),revision:controlRevision(snapshot,policies),history:store.history()};
 }
 function referencedRegistry(store:BytedcliRegistryStore,registry:BytedcliCommandRegistry) {
   const policies=legacyPolicies(store,registry);

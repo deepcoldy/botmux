@@ -15,6 +15,8 @@ export type BytedcliConfigCommand = {
 export interface BytedcliConfigSnapshot {
   registry: BytedcliCommandRegistry;
   revision: string;
+  /** Raw registry content revision that history rows are keyed by; absent on older fixtures. */
+  storeRevision?: string;
   migration: { state: string };
   history: Array<{ revision: string; createdAt: string }>;
 }

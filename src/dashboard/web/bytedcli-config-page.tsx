@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { BytedcliCommandRegistry } from '../../core/bytedcli-config-types.js';
 import { sendJson } from './dashboard-api.js';
+import { controlCsrfHeaders } from './control-csrf.js';
 import { hashQueryParam } from './dashboard-routes.js';
 import { setLeaveGuard } from './leave-guard.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
@@ -128,7 +129,12 @@ export function BytedcliConfigPage() {
   };
   function failure(status: number, body: any): void {
     setValidation(undefined);
-    if (status === 401 || status === 403) {
+    const csrfRejected = body?.error === 'control_csrf_invalid' || body?.error === 'control_origin_forbidden';
+    if (status === 403 && csrfRejected) {
+      // The CSRF ticket expired or the page was cached before the token was
+      // injected. Keep the draft and snapshot; a reload re-mints the ticket.
+      setError(tr('bytedcliConfig.csrfExpired'));
+    } else if (status === 401 || status === 403) {
       setSnapshot(undefined); setDraft(''); setSelected(undefined); setError(tr('bytedcliConfig.forbidden'));
     } else if (status === 409 || body?.error === 'config_changed') setError(tr('bytedcliConfig.changed'));
     else {
@@ -165,7 +171,8 @@ export function BytedcliConfigPage() {
       const response = await sendJson(action === 'save' ? 'PUT' : 'POST',
         `/api/bytedcli-config${action === 'save' ? '' : `/${action}`}`,
         action === 'rollback' ? { revision: rollback, expectedRevision: snapshot.revision }
-          : { registry, ...(action === 'save' ? { expectedRevision: snapshot.revision } : {}) });
+          : { registry, ...(action === 'save' ? { expectedRevision: snapshot.revision } : {}) },
+        controlCsrfHeaders());
       if (!alive.current) return;
       if (!response.ok) return failure(response.status, response.body);
       if (action === 'validate') {
@@ -259,12 +266,18 @@ export function BytedcliConfigPage() {
         </li>)}</ul> : <p>{tr('bytedcliConfig.noChanges')}</p>}
       </section> : null}
       <section className="bytedcli-config-history"><h3>{tr('bytedcliConfig.history')}</h3>
-        {snapshot.history.map(entry => <div className="bytedcli-config-history-row" key={entry.revision}>
-          <code>{entry.revision}</code><time dateTime={entry.createdAt}>{entry.createdAt}</time>
-          {entry.revision === snapshot.revision ? <span>{tr('bytedcliConfig.current')}</span>
-            : <button type="button" disabled={busy} aria-label={`${tr('bytedcliConfig.rollback')}: ${entry.revision}`}
-              onClick={() => setRollback(entry.revision)}>{tr('bytedcliConfig.rollback')}</button>}
-        </div>)}
+        {snapshot.history.map(entry => {
+          const activeStoreRevision = snapshot.storeRevision ?? snapshot.revision;
+          const isActive = entry.revision === activeStoreRevision;
+          return (
+            <div className="bytedcli-config-history-row" key={entry.revision}>
+              <code>{entry.revision}</code><time dateTime={entry.createdAt}>{entry.createdAt}</time>
+              {isActive ? <span>{tr('bytedcliConfig.current')}</span>
+                : <button type="button" disabled={busy} aria-label={`${tr('bytedcliConfig.rollback')}: ${entry.revision}`}
+                  onClick={() => setRollback(entry.revision)}>{tr('bytedcliConfig.rollback')}</button>}
+            </div>
+          );
+        })}
         {rollback ? <div className="bytedcli-config-rollback"><p>{tr('bytedcliConfig.rollbackConfirm')} <code>{rollback}</code></p>
           <div className="bytedcli-config-toolbar"><button type="button" disabled={busy} onClick={() => void mutate('rollback')}>{tr('bytedcliConfig.confirmRollback')}</button>
             <button type="button" disabled={busy} onClick={() => setRollback(undefined)}>{tr('bytedcliConfig.cancel')}</button></div>

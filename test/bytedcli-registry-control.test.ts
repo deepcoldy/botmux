@@ -48,6 +48,21 @@ describe('configuration migration and control',()=>{
     expect(readBytedcliRegistryControl(f.store).revision).not.toBe(initial.revision);
   });
 
+  it('exposes the raw store revision for history markers and no-ops rollback to the active version', () => {
+    const f = fixture();
+    const control = readBytedcliRegistryControl(f.store);
+    const active = f.store.read();
+    // The control CAS revision is a digest that includes activation/policies;
+    // history rows are keyed by the raw content revision, so the UI needs both.
+    expect(control.storeRevision).toBe(active.revision);
+    expect(control.history[0]?.revision).toBe(active.revision);
+    expect(control.revision).not.toBe(active.revision);
+    const before = f.store.read();
+    const rolled = f.store.rollback(active.revision, active.revision);
+    expect(rolled.activationGeneration).toBe(before.activationGeneration);
+    expect(rolled.activationRevision).toBe(before.activationRevision);
+  });
+
   it('enforces configured Git parameter restrictions for native and alias bundle inputs',()=>{
     const original=createBytedcliRegistrySeed(),raw=structuredClone(original) as any;
     raw.grammar.adapters[0].allowedFlags=raw.grammar.adapters[0].allowedFlags.filter((flag:string)=>flag!=='--body-file');

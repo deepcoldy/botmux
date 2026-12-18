@@ -158,7 +158,11 @@ export class BytedcliRegistryStore {
   rollback(revision:string,expectedRevision:string,beforeActivate?:()=>void,expectedActivationRevision?:string):BytedcliRegistrySnapshot {
     return this.locked(()=>{this.consumeCommittedBootstrap();const current=this.activeState();
       if(!current||current.revision!==expectedRevision||expectedActivationRevision!==undefined&&current.activationRevision!==expectedActivationRevision)throw new Error('config_changed');
-      this.version(revision);beforeActivate?.();this.assertActiveUnchanged(current);
+      this.version(revision);
+      // Restoring the already-active content is a no-op activation, mirroring
+      // apply(): do not rotate generation/identity and invalidate in-flight calls.
+      if(revision===current.revision){beforeActivate?.();this.assertActiveUnchanged(current);return this.snapshot(current);}
+      beforeActivate?.();this.assertActiveUnchanged(current);
       return this.snapshot(this.activate(revision,current));});
   }
 }
