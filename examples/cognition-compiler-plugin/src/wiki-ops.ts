@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
   constants,
   fsyncSync,
@@ -770,8 +771,46 @@ export function getGitSymbolicHeadRef(canonicalRoot: string): string | undefined
   return ref.startsWith('refs/') ? ref : undefined;
 }
 
-export function readGitIndexOids(canonicalRoot: string, relPaths: readonly string[]): Map<string, string> {
-  const out = new Map<string, string>();
+export type SupportedGitFileMode = '100644' | '100755';
+
+export interface GitIndexEntry {
+  oid: string;
+  mode: SupportedGitFileMode;
+  stage: string;
+}
+
+export function parseSupportedGitFileMode(rawMode: string, relPath: string): SupportedGitFileMode {
+  if (rawMode === '100644' || rawMode === '100755') return rawMode;
+  throw new SecurityError(
+    'unsupported_git_mode',
+    `Unsupported git file mode ${rawMode || '(empty)'} for ${relPath} (only 100644 and 100755 are supported)`,
+    403,
+  );
+}
+
+export function gitModeToFsMode(gitMode: SupportedGitFileMode): number {
+  return gitMode === '100755' ? 0o755 : 0o644;
+}
+
+function gitIndexEntryEqual(a: GitIndexEntry | undefined, b: GitIndexEntry | undefined): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return a.oid === b.oid && a.mode === b.mode && a.stage === b.stage;
+}
+
+function syncFileExecBitIfNeeded(targetAbs: string, desiredMode: number): void {
+  if (process.platform === 'win32') return;
+  const st = tryLstat(targetAbs);
+  if (!st || st.isSymbolicLink() || !st.isFile()) return;
+  const curExec = st.mode & 0o111;
+  const wantExec = desiredMode & 0o111;
+  if (curExec !== wantExec) {
+    chmodSync(targetAbs, desiredMode & 0o777);
+  }
+}
+
+export function readGitIndexEntries(canonicalRoot: string, relPaths: readonly string[]): Map<string, GitIndexEntry> {
+  const out = new Map<string, GitIndexEntry>();
   if (relPaths.length === 0) return out;
   const res = execGit(canonicalRoot, ['ls-files', '--stage', '-z', '--', ...relPaths]);
   if (res.status !== 0) {
@@ -783,10 +822,19 @@ export function readGitIndexOids(canonicalRoot: string, relPaths: readonly strin
     if (tabIdx <= 0) continue;
     const meta = record.slice(0, tabIdx).split(' ');
     const relPath = record.slice(tabIdx + 1);
+    const rawMode = meta[0] ?? '';
     const oid = meta[1];
-    const stage = meta[2];
+    const stage = meta[2] ?? '0';
     if (!oid || !relPath) continue;
-    out.set(relPath, stage === '0' ? oid : `${stage}:${oid}`);
+    const mode = parseSupportedGitFileMode(rawMode, relPath);
+    if (stage !== '0') {
+      throw new SecurityError(
+        'concurrent_staged_conflict',
+        `Wiki index has unmerged stage ${stage} entry for ${relPath}`,
+        409,
+      );
+    }
+    out.set(relPath, { oid, mode, stage });
   }
   return out;
 }
@@ -797,7 +845,8 @@ export interface PublishedWriteEntry {
   backupAbs?: string;
   publishedSha256: string;
   blobOid?: string;
-  prevIndexOid?: string;
+  gitMode?: SupportedGitFileMode;
+  prevIndexEntry?: GitIndexEntry;
   restoreMode?: number;
 }
 
@@ -805,13 +854,20 @@ export interface PublishedDeleteEntry {
   relPath: string;
   backupAbs: string;
   restoreMode?: number;
-  prevIndexOid?: string;
+  prevIndexEntry?: GitIndexEntry;
 }
 
 export function publishWikiFiles(params: {
   canonicalRoot: string;
   initialHashes: ReadonlyMap<string, string>;
-  actualWrites: ReadonlyArray<{ relPath: string; buf: Buffer; mode?: number; publishedSha256?: string }>;
+  actualWrites: ReadonlyArray<{
+    relPath: string;
+    buf: Buffer;
+    mode?: number;
+    prevMode?: number;
+    gitMode?: SupportedGitFileMode;
+    publishedSha256?: string;
+  }>;
   actualDeletes: readonly string[];
   backupDir: string;
   backupTrustedRoot: string;
@@ -820,6 +876,7 @@ export function publishWikiFiles(params: {
   appliedWrites: PublishedWriteEntry[];
   appliedDeletes: PublishedDeleteEntry[];
   deleteRestoreMode?: number;
+  deleteRestoreModes?: ReadonlyMap<string, number>;
   maxFileBytes?: number;
   onFileWritten?: (relPath: string) => void;
 }): void {
@@ -835,6 +892,7 @@ export function publishWikiFiles(params: {
     appliedWrites,
     appliedDeletes,
     deleteRestoreMode = 0o600,
+    deleteRestoreModes,
     maxFileBytes = DEFAULT_MAX_PUBLISH_FILE_BYTES,
     onFileWritten,
   } = params;
@@ -848,7 +906,11 @@ export function publishWikiFiles(params: {
     }
     if (initialHash === undefined) {
       if (st) {
-        throw new SecurityError('concurrent_modification', `File was created concurrently: ${relPath}`, 409);
+        throw new SecurityError(
+          'concurrent_modification',
+          `File already exists (refusing to overwrite untracked, ignored, or concurrent file): ${relPath}`,
+          409,
+        );
       }
       return { targetAbs: resolved.absPath };
     }
@@ -872,16 +934,32 @@ export function publishWikiFiles(params: {
       backupAbs = join(backupDir, ...w.relPath.split('/'));
       atomicWriteFile(backupAbs, currentBuf, 0o600, backupTrustedRoot);
     }
-    const fileMode = w.mode ?? 0o644;
+    const fileMode = w.mode ?? (w.gitMode ? gitModeToFsMode(w.gitMode) : 0o644);
     const publishedSha256 = w.publishedSha256 ?? sha256Hex(w.buf);
-    atomicWriteFile(targetAbs, w.buf, fileMode, canonicalRoot);
-    // Register strictly AFTER atomicWriteFile succeeds so failed writes are never mis-recorded.
+    if (currentBuf === undefined) {
+      // Strictly exclusive atomic creation for new/restored paths so ignored or concurrently created files are never overwritten.
+      const created = writeFileExclusiveAtomic(targetAbs, w.buf, fileMode, canonicalRoot);
+      if (!created) {
+        throw new SecurityError(
+          'concurrent_modification',
+          `File already exists (refusing to overwrite untracked, ignored, or concurrent file): ${w.relPath}`,
+          409,
+        );
+      }
+    } else {
+      atomicWriteFile(targetAbs, w.buf, fileMode, canonicalRoot);
+    }
+    if (w.gitMode !== undefined || w.mode !== undefined) {
+      syncFileExecBitIfNeeded(targetAbs, fileMode);
+    }
+    // Register strictly AFTER write succeeds so failed writes are never mis-recorded.
     appliedWrites.push({
       relPath: w.relPath,
       existed: currentBuf !== undefined,
       ...(backupAbs ? { backupAbs } : {}),
       publishedSha256,
-      restoreMode: fileMode,
+      ...(w.gitMode ? { gitMode: w.gitMode } : {}),
+      restoreMode: w.prevMode ?? fileMode,
     });
     onFileWritten?.(w.relPath);
   }
@@ -899,7 +977,11 @@ export function publishWikiFiles(params: {
     }
     unlinkSync(targetAbs);
     // Register strictly AFTER unlinkSync succeeds.
-    appliedDeletes.push({ relPath, backupAbs, restoreMode: deleteRestoreMode });
+    appliedDeletes.push({
+      relPath,
+      backupAbs,
+      restoreMode: deleteRestoreModes?.get(relPath) ?? deleteRestoreMode,
+    });
   }
 }
 
@@ -907,8 +989,13 @@ export function commitPublishedWikiChanges(params: {
   canonicalRoot: string;
   tmpIndexPath: string;
   headBefore: string | undefined;
-  prePublishIndexOids: ReadonlyMap<string, string>;
-  actualWrites: ReadonlyArray<{ relPath: string; buf: Buffer; publishedSha256: string }>;
+  prePublishIndexEntries: ReadonlyMap<string, GitIndexEntry>;
+  actualWrites: ReadonlyArray<{
+    relPath: string;
+    buf: Buffer;
+    publishedSha256: string;
+    gitMode?: SupportedGitFileMode;
+  }>;
   actualDeletes: readonly string[];
   appliedWrites: PublishedWriteEntry[];
   appliedDeletes: PublishedDeleteEntry[];
@@ -920,7 +1007,7 @@ export function commitPublishedWikiChanges(params: {
     canonicalRoot,
     tmpIndexPath,
     headBefore,
-    prePublishIndexOids,
+    prePublishIndexEntries,
     actualWrites,
     actualDeletes,
     appliedWrites,
@@ -946,6 +1033,7 @@ export function commitPublishedWikiChanges(params: {
   const appliedWriteByPath = new Map(appliedWrites.map((e) => [e.relPath, e]));
   const appliedDeleteByPath = new Map(appliedDeletes.map((e) => [e.relPath, e]));
   const blobOids = new Map<string, string>();
+  const resolvedGitModes = new Map<string, SupportedGitFileMode>();
   const indexInfoParts: string[] = [];
 
   // Hash exact in-memory published bytes directly into the Git object store instead of re-reading the live working tree.
@@ -953,6 +1041,13 @@ export function commitPublishedWikiChanges(params: {
     if (w.relPath.includes('\0') || w.relPath.includes('\n') || w.relPath.includes('\r')) {
       throw new SecurityError('invalid_path', `Unsafe path for git index: ${w.relPath}`, 400);
     }
+    const prevEntry = prePublishIndexEntries.get(w.relPath);
+    if (prevEntry && prevEntry.stage !== '0') {
+      throw new SecurityError('concurrent_staged_conflict', `Unmerged index entry for ${w.relPath}`, 409);
+    }
+    const gitMode: SupportedGitFileMode = w.gitMode
+      ? parseSupportedGitFileMode(w.gitMode, w.relPath)
+      : (prevEntry ? parseSupportedGitFileMode(prevEntry.mode, w.relPath) : '100644');
     const hashRes = execGit(canonicalRoot, ['hash-object', '-w', '--stdin'], { input: w.buf });
     if (hashRes.status !== 0) {
       throw new Error(`git hash-object failed for ${w.relPath}: ${hashRes.stderr.trim()}`);
@@ -962,18 +1057,24 @@ export function commitPublishedWikiChanges(params: {
       throw new Error(`git hash-object returned invalid OID for ${w.relPath}`);
     }
     blobOids.set(w.relPath, oid);
+    resolvedGitModes.set(w.relPath, gitMode);
     const entry = appliedWriteByPath.get(w.relPath);
     if (entry) {
       entry.blobOid = oid;
-      entry.prevIndexOid = prePublishIndexOids.get(w.relPath);
+      entry.gitMode = gitMode;
+      entry.prevIndexEntry = prevEntry;
     }
-    indexInfoParts.push(`100644 ${oid}\t${w.relPath}\0`);
+    indexInfoParts.push(`${gitMode} ${oid}\t${w.relPath}\0`);
   }
 
   for (const d of actualDeletes) {
+    const prevEntry = prePublishIndexEntries.get(d);
+    if (prevEntry && prevEntry.stage !== '0') {
+      throw new SecurityError('concurrent_staged_conflict', `Unmerged index entry for ${d}`, 409);
+    }
     const entry = appliedDeleteByPath.get(d);
     if (entry) {
-      entry.prevIndexOid = prePublishIndexOids.get(d);
+      entry.prevIndexEntry = prevEntry;
     }
   }
 
@@ -1060,13 +1161,13 @@ export function commitPublishedWikiChanges(params: {
     );
   }
 
-  // Synchronize the real index ONLY for paths whose index entry and live working tree still match our published bytes.
+  // Synchronize the real index ONLY for paths whose index entry and live working tree still match our published bytes and mode.
   try {
-    const postCasIndexOids = readGitIndexOids(canonicalRoot, changedPaths);
+    const postCasIndexEntries = readGitIndexEntries(canonicalRoot, changedPaths);
     const realIndexUpdates: string[] = [];
     const realIndexRemoves: string[] = [];
     for (const w of actualWrites) {
-      if (postCasIndexOids.get(w.relPath) !== prePublishIndexOids.get(w.relPath)) {
+      if (!gitIndexEntryEqual(postCasIndexEntries.get(w.relPath), prePublishIndexEntries.get(w.relPath))) {
         warnings.push(`Skipped real index sync for ${w.relPath}: index modified concurrently`);
         continue;
       }
@@ -1082,13 +1183,22 @@ export function commitPublishedWikiChanges(params: {
           warnings.push(`Skipped real index sync for ${w.relPath}: working tree modified concurrently`);
           continue;
         }
-        realIndexUpdates.push(`100644 ${blobOids.get(w.relPath)!}\t${w.relPath}\0`);
+        const gitMode = resolvedGitModes.get(w.relPath) ?? '100644';
+        if (process.platform !== 'win32') {
+          const curExec = (st.mode & 0o100) !== 0;
+          const wantExec = gitMode === '100755';
+          if (curExec !== wantExec) {
+            warnings.push(`Skipped real index sync for ${w.relPath}: executable mode modified concurrently`);
+            continue;
+          }
+        }
+        realIndexUpdates.push(`${gitMode} ${blobOids.get(w.relPath)!}\t${w.relPath}\0`);
       } catch (err) {
         warnings.push(`Skipped real index sync for ${w.relPath}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     for (const d of actualDeletes) {
-      if (postCasIndexOids.get(d) !== prePublishIndexOids.get(d)) {
+      if (!gitIndexEntryEqual(postCasIndexEntries.get(d), prePublishIndexEntries.get(d))) {
         warnings.push(`Skipped real index removal for ${d}: index modified concurrently`);
         continue;
       }
@@ -1222,7 +1332,9 @@ export function rollbackPublishedWikiChanges(params: {
       }
       if (entry.existed && entry.backupAbs) {
         const backupBuf = readBoundedFileNoFollow(entry.backupAbs, maxFileBytes);
-        atomicWriteFile(targetAbs, backupBuf, entry.restoreMode ?? 0o644, canonicalRoot);
+        const restoreMode = entry.restoreMode ?? 0o644;
+        atomicWriteFile(targetAbs, backupBuf, restoreMode, canonicalRoot);
+        syncFileExecBitIfNeeded(targetAbs, restoreMode);
         restoredPaths.add(entry.relPath);
       } else if (!entry.existed) {
         unlinkSync(targetAbs);
@@ -1243,11 +1355,13 @@ export function rollbackPublishedWikiChanges(params: {
         continue;
       }
       const backupBuf = readBoundedFileNoFollow(entry.backupAbs, maxFileBytes);
-      const created = writeFileExclusiveAtomic(targetAbs, backupBuf, entry.restoreMode ?? 0o600, canonicalRoot);
+      const restoreMode = entry.restoreMode ?? 0o600;
+      const created = writeFileExclusiveAtomic(targetAbs, backupBuf, restoreMode, canonicalRoot);
       if (!created) {
         rollbackErrors.push(`rollback conflict: ${entry.relPath} was recreated concurrently; preserving live entry`);
         continue;
       }
+      syncFileExecBitIfNeeded(targetAbs, restoreMode);
       restoredPaths.add(entry.relPath);
     } catch (rbErr) {
       rollbackErrors.push(`restore delete ${entry.relPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
@@ -1256,31 +1370,39 @@ export function rollbackPublishedWikiChanges(params: {
 
   if (isRepo && headRolledBack && restoredPaths.size > 0) {
     try {
-      const curIndexOids = readGitIndexOids(canonicalRoot, [...restoredPaths]);
+      const curIndexEntries = readGitIndexEntries(canonicalRoot, [...restoredPaths]);
       const restoreUpdates: string[] = [];
       const restoreRemoves: string[] = [];
       for (const entry of appliedWrites) {
         if (!restoredPaths.has(entry.relPath)) continue;
-        const curOid = curIndexOids.get(entry.relPath);
-        if (curOid !== entry.blobOid && curOid !== entry.prevIndexOid) {
+        const cur = curIndexEntries.get(entry.relPath);
+        const matchesPublished = Boolean(
+          cur
+          && entry.blobOid
+          && cur.oid === entry.blobOid
+          && cur.mode === (entry.gitMode ?? '100644')
+          && cur.stage === '0',
+        );
+        const matchesPrev = gitIndexEntryEqual(cur, entry.prevIndexEntry);
+        if (!matchesPublished && !matchesPrev) {
           rollbackErrors.push(`rollback index conflict: ${entry.relPath} index entry changed concurrently`);
           continue;
         }
-        if (entry.prevIndexOid && GIT_OID_RE.test(entry.prevIndexOid)) {
-          restoreUpdates.push(`100644 ${entry.prevIndexOid}\t${entry.relPath}\0`);
-        } else if (!entry.prevIndexOid && curOid !== undefined) {
+        if (entry.prevIndexEntry && entry.prevIndexEntry.stage === '0' && GIT_OID_RE.test(entry.prevIndexEntry.oid)) {
+          restoreUpdates.push(`${entry.prevIndexEntry.mode} ${entry.prevIndexEntry.oid}\t${entry.relPath}\0`);
+        } else if (!entry.prevIndexEntry && cur !== undefined) {
           restoreRemoves.push(`${entry.relPath}\0`);
         }
       }
       for (const entry of appliedDeletes) {
         if (!restoredPaths.has(entry.relPath)) continue;
-        const curOid = curIndexOids.get(entry.relPath);
-        if (curOid !== undefined && curOid !== entry.prevIndexOid) {
+        const cur = curIndexEntries.get(entry.relPath);
+        if (cur !== undefined && !gitIndexEntryEqual(cur, entry.prevIndexEntry)) {
           rollbackErrors.push(`rollback index conflict: ${entry.relPath} index entry changed concurrently`);
           continue;
         }
-        if (entry.prevIndexOid && GIT_OID_RE.test(entry.prevIndexOid)) {
-          restoreUpdates.push(`100644 ${entry.prevIndexOid}\t${entry.relPath}\0`);
+        if (entry.prevIndexEntry && entry.prevIndexEntry.stage === '0' && GIT_OID_RE.test(entry.prevIndexEntry.oid)) {
+          restoreUpdates.push(`${entry.prevIndexEntry.mode} ${entry.prevIndexEntry.oid}\t${entry.relPath}\0`);
         }
       }
       if (restoreUpdates.length > 0) {
@@ -1424,6 +1546,7 @@ export interface RevertWikiOptions {
   stateDir?: string;
   stagingDir?: string;
   backupsDir?: string;
+  onBeforePublish?: () => void;
   onFileWritten?: (relPath: string) => void;
 }
 
@@ -1574,8 +1697,34 @@ export function revertWikiCommit(
       throw new Error(`git diff-tree failed in scratch repo: ${diffRes.stderr.trim()}`);
     }
 
-    const actualWrites: Array<{ relPath: string; buf: Buffer; publishedSha256: string }> = [];
+    const actualWrites: Array<{
+      relPath: string;
+      buf: Buffer;
+      publishedSha256: string;
+      gitMode: SupportedGitFileMode;
+      mode: number;
+      prevMode?: number;
+    }> = [];
     const actualDeletes: string[] = [];
+    // Bind pre-publish verification strictly to prevHead OIDs/modes (never to live working-tree bytes),
+    // so gitignored files at `A` paths and post-lint concurrent edits at `M`/`D` paths are never overwritten.
+    const expectedInitialHashes = new Map<string, string>();
+    const expectedPrevIndex = new Map<string, GitIndexEntry | null>();
+    const deleteRestoreModes = new Map<string, number>();
+
+    const readPrevHeadBlobSha256 = (oldOid: string, relPath: string): string => {
+      if (!GIT_OID_RE.test(oldOid)) {
+        throw new SecurityError('unsafe_revert_entry', `Invalid prevHead blob OID for ${relPath}`, 400);
+      }
+      const oldBlobRes = execGitBuffer(canonicalRoot, ['cat-file', 'blob', oldOid], {
+        maxBuffer: DEFAULT_MAX_PUBLISH_FILE_BYTES,
+      });
+      if (oldBlobRes.status !== 0) {
+        throw new Error(`git cat-file blob failed for prevHead ${relPath}: ${oldBlobRes.stderr.trim()}`);
+      }
+      return sha256Hex(oldBlobRes.stdout);
+    };
+
     for (const item of parseRawDiffTreeZ(diffRes.stdout)) {
       if (
         item.oldMode === '120000'
@@ -1587,9 +1736,37 @@ export function revertWikiCommit(
       }
       resolveSafePath(canonicalRoot, item.relPath, { mustExist: false });
       const kind = item.status[0];
-      if (kind === 'D') {
-        actualDeletes.push(item.relPath);
-      } else if (kind === 'A' || kind === 'M' || kind === 'T') {
+      if (kind === 'A') {
+        if (item.oldMode !== '000000') {
+          throw new SecurityError('unsafe_revert_entry', `Unexpected old mode ${item.oldMode} for added revert path: ${item.relPath}`, 403);
+        }
+        const newGitMode = parseSupportedGitFileMode(item.newMode, item.relPath);
+        if (!GIT_OID_RE.test(item.newOid)) {
+          throw new SecurityError('unsafe_revert_entry', `Invalid reverted blob OID for ${item.relPath}`, 400);
+        }
+        const blobRes = execGitBuffer(scratchRepo, ['cat-file', 'blob', item.newOid], {
+          maxBuffer: DEFAULT_MAX_PUBLISH_FILE_BYTES,
+        });
+        if (blobRes.status !== 0) {
+          throw new Error(`git cat-file blob failed for ${item.relPath}: ${blobRes.stderr.trim()}`);
+        }
+        // Leave item.relPath absent from expectedInitialHashes so publishWikiFiles enforces ENOENT + exclusive creation.
+        expectedPrevIndex.set(item.relPath, null);
+        actualWrites.push({
+          relPath: item.relPath,
+          buf: blobRes.stdout,
+          publishedSha256: sha256Hex(blobRes.stdout),
+          gitMode: newGitMode,
+          mode: gitModeToFsMode(newGitMode),
+        });
+      } else if (kind === 'M') {
+        const oldGitMode = parseSupportedGitFileMode(item.oldMode, item.relPath);
+        const newGitMode = parseSupportedGitFileMode(item.newMode, item.relPath);
+        if (!GIT_OID_RE.test(item.newOid)) {
+          throw new SecurityError('unsafe_revert_entry', `Invalid reverted blob OID for ${item.relPath}`, 400);
+        }
+        expectedInitialHashes.set(item.relPath, readPrevHeadBlobSha256(item.oldOid, item.relPath));
+        expectedPrevIndex.set(item.relPath, { oid: item.oldOid, mode: oldGitMode, stage: '0' });
         const blobRes = execGitBuffer(scratchRepo, ['cat-file', 'blob', item.newOid], {
           maxBuffer: DEFAULT_MAX_PUBLISH_FILE_BYTES,
         });
@@ -1600,7 +1777,21 @@ export function revertWikiCommit(
           relPath: item.relPath,
           buf: blobRes.stdout,
           publishedSha256: sha256Hex(blobRes.stdout),
+          gitMode: newGitMode,
+          mode: gitModeToFsMode(newGitMode),
+          prevMode: gitModeToFsMode(oldGitMode),
         });
+      } else if (kind === 'D') {
+        if (item.newMode !== '000000') {
+          throw new SecurityError('unsafe_revert_entry', `Unexpected new mode ${item.newMode} for deleted revert path: ${item.relPath}`, 403);
+        }
+        const oldGitMode = parseSupportedGitFileMode(item.oldMode, item.relPath);
+        expectedInitialHashes.set(item.relPath, readPrevHeadBlobSha256(item.oldOid, item.relPath));
+        expectedPrevIndex.set(item.relPath, { oid: item.oldOid, mode: oldGitMode, stage: '0' });
+        deleteRestoreModes.set(item.relPath, gitModeToFsMode(oldGitMode));
+        actualDeletes.push(item.relPath);
+      } else {
+        throw new SecurityError('unsafe_revert_entry', `Unsupported revert diff status "${item.status}" for ${item.relPath}`, 403);
       }
     }
     actualWrites.sort((a, b) => compareAscii(a.relPath, b.relPath));
@@ -1634,19 +1825,29 @@ export function revertWikiCommit(
       );
     }
 
+    opts.onBeforePublish?.();
+
     const changedPaths = [...actualWrites.map((w) => w.relPath), ...actualDeletes];
-    const initialHashes = new Map<string, string>();
+    const prePublishIndexEntries = readGitIndexEntries(canonicalRoot, changedPaths);
     for (const relPath of changedPaths) {
-      const targetAbs = resolveSafePath(canonicalRoot, relPath, { mustExist: false }).absPath;
-      const st = tryLstat(targetAbs);
-      if (st) {
-        if (st.isSymbolicLink() || !st.isFile()) {
-          throw new SecurityError('symlink_rejected', `Live wiki path is unsafe: ${relPath}`, 409);
+      const expectedEntry = expectedPrevIndex.get(relPath);
+      const actualEntry = prePublishIndexEntries.get(relPath);
+      if (expectedEntry === null) {
+        if (actualEntry !== undefined) {
+          throw new SecurityError(
+            'concurrent_staged_conflict',
+            `Index entry appeared concurrently for added revert path: ${relPath}`,
+            409,
+          );
         }
-        initialHashes.set(relPath, sha256Hex(readBoundedFileNoFollow(targetAbs, DEFAULT_MAX_PUBLISH_FILE_BYTES)));
+      } else if (!gitIndexEntryEqual(actualEntry, expectedEntry)) {
+        throw new SecurityError(
+          'concurrent_staged_conflict',
+          `Index entry no longer matches prevHead for revert path: ${relPath}`,
+          409,
+        );
       }
     }
-    const prePublishIndexOids = readGitIndexOids(canonicalRoot, changedPaths);
 
     const appliedWrites: PublishedWriteEntry[] = [];
     const appliedDeletes: PublishedDeleteEntry[] = [];
@@ -1655,7 +1856,7 @@ export function revertWikiCommit(
     try {
       publishWikiFiles({
         canonicalRoot,
-        initialHashes,
+        initialHashes: expectedInitialHashes,
         actualWrites,
         actualDeletes,
         backupDir,
@@ -1663,6 +1864,7 @@ export function revertWikiCommit(
         appliedWrites,
         appliedDeletes,
         deleteRestoreMode: 0o644,
+        deleteRestoreModes,
         onFileWritten: opts.onFileWritten,
       });
 
@@ -1670,7 +1872,7 @@ export function revertWikiCommit(
         canonicalRoot,
         tmpIndexPath,
         headBefore: prevHead,
-        prePublishIndexOids,
+        prePublishIndexEntries,
         actualWrites,
         actualDeletes,
         appliedWrites,

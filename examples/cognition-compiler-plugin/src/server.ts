@@ -12,6 +12,11 @@ import { scanBusinessReposReadOnly } from './business-repos.js';
 import { CompileBusyError, runSingleWriterCompile } from './compiler.js';
 import {
   createCompilerDriver,
+  isBusinessProposalKind,
+  isBusinessTarget,
+  isHashFallbackBusinessTarget,
+  isValidBusinessTargetPath,
+  normalizeProposalTargetPath,
   validateUnifiedDiffTarget,
   type CompilerDriver,
   type CompilerDriverInput,
@@ -1271,6 +1276,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           traceKeysById,
           nextTraceCursor,
           businessRepoSummaries,
+          businessRepoConfigs: scopedRepos,
           businessSkillContents,
           dryRun,
           now: nowFn(),
@@ -1526,11 +1532,14 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           let writtenPatchAbs: string | undefined;
           let stalePatchAbs: string | undefined;
           if (body.decision === 'approved') {
-            const targetsBusiness =
-              proposal.kind === 'business_skill'
-              || proposal.kind === 'business_knowledge'
-              || Boolean(proposal.repoName);
-            if (targetsBusiness) {
+            if (isBusinessTarget(proposal)) {
+              if (!isBusinessProposalKind(proposal.kind)) {
+                throw new SecurityError(
+                  'proposal_kind_repo_mismatch',
+                  `Proposal kind "${proposal.kind}" cannot target business repo "${proposal.repoName ?? ''}"`,
+                  403,
+                );
+              }
               const originWiki = proposal.wikiId
                 ? config.wikis.find((w) => w.id === proposal.wikiId)
                 : undefined;
@@ -1548,16 +1557,45 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
                   403,
                 );
               }
+              const repoName = typeof proposal.repoName === 'string' ? proposal.repoName.trim() : '';
+              const repoConfig = repoName
+                ? config.businessRepos.find((r) => r.name === repoName)
+                : undefined;
               if (
-                !proposal.repoName
-                || !originWiki.allowedBusinessRepos?.includes(proposal.repoName)
-                || !config.businessRepos.some((r) => r.name === proposal.repoName)
+                !repoName
+                || !originWiki.allowedBusinessRepos?.includes(repoName)
+                || !repoConfig
               ) {
                 throw new SecurityError(
                   'proposal_repo_not_allowed',
                   `Business repo "${proposal.repoName ?? ''}" is not allowed for wiki "${originWiki.id}"`,
                   403,
                 );
+              }
+              if (!isValidBusinessTargetPath(proposal.kind, proposal.targetPath, repoConfig)) {
+                throw new SecurityError(
+                  'proposal_target_invalid',
+                  `Target path "${proposal.targetPath}" does not match business proposal kind "${proposal.kind}"`,
+                  400,
+                );
+              }
+              const normalizedTarget = normalizeProposalTargetPath(proposal.targetPath);
+              if (isHashFallbackBusinessTarget(normalizedTarget)) {
+                let existsInRepo = false;
+                try {
+                  const resolved = resolveSafePath(repoConfig.root, normalizedTarget, { mustExist: true });
+                  const st = tryLstat(resolved.absPath);
+                  existsInRepo = Boolean(st && st.isFile() && !st.isSymbolicLink());
+                } catch {
+                  existsInRepo = false;
+                }
+                if (!existsInRepo) {
+                  throw new SecurityError(
+                    'proposal_hash_slug_forbidden',
+                    `New business target "${proposal.targetPath}" cannot use a hash-fallback slug`,
+                    400,
+                  );
+                }
               }
             }
 
@@ -1830,6 +1868,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
             traceKeysById: scanned.traceKeysById,
             nextTraceCursor: scanned.nextCursor,
             businessRepoSummaries: snapshots.filter((s) => allowedRepoSet.has(s.name)),
+            businessRepoConfigs: config.businessRepos.filter((r) => allowedRepoSet.has(r.name)),
             businessSkillContents: skillContents.filter((sc) => allowedRepoSet.has(sc.repoName)),
             now: nowFn(),
           });

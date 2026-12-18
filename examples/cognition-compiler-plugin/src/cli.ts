@@ -161,6 +161,7 @@ export async function runCli(subcommand: string | undefined, args: readonly stri
         traceKeysById: scanned.traceKeysById,
         nextTraceCursor: scanned.nextCursor,
         businessRepoSummaries: snapshots,
+        businessRepoConfigs: scopedRepos,
         businessSkillContents: skillContents,
         dryRun: flags.dryRun,
       });

@@ -11,7 +11,12 @@ import {
   collectReferencedInputs,
   getInboxNoteRelPath,
   getTraceCursorKey,
-  isHashFallbackSlug,
+  isBusinessProposalKind,
+  isBusinessTarget,
+  isHashFallbackBusinessTarget,
+  isValidBusinessTargetPath,
+  MAX_RAW_EVIDENCE_IDS,
+  normalizeProposalTargetPath,
   validateUnifiedDiffTarget,
   type CompilerDriver,
 } from './compiler-drivers.js';
@@ -40,8 +45,8 @@ import {
   WIKI_DIR_TO_PAGE_TYPE,
   WIKI_PAGE_DIRS,
   WIKI_PAGE_TYPES,
+  type BusinessRepoConfig,
   type BusinessRepoSnapshot,
-  type CompilerOpenLoopDraft,
   type CompilerRunSummary,
   type CompilerSkillProposalDraft,
   type CompilerWikiUpdate,
@@ -57,15 +62,18 @@ import {
   execGit,
   getCurrentGitHead,
   getGitSymbolicHeadRef,
+  gitModeToFsMode,
   isGitRepo,
   parseSafeFrontmatter,
   publishWikiFiles,
-  readGitIndexOids,
+  readGitIndexEntries,
   readWikiTree,
   rollbackPublishedWikiChanges,
   runBotmuxWikiLint,
+  type GitIndexEntry,
   type PublishedDeleteEntry,
   type PublishedWriteEntry,
+  type SupportedGitFileMode,
   type WikiLintRunner,
 } from './wiki-ops.js';
 
@@ -76,6 +84,13 @@ const INDEX_HARD_MAX_BYTES = 16 * 1024;
 const MAX_STAGE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_WIKI_PAGE_BYTES = 1024 * 1024;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const PERSISTED_COMPILE_STATE_FILES = [
+  'proposals.json',
+  'open-loops.json',
+  'state.json',
+  'compiler-runs.json',
+  'trace-cursor.json',
+] as const;
 
 function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -263,7 +278,8 @@ function resolvePrivacyDomain(
   tracesById: ReadonlyMap<string, ExportedTraceRecord>,
 ): PrivacyDomain {
   for (const ref of evidenceIds) {
-    const id = ref.startsWith('trace:') ? ref.slice('trace:'.length) : ref;
+    const trimmed = ref.trim();
+    const id = trimmed.startsWith('trace:') ? trimmed.slice('trace:'.length) : trimmed;
     const t = tracesById.get(id);
     if (t && (t.scope === 'p2p' || t.mode === 'unknown' || isProtectedTraceRecord(t))) {
       return 'restricted';
@@ -271,20 +287,6 @@ function resolvePrivacyDomain(
   }
   if (wiki.template === 'personal') return 'personal';
   return 'team';
-}
-
-function isHashFallbackSkillTarget(targetPath: string): boolean {
-  const match = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/i.exec(targetPath.replace(/\\/g, '/'));
-  if (!match?.[1]) return false;
-  return isHashFallbackSlug(match[1]);
-}
-
-function isBusinessTargetingProposal(draft: Pick<CompilerSkillProposalDraft, 'kind' | 'repoName'>): boolean {
-  return (
-    draft.kind === 'business_skill'
-    || draft.kind === 'business_knowledge'
-    || Boolean(draft.repoName)
-  );
 }
 
 function sanitizeEvidenceRefs(
@@ -313,27 +315,32 @@ function isProposalAllowedForWiki(
   allowedOncallTraceIds: ReadonlySet<string>,
   scannedRepoFiles: ReadonlyMap<string, ReadonlySet<string>>,
   tracesById: ReadonlyMap<string, ExportedTraceRecord>,
+  businessRepoConfigByName: ReadonlyMap<string, Pick<BusinessRepoConfig, 'skillGlobs' | 'knowledgeGlobs'>>,
 ): boolean {
-  if (!isBusinessTargetingProposal(draft)) {
+  if (!isBusinessTarget(draft)) {
     return true;
   }
 
   if (wiki.template !== 'team') return false;
-  if (!draft.repoName || !allowedRepoSet.has(draft.repoName)) return false;
-  if (!Array.isArray(draft.evidenceIds) || draft.evidenceIds.length === 0) return false;
+  if (!isBusinessProposalKind(draft.kind)) return false;
+  const repoName = typeof draft.repoName === 'string' ? draft.repoName.trim() : '';
+  if (!repoName || !allowedRepoSet.has(repoName)) return false;
+  if (!Array.isArray(draft.evidenceIds) || draft.evidenceIds.length === 0 || draft.evidenceIds.length > MAX_RAW_EVIDENCE_IDS) {
+    return false;
+  }
 
-  const repoFiles = scannedRepoFiles.get(draft.repoName);
+  const repoFiles = scannedRepoFiles.get(repoName);
   for (const rawRef of draft.evidenceIds) {
     if (typeof rawRef !== 'string') return false;
     const ref = rawRef.trim();
-    if (!ref || ref.length > 256 || CONTROL_CHAR_RE.test(ref)) return false;
+    if (!ref || ref.length > 256 || CONTROL_CHAR_RE.test(rawRef)) return false;
     if (ref.startsWith('repo:')) {
       const rest = ref.slice('repo:'.length);
       const colonIdx = rest.indexOf(':');
       if (colonIdx <= 0) return false;
       const refRepo = rest.slice(0, colonIdx);
       const refRelPath = rest.slice(colonIdx + 1);
-      if (refRepo !== draft.repoName || !allowedRepoSet.has(refRepo)) return false;
+      if (refRepo !== repoName || !allowedRepoSet.has(refRepo)) return false;
       if (!refRelPath || !repoFiles?.has(refRelPath)) return false;
       continue;
     }
@@ -347,10 +354,16 @@ function isProposalAllowedForWiki(
     return false;
   }
 
-  const normalizedTarget = draft.targetPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  const repoConfig = businessRepoConfigByName.get(repoName);
+  if (!isValidBusinessTargetPath(draft.kind, draft.targetPath, repoConfig)) {
+    return false;
+  }
+
+  const normalizedTarget = normalizeProposalTargetPath(draft.targetPath);
   const targetExistsInScannedRepo = repoFiles?.has(normalizedTarget) === true;
-  // Hash-fallback slug targets cannot be created as new business skills; neither beforeContent nor repo: evidence bypasses this.
-  if (!targetExistsInScannedRepo && draft.kind === 'business_skill' && isHashFallbackSkillTarget(normalizedTarget)) {
+  // Hash-fallback slug targets cannot be created as new business targets (skill or knowledge);
+  // neither beforeContent nor repo: evidence bypasses this.
+  if (!targetExistsInScannedRepo && isHashFallbackBusinessTarget(normalizedTarget)) {
     return false;
   }
 
@@ -390,6 +403,7 @@ export interface RunCompileOptions {
   traceKeysById?: Record<string, string>;
   nextTraceCursor?: TraceCursorMap;
   businessRepoSummaries: BusinessRepoSnapshot[];
+  businessRepoConfigs?: readonly Pick<BusinessRepoConfig, 'name' | 'skillGlobs' | 'knowledgeGlobs'>[];
   businessSkillContents?: readonly ScannedBusinessSkillContent[];
   dryRun?: boolean;
   now?: Date;
@@ -418,13 +432,18 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
   const tracesById = new Map<string, ExportedTraceRecord>(safeTraces.map((t) => [t.traceId, t]));
   const oncallNonP2pTraces = safeTraces.filter((t) => t.mode === 'oncall' && t.scope !== 'p2p');
   const allowedOncallTraceIds = new Set(oncallNonP2pTraces.map((t) => t.traceId));
-  const hasNonOncallTrace = safeTraces.some((t) => t.mode !== 'oncall' || t.scope === 'p2p');
 
   const allowedRepoSet = new Set(
     wiki.template === 'team' ? (wiki.allowedBusinessRepos ?? []) : [],
   );
   const scopedBusinessRepoSummaries = opts.businessRepoSummaries.filter((r) => allowedRepoSet.has(r.name));
   const scopedBusinessSkillContents = (opts.businessSkillContents ?? []).filter((sc) => allowedRepoSet.has(sc.repoName));
+  const businessRepoConfigByName = new Map<string, Pick<BusinessRepoConfig, 'skillGlobs' | 'knowledgeGlobs'>>();
+  for (const rc of opts.businessRepoConfigs ?? []) {
+    if (allowedRepoSet.has(rc.name)) {
+      businessRepoConfigByName.set(rc.name, rc);
+    }
+  }
   const scannedRepoFiles = new Map<string, Set<string>>();
   for (const repo of scopedBusinessRepoSummaries) {
     const set = scannedRepoFiles.get(repo.name) ?? new Set<string>();
@@ -448,25 +467,8 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
   let headSymRefBefore: string | undefined;
   let preserveBackupDir = false;
   let touchedRealWiki = false;
-  let cursorSnapshotBefore: TraceCursorMap | undefined;
-  let cursorAdvanced = false;
+  let stateRollbackErrors: string[] = [];
   const isRepo = isGitRepo(canonicalRoot);
-
-  const advanceCursorKeysWithSnapshot = (keys: readonly string[]): void => {
-    if (dryRun || !opts.nextTraceCursor || keys.length === 0) return;
-    storage.withStateLock(() => {
-      cursorSnapshotBefore = structuredClone(storage.loadTraceCursor(wiki.id));
-      cursorAdvanced = true;
-      storage.updateTraceCursor(wiki.id, (cur) => {
-        for (const key of keys) {
-          const entry = opts.nextTraceCursor![key];
-          if (entry) {
-            cur[key] = entry;
-          }
-        }
-      });
-    });
-  };
 
   // Acquire wiki lock immediately before entering try/finally so no directory creation can leak the lock.
   const releaseLock = acquireWikiLock(canonicalRoot, wiki.id, { locksDir: storage.locksDir() });
@@ -494,123 +496,98 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       stagingTree.inbox.map((n) => [getInboxNoteRelPath(n), n]),
     );
     const knownTraceKeys = new Set(safeTraces.map((t) => getTraceCursorKey(t, traceKeysById)));
+    const wikiInputTraceKeys = new Set(knownTraceKeys);
+    const bizInputTraceKeys = new Set(oncallNonP2pTraces.map((t) => getTraceCursorKey(t, traceKeysById)));
 
-    // Input-side business privacy isolation: when a team wiki with allowedBusinessRepos receives any
-    // non-business trace (general/p2p/unknown), split into two isolated driver calls so non-business
-    // trace text never enters the same LLM/driver request that can emit business proposals.
+    // Always isolate business-proposal generation into a dedicated `business` track pass whenever a
+    // team wiki has scoped business repos to evaluate, so historical wiki index/page summaries and
+    // inbox notes never enter the same request as business repo assets (even on oncall-only batches).
     const isTeamWithBizRepos = wiki.template === 'team' && allowedRepoSet.size > 0;
     const hasScopedBizRepos = isTeamWithBizRepos && scopedBusinessRepoSummaries.length > 0;
     const hasBloatedBizSkill = scopedBusinessRepoSummaries.some((r) => r.bloatItems > 0);
-    const shouldSplitBusinessTrack = isTeamWithBizRepos && hasNonOncallTrace;
+    const shouldRunBusinessTrack = hasScopedBizRepos
+      && (oncallNonP2pTraces.length > 0 || (hasBloatedBizSkill && (stagingTree.inbox.length > 0 || safeTraces.length > 0)));
 
-    let rawWikiUpdates: CompilerWikiUpdate[];
-    let rawOpenLoops: CompilerOpenLoopDraft[];
-    let candidateProposals: CompilerSkillProposalDraft[];
-    let rawConsumedInboxPaths: string[];
-    let rawProcessedTraceKeys: string[];
-    let driverSummary: string;
-    let driverTruncatedOrFiltered = false;
-    let rejectedOutputCount = 0;
+    const wikiPassOut = await driver.compile({
+      wiki,
+      inboxNotes: stagingTree.inbox,
+      newTraces: safeTraces,
+      traceKeysById,
+      existingIndex: stagingTree.indexMd,
+      relevantPages: stagingTree.pages,
+      businessRepoSummaries: [],
+      businessSkillContents: [],
+      salt: storage.redactionSalt,
+      compileTrack: 'wiki',
+      allowBusinessProposals: false,
+    });
+    const wikiTruncatedOrFiltered = Boolean(wikiPassOut.truncatedOrFiltered);
+    let wikiRejectedOutputCount = 0;
 
-    if (shouldSplitBusinessTrack) {
-      const wikiPassOut = await driver.compile({
-        wiki,
-        inboxNotes: stagingTree.inbox,
-        newTraces: safeTraces,
-        traceKeysById,
-        existingIndex: stagingTree.indexMd,
-        relevantPages: stagingTree.pages,
-        businessRepoSummaries: [],
-        businessSkillContents: [],
-        salt: storage.redactionSalt,
-        compileTrack: 'wiki',
-        allowBusinessProposals: false,
-      });
-      if (wikiPassOut.truncatedOrFiltered) driverTruncatedOrFiltered = true;
-
-      const nonBizProposals: CompilerSkillProposalDraft[] = [];
-      for (const draft of wikiPassOut.skillProposals) {
-        if (isBusinessTargetingProposal(draft)) {
-          rejectedOutputCount += 1;
-          continue;
-        }
-        nonBizProposals.push(draft);
+    const candidateProposals: Array<{ draft: CompilerSkillProposalDraft; sourceTrack: 'wiki' | 'business' }> = [];
+    for (const draft of wikiPassOut.skillProposals) {
+      if (isBusinessTarget(draft)) {
+        wikiRejectedOutputCount += 1;
+        continue;
       }
-
-      const bizProposals: CompilerSkillProposalDraft[] = [];
-      const bizProcessedTraceKeys: string[] = [];
-      if (
-        hasScopedBizRepos
-        && (oncallNonP2pTraces.length > 0 || (hasBloatedBizSkill && (stagingTree.inbox.length > 0 || safeTraces.length > 0)))
-      ) {
-        const oncallKeysById: Record<string, string> = {};
-        for (const t of oncallNonP2pTraces) {
-          oncallKeysById[t.traceId] = getTraceCursorKey(t, traceKeysById);
-        }
-        const bizPassOut = await driver.compile({
-          wiki,
-          inboxNotes: [],
-          newTraces: oncallNonP2pTraces,
-          traceKeysById: oncallKeysById,
-          existingIndex: '',
-          relevantPages: [],
-          businessRepoSummaries: scopedBusinessRepoSummaries,
-          businessSkillContents: scopedBusinessSkillContents,
-          salt: storage.redactionSalt,
-          compileTrack: 'business',
-          allowBusinessProposals: true,
-        });
-        if (bizPassOut.truncatedOrFiltered) driverTruncatedOrFiltered = true;
-        for (const draft of bizPassOut.skillProposals) {
-          if (!isBusinessTargetingProposal(draft)) {
-            rejectedOutputCount += 1;
-            continue;
-          }
-          bizProposals.push(draft);
-        }
-        for (const k of bizPassOut.processedTraceKeys ?? []) {
-          bizProcessedTraceKeys.push(k);
-        }
-      }
-
-      rawWikiUpdates = wikiPassOut.wikiUpdates;
-      rawOpenLoops = wikiPassOut.openLoops;
-      candidateProposals = [...nonBizProposals, ...bizProposals];
-      rawConsumedInboxPaths = wikiPassOut.consumedInboxPaths ?? [];
-      rawProcessedTraceKeys = [...(wikiPassOut.processedTraceKeys ?? []), ...bizProcessedTraceKeys];
-      driverSummary = wikiPassOut.summary;
-    } else {
-      const allowBizSingle = hasScopedBizRepos && !hasNonOncallTrace;
-      const singleOut = await driver.compile({
-        wiki,
-        inboxNotes: stagingTree.inbox,
-        newTraces: safeTraces,
-        traceKeysById,
-        existingIndex: stagingTree.indexMd,
-        relevantPages: stagingTree.pages,
-        businessRepoSummaries: allowBizSingle ? scopedBusinessRepoSummaries : [],
-        businessSkillContents: allowBizSingle ? scopedBusinessSkillContents : [],
-        salt: storage.redactionSalt,
-        compileTrack: allowBizSingle ? 'both' : 'wiki',
-        allowBusinessProposals: allowBizSingle,
-      });
-      if (singleOut.truncatedOrFiltered) driverTruncatedOrFiltered = true;
-      rawWikiUpdates = singleOut.wikiUpdates;
-      rawOpenLoops = singleOut.openLoops;
-      candidateProposals = [];
-      for (const draft of singleOut.skillProposals) {
-        if (!allowBizSingle && isBusinessTargetingProposal(draft)) {
-          rejectedOutputCount += 1;
-          continue;
-        }
-        candidateProposals.push(draft);
-      }
-      rawConsumedInboxPaths = singleOut.consumedInboxPaths ?? [];
-      rawProcessedTraceKeys = singleOut.processedTraceKeys ?? [];
-      driverSummary = singleOut.summary;
+      candidateProposals.push({ draft, sourceTrack: 'wiki' });
     }
 
-    // Reconcile explicit consumedInboxPaths and processedTraceKeys against the actual staged snapshot.
+    let bizTrackRan = false;
+    let bizTruncatedOrFiltered = false;
+    let bizRejectedOutputCount = 0;
+    let rawBizProcessedTraceKeys: string[] = [];
+    if (shouldRunBusinessTrack) {
+      bizTrackRan = true;
+      const oncallKeysById: Record<string, string> = {};
+      for (const t of oncallNonP2pTraces) {
+        oncallKeysById[t.traceId] = getTraceCursorKey(t, traceKeysById);
+      }
+      const bizPassOut = await driver.compile({
+        wiki,
+        inboxNotes: [],
+        newTraces: oncallNonP2pTraces,
+        traceKeysById: oncallKeysById,
+        existingIndex: '',
+        relevantPages: [],
+        businessRepoSummaries: scopedBusinessRepoSummaries,
+        businessSkillContents: scopedBusinessSkillContents,
+        salt: storage.redactionSalt,
+        compileTrack: 'business',
+        allowBusinessProposals: true,
+      });
+      if (bizPassOut.truncatedOrFiltered) bizTruncatedOrFiltered = true;
+      if (bizPassOut.wikiUpdates.length > 0 || bizPassOut.openLoops.length > 0) {
+        bizRejectedOutputCount += bizPassOut.wikiUpdates.length + bizPassOut.openLoops.length;
+      }
+      for (const draft of bizPassOut.skillProposals) {
+        if (!isBusinessTarget(draft)) {
+          bizRejectedOutputCount += 1;
+          continue;
+        }
+        candidateProposals.push({ draft, sourceTrack: 'business' });
+      }
+      rawBizProcessedTraceKeys = bizPassOut.processedTraceKeys ?? [];
+    }
+
+    const rawWikiUpdates = wikiPassOut.wikiUpdates;
+    const rawOpenLoops = wikiPassOut.openLoops;
+    // Inbox notes are exclusively owned by the wiki track; the business track can never acknowledge inbox items.
+    const rawConsumedInboxPaths = wikiPassOut.consumedInboxPaths ?? [];
+    const driverSummary = wikiPassOut.summary;
+
+    const resolveTraceKeySet = (rawKeys: readonly string[], allowedSet: ReadonlySet<string>): Set<string> => {
+      const out = new Set<string>();
+      for (const rawKey of rawKeys) {
+        const resolvedKey = knownTraceKeys.has(rawKey) ? rawKey : traceKeysById[rawKey];
+        if (resolvedKey && allowedSet.has(resolvedKey)) {
+          out.add(resolvedKey);
+        }
+      }
+      return out;
+    };
+
+    // Reconcile explicit consumedInboxPaths against the actual staged snapshot.
     let validConsumedInboxPaths: string[] = [];
     for (const rawPath of rawConsumedInboxPaths) {
       const norm = rawPath.replace(/\\/g, '/').startsWith('inbox/') ? rawPath.replace(/\\/g, '/') : `inbox/${rawPath}`;
@@ -619,15 +596,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       }
     }
 
-    let validProcessedTraceKeys: string[] = [];
-    for (const rawKey of rawProcessedTraceKeys) {
-      const resolvedKey = knownTraceKeys.has(rawKey) ? rawKey : traceKeysById[rawKey];
-      if (resolvedKey && knownTraceKeys.has(resolvedKey) && !validProcessedTraceKeys.includes(resolvedKey)) {
-        validProcessedTraceKeys.push(resolvedKey);
-      }
-    }
-
-    // Enforce privacy-domain, real-scan binding, and target-path diff boundaries across ALL drivers before any persistence.
+    // Enforce privacy-domain, kind/repo/targetPath, real-scan binding, and diff boundaries across ALL drivers before persistence.
     const skillContentByKey = new Map<string, ScannedBusinessSkillContent>();
     for (const sc of scopedBusinessSkillContents) {
       skillContentByKey.set(`${sc.repoName}:${sc.path}`, sc);
@@ -635,18 +604,30 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
 
     const allowedProposals: Array<{
       draft: CompilerSkillProposalDraft;
+      sourceTrack: 'wiki' | 'business';
       beforeBytes: number;
       afterBytes: number;
       scrubbedDiff: string;
       privacyDomain: PrivacyDomain;
     }> = [];
-    for (const draft of candidateProposals) {
-      if (!isProposalAllowedForWiki(draft, wiki, allowedRepoSet, allowedOncallTraceIds, scannedRepoFiles, tracesById)) {
-        rejectedOutputCount += 1;
+    for (const { draft, sourceTrack } of candidateProposals) {
+      if (
+        !isProposalAllowedForWiki(
+          draft,
+          wiki,
+          allowedRepoSet,
+          allowedOncallTraceIds,
+          scannedRepoFiles,
+          tracesById,
+          businessRepoConfigByName,
+        )
+      ) {
+        if (sourceTrack === 'business') bizRejectedOutputCount += 1;
+        else wikiRejectedOutputCount += 1;
         continue;
       }
-      const isBiz = isBusinessTargetingProposal(draft);
-      const normalizedTarget = draft.targetPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+      const isBiz = isBusinessTarget(draft);
+      const normalizedTarget = normalizeProposalTargetPath(draft.targetPath);
       const targetExistsInScannedRepo = Boolean(draft.repoName && scannedRepoFiles.get(draft.repoName)?.has(normalizedTarget));
       const matchedSkill = draft.repoName
         ? skillContentByKey.get(`${draft.repoName}:${normalizedTarget}`)
@@ -667,11 +648,13 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         ? draft.diff
         : buildUnifiedDiff(draft.targetPath, effectiveBeforeContent, draft.afterContent);
       if (!validateUnifiedDiffTarget(rawDiff, draft.targetPath)) {
-        rejectedOutputCount += 1;
+        if (sourceTrack === 'business') bizRejectedOutputCount += 1;
+        else wikiRejectedOutputCount += 1;
         continue;
       }
       allowedProposals.push({
         draft,
+        sourceTrack,
         beforeBytes,
         afterBytes,
         scrubbedDiff: scrubText(rawDiff, scrubOpts),
@@ -679,21 +662,61 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       });
     }
 
-    // Whenever ANY truncation, invalid-output filtering, or privacy rejection occurred, narrow acknowledged
-    // inputs strictly to those referenced by the final retained outputs.
-    const hadOutputDropped = driverTruncatedOrFiltered || rejectedOutputCount > 0;
-    if (hadOutputDropped) {
-      const retainedRefs = collectReferencedInputs(
+    // Track-separated consumption reconciliation:
+    // - Never union business-track processedTraceKeys into wiki-track acknowledgements.
+    // - Any trace entering the wiki track MUST be confirmed by the wiki track; if it also entered
+    //   the business track, it must be confirmed by BOTH tracks (additional intersection gate).
+    // - Any truncation, capacity skip, invalid-output filtering, or rejection on a track narrows
+    //   that track's acknowledgements strictly to inputs referenced by its retained outputs.
+    const retainedWikiProposals = allowedProposals.filter((p) => p.sourceTrack === 'wiki').map((p) => p.draft);
+    const retainedBizProposals = allowedProposals.filter((p) => p.sourceTrack === 'business').map((p) => p.draft);
+
+    let wikiConfirmedTraceKeys = resolveTraceKeySet(wikiPassOut.processedTraceKeys ?? [], wikiInputTraceKeys);
+    if (wikiTruncatedOrFiltered || wikiRejectedOutputCount > 0) {
+      const wikiRetainedRefs = collectReferencedInputs(
         {
           wikiUpdates: rawWikiUpdates,
-          skillProposals: allowedProposals.map((p) => p.draft),
+          skillProposals: retainedWikiProposals,
           openLoops: rawOpenLoops,
         },
         traceIdToKeyMap,
-        knownTraceKeys,
+        wikiInputTraceKeys,
       );
-      validConsumedInboxPaths = validConsumedInboxPaths.filter((p) => retainedRefs.inboxPaths.has(p));
-      validProcessedTraceKeys = validProcessedTraceKeys.filter((k) => retainedRefs.traceKeys.has(k));
+      validConsumedInboxPaths = validConsumedInboxPaths.filter((p) => wikiRetainedRefs.inboxPaths.has(p));
+      wikiConfirmedTraceKeys = new Set([...wikiConfirmedTraceKeys].filter((k) => wikiRetainedRefs.traceKeys.has(k)));
+    }
+
+    const bizRetainedTraceKeys = bizTrackRan
+      ? collectReferencedInputs(
+          { wikiUpdates: [], skillProposals: retainedBizProposals, openLoops: [] },
+          traceIdToKeyMap,
+          bizInputTraceKeys,
+        ).traceKeys
+      : new Set<string>();
+    let bizConfirmedTraceKeys = bizTrackRan
+      ? resolveTraceKeySet(rawBizProcessedTraceKeys, bizInputTraceKeys)
+      : new Set<string>();
+    if (bizTrackRan && (bizTruncatedOrFiltered || bizRejectedOutputCount > 0)) {
+      bizConfirmedTraceKeys = new Set([...bizConfirmedTraceKeys].filter((k) => bizRetainedTraceKeys.has(k)));
+    }
+
+    const validProcessedTraceKeys: string[] = [];
+    for (const key of knownTraceKeys) {
+      const inWiki = wikiInputTraceKeys.has(key);
+      const inBiz = bizTrackRan && bizInputTraceKeys.has(key);
+      if (inWiki && inBiz) {
+        if (wikiConfirmedTraceKeys.has(key) && bizConfirmedTraceKeys.has(key)) {
+          validProcessedTraceKeys.push(key);
+        }
+      } else if (inWiki) {
+        if (wikiConfirmedTraceKeys.has(key)) {
+          validProcessedTraceKeys.push(key);
+        }
+      } else if (inBiz) {
+        if (bizConfirmedTraceKeys.has(key) && bizRetainedTraceKeys.has(key)) {
+          validProcessedTraceKeys.push(key);
+        }
+      }
     }
 
     if (
@@ -721,9 +744,23 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         summary: 'No changes detected.',
       };
       storage.withStateLock(() => {
-        storage.appendCompilerRun(summary);
-        if (!dryRun && lint.ok) {
-          advanceCursorKeysWithSnapshot(validProcessedTraceKeys);
+        const snapshots = storage.captureStateFileSnapshots(['compiler-runs.json', 'trace-cursor.json']);
+        const touched = new Set<string>();
+        try {
+          touched.add('compiler-runs.json');
+          storage.appendCompilerRun(summary);
+          if (!dryRun && lint.ok && opts.nextTraceCursor && validProcessedTraceKeys.length > 0) {
+            touched.add('trace-cursor.json');
+            storage.updateTraceCursor(wiki.id, (cur) => {
+              for (const key of validProcessedTraceKeys) {
+                const entry = opts.nextTraceCursor![key];
+                if (entry) cur[key] = entry;
+              }
+            });
+          }
+        } catch (persistErr) {
+          stateRollbackErrors.push(...storage.restoreStateFileSnapshots(snapshots, [...touched]));
+          throw persistErr;
         }
       });
       return summary;
@@ -833,7 +870,14 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
     }
 
     // Compute the exact minimal file list to publish to the real wiki.
-    const actualWrites: Array<{ relPath: string; buf: Buffer; publishedSha256: string }> = [];
+    const actualWrites: Array<{
+      relPath: string;
+      buf: Buffer;
+      publishedSha256: string;
+      gitMode?: SupportedGitFileMode;
+      mode?: number;
+      prevMode?: number;
+    }> = [];
     for (const relPath of [...stagedWrites].sort(compareAscii)) {
       const stagedBuf = readBoundedFileNoFollow(resolveSafePath(stagingDir, relPath, { mustExist: true }).absPath, MAX_STAGE_FILE_BYTES);
       const stagedHash = sha256Hex(stagedBuf);
@@ -847,7 +891,8 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
     const changedPaths = [...actualWrites.map((w) => w.relPath), ...actualDeletes];
 
     // Pre-flight verification before touching the live wiki.
-    let prePublishIndexOids = new Map<string, string>();
+    let prePublishIndexEntries = new Map<string, GitIndexEntry>();
+    const deleteRestoreModes = new Map<string, number>();
     if (isRepo && changedPaths.length > 0) {
       const currentHead = getCurrentGitHead(canonicalRoot);
       if (currentHead !== headBefore) {
@@ -882,7 +927,22 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
           );
         }
       }
-      prePublishIndexOids = readGitIndexOids(canonicalRoot, changedPaths);
+      prePublishIndexEntries = readGitIndexEntries(canonicalRoot, changedPaths);
+      for (const w of actualWrites) {
+        const prevEntry = prePublishIndexEntries.get(w.relPath);
+        const gitMode: SupportedGitFileMode = prevEntry?.mode ?? '100644';
+        w.gitMode = gitMode;
+        w.mode = gitModeToFsMode(gitMode);
+        if (prevEntry) {
+          w.prevMode = gitModeToFsMode(prevEntry.mode);
+        }
+      }
+      for (const d of actualDeletes) {
+        const prevEntry = prePublishIndexEntries.get(d);
+        if (prevEntry?.mode === '100755') {
+          deleteRestoreModes.set(d, 0o755);
+        }
+      }
     }
 
     // Publish exact file edits and inbox removals with per-file backups (registering strictly after success).
@@ -900,6 +960,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         appliedWrites,
         appliedDeletes,
         deleteRestoreMode: 0o600,
+        deleteRestoreModes,
         maxFileBytes: MAX_STAGE_FILE_BYTES,
         onFileWritten: opts.onFileWritten,
       });
@@ -918,7 +979,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         canonicalRoot,
         tmpIndexPath,
         headBefore,
-        prePublishIndexOids,
+        prePublishIndexEntries,
         actualWrites,
         actualDeletes,
         appliedWrites,
@@ -935,135 +996,157 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
 
     const finishedAt = new Date().toISOString();
 
-    // Persist proposals, openLoops, wikiStatus, and compiler-runs.json under .state.lock FIRST,
-    // and advance trace-cursor.json LAST so any earlier failure leaves the cursor untouched.
+    // Snapshot all 5 state files and persist them (including trace-cursor.json) within a SINGLE
+    // .state.lock hold. If any step fails, restore every touched file to its snapshot BEFORE
+    // releasing .state.lock, then rethrow to trigger wiki/Git rollback.
     const summary = storage.withStateLock(() => {
-      let proposalsCreated = 0;
-      if (allowedProposals.length > 0) {
-        proposalsCreated = storage.updateProposals((existingProposals) => {
-          const pendingKeys = new Set(
-            existingProposals
-              .filter((p) => p.status === 'pending')
-              .map((p) => `${p.wikiId ?? ''}:${p.kind}:${p.repoName ?? ''}:${p.targetPath}`),
-          );
-          let added = 0;
-          for (const item of allowedProposals) {
-            const { draft, beforeBytes, afterBytes, scrubbedDiff, privacyDomain } = item;
-            const key = `${wiki.id}:${draft.kind}:${draft.repoName ?? ''}:${draft.targetPath}`;
-            if (pendingKeys.has(key)) continue;
-            pendingKeys.add(key);
-            const proposalId = `prop-${dateStr.replace(/-/g, '')}-${randomUUID().slice(0, 8)}`;
-            const metrics = computeBloatMetrics(beforeBytes, afterBytes);
-            const proposal: EvolutionProposal = {
-              proposalId,
-              createdAt: finishedAt,
-              status: 'pending',
-              wikiId: wiki.id,
-              privacyDomain,
-              kind: draft.kind,
-              ...(draft.repoName ? { repoName: draft.repoName } : {}),
-              targetPath: draft.targetPath,
-              title: sanitizeSingleLine(scrubText(draft.title, scrubOpts), 160),
-              rationale: sanitizeMultiline(scrubText(draft.rationale, scrubOpts), 2000),
-              evidenceIds: sanitizeEvidenceRefs(draft.evidenceIds, scrubOpts),
-              diff: scrubbedDiff,
-              beforeBytes,
-              afterBytes,
-              ...metrics,
-              evalGateStatus: 'not_run',
-            };
-            existingProposals.unshift(proposal);
-            added += 1;
-          }
-          return added;
-        });
-      }
-
-      let loopsCreated = 0;
-      if (rawOpenLoops.length > 0) {
-        loopsCreated = storage.updateOpenLoops((existingLoops) => {
-          const activeLoopKeys = new Set(
-            existingLoops
-              .filter((l) => l.status !== 'resolved' && l.status !== 'dismissed')
-              .map((l) => `${l.wikiId ?? ''}:${l.kind}:${l.title.toLowerCase()}`),
-          );
-          let added = 0;
-          for (const draft of rawOpenLoops) {
-            const cleanTitle = sanitizeSingleLine(scrubText(draft.title, scrubOpts), 180);
-            const key = `${wiki.id}:${draft.kind}:${cleanTitle.toLowerCase()}`;
-            if (activeLoopKeys.has(key)) continue;
-            activeLoopKeys.add(key);
-            const privacyDomain = resolvePrivacyDomain(wiki, draft.evidenceRefs, tracesById);
-            const loop: OpenLoopRecord = {
-              schemaVersion: 1,
-              loopId: `loop-${toSlug(cleanTitle, 20, 'item-')}-${randomUUID().slice(0, 6)}`,
-              wikiId: wiki.id,
-              privacyDomain,
-              kind: draft.kind,
-              title: cleanTitle,
-              entities: draft.entities.map((e) => toSlug(e, 40, 'item-')),
-              status: 'watching',
-              openedAt: finishedAt,
-              updatedAt: finishedAt,
-              ...(draft.dueAt ? { dueAt: draft.dueAt } : {}),
-              lastEvidenceAt: finishedAt,
-              ...(draft.hypothesis ? { hypothesis: sanitizeSingleLine(scrubText(draft.hypothesis, scrubOpts), 400) } : {}),
-              evidenceRefs: sanitizeEvidenceRefs(draft.evidenceRefs, scrubOpts),
-            };
-            existingLoops.unshift(loop);
-            added += 1;
-          }
-          return added;
-        });
-      }
-
-      storage.updateState((st) => {
-        st.wikiStatus[wiki.id] = {
-          lastCompiledAt: finishedAt,
-          lastLintAt: finishedAt,
-          lintStatus: 'pass',
-          lintErrorCount: 0,
-          lintWarningCount: lint.warnings.length,
-        };
-        if (validProcessedTraceKeys.length > 0) {
-          st.traces.lastIngestedAt = finishedAt;
+      const stateSnapshots = storage.captureStateFileSnapshots(PERSISTED_COMPILE_STATE_FILES);
+      const touchedStateFiles = new Set<string>();
+      try {
+        let proposalsCreated = 0;
+        if (allowedProposals.length > 0) {
+          touchedStateFiles.add('proposals.json');
+          proposalsCreated = storage.updateProposals((existingProposals) => {
+            const pendingKeys = new Set(
+              existingProposals
+                .filter((p) => p.status === 'pending')
+                .map((p) => `${p.wikiId ?? ''}:${p.kind}:${p.repoName ?? ''}:${p.targetPath}`),
+            );
+            let added = 0;
+            for (const item of allowedProposals) {
+              const { draft, beforeBytes, afterBytes, scrubbedDiff, privacyDomain } = item;
+              const key = `${wiki.id}:${draft.kind}:${draft.repoName ?? ''}:${draft.targetPath}`;
+              if (pendingKeys.has(key)) continue;
+              pendingKeys.add(key);
+              const proposalId = `prop-${dateStr.replace(/-/g, '')}-${randomUUID().slice(0, 8)}`;
+              const metrics = computeBloatMetrics(beforeBytes, afterBytes);
+              const proposal: EvolutionProposal = {
+                proposalId,
+                createdAt: finishedAt,
+                status: 'pending',
+                wikiId: wiki.id,
+                privacyDomain,
+                kind: draft.kind,
+                ...(draft.repoName ? { repoName: draft.repoName } : {}),
+                targetPath: draft.targetPath,
+                title: sanitizeSingleLine(scrubText(draft.title, scrubOpts), 160),
+                rationale: sanitizeMultiline(scrubText(draft.rationale, scrubOpts), 2000),
+                evidenceIds: sanitizeEvidenceRefs(draft.evidenceIds, scrubOpts),
+                diff: scrubbedDiff,
+                beforeBytes,
+                afterBytes,
+                ...metrics,
+                evalGateStatus: 'not_run',
+              };
+              existingProposals.unshift(proposal);
+              added += 1;
+            }
+            return added;
+          });
         }
-      });
 
-      const runStatus: CompilerRunSummary['status'] =
-        gitChanged || proposalsCreated > 0 || loopsCreated > 0 ? 'completed' : 'noop';
-      const wikiUpdatesApplied = pagesCreated + pagesUpdated;
-      const postDedupSummary = runStatus === 'noop'
-        ? `No new changes after deduplication (${inboxConsumed} inbox note(s), ${validProcessedTraceKeys.length} trace(s) processed).`
-        : driver.name === 'heuristic' || proposalsCreated !== allowedProposals.length || loopsCreated !== rawOpenLoops.length
-          ? `${driver.name === 'heuristic' ? 'Heuristic' : driver.name} compile produced ${wikiUpdatesApplied} wiki update(s) (+${pagesCreated}/~${pagesUpdated}), ${proposalsCreated} proposal(s), ${loopsCreated} open loop(s) from ${inboxConsumed} inbox note(s) and ${validProcessedTraceKeys.length} trace(s).`
-          : driverSummary;
-      const warnSuffix = indexSyncWarnings.length > 0
-        ? ` [${indexSyncWarnings.length} index sync warning(s)]`
-        : '';
+        let loopsCreated = 0;
+        if (rawOpenLoops.length > 0) {
+          touchedStateFiles.add('open-loops.json');
+          loopsCreated = storage.updateOpenLoops((existingLoops) => {
+            const activeLoopKeys = new Set(
+              existingLoops
+                .filter((l) => l.status !== 'resolved' && l.status !== 'dismissed')
+                .map((l) => `${l.wikiId ?? ''}:${l.kind}:${l.title.toLowerCase()}`),
+            );
+            let added = 0;
+            for (const draft of rawOpenLoops) {
+              const cleanTitle = sanitizeSingleLine(scrubText(draft.title, scrubOpts), 180);
+              const key = `${wiki.id}:${draft.kind}:${cleanTitle.toLowerCase()}`;
+              if (activeLoopKeys.has(key)) continue;
+              activeLoopKeys.add(key);
+              const privacyDomain = resolvePrivacyDomain(wiki, draft.evidenceRefs, tracesById);
+              const loop: OpenLoopRecord = {
+                schemaVersion: 1,
+                loopId: `loop-${toSlug(cleanTitle, 20, 'item-')}-${randomUUID().slice(0, 6)}`,
+                wikiId: wiki.id,
+                privacyDomain,
+                kind: draft.kind,
+                title: cleanTitle,
+                entities: draft.entities.map((e) => toSlug(e, 40, 'item-')),
+                status: 'watching',
+                openedAt: finishedAt,
+                updatedAt: finishedAt,
+                ...(draft.dueAt ? { dueAt: draft.dueAt } : {}),
+                lastEvidenceAt: finishedAt,
+                ...(draft.hypothesis ? { hypothesis: sanitizeSingleLine(scrubText(draft.hypothesis, scrubOpts), 400) } : {}),
+                evidenceRefs: sanitizeEvidenceRefs(draft.evidenceRefs, scrubOpts),
+              };
+              existingLoops.unshift(loop);
+              added += 1;
+            }
+            return added;
+          });
+        }
 
-      const runSummary: CompilerRunSummary = {
-        runId,
-        wikiId: wiki.id,
-        startedAt,
-        finishedAt,
-        dryRun: false,
-        driver: driver.name,
-        status: runStatus,
-        tracesScanned: safeTraces.length,
-        inboxConsumed,
-        wikiPagesUpdated: pagesUpdated,
-        wikiPagesCreated: pagesCreated,
-        skillProposalsCreated: proposalsCreated,
-        openLoopsCreated: loopsCreated,
-        lintOk: true,
-        ...(commitSha ? { commitSha } : {}),
-        summary: sanitizeSingleLine(scrubText(`${postDedupSummary}${warnSuffix}`, scrubOpts), 300),
-        ...(indexSyncWarnings.length > 0 ? { warnings: indexSyncWarnings } : {}),
-      };
-      storage.appendCompilerRun(runSummary);
-      advanceCursorKeysWithSnapshot(validProcessedTraceKeys);
-      return runSummary;
+        touchedStateFiles.add('state.json');
+        storage.updateState((st) => {
+          st.wikiStatus[wiki.id] = {
+            lastCompiledAt: finishedAt,
+            lastLintAt: finishedAt,
+            lintStatus: 'pass',
+            lintErrorCount: 0,
+            lintWarningCount: lint.warnings.length,
+          };
+          if (validProcessedTraceKeys.length > 0) {
+            st.traces.lastIngestedAt = finishedAt;
+          }
+        });
+
+        const runStatus: CompilerRunSummary['status'] =
+          gitChanged || proposalsCreated > 0 || loopsCreated > 0 ? 'completed' : 'noop';
+        const wikiUpdatesApplied = pagesCreated + pagesUpdated;
+        const postDedupSummary = runStatus === 'noop'
+          ? `No new changes after deduplication (${inboxConsumed} inbox note(s), ${validProcessedTraceKeys.length} trace(s) processed).`
+          : driver.name === 'heuristic' || proposalsCreated !== allowedProposals.length || loopsCreated !== rawOpenLoops.length
+            ? `${driver.name === 'heuristic' ? 'Heuristic' : driver.name} compile produced ${wikiUpdatesApplied} wiki update(s) (+${pagesCreated}/~${pagesUpdated}), ${proposalsCreated} proposal(s), ${loopsCreated} open loop(s) from ${inboxConsumed} inbox note(s) and ${validProcessedTraceKeys.length} trace(s).`
+            : driverSummary;
+        const warnSuffix = indexSyncWarnings.length > 0
+          ? ` [${indexSyncWarnings.length} index sync warning(s)]`
+          : '';
+
+        const runSummary: CompilerRunSummary = {
+          runId,
+          wikiId: wiki.id,
+          startedAt,
+          finishedAt,
+          dryRun: false,
+          driver: driver.name,
+          status: runStatus,
+          tracesScanned: safeTraces.length,
+          inboxConsumed,
+          wikiPagesUpdated: pagesUpdated,
+          wikiPagesCreated: pagesCreated,
+          skillProposalsCreated: proposalsCreated,
+          openLoopsCreated: loopsCreated,
+          lintOk: true,
+          ...(commitSha ? { commitSha } : {}),
+          summary: sanitizeSingleLine(scrubText(`${postDedupSummary}${warnSuffix}`, scrubOpts), 300),
+          ...(indexSyncWarnings.length > 0 ? { warnings: indexSyncWarnings } : {}),
+        };
+        touchedStateFiles.add('compiler-runs.json');
+        storage.appendCompilerRun(runSummary);
+        if (!dryRun && opts.nextTraceCursor && validProcessedTraceKeys.length > 0) {
+          touchedStateFiles.add('trace-cursor.json');
+          storage.updateTraceCursor(wiki.id, (cur) => {
+            for (const key of validProcessedTraceKeys) {
+              const entry = opts.nextTraceCursor![key];
+              if (entry) {
+                cur[key] = entry;
+              }
+            }
+          });
+        }
+        return runSummary;
+      } catch (persistErr) {
+        stateRollbackErrors.push(...storage.restoreStateFileSnapshots(stateSnapshots, [...touchedStateFiles]));
+        throw persistErr;
+      }
     });
     return summary;
   } catch (err) {
@@ -1089,13 +1172,10 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
       }
     }
 
-    if (cursorAdvanced && cursorSnapshotBefore !== undefined) {
-      try {
-        storage.saveTraceCursor(cursorSnapshotBefore, wiki.id);
-      } catch (curErr) {
-        rollbackErrors.push(`restore trace cursor: ${curErr instanceof Error ? curErr.message : String(curErr)}`);
-        preserveBackupDir = true;
-      }
+    if (stateRollbackErrors.length > 0) {
+      rollbackErrors.push(...stateRollbackErrors);
+      preserveBackupDir = true;
+      stateRollbackErrors = [];
     }
 
     const baseErr = err instanceof SecurityError

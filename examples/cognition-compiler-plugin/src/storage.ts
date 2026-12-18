@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   acquireFileLock,
@@ -37,6 +37,7 @@ export interface TraceCursorEntry {
 }
 
 export type TraceCursorMap = Record<string, TraceCursorEntry>;
+export type StateFileSnapshotMap = Map<string, Buffer | null>;
 
 export class PluginStorage {
   readonly stateDir: string;
@@ -460,9 +461,54 @@ export class PluginStorage {
     return raw as CompilerRunSummary[];
   }
 
+  captureStateFileSnapshots(names: readonly string[]): StateFileSnapshotMap {
+    const snapshots: StateFileSnapshotMap = new Map();
+    for (const name of names) {
+      const absPath = this.filePath(name);
+      const st = tryLstat(absPath);
+      if (!st) {
+        snapshots.set(name, null);
+      } else {
+        snapshots.set(name, readBoundedFileNoFollow(absPath, MAX_STATE_FILE_BYTES));
+      }
+    }
+    return snapshots;
+  }
+
+  restoreStateFileSnapshots(snapshots: StateFileSnapshotMap, names?: readonly string[]): string[] {
+    const errors: string[] = [];
+    const targetNames = names ?? [...snapshots.keys()];
+    for (const name of targetNames) {
+      if (!snapshots.has(name)) continue;
+      const original = snapshots.get(name);
+      const absPath = this.filePath(name);
+      try {
+        if (original === null) {
+          const st = tryLstat(absPath);
+          if (st) {
+            if (st.isSymbolicLink() || !st.isFile()) {
+              errors.push(`restore ${name}: target is no longer a regular file`);
+              continue;
+            }
+            unlinkSync(absPath);
+          }
+        } else if (original !== undefined) {
+          atomicWriteFile(absPath, original, 0o600, this.stateDir);
+        }
+      } catch (err) {
+        errors.push(`restore ${name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return errors;
+  }
+
   appendCompilerRun(run: CompilerRunSummary): void {
+    this.upsertCompilerRun(run);
+  }
+
+  upsertCompilerRun(run: CompilerRunSummary): void {
     this.withStateLock(() => {
-      const runs = this.loadCompilerRuns();
+      const runs = this.loadCompilerRuns().filter((existing) => existing.runId !== run.runId);
       runs.unshift(run);
       const trimmed = runs.slice(0, MAX_RUNS);
       this.writeBoundedStateFile('compiler-runs.json', `${JSON.stringify(trimmed, null, 2)}\n`, 0o600);

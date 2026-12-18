@@ -67,6 +67,11 @@ function matchesAnyGlob(relPosix: string, patterns: readonly RegExp[]): boolean 
   return patterns.some((re) => re.test(relPosix));
 }
 
+export function matchesBusinessGlobPatterns(relPosix: string, globs: readonly string[]): boolean {
+  if (globs.length === 0) return false;
+  return globs.some((g) => globToRegExp(g).test(relPosix));
+}
+
 function walkRepoFilesReadOnly(canonicalRoot: string): string[] {
   const files: string[] = [];
   const visited = new Set<string>([canonicalRoot]);

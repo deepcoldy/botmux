@@ -365,10 +365,27 @@ function bootstrap() {
     }
   }
 
-  function renderReadLockScreen({ reason = '' } = {}) {
+  lockScreenActive = false;
+  let pendingPolicyMask = false;
+  let policyCheckSeq = 0;
+
+  function renderReadLockScreen({ title = '', reason = '' } = {}) {
     if (!mainContent) return;
     syncLockedSidebarStatus();
-    if (lockScreenActive && mainContent.querySelector('.lock-screen')) {
+    const resolvedTitle = title || 'Console 已启用访问锁定';
+    const resolvedReason =
+      reason ||
+      '当前实例配置了读取鉴权（auth.requireForReads）。请从本机 console.token 文件复制令牌填入下方以解锁访问。';
+    const existingLock = lockScreenActive ? mainContent.querySelector('.lock-screen') : null;
+    if (existingLock) {
+      if (title) {
+        const titleEl = existingLock.querySelector('.lock-title');
+        if (titleEl) titleEl.textContent = resolvedTitle;
+      }
+      if (reason) {
+        const subEl = existingLock.querySelector('.lock-subtitle');
+        if (subEl) subEl.textContent = resolvedReason;
+      }
       return;
     }
     lockScreenActive = true;
@@ -399,6 +416,8 @@ function bootstrap() {
       try {
         await api.verifyToken(candidate);
         setToken(candidate, { remember: rememberBox.checked });
+        policyCheckSeq += 1;
+        pendingPolicyMask = false;
         lockScreenActive = false;
         toast('验证通过，Console 已解锁', 'success');
         renderRoute(currentViewId, currentParams);
@@ -438,12 +457,10 @@ function bootstrap() {
           'section',
           { className: 'card lock-card' },
           el('div', { className: 'lock-icon' }, icon('shield', 24)),
-          el('h2', { className: 'lock-title', text: 'Console 已启用访问锁定' }),
+          el('h2', { className: 'lock-title', text: resolvedTitle }),
           el('p', {
             className: 'lock-subtitle',
-            text:
-              reason ||
-              '当前实例配置了读取鉴权（auth.requireForReads）。请从本机 console.token 文件复制令牌填入下方以解锁访问。',
+            text: resolvedReason,
           }),
           el(
             'div',
@@ -471,8 +488,19 @@ function bootstrap() {
   }
 
   const applyOverviewStatus = (overview) => {
+    // While the lock screen is active and unauthenticated (including while a post-lock policy check
+    // is pending or after a failed check), never let an earlier in-flight overview response (which
+    // may have carried the old token) flip the policy to read-open or overwrite locked status.
+    if (lockScreenActive && !isUnlocked()) {
+      if (overview && overview.authRequiredForReads === true) {
+        syncAuthFlagsFromOverview(overview);
+      }
+      syncLockedSidebarStatus();
+      renderReadLockScreen();
+      return;
+    }
     updateGlobalStatus(overview);
-    if (getAuthRequiredForReads() && !isUnlocked()) {
+    if (!isUnlocked() && getAuthRequiredForReads()) {
       renderReadLockScreen();
     }
   };
@@ -502,10 +530,20 @@ function bootstrap() {
   function renderRoute(viewId, params) {
     currentViewId = viewId;
     currentParams = params || {};
-    lockScreenActive = false;
     syncActiveNav(viewId);
+    if (lockScreenActive && !isUnlocked() && (pendingPolicyMask || getAuthRequiredForReads() || !isAuthPolicySynced())) {
+      renderReadLockScreen();
+      return;
+    }
+    lockScreenActive = false;
+    if (!mainContent) return;
+    // Mount into a fresh host node so in-flight pre-lock async views paint into a detached node
+    // instead of overwriting the lock screen when renderReadLockScreen() clears mainContent.
+    clear(mainContent);
+    const viewHost = el('div', { className: 'view-mount' });
+    mainContent.appendChild(viewHost);
     const view = viewInstances[viewId] || viewInstances.overview;
-    view.render(mainContent, currentParams);
+    view.render(viewHost, currentParams);
   }
 
   buildNavElements((viewId) => ctx.navigate(viewId));
@@ -525,15 +563,63 @@ function bootstrap() {
     if (isUnlocked()) {
       clearToken();
       if (getAuthRequiredForReads()) {
-        renderReadLockScreen();
+        policyCheckSeq += 1;
+        pendingPolicyMask = false;
+        renderReadLockScreen({ title: 'Console 已启用访问锁定' });
         toast('已重新锁定，Token 已清除', 'info');
       } else if (!isAuthPolicySynced()) {
-        toast('Token 已清除，正在校验访问锁定策略…', 'info');
-        api.getOverview().then(applyOverviewStatus).catch(() => {});
+        // Mask synchronously before sending the policy check so previously rendered content
+        // is never exposed while the overview request is in flight or if the check fails.
+        const seq = ++policyCheckSeq;
+        pendingPolicyMask = true;
+        renderReadLockScreen({
+          title: 'Console 已锁定 · 正在校验策略',
+          reason: 'Token 已清除，当前页面已立即遮蔽。正在校验服务端读取鉴权策略（auth.requireForReads）…',
+        });
+        toast('Token 已清除，页面已遮蔽并正在校验访问锁定策略…', 'info');
+        api
+          .getOverview()
+          .then((overview) => {
+            if (seq !== policyCheckSeq || isUnlocked()) return;
+            pendingPolicyMask = false;
+            if (overview && overview.authRequiredForReads === false) {
+              updateGlobalStatus(overview);
+              lockScreenActive = false;
+              renderRoute(currentViewId, currentParams);
+              toast('已重新锁定为只读模式，Token 已清除', 'info');
+            } else {
+              if (overview && typeof overview === 'object') {
+                syncAuthFlagsFromOverview(overview);
+              }
+              renderReadLockScreen({
+                title: 'Console 已启用访问锁定',
+                reason:
+                  overview && overview.authRequiredForReads === true
+                    ? '当前实例配置了读取鉴权（auth.requireForReads）。请从本机 console.token 文件复制令牌填入下方以解锁访问。'
+                    : '未能确认服务端读取鉴权策略，页面保持锁定。请从本机 console.token 文件复制令牌解锁或稍后重试。',
+              });
+              toast('已重新锁定，Token 已清除', 'info');
+            }
+          })
+          .catch((err) => {
+            if (seq !== policyCheckSeq || isUnlocked()) return;
+            pendingPolicyMask = false;
+            if (isReadAuthRequiredError(err)) {
+              renderReadLockScreen({
+                title: 'Console 已启用访问锁定',
+                reason: '当前实例配置了读取鉴权（auth.requireForReads）。请从本机 console.token 文件复制令牌填入下方以解锁访问。',
+              });
+              return;
+            }
+            renderReadLockScreen({
+              title: 'Console 已锁定 · 策略校验失败',
+              reason: '无法校验服务端读取鉴权策略（网络或服务异常），为安全起见页面保持遮蔽锁定。请稍后重试或输入 Console Token 解锁。',
+            });
+          });
       } else {
         toast('已重新锁定为只读模式，Token 已清除', 'info');
       }
-    } else if (getAuthRequiredForReads()) {
+    } else if (getAuthRequiredForReads() || (lockScreenActive && (pendingPolicyMask || !isAuthPolicySynced()))) {
       renderReadLockScreen();
     } else {
       promptUnlockModal();
@@ -551,7 +637,17 @@ function bootstrap() {
 
   // Background health status sync if user lands directly on a non-overview route
   if (initial.viewId !== 'overview') {
-    api.getOverview().then(applyOverviewStatus).catch((err) => {
+    const initialSeq = policyCheckSeq;
+    api.getOverview().then((overview) => {
+      if (initialSeq !== policyCheckSeq) {
+        if (overview && overview.authRequiredForReads === true) {
+          syncAuthFlagsFromOverview(overview);
+        }
+        return;
+      }
+      applyOverviewStatus(overview);
+    }).catch((err) => {
+      if (initialSeq !== policyCheckSeq) return;
       if (isReadAuthRequiredError(err)) {
         syncLockedSidebarStatus();
         return;

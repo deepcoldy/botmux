@@ -42,10 +42,16 @@ const MAX_EVENTS_BYTES = 4 * 1024 * 1024;
 const MAX_HUB_RECORD_BYTES = 8 * 1024 * 1024;
 const MAX_EVENTS_KEPT = 200;
 const EVENTS_SCAN_CHUNK_BYTES = 64 * 1024;
-const EVENTS_SCAN_OVERLAP_BYTES = 40;
-const TYPE_KEY_BYTES = Buffer.from('type"');
-const KIND_KEY_BYTES = Buffer.from('kind"');
-const TURN_REDACTED_VALUE_BYTES = Buffer.from('"turn_redacted"');
+const MAX_SCAN_JSON_DEPTH = 128;
+const MAX_SCAN_CANDIDATE_BYTES = 16;
+const TYPE_KEY_BYTES = new Uint8Array([0x74, 0x79, 0x70, 0x65]); // "type"
+const KIND_KEY_BYTES = new Uint8Array([0x6b, 0x69, 0x6e, 0x64]); // "kind"
+const TURN_REDACTED_VALUE_BYTES = new Uint8Array([
+  0x74, 0x75, 0x72, 0x6e, 0x5f, 0x72, 0x65, 0x64, 0x61, 0x63, 0x74, 0x65, 0x64,
+]); // "turn_redacted"
+const TRUE_LITERAL_BYTES = new Uint8Array([0x74, 0x72, 0x75, 0x65]);
+const FALSE_LITERAL_BYTES = new Uint8Array([0x66, 0x61, 0x6c, 0x73, 0x65]);
+const NULL_LITERAL_BYTES = new Uint8Array([0x6e, 0x75, 0x6c, 0x6c]);
 const STRICT_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 const MAX_VALID_EPOCH_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
 const DATE_DIR_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -94,59 +100,491 @@ export function normalizeIsoTimestamp(raw: unknown): string | undefined {
   }
 }
 
-/**
- * Linear-time, backtracking-free byte scanner for `"type": "turn_redacted"` (and `"kind": "turn_redacted"`)
- * with 0..8 horizontal whitespace chars around `:`, skipping quotes escaped by an odd number of leading `\`.
- */
-export function hasTurnRedactedTypeMarker(buf: Buffer, leadingBackslashes = 0): boolean {
-  const len = buf.length;
-  const minLen = 1 + TYPE_KEY_BYTES.length + 1 + TURN_REDACTED_VALUE_BYTES.length;
-  if (len < minLen) return false;
-  let consecutiveBs = leadingBackslashes;
+const CONTAINER_OBJ = 1;
+const CONTAINER_ARR = 2;
+
+const EXPECT_LINE_START = 0;
+const EXPECT_VALUE = 1;
+const EXPECT_OBJ_KEY_OR_END = 2;
+const EXPECT_OBJ_KEY = 3;
+const EXPECT_OBJ_COLON = 4;
+const EXPECT_OBJ_COMMA_OR_END = 5;
+const EXPECT_ARR_VAL_OR_END = 6;
+const EXPECT_ARR_COMMA_OR_END = 7;
+const EXPECT_LINE_END = 8;
+
+const MODE_STRUCT = 0;
+const MODE_STRING = 1;
+const MODE_LITERAL = 2;
+const MODE_NUMBER = 3;
+
+const STR_NORMAL = 0;
+const STR_ESCAPE = 1;
+const STR_UNICODE = 2;
+
+const CAPTURE_NONE = 0;
+const CAPTURE_KEY = 1;
+const CAPTURE_VALUE = 2;
+
+const NUM_SIGN = 0;
+const NUM_ZERO = 1;
+const NUM_INT = 2;
+const NUM_DOT = 3;
+const NUM_FRAC = 4;
+const NUM_EXP_SIGN = 5;
+const NUM_EXP_FIRST = 6;
+const NUM_EXP = 7;
+
+function parseHexDigit(b: number): number {
+  if (b >= 0x30 && b <= 0x39) return b - 0x30;
+  if (b >= 0x41 && b <= 0x46) return b - 0x41 + 10;
+  if (b >= 0x61 && b <= 0x66) return b - 0x61 + 10;
+  return -1;
+}
+
+function isJsonWhitespace(b: number): boolean {
+  return b === 0x20 || b === 0x09 || b === 0x0d || b === 0x0a;
+}
+
+function bytesEqualSlice(buf: Uint8Array, len: number, target: Uint8Array): boolean {
+  if (len !== target.length) return false;
   for (let i = 0; i < len; i += 1) {
-    const b = buf[i]!;
-    if (b === 0x5c) {
-      consecutiveBs += 1;
-      continue;
+    if (buf[i] !== target[i]) return false;
+  }
+  return true;
+}
+
+export interface JsonlProtectedScanResult {
+  hasProtectedMarker: boolean;
+  malformed: boolean;
+}
+
+/**
+ * O(n)-time, O(1)-memory, cross-chunk finite-state JSONL scanner that detects object properties
+ * whose decoded key is `"type"` or `"kind"` and whose decoded string value is `"turn_redacted"`.
+ * Handles arbitrary RFC 8259 whitespace, JSON escapes (including split `\uXXXX` and surrogate pairs),
+ * multi-byte UTF-8, and nested objects/arrays up to MAX_SCAN_JSON_DEPTH (128).
+ * Never matches pseudo-markers embedded inside string values, and reports malformed/over-deep input
+ * so callers can fail closed.
+ */
+export class TurnRedactedJsonlScanner {
+  hasProtectedMarker = false;
+  malformed = false;
+
+  private readonly stack = new Uint8Array(MAX_SCAN_JSON_DEPTH);
+  private depth = 0;
+  private expect = EXPECT_LINE_START;
+  private mode = MODE_STRUCT;
+
+  private strMode = STR_NORMAL;
+  private strCapture = CAPTURE_NONE;
+  private unicodeDigits = 0;
+  private unicodeValue = 0;
+  private pendingHighSurrogate = 0;
+  private readonly candBuf = new Uint8Array(MAX_SCAN_CANDIDATE_BYTES);
+  private candLen = 0;
+  private candOverflow = false;
+  private keyMatchedTarget = false;
+
+  private litTarget: Uint8Array = NULL_LITERAL_BYTES;
+  private litPos = 0;
+  private numState = NUM_INT;
+
+  private afterValue(): void {
+    if (this.depth === 0) {
+      this.expect = EXPECT_LINE_END;
+    } else if (this.stack[this.depth - 1] === CONTAINER_OBJ) {
+      this.expect = EXPECT_OBJ_COMMA_OR_END;
+    } else {
+      this.expect = EXPECT_ARR_COMMA_OR_END;
     }
-    if (b === 0x22 && (consecutiveBs & 1) === 0 && i + minLen <= len) {
-      const keyStart = i + 1;
-      const keyEnd = keyStart + TYPE_KEY_BYTES.length;
-      if (
-        buf.compare(TYPE_KEY_BYTES, 0, TYPE_KEY_BYTES.length, keyStart, keyEnd) === 0
-        || buf.compare(KIND_KEY_BYTES, 0, KIND_KEY_BYTES.length, keyStart, keyEnd) === 0
-      ) {
-        let j = keyEnd;
-        let ws1 = 0;
-        while (ws1 < 8 && j < len && (buf[j] === 0x20 || buf[j] === 0x09)) {
-          j += 1;
-          ws1 += 1;
-        }
-        if (j < len && buf[j] === 0x3a) {
-          j += 1;
-          let ws2 = 0;
-          while (ws2 < 8 && j < len && (buf[j] === 0x20 || buf[j] === 0x09)) {
-            j += 1;
-            ws2 += 1;
+  }
+
+  private startString(capture: number): void {
+    this.mode = MODE_STRING;
+    this.strMode = STR_NORMAL;
+    this.strCapture = capture;
+    this.unicodeDigits = 0;
+    this.unicodeValue = 0;
+    this.pendingHighSurrogate = 0;
+    this.candLen = 0;
+    this.candOverflow = false;
+  }
+
+  private startLiteral(target: Uint8Array): void {
+    this.mode = MODE_LITERAL;
+    this.litTarget = target;
+    this.litPos = 1;
+  }
+
+  private startNumber(firstByte: number): void {
+    this.mode = MODE_NUMBER;
+    if (firstByte === 0x2d) {
+      this.numState = NUM_SIGN;
+    } else if (firstByte === 0x30) {
+      this.numState = NUM_ZERO;
+    } else {
+      this.numState = NUM_INT;
+    }
+  }
+
+  private pushCandidateCodePoint(codePoint: number): void {
+    if (this.strCapture === CAPTURE_NONE || this.candOverflow) return;
+    if (codePoint < 0 || codePoint >= 0x80 || this.candLen >= MAX_SCAN_CANDIDATE_BYTES) {
+      this.candOverflow = true;
+      return;
+    }
+    this.candBuf[this.candLen] = codePoint;
+    this.candLen += 1;
+  }
+
+  private flushPendingSurrogate(): void {
+    if (this.pendingHighSurrogate !== 0) {
+      this.pendingHighSurrogate = 0;
+      this.pushCandidateCodePoint(0xfffd);
+    }
+  }
+
+  feed(chunk: Uint8Array): void {
+    const len = chunk.length;
+    for (let i = 0; i < len; i += 1) {
+      if (this.hasProtectedMarker || this.malformed) return;
+      const b = chunk[i]!;
+
+      if (this.mode === MODE_STRING) {
+        if (this.strMode === STR_NORMAL) {
+          if (this.strCapture === CAPTURE_NONE && this.pendingHighSurrogate === 0) {
+            // Fast path for non-candidate strings (e.g., multi-megabyte log payloads).
+            while (i < len) {
+              const c = chunk[i]!;
+              if (c === 0x22) {
+                this.mode = MODE_STRUCT;
+                this.afterValue();
+                break;
+              }
+              if (c === 0x5c) {
+                this.strMode = STR_ESCAPE;
+                break;
+              }
+              if (c < 0x20) {
+                this.malformed = true;
+                return;
+              }
+              i += 1;
+            }
+            continue;
           }
-          if (
-            j + TURN_REDACTED_VALUE_BYTES.length <= len
-            && buf.compare(
-              TURN_REDACTED_VALUE_BYTES,
-              0,
-              TURN_REDACTED_VALUE_BYTES.length,
-              j,
-              j + TURN_REDACTED_VALUE_BYTES.length,
-            ) === 0
-          ) {
-            return true;
+          if (b === 0x22) {
+            this.flushPendingSurrogate();
+            const capture = this.strCapture;
+            this.mode = MODE_STRUCT;
+            if (capture === CAPTURE_KEY) {
+              this.keyMatchedTarget = !this.candOverflow && (
+                bytesEqualSlice(this.candBuf, this.candLen, TYPE_KEY_BYTES)
+                || bytesEqualSlice(this.candBuf, this.candLen, KIND_KEY_BYTES)
+              );
+              this.expect = EXPECT_OBJ_COLON;
+            } else if (capture === CAPTURE_VALUE) {
+              if (!this.candOverflow && bytesEqualSlice(this.candBuf, this.candLen, TURN_REDACTED_VALUE_BYTES)) {
+                this.hasProtectedMarker = true;
+                return;
+              }
+              this.afterValue();
+            } else {
+              this.afterValue();
+            }
+          } else if (b === 0x5c) {
+            this.strMode = STR_ESCAPE;
+          } else if (b < 0x20) {
+            this.malformed = true;
+            return;
+          } else if (b >= 0x80) {
+            this.flushPendingSurrogate();
+            this.candOverflow = true;
+          } else {
+            this.flushPendingSurrogate();
+            if (!this.candOverflow) {
+              if (this.candLen < MAX_SCAN_CANDIDATE_BYTES) {
+                this.candBuf[this.candLen] = b;
+                this.candLen += 1;
+              } else {
+                this.candOverflow = true;
+              }
+            }
+          }
+        } else if (this.strMode === STR_ESCAPE) {
+          if (b === 0x75) {
+            this.strMode = STR_UNICODE;
+            this.unicodeDigits = 0;
+            this.unicodeValue = 0;
+          } else {
+            this.flushPendingSurrogate();
+            let decoded = -1;
+            switch (b) {
+              case 0x22: decoded = 0x22; break;
+              case 0x5c: decoded = 0x5c; break;
+              case 0x2f: decoded = 0x2f; break;
+              case 0x62: decoded = 0x08; break;
+              case 0x66: decoded = 0x0c; break;
+              case 0x6e: decoded = 0x0a; break;
+              case 0x72: decoded = 0x0d; break;
+              case 0x74: decoded = 0x09; break;
+              default:
+                this.malformed = true;
+                return;
+            }
+            this.strMode = STR_NORMAL;
+            this.pushCandidateCodePoint(decoded);
+          }
+        } else {
+          // STR_UNICODE
+          const digit = parseHexDigit(b);
+          if (digit < 0) {
+            this.malformed = true;
+            return;
+          }
+          this.unicodeValue = (this.unicodeValue << 4) | digit;
+          this.unicodeDigits += 1;
+          if (this.unicodeDigits === 4) {
+            const code = this.unicodeValue;
+            this.strMode = STR_NORMAL;
+            if (this.pendingHighSurrogate !== 0) {
+              if (code >= 0xdc00 && code <= 0xdfff) {
+                const combined = 0x10000 + ((this.pendingHighSurrogate - 0xd800) << 10) + (code - 0xdc00);
+                this.pendingHighSurrogate = 0;
+                this.pushCandidateCodePoint(combined);
+              } else {
+                this.pendingHighSurrogate = 0;
+                this.pushCandidateCodePoint(0xfffd);
+                if (code >= 0xd800 && code <= 0xdbff) {
+                  this.pendingHighSurrogate = code;
+                } else {
+                  this.pushCandidateCodePoint(code);
+                }
+              }
+            } else if (code >= 0xd800 && code <= 0xdbff) {
+              this.pendingHighSurrogate = code;
+            } else {
+              this.pushCandidateCodePoint(code);
+            }
           }
         }
+        continue;
+      }
+
+      if (this.mode === MODE_LITERAL) {
+        if (b !== this.litTarget[this.litPos]) {
+          this.malformed = true;
+          return;
+        }
+        this.litPos += 1;
+        if (this.litPos === this.litTarget.length) {
+          this.mode = MODE_STRUCT;
+          this.afterValue();
+        }
+        continue;
+      }
+
+      if (this.mode === MODE_NUMBER) {
+        let terminated = false;
+        switch (this.numState) {
+          case NUM_SIGN:
+            if (b === 0x30) this.numState = NUM_ZERO;
+            else if (b >= 0x31 && b <= 0x39) this.numState = NUM_INT;
+            else { this.malformed = true; return; }
+            break;
+          case NUM_ZERO:
+            if (b === 0x2e) this.numState = NUM_DOT;
+            else if (b === 0x65 || b === 0x45) this.numState = NUM_EXP_SIGN;
+            else if (b >= 0x30 && b <= 0x39) { this.malformed = true; return; }
+            else terminated = true;
+            break;
+          case NUM_INT:
+            if (b >= 0x30 && b <= 0x39) { /* stay */ }
+            else if (b === 0x2e) this.numState = NUM_DOT;
+            else if (b === 0x65 || b === 0x45) this.numState = NUM_EXP_SIGN;
+            else terminated = true;
+            break;
+          case NUM_DOT:
+            if (b >= 0x30 && b <= 0x39) this.numState = NUM_FRAC;
+            else { this.malformed = true; return; }
+            break;
+          case NUM_FRAC:
+            if (b >= 0x30 && b <= 0x39) { /* stay */ }
+            else if (b === 0x65 || b === 0x45) this.numState = NUM_EXP_SIGN;
+            else terminated = true;
+            break;
+          case NUM_EXP_SIGN:
+            if (b === 0x2b || b === 0x2d) this.numState = NUM_EXP_FIRST;
+            else if (b >= 0x30 && b <= 0x39) this.numState = NUM_EXP;
+            else { this.malformed = true; return; }
+            break;
+          case NUM_EXP_FIRST:
+            if (b >= 0x30 && b <= 0x39) this.numState = NUM_EXP;
+            else { this.malformed = true; return; }
+            break;
+          case NUM_EXP:
+            if (b >= 0x30 && b <= 0x39) { /* stay */ }
+            else terminated = true;
+            break;
+          default:
+            this.malformed = true;
+            return;
+        }
+        if (terminated) {
+          this.mode = MODE_STRUCT;
+          this.afterValue();
+          i -= 1;
+        }
+        continue;
+      }
+
+      // MODE_STRUCT
+      if (this.expect === EXPECT_LINE_END) {
+        if (b === 0x0a) {
+          this.expect = EXPECT_LINE_START;
+          continue;
+        }
+        if (b === 0x20 || b === 0x09 || b === 0x0d) {
+          continue;
+        }
+        this.malformed = true;
+        return;
+      }
+      if (isJsonWhitespace(b)) continue;
+
+      switch (this.expect) {
+        case EXPECT_OBJ_KEY_OR_END:
+          if (b === 0x7d) {
+            this.depth -= 1;
+            this.afterValue();
+          } else if (b === 0x22) {
+            this.startString(CAPTURE_KEY);
+          } else {
+            this.malformed = true;
+            return;
+          }
+          break;
+        case EXPECT_OBJ_KEY:
+          if (b === 0x22) {
+            this.startString(CAPTURE_KEY);
+          } else {
+            this.malformed = true;
+            return;
+          }
+          break;
+        case EXPECT_OBJ_COLON:
+          if (b === 0x3a) {
+            this.expect = EXPECT_VALUE;
+          } else {
+            this.malformed = true;
+            return;
+          }
+          break;
+        case EXPECT_OBJ_COMMA_OR_END:
+          if (b === 0x2c) {
+            this.expect = EXPECT_OBJ_KEY;
+          } else if (b === 0x7d) {
+            this.depth -= 1;
+            this.afterValue();
+          } else {
+            this.malformed = true;
+            return;
+          }
+          break;
+        case EXPECT_ARR_COMMA_OR_END:
+          if (b === 0x2c) {
+            this.expect = EXPECT_VALUE;
+          } else if (b === 0x5d) {
+            this.depth -= 1;
+            this.afterValue();
+          } else {
+            this.malformed = true;
+            return;
+          }
+          break;
+        case EXPECT_ARR_VAL_OR_END:
+        case EXPECT_LINE_START:
+        case EXPECT_VALUE: {
+          if (this.expect === EXPECT_ARR_VAL_OR_END && b === 0x5d) {
+            this.depth -= 1;
+            this.afterValue();
+            break;
+          }
+          const wantTargetValue = this.keyMatchedTarget;
+          this.keyMatchedTarget = false;
+          if (b === 0x7b) {
+            if (this.depth >= MAX_SCAN_JSON_DEPTH) {
+              this.malformed = true;
+              return;
+            }
+            this.stack[this.depth] = CONTAINER_OBJ;
+            this.depth += 1;
+            this.expect = EXPECT_OBJ_KEY_OR_END;
+          } else if (b === 0x5b) {
+            if (this.depth >= MAX_SCAN_JSON_DEPTH) {
+              this.malformed = true;
+              return;
+            }
+            this.stack[this.depth] = CONTAINER_ARR;
+            this.depth += 1;
+            this.expect = EXPECT_ARR_VAL_OR_END;
+          } else if (b === 0x22) {
+            this.startString(wantTargetValue ? CAPTURE_VALUE : CAPTURE_NONE);
+          } else if (b === 0x74) {
+            this.startLiteral(TRUE_LITERAL_BYTES);
+          } else if (b === 0x66) {
+            this.startLiteral(FALSE_LITERAL_BYTES);
+          } else if (b === 0x6e) {
+            this.startLiteral(NULL_LITERAL_BYTES);
+          } else if (b === 0x2d || (b >= 0x30 && b <= 0x39)) {
+            this.startNumber(b);
+          } else {
+            this.malformed = true;
+            return;
+          }
+          break;
+        }
+        default:
+          this.malformed = true;
+          return;
       }
     }
-    consecutiveBs = 0;
   }
-  return false;
+
+  finish(): JsonlProtectedScanResult {
+    if (!this.hasProtectedMarker && !this.malformed) {
+      if (this.mode === MODE_NUMBER) {
+        if (
+          this.numState === NUM_ZERO
+          || this.numState === NUM_INT
+          || this.numState === NUM_FRAC
+          || this.numState === NUM_EXP
+        ) {
+          this.mode = MODE_STRUCT;
+          this.afterValue();
+        } else {
+          this.malformed = true;
+        }
+      } else if (this.mode !== MODE_STRUCT) {
+        this.malformed = true;
+      }
+      if (!this.malformed && (this.depth !== 0 || (this.expect !== EXPECT_LINE_START && this.expect !== EXPECT_LINE_END))) {
+        this.malformed = true;
+      }
+    }
+    return { hasProtectedMarker: this.hasProtectedMarker, malformed: this.malformed };
+  }
+}
+
+/**
+ * Convenience wrapper around `TurnRedactedJsonlScanner` returning whether the provided JSONL buffer
+ * contains a `"type"` or `"kind"` property whose decoded string value equals `"turn_redacted"`.
+ */
+export function hasTurnRedactedTypeMarker(buf: Buffer): boolean {
+  const scanner = new TurnRedactedJsonlScanner();
+  scanner.feed(buf);
+  return scanner.finish().hasProtectedMarker;
 }
 
 function readOptionalEvents(filePath: string): {
@@ -167,46 +605,18 @@ function readOptionalEvents(filePath: string): {
     }
     const events: Array<Record<string, unknown>> = [];
     let hasProtectedMarker = false;
+    let unreadable = false;
     let collecting = true;
     let pendingChunks: Buffer[] = [];
     let pendingBytes = 0;
     let displayBytesProcessed = 0;
-    let overlap: Buffer = Buffer.alloc(0);
-    let overlapLeadingBs = 0;
+    const scanner = new TurnRedactedJsonlScanner();
     const scratch = Buffer.allocUnsafe(EVENTS_SCAN_CHUNK_BYTES);
 
-    const feedRawScan = (slice: Buffer): void => {
-      if (hasProtectedMarker || slice.length === 0) return;
-      const combined = overlap.length > 0 ? Buffer.concat([overlap, slice], overlap.length + slice.length) : slice;
-      if (hasTurnRedactedTypeMarker(combined, overlapLeadingBs)) {
-        hasProtectedMarker = true;
-        return;
-      }
-      const keep = Math.min(EVENTS_SCAN_OVERLAP_BYTES, combined.length);
-      const dropped = combined.length - keep;
-      let trailingBs = 0;
-      let idx = dropped - 1;
-      while (idx >= 0 && combined[idx] === 0x5c) {
-        trailingBs += 1;
-        idx -= 1;
-      }
-      overlapLeadingBs = idx < 0 ? overlapLeadingBs + trailingBs : trailingBs;
-      overlap = Buffer.from(combined.subarray(dropped));
-    };
-
-    const enterRawScan = (remainder: Buffer): void => {
+    const stopCollecting = (): void => {
       collecting = false;
-      overlap = Buffer.alloc(0);
-      overlapLeadingBs = 0;
-      for (const c of pendingChunks) {
-        feedRawScan(c);
-        if (hasProtectedMarker) break;
-      }
       pendingChunks = [];
       pendingBytes = 0;
-      if (!hasProtectedMarker && remainder.length > 0) {
-        feedRawScan(remainder);
-      }
     };
 
     const processDisplayLine = (lineBuf: Buffer): void => {
@@ -219,13 +629,13 @@ function readOptionalEvents(filePath: string): {
             hasProtectedMarker = true;
           }
           events.push(parsed);
-          return;
         }
-      } catch {
-        // Fall through to raw marker check on malformed line.
-      }
-      if (hasTurnRedactedTypeMarker(lineBuf)) {
-        hasProtectedMarker = true;
+      } catch (err) {
+        if (err instanceof SecurityError && err.code === 'forbidden_json_key') {
+          unreadable = true;
+        }
+        // Structural invalidity is tracked authoritatively by `scanner` across the full stream
+        // (including lines > 64 depth up to 128 and multi-line objects with RFC 8259 whitespace).
       }
     };
 
@@ -233,18 +643,28 @@ function readOptionalEvents(filePath: string): {
       const n = readSync(fd, scratch, 0, EVENTS_SCAN_CHUNK_BYTES, null);
       if (n === 0) break;
       const chunk = scratch.subarray(0, n);
-      if (!collecting) {
-        feedRawScan(chunk);
-        if (hasProtectedMarker) break;
-        continue;
+      // Stream every byte through the cross-chunk finite-state scanner from byte 0 so lines
+      // exceeding display limits, duplicate keys, split \uXXXX escapes, and malformed JSONL are never missed.
+      scanner.feed(chunk);
+      if (scanner.hasProtectedMarker) {
+        hasProtectedMarker = true;
+        stopCollecting();
+        break;
       }
+      if (scanner.malformed) {
+        unreadable = true;
+        stopCollecting();
+        break;
+      }
+      if (!collecting) continue;
+
       let pos = 0;
       while (pos < chunk.length && collecting) {
         const nlIdx = chunk.indexOf(0x0a, pos);
         if (nlIdx === -1) {
           const tail = chunk.subarray(pos);
           if (displayBytesProcessed + pendingBytes + tail.length > MAX_EVENTS_BYTES) {
-            enterRawScan(tail);
+            stopCollecting();
             break;
           }
           pendingChunks.push(Buffer.from(tail));
@@ -254,7 +674,7 @@ function readOptionalEvents(filePath: string): {
           const part = chunk.subarray(pos, nlIdx);
           const lineTotalLen = pendingBytes + part.length;
           if (displayBytesProcessed + lineTotalLen > MAX_EVENTS_BYTES) {
-            enterRawScan(chunk.subarray(pos));
+            stopCollecting();
             break;
           }
           const lineBuf = pendingChunks.length === 0
@@ -265,27 +685,31 @@ function readOptionalEvents(filePath: string): {
           displayBytesProcessed += lineTotalLen + 1;
           pos = nlIdx + 1;
           processDisplayLine(lineBuf);
+          if (hasProtectedMarker || unreadable) {
+            stopCollecting();
+            break;
+          }
           if (events.length >= MAX_EVENTS_KEPT || displayBytesProcessed >= MAX_EVENTS_BYTES) {
-            enterRawScan(chunk.subarray(pos));
+            stopCollecting();
             break;
           }
         }
       }
-      if (!collecting && hasProtectedMarker) break;
+      if (hasProtectedMarker || unreadable) break;
     }
 
-    if (collecting && pendingChunks.length > 0) {
+    if (collecting && !hasProtectedMarker && !unreadable && pendingChunks.length > 0 && events.length < MAX_EVENTS_KEPT) {
       const lineBuf = pendingChunks.length === 1
         ? pendingChunks[0]!
         : Buffer.concat(pendingChunks, pendingBytes);
-      if (events.length < MAX_EVENTS_KEPT) {
-        processDisplayLine(lineBuf);
-      } else {
-        feedRawScan(lineBuf);
-      }
+      processDisplayLine(lineBuf);
     }
 
-    return { events, hasProtectedMarker, unreadable: false };
+    const scanResult = scanner.finish();
+    if (scanResult.hasProtectedMarker) hasProtectedMarker = true;
+    if (scanResult.malformed) unreadable = true;
+
+    return { events, hasProtectedMarker, unreadable };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
       return { events: [], hasProtectedMarker: false, unreadable: false };

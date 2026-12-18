@@ -83,6 +83,16 @@ export function isAuthPolicySynced() {
   return authPolicySynced;
 }
 
+export function resetAuthState() {
+  memoryToken = '';
+  authRequiredForWrites = true;
+  authRequiredForReads = false;
+  authPolicySynced = false;
+  unlockPromptHandler = null;
+  readLockHandler = null;
+  authListeners.clear();
+}
+
 export function syncAuthFlagsFromOverview(overview) {
   if (!overview || typeof overview !== 'object') return;
   if (typeof overview.authRequiredForWrites === 'boolean') {

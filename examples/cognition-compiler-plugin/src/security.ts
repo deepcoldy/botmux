@@ -79,6 +79,9 @@ export interface FileLockOptions {
   waitMs?: number;
   onBusy?: () => Error;
   trustedRoot?: string;
+  onConflict?: (conflictPath: string, reason: string) => void;
+  onBeforeReclaimRename?: () => void;
+  onBeforeReclaimRestore?: () => void;
 }
 
 export function acquireFileLock(lockPath: string, opts: FileLockOptions = {}): () => void {
@@ -141,10 +144,13 @@ export function acquireFileLock(lockPath: string, opts: FileLockOptions = {}): (
     }
   };
 
-  const tryReclaimStale = (): boolean => {
-    if (activeProcessLocks.has(canonicalLock)) return false;
-    const st = tryLstat(canonicalLock);
-    if (!st) return true;
+  const inspectLockStaleness = (
+    targetPath: string,
+    targetStaleMs: number,
+    targetGraceMs: number,
+  ): { status: 'missing' | 'live' | 'stale'; st?: Stats; token?: string } => {
+    const st = tryLstat(targetPath);
+    if (!st) return { status: 'missing' };
     if (st.isSymbolicLink() || !st.isFile()) {
       throw new SecurityError('unsafe_lock_file', 'Lock path is a symlink or directory', 400);
     }
@@ -152,71 +158,224 @@ export function acquireFileLock(lockPath: string, opts: FileLockOptions = {}): (
     let parsedToken: string | undefined;
     let shouldReclaim = false;
     try {
-      const rawText = readBoundedFileNoFollow(canonicalLock, 4096).toString('utf8').trim();
+      const rawText = readBoundedFileNoFollow(targetPath, 4096).toString('utf8').trim();
       if (!rawText) {
-        shouldReclaim = ageMs >= corruptGraceMs;
+        shouldReclaim = ageMs >= targetGraceMs;
       } else {
         const parsed = safeJsonParse<unknown>(rawText);
         if (!isPlainRecord(parsed) || typeof parsed.pid !== 'number' || typeof parsed.token !== 'string') {
-          shouldReclaim = ageMs >= corruptGraceMs;
+          shouldReclaim = ageMs >= targetGraceMs;
         } else {
           parsedToken = parsed.token;
-          if (parsed.pid !== process.pid && !isProcessAlive(parsed.pid) && ageMs >= Math.min(staleMs, corruptGraceMs)) {
+          if (parsed.pid !== process.pid && !isProcessAlive(parsed.pid) && ageMs >= Math.min(targetStaleMs, targetGraceMs)) {
             shouldReclaim = true;
-          } else if (ageMs >= staleMs && !isProcessAlive(parsed.pid)) {
+          } else if (ageMs >= targetStaleMs && !isProcessAlive(parsed.pid)) {
             shouldReclaim = true;
           }
         }
       }
     } catch (err) {
-      if (err instanceof SecurityError && err.code === 'not_found') return true;
+      if (err instanceof SecurityError && err.code === 'not_found') return { status: 'missing' };
       if (err instanceof SecurityError && err.code === 'symlink_rejected') throw err;
-      shouldReclaim = ageMs >= corruptGraceMs;
+      shouldReclaim = ageMs >= targetGraceMs;
     }
-    if (!shouldReclaim) return false;
+    return shouldReclaim ? { status: 'stale', st, token: parsedToken } : { status: 'live', st, token: parsedToken };
+  };
 
-    // Move the stale lock aside to a unique per-process reclaim path before unlinking,
-    // then verify inode/dev (and owner token) and restore via linkSync if a newer lock was moved.
-    const reclaimPath = join(dirname(canonicalLock), `.lock-reclaim-${process.pid}-${randomBytes(6).toString('hex')}`);
+  const preserveDisplacedLock = (reclaimPath: string, reason: string): string => {
+    const conflictPath = join(dirname(canonicalLock), `.lock-conflict-${process.pid}-${randomBytes(6).toString('hex')}`);
+    let preservedPath = reclaimPath;
     try {
-      const cur = tryLstat(canonicalLock);
-      if (!cur) return true;
-      if (cur.isSymbolicLink() || cur.ino !== st.ino || cur.dev !== st.dev) return false;
-      if (parsedToken !== undefined) {
-        const curRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(canonicalLock, 4096).toString('utf8'));
-        if (!isPlainRecord(curRaw) || curRaw.token !== parsedToken) return false;
-      }
+      renameSync(reclaimPath, conflictPath);
+      preservedPath = conflictPath;
+    } catch {
+      // Keep reclaimPath intact if renaming to conflictPath fails.
+    }
+    opts.onConflict?.(preservedPath, reason);
+    console.warn(
+      `[cognition-compiler] lock reclaim restore failed for ${canonicalLock}; preserved displaced lock at ${preservedPath}: ${reason}`,
+    );
+    return preservedPath;
+  };
+
+  const acquireReclaimArbiter = (arbPath: string): (() => void) | null => {
+    const arbToken = randomUUID();
+    const arbPayload = Buffer.from(
+      `${JSON.stringify({ token: arbToken, pid: process.pid, startedAt: new Date().toISOString() })}\n`,
+      'utf8',
+    );
+    const arbStaleMs = Math.min(Math.max(corruptGraceMs, 100), 10_000);
+
+    const tryOpenArb = (): Stats | null => {
+      let fd: number | undefined;
       try {
-        renameSync(canonicalLock, reclaimPath);
-      } catch (renErr) {
-        if ((renErr as NodeJS.ErrnoException)?.code === 'ENOENT') return true;
-        return false;
+        fd = openSync(arbPath, createFlags, 0o600);
+        let offset = 0;
+        while (offset < arbPayload.length) {
+          offset += writeSync(fd, arbPayload, offset, arbPayload.length - offset);
+        }
+        fsyncSync(fd);
+        const arbStat = fstatSync(fd);
+        closeSync(fd);
+        fd = undefined;
+        return arbStat;
+      } catch (err) {
+        if (fd !== undefined) {
+          try { closeSync(fd); } catch { /* ignore */ }
+          try { unlinkSync(arbPath); } catch { /* ignore */ }
+        }
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') return null;
+        throw err;
       }
-      let matchesStale = false;
-      try {
-        const moved = tryLstat(reclaimPath);
-        if (moved && !moved.isSymbolicLink() && moved.ino === st.ino && moved.dev === st.dev) {
-          if (parsedToken !== undefined) {
-            const movedRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(reclaimPath, 4096).toString('utf8'));
-            matchesStale = isPlainRecord(movedRaw) && movedRaw.token === parsedToken;
+    };
+
+    let arbStat = tryOpenArb();
+    if (!arbStat) {
+      const existingArb = inspectLockStaleness(arbPath, arbStaleMs, arbStaleMs);
+      if (existingArb.status === 'live') return null;
+      if (existingArb.status === 'stale' && existingArb.st) {
+        const arbMovedPath = join(dirname(canonicalLock), `.lock-reclaim-arb-${process.pid}-${randomBytes(6).toString('hex')}`);
+        try {
+          renameSync(arbPath, arbMovedPath);
+          let matched = false;
+          try {
+            const moved = tryLstat(arbMovedPath);
+            if (moved && !moved.isSymbolicLink() && moved.ino === existingArb.st.ino && moved.dev === existingArb.st.dev) {
+              if (existingArb.token !== undefined) {
+                const movedRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(arbMovedPath, 4096).toString('utf8'));
+                matched = isPlainRecord(movedRaw) && movedRaw.token === existingArb.token;
+              } else {
+                matched = true;
+              }
+            }
+          } catch {
+            matched = false;
+          }
+          if (matched) {
+            try { unlinkSync(arbMovedPath); } catch { /* ignore */ }
           } else {
-            matchesStale = true;
+            try {
+              linkSync(arbMovedPath, arbPath);
+              try { unlinkSync(arbMovedPath); } catch { /* ignore */ }
+            } catch (restoreErr) {
+              preserveDisplacedLock(arbMovedPath, restoreErr instanceof Error ? restoreErr.message : String(restoreErr));
+              return null;
+            }
+          }
+        } catch {
+          // Another reclaimer won the arbiter or removed it.
+        }
+      }
+      arbStat = tryOpenArb();
+      if (!arbStat) return null;
+    }
+
+    const heldArbStat = arbStat;
+    return () => {
+      try {
+        const cur = tryLstat(arbPath);
+        if (cur && !cur.isSymbolicLink() && cur.ino === heldArbStat.ino && cur.dev === heldArbStat.dev) {
+          const curRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(arbPath, 4096).toString('utf8'));
+          if (isPlainRecord(curRaw) && curRaw.token === arbToken) {
+            unlinkSync(arbPath);
           }
         }
       } catch {
-        matchesStale = false;
+        // Never remove a reclaim arbiter owned by another process.
       }
-      if (matchesStale) {
-        try { unlinkSync(reclaimPath); } catch { /* ignore */ }
-        return true;
+    };
+  };
+
+  const tryReclaimStale = (): boolean => {
+    if (activeProcessLocks.has(canonicalLock)) return false;
+    const preCheck = inspectLockStaleness(canonicalLock, staleMs, corruptGraceMs);
+    if (preCheck.status === 'missing') return true;
+    if (preCheck.status === 'live') return false;
+
+    // Serialize concurrent stale-lock reclaimers with a short-lived atomic arbiter (<lockPath>.reclaim)
+    // to prevent the standard A/B/C three-way race where a lagging reclaimer moves a newer holder's lock.
+    const releaseArbiter = acquireReclaimArbiter(`${canonicalLock}.reclaim`);
+    if (!releaseArbiter) return false;
+
+    try {
+      if (activeProcessLocks.has(canonicalLock)) return false;
+      const rechecked = inspectLockStaleness(canonicalLock, staleMs, corruptGraceMs);
+      if (rechecked.status === 'missing') return true;
+      if (rechecked.status === 'live' || !rechecked.st) return false;
+      const st = rechecked.st;
+      const parsedToken = rechecked.token;
+
+      // Move the stale lock aside to a unique per-process reclaim path before unlinking,
+      // then verify inode/dev (and owner token) and restore via linkSync if a newer lock was moved.
+      const reclaimPath = join(dirname(canonicalLock), `.lock-reclaim-${process.pid}-${randomBytes(6).toString('hex')}`);
+      let movedLock = false;
+      try {
+        const cur = tryLstat(canonicalLock);
+        if (!cur) return true;
+        if (cur.isSymbolicLink() || cur.ino !== st.ino || cur.dev !== st.dev) return false;
+        if (parsedToken !== undefined) {
+          const curRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(canonicalLock, 4096).toString('utf8'));
+          if (!isPlainRecord(curRaw) || curRaw.token !== parsedToken) return false;
+        }
+        opts.onBeforeReclaimRename?.();
+        try {
+          renameSync(canonicalLock, reclaimPath);
+          movedLock = true;
+        } catch (renErr) {
+          if ((renErr as NodeJS.ErrnoException)?.code === 'ENOENT') return true;
+          return false;
+        }
+        let matchesStale = false;
+        try {
+          const moved = tryLstat(reclaimPath);
+          if (moved && !moved.isSymbolicLink() && moved.ino === st.ino && moved.dev === st.dev) {
+            if (parsedToken !== undefined) {
+              const movedRaw = safeJsonParse<unknown>(readBoundedFileNoFollow(reclaimPath, 4096).toString('utf8'));
+              matchesStale = isPlainRecord(movedRaw) && movedRaw.token === parsedToken;
+            } else {
+              matchesStale = true;
+            }
+          }
+        } catch {
+          matchesStale = false;
+        }
+        if (matchesStale) {
+          try { unlinkSync(reclaimPath); } catch { /* ignore */ }
+          movedLock = false;
+          return true;
+        }
+        // A different holder's lock was swapped in right before renameSync; restore without overwriting a newer link.
+        opts.onBeforeReclaimRestore?.();
+        try {
+          linkSync(reclaimPath, canonicalLock);
+          try { unlinkSync(reclaimPath); } catch { /* ignore */ }
+          movedLock = false;
+          return false;
+        } catch (restoreErr) {
+          const detail = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+          const preservedPath = preserveDisplacedLock(reclaimPath, detail);
+          movedLock = false;
+          throw new SecurityError(
+            'lock_reclaim_conflict',
+            `Lock reclaim displaced a newer lock and failed to restore it; conflict evidence preserved at ${preservedPath}`,
+            409,
+          );
+        }
+      } catch (err) {
+        if (movedLock) {
+          const detail = err instanceof Error ? err.message : String(err);
+          const preservedPath = preserveDisplacedLock(reclaimPath, detail);
+          throw new SecurityError(
+            'lock_reclaim_conflict',
+            `Lock reclaim aborted after moving lock; conflict evidence preserved at ${preservedPath}`,
+            409,
+          );
+        }
+        if (err instanceof SecurityError) throw err;
+        return false;
       }
-      // A different holder's lock was swapped in right before renameSync; restore without overwriting a newer link.
-      try { linkSync(reclaimPath, canonicalLock); } catch { /* another holder already created canonicalLock */ }
-      try { unlinkSync(reclaimPath); } catch { /* ignore */ }
-      return false;
-    } catch {
-      try { unlinkSync(reclaimPath); } catch { /* ignore */ }
-      return false;
+    } finally {
+      releaseArbiter();
     }
   };
 
@@ -389,7 +548,7 @@ export function isAllowedLoopbackHostHeader(
     if (expectedPort !== undefined && expectedPort > 0 && port !== expectedPort) return false;
     return true;
   }
-  if (expectedPort !== undefined && expectedPort > 0 && expectedPort !== 80 && expectedPort !== 443) {
+  if (expectedPort !== undefined && expectedPort > 0 && expectedPort !== 80) {
     return false;
   }
   return true;
@@ -423,7 +582,7 @@ export function isAllowedLoopbackOrigin(
     const hostMatch = /^(127\.0\.0\.1|localhost)(?::([1-9]\d{0,4}))?$/i.exec(requestHost.trim());
     if (!hostMatch) return false;
     const reqHostname = hostMatch[1]!.toLowerCase();
-    const reqPort = hostMatch[2] !== undefined ? Number(hostMatch[2]) : (expectedPort === 443 ? 443 : 80);
+    const reqPort = hostMatch[2] !== undefined ? Number(hostMatch[2]) : 80;
     if (reqHostname !== originHostname || reqPort !== originPort) return false;
   }
   return true;
@@ -709,6 +868,9 @@ export function resolveSafePath(
     }
     if (st.isSymbolicLink()) {
       throw new SecurityError('symlink_rejected', 'Symbolic links are not allowed', 403);
+    }
+    if (i < segments.length - 1 && !st.isDirectory()) {
+      throw new SecurityError('unsafe_dir', 'Parent path segment is not a directory', 400);
     }
     let realCurrent: string;
     try {
