@@ -5984,9 +5984,11 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     throw new Error('scheduled turn target does not match its authority');
   }
   // The claimant from the claim card, else the creator (scheduledTaskRunAs).
-  // open_id is app-scoped. An ownerless/legacy task may use the session principal
-  // only while that person passes the live operate gate. A revoked creator or
-  // claimant receives a denial; their access loss never promotes another person.
+  // open_id is app-scoped. An ownerless/legacy task falls back only to the
+  // current bot owner while that owner can operate; the latest talk-only
+  // session speaker never acquires a scheduled identity here. A revoked
+  // creator or claimant receives a denial; their access loss never promotes
+  // another person.
   // A talker-created task is different: its creator never had operate access,
   // so it is re-admitted on talk access + membership instead, and a lapse
   // refuses the turn outright rather than offering the task to a claimant.
@@ -6009,8 +6011,10 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   if (ds.session.failedTurnRecovery?.scheduleReplay) {
     assertScheduledReplayPrincipal(ds.session, turnId, identity.ok ? identity : undefined);
   }
-  const senderOpenId = identity.ok ? identity.openId
-    : identity.reason === 'no_creator' ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId) : undefined;
+  const principalFallback = !identity.ok && identity.reason === 'no_creator';
+  const ownerOpenId = principalFallback ? getOwnerOpenId(ds.larkAppId) : undefined;
+  const ownerFallback = ownerOpenId && canOperate(ds.larkAppId, ds.chatId, ownerOpenId) ? ownerOpenId : undefined;
+  const senderOpenId = identity.ok ? identity.openId : ownerFallback;
   // A scheduled run has no inbound event to learn the union_id from; the host
   // authority recorded it with the creator or the claim.
   if (identity.ok) {
@@ -6034,6 +6038,11 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     turnId,
     storageModel: identityModelForPublication(ds),
     privateChat: ds.chatType === 'p2p',
+    ...(ownerFallback ? { validateBeforeWrite: () =>
+      ds.workerGeneration === principalWorkerGeneration
+      && getOwnerOpenId(ds.larkAppId) === ownerFallback
+      && canOperate(ds.larkAppId, ds.chatId, ownerFallback),
+    } : {}),
   });
   if (senderOpenId) clearRestoredLapses({ appId: ds.larkAppId, taskId, openId: senderOpenId, outcomes });
   if (isTalkerScheduledTask(task)) {
@@ -6416,18 +6425,26 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     // A notification turn without a caller does not erase the latest human principal.
     return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
   });
+  const fallbackSenderOpenId = turnSenderOpenId === undefined && !delegatedIdentity && !delegationBlocked
+    ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) : undefined;
+  const fallbackValidation = fallbackSenderOpenId ? () =>
+    ds.workerGeneration === principalWorkerGeneration
+    && sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) === fallbackSenderOpenId
+    : undefined;
+  const publicationValidation = validateBeforeWrite || fallbackValidation
+    ? () => (validateBeforeWrite?.() ?? true) && (fallbackValidation?.() ?? true) : undefined;
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
-    senderOpenId: turnSenderOpenId ?? (delegatedIdentity || delegationBlocked ? undefined : sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId)),
+    senderOpenId: turnSenderOpenId ?? fallbackSenderOpenId,
     ...(delegatedIdentity ? { delegatedIdentity } : {}),
     locale: localeForBot(ds.larkAppId),
     turnId,
     storageModel,
     privateChat: ds.chatType === 'p2p',
-    ...(validateBeforeWrite ? { validateBeforeWrite } : {}),
+    ...(publicationValidation ? { validateBeforeWrite: publicationValidation } : {}),
   });
   if (validateBeforeWrite && !validateBeforeWrite()) {
     // The write fence already removed any partial publication. Clear its

@@ -3350,6 +3350,28 @@ function recoveryTalkContext(
   return { chatId, chatType };
 }
 
+export interface RecoveryTalkEvaluation {
+  verdict: TalkEvaluation;
+  sourceChatId: string | undefined;
+  sourceChatType: ChatKind | undefined;
+}
+
+export function evaluateRecoveryTalk(
+  larkAppId: string,
+  chatId: string | undefined,
+  senderOpenId: string | undefined,
+  senderUnionId?: string,
+  memberUnionId?: string,
+  chatType?: ChatKind,
+): RecoveryTalkEvaluation {
+  const source = recoveryTalkContext(chatId, senderOpenId, chatType);
+  return {
+    verdict: evaluateTalk(larkAppId, source.chatId, senderOpenId, senderUnionId, memberUnionId, source.chatType),
+    sourceChatId: source.chatId,
+    sourceChatType: source.chatType,
+  };
+}
+
 function recoveryTalkAdmission(
   larkAppId: string,
   chatId: string | undefined,
@@ -3358,8 +3380,7 @@ function recoveryTalkAdmission(
   memberUnionId?: string,
   chatType?: ChatKind,
 ): boolean {
-  const source = recoveryTalkContext(chatId, senderOpenId, chatType);
-  return canTalk(larkAppId, source.chatId, senderOpenId, senderUnionId, memberUnionId, source.chatType);
+  return evaluateRecoveryTalk(larkAppId, chatId, senderOpenId, senderUnionId, memberUnionId, chatType).verdict.allowed;
 }
 
 /** Full live human /login admission, including grant-only command revocation. */
