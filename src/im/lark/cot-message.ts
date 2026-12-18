@@ -1277,7 +1277,11 @@ function toolTitleSubject(entry: { args: string; subject?: string }): ToolSubjec
 }
 
 /** Category label plus the concrete subject when one can be extracted. */
-function toolTitle(ds: DaemonSession, entry: { name: string; args: string }, labelKey: string, subject: string): string {
+function toolTitle(ds: DaemonSession, entry: Extract<CotEntry, { kind: 'tool_call' }>, labelKey: string, subject: string): string {
+  if (entry.compact && entry.name !== 'apply_patch') {
+    if (entry.name === 'shell' && subject) return subject;
+    if (entry.name !== 'shell') return subject ? `${entry.name} ${subject}` : entry.name;
+  }
   const label = t(labelKey, { name: entry.name }, localeForBot(ds.larkAppId));
   return subject.length > 0 ? `${label} · ${subject}` : label;
 }

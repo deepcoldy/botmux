@@ -67,6 +67,21 @@ afterEach(() => {
 });
 
 describe('bulk mode update through the real worker pool', () => {
+  it.each(['resume', 'adopt'])('forwards the detailed progress preference to a Codex CLI worker on %s', async mode => {
+    registerBot({ larkAppId: appId, larkAppSecret: 'review-test-secret', cliId: 'codex', backendType: 'tmux',
+      sandbox: false, defaultWorkingDir: dataDir, codexAppProgress: 'detailed' });
+    const { ds } = fixture();
+    if (mode === 'adopt') {
+      ds.worker = null;
+      ds.adoptedFrom = { cwd: dataDir, source: 'tmux', tmuxTarget: 'review-only:0.0', sessionId: 'native-original', cliId: 'codex' } as any;
+      expect(pool.forkAdoptWorker(ds, { restoredFromMetadata: true })).toBe('accepted');
+    } else {
+      await pool.updateExistingSessionPromptInjection(appId, 'none');
+      await tick();
+    }
+    expect(initMessages()[0]).toMatchObject({ cliId: 'codex', codexAppProgress: 'detailed', cliSessionId: 'native-original' });
+  });
+
   it('cold-suspends once and launches the requested mode with the same native conversation', async () => {
     const f = fixture(); const old = f.ds.worker!;
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();

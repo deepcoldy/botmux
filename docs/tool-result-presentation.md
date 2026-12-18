@@ -16,10 +16,11 @@ This adds an optional body-verbosity preference to the single-switch design
 introduced in #1477. It intentionally keeps the master switch, defaults and tool
 completion events unchanged, at the cost of one additional bot preference.
 
-## Codex App progress detail
+## Codex CLI and Codex App progress on Feishu
 
-Codex App defaults to `codexAppProgress: "compact"`. Existing bot configurations
-need no migration. To inspect command arguments and output during debugging,
+Codex CLI and Codex App share the original setting `codexAppProgress` and
+default to `compact`. Existing configurations need no migration. To inspect
+command arguments and output during debugging,
 run `/botconfig set codexAppProgress detailed`. Use
 `/botconfig unset codexAppProgress` to restore the default. The setting applies
 when the bot next starts a worker. It does not rewrite a running timeline.
@@ -28,7 +29,15 @@ Compact mode groups routine activity in batches of up to ten, flushing at
 progress messages, milestones, failures and the end of each attempt. It shows
 file names or a file count, recognizes common build and test commands, and
 keeps status and elapsed time when available. Failures can include one short
-line from the output. This is a display preference and does not redact secrets.
+line from the output. Codex CLI uses recorded command exit codes, so a check
+mark printed by a tool cannot turn a failed command into a success. Milestones
+with no confirmed outcome show an unknown status. This display preference
+does not redact secrets.
+
+The setting covers Feishu's native progress messages and the unified card
+where supported. Core-only bots, virtual HTTP sessions and other CLIs keep
+their original entries. Codex CLI still uses its existing channel for
+mid-turn replies. No additional model request is made.
 
 The worker counts activity before grouping. Both modes keep the 60,000-character
 limit per attempt. In compact mode, ordinary details stop at 45,000 characters

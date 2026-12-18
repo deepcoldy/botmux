@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { stripTrailingBridgeSentinelLine } from '../src/services/bridge-fallback-gate.js';
 import { CodexAppCotCollector } from '../src/services/codex-app-cot.js';
+import { codexCotEntriesFromResponseItem } from '../src/services/codex-transcript.js';
 import { buildTurnReplyCard, publicReplyCardTools } from '../src/im/lark/turn-reply-card.js';
 import type { CotEntry } from '../src/types.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -54,7 +55,7 @@ it.each(['codex-app', 'antigravity'])('reports only redacted activity stages for
     [{ type: 'turn_progress', ...turn, stage }]));
 });
 
-describe('Codex App progress before the shared cap', () => {
+describe('Codex progress before the shared cap', () => {
   const turn = { turnId: 'om_task', dispatchAttempt: 1 };
   function app(mode?: string) {
     const w = worker(true);
@@ -212,7 +213,66 @@ describe('Codex App progress before the shared cap', () => {
     expect(updates[1].entries).toEqual([{ kind: 'text', text: 'retry' }]);
   });
 
-  it.each([['codex-app', 'detailed'], ['claude-code', undefined]])('preserves raw entries in %s / %s', (cliId, mode) => {
+  it.each([false, true])('compacts CLI shell, exec_command and raw patch events (adopt=%s)', adoptMode => {
+    const w = app();
+    w.lastInitConfig = { cliId: 'codex', adoptMode };
+    const observe = (item: unknown, exitCode?: number) =>
+      w.observeCotEntries(codexCotEntriesFromResponseItem(item), turn, exitCode);
+    for (let i = 0; i < 100; i++) {
+      observe({ type: 'function_call', name: 'shell', call_id: String(i), arguments: '{"command":["rg","private"]}' });
+      observe({ type: 'function_call_output', call_id: String(i), output: 'private'.repeat(150) }, 0);
+    }
+    observe({ type: 'local_shell_call', call_id: 'b', action: { command: ['bash', '-lc', 'bun run build --private'] } });
+    observe({ type: 'function_call_output', call_id: 'b', output: '✗ private log' }, 0);
+    observe({ type: 'function_call', call_id: 't', name: 'exec_command', arguments: '{"cmd":"npm test --private"}' });
+    observe({ type: 'function_call_output', call_id: 't', output: '✓ misleading\nError: broken' }, 2);
+    observe({ type: 'custom_tool_call', name: 'apply_patch', call_id: 'p', input: '*** Begin Patch\n*** Update File: repos/botmux/.worktrees/compact-progress/private/a.ts\n@@\n+secret' });
+    observe({ type: 'custom_tool_call_output', call_id: 'p', output: '✓ untrusted' });
+    w.observeCotEntries([{ kind: 'text', text: 'late progress' }], turn);
+    w.flushThinkingUpdate(true);
+    const tools = publicReplyCardTools(w.thinkingEntries, true);
+    expect(tools.slice(0, 10).map(t => t.subject)).toEqual(Array(10).fill('× 10'));
+    expect(tools.slice(10)).toMatchObject([
+      { id: 'b', subject: expect.any(String), compactStatus: 'succeeded' },
+      { id: 't', compactStatus: 'failed', result: expect.stringContaining('broken') },
+      { id: 'p', subject: 'a.ts', compactStatus: 'unknown' },
+    ]);
+    expect(w.thinkingEntries.at(-1)).toEqual({ kind: 'text', text: 'late progress' });
+    expect(JSON.stringify(w.thinkingEntries)).not.toMatch(/private|secret|untrusted/);
+  });
+
+  it('keeps CLI failures separate, using argv and trusted exit status rather than stdout', () => {
+    const w = app();
+    w.lastInitConfig = { cliId: 'codex', noProgressNotify: { cliEnabled: true } };
+    w.observeCotEntries([{ kind: 'tool_call', id: 'a', name: 'shell', args: '{"command":["npm","test"]}' },
+      result('a', 'private')], turn, 0);
+    w.observeCotEntries([call('b'), result('b', 'ENOENT')], turn, 1);
+    w.flushThinkingUpdate(true);
+    expect(publicReplyCardTools(w.thinkingEntries, true)).toMatchObject([
+      { id: 'a', compactStatus: 'succeeded' }, { id: 'b', compactStatus: 'failed', result: expect.stringContaining('ENOENT') },
+    ]);
+    expect(w.send.mock.calls.filter(([m]: any[]) => m.type === 'turn_progress')).toHaveLength(2);
+  });
+
+  it.each(['codex-app', 'codex'])('keeps %s raw on core-only and virtual transports', cliId => {
+    for (const config of [{ apiOnly: true }, { chatId: 'http_wait_test' }]) {
+      const w = app('compact');
+      Object.assign(w.lastInitConfig, { cliId }, config);
+      const entries = [call('a', 'bun run build --private'), result('a')];
+      w.observeCotEntries(entries, turn, 0);
+      w.flushThinkingUpdate(true);
+      expect(w.thinkingEntries).toEqual(entries);
+    }
+  });
+
+  it('keeps compact filenames and short diagnostics well-formed at the cut', () => {
+    const w = app();
+    w.observeCotEntries([{ kind: 'tool_call', id: 'a', name: 'apply_patch', args: JSON.stringify({ path: 'x'.repeat(99) + '📦' }) },
+      result('a', '✗\n' + 'x'.repeat(177) + '📦')], turn);
+    expect(JSON.stringify(w.thinkingEntries)).not.toMatch(/\\ud[89ab][0-9a-f]{2}/i);
+  });
+
+  it.each([['codex-app', 'detailed'], ['codex', 'detailed'], ['traex', undefined], ['claude-code', undefined]])('preserves raw entries in %s / %s', (cliId, mode) => {
     const w = app(mode);
     w.lastInitConfig.cliId = cliId;
     const entries = [call('debug'), result('debug')];

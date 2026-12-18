@@ -694,6 +694,20 @@ describe('handleCotThinkingUpdate', () => {
     expect(JSON.parse(result.content.content)).toEqual({ type: 'text', text: '✓ 已完成' });
   });
 
+  it('renders compact group and milestone titles once, retaining the edit label', async () => {
+    const ds = makeDs();
+    const tools = t('cot.compact.tools', {}, localeForBot(ds.larkAppId));
+    const build = t('cot.compact.build', {}, localeForBot(ds.larkAppId));
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'group', name: tools, args: '', subject: '× 10', compact: true },
+      { kind: 'tool_call', id: 'build', name: 'shell', args: '', subject: build, compact: true },
+      { kind: 'tool_call', id: 'edit', name: 'apply_patch', args: '', subject: 'view.ts', compact: true },
+    ]));
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_START').map(e => e.content.title))
+      .toEqual([tools + ' × 10', build, t('cot.tool.write', {}, localeForBot(ds.larkAppId)) + ' · view.ts']);
+  });
+
   it.each([true, false])('keeps compact failures and missing results distinct from success (show results: %s)', async show => {
     vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
     handleCotThinkingUpdate(makeDs(), upd([

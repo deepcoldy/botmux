@@ -51,7 +51,8 @@ import {
   usageLimitEvidenceKey,
 } from '../../src/utils/cli-usage-limit.js';
 import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
-import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { isCodexAppCliId, isCodexFamilyCliId } from '../../src/adapters/cli/types.js';
+import { larkTransportEnabled } from '../../src/core/types.js';
 import { CompactCodexProgress } from '../../src/services/codex-app-progress.js';
 import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
@@ -617,6 +618,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       return dependencies.get(key);
     }
     if (key === 'CompactCodexProgress') return CompactCodexProgress;
+    if (key === 'isCodexFamilyCliId') return isCodexFamilyCliId;
+    if (key === 'sessionLarkTransportEnabled') return larkTransportEnabled;
     // Both helpers need the caller's live state, including the current turn's
     // mutable accumulator when the timer or terminal flush fires.
     if (key === 'validatedLaunchEnv' || key === 'appendThinkingEntries') {

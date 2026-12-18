@@ -421,6 +421,8 @@ export interface CodexBridgeEvent {
   cursorInputMarker?: { value: string; userUuid: string; jsonlPath: string; userOffset: number };
   /** For kind 'cot': the thinking / tool-call entries parsed from this line. */
   cotEntries?: CodexCotEntry[];
+  /** Only for a single command completion. Keep status out of raw tool output. */
+  cotExitCode?: number;
   /** For kind 'async_question': a non-blocking question the model asked. The
    *  TUI has no JSON-RPC channel for it; it never starts or closes a turn. */
   asyncQuestion?: CodexAsyncQuestionRecord;
@@ -516,17 +518,20 @@ function toolCallEntry(
 /** Codex shell outputs are usually a JSON string `{"output":"…","metadata":…}`;
  *  unwrap to the inner output when that shape parses, otherwise show the raw
  *  string (custom tools / newer formats). */
-function stringifyCodexToolOutput(output: unknown): string {
+function codexToolOutput(output: unknown): { text: string; cotExitCode?: number } {
   if (typeof output !== 'string') {
-    try { return output === undefined ? '' : JSON.stringify(output); } catch { return ''; }
+    try { return { text: JSON.stringify(output) ?? '' }; } catch { return { text: '' }; }
   }
   if (output.startsWith('{')) {
     try {
       const parsed = JSON.parse(output);
-      if (parsed && typeof parsed === 'object' && typeof parsed.output === 'string') return parsed.output;
+      if (parsed && typeof parsed === 'object' && typeof parsed.output === 'string') {
+        const code = parsed.metadata?.exit_code;
+        return { text: parsed.output, ...(Number.isSafeInteger(code) ? { cotExitCode: code } : {}) };
+      }
     } catch { /* not the wrapped shape — fall through to raw */ }
   }
-  return output;
+  return { text: output };
 }
 
 /**
@@ -544,6 +549,21 @@ function stringifyCodexToolOutput(output: unknown): string {
  *     (unwrapped + truncated output).
  */
 export function codexCotEntriesFromResponseItem(p: any): CodexCotEntry[] {
+  return codexCotRecord(p).cotEntries;
+}
+
+function codexCotRecord(p: any): { cotEntries: CodexCotEntry[]; cotExitCode?: number } {
+  if ((p?.type === 'function_call_output' || p?.type === 'custom_tool_call_output') && typeof p.call_id === 'string' && p.call_id) {
+    const { text, ...status } = codexToolOutput(p.output);
+    // A silent command can still fail. Only discard empty results with no evidence.
+    const cotEntries: CodexCotEntry[] = text || status.cotExitCode !== undefined
+      ? [{ kind: 'tool_result', id: p.call_id, result: truncateForCot(text, COT_TOOL_RESULT_MAX_CHARS) }] : [];
+    return { cotEntries, ...status };
+  }
+  return { cotEntries: codexThinkingOrCallEntries(p) };
+}
+
+function codexThinkingOrCallEntries(p: any): CodexCotEntry[] {
   if (!p || typeof p !== 'object') return [];
   if (p.type === 'reasoning') {
     const texts: string[] = [];
@@ -584,10 +604,6 @@ export function codexCotEntriesFromResponseItem(p: any): CodexCotEntry[] {
     let args = '';
     try { args = p.action === undefined ? '' : JSON.stringify(p.action); } catch { /* unserialisable — show none */ }
     return [toolCallEntry(id, 'web_search', args, subjectFromInputObject(p.action))];
-  }
-  if ((p.type === 'function_call_output' || p.type === 'custom_tool_call_output') && typeof p.call_id === 'string' && p.call_id) {
-    const result = stringifyCodexToolOutput(p.output);
-    return result.length > 0 ? [{ kind: 'tool_result', id: p.call_id, result: truncateForCot(result, COT_TOOL_RESULT_MAX_CHARS) }] : [];
   }
   return [];
 }
@@ -1942,7 +1958,7 @@ function terminalExecFallbacks(
       && (p.type === 'custom_tool_call_output' || p.type === 'function_call_output')) {
       const call = calls.find(candidate => candidate.id === p.call_id);
       if (call) {
-        call.output = stringifyCodexToolOutput(p.output);
+        call.output = codexToolOutput(p.output).text;
         call.outputOffset = entry.offset;
         call.outputTimestampMs = entry.timestampMs;
         call.outputRawId = entry.rawId;
@@ -2175,9 +2191,9 @@ export function drainCodexRollout(
         toolCallDeferralById.delete(p.call_id);
         if (knownDeferral ?? precedingToolCall(path, lineStart, resolveTurnStartOffset(), p.call_id)?.deferred) continue;
       }
-      const cotEntries = codexCotEntriesFromResponseItem(p);
-      if (cotEntries.length > 0) {
-        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries });
+      const record = codexCotRecord(p);
+      if (record.cotEntries.length > 0) {
+        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', ...record });
         continue;
       }
     }
@@ -2206,7 +2222,8 @@ export function drainCodexRollout(
         .join('\n');
       const output = formatted || aggregated || streams;
       cotEntries.push({ kind: 'tool_result', id, result: truncateForCot(output, COT_TOOL_RESULT_MAX_CHARS) });
-      events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries, toolCompletion: true });
+      events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries, toolCompletion: true,
+        ...(Number.isSafeInteger(item.exit_code) ? { cotExitCode: item.exit_code } : {}) });
       continue;
     }
     // A terminal without native identity cannot safely settle a queued turn.

@@ -1736,6 +1736,31 @@ describe('drainCodexRollout', () => {
     expect(r.events[0].text).toBe('actual prompt');
   });
 
+  it('passes native and wrapped shell exit codes to the display observer without changing raw entries', () => {
+    const now = Date.parse('2026-04-29T07:00:00.000Z');
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('lark-turn', 'test', now);
+    const seen: unknown[] = [];
+    q.setCotObserver((entries, turn, code) => {
+      for (const entry of entries) if (entry.kind === 'tool_result') seen.push([turn.turnId, entry, code]);
+    });
+    writeFileSync(path, [
+      userResponseItem('test'),
+      { type: 'event_msg', payload: { type: 'item_completed', item: {
+        type: 'CommandExecution', id: 'a', command: ['npm', 'test'], exit_code: 2, stderr: 'Error' } } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'b', arguments: '{"command":"ls"}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'b', output: '{"output":"done","metadata":{"exit_code":0}}' } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'c', arguments: '{"command":"false"}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c', output: '{"output":"","metadata":{"exit_code":1}}' } },
+    ].map(ev).join(''));
+    q.ingest(drainCodexRollout(path, 0).events);
+    expect(seen).toEqual([
+      ['lark-turn', { kind: 'tool_result', id: 'a', result: 'Error' }, 2],
+      ['lark-turn', { kind: 'tool_result', id: 'b', result: 'done' }, 0],
+      ['lark-turn', { kind: 'tool_result', id: 'c', result: '' }, 1],
+    ]);
+  });
+
   it('emits cot events for reasoning summaries and tool calls between the turn boundaries', () => {
     writeFileSync(path,
       ev(userResponseItem('do the thing')) +

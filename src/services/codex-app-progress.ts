@@ -1,5 +1,6 @@
 import { t } from '../i18n/index.js';
 import type { CotEntry } from '../types.js';
+import { truncateUtf16WellFormed } from '../utils/unicode.js';
 
 type ToolCall = Extract<CotEntry, { kind: 'tool_call' }>;
 
@@ -16,29 +17,33 @@ function commandStage(command: string): string | undefined {
   }
 }
 
-function milestone(call: ToolCall): ToolCall | undefined {
-  if (call.name !== 'apply_patch' && call.name !== 'shell') return;
+function milestone(call: ToolCall, cli: boolean): ToolCall | undefined {
+  if (call.name !== 'apply_patch' && call.name !== 'shell' && !(cli && call.name === 'exec_command')) return;
   // The runner bounds JSON arguments by bytes. Never fall back to displaying
   // the raw command or path if a truncated payload no longer parses.
-  let args: { command?: unknown; path?: unknown } | undefined;
+  let args: { command?: unknown; cmd?: unknown; path?: unknown } | undefined;
   try { args = JSON.parse(call.args); } catch { /* retain a generic edit */ }
   let subject: string | undefined;
   if (call.name === 'apply_patch') {
-    const path = typeof args?.path === 'string' ? args.path : '';
+    const path = typeof args?.path === 'string' ? args.path
+      : cli ? /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(call.args)?.[1] ?? '' : '';
     // fileChangeArgs puts the count before the paths, even if the tail was cut.
     const count = /^\{"path":"(\d{1,10}) files: /.exec(call.args)?.[1];
-    subject = count ? t('cot.compact.files', { count }) : path.split(/[\\/]/).pop()?.replace(/\s+/g, ' ').trim().slice(0, 100);
+    subject = count ? t('cot.compact.files', { count })
+      : truncateUtf16WellFormed(path.split(/[\\/]/).pop()!.replace(/\s+/g, ' ').trim(), 100);
   } else {
-    subject = typeof args?.command === 'string' ? commandStage(args.command) : undefined;
+    const command = args?.command ?? args?.cmd;
+    const script = Array.isArray(command) ? command.join(' ') : command;
+    subject = typeof script === 'string' ? commandStage(script) : undefined;
     if (!subject) return;
   }
-  return { kind: 'tool_call', id: call.id, name: call.name, args: '', subject, compact: true };
+  return { kind: 'tool_call', id: call.id, name: call.name === 'apply_patch' ? 'apply_patch' : 'shell', args: '', subject, compact: true };
 }
 
 function failureSummary(result: string): string {
   const [status, ...lines] = result.split('\n');
   const error = lines.find(line => /error|fail|exception|错误|失败/i.test(line)) ?? lines.find(line => line.trim());
-  return [status, error?.trim()].filter(Boolean).join('\n').slice(0, 180);
+  return truncateUtf16WellFormed([status, error?.trim()].filter(Boolean).join('\n'), 180);
 }
 
 /**
@@ -51,9 +56,10 @@ export class CompactCodexProgress {
   private group?: { id: string; count: number };
   private used = 0;
 
-  constructor(private readonly cap: number, private readonly chars: (entry: CotEntry) => number) {}
+  constructor(private readonly cap: number, private readonly chars: (entry: CotEntry) => number,
+    private readonly cliId: 'codex' | 'codex-app') {}
 
-  project(entries: readonly CotEntry[]): CotEntry[] {
+  project(entries: readonly CotEntry[], exitCode?: number): CotEntry[] {
     const out: CotEntry[] = [];
     for (const entry of entries) {
       if (entry.kind === 'text' || entry.kind === 'thinking') {
@@ -65,19 +71,22 @@ export class CompactCodexProgress {
           this.count(out, entry.id);
           continue;
         }
-        const call = milestone(entry);
+        const call = milestone(entry, this.cliId === 'codex');
         if (!call) continue;
         this.flushGroup(out);
         if (this.append(out, call)) this.open.add(call.id);
       } else {
         const displayed = this.open.delete(entry.id);
-        const failed = entry.result.startsWith('✗');
+        // CLI stdout is arbitrary text. Only the App collector owns the ✓/✗ prefix.
+        const cli = this.cliId === 'codex';
+        const failed = cli ? exitCode !== undefined && exitCode !== 0 : entry.result.startsWith('✗');
         if (!displayed && !failed) {
           this.count(out, entry.id);
           continue;
         }
         this.flushGroup(out);
-        const result = failed ? failureSummary(entry.result) : entry.result.match(/^✓(?: [\d.]+m?s)?/)?.[0] ?? '';
+        const result = failed ? failureSummary(cli ? '✗\n' + entry.result : entry.result)
+          : cli ? (exitCode === 0 ? '✓' : '') : entry.result.match(/^✓(?: [\d.]+m?s)?/)?.[0] ?? '';
         if (!displayed) {
           const call = this.tool(entry.id);
           if (this.used + this.chars(call) + result.length > this.failureLimit) continue;
