@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 vi.mock('../src/im/lark/client.js', () => ({
   sendUserMessage: vi.fn(async () => 'om_dm'),
@@ -22,11 +25,14 @@ import {
   buildUserAuthorizationCard,
   deliverUserAuthorizationCard,
   handleUserAuthorizationCardAction,
+  restoreUserAuthorizationCards,
   USER_OAUTH_LOOPBACK_ACTION,
   USER_OAUTH_RESTART_ACTION,
   USER_OAUTH_SUBMIT_ACTION,
+  registerUserAuthorizationCardRecoveryHandler,
   __testOnly_resetUserAuthorizationCards,
 } from '../src/core/user-authorization-card.js';
+import { readUserAuthorizationCardRecovery } from '../src/core/user-authorization-card-recovery.js';
 import { sessionAuthRequests } from '../src/core/session-auth-requests.js';
 import {
   deleteEphemeralCard,
@@ -42,6 +48,11 @@ const APP = 'cli_card';
 const USER = 'ou_requester';
 const STATE = 'a'.repeat(64);
 const NEXT_STATE = 'b'.repeat(64);
+const RECOVERY_KIND = 'test-local-login';
+const recoveryRestart = vi.fn<(...args: any[]) => Promise<UserAuthorizationRequest>>();
+const recoveryResume = vi.fn<(...args: any[]) => UserAuthorizationRequest>();
+const recoveryCompleted = vi.fn<(...args: any[]) => Promise<boolean>>();
+const recoveryAuthorizations = new Map<string, UserAuthorizationRequest>();
 
 function authorization(state = STATE, loopback = false): UserAuthorizationRequest {
   const redirect = loopback ? 'http://127.0.0.1:9768/callback' : 'https://m-machine.example.com/oauth/callback';
@@ -68,6 +79,27 @@ async function deliver(auth = authorization(), restart?: () => Promise<UserAutho
   return { replyCard, replyText };
 }
 
+async function deliverRecoverable(auth = authorization()) {
+  recoveryAuthorizations.set(auth.state!, auth);
+  const replyCard = vi.fn(async () => 'om_card');
+  await deliverUserAuthorizationCard({
+    appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true,
+    authorization: auth, replyText: vi.fn(), replyCard,
+    recovery: { kind: RECOVERY_KIND, payload: { requested: ['im:chat:read'] } },
+  });
+  const cardId = /"card_id":"([a-f0-9]{64})"/.exec(replyCard.mock.calls[0]?.[0] ?? '')?.[1];
+  expect(cardId).toBeDefined();
+  return { replyCard, cardId: cardId! };
+}
+
+function recoveryAction(cardId: string, state = STATE, openId = USER, messageId = 'om_card') {
+  return {
+    operator: { open_id: openId },
+    action: { value: { action: USER_OAUTH_RESTART_ACTION, state, card_id: cardId } },
+    context: { open_message_id: messageId },
+  };
+}
+
 function action(name: string, state = STATE, openId = USER, form?: Record<string, unknown>) {
   return {
     operator: { open_id: openId },
@@ -76,8 +108,25 @@ function action(name: string, state = STATE, openId = USER, form?: Record<string
   };
 }
 
+let cardDataDir: string;
+
 beforeEach(() => {
   vi.clearAllMocks();
+  cardDataDir = mkdtempSync(join(tmpdir(), 'botmux-user-card-'));
+  vi.stubEnv('SESSION_DATA_DIR', cardDataDir);
+  recoveryCompleted.mockResolvedValue(true);
+  recoveryAuthorizations.clear();
+  recoveryResume.mockImplementation((binding: any) => {
+    const authorization = recoveryAuthorizations.get(binding.state);
+    if (!authorization) throw new Error('missing test authorization');
+    return authorization;
+  });
+  registerUserAuthorizationCardRecoveryHandler(RECOVERY_KIND, {
+    restart: recoveryRestart,
+    resume: recoveryResume,
+    isCurrent: () => true,
+    completed: recoveryCompleted,
+  });
   registerBot({ larkAppId: APP, larkAppSecret: 'card-secret', cliId: 'claude-code', apiOnly: true });
 });
 
@@ -86,6 +135,8 @@ afterEach(() => {
   sessionAuthRequests.disposeAndClear();
   __testOnly_resetBotRegistry();
   vi.useRealTimers();
+  vi.unstubAllEnvs();
+  rmSync(cardDataDir, { recursive: true, force: true });
 });
 
 describe('user authorization Card 2.0', () => {
@@ -252,6 +303,214 @@ describe('user authorization Card 2.0', () => {
     const retried = await handleUserAuthorizationCardAction(action(USER_OAUTH_RESTART_ACTION), APP);
     expect(restart).toHaveBeenCalledOnce();
     expect(JSON.stringify(retried.card.data)).toContain(NEXT_STATE);
+  });
+
+  it('re-signs the original card after all in-memory records are lost, and rejects replay of its old state', async () => {
+    const original = authorization();
+    vi.mocked(original.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    const replacement = authorization(NEXT_STATE);
+    recoveryRestart.mockResolvedValue(replacement);
+    const { cardId } = await deliverRecoverable(original);
+
+    __testOnly_resetUserAuthorizationCards();
+    const result = await handleUserAuthorizationCardAction(recoveryAction(cardId), APP);
+
+    expect(recoveryRestart).toHaveBeenCalledOnce();
+    expect(recoveryRestart.mock.calls[0]?.[0]).toMatchObject({
+      appId: APP, openId: USER, messageId: 'om_card', state: STATE,
+      recovery: { kind: RECOVERY_KIND, payload: { requested: ['im:chat:read'] } },
+    });
+    expect(JSON.stringify(result.card.data)).toContain(NEXT_STATE);
+    expect(JSON.stringify(result.card.data)).toContain('前往飞书授权');
+    expect(readUserAuthorizationCardRecovery(cardId)?.state).toBe(NEXT_STATE);
+
+    __testOnly_resetUserAuthorizationCards();
+    const replay = await handleUserAuthorizationCardAction(recoveryAction(cardId), APP);
+    expect(replay.toast.type).toBe('error');
+    expect(recoveryRestart).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the replacement watcher alive when a stale terminal patch settles after rebind', async () => {
+    vi.useFakeTimers();
+    let resolvePatch!: () => void;
+    vi.mocked(updateMessage).mockImplementationOnce(() => new Promise<void>(resolve => { resolvePatch = resolve; }));
+    const original = authorization();
+    vi.mocked(original.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    const replacement = authorization(NEXT_STATE);
+    recoveryRestart.mockResolvedValue(replacement);
+    const { cardId } = await deliverRecoverable(original);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(original.poll).toHaveBeenCalled();
+
+    const result = await handleUserAuthorizationCardAction(recoveryAction(cardId, STATE), APP);
+    expect(JSON.stringify(result.card.data)).toContain(NEXT_STATE);
+    expect(replacement.poll).not.toHaveBeenCalled();
+
+    // The old terminal patch resolves only after the restart rebound the record.
+    resolvePatch();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(replacement.poll).toHaveBeenCalled();
+    expect(readUserAuthorizationCardRecovery(cardId)?.state).toBe(NEXT_STATE);
+  });
+
+  it('fail-closes recovered restarts for another person, bot, message, stale state, or injected scope', async () => {
+    const original = authorization();
+    vi.mocked(original.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    recoveryRestart.mockResolvedValue(authorization(NEXT_STATE));
+    const { cardId } = await deliverRecoverable(original);
+    __testOnly_resetUserAuthorizationCards();
+
+    const attempts = [
+      recoveryAction(cardId, STATE, 'ou_other'),
+      recoveryAction(cardId, STATE, USER, 'om_other'),
+      recoveryAction(cardId, NEXT_STATE),
+      (() => {
+        const value = recoveryAction(cardId);
+        (value.action.value as Record<string, unknown>).scopes = ['im:feed_group_v1:write'];
+        return value;
+      })(),
+    ];
+    for (const attempt of attempts) {
+      const result = await handleUserAuthorizationCardAction(attempt, APP);
+      expect(result.toast.type).toBe('error');
+    }
+    const crossBot = await handleUserAuthorizationCardAction(recoveryAction(cardId), 'cli_other');
+    expect(crossBot.toast.type).toBe('error');
+    expect(recoveryRestart).not.toHaveBeenCalled();
+  });
+
+  it('does not recover when the live identity policy has been revoked', async () => {
+    registerUserAuthorizationCardRecoveryHandler(RECOVERY_KIND, {
+      restart: recoveryRestart,
+      isCurrent: () => false,
+    });
+    recoveryRestart.mockResolvedValue(authorization(NEXT_STATE));
+    const { cardId } = await deliverRecoverable();
+    // Initial delivery is legal; revocation happens before the later click.
+    registerUserAuthorizationCardRecoveryHandler(RECOVERY_KIND, {
+      restart: recoveryRestart,
+      isCurrent: () => true,
+    });
+    __testOnly_resetUserAuthorizationCards();
+    registerUserAuthorizationCardRecoveryHandler(RECOVERY_KIND, {
+      restart: recoveryRestart,
+      isCurrent: () => false,
+    });
+
+    const result = await handleUserAuthorizationCardAction(recoveryAction(cardId), APP);
+    expect(result.toast.type).toBe('error');
+    expect(recoveryRestart).not.toHaveBeenCalled();
+  });
+
+  it('settles a ready recovered grant instead of reopening it before the first watcher tick', async () => {
+    const original = authorization();
+    vi.mocked(original.poll).mockResolvedValue({ status: 'ready', token: 'completed-during-restart' });
+    const { cardId } = await deliverRecoverable(original);
+    __testOnly_resetUserAuthorizationCards();
+
+    const result = await handleUserAuthorizationCardAction(recoveryAction(cardId), APP);
+
+    expect(JSON.stringify(result.card.data)).toContain('✅ 授权已完成');
+    expect(JSON.stringify(result.card.data)).not.toContain('前往飞书授权');
+    expect(recoveryRestart).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(recoveryCompleted).toHaveBeenCalledOnce());
+  });
+
+  it('revalidates every click that shares an in-flight recovered restart', async () => {
+    let finish!: (authorization: UserAuthorizationRequest) => void;
+    recoveryRestart.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const original = authorization();
+    vi.mocked(original.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    const { cardId } = await deliverRecoverable(original);
+    __testOnly_resetUserAuthorizationCards();
+
+    const ownerClick = handleUserAuthorizationCardAction(recoveryAction(cardId), APP);
+    const otherClick = await handleUserAuthorizationCardAction(recoveryAction(cardId, STATE, 'ou_other'), APP);
+    expect(otherClick.toast.type).toBe('error');
+    await vi.waitFor(() => expect(recoveryRestart).toHaveBeenCalledOnce());
+    finish(authorization(NEXT_STATE));
+    const ownerResult = await ownerClick;
+    expect(JSON.stringify(ownerResult.card.data)).toContain(NEXT_STATE);
+    expect(recoveryRestart).toHaveBeenCalledOnce();
+  });
+
+  it('retries a transient success continuation online without waiting for a restart', async () => {
+    vi.useFakeTimers();
+    recoveryCompleted.mockResolvedValueOnce(false).mockResolvedValue(true);
+    const auth = authorization();
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    const { cardId } = await deliverRecoverable(auth);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recoveryCompleted).toHaveBeenCalledOnce();
+    expect(readUserAuthorizationCardRecovery(cardId)).toMatchObject({ status: 'success', continuationStatus: 'pending' });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(recoveryCompleted).toHaveBeenCalledTimes(2);
+    expect(readUserAuthorizationCardRecovery(cardId)).toMatchObject({ status: 'success', continuationStatus: 'done' });
+  });
+
+  it('bounds continuation retries and does not resurrect a retry wait after reset', async () => {
+    vi.useFakeTimers();
+    recoveryCompleted.mockResolvedValue(false);
+    const first = authorization();
+    vi.mocked(first.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    const { cardId } = await deliverRecoverable(first);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 24; i += 1) await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    const exhaustedCalls = recoveryCompleted.mock.calls.length;
+    expect(exhaustedCalls).toBeGreaterThan(1);
+    for (let i = 0; i < 24; i += 1) await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    expect(recoveryCompleted).toHaveBeenCalledTimes(exhaustedCalls);
+    expect(readUserAuthorizationCardRecovery(cardId)?.continuationStatus).toBe('pending');
+
+    __testOnly_resetUserAuthorizationCards();
+    recoveryCompleted.mockClear();
+    recoveryCompleted.mockResolvedValue(false);
+    const second = authorization(NEXT_STATE);
+    vi.mocked(second.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    await deliverRecoverable(second);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recoveryCompleted).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+    expect(recoveryCompleted).toHaveBeenCalledOnce();
+  });
+
+  it('resumes a success continuation left pending by a restart', async () => {
+    vi.useFakeTimers();
+    recoveryCompleted.mockImplementationOnce(() => new Promise<boolean>(() => {}));
+    const auth = authorization();
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    const { cardId } = await deliverRecoverable(auth);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readUserAuthorizationCardRecovery(cardId)).toMatchObject({ status: 'success', continuationStatus: 'pending' });
+
+    __testOnly_resetUserAuthorizationCards();
+    expect(restoreUserAuthorizationCards()).toBe(1);
+    await vi.waitFor(() => expect(recoveryCompleted).toHaveBeenCalledTimes(2));
+    expect(readUserAuthorizationCardRecovery(cardId)).toMatchObject({ status: 'success', continuationStatus: 'done' });
+  });
+
+  it('marks a recovered card successful exactly once and denies any later restart', async () => {
+    vi.useFakeTimers();
+    const auth = authorization();
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    const { cardId } = await deliverRecoverable(auth);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(recoveryCompleted).toHaveBeenCalledOnce();
+    expect(readUserAuthorizationCardRecovery(cardId)?.status).toBe('success');
+    __testOnly_resetUserAuthorizationCards();
+    const replay = await handleUserAuthorizationCardAction(recoveryAction(cardId), APP);
+    expect(replay.toast.type).toBe('error');
+    expect(recoveryRestart).not.toHaveBeenCalled();
   });
 
   it('drops an old in-flight poll after loopback rebind and keeps the new watcher live', async () => {

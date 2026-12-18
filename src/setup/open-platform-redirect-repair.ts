@@ -81,8 +81,9 @@ export type RepairOpenPlatformRedirectsResult =
        * • `in_flight`      — 已有一批在跑（见下方 single-flight）
        * • `network`        — 拿 console 页面就失败了，整批没开始
        * • `timeout`        — 整批超过服务端截止时间（见 {@link REPAIR_BATCH_DEADLINE_MS}）
+       * • `load_failed`   — 读取本机 bots.json 失败（损坏 / 权限），一个 Bot 都没能检查
        */
-      reason: 'login_required' | 'in_flight' | 'network' | 'timeout';
+      reason: 'login_required' | 'in_flight' | 'network' | 'timeout' | 'load_failed';
       message: string;
     };
 
@@ -232,6 +233,15 @@ async function runRepair(
 
   // 先算目标集：没有可修的 bot 就别去动登录态（也就不会白白弹「请扫码」）。
   const targets = resolveTargets(listBots, opts.appIds);
+  // 读 bots.json 失败（EACCES / 损坏）必须与「成功读到但没有可修 bot」区分开：
+  // 前者一个 Bot 都没检查，绝不能回 ok+空结果让调用方报「已补齐」。
+  if (targets.loadError) {
+    return {
+      ok: false,
+      reason: 'load_failed',
+      message: `读取本机 Bot 配置失败，无法检查回调白名单：${safeErrorMessage(targets.loadError)}`,
+    };
+  }
   if (targets.repairable.length === 0) {
     return { ok: true, results: targets.rejected, wanted: [] };
   }
@@ -358,14 +368,15 @@ async function repairOne(
 function resolveTargets(
   listBots: () => BotConfig[],
   appIds: string[] | undefined,
-): { repairable: BotConfig[]; rejected: RedirectRepairItem[] } {
+): { repairable: BotConfig[]; rejected: RedirectRepairItem[]; loadError?: unknown } {
   let bots: BotConfig[];
   try {
     bots = listBots();
   } catch (err) {
-    // bots.json 缺失/损坏：当作没有目标，由上层回「没有可修复的 bot」。
+    // bots.json 缺失/损坏/不可读：把错误带上去，由 runRepair 回 load_failed，
+    // 不能折叠成「零目标成功」——否则 UI/bind 会在一个 Bot 都没检查时报成功。
     logger.warn(`[redirect-repair] loadBotConfigs failed: ${safeErrorMessage(err)}`);
-    return { repairable: [], rejected: [] };
+    return { repairable: [], rejected: [], loadError: err };
   }
 
   const eligible = new Map<string, BotConfig>();

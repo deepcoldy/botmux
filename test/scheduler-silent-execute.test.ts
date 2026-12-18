@@ -137,6 +137,9 @@ vi.mock('../src/core/worker-pool.js', () => ({
   killStalePids: vi.fn(),
   sweepDeadPidMarkers: vi.fn(),
   getCurrentCliVersion: vi.fn(() => 'test-cli-v1'),
+  // rememberLastCliInput consults this predicate; these fixtures are claude-code
+  // sessions, for which the real predicate is false.
+  codexAppCleanInputAcceptedForSession: vi.fn(() => false),
   reconcileExecutionCapacityBeforeRestore: vi.fn(),
   resumeExecutionCapacityQueue: vi.fn(),
   restoreUsageLimitRuntimeState: vi.fn(),

@@ -258,9 +258,10 @@ describe('bytedcli broker discovery & legacy export IPC routes', () => {
       const broker = new BytedcliBroker({
         discoverCommand: async (path: readonly string[]) => {
           discoveries++;
+          const reportedPath = path.join(' ') === 'new-service missing' ? 'bytedcli new-service inspect' : ['bytedcli', ...path].join(' ');
           return parseBytedcliCommandHelp(path, {
             status: 'success',
-            data: { help: { path: 'bytedcli new-service inspect', options: [], arguments: [], subcommands: [], global_options: [] } },
+            data: { help: { path: reportedPath, options: [], arguments: [], subcommands: [], global_options: [] } },
           }, '0.199.0');
         },
         authority: async () => { throw Error('no authority for metadata'); },
@@ -294,7 +295,13 @@ describe('bytedcli broker discovery & legacy export IPC routes', () => {
       expect(readFileSync(botsFile, 'utf8')).toBe(before);
       expect(executions).toBe(0);
 
-      for (const path of [['codebase', 'mr', 'list'], ['new-service', 'login'], ['new-service', '--help'], ['new-service;touch'], []]) {
+      const native = await post({ path: ['codebase', 'mr', 'list'] });
+      expect(native.status).toBe(200);
+      expect(await native.json()).toMatchObject({ ok: true, command: { path: ['codebase', 'mr', 'list'], parameters: { flags: [], positionals: [] } } });
+      expect(readFileSync(botsFile, 'utf8')).toBe(before);
+      expect(executions).toBe(0);
+
+      for (const path of [['new-service', 'login'], ['new-service', '--help'], ['new-service;touch'], []]) {
         const beforeDisc = discoveries;
         expect((await post({ path })).status).toBe(400);
         expect(discoveries).toBe(beforeDisc);

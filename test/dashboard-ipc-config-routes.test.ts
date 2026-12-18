@@ -453,6 +453,23 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(existsSync(traceDir)).toBe(true);
   });
 
+  it('persists, reloads and clears the owner-send signature through the steward route', async () => {
+    const save = (steward: unknown) => put('/api/bot-steward', JSON.stringify({ steward }));
+    const response = await save({ enabled: true, ownerSendSignature: '  -- Owner\r\n第二行  ' });
+    expect(response.status).toBe(200);
+    const configured = { enabled: true, ownerSendSignature: '-- Owner\n第二行' };
+    expect(await response.json()).toEqual({ ok: true, steward: configured });
+    expect(persistedBot().steward).toEqual(configured);
+    expect(loadBotConfigs()[0]!.steward).toEqual(configured);
+
+    expect((await save({ ...configured, ownerSendSignature: 1 })).status).toBe(400);
+    expect(persistedBot().steward).toEqual(configured);
+    const cleared = await save({ enabled: true, ownerSendSignature: '  ' });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ ok: true, steward: { enabled: true } });
+    expect(loadBotConfigs()[0]!.steward).toEqual({ enabled: true });
+  });
+
   it('reconciles Antigravity board hooks immediately after a steward PUT', async () => {
     const originalHome = process.env.HOME;
     process.env.HOME = dir;

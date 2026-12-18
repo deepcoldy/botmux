@@ -149,6 +149,7 @@ import { deserializeTraexModelLoadSnapshot } from '../../src/services/traex-mode
 import { traexAutoModelPolicyKey, traexAutoModelPreflightEnabled } from '../../src/services/traex-auto-model.js';
 import { traexStartupInputReady } from '../../src/core/traex-startup-input.js';
 import { TraexNativeContinuationTracker } from '../../src/core/traex-native-continuation.js';
+import { TraexRetiredOwnerIdleGate } from '../../src/core/traex-retired-owner-idle.js';
 import {
   ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS,
   decideFirstPromptTimeoutProgramStatus,
@@ -215,6 +216,7 @@ import { removePromptContextForTurn, rekeyPromptContextWithFallback, writePrompt
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../../src/core/local-passthrough-turn.js';
 import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
 import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from '../../src/services/qoder-live-notifications.js';
+import { createLiveOwnerSendSignatureProvider } from '../../src/core/plugins/owner-send.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -454,6 +456,12 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   // Module-level native-turn completion tracker used by codexBridgeIngest.
   if (key === 'traexTurnCompletion') {
     return (scope.traexTurnCompletion ??= new TraexTurnCompletionTracker());
+  }
+  // Retired-owner completion-evidence gate referenced by codexBridgeIngest.
+  // Older isolated bridge fixtures hand-build a scope without it; a per-scope
+  // real gate keeps those functions executable (explicit scope gates win).
+  if (key === 'traexRetiredOwnerIdleGate') {
+    return (scope.traexRetiredOwnerIdleGate ??= new TraexRetiredOwnerIdleGate());
   }
   // Pure TRAE stale-recovery helper/constant referenced by checkStaleProgramStatus.
   if (key === 'traexStaleRecoveryWithinQuietWindow') return traexStaleRecoveryWithinQuietWindow;
@@ -758,6 +766,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // cannot see worker.ts's module import, so wire the real setter (Bun shard
     // worker-absorbed-reply / queued-activation-reattach exercise init).
     if (key === 'setWorkerSessionTempRoot') return setWorkerSessionTempRoot;
+    // startAndRecordSessionMcpGatewayHost builds the live owner-send signature
+    // provider (PR #5510); the AST-extracted function cannot see worker.ts's
+    // import, so wire the real factory. Its loadBot/loadGlobal closures resolve
+    // loadBotConfigs/readGlobalConfig from the fixture scope.
+    if (key === 'createLiveOwnerSendSignatureProvider') return createLiveOwnerSendSignatureProvider;
   if (key === 'inputForcesSerialTurn') return inputForcesSerialTurn;
     if (key === 'promptReadinessRevision') return scope.promptReadinessRevision ??= 0;
     if (key === 'traexCatalogEmptyNoticeTurns') return scope.traexCatalogEmptyNoticeTurns ??= new WeakMap();

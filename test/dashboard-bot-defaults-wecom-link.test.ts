@@ -235,8 +235,8 @@ describe('Bot config page opened by a provider=wecom link in a mixed deployment'
     await runFrames();
     expect(scrolled.map(node => node.props.id)).toEqual([`bd-section-${SECURITY_SECTION}`]);
     expect(toastSpy).not.toHaveBeenCalled();
-    // 一次性：分类 / 区块参数清掉，provider 留着。
-    expect(location.hash).toBe('#/bot-defaults?provider=wecom');
+    // 一次性：section/field 清掉；tab 作为持久路由对齐到落点分类保留，provider 留着。
+    expect(location.hash).toBe('#/bot-defaults?provider=wecom&tab=security');
     expect(selectedNames()).toEqual(['WeCom w1']);
   });
 
@@ -317,7 +317,11 @@ describe('Bot config page opened by a provider=wecom link in a mixed deployment'
     await answerConfig('w2');
     expect(frames).toHaveLength(0);
     expect(toastSpy).not.toHaveBeenCalled();
-    expect(location.hash).toBe('#/bot-defaults?provider=wecom');
+    // 放弃深链后参数被清掉；选中飞书 Bot 时按新路由约定把 ?bot= 落到当前条目（replace），
+    // 选中企微 Bot 时沿用 provider=wecom 的自动选择语义。
+    expect(location.hash).toBe(rowName === LARK_BOT.botName
+      ? `#/bot-defaults?bot=${LARK_BOT.larkAppId}`
+      : '#/bot-defaults?provider=wecom');
   });
 
   it('stays on the Feishu bot the user picked while the WeCom roster was still loading', async () => {

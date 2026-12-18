@@ -21,6 +21,8 @@ import { callDashboard, type DashboardResult } from '../cli/dashboard-endpoint.j
 import { formatDashboardSuccessLines } from '../cli/dashboard-command.js';
 import { readGlobalConfig, mergeGlobalConfig } from '../global-config.js';
 import { isManagedAgentHostCommandContext } from './host-command-context.js';
+import { platformMachineBaseUrlForBinding } from './machine-url.js';
+import type { repairOpenPlatformRedirects } from '../setup/open-platform-redirect-repair.js';
 
 export const BIND_CREDENTIAL_MAX_BYTES = 64 * 1024;
 
@@ -37,6 +39,7 @@ export interface BindCommandDependencies {
   callDashboard?: typeof callDashboard;
   readGlobalConfig?: typeof readGlobalConfig;
   mergeGlobalConfig?: typeof mergeGlobalConfig;
+  repairOpenPlatformRedirects?: typeof repairOpenPlatformRedirects;
   stdin?: NodeJS.ReadableStream;
 }
 
@@ -317,9 +320,43 @@ function warnHardRebindFailure(result: DashboardResult, committedAction: string)
   process.exitCode = 1;
 }
 
+function warnCommittedConfigFailure(committedAction: string, error: unknown): void {
+  console.error(`⚠️ ${committedAction}，但全局配置更新失败（${error instanceof Error ? error.message : String(error)}）；继续执行后续通知等收尾步骤。`);
+  process.exitCode = 1;
+}
+
 function machineRemoteUrl(binding: PlatformBinding): string {
-  const url = new URL(binding.platformUrl);
-  return `${url.protocol}//m-${binding.machineId}.${url.host}`;
+  const base = platformMachineBaseUrlForBinding(binding);
+  if (!base) throw new Error(`无效的平台绑定地址: ${binding.platformUrl}`);
+  return base;
+}
+
+/** 绑定已经提交后补齐本机所有自建飞书 Bot 的回调白名单。登录态缺失、超时或
+ *  单 Bot 失败都只给下一步指引，绝不把已成功的 bind 改判为失败。 */
+async function repairRedirectsAfterBinding(deps: BindCommandDependencies): Promise<void> {
+  try {
+    const repair = deps.repairOpenPlatformRedirects
+      ?? (await import('../setup/open-platform-redirect-repair.js')).repairOpenPlatformRedirects;
+    const outcome = await repair();
+    if (outcome.ok) {
+      // 合法的空目标集（bots.json 可读但没有可修复的飞书 Bot）不是「已补齐」，
+      // 用中性说明，避免在一个 Bot 都没检查时打印成功勾选。
+      if (outcome.results.length === 0) {
+        console.log('  本机没有符合条件的自建飞书 Bot，跳过开放平台回调白名单补齐。');
+        return;
+      }
+      const incomplete = outcome.results.filter(item => item.status !== 'fixed' && item.status !== 'unchanged');
+      if (incomplete.length === 0) console.log('  已自动检查并补齐本机飞书 Bot 的开放平台回调白名单 ✓');
+      else console.log(`  ⚠️ ${incomplete.length} 个 Bot 的回调白名单未完全补齐；可在 Dashboard 设置页扫码重试（绑定已成功）`);
+      return;
+    }
+    const guidance = outcome.reason === 'login_required'
+      ? '没有可用的飞书开放平台登录态；请在 Dashboard 设置页点击「修复全部 Bot 回调」并扫码'
+      : outcome.message;
+    console.log(`  ⚠️ 开放平台回调白名单未自动补齐：${guidance}（绑定已成功）`);
+  } catch (error) {
+    console.log(`  ⚠️ 开放平台回调白名单自动修复失败：${error instanceof Error ? error.message : String(error)}（绑定已成功）`);
+  }
 }
 
 async function finishSuccessfulBinding(
@@ -331,20 +368,33 @@ async function finishSuccessfulBinding(
 ): Promise<void> {
   const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision, pendingMachineId });
   const isPrimary = saved.primary === binding.platformUrl;
-  const current = (deps.readGlobalConfig ?? readGlobalConfig)();
   const primaryBinding = saved.bindings.find(candidate => candidate.platformUrl === saved.primary) ?? binding;
   const patch: { remoteAccess?: boolean; oauthRedirectBase?: string; oauthRedirectBaseSource?: 'platform_auto' } = {};
-
-  // 只有用户从未显式设置过时，首次/后续绑定才默认打开远程访问。
-  if (current.remoteAccess === undefined) patch.remoteAccess = true;
-  // OAuth follows the same opt-in boundary. An explicit null is a durable
-  // loopback choice, not a missing value; a manual origin always wins.
-  if (current.oauthRedirectBase === undefined && current.remoteAccess !== false) {
-    patch.oauthRedirectBase = machineRemoteUrl(primaryBinding);
-    patch.oauthRedirectBaseSource = 'platform_auto';
+  let configUpdated = true;
+  try {
+    const current = (deps.readGlobalConfig ?? readGlobalConfig)();
+    // 只有用户从未显式设置过时，首次/后续绑定才默认打开远程访问。
+    if (current.remoteAccess === undefined) patch.remoteAccess = true;
+    // OAuth follows the same opt-in boundary. An explicit null is a durable
+    // loopback choice, not a missing value; a manual origin always wins.
+    const initializeAutomaticOAuth = current.oauthRedirectBase === undefined && current.remoteAccess !== false;
+    const refreshAutomaticOAuth = current.oauthRedirectBaseSource === 'platform_auto'
+      && typeof current.oauthRedirectBase === 'string';
+    if (initializeAutomaticOAuth || refreshAutomaticOAuth) {
+      const nextBase = machineRemoteUrl(primaryBinding);
+      // Secondary rebinds commonly leave the primary callback unchanged. Avoid a
+      // pointless config rewrite and its failure window in that case.
+      if (current.oauthRedirectBase !== nextBase || current.oauthRedirectBaseSource !== 'platform_auto') {
+        patch.oauthRedirectBase = nextBase;
+        patch.oauthRedirectBaseSource = 'platform_auto';
+      }
+    }
+    if (Object.keys(patch).length > 0) (deps.mergeGlobalConfig ?? mergeGlobalConfig)(patch);
+  } catch (error) {
+    configUpdated = false;
+    warnCommittedConfigFailure('本地绑定已写入', error);
   }
-  if (Object.keys(patch).length > 0) (deps.mergeGlobalConfig ?? mergeGlobalConfig)(patch);
-  if (patch.oauthRedirectBase) {
+  if (configUpdated && patch.oauthRedirectBase) {
     console.log(`  OAuth 回调地址: ${patch.oauthRedirectBase}/oauth/callback（已由平台绑定自动启用）`);
   }
 
@@ -380,6 +430,7 @@ async function finishSuccessfulBinding(
       console.log('  未确认运行中的 botmux —— 在线 dashboard 会在 30 秒内对账，离线时下次启动自动连接。');
     }
   }
+  await repairRedirectsAfterBinding(deps);
 }
 
 async function bindWithCredential(
@@ -599,6 +650,21 @@ export async function cmdBind(
     if (args[0] === 'default') {
       if (args.length !== 2 || !args[1]) throw new BindFailure('用法: botmux bind default <平台地址>');
       const binding = setPrimaryPlatformBinding(args[1]);
+      try {
+        const current = (dependencies.readGlobalConfig ?? readGlobalConfig)();
+        if (current.oauthRedirectBaseSource === 'platform_auto' && typeof current.oauthRedirectBase === 'string') {
+          const nextBase = machineRemoteUrl(binding);
+          if (current.oauthRedirectBase !== nextBase) {
+            (dependencies.mergeGlobalConfig ?? mergeGlobalConfig)({
+              oauthRedirectBase: nextBase,
+              oauthRedirectBaseSource: 'platform_auto',
+            });
+            console.log(`  OAuth 回调地址已随主平台更新: ${nextBase}/oauth/callback`);
+          }
+        }
+      } catch (error) {
+        warnCommittedConfigFailure('主平台已在本地切换', error);
+      }
       console.log(`✓ 主平台已切换为 ${binding.platformUrl}`);
       const notification = await notifyPlatformRebind(dependencies);
       if (notification.ok) console.log('  已通知运行中的 botmux 刷新平台隧道 ✓（无需重启）');

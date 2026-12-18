@@ -66,7 +66,7 @@
 | `test/dashboard-attention-signals.test.ts` | 1 | 把 handleThreadReply 开头「真人入站即清 agent attention」这一步抽成在任何早退拦截前调用的入口前置钩子（或导出 clearAgentAttentionForHumanInbound 的判定），即可行为验证 OAuth 回调 / workflow / 斜杠命令 / ask 等早退路径也会清掉举手标记。 |
 | `test/dashboard-mobile-menu.test.ts` | 1 | 把 TopbarStatusMenu 从 app.tsx（import 即有 DOM 副作用）拆到独立模块导出，即可用 react-test-renderer 验证点击 toggle / suppress-hover 状态 |
 | `test/dashboard-preview-wiring.test.ts` | 1 | 把 invalidateStalePreviewTarget 移到 preview-contract（注入 proxyToDaemon），即可断言 DELETE 带 expectedRegisteredAt 且同会话并发只发一次 |
-| `test/dashboard-rebase-ui-regressions.test.ts` | 1 | 导出 TraexPluginEditor（或把保存 + PUT 响应丢失后 GET /api/settings 对账抽成 helper），即可渲染验证只经显式保存提交、PUT 失败后对账 |
+| `test/dashboard-rebase-ui-regressions.test.ts` | 1 | 把保存 + PUT 响应丢失后 GET /api/settings 对账抽成 helper，即可渲染验证只经显式保存提交、PUT 失败后对账（原候选接缝 TraexPluginEditor 已随 TraeX herdr 插件自动安装功能一并删除） |
 | `test/dashboard-reply-style.test.ts` | 1 | Export ReplyStyleSection (bot-defaults-page.tsx) so react-test-renderer can fire the recipePrompt/layoutTag onChange and null currentTarget before the deferred setDraft updater runs. |
 | `test/dashboard-schedules-ui.test.ts` | 1 | Export the filter toolbar components (schedules list toolbar / SessionsFilters, SessionsFilterDrawer) so react-test-renderer can fire onChange inside act() twice and null event.currentTarget after the handler returns, proving no functional updater dereferences the synthetic event. |
 | `test/deferred-suspend.test.ts` | 1 | forkWorker 的 screen_update / turn 结算处理需可注入 child 才能行为验证两个 checkpoint 传的 predicate（ownsWorkerSession vs ownsLifecycleMutation） |

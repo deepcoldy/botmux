@@ -919,11 +919,16 @@ export function findLaunchedCliPid(
     /** A matching candidate whose executable identity is unknown: prune its
      * subtree instead of trusting it or a same-comm descendant. */
     isUnknownWrapper?: (pid: number, comm: string) => boolean;
+    /** Refuse to choose between multiple matching candidates at the same BFS
+     * depth. Used by external launch wrappers where no install identity proves
+     * which same-comm process is the long-lived CLI. */
+    rejectAmbiguousMatches?: boolean;
   } = {},
   filterExecutable?: string,
 ): number | null {
   return findLaunchedCliPidWithUnknownState(
-    launcherPid, targetCliId, maxDepth, probes, filterExecutable, { sawUnknownMatch: false },
+    launcherPid, targetCliId, maxDepth, probes, filterExecutable,
+    { sawUnknownMatch: false, sawAmbiguousMatch: false },
   );
 }
 
@@ -933,7 +938,7 @@ function findLaunchedCliPidWithUnknownState(
   maxDepth: number,
   probes: NonNullable<Parameters<typeof findLaunchedCliPid>[3]>,
   filterExecutable: string | undefined,
-  unknownState: { sawUnknownMatch: boolean },
+  unknownState: { sawUnknownMatch: boolean; sawAmbiguousMatch: boolean },
 ): number | null {
   const childrenOf = probes.childrenOf ?? getChildPids;
   const commOf = probes.commOf ?? readComm;
@@ -945,6 +950,7 @@ function findLaunchedCliPidWithUnknownState(
     const next: number[] = [];
     let deferredMatch: number | null = null;
     let nestedMatch: number | null = null;
+    let directMatches = 0;
     for (const pid of frontier) {
       if (seen.has(pid)) continue;
       seen.add(pid);
@@ -981,15 +987,18 @@ function findLaunchedCliPidWithUnknownState(
         // Do not let sibling order decide whether a later wrapper at this depth
         // gets to produce its real CLI first. Without a wrapper, the first match
         // is returned after this level exactly as before.
+        directMatches++;
         if (deferredMatch === null) deferredMatch = pid;
         continue;
       }
       next.push(...childrenOf(pid));
     }
-    if (!unknownState.sawUnknownMatch) {
+    if (probes.rejectAmbiguousMatches && directMatches > 1) unknownState.sawAmbiguousMatch = true;
+    if (!unknownState.sawUnknownMatch && !unknownState.sawAmbiguousMatch) {
       if (nestedMatch !== null) return nestedMatch;
       if (deferredMatch !== null) return deferredMatch;
     }
+    if (unknownState.sawAmbiguousMatch) return null;
     frontier = next;
   }
   return null;

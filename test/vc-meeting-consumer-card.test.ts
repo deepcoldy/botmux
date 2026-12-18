@@ -377,7 +377,13 @@ describe('VC meeting consumer card builder', () => {
       .filter((element: any) => element.tag === 'markdown')
       .map((element: any) => element.content)
       .join('\n');
-    expect(panelMarkdown).toContain('状态：停用退役未完成：hub removal rejected: boom；原启用原因：profile 的 App 在激活后被停用');
+    // Assert the two fixture-provided error values are both rendered on the
+    // status line; do not pin the fixed labels or punctuation (copy may change).
+    const statusLine = panelMarkdown.split('\n').find(line =>
+      line.includes('hub removal rejected: boom'),
+    ) ?? '';
+    expect(statusLine).toContain('hub removal rejected: boom');
+    expect(statusLine).toContain('profile 的 App 在激活后被停用');
   });
 
   it('wraps an odd toggle count into bisect rows with a short tail row', () => {

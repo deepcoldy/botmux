@@ -15,6 +15,7 @@ import * as scheduleStore from '../src/services/schedule-store.js';
 import * as preconditionStore from '../src/services/schedule-precondition-store.js';
 import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
 import { executeScheduledTaskWithPrecondition } from '../src/services/schedule-precondition-gate.js';
+import { scheduledAuthorityAdmissionKey } from '../src/core/scheduled-turn-provenance.js';
 import { prepareScheduledRecoveryRun, recordScheduledSessionRun } from '../src/core/scheduled-send.js';
 import { appendScheduleRunLog } from '../src/services/schedule-run-log-store.js';
 import type { Session } from '../src/types.js';
@@ -198,7 +199,7 @@ describe('scheduler host authority integration', () => {
     expect(store.getRecord(APP, task.id)?.task).toEqual(latest);
   });
 
-  it('binds only the coordinator-owned continuation to a paused manual run', async () => {
+  it.each(['provider', 'host'])('binds only the %s-owned continuation to a paused manual run', async mode => {
     vi.useFakeTimers();
     const task = scheduler.addTask(params);
     scheduler.setEnabled(task.id, false);
@@ -210,20 +211,72 @@ describe('scheduler host authority integration', () => {
     const nextTurn = `schedule:${task.id}:aaaaaaaa-1234-1234-1234-123456789abc`;
     expect(scheduler.admitManualRunTurn(task.id, runId, originalTurn, APP)).toBe(true);
     const s = { sessionId: 'schedule-recovery', larkAppId: APP, chatId: 'oc_chat' } as Session;
-    recordScheduledSessionRun(s, { taskId: task.id, runId, turnId: originalTurn });
-    s.ordinaryTurnRecovery = { logicalTurnId: originalTurn, currentTurnId: nextTurn,
-      status: 'dispatching', continuationsStarted: 1 };
+    recordScheduledSessionRun(s, { taskId: task.id, runId, turnId: originalTurn, trigger: 'dashboard',
+      replayAuthorityKey: scheduledAuthorityAdmissionKey(store.getRecord(APP, task.id)!) });
+    if (mode === 'provider') {
+      s.ordinaryTurnRecovery = { logicalTurnId: originalTurn, currentTurnId: nextTurn,
+        status: 'dispatching', continuationsStarted: 1 };
+    } else {
+      const resultId = 'result-id';
+      s.failedTurnRecovery = { originalTurnId: originalTurn, turnId: nextTurn, scheduleReplay: true, resultId,
+        caller: { requestLarkAppId: APP, source: 'failed_turn_recovery' } };
+      s.lastFailedTurn = {
+        turnId: originalTurn, status: 'failed',
+        recovery: { requestId: 'host-retry', mode: 'retry', turnId: nextTurn,
+          sessionId: s.sessionId, state: 'accepted', resultId },
+      } as Session['lastFailedTurn'];
+    }
     const deps = { getAuthority: (id: string) => store.getRecord(APP, id),
       admitManualTurn: (id: string, run: string, turn: string) => scheduler.admitManualRunTurn(id, run, turn, APP),
       persist: vi.fn() };
     prepareScheduledRecoveryRun(s, 'schedule:direct01:bbbbbbbb-1234-1234-1234-123456789abc', deps);
     expect(deps.persist).not.toHaveBeenCalled();
     prepareScheduledRecoveryRun(s, nextTurn, deps);
-    expect(s.scheduledRuns?.[nextTurn]).toEqual({ taskId: task.id, runId, turnId: nextTurn, recoveryOfTurnId: originalTurn });
+    expect(s.scheduledRuns?.[nextTurn]).toMatchObject({ taskId: task.id, runId, turnId: nextTurn, recoveryOfTurnId: originalTurn });
     expect(isManualScheduledTurn(store.getRecord(APP, task.id)!.task, nextTurn)).toBe(true);
     expect(store.getRecord(APP, task.id)?.state).toBe('paused');
+    const canStart = vi.fn(() => true);
+    const admit = () => admitScheduledInput(s, APP, nextTurn,
+      (app, id) => store.getRecord(app, id)?.task, undefined,
+      { loadAuthority: (app, id) => store.getRecord(app, id), canStart });
+    expect(admit()).toBe('allow');
+    if (mode === 'host') {
+      s.lastFailedTurn!.recovery!.state = 'cancelled';
+      expect(admit()).toBe('reject');
+      s.lastFailedTurn!.recovery!.state = 'accepted';
+      delete s.scheduledRunOutstanding![nextTurn];
+      expect(admit()).toBe('reject');
+      s.scheduledRunOutstanding![nextTurn] = true;
+      canStart.mockReturnValueOnce(false);
+      expect(admit()).toBe('reject');
+    }
     scheduler.setEnabled(task.id, false);
+    expect(admit()).toBe('reject');
     expect(() => prepareScheduledRecoveryRun(s, nextTurn, deps)).toThrow('scheduled recovery');
+  });
+
+  it('rejects a claimed principal that was absent from the original scheduled admission', async () => {
+    vi.useFakeTimers();
+    const task = scheduler.addTask({ ...params, ownerOpenId: undefined, ownerUnionId: undefined });
+    let runId = '';
+    scheduler.setExecuteCallback(async (_task, context) => { runId = context.runId; });
+    scheduler.runNow(task.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const originalTurn = `schedule:${task.id}:12345678-1234-1234-1234-123456789abc`;
+    const nextTurn = `schedule:${task.id}:aaaaaaaa-1234-1234-1234-123456789abc`;
+    const s = { sessionId: 'authority-replay', larkAppId: APP, chatId: 'oc_chat' } as Session;
+    recordScheduledSessionRun(s, { taskId: task.id, runId, turnId: originalTurn,
+      replayAuthorityKey: scheduledAuthorityAdmissionKey(store.getRecord(APP, task.id)!) });
+    s.failedTurnRecovery = { originalTurnId: originalTurn, turnId: nextTurn, scheduleReplay: true,
+      caller: { requestLarkAppId: APP, source: 'failed_turn_recovery' } };
+    expect(scheduler.claimTaskRunAs(task.id, APP,
+      { openId: 'ou_new', unionId: 'on_new', larkAppId: APP, claimedAt: new Date().toISOString() }, null).ok).toBe(true);
+    const persist = vi.fn();
+    expect(() => prepareScheduledRecoveryRun(s, nextTurn, {
+      getAuthority: id => store.getRecord(APP, id), admitManualTurn: vi.fn(), persist,
+    })).toThrow('scheduled replay authority no longer matches');
+    expect(persist).not.toHaveBeenCalled();
+    expect(s.scheduledRunOutstanding?.[nextTurn]).toBeUndefined();
   });
 
   it('preserves an underlying dispatch error when its delivery failure later gets a receipt', async () => {
@@ -617,6 +670,8 @@ describe('pending schedule host input admission', () => {
   it('settles an outstanding run binding only for the authenticated worker rejection', async () => {
     const { session } = fixture();
     session.scheduledRunOutstanding = { [turnId]: true };
+    session.failedTurnRecovery = { originalTurnId: 'original', turnId, scheduleReplay: true,
+      caller: { requestLarkAppId: APP } };
     const ds: any = { session, larkAppId: APP, worker: { send: vi.fn() }, workerGeneration: 2 };
     const scope: any = {
       ds, worker: ds.worker, workerGeneration: 2, t: 's', tag: () => 's',
@@ -624,17 +679,25 @@ describe('pending schedule host input admission', () => {
       settleAcceptedInputTurn: vi.fn(), decideOrdinaryImRejectionAction: () => 'clear_without_retry',
       discardTriggerStreamingCard: vi.fn(), takePurgeClickRollback: () => undefined,
       rejectDocCommentTurnBeforeAdmission: vi.fn(), rejectOrdinaryImDelivery: vi.fn(async () => {}),
+      observeUnwrittenScheduledReplayRejection: vi.fn(() => true),
     };
     const receive = loadWorkerPoolMessageHandlers(['turn_input_rejected'], scope, true);
+    scope.observeUnwrittenScheduledReplayRejection.mockReturnValueOnce(false);
+    await receive({ type: 'turn_input_rejected', turnId, reason: 'execution_reconciliation_required', rejectedBeforeAdmission: true });
+    expect(session.scheduledRunOutstanding?.[turnId]).toBe(true);
+    expect(scope.sessionStore.updateSession).not.toHaveBeenCalled();
+
     await receive({ type: 'turn_input_rejected', turnId, reason: 'execution_reconciliation_required', rejectedBeforeAdmission: true });
     expect(session.scheduledRunOutstanding?.[turnId]).toBeUndefined();
     expect(scope.sessionStore.updateSession).toHaveBeenCalledWith(session);
+    expect(scope.observeUnwrittenScheduledReplayRejection).toHaveBeenCalledWith(ds, turnId, 2);
 
     session.scheduledRunOutstanding = { [turnId]: true };
     scope.sessionStore.updateSession.mockClear(); scope.workerGeneration = 1;
     await receive({ type: 'turn_input_rejected', turnId, reason: 'execution_reconciliation_required', rejectedBeforeAdmission: true });
     expect(session.scheduledRunOutstanding?.[turnId]).toBe(true);
     expect(scope.sessionStore.updateSession).not.toHaveBeenCalled();
+    expect(scope.observeUnwrittenScheduledReplayRejection).toHaveBeenCalledTimes(2);
   });
 
   it('keeps a queued dashboard run admissible after 100 newer run records', () => {

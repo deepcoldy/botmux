@@ -276,8 +276,9 @@ describe('credentialSource = auto, machine bound', () => {
   });
 
   it('treats an unresolvable union id as unavailable, never as a different person', async () => {
-    unionIds.set(ALICE, null);
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const SENDER = 'ou_unresolved_sender';
+    unionIds.set(SENDER, null);
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
     expect(read('lark-cli')).toContain('[reason=union_id_unresolved]');
     expect(grantCalls).toHaveLength(0);
@@ -285,9 +286,10 @@ describe('credentialSource = auto, machine bound', () => {
   });
 
   it('with an unresolvable union id, a local HOME is not consulted either', async () => {
-    unionIds.set(ALICE, null);
-    larkHomes.set(ALICE, '/homes/alice');
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const SENDER = 'ou_unresolved_home';
+    unionIds.set(SENDER, null);
+    larkHomes.set(SENDER, '/homes/alice');
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
     expect(read('lark-cli')).not.toContain('/homes/alice');
     expect(grantCalls).toHaveLength(0);
@@ -504,28 +506,31 @@ describe('union id learned from the inbound event', () => {
   });
 
   it('without an event the contact lookup is still the fallback, and its failure stays unavailable', async () => {
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const SENDER = 'ou_never_messaged';
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
-    expect(contactLookups).toEqual([ALICE]);
+    expect(contactLookups).toEqual([SENDER]);
     expect(grantCalls).toHaveLength(0);
   });
 
   it('ignores bot senders and malformed ids', async () => {
-    noteInboundSenderUnionId(APP, inbound(ALICE, 'on_alice', 'app'));
-    noteInboundSenderUnionId(APP, inbound(ALICE, '../on_alice'));
+    const SENDER = 'ou_malformed_events';
+    noteInboundSenderUnionId(APP, inbound(SENDER, 'on_alice', 'app'));
+    noteInboundSenderUnionId(APP, inbound(SENDER, '../on_alice'));
     noteInboundSenderUnionId(APP, inbound('not-an-open-id', 'on_alice'));
-    noteInboundSenderUnionId(APP, inbound(ALICE, ALICE)); // an open_id is never a union_id
-    noteSenderUnionId(APP, ALICE, 'ou_someone');
+    noteInboundSenderUnionId(APP, inbound(SENDER, SENDER)); // an open_id is never a union_id
+    noteSenderUnionId(APP, SENDER, 'ou_someone');
     noteInboundSenderUnionId(APP, null);
     noteInboundSenderUnionId(APP, { sender: { sender_type: 'user' } });
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
     expect(grantCalls).toHaveLength(0);
   });
 
   it('is scoped to the app that received the event (open_id is app-scoped)', async () => {
-    noteInboundSenderUnionId('cli_other_bot', inbound(ALICE, 'on_someone_else'));
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const SENDER = 'ou_other_app_sender';
+    noteInboundSenderUnionId('cli_other_bot', inbound(SENDER, 'on_someone_else'));
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
     expect(grantCalls).toHaveLength(0);
   });
@@ -671,21 +676,22 @@ describe('delegated identity (signed cross-bot dispatch)', () => {
 
 describe('both tools from the platform', () => {
   it('asks for both grants at once, with one union_id lookup for the sender', async () => {
+    const SENDER = 'ou_both_tools';
     const lookups: string[] = [];
     const pending: Array<() => void> = [];
     __setPlatformCredentialDepsForTest({
       readBinding: () => BINDING,
-      resolveUnionId: async (_app, openId) => { lookups.push(openId); await new Promise(r => setTimeout(r, 5)); return 'on_alice'; },
+      resolveUnionId: async (_app, openId) => { lookups.push(openId); await new Promise(r => setTimeout(r, 5)); return 'on_both_tools'; },
       requestGrant: (req) => new Promise(resolve => {
         grantCalls.push(req);
         pending.push(() => resolve(granted(req.tool) as any));
       }),
     });
-    const run = publish(botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'], credentialSource: 'platform' }), ALICE);
+    const run = publish(botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'], credentialSource: 'platform' }), SENDER);
     await vi.waitFor(() => expect(grantCalls.map(c => c.tool).sort()).toEqual(['bytedcli', 'lark-cli']));
     pending.forEach(release => release());
     expect((await run).map(o => o.state)).toEqual(['user', 'user']);
-    expect(lookups).toEqual([ALICE]);
+    expect(lookups).toEqual([SENDER]);
     expect(read('lark-cli')).toContain('platform-user-token');
     expect(read('bytedcli')).toContain('cloud-jwt');
   });
@@ -693,25 +699,27 @@ describe('both tools from the platform', () => {
 
 describe('union_id lookup sharing', () => {
   it('a hung contact lookup holds only the turns that joined it, not later ones', async () => {
+    const SENDER = 'ou_hung_lookup';
     vi.useFakeTimers();
     try {
       const calls: string[] = [];
       __setPlatformCredentialDepsForTest({
         readBinding: () => BINDING,
-        resolveUnionId: (_app, openId) => { calls.push(openId); return calls.length === 1 ? new Promise(() => {}) : Promise.resolve('on_alice'); },
+        resolveUnionId: (_app, openId) => { calls.push(openId); return calls.length === 1 ? new Promise(() => {}) : Promise.resolve('on_hung_lookup'); },
         requestGrant: async (req) => { grantCalls.push(req); return granted(req.tool) as any; },
       });
       const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
-      void publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: 'sess-hung', senderOpenId: ALICE, turnId: 'om_hung', privateChat: true });
+      void publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: 'sess-hung', senderOpenId: SENDER, turnId: 'om_hung', privateChat: true });
       await vi.advanceTimersByTimeAsync(UNION_ID_SHARE_MS + 1);
-      const later = publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE, turnId: 'om_later', privateChat: true });
+      const later = publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: SENDER, turnId: 'om_later', privateChat: true });
       await vi.advanceTimersByTimeAsync(1);
       expect((await later).find(o => o.tool === 'lark-cli')?.state).toBe('user');
-      expect(calls).toEqual([ALICE, ALICE]);
+      expect(calls).toEqual([SENDER, SENDER]);
     } finally { vi.useRealTimers(); }
   });
 
   it('a lookup started before the deps were swapped does not seed the new cache', async () => {
+    const SENDER = 'ou_deps_swapped';
     let release!: (v: string) => void;
     __setPlatformCredentialDepsForTest({
       readBinding: () => BINDING,
@@ -719,7 +727,7 @@ describe('union_id lookup sharing', () => {
       requestGrant: async (req) => { grantCalls.push(req); return granted(req.tool) as any; },
     });
     const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
-    const stale = publish(config, ALICE, 'om_stale');
+    const stale = publish(config, SENDER, 'om_stale');
     await vi.waitFor(() => expect(release).toBeTypeOf('function'));
     const fresh: string[] = [];
     __setPlatformCredentialDepsForTest({
@@ -729,8 +737,8 @@ describe('union_id lookup sharing', () => {
     });
     release('on_stale');
     await stale;
-    const out = await publish(config, ALICE, 'om_fresh');
-    expect(fresh).toEqual([ALICE]);
+    const out = await publish(config, SENDER, 'om_fresh');
+    expect(fresh).toEqual([SENDER]);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
   });
 });

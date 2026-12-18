@@ -709,6 +709,87 @@ describe('installHook — claude-settings', () => {
   });
 });
 
+// ─── codex-hooks 格式 ──────────────────────────────────────────────────────────
+
+describe('installHook — codex-hooks', () => {
+  let tmpDir: string;
+  let configPath: string;
+  const promptCommand = '/usr/bin/node /first/cli.js user-prompt-hook';
+  const watchGroup = {
+    matcher: '*',
+    hooks: [{ type: 'command', command: '/home/u/.botmux/bin/botmux codex-watch-hook', timeout: 10 }],
+  };
+  const userGroup = { hooks: [{ type: 'command', command: '/usr/bin/my-own-codex-hook' }] };
+
+  beforeEach(() => {
+    tmpDir = makeTmpDir();
+    configPath = join(tmpDir, '.codex', 'hooks.json');
+    mkdirSync(join(tmpDir, '.codex'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({
+      hooks: { UserPromptSubmit: [watchGroup, userGroup], Stop: [watchGroup] },
+      unrelated: { kept: true },
+    }));
+  });
+
+  it('与 codex-watch-hook、Stop 和用户 hook 共存，换 checkout 幂等替换', () => {
+    const hookInstall = { configPath, format: 'codex-hooks' as const, userPromptSubmitCommand: promptCommand };
+    expect(hasInstalledPromptHook(hookInstall)).toBe(false);
+    installHook('codex', hookInstall, '/usr/bin/node /first/cli.js hook codex');
+    installHook('codex', {
+      ...hookInstall,
+      userPromptSubmitCommand: '/opt/botmux/bin/botmux user-prompt-hook',
+    }, '/opt/botmux/bin/botmux hook codex');
+
+    const doc = JSON.parse(readFileSync(configPath, 'utf8'));
+    expect(doc.unrelated).toEqual({ kept: true });
+    expect(doc.hooks.Stop).toEqual([watchGroup]);
+    expect(doc.hooks.UserPromptSubmit).toContainEqual(watchGroup);
+    expect(doc.hooks.UserPromptSubmit).toContainEqual(userGroup);
+    const botmuxPromptGroups = doc.hooks.UserPromptSubmit.filter((group: any) =>
+      group.hooks?.some((entry: any) => entry.command?.endsWith('user-prompt-hook')));
+    expect(botmuxPromptGroups).toHaveLength(1);
+    expect(botmuxPromptGroups[0].hooks[0].command).toBe('/opt/botmux/bin/botmux user-prompt-hook');
+    expect(hasInstalledPromptHook(hookInstall)).toBe(true);
+    expect(statSync(configPath).mode & 0o777).toBe(0o600);
+  });
+
+  it('混合 matcher group 只移除 Botmux 条目，保留 notifier 与用户命令', () => {
+    const mixed = {
+      matcher: 'keep-this-matcher',
+      hooks: [
+        { type: 'command', command: '/usr/bin/node /old/cli.js user-prompt-hook', timeout: 10 },
+        { type: 'command', command: '/home/u/.botmux/bin/botmux codex-watch-hook', timeout: 10 },
+        { type: 'command', command: '/usr/bin/operator-owned-hook', timeout: 30 },
+      ],
+    };
+    writeFileSync(configPath, JSON.stringify({ hooks: { UserPromptSubmit: [mixed] } }));
+    installHook('codex', {
+      configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand,
+    }, '/usr/bin/node /first/cli.js hook codex');
+    const groups = JSON.parse(readFileSync(configPath, 'utf8')).hooks.UserPromptSubmit;
+    expect(groups[0].matcher).toBe('keep-this-matcher');
+    expect(groups[0].hooks).toEqual([
+      { type: 'command', command: '/home/u/.botmux/bin/botmux codex-watch-hook', timeout: 10 },
+      { type: 'command', command: '/usr/bin/operator-owned-hook', timeout: 30 },
+    ]);
+    expect(groups).toHaveLength(2);
+    expect(hasInstalledPromptHook({
+      configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand,
+    })).toBe(true);
+  });
+
+  it('损坏的 hooks.json 不被覆盖，preflight fail-closed', () => {
+    writeFileSync(configPath, '{not-json');
+    installHook('codex', {
+      configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand,
+    }, '/usr/bin/node /first/cli.js hook codex');
+    expect(readFileSync(configPath, 'utf8')).toBe('{not-json');
+    expect(hasInstalledPromptHook({
+      configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand,
+    })).toBe(false);
+  });
+});
+
 // ─── opencode-plugin 格式 ─────────────────────────────────────────────────────
 
 describe('installHook — opencode-plugin', () => {

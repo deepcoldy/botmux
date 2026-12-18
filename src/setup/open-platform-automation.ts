@@ -14,7 +14,8 @@ import { registerBotmuxRedirectUrlCollector, VC_MEETING_BOT_EVENTS } from './ver
 import { readGlobalConfig } from '../global-config.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
-import { platformMachineBaseUrl, publicReverseProxyBaseUrl } from '../platform/binding.js';
+import { publicReverseProxyBaseUrl, readPlatformBindings } from '../platform/binding.js';
+import { platformMachineBaseUrlForBinding } from '../platform/machine-url.js';
 import {
   parseOnlineVisibility,
   VisibilityParseError,
@@ -1160,12 +1161,11 @@ export function buildSafeSettingPayload(appId: string, extraRedirectUrls: string
 /**
  * botmux 自己知道的、应当出现在 redirect 白名单里的全部回调地址。
  *
- * 只有 `http://127.0.0.1:9768/callback` 是常量兜底（粘贴回调那条链路）；另外三条
- * 都是「本机 dashboard 对外可达基址」的不同来源，存在才追加 `<base>/oauth/callback`：
+ * 只有 `http://127.0.0.1:9768/callback` 是常量兜底（粘贴回调那条链路）；其它来源
+ * 都是「本机 dashboard 对外可达基址」，存在才追加 `<base>/oauth/callback`：
  *   • `oauthRedirectBase`（用户在 global-config 里手填的对外基址）
- *   • `platformMachineBaseUrl()`（接了中心平台 → `https://m-<machineId>.<平台域名>`）
+ *   • 每个已绑定平台的 `https://m-<machineId>.<平台域名>`（含非主平台）
  *   • `publicReverseProxyBaseUrl()`（自建反代 `BOTMUX_PUBLIC_URL`）
- * 今天这三条一条都没写进去，正是「配了 oauthRedirectBase 也还是要手动粘贴回调」的根因。
  *
  * ⚠️ 故意**不**推导「本机 host:port」：飞书白名单对**非 loopback 的明文 http**
  * 到底收不收、收了 authorize 时会不会仍报 20029，都还没实测过（见方案 T2）。
@@ -1178,9 +1178,11 @@ export function collectBotmuxRedirectUrls(): string[] {
     const trimmed = base?.trim().replace(/\/+$/, '');
     if (trimmed && /^https?:\/\//.test(trimmed)) urls.push(`${trimmed}/oauth/callback`);
   };
-  // 三个来源各自独立 try/catch：配置读不动 / 未绑定平台都不该拖垮其它两条。
+  // 三个来源各自独立 try/catch：配置读不动 / 绑定数据损坏都不该拖垮其它来源。
   try { pushBase(readGlobalConfig().oauthRedirectBase); } catch { /* config unavailable */ }
-  try { pushBase(platformMachineBaseUrl()); } catch { /* not bound to a platform */ }
+  try {
+    for (const binding of readPlatformBindings()) pushBase(platformMachineBaseUrlForBinding(binding));
+  } catch { /* not bound to a platform */ }
   try { pushBase(publicReverseProxyBaseUrl()); } catch { /* env unavailable */ }
   return uniqueStrings(urls);
 }
@@ -1804,38 +1806,31 @@ export async function prepareFeishuWebSession(
     }
   }
 
-  if (options.disableQrLogin) {
-    return {
-      ok: false,
-      reason: 'invalid_session',
-      message: '没有可复用的 Feishu Web session；为避免意外出现第二个二维码，已停止自动登录',
-      sessionFile,
-    };
-  }
-
   let loginError: unknown;
-  try {
-    const loggedIn = await loginFeishuWebSession(fetcher, options);
-    if (options.signal?.aborted) {
-      return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
-    }
-    writeStoredCookiesToSessionFile(sessionFile, loggedIn);
-    return {
-      ok: true,
-      sessionFile,
-      source: 'qr_login',
-      cookies: loggedIn,
-      cookieCount: loggedIn.length,
-    };
-  } catch (err) {
-    loginError = err;
-    if (options.signal?.aborted || classifyFeishuLoginError(err, options.signal) === 'aborted') {
+  if (!options.disableQrLogin) {
+    try {
+      const loggedIn = await loginFeishuWebSession(fetcher, options);
+      if (options.signal?.aborted) {
+        return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
+      }
+      writeStoredCookiesToSessionFile(sessionFile, loggedIn);
       return {
-        ok: false,
-        reason: 'aborted',
-        message: '用户已取消操作',
+        ok: true,
         sessionFile,
+        source: 'qr_login',
+        cookies: loggedIn,
+        cookieCount: loggedIn.length,
       };
+    } catch (err) {
+      loginError = err;
+      if (options.signal?.aborted || classifyFeishuLoginError(err, options.signal) === 'aborted') {
+        return {
+          ok: false,
+          reason: 'aborted',
+          message: '用户已取消操作',
+          sessionFile,
+        };
+      }
     }
   }
 
@@ -1843,7 +1838,11 @@ export async function prepareFeishuWebSession(
   if (!options.forceQrLogin && !options.disableBytedcliFallback) {
     const fallback = readStoredCookiesFromBytedcliSession(fallbackSessionFile);
     if (fallback && fallback.length > 0 && await validateFeishuWebSession(fallback, fetcher)) {
-      writeStoredCookiesToSessionFile(sessionFile, fallback);
+      // The validated in-memory cookies are sufficient for this batch. Cache
+      // persistence is only an optimization for the next call and must not turn
+      // a usable silent fallback into login_required / a filesystem exception.
+      try { writeStoredCookiesToSessionFile(sessionFile, fallback); }
+      catch (err) { logger.warn(`[open-platform] bytedcli fallback cookies 可用，但缓存写入失败：${safeErrorMessage(err)}`); }
       return {
         ok: true,
         sessionFile,
@@ -1852,6 +1851,18 @@ export async function prepareFeishuWebSession(
         cookieCount: fallback.length,
       };
     }
+  }
+
+  if (options.disableQrLogin) {
+    return {
+      ok: false,
+      reason: 'invalid_session',
+      message: options.disableBytedcliFallback
+        ? '没有可复用的 Feishu Web session；当前已禁用 bytedcli fallback，请在 Dashboard 扫码后重试'
+        : '没有可复用的 Feishu Web session；已尝试 bytedcli cookies，仍未登录或登录已过期。请在 Dashboard 扫码后重试',
+      sessionFile,
+      fallbackSessionFile: options.disableBytedcliFallback ? undefined : fallbackSessionFile,
+    };
   }
 
   return {
