@@ -40,9 +40,21 @@ interface StoredCardSnapshot {
   json: string;
   bytes: number;
   updatedAt: number;
+  /** Monotonic per-entry write revision; used for request-level CAS. */
+  rev: number;
   larkAppId?: string;
   chatId?: string;
   cardId?: string;
+  /** Authoritative card/message version (Lark update_time). Older resolutions
+   *  must not overwrite a newer snapshot during concurrent reads. */
+  messageUpdateTime?: number;
+}
+
+export interface CardSnapshotRecordMeta {
+  larkAppId?: string;
+  chatId?: string;
+  cardId?: string;
+  messageUpdateTime?: number;
 }
 
 export const DEFAULT_CARD_CACHE_MAX_ENTRIES = 400;
@@ -125,6 +137,10 @@ export class SessionHistoryCardCache {
   private readonly entries = new Map<string, StoredCardSnapshot>();
   private readonly cardIdToMessageId = new Map<string, string>();
   private totalBytes = 0;
+  private revisionCounter = 0;
+  /** Last revision per message, retained independently of the payload entry.
+   *  Metadata is bounded and fail-closed if its own LRU slot is reclaimed. */
+  private readonly revisions = new Map<string, number>();
 
   constructor(options: SessionHistoryCardCacheOptions = {}) {
     this.maxEntries = Math.max(1, Math.floor(options.maxEntries ?? DEFAULT_CARD_CACHE_MAX_ENTRIES));
@@ -149,7 +165,9 @@ export class SessionHistoryCardCache {
     return this.now() - entry.updatedAt > this.ttlMs;
   }
 
-  private removeInternal(messageId: string): void {
+  /** Remove only the payload during an internal replacement; the caller's new
+   *  entry gets one revision below, so this must not create an extra tombstone. */
+  private removePayload(messageId: string): void {
     const existing = this.entries.get(messageId);
     if (!existing) return;
     this.entries.delete(messageId);
@@ -159,17 +177,24 @@ export class SessionHistoryCardCache {
     }
   }
 
+  /** External invalidation (delete/TTL/LRU/invalid action) retires the current
+   *  generation even when no payload remains, so an older in-flight read loses. */
+  private invalidate(messageId: string): void {
+    this.removePayload(messageId);
+    this.rememberRevision(messageId, ++this.revisionCounter);
+  }
+
   private evictIfNeeded(): void {
     // Drop expired entries from the oldest side first.
     for (const [messageId, entry] of this.entries) {
       if (this.isExpired(entry)) {
-        this.removeInternal(messageId);
+        this.invalidate(messageId);
       }
     }
     while (this.entries.size > this.maxEntries || this.totalBytes > this.maxTotalBytes) {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey === undefined) break;
-      this.removeInternal(oldestKey);
+      this.invalidate(oldestKey);
     }
   }
 
@@ -182,25 +207,102 @@ export class SessionHistoryCardCache {
     }
   }
 
+  private rememberRevision(messageId: string, revision: number): void {
+    this.revisions.delete(messageId);
+    this.revisions.set(messageId, revision);
+    const cap = this.maxEntries * 2;
+    while (this.revisions.size > cap) {
+      const oldest = this.revisions.keys().next().value;
+      if (oldest === undefined) break;
+      this.revisions.delete(oldest);
+    }
+  }
+
   record(
     messageId: string,
     cardJson: string,
-    meta?: { larkAppId?: string; chatId?: string; cardId?: string },
+    meta?: CardSnapshotRecordMeta,
   ): boolean {
     if (!messageId || typeof messageId !== 'string') return false;
     const parsed = parseCardJsonObject(cardJson);
     if (!parsed) {
       // Never retain a stale earlier snapshot if a newer card payload cannot be cached.
-      this.removeInternal(messageId);
+      this.invalidate(messageId);
       return false;
     }
+    // Version compare-and-swap: an older message version must not roll back a
+    // newer snapshot written by a concurrent resolution.
+    if (meta?.messageUpdateTime !== undefined) {
+      const existing = this.entries.get(messageId);
+      if (
+        existing?.messageUpdateTime !== undefined
+        && Number.isFinite(meta.messageUpdateTime)
+        && meta.messageUpdateTime < existing.messageUpdateTime
+      ) {
+        return false;
+      }
+    }
     return this.storeObject(messageId, parsed, meta);
+  }
+
+  /**
+   * Current write revision for a message. An absent entry uses the cache-wide
+   * monotonic counter, never a reusable zero: expiry/eviction after a request
+   * started therefore invalidates that request instead of reopening revision 0.
+   */
+  peekRevision(messageId: string): number {
+    const existing = this.entries.get(messageId);
+    if (existing) return existing.rev;
+    const known = this.revisions.get(messageId);
+    if (known !== undefined) {
+      this.rememberRevision(messageId, known);
+      return known;
+    }
+    // Allocate rather than resetting an unknown/evicted message to zero. The
+    // first generation remains 0 for compatibility with the existing protocol.
+    const revision = this.revisionCounter++;
+    this.rememberRevision(messageId, revision);
+    return revision;
+  }
+
+  /**
+   * Strict CAS for history-resolution writes (list + /cards), separate from the
+   * last-writer-wins `record` path used by intentional card actions.
+   *
+   * A strictly newer message update_time may win even when the revision moved.
+   * Every other conflict is rejected before any mutation; malformed resolutions
+   * are simply ignored and never delete the currently winning snapshot.
+   */
+  recordResolved(
+    messageId: string,
+    cardJson: string,
+    meta: CardSnapshotRecordMeta | undefined,
+    expectedRevision: number,
+  ): boolean {
+    if (!messageId || typeof messageId !== 'string') return false;
+    const existing = this.entries.get(messageId);
+    const currentRevision = existing?.rev ?? this.revisions.get(messageId);
+    const incomingVersion = meta?.messageUpdateTime;
+    const existingVersion = existing?.messageUpdateTime;
+    const incomingIsNewer = incomingVersion !== undefined && existingVersion !== undefined
+      && Number.isFinite(incomingVersion) && Number.isFinite(existingVersion)
+      && incomingVersion > existingVersion;
+    if (!incomingIsNewer && (currentRevision === undefined || expectedRevision !== currentRevision)) return false;
+    // A versioned snapshot must not be downgraded by an older or unversioned
+    // resolution. Non-finite versions are not authoritative either.
+    if (existingVersion !== undefined && (
+      incomingVersion === undefined || !Number.isFinite(incomingVersion) || incomingVersion < existingVersion
+    )) return false;
+    const parsed = parseCardJsonObject(cardJson);
+    if (!parsed) return false;
+    return this.storeObject(messageId, parsed, meta, 'resolved');
   }
 
   private storeObject(
     messageId: string,
     card: Record<string, unknown>,
-    meta?: { larkAppId?: string; chatId?: string; cardId?: string },
+    meta: CardSnapshotRecordMeta | undefined,
+    mode: 'action' | 'resolved' = 'action',
   ): boolean {
     let json: string;
     try {
@@ -210,8 +312,9 @@ export class SessionHistoryCardCache {
     }
     const bytes = Buffer.byteLength(json, 'utf8');
     if (bytes > this.maxEntryBytes) {
-      // Remove any stale smaller version so callers never read an outdated card.
-      this.removeInternal(messageId);
+      // Intentional action writes invalidate stale content; a failed background
+      // resolution is non-destructive and must preserve the current winner.
+      if (mode === 'action') this.invalidate(messageId);
       return false;
     }
 
@@ -221,18 +324,23 @@ export class SessionHistoryCardCache {
     const mergedChatId = meta?.chatId ?? previous?.chatId;
 
     if (previous) {
-      this.removeInternal(messageId);
+      this.removePayload(messageId);
     }
 
     const stored: StoredCardSnapshot = {
       json,
       bytes,
       updatedAt: this.now(),
+      rev: ++this.revisionCounter,
       ...(mergedAppId ? { larkAppId: mergedAppId } : {}),
       ...(mergedChatId ? { chatId: mergedChatId } : {}),
       ...(mergedCardId ? { cardId: mergedCardId } : {}),
+      ...(meta?.messageUpdateTime !== undefined && Number.isFinite(meta.messageUpdateTime)
+        ? { messageUpdateTime: meta.messageUpdateTime }
+        : {}),
     };
     this.entries.set(messageId, stored);
+    this.rememberRevision(messageId, stored.rev);
     this.totalBytes += bytes;
     if (mergedCardId) {
       this.cardIdToMessageId.delete(mergedCardId);
@@ -265,7 +373,7 @@ export class SessionHistoryCardCache {
     const existing = this.entries.get(messageId);
     if (!existing) return undefined;
     if (this.isExpired(existing)) {
-      this.removeInternal(messageId);
+      this.invalidate(messageId);
       return undefined;
     }
     // Promote to MRU.
@@ -284,7 +392,7 @@ export class SessionHistoryCardCache {
         ...(existing.cardId ? { cardId: existing.cardId } : {}),
       };
     } catch {
-      this.removeInternal(messageId);
+      this.invalidate(messageId);
       return undefined;
     }
   }
@@ -295,12 +403,13 @@ export class SessionHistoryCardCache {
 
   delete(messageId: string): void {
     if (!messageId) return;
-    this.removeInternal(messageId);
+    this.invalidate(messageId);
   }
 
   clear(): void {
     this.entries.clear();
     this.cardIdToMessageId.clear();
+    this.revisions.clear();
     this.totalBytes = 0;
   }
 
@@ -322,7 +431,7 @@ export class SessionHistoryCardCache {
     if (!mutator(entry.card)) {
       // Element mutation missed in local tree — drop the now-divergent snapshot so
       // history falls back to live message.get instead of serving stale card content.
-      this.removeInternal(resolvedId);
+      this.invalidate(resolvedId);
       return false;
     }
     return this.storeObject(resolvedId, entry.card, {
@@ -419,10 +528,31 @@ export const sessionHistoryCardCache = new SessionHistoryCardCache();
 export function recordCardSnapshot(
   messageId: string,
   cardJson: string,
-  meta?: { larkAppId?: string; chatId?: string; cardId?: string },
+  meta?: CardSnapshotRecordMeta,
 ): boolean {
   try {
     return sessionHistoryCardCache.record(messageId, cardJson, meta);
+  } catch {
+    return false;
+  }
+}
+
+export function peekCardSnapshotRevision(messageId: string): number {
+  try {
+    return sessionHistoryCardCache.peekRevision(messageId);
+  } catch {
+    return 0;
+  }
+}
+
+export function recordResolvedCardSnapshot(
+  messageId: string,
+  cardJson: string,
+  meta: CardSnapshotRecordMeta | undefined,
+  expectedRevision: number,
+): boolean {
+  try {
+    return sessionHistoryCardCache.recordResolved(messageId, cardJson, meta, expectedRevision);
   } catch {
     return false;
   }

@@ -73,6 +73,7 @@ import {
 // without importing this whole client graph. Re-exported for existing callers.
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
 import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
+import { sessionHistoryThreadIdCache } from './session-history-thread-cache.js';
 import { assertExistingAncestorWithinRoot, assertWithinRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { assertDownloadDirUnchanged, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { larkGet, type LarkRequestOptions };
@@ -3715,7 +3716,11 @@ export async function listSessionMessagesPage(
       // Fail closed: never widen a thread-scoped session missing rootMessageId to the full chat.
       return { messages: [], hasMore: false };
     }
-    const resolvedThreadId = await resolveThreadId(c, options.rootMessageId);
+    const resolvedThreadId = await sessionHistoryThreadIdCache.resolve({
+      larkAppId,
+      chatId: options.chatId,
+      rootMessageId: options.rootMessageId,
+    }, () => resolveThreadId(c, options.rootMessageId!));
     if (resolvedThreadId) {
       containerType = 'thread';
       containerId = resolvedThreadId;

@@ -391,6 +391,7 @@ import { buildTrustedResultDeliveryCard } from '../im/lark/trusted-result-delive
 import { resolvePluginResultAccessUrl } from './plugin-result-access-url.js';
 import { PluginResultArtifactStore } from './plugins/mcp/result-artifact-store.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
+import { protectedResultEgressPolicy, protectedResultReadPolicy } from './plugins/mcp/result-egress-policy.js';
 import { flushOncallOrigin } from '../im/lark/oncall-trace-origin.js';
 import {
   captureOncallTraceInput, ensureSessionOncallTraceDir,
@@ -39975,11 +39976,15 @@ function setupWorkerHandlers(
               throw new Error('protected_result_artifact_mismatch');
             }
             const files = manifest.files.map((_file, index) => artifacts.readFile(manifest, index));
+            const readProtection = protectedResultReadPolicy(protectedResultEgressPolicy(
+              ds.session.protectedResults === true, ds.session.protectedResultTools,
+            ), msg.pluginId);
             const delivery = await deliverProtectedResult({
               store: new ProtectedResultStore(config.session.dataDir),
               context: { appId: ds.larkAppId, pluginId: msg.pluginId, sessionId: msg.sessionId,
                 turnId: msg.turnId, ownerUnionId: msg.callerUnionId, chatId: ds.chatId,
                 responseKind: msg.responseKind,
+                ...(readProtection ? { readProtection } : {}),
                 ...(frozen.target.mode !== 'plain' ? { rootMessageId: frozen.target.rootMessageId } : {}) },
               deliveryId: msg.deliveryId, markdown: artifacts.readSummary(manifest) ?? '',
               files: files.map(file => ({ name: file.name, data: file.data })),
