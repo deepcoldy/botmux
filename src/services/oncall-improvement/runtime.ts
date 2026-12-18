@@ -1,10 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { getBot, getBotOpenId, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
+import { createCliAdapterSync, resolveEffectiveCliId } from '../../adapters/cli/registry.js';
+import { getBot, getBotOpenId, getLoadedConfigPath, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
 import { config } from '../../config.js';
+import { resolveBotsConfigFile } from '../../core/config-dir.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
+import { collectCompiledWikiCliCredentialRoots } from '../../core/wiki/cli-credential-roots.js';
+import { pluginRegistryPath, pluginsHome } from '../../core/plugins/paths.js';
+import { readGlobalConfig } from '../../global-config.js';
 import { resolveDashboardOrigin } from '../../core/workbench-link.js';
 import { botAppUserOAuthConfigured, boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../../core/lark-tool-platform-credential.js';
 import { askPlatformToAuthorize } from '../../core/platform-authorization-request.js';
@@ -25,6 +31,7 @@ import { larkScopeSatisfies } from '../../utils/lark-scope-match.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
+import { resolveDashboardCompiledWikiHostDenyRoots } from '../compiled-wiki-config-store.js';
 import { rmwBotEntry } from '../config-store.js';
 import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
 import { getSessionFresh, listSessionsStrict } from '../session-store.js';
@@ -32,7 +39,7 @@ import { expireOncallTraces } from '../oncall-trace-view.js';
 import { recordOncallSkillPublication } from '../oncall-trace.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
-import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
+import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement, validateWikiInboxTarget, type WikiInboxApplyInput } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
 import { authorizationScopes, improvementWindow, normalizeOncallSelfImprovementConfig, ONCALL_APP_SCOPES, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
 import { createOncallBotReader } from './lark-reader.js';
@@ -47,6 +54,7 @@ import {
   type ImprovementResultNotice,
   type ImprovementRun,
   type ImprovementState,
+  type ImprovementWikiNote,
 } from './store.js';
 import { processSkillPublications } from './skill-publication.js';
 import { publicationPending } from './skill-source.js';
@@ -337,10 +345,74 @@ function definitelyUnsent(error: unknown): boolean {
 }
 
 function recoverInterrupted(options: Parameters<typeof recoverImprovement>[0]): boolean {
-  const active = options.store.read().proposals.filter(p => p.state === 'applying' || p.state === 'rolling_back');
-  if (!active.length) return true;
+  const proposals = options.store.read().proposals;
+  const active = proposals.filter(p => p.state === 'applying' || p.state === 'rolling_back');
   for (const proposal of active) recoverImprovement(options, proposal.id);
+  for (const proposal of proposals) {
+    if (proposal.state === 'applied' && proposal.wikiInbox?.status === 'pending' && !options.current(proposal)) {
+      try { applyImprovement(options, proposal.id); }
+      catch { /* Retry on the next tick. */ }
+    }
+  }
   return !options.store.read().proposals.some(p => p.state === 'applying' || p.state === 'rolling_back');
+}
+
+function resolveWikiInboxInput(bot: BotConfig, dataDir: string): WikiInboxApplyInput {
+  const root = bot.compiledWiki?.root;
+  if (typeof root !== 'string' || !root.trim()) {
+    return { root: undefined };
+  }
+  const homeDir = homedir();
+  let protectedMcpCapabilities: ReturnType<typeof readGlobalConfig>['protectedMcpCapabilities'];
+  try {
+    protectedMcpCapabilities = readGlobalConfig().protectedMcpCapabilities;
+  } catch {
+    return { root, homeDir, denyRootsUnavailable: true };
+  }
+  const botCliRoots: string[] = [];
+  if (bot.cliId) {
+    try {
+      const adapter = createCliAdapterSync(
+        resolveEffectiveCliId(bot.cliId, bot.dshRuntime),
+        bot.cliPathOverride,
+        { configDir: bot.cliConfigDir },
+      );
+      botCliRoots.push(...collectCompiledWikiCliCredentialRoots({
+        cliConfigDir: bot.cliConfigDir,
+        env: bot.env,
+        claudeDataDir: adapter.claudeDataDir,
+        authPaths: adapter.authPaths,
+        spawnEnv: adapter.spawnEnv,
+      }));
+    } catch {
+      return { root, homeDir, denyRootsUnavailable: true };
+    }
+  } else {
+    botCliRoots.push(...collectCompiledWikiCliCredentialRoots({
+      cliConfigDir: bot.cliConfigDir,
+      env: bot.env,
+    }));
+  }
+  const extraHostRoots = [
+    ...botCliRoots,
+    pluginsHome(),
+    pluginRegistryPath(),
+    process.env.BYTEDCLI_HOME?.trim(),
+    process.env.BYTEDCLI_CONFIG_DIR?.trim(),
+  ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+  const extraDenyRoots = resolveDashboardCompiledWikiHostDenyRoots({
+    homeDir,
+    dataDir,
+    loadedBotsConfigPath: getLoadedConfigPath() ?? resolveBotsConfigFile(),
+    sandboxDenyPaths: bot.sandboxPaths?.deny,
+    readDenyExtraPaths: bot.readDenyExtraPaths,
+    protectedMcpCapabilities,
+    extraDenyRoots: extraHostRoots,
+  });
+  if (!extraDenyRoots) {
+    return { root, homeDir, denyRootsUnavailable: true };
+  }
+  return { root, homeDir, extraDenyRoots };
 }
 
 export function createOncallImprovementRuntime(appId: string, dataDir: string, deps: RuntimeDeps) {
@@ -366,7 +438,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const bot = deps.bot(), owner = deps.owner(), config = bot.oncallSelfImprovement;
     const available = eligible(bot) && bot.defaultOncall?.enabled === true;
     const fingerprint = config ? sha256(JSON.stringify([owner, available, bot.defaultOncall?.since,
-      bot.defaultOncall?.workingDir, config, boundLarkPlatformPolicy(bot), expansionFor(config, bot)])) : '';
+      bot.defaultOncall?.workingDir, config, boundLarkPlatformPolicy(bot), expansionFor(config, bot),
+      ...(config.wikiInboxEnabled === true ? [bot.compiledWiki?.root ?? null] : [])])) : '';
     return { bot, config, owner, available, fingerprint };
   };
   function reconcile() {
@@ -596,6 +669,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   };
   const applyOptions = {
     appId, dataDir, store, publishing,
+    wikiInbox: () => resolveWikiInboxInput(deps.bot(), dataDir),
     current: (proposal: Pick<ImprovementProposal, 'epoch' | 'owner'>) => valid(proposal.epoch, proposal.owner),
     allowedSkills: () => new Set(candidates(true).map(c => c.path)
       .filter(path => deps.bot().oncallSelfImprovement?.skillPaths.includes(path))),
@@ -797,10 +871,17 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               : undefined });
           if (!valid(epoch, owner)) throw new Error('authority_changed');
           const dropped: DroppedEdit[] = [];
+          const wikiNotes: ImprovementWikiNote[] = [];
+          const wikiTarget = settings.wikiInboxEnabled === true
+            ? validateWikiInboxTarget(resolveWikiInboxInput(deps.bot(), dataDir))
+            : undefined;
+          const wikiInboxEnabled = wikiTarget?.ok === true;
+          const wikiRoot = wikiTarget?.ok ? wikiTarget.canonicalRoot : undefined;
           const budgetGaps = new Set(coverage.chatsSkipped.filter(gap => gap.reason === 'evidence_budget').map(gap => gap.chatId));
           const edits = await analyzeImprovement(provider, targets, evidence, signal, dropped,
             (done, total) => progress({ stage: 'analyzing', done, total }), {
               reviewPrompt: settings.reviewPrompt, analyzerKind: settings.analyzer.kind,
+              ...(wikiInboxEnabled ? { wikiInboxEnabled: true, wikiNotes } : {}),
               onEvidenceOmitted: omitted => {
                 coverage.truncated = true;
                 for (const { chatId } of omitted) {
@@ -828,10 +909,16 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               return { value: undefined };
             }
             state.run.state = 'done';
-            if (edits.length) {
-              const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
-              store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
-                epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
+            if (edits.length || wikiNotes.length) {
+              const ids = new Set([
+                ...edits.flatMap(edit => edit.evidenceIds),
+                ...wikiNotes.flatMap(note => note.evidenceIds),
+              ]);
+              const versionPayload = wikiNotes.length ? { edits, wikiNotes } : edits;
+              store.addProposal(state, { id: runId, version: sha256(JSON.stringify(versionPayload)), nonce: randomUUID(),
+                epoch, owner, createdAt: deps.now(), state: 'pending', edits,
+                ...(wikiNotes.length ? { wikiNotes, ...(wikiRoot ? { wikiRoot } : {}) } : {}),
+                coverage,
                 evidence: evidence.filter(e => ids.has(e.id))
                   .map(({ text: _text, context: _context, archivedTrace: _archive, ...ref }) => ref),
                 notification: { state: 'pending' }, ...(dropped.length ? { dropped: dropped.slice(0, 12) } : {}) });
@@ -890,7 +977,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       }
       if (proposal.state !== 'pending') return { value: proposal.state, changed: false };
       if (!valid(proposal.epoch, proposal.owner)) return { value: 'superseded', changed: false };
-      if (input.selected && (!input.selected.length || !input.selected.every(id => proposal.targetIds.includes(id)))) {
+      if (input.selected && (
+        (!input.selected.length && !(proposal.hasWikiNotes && !proposal.targetIds.length))
+        || !input.selected.every(id => proposal.targetIds.includes(id))
+      )) {
         return { value: 'invalid_targets', changed: false };
       }
       if (input.selected) proposal.selected = [...new Set(input.selected)];
@@ -930,10 +1020,19 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
 
   function processApproved(proposals: ImprovementState['proposals']): void {
     // A fallback loss may supersede approvals while its probe is in flight.
-    // Applied-proposal publications are independent and must keep progressing.
-    if (evidenceAuthoritySettled) {
-      for (const proposal of proposals) {
-        if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
+    // Applied-proposal publications are independent and must keep progressing;
+    // already-applied proposals with pending wikiInbox settle immediately once
+    // authority is settled or already invalidated (so they never wedge pruning).
+    for (const proposal of proposals) {
+      try {
+        if (evidenceAuthoritySettled && proposal.state === 'approved') {
+          applyImprovement(applyOptions, proposal.id);
+        } else if (proposal.state === 'applied' && proposal.wikiInbox?.status === 'pending'
+          && (evidenceAuthoritySettled || !applyOptions.current(proposal))) {
+          applyImprovement(applyOptions, proposal.id);
+        }
+      } catch {
+        logger.warn('[oncall-improvement] proposal application unavailable');
       }
     }
     void processPublications().catch(() => {});
@@ -975,6 +1074,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         id: p.id, version: p.version, createdAt: p.createdAt, state: p.state, coverage: p.coverage, evidence: p.evidence,
         notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots?.length, selected: p.selected, dropped: p.dropped,
         publications: p.publications,
+        ...(p.wikiNotes?.length ? { wikiNotes: p.wikiNotes } : {}),
+        ...(p.wikiInbox ? { wikiInbox: p.wikiInbox } : {}),
         snapshot: p.snapshots?.map(s => ({ kind: s.file.kind, path: s.file.kind === 'skill' ? s.file.path : undefined,
           existed: s.before !== null, expectedNewSha256: s.expectedNewSha256 })),
         edits: p.edits.map(e => ({ targetId: e.targetId, kind: e.target.kind, path: e.target.kind === 'skill' ? e.target.path : undefined,
