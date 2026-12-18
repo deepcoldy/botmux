@@ -159,7 +159,7 @@ describe('Qoder CLI chat /compact routing & framed bare delivery', () => {
     expect(narrowFramedPassthroughCommands('qodercli')).toEqual(['/compact']);
     expect(narrowFramedPassthroughCommands('atomcode')).toEqual(['/compact']);
     expect(narrowFramedPassthroughCommands('minimax')).toEqual([]);
-    expect(narrowFramedPassthroughCommands('codex-app')).toEqual([]);
+    expect(narrowFramedPassthroughCommands('codex-app')).toEqual(['/compact']);
     expect(narrowFramedPassthroughCommands('dsh')).toEqual([]);
     expect(narrowFramedPassthroughCommands('riff')).toEqual([]);
 
@@ -175,7 +175,7 @@ describe('Qoder CLI chat /compact routing & framed bare delivery', () => {
 
     // Other no-raw CLIs without narrow framed passthrough remain empty.
     expect(resolvePassthroughCommands(APP_ID, 'minimax').size).toBe(0);
-    expect(resolvePassthroughCommands(APP_ID, 'codex-app').size).toBe(0);
+    expect([...resolvePassthroughCommands(APP_ID, 'codex-app')]).toEqual(['/compact']);
     expect(resolvePassthroughCommands(APP_ID, 'dsh').size).toBe(0);
   });
 
@@ -372,19 +372,19 @@ describe('Qoder CLI threshold & idle auto-compact support', () => {
     __testOnly_resetBotRegistry();
   });
 
-  it('enables supportsNativeAutoCompact and supportsNativeAutoCompactRuntime for qodercli without changing minimax/codex-app', () => {
+  it('enables supportsNativeAutoCompact and supportsNativeAutoCompactRuntime for qodercli alongside codex-app', () => {
     expect(supportsNativeAutoCompact('qodercli')).toBe(true);
     expect(supportsNativeAutoCompact('claude-code')).toBe(true);
     expect(supportsNativeAutoCompact('codex')).toBe(true);
     expect(supportsNativeAutoCompact('atomcode')).toBe(true);
     expect(supportsNativeAutoCompact('minimax')).toBe(false);
-    expect(supportsNativeAutoCompact('codex-app')).toBe(false);
+    expect(supportsNativeAutoCompact('codex-app')).toBe(true);
 
     for (const backendType of ['pty', 'tmux', 'hc', 'zmx', undefined]) {
       expect(supportsNativeAutoCompactRuntime('qodercli', backendType, false)).toBe(true);
     }
     expect(supportsNativeAutoCompactRuntime('minimax', 'tmux', false)).toBe(false);
-    expect(supportsNativeAutoCompactRuntime('codex-app', 'pty', false)).toBe(false);
+    expect(supportsNativeAutoCompactRuntime('codex-app', 'pty', false)).toBe(true);
   });
 
   it('evaluates autoCompactSnapshot.supportsCompact to true for qodercli (and false when bot-disabled or unsupported)', () => {

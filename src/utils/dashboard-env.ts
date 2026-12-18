@@ -6,10 +6,10 @@
 // wants). index-dashboard.ts used to dotenv-load that file WHOLESALE into
 // process.env, and the dashboard process is the worst place in the fleet for
 // that: it forks `botmux start-bot/stop-bot` children, a global npm/pnpm/bun
-// install (whose lifecycle scripts run with the inherited env), herdr plugin
-// installs, and it starts plugin PM2 services — every one of
-// those inherited the whole file. A secret that has no consumer in the
-// dashboard must therefore never enter its process.env at all.
+// install (whose lifecycle scripts run with the inherited env), and it starts
+// plugin PM2 services — every one of those inherited the whole file. A secret
+// that has no consumer in the dashboard must therefore never enter its
+// process.env at all.
 //
 // So the entry loads the file into a side object and copies over ONLY the keys
 // the dashboard actually consumes (this module's allowlist). Everything else —

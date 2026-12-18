@@ -30,8 +30,8 @@ vi.mock('../src/services/session-store.js', () => ({
   updateSession: vi.fn(),
 }));
 
-vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>();
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   return { ...actual, existsSync: vi.fn((p: string) => p === '/repos' || actual.existsSync(p)) };
 });
 

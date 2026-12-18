@@ -23,6 +23,8 @@ export interface WecomRuntimeRecord {
   connection: WecomConnectionState;
   phase: 'starting' | 'running' | 'stopping' | 'stopped';
   updatedAt: number;
+  /** Last group inputs, keyed by a connection-specific digest. Older gateways omit this. */
+  mentionGroups?: Record<string, number>;
   /** The botmux version the writing gateway runs. Absent from records written before it was added. */
   botmuxVersion?: string;
   /**
@@ -105,6 +107,11 @@ export function wecomBotRoot(botId: string, root = wecomRoot()): string {
   return join(root, createHash('sha256').update(botId).digest('hex'));
 }
 
+/** A peer can check a group it knows without reading another bot's chat history. */
+export function wecomMentionGroupKey(configId: string, groupId: string): string {
+  return createHash('sha256').update(JSON.stringify([configId, groupId])).digest('hex');
+}
+
 export function readWecomRuntime(botId: string, root = wecomRoot()): WecomRuntimeRecord | undefined {
   try {
     const value = JSON.parse(readFileSync(join(wecomBotRoot(botId, root), 'runtime.json'), 'utf8'));
@@ -135,7 +142,7 @@ export function inspectWecomProcess(
 export function createWecomRuntimePublisher(
   botId: string,
   configFile: string,
-  options: { botmuxVersion?: string } = {},
+  options: { botmuxVersion?: string; seenGroups?: () => Readonly<Record<string, number>> | undefined } = {},
 ) {
   const root = wecomBotRoot(botId);
   mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -144,6 +151,7 @@ export function createWecomRuntimePublisher(
     return {
       instanceId: '',
       inbound(_event: WecomInboundEvent) {},
+      refreshGroups() {},
       admission(_event: WecomAdmissionEvent) {},
       update(_update: Partial<Pick<WecomRuntimeRecord, 'connection' | 'phase' | 'control' | 'coreProfile'>>) {},
       stateWriteFailure(_failure: WecomStateWriteFailure) {},
@@ -179,6 +187,11 @@ export function createWecomRuntimePublisher(
   const write = () => {
     record.updatedAt = Date.now();
     try {
+      const groups = options.seenGroups?.();
+      // An old or disabled publisher provides no evidence. Only an enabled
+      // gateway can assert an empty set (including after a settings change).
+      record.mentionGroups = groups && Object.fromEntries(Object.entries(groups)
+        .map(([id, at]) => [wecomMentionGroupKey(record.configId, id), at]));
       atomicWriteFileSync(join(root, 'runtime.json'), JSON.stringify(record), { mode: 0o600, followTargetSymlink: false });
     } catch (error) {
       // This publisher holds the bot lock: invalidate its previous proof on write failure.
@@ -208,6 +221,7 @@ export function createWecomRuntimePublisher(
   };
   return {
     instanceId: record.instanceId,
+    refreshGroups: safeWrite,
     inbound(event: WecomInboundEvent) {
       if (event === 'callback_received') {
         diagnostics.callbacks++;

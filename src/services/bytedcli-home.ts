@@ -12,11 +12,19 @@ import { MEEGO_CHALLENGE_FILE, meegoChallengePath, readLiveMeegoChallenge } from
 
 /** Host credentials and detached execution state share a fixed authority root,
  * independent of SESSION_DATA_DIR / core-only routing configuration. */
-export const BYTEDCLI_HOME_ROOT = join(homedir(), '.botmux', 'data', 'bytedcli-home');
-export const BACKGROUND_JOBS_HOME_ROOT = join(dirname(BYTEDCLI_HOME_ROOT), 'background-jobs');
+const DEFAULT_BYTEDCLI_HOME_ROOT = join(homedir(), '.botmux', 'data', 'bytedcli-home');
+export let BYTEDCLI_HOME_ROOT = DEFAULT_BYTEDCLI_HOME_ROOT;
+export let BACKGROUND_JOBS_HOME_ROOT = join(dirname(BYTEDCLI_HOME_ROOT), 'background-jobs');
 /** Each person's Meego login, shared by every session of theirs on this host
  * (services/meego-auth.ts). */
-export const MEEGO_HOME_ROOT = join(dirname(BYTEDCLI_HOME_ROOT), 'meego-home');
+export let MEEGO_HOME_ROOT = join(dirname(BYTEDCLI_HOME_ROOT), 'meego-home');
+
+/** Bind bytedcli, background-job and Meego roots to one test HOME; null restores defaults. */
+export function __testOnly_setBytedcliHomeRoot(root: string | null): void {
+  BYTEDCLI_HOME_ROOT = root ?? DEFAULT_BYTEDCLI_HOME_ROOT;
+  BACKGROUND_JOBS_HOME_ROOT = join(dirname(BYTEDCLI_HOME_ROOT), 'background-jobs');
+  MEEGO_HOME_ROOT = join(dirname(BYTEDCLI_HOME_ROOT), 'meego-home');
+}
 /** Where the official meegle CLI keeps its login: `$HOME/.meegle`, resolved
  * through the OS home directory with no override. */
 export const MEEGO_STORE_DIR = '.meegle';

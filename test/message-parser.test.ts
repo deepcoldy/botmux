@@ -9,6 +9,7 @@
 import { describe, it, expect } from 'vitest';
 import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { parseBotSteerDirective } from '../src/core/bot-steer-directive.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
@@ -1158,6 +1159,26 @@ describe('Interactive card routing: footer-only bot mentions', () => {
     // Numeric key token boundaries stay exact: @_user_1 must not match inside @_user_10.
     const prefixKey = customKeyMessage('@_user_10 done', '@_user_1');
     expect(isFooterOnlyBotCardMention(prefixKey)).toBe(true);
+  });
+
+  it.each(['zh', 'en'] as const)('recognizes unbranded session footers in both formats without swallowing body mentions (%s)', locale => {
+    const card = JSON.parse(buildCanonicalFinalReplyCard({
+      markdown: 'Done', recipientOpenId: 'ou_sender_scoped', brand: '', locale,
+      presentation: replyFooterPresentation({ replyFooterSession: true }, 'a1b2c3d4-5678'),
+    }));
+    const footer = card.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    expect(footer.content).toContain('sid: a1b2c3d4');
+    const [before, after] = footer.content.replace(/^<font[^>]*>|<\/font>$/g, '').split('<at id=ou_sender_scoped></at>');
+    const at = { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' };
+    const simplified = [{ tag: 'text', text: before }, at, { tag: 'text', text: after }];
+    const body = { tag: 'text', text: 'Done' };
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(true);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[body], simplified] }))).toBe(true);
+    card.body.elements[0].content = '<at id=ou_sender_scoped></at> review';
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[at, body], simplified] }))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[body], [...simplified, { tag: 'text', text: REPLY_CARD_FOOTER_MARKER }]] }))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[{ tag: 'text', text: 'sid: a1b2c3d4 ' }, at]] }))).toBe(false);
   });
 
   it('recognizes the recipient-only signed footer when the marker trails the @ (brand empty, review R2 #4)', () => {

@@ -390,7 +390,7 @@ describe('OAuth callback 新话题入口', () => {
     await handleNewTopic(dmEvent(callbackUrl, messageId, withBotMention), dmCtx(messageId));
 
     expect(mocks.handleCallbackUrl).toHaveBeenCalledTimes(1);
-    expect(mocks.handleCallbackUrl).toHaveBeenCalledWith(callbackUrl);
+    expect(mocks.handleCallbackUrl).toHaveBeenCalledWith(callbackUrl, { expectedAppId: APP });
     await vi.waitFor(() => expect(mocks.replyMessage).toHaveBeenCalledTimes(1));
     expect(mocks.replyMessage.mock.calls[0]?.slice(0, 4)).toEqual([APP, messageId, 'callback-result', 'text']);
     expect(chargedUnits()).toBe(0);
@@ -403,7 +403,7 @@ describe('OAuth callback 新话题入口', () => {
 
   it('已有话题回调在 thread.reply hook 前拦截，code/state 不外发', async () => {
     await handleThreadReply(dmEvent(callbackUrl, 'om_oauth_thread_callback'), dmCtx('om_oauth_thread_callback'));
-    expect(mocks.handleCallbackUrl).toHaveBeenCalledExactlyOnceWith(callbackUrl);
+    expect(mocks.handleCallbackUrl).toHaveBeenCalledExactlyOnceWith(callbackUrl, { expectedAppId: APP });
     expect(mocks.hook).not.toHaveBeenCalled();
     expect(mocks.createSession).not.toHaveBeenCalled();
     expect(landedTurns()).toHaveLength(0);
@@ -415,7 +415,7 @@ describe('OAuth callback 新话题入口', () => {
     process.env.BOTMUX_PUBLIC_URL = 'https://m-machine.platform.example';
     try {
       await handleNewTopic(dmEvent(external, 'om_oauth_callback_platform'), dmCtx('om_oauth_callback_platform'));
-      expect(mocks.handleCallbackUrl).toHaveBeenCalledExactlyOnceWith(external);
+      expect(mocks.handleCallbackUrl).toHaveBeenCalledExactlyOnceWith(external, { expectedAppId: APP });
       expect(chargedUnits()).toBe(0);
       expect(mocks.createGroupWithBots).not.toHaveBeenCalled();
       expect(mocks.createSession).not.toHaveBeenCalled();

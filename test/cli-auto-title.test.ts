@@ -156,15 +156,18 @@ describe('scheduleStreamingCardTitlePatch', () => {
   it('allows a config transition to force the OFF repaint while ordinary updates remain gated', () => {
     const ds = { larkAppId: 'app' };
     const scheduleActiveRuntimePatch = vi.fn(() => true);
+    const publishSessionCliTitlePreview = vi.fn();
     const patch = loadWorkerPoolFunction<(
       session: typeof ds,
       options?: { force?: boolean },
     ) => boolean>('scheduleStreamingCardTitlePatch', {
       getBot: () => ({ config: { streamingCardAutoTitle: false } }),
+      publishSessionCliTitlePreview,
       scheduleActiveRuntimePatch,
     });
 
     expect(patch(ds)).toBe(false);
+    expect(publishSessionCliTitlePreview).toHaveBeenCalledWith(ds);
     expect(scheduleActiveRuntimePatch).not.toHaveBeenCalled();
     expect(patch(ds, { force: true })).toBe(true);
     expect(scheduleActiveRuntimePatch).toHaveBeenCalledExactlyOnceWith(ds);

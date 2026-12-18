@@ -6,6 +6,8 @@ import type { WecomConnectionDto } from '../../im/wecom/contract/dashboard-dto.j
 import { botNameForAppId } from './ui.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import { fetchGroupsNamesSnapshot } from './groups-api.js';
+import type { PluginDashboardPluginSummary, PluginDashboardSummaryItem } from '../../core/plugins/dashboard-summary-contract.js';
+import type { ProviderId } from './providers/types.js';
 
 let wecomSnapshot: WecomConnectionDto[] = [];
 let groupsSnapshot: { chats: any[]; bots: any[] } = { chats: [], bots: [] };
@@ -61,8 +63,15 @@ export async function loadWecomConnectionsSnapshot(): Promise<boolean> {
 
 export type BotCard = {
   botName: string;
-  provider?: 'wecom' | 'dingtalk';
+  provider?: ProviderId;
   dingtalk?: DingtalkConnectionDto;
+  pluginSummary?: {
+    pluginId: string;
+    entryId: string;
+    route: string;
+    displayName?: string;
+    item: PluginDashboardSummaryItem;
+  };
   providerBotId?: string;
   providerConnection?: WecomConnectionDto['connection'];
   larkAppId?: string;
@@ -83,7 +92,10 @@ export type BotCard = {
  *  以 larkAppId 为身份键（部分会话缺 botName，按名字聚会裂成两张卡）；
  *  显示名优先 daemon 注册表，其次会话上的 botName。只剩历史 closed 会话、
  *  又不在注册表里的 bot 不出卡（避免一排灰色离线噪音）。 */
-export function buildBotCards(sessions: any[]): BotCard[] {
+export function buildBotCards(
+  sessions: any[],
+  pluginSummaries: readonly PluginDashboardPluginSummary[] = [],
+): BotCard[] {
   const byKey = new Map<string, BotCard>();
   // 企业微信卡片带上连接 id（不编造飞书 appId）；其余卡片的身份键就是 appId（或兜底的名字）。
   const ensure = (key: string, wecomBotId?: string): BotCard => {
@@ -122,6 +134,27 @@ export function buildBotCards(sessions: any[]): BotCard[] {
       cliId: '', online: connection.connection === 'connected',
       sessions: [], active: [], busy: [], attention: [], lastActiveAt: 0,
     });
+  }
+  for (const summary of pluginSummaries) {
+    if (summary.status !== 'ok') continue;
+    for (const item of summary.items) {
+      const key = `plugin:${summary.pluginId}:${summary.entryId}:${item.id}`;
+      byKey.set(key, {
+        botName: item.label,
+        provider: summary.pluginId,
+        providerBotId: item.id,
+        pluginSummary: {
+          pluginId: summary.pluginId,
+          entryId: summary.entryId,
+          route: summary.route,
+          ...(summary.displayName ? { displayName: summary.displayName } : {}),
+          item,
+        },
+        cliId: summary.displayName ?? summary.pluginId,
+        online: item.status === 'online',
+        sessions: [], active: [], busy: [], attention: [], lastActiveAt: 0,
+      });
+    }
   }
   // 两遍：先 active 建卡，再让 closed 会话只补充已有卡（不为其单独出卡）
   const ordered = [...sessions].sort((a, b) => Number(a.status === 'closed') - Number(b.status === 'closed'));

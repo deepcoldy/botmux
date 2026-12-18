@@ -1,12 +1,27 @@
 import { describe, it, expect } from 'vitest';
 import { projectExecutionActivity, normalizeExecutionActivity } from '../src/core/execution-activity.js';
-import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
+import { sessionExecutionActivity, executionDisplayTurnId } from '../src/core/session-execution-activity.js';
 import { normalizeSessionRow } from '../src/services/session-observe.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 const execution = { startedAtMs: 1000, workerGeneration: 2, lastProgressAtMs: 2000 };
 const input = { status: 'working', workerGeneration: 2, nowMs: 5000, execution };
 describe('shared execution observations', () => {
+  it.each([
+    ['HTTP/async without opening evidence', {}, 'root'],
+    ['current turn remains authoritative', { currentTurnId: 'current', pendingTurnId: 'pending', openingDisplayTurnId: 'opening' }, 'current'],
+    ['reply target remains ahead of pending evidence', { currentReplyTarget: { turnId: 'reply' }, pendingTurnId: 'pending' }, 'reply'],
+    ['live normal pending opening', { pendingTurnId: 'pending', openingDisplayTurnId: 'opening' }, 'pending'],
+    ['live raw pending opening', { pendingRawTurnId: 'raw', openingDisplayTurnId: 'opening' }, 'raw'],
+    ['persisted fork fallback after revocation', { openingDisplayTurnId: 'folded', session: { pendingRepoSetup: { turnId: 'persisted' } } }, 'persisted'],
+    ['retained raw dispatch outranks live pointer and survivor', { pendingRawTurnId: 'live', openingDisplayTurnId: 'raw-survivor', session: { queuedActivationRawTurnId: 'retained', pendingRepoSetup: { turnId: 'setup', rawInput: '/compact' } } }, 'retained'],
+    ['queued normal opening follows its activation turn', { openingDisplayTurnId: 'opening', session: { queuedActivationTurnId: 'queued', pendingRepoSetup: { turnId: 'setup' } } }, 'queued'],
+    ['dequeued opening survivor', { openingDisplayTurnId: 'opening' }, 'opening'],
+  ])('resolves display identity: %s', (_name, over, expected) => {
+    const facts = over as Record<string, any>;
+    const ds = { ...facts, session: { rootMessageId: 'root', ...facts.session } } as DaemonSession;
+    expect(executionDisplayTurnId(ds)).toBe(expected);
+  });
   it('preserves unknown phase while exposing measured waiting and last activity', () => {
     expect(projectExecutionActivity(input)).toMatchObject({ phase: 'unknown', elapsedSeconds: 4, progressAgeSeconds: 3 });
     expect(projectExecutionActivity({ ...input, nowMs: 65000 })).toMatchObject({ phase: 'unknown', elapsedSeconds: 64 });

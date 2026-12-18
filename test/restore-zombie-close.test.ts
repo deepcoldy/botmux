@@ -34,26 +34,17 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import {
+  probe,
+  zmxSnapshot,
+  herdrProbe,
+  zellijRestore,
+  bot,
+  wp,
+  transferState,
+} from './helpers/restore-zombie-close-state.js';
 
 let tempDir: string;
-
-// Mutable probe verdict the mocked TmuxBackend returns this test run.
-const probe = vi.hoisted(() => ({ result: 'exists' as 'exists' | 'missing' | 'unknown' }));
-const zmxSnapshot = vi.hoisted(() => ({
-  ok: true,
-  sessions: [] as string[],
-  unhealthySessions: [] as string[],
-}));
-const herdrProbe = vi.hoisted(() => ({ result: 'exists' as 'exists' | 'missing' | 'unknown' }));
-const zellijRestore = vi.hoisted(() => ({ resolution: { status: 'alive' } as any }));
-// Mutable bot-side wrapperCli for the wrapper-axis mismatch tests.
-const bot = vi.hoisted(() => ({
-  cliId: 'claude-code' as import('../src/adapters/cli/types.js').CliId,
-  cliRuntime: undefined as import('../src/adapters/cli/runtime.js').CliRuntimeConfig | undefined,
-  cliPathOverride: undefined as string | undefined,
-  wrapperCli: undefined as string | undefined,
-  cliLaunchMode: undefined as import('../src/core/cli-launch-mode.js').CliLaunchMode | undefined,
-}));
 
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({ canTalk: vi.fn(() => true) }));
 
@@ -74,15 +65,6 @@ vi.mock('../src/utils/logger.js', () => ({
 
 vi.mock('../src/services/frozen-card-store.js', () => ({
   deleteFrozenCards: vi.fn(),
-}));
-
-// Shared holder so the mocked worker-pool's closeSession evicts from the SAME
-// Map the test passes into restoreActiveSessions — production's closeSession
-// evicts from activeSessionsRegistry, which IS that Map.
-const wp = vi.hoisted(() => ({ registry: null as Map<string, any> | null }));
-const transferState = vi.hoisted(() => ({
-  active: new WeakSet<object>(),
-  callbacks: new WeakMap<object, Set<() => void>>(),
 }));
 
 vi.mock('../src/core/worker-pool.js', () => ({

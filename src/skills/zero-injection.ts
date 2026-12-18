@@ -19,6 +19,8 @@ export function assertNoGlobalBotmuxSkills(skillsDir: string | undefined): void 
 export function clearBotmuxPromptEnv(env: Record<string, string | undefined>): void {
   env.BOTMUX_APPEND_SYSTEM_PROMPT = '';
   env.BOTMUX_APPEND_SYSTEM_PROMPT_FILE = '';
-  // Zero-injection also removes optional session attribution metadata.
+  // Zero-injection also removes optional session attribution metadata and wiki pointers.
   env.BOTMUX_SESSION_TAG_PATH = '';
+  env.BOTMUX_WIKI_ROOT = '';
+  env.BOTMUX_WIKI_INDEX = '';
 }

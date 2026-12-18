@@ -106,7 +106,9 @@ export interface BridgeTurnJournalEntry {
   jsonlPath: string;
   /** Consumed transcript offset when the mark was armed. The turn's user
    *  line can only exist at/after this byte, so restore re-drains from here
-   *  instead of re-reading the whole file. Always a line boundary. */
+   *  instead of re-reading the whole file. Always a line boundary. After
+   *  Doubao confirms the assignment independently, this lower bound narrows
+   *  to the first owned tool row (or the frontier until there is one). */
   offsetAtMark: number;
   /** Set when a later CLI generation of the same worker process took the
    *  entry over: the turn's in-memory carryover or restart note is queued to

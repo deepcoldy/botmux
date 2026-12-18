@@ -328,7 +328,6 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['botDefaults.stewardModeReplace', '同上，「管家指引」单选组的另一个选项'],
   ['sessionEnv.keyLabel', '新增/去掉环境变量弹窗里的表单字段名，只在弹窗打开时出现，页面上没有可定位的行'],
   ['sessionEnv.valueLabel', '同上，环境变量弹窗里的值字段名'],
-  ['botDefaults.sgTagRepairAllLabel', '飞书授权流程里一次性「顺便补齐」勾选，repairAll 只用于当次调用、不持久化为 bot 配置'],
   ['botDefaults.autoStartExcludedChatsHelp', '排除群文本框上方的说明文案，不是配置项；其入口 autoStartExcludedChats 是可展开 <button>，扫描器不识别 button 标签，登记需新增扫描规则，另行跟进'],
   ['botDefaults.autoWorktreeNotifyHelp', '自动 worktree 提示开关下方的说明文案与 FieldTitle 帮助气泡，不是独立配置项；设置行标签 botDefaults.autoWorktreeNotify 已登记进 working-dir 区块 fieldKeys'],
   ['botDefaults.autoWorktreeNotifyInherited', 'Agent 工作区模板未显式设置提示偏好时的「保留各 Bot 当前偏好」状态说明，不是配置项；显式设置时落到已登记的 botDefaults.autoWorktreeNotify'],
@@ -486,7 +485,7 @@ describe('⌘K index coverage', () => {
     // 平台专属格子（data-provider-only，或登记表里标了 provider 的区块）。
     // 面板已改为 LazyTabPanel 懒挂载（id 传给组件，运行时仍渲染为 bd-panel-<tab>），按组件开头定位。
     const larkPanels = panelTiles(componentSource(page, 'BotDefaultsCard'), 'BotDefaultsCard', botProfileTabs(botProfileCapabilities('lark')),
-      tab => tab === 'oncall' ? 'id="bd-panel-oncall"' : `<LazyTabPanel id="${tab}"`);
+      tab => `<LazyTabPanel id="${tab}"`);
     const tiles: string[] = [];
     for (const { tab, tiles: found } of larkPanels) {
       expect(found.length, tab).toBeGreaterThan(0);

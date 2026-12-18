@@ -1,13 +1,14 @@
 import { getBot, getBotClient, getOwnerOpenId } from '../bot-registry.js';
-import { boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../core/lark-tool-platform-credential.js';
+import { botAppUserOAuthConfigured, boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../core/lark-tool-platform-credential.js';
 import { platformAuthorizeUrl } from '../core/platform-credential-source.js';
 import { askPlatformToAuthorize } from '../core/platform-authorization-request.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from '../core/refusal-reasons.js';
 import { larkGet } from '../im/lark/lark-get.js';
 import { chatAppLink, larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { sendUserMessage } from '../im/lark/client.js';
-import { resolveUserToken } from '../utils/user-token.js';
+import { resolveUserToken, generateAuthUrl } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
+import { localeForBot, t } from '../i18n/index.js';
 import { FOLLOW_SCOPES } from './owner-group-follow-policy.js';
 import { createOwnerGroupFollower, OwnerGroupFollowError } from './owner-group-follow.js';
 
@@ -333,9 +334,11 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
     },
     notify: async (ownerOpenId, chatId, issue, current) => {
       const cfg = getBot(appId).config;
+      const policyKey = JSON.stringify(cfg.triggerUserAuth);
       const currentOwner = () => !stopped && current() && getOwnerOpenId(appId) === ownerOpenId
         && getBot(appId).config.ownerGroupFollow?.enabled === true && !getBot(appId).config.apiOnly;
-      const platformAllowed = () => boundLarkPlatformPolicy(getBot(appId).config) !== 'off';
+      const platformAllowed = () => boundLarkPlatformPolicy(getBot(appId).config) !== 'off'
+        && JSON.stringify(getBot(appId).config.triggerUserAuth) === policyKey;
       if (!currentOwner()) return false;
       if (issue?.authorizationSource === 'platform' && !platformAllowed()) return false;
       let platformNotice: string | undefined;
@@ -354,6 +357,25 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
           }
           case 'undeliverable': platformNotice = '平台未能把授权卡片送达你，自动跟随暂时暂停。请检查平台机器人的可用范围或联系平台维护者。'; break;
           case 'request_cap': platformNotice = '平台今天的授权卡片请求已达上限，本次没有发送卡片。自动跟随暂时暂停，稍后会再检查。'; break;
+          case 'scope_not_enabled': {
+            const rejected = requested.notEnabledScopes.join(' ');
+            if (boundLarkPlatformPolicy(cfg) === 'prefer-bot-app' && botAppUserOAuthConfigured(cfg)) {
+              try {
+                const { authUrl } = generateAuthUrl(
+                  appId, cfg.larkAppSecret, normalizeBrand(cfg.brand), [...FOLLOW_SCOPES], ownerOpenId, cfg.openApiBaseUrl, cfg.clientAssertion,
+                );
+                platformNotice = `${t('auth_link.scope_fallback_notice', { scopes: rejected }, localeForBot(appId))}\n${authUrl}`;
+                logger.info(`[owner-group-follow:${appId}] using bot-app OAuth after platform rejected scopes: ${rejected}`);
+                break;
+              } catch (error) {
+                logger.warn(`[owner-group-follow:${appId}] local scope fallback unavailable: ${error instanceof Error ? error.message : String(error)}`);
+              }
+            }
+            const key = boundLarkPlatformPolicy(cfg) === 'platform-only'
+              ? 'provider_auth.platform_scope_required' : 'provider_auth.platform_scope_not_enabled';
+            platformNotice = t(key, { scopes: rejected }, localeForBot(appId));
+            break;
+          }
           case 'unavailable': platformNotice = '平台暂时不可用，本次没有发送授权卡片。自动跟随暂时暂停，稍后会再检查。'; break;
         }
       }

@@ -560,7 +560,14 @@ describe('source-structure guards (no injectable seam)', () => {
     expect(ctx).toMatch(/\bdefaultBotmuxHome:[^,\n]*\bdefaultBotmuxHome\b/);
     expect(ctx).toMatch(/\bloadedBotsConfigPath:[^\n]*\bcfg\.loadedBotsConfigPath\b/);
     const policy = braceBlock(workerSource, 'const policy = (() => {');
-    expect(policy).toContain('buildFsPolicy(fsPolicyCtx)');
+    // Compiled Wiki routes the frozen context through a thin wrapper that adds
+    // the gated wiki roots. The K2 invariant is unchanged: the real spawn path
+    // builds from the host-frozen fsPolicyCtx, and the wrapper forwards the whole
+    // base context (authority/deny roots) into buildFsPolicy.
+    expect(policy).toContain('buildWorkerSandboxFsPolicy(fsPolicyCtx,');
+    expect(workerSource).toMatch(
+      /function buildWorkerSandboxFsPolicy\([\s\S]*?return buildFsPolicy\(\s*\{\s*\.\.\.baseCtx,\s*wikiReadonlyRoots:/,
+    );
     const onFailure = policy.slice(policy.indexOf('catch'));
     expect(onFailure).toMatch(/\bthrow\b/);
     expect(onFailure).not.toMatch(/\breturn\b/);

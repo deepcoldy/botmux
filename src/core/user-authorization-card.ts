@@ -9,6 +9,7 @@ import {
   type UserAuthorizationRequest,
 } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
+import { consumeBoundBotOAuthCallback } from './bound-oauth-callback.js';
 import {
   deleteEphemeralCard,
   sendEphemeralCard,
@@ -16,6 +17,21 @@ import {
   updateMessage,
 } from '../im/lark/client.js';
 import type { CardActionData } from '../im/lark/card-handler.js';
+import {
+  newUserAuthorizationCardRecoveryId,
+  listUserAuthorizationCardRecovery,
+  readUserAuthorizationCardRecovery,
+  registerUserAuthorizationCardRecoveryHandler,
+  userAuthorizationCardRecoveryHandler,
+  withUserAuthorizationCardRecoveryLock,
+  writeUserAuthorizationCardRecovery,
+  type UserAuthorizationCardRecoveryBinding,
+  type UserAuthorizationCardRecoveryDescriptor,
+  type UserAuthorizationCardRecoveryHandler,
+} from './user-authorization-card-recovery.js';
+
+export { registerUserAuthorizationCardRecoveryHandler };
+export type { UserAuthorizationCardRecoveryBinding, UserAuthorizationCardRecoveryDescriptor };
 
 export const USER_OAUTH_LOOPBACK_ACTION = 'user_oauth_loopback';
 export const USER_OAUTH_SUBMIT_ACTION = 'user_oauth_callback_submit';
@@ -59,8 +75,8 @@ const TEXT = {
 
 type Terminal = { kind: 'success' | 'failed' | 'expired'; detail?: string; missingScopes?: string[]; inReview?: boolean };
 
-function callbackValue(action: string, state: string) {
-  return { action, state, card_nonce: `${action}:${state}` };
+function callbackValue(action: string, state: string, cardId?: string) {
+  return { action, state, ...(cardId ? { card_id: cardId } : {}), card_nonce: `${action}:${state}` };
 }
 
 function scopeLabel(scope: string, locale: Locale | undefined): string {
@@ -78,9 +94,13 @@ export function buildUserAuthorizationCard(input: {
   openId: string;
   authorization: UserAuthorizationRequest;
   locale?: Locale;
+  /** Why this local Bot-app authorization is being used after a platform refusal. */
+  notice?: string;
   terminal?: Terminal;
   error?: string;
   canRetry?: boolean;
+  /** Durable binding id, present only on explicitly recoverable local cards. */
+  cardId?: string;
 }): Record<string, unknown> {
   const en = input.locale === 'en';
   const L = TEXT[en ? 'en' : 'zh'];
@@ -91,6 +111,7 @@ export function buildUserAuthorizationCard(input: {
   const elements: unknown[] = [
     { tag: 'markdown', content: `${L.purpose(input.botName)}\n\n**${L.scopes}：**\n${input.authorization.scopes.map(scope => `- ${scopeLabel(scope, input.locale)}\n  \`${scope}\``).join('\n')}` },
   ];
+  if (input.notice) elements.push({ tag: 'markdown', content: `<font color='grey'>${input.notice}</font>` });
   if (terminal?.kind === 'success') {
     elements.push({ tag: 'markdown', content: `**${L.done}**\n${L.doneDetail}` });
     if (terminal.detail) elements.push({ tag: 'markdown', content: terminal.detail });
@@ -111,15 +132,15 @@ export function buildUserAuthorizationCard(input: {
           tag: 'form', name: `oauth_${state.slice(0, 12)}`,
           elements: [
             { tag: 'input', name: USER_OAUTH_CALLBACK_FIELD, input_type: 'text', width: 'fill', required: true, max_length: 8192, placeholder: { tag: 'plain_text', content: L.input } },
-            { tag: 'button', name: 'oauth_callback_submit', text: { tag: 'plain_text', content: L.submit }, type: 'primary', width: 'fill', form_action_type: 'submit', behaviors: [{ type: 'callback', value: callbackValue(USER_OAUTH_SUBMIT_ACTION, state) }] },
+            { tag: 'button', name: 'oauth_callback_submit', text: { tag: 'plain_text', content: L.submit }, type: 'primary', width: 'fill', form_action_type: 'submit', behaviors: [{ type: 'callback', value: callbackValue(USER_OAUTH_SUBMIT_ACTION, state, input.cardId) }] },
           ],
         });
       } else if (input.authorization.flow === 'authorization_code') {
-        elements.push({ tag: 'button', text: { tag: 'plain_text', content: L.loopbackButton }, type: 'default', width: 'fill', behaviors: [{ type: 'callback', value: callbackValue(USER_OAUTH_LOOPBACK_ACTION, state) }] });
+        elements.push({ tag: 'button', text: { tag: 'plain_text', content: L.loopbackButton }, type: 'default', width: 'fill', behaviors: [{ type: 'callback', value: callbackValue(USER_OAUTH_LOOPBACK_ACTION, state, input.cardId) }] });
         elements.push({ tag: 'markdown', content: `<font color='grey'>${L.loopbackHint}\n${L.repair}</font>` });
       }
     } else if (input.canRetry && state) {
-      elements.push({ tag: 'button', text: { tag: 'plain_text', content: L.retry }, type: 'primary', width: 'fill', behaviors: [{ type: 'callback', value: callbackValue(USER_OAUTH_RESTART_ACTION, state) }] });
+      elements.push({ tag: 'button', text: { tag: 'plain_text', content: L.retry }, type: 'primary', width: 'fill', behaviors: [{ type: 'callback', value: callbackValue(USER_OAUTH_RESTART_ACTION, state, input.cardId) }] });
     }
   }
   return {
@@ -135,33 +156,137 @@ interface CardRecord {
   botName: string;
   openId: string;
   locale?: Locale;
+  notice?: string;
   authorization: UserAuthorizationRequest;
+  expiresAt: number;
   delivery: AuthLinkDelivery;
   messageId: string;
   chatId?: string;
   isCurrent?: () => boolean;
   restart?: (previous: UserAuthorizationRequest, delivery: AuthLinkDelivery) => Promise<UserAuthorizationRequest>;
-  restarting?: Promise<UserAuthorizationRequest>;
+  recoveryId?: string;
+  recovery?: UserAuthorizationCardRecoveryDescriptor;
+  recoveryHandler?: UserAuthorizationCardRecoveryHandler;
+  continuationStatus?: 'pending' | 'done';
+  restarting?: Promise<boolean>;
   terminal?: Terminal;
   error?: string;
   timer?: ReturnType<typeof setTimeout>;
   polling?: boolean;
+  disposed?: boolean;
 }
 
 const cards = new Map<string, CardRecord>();
+const activeRecords = new Set<CardRecord>();
+const recoveredRecords = new Map<string, Promise<CardRecord>>();
+const recoveryCompletions = new Map<string, Promise<void>>();
+const RECOVERY_COMPLETION_RETRY_BASE_MS = 1_000;
+const RECOVERY_COMPLETION_MAX_ATTEMPTS = 5;
+let resetGeneration = 0;
+
+function recoveryBinding(record: CardRecord, status: 'active' | 'success' = 'active'): UserAuthorizationCardRecoveryBinding | null {
+  if (!record.recoveryId || !record.recovery || !record.authorization.state) return null;
+  if (record.delivery !== 'inline' && record.delivery !== 'dm' && record.delivery !== 'ephemeral') return null;
+  return {
+    version: 1,
+    cardId: record.recoveryId,
+    state: record.authorization.state,
+    status,
+    ...(record.continuationStatus ? { continuationStatus: record.continuationStatus } : {}),
+    appId: record.appId,
+    botName: record.botName,
+    openId: record.openId,
+    ...(record.locale ? { locale: record.locale } : {}),
+    ...(record.notice ? { notice: record.notice } : {}),
+    messageId: record.messageId,
+    ...(record.chatId ? { chatId: record.chatId } : {}),
+    delivery: record.delivery,
+    authUrl: record.authorization.authUrl,
+    scopes: [...record.authorization.scopes],
+    expiresAt: record.expiresAt,
+    recovery: record.recovery,
+    updatedAt: Date.now(),
+  };
+}
+
+function persistRecovery(record: CardRecord, status: 'active' | 'success' = 'active'): void {
+  const binding = recoveryBinding(record, status);
+  if (!binding) return;
+  try { writeUserAuthorizationCardRecovery(binding); }
+  catch (error) {
+    // A missing/stale durable binding fails closed on the next click. Never turn
+    // a completed OAuth grant into a failure merely because its retry metadata
+    // could not be updated.
+    logger.warn(`[user-oauth-card] recovery binding persist failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function runRecoveryCompletion(
+  binding: UserAuthorizationCardRecoveryBinding,
+  handler: UserAuthorizationCardRecoveryHandler,
+  record?: CardRecord,
+): Promise<void> {
+  const existing = recoveryCompletions.get(binding.cardId);
+  if (existing) return existing;
+  const generation = resetGeneration;
+  const current = () => {
+    if (generation !== resetGeneration || record?.disposed) return false;
+    try { return handler.isCurrent?.(binding) !== false; }
+    catch { return false; }
+  };
+  const pending = (async () => {
+    for (let attempt = 1; attempt <= RECOVERY_COMPLETION_MAX_ATTEMPTS; attempt += 1) {
+      if (!current()) return;
+      try {
+        const outcome = await handler.completed!(binding);
+        // A reset/restart or policy revocation during an in-flight continuation
+        // leaves the durable phase pending. Only the same live generation may
+        // mark the idempotent operation done.
+        if (!current() || outcome === 'auth_required') return;
+        if (outcome) {
+          writeUserAuthorizationCardRecovery({ ...binding, continuationStatus: 'done' });
+          if (record) record.continuationStatus = 'done';
+          return;
+        }
+      } catch (error) {
+        logger.warn(`[user-oauth-card] completion continuation failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (!current() || attempt === RECOVERY_COMPLETION_MAX_ATTEMPTS) return;
+      // A terminal success card has no poll watcher left. Keep a short bounded
+      // backoff here so transient feed/API failures drain online; the unref'd
+      // wait never holds daemon shutdown and durable pending survives a restart.
+      const delay = RECOVERY_COMPLETION_RETRY_BASE_MS * 2 ** (attempt - 1);
+      await new Promise<void>(resolve => { setTimeout(resolve, delay).unref(); });
+    }
+  })();
+  recoveryCompletions.set(binding.cardId, pending);
+  const clear = () => { if (recoveryCompletions.get(binding.cardId) === pending) recoveryCompletions.delete(binding.cardId); };
+  void pending.then(clear, clear);
+  return pending;
+}
+
+function recoveryMatchesRecord(binding: UserAuthorizationCardRecoveryBinding | null, record: CardRecord): boolean {
+  return !!binding && binding.status === 'active' && !!record.recoveryId
+    && binding.cardId === record.recoveryId && binding.state === record.authorization.state
+    && binding.appId === record.appId && binding.openId === record.openId
+    && binding.messageId === record.messageId && binding.recovery.kind === record.recovery?.kind;
+}
 
 function cardJson(record: CardRecord): string {
   return JSON.stringify(buildUserAuthorizationCard({
     appId: record.appId, botName: record.botName, openId: record.openId, locale: record.locale,
+    ...(record.notice ? { notice: record.notice } : {}),
     authorization: record.authorization, ...(record.terminal ? { terminal: record.terminal } : {}),
     ...(record.error ? { error: record.error } : {}), canRetry: !!record.restart,
+    ...(record.recoveryId ? { cardId: record.recoveryId } : {}),
   }));
 }
 
 async function patchRecord(record: CardRecord): Promise<void> {
-  if (!record.messageId) return;
+  if (record.disposed || !record.messageId) return;
   if (record.delivery === 'ephemeral' && record.chatId) {
     await deleteEphemeralCard(record.appId, record.messageId);
+    if (record.disposed) return;
     record.messageId = await sendEphemeralCard(record.appId, record.chatId, record.openId, cardJson(record));
   } else if (record.delivery === 'dm' || record.delivery === 'inline') {
     await updateMessage(record.appId, record.messageId, cardJson(record));
@@ -183,31 +308,56 @@ function terminalFor(result: Extract<UserAuthorizationPollResult, { status: 'fai
 }
 
 async function settle(record: CardRecord, terminal: Terminal, patch = true): Promise<void> {
-  if (record.terminal) return;
+  if (record.disposed || record.terminal) return;
+  // The patch await can outlive a restart/rebind that reuses this same record
+  // for a replacement state. Capture the generation so the stale settle neither
+  // persists its old terminal over the new grant nor removes the new watcher's
+  // active-membership in finally.
+  const settledAuthorization = record.authorization;
   record.terminal = terminal;
   record.error = undefined;
   stop(record);
-  if (!patch) return;
-  try { await patchRecord(record); }
-  catch (error) { logger.warn(`[user-oauth-card] terminal update failed: ${error instanceof Error ? error.message : String(error)}`); }
+  // Keep the record in activeRecords until the terminal patch finishes. A
+  // stateless card is absent from `cards`, so deleting it before the patch
+  // await would let a reset land during an ephemeral delete/resend and miss
+  // marking this record disposed, causing a duplicate replacement card.
+  try {
+    if (patch) {
+      try { await patchRecord(record); }
+      catch (error) { logger.warn(`[user-oauth-card] terminal update failed: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+    if (record.disposed || record.authorization !== settledAuthorization) return;
+    persistRecovery(record, terminal.kind === 'success' ? 'success' : 'active');
+    const completedBinding = terminal.kind === 'success' ? recoveryBinding(record, 'success') : null;
+    if (completedBinding?.continuationStatus === 'pending' && record.recoveryHandler?.completed && !record.disposed) {
+      // The OAuth success response is not held open by Lark feed-group calls.
+      // `pending` remains durable until every continuation has completed.
+      void runRecoveryCompletion(completedBinding, record.recoveryHandler, record);
+    }
+  } finally {
+    if (record.authorization === settledAuthorization) activeRecords.delete(record);
+  }
 }
 
 function schedule(record: CardRecord): void {
   stop(record);
-  if (record.terminal || record.delivery === 'platform_dm') return;
+  if (record.disposed || record.terminal || record.delivery === 'platform_dm') return;
+  activeRecords.add(record);
   const tick = async () => {
     const state = record.authorization.state;
-    if (record.terminal || (state && cards.get(state) !== record)) return;
+    if (record.disposed || record.terminal || !activeRecords.has(record) || (state && cards.get(state) !== record)) return;
+    const authorization = record.authorization;
     try {
-      const authorization = record.authorization;
       const result = await authorization.poll();
-      // A 20029 rebind stops timers but cannot cancel an await already in
-      // flight. Its late result must neither retire nor reschedule this card.
-      if (record.authorization !== authorization) return;
+      // A 20029 rebind or reset stops timers but cannot cancel an await already
+      // in flight. Its late result must neither retire nor reschedule this card.
+      if (record.disposed || !activeRecords.has(record) || record.authorization !== authorization) return;
       if (result.status === 'ready') await settle(record, { kind: 'success' });
       else if (result.status === 'failed') await settle(record, terminalFor(result));
     } catch { /* the next tick retries transient local reads */ }
-    if (!record.terminal) record.timer = setTimeout(tick, 1_000).unref();
+    if (!record.disposed && !record.terminal && activeRecords.has(record) && record.authorization === authorization) {
+      record.timer = setTimeout(tick, 1_000).unref();
+    }
   };
   record.timer = setTimeout(tick, 1_000).unref();
 }
@@ -217,6 +367,7 @@ export interface DeliverUserAuthorizationCardInput {
   botName: string;
   openId: string;
   locale?: Locale;
+  notice?: string;
   privateChat: boolean;
   authorization: UserAuthorizationRequest;
   chatId?: string;
@@ -225,20 +376,51 @@ export interface DeliverUserAuthorizationCardInput {
   outOfRange?: () => OutOfRangeEscalation;
   isCurrent?: () => boolean;
   restart?: (previous: UserAuthorizationRequest, delivery: AuthLinkDelivery) => Promise<UserAuthorizationRequest>;
+  /** Opt in to durable restart. The registered feature handler owns policy and scope. */
+  recovery?: UserAuthorizationCardRecoveryDescriptor;
 }
 
 export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizationCardInput): Promise<{
   delivery: AuthLinkDelivery;
   messageId?: string;
 }> {
+  const generation = resetGeneration;
+  const recoveryHandler = input.recovery
+    ? userAuthorizationCardRecoveryHandler(input.recovery.kind)
+    : undefined;
+  if (input.recovery && (!recoveryHandler || !input.authorization.state)) {
+    throw new Error('authorization card recovery is unavailable');
+  }
   const record: CardRecord = {
     appId: input.appId, botName: input.botName, openId: input.openId, ...(input.locale ? { locale: input.locale } : {}),
-    authorization: input.authorization, delivery: input.privateChat ? 'inline' : 'dm', messageId: '',
+    ...(input.notice ? { notice: input.notice } : {}),
+    authorization: input.authorization, expiresAt: Date.now() + input.authorization.expiresIn * 1_000,
+    delivery: input.privateChat ? 'inline' : 'dm', messageId: '',
     ...(input.chatId ? { chatId: input.chatId } : {}), ...(input.isCurrent ? { isCurrent: input.isCurrent } : {}),
-    ...(input.restart ? { restart: input.restart } : {}),
+    ...(input.recovery ? {
+      recoveryId: newUserAuthorizationCardRecoveryId(), recovery: input.recovery, recoveryHandler,
+      ...(recoveryHandler?.completed ? { continuationStatus: 'pending' as const } : {}),
+    } : {}),
   };
+  if (recoveryHandler?.isCurrent) {
+    const originIsCurrent = record.isCurrent;
+    record.isCurrent = () => {
+      if (originIsCurrent && !originIsCurrent()) return false;
+      const binding = recoveryBinding(record);
+      return !!binding && recoveryHandler.isCurrent!(binding);
+    };
+  }
+  if (input.restart) record.restart = input.restart;
+  else if (recoveryHandler) {
+    record.restart = async () => {
+      const binding = recoveryBinding(record);
+      if (!binding) throw new Error('authorization card recovery binding is unavailable');
+      return recoveryHandler.restart(binding);
+    };
+  }
   const card = cardJson(record);
   const fallbackText = [
+    ...(input.notice ? [input.notice] : []),
     TEXT[input.locale === 'en' ? 'en' : 'zh'].title,
     input.authorization.authUrl,
     `${TEXT[input.locale === 'en' ? 'en' : 'zh'].scopes}: ${input.authorization.scopes.join(' ')}`,
@@ -252,6 +434,12 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
       delivery = 'inline';
     } catch (error) {
       if (input.isCurrent?.() === false) return { delivery: 'cancelled_before_write' };
+      // A test reset (or any generation bump) during the inline attempt must
+      // not start the DM fallback: that would write cards/hints after teardown.
+      if (generation !== resetGeneration) {
+        record.disposed = true;
+        return { delivery: 'cancelled_before_write' };
+      }
       // An inline reply can be unavailable on a restored/malformed session or
       // fail independently of OAuth issuance. Retry the SAME card privately;
       // never mint another grant or expose its URL to the agent.
@@ -259,35 +447,50 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
     }
   }
   if (!delivery) {
+    // Fold the reset generation into the shared delivery fence so a reset that
+    // lands inside the fallback (after the first send started) cancels later
+    // attempts; wrap replyInPlace too because the "sent privately" hint and the
+    // final failure notice are issued outside that fence. The generation never
+    // changes outside the test-only reset, so production is unaffected.
+    const generationCurrent = () => generation === resetGeneration && input.isCurrent?.() !== false;
     delivery = await deliverAuthLink({
       privateChat: false,
       openId: input.openId,
       text: fallbackText,
       card,
       locale: input.locale,
-      replyInPlace: input.replyText,
+      replyInPlace: async (text: string) => {
+        if (generation !== resetGeneration) return;
+        return input.replyText(text);
+      },
       sendDirect: async openId => { record.messageId = await sendUserMessage(input.appId, openId, card, 'interactive'); },
       ...(input.chatId ? { sendEphemeral: async (openId, ephemeralCard) => {
         record.messageId = await sendEphemeralCard(input.appId, input.chatId!, openId, ephemeralCard);
       } } : {}),
       ...(input.outOfRange ? { outOfRange: input.outOfRange } : {}),
-      ...(input.isCurrent ? { isCurrent: input.isCurrent } : {}),
+      isCurrent: generationCurrent,
     });
   }
   record.delivery = delivery;
   if ((delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral') && record.messageId) {
+    if (generation !== resetGeneration) {
+      record.disposed = true;
+      return { delivery, ...(record.messageId ? { messageId: record.messageId } : {}) };
+    }
     if (input.authorization.state) cards.set(input.authorization.state, record);
+    persistRecovery(record);
     schedule(record);
   }
   return { delivery, ...(record.messageId ? { messageId: record.messageId } : {}) };
 }
 
-function actionData(data: CardActionData): { action: string; state: string; record?: CardRecord; openId?: string; messageId?: string } {
+function actionData(data: CardActionData): { action: string; state: string; cardId?: string; record?: CardRecord; openId?: string; messageId?: string } {
   const value = data.action?.value ?? {};
   const action = typeof value.action === 'string' ? value.action : '';
   const state = typeof value.state === 'string' ? value.state : '';
+  const cardId = typeof value.card_id === 'string' ? value.card_id : undefined;
   return {
-    action, state, record: cards.get(state), openId: data.operator?.open_id,
+    action, state, ...(cardId ? { cardId } : {}), record: cards.get(state), openId: data.operator?.open_id,
     messageId: data.open_message_id ?? data.context?.open_message_id ?? data.message_id,
   };
 }
@@ -297,55 +500,201 @@ function denied(record?: CardRecord) {
   return { toast: { type: 'error', content: TEXT[en ? 'en' : 'zh'].denied } };
 }
 
-function owns(record: CardRecord | undefined, appId: string, openId: string | undefined, messageId: string | undefined): record is CardRecord {
+function owns(record: CardRecord | undefined, appId: string, openId: string | undefined, messageId: string | undefined, cardId?: string): record is CardRecord {
   return !!record && record.appId === appId && !!openId && record.openId === openId
-    && !!record.messageId && record.messageId === messageId;
+    && !!record.messageId && record.messageId === messageId
+    && (record.recoveryId ? record.recoveryId === cardId : !cardId);
 }
 
 function rebind(record: CardRecord, authorization: UserAuthorizationRequest, rebindSessionRequest = true): void {
+  if (record.disposed) return;
   const previous = record.authorization.state;
   stop(record);
   if (previous && rebindSessionRequest) sessionAuthRequests.rebindAuthorizationState(previous, authorization);
   if (previous) cards.delete(previous);
   record.authorization = authorization;
+  record.expiresAt = Date.now() + authorization.expiresIn * 1_000;
   record.terminal = undefined;
   record.error = undefined;
   if (authorization.state) cards.set(authorization.state, record);
+  persistRecovery(record);
   schedule(record);
 }
 
-function restartRecord(record: CardRecord): Promise<UserAuthorizationRequest> {
+function restartRecord(record: CardRecord): Promise<boolean> {
   if (record.restarting) return record.restarting;
   const previous = record.authorization;
-  const pending = (async () => {
+  const issue = async (): Promise<boolean> => {
+    // A restored card may have completed while the daemon was down. Consume that
+    // result before allowing any replacement, including a forged early click in
+    // the one-second window before the resumed watcher's first scheduled tick.
+    const previousResult = await previous.poll();
+    if (record.disposed || record.authorization !== previous) throw new Error('authorization generation changed');
+    if (previousResult.status === 'ready') {
+      await settle(record, { kind: 'success' });
+      return false;
+    }
+    if (previousResult.status === 'failed') await settle(record, terminalFor(previousResult));
+    if (record.disposed || record.authorization !== previous) throw new Error('authorization generation changed');
+    // Active cards do not render restart. Keep a direct/forged action from
+    // reopening a pending grant; only a terminal or callback error is retryable.
+    if (!record.terminal && !record.error) throw new Error('authorization card is not retryable');
+    // Durable recovery cards carry a policy-based isCurrent that stays meaningful
+    // after the original grant TTL; re-check it before minting. Process-bound
+    // IPC cards bind isCurrent to the OLD requestId, which is deliberately false
+    // once that request expires: their restart callback mints a fresh grant under
+    // restartAuthorizationStillValid (live session/app/policy), so pre-blocking
+    // here would break expired-card retry for agent authorization.
+    if (record.recoveryId && record.isCurrent?.() === false) throw new Error('authorization origin changed');
     const replacement = await record.restart!(previous, record.delivery);
+    if (record.disposed) throw new Error('authorization card disposed');
     if (!replacement.state) throw new Error('authorization request has no state');
     if (record.authorization !== previous) throw new Error('authorization generation changed');
     // IPC restart installs a fresh tracker itself: the previous request may
     // already have reached TTL and disappeared. Loopback, by contrast,
     // rebinds the still-pending tracker in place above.
     rebind(record, replacement, false);
-    return replacement;
-  })();
+    return true;
+  };
+  const pending = record.recoveryId
+    ? withUserAuthorizationCardRecoveryLock(record.recoveryId, async () => {
+      // The durable current state arbitrates clicks racing in different daemon
+      // processes. Once one rotates it, the other cannot mint another grant.
+      if (!recoveryMatchesRecord(readUserAuthorizationCardRecovery(record.recoveryId!), record)) {
+        throw new Error('authorization card recovery generation changed');
+      }
+      return issue();
+    })
+    : issue();
   record.restarting = pending;
   const clear = () => { if (record.restarting === pending) record.restarting = undefined; };
-  // Concurrent clicks share both the provider request and the one card rebind;
-  // no invisible tracker can be left behind by a second completion.
+  // Concurrent clicks share the original-state check and any replacement; no
+  // invisible tracker can be left behind by a second completion.
   void pending.then(clear, clear);
   return pending;
 }
 
+function recoveryMatchesAction(
+  binding: UserAuthorizationCardRecoveryBinding | null,
+  input: { cardId: string; state: string; appId: string; openId?: string; messageId?: string },
+): binding is UserAuthorizationCardRecoveryBinding {
+  return !!binding && binding.status === 'active' && binding.cardId === input.cardId
+    && binding.state === input.state && binding.appId === input.appId
+    && !!input.openId && binding.openId === input.openId
+    && !!input.messageId && binding.messageId === input.messageId;
+}
+
+function recordFromRecovery(
+  binding: UserAuthorizationCardRecoveryBinding,
+  authorization: UserAuthorizationRequest,
+  handler: UserAuthorizationCardRecoveryHandler,
+  expiresAt: number,
+): CardRecord {
+  const record: CardRecord = {
+    appId: binding.appId, botName: binding.botName, openId: binding.openId,
+    ...(binding.locale ? { locale: binding.locale } : {}), ...(binding.notice ? { notice: binding.notice } : {}),
+    authorization, expiresAt, delivery: binding.delivery, messageId: binding.messageId,
+    ...(binding.chatId ? { chatId: binding.chatId } : {}),
+    recoveryId: binding.cardId, recovery: binding.recovery, recoveryHandler: handler,
+    ...(binding.continuationStatus ? { continuationStatus: binding.continuationStatus } : {}),
+  };
+  if (handler.isCurrent) {
+    record.isCurrent = () => {
+      const current = recoveryBinding(record);
+      return !record.disposed && !!current && handler.isCurrent!(current);
+    };
+  }
+  record.restart = async () => {
+    const current = recoveryBinding(record);
+    if (!current) throw new Error('authorization card recovery binding is unavailable');
+    return handler.restart(current);
+  };
+  return record;
+}
+
+/** Reattach the original grant; restartRecord alone decides whether it may rotate. */
+function recoverRecord(input: { cardId: string; state: string; appId: string; openId?: string; messageId?: string }): Promise<CardRecord> {
+  // Even when another click already started recovery, this callback must prove
+  // its own operator/app/message/state before sharing the resulting card.
+  if (!recoveryMatchesAction(readUserAuthorizationCardRecovery(input.cardId), input)) {
+    return Promise.reject(new Error('authorization card recovery denied'));
+  }
+  const existing = recoveredRecords.get(input.cardId);
+  if (existing) return existing;
+  const generation = resetGeneration;
+  const pending = withUserAuthorizationCardRecoveryLock(input.cardId, async () => {
+    const binding = readUserAuthorizationCardRecovery(input.cardId);
+    if (!recoveryMatchesAction(binding, input)) throw new Error('authorization card recovery denied');
+    if (generation !== resetGeneration) throw new Error('authorization card recovery reset');
+    const handler = userAuthorizationCardRecoveryHandler(binding.recovery.kind);
+    if (!handler?.resume || handler.isCurrent?.(binding) === false) throw new Error('authorization card recovery handler unavailable');
+    const authorization = handler.resume(binding);
+    if (generation !== resetGeneration || authorization.state !== binding.state) throw new Error('authorization card recovery reset');
+    const record = recordFromRecovery(binding, authorization, handler, binding.expiresAt);
+    cards.set(binding.state, record);
+    schedule(record);
+    return record;
+  });
+  recoveredRecords.set(input.cardId, pending);
+  const clear = () => { if (recoveredRecords.get(input.cardId) === pending) recoveredRecords.delete(input.cardId); };
+  void pending.then(clear, clear);
+  return pending;
+}
+
+/** Reattach durable local cards at daemon startup without extending their original expiry. */
+export function restoreUserAuthorizationCards(): number {
+  const generation = resetGeneration;
+  let restored = 0;
+  for (const binding of listUserAuthorizationCardRecovery()) {
+    const handler = userAuthorizationCardRecoveryHandler(binding.recovery.kind);
+    if (!handler) continue;
+    if (binding.status === 'success') {
+      if (binding.continuationStatus === 'pending' && handler.completed && handler.isCurrent?.(binding) !== false) {
+        void runRecoveryCompletion(binding, handler);
+        restored += 1;
+      }
+      continue;
+    }
+    if (cards.has(binding.state)) continue;
+    if (!handler.resume || handler.isCurrent?.(binding) === false) continue;
+    try {
+      const authorization = handler.resume(binding);
+      if (generation !== resetGeneration || authorization.state !== binding.state) continue;
+      const record = recordFromRecovery(binding, authorization, handler, binding.expiresAt);
+      cards.set(binding.state, record);
+      schedule(record);
+      restored += 1;
+    } catch {
+      // A stale owner/policy or an unreadable grant remains denied. Other bots'
+      // records are intentionally skipped when their app is absent here.
+    }
+  }
+  return restored;
+}
+
 export async function handleUserAuthorizationCardAction(data: CardActionData, larkAppId: string): Promise<any> {
-  const { action, state, record, openId, messageId } = actionData(data);
+  const { action, state, cardId, record, openId, messageId } = actionData(data);
   if (![USER_OAUTH_LOOPBACK_ACTION, USER_OAUTH_SUBMIT_ACTION, USER_OAUTH_RESTART_ACTION].includes(action)) return undefined;
-  if (!owns(record, larkAppId, openId, messageId)) return denied(record);
+  const value = data.action?.value ?? {};
+  // Scope/identity are deliberately not card-action inputs. Reject rather than
+  // ignore injected fields so a tampered retry can never look successful.
+  if (Object.keys(value).some(key => !['action', 'state', 'card_nonce', 'card_id'].includes(key))) return denied(record);
+  let current = record;
+  if (!owns(current, larkAppId, openId, messageId, cardId)) {
+    if (action === USER_OAUTH_RESTART_ACTION && !current && cardId) {
+      try { current = await recoverRecord({ cardId, state, appId: larkAppId, openId, messageId }); }
+      catch { return denied(); }
+    } else {
+      return denied(current);
+    }
+  }
+  if (!current) return denied();
   // A settled card keeps only its restart control alive: the retry button is
   // rendered on expired/failed terminals and must be reachable. Success is
   // terminal with no retry button; reject a forged restart there too.
-  if (record.terminal && (action !== USER_OAUTH_RESTART_ACTION || record.terminal.kind === 'success')) {
-    return denied(record);
+  if (current.terminal && (action !== USER_OAUTH_RESTART_ACTION || current.terminal.kind === 'success')) {
+    return denied(current);
   }
-  const current = record;
   const L = TEXT[current.locale === 'en' ? 'en' : 'zh'];
   if (action === USER_OAUTH_LOOPBACK_ACTION) {
     if (current.authorization.flow !== 'authorization_code') return denied(current);
@@ -369,7 +718,10 @@ export async function handleUserAuthorizationCardAction(data: CardActionData, la
   let pastedState = '';
   try { pastedState = new URL(pasted.trim()).searchParams.get('state') ?? ''; } catch { /* rejected below */ }
   if (pastedState !== state) return { toast: { type: 'error', content: L.invalid } };
-  const result = await handleCallbackUrlDetailed(pasted.trim(), { expectedAppId: current.appId });
+  const result = await consumeBoundBotOAuthCallback(pasted.trim(), current.appId, handleCallbackUrlDetailed);
+  // Reset landed during the callback exchange: do not run the extra poll (its
+  // mock implementation can reconfigure shared mocks) or settle the dead card.
+  if (current.disposed) return denied(current);
   if (!result || !result.message.startsWith('✅')) {
     current.error = result?.message ?? L.invalid;
     return { toast: { type: 'error', content: current.error }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
@@ -387,6 +739,17 @@ export async function handleUserAuthorizationCardAction(data: CardActionData, la
 
 /** Test isolation only: stop every card watcher and discard message bindings. */
 export function __testOnly_resetUserAuthorizationCards(): void {
-  for (const record of cards.values()) stop(record);
+  resetGeneration += 1;
+  for (const record of activeRecords) {
+    record.disposed = true;
+    stop(record);
+  }
+  activeRecords.clear();
+  recoveredRecords.clear();
+  recoveryCompletions.clear();
+  for (const record of cards.values()) {
+    record.disposed = true;
+    stop(record);
+  }
   cards.clear();
 }

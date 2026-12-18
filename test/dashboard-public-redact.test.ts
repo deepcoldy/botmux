@@ -348,6 +348,11 @@ describe('session presentation redaction', () => {
     preview: { path: '/preview/s1/', registeredAt: '2026-08-11T12:00:00.000Z' },
     previewTarget: { host: '127.0.0.1', port: 4173, registeredAt: '2026-08-11T12:00:00.000Z' },
     previewUserText: 'private question',
+    previewTaskTitle: 'private request',
+    previewTaskSince: 12345,
+    previewFixedTitle: true,
+    previewCliTitle: 'private summary',
+    previewRuntime: { model: 'internal-model', reasoningEffort: 'high' },
     previewBotText: 'private answer',
     previewUserFullText: 'private question in full',
     previewBotFullText: 'private answer in full',
@@ -368,6 +373,11 @@ describe('session presentation redaction', () => {
     expect(out[0]).not.toHaveProperty('preview');
     expect(out[0]).not.toHaveProperty('previewTarget');
     expect(out[0]).not.toHaveProperty('previewUserText');
+    expect(out[0]).not.toHaveProperty('previewTaskTitle');
+    expect(out[0]).not.toHaveProperty('previewTaskSince');
+    expect(out[0]).not.toHaveProperty('previewFixedTitle');
+    expect(out[0]).not.toHaveProperty('previewCliTitle');
+    expect(out[0]).not.toHaveProperty('previewRuntime');
     expect(out[0]).not.toHaveProperty('previewBotText');
     expect(out[0]).not.toHaveProperty('previewUserFullText');
     expect(out[0]).not.toHaveProperty('previewBotFullText');
@@ -424,6 +434,8 @@ describe('session presentation redaction', () => {
   it('applies the same policy to spawned and update SSE bodies', () => {
     const spawned = redactSessionEventForPublic('session.spawned', { session }) as any;
     expect(spawned.session).not.toHaveProperty('gitBranch');
+    expect(spawned.session).not.toHaveProperty('previewTaskSince');
+    expect(spawned.session).not.toHaveProperty('previewFixedTitle');
 
     const updateBody = {
       sessionId: 's1',
@@ -433,6 +445,11 @@ describe('session presentation redaction', () => {
         preview: { path: '/preview/s1/' },
         previewTarget: { host: '127.0.0.1', port: 4173 },
         previewUserText: 'private question',
+        previewTaskTitle: session.previewTaskTitle,
+        previewTaskSince: session.previewTaskSince,
+        previewFixedTitle: session.previewFixedTitle,
+        previewCliTitle: session.previewCliTitle,
+        previewRuntime: session.previewRuntime,
         previewBotText: 'private answer',
         previewBotState: 'replied',
       },

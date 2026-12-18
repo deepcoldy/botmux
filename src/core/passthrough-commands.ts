@@ -160,7 +160,7 @@ export function cliSupportsCompactAction(
   cliId: string | undefined,
   opts?: { dshRuntime?: 'official' | 'tui' },
 ): boolean {
-  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' || !cliHasNoRawPassthroughSurface(cliId, opts);
+  return cliId === 'codex-app' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' || !cliHasNoRawPassthroughSurface(cliId, opts);
 }
 
 /** Framed runner CLIs with no general raw-passthrough TUI surface that still
@@ -170,6 +170,7 @@ export function cliSupportsCompactAction(
  * `/list-slash-command` stay in lockstep while preserving
  * `cliHasNoRawPassthroughSurface(cliId) === true` for TUI-only surfaces. */
 const NARROW_FRAMED_PASSTHROUGH_COMMANDS: Readonly<Record<string, readonly string[]>> = {
+  'codex-app': ['/compact'],
   atomcode: ['/compact'],
   qodercli: ['/compact'],
   onlyloops: ['/compact'],

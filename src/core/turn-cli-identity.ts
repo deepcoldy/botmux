@@ -12,7 +12,7 @@ import { bytecloudExportBlocked, registerBytedcliSessionPolicyReader } from './b
  * ever used. Missing credentials produce a denial in that turn's snapshot.
  */
 import { logger } from '../utils/logger.js';
-import { resolveUserToken, lookupAuthorizedUserName } from '../utils/user-token.js';
+import { resolveUserToken, resolveUserTokenWithScopes, lookupAuthorizedUserName } from '../utils/user-token.js';
 import { t } from '../i18n/index.js';
 import type { Locale } from '../i18n/index.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
@@ -33,6 +33,7 @@ import { policyFromConfig, resolveIdentity, capabilityOfTool, type IdentityPolic
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import {
   activePlatformCredentialBindingKey,
+  activePlatformCredentialUrl,
   platformBindingUrlForTransport,
   resolvePlatformIdentity,
   platformRefusalReason,
@@ -45,6 +46,8 @@ import {
   writeSessionIdentity,
   meegoStoreShape,
   clearSessionIdentity,
+  clearSessionIdentityIfUnchanged,
+  readSessionIdentityBodyForInvalidation,
   recallProvenIdentityContent,
   recallProvenIdentitySnapshot,
   type ProvenIdentitySnapshot,
@@ -58,6 +61,12 @@ import { writeProvenPlatformLarkIdentity } from './platform-lark-identity-renewa
 import { GRANT_WAIT_CAP_MS } from '../platform/credential-grant-budget.js';
 import { BYTEDCLI_OVERSEAS_REGIONS, type BytedcliGrantRegion, type BytedcliIdentityRegion, type BytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
+import {
+  activePlatformScopeFallbacks,
+  forgetPlatformScopeFallback,
+  samePlatformScopeFallback,
+  scopesCover,
+} from './lark-scope-fallback.js';
 
 /** What was published for one tool this turn — drives the user-visible notice. */
 export interface ToolIdentityOutcome {
@@ -311,7 +320,7 @@ async function publishToolIdentity(
       // session creator's or the owner's credentials to fill the gap.
       return await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
     }
-    return await publishOne(tool, botConfig, sessionDataDir, sessionId, principal.openId, locale, turnId, storageModel, privateChat, policy, args.validateBeforeWrite);
+    return await publishOne(tool, botConfig, sessionDataDir, sessionId, principal.openId, locale, turnId, storageModel, privateChat, policy, args.validateBeforeWrite, args.currentPolicy);
   } catch (e) {
     // Fail closed through the SAME policy as an ordinary missing token, so a
     // credential-store outage and "this person never authorized" cannot end
@@ -461,6 +470,19 @@ async function publishMeegoOnly(
   return { tool: 'bytedcli', state: 'user' };
 }
 
+function credentialRouteStillCurrent(
+  captured: IdentityPolicy,
+  tool: TriggerUserAuthTool,
+  live: TriggerUserAuthConfig | undefined,
+): boolean {
+  try {
+    const current = policyFromConfig(live);
+    const capability = capabilityOfTool(tool);
+    return current.capabilities.has(capability) === captured.capabilities.has(capability)
+      && current.credentialSources[capability] === captured.credentialSources[capability];
+  } catch { return false; }
+}
+
 async function publishOne(
   tool: TriggerUserAuthTool,
   botConfig: BotConfig,
@@ -473,12 +495,19 @@ async function publishOne(
   privateChat: boolean,
   policy: IdentityPolicy,
   validateBeforeWrite?: () => boolean,
+  currentPolicy?: () => TriggerUserAuthConfig | undefined,
 ): Promise<ToolIdentityOutcome> {
   const withheld = async () =>
     withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
+  const previousBody = readSessionIdentityBodyForInvalidation(sessionDataDir, sessionId, tool, turnId, storageModel);
+  const retireSuperseded = (): ToolIdentityOutcome => {
+    clearSessionIdentityIfUnchanged(sessionDataDir, sessionId, tool, turnId, storageModel, previousBody);
+    return { tool, state: 'off' };
+  };
 
   const publish = (identity: CliIdentity, localMint = false, platformGrant?: ProvenPlatformGrant): ToolIdentityOutcome => {
-    if (!publicationValid(validateBeforeWrite)) return { tool, state: 'off' };
+    if (!publicationValid(validateBeforeWrite)
+      || !credentialRouteStillCurrent(policy, tool, (currentPolicy ?? (() => botConfig.triggerUserAuth))())) return retireSuperseded();
     const stamped = withMeegoStore({ ...identity, ...(turnId ? { turnId } : {}), openId: senderOpenId }, policy, botConfig);
     if (platformGrant && turnId && storageModel === 'proven') {
       writeProvenPlatformIdentity({
@@ -499,12 +528,25 @@ async function publishOne(
   // are gathered here, the decision is resolveIdentity's:
   //   local            → this machine's per-person HOME only.
   //   auto, unbound    → same as local, including auto-starting a local login.
-  //   auto, bound      → platform grant or a refusal that has the platform send
-  //                      the person its authorization card; local is never consulted.
+  //   auto, bound      → platform grant or refusal, except a recent definite
+  //                      scope_not_enabled response paired with a local Bot-app
+  //                      token that covers the exact requested scope set.
   //   platform         → platform grant or refusal; local is never consulted.
-  const { platform, local, decision } = await gatherCredentials(tool, botConfig, policy, senderOpenId, sessionId, turnId);
+  const { platform, local, decision } = await gatherCredentials(tool, botConfig, policy, senderOpenId, sessionId, turnId, currentPolicy);
+  if (decision.kind === 'superseded') return retireSuperseded();
   if (decision.kind === 'person') {
-    if (decision.source !== 'platform') return publish(local!, true);
+    if (decision.source !== 'platform') {
+      if ('scopeFallback' in decision && decision.scopeFallback) {
+        const selector = {
+          platformUrl: activePlatformCredentialUrl(platformBindingUrlForTransport(botConfig.larkTransport)),
+          appId: botConfig.larkAppId, openId: senderOpenId,
+        };
+        const stillActive = activePlatformScopeFallbacks(selector)
+          .some(candidate => samePlatformScopeFallback(candidate, decision.scopeFallback!));
+        if (!stillActive) return retireSuperseded();
+      }
+      return publish(local!, true);
+    }
     const grant = platform as Extract<PlatformIdentityResolution, { state: 'granted' }>;
     return publish(grant.identity, false, grant);
   }
@@ -536,20 +578,56 @@ async function gatherCredentials(
   openId: string,
   sessionId: string,
   turnId?: string,
+  currentPolicy?: () => TriggerUserAuthConfig | undefined,
 ) {
   const source = policy.credentialSources[capabilityOfTool(tool)];
+  const livePolicy = () => (currentPolicy ?? (() => botConfig.triggerUserAuth))();
+  const superseded = (platform: PlatformIdentityResolution | undefined, local: CliIdentity | null = null) =>
+    ({ platform, local, decision: { kind: 'superseded' as const } });
   const platform = source !== 'local'
     ? await resolvePlatformIdentity({ botConfig, tool, openId, sessionId, ...(turnId ? { turnId } : {}) })
     : undefined;
+  if (!credentialRouteStillCurrent(policy, tool, livePolicy())) return superseded(platform);
   const granted = platform?.state === 'granted';
   const platformBound = !!platform && platform.state !== 'unbound';
-  const local = (source === 'local' || (source === 'auto' && !platformBound)) && !granted
-    ? await resolveIdentityFor(tool, botConfig, openId) : null;
-  const decision = resolveIdentity(source, {
-    platformBound,
-    platformGrant: granted,
-    localLogin: !!local,
+  const scopeSelector = {
+    platformUrl: activePlatformCredentialUrl(platformBindingUrlForTransport(botConfig.larkTransport)),
+    appId: botConfig.larkAppId,
+    openId,
+    ...(platform?.state === 'granted' ? { unionId: platform.unionId } : {}),
+  };
+  let scopeFallbacks = tool === 'lark-cli' && source === 'auto' && platformBound
+    ? activePlatformScopeFallbacks(scopeSelector) : [];
+  scopeFallbacks = scopeFallbacks.filter(fallback => {
+    if (platform?.state === 'granted' && scopesCover(fallback.requestedScopes, platform.grantedScopes)) {
+      // An administrator may have enabled this operation before the memory expires.
+      forgetPlatformScopeFallback(scopeSelector, fallback);
+      return false;
+    }
+    return true;
   });
+  const coverage: { scopes?: readonly string[] } = {};
+  const resolved = (scopeFallbacks.length > 0 || ((source === 'local' || (source === 'auto' && !platformBound)) && !granted))
+    ? await resolveIdentityFor(tool, botConfig, openId,
+      scopeFallbacks.length > 0 ? scopeFallbacks.map(fallback => fallback.requestedScopes) : undefined, coverage)
+    : null;
+  if (!credentialRouteStillCurrent(policy, tool, livePolicy())) return superseded(platform, resolved);
+  if (scopeFallbacks.length > 0) {
+    const active = activePlatformScopeFallbacks(scopeSelector);
+    scopeFallbacks = scopeFallbacks.filter(fallback => active.some(candidate => samePlatformScopeFallback(candidate, fallback)));
+  }
+  const local = resolved;
+  const scopeFallback = coverage.scopes
+    ? scopeFallbacks.find(fallback => fallback.requestedScopes.length === coverage.scopes!.length
+      && fallback.requestedScopes.every((scope, index) => scope === coverage.scopes![index]))
+    : undefined;
+  const decision = scopeFallback && local
+    ? { kind: 'person' as const, source: 'local' as const, scopeFallback }
+    : resolveIdentity(source, {
+      platformBound,
+      platformGrant: granted,
+      localLogin: !!local,
+    });
   return { platform, local, decision };
 }
 
@@ -1584,6 +1662,8 @@ async function resolveIdentityFor(
   tool: TriggerUserAuthTool,
   botConfig: BotConfig,
   senderOpenId: string,
+  requiredScopeSets?: readonly (readonly string[])[],
+  covered?: { scopes?: readonly string[] },
 ): Promise<CliIdentity | null> {
   if (tool === 'lark-cli') {
     // Preferred path: the per-person HOME created by the lark-cli device-code
@@ -1595,7 +1675,9 @@ async function resolveIdentityFor(
     // The resolver polls a pending device login once before deciding: a browser
     // approval writes nothing locally, so without that poll "tap the link, then
     // retry" could never succeed on the turn path.
-    const home = await resolveLarkCliHomeForTurn(senderOpenId);
+    // A platform scope fallback specifically needs the Bot-app OAuth token and
+    // its same-snapshot scope metadata; an arbitrary HOME cannot prove coverage.
+    const home = requiredScopeSets === undefined ? await resolveLarkCliHomeForTurn(senderOpenId) : undefined;
     if (home) {
       return { tool: 'lark-cli', mode: 'user-home', home };
     }
@@ -1604,7 +1686,7 @@ async function resolveIdentityFor(
     // registered platform transport and keeps the legacy token application-bound.
     // clientAssertion bots may also omit the static secret.
     if (!botConfig.larkAppId || (!botConfig.larkAppSecret && !botConfig.clientAssertion && botConfig.larkTransport?.mode !== 'hosted')) return null;
-    const token = await resolveUserToken(
+    const tokenArgs = [
       botConfig.larkAppId,
       botConfig.larkAppSecret,
       normalizeBrand(botConfig.brand),
@@ -1612,7 +1694,17 @@ async function resolveIdentityFor(
       undefined,
       botConfig.openApiBaseUrl,
       botConfig.clientAssertion,
-    );
+    ] as const;
+    let token: string | null;
+    if (requiredScopeSets !== undefined) {
+      const snapshot = await resolveUserTokenWithScopes(...tokenArgs);
+      const coveredSet = snapshot ? requiredScopeSets.find(required => scopesCover(required, snapshot.scopes)) : undefined;
+      if (!snapshot || !coveredSet) return null;
+      if (covered) covered.scopes = coveredSet;
+      token = snapshot.accessToken;
+    } else {
+      token = await resolveUserToken(...tokenArgs);
+    }
     if (!token) return null;
     // The app id travels with the token: lark-cli refuses a token without it
     // ("blocked by env: …USER_ACCESS_TOKEN is set but …APP_ID is missing").

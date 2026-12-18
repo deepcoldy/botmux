@@ -387,7 +387,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
           ],
         });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: '2026-12-13T08:00:00Z' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -488,7 +488,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
       if (url === '/api/groups') {
         return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'Bot 1' }, { larkAppId: BOT2, botName: 'Bot 2' }] });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: '2026-12-13T08:00:00Z' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -586,7 +586,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
       if (url === '/api/groups') {
         return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'Bot 1' }, { larkAppId: BOT2, botName: 'Bot 2' }] });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: '2026-12-13T08:00:00Z' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -672,7 +672,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
       if (url === '/api/groups') {
         return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'B1' }, { larkAppId: BOT2, botName: 'B2' }] });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: 't' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -753,7 +753,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
       if (url === '/api/groups') {
         return Response.json({ chats: [], bots: [{ larkAppId: BOT1, botName: 'Bot 1' }, { larkAppId: BOT2, botName: 'Bot 2' }] });
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2, updatedAt: 't' }] });
       }
       if (url === `/api/role-profiles/${PROFILE}`) {
@@ -847,7 +847,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }, { larkAppId: BOT2 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: PROFILE, botCount: 2 }] });
       if (url === `/api/role-profiles/${PROFILE}`) {
         return Response.json({ entries: [
           { profileId: PROFILE, larkAppId: BOT1, content: server[BOT1] },
@@ -900,7 +900,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     const putP = new Promise<Response>(res => { resolvePut = res; });
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
       if (url === `/api/role-profiles/${PROFILE}`) return Response.json({ entries: [{ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' }] });
       if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
         if (init?.method === 'PUT') return putP;
@@ -930,7 +930,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     const putP = new Promise<Response>(res => { resolvePut = res; });
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
       if (url === `/api/role-profiles/${PROFILE}`) return Response.json({ entries: [{ profileId: PROFILE, larkAppId: BOT1, content: 'OLD' }] });
       if (url === `/api/role-profiles/${PROFILE}/${BOT1}`) {
         if (init?.method === 'PUT') return putP;
@@ -971,7 +971,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     let saveEntriesTaken = false;
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: BOT1 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: PROFILE, botCount: 1 }] });
       if (url === `/api/role-profiles/${PROFILE}`) {
         // First entries call after arming is the save's (held stale); the delete's
         // later call returns the emptied list immediately.
@@ -1026,7 +1026,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: B1 }, { larkAppId: B2 }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P1, botCount: 1 }, { profileId: P2, botCount: 1 }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P1, botCount: 1 }, { profileId: P2, botCount: 1 }] });
       if (url === `/api/role-profiles/${P1}`) {
         if (armP1) return p1EntriesP; // save-triggered P1 entries held
         return Response.json({ entries: [{ profileId: P1, larkAppId: B1, content: 'P1' }] });
@@ -1074,7 +1074,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }, { larkAppId: B }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P }] });
       if (url === `/api/role-profiles/${P}`) {
         return Response.json({ entries: [
           { profileId: P, larkAppId: A, content: 'A-OLD' },
@@ -1131,7 +1131,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P }] });
       if (url === `/api/role-profiles/${P}`) return Response.json({ entries: [{ profileId: P, larkAppId: A, content: 'A-OLD' }] });
       if (url === `/api/role-profiles/${P}/${A}`) {
         if (init?.method === 'PUT') return putP;
@@ -1176,7 +1176,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P }] });
       if (url === `/api/role-profiles/${P}`) return Response.json({ entries: [{ profileId: P, larkAppId: A, content: 'A-OLD' }] });
       if (url === `/api/role-profiles/${P}/${A}`) {
         if (init?.method === 'PUT') return putP;
@@ -1221,7 +1221,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }] });
-      if (url === '/api/role-profiles') return Response.json({ profiles: [{ profileId: P }] });
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Response.json({ profiles: [{ profileId: P }] });
       if (url === `/api/role-profiles/${P}`) {
         if (entriesPhase === 'hold-save') { entriesPhase = 'after'; return saveEntriesP; }
         if (entriesPhase === 'after') return Response.json({ entries: [] });
@@ -1274,7 +1274,7 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
 
     const root = await mountProfiles(win, async (url: string, init?: RequestInit) => {
       if (url === '/api/groups') return Response.json({ chats: [], bots: [{ larkAppId: A }, { larkAppId: B2 }] });
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         // The save's post-PUT profile-list refresh is held until the switch is done.
         if (holdList) { holdList = false; return listP; }
         return Response.json({ profiles: [{ profileId: P }, { profileId: Q }] });

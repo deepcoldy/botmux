@@ -13,6 +13,7 @@ import {
   type SecureHostParentHandle,
 } from './secure-host-file.js';
 import { clearPlatformClientDefaults, clearPlatformClientDefaultsForRebind } from './client-defaults.js';
+import { platformMachineBaseUrlForBinding } from './machine-url.js';
 
 export interface PlatformBinding {
   /** 平台对外地址 */
@@ -610,13 +611,7 @@ export function clearPlatformBinding(): void {
 /** 主平台的管理 Dashboard 子域。 */
 export function platformMachineBaseUrl(): string | null {
   const binding = readPlatformBinding();
-  if (!binding) return null;
-  try {
-    const url = new URL(binding.platformUrl);
-    return `${url.protocol}//m-${binding.machineId}.${url.host}`;
-  } catch {
-    return null;
-  }
+  return binding ? platformMachineBaseUrlForBinding(binding) : null;
 }
 
 /** 主平台的 Web 终端子域。 */

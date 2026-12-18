@@ -177,6 +177,9 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       // post in this group, which a peer's group hand-over needs (bridge/peer.ts).
       // Saved with the first save of this message's handling.
       (this.state.native!.seenGroups ??= {})[message.conversationId] = Date.now();
+      // Some commands (including /help) do not emit an admission event.
+      // Publish before replying so a peer needn't wait for the next heartbeat.
+      this.options.onGroupInput?.();
     }
     const capability = this.capability(message, false);
     if (capability === 'denied') {

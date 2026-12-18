@@ -98,6 +98,31 @@ describe('Pi activity through the structured bridge', () => {
     expect(entries().filter(entry => entry.kind === 'tool_call').every(entry => entry.args.length === 601)).toBe(true);
   });
 
+  it('preserves multiline codemode scripts beyond 600 chars while bounding oversized scripts and extracting code subject', () => {
+    const mediumScript = [
+      'const rows = await db.query("SELECT * FROM status");',
+      ...Array.from({ length: 18 }, (_, i) => `const step${i} = rows.filter(r => r.index === ${i});`),
+      'return { total: rows.length };',
+    ].join('\n');
+    expect(mediumScript.length).toBeGreaterThan(700);
+    expect(mediumScript.length).toBeLessThan(2000);
+    const hugeScript = `const a = "${'x'.repeat(3000)}";\nreturn a.length;`;
+
+    append(assistant([
+      { type: 'toolCall', id: 'cm-medium', name: 'codemode', arguments: { code: mediumScript } },
+      { type: 'toolCall', id: 'cm-huge', name: 'codemode', arguments: { code: hugeScript } },
+    ]));
+
+    const calls = entries().filter((e): e is Extract<CotEntry, { kind: 'tool_call' }> => e.kind === 'tool_call');
+    expect(calls).toHaveLength(2);
+    expect(calls[0].subject).toContain('const rows = await db.query');
+    expect(JSON.parse(calls[0].args)).toEqual({ code: mediumScript });
+    expect(calls[1].subject).toMatch(/^const a = "/);
+    expect(calls[1].args.endsWith('…')).toBe(true);
+    expect(calls[1].args.length).toBeGreaterThan(601);
+    expect(calls[1].args.length).toBeLessThan(hugeScript.length);
+  });
+
   it('keeps empty/image-only results so the matching tool can finish', () => {
     append(row({ role: 'toolResult', toolCallId: 'image-1', content: [{ type: 'image', data: 'private-bytes' }] }));
     expect(entries()).toEqual([{ kind: 'tool_result', id: 'image-1', result: '' }]);
