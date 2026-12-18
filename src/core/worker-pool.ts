@@ -173,7 +173,9 @@ import {
 import { privateReplyEnabled } from './private-reply.js';
 import { scheduledResultDeliveryForTurn } from './schedule-result-delivery.js';
 import { GoalStatusCardController, goalStatusCardOrigin } from './goal-status-card.js';
-import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
+import { readSessionOpenTodos } from '../services/todo-state.js';
+import { codexProgressSummary } from '../im/lark/task-progress-elements.js';
 import { taskProgressDigest } from '../services/session-task-progress.js';
 import { updateCardJson } from '../im/lark/client.js';
 import { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
@@ -1259,10 +1261,11 @@ function onlyLoopsCardModels(ds: DaemonSession): readonly string[] | undefined {
 // the reusable streaming card is an owner of a previous turn's narration.
 function commentaryExecution(ds: DaemonSession) {
   const turnId = executionDisplayTurnId(ds);
+  if (!turnId) return;
   const source = sessionExecutionSource(ds);
   const high = ds.turnDispatchAttemptHighWater;
   const attempt = high?.turnId === turnId ? high.dispatchAttempt : source?.dispatchAttempt;
-  if (!turnId || (source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
+  if ((source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
     || ds.lastScreenStatusFromSuppressedFrame || ds.streamCardDisplayTarget?.mode === 'waiting-exact-turn') return;
   const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
   if (!execution || execution.completed || execution.workerGeneration !== ds.workerGeneration
@@ -1346,6 +1349,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     cliSessionId: ds.session.cliSessionId,
     cwd: ds.workingDir ?? ds.session.workingDir,
     fresh: opts?.fresh,
+    planSinceMs: codexPlanStart(ds, resolvedCli),
     turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
   });
   return {
@@ -31459,6 +31463,7 @@ function setupWorkerHandlers(
   }
   const handlerSession = ds.session;
   const handlerAnchor = sessionAnchorId(ds);
+  const handlerChatId = ds.chatId;
   const handlerLarkAppId = ds.larkAppId;
   const ownsWorkerSession = (): boolean =>
     ds.worker === worker
@@ -31834,11 +31839,15 @@ function setupWorkerHandlers(
     return goalCardEnabled() && goalCardOwns() && origin?.hidden === false && !managedAuxUiSuppressed(origin.turnId, origin.dispatchAttempt)
       && !isSubstituteTurn(ds, origin.turnId) && !isTriggerFinalSuppressed(ds, origin.turnId);
   };
-  // Opt-in, daemon-owned watchdog: it still ticks when the CLI/model stops
-  // producing events. Never run it for App, synthetic turns or silent listeners.
-  const cliNoticeEnabled = () => (ds.session.cliId === 'codex' || ds.session.cliId === 'onlyloops')
-    && getBot(ds.larkAppId).config.noProgressNotify?.cliEnabled === true
-    && getBot(ds.larkAppId).config.noProgressNotify?.enabled !== false;
+  const bot = getBot(ds.larkAppId);
+  const botCfg = bot.config;
+  // Keep the existing CLI opt-in and App opt-out, sharing the daemon clock.
+  const noticeCli = sessionCliId(ds, botCfg);
+  const cliNoticeEnabled = () => {
+    const policy = getBot(ds.larkAppId).config.noProgressNotify;
+    return policy?.enabled !== false && (isCodexAppCliId(noticeCli)
+      || ((noticeCli === 'codex' || noticeCli === 'onlyloops') && policy?.cliEnabled === true));
+  };
   // A retiring owner may only finish known cards during its bounded drain.
   // Never adopt old records on attach, or allow this lease to survive takeover.
   let cliNoticeExitGeneration: number | undefined;
@@ -31853,6 +31862,8 @@ function setupWorkerHandlers(
     records: create => ds.session.cliProgressNotices ?? (create ? (ds.session.cliProgressNotices = []) : []),
     now: Date.now,
     persist: () => sessionStore.updateSession(ds.session),
+    owns: r => (ownsLifecycleMutation() || (r.settled === true && ownsCliNoticeExitCleanup()))
+      && r.generation === workerGeneration,
     allowed: r => (ownsLifecycleMutation() || (r.settled === true && ownsCliNoticeExitCleanup())) && cliNoticeEnabled()
       && r.generation === workerGeneration
       && !managedAuxUiSuppressed(r.turnId, r.attempt)
@@ -31861,8 +31872,49 @@ function setupWorkerHandlers(
     waiting: () => !!ds.agentAttention || !!ds.tuiPromptCardId
       || listPendingAsks().some(a => a.larkAppId === ds.larkAppId && a.sessionId === ds.session.sessionId),
     timeout: () => getBot(ds.larkAppId).config.noProgressNotify?.timeoutMs ?? 300_000,
-    send: (r, level, beforeWrite) => scopedReply(
-      cliProgressNoticeCard(r, Date.now(), level, localeForBot(ds.larkAppId) === 'en'), 'interactive', r.turnId,
+    quiet: (r, quiet) => {
+      if (noticeCli === 'onlyloops' || r.settled || r.generation !== workerGeneration) return;
+      const owns = () => ownsLifecycleMutation() && cliNoticeEnabled() && !r.settled && ds.session.cliProgressNotices?.includes(r) === true
+        && !managedAuxUiSuppressed(r.turnId, r.attempt) && !isSubstituteTurn(ds, r.turnId)
+        && !privateReplyEnabled(ds.session) && !isDocNativeSession(ds);
+      if (!owns()) return;
+      if (replyCardModeFor(ds, r.turnId) === 'legacy') {
+        if (executionDisplayTurnId(ds) === r.turnId) refreshStreamingCardUsage(ds, { stateChange: true });
+        return;
+      }
+      void updateTurnReplyCard(ds, r.turnId, { kind: 'phase', phase: quiet ? 'waiting' : 'working', existingOnly: true },
+        async () => { throw new Error('Quiet status cannot create a reply card'); },
+        { dispatchAttempt: r.attempt, owns }).catch(error => logger.debug(`[${t}] Quiet status update skipped: ${error.message}`));
+    },
+    summary: r => {
+      if (!isCodexFamilyCliId(noticeCli) || ds.chatId !== handlerChatId
+        || (r.target?.mode === 'plain' && r.target.chatId !== ds.chatId)) return;
+      try {
+        const current = commentaryExecution(ds);
+        if (!current || current.turnId !== r.turnId || current.attempt !== r.attempt) return;
+        const { cliSessionId, sessionId } = ds.session;
+        const todos = cliSessionId ? readSessionOpenTodos({
+          cliId: noticeCli, cliSessionId, sessionId, larkAppId: ds.larkAppId,
+          cwd: ds.workingDir ?? ds.session.workingDir, fresh: true,
+        }, current.execution.startedAtMs) : null;
+        const plan = todos && todos.total >= resolveBotTaskProgressConfig(ds.larkAppId).minSteps ? todos : null;
+        let notes = isCodexAppCliId(noticeCli) || getBot(ds.larkAppId).config.followUpReply
+          ? current.execution.commentary?.notes : undefined;
+        if (!plan && !notes?.length && noticeCli === 'codex' && !replyCardSandboxBlocked(ds)) {
+          const card = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, r.turnId, r.attempt));
+          if (card?.mode === 'unified' && card.messageId && !card.withdrawn && !card.publishPending && !card.pendingPatch && !card.finalCard
+            && (!card.deliveredTarget || (r.target && replyTargetKey(card.deliveredTarget) === replyTargetKey(r.target)))
+            && (card.phase === 'working' || card.phase === 'waiting')
+            && card.chatId === ds.chatId && card.rootId === sessionAnchorId(ds)) notes = card.progress;
+        }
+        return codexProgressSummary(plan, notes ?? [], localeForBot(ds.larkAppId) === 'en');
+      } catch {
+        // Losing a display source cannot prevent an otherwise eligible alert.
+        return;
+      }
+    },
+    send: (r, level, beforeWrite, summary) => scopedReply(
+      cliProgressNoticeCard(r, Date.now(), level, localeForBot(ds.larkAppId) === 'en', summary), 'interactive', r.turnId,
       { replyTarget: r.target, uuid: createHash('sha256').update(`cli-stall:${ds.session.sessionId}:${r.turnId}:${r.attempt ?? ''}:${level}`)
           .digest('hex').slice(0, 40), beforeWrite, suppressHook: true }),
     update: async (r, id, beforeWrite) => {
@@ -31886,12 +31938,31 @@ function setupWorkerHandlers(
     const caller = existing?.caller ?? (frozen?.replyTargetSenderIsBot === false ? frozen.replyTargetSenderOpenId : undefined);
     if (!caller || !/^ou_[a-zA-Z0-9]+$/.test(caller)) return;
     cliNotices.begin(turnId, attempt, caller, workerGeneration, existing?.target ?? frozen?.target);
+    ensureCliNoticeTimer();
   };
-  const cliNoticeTimer = cliNoticeEnabled() ? setInterval(() => {
-    if (!ownsLifecycleMutation()) { clearInterval(cliNoticeTimer); cliNotices.dispose(); return; }
+  const pollCliNotices = () => {
     void cliNotices.poll().catch(() => logger.warn(`[${t}] CLI progress notice state could not be persisted`));
-  }, 15_000) : undefined;
-  cliNoticeTimer?.unref();
+  };
+  const reportNoticeFault = (turnId: string, attempt: number | undefined, fault: 'disconnected' | 'exited') => {
+    try {
+      cliNotices.fault(turnId, attempt, workerGeneration, fault);
+      pollCliNotices();
+    } catch {
+      // An unavailable receipt store must never interrupt crash recovery.
+      logger.warn(`[${t}] Could not persist execution fault notification`);
+    }
+  };
+  let cliNoticeTimer: ReturnType<typeof setInterval> | undefined;
+  // A worker can outlive a configuration change. Start polling on later admission too.
+  const ensureCliNoticeTimer = () => {
+    if (cliNoticeTimer) return;
+    cliNoticeTimer = setInterval(() => {
+      if (!ownsLifecycleMutation()) { clearInterval(cliNoticeTimer); cliNotices.dispose(); return; }
+      pollCliNotices();
+    }, 15_000);
+    cliNoticeTimer.unref();
+  };
+  if (cliNoticeEnabled()) ensureCliNoticeTimer();
   /** final_output is the sole exception: listener_thread and exact IM replies
    * may proceed into the durable action ledger; silent/stale attempts do not. */
   const managedFinalOutputSuppressed = (
@@ -31924,8 +31995,6 @@ function setupWorkerHandlers(
     });
     return !decision.ok;
   };
-  const bot = getBot(ds.larkAppId);
-  const botCfg = bot.config;
   const loc = botLocale(botCfg);
   /** 判定屏幕帧能否用其轮次选择回复话题 */
   const provenScreenTurnId = (turnId?: string, dispatchAttempt?: number): string | undefined => {
@@ -34574,6 +34643,20 @@ function setupWorkerHandlers(
         }
         break;
       }
+      case 'codex_app_activity': {
+        if (!ownsLifecycleMutation() || !isCodexAppCliId(noticeCli)) break;
+        if (msg.event === 'disconnected') {
+          reportNoticeFault(msg.turnId, msg.dispatchAttempt, 'disconnected');
+        } else if (msg.event === 'reconnected') {
+          cliNotices.reconnected(msg.turnId, msg.dispatchAttempt, workerGeneration);
+        } else if (msg.event === 'progress') {
+          // A signed progress marker need not contain a visible tool or model delta.
+          const execution = ds.replyExecutionStarts?.get(JSON.stringify([msg.turnId, msg.dispatchAttempt ?? null]));
+          if (execution?.workerGeneration === workerGeneration && !execution.completed) execution.lastProgressAtMs = Date.now();
+          cliNotices.progress(msg.turnId, msg.dispatchAttempt, workerGeneration);
+        }
+        break;
+      }
       case 'turn_progress': {
         if (!ownsLifecycleMutation() || (msg.stage !== 'model_output'
           && msg.stage !== 'tool_started' && msg.stage !== 'tool_returned')) break;
@@ -37122,6 +37205,7 @@ function setupWorkerHandlers(
             cliSessionId: ds.session.cliSessionId,
             cwd: ds.workingDir ?? ds.session.workingDir,
             fresh: true,
+            planSinceMs: codexPlanStart(ds, effectiveCliId),
             turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
           }) ?? null;
           const digest = taskProgressDigest(nextProg);
@@ -37713,7 +37797,8 @@ function setupWorkerHandlers(
         if (screenTurnId && prevStatus !== ds.lastScreenStatus && replyCardModeFor(ds, screenTurnId) !== 'legacy'
           && (ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'stalled')) {
           void updateTurnReplyCard(ds, screenTurnId,
-            { kind: 'phase', phase: ds.lastScreenStatus === 'stalled' ? 'waiting' : 'working' },
+            { kind: 'phase', phase: ds.lastScreenStatus === 'stalled' ? 'waiting' : 'working',
+              existingOnly: isCodexAppCliId(noticeCli) && ds.lastScreenStatus === 'stalled' },
             (body, type, uuid, beforeWrite) => scopedReply(body, type, screenTurnId, { uuid, beforeWrite }),
             { owns: ownsLifecycleMutation }).catch(error => logger.warn(`[${t}] reply-card status: ${error.message}`));
         }
@@ -37740,7 +37825,8 @@ function setupWorkerHandlers(
         // turn clears the flag. The surviving card still follows status edges
         // (same-turn PATCH below) — otherwise a card left at 「工作中」 by the
         // restart stays there until the next human message.
-        if (ds.suppressRecoveryCard
+        // A quiet App frame may refresh an existing card, never start a POST.
+        if ((ds.suppressRecoveryCard || (isCodexAppCliId(noticeCli) && ds.lastScreenStatus === 'stalled'))
           && (ds.streamCardPending || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL)) {
           syncUsageRefreshTimer(ds);
           break;
@@ -39187,6 +39273,10 @@ function setupWorkerHandlers(
           });
         }
         if (decision.shouldRestart) {
+          if (isCodexFamilyCliId(noticeCli) && msg.turnId && !suppressExitUi
+            && !msg.startupFailure && !restartAtExit && (msg.signal || msg.code !== 0)) {
+            reportNoticeFault(msg.turnId, msg.dispatchAttempt, 'exited');
+          }
           restartCounts.set(key, decision.next);
         } else {
           if (decision.reason === 'startup_failure') {
@@ -40254,21 +40344,9 @@ function setupWorkerHandlers(
           && (!msg.turnId || !ds.currentTurnId || ds.currentTurnId === msg.turnId)) {
           scheduleActiveRuntimePatch(ds);
         }
-        // Mute ONLY the Lark push for the per-bot opt-out: checked against the
-        // LIVE registry so an already-stalled turn is silenced the moment the
-        // config lands. The lifecycle hook above and the dashboard stalled
-        // projection stay observable either way. The try/catch is a local
-        // guard only — in practice ds.larkAppId is always registered by the
-        // time a worker can emit this, and an unregistered id would make
-        // earlier code in this case throw first anyway.
-        if (msg.kind === 'codex_app_no_progress') {
-          let muted = false;
-          try { muted = getBot(ds.larkAppId).config.noProgressNotify?.enabled === false; } catch { /* unreachable in practice; keep local */ }
-          if (muted) {
-            logger.info(`[${t}] Codex App no-progress nudge muted by noProgressNotify.enabled=false`);
-            break;
-          }
-        }
+        // Older workers still send the 90s message. Keep the attention hook
+        // above, but only the daemon's per-turn timer can post a quiet notice.
+        if (msg.kind === 'codex_app_no_progress') break;
         try {
           // An unsubmitted input with a readable screen goes out as a card with
           // the bottom of the terminal; everything else stays plain text.

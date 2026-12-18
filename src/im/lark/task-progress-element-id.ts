@@ -15,6 +15,10 @@ export function isTaskProgressElementId(value: unknown): boolean {
   return typeof value === 'string'
     && (value === TASK_PROGRESS_TURN_ELEMENT_ID
       || value === `${TASK_PROGRESS_TURN_ELEMENT_ID}_hr`
+      || value === `${TASK_PROGRESS_TURN_ELEMENT_ID}_summary`
+      || value === `${TASK_PROGRESS_STREAM_ELEMENT_ID}_summary`
+      || value === `${TASK_PROGRESS_TURN_ELEMENT_ID}_details`
+      || value === `${TASK_PROGRESS_STREAM_ELEMENT_ID}_details`
       || value === TASK_PROGRESS_STREAM_ELEMENT_ID
       || value === `${TASK_PROGRESS_STREAM_ELEMENT_ID}_hr`);
 }
