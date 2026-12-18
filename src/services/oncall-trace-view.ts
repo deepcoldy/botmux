@@ -198,6 +198,7 @@ export async function readOncallTraces(
         const hidden = bot.protectedResults || session.protectedResults || protection.sessionHasProtection(bot.larkAppId, session.sessionId);
         const traceMode: TraceDisplayMode = resolveStoredTraceMode({
           traceMode: meta.traceMode,
+          mode: (meta as { mode?: unknown }).mode,
           chatType: meta.chatType ?? session.chatType,
           scope: meta.scope ?? session.scope,
           isBoundOncallChat: (meta.chatType ?? session.chatType) === 'group' && !!findOncallChat(bot.larkAppId, session.chatId),

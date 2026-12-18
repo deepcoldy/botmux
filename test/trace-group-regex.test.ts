@@ -127,5 +127,18 @@ describe('group-name trace filter', () => {
     expect(resolveStoredTraceMode({ hasExplicitOncallMarker: true })).toBe('oncall');
     expect(resolveStoredTraceMode({ chatType: 'group' })).toBe('unknown');
     expect(resolveStoredTraceMode({})).toBe('unknown');
+
+    // Unified with the trace.settled resolver: explicit values are authoritative
+    // and must not be overridden by the chat's current binding/topology.
+    expect(resolveStoredTraceMode({ traceMode: 'unknown', chatType: 'group', isBoundOncallChat: true })).toBe('unknown');
+    expect(resolveStoredTraceMode({ traceMode: 'unknown', chatType: 'p2p' })).toBe('unknown');
+    expect(resolveStoredTraceMode({ traceMode: 'future_mode', isBoundOncallChat: true })).toBe('unknown');
+    expect(resolveStoredTraceMode({ traceMode: 42, isBoundOncallChat: true })).toBe('unknown');
+    // Legacy `mode` field is consulted after traceMode.
+    expect(resolveStoredTraceMode({ mode: 'oncall', chatType: 'group' })).toBe('oncall');
+    expect(resolveStoredTraceMode({ mode: 'general', chatType: 'group' })).toBe('general');
+    expect(resolveStoredTraceMode({ mode: 'bogus', isBoundOncallChat: true })).toBe('unknown');
+    expect(resolveStoredTraceMode({ traceMode: 'general', mode: 'oncall', isBoundOncallChat: true })).toBe('general');
+    expect(resolveStoredTraceMode({ traceMode: 'oncall', mode: 'general', isBoundOncallChat: false })).toBe('oncall');
   });
 });

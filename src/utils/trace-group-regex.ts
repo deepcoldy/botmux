@@ -231,6 +231,8 @@ export function hasTraceRecordingConfigured(
 
 export interface StoredTraceModeInput {
   traceMode?: unknown;
+  /** Legacy persisted mode field, consulted after traceMode. */
+  mode?: unknown;
   chatType?: unknown;
   scope?: unknown;
   isBoundOncallChat?: boolean;
@@ -242,8 +244,24 @@ export function hasExplicitOncallMetaMarker(meta: Record<string, unknown> | unde
   return meta.oncallBound === true || meta.traceSource === 'oncall' || meta.isOncall === true;
 }
 
+/**
+ * Single resolver for the mode of a persisted trace meta, shared by the
+ * Dashboard/CLI stored view and the trace.settled observation. Precedence:
+ * explicit `traceMode`, then legacy `mode`, then structural fallback
+ * (p2p / current oncall binding / persisted oncall marker). An explicit value
+ * that is present but invalid pins the result to 'unknown' instead of being
+ * overridden by the chat's current binding, so the two surfaces never disagree
+ * about the same historical record.
+ */
 export function resolveStoredTraceMode(input: StoredTraceModeInput): TraceDisplayMode {
-  if (isTraceDisplayMode(input.traceMode) && input.traceMode !== 'unknown') return input.traceMode;
+  for (const candidate of [input.traceMode, input.mode]) {
+    if (candidate === undefined || candidate === null) continue;
+    if (typeof candidate !== 'string') return 'unknown';
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    if (trimmed === 'oncall' || trimmed === 'general' || trimmed === 'unknown') return trimmed;
+    return 'unknown';
+  }
   if (input.chatType === 'p2p' || input.scope === 'p2p') return 'general';
   if (input.isBoundOncallChat === true || input.hasExplicitOncallMarker === true) return 'oncall';
   return 'unknown';

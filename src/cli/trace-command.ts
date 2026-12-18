@@ -1400,6 +1400,7 @@ function deriveTraceMode(
   const chatId = typeof meta.chatId === 'string' ? meta.chatId.trim() : '';
   return resolveStoredTraceMode({
     traceMode: meta.traceMode,
+    mode: meta.mode,
     chatType: meta.chatType,
     scope: meta.scope,
     isBoundOncallChat: meta.chatType !== 'p2p' && protection.isBoundOncallChat(appId, chatId),
