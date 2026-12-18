@@ -1,0 +1,170 @@
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { build } from 'esbuild';
+import { chromium, type Browser, type Page } from 'playwright';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+
+// 非文本断言：在真实 Dashboard 布局中挂载 TerminalPage 和 xterm，检查可见边界。
+describe('management terminal layout', () => {
+  let browser: Browser;
+  let page: Page;
+  let script: string;
+
+  beforeAll(async () => {
+    const result = await build({
+      stdin: {
+        resolveDir: process.cwd(), loader: 'tsx',
+        contents: `
+          import { renderTerminalPage } from './src/dashboard/web/terminal-page.tsx';
+          import { workspace, HostTerminalView } from './src/dashboard/web/host-terminal-client.ts';
+          import { ui } from './src/dashboard/web/ui.ts';
+          class Socket {
+            static OPEN = 1;
+            readyState = 1;
+            sent = [];
+            constructor() { window.socket = this; queueMicrotask(() => this.onopen?.()); }
+            send(data) { this.sent.push(data); }
+            close() { this.readyState = 3; }
+            control(data) { this.onmessage({data: JSON.stringify(data)}); }
+            output(data) { this.onmessage({data: new TextEncoder().encode(data).buffer}); }
+          }
+          window.WebSocket = Socket;
+          window.fetch = async () => Response.json({terminals: []});
+          ui.hostTerminal = true;
+          renderTerminalPage(document.getElementById('root'));
+          window.workspace = workspace;
+          window.createFixedView = async renderer => {
+            const view = new HostTerminalView({kind:'tmux',session:'bmx-test'}, () => workspace.notifyViewChange(view), () => {});
+            view.attach(document.querySelector('.terminal-host'));
+            workspace.views.push(view);
+            workspace.activate(view.uid);
+            view.setRenderer(renderer);
+            const info = {id:'native',target:view.target,label:'native',createdAt:0,cols:80,rows:50,clients:1,fixedSize:true};
+            view.bind(info);
+            await Promise.resolve();
+            window.socket.control({t:'hello',terminal:info});
+            window.socket.control({t:'role',owner:true});
+            window.view = view;
+            window.flush = () => new Promise(resolve => view.term.write('',resolve));
+            await window.flush();
+          };
+        `,
+      },
+      bundle: true, write: false, format: 'iife', platform: 'browser',
+      define: { 'process.env.NODE_ENV': '"production"' },
+    });
+    script = result.outputFiles[0].text;
+    const systemChromium = ['/usr/bin/chromium', '/usr/bin/google-chrome'].find(existsSync);
+    browser = await chromium.launch({
+      executablePath: process.env.BOTMUX_TEST_BROWSER_EXECUTABLE || systemChromium,
+      args: ['--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+    });
+  });
+  afterAll(async () => { await browser?.close(); });
+  beforeEach(async () => {
+    page = await browser.newPage();
+    await page.route('http://localhost/**', route => route.fulfill({
+      contentType: 'text/html',
+      body: '<div class="app-shell"><header class="topbar">Botmux Dashboard</header>'
+        + '<div class="chrome-body"><aside class="sidebar">Terminal</aside>'
+        + '<div class="workspace"><main id="root"></main></div></div></div>',
+    }));
+    await page.goto('http://localhost/');
+    await page.addStyleTag({ content: readFileSync('src/dashboard/web/style.css', 'utf8') });
+    await page.addStyleTag({ content: readFileSync('node_modules/@xterm/xterm/css/xterm.css', 'utf8') });
+    await page.addScriptTag({ content: script });
+    await page.waitForFunction(() => (window as any).workspace.inventoryState === 'ready');
+  });
+  afterEach(async () => {
+    await page?.evaluate(() => (window as any).view?.dispose()).catch(() => {});
+    await page?.close();
+  });
+
+  it.each([{ width: 1440, height: 900 }, { width: 390, height: 700 }])(
+    'uses the full available content area at $width × $height', async size => {
+      await page.setViewportSize(size);
+      const bounds = await page.evaluate(() => {
+        const rect = (selector: string) => {
+          const r = document.querySelector(selector)!.getBoundingClientRect();
+          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+        };
+        return {
+          terminal: rect('.terminal-page'), topbar: rect('.topbar'),
+          body: rect('.chrome-body'), sidebar: rect('.sidebar'),
+          host: rect('.terminal-host'), stage: rect('.terminal-stage'),
+        };
+      });
+      expect(bounds.terminal.top).toBeCloseTo(size.width > 980 ? bounds.topbar.bottom : bounds.sidebar.bottom, 0);
+      expect(bounds.terminal.bottom).toBeCloseTo(bounds.body.bottom, 0);
+      expect(bounds.terminal.right).toBeCloseTo(size.width, 0);
+      expect(bounds.terminal.left).toBeCloseTo(size.width > 980 ? bounds.sidebar.right : 0, 0);
+      expect(bounds.host).toEqual(bounds.stage);
+      if (process.env.BOTMUX_TERMINAL_EVIDENCE) {
+        mkdirSync(process.env.BOTMUX_TERMINAL_EVIDENCE, { recursive: true });
+        await page.screenshot({ path: `${process.env.BOTMUX_TERMINAL_EVIDENCE}/layout-${size.width}.png` });
+      }
+    },
+  );
+
+  it.each(['dom', 'webgl'])('keeps the selected native model visible in a short %s viewport', async renderer => {
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.evaluate(mode => (window as any).createFixedView(mode), renderer);
+    const output = '\x1b[2J\x1b[H\x1b[39;1HSelect Model\x1b[41;1HType to search models'
+      + '\x1b[43;1H  DeepSeek-V4.1-Flash-1214\x1b[44;1H  GPT-6.2-Astra'
+      + '\x1b[47;1H\x1b[7;1m❯ GLM-5.4 (current)                                         \x1b[0m'
+      + '\x1b[49;1HEnter confirm | Esc go back\x1b[41;1H';
+    await page.evaluate(async data => {
+      (window as any).socket.output(data);
+      await (window as any).flush();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, output);
+    const state = await page.evaluate(() => {
+      const view = (window as any).view;
+      const screen = view.element.querySelector('.xterm-screen').getBoundingClientRect();
+      const viewport = view.element.getBoundingClientRect();
+      return {
+        rows: view.term.rows, renderer: view.renderer,
+        scroll: view.element.scrollTop,
+        bottom: view.element.scrollHeight - view.element.clientHeight,
+        selected: view.term.buffer.active.getLine(46).translateToString(true),
+        inverse: view.term.buffer.active.getLine(46).getCell(2).isInverse(),
+        selectedBottom: screen.top + screen.height * 47 / view.term.rows,
+        viewportTop: viewport.top, viewportBottom: viewport.bottom,
+        resizeSent: (window as any).socket.sent.some((data: unknown) => typeof data === 'string' && JSON.parse(data).t === 'resize'),
+      };
+    });
+    expect(state.rows).toBe(50);
+    expect(state.renderer).toBe(renderer);
+    expect(state.selected).toContain('GLM-5.4 (current)');
+    expect(state.inverse).toBeTruthy();
+    expect(state.bottom).toBeGreaterThan(100);
+    expect(state.scroll).toBeCloseTo(state.bottom, 0);
+    expect(state.resizeSent).toBe(false);
+    expect(state.selectedBottom).toBeGreaterThan(state.viewportTop);
+    expect(state.selectedBottom).toBeLessThanOrEqual(state.viewportBottom);
+    await expect.poll(() => page.locator('.terminal-empty').count()).toBe(0);
+
+    // Reading older output stays under the reader's control; keyboard input returns to the live menu.
+    await page.evaluate(() => new Promise<void>(resolve => {
+      const element = (window as any).view.element;
+      element.addEventListener('scroll', () => resolve(), { once: true });
+      element.scrollTop = 0;
+    }));
+    await page.evaluate(async () => {
+      (window as any).socket.output('\x1b[1;1HUpdated');
+      await (window as any).flush();
+    });
+    expect(await page.evaluate(() => (window as any).view.element.scrollTop)).toBe(0);
+    await page.evaluate(() => (window as any).view.term.input('\x1b[B', true));
+    await expect.poll(() => page.evaluate(() => (window as any).view.element.scrollTop)).toBeGreaterThan(100);
+    await page.evaluate(() => (window as any).view.setFontSize(17));
+    await page.setViewportSize({ width: 1100, height: 500 });
+    await expect.poll(() => page.evaluate(() => {
+      const view = (window as any).view;
+      return view.element.scrollHeight - view.element.clientHeight - view.element.scrollTop;
+    })).toBeLessThanOrEqual(2);
+    if (process.env.BOTMUX_TERMINAL_EVIDENCE) {
+      mkdirSync(process.env.BOTMUX_TERMINAL_EVIDENCE, { recursive: true });
+      await page.screenshot({ path: `${process.env.BOTMUX_TERMINAL_EVIDENCE}/model-selection-${renderer}.png` });
+    }
+  });
+});

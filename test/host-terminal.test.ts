@@ -678,6 +678,34 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     expect(await waitForClient('bmx-12345678')).toContain('ignore-size');
   });
 
+  it('shows the entire managed window in a smaller viewer without resizing its native pane', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+    tmux('send-keys', '-t', 'bmx-12345678', "printf '\\033[2J\\033[H\\033[38;1H\\033[7mMODEL-SELECTED\\033[0m'", 'Enter');
+    harness = await startHarness({ tmuxArgs: ['-L', socket] });
+    const created = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(created.status).toBe(200);
+    expect(created.json.terminal).toMatchObject({ cols: 100, rows: 41, fixedSize: true });
+    const c = client(wsUrl(harness, created.json.terminal.id));
+    await c.opened();
+    await c.waitFor(() => c.text().includes('MODEL-SELECTED'), 'bottom model selection');
+    c.control({ t: 'resize', cols: 60, rows: 16 });
+    await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 100 && m.rows === 41), 'fixed grid reply');
+    expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}x#{window_height}').trim()).toBe('100x40');
+  });
+
+  it('rejects an oversized managed grid instead of silently cropping it', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '1100', '-y', '40');
+    harness = await startHarness({ tmuxArgs: ['-L', socket] });
+    const result = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(result.status).toBe(409);
+    expect(result.json.error).toBe('tmux_size_unavailable');
+    expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}').trim()).toBe('1100');
+  });
+
   it('attaches with -E so the clean web client env never rewrites the session environment', async () => {
     tmux('set-environment', '-t', 'demo', 'SSH_AUTH_SOCK', '/tmp/agent.sock');
     harness = await startHarness({ tmuxArgs: ['-L', socket] });

@@ -230,6 +230,9 @@ export class HostTerminalView {
   private serverSize: { cols: number; rows: number } | null = null;
   /** 别的端在用：本地 xterm 跟随它的网格显示，不按自己的容器折行。 */
   private following = false;
+  private fixedGridFollow = true;
+  private fixedGridHeight = 0;
+  private fixedGridViewportHeight = 0;
   /** 每次重连 +1：旧连接排队中的输出解析完后不能给新连接回 ack（新连接的计数是另一批字节）。 */
   private connGen = 0;
   /** xterm 正在解析的输出属于哪一代连接（按写入队列推进）。 */
@@ -329,6 +332,19 @@ export class HostTerminalView {
     this.term.onTitleChange(title => { this.title = title; this.onChange(); });
     this.term.attachCustomKeyEventHandler(ev => this.handleKey(ev));
     this.resizeObserver = new ResizeObserver(() => this.scheduleFit());
+    this.element.addEventListener('scroll', () => {
+      const height = this.element.scrollHeight;
+      const viewport = this.element.clientHeight;
+      const resized = height !== this.fixedGridHeight || viewport !== this.fixedGridViewportHeight;
+      this.fixedGridHeight = height;
+      this.fixedGridViewportHeight = viewport;
+      // Font/viewport reflow is not a request to read older output. Keep the existing follow intent.
+      if (resized && this.info?.fixedSize) {
+        this.scheduleFit();
+        return;
+      }
+      this.fixedGridFollow = this.element.scrollHeight - this.element.clientHeight - this.element.scrollTop <= 2;
+    });
     // 点到这个终端 = 开始用它：抢回 PTY 尺寸（别的端可能正按它们的尺寸在用）。
     this.element.addEventListener('pointerdown', () => this.claimSize(), { capture: true, passive: true });
     // 浏览器右键菜单会盖住终端程序自己的右键菜单（herdr / tmux 开了鼠标时右键是给它们的），
@@ -341,6 +357,8 @@ export class HostTerminalView {
 
   /** 用户输入：先接管尺寸再发字节（同一条 WS 上保序，PTY 先变尺寸再收到按键）。 */
   private sendInput(data: string): void {
+    this.fixedGridFollow = true;
+    this.followFixedGridBottom();
     this.claimSize(true);
     this.sendBytes(encoder.encode(data));
   }
@@ -704,6 +722,7 @@ export class HostTerminalView {
         const msg = parseServerControl(ev.data);
         if (msg?.t === 'hello') {
           this.info = msg.terminal;
+          this.element.classList.toggle('is-fixed-grid', msg.terminal.fixedSize === true);
           this.jsonFrames = msg.frameEncoding === 'json';
           // 重放内容是在 PTY 当前网格上产生的（含绝对光标定位），先按这个网格解析；前台
           // 标签等重放解析完再接管尺寸（tmux 新 attach 的客户端也是这样）。
@@ -793,6 +812,7 @@ export class HostTerminalView {
     if (replay) this.term.write(EMPTY_BYTES, () => { this.replaying++; });
     this.term.write(bytes, () => {
       if (replay) this.replaying--;
+      if (gen === this.connGen) this.followFixedGridBottom();
       if (gen === this.connGen) this.onProcessed(n);
       if (claimAfter && this.active && this.opened && !document.hidden) this.claimSize(true);
     });
@@ -836,6 +856,17 @@ export class HostTerminalView {
     if (!this.opened || !this.active || this.fitFrame !== null) return;
     this.fitFrame = requestAnimationFrame(() => {
       this.fitFrame = null;
+      if (this.info?.fixedSize) {
+        // DOM and WebGL can settle font measurements in different animation frames.
+        this.fitFrame = requestAnimationFrame(() => {
+          this.fitFrame = requestAnimationFrame(() => {
+            this.fitFrame = null;
+            this.updateFollowing();
+            this.followFixedGridBottom();
+          });
+        });
+        return;
+      }
       this.claimSize();
     });
   }
@@ -854,6 +885,7 @@ export class HostTerminalView {
    * 否则刚接管时敲的命令（`ls`、`stty size`）还按别的端的尺寸排版。
    */
   private claimSize(immediate = false): void {
+    if (this.info?.fixedSize) return;
     if (!this.active || document.hidden) return;
     const want = this.containerGrid();
     if (!want) return;
@@ -879,7 +911,14 @@ export class HostTerminalView {
     this.term.write(EMPTY_BYTES, () => {
       if (this.term.cols !== cols || this.term.rows !== rows) this.term.resize(cols, rows);
       this.updateFollowing();
+      this.followFixedGridBottom();
     });
+  }
+
+  /** Keep bottom-anchored TUI menus visible in an oversized native grid, like the session terminal. */
+  private followFixedGridBottom(): void {
+    if (!this.info?.fixedSize || !this.fixedGridFollow || !this.active || !this.element.isConnected) return;
+    this.element.scrollTop = this.element.scrollHeight;
   }
 
   /** 网格和本地容器对不上 = 正按别的端的尺寸显示（UI 上提示「跟随其它端」）。 */

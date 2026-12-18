@@ -108,6 +108,7 @@ interface HostTerminal {
   createdAt: number;
   cols: number;
   rows: number;
+  fixedSize?: boolean;
   proc: pty.IPty;
   ring: OutputRing;
   modes: TerminalModeTracker;
@@ -363,7 +364,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     return { shell: { path: shell, name: basename(shell) }, tmux, herdr };
   }
 
-  type SpawnSpec = { file: string; args: string[]; label: string; env: Record<string, string> };
+  type SpawnSpec = { file: string; args: string[]; label: string; env: Record<string, string>; size?: { cols: number; rows: number } };
 
   /** 校验目标仍存在并给出 spawn 参数；不存在返回错误码。 */
   async function resolveSpawn(target: HostTerminalTarget): Promise<SpawnSpec | { error: string }> {
@@ -388,6 +389,18 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       if (!prefix) return { error: 'tmux_session_not_found' };
       // 托管会话的窗口尺寸由 worker 管，这边 attach 不能把它撑大/缩小。
       const sizeFlags = target.session.startsWith('bmx-') ? ['-f', 'ignore-size'] : [];
+      let size: SpawnSpec['size'];
+      if (sizeFlags.length) {
+        const native = await run(bin, [...prefix, 'display-message', '-p', '-t', `${exact}:`,
+          '#{window_width} #{window_height} #{status}'], tmuxListEnv());
+        const match = native.ok && native.stdout.trim().match(/^(\d+) (\d+) (on|off|[0-5])$/);
+        if (!match) return { error: 'tmux_size_unavailable' };
+        const statusRows = match[3] === 'on' ? 1 : match[3] === 'off' ? 0 : Number(match[3]);
+        size = clampTerminalSize(Number(match[1]), Number(match[2]) + statusRows) ?? undefined;
+        if (!size || size.cols !== Number(match[1]) || size.rows !== Number(match[2]) + statusRows) {
+          return { error: 'tmux_size_unavailable' };
+        }
+      }
       return {
         file: bin,
         // -E：不按 update-environment 用本客户端的环境改写会话环境。网页端给的是干净登录
@@ -396,6 +409,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
         args: [...prefix, '-u', 'attach-session', '-E', ...sizeFlags, '-t', exact],
         label: target.session,
         env,
+        size,
       };
     }
     const herdr = await listHerdr();
@@ -422,6 +436,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       createdAt: term.createdAt,
       cols: term.cols,
       rows: term.rows,
+      ...(term.fixedSize ? { fixedSize: true } : {}),
       clients: term.clients.size,
     };
   }
@@ -590,8 +605,8 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     if ('error' in spec) return spec;
     // resolveSpawn 是异步的，两个并发创建可能同时过了上面的上限检查。
     if (terminals.size >= MAX_TERMINALS) return { error: 'too_many_terminals' };
-    const cols = size?.cols ?? DEFAULT_COLS;
-    const rows = size?.rows ?? DEFAULT_ROWS;
+    const cols = spec.size?.cols ?? size?.cols ?? DEFAULT_COLS;
+    const rows = spec.size?.rows ?? size?.rows ?? DEFAULT_ROWS;
     let proc: pty.IPty;
     try {
       // encoding:null 让输出保持原始字节（零转码），但 node-pty 只在 encoding==='utf8' 时给
@@ -616,6 +631,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       createdAt: Date.now(),
       cols,
       rows,
+      fixedSize: !!spec.size,
       proc,
       ring: new OutputRing(RING_BYTES),
       modes: new TerminalModeTracker(),
@@ -803,7 +819,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       updateBackpressure(term);
     } else if (msg.t === 'resize') {
       setOwner(term, c);
-      if (msg.cols === term.cols && msg.rows === term.rows) {
+      if (term.fixedSize || (msg.cols === term.cols && msg.rows === term.rows)) {
         // 没变也回给发起者：它的乐观尺寸可能和真实 PTY 对不上，让它对齐。
         sendControl(c.ws, { t: 'size', cols: term.cols, rows: term.rows });
         return;
