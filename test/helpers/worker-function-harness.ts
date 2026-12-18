@@ -30,6 +30,7 @@ import { traeSessionsRoot } from '../../src/services/traex-paths.js';
  */
 import { awaySummaryFocusRefusal } from '../../src/services/away-summary-focus.js';
 import { paneReplyDeliveryFromProcessTree } from '../../src/services/pane-reply-delivery.js';
+import { codexAppResumeAppliesPinnedEffort } from '../../src/services/codex-reasoning-effort.js';
 import { createUsageLimitTracker } from '../../src/utils/usage-limit-tracker.js';
 import { REPLY_DELIVERY_ENV } from '../../src/services/send-completion-hint.js';
 import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, heldBotInputAllowsTypeAhead, isHeldBotInput, promoteInteractiveInputPastQuotaSchedules, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
@@ -642,6 +643,9 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       return dependencies.get(key);
     }
     if (key === 'randomUUID') return randomUUID;
+    // spawnCliBody references the codex-app resume-pin effort predicate as a
+    // free identifier; wire the real pure helper for extracted-function scopes.
+    if (key === 'codexAppResumeAppliesPinnedEffort') return codexAppResumeAppliesPinnedEffort;
     if (key === 'createHash') return createHash;
     if (key === 'join') return join;
     // workflowLarkBindingMode is a worker-module helper introduced alongside the

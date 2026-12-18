@@ -54,6 +54,7 @@ export type LaunchModelBotConfig = {
 };
 
 export type SessionLaunchModelChoice = {
+  codexAppResumePin?: 'model' | 'model-effort';
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;
   /** A durable pool state that forbids launching any out-of-pool default. */
@@ -108,6 +109,22 @@ export function resolveSessionLaunchModelChoice(
     logicalModel = ds.session.codexModelSelection.override;
   } else if (ds.session.modelPin && modelPinMatchesCli(ds.session, botCfg) && !isPinSuspendedForAdopt(ds)) {
     logicalModel = ds.session.modelPin.model;
+    // Carry provenance, not just the resolved name: a default must never
+    // override the native model of an existing Codex App thread.
+    if (cliId === 'codex-app') {
+      // Claim model-effort only when the pinned level is actually keepable on
+      // the resolved model; resolveSessionLaunchEffort would otherwise drop it
+      // (historical/upgrade pin), and the marker must not promise an effort
+      // the runner will not send. The incompatible case stays model-only so
+      // resume preserves the thread's native level; the pin view still shows
+      // the downgrade note.
+      const pinnedEffort = ds.session.modelPin.effort;
+      const effortApplicable = !!pinnedEffort
+        && cliModelMayKeepReasoningEffort(cliId, logicalModel, pinnedEffort);
+      return {
+        model: logicalModel, codexAppResumePin: effortApplicable ? 'model-effort' : 'model',
+      };
+    }
   } else if (ds.session.cliLaunchSnapshot?.entryAgent) {
     logicalModel = ds.session.cliLaunchSnapshot.model ?? undefined;
   } else {
