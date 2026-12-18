@@ -148,6 +148,48 @@ describe('machine revocation with real local state and remote barriers', () => {
     expect(activeIdentityTurns(dataDir, sessionId)).toContain(turnId);
   });
 
+  it.each(['proven', undefined] as const)('does not let an older provider denial overwrite a newer user publication (%s)', async storageModel => {
+    const suffix = storageModel ?? 'single';
+    const openA = `ou_old_denied_${suffix}`, unionA = `on_old_denied_${suffix}`;
+    const openB = `ou_new_user_after_denied_${suffix}`, unionB = `on_new_user_after_denied_${suffix}`;
+    recordPerson(appId, openA, unionA);
+    recordPerson(appId, openB, unionB);
+    let principal = openA;
+    const entered = deferred(), release = deferred();
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm1' }),
+      resolveUnionId: async (_app, openId) => openId === openA ? unionA : unionB,
+      requestGrant: async request => {
+        if (request.unionId === unionA) {
+          entered.resolve();
+          await release.promise;
+          return { ok: false as const, reason: 'network' as const, error: 'old provider outage' };
+        }
+        const result = grant(request.unionId);
+        result.value.variables.BYTEDCLI_USER_CLOUD_JWT = `cloud-${request.unionId}`;
+        return result;
+      },
+    });
+    const turnId = `shared-old-denied-turn-${suffix}`;
+    const publish = (openId: string) => publishTurnCliIdentity({
+      botConfig: configuration, sessionDataDir: dataDir, sessionId, senderOpenId: openId, turnId, storageModel,
+      validateBeforeWrite: () => principal === openId,
+    });
+    const body = () => storageModel === 'proven'
+      ? recallProvenIdentityContent(dataDir, sessionId, turnId, 'bytedcli') ?? ''
+      : existsSync(sessionIdentityPath(dataDir, sessionId, 'bytedcli'))
+        ? readFileSync(sessionIdentityPath(dataDir, sessionId, 'bytedcli'), 'utf8') : '';
+    const older = publish(openA);
+    await entered.promise;
+    principal = openB;
+    await publish(openB);
+    expect(body()).toContain(`cloud-${unionB}`);
+    release.resolve();
+    await older;
+    expect(body()).toContain(`cloud-${unionB}`);
+    expect(activeIdentityTurns(dataDir, sessionId)).toContain(turnId);
+  });
+
   it('does not leave a readable lease when remote revoke commits but both epoch writes fail', async () => {
     const openId = 'ou_epoch_failure_fixture', unionId = 'on_epoch_failure_fixture';
     recordPerson(appId, openId, unionId);

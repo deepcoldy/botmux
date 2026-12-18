@@ -62,6 +62,7 @@ const {
   NOT_AUTHORIZED_MAX_RETRIES,
 } = await import('../src/core/turn-cli-identity.js');
 const { recallProvenIdentityContent, forgetProvenIdentityContent, writeSessionIdentity } = await import('../src/core/cli-identity.js');
+const { activeIdentityTurns, clearActiveIdentityTurns } = await import('../src/core/active-identity-turns.js');
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { __setPlatformCredentialDepsForTest } = await import('../src/core/platform-credential-source.js');
 const { TOTAL_BUDGET_MS } = await import('../src/platform/credential-grant-budget.js');
@@ -105,6 +106,7 @@ afterEach(() => {
   __setPlatformCredentialDepsForTest(null);
   __resetTransientRefusalsForTest();
   forgetProvenIdentityContent(dir, SESSION);
+  clearActiveIdentityTurns(dir, SESSION);
   vi.useRealTimers();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -742,6 +744,34 @@ describe('transient local bytedcli refusal within a turn', () => {
     later();
     await retry(localConfig);
     expect(mintBytedcliJwts).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not let a stale failed mint register a retry that overwrites a newer principal', async () => {
+    const bob = 'ou_bob';
+    let enterOld!: () => void;
+    let rejectOld!: (error: Error) => void;
+    const entered = new Promise<void>(resolve => { enterOld = resolve; });
+    mintBytedcliJwts.mockImplementationOnce(() => {
+      enterOld();
+      return new Promise((_resolve, reject) => { rejectOld = reject; });
+    });
+    const older = prepareLocal({ senderOpenId: ALICE, validateBeforeWrite: () => true });
+    await entered;
+    mintBytedcliJwts.mockResolvedValueOnce({ cloudJwt: 'new-b-user', codeJwt: 'new-b-code' });
+    await prepareLocal({ senderOpenId: bob, validateBeforeWrite: () => true });
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='new-b-user'");
+    rejectOld(new Error('old local mint failed'));
+    const outcomes = await older;
+    expect(outcomes.find(outcome => outcome.tool === 'bytedcli')?.state).toBe('off');
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='new-b-user'");
+    expect(activeIdentityTurns(dir, SESSION)).toContain(TURN);
+    mintBytedcliJwts.mockResolvedValueOnce({ cloudJwt: 'stale-a-retry', codeJwt: 'stale-a-code' });
+    later();
+    await retry(localConfig);
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='new-b-user'");
+    expect(current()).not.toContain('stale-a-retry');
+    expect(mintBytedcliJwts).toHaveBeenCalledTimes(2);
+    expect(activeIdentityTurns(dir, SESSION)).toContain(TURN);
   });
 
   it('passes the publication fence to renewal after an initial local mint', async () => {
