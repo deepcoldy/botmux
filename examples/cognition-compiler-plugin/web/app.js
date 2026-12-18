@@ -4,12 +4,14 @@ import {
   api,
   clearToken,
   getAuthRequiredForReads,
+  isAuthPolicySynced,
   isReadAuthRequiredError,
   isUnlocked,
   onAuthChange,
   setReadLockHandler,
   setToken,
   setUnlockPromptHandler,
+  syncAuthFlagsFromOverview,
 } from './lib/api.js';
 import { clear, closeModal, el, icon, openModal, toast } from './lib/dom.js';
 import { createEvalView } from './views/eval.js';
@@ -313,6 +315,7 @@ function syncActiveNav(viewId) {
 }
 
 function updateGlobalStatus(overview) {
+  syncAuthFlagsFromOverview(overview);
   const dot = document.getElementById('sidebar-health-dot');
   const text = document.getElementById('sidebar-health-text');
   if (dot && text && overview) {
@@ -400,7 +403,7 @@ function bootstrap() {
         toast('验证通过，Console 已解锁', 'success');
         renderRoute(currentViewId, currentParams);
         if (currentViewId !== 'overview') {
-          api.getOverview().then(updateGlobalStatus).catch(() => {});
+          api.getOverview().then(applyOverviewStatus).catch(() => {});
         }
       } catch (err) {
         errBox.textContent = err?.message || 'Token 验证失败，请检查后重试';
@@ -467,6 +470,13 @@ function bootstrap() {
     window.setTimeout(() => tokenInput.focus(), 40);
   }
 
+  const applyOverviewStatus = (overview) => {
+    updateGlobalStatus(overview);
+    if (getAuthRequiredForReads() && !isUnlocked()) {
+      renderReadLockScreen();
+    }
+  };
+
   setReadLockHandler(renderReadLockScreen);
 
   const ctx = {
@@ -478,7 +488,7 @@ function bootstrap() {
         renderRoute(viewId, params);
       }
     },
-    updateGlobalStatus,
+    updateGlobalStatus: applyOverviewStatus,
   };
 
   const viewInstances = {
@@ -517,6 +527,9 @@ function bootstrap() {
       if (getAuthRequiredForReads()) {
         renderReadLockScreen();
         toast('已重新锁定，Token 已清除', 'info');
+      } else if (!isAuthPolicySynced()) {
+        toast('Token 已清除，正在校验访问锁定策略…', 'info');
+        api.getOverview().then(applyOverviewStatus).catch(() => {});
       } else {
         toast('已重新锁定为只读模式，Token 已清除', 'info');
       }
@@ -538,7 +551,7 @@ function bootstrap() {
 
   // Background health status sync if user lands directly on a non-overview route
   if (initial.viewId !== 'overview') {
-    api.getOverview().then(updateGlobalStatus).catch((err) => {
+    api.getOverview().then(applyOverviewStatus).catch((err) => {
       if (isReadAuthRequiredError(err)) {
         syncLockedSidebarStatus();
         return;

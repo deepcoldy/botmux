@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, unlinkSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -96,6 +96,7 @@ const ACCEPTED_SOURCES_SET = new Set<string>(ACCEPTED_OBSERVATION_SOURCES);
 const VALID_VERDICTS_SET = new Set<string>(MICRO_FEEDBACK_VERDICTS);
 const VALID_TRUST_SET = new Set<string>(TRUST_LEVELS);
 const ACTIVE_STATUS_SET = new Set<string>(ACTIVE_OPEN_LOOP_STATUSES);
+const ALLOWED_FETCH_SITES = new Set<string>(['same-origin', 'same-site', 'none']);
 
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
@@ -461,6 +462,31 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
     };
   };
 
+  const getWikiPrivacyDomain = (wiki: WikiConfig): 'personal' | 'team' =>
+    wiki.template === 'personal' ? 'personal' : 'team';
+
+  const assertWikiMatchesLoopPrivacy = (
+    wiki: WikiConfig,
+    loop: OpenLoopRecord | undefined,
+    expectedDomain?: string,
+  ): void => {
+    const wikiDomain = getWikiPrivacyDomain(wiki);
+    if (loop?.privacyDomain && loop.privacyDomain !== wikiDomain) {
+      throw new SecurityError(
+        'privacy_domain_mismatch',
+        `Wiki "${wiki.id}" (${wikiDomain}) does not match loop privacyDomain (${loop.privacyDomain})`,
+        400,
+      );
+    }
+    if (expectedDomain && expectedDomain !== wikiDomain) {
+      throw new SecurityError(
+        'privacy_domain_mismatch',
+        `Wiki "${wiki.id}" (${wikiDomain}) does not match recorded transaction privacyDomain (${expectedDomain})`,
+        400,
+      );
+    }
+  };
+
   const resolveCorrectionTargetWiki = (
     loop: OpenLoopRecord | undefined,
     explicitTargetWikiId: string | undefined,
@@ -475,7 +501,10 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
         );
       }
       const bound = config.wikis.find((w) => w.id === loop.wikiId);
-      if (bound) return bound;
+      if (bound) {
+        assertWikiMatchesLoopPrivacy(bound, loop);
+        return bound;
+      }
       if (!cleanExplicit) {
         throw new SecurityError(
           'missing_loop_wiki',
@@ -492,16 +521,7 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
       );
     }
     const candidate = findWiki(cleanExplicit);
-    if (loop?.privacyDomain) {
-      const candidateDomain = candidate.template === 'personal' ? 'personal' : 'team';
-      if (loop.privacyDomain !== candidateDomain) {
-        throw new SecurityError(
-          'privacy_domain_mismatch',
-          `targetWikiId "${candidate.id}" (${candidateDomain}) does not match loop privacyDomain (${loop.privacyDomain})`,
-          400,
-        );
-      }
-    }
+    assertWikiMatchesLoopPrivacy(candidate, loop);
     return candidate;
   };
 
@@ -551,7 +571,13 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           stateApplied: false,
           logAppended: false,
           inboxWritten: false,
-          ...(targetWiki ? { inboxWikiId: targetWiki.id, inboxFilename: `fb-${sha256Hex(txKey).slice(0, 16)}.md` } : {}),
+          ...(targetWiki
+            ? {
+                inboxWikiId: targetWiki.id,
+                inboxPrivacyDomain: loop?.privacyDomain ?? getWikiPrivacyDomain(targetWiki),
+                inboxFilename: `fb-${sha256Hex(txKey).slice(0, 16)}.md`,
+              }
+            : {}),
           ...(input.snoozeMinutes !== undefined ? { snoozeMinutes: input.snoozeMinutes } : {}),
           ...(trimmedCorrection ? { correctionText: trimmedCorrection } : {}),
         };
@@ -598,6 +624,8 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
 
       if (tx.inboxWikiId && tx.correctionText && !tx.inboxWritten) {
         const targetWiki = findWiki(tx.inboxWikiId);
+        const txLoop = loops.find((l) => l.loopId === tx.targetId) ?? loop;
+        assertWikiMatchesLoopPrivacy(targetWiki, txLoop, tx.inboxPrivacyDomain);
         // Propagate inbox write errors so the transaction stays `pending` and can be safely compensated on retry.
         writeWikiInboxNoteSafe(
           targetWiki,
@@ -701,11 +729,22 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
 
   const requireConsoleOriginGuard = (req: IncomingMessage): void => {
     const secFetchSite = req.headers['sec-fetch-site'];
-    if (typeof secFetchSite === 'string' && secFetchSite.toLowerCase() === 'cross-site') {
-      throw new SecurityError('forbidden_origin', 'Cross-site requests are forbidden', 403);
+    if (secFetchSite !== undefined) {
+      if (typeof secFetchSite !== 'string') {
+        throw new SecurityError('forbidden_origin', 'Invalid multi-value Sec-Fetch-Site header', 403);
+      }
+      const normalized = secFetchSite.trim().toLowerCase();
+      if (
+        !normalized
+        || normalized.includes(',')
+        || normalized.includes('cross-site')
+        || !ALLOWED_FETCH_SITES.has(normalized)
+      ) {
+        throw new SecurityError('forbidden_origin', 'Cross-site or non-canonical Sec-Fetch-Site header is forbidden', 403);
+      }
     }
-    if (!isAllowedLoopbackOrigin(req.headers.origin, boundPort)) {
-      throw new SecurityError('forbidden_origin', 'Origin must match loopback server origin', 403);
+    if (!isAllowedLoopbackOrigin(req.headers.origin, boundPort, req.headers.host)) {
+      throw new SecurityError('forbidden_origin', 'Origin must match loopback request Host and port', 403);
     }
   };
 
@@ -1123,7 +1162,23 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
             sendApiError(res, 400, 'invalid_body', 'Expected JSON object');
             return;
           }
-          const result = revertWikiCommit(wiki, body.sha, (w) => runLintAndPersist(w), { locksDir: storage.locksDir() });
+          const result = revertWikiCommit(
+            wiki,
+            body.sha,
+            (w) => runBotmuxWikiLint(w, config.botmuxBin, config.botmuxArgs, opts.lintRunner),
+            { locksDir: storage.locksDir(), stateDir: storage.stateDir },
+          );
+          const nowIso = nowFn().toISOString();
+          storage.updateState((st) => {
+            const prev = st.wikiStatus[wiki.id];
+            st.wikiStatus[wiki.id] = {
+              ...(prev?.lastCompiledAt ? { lastCompiledAt: prev.lastCompiledAt } : {}),
+              lastLintAt: nowIso,
+              lintStatus: result.lint.ok ? 'pass' : 'fail',
+              lintErrorCount: result.lint.errors.length,
+              lintWarningCount: result.lint.warnings.length,
+            };
+          });
           sendApiOk(res, result);
           return;
         }
@@ -1452,24 +1507,108 @@ export async function createCognitionServer(opts: CreateServerOptions): Promise<
           sendApiError(res, 400, 'invalid_decision', 'decision must be approved or rejected');
           return;
         }
-        // Approving exports the scrubbed, target-verified patch inside stateDir/patches/ and NEVER mutates external business repos.
-        const updatedProposal = storage.updateProposals((proposals) => {
+        // Only allow pending -> approved | rejected transitions; approving exports the scrubbed,
+        // target-verified patch inside stateDir/patches/ and cleans it up if persisting proposals.json fails.
+        const updatedProposal = storage.withStateLock(() => {
+          const proposals = storage.loadProposals();
           const proposal = proposals.find((p) => p.proposalId === proposalId);
           if (!proposal) {
             throw new SecurityError('proposal_not_found', `Proposal "${proposalId}" not found`, 404);
           }
+          if (proposal.status !== 'pending') {
+            throw new SecurityError(
+              'proposal_already_decided',
+              `Proposal "${proposalId}" is already ${proposal.status} and cannot transition to ${body.decision}`,
+              409,
+            );
+          }
+
+          let writtenPatchAbs: string | undefined;
+          let stalePatchAbs: string | undefined;
           if (body.decision === 'approved') {
+            const targetsBusiness =
+              proposal.kind === 'business_skill'
+              || proposal.kind === 'business_knowledge'
+              || Boolean(proposal.repoName);
+            if (targetsBusiness) {
+              const originWiki = proposal.wikiId
+                ? config.wikis.find((w) => w.id === proposal.wikiId)
+                : undefined;
+              if (!originWiki) {
+                throw new SecurityError(
+                  'proposal_wiki_invalid',
+                  `Proposal origin wiki "${proposal.wikiId ?? ''}" is no longer configured`,
+                  409,
+                );
+              }
+              if (originWiki.template !== 'team' || proposal.privacyDomain !== 'team') {
+                throw new SecurityError(
+                  'proposal_privacy_violation',
+                  'Business proposal can only be approved when origin wiki is team and privacyDomain is team',
+                  403,
+                );
+              }
+              if (
+                !proposal.repoName
+                || !originWiki.allowedBusinessRepos?.includes(proposal.repoName)
+                || !config.businessRepos.some((r) => r.name === proposal.repoName)
+              ) {
+                throw new SecurityError(
+                  'proposal_repo_not_allowed',
+                  `Business repo "${proposal.repoName ?? ''}" is not allowed for wiki "${originWiki.id}"`,
+                  403,
+                );
+              }
+            }
+
             const scrubbedDiff = scrubText(proposal.diff, { salt: storage.redactionSalt, redactImIds: true, stripHostPaths: true });
             if (!validateUnifiedDiffTarget(scrubbedDiff, proposal.targetPath)) {
               throw new SecurityError('invalid_proposal_diff', 'Proposal diff header does not strictly match targetPath', 400);
             }
+            const patchRel = storage.writeProposalPatch(proposal.proposalId, scrubbedDiff);
+            writtenPatchAbs = resolveSafePath(storage.patchesDir(), patchRel.replace(/^patches\//, ''), { mustExist: false }).absPath;
             proposal.diff = scrubbedDiff;
-            proposal.patchPath = storage.writeProposalPatch(proposal.proposalId, scrubbedDiff);
+            proposal.patchPath = patchRel;
+          } else if (proposal.patchPath) {
+            try {
+              stalePatchAbs = resolveSafePath(storage.patchesDir(), proposal.patchPath.replace(/^patches\//, ''), { mustExist: false }).absPath;
+            } catch {
+              stalePatchAbs = undefined;
+            }
+            delete proposal.patchPath;
           }
+
           proposal.status = body.decision as 'approved' | 'rejected';
           proposal.reviewedAt = nowFn().toISOString();
           if (typeof body.note === 'string' && body.note.trim()) {
             proposal.reviewNote = sanitizeSingleLine(scrubText(body.note, { salt: storage.redactionSalt, stripHostPaths: true }), 500);
+          }
+
+          try {
+            storage.saveProposals(proposals);
+          } catch (saveErr) {
+            if (writtenPatchAbs) {
+              try {
+                const st = tryLstat(writtenPatchAbs);
+                if (st && st.isFile() && !st.isSymbolicLink()) {
+                  unlinkSync(writtenPatchAbs);
+                }
+              } catch {
+                // Best-effort cleanup of orphan patch on state persistence failure.
+              }
+            }
+            throw saveErr;
+          }
+
+          if (stalePatchAbs) {
+            try {
+              const st = tryLstat(stalePatchAbs);
+              if (st && st.isFile() && !st.isSymbolicLink()) {
+                unlinkSync(stalePatchAbs);
+              }
+            } catch {
+              // Ignore best-effort removal of stale patch.
+            }
           }
           return proposal;
         });

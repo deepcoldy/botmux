@@ -10,6 +10,7 @@ const authListeners = new Set();
 let memoryToken = '';
 let authRequiredForWrites = true;
 let authRequiredForReads = false;
+let authPolicySynced = false;
 let unlockPromptHandler = null;
 let readLockHandler = null;
 
@@ -68,6 +69,7 @@ export function getAuthRequiredForWrites() {
 
 export function setAuthRequiredForReads(flag) {
   const next = flag === true;
+  authPolicySynced = true;
   if (authRequiredForReads === next) return;
   authRequiredForReads = next;
   notifyAuthListeners();
@@ -75,6 +77,20 @@ export function setAuthRequiredForReads(flag) {
 
 export function getAuthRequiredForReads() {
   return authRequiredForReads;
+}
+
+export function isAuthPolicySynced() {
+  return authPolicySynced;
+}
+
+export function syncAuthFlagsFromOverview(overview) {
+  if (!overview || typeof overview !== 'object') return;
+  if (typeof overview.authRequiredForWrites === 'boolean') {
+    setAuthRequiredForWrites(overview.authRequiredForWrites);
+  }
+  if (typeof overview.authRequiredForReads === 'boolean') {
+    setAuthRequiredForReads(overview.authRequiredForReads);
+  }
 }
 
 export function isReadAuthRequiredError(err) {
