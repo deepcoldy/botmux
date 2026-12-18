@@ -54,7 +54,8 @@ const substituteOwnerMocks = vi.hoisted(() => {
   }
   return { send: vi.fn(), SubstituteOwnerSendError };
 });
-vi.mock('../src/core/substitute-owner-reply.js', () => ({
+vi.mock('../src/core/substitute-owner-reply.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/substitute-owner-reply.js')>(),
   sendSubstituteOwnerFinal: substituteOwnerMocks.send,
   SubstituteOwnerSendError: substituteOwnerMocks.SubstituteOwnerSendError,
 }));
@@ -447,6 +448,40 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(text).not.toContain('localhost:3000');
     expect(text).toContain('https://example.com/report');
     await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner'));
+  });
+
+  it.each(['minimax', 'claude-code'])('delivers an oversized substitute owner final as a reply.md attachment without a Bot upload (%s)', async cliId => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.cliId = cliId;
+    ds.session.replyTargets = {
+      'turn-1': { rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true, updatedAt: new Date().toISOString() },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId, substituteMode: { replyAsOwner: true } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_owner_file', pluginId: 'generic_bridge' });
+    const sessionReply = vi.fn(async () => 'om_bot_should_not_exist');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), content: 'x'.repeat(140_000) }, 'tag', 0, complete);
+    await vi.runAllTimersAsync();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalled());
+
+    const input = substituteOwnerMocks.send.mock.calls[0]?.[0];
+    expect(input.text).toBe('reply.md');
+    expect(input.attachments).toHaveLength(1);
+    const attachment = input.attachments[0];
+    expect(attachment).toMatchObject({ kind: 'file', name: 'reply.md', mimeType: 'text/markdown', size: 140_000 });
+    expect(Buffer.from(attachment.dataBase64, 'base64').toString()).toHaveLength(140_000);
+    expect(uploadReplyFile).not.toHaveBeenCalled();
+    expect(sessionReply).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner_file'));
   });
 
   it('surfaces owner-bridge failure as an explicit auxiliary Bot notice without delivering the answer as a Bot final', async () => {

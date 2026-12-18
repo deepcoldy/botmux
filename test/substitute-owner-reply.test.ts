@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../src/core/substitute-owner-reply.js';
+import { sendSubstituteOwnerFinal, substituteOwnerTextRequestBytes, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from '../src/core/substitute-owner-reply.js';
+import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES } from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
@@ -81,6 +82,37 @@ describe('substitute owner-identity final delivery', () => {
     });
     expect(send.mock.calls[0][1]).toMatchObject({ scope: 'chat', replyToMessageId: 'om_trigger' });
     expect(send.mock.calls[0][1].text).toBe('answer\n\n— substitute');
+  });
+
+  it('forwards a reply.md attachment through the same owner idempotency boundary', async () => {
+    const send = vi.fn().mockResolvedValue({
+      ok: true, status: 200, pluginId: 'generic_lark_bridge',
+      result: { ok: true, platform: 'lark', messageId: 'om_owner_file' },
+    });
+    const dataBase64 = Buffer.from('attachment-body').toString('base64');
+    await sendSubstituteOwnerFinal({
+      ...base,
+      bot,
+      target: { mode: 'thread', rootMessageId: 'om_root' },
+      text: 'reply.md',
+      attachments: [{ kind: 'file', name: 'reply.md', mimeType: 'text/markdown', dataBase64, size: 16 }],
+      gateway: gatewayWith(send),
+    });
+    expect(send.mock.calls[0][1]).toMatchObject({
+      text: expect.stringContaining('reply.md'),
+      clientRequestId: 'stable-final-key',
+      attachments: [{ kind: 'file', name: 'reply.md', mimeType: 'text/markdown', dataBase64, size: 16 }],
+    });
+  });
+
+  it('sizes the exact text envelope, including signature, before selecting file fallback', () => {
+    const input = { ...base, bot, target: { mode: 'quote' as const, rootMessageId: 'om_root' } };
+    const payloadOverhead = substituteOwnerTextRequestBytes({ ...input, text: 'x' }) - 1;
+    const atLimit = PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES - payloadOverhead;
+    expect(substituteOwnerTextRequestBytes({ ...input, text: 'x'.repeat(atLimit) }))
+      .toBe(PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES);
+    expect(substituteOwnerTextRequestExceedsLimit({ ...input, text: 'x'.repeat(atLimit) })).toBe(false);
+    expect(substituteOwnerTextRequestExceedsLimit({ ...input, text: 'x'.repeat(atLimit + 1) })).toBe(true);
   });
 
   it('fails closed when no ready bridge can send', async () => {

@@ -103,8 +103,8 @@ describe('substitute-mode store', () => {
     });
   });
 
-  it('refuses to persist read-only mode for a CLI without hard enforcement', async () => {
-    writeConfig({ cliId: 'opencode' });
+  it.each(['opencode', 'codex'])('refuses to persist read-only mode for %s without hard enforcement', async cliId => {
+    writeConfig({ cliId });
     const { registry, store } = await freshModules();
     registry.loadBotConfigs().forEach(c => registry.registerBot(c));
     const result = await store.updateBotSubstituteMode('app_default', {

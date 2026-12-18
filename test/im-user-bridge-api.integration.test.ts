@@ -364,6 +364,46 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     expect(effectHooks.providerRequestNotDelivered).toHaveBeenCalledTimes(1);
   });
 
+  it('forwards an oversized reply.md through the real owner attachment path without a 413', async () => {
+    const requests: any[] = [];
+    const bridge = createServer(async (req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url?.startsWith('/botmux/im-user-bridge/status')) {
+        res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true,
+          user: { id: 'u_owner', name: 'Owner' }, capabilities: ['status', 'send'],
+          features: { file: true, maxFileBytes: 200_000, maxAttachments: 1 } }));
+        return;
+      }
+      if (req.url?.endsWith('/send')) {
+        for await (const chunk of req) requests.push(chunk);
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: 'om_owner_file' }));
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    servers.push(bridge);
+    const port = await listen(bridge);
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: (): PluginLoopbackTargetResult => ({ ok: true, host: '127.0.0.1', port,
+        token: 'fixture_token', pid: 1001, processStart: 'st' }),
+    });
+    const bytes = Buffer.alloc(140_000, 120);
+    await expect(sendSubstituteOwnerFinal({
+      bot: { plugins: ['bridge-a'], substituteMode: { replyAsOwner: true } },
+      global: { plugins: [] }, sessionId: 'sess-owner-file', chatId: 'oc_chat',
+      target: { mode: 'plain', chatId: 'oc_chat' }, text: 'reply.md', clientRequestId: 'owner-file',
+      attachments: [{ kind: 'file', name: 'reply.md', mimeType: 'text/markdown',
+        dataBase64: bytes.toString('base64'), size: bytes.length }],
+      gateway,
+    })).resolves.toEqual({ messageId: 'om_owner_file', pluginId: 'bridge-a' });
+    const body = JSON.parse(Buffer.concat(requests).toString('utf8'));
+    expect(body.text).toBe('reply.md');
+    expect(body.attachments).toHaveLength(1);
+    expect(body.attachments[0]).toMatchObject({ kind: 'file', name: 'reply.md', size: 140_000 });
+    expect(Buffer.from(body.attachments[0].dataBase64, 'base64').equals(bytes)).toBe(true);
+  });
+
   it('runs a full mock loopback bridge closed loop: authoritative target resolution, anchor enrichment, anti-tampering, and non-sensitive audit logging', async () => {
     const bridgeToken = 'mock_bridge_loopback_token_0123456789abcdef';
     const sentPayloads: Array<{ headers: Record<string, string | string[] | undefined>; body: any }> = [];

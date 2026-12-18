@@ -42,12 +42,16 @@ export function substituteReadOnlySupportReason(
     backendType?: string;
     codexProfile?: string | null;
     codexRpcInput?: boolean | null;
+    sandbox?: unknown;
   },
 ): string | undefined {
-  if (bot.cliId !== 'claude-code' && bot.cliId !== 'codex') return 'cli_unsupported';
+  // Codex 0.177's effective feature list keeps unified_exec and other execution
+  // surfaces enabled even after their documented disable flags. Until a separate
+  // audited CODEX_HOME and real tool-call proof exist, fail closed everywhere.
+  if (bot.cliId !== 'claude-code') return 'cli_unsupported';
+  if (bot.sandbox === 'scratch') return 'sandbox_unsupported';
   if (bot.wrapperCli || bot.cliLaunchMode) return 'launcher_unsupported';
   if (bot.backendType && bot.backendType !== 'pty' && bot.backendType !== 'tmux') return 'backend_unsupported';
-  if (bot.cliId === 'codex' && (bot.codexProfile || bot.codexRpcInput === true)) return 'codex_runtime_unsupported';
   return undefined;
 }
 

@@ -9,6 +9,7 @@ import {
 } from './plugins/im-user-bridge/gateway.js';
 import { logger } from '../utils/logger.js';
 import type { OutputProviderEffectHooks } from '../services/output-delivery-journal.js';
+import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
 
 export class SubstituteOwnerSendError extends Error {
   readonly code: string;
@@ -22,41 +23,60 @@ export class SubstituteOwnerSendError extends Error {
   }
 }
 
-/** Automatic final-answer transport for substitute mode. Plugin selection is
- * entirely capability based; no bridge plugin id is baked into Botmux. */
-export async function sendSubstituteOwnerFinal(input: {
+export interface SubstituteOwnerFinalInput {
   bot: Pick<BotConfig, 'plugins' | 'steward' | 'substituteMode'>;
   global: Pick<GlobalConfig, 'plugins'>;
   sessionId: string;
   chatId: string;
   target: FrozenSessionReplyTarget;
   text: string;
+  attachments?: ImUserBridgeAttachment[];
   clientRequestId: string;
   gateway?: ImUserBridgeGateway;
   effectHooks?: OutputProviderEffectHooks;
   assertCurrent?: () => void;
   signal?: AbortSignal;
-}): Promise<{ messageId: string; pluginId: string }> {
+}
+
+function ownerSendPayload(input: SubstituteOwnerFinalInput): ImUserBridgeSendRequest {
   const mode = input.bot.substituteMode;
-  if (mode?.replyAsOwner !== true) throw new SubstituteOwnerSendError('not_enabled');
-  const gateway = input.gateway ?? createImUserBridgeGateway();
   // A substitute-specific signature overrides the steward default. There is
   // exactly one append layer, so either a matching steward default or an
   // already-present trailing substitute signature remains idempotent.
-  const signature = mode.ownerSendSignature ?? input.bot.steward?.ownerSendSignature;
-  const text = appendOwnerSendSignature(input.text, signature);
+  const signature = mode?.ownerSendSignature ?? input.bot.steward?.ownerSendSignature;
   const target = input.target;
-  const outcome = await gateway.send('lark', {
+  return {
     platform: 'lark',
     sessionId: input.sessionId,
     chatId: input.chatId,
     scope: target.mode === 'thread' ? 'thread' : 'chat',
     ...(target.mode === 'thread' ? { rootMessageId: target.rootMessageId } : {}),
     ...(target.mode === 'quote' ? { replyToMessageId: target.rootMessageId } : {}),
-    text,
+    text: appendOwnerSendSignature(input.text, signature),
+    ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     editorType: 'simple',
     clientRequestId: input.clientRequestId,
-  }, {
+  };
+}
+
+/** Size the exact text-only request before selecting file fallback. This shares
+ * the signature and envelope with the actual send, including quote/thread roots. */
+export function substituteOwnerTextRequestBytes(input: SubstituteOwnerFinalInput): number {
+  const { attachments: _attachments, ...textOnly } = input;
+  return Buffer.byteLength(JSON.stringify(ownerSendPayload(textOnly)));
+}
+
+export function substituteOwnerTextRequestExceedsLimit(input: SubstituteOwnerFinalInput): boolean {
+  return substituteOwnerTextRequestBytes(input) > PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES;
+}
+
+/** Automatic final-answer transport for substitute mode. Plugin selection is
+ * entirely capability based; no bridge plugin id is baked into Botmux. */
+export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<{ messageId: string; pluginId: string }> {
+  const mode = input.bot.substituteMode;
+  if (mode?.replyAsOwner !== true) throw new SubstituteOwnerSendError('not_enabled');
+  const gateway = input.gateway ?? createImUserBridgeGateway();
+  const outcome = await gateway.send('lark', ownerSendPayload(input), {
     enabledPluginIds: resolveEffectivePluginIds(input.bot, input.global),
     ...(input.signal ? { signal: input.signal } : {}),
     beforeSend: () => {

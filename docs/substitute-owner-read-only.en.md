@@ -23,7 +23,7 @@ Use Dashboard → Bot configuration → Substitute mode, or `bots.json`:
 - `ownerSendSignature` is optional and limited to 500 characters. Empty inherits `steward.ownerSendSignature`; a non-empty value is the substitute-specific signature. A matching trailing signature is never duplicated.
 - `readOnlyTools` is one hard-enforced policy, not prompt-only guidance. Dashboard recommends it when owner-identity replies are enabled.
 
-A missing/unauthenticated bridge or send failure never falls back to a Bot message pretending to be the owner. Botmux logs the failure, uses the existing retry/undelivered-reply retention flow, and posts an explicit auxiliary Bot notice.
+A missing/unauthenticated bridge or send failure never falls back to a Bot message pretending to be the owner. Botmux logs the failure, uses the existing retry/undelivered-reply retention flow, and posts an explicit auxiliary Bot notice. Oversized MiniMax/AtomCode/Qoder answers reuse the sanitized `reply.md` bytes as an owner-bridge attachment instead of dropping the file fallback.
 
 Owner identity and reply style are frozen per turn. Configuration changes affect new triggers only; disabling owner delivery before an already-frozen turn sends produces an explicit failure, not a Bot-identity switch. Missing/pruned policy evidence in a dedicated owner session also fails closed. Existing non-owner sessions cannot be upgraded retroactively; start a new substitute topic/session.
 
@@ -33,7 +33,9 @@ Restricted substitute sessions freeze transcript final delivery: once Bash is de
 
 Allowed: administrator-approved reads in `bytedcliBroker.hostReadOnlyMcpTools`, `WebSearch`/`WebFetch`, and `Read`/`Grep`/`Glob` inside the existing sandbox. File writes, Bash/shell, write execution and unapproved MCP servers are denied.
 
-Claude Code uses `--disallowed-tools` plus strict MCP configuration containing only the Botmux gateway. Supported local Codex launches use a read-only sandbox, disable shell/unified exec, and reconstruct only the Botmux gateway in process-scoped MCP configuration. RPC viewers, remote backends, wrappers/profiles and other runtimes that cannot prove enforcement are rejected rather than silently running with full permissions.
+Claude Code uses `--disallowed-tools` plus strict MCP configuration containing only the Botmux gateway. **Read-only mode currently supports only Claude Code.** Codex is rejected consistently at save, admission and worker launch because unified_exec and other execution surfaces cannot be disabled reliably in current releases; a read-only filesystem sandbox alone is not enough.
+
+Each restricted session uses process-level `--settings` containing only audited Botmux hooks. An empty `--setting-sources` list excludes user/project/local hooks. The worker merges provider env into the child environment instead of argv or extra settings files. RPC viewers, remote backends, wrappers/profiles, scratch and other runtimes that cannot prove enforcement are rejected rather than silently running with full permissions.
 
 An existing unrestricted session cannot be retroactively labelled read-only: its CLI argv and MCP snapshot already exist. The turn is rejected explicitly; start a new substitute topic/session. In regular groups, the existing `substituteTopicSessions` option can provide a separate session for each substitute question.
 

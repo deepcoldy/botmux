@@ -23,7 +23,7 @@ Dashboard「Bot 配置 → 替身模式」可配置，也可在 `bots.json` 中�
 - `ownerSendSignature`：可选，最多 500 字。留空沿用 `steward.ownerSendSignature`；填写后作为代答专用签名。正文已有相同末尾签名时不重复追加。
 - `readOnlyTools`：单一档硬只读，没有“宽松只读”或提示词-only 降级。开启本人代答时 Dashboard 默认推荐同时开启。
 
-桥接不可用、未登录或发送失败时，不会把 Bot 回复伪装成 owner。系统记录错误并经过既有重试与未投递保留流程，最后在目标会话发出明确的 Bot 辅助提示。
+桥接不可用、未登录或发送失败时，不会把 Bot 回复伪装成 owner。系统记录错误并经过既有重试与未投递保留流程，最后在目标会话发出明确的 Bot 辅助提示。MiniMax / AtomCode / Qoder 的超长回复复用 `reply.md` 脱敏内容，作为 owner 桥接附件发送，不再丢弃文件兜底。
 
 `replyAsOwner` 与回复方式按回合冻结：配置变化只影响新触发；若已冻结的 owner 回合在投递前被关闭，会明确失败而不是换成 Bot 身份。owner 专用会话若因重试/排队/裁剪而失去该回合的策略证据，同样 fail-closed。已有非 owner 会话不能被追溯升级，请新开替身话题/会话。
 
@@ -37,7 +37,9 @@ Dashboard「Bot 配置 → 替身模式」可配置，也可在 `bots.json` 中�
 - `WebSearch` / `WebFetch`；
 - 既有沙盒边界内的 `Read` / `Grep` / `Glob`。
 
-禁止：文件写工具、`Bash` / shell、写执行和未批准的 MCP。Claude Code 用 `--disallowed-tools` 与仅含 Botmux gateway 的 strict MCP 配置执行；受支持的本地 Codex 用 read-only sandbox、禁用 shell/unified exec，并以进程级配置只重建 Botmux gateway。RPC viewer、远端后端、wrapper/profile 等无法证明硬约束的组合会拒绝开启或拒绝回合，不会退回全权限。
+禁止：文件写工具、`Bash` / shell、写执行和未批准的 MCP。**只读模式目前仅支持 Claude Code**；Codex 当前版本的 unified_exec 等执行面无法可靠禁用，Dashboard 保存、回合准入与 worker 启动会一致拒绝，不会只凭 read-only 文件沙箱放行。
+
+Claude Code 用 `--disallowed-tools` 与仅含 Botmux gateway 的 strict MCP 配置执行；只读会话通过进程级 `--settings` 仅注入审核过的 Botmux hooks，并以 `--setting-sources` 空集排除用户/项目/本地 hooks。供应商 env 由 worker 合并到子进程环境，不写入 argv 或额外配置文件。RPC viewer、远端后端、wrapper/profile、scratch 等无法证明硬约束的组合会拒绝开启或拒绝回合，不会退回全权限。
 
 **已有非受限会话不能被追溯标记成只读。** 它的 CLI argv 和 MCP 快照已经生成；这种组合会收到明确拒绝。请新开替身话题/会话。普通群若希望每个替身问题都有独立受限会话，可同时使用既有 `substituteTopicSessions`。
 

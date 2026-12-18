@@ -51,9 +51,10 @@ describe('substitute mode security configuration', () => {
 
   it('rejects runtimes that cannot hard-enforce read-only tools', () => {
     expect(substituteReadOnlySupportReason({ cliId: 'claude-code', backendType: 'tmux' })).toBeUndefined();
-    expect(substituteReadOnlySupportReason({ cliId: 'codex', backendType: 'pty', codexRpcInput: false })).toBeUndefined();
+    expect(substituteReadOnlySupportReason({ cliId: 'codex', backendType: 'pty', codexRpcInput: false })).toBe('cli_unsupported');
     expect(substituteReadOnlySupportReason({ cliId: 'opencode' })).toBe('cli_unsupported');
-    expect(substituteReadOnlySupportReason({ cliId: 'codex', codexRpcInput: true })).toBe('codex_runtime_unsupported');
+    expect(substituteReadOnlySupportReason({ cliId: 'codex', codexRpcInput: true })).toBe('cli_unsupported');
+    expect(substituteReadOnlySupportReason({ cliId: 'claude-code', sandbox: 'scratch' })).toBe('sandbox_unsupported');
     expect(substituteReadOnlySupportReason({ cliId: 'claude-code', wrapperCli: 'aiden x claude' })).toBe('launcher_unsupported');
   });
 

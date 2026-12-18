@@ -10559,7 +10559,7 @@ describe('PUT /api/bot-substitute-mode', () => {
       writeFileSync(configPath, JSON.stringify([{
         larkAppId: appId,
         larkAppSecret: 'secret',
-        cliId: 'codex',
+        cliId: 'claude-code',
       }], null, 2));
       loadBotConfigs().forEach((c: any) => registerBot(c));
       setLarkAppId(appId);
