@@ -29,6 +29,7 @@ import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
 import { GroupDefaultModelsRow } from '../src/dashboard/web/group-default-models.js';
 import { DropdownField, ModelPickerField } from '../src/dashboard/web/field-controls.js';
 import { summarizeBotSettings } from '../src/dashboard/web/group-settings-summary.js';
+import { buildNewTopicPrompt } from '../src/core/session-manager.js';
 import {
   DEFAULT_LINBO_RUNNER_TIMEOUT_MS,
   LinboStreamAccumulator,
@@ -713,5 +714,122 @@ setTimeout(() => process.exit(0), 15_000);
         process.kill(nativePid, 'SIGKILL');
       } catch { /* already reaped */ }
     }
+  });
+});
+
+describe('Linbo P2 regressions: inline context delivery and timeout outcome', () => {
+  const children: ChildProcessWithoutNullStreams[] = [];
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    await Promise.all(children.splice(0).map(child => new Promise<void>(done => {
+      if (child.exitCode !== null || child.signalCode !== null) return done();
+      const force = setTimeout(() => child.kill('SIGKILL'), 2_000);
+      child.once('exit', () => { clearTimeout(force); done(); });
+      child.kill('SIGTERM');
+    })));
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  const waitFor = async (cond: () => boolean, label: string, output: () => string, timeoutMs = 25_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}\n${output()}`);
+      await new Promise(r => setTimeout(r, 25));
+    }
+  };
+
+  const spawnRunner = (dir: string, extraArgs: string[]) => {
+    const child = spawnTsScript(RUNNER_SCRIPT, [
+      '--session-id', 'linbo-p2', '--linbo-bin', join(dir, 'fake.mjs'), '--cwd', dir, ...extraArgs,
+    ], { env: { ...process.env, NODE_ENV: 'test' }, stdio: ['pipe', 'pipe', 'pipe'] }) as ChildProcessWithoutNullStreams;
+    children.push(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    return { child, get stdout() { return stdout; }, get stderr() { return stderr; } };
+  };
+
+  const sendFrame = (child: ChildProcessWithoutNullStreams, payload: Record<string, unknown>): void => {
+    const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+    child.stdin.write(`::botmux-linbo:${b64}\n`);
+  };
+
+  it('delivers the inline session envelope to the child stdin and does not claim self-injection', async () => {
+    expect(createLinboAdapter('/bin/linbo').injectsSessionContext).toBeFalsy();
+
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-ctx-'));
+    tempDirs.push(dir);
+    const logPath = join(dir, 'calls.jsonl');
+    writeFileSync(join(dir, 'fake.mjs'), `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+const stdin = readFileSync(0, 'utf8');
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ stdin }) + '\\n');
+process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 't-ctx', state: 'completed', text: 'ok' }) + '\\n');
+`, 'utf8');
+    chmodSync(join(dir, 'fake.mjs'), 0o755);
+
+    const opening = buildNewTopicPrompt(
+      '请协作', 'ctx-sess-1', 'linbo', undefined,
+      undefined, undefined, undefined, undefined, undefined, 'zh', undefined,
+      { larkAppId: 'app-lb', chatId: 'oc_ctx' },
+    );
+    expect(opening).toContain('<session_id>ctx-sess-1</session_id>');
+
+    const h = spawnRunner(dir, []);
+    await waitFor(() => h.stdout.includes('Linbo CLI runner ready.'), 'ready', () => h.stdout + h.stderr);
+    sendFrame(h.child, { type: 'message', content: opening, replyTurnId: 'bt-ctx' });
+    await waitFor(() => existsSync(logPath), 'invocation', () => h.stdout + h.stderr);
+    const calls = readJsonLines(logPath) as Array<{ stdin: string }>;
+    expect(calls[0]!.stdin).toContain('<session_id>ctx-sess-1</session_id>');
+  });
+
+  it('classifies a SIGTERM->exit0 timeout with no native terminal as failure, not success', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-to0-'));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, 'fake.mjs'), `#!/usr/bin/env node
+process.on('SIGTERM', () => process.exit(0));
+process.stdout.write(JSON.stringify({ type: 'opened', chatId: 'chat_to0' }) + '\\n');
+setInterval(() => {}, 1000);
+`, 'utf8');
+    chmodSync(join(dir, 'fake.mjs'), 0o755);
+
+    const h = spawnRunner(dir, ['--turn-timeout-ms', '10000']);
+    await waitFor(() => h.stdout.includes('Linbo CLI runner ready.'), 'ready', () => h.stdout + h.stderr);
+    sendFrame(h.child, { type: 'message', content: 'slow', replyTurnId: 'bt-to0' });
+    await waitFor(
+      () => decodeOscMarkers(h.stdout).some(m => m.kind === 'final' && (m.payload as any)?.turnId === 'bt-to0'),
+      'timeout final', () => h.stdout + h.stderr, 25_000,
+    );
+    const fin = decodeOscMarkers(h.stdout).find(m => m.kind === 'final' && (m.payload as any)?.turnId === 'bt-to0')!;
+    expect((fin.payload as any).errorCode).toBe('execution_failed');
+    expect(String((fin.payload as any).content)).toMatch(/timed out/);
+    expect(h.child.exitCode).toBeNull();
+  });
+
+  it('keeps a timeout failure even when SIGTERM unwinds into a late cancelled event', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-toc-'));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, 'fake.mjs'), `#!/usr/bin/env node
+process.on('SIGTERM', () => {
+  process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 'td', state: 'cancelled' }) + '\\n');
+  process.exit(0);
+});
+process.stdout.write(JSON.stringify({ type: 'opened', chatId: 'chat_toc' }) + '\\n');
+setInterval(() => {}, 1000);
+`, 'utf8');
+    chmodSync(join(dir, 'fake.mjs'), 0o755);
+
+    const h = spawnRunner(dir, ['--turn-timeout-ms', '10000']);
+    await waitFor(() => h.stdout.includes('Linbo CLI runner ready.'), 'ready', () => h.stdout + h.stderr);
+    sendFrame(h.child, { type: 'message', content: 'slow cancel', replyTurnId: 'bt-toc' });
+    await waitFor(
+      () => decodeOscMarkers(h.stdout).some(m => m.kind === 'final' && (m.payload as any)?.turnId === 'bt-toc'),
+      'timeout final', () => h.stdout + h.stderr, 25_000,
+    );
+    const fin = decodeOscMarkers(h.stdout).find(m => m.kind === 'final' && (m.payload as any)?.turnId === 'bt-toc')!;
+    expect((fin.payload as any).errorCode).toBe('execution_failed');
+    expect((fin.payload as any).errorCode).not.toBe('cancelled');
   });
 });

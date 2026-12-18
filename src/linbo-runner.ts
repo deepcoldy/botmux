@@ -139,6 +139,7 @@ class LinboRunnerClient {
       let timedOut = false;
       let cancelRequested = false;
       let cancelRequestedWithoutTerminal = false;
+      let timedOutWithoutTerminal = false;
       let cancelForceTimer: NodeJS.Timeout | undefined;
       let stdoutBuf = '';
       let stderr = '';
@@ -165,6 +166,10 @@ class LinboRunnerClient {
 
       const timer = setTimeout(() => {
         timedOut = true;
+        // Same terminal-ordering rule as Ctrl-C: a native terminal observed
+        // before the timeout owns the outcome; otherwise the timeout is a
+        // failure even if SIGTERM unwinds into exit 0 / a late cancelled event.
+        timedOutWithoutTerminal = !accumulator.hasTerminalEvent();
         child.kill('SIGTERM');
         setTimeout(() => {
           if (!closed) child.kill('SIGKILL');
@@ -231,6 +236,22 @@ class LinboRunnerClient {
         const cleanStderr = stripAnsi(stderr).trim();
         const turnId = summary.turnId || `linbo-${startedAt}`;
         const nativeTerminalBeforeCancel = cancelRequested && !cancelRequestedWithoutTerminal;
+        // An explicit user stop wins over a timeout that raced it; otherwise a
+        // timeout with no prior native terminal is a failure (never success or
+        // user-cancelled), regardless of the late exit code/state.
+        const timeoutWins = timedOut && timedOutWithoutTerminal && !cancelRequestedWithoutTerminal;
+
+        if (timeoutWins) {
+          const timeoutDetail = (summary.errorDetail || cleanStderr || summary.finalText || '').slice(0, 1000);
+          resolve({
+            finalText: timeoutDetail
+              ? `linbo turn timed out after ${this.timeoutMs}ms: ${timeoutDetail}`
+              : `linbo turn timed out after ${this.timeoutMs}ms`,
+            turnId,
+            errorCode: 'execution_failed',
+          });
+          return;
+        }
 
         if (cancelRequestedWithoutTerminal || summary.state === 'cancelled' || (code === 130 && !nativeTerminalBeforeCancel)) {
           resolve({

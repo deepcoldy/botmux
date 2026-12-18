@@ -117,7 +117,10 @@ export function createLinboAdapter(pathOverride?: string): CliAdapter {
     completionPattern: undefined,
     readyPattern: /›/,
     systemHints: [],
-    injectsSessionContext: true,
+    // Linbo is a stdin print-mode CLI driven by linbo-runner; it does not render
+    // the shared system-prompt/context builder itself. Leave injectsSessionContext
+    // unset so session-manager injects the routing/identity/credential/sessionId
+    // envelope inline into the framed prompt that the runner pipes to stdin.
     altScreen: false,
   };
 }
