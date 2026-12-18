@@ -927,6 +927,9 @@ describe('doubao writeInput', () => {
 
   it('never sends Enter after a paste the backend did not confirm', async () => {
     const rule = '─'.repeat(40);
+    // Tab is expanded to spaces before the gate (2.41.1 fix), so this paste
+    // branch is exercised with another control byte that still forces a frame.
+    const controlText = 'hi\u0001there';
     for (const [composer, expected] of [
       // Nothing landed: a definite non-submission the user hears about at once.
       ['❯  Ask Doubao to do anything', { submitted: false, failureReason: expect.stringContaining('Enter was not sent') }],
@@ -942,8 +945,8 @@ describe('doubao writeInput', () => {
         sendSpecialKeys: (...keys) => { log.push(`keys:${keys.join(',')}`); },
         captureViewportAsync: async () => [rule, log.length ? composer : '❯ Ask Doubao to do anything', rule].join('\n'),
       };
-      expect(await adapter.writeInput(pty, 'hi\tthere')).toEqual(expected);
-      expect(log).toEqual(['paste:hi\tthere']);
+      expect(await adapter.writeInput(pty, controlText)).toEqual(expected);
+      expect(log).toEqual([`paste:${controlText}`]);
     }
   });
 

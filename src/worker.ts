@@ -25508,9 +25508,11 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
     throw error;
   }),
   commitMode: path => commitDoubaoExportMode(config.session.dataDir, path),
-  // Only export adds status paragraphs. Keep a native answer verbatim.
+  // Only export adds status paragraphs. Keep a native answer verbatim. 2.41.1
+  // writes each tool call's observed description as the leading paragraph;
+  // pass those exact anchors alongside the legacy call count/regex stripping.
   settle: (turn, answer, source) => settleDoubaoExportTurn(turn, answer === undefined || source === 'trajectory'
-    ? answer : stripDoubaoExportToolStatus(answer, doubaoTurnTools.count(turn))),
+    ? answer : stripDoubaoExportToolStatus(answer, doubaoTurnTools.count(turn), doubaoTurnTools.descriptions(turn))),
   expire: expireDoubaoExportTurn,
 });
 

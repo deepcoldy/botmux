@@ -282,8 +282,9 @@ export function cliModelMayKeepReasoningEffort(
   cliId: string | undefined,
   model: string | undefined,
   effort: CodexReasoningEffort,
+  catalog?: ReasoningCatalog | null,
 ): boolean {
-  if (!isCodexReasoningCliId(cliId)) return cliModelSupportsReasoningEffort(cliId, model, effort);
+  if (!isCodexReasoningCliId(cliId)) return cliModelSupportsReasoningEffort(cliId, model, effort, catalog);
   const verdict = codexStaticTableVerdict(model);
   if (verdict?.direct) return verdict.levels.includes(effort);
   return model?.trim()
@@ -412,6 +413,25 @@ export function qodercliReasoningEffortsForModel(
   return QODERCLI_REASONING_EFFORTS;
 }
 
+/** Doubao 2.41.1+ `model list --json` advertises per-model `efforts` (e.g.
+ *  DeepSeek V4.1 Flash only low/high/max, GPT 6.2 Astra the full five). When a
+ *  live catalogue names the model, its advertised levels decide; the result is
+ *  intersected with Doubao's own accepted vocabulary (never `ultra`). Without a
+ *  catalogue, a missing row, or a row with no usable levels, the static
+ *  model-independent set is the smooth fallback (2.31–2.41.0). */
+export function doubaoReasoningEffortsForModel(
+  model: string | undefined,
+  catalog?: ReasoningCatalog | null,
+): readonly CodexReasoningEffort[] {
+  const advertised = catalogReasoningEffortsForModel(model, catalog);
+  if (advertised) {
+    const allowed = new Set<string>(DOUBAO_REASONING_EFFORTS);
+    const filtered = advertised.filter(effort => allowed.has(effort));
+    if (filtered.length > 0) return filtered;
+  }
+  return DOUBAO_REASONING_EFFORTS;
+}
+
 /** Reasoning choices exposed by a CLI's Botmux control plane. `catalog` is the
  *  live catalogue of the runtime that will launch the model, when the caller
  *  has one; Codex and Qoder CLI consult it when provided. */
@@ -429,7 +449,7 @@ export function reasoningEffortsForCliModel(
   if (cliId === 'onlyloops') return ONLYLOOPS_REASONING_EFFORTS;
   if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
   if (cliId === 'qodercli') return qodercliReasoningEffortsForModel(model, catalog);
-  if (cliId === 'doubao') return DOUBAO_REASONING_EFFORTS;
+  if (cliId === 'doubao') return doubaoReasoningEffortsForModel(model, catalog);
   if (cliId === 'pi') return PI_REASONING_EFFORTS;
   if (cliId === 'grok') return grokReasoningEffortsForModel(model);
   if (cliId === 'remote-runner') return REMOTE_RUNNER_REASONING_EFFORTS;

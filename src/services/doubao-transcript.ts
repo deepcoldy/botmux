@@ -54,6 +54,10 @@ class DoubaoToolState {
   private readonly seen = new Map<string, number>();
   readonly questions = new Map<string, number>();
   liveCount = 0;
+  /** Tool-call descriptions in call order, one per distinct call id carrying a
+   *  valid `description`. Duplicate ids are collapsed; equal descriptions from
+   *  distinct calls are kept (the export writes one paragraph per call). */
+  private readonly descriptions: string[] = [];
 
   record(entries: readonly CodexCotEntry[], restoredDeadline?: number, occurrence = 0): void {
     for (const entry of entries) {
@@ -69,10 +73,19 @@ class DoubaoToolState {
       this.seen.set(entry.id, occurrence);
       // Historical calls suppress replays but never contribute to export status.
       if (restoredDeadline === undefined) this.liveCount++;
+      const description = normaliseDoubaoToolDescription(entry.toolDescription);
+      if (description) this.descriptions.push(description);
       if (entry.name === 'interaction.ask') {
         this.questions.set(entry.id, restoredDeadline ?? Date.now() + DOUBAO_QUESTION_HOLD_MS);
       }
     }
+  }
+
+  /** Ordered observed descriptions (copy). Restored (post-restart) states also
+   *  carry them so export stripping can use exact anchors even though the live
+   *  count is not replayed. */
+  getDescriptions(): readonly string[] {
+    return [...this.descriptions];
   }
 }
 
@@ -120,6 +133,13 @@ export class DoubaoTurnTools {
 
   count(turn: CodexPendingTurn): number {
     return this.states.get(turn)?.liveCount ?? 0;
+  }
+
+  /** Ordered tool-call `description`s observed for this turn, in call order
+   *  with call-id dedup. Used as exact anchors for the 2.41.1 export status
+   *  paragraphs; empty when the turn was never observed in this worker. */
+  descriptions(turn: CodexPendingTurn): readonly string[] {
+    return this.states.get(turn)?.getDescriptions() ?? [];
   }
 
   /** Only called after doubaoLiveUser proved the surviving execution. The
@@ -654,20 +674,65 @@ function statusParagraphEndsLikeSentence(paragraph: string): boolean {
   return tail === undefined || !DOT_DIRECTORY_TAIL_RE.test(tail);
 }
 
+/** Normalise the caller-supplied observed descriptions into a bounded,
+ *  de-duplicated-by-value anchor set. Order is retained by the caller's list;
+ *  the strip only needs membership for exact whole-paragraph matches. */
+function normaliseExportDescriptions(descriptions: readonly string[] | undefined): Set<string> {
+  const anchors = new Set<string>();
+  if (!descriptions) return anchors;
+  for (const candidate of descriptions) {
+    const description = normaliseDoubaoToolDescription(candidate);
+    if (description) anchors.add(description);
+  }
+  return anchors;
+}
+
+/** Whether a leading paragraph is exactly one observed tool description. The
+ *  match is whole-paragraph after trimming (never a prefix/substring), so a
+ *  real answer paragraph that merely starts with the same text is not accepted
+ *  unless it is the whole paragraph. The sentence-end heuristic deliberately
+ *  does NOT apply: the description was observed verbatim in the trajectory. */
+function paragraphMatchesObservedDescription(paragraph: string, anchors: ReadonlySet<string>): boolean {
+  if (anchors.size === 0) return false;
+  const trimmed = paragraph.trim();
+  return trimmed.length > 0 && trimmed.length <= DOUBAO_TOOL_DESCRIPTION_MAX_CHARS && anchors.has(trimmed);
+}
+
 /** Doubao CLI 2.39/2.40 `--export` joins one status paragraph per tool call of
  *  the turn in front of the final answer, separated by blank lines (#5225).
- *  Remove exactly `toolCalls` leading paragraphs, the number of tool calls the
- *  trajectory attributed to this turn. Every removed paragraph must look like a
- *  status line and the answer after them must be non-empty; otherwise the
- *  response is returned unchanged, so an unknown format or a CLI version that
- *  no longer writes these lines never loses answer text. */
-export function stripDoubaoExportToolStatus(response: string, toolCalls: number): string {
-  if (!Number.isSafeInteger(toolCalls) || toolCalls <= 0) return response;
+ *  2.41.1 instead writes each tool call's `arguments.description` verbatim as
+ *  the paragraph. Remove exactly the leading status paragraphs the turn
+ *  accounts for, where each paragraph is proven either by an exact observed
+ *  description or by one of the fixed 2.39/2.40 status shapes. Every removed
+ *  paragraph must validate and the answer after them must be non-empty;
+ *  otherwise the response is returned unchanged, so an unknown format or a CLI
+ *  version that no longer writes these lines never loses answer text.
+ *
+ *  `toolCalls` keeps the legacy contract (0/non-integer → no stripping unless
+ *  `descriptions` are supplied). `descriptions` optionally carries the turn's
+ *  ordered observed tool descriptions (DoubaoTurnTools.descriptions). */
+export function stripDoubaoExportToolStatus(
+  response: string,
+  toolCalls: number,
+  descriptions?: readonly string[],
+): string {
+  const anchors = normaliseExportDescriptions(descriptions);
+  const hasCount = Number.isSafeInteger(toolCalls) && toolCalls > 0;
+  if (!hasCount && anchors.size === 0) return response;
+  // With a live count, strip exactly that many paragraphs (the legacy all-or-
+  // nothing contract). After a worker restart only restored descriptions exist
+  // and the count is 0, so their number bounds the strip.
+  const paragraphsToCheck = hasCount ? toolCalls : anchors.size;
+  if (paragraphsToCheck <= 0) return response;
   let rest = response;
-  for (let i = 0; i < toolCalls; i++) {
+  for (let i = 0; i < paragraphsToCheck; i++) {
     const cut = rest.indexOf('\n\n');
-    const paragraph = rest.slice(0, cut);
-    if (cut < 0 || !DOUBAO_EXPORT_TOOL_STATUS_RE.test(paragraph) || statusParagraphEndsLikeSentence(paragraph)) return response;
+    const paragraph = cut < 0 ? rest : rest.slice(0, cut);
+    const exactDescription = paragraphMatchesObservedDescription(paragraph, anchors);
+    const legacyStatus = cut >= 0
+      && DOUBAO_EXPORT_TOOL_STATUS_RE.test(paragraph)
+      && !statusParagraphEndsLikeSentence(paragraph);
+    if (cut < 0 || (!exactDescription && !legacyStatus)) return response;
     rest = rest.slice(cut + 2).replace(/^\n+/, '');
   }
   return rest.trim() ? rest : response;
@@ -691,6 +756,34 @@ const STARTED_REQUESTS_KEPT = 32;
 const requestDigest = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 32);
 
 const normaliseRequestText = (text: string): string => text.replace(/\s+/g, ' ').trim();
+
+/** Upper bound for a recorded tool-call `description`. Doubao 2.41.1 writes
+ *  the field verbatim into an export status paragraph; a bounded value keeps the
+ *  exact-match anchor and the in-memory state bounded. Longer descriptions are
+ *  not used for stripping (the strip then fails closed). */
+export const DOUBAO_TOOL_DESCRIPTION_MAX_CHARS = 2_000;
+
+/** Validate a raw `tool_calls[].function.arguments.description` value: a
+ *  non-empty string after trimming, within the length cap. Returns the trimmed
+ *  description, or undefined when the value cannot be an exact anchor. */
+export function normaliseDoubaoToolDescription(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const description = value.trim();
+  if (!description || description.length > DOUBAO_TOOL_DESCRIPTION_MAX_CHARS) return undefined;
+  return description;
+}
+
+/** Read `description` from a tool call's `function.arguments`, which the
+ *  trajectory stores as a JSON string (occasionally already an object). The
+ *  2.41.1 export status paragraph is this exact string. */
+function extractDoubaoToolDescription(argumentsValue: unknown): string | undefined {
+  let parsed: unknown = argumentsValue;
+  if (typeof argumentsValue === 'string') {
+    try { parsed = JSON.parse(argumentsValue); } catch { return undefined; }
+  }
+  if (!parsed || typeof parsed !== 'object') return undefined;
+  return normaliseDoubaoToolDescription((parsed as { description?: unknown }).description);
+}
 
 function userRowText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -750,10 +843,14 @@ function parseTrajectoryLine(path: string, line: string, lineStart: number): Cod
       const args = typeof input === 'string' ? input
         : input && typeof input === 'object' ? JSON.stringify(input) : '';
       const subject = boundSubjectForTransport(subjectFromArgsString(args));
+      // Extract from the FULL arguments before the 600-char CoT truncation:
+      // description often trails the (long) command field.
+      const toolDescription = extractDoubaoToolDescription(input);
       cotEntries.push({
         kind: 'tool_call', id: call.id, name: call.function.name,
         args: args.length > 600 ? `${args.slice(0, 600)}…` : args,
         ...(subject ? { subject } : {}),
+        ...(toolDescription ? { toolDescription } : {}),
       });
     }
     return cotEntries.length ? { ...base, kind: 'cot', progressCursor: { jsonlPath: path, offset: lineStart }, cotEntries } : null;

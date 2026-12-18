@@ -32,7 +32,7 @@ import { legacyDoubaoReply, legacyReplySnapshot } from '../src/services/doubao-l
 import { DoubaoQueryHistory, parseDoubaoExportFile } from '../src/services/doubao-export-json.js';
 import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
 import { doubaoBridgeSpec, doubaoContentWithCaptureId } from '../src/adapters/cli/doubao.js';
-import { CodexBridgeQueue, wholeInputHash } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, wholeInputHash, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { checkpointCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
 import { readBridgeTurnJournal, writeBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -150,6 +150,90 @@ describe('Doubao export recovery authority', () => {
     expect(stripDoubaoExportToolStatus('已完成以下改动\n- a\n\n结论', 1)).toBe('已完成以下改动\n- a\n\n结论');
     // Nothing left after the status lines: keep the original rather than send an empty reply.
     expect(stripDoubaoExportToolStatus('已使用相关工具\n\n   ', 1)).toBe('已使用相关工具\n\n   ');
+  });
+
+  it('strips Doubao 2.41.1 verbatim tool descriptions using observed anchors', () => {
+    const d1 = '打印工作目录及相关环境变量名（只读）';
+    const d2 = '查看 botmux skill、lark-cli 路径及身份绑定变量（只读）';
+    const d3 = '读取 package.json 的 version 字段（只读）';
+    const answer = '测试完成（全程只读）。\n\n结论：一切正常。';
+
+    // Single tool call.
+    const one = `${d1}\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(one, 1, [d1])).toBe(answer);
+    // Multi tool call in call order, exactly the 2.41.1 export shape.
+    const many = `${d2}\n\n${d3}\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(many, 2, [d2, d3])).toBe(answer);
+    // Count and descriptions agree; the descriptions are trimmed before compare.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n${answer}`, 1, [`  ${d1}  `])).toBe(answer);
+    // Restored state: count is 0 but descriptions survive, so anchors alone bound it.
+    expect(stripDoubaoExportToolStatus(many, 0, [d2, d3])).toBe(answer);
+    // Duplicate descriptions from distinct call ids are both consumed.
+    const dup = `${d1}\n\n${d1}\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(dup, 2, [d1, d1])).toBe(answer);
+  });
+
+  it('mixes exact 2.41.1 descriptions with legacy 2.39/2.40 template paragraphs', () => {
+    const d1 = '查看 botmux skill、lark-cli 路径及身份绑定变量（只读）';
+    const mixed = `已使用相关工具\n\n${d1}\n\n正在阅读内容: https://example.com/a\n\n最终回答`;
+    // One paragraph per call: three status paragraphs, each proven either by
+    // the legacy regex or the exact observed description.
+    expect(stripDoubaoExportToolStatus(mixed, 3, [d1])).toBe('最终回答');
+    // Without the description anchor the free-form paragraph is not a legacy
+    // shape, so the all-or-nothing guard returns the whole response unchanged.
+    expect(stripDoubaoExportToolStatus(mixed, 3, [])).toBe(mixed);
+  });
+
+  it('never removes an answer paragraph that merely resembles an observed description', () => {
+    const d1 = '读取 package.json 的 version 字段（只读）';
+    // The first paragraph is unrelated to any observed description and is not a
+    // legacy status shape: nothing is stripped.
+    const unrelated = '这是模型的真实结论，与工具描述无关。\n\n第二段细节';
+    expect(stripDoubaoExportToolStatus(unrelated, 1, [d1])).toBe(unrelated);
+    // A prefix/substring match is not enough: the whole paragraph must equal.
+    const prefixOnly = `${d1}，请继续\n\n真实回答`;
+    expect(stripDoubaoExportToolStatus(prefixOnly, 1, [d1])).toBe(prefixOnly);
+    // A real answer that happens to equal a description exactly is accepted as
+    // an anchor only when it occupies a counted leading status position; the
+    // non-empty remainder guard still protects the body. Here the description
+    // paragraph is genuinely the export prefix.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n${d1} 是版本号`, 1, [d1])).toBe(`${d1} 是版本号`);
+  });
+
+  it('falls back safely when only status paragraphs remain or anchors are invalid', () => {
+    const d1 = '打印工作目录及相关环境变量名（只读）';
+    // Only status lines, no answer after stripping: return the original.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n${d1}`, 2, [d1, d1])).toBe(`${d1}\n\n${d1}`);
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n   `, 1, [d1])).toBe(`${d1}\n\n   `);
+    // Empty / non-string / over-long anchors are ignored.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n答`, 1, ['   ', '', 123 as unknown as string, 'x'.repeat(2001)])).toBe(`${d1}\n\n答`);
+    // No count and no usable anchors: legacy no-op.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n答`, 0, [])).toBe(`${d1}\n\n答`);
+  });
+
+  it('lets an exact description ending in sentence punctuation strip without the heuristic veto', () => {
+    // The sentence-end guard applies only to heuristic regex matches; an
+    // observed verbatim description is exact evidence even if it ends with 。.
+    const d = '已完成只读检查。';
+    expect(stripDoubaoExportToolStatus(`${d}\n\n真实回答`, 1, [d])).toBe('真实回答');
+  });
+
+  it('records observed descriptions per turn in call order with call-id dedup', () => {
+    const tools = new DoubaoTurnTools();
+    const turn = { turnId: 't1', started: true } as unknown as CodexPendingTurn;
+    tools.observe(turn, [
+      { kind: 'tool_call', id: 'c1', name: 'Bash', args: '{}', toolDescription: '描述一' },
+      { kind: 'tool_call', id: 'c2', name: 'Bash', args: '{}', toolDescription: '描述二' },
+    ]);
+    // Re-delivery of the same ids (replay) must not duplicate descriptions.
+    tools.observe(turn, [
+      { kind: 'tool_call', id: 'c1', name: 'Bash', args: '{}', toolDescription: '描述一' },
+      { kind: 'tool_call', id: 'c3', name: 'Bash', args: '{}' },
+      { kind: 'tool_call', id: 'c4', name: 'Bash', args: '{}', toolDescription: '   ' },
+    ]);
+    expect(tools.count(turn)).toBe(4);
+    expect(tools.descriptions(turn)).toEqual(['描述一', '描述二']);
+    expect(tools.descriptions({ turnId: 'other' } as unknown as CodexPendingTurn)).toEqual([]);
   });
 
   it.each(['export-hang', 'export-held-pipes'])('bounds export settlement despite %s', async mode => {
@@ -1615,6 +1699,40 @@ describe('doubao transcript bridge', () => {
     // Second drain with committed state yields nothing.
     const r2 = doubaoBridgeSpec.drain(trajectory, r1.newOffset, { adoptMode: false, state: r1.state });
     expect(r2.events).toEqual([]);
+  });
+
+  it('extracts the 2.41.1 tool description from full arguments before CoT truncation', () => {
+    const root = join(tmpdir(), `doubao-bridge-desc-${process.pid}`);
+    const { assignment, trajectory } = makeSession(root);
+    writeFileSync(assignment, '## [2026-12-18T05:40:07.661Z] 需求\n跑一个只读检查\n');
+    // The long command pushes description past the 600-char CoT args cap; the
+    // description must still be parsed from the untruncated JSON string.
+    const longCommand = 'echo ' + 'x'.repeat(700);
+    const argumentsJson = JSON.stringify({ command: longCommand, description: '打印工作目录及相关环境变量名（只读）' });
+    writeFileSync(trajectory, JSON.stringify({
+      role: 'assistant', content: '',
+      tool_calls: [{ id: 'd1', type: 'function', function: { name: 'Bash', arguments: argumentsJson } }],
+    }) + '\n');
+
+    const r = drainDoubaoTranscript(trajectory, 0);
+    const cot = r.events.find(e => e.kind === 'cot');
+    const call = cot?.cotEntries?.find(e => e.kind === 'tool_call');
+    expect(call).toMatchObject({ kind: 'tool_call', id: 'd1', name: 'Bash', toolDescription: '打印工作目录及相关环境变量名（只读）' });
+    // The CoT args preview itself is truncated, but the description anchor is intact.
+    expect(call && call.kind === 'tool_call' && call.args.endsWith('…')).toBe(true);
+
+    // Invalid descriptions are omitted rather than stored.
+    writeFileSync(trajectory, JSON.stringify({
+      role: 'assistant', content: '',
+      tool_calls: [
+        { id: 'd2', function: { name: 'Bash', arguments: JSON.stringify({ description: '   ' }) } },
+        { id: 'd3', function: { name: 'Bash', arguments: JSON.stringify({ description: 42 }) } },
+      ],
+    }) + '\n');
+    const r2 = drainDoubaoTranscript(trajectory, 0);
+    const calls = r2.events.flatMap(e => e.cotEntries ?? []).filter(e => e.kind === 'tool_call');
+    expect(calls).toHaveLength(2);
+    expect(calls.every(c => c.kind === 'tool_call' && c.toolDescription === undefined)).toBe(true);
   });
 
   it('incrementally picks up an appended second turn', () => {
