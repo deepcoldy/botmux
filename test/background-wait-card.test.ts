@@ -1295,6 +1295,35 @@ describe('background-wait label on the live card', () => {
     }
   });
 
+  it('keeps the Codex App queue count off a live Codex CLI card', async () => {
+    ds.session.cliId = 'codex';
+    ds.currentTurnId = 'om_live';
+    await worker.listeners('message')[0]({ type: 'capture_identity', revision: 1, turnId: 'om_live' });
+    await worker.listeners('message')[0]({ type: 'turn_execution_started', turnId: 'om_live', startedAtMs: Date.now() - 5000 });
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 2, oldestEnqueuedAt: null });
+    const label = streamCardLabel(ds);
+    expect(label).toHaveProperty('activity');
+    expect(label).not.toHaveProperty('queuedMessages');
+  });
+
+  it('shows only a known queue count on the live Codex App card', async () => {
+    ds.session.cliId = 'codex-app';
+    ds.currentTurnId = 'om_live';
+    await worker.listeners('message')[0]({ type: 'capture_identity', revision: 1, turnId: 'om_live' });
+    await worker.listeners('message')[0]({ type: 'turn_execution_started', turnId: 'om_live', startedAtMs: Date.now() - 5000 });
+    expect(streamCardLabel(ds)).not.toHaveProperty('queuedMessages');
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 2, oldestEnqueuedAt: null });
+    expect(streamCardLabel(ds)).toMatchObject({ queuedMessages: 2 });
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 0, oldestEnqueuedAt: null });
+    expect(streamCardLabel(ds)).not.toHaveProperty('queuedMessages');
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 1, oldestEnqueuedAt: null });
+    ds.lastScreenStatus = 'working';
+    expect(streamCardLabel(ds)).toMatchObject({ queuedMessages: 1 });
+    // The silent turn can start before it replaces the previous visible capture.
+    armSilentScheduledTurn(ds, 'schedule:poll:queue');
+    expect(streamCardLabel(ds) ?? {}).not.toHaveProperty('queuedMessages');
+  });
+
   it.each([undefined, 1])('uses exact native turn progress at attempt %s and drops it on a successor', async dispatchAttempt => {
     ds.session.cliId = 'traex';
     ds.currentTurnId = 'om_turn';

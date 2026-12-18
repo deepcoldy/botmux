@@ -131,6 +131,8 @@ export interface WriteInputContext {
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  /** A recovered busy runner may only steer this input, never start it. */
+  upgradeSteerToken?: string;
   /** Optional local image file paths for runner adapters that load and encode
    *  vision attachments directly at the runner boundary (avoiding base64 over tmux). */
   localImages?: readonly string[];

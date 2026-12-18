@@ -122,7 +122,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         content,
         undefined,
         context?.turnId,
-        context?.codexAppSteerable,
+        context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken } : context?.codexAppSteerable,
         context?.trustedCaller,
       );
     },
@@ -137,7 +137,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         content,
         codexAppInput,
         context?.turnId,
-        context?.codexAppSteerable,
+        context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken } : context?.codexAppSteerable,
         context?.trustedCaller,
       );
     },

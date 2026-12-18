@@ -7022,6 +7022,33 @@ describe('handleCommand', () => {
   // ─── /status ────────────────────────────────────────────────────────────
 
   describe('/status', () => {
+    it('reads the exact active Codex App turn and worker queue without sending input', async () => {
+      const { recordWorkerQueueState } = await import('../src/core/session-queue-state.js');
+      const now = Date.now();
+      const ds = makeDaemonSession({
+        worker: { killed: false, send: vi.fn() } as any, workerGeneration: 2, lastScreenStatus: 'working',
+        currentTurnId: 'om_live', captureIdentity: { turnId: 'om_live', workerGeneration: 2, revision: 1 },
+        replyExecutionStarts: new Map([[JSON.stringify(['om_live', null]), {
+          startedAtMs: now - 8000, lastProgressAtMs: now - 1000, workerGeneration: 2, stage: 'tool_started',
+        }]]),
+      });
+      ds.session.cliId = 'codex-app';
+      recordWorkerQueueState(ds.worker!, { pendingCount: 2, oldestEnqueuedAt: now });
+      const deps = makeDeps(ds);
+      const query = async () => {
+        await handleCommand('/status', ROOT_ID, makeLarkMessage('/status'), deps, LARK_APP_ID);
+        return vi.mocked(deps.sessionReply).mock.calls.at(-1)![1];
+      };
+      expect(await query()).toMatch(/工具执行中.*本轮已运行.*最近执行活动.*排队 2 条/);
+      recordWorkerQueueState(ds.worker!, { pendingCount: 0, oldestEnqueuedAt: null });
+      const drained = await query();
+      expect(drained).toContain(t('card.status.tool_running', undefined, 'zh'));
+      expect(drained).not.toContain(t('card.status.queued_messages', { count: 0 }, 'zh'));
+      ds.currentTurnId = 'om_successor';
+      expect(await query()).not.toContain('工具执行中');
+      expect(ds.worker!.send).not.toHaveBeenCalled();
+    });
+
     it('should return session info when session exists with running worker', async () => {
       setTerminalProxyPort(8800);
       const ds = makeDaemonSession({
