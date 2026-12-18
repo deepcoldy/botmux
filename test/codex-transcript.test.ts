@@ -1079,7 +1079,7 @@ describe('drainCodexRollout', () => {
     } }) + (mode === 'native' ? ev({ type: 'event_msg', payload: { type: 'item_completed', item: {
       type: 'CommandExecution', id: 'native-sleep', command: ['bash', '-lc', 'sleep 1'], exit_code: 0, stdout: '',
     } } }) : '') + ev(assistantFinalResponseItem('done')));
-    const id = mode === 'stdin-only' ? 'wrapped' : 'wrapped:2';
+    const id = mode === 'native' ? 'wrapped:2' : 'wrapped';
     for (const events of [drainTimeline(path, 0).events, [...first.events, ...drainTimeline(path, first.newOffset).events]]) {
       const entries = events.flatMap(e => e.cotEntries ?? []);
       expect(JSON.stringify(entries)).not.toContain('private-keystrokes');
@@ -1090,6 +1090,24 @@ describe('drainCodexRollout', () => {
       const projected = events.flatMap(e => compact.project(e.cotEntries ?? [], e.cotExitCode));
       expect(projected).toContainEqual(expect.objectContaining({ id, compactStatus: 'failed' }));
     }
+  });
+
+  it.each(['write_stdin', 'exec_command', 'shell', 'shell_command'])('keeps a shared exit code on the wrapper with a second %s', name => {
+    const input = 'await Promise.allSettled([tools.exec_command({ cmd: "npm test" }), tools.web__run({}), '
+      + 'tools.' + name + '({})])';
+    writeFileSync(path, ev(userResponseItem('run')) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'batch', input,
+    } }) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call_output', call_id: 'batch', output: '{"output":"Error: npm test failed","metadata":{"exit_code":1}}',
+    } }) + ev(assistantFinalResponseItem('done')));
+    const event = drainTimeline(path, 0).events.find(e => e.toolCompletion);
+    expect(event?.cotExitCode).toEqual({ batch: 1 });
+    expect(event?.cotEntries).toMatchObject([
+      { kind: 'tool_call', id: 'batch', name: 'exec', args: '' },
+      { kind: 'tool_result', id: 'batch', result: 'Error: npm test failed' },
+      { kind: 'tool_call', id: 'batch:1', name: 'web__run' },
+      { kind: 'tool_result', id: 'batch:1', result: '' },
+    ]);
   });
 
   it('does not transfer command failure to web after native deduplication', () => {

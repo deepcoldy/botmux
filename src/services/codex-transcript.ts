@@ -1734,7 +1734,8 @@ function precedingToolCall(
 }
 
 function isWrappedCommand(call: WrappedToolCall): boolean {
-  return call.name === 'exec_command' || call.name === 'write_stdin';
+  return call.name === 'exec_command' || call.name === 'write_stdin'
+    || call.name === 'shell' || call.name === 'shell_command';
 }
 
 interface WrappedToolCall {
@@ -2011,16 +2012,20 @@ function terminalExecFallbacks(
     if (preserved.length === 0) return [];
     // Keep stdin as a separate tool even when alone: the outer script contains keystrokes.
     const preserveOuterShape = call.name === 'exec' && innerCalls.length === 1 && innerCalls[0].name !== 'write_stdin';
-    const toolCalls = preserved.map(inner => {
-      const id = preserveOuterShape || preserved.length === 1 ? call.id : `${call.id}:${inner.index}`;
+    // A single wrapper status cannot identify which of several commands failed.
+    // Collapse only those commands at the first one's position, without the script.
+    const commands = preserved.filter(isWrappedCommand);
+    const aggregate = call.exitCode !== undefined && commands.length > 1;
+    const toolCalls = preserved.flatMap(inner => {
+      if (aggregate && isWrappedCommand(inner)) {
+        return inner === commands[0] ? [toolCallEntry(call.id, call.name, '', '')] : [];
+      }
+      const id = preserved.length === 1 ? call.id : `${call.id}:${inner.index}`;
       const name = preserveOuterShape ? call.name : inner.name;
       const args = preserveOuterShape ? call.input : inner.args;
       return toolCallEntry(id, name, args, subjectFromArgsString(args));
     });
-    // The wrapper reports a single status. Use the last remaining command
-    // or stdin poll, never a non-command sibling left by native deduplication.
-    const outputIndex = call.exitCode === undefined ? toolCalls.length - 1
-      : preserved.map(isWrappedCommand).lastIndexOf(true);
+    const outputIndex = call.exitCode === undefined ? toolCalls.length - 1 : preserved.findIndex(isWrappedCommand);
     const cotEntries: CodexCotEntry[] = toolCalls.flatMap((toolCall, index) => [
       toolCall,
       {
