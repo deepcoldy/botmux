@@ -15006,6 +15006,10 @@ function acceptCodexAppControlSocket(
       if (!codexAppControlStopping
           && !codexAppControlFatal
           && connection.channelId === codexAppControlChannelId) {
+        const owner = codexAppTurnDispatchQueue.noticeOwner();
+        if (owner && !closeRequested && !cliRestartInProgress && !codexAutoUpgrade) {
+          send({ type: 'codex_app_activity', event: 'disconnected', ...owner });
+        }
         codexAppProofDeadline.arm(() => {
           failCodexAppControlGeneration(
             `Codex App runner did not re-authenticate within ${CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS / 1000} seconds after its control socket closed`,
@@ -15479,8 +15483,7 @@ function codexAppLivenessStatus(base: RuntimeScreenStatus, nowMs = Date.now()): 
         ? lastAppSignal.stage : 'waiting';
     send({
       type: 'user_notify',
-      // Lets the daemon apply the per-bot enabled mute against the LIVE
-      // registry (immediate effect, even for the turn stalled right now).
+      // Retain the attention hook without asking the daemon to post a warning.
       kind: 'codex_app_no_progress',
       turnId: liveness.turnId ?? currentBotmuxTurnId,
       ...(liveness.turnId === currentBotmuxTurnId
@@ -17864,7 +17867,8 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   // leave this signal; terminal spinners and process heartbeats never count.
   if (lastInitConfig?.cliId === 'traex'
     || isCodexAppCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'antigravity'
-    || ((lastInitConfig?.cliId === 'codex' || lastInitConfig?.cliId === 'onlyloops') && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
+    || lastInitConfig?.cliId === 'codex'
+    || (lastInitConfig?.cliId === 'onlyloops' && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
     const last = wellFormed[wellFormed.length - 1];
     send({ type: 'turn_progress', turnId: turn.turnId,
       ...(turn.dispatchAttempt === undefined ? {} : { dispatchAttempt: turn.dispatchAttempt }),
@@ -36879,6 +36883,10 @@ async function handleTrustedCodexAppMarker(
     // This is the first actual readiness proof. Authentication alone cannot
     // clear startup/reconnect failure detection or release queued input.
     codexAppRunnerEmitsTerminalRateLimit = payload.emitsTerminalRateLimit === true;
+    if (!codexAppSignedStateObserved && state.busy && state.tracksTurn !== false) {
+      const owner = codexAppTurnDispatchQueue.noticeOwner(payload.activeReplyTurnId);
+      if (owner) send({ type: 'codex_app_activity', event: 'reconnected', ...owner });
+    }
     codexAppSignedStateObserved = true;
     codexAppInputReady = true;
     codexAppProofDeadline.clear();
@@ -36950,6 +36958,10 @@ async function handleTrustedCodexAppMarker(
     if (!activity.accepted) {
       rejectCodexAppControlMarker('invalid signed activity');
       return false;
+    }
+    if (activity.phase === 'progress') {
+      const owner = codexAppTurnDispatchQueue.noticeOwner(payload.replyTurnId);
+      if (owner) send({ type: 'codex_app_activity', event: 'progress', ...owner });
     }
     cleanupCodexAppControlBootstrap();
     if (activity.phase === 'completed') {

@@ -18,6 +18,89 @@ function harness(records: CliProgressNotice[] = []) {
 }
 
 describe('daemon-owned CLI silence notices', () => {
+  it('requests only in-place changes at 90s and clears the quiet state on progress', async () => {
+    const h = harness();
+    const quiet = h.deps.quiet = vi.fn();
+    h.begin(); h.time(89_999); await h.n.poll();
+    expect(quiet).not.toHaveBeenCalled();
+    h.time(90_000); await h.n.poll(); await h.n.poll();
+    expect(quiet).toHaveBeenCalledExactlyOnceWith(h.records[0], true);
+    expect(h.deps.send).not.toHaveBeenCalled();
+    h.n.progress('om_turn', undefined, 1, 'tool_started');
+    expect(quiet).toHaveBeenLastCalledWith(h.records[0], false);
+    h.time(179_999); await h.n.poll();
+    expect(quiet).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears the quiet phase on unmute after progress during a mute', async () => {
+    const h = harness(); h.begin();
+    const quiet = h.deps.quiet = vi.fn();
+    h.time(90_000); await h.n.poll();
+    h.allow(false); h.n.progress('om_turn', undefined, 1);
+    h.allow(true); h.time(105_000); await h.n.poll();
+    expect(quiet.mock.calls.map(call => call[1])).toEqual([true, false]);
+  });
+
+  it('keeps reminders active if an in-place card refresh fails', async () => {
+    const h = harness(); h.begin();
+    h.deps.quiet = () => { throw new Error('card unavailable'); };
+    h.time(300_000); await h.n.poll();
+    expect(h.deps.send).toHaveBeenCalledTimes(1);
+    expect(h.deps.error).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a confirmed loss independently of silence, then preserves the two quiet levels', async () => {
+    const h = harness(); h.begin();
+    h.n.fault('om_turn', undefined, 1, 'exited');
+    await h.n.poll(); await h.n.poll();
+    expect(h.deps.send).toHaveBeenCalledTimes(1);
+    expect(h.records[0].claimed).toBe(0);
+    h.n.progress('om_turn', undefined, 1, 'model_output'); await h.n.poll();
+    h.time(300_000); await h.n.poll(); h.time(900_000); await h.n.poll();
+    expect(h.deps.send).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the red alert when a second disconnect races the first acknowledgement', async () => {
+    const h = harness(); h.begin();
+    const lose = () => h.n.fault('om_turn', undefined, 1, 'disconnected');
+    h.deps.send = vi.fn(async (_r, _level, guard) => {
+      guard();
+      h.time(150); h.n.reconnected('om_turn', undefined, 1);
+      h.time(300); lose();
+      return 'om_red';
+    });
+    lose(); await h.n.poll();
+    h.time(15_000); await h.n.poll();
+    expect(h.records[0]).toMatchObject({ faultMessageId: 'om_red', stalled: true });
+    expect(JSON.parse(cliProgressNoticeCard(h.records[0], 15_000)).header.template).toBe('red');
+    expect(h.deps.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a quiet reminder if a confirmed disconnect wins before transport', async () => {
+    const h = harness(); h.begin(); h.time(300_000);
+    const sent: number[] = [];
+    h.deps.send = async (_r, level, guard) => {
+      h.n.fault('om_turn', undefined, 1, 'disconnected');
+      guard(); sent.push(level); return 'om_red';
+    };
+    await h.n.poll(); await h.n.poll();
+    expect(sent).toEqual([3]);
+    expect(h.records[0].claimed).toBe(0);
+  });
+
+  it('does not deliver a fault that recovered before transport', async () => {
+    const h = harness(); h.begin();
+    const transport = vi.fn();
+    h.deps.send = async (_r, _level, guard) => {
+      h.n.reconnected('om_turn', undefined, 1);
+      guard(); transport(); return 'om_lost';
+    };
+    h.n.fault('om_turn', undefined, 1, 'disconnected'); await h.n.poll();
+    expect(transport).not.toHaveBeenCalled();
+    expect(h.records[0].deliveryPending).toBe(false);
+    expect(h.records[0].faultMessageId).toBeFalsy();
+  });
+
   it('fires without any model callback at 5min, escalates once at 15min, never repeats', async () => {
     const h = harness(); h.begin();
     h.time(299_999); await h.n.poll(); expect(h.deps.send).not.toHaveBeenCalled();
@@ -300,17 +383,13 @@ describe('worker progress observation independent of display cap', () => {
     ['codex', true, 'tool_call', 'tool_started'],
     ['codex', true, 'tool_result', 'tool_returned'],
     ['codex', true, 'thinking', 'model_output'],
-    ['codex', false, 'tool_call', null],
+    ['codex', false, 'tool_call', 'tool_started'],
+    ['onlyloops', false, 'tool_call', null],
     ['traex', false, 'tool_call', 'tool_started'],
     ['traex', false, 'tool_result', 'tool_returned'],
     ['traex', false, 'thinking', 'model_output'],
-    // Codex App / Antigravity project redacted execution stages through the
-    // same turn_progress projection, independent of the daemon-owned CLI
-    // notice opt-in. PR #5370 additionally feeds the Codex App card stage hint
-    // from the signed thinking marker's cot entries; codex-app keeps its own
-    // no-progress nudge. The stall notifier stays gated to codex/onlyloops +
-    // cliEnabled, so these signals never post App notices — they only feed the
-    // execution-stage card/dashboard.
+    // Both Codex variants need accurate card activity even when separate
+    // notifications are disabled.
     ['codex-app', true, 'tool_call', 'tool_started'],
     ['codex-app', false, 'tool_call', 'tool_started'],
     ['codex-app', false, 'tool_result', 'tool_returned'],

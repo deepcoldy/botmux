@@ -1383,7 +1383,7 @@ function pushStreamBody(
   if (hasActivity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
-    const hint = (cliId === 'codex-app' || cliId === 'antigravity')
+    const hint = (cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity')
       && (activity.progressAgeSeconds ?? activity.elapsedSeconds) >= 90
       ? ' · ' + t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale)
       : '';
@@ -1560,6 +1560,7 @@ export function buildStreamingCard(
     ...(cardNonce ? { card_nonce: cardNonce } : {}),
   };
   const displayStatus = status === 'limited' && usageLimit?.retryReady ? 'retry_ready' : status;
+  const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
   const backgroundWait = backgroundWaitCount(status, silentIdle) !== undefined;
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
 
@@ -2033,10 +2034,10 @@ export function buildStreamingCard(
     // are group-visible mutable UI, so this is part of their wire contract.
     extraConfig: { update_multi: true },
     header: cardHeader(
-      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
+      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${quietApp ? t('card.status.waiting_progress', undefined, locale) : streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
       backgroundWait ? BACKGROUND_WAIT_TEMPLATE
         : recoveryWait ? RECOVERY_WAIT_TEMPLATE
-          : STREAM_STATUS_TEMPLATE_MAP[displayStatus],
+          : STREAM_STATUS_TEMPLATE_MAP[quietApp ? 'working' : displayStatus],
     ),
     elements,
   });

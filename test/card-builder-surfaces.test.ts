@@ -287,6 +287,21 @@ describe('streaming execution activity', () => {
       .toEqual({ activity: 'working', elapsedSeconds: 4 });
   });
 
+  it('keeps the Codex App quiet screen neutral until a fault is confirmed', () => {
+    const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'stalled', 'codex-app'));
+    expect(card.header.template).toBe('blue');
+  });
+
+  it.each(['codex-app', 'codex'] as const)('shows the quiet hint on the original %s card at 90 seconds since progress', cli => {
+    const render = (age: number) => buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+      undefined, undefined, false, false, 'zh', undefined, undefined, false, undefined, undefined, undefined,
+      { activity: 'tool', elapsedSeconds: 180, progressAgeSeconds: age });
+    const hint = t('worker.codex_app.stage_tool_hint', undefined, 'zh');
+    expect(render(89)).not.toContain(hint);
+    expect(render(90)).toContain(hint);
+    expect(render(0)).not.toContain(hint);
+  });
+
   it.each(['zh', 'en'] as const)('renders phase and running time with output collapsed (%s)', locale => {
     function card(activity: ActivityCardLabel, status: 'working' | 'idle' = 'working') {
       return JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', status, 'traex', 'hidden',

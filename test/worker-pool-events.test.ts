@@ -386,6 +386,105 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.clearAllMocks(); policy.enabled = true; policy.cliEnabled = true; asks.length = 0; });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
+  it.each(['codex', 'codex-app'])('uses one quiet window and two notifications for %s', async cliId => {
+    policy.cliEnabled = cliId === 'codex';
+    const h = setup('p2p', cliId);
+    h.start();
+    await advance(90_000);
+    expect(h.reply).not.toHaveBeenCalled();
+    expect(h.ds.session.cliProgressNotices?.[0]?.claimed).toBe(0);
+    await advance(210_000);
+    expect(h.reply).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(h.reply.mock.calls[0][1]).header.template).toBe('blue');
+    await advance(600_000);
+    expect(h.reply).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(h.reply.mock.calls[1][1]).header.template).toBe('orange');
+    h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage: 'tool_returned' });
+    await advance(15_000);
+    expect(updateMessage).toHaveBeenCalledTimes(2);
+    await advance(915_000);
+    expect(h.reply).toHaveBeenCalledTimes(2);
+  });
+
+  it('never creates a missing execution card on a quiet App screen frame', async () => {
+    const h = setup('p2p', 'codex-app', false, false, { streamingCardForced: true, streamCardPending: true,
+      streamCardPendingTurnId: 'om_turn', currentTurnId: 'om_turn' });
+    h.start();
+    h.worker.emit('message', { type: 'screen_update', status: 'stalled', content: '', turnId: 'om_turn' });
+    await advance(90_000);
+    expect(h.ds.lastScreenStatus).toBe('stalled');
+    expect(h.ds.streamCardId).toBeUndefined();
+    expect(h.reply).not.toHaveBeenCalled();
+  });
+
+  it('counts signed App activity without inventing a new tool or model stage', async () => {
+    const h = setup('p2p', 'codex-app');
+    h.start();
+    h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage: 'tool_started' });
+    await advance(285_000);
+    h.worker.emit('message', { type: 'codex_app_activity', turnId: 'om_turn', event: 'progress' });
+    await advance(15_000);
+    expect(h.reply).not.toHaveBeenCalled();
+    expect(h.ds.session.cliProgressNotices?.[0]).toMatchObject({ progressAt: Date.now() - 15_000, stage: 'tool_started' });
+    await advance(285_000);
+    expect(h.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('alerts on a confirmed CLI crash without waiting for the silence timer', async () => {
+    const h = setup();
+    h.start();
+    h.worker.emit('message', { type: 'claude_exit', turnId: 'om_turn', code: 42, signal: null });
+    await advance(1);
+    expect(h.reply).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(h.reply.mock.calls[0][1]).header.template).toBe('red');
+  });
+
+  it('alerts only the affected App attempt on control loss and updates its card after reconnection', async () => {
+    const h = setup('p2p', 'codex-app');
+    h.start();
+    const lost = { type: 'codex_app_activity', event: 'disconnected', turnId: 'om_turn' };
+    h.worker.emit('message', { ...lost, dispatchAttempt: 4 });
+    await advance(15_000);
+    expect(h.reply).not.toHaveBeenCalled();
+    h.worker.emit('message', lost);
+    h.worker.emit('message', lost);
+    await advance(15_000);
+    expect(h.reply).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(h.reply.mock.calls[0][1]).header.template).toBe('red');
+    h.worker.emit('message', { ...lost, event: 'reconnected' });
+    await advance(15_000);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(h.reply).toHaveBeenCalledTimes(1);
+    h.worker.emit('message', lost);
+    await advance(1);
+    expect(updateMessage).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(vi.mocked(updateMessage).mock.calls[1][2]).header.template).toBe('red');
+    expect(h.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the timer available for new App turns when unmuted after worker startup', async () => {
+    policy.enabled = false;
+    const h = setup('p2p', 'codex-app');
+    policy.enabled = true;
+    h.start();
+    await advance(300_000);
+    expect(h.reply).toHaveBeenCalledOnce();
+  });
+
+  it('unclaims a known pre-transport abort on live mute while retaining ownership', async () => {
+    const h = setup('p2p', 'codex-app'); h.start();
+    h.reply.mockImplementationOnce(async (_root, _content, _type, _app, _turn, opts) => {
+      policy.enabled = false;
+      opts?.beforeWrite?.();
+      return 'unreachable';
+    });
+    await advance(300_000);
+    expect(h.ds.session.cliProgressNotices![0].deliveryPending).toBe(false);
+    policy.enabled = true;
+    await advance(15_000);
+    expect(h.ds.session.cliProgressNotices![0].messages).toEqual(['om_notice']);
+  });
+
   it('daemon timer alone delivers to the frozen turn and original sender, then patches on progress', async () => {
     const h = setup(); h.start();
     h.ds.session.quoteTargetSenderOpenId = 'ou_later';
@@ -405,7 +504,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   it.each([
     ['group listener', 'group', 'codex', false, false],
     ['bot sender', 'p2p', 'codex', false, true],
-    ['App runner', 'p2p', 'codex-app', false, false],
+    ['App listener', 'group', 'codex-app', false, false],
     ['other CLI', 'p2p', 'claude-code', false, false],
   ])('does not notify for %s', async (_label, chat, cli, explicit, human) => {
     const h = setup(chat as string, cli as string, explicit as boolean, human as boolean); h.start();
@@ -521,6 +620,23 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(postTerminalReplies.every(call => call[1] === '__TERMINAL_RECEIPT_SENTINEL__:completed')).toBe(true);
   });
 
+  it('settles a red card acknowledged during the exit drain', async () => {
+    const h = setup('p2p', 'codex-app'); h.start();
+    let ack!: () => void;
+    h.reply.mockImplementationOnce(async (_root, _content, _type, _app, _turn, opts) => {
+      opts?.beforeWrite?.();
+      return new Promise<string>(resolve => { ack = () => resolve('om_late'); });
+    });
+    h.worker.emit('message', { type: 'codex_app_activity', event: 'disconnected', turnId: 'om_turn' });
+    await advance(100);
+    h.worker.killed = true; h.worker.emit('exit', 1, null);
+    await advance(100); ack(); await advance(100);
+    expect(updateMessage).toHaveBeenCalledOnce();
+    const call = vi.mocked(updateMessage).mock.calls[0];
+    expect(call[1]).toBe('om_late');
+    expect(JSON.parse(call[2]).header.template).toBe('grey');
+  });
+
   it('exit drains a terminal card without waiting for the next 15 second tick', async () => {
     const h = setup(); h.start(); await advance(300_000);
     h.worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'completed' });
@@ -583,7 +699,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     await advance(915_000); expect(h.reply).not.toHaveBeenCalled();
   });
 
-  it.each(['codex-app', 'claude-code', 'disabled'])('does not allocate notice records for %s', async kind => {
+  it.each(['claude-code', 'disabled'])('does not allocate notice records for %s', async kind => {
     if (kind === 'disabled') policy.cliEnabled = false;
     const h = setup('p2p', kind === 'disabled' ? 'codex' : kind); h.start();
     h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage: 'model_output' });

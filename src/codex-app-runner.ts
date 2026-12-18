@@ -1090,9 +1090,11 @@ function emitTurnActivity(turn: ActiveTurn, phase: 'submitted' | 'progress' | 'c
   const atMs = Date.now();
   if (!force && atMs - turn.lastActivityMarkerAtMs < TURN_ACTIVITY_MARKER_MIN_INTERVAL_MS) return;
   turn.lastActivityMarkerAtMs = atMs;
+  const replyTurnId = phase === 'progress' ? replyOwner(turn)?.replyTurnId : undefined;
   emitMarker('activity', {
     phase,
     atMs,
+    ...(replyTurnId ? { replyTurnId } : {}),
     ...(turn.nativeTurnId ? { turnId: turn.nativeTurnId } : {}),
   });
 }
