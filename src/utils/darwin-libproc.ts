@@ -212,7 +212,7 @@ const LSTART_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 const LSTART_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 
 /** Resolve the host zone used by ps when its scrubbed child environment omits TZ. */
-function darwinSystemTimeZone(): string | undefined {
+export function readPosixSystemTimeZone(): string | undefined {
   try {
     // On macOS /etc/localtime links to /var/db/timezone/zoneinfo/<Area>/<Location>.
     // Linux test hosts use the same conventional zoneinfo suffix.
@@ -1398,7 +1398,7 @@ export function darwinReadProcessLstart(
     // Legacy ps identities deliberately ignore the caller's TZ: the worker and
     // a per-bot CLI may have different business environments. Use the host zone
     // explicitly so the libproc fallback matches that ps contract in both places.
-    const systemTimeZone = timeZone === undefined ? darwinSystemTimeZone() : undefined;
+    const systemTimeZone = timeZone === undefined ? readPosixSystemTimeZone() : undefined;
     if (timeZone === undefined && !systemTimeZone && process.env.TZ !== undefined) return undefined;
     return formatDarwinProcessLstart(info.startTvsec, timeZone ?? systemTimeZone);
   } catch {
