@@ -154,7 +154,11 @@ const unsafeFinalPatterns = [
   /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/,
   /!\[|<img\b|<image\b|file:\/\/|(?:^|[\s("'\x60])(?:~\/|\/(?:home|Users|private|tmp|var|data\d*)\/)/i,
   /-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S+|(?:^|\n)\s*(?:authorization|set-cookie|cookie)\s*:|<redacted>/i,
-  /\bBOTMUX_[A-Z0-9_]+\b|<\/?(?:oai-mem-citation|botmux[-_:]|analysis\b|tool_call\b|user_message\b)/i,
+  // Memory citation envelopes: Codex <oai-mem-citation> and TRAE CLI
+  // 0.223.0+ <trae-mem-citation> (open or close tag; a complete trailing
+  // block is already removed by bridgePostText before this check, so this
+  // only rejects residual inline/malformed envelopes).
+  /\bBOTMUX_[A-Z0-9_]+\b|<\/?(?:oai-mem-citation|trae-mem-citation|botmux[-_:]|analysis\b|tool_call\b|user_message\b)/i,
   /\[(?:[^\]\n]*truncated[^\]\n]*|已截断)\]|output truncated|输出已截断/i,
   /^\s*[{[]|^(?:route|routing|路由)(?:\s*[:：=→]|\s+)/i,
   /^(?:\x60+)?(?:generic|alert_rca|business_qa|design_review|code_review|other|none|null|undefined|done|no[_ ]reply|silence|ok|ack)(?:\x60+)?[.!。]?$/i,

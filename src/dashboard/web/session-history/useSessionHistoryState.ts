@@ -1,0 +1,568 @@
+import {
+  startTransition,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+import { daemonVersionDiffersFromDisk, stripBotmuxVersionPrefix } from '../../../utils/daemon-version-display.js';
+import { sessionSupports } from '../providers/registry.js';
+import { t } from '../ui.js';
+import {
+  appendOptimisticHistoryMessage,
+  mergeOptimisticHistoryMessages,
+  type UserBridgeOptimisticMessage,
+} from './UserBridgeComposer.js';
+import { sessionHistoryLruCache } from './history-cache.js';
+import {
+  historyStateFromPage,
+  isHistoryPage,
+  sessionHistoryRequests,
+} from './history-client.js';
+import { mergeHydratedCards, type CardBaseVersion } from './card-hydration.js';
+import type { HistoryMessageItem, HistoryReaction, HistoryState } from './types.js';
+
+const REACTIONS_PER_VISIBLE_BATCH = 12;
+const CARD_HYDRATION_DEBOUNCE_MS = 250;
+const CARD_HYDRATION_MAX_IDS = 80;
+const CARD_HYDRATION_MAX_ATTEMPTS = 3;
+const CARD_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * Shared by the sessions modal and Super-Agent conversation pane. A monotonic
+ * generation guards every read/hydration path; cached entries are shown first
+ * and revalidated without replacing the visible list with a loading spinner.
+ */
+export function useSessionHistoryState() {
+  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const historyStateRef = useRef<HistoryState | null>(null);
+  historyStateRef.current = historyState;
+  const requestGenRef = useRef(0);
+  const activeSessionRef = useRef<string | null>(null);
+  const latestCommittedRef = useRef(0);
+  const paginationOperationRef = useRef(0);
+  const loadedOlderRef = useRef(false);
+  const reactionControllersRef = useRef(new Set<AbortController>());
+  // Id-based card hydration, symmetric to reactions: the first paint resolves
+  // only the newest few cards; every other unresolved interactive card is
+  // fetched in one batched `/history/cards` call. Because hydration is keyed by
+  // message id, it works for any loaded segment and survives a cache restore.
+  const cardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cardPendingIdsRef = useRef<Set<string>>(new Set());
+  const cardInflightIdsRef = useRef<Set<string>>(new Set());
+  const cardAttemptsRef = useRef<Map<string, number>>(new Map());
+  // Per-id nonce for replace intent. An old batch may clear only the generation
+  // it captured, never a newer refresh's re-armed replacement intent.
+  const cardReplaceVersionsRef = useRef(new Map<string, number>());
+  const cardReplaceVersionCounterRef = useRef(0);
+  const cardControllersRef = useRef<Set<AbortController>>(new Set());
+
+  const clearCardHydrationTimer = useCallback(() => {
+    if (cardTimerRef.current) clearTimeout(cardTimerRef.current);
+    cardTimerRef.current = null;
+  }, []);
+
+  const cancelCardHydration = useCallback(() => {
+    clearCardHydrationTimer();
+    cardPendingIdsRef.current.clear();
+    cardReplaceVersionsRef.current.clear();
+    for (const controller of cardControllersRef.current) controller.abort();
+    cardControllersRef.current.clear();
+  }, [clearCardHydrationTimer]);
+
+  const patchHydratedCards = useCallback((
+    sessionId: string,
+    hydrated: Record<string, { card?: HistoryMessageItem['card']; content?: string }>,
+    baseVersionById?: ReadonlyMap<string, CardBaseVersion>,
+    replaceIds?: ReadonlySet<string>,
+  ): void => {
+    startTransition(() => {
+      setHistoryState(prev => {
+        if (!prev || prev.sessionId !== sessionId) return prev;
+        const { messages, appliedIds } = mergeHydratedCards(prev.messages, hydrated, baseVersionById, replaceIds);
+        if (messages === prev.messages && appliedIds.length === 0) return prev;
+        // Successfully hydrated ids no longer need deferred re-hydration, so the
+        // LRU projection does not carry stale deferred ids across a reopen.
+        const applied = new Set(appliedIds);
+        const deferredCardIds = (prev.deferredCardIds ?? []).filter(id => !applied.has(id));
+        const deferredCardCount = prev.deferredCardIds
+          ? deferredCardIds.length
+          : Math.max(0, (prev.deferredCardCount ?? 0) - appliedIds.length);
+        return { ...prev, messages, deferredCardIds, deferredCardCount };
+      });
+    });
+  }, []);
+
+  const flushCardHydration = useCallback(async (sessionId: string): Promise<void> => {
+    cardTimerRef.current = null;
+    const ids = [...cardPendingIdsRef.current]
+      .filter(id => !cardInflightIdsRef.current.has(id))
+      .slice(0, CARD_HYDRATION_MAX_IDS);
+    cardPendingIdsRef.current = new Set([...cardPendingIdsRef.current].filter(id => !ids.includes(id)));
+    if (ids.length === 0) return;
+
+    ids.forEach(id => cardInflightIdsRef.current.add(id));
+    // Snapshot content/updateTime and the immutable card reference. A refresh
+    // that changes any of them invalidates this batch's patch (compare-and-swap).
+    const currentMessages = historyStateRef.current?.messages ?? [];
+    const baseVersionById = new Map<string, CardBaseVersion>(
+      ids.map(id => {
+        const msg = currentMessages.find(m => m.messageId === id);
+        return [id, { content: msg?.content, updateTime: msg?.updateTime, card: msg?.card }];
+      }),
+    );
+    // Capture replace generations with the batch. A refresh can re-arm an id
+    // while this request is in flight; this batch must neither consume nor clear
+    // that newer generation.
+    const replaceVersions = new Map<string, number>();
+    for (const id of ids) {
+      const version = cardReplaceVersionsRef.current.get(id);
+      if (version !== undefined) replaceVersions.set(id, version);
+    }
+    const replaceIds = new Set(replaceVersions.keys());
+    const controller = new AbortController();
+    cardControllersRef.current.add(controller);
+    try {
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(sessionId)}/history/cards?messageIds=${encodeURIComponent(ids.join(','))}`,
+        { cache: 'no-store', signal: controller.signal },
+      );
+      if (!res.ok) throw new Error(`cards_${res.status}`);
+      const body = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
+      const cardsByMessageId = body?.cardsByMessageId as Record<string, { card?: HistoryMessageItem['card']; content?: string }> | undefined;
+      if (cardsByMessageId && typeof cardsByMessageId === 'object') {
+        patchHydratedCards(sessionId, cardsByMessageId, baseVersionById, replaceIds);
+      }
+      // HTTP 200: the server made its bounded best effort. Clear only the replace
+      // generations captured by this batch; newer re-arms have a different nonce.
+      for (const id of ids) {
+        cardAttemptsRef.current.delete(id);
+        if (cardReplaceVersionsRef.current.get(id) === replaceVersions.get(id)) {
+          cardReplaceVersionsRef.current.delete(id);
+        }
+      }
+    } catch (error) {
+      if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
+      // Network/5xx: preserve intent and retry, capped per id.
+      const retryable = ids.filter((id) => {
+        const attempts = (cardAttemptsRef.current.get(id) ?? 0) + 1;
+        cardAttemptsRef.current.set(id, attempts);
+        return attempts <= CARD_HYDRATION_MAX_ATTEMPTS;
+      });
+      if (retryable.length > 0) {
+        retryable.forEach(id => cardPendingIdsRef.current.add(id));
+        if (!cardTimerRef.current) {
+          cardTimerRef.current = setTimeout(() => void flushCardHydration(sessionId), CARD_HYDRATION_DEBOUNCE_MS);
+        }
+      }
+    } finally {
+      ids.forEach(id => cardInflightIdsRef.current.delete(id));
+      cardControllersRef.current.delete(controller);
+      // New ids (including ones that overlapped this batch) may be pending.
+      if (cardPendingIdsRef.current.size > 0 && activeSessionRef.current === sessionId && !cardTimerRef.current) {
+        cardTimerRef.current = setTimeout(() => void flushCardHydration(sessionId), CARD_HYDRATION_DEBOUNCE_MS);
+      }
+    }
+  }, [patchHydratedCards]);
+
+  const scheduleCardHydration = useCallback((
+    sessionId: string,
+    messages: readonly HistoryMessageItem[],
+    options: { deferredIds?: readonly string[] } = {},
+  ): void => {
+    // Server-reported cold ids: fetch even if a partial Format A card exists,
+    // and allow the response to replace it (CAS-gated in the merge).
+    for (const rawId of options.deferredIds ?? []) {
+      const id = String(rawId ?? '');
+      if (!CARD_ID_RE.test(id)) continue;
+      if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
+      cardPendingIdsRef.current.add(id);
+      cardReplaceVersionsRef.current.set(id, ++cardReplaceVersionCounterRef.current);
+    }
+    for (const message of messages) {
+      const id = message.messageId;
+      if (!id || !CARD_ID_RE.test(id) || message.msgType !== 'interactive' || message.deleted || message.card) continue;
+      if (cardPendingIdsRef.current.has(id)) continue;
+      if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
+      // Add even when in flight: flush excludes in-flight ids from the current
+      // batch but retains them in pending so a follow-up batch covers them.
+      cardPendingIdsRef.current.add(id);
+    }
+    if (cardPendingIdsRef.current.size > 0 && !cardTimerRef.current) {
+      cardTimerRef.current = setTimeout(() => void flushCardHydration(sessionId), CARD_HYDRATION_DEBOUNCE_MS);
+      (cardTimerRef.current as { unref?: () => void }).unref?.();
+    }
+  }, [flushCardHydration]);
+
+  const abortReactionHydration = useCallback(() => {
+    for (const controller of reactionControllersRef.current) controller.abort();
+    reactionControllersRef.current.clear();
+  }, []);
+
+  const hydrateHistoryReactions = useCallback((
+    sessionId: string,
+    messages: readonly HistoryMessageItem[],
+    seq: number,
+  ): void => {
+    // Every page is read oldest→newest and prepended above the junction with
+    // the already-visible list. The newest end of a fetched segment is the
+    // first part reached while scrolling up from that junction, so it is the
+    // batch worth hydrating first.
+    const visible = messages.slice(-REACTIONS_PER_VISIBLE_BATCH);
+    const ids = [...new Set(visible
+      .filter(message => !message.deleted && message.reactions === undefined
+        && typeof message.messageId === 'string' && message.messageId.startsWith('om_'))
+      .map(message => message.messageId!))];
+    if (ids.length === 0) return;
+    const controller = new AbortController();
+    reactionControllersRef.current.add(controller);
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/history/reactions?messageIds=${encodeURIComponent(ids.join(','))}`,
+          { cache: 'no-store', signal: controller.signal },
+        );
+        if (!res.ok || requestGenRef.current !== seq) return;
+        const body = await res.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        const byId = body?.reactionsByMessageId as Record<string, HistoryReaction[]> | undefined;
+        if (!byId || typeof byId !== 'object') return;
+        startTransition(() => {
+          setHistoryState(prev => {
+            if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
+            return {
+              ...prev,
+              messages: prev.messages.map(message => (
+                message.messageId && Array.isArray(byId[message.messageId])
+                  ? { ...message, reactions: byId[message.messageId] }
+                  : message
+              )),
+            };
+          });
+        });
+      } catch { /* graceful degradation, including intentional abort */ }
+      finally {
+        reactionControllersRef.current.delete(controller);
+      }
+    })();
+  }, []);
+
+  const revalidate = useCallback(async (sessionId: string): Promise<void> => {
+    const seq = ++requestGenRef.current;
+    paginationOperationRef.current += 1;
+    // A refresh supersedes an earlier-page response. Clear its visible busy bit
+    // immediately; the stale response will fail the generation check below.
+    setHistoryState(prev => (
+      prev && prev.sessionId === sessionId && prev.loadingMore
+        ? { ...prev, loadingMore: false }
+        : prev
+    ));
+    try {
+      const { response, body } = await sessionHistoryRequests.refresh(sessionId);
+      if (requestGenRef.current !== seq) return;
+      if (!response.ok || body?.ok === false || !isHistoryPage(body)) {
+        const error = String(body?.error ?? response.status);
+        setHistoryState(prev => prev && prev.sessionId === sessionId && prev.loading
+          ? { ...prev, loading: false, error }
+          : prev);
+        return;
+      }
+      const latest: HistoryMessageItem[] = body.messages;
+      latestCommittedRef.current += 1;
+      startTransition(() => {
+        setHistoryState(prev => {
+          if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
+          const latestIds = new Set(latest.map(message => message.messageId).filter(Boolean));
+          const earliestLatestTime = latest[0]?.createTime;
+          const seenOlderIds = new Set<string>();
+          const preservedOlder = loadedOlderRef.current && typeof earliestLatestTime === 'number'
+            ? prev.messages.filter(message => {
+              if ((message as { _optimistic?: boolean })._optimistic) return false;
+              if (typeof message.createTime !== 'number' || message.createTime > earliestLatestTime) return false;
+              if (message.messageId) {
+                if (latestIds.has(message.messageId) || seenOlderIds.has(message.messageId)) return false;
+                seenOlderIds.add(message.messageId);
+              }
+              return true;
+            })
+            : [];
+          const mergedLatest = mergeOptimisticHistoryMessages(latest, prev.messages);
+          const messages = preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest;
+          // Reconcile rather than union forever: older ids survive only with their
+          // preserved messages; latest ids are owned by this fresh page. A latest
+          // card that is now fully resolved therefore leaves the deferred set.
+          const preservedOlderIds = new Set(preservedOlder.map(message => message.messageId).filter(Boolean));
+          const visibleIds = new Set(messages.map(message => message.messageId).filter(Boolean));
+          const deferredCardIds = Array.from(new Set([
+            ...(prev.deferredCardIds ?? []).filter(id => preservedOlderIds.has(id)),
+            ...(Array.isArray(body.deferredCardIds) ? body.deferredCardIds : [])
+              .filter((id: unknown): id is string => typeof id === 'string' && visibleIds.has(id)),
+          ]));
+          return {
+            ...prev,
+            loading: false,
+            loadingMore: false,
+            loadMoreFailed: false,
+            error: undefined,
+            staleHint: undefined,
+            ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
+            scope: body.scope === 'chat' ? 'chat' : body.scope === 'thread' ? 'thread' : prev.scope,
+            deferredCardCount: deferredCardIds.length,
+            deferredCardIds,
+            messages,
+            ...(loadedOlderRef.current
+              ? {}
+              : {
+                  hasMore: Boolean(body.hasMore && body.pageToken),
+                  pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+                }),
+          };
+        });
+      });
+      hydrateHistoryReactions(sessionId, latest, seq);
+      // The bounded list response resolved only the newest few cards; fetch the
+      // remaining unresolved/deferred card ids in one background batch.
+      scheduleCardHydration(sessionId, latest, { deferredIds: body.deferredCardIds });
+    } catch (error) {
+      if (requestGenRef.current !== seq) return;
+      setHistoryState(prev => prev && prev.sessionId === sessionId && prev.loading
+        ? { ...prev, loading: false, error: String(error) }
+        : prev);
+    }
+  }, [hydrateHistoryReactions, scheduleCardHydration]);
+
+  const openSession = useCallback((sessionId: string, row?: any): void => {
+    const seq = ++requestGenRef.current;
+    cancelCardHydration();
+    cardAttemptsRef.current.clear();
+    abortReactionHydration();
+    activeSessionRef.current = sessionId;
+    loadedOlderRef.current = false;
+    sessionHistoryRequests.activate(sessionId);
+
+    const cached = sessionHistoryLruCache.get(sessionId);
+    if (cached) {
+      loadedOlderRef.current = cached.loadedOlder;
+      setHistoryState({ ...cached.state, loading: false, loadingMore: false });
+      // Re-hydrate unresolved/deferred cards across every restored segment.
+      scheduleCardHydration(sessionId, cached.state.messages, { deferredIds: cached.state.deferredCardIds });
+      void revalidate(sessionId);
+      return;
+    }
+
+    setHistoryState({ sessionId, loading: true, messages: [] });
+    void (async () => {
+      try {
+        const { response, body } = await sessionHistoryRequests.initial(sessionId);
+        if (requestGenRef.current !== seq) return;
+        if (!response.ok || body?.ok === false) {
+          const errCode = String(body?.error ?? response.status);
+          let staleHint: HistoryState['staleHint'];
+          if ((errCode === 'not_found_yet' || errCode === 'not_found') && row?.larkAppId) {
+            try {
+              const status = await fetch('/api/update/status', { cache: 'no-store' }).then(res => res.json()) as {
+                diskVersion?: string;
+                runningDaemons?: Array<{ larkAppId: string; version?: string }>;
+              };
+              const running = status.runningDaemons?.find(daemon => daemon.larkAppId === row.larkAppId)?.version;
+              if (daemonVersionDiffersFromDisk(running, status.diskVersion)) {
+                staleHint = {
+                  running: stripBotmuxVersionPrefix(running!),
+                  disk: stripBotmuxVersionPrefix(status.diskVersion!),
+                };
+              }
+            } catch { /* raw not_found only */ }
+          }
+          if (requestGenRef.current !== seq) return;
+          setHistoryState(prev => prev && prev.sessionId === sessionId ? {
+            ...prev,
+            loading: false,
+            error: errCode,
+            staleHint,
+          } : prev);
+          return;
+        }
+        if (!isHistoryPage(body)) {
+          setHistoryState(prev => prev && prev.sessionId === sessionId ? {
+            ...prev, loading: false, error: t('sessions.history.invalidPage'),
+          } : prev);
+          return;
+        }
+        const pageState = historyStateFromPage(sessionId, body);
+        latestCommittedRef.current += 1;
+        const deferredIds: string[] = Array.isArray(body.deferredCardIds) ? body.deferredCardIds : [];
+        setHistoryState(prev => prev && prev.sessionId === sessionId ? {
+          ...pageState,
+          deferredCardCount: typeof body.deferredCardCount === 'number' ? body.deferredCardCount : 0,
+          deferredCardIds: Array.from(new Set(deferredIds)),
+          messages: mergeOptimisticHistoryMessages(pageState.messages, prev.messages),
+        } : prev);
+        if (body.cacheHit === true) {
+          scheduleCardHydration(sessionId, pageState.messages, { deferredIds });
+          void revalidate(sessionId);
+          return;
+        }
+        hydrateHistoryReactions(sessionId, pageState.messages, seq);
+        scheduleCardHydration(sessionId, pageState.messages, { deferredIds });
+      } catch (error) {
+        if (requestGenRef.current !== seq) return;
+        setHistoryState(prev => prev && prev.sessionId === sessionId ? {
+          ...prev,
+          loading: false,
+          error: String(error),
+        } : prev);
+      }
+    })();
+  }, [abortReactionHydration, cancelCardHydration, hydrateHistoryReactions, revalidate, scheduleCardHydration]);
+
+  const openHistoryModal = useCallback((row: any): void => {
+    if (!sessionSupports(row, 'history')) return;
+    openSession(String(row.sessionId), row);
+  }, [openSession]);
+
+  const openHistoryById = useCallback((sessionId: string): void => {
+    if (sessionId) openSession(sessionId);
+  }, [openSession]);
+
+  const closeHistoryModal = useCallback((): void => {
+    const sessionId = activeSessionRef.current;
+    activeSessionRef.current = null;
+    requestGenRef.current += 1;
+    loadedOlderRef.current = false;
+    cancelCardHydration();
+    abortReactionHydration();
+    if (sessionId) sessionHistoryRequests.deactivate(sessionId);
+    setHistoryState(null);
+  }, [abortReactionHydration, cancelCardHydration]);
+
+  const loadMoreSessionHistory = useCallback((): void => {
+    const current = historyStateRef.current;
+    if (!current || current.loading || current.loadingMore || !current.hasMore || !current.pageToken) return;
+    const { sessionId, pageToken } = current;
+    const seq = requestGenRef.current;
+    const latestCommitted = latestCommittedRef.current;
+    const paginationOperation = ++paginationOperationRef.current;
+    setHistoryState(prev => prev && prev.sessionId === sessionId
+      ? { ...prev, loadingMore: true, loadMoreFailed: false }
+      : prev);
+    void (async () => {
+      try {
+        const { response, body } = await sessionHistoryRequests.earlier(sessionId, pageToken);
+        if (requestGenRef.current !== seq || paginationOperationRef.current !== paginationOperation) return;
+        const latestNow = historyStateRef.current;
+        if (latestCommittedRef.current !== latestCommitted
+          || !latestNow || latestNow.sessionId !== sessionId || latestNow.pageToken !== pageToken) {
+          // The latest page moved while this older request was in flight. Its
+          // cursor is no longer adjacent to the visible window; never prepend it.
+          setHistoryState(currentState => currentState?.sessionId === sessionId
+            ? { ...currentState, loadingMore: false, loadMoreFailed: false }
+            : currentState);
+          return;
+        }
+        if (!response.ok || body?.ok === false || !isHistoryPage(body, pageToken)) {
+          throw new Error('history_page_unavailable');
+        }
+        const older: HistoryMessageItem[] = body.messages;
+        const deferredIds: string[] = Array.isArray(body.deferredCardIds) ? body.deferredCardIds : [];
+        loadedOlderRef.current = true;
+        startTransition(() => {
+          setHistoryState(currentState => {
+            if (!currentState || currentState.sessionId !== sessionId || requestGenRef.current !== seq) return currentState;
+            const seen = new Set(currentState.messages.map(message => message.messageId).filter(Boolean));
+            const uniqueOlder = older.filter(message => !message.messageId || !seen.has(message.messageId));
+            const messages = [...uniqueOlder, ...currentState.messages];
+            const visibleIds = new Set(messages.map(message => message.messageId).filter(Boolean));
+            const deferredCardIds = Array.from(new Set([
+              ...(currentState.deferredCardIds ?? []),
+              ...deferredIds,
+            ])).filter(id => visibleIds.has(id));
+            return {
+              ...currentState,
+              loadingMore: false,
+              loadMoreFailed: false,
+              messages,
+              hasMore: Boolean(body.hasMore && body.pageToken),
+              pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+              deferredCardCount: deferredCardIds.length,
+              deferredCardIds,
+            };
+          });
+        });
+        hydrateHistoryReactions(sessionId, older, seq);
+        // Resolve the cold/deferred cards in this older segment by id, replacing
+        // any partial Format A card under the CAS guard.
+        scheduleCardHydration(sessionId, older, { deferredIds });
+      } catch {
+        if (requestGenRef.current !== seq) return;
+        setHistoryState(currentState => currentState?.sessionId === sessionId
+          ? { ...currentState, loadingMore: false, loadMoreFailed: true }
+          : currentState);
+      }
+    })();
+  }, [hydrateHistoryReactions, scheduleCardHydration]);
+
+  const appendHistoryOptimisticMessage = useCallback((sessionId: string, message: UserBridgeOptimisticMessage): void => {
+    setHistoryState(prev => {
+      if (!prev || prev.sessionId !== sessionId) return prev;
+      return {
+        ...prev,
+        loading: false,
+        error: undefined,
+        messages: appendOptimisticHistoryMessage(prev.messages, message),
+      };
+    });
+  }, []);
+
+  const updateHistoryReactions = useCallback((
+    sessionId: string,
+    messageId: string,
+    reactions: HistoryReaction[],
+  ): void => {
+    startTransition(() => {
+      setHistoryState(prev => {
+        if (!prev || prev.sessionId !== sessionId) return prev;
+        return {
+          ...prev,
+          messages: prev.messages.map(message => message.messageId === messageId
+            ? { ...message, reactions }
+            : message),
+        };
+      });
+    });
+  }, []);
+
+  const preloadHistory = useCallback((row: any): void => {
+    if (sessionSupports(row, 'history')) sessionHistoryRequests.preload(String(row.sessionId));
+  }, []);
+
+  const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
+    await revalidate(sessionId);
+  }, [revalidate]);
+
+  useEffect(() => {
+    if (!historyState || historyState.loading || historyState.error) return;
+    sessionHistoryLruCache.put(historyState.sessionId, historyState, loadedOlderRef.current);
+  }, [historyState]);
+
+  useEffect(() => () => {
+    requestGenRef.current += 1;
+    cancelCardHydration();
+    abortReactionHydration();
+    const sessionId = activeSessionRef.current;
+    activeSessionRef.current = null;
+    if (sessionId) sessionHistoryRequests.deactivate(sessionId);
+  }, [abortReactionHydration, cancelCardHydration]);
+
+  return {
+    historyState,
+    openHistoryModal,
+    openHistoryById,
+    closeHistoryModal,
+    loadMoreSessionHistory,
+    appendHistoryOptimisticMessage,
+    updateHistoryReactions,
+    refreshHistoryModal,
+    preloadHistory,
+  };
+}
