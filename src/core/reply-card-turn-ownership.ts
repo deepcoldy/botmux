@@ -14,14 +14,12 @@ interface ReplyCardTurnOwner {
 }
 
 const owners = new WeakMap<DaemonSession, ReplyCardTurnOwner>();
-const supersededByDirectSubmit = new WeakMap<DaemonSession, string>();
 
 export function noteNextStepDirectSubmit(ds: DaemonSession): void {
   // A hook or screen frame can arrive before the first silent fire, when
   // there is no persisted hold yet and no terminal_input timestamp.
   const reply = ds.session.silentScheduleNextStep?.replyTurnId ?? currentReplyCardTurnId(ds) ?? ds.session.lastTurn?.turnId;
-  if (reply) supersededByDirectSubmit.set(ds, reply);
-  revokeScheduledNextStep(ds);
+  if (reply) revokeScheduledNextStep(ds, undefined, reply);
 }
 
 export function noteReplyCardTurnOwner(ds: DaemonSession, turnId: string): void {
@@ -49,6 +47,7 @@ export function currentNextStepTurnId(ds: DaemonSession): string | undefined {
   const humanActivity = Math.max(ds.lastHumanMessageAt ?? 0, ds.lastDirectTerminalInputAt ?? 0);
   const held = ds.session.silentScheduleNextStep;
   if (held && inputs.includes(held.scheduledTurnId)) {
+    if (ds.session.nextStepRevocations?.replyIds.includes(held.replyTurnId)) return;
     // A schedule can overwrite both replay and routing. Never infer a previous
     // owner from silence alone: a newer ordinary input may have intervened.
     if (ds.lastMessageAt !== held.at || humanActivity > held.at || !isSilentScheduledTurn(ds, held.scheduledTurnId)
@@ -63,7 +62,7 @@ export function currentNextStepTurnId(ds: DaemonSession): string | undefined {
   }
 
   const turnId = current ?? last?.turnId;
-  if (!turnId || supersededByDirectSubmit.get(ds) === turnId || isTurnDisplacedByInput(ds, turnId)
+  if (!turnId || ds.session.nextStepRevocations?.replyIds.includes(turnId) || isTurnDisplacedByInput(ds, turnId)
     || isTurnBlocked(ds, turnId) || lineage.some(id => id !== undefined && id !== turnId)) return;
   // A human input can be admitted before its attachments and CLI payload are ready.
   if (last?.turnId === turnId && humanActivity > last.at) return;

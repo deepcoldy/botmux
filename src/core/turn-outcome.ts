@@ -102,8 +102,9 @@ function invalidateScheduledNextStep(ds: DaemonSession, turnId?: string): boolea
 }
 
 /** A final receipt or human takeover can precede terminal settlement indefinitely. */
-export function revokeScheduledNextStep(ds: DaemonSession, turnId?: string): void {
-  if (!invalidateScheduledNextStep(ds, turnId)) return;
+export function revokeScheduledNextStep(ds: DaemonSession, turnId?: string, directReplyId?: string): void {
+  const revoked = directReplyId ? retireSilentNextStep(ds.session, directReplyId) : invalidateScheduledNextStep(ds, turnId);
+  if (!revoked) return;
   const { sessionId, status } = ds.session;
   try {
     if (status === 'active' && sessionStore.getSession(sessionId)?.status === 'active') {

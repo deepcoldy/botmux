@@ -1,27 +1,40 @@
 import type { DaemonSession } from './types.js';
 
-// A visible receipt or takeover cannot be undone by rolling the session row
-// back. Keep only the exact revoked reply, so a newer suggestion is unaffected.
-const revokedReplies = new WeakMap<DaemonSession['session'], string>();
+// Whole-row writers can replay a snapshot taken several replies ago.
+const MAX_REVOKED_REPLIES = 256;
 
-export function retireSilentNextStep(session: DaemonSession['session']): void {
-  if (!session.silentScheduleNextStep) return;
-  revokedReplies.set(session, session.silentScheduleNextStep.replyTurnId);
-  delete session.silentScheduleNextStep;
+export function retireSilentNextStep(session: DaemonSession['session'], reply = session.silentScheduleNextStep?.replyTurnId): boolean {
+  if (!reply) return false;
+  if (session.silentScheduleNextStep?.replyTurnId === reply) delete session.silentScheduleNextStep;
+  const prior = session.nextStepRevocations;
+  if (prior?.replyIds.includes(reply)) return false;
+  session.nextStepRevocations = {
+    revision: (prior?.revision ?? 0) + 1,
+    replyIds: [reply, ...(prior?.replyIds ?? [])].slice(0, MAX_REVOKED_REPLIES),
+  };
+  return true;
 }
 
-export function reapplySilentNextStepRevocation(session: DaemonSession['session'], cached = session): boolean {
-  const local = revokedReplies.get(session);
-  const inherited = revokedReplies.get(cached);
-  const reply = session.silentScheduleNextStep?.replyTurnId;
-  // A rollback can join two objects that saw different replies revoked.
-  if (reply && (reply === local || reply === inherited)) {
-    retireSilentNextStep(session);
-    return true;
+export function reapplySilentNextStepRevocation(
+  session: DaemonSession['session'],
+  inherited?: DaemonSession['session']['nextStepRevocations'],
+): boolean {
+  const prior = session.nextStepRevocations;
+  if (!prior) {
+    if (!inherited) return false;
+    session.nextStepRevocations = inherited;
+  } else if (inherited && inherited !== prior) {
+    // A stale snapshot or failure marker must not evict newer revocations.
+    const [newer, older] = inherited.revision > prior.revision ? [inherited, prior] : [prior, inherited];
+    session.nextStepRevocations = {
+      revision: newer.revision,
+      replyIds: [...new Set([...newer.replyIds, ...older.replyIds])].slice(0, MAX_REVOKED_REPLIES),
+    };
   }
-  // A fresh snapshot may itself become the next cache entry.
-  if (!local && inherited) revokedReplies.set(session, inherited);
-  return false;
+  const held = session.silentScheduleNextStep;
+  if (!held || !session.nextStepRevocations!.replyIds.includes(held.replyTurnId)) return false;
+  delete session.silentScheduleNextStep;
+  return true;
 }
 
 // Silent schedule turn ids are intentionally retained past turn_terminal: a

@@ -38856,7 +38856,7 @@ function markPromptReadyFromPty(observedBackend: SessionBackend, source: IdleEvi
 }
 
 /** Push a coarse screen status without waiting for the periodic sampler. */
-function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolean; clearTurnId?: boolean; directSubmit?: boolean }): void {
+function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolean; clearTurnId?: boolean; directSubmit?: boolean; directSubmitId?: string }): void {
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) return;
   if (!renderer) return;
   const { content } = renderer.snapshot();
@@ -38873,6 +38873,7 @@ function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolea
     // represents real new work (prompt_submitted hook) sets this. Keep-alive
     // clears the turn id without this flag, so the daemon can tell them apart.
     ...(opts?.directSubmit ? { directSubmit: true } : {}),
+    ...(opts?.directSubmitId ? { directSubmitId: opts.directSubmitId } : {}),
   });
 }
 
@@ -66718,32 +66719,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       const fromKeepalive = !nativeWake && typeof msg.fingerprint === 'string'
         && inFlightKeepaliveFingerprints.has(msg.fingerprint);
       if (fromKeepalive) inFlightKeepaliveFingerprints.delete(msg.fingerprint!);
-      // Provenance is independent of the ready→working screen edge: emit it for
-      // real direct-submits so a direct-submit after a terminal whose
-      // prompt_ready never fired still opens the daemon's live-work episode.
-      // This signal carries no status and never repaints a card.
-      let directSubmitId: string | undefined;
-      if (!fromKeepalive) {
-        if (nativeWake) directSubmitId = `native-wake:${nativeWake.requestId}`;
-        else if (typeof directSubmitBindingTracker !== 'undefined') {
-          directSubmitId = directSubmitBindingTracker.startSubmission(now);
-        }
-      }
-      if (!fromKeepalive) send({ type: 'direct_submit_started', ...(directSubmitId ? { directSubmitId } : {}) });
-      if (wasPromptReady) {
-        idleDetector?.reset();
-        log('User prompt submitted via hook — publishing working state');
-        // Web 终端/沙箱 hook 直提路径无 managed turn；显式 clearTurnId 避免携带
-        // 遗留的上一轮已终态 turnId，防止边沿更新误归因到历史 turn。directSubmit
-        // 必须跟随 keepalive 归属：keepalive 也向 ready 的 CLI 注入并走同一 ready
-        // 分支，若固定 true 会让它的 working 帧在 daemon 侧误开 live-work episode、
-        // 把已 idle 的卡片翻回 working。仅真实直提（!fromKeepalive）才置位。
-        publishScreenStatus('working', {
-          force: true,
-          clearTurnId: true,
-          ...(fromKeepalive ? {} : { directSubmit: true }),
-        });
-      }
+      // A managed IM or scheduled input also fires UserPromptSubmit. Match
+      // its receipt before attributing either signal to a terminal takeover.
       const submitted: WrittenInputIdentity | undefined = nativeWake ? undefined
         : typeof writtenInputs.takeSubmittedIdentity === 'function'
         ? writtenInputs.takeSubmittedIdentity(msg)
@@ -66753,6 +66730,30 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             const turnId = writtenInputs.takeSubmitted(msg);
             return turnId ? { turnId } : undefined;
           })();
+      const directSubmit = !fromKeepalive && !submitted;
+      // Provenance is independent of the ready→working screen edge: emit it for
+      // real direct-submits so a direct-submit after a terminal whose
+      // prompt_ready never fired still opens the daemon's live-work episode.
+      // This signal carries no status and never repaints a card.
+      let directSubmitId: string | undefined;
+      if (directSubmit) {
+        if (nativeWake) directSubmitId = `native-wake:${nativeWake.requestId}`;
+        else if (typeof directSubmitBindingTracker !== 'undefined') {
+          directSubmitId = directSubmitBindingTracker.startSubmission(now);
+        }
+      }
+      if (directSubmit) send({ type: 'direct_submit_started', ...(directSubmitId ? { directSubmitId } : {}) });
+      if (wasPromptReady) {
+        idleDetector?.reset();
+        log('User prompt submitted via hook — publishing working state');
+        // 只给真实直提的工作帧加标记，避免保活和已归属的输入撤销回复建议。
+        publishScreenStatus('working', {
+          force: true,
+          clearTurnId: true,
+          ...(directSubmit ? { directSubmit: true } : {}),
+          ...(directSubmitId ? { directSubmitId } : {}),
+        });
+      }
       const submittedTurnId = submitted?.turnId;
       const supersedesHold = typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld()
         && typeof supersedeBackgroundAuthorityHold === 'function'

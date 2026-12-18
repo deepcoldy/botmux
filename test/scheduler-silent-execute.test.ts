@@ -240,6 +240,7 @@ vi.mock('../src/adapters/hook-installer.js', () => ({
 import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } from '../src/core/session-manager.js';
 import { createCardClickTurnBinder } from '../src/services/card-click-turn-bind.js';
 import { nextStepIo } from '../src/core/next-step-io.js';
+import { noteNextStepDirectSubmit } from '../src/core/reply-card-turn-ownership.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { markSessionActivity } from '../src/core/session-activity.js';
 import { noteTurnBlockedAndSettle, noteTurnInputActivity, recordTurnOutcome, recoverTurnDeliveryBlocksFromMarkers } from '../src/core/turn-outcome.js';
@@ -1387,6 +1388,17 @@ describe('executeScheduledTask — live-session injection', () => {
       { recoveryHandled: false, isFinalDelivered: () => delivered });
     return { ds, activeSessions, fire, finish, accept };
   }
+
+  it('does not carry a superseded reply into the first quiet fire after restart', async () => {
+    const { ds, activeSessions, fire, accept } = scheduledNextStep();
+    noteNextStepDirectSubmit(ds);
+    const session = structuredClone(ds.session);
+    activeSessions.set(sessionKey(ROOT, APP), { ...liveSession('idle'), session,
+      lastCliInputTurnId: session.lastCliInputTurnId });
+    await fire('first');
+    expect(sendWorkerInputMock).toHaveBeenCalledTimes(1);
+    expect(await accept()).toMatchObject({ ok: false, reason: 'stale_next_step' });
+  });
 
   it.each(['live', 'restart', 'refused then retried'] as const)('keeps the editable next step across quiet fires (%s)', async mode => {
     const { ds, activeSessions, fire, finish, accept } = scheduledNextStep(mode === 'live' ? 'chat' : 'thread');

@@ -1395,6 +1395,8 @@ export interface Session {
   lastCliInputTurnId?: string;
   /** Reply still eligible for an editable next step before this silent fire took over the replay input. */
   silentScheduleNextStep?: { replyTurnId: string; scheduledTurnId: string; at: number; since: number };
+  /** Recent replies superseded by terminal input or a non-quiet scheduled turn. */
+  nextStepRevocations?: { revision: number; replyIds: string[] };
   /** Structured companion for lastCliInput so retry_last_task can preserve a
    * clean Codex App turn. The legacy string remains authoritative fallback. */
   lastCodexAppInput?: CodexAppTurnInput;
@@ -3701,6 +3703,8 @@ export type WorkerToDaemonBase =
        *  keep-alive also clears the turn id but never sets this, so it cannot
        *  flip a settled card back to working. Omitted everywhere else. */
       directSubmit?: boolean;
+      /** Same physical submission as direct_submit_started, even if its working frame arrives late. */
+      directSubmitId?: string;
       /** The main turn has ended but this many background tasks it launched are
        *  still running (card: 「主回合已结束 · 后台子任务运行中（N）」). Omitted
        *  otherwise. Never changes the reported status; the card shows it and the

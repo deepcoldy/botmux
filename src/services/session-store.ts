@@ -15,6 +15,7 @@ import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import {
   withChatSessionCreationFenceSync,
   withChatSessionCreationTransactionSync,
@@ -85,7 +86,7 @@ import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.j
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
 import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
-import { reapplySilentNextStepRevocation } from '../core/silent-schedule-turns.js';
+import { reapplySilentNextStepRevocation, retireSilentNextStep } from '../core/silent-schedule-turns.js';
 export type { HolderReason } from './session-store-copy.js';
 
 let sessions: Map<string, Session> = new Map();
@@ -1250,6 +1251,38 @@ function getDbPath(): string {
   return storeDbPath(requireCurrentAppId(), config.session.dataDir);
 }
 
+// Direct terminal submissions have no delivery marker. If SQLite rejects a
+// revocation, retain the bounded reply IDs independently of SQLite readback.
+function nextStepRevocationPath(sessionId: string): string {
+  return join(dirname(getDbPath()), `next-step-${createHash('sha256').update(sessionId).digest('hex')}.revoked`);
+}
+
+function saveNextStepRevocations(session: Session): void {
+  if (!session.nextStepRevocations) return;
+  try {
+    atomicWriteFileSync(nextStepRevocationPath(session.sessionId), JSON.stringify(session.nextStepRevocations),
+      { durable: true, followTargetSymlink: false, mode: 0o600 });
+  } catch (error) {
+    logger.warn(`Failed to save next step revocation: ${String(error)}`);
+  }
+}
+
+function recoverNextStepRevocation(session: Session): void {
+  if (session.status !== 'active') return;
+  try {
+    const path = nextStepRevocationPath(session.sessionId);
+    if (!existsSync(path)) return;
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    if (!Number.isSafeInteger(saved?.revision) || !Array.isArray(saved.replyIds)
+      || !saved.replyIds.every((id: unknown) => typeof id === 'string')) throw new Error('invalid next step revocations');
+    reapplySilentNextStepRevocation(session, saved);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      retireSilentNextStep(session, session.silentScheduleNextStep?.replyTurnId ?? session.lastTurn?.turnId);
+    }
+  }
+}
+
 function ensureDir(): void {
   const dir = config.session.dataDir;
   if (!existsSync(dir)) {
@@ -1982,6 +2015,7 @@ function load(): void {
     sessions = new Map();
     throw err;
   }
+  for (const session of sessions.values()) recoverNextStepRevocation(session);
   logger.info(`Loaded ${sessions.size} sessions from ${dbFp}`);
   loaded = true;
 }
@@ -2302,7 +2336,7 @@ export function persistActiveRemoteLineagesExactBatch(
 
 // Exact metadata writers bypass persistRow but still rewrite the entire row.
 function serializeOwnedSessionUpdate(row: Session): string {
-  reapplySilentNextStepRevocation(row, sessions.get(row.sessionId));
+  reapplySilentNextStepRevocation(row, sessions.get(row.sessionId)?.nextStepRevocations);
   return JSON.stringify(row);
 }
 
@@ -2331,12 +2365,13 @@ function persistRow(session: Session, options: {
   testOnlyBeforeRowPersist?.(session.sessionId);
   // A fresh transaction row can predate a failed revocation. Strip the held
   // reply before either the durable write or the post-commit cache refresh.
-  reapplySilentNextStepRevocation(session, sessions.get(session.sessionId));
+  reapplySilentNextStepRevocation(session, sessions.get(session.sessionId)?.nextStepRevocations);
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
   let durableWasActive = false;
   let durableChatId: string | undefined;
   if (existing) {
     const durable = JSON.parse(existing.row) as Session;
+    reapplySilentNextStepRevocation(session, durable.nextStepRevocations);
     durableWasActive = durable.status === 'active';
     durableChatId = durable.chatId;
     // Attribution belongs to the first insert. Keep the in-memory row canonical
@@ -3481,6 +3516,7 @@ export function closeSession(
     // user-visible, so workerless/forced closes must apply the same cleanup;
     // otherwise closed sessions retain private reply text indefinitely.
     if (opts.cleanupBridgeMarkers !== false) cleanupSessionBridgeSendMarkers(sessionId);
+    try { unlinkSync(nextStepRevocationPath(sessionId)); } catch { /* absent/best effort */ }
     try {
       cleanupSessionTurns(config.session.dataDir, sessionId);
     } catch {
@@ -3613,14 +3649,16 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
   loadForWrite();
   try { persistRow(session, options); }
   catch (error) {
+    const cached = sessions.get(session.sessionId);
+    reapplySilentNextStepRevocation(session, cached?.nextStepRevocations);
+    saveNextStepRevocations(session);
     const row = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
     if (row) {
       const durable = JSON.parse(row.row) as Session;
-      const cached = sessions.get(session.sessionId);
+      reapplySilentNextStepRevocation(durable, session.nextStepRevocations);
       for (const target of new Set([session, cached].filter((s): s is Session => !!s))) {
         for (const key of Object.keys(target)) delete (target as unknown as Record<string, unknown>)[key];
         Object.assign(target, durable);
-        reapplySilentNextStepRevocation(target, target === session ? cached : session);
       }
     }
     throw error;
@@ -4367,7 +4405,7 @@ export function ensurePrincipalLaneSource(args: {
     const hit = store.selectRow.get(args.sourceSessionId) as { row: string } | undefined;
     if (!hit) throw new Error(`principal-lane source session not found: ${args.sourceSessionId}`);
     const sourceSession = JSON.parse(hit.row) as Session;
-    reapplySilentNextStepRevocation(sourceSession, sessions.get(args.sourceSessionId));
+    reapplySilentNextStepRevocation(sourceSession, sessions.get(args.sourceSessionId)?.nextStepRevocations);
     if (sourceSession.status !== 'active') throw new Error('principal-lane source session is not active');
     if (sourceSession.principalLaneDisabledReason) {
       return { status: 'disabled', reason: sourceSession.principalLaneDisabledReason };
@@ -5594,7 +5632,7 @@ export function ensureShadowPrincipalLane(args: {
         + 'WHERE source_session_id = ? AND lane_id = ?',
       ).run(binding.principalKey, now, args.sourceSessionId, laneId);
       // Re-entering an unchanged lane also replaces its cached session.
-      if (reapplySilentNextStepRevocation(child, sessions.get(child.sessionId))) persistRow(child);
+      if (reapplySilentNextStepRevocation(child, sessions.get(child.sessionId)?.nextStepRevocations)) persistRow(child);
       return { status: 'ready', created: false, lane: binding, session: child, worktree };
     }
 

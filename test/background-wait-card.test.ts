@@ -45,7 +45,7 @@ import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { composeRowFromActive } from '../src/core/dashboard-rows.js';
-import { armSilentScheduledTurn, noteNonSilentTurnActivity } from '../src/core/silent-schedule-turns.js';
+import { armSilentScheduledTurn, noteNonSilentTurnActivity, retireSilentNextStep } from '../src/core/silent-schedule-turns.js';
 import { currentNextStepTurnId } from '../src/core/reply-card-turn-ownership.js';
 import {
   isTurnBlocked, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteHumanTurnBlockResolved,
@@ -1385,8 +1385,7 @@ describe('away-summary pending on screen_update', () => {
 describe('editable next step after a silent schedule', () => {
   const turnId = 'schedule:poll:1';
 
-  function restoredOwner() {
-    const session = sessionStore.getSessionFresh(ds.session.sessionId)!;
+  function restoredOwner(session = sessionStore.getSessionFresh(ds.session.sessionId)!) {
     return currentNextStepTurnId({ session, lastMessageAt: Date.parse(session.lastMessageAt!),
       lastCliInputTurnId: session.lastCliInputTurnId } as DaemonSession);
   }
@@ -1435,6 +1434,28 @@ describe('editable next step after a silent schedule', () => {
     expect(restoredOwner()).toBeUndefined();
   });
 
+  it.each(['terminal', 'receipt'])('remembers a failed %s revocation across immediate store restart', async source => {
+    const id = ds.session.sessionId;
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    if (source === 'terminal') {
+      await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() });
+    } else {
+      noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    }
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    sessionStore.init(APP);
+    const restarted = sessionStore.getOwnedSession(id)!;
+    expect(restarted).not.toBe(ds.session);
+    expect(restoredOwner(restarted)).toBeUndefined();
+    sessionStore.updateSessionTag(id, tag => tag);
+    expect(restoredOwner()).toBeUndefined();
+    ds.session = restarted;
+    holdReply('om_new', '2');
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(id)!)).toBe('om_new');
+  });
+
   it.each(['terminal', 'receipt', 'continuation', 'lineage'])('keeps a failed revocation through a fresh row write (%s)', async source => {
     sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
     if (source !== 'receipt') {
@@ -1454,6 +1475,29 @@ describe('editable next step after a silent schedule', () => {
       sessionStore.updateSessionTag(ds.session.sessionId, tag => tag);
     }
     expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+  });
+
+  it('keeps the newest terminal takeover when an older fallback spans many replies', async () => {
+    const retireBatch = (prefix: string) => {
+      for (let i = 0; i < 300; i++) {
+        vi.setSystemTime(Date.now() + 60_000);
+        retireSilentNextStep(ds.session, `${prefix}_${i}`);
+      }
+    };
+    retireBatch('old');
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    retireBatch('new');
+    delete ds.session.scheduledRun;
+    ds.session.lastCliInputTurnId = ds.currentTurnId = ds.currentReplyTarget!.turnId = 'om_latest';
+    ds.session.lastTurn = { turnId: 'om_latest', outcome: 'delivered', at: Date.now(), startedAt: Date.now() - 1 };
+    sessionStore.updateSession(ds.session);
+    expect(restoredOwner()).toBe('om_latest');
+    await worker.listeners('message')[0]({ type: 'direct_submit_started', directSubmitId: 'latest' });
+    expect(restoredOwner()).toBeUndefined();
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
   });
 
   it.each(['before', 'after', 'between replies'])('keeps revocation when the cached object changes %s', when => {
@@ -1540,7 +1584,7 @@ describe('editable next step after a silent schedule', () => {
     expect(restoredOwner()).toBeUndefined();
   });
 
-  it.each(['direct_submit_started', 'screen_update'] as const)('rejects takeover via %s before the first fire', async type => {
+  it.each(['direct_submit_started', 'screen_update', 'terminal_input'] as const)('rejects takeover via %s before the first fire even after restart', async type => {
     delete ds.session.silentScheduleNextStep;
     delete ds.session.scheduledRun;
     ds.session.lastCliInputTurnId = ds.currentTurnId = ds.lastTurnTerminalTurnId = 'om_turn';
@@ -1549,8 +1593,40 @@ describe('editable next step after a silent schedule', () => {
     expect(currentNextStepTurnId(ds)).toBe('om_turn');
     vi.setSystemTime(Date.now() + 5000);
     if (type === 'screen_update') await screenUpdate('working', undefined, { directSubmit: true, turnId: undefined });
-    else await worker.listeners('message')[0]({ type, directSubmitId: 'submit' });
+    else await worker.listeners('message')[0]({ type, directSubmitId: 'submit', at: Date.now(), submitted: true });
     expect(currentNextStepTurnId(ds)).toBeUndefined();
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
+  });
+
+  it.each(['turn', 'submission'])('ignores a late direct-submit frame identified by its %s', async source => {
+    await worker.listeners('message')[0]({ type: 'direct_submit_started', directSubmitId: 'old' });
+    vi.setSystemTime(Date.now() + 1000);
+    holdReply('om_new', '2');
+    await screenUpdate('working', undefined, { directSubmit: true,
+      ...(source === 'turn' ? { turnId: 'om_turn' } : { turnId: undefined, directSubmitId: 'old' }) });
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual(['om_new', 'om_new']);
+  });
+
+  it.each(['successful', 'failed'])('does not restore a stale snapshot after two %s revocations', async mode => {
+    const id = ds.session.sessionId;
+    const stale = sessionStore.getSessionFresh(id)!;
+    for (const run of ['1', '2']) {
+      if (run === '2') {
+        vi.setSystemTime(Date.now() + 1000);
+        holdReply('om_new', run);
+      }
+      if (mode === 'failed') sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+      noteFinalOutputReceipt(ds, `schedule:poll:${run}`, { text: 'visible' });
+      sessionStore.__testOnly_setBeforeRowPersist(undefined);
+      expect(currentNextStepTurnId(ds)).toBeUndefined();
+    }
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(id)!)).toBeUndefined();
+    sessionStore.updateSession(stale);
+    expect(restoredOwner()).toBeUndefined();
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(id)!)).toBeUndefined();
   });
 
   it.each(['direct_submit_started', 'screen_update'] as const)('recognizes a direct submit via %s alone', async type => {
