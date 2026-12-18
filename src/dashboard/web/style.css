@@ -35589,8 +35589,20 @@ a.card-menu-item {
 /* ── 管理 → 终端（宿主网页终端）──────────────────────────────────────────────
    终端区本身固定深色（与会话终端页同一套 Tokyo Night 底色），外框跟随 dashboard 主题。
    终端节点由 host-terminal-client.ts 命令式挂进 .terminal-host，React 不管它的子节点。 */
+.chrome-body:has(.terminal-page) {
+  padding: 0;
+  gap: 0;
+}
+
+.workspace:has(.terminal-page) {
+  margin-left: var(--sidebar-w, 248px);
+  padding: 0;
+}
+
 main:has(.terminal-page) {
-  padding-bottom: 12px;
+  width: 100%;
+  margin-right: 0;
+  padding: 0;
   overflow: hidden;
 }
 
@@ -35600,10 +35612,10 @@ main:has(.terminal-page) {
   gap: 0;
   height: 100%;
   min-height: 0;
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   overflow: hidden;
   background: #1a1b26;
-  box-shadow: var(--sh-md);
+  box-shadow: none;
   animation: none;
 }
 
@@ -35802,7 +35814,7 @@ main:has(.terminal-page) {
 
 .terminal-host {
   position: absolute;
-  inset: 6px 4px 4px 10px;
+  inset: 0;
   /* xterm 内部层（WebGL 的 link-layer 画布、helpers、滚动条）各自带 z-index，不隔离会
      越过下面的退出提示条，把按钮点击吃掉。 */
   z-index: 0;
@@ -35823,6 +35835,15 @@ main:has(.terminal-page) {
 
 .host-terminal-view .xterm {
   height: 100%;
+}
+
+.host-terminal-view.is-fixed-grid {
+  overflow: auto;
+}
+
+.host-terminal-view.is-fixed-grid .xterm {
+  height: auto;
+  min-height: 100%;
 }
 
 .host-terminal-view .xterm-viewport {
@@ -36146,15 +36167,17 @@ html.terminal-immersive-lock body {
     padding: 0 8px;
   }
 
-  .terminal-host {
-    inset: 4px 2px 2px 6px;
-  }
-
   .terminal-picker {
     top: 38px;
     width: calc(100% - 12px);
     /* 选择器挂在顶栏里，百分比会按顶栏高度算；按可视区（沉浸时随软键盘变）给上限。 */
     max-height: min(560px, calc(var(--vv-height, 100dvh) - 56px));
+  }
+}
+
+@media (max-width: 980px) {
+  .workspace:has(.terminal-page) {
+    margin-left: 0;
   }
 }
 

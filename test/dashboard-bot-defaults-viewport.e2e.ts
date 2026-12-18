@@ -92,6 +92,35 @@ describe('Bot configuration viewport', () => {
     } finally { await page.close(); }
   });
 
+  it('shows owner-reply safety controls and applies the read-only recommendation', async () => {
+    const {page, errors} = await openPage(1280, 900);
+    try {
+      await page.route('**/api/im-user-bridge/status?**', route => route.fulfill({
+        status: 200, contentType: 'application/json', body: JSON.stringify({
+          ok: true, available: true,
+          bridges: [{pluginId: 'bridge-demo', ready: true, authenticated: true, capabilities: ['status', 'send']}],
+        }),
+      }));
+      await page.locator('#bd-tab-sessions').click();
+      const section = page.locator(`#${botDefaultsSectionDomId('substitute')}`);
+      await section.scrollIntoViewIfNeeded();
+      const owner = page.locator('[data-action="toggle-substitute-reply-as-owner"]');
+      await owner.scrollIntoViewIfNeeded();
+      await owner.locator('..').click();
+      await expect.poll(() => page.locator('[data-action="toggle-substitute-read-only-tools"]').isChecked()).toBe(true);
+      await page.locator('[data-substitute-bridge-status="ready"]').waitFor({state: 'visible'});
+      await page.locator('[data-substitute-external-policy]').waitFor({state: 'visible'});
+      await section.scrollIntoViewIfNeeded();
+      if (process.env.BOTMUX_SUBSTITUTE_SCREENSHOT) {
+        const box = await section.boundingBox();
+        if (box) await page.screenshot({path: process.env.BOTMUX_SUBSTITUTE_SCREENSHOT, clip: {
+          x: box.x, y: box.y, width: box.width, height: Math.min(box.height, 760),
+        }});
+      }
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it('keeps mobile fields reachable without horizontal page overflow', async () => {
     const {page, errors} = await openPage(390, 844);
     try {

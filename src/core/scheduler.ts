@@ -1674,6 +1674,29 @@ export function markDeferredTargetDispatching(
   return changed;
 }
 
+/** Only the synchronous pre-send failure path can prove there was no IPC.
+ * Keep the frozen run and its turn ID, including all other targets' receipts. */
+export function releaseUnsentDeferredTarget(
+  id: string, runId: string, chatId: string, turnId: string, appId: string,
+): boolean {
+  let released = false;
+  mutateRuntimeTask(id, task => {
+    const run = task.deferredRun;
+    if (runOutcomeStale(task, runId) || run?.runId !== runId
+      || run.targets[chatId] !== 'dispatching' || run.targetTurnIds?.[chatId] !== turnId
+      || run.heldTargets?.[chatId] || run.acceptedTargets?.[chatId]) return;
+    released = true;
+    return {
+      ...task,
+      deferredRun: {
+        ...run, targets: { ...run.targets, [chatId]: 'waiting' },
+        retryAt: new Date(Date.now() + TICK_INTERVAL_MS).toISOString(),
+      },
+    };
+  }, appId);
+  return released;
+}
+
 /** Record that a target's input was handed to a worker (fork/queue ownership)
  *  but not yet accepted. It must not settle or be re-dispatched. */
 export function markDeferredTargetHeld(

@@ -73,6 +73,7 @@ import {
 // without importing this whole client graph. Re-exported for existing callers.
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
 import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
+import { sessionHistoryThreadIdCache } from './session-history-thread-cache.js';
 import { assertExistingAncestorWithinRoot, assertWithinRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { assertDownloadDirUnchanged, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { larkGet, type LarkRequestOptions };
@@ -3715,7 +3716,11 @@ export async function listSessionMessagesPage(
       // Fail closed: never widen a thread-scoped session missing rootMessageId to the full chat.
       return { messages: [], hasMore: false };
     }
-    const resolvedThreadId = await resolveThreadId(c, options.rootMessageId);
+    const resolvedThreadId = await sessionHistoryThreadIdCache.resolve({
+      larkAppId,
+      chatId: options.chatId,
+      rootMessageId: options.rootMessageId,
+    }, () => resolveThreadId(c, options.rootMessageId!));
     if (resolvedThreadId) {
       containerType = 'thread';
       containerId = resolvedThreadId;
@@ -4583,16 +4588,23 @@ export async function listChatBotMembers(
 /** Current application only. Throws on missing scope/unknown membership. */
 /** Strict chat facts for an authorization gate: throws on any provider failure
  *  or an unclassifiable chat, never guesses a default. */
-export async function getChatRoutingFacts(
-  larkAppId: string,
+export async function getChatRoutingFactsWithClient(
+  client: ReturnType<typeof getBotClient>,
   chatId: string,
 ): Promise<{ external: boolean; mode: 'group' | 'p2p' }> {
-  const res: any = await larkGet(getBotClient(larkAppId), `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+  const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
   if (res.code !== 0) throw larkApiError('get chat', res);
   const rawMode = String(res.data?.chat_mode ?? '').toLowerCase();
   const mode = rawMode === 'p2p' ? 'p2p' : rawMode === 'group' || rawMode === 'topic' ? 'group' : null;
   if (!mode || typeof res.data?.external !== 'boolean') throw new Error('chat_facts_unknown');
   return { external: res.data.external, mode };
+}
+
+export async function getChatRoutingFacts(
+  larkAppId: string,
+  chatId: string,
+): Promise<{ external: boolean; mode: 'group' | 'p2p' }> {
+  return getChatRoutingFactsWithClient(getBotClient(larkAppId), chatId);
 }
 
 /** Native invite links let non-members join without BotMux user authorization. */

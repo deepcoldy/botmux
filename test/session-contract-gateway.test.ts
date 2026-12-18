@@ -18,7 +18,7 @@ import type { DaemonSession } from '../src/core/types.js';
 import { dropTypeAheadPromptTurn, noteTypeAheadDelivery, noteTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns } from '../src/core/type-ahead-prompt-queue.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import type { RuntimeEventBinding } from '../src/services/session-event-scope.js';
-import { sameWorker, sameRuntime } from '../src/services/session-contract.js';
+import { sameWorker, sameRuntime, type RuntimeIdentity } from '../src/services/session-contract.js';
 import { RestartCoordinator } from '../src/core/restart-coordinator.js';
 import { RUNTIME_RESERVATION_DEADLINE_MS, RuntimeReservationExpiredError } from '../src/services/runtime-reservation.js';
 import { prepareCodexAppDispatch, hasUnsettledCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
@@ -1382,6 +1382,29 @@ describe('contract gateway and real worker boundaries', () => {
     env.readProcessStartIdentity = vi.fn().mockReturnValueOnce('start1').mockReturnValueOnce('start2');
     expect(identity(scope.beginRuntime()).proof).toBe('opaque');
   });
+  it.each(['codex', 'codex-app', 'traex', 'claude-code', 'grok', 'doubao', 'antigravity', 'codex-rpc'])(
+    'discards %s recovery evidence if the same backend switches processes during the probe', cli => {
+      const scope = new WorkerSessionEventScope({ appId: 'a', sessionId: 's' }, { workerId: 'w', generation: 2 });
+      const rpc = cli === 'codex-rpc';
+      const backend = { cliPid: rpc ? undefined : 111 };
+      const engine = rpc ? { appServerPid: 111 } : undefined;
+      const env = {
+        backend, codexRpcEngine: engine, workerSessionEventScope: scope, effectiveBackendType: 'tmux',
+        lastInitConfig: { cliId: rpc ? 'codex' : cli }, cliAdapter: { claudeDataDir: cli === 'claude-code' ? '/tmp' : undefined },
+        bridgeDataDir: '/tmp', doubaoRestoredRuntimeIdentity: undefined,
+        readCodexLiveSessionId: () => 'thread', findCodexRolloutSetByPid: () => new Set(['thread']),
+        findTraexRolloutSetByPid: () => new Set(['thread']), findTraexRolloutByPid: () => ({ cliSessionId: 'thread' }),
+        readClaudeLiveSessionId: () => 'thread', findGrokSessionByPid: () => ({ sessionId: 'thread' }),
+        readProcessStartIdentity: () => {
+          if (engine) engine.appServerPid = 222;
+          else backend.cliPid = 222;
+          return 'still-alive';
+        },
+      };
+      const identity = loadWorkerFunction<(binding: RuntimeEventBinding) => RuntimeIdentity>('runtimeIdentityForContract', env);
+      expect(identity(scope.beginRuntime())).toMatchObject({ proof: 'opaque' });
+      expect(identity(scope.beginRuntime())).toMatchObject({ physicalId: '222:still-alive', proof: 'process_start' });
+    });
   it.each([
     { inputState: 'queued', continuation: false }, { inputState: 'submitted', continuation: false },
     { inputState: 'queued', continuation: true }, { inputState: 'submitted', continuation: true },

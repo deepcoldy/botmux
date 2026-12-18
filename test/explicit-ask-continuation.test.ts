@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EXPLICIT_ASK_DEFAULT_APPLIED_NOTE, createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, readExplicitAskReceipt, waitForExplicitAskResult, type ExplicitAskReceipt } from '../src/core/explicit-ask-continuation.js';
+import { EXPLICIT_ASK_DEFAULT_APPLIED_NOTE, createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitReceiptVersionForInput, readExplicitAskReceipt, waitForExplicitAskResult, type ExplicitAskReceipt } from '../src/core/explicit-ask-continuation.js';
 import { createManagedAskControl, managedAskOriginKey } from '../src/core/managed-ask-control.js';
 import { registerHostAsk, setCardDispatcher, setAskPersistStore, setCanTalkChecker,
   restorePersistedAsks, tryResolveAsk, getAskSnapshot, releaseExplicitAskHandoff, invalidateExplicitAsk,
@@ -104,7 +104,8 @@ describe('explicit Ask durable continuation', () => {
     await manager.wait(input);
     const file = readdirSync(fixture.deps.dir).find(name => /^[a-f0-9]{64}\.json$/.test(name))!;
     const receipt = JSON.parse(readFileSync(join(fixture.deps.dir, file), 'utf8'));
-    writeFileSync(join(fixture.deps.dir, file), JSON.stringify({ ...receipt, version: 4 }));
+    const unknownVersion = explicitReceiptVersionForInput({ ...input, layout: 'dropdown' }) + 1;
+    writeFileSync(join(fixture.deps.dir, file), JSON.stringify({ ...receipt, version: unknownVersion }));
     expect(() => readExplicitAskReceipt(fixture.deps.dir, input)).toThrow('Invalid explicit Ask receipt identity');
   });
 

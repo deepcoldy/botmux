@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
 import {
   CodexAppControlProofDeadline,
   codexAppSignedStateReadiness,
@@ -10,6 +12,58 @@ import {
 import { RunnerControlDecoder, RUNNER_CONTROL_PREFIX, RUNNER_CONTROL_END } from '../src/adapters/cli/runner-control-channel.js';
 
 describe('Codex App runner control-channel primitives', () => {
+  it('only releases the authorized FIFO head for a live recovered upgrade steer', () => {
+    const socket = { destroyed: false };
+    const token = 'a'.repeat(64);
+    const owner = { turnId: 'om_root', dispatchId: 'root', state: 'prepared', codexAppSteerable: true,
+      requesterOpenId: 'ou_owner', requesterIsBot: false,
+      replyTargetSenderIsBot: false, replyTargetSenderOpenId: 'ou_owner', crossChatOrigin: undefined as unknown };
+    const input = { content: 'follow', turnId: 'om_follow', codexAppDispatchId: 'follow', codexAppSteerable: true,
+      trustedCaller: { requestLarkAppId: 'app', senderType: 'user', requestUserOpenId: 'ou_owner' } };
+    const queue = new CodexAppTurnDispatchQueue();
+    queue.reserve(owner.turnId, undefined, owner.dispatchId, true, undefined, true);
+    const capability = { socket, threadId: 'thread', turnId: owner.turnId, token, challenge: 'current' };
+    const scope = {
+      codexRunnerFreshness: 'stale_waiting_idle', codexAppUpgradeSteer: capability,
+      lastInitConfig: { cliId: 'codex-app', cliSessionId: 'thread', larkAppId: 'app', persistedRunnerBuildId: 'old', runnerBuildId: 'new' },
+      codexAppControlConnections: new Map([[socket, { authenticated: true, challenge: 'current' }]]),
+      codexAppControlActiveSocket: socket, codexAppRuntimeTypeAheadReady: () => true,
+      codexAppControlFatal: false, codexAppControlStopping: false, codexAppCompletionAwaitingFinal: false,
+      codexAppTurnLiveness: { hasActiveTurn: () => true }, codexAppTurnDispatchQueue: queue,
+      codexAppRecoveredDispatches: [owner], pendingMessages: [input], pendingRawInputs: [] as unknown[],
+      activeTurnBlocks: () => false,
+    };
+    const admit = loadWorkerFunction('pendingCodexUpgradeSteer', scope);
+    expect(admit()).toBe(token);
+    owner.replyTargetSenderOpenId = 'ou_quoted';
+    expect(admit()).toBe(token);
+    input.trustedCaller.requestUserOpenId = 'ou_quoted';
+    expect(admit()).toBeUndefined();
+    input.trustedCaller.requestUserOpenId = 'ou_owner';
+    owner.replyTargetSenderOpenId = 'ou_owner';
+    for (const [object, key, value] of [
+      [scope, 'codexRunnerFreshness', 'restarting_fresh'], [scope, 'codexAppUpgradeSteer', undefined],
+      [scope, 'codexAppControlActiveSocket', {}], [scope, 'codexAppCompletionAwaitingFinal', true],
+      [scope, 'pendingRawInputs', [{}]], [scope, 'pendingMessages', [{ ...input, queueAfterActiveTurn: true }, input]],
+      [scope.lastInitConfig, 'persistedRunnerBuildId', undefined], [capability, 'threadId', 'other'],
+      [capability, 'turnId', 'om_other'], [capability, 'challenge', 'old'], [socket, 'destroyed', true],
+      [scope, 'codexAppRecoveredDispatches', [owner, { state: 'accepted', dispatchId: 'follow' }]],
+      [owner, 'state', 'accepted'], [owner, 'crossChatOrigin', {}], [owner, 'dispatchId', 'another'],
+      [owner, 'codexAppSteerable', false], [owner, 'requesterIsBot', true],
+      [owner, 'requesterOpenId', undefined], [owner, 'requesterOpenId', 42], [owner, 'requesterIsBot', undefined],
+      [input, 'codexAppSteerable', false], [input, 'turnId', 'scheduled_job'],
+      [input.trustedCaller, 'requestUserOpenId', 'ou_other'], [input.trustedCaller, 'requestLarkAppId', 'other'],
+      [input.trustedCaller, 'senderType', 'bot'],
+    ] as const) {
+      const original = Reflect.get(object, key);
+      Reflect.set(object, key, value);
+      expect(admit(), key).toBeUndefined();
+      Reflect.set(object, key, original);
+    }
+    queue.reserve(input.turnId, undefined, 'follow');
+    expect(admit()).toBeUndefined();
+  });
+
   it('keeps the proof timer armed for acceptingInput:false and clears it only for true', async () => {
     vi.useFakeTimers();
     const deadline = new CodexAppControlProofDeadline();
