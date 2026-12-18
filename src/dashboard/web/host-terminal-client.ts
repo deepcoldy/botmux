@@ -415,11 +415,22 @@ export class HostTerminalView {
     }, 0);
   }
 
+  /**
+   * 真实鼠标上报序列：X10/常规跟踪为 ESC[M + 3 字节，SGR/URXVT 为 ESC[< … M/m。
+   * 普通点击 / 移动 / 滚轮由 xterm 从真实鼠标事件编码，键盘（含方向键）不会以此开头。
+   * 注意边界 wheel 在无鼠标协议的 alternate buffer 下会被合成成 ESC[A/B，那种来源
+   * 由 gestureNavigation 标记覆盖，单靠前缀无法识别。
+   */
+  private static isMouseReport(data: string): boolean {
+    return data.startsWith('\x1b[M') || data.startsWith('\x1b[<');
+  }
+
   /** 用户输入：先接管尺寸再发字节（同一条 WS 上保序，PTY 先变尺寸再收到按键）。 */
   private sendInput(data: string): void {
-    // 真实键盘输入要回到实时底部；手势在边界交还后由 xterm 合成的鼠标 / 方向键字节
-    // 属于手势延续，不能把用户正在回看的外层网格强行拉回底部。
-    if (!this.gestureNavigation) {
+    // 只有真实键盘输入才恢复实时底部。两类非键盘来源都不能把用户正在回看的外层网格
+    // 拉回底部：① 手势在边界交还后由 xterm 合成的导航（gestureNavigation，可能是
+    // 鼠标字节或 ESC[A/B）；② 真实鼠标点击 / 移动上报（isMouseReport）。
+    if (!this.gestureNavigation && !HostTerminalView.isMouseReport(data)) {
       this.fixedGridFollow = true;
       this.followFixedGridBottom();
     }

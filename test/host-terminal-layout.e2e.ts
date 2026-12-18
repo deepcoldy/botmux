@@ -466,4 +466,54 @@ describe('management terminal layout', () => {
       await context.close();
     }
   });
+
+  it('keeps reading position after a real mouse click in mouse-tracking mode', async () => {
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.evaluate(() => (window as any).createFixedView('dom'));
+    const output = '\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H' + 'LINE\r\n'.repeat(49) + 'LAST';
+    await page.evaluate(async data => {
+      (window as any).socket.output(data);
+      await (window as any).flush();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, output);
+    await page.evaluate(() => {
+      const el = (window as any).view.element;
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).view.element.scrollTop)).toBe(0);
+    const box = await page.evaluate(() => { const r = (window as any).view.element.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await page.mouse.click(box.x, box.y);
+    await page.waitForTimeout(250);
+    const state = await page.evaluate(() => ({
+      top: (window as any).view.element.scrollTop,
+      binary: (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length,
+    }));
+    // 点击确实编码成鼠标字节发给 TUI，但不得把外层拉回底部。
+    expect(state.binary).toBeGreaterThan(0);
+    expect(state.top).toBeLessThan(5);
+  });
+
+  it('keeps reading position after any-event mouse move', async () => {
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.evaluate(() => (window as any).createFixedView('dom'));
+    // ?1003 any-event tracking：移动也会上报 SGR 鼠标字节。
+    const output = '\x1b[?1003h\x1b[?1006h\x1b[2J\x1b[H' + 'LINE\r\n'.repeat(49) + 'LAST';
+    await page.evaluate(async data => {
+      (window as any).socket.output(data);
+      await (window as any).flush();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, output);
+    await page.evaluate(() => {
+      const el = (window as any).view.element;
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    const box = await page.evaluate(() => { const r = (window as any).view.element.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await page.mouse.move(box.x - 120, box.y);
+    await page.mouse.move(box.x, box.y);
+    await page.waitForTimeout(250);
+    const top = await page.evaluate(() => (window as any).view.element.scrollTop);
+    expect(top).toBeLessThan(5);
+  });
 });
