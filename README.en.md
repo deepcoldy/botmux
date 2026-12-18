@@ -73,7 +73,6 @@ The bot updates its card as it works and posts the result when finished. You can
 
 ## More capabilities and docs
 
-- [TMates Managed Agent](docs/tmates.md) supports multi-turn cloud tasks from Feishu and Lark. The setup guide is in Chinese.
 - **New-user path**: [Documentation home](https://deepcoldy.github.io/botmux/en/) · [Quickstart](https://deepcoldy.github.io/botmux/en/quickstart) · [FAQ](https://deepcoldy.github.io/botmux/en/faq)
 - **More ways to collaborate**: [Parallel topics](https://deepcoldy.github.io/botmux/en/multi-topic) · [Roles and teams](https://deepcoldy.github.io/botmux/en/roles) · [Separate sessions per person](https://deepcoldy.github.io/botmux/en/global-settings#xpi) · [Voice summaries](https://deepcoldy.github.io/botmux/en/voice)
 - **Supported AI tools**: 30+ CLI / agent adapters, including local NCA, AtomCode, CodeBuddy Code, Qoder CLI, and OnlyLoops. [See the full list and configuration](https://deepcoldy.github.io/botmux/en/adapters).
@@ -86,7 +85,7 @@ The bot updates its card as it works and posts the result when finished. You can
 
 - 🎬 **Video introduction**: [Watch the demo](https://deepcoldy.github.io/botmux/img/video-promo-en.mp4)
 - 💬 **Community groups**: the [About & Resources](https://deepcoldy.github.io/botmux/en/about) page has QR codes for internal and external groups; internal users can join an internal group first.
-- 🤝 **Contribute**: [Issues](https://github.com/deepcoldy/botmux/issues) and PRs are welcome. To add an adapter, see [CLI Adapters](https://deepcoldy.github.io/botmux/en/adapters).
+- 🤝 **Contribute**: [Issues](https://github.com/deepcoldy/botmux/issues) and PRs are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) (coding agents with frontier models encouraged). To add an adapter, see [CLI Adapters](https://deepcoldy.github.io/botmux/en/adapters).
 - 📄 **License**: [MIT](LICENSE)
 
 ## Contributors

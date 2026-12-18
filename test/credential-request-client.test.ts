@@ -45,7 +45,7 @@ describe('requestCredentialAuthorization', () => {
     });
   });
 
-  it('carries the hosted source and preserves hostedTurn, requestId and expiry metadata', async () => {
+  it('preserves hostedTurn, requestId and expiry metadata', async () => {
     const hostedTurn = {
       turnGrantId: 'grant-hosted-0001',
       authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-hosted-0001',
@@ -59,13 +59,11 @@ describe('requestCredentialAuthorization', () => {
       ...REQ,
       sessionId: 'sess-hosted',
       turnId: 'om_hosted',
-      hostedTurn: { turnProof: 'proof.jwt.value', turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
       replyAnchor: { replyToMessageId: 'om_hosted', rootMessageId: 'om_topic_root', replyInThread: true },
     }, { binding: BINDING, http });
     expect(calls[0]!.body).toEqual({
       unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli', 'bytedcli'], machineId: 'm-1',
-      sessionId: 'sess-hosted', turnId: 'om_hosted', turnProof: 'proof.jwt.value',
-      turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001',
+      sessionId: 'sess-hosted', turnId: 'om_hosted',
       replyToMessageId: 'om_hosted', rootMessageId: 'om_topic_root', replyInThread: true,
     });
     expect(result).toEqual({
@@ -74,30 +72,19 @@ describe('requestCredentialAuthorization', () => {
     });
   });
 
-  it('allows a grant-only retry without the expired proof and rejects mismatched hosted metadata', async () => {
+  it('rejects mismatched hosted metadata', async () => {
     const hostedTurn = {
       turnGrantId: 'grant-hosted-0001',
       authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-hosted-0001',
       expiresAt: 2_000_000,
     };
-    const { calls, http } = fakeHttp([
+    const { http } = fakeHttp([
       { status: 200, json: { ok: true, status: 'ready', hostedTurn } },
       { status: 200, json: { ok: true, status: 'ready', turnGrantId: 'grant-other', hostedTurn } },
-      { status: 200, json: { ok: true, status: 'ready', hostedTurn: {
-        ...hostedTurn, turnGrantId: 'grant-other',
-        authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-other',
-      } } },
     ]);
-    const result = await requestCredentialAuthorization({
-      ...REQ, hostedTurn: { turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
-    }, { binding: BINDING, http });
-    expect(calls[0]!.body).not.toHaveProperty('turnProof');
-    expect(result).toMatchObject({ ok: true, status: 'ready', hostedTurn });
     expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http }))
-      .toMatchObject({ ok: false, reason: 'failed', detail: 'invalid response metadata' });
-    expect(await requestCredentialAuthorization({
-      ...REQ, hostedTurn: { turnGrantId: hostedTurn.turnGrantId, requestDigest: 'digest-hosted-0001' },
-    }, { binding: BINDING, http }))
+      .toMatchObject({ ok: true, status: 'ready', hostedTurn });
+    expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http }))
       .toMatchObject({ ok: false, reason: 'failed', detail: 'invalid response metadata' });
   });
 

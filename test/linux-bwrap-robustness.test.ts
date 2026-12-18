@@ -28,6 +28,7 @@ import {
   __testOnly_resetBwrapWarnings,
   __testOnly_resetBwrapCapabilityCache,
   bwrapSupportsDisableUserns,
+  bwrapUsernsSeal,
   bwrapSupportsRoBindFd,
   bwrapExecutable,
   bwrapNamespaceDocUrl,
@@ -93,6 +94,48 @@ describe('bwrap --disable-userns 能力探测', () => {
     const path = join(process.execPath, 'missing');
     expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(false);
     expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(true);
+  });
+});
+
+describe('bwrap userns 密封决策（setuid 感知）', () => {
+  afterEach(__testOnly_resetBwrapCapabilityCache);
+  const helpWithFlag = { status: 0 as const, signal: null, stdout: '  --disable-userns\n' };
+  const helpLegacy = { status: 0 as const, signal: null, stdout: 'usage: bwrap [OPTIONS...]\n' };
+
+  it('非 setuid 且帮助支持时走 native 配对', () => {
+    const root = tmp('bwrap-seal-');
+    try {
+      const path = fakeExecutable(join(root, 'bwrap'));
+      const decision = bwrapUsernsSeal(path, {
+        readHelp: () => helpWithFlag,
+        statFile: () => ({ mode: 0o100755, uid: 0 }),
+      });
+      expect(decision).toEqual({ seal: 'native', setuid: false });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('非 setuid 旧版走 seccomp 回退', () => {
+    const root = tmp('bwrap-seal-');
+    try {
+      const path = fakeExecutable(join(root, 'bwrap'));
+      const decision = bwrapUsernsSeal(path, {
+        readHelp: () => helpLegacy,
+        statFile: () => ({ mode: 0o100755, uid: 0 }),
+      });
+      expect(decision).toEqual({ seal: 'seccomp', setuid: false });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('setuid-root bwrap 即使帮助支持也强制 seccomp，避免 --unshare-user 的 uid map EINVAL', () => {
+    const root = tmp('bwrap-seal-');
+    try {
+      const path = fakeExecutable(join(root, 'bwrap'));
+      const decision = bwrapUsernsSeal(path, {
+        readHelp: () => helpWithFlag,
+        statFile: () => ({ mode: 0o104755, uid: 0 }),
+      });
+      expect(decision).toEqual({ seal: 'seccomp', setuid: true });
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
 

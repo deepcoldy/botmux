@@ -560,16 +560,40 @@ describe('global dashboard config', () => {
     expect(readGlobalConfig().dashboard?.pinnedPlugins).toEqual(['agent-chrome']);
   });
 
-  it('reads dashboard.herdrTraexPlugin opt-in with trimmed source/ref', () => {
+  it('silently ignores a retired dashboard.herdrTraexPlugin residue on load and keeps it on save', () => {
+    // Backward compatibility for configs written by the removed opt-in feature:
+    // the residue may carry arbitrary (even malformed) shapes and must never
+    // break loading or saving the rest of the config.
+    const residue = { enabled: true, source: ' owner/repo ', ref: 'sha', note: 'retired' };
     writeFileSync(globalConfigPath(), JSON.stringify({
-      dashboard: { herdrTraexPlugin: { enabled: true, source: ' owner/repo/subdir ', ref: ' reviewed-sha ' } },
+      dashboard: { herdrTraexPlugin: residue, chatBotDiscovery: false },
     }));
+    invalidateGlobalConfigCache();
 
-    expect(readGlobalConfig().dashboard?.herdrTraexPlugin).toEqual({
-      enabled: true,
-      source: 'owner/repo/subdir',
-      ref: 'reviewed-sha',
-    });
+    const loaded = readGlobalConfig();
+    expect(loaded.dashboard).not.toHaveProperty('herdrTraexPlugin');
+    expect(loaded.dashboard?.chatBotDiscovery).toBe(false);
+    expect(() => normalizeGlobalConfig(JSON.parse(readFileSync(globalConfigPath(), 'utf8')))).not.toThrow();
+
+    // Saving another dashboard field merges over the raw file: the retired key
+    // is preserved losslessly (unknown-key merge) while the new value lands.
+    mergeDashboardConfig({ chatBotDiscovery: true });
+    const rawAfterSave = JSON.parse(readFileSync(globalConfigPath(), 'utf8')) as {
+      dashboard: Record<string, unknown>;
+    };
+    expect(rawAfterSave.dashboard.herdrTraexPlugin).toEqual(residue);
+    expect(rawAfterSave.dashboard.chatBotDiscovery).toBe(true);
+    expect(readGlobalConfig().dashboard?.chatBotDiscovery).toBe(true);
+    expect(readGlobalConfig().dashboard).not.toHaveProperty('herdrTraexPlugin');
+  });
+
+  it('tolerates a malformed retired herdrTraexPlugin residue without throwing', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: { herdrTraexPlugin: 'not-an-object' },
+    }));
+    invalidateGlobalConfigCache();
+    expect(() => readGlobalConfig()).not.toThrow();
+    expect(readGlobalConfig().dashboard?.herdrTraexPlugin).toBeUndefined();
   });
 
   it('reads repoPickerMode as a top-level global enum', () => {

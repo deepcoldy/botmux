@@ -24,6 +24,7 @@ import {
 import { initThemeMenu, paintThemeMenu } from './theme-menu.js';
 import { normalizeDashboardLocale, type DashboardLocale } from './i18n.js';
 import { findDashboardRoute, loadOverviewPage } from './dashboard-routes.js';
+import { botDefaultsQueryTransitionSyncable } from './bot-defaults-route.js';
 import {
   beginDashboardRoute,
   createDashboardRouteState,
@@ -101,6 +102,8 @@ import { parseWorkflowSidebarHash } from '../../core/workflow-sidebar-link.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import type { PalettePageEntry, PaletteShellContext } from './command-palette-sources.js';
 import { TopbarStatusMenu, type TopbarStatusSummary } from './topbar-status-menu.js';
+import { acceptDashboardSettingsRead, beginDashboardSettingsRead } from './settings-snapshot.js';
+
 
 type OwnerAvatar = { avatarUrl: string; name?: string };
 type BotmuxUpdateStatus = {
@@ -1749,6 +1752,7 @@ async function loadAuthState(): Promise<void> {
   lastAuthProbeAt = Date.now();
   // 能力探测与 /api/settings 并行：两者互不依赖，也都在首次 route() 之前完成。
   const capabilitiesProbe = loadWorkbenchCapabilities();
+  const settingsRead = beginDashboardSettingsRead();
   try {
     // Use the unwrapped request: a valid narrow Workbench identity is supposed
     // to get a scoped 401 here, and that is auth-state data rather than an
@@ -1756,6 +1760,7 @@ async function loadAuthState(): Promise<void> {
     const r = await origFetch('/api/settings');
     if (r.ok) {
       const j = await r.json();
+      acceptDashboardSettingsRead(j.settings, settingsRead);
       isAuthed = !!j.authed;
       ui.authed = isAuthed;
       ui.workbenchAuthed = isAuthed;
@@ -2064,6 +2069,17 @@ void (async () => {
   window.addEventListener('hashchange', createHashChangeHandler({
     applyLocale: applyShellLocaleFromHash,
     route: () => { void route(); },
+    // `#/bot-defaults` 的 bot/tab query 变化由已挂载页面自行同步，避免整页 dispose/重挂；
+    // 带 section/field/open 一次性落点的深链仍走完整 route() 以重新消费 / 定位。
+    // 来源条目也必须干净：若来源仍带一次性参数，说明旧 deepLinkRef 尚未消费，保留挂载页会让
+    // 旧落点在数据到达后覆盖新分类，因此来源不干净时同样整页重挂。
+    canSyncSameRoute: (from, to, mounted) =>
+      findDashboardRoute(to)?.syncQueryInPlace === true
+      && botDefaultsQueryTransitionSyncable(from, to, mounted),
+    syncSameRoute: (_from, to) => {
+      activeHash = to;
+      renderShell();
+    },
   }));
   // 企业微信名册跟着看板快照走：快照说有企业微信连接才拉企业微信名单（见 wecom-roster-sync.ts）。
   const roster = startWecomRosterSync({ canRead: () => ui.authed, onUpdate: renderShell });

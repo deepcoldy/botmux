@@ -93,7 +93,7 @@ let currentAppId: string | undefined;
 let migratedCodexInstanceConfig: string | undefined;
 let repairedLegacyCodexBindings = false;
 let resolveGroupDefaultModels: ((chatId: string) => Session['groupDefaultModels']) | undefined;
-// Only the store-owning daemon process may create/import the SQLite store.
+// Only the store-owning daemon process may bootstrap or mutate the SQLite store.
 // Workers spawned from a NEWER dist by a still-running OLDER daemon must not
 // bootstrap a .db while that daemon keeps writing JSON — the mixed upgrade
 // window would fork the two representations.
@@ -508,7 +508,7 @@ export function assertSqliteSupported(): void {
   requireSqliteEngine('botmux 会话存储（SQLite 引擎）');
 }
 
-/** Open the store the daemon/worker owns for read-write use (WAL + NORMAL +
+/** Open the store the daemon owns for read-write use (WAL + NORMAL +
  *  busy_timeout, schema ensured). Durability matches the previous JSON
  *  tmp+rename (no fsync) — deliberately not upgraded in this step. */
 function openDbForOwnStore(path: string): SqliteDatabaseLike {
@@ -575,11 +575,11 @@ function ensureMessageProvenanceTrustFenceIdentityColumns(db: SqliteDatabaseLike
   addIfMissing('attempt_id', 'TEXT');
 }
 
-/** Open somebody's store for reading. Read-write first so a stale WAL left by
- *  a crashed daemon can be recovered; fall back to read-only for sandboxed
- *  readers whose grant on the .db is read-only (a live daemon maintains the
- *  -shm they piggyback on). Callers must only SELECT. */
-function openDbForRead(path: string): SqliteDatabaseLike {
+/** Open a store for reading. Workers use a read-only handle on their daemon's
+ *  store. Other readers start with a read-write handle for WAL recovery after
+ *  a crash and fall back to a read-only handle for sandbox mounts. Callers
+ *  must only SELECT. */
+function openDbForRead(path: string, readOnly = false): SqliteDatabaseLike {
   requireSqliteEngine(`会话存储 ${basename(path)} `);
   // A read-write open CREATES a missing file. An empty store planted here
   // would make the owning daemon's `existsSync(db)` import gate skip the
@@ -588,8 +588,9 @@ function openDbForRead(path: string): SqliteDatabaseLike {
   if (!existsSync(path)) throw new Error(`session store ${path} does not exist`);
   let db: SqliteDatabaseLike;
   try {
-    db = openDatabaseSyncOrThrow(path);
-  } catch {
+    db = openDatabaseSyncOrThrow(path, { readOnly });
+  } catch (error) {
+    if (readOnly) throw error;
     db = openDatabaseSyncOrThrow(path, { readOnly: true });
   }
   // NOT a validation point: `busy_timeout` is connection-level and touches no
@@ -615,6 +616,29 @@ let ownStore: OwnSqliteStore | undefined;
 function isTransientStoreContentionError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   return /database is locked|SQLITE_BUSY|SQLITE_LOCKED|file-lock timeout/i.test(message);
+}
+
+function isMissingSessionsTableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such table: sessions\b/i.test(message);
+}
+
+/** Whether a `sessions.db` missing the `sessions` table is the recognized
+ *  contract-only shape that SessionContractStore creates first (controller-first
+ *  startup). A renamed/backed-up `sessions` table (half-finished migration), an
+ *  extra user object, or any unknown schema is NOT contract-only: the worker
+ *  must keep failing closed instead of reading a possibly non-empty store as
+ *  empty. Classification failure also fails closed. */
+function isRecognizedContractOnlyStore(path: string): boolean {
+  let db: SqliteDatabaseLike | undefined;
+  try {
+    db = openDbForRead(path, true);
+    return isContractOnlyDatabase(db);
+  } catch {
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* connection already gone */ }
+  }
 }
 
 /** Run one owned-row write transaction, optionally borrowing busy_timeout=0.
@@ -857,6 +881,7 @@ export function __testOnly_setAfterPrincipalLaneWorktreeCommit(
 type StoreFileRef = {
   appId: string;
   path: string;
+  readOnly?: true;
 };
 
 export type StorePresence = 'ready' | 'unmigrated' | 'absent';
@@ -900,6 +925,27 @@ function resolveStoreFile(appId: string, dataDir: string): StoreFileRef | undefi
   const dbPath = storeDbPath(appId, dataDir);
   if (existsSync(dbPath)) return { appId, path: dbPath };
   return undefined;
+}
+
+function resolveWorkerStore(appId: string): StoreFileRef | undefined {
+  const dataDir = config.session.dataDir;
+  const ref = resolveStoreFile(appId, dataDir);
+  if (!ref) {
+    if (classifyStorePresence(appId, dataDir) === 'unmigrated') {
+      throw new SessionStoreUnmigratedError(
+        `会话库尚未迁移到 SQLite（${storeJsonFileName(appId)} 仍在，sessions.db 不存在）`,
+      );
+    }
+    return undefined;
+  }
+  const orphaned = orphanedImportSidecars(ref.path);
+  if (orphaned.length > 0) {
+    throw new Error(
+      `session store ${ref.path} has orphaned import sidecars (${orphaned.join(', ')}); `
+      + 'a non-owning process may not recover it',
+    );
+  }
+  return { ...ref, readOnly: true };
 }
 
 /** App ids whose `sessions-<id>.json` exists and whose `.db` does not.
@@ -957,7 +1003,7 @@ function listStoreRefs(dataDir: string, opts: { strict?: boolean } = {}): StoreF
 /** All [key, value] entries of one store. Throws on an unreadable store;
  *  callers decide skip-vs-propagate (capability errors always propagate). */
 function readStoreEntries(ref: StoreFileRef, strict = false): [string, Session][] {
-  const db = openDbForRead(ref.path);
+  const db = openDbForRead(ref.path, ref.readOnly);
   try {
     const rows = db.prepare('SELECT session_id, row FROM sessions').all() as { session_id: string; row: string }[];
     const entries: [string, Session][] = [];
@@ -979,7 +1025,7 @@ function readStoreRowByKey(ref: StoreFileRef, sessionId: string): Session | unde
     const hit = ownStore.selectRow.get(sessionId) as { row: string } | undefined;
     return hit ? JSON.parse(hit.row) as Session : undefined;
   }
-  const db = openDbForRead(ref.path);
+  const db = openDbForRead(ref.path, ref.readOnly);
   try {
     const hit = db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(sessionId) as { row: string } | undefined;
     return hit ? JSON.parse(hit.row) as Session : undefined;
@@ -1163,9 +1209,8 @@ function remoteOwnersEqual(left: RemoteDurableOwner, right: RemoteDurableOwner):
  * Initialise session store for a specific bot.
  * Sessions are stored in `session-stores/{appId}/sessions.db`.
  *
- * `owner: false` marks a non-owning process (worker): it never bootstraps or
- * imports the SQLite store. Only the owning daemon may create the on-disk
- * engine.
+ * `owner: false` marks a non-owning process (worker). It reads committed rows
+ * from the daemon's SQLite store. Only the owner may bootstrap or mutate it.
  */
 export function init(appId: string, opts: {
   owner?: boolean;
@@ -1793,6 +1838,28 @@ function load(): void {
     loaded = true;
     return;
   }
+  if (!sqliteBootstrapAllowed) {
+    // A worker only needs a read snapshot. The daemon's BEGIN IMMEDIATE below
+    // also claims occupancy, and would serialize concurrent worker launches.
+    let workerRef: StoreFileRef | undefined;
+    try {
+      workerRef = resolveWorkerStore(currentAppId);
+      sessions = new Map(workerRef ? readStoreEntries(workerRef) : []);
+    } catch (error) {
+      if (isTransientStoreContentionError(error)) throw error;
+      if (isMissingSessionsTableError(error) && workerRef && isRecognizedContractOnlyStore(workerRef.path)) {
+        // Recognized contract-only db: zero session rows for now. Leave loaded
+        // false so a later load retries once the owner creates the sessions table.
+        sessions = new Map();
+        return;
+      }
+      loadFailure = error instanceof Error ? error : new Error(String(error));
+      logger.error(`Failed to read session store for ${currentAppId}: ${loadFailure.message}`);
+      sessions = new Map();
+    }
+    loaded = true;
+    return;
+  }
   ensureDir();
   const dbFp = getDbPath();
   const jsonFp = getImportJsonPath();
@@ -1801,18 +1868,6 @@ function load(): void {
   // anything reads it, or fail closed so listSessionsStrict() throws instead of
   // answering "there are no durable sessions".
   if (existsSync(dbFp) && orphanedImportSidecars(dbFp).length > 0) {
-    if (!sqliteBootstrapAllowed) {
-      // A worker must not repair a store its still-running daemon owns. Report
-      // unavailable rather than serve the truncated view.
-      loadFailure = new Error(
-        `session store ${dbFp} has orphaned import sidecars (${orphanedImportSidecars(dbFp).join(', ')}); `
-        + 'a non-owning process may not recover it',
-      );
-      logger.error(`Refusing to load poisoned session store as a non-owner: ${loadFailure.message}`);
-      sessions = new Map();
-      loaded = true;
-      return;
-    }
     try {
       withFileLockSync(jsonFp, () => {
         // Re-check under the lock: another owning process may have just fixed it.
@@ -1848,19 +1903,6 @@ function load(): void {
   }
 
   if (!existsSync(dbFp)) {
-    if (!sqliteBootstrapAllowed) {
-      // `owner: false` (a worker) must not create a .db or parse frozen JSON.
-      // A leftover sessions-*.json without a .db is unmigrated — fail closed.
-      const appId = requireCurrentAppId();
-      if (classifyStorePresence(appId, config.session.dataDir) === 'unmigrated') {
-        loadFailure = new SessionStoreUnmigratedError(
-          `会话库尚未迁移到 SQLite（${storeJsonFileName(appId)} 仍在，sessions.db 不存在）`,
-        );
-      }
-      sessions = new Map();
-      loaded = true;
-      return;
-    }
     // First start on the SQLite engine: import this store's pre-SQLite JSON
     // rows (or create an empty store).
     //
@@ -1951,6 +1993,9 @@ function load(): void {
  * selected store, matching listSessionsStrict().
  */
 function loadForWrite(): void {
+  if (!sqliteBootstrapAllowed) {
+    throw new SessionStoreUnavailableError(new Error('session store writes require the owning process'));
+  }
   load();
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   migrateCodexInstanceBindings();
@@ -2065,10 +2110,9 @@ function duplicateIds(ids: readonly string[]): string[] {
   return [...duplicates];
 }
 
-/** The connection `load()` attached for this process's own store. Going
- *  through load() is what keeps the import gate and the `owner: false`
- *  contract in one place instead of opening a second connection here (a
- *  read-write open would CREATE the store and poison the import gate). */
+/** Reuse the owner's connection after loadForWrite() has enforced the import
+ *  and ownership gates. Opening a new connection can create an empty store
+ *  and bypass the import gate. */
 function withOwnStoreDb<T>(fn: (db: SqliteDatabaseLike) => T): T {
   loadForWrite();
   return fn(ownStore!.db);
@@ -2908,6 +2952,7 @@ export function createDispatchLaunchSession(input: {
 }
 
 export function getSession(sessionId: string): Session | undefined {
+  if (!sqliteBootstrapAllowed) return getSessionFresh(sessionId) ?? findInOtherFiles(sessionId);
   load();
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   return sessions.get(sessionId) ?? findInOtherFiles(sessionId);
@@ -2945,8 +2990,23 @@ export function getOwnedSession(sessionId: string): Session | undefined {
 }
 
 /** Cross-process fresh read. SQLite: a point SELECT observes the last committed
- *  write (WAL orders the daemon against offline CLI writers). */
+ *  write. Workers read one row without attaching an owned store or populating
+ *  the snapshot used by listSessions(). */
 export function getSessionFresh(sessionId: string): Session | undefined {
+  if (currentAppId && !sqliteBootstrapAllowed) {
+    if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
+    let workerRef: StoreFileRef | undefined;
+    try {
+      workerRef = resolveWorkerStore(currentAppId);
+      return workerRef ? readStoreRowByKey(workerRef, sessionId) : undefined;
+    } catch (error) {
+      if (isMissingSessionsTableError(error) && workerRef && isRecognizedContractOnlyStore(workerRef.path)) {
+        return undefined;
+      }
+      if (error instanceof SessionStoreSqliteUnavailableError || isTransientStoreContentionError(error)) throw error;
+      throw new SessionStoreUnavailableError(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
   load();
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   // Same rule as load(): a process that never called init() (a workflow worker

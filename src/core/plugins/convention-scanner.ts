@@ -299,7 +299,14 @@ const scanCardActions = (
   if (record.schemaVersion !== 1) throw new Error('invalid_plugin_card_actions_schema');
   const actions = readCardActionSelectors(record.actions, 'actions');
   const actionPrefixes = readCardActionSelectors(record.actionPrefixes, 'actionPrefixes');
-  if (!actions && !actionPrefixes) throw new Error('plugin_card_actions_selectors_required');
+  let microFeedback: true | undefined;
+  if (record.microFeedback !== undefined) {
+    if (typeof record.microFeedback !== 'boolean') {
+      throw new Error('invalid_plugin_card_actions_micro_feedback');
+    }
+    if (record.microFeedback) microFeedback = true;
+  }
+  if (!actions && !actionPrefixes && !microFeedback) throw new Error('plugin_card_actions_selectors_required');
   const endpoint = readCardActionEndpoint(record.endpoint);
   const contribution: PluginCardActionsContribution = {
     schemaVersion: 1,
@@ -307,6 +314,7 @@ const scanCardActions = (
   };
   if (actions) contribution.actions = actions;
   if (actionPrefixes) contribution.actionPrefixes = actionPrefixes;
+  if (microFeedback) contribution.microFeedback = true;
   return contribution;
 };
 

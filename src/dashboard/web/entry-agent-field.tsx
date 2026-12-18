@@ -2,7 +2,7 @@ import type { AgentAlias } from '../../core/agent-template-selector.js';
 import { copyText } from './clipboard.js';
 import { useEffect, useState } from 'react';
 import type { EntryAgent, EntryAgentChoice, WeightedEntryCandidate } from '../../core/entry-agent.js';
-import { fetchAgents } from './agents-api.js';
+import { fetchAgents, type AgentsSnapshot } from './agents-api.js';
 import { cliSearchTerms, fetchCliOptions, type CliOption } from './bot-defaults.js';
 import { sendJson } from './dashboard-api.js';
 import { DropdownField, type DropdownFieldOption } from './field-controls.js';
@@ -104,6 +104,8 @@ export function EntryAgentField(props: {
   disabled?: boolean;
   menuClassName?: string;
   cliOptions?: CliOption[];
+  /** Page-owned agents read. Null propagates its failure without a duplicate GET. */
+  agentsSnapshot?: AgentsSnapshot | null;
   aliases?: AgentAlias[]; onAliasesChange?(value: AgentAlias[]): void;
   aliasPath?: string; onAliasPathChange?(value: string): void;
   onChange(agent: EntryAgent | null): void;
@@ -119,6 +121,12 @@ export function EntryAgentField(props: {
     return () => { active = false; };
   }, [props.cliOptions]);
   useEffect(() => {
+    if (props.agentsSnapshot !== undefined) {
+      const agents = props.agentsSnapshot?.agents;
+      setTemplates(agents ? agents.flatMap(profile => profile.exec ? [{ id: profile.id, name: profile.name, cli: profile.exec.cliId, model: profile.exec.model }] : []) : []);
+      setTemplateStatus(agents ? 'ready' : 'error');
+      return;
+    }
     let active = true;
     void fetchAgents().then(({ agents }) => {
       if (!active) return;
@@ -126,7 +134,7 @@ export function EntryAgentField(props: {
       setTemplateStatus('ready');
     }).catch(() => { if (active) setTemplateStatus('error'); });
     return () => { active = false; };
-  }, []);
+  }, [props.agentsSnapshot]);
   const options: AgentOption[] = [
     ...(props.cliOptions ?? clis).map(cli => ({ value: 'cli:' + cli.id, label: cli.label, searchTerms: cliSearchTerms(cli) })),
     ...templates.map(agent => ({ value: 'template:' + agent.id, label: tr('entryAgent.template', { name: agent.name }), hint: agent.cli, searchTerms: [agent.name, agent.cli] })),
@@ -192,7 +200,7 @@ export function EntryAgentField(props: {
   </div>;
 }
 
-export function FeishuMentionAgentRow(props: { appId: string; cliOptions: CliOption[] }) {
+export function FeishuMentionAgentRow(props: { appId: string; cliOptions: CliOption[]; agentsSnapshot?: AgentsSnapshot | null }) {
   const tr = useT();
   const [draft, setDraft] = useState<EntryAgent | null>(null);
   const [persisted, setPersisted] = useState<EntryAgent | null>(null);
@@ -237,7 +245,7 @@ export function FeishuMentionAgentRow(props: { appId: string; cliOptions: CliOpt
   }
   return <div className="bd-row">
     <div className="bd-field">
-      <EntryAgentField label={tr('entryAgent.feishu')} dataInput="feishuMentionAgent" cliOptions={props.cliOptions}
+      <EntryAgentField label={tr('entryAgent.feishu')} dataInput="feishuMentionAgent" cliOptions={props.cliOptions} agentsSnapshot={props.agentsSnapshot}
         aliases={aliases} onAliasesChange={setAliases} value={draft} onChange={value => { setDraft(value); setStatus(''); }} disabled={!ready || busy} />
       <button type="button" className="primary" disabled={!ready || busy || (!agentChanged && !aliasesChanged)}
         onClick={() => void save()}>{tr('roles.save')}</button>

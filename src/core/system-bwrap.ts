@@ -138,6 +138,33 @@ export function bwrapSupportsRoBindFd(bwrapPath?: string, deps: BwrapCapabilityD
   return supported;
 }
 
+export type BwrapUsernsSealMode = 'native' | 'seccomp';
+
+export interface BwrapUsernsDecision {
+  /** native: pass `--unshare-user --disable-userns` (both required together).
+   * seccomp: omit both flags and block CLONE_NEWUSER via the inherited filter. */
+  seal: BwrapUsernsSealMode;
+  /** True for a root-owned setuid bwrap. Such builds can fail `--unshare-user`
+   * with "setting up uid map: Invalid argument" in some kernels; they already
+   * hold root via the setuid bit, so the seccomp seal is the safe fallback. */
+  setuid: boolean;
+}
+
+/**
+ * One capability decision per review launch. Setuid-root bwrap is a supported
+ * deployment shape (see {@link setuidRootBwrap}); force the seccomp fallback
+ * there even when the help text advertises `--disable-userns`, because pairing
+ * that flag with `--unshare-user` can make uid-map setup fail.
+ */
+export function bwrapUsernsSeal(
+  bwrapPath: string,
+  deps: BwrapCapabilityDeps & { statFile?: (path: string) => { mode: number; uid: number } } = {},
+): BwrapUsernsDecision {
+  const setuid = setuidRootBwrap({ candidates: [bwrapPath], statFile: deps.statFile }) !== undefined;
+  if (setuid) return { seal: 'seccomp', setuid: true };
+  return { seal: bwrapSupportsDisableUserns(bwrapPath, deps) ? 'native' : 'seccomp', setuid: false };
+}
+
 const warnedPaths = new Set<string>();
 
 /**

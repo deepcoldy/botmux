@@ -94,10 +94,17 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // tests have no capacity token, so a fresh empty map makes the real closure
   // resolve and no-op instead of throwing ReferenceError.
   executionCapacityOwnerReceipts: () => new WeakMap<object, any>(),
+  // isWorkerReadyForSuspend (PR #5377) consults the module-private retirement
+  // set when re-verifying an uncertain suspend; sliced closures erase module
+  // scope, so each fixture gets a fresh empty set (no worker is retiring).
+  lifecycleRetiringWorkers: () => new WeakMap<object, any>(),
 };
 
 function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
   if (key in scope) return scope[key as string];
+  // isWorkerReadyForSuspend (PR #5377) reads the restart coordinator fence;
+  // scopes that do not model a restart have none in flight.
+  if (key === 'isSessionRestartInFlight') return () => false;
   if (typeof key === 'string' && key in WORKER_POOL_WEAK_CONTAINERS) {
     return scope[key] ??= WORKER_POOL_WEAK_CONTAINERS[key]();
   }
@@ -160,6 +167,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'bridgePostText') return bridgePostText;
   if (key === 'sessionAnchorId') return sessionAnchorId;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
+  // The absorbed_reply success path retires a card commentary note once the
+  // same text is delivered standalone. Source-sliced delivery harnesses use
+  // minimal ds fixtures without commentary state; no-op the helper here (the
+  // real removal is covered through the full handler in recall-frozen-cards).
+  if (key === 'discardPublicCommentaryText') return () => false;
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
   if (key === 'sameExecution') return sameExecution;
@@ -260,7 +272,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
-    'canSafelyReplaceIdleWorker',
+    'canSafelyReplaceIdleWorker', 'isWorkerReadyForSuspend',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
     'publishExecutionCapacityProjection',
     // PR #4884: the cli_session_id / worker-reset / fresh-spawn clauses call this

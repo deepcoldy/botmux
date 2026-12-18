@@ -468,6 +468,8 @@ export interface CliAdapter {
      *  Set only for adapters declaring `sandboxSessionDir` and only when that
      *  sandbox is on; the adapter must point its CLI at it. */
     sandboxSessionDir?: string;
+    /** True when this launch runs inside the throwaway COW scratch sandbox. */
+    scratchMode?: boolean;
     /** True when this session runs under per-bot read isolation (the worker
      *  wraps the whole CLI process in a Seatbelt sandbox). Adapters use it for
      *  isolation-specific spawn tweaks only (e.g. Codex forwards its env to
@@ -480,6 +482,7 @@ export interface CliAdapter {
      *  instead of a drop-prone tmux paste. Both are set together or neither. */
     remoteWsUrl?: string;
     remoteThreadId?: string;
+    sharedThreadDefaults?: { model?: string; reasoningEffort?: string };
     /** TraeCode only: process-scoped PreToolUse command for native spawn_agent.
      *  The worker supplies this for every managed model-owning Trae process. */
     nativeSubagentRuntimeHookCommand?: string;
@@ -852,7 +855,7 @@ export interface CliAdapter {
     /** 待写入的配置文件路径（~ 由 installer 展开）。 */
     readonly configPath: string;
     /** 写入格式：决定 installer 如何合并进既有配置。 */
-    readonly format: 'claude-settings' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
+    readonly format: 'claude-settings' | 'codex-hooks' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
     /** 可选：SessionStart「真就绪」hook 命令。
      *  - claude-settings：写进全局 settings.json（兼进程级 --settings）
      *  - grok-hooks：写进 `~/.grok/hooks/*.json` 的 SessionStart
@@ -1100,13 +1103,11 @@ export interface CliAdapter {
   readonly preemptsOnNewMessage?: boolean;
 
   /** True when this CLI supports a UserPromptSubmit hook whose additionalContext
-   *  is injected as an INVISIBLE system-reminder (not rendered into the visible
-   *  transcript). Enabled by default on local loopback-capable backends when
-   *  non-zero prompt injection is active and the hook is installed: the daemon
-   *  moves per-turn metadata blocks out of user turn text into a sidecar that
-   *  `botmux user-prompt-hook` claims via IPC. Only set for CLIs verified
-   *  end-to-end; codex renders hook context as a visible developer message and
-   *  must NOT set this. */
+   *  is injected outside the visible user prompt. Enabled by default on local
+   *  loopback-capable backends when the version/config/trust gates pass and the
+   *  hook is installed: the daemon moves per-turn metadata blocks out of user
+   *  turn text into a sidecar that `botmux user-prompt-hook` claims via IPC.
+   *  Only set for CLIs verified end-to-end (currently Claude Code and Codex). */
   readonly supportsInvisiblePromptHook?: boolean;
 
   /** The adapter exposes a transcript-backed end-of-turn boundary that the
@@ -1699,7 +1700,7 @@ export interface StructuredBridgeSpec {
   readonly stateCommit?: 'drain' | 'ingest';
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
-    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
+    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number, nativeSessionDir?: string): string | undefined;
   };

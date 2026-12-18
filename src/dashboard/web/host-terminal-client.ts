@@ -12,11 +12,12 @@
 //  - 流控：write 回调确认消化后才 ack（见 host-terminal-protocol.ts），后台标签页
 //    上报 hidden，不拖住服务端 PTY。
 
-import { Terminal, type ITheme } from '@xterm/xterm';
+import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from '@xterm/addon-web-links';
+import { WEB_TERMINAL_APPEARANCE } from '../../core/web-terminal-appearance.js';
 import {
   HOST_TERMINAL_ACK_BYTES,
   HOST_TERMINAL_API,
@@ -62,28 +63,18 @@ const FONT_FAMILY = [
   '"DejaVu Sans Mono"', '"Noto Sans Mono CJK SC"', '"PingFang SC"', '"Microsoft YaHei"', 'monospace',
 ].join(', ');
 
-// Tokyo Night：与会话终端页同一套底色，16 色补全。
-const THEME: ITheme = {
-  background: '#1a1b26',
-  foreground: '#c0caf5',
-  cursor: '#c0caf5',
-  cursorAccent: '#1a1b26',
-  selectionBackground: '#33467c',
-  black: '#15161e',
-  red: '#f7768e',
-  green: '#9ece6a',
-  yellow: '#e0af68',
-  blue: '#7aa2f7',
-  magenta: '#bb9af7',
-  cyan: '#7dcfff',
-  white: '#a9b1d6',
+// The host terminal retains its bright ANSI palette and cursor accent.
+const { theme } = WEB_TERMINAL_APPEARANCE;
+const THEME = {
+  ...theme,
+  cursorAccent: theme.background,
   brightBlack: '#414868',
-  brightRed: '#f7768e',
-  brightGreen: '#9ece6a',
-  brightYellow: '#e0af68',
-  brightBlue: '#7aa2f7',
-  brightMagenta: '#bb9af7',
-  brightCyan: '#7dcfff',
+  brightRed: theme.red,
+  brightGreen: theme.green,
+  brightYellow: theme.yellow,
+  brightBlue: theme.blue,
+  brightMagenta: theme.magenta,
+  brightCyan: theme.cyan,
   brightWhite: '#c0caf5',
 };
 
@@ -273,6 +264,7 @@ export class HostTerminalView {
       smoothScrollDuration: 0,
       fastScrollSensitivity: 5,
       drawBoldTextInBrightColors: true,
+      minimumContrastRatio: WEB_TERMINAL_APPEARANCE.minimumContrastRatio,
       // 右键交给终端里的程序（herdr / tmux 的右键菜单），不让 xterm 顺手选词。
       rightClickSelectsWord: false,
       theme: THEME,

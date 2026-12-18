@@ -269,7 +269,8 @@ function buildCodeSpanIndex(text: string): CodeSpanIndex {
   const read = (start: number): CodeSpanRead => {
     const run = runLengthAt.get(start) ?? 0;
     if (run === 0) return { next: start + 1, newlines: 0, closed: false };
-    const positions = positionsByLength.get(run)!;
+    const positions = positionsByLength.get(run);
+    if (!positions) return { next: start + run, newlines: 0, closed: false };
     let lo = 0;
     let hi = positions.length;
     while (lo < hi) {
@@ -353,18 +354,18 @@ function matchMultiLineTitle(
 }
 
 function parseReferenceDefinitionHeader(
-  line: string,
-): { normalizedLabel: string; rest: string; restStart: number } | null {
+  text: string,
+): { normalizedLabel: string; restStart: number } | null {
   let pos = 0;
-  while (pos < line.length && pos < 3 && line[pos] === ' ') {
+  while (pos < text.length && pos < 3 && text[pos] === ' ') {
     pos += 1;
   }
-  if (line[pos] !== '[') return null;
+  if (text[pos] !== '[') return null;
   const labelStart = pos + 1;
   let cursor = labelStart;
-  while (cursor < line.length) {
-    const ch = line[cursor];
-    if (ch === '\\' && cursor + 1 < line.length) {
+  while (cursor < text.length) {
+    const ch = text[cursor];
+    if (ch === '\\' && cursor + 1 < text.length) {
       cursor += 2;
       continue;
     }
@@ -372,17 +373,12 @@ function parseReferenceDefinitionHeader(
     if (ch === ']') break;
     cursor += 1;
   }
-  if (cursor >= line.length || line[cursor] !== ']') return null;
-  if (line[cursor + 1] !== ':') return null;
-  const rawLabel = line.slice(labelStart, cursor);
+  if (text[cursor] !== ']' || text[cursor + 1] !== ':') return null;
+  const rawLabel = text.slice(labelStart, cursor);
   if (rawLabel.length > 999) return null;
   const normalizedLabel = normalizeMarkdownLinkLabel(rawLabel);
   if (normalizedLabel.length === 0) return null;
-  return {
-    normalizedLabel,
-    rest: line.slice(cursor + 2),
-    restStart: cursor + 2,
-  };
+  return { normalizedLabel, restStart: cursor + 2 };
 }
 
 type ParsedReferenceDestination =
@@ -463,9 +459,14 @@ interface ParsedReferenceDefinitions {
   readonly definitionLineIndices: ReadonlySet<number>;
 }
 
-function parseReferenceDefinitionParagraph(strippedMarkdown: string): ParsedReferenceDefinitions {
+function parseReferenceDefinitionParagraph(
+  strippedMarkdown: string,
+  isReferenceBlock: boolean,
+): ParsedReferenceDefinitions {
   const lines = strippedMarkdown.split('\n');
-  const codeStarts = inlineCodeStartByPosition(strippedMarkdown);
+  // In a confirmed definition, backticks in the label and title are literal.
+  // Only the fallback paragraph scan can start inside an inline code span.
+  const codeStarts = isReferenceBlock ? null : inlineCodeStartByPosition(strippedMarkdown);
   const lineOffsets: number[] = [];
   let nextLineOffset = 0;
   for (const line of lines) {
@@ -474,10 +475,7 @@ function parseReferenceDefinitionParagraph(strippedMarkdown: string): ParsedRefe
   }
   const isContinuingCode = (lineIdx: number, charIdx: number): boolean => {
     const lineOffset = lineOffsets[lineIdx] ?? 0;
-    const start = codeStarts[lineOffset + charIdx] ?? 0;
-    // A backtick INSIDE a definition is literal definition syntax, not an
-    // inline-code boundary. Only a span opened on an earlier line can swallow
-    // what would otherwise look like a new definition/destination line.
+    const start = codeStarts?.[lineOffset + charIdx] ?? 0;
     return start > 0 && start - 1 < lineOffset;
   };
   const definitions: ReferenceLinkDefinition[] = [];
@@ -491,16 +489,24 @@ function parseReferenceDefinitionParagraph(strippedMarkdown: string): ParsedRefe
       leadingSpaces += 1;
     }
     if (line[leadingSpaces] === '[' && isContinuingCode(idx, leadingSpaces)) continue;
-    const header = parseReferenceDefinitionHeader(line);
+    // Only markdown-it can establish that a label spans lines. Extending the
+    // legacy paragraph scan would turn ordinary continuation text into links.
+    const header = parseReferenceDefinitionHeader(isReferenceBlock && idx === 0 ? strippedMarkdown : line);
     if (!header) continue;
 
+    // The destination starts after ]: or on the following line. Keep idx at
+    // the opening bracket for diagnostics and masking the whole definition.
+    const restOffset = lineOffsets[idx]! + header.restStart;
     let destIdx = idx;
-    const destLeading = header.rest.search(/\S/);
-    if (destLeading >= 0 && isContinuingCode(idx, header.restStart + destLeading)) continue;
-    let dest = parseReferenceDestination(header.rest);
+    while (destIdx + 1 < lines.length && lineOffsets[destIdx + 1]! <= restOffset) destIdx += 1;
+    const restStart = restOffset - lineOffsets[destIdx]!;
+    const rest = lines[destIdx]!.slice(restStart);
+    const destLeading = rest.search(/\S/);
+    if (destLeading >= 0 && isContinuingCode(destIdx, restStart + destLeading)) continue;
+    let dest = parseReferenceDestination(rest);
 
     if (dest.kind === 'empty') {
-      const nextIdx = idx + 1;
+      const nextIdx = destIdx + 1;
       if (nextIdx >= lines.length) continue;
       const nextLine = lines[nextIdx] ?? '';
       const nextDestination = nextLine.search(/\S/);
@@ -608,7 +614,7 @@ function prepareMarkdownLinkScan(markdown: string): {
       // horizontal whitespace; this never changes the number of lines and thus
       // keeps the source-line offset below valid.
       const content = token.content.replace(/^[ \t]+/, '');
-      const parsed = parseReferenceDefinitionParagraph(content);
+      const parsed = parseReferenceDefinitionParagraph(content, token.type === 'wiki_reference');
       for (const definition of parsed.definitions) {
         const located = { ...definition, line: definition.line + start };
         definitions.push(located);
@@ -1287,10 +1293,17 @@ export function lintCompiledWiki(
     const content = contentByRel.get(relPath) ?? '';
     const absPath = absByRel.get(relPath)!;
     const baseDir = dirname(absPath);
-    const links: ExtractedMarkdownLink[] = [
-      ...extractMarkdownLinks(content),
-      ...extractReferenceDefinitionLinks(content),
-    ];
+    let links: ExtractedMarkdownLink[];
+    try {
+      links = [
+        ...extractMarkdownLinks(content),
+        ...extractReferenceDefinitionLinks(content),
+      ];
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      errors.push(`Gate 3: ${relPath}: failed to extract markdown links (${detail})`);
+      continue;
+    }
 
     for (const link of links) {
       const classified = classifyLinkTarget(link.rawTarget);
