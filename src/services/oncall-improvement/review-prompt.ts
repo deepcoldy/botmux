@@ -47,7 +47,7 @@ const reviewContract = (maxEvidence: number, maxRationale: number, wikiInboxEnab
   + 'If no independently verifiable improvement remains with all of those constraints intact, omit the target. '
   + `Each edit has targetId, content (complete proposed text), rationale (at most ${maxRationale} characters) and evidenceIds `
   + `(array of 1 to ${maxEvidence} IDs from the input; cite the most relevant). `
-  + 'Only role edits may have injectMode (once or every). Keep Skill YAML frontmatter byte-for-byte. '
+  + 'Only role edits may have injectMode (once, compact or every). Keep Skill YAML frontmatter byte-for-byte. '
   + 'Return an empty edits array if nothing merits a change.';
 
 const wikiInboxContract = (maxEvidence: number) =>

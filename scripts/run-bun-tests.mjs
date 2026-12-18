@@ -477,6 +477,14 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // starvation, so remove overlap with the serial tail instead of raising the
   // deadline.
   'test/worker-dsh-turn.integration.test.ts',
+  // worker-agy-acp spawns a real Worker + Antigravity ACP app-server; its ACP
+  // condition wait is a tight 20s wall budget. Under the shard cold-start herd
+  // the worker can finish init/HTTP/CLI spawn but the ACP handshake stalls
+  // past that budget ("Worker ACP condition timed out", test line 68) on
+  // hosted run 50368458021 bun 8/12 jobs 155388944492 / rerun 155403927373,
+  // while the same file passes 4/4 serially on the merged tree. Same sibling
+  // process-tree starvation as worker-dsh-turn; pin to the serial tail.
+  'test/worker-agy-acp.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))

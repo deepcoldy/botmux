@@ -7,7 +7,8 @@ import {
   type Dispatch,
   type SetStateAction,
 } from 'react';
-import { DropdownMenu, Html, LoadingState, RefreshIconButton } from './dashboard-components.js';
+import { DropdownMenu, dropdownLabel, Html, LoadingState, RefreshIconButton } from './dashboard-components.js';
+import { isRoleInjectMode } from '../../core/role-inject-mode.js';
 import {
   filterListenerTargets,
   listenerTargetStateFor,
@@ -43,6 +44,7 @@ import {
   MESSAGE_LISTENER_WARN_BYTES,
   MAX_MESSAGE_LISTENER_PREVIEW_LIMIT,
   roleKey,
+  roleInjectOptions,
   ROLE_WARN_BYTES,
   saveInjectMode,
   saveDispatchCompletionEnabled,
@@ -208,6 +210,7 @@ function BotAvatar(props: { bot: { botName?: string; larkAppId?: string; botAvat
 
 export function RolesPage(props: { tab: RolesTab }) {
   const tr = useT();
+  const injectOptions = roleInjectOptions(tr);
   const alive = useAliveRef();
   const scheduleTimer = useTimers();
   const [groups, setGroups] = useState<GroupInfo[]>([]);
@@ -526,7 +529,7 @@ export function RolesPage(props: { tab: RolesTab }) {
       setEditingContent(role.content ?? '');
       setEditingCompositionMode(role.compositionMode ?? null);
       setEditingPrivateReplyNotice(role.privateReplyNotice ?? '');
-      setEditingInjectMode(role.injectMode === 'once' ? 'once' : 'every');
+      setEditingInjectMode(isRoleInjectMode(role.injectMode) ? role.injectMode : 'every');
       setEditingDispatchCompletionEnabled(role.dispatchCompletionEnabled === true);
     } catch {
       if (alive.current && serial === selectSerial.current) setRoleReadFailed(true);
@@ -1016,18 +1019,15 @@ export function RolesPage(props: { tab: RolesTab }) {
               </div>
               <div className="roles-editor-inject">
                 <span className="roles-field-label">{tr('roles.injectModeLabel')}</span>
-                <DropdownMenu
+                <DropdownMenu<RoleInjectMode>
                   id="roles-editor-inject-mode"
                   className="roles-inline-menu"
                   ariaLabel={tr('roles.injectModeLabel')}
                   disabled={injectSaving || roleDeleting}
-                  label={editingInjectMode === 'once' ? tr('roles.injectModeOnce') : tr('roles.injectModeEvery')}
+                  label={dropdownLabel(injectOptions, editingInjectMode)}
                   value={editingInjectMode}
-                  options={[
-                    { value: 'every', label: tr('roles.injectModeEvery') },
-                    { value: 'once', label: tr('roles.injectModeOnce') },
-                  ]}
-                  onChange={mode => void handleInjectModeChange(mode === 'once' ? 'once' : 'every')}
+                  options={injectOptions}
+                  onChange={mode => void handleInjectModeChange(mode)}
                 />
                 <span className="roles-editor-inject-hint">{tr('roles.injectModeHint')}</span>
                 <Flash flash={injectFlash} />

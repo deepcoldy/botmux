@@ -140,7 +140,7 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
       + 'If no independently verifiable improvement remains with all of those constraints intact, omit the target. '
       + 'Each edit has targetId, content (complete proposed text), rationale (at most 500 characters) and evidenceIds '
       + '(array of 1 to 6 IDs from the input; cite the most relevant). '
-      + 'Only role edits may have injectMode (once or every). Keep Skill YAML frontmatter byte-for-byte. '
+      + 'Only role edits may have injectMode (once, compact or every). Keep Skill YAML frontmatter byte-for-byte. '
       + 'Return an empty edits array if nothing merits a change.';
     const stock = oncallReviewSystemPrompt(undefined, 6, 500);
     expect(stock).toBe(`${DEFAULT_ONCALL_REVIEW_PROMPT}\n\n${baselineContract}`);

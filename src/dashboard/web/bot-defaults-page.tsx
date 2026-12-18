@@ -17,6 +17,9 @@ import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATIO
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
   projectBytedcliCustomCommandEffect, type BytedcliCustomCommandRule, type BytedcliOperationPolicyStatus } from '../../core/bytedcli-operation-policy-config.js';
 import { bytedcliCustomCommandMatches, isBytedcliConfigurableCommandPath } from '../../core/bytedcli-custom-commands.js';
+import type { BytedcliCommandRegistry } from '../../core/bytedcli-config-types.js';
+import { withBytedcliRegistrySync } from '../../core/bytedcli-registry-context.js';
+import { bytedcliConfigCommands } from './bytedcli-config-model.js';
 import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { buildBotLoopBreakerPatch } from '../../core/bot-loop-breaker-config.js';
 import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-delivery-policy.js';
@@ -195,7 +198,8 @@ import { requestJson, sendJson, type DashboardJsonResponse } from './dashboard-a
 import { cliAvailabilityRevision, useCliAvailability } from './cli-availability.js';
 import { caughtErrorText, configErrorText, responseErrorText, saveBotField, type StatusMessage } from './bot-defaults-save.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
-import type { RoleInjectMode } from './roles.js';
+import { roleInjectOptions, type RoleInjectMode } from './roles.js';
+import { isRoleInjectMode } from '../../core/role-inject-mode.js';
 import {
   CreateActionButton,
   DropdownMenu,
@@ -9077,7 +9081,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [info, setInfo] = useState<{
-    bytedcliOperationPolicy?: BytedcliOperationPolicyStatus;
+    bytedcliOperationPolicy?: BytedcliOperationPolicyStatus & { registry?: BytedcliCommandRegistry; registryRevision?: string };
     bytedcliOperationPresets?: PluginBytedcliOperationPresetsSnapshot;
     bytedcliCommandDiscoverySupported?: boolean;
     authorizedCount?: number;
@@ -9142,36 +9146,40 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   }, [bot.larkAppId, enabled, strict, policyRefresh]);
 
   const hostPolicy = info?.bytedcliOperationPolicy;
+  const registry = hostPolicy?.registry;
+  const scoped = <T,>(work: () => T): T => withBytedcliRegistrySync(registry, work);
+  const versionFields = { cliVersion: registry?.cliVersion ?? BYTEDCLI_AUDITED_RELEASE,
+    catalogVersion: registry?.catalogVersion ?? BYTEDCLI_OPERATION_CATALOG_VERSION };
   let globalPolicy: ReturnType<typeof parseBytedcliOperationPolicy>;
   let policyState: 'pending' | 'unavailable' | 'invalid' | 'ready' = info === null ? 'pending' : 'unavailable';
-  if (strict && hostPolicy?.schema === BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA && hostPolicy.cliVersion === BYTEDCLI_AUDITED_RELEASE
-    && hostPolicy.catalogVersion === BYTEDCLI_OPERATION_CATALOG_VERSION) {
+  if (strict && hostPolicy?.schema === BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA && (registry
+    || hostPolicy.cliVersion === BYTEDCLI_AUDITED_RELEASE && hostPolicy.catalogVersion === BYTEDCLI_OPERATION_CATALOG_VERSION)) {
     if (hostPolicy.global?.state === 'invalid') policyState = 'invalid';
     else if (hostPolicy.global?.state === 'default' || hostPolicy.global?.state === 'valid') {
       try {
-        globalPolicy = parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
-          catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules: hostPolicy.global.rules,
-          ...(hostPolicy.global.customCommands !== undefined ? {customCommands: hostPolicy.global.customCommands} : {}) });
+        globalPolicy = scoped(() => parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, ...versionFields, rules: hostPolicy.global.rules,
+          ...(hostPolicy.global.customCommands !== undefined ? {customCommands: hostPolicy.global.customCommands} : {}) }));
         policyState = 'ready';
       } catch { policyState = 'unavailable'; }
     }
   }
-  const customCommands = policy?.bytedcliOperationPolicy?.customCommands ?? [];
+  const customCommands = registry ? hostPolicy?.botCustomCommands ?? [] : policy?.bytedcliOperationPolicy?.customCommands ?? [];
+  const effectiveBotPolicy = registry ? { ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+    ...versionFields, rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands } : policy?.bytedcliOperationPolicy;
   const customPaths = [...new Map([...globalPolicy?.customCommands ?? [], ...customCommands]
     .map(row => [row.path.join(' '), row.path])).values()].sort((a, b) => a.join(' ') < b.join(' ') ? -1 : 1);
+  const showOriginalOperation = (row: {id: string; path: readonly string[]; aliases?: readonly (readonly string[])[]}) =>
+    !customPaths.some(path => [row.path, ...row.aliases ?? []].some(registered => registered.length === path.length
+      && registered.every((word, i) => word === path[i]))) || globalPolicy?.rules[row.id] !== undefined
+      || policy?.bytedcliOperationPolicy?.rules[row.id] !== undefined;
   const operationRows = [
     ...customPaths.map(path => ({kind: 'custom' as const, id: `custom.${path.join('.')}`, path,
       effect: projectBytedcliCustomCommandEffect(path, [...globalPolicy?.customCommands??[],...customCommands]
         .filter(row=>bytedcliCustomCommandMatches(row.path,['--site','cn',...path]))), condition: undefined})),
-    ...BYTEDCLI_OPERATION_CATALOG.filter(row => {
-      if (row.effect !== 'read' && row.effect !== 'write') return false;
-      const replaced = customPaths.some(path => [row.path, ...row.aliases].some(registered => registered.length === path.length
-        && registered.every((word,i) => word === path[i])));
-      // Keep an explicit original operationId rule visible/editable beside the
-      // declaration row; it still participates in deny > actor > machine.
-      return !replaced || globalPolicy?.rules[row.id] !== undefined
-        || policy?.bytedcliOperationPolicy?.rules[row.id] !== undefined;
-    }).map(row => ({...row, kind: 'builtin' as const})),
+    ...(registry ? bytedcliConfigCommands(registry).filter(row => row.source !== 'custom' && (row.effect === 'read' || row.effect === 'write'))
+      .filter(showOriginalOperation).map(row => ({ id: row.id, path: row.path, effect: row.effect as 'read' | 'write', execution: row.execution,
+        condition: typeof row.value.condition === 'string' ? row.value.condition : undefined, source: row.source, kind: 'builtin' as const }))
+      : BYTEDCLI_OPERATION_CATALOG.filter(row => row.effect === 'read' || row.effect === 'write').filter(showOriginalOperation).map(row => ({...row, kind: 'builtin' as const}))),
   ];
   const botRuleFor = (row: typeof operationRows[number]) => row.kind === 'custom'
     ? customCommands.find(command => command.path.join(' ') === row.path.join(' '))?.rule
@@ -9189,8 +9197,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (value === '') delete rules[operationId];
     else rules[operationId] = value as 'machine' | 'actor' | 'deny';
     try {
-      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
-        catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules });
+      const parsed = scoped(() => parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+        ...versionFields, rules }));
       return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
     } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
@@ -9218,9 +9226,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       .filter(row => row.path.join(' ') !== previousPath?.join(' '));
     if (command) customCommands.push(command);
     try {
-      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
-        cliVersion: BYTEDCLI_AUDITED_RELEASE, catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION,
-        rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands });
+      const parsed = scoped(() => parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+        ...versionFields, rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands }));
       return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
     } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
@@ -9425,7 +9432,11 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {tr(`botDefaults.bytedcliPolicyState.${policyState}`)}
         </p>
         <p className="bd-section-note">{tr('botDefaults.bytedcliPolicyHelp')}</p>
-        <BytedcliCommandRuleEditor key={bot.larkAppId} botPolicy={policy?.bytedcliOperationPolicy} globalPolicy={globalPolicy}
+        {registry ? <p className="bd-section-note" data-action="bytedcli-registry-version">
+          <a href="#/bytedcli-config">{tr('nav.bytedcliConfig')}</a> · {tr('bytedcliConfig.revision')}: {hostPolicy?.registryRevision ?? registry.catalogVersion}
+        </p> : null}
+        <BytedcliCommandRuleEditor key={bot.larkAppId} botPolicy={effectiveBotPolicy} globalPolicy={globalPolicy}
+          identityOnly={!!registry}
           disabled={busy || policyState !== 'ready'} supported={hostPolicy?.customCommandsSupported === true}
           declarationsSupported={hostPolicy?.commandDeclarationsSupported===true}
           discoverySupported={info?.bytedcliCommandDiscoverySupported === true}
@@ -9471,10 +9482,10 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
               <th key={column} style={{ padding: '8px' }}>{tr(`botDefaults.bytedcliPolicy${column}`)}</th>)}</tr></thead>
             <tbody>{visibleOperations.map(row => {
               const custom = row.kind === 'custom', argv = ['--site', 'cn', ...row.path];
-              const effective = policyState === 'ready' ? custom
-                ? resolveBytedcliCustomCommandRule(argv, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined)
-                : resolveBytedcliOperationRule(row.id, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined, argv) : undefined;
-              const globalCustom = custom && globalPolicy ? resolveBytedcliCustomCommandRule(argv, globalPolicy) : undefined;
+              const effective = policyState === 'ready' ? scoped(() => custom
+                ? resolveBytedcliCustomCommandRule(argv, globalPolicy, effectiveBotPolicy ?? undefined)
+                : resolveBytedcliOperationRule(row.id, globalPolicy, effectiveBotPolicy ?? undefined, argv)) : undefined;
+              const globalCustom = custom && globalPolicy ? scoped(() => resolveBytedcliCustomCommandRule(argv, globalPolicy)) : undefined;
               const globalMatches = custom && globalPolicy?.customCommands?.some(command => bytedcliCustomCommandMatches(command.path, argv));
               const globalRule = custom ? globalMatches && globalCustom ? globalCustom.enabled ? globalCustom.identity : 'deny' : 'inherit'
                 : globalPolicy?.rules[row.id] ?? 'inherit';
@@ -9486,7 +9497,6 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                 <td style={{ padding: '8px', width: '48%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
                   {custom ? <>
                     <code>bytedcli {row.path.join(' ')} …</code>
-                    <span className="bd-command-rule-custom-label">{tr('botDefaults.bytedcliRuleCustomLabel')}</span>
                     {declaration?.parameters?<small data-action={`bytedcli-parameters-${row.id}`} style={{display:'block',marginTop:4}}>
                       {[...declaration.parameters.flags,...declaration.parameters.positionals].map(p=>`${p.name}${p.required?' *':''} (${p.type})`).join(', ')||tr('botDefaults.bytedcliParameters.noArguments')}
                     </small>:null}
@@ -9503,8 +9513,10 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                   </> : <>
                     <code style={{ display: 'block', whiteSpace: 'normal' }}>{row.id}</code>
                     <span style={{ display: 'block', marginTop: '4px' }}>{row.path.join(' ')}</span>
+                    {registry && 'source' in row ? <span className="bd-command-rule-custom-label">{tr(`bytedcliConfig.source.${row.source}`)}</span> : null}
+                    {registry ? <a href={`#/bytedcli-config?command=${encodeURIComponent(row.id)}`}>{tr('bytedcliConfig.edit')}</a> : null}
                     {row.condition ? <small id={conditionId} style={{ display: 'block', marginTop: '4px', lineHeight: 1.5 }}>{row.condition}</small> : null}
-                    {hostPolicy?.builtinCommandDeclarationsSupported && isBytedcliConfigurableCommandPath(row.path) ?
+                    {!registry && hostPolicy?.builtinCommandDeclarationsSupported && isBytedcliConfigurableCommandPath(row.path) ?
                       <button type="button" disabled={customActions.disabled} data-action={`bytedcli-builtin-edit-${row.id}`}
                         aria-label={`${tr('botDefaults.bytedcliRuleEdit')}: ${row.path.join(' ')}`}
                         onClick={() => customActions.edit(row.path)}>{tr('botDefaults.bytedcliRuleEdit')}</button> : null}
@@ -10875,7 +10887,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
         if (!active) return;
         if (r.ok && body.ok) {
           const nextRole = typeof body.role === 'string' ? body.role : '';
-          const nextMode: RoleInjectMode = body.injectMode === 'once' ? 'once' : 'every';
+          const nextMode = isRoleInjectMode(body.injectMode) ? body.injectMode : 'every';
           setSnapshot({ role: nextRole, injectMode: nextMode });
           setRole(nextRole);
           setInjectMode(nextMode);
@@ -10920,7 +10932,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
           setReloadVersion(value => value + 1);
           return;
         }
-        const storedMode: RoleInjectMode = body.injectMode === 'once' || body.injectMode === 'every'
+        const storedMode = isRoleInjectMode(body.injectMode)
           ? body.injectMode
           : mode;
         setSnapshot({ role: body.role, injectMode: storedMode });
@@ -10932,10 +10944,8 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
     });
   }
 
-  const injectOptions: Array<{ value: RoleInjectMode; label: string }> = [
-    { value: 'every', label: tr('roles.injectModeEvery') },
-    { value: 'once', label: tr('roles.injectModeOnce') },
-  ];
+  // WeCom assembles its own role outside the daemon's session prompt.
+  const injectOptions = roleInjectOptions(tr, !isWecomSource(bot));
 
   return (
     <section className="bd-section">
@@ -10959,7 +10969,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
           label={dropdownLabel(injectOptions, injectMode)}
           value={injectMode}
           options={injectOptions}
-          onChange={mode => { const next = mode === 'once' ? 'once' : 'every'; setInjectMode(next); void putRole(role, role.trim() === '', next); }}
+          onChange={mode => { setInjectMode(mode); void putRole(role, role.trim() === '', mode); }}
         />
       </div>
       <div className="actions">

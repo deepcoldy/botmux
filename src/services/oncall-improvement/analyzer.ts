@@ -10,6 +10,7 @@ import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
 import { containsSensitiveCallbackSecret } from '../../core/plugins/observations/protocol.js';
 import { WIKI_INBOX_KINDS, type WikiInboxKind } from '../../core/wiki/types.js';
+import { isRoleInjectMode } from '../../core/role-inject-mode.js';
 import { scrubSecrets } from '../insight/scrub.js';
 import { scrubTraceArtifactText } from '../oncall-trace-scrub.js';
 import type { BotConfig } from '../../bot-registry.js';
@@ -697,7 +698,7 @@ function validateEdit(e: Record<string, unknown>, lookup: Map<string, Improvemen
       target: { kind: 'skill', path: target.path!, oldSha256: target.sha256! }, content: reviewable.content,
       rationale, evidenceIds, diff: reviewDiff(target.id, target.content, reviewable.content) } };
   }
-  if (e.injectMode !== undefined && e.injectMode !== 'every' && e.injectMode !== 'once') throw new Error('invalid_inject_mode');
+  if (e.injectMode !== undefined && !isRoleInjectMode(e.injectMode)) throw new Error('invalid_inject_mode');
   const oldMode = target.mode ?? 'every';
   const newMode = e.injectMode ?? oldMode;
   const content = normalizeRoleContent(reviewable.content);

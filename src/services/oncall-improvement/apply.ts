@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { ALL_CLI_IDS, createCliAdapterSync } from '../../adapters/cli/registry.js';
 import type { CliId } from '../../adapters/cli/types.js';
 import { invalidateTeamRoleCache, readTeamRoleStrict, teamRolePaths, withTeamRoleLock, type RoleInjectMode } from '../../core/role-resolver.js';
+import { encodeTeamRoleMode } from '../../core/role-inject-mode.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { renderWikiInboxNote, validateCompiledWikiHostRoot, writeWikiInboxNote } from '../../core/wiki/index.js';
 import { canonicalWikiRealpath, sameCanonicalWikiPath } from '../../core/wiki/store.js';
@@ -1311,8 +1312,8 @@ export function applyImprovement(options: ApplyOptions, id: string): void {
             const before = readFileValue(paths.role);
             const meta = readFileValue(paths.meta);
             batch.push(snapshot({ kind: 'role' }, before, edit.content ? encoded(edit.content, before?.mode ?? 0o600) : null));
-            batch.push(snapshot({ kind: 'role-meta' }, meta, edit.target.newMode === 'once'
-              ? encoded(JSON.stringify({ inject: 'once' }), meta?.mode ?? 0o600) : null));
+            const mode = encodeTeamRoleMode(edit.target.newMode);
+            batch.push(snapshot({ kind: 'role-meta' }, meta, mode === null ? null : encoded(mode, meta?.mode ?? 0o600)));
           }
         }
         options.store.saveSnapshots(fresh, batch);

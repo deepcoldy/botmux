@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { constants, accessSync, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, delimiter, relative, resolve } from 'node:path';
-import { BYTEDCLI_AUDITED_RELEASE, assertBytedcliAuditedRelease } from './bytedcli-operation-policy.js';
+import { assertBytedcliAuditedRelease } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode, BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
 import { snapshotBytedcliDbCodeCopy, snapshotBytedcliRuntimeTrees, snapshotBytedcliTrustedFiles } from './bytedcli-runtime-integrity.js';
 import { BYTEDCLI_HOST_NETWORK_KEYS } from './bytedcli-host-network.js';
@@ -203,7 +203,7 @@ export async function discoverBytedcliTrustedCli(options: {
     const result = await run({ ...invocation, argv: [entrypoint, '--version'] });
     if (result.exitCode !== 0 || !stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
     assertBytedcliAuditedRelease(result.stdout.toString().trim());
-    return Object.freeze({ executable: runtime, prefixArgs: Object.freeze([entrypoint]), path, version: BYTEDCLI_AUDITED_RELEASE,
+    return Object.freeze({ executable: runtime, prefixArgs: Object.freeze([entrypoint]), path, version: result.stdout.toString().trim(),
       protectedPaths: Object.freeze([...new Set([...trees!.protectedPaths, runtime, dirname(runtime), ...searchPath])]), stillCurrent });
   }
   throw new BytedcliBrokerError('executor_unavailable');
