@@ -518,11 +518,11 @@ export const messages: Record<string, string> = {
 
   // In-group authorization card
   'card.grant.title': '🔑 Access Request',
-  'card.grant.body_request': 'Sender **{name}** is requesting to use me in this chat. <at id={owner}></at> allow them to talk to me here?',
-  'card.grant.body_owner': 'Grant **{name}** permission to talk to me in this chat? (<at id={owner}></at>)',
+  'card.grant.body_request': 'Sender {name} is requesting to use me in this chat. <at id={owner}></at> allow them to talk to me here?',
+  'card.grant.body_owner': 'Grant {name} permission to talk to me in this chat? (<at id={owner}></at>)',
   'card.grant.body_owner_multi': 'Grant {names} permission to talk to me in this chat? (<at id={owner}></at>)',
-  'card.grant.body_request_p2p': '**{name}** is requesting to talk to me in a direct message. Allow?',
-  'card.grant.body_request_remote': '**{name}** @-mentioned me in "{chat}" and is requesting access. That chat has no bot admin, so the request was forwarded to your DM. Allow them to talk to me in that chat?',
+  'card.grant.body_request_p2p': '{name} is requesting to talk to me in a direct message. Allow?',
+  'card.grant.body_request_remote': '{name} @-mentioned me in "{chat}" and is requesting access. That chat has no bot admin, so the request was forwarded to your DM. Allow them to talk to me in that chat?',
   'card.grant.btn_chat': 'Grant talk in this chat',
   'card.grant.btn_global': 'Grant talk globally',
   'card.grant.btn_deny': 'Deny',
@@ -581,6 +581,7 @@ export const messages: Record<string, string> = {
   'cmd.grant.chat_done': '✅ Everyone in this chat can now talk to me (just @-mention me). Sensitive ops still limited to allowedUsers.',
   'cmd.grant.chat_already': 'ℹ️ This chat is already open to talk; nothing to do.',
   'cmd.grant.chat_failed': '⚠️ Grant failed: {reason}',
+  'cmd.grant.superseded_unfinished': '⚠️ This batch was superseded by a newer access request. Still unauthorized with no pending card: {names}. Check and issue /grant again.',
   'cmd.revoke.owner_only': 'Only a bot admin can use /revoke.',
   'cmd.revoke.usage': 'Usage: @bot /revoke @someone (revoke their talk access in this chat — you can @ several people/bots at once) | @bot /revoke (revoke the whole-chat talk grant).',
   'cmd.revoke.chat_done': '✅ Revoked the whole-chat talk grant for this chat.',

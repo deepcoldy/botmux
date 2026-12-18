@@ -18,6 +18,7 @@ const deleteMock = vi.fn(async () => true);  // deleteMessage now returns boolea
 const getMessageDetailMock = vi.fn(async () => ({ items: [{ thread_id: 'omt_thread' }] }));
 // 默认所有 open_id 判为「非真人」（bot）→ 全部登记花名册；需要模拟真人用 mockImplementation。
 const isHumanMock = vi.fn(async () => false);
+const findChatUserMemberMock = vi.fn(async (): Promise<{ openId: string; name?: string } | null> => null);
 // 转投私聊的申请卡处置后，回告原会话申请人走 sendMessage（fire-and-forget）。
 const sendMock = vi.fn(async () => 'om_sent');
 vi.mock('../src/im/lark/client.js', async (importOriginal) => {
@@ -28,15 +29,21 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => {
     deleteMessage: (...a: any[]) => deleteMock(...a),
     getMessageDetail: (...a: any[]) => getMessageDetailMock(...a),
     isHumanOpenId: (...a: any[]) => isHumanMock(...a),
+    findChatUserMember: (...a: any[]) => findChatUserMemberMock(...a),
     sendMessage: (...a: any[]) => sendMock(...a),
   };
 });
 
 // 拦截 observed 登记（grant 成功后的自动 introduce），断言被授权目标被记进花名册。
 const recordObservedMock = vi.fn();
+const listObservedMock = vi.fn((): any[] => []);
 vi.mock('../src/services/observed-bots-store.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/observed-bots-store.js')>();
-  return { ...actual, recordObservedBots: (...a: any[]) => recordObservedMock(...a) };
+  return {
+    ...actual,
+    recordObservedBots: (...a: any[]) => recordObservedMock(...a),
+    listObservedBots: (...a: any[]) => listObservedMock(...a),
+  };
 });
 
 let configPath: string;
@@ -69,7 +76,9 @@ beforeEach(() => {
   replyMock.mockClear(); deleteMock.mockClear(); deleteMock.mockImplementation(async () => true);
   getMessageDetailMock.mockClear(); getMessageDetailMock.mockImplementation(async () => ({ items: [{ thread_id: 'omt_thread' }] }));
   recordObservedMock.mockClear();
+  listObservedMock.mockReset().mockReturnValue([]);
   isHumanMock.mockClear(); isHumanMock.mockImplementation(async () => false);
+  findChatUserMemberMock.mockReset().mockResolvedValue(null);
   sendMock.mockClear();
   const dir = mkdtempSync(join(tmpdir(), 'botmux-cardgrant-'));
   configPath = join(dir, 'bots.json');
@@ -309,7 +318,7 @@ describe('card-handler grant actions', () => {
     const nonce = pending.openPendingMulti('h1', 'oc_1', ['ou_a', 'ou_bot2']);
     const data: any = {
       operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
-      action: { value: { action: 'grant_chat', target_open_ids: ['ou_a', 'ou_bot2'], target_names: ['张三', 'Codex'], chat_id: 'oc_1', nonce } },
+      action: { value: { action: 'grant_chat', target_open_ids: ['ou_a', 'ou_bot2'], target_names: ['张三', 'Codex'], target_identities: ['bot', 'bot'], chat_id: 'oc_1', nonce } },
     };
     await handler.handleCardAction(data, deps, 'h1');
     expect(recordObservedMock).toHaveBeenCalledTimes(1);
@@ -327,7 +336,7 @@ describe('card-handler grant actions', () => {
     const nonce = pending.openPendingMulti('h1', 'oc_1', ['ou_bot2']);
     const data: any = {
       operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
-      action: { value: { action: 'grant_chat', target_open_ids: ['ou_bot2'], target_names: ['Codex'], chat_id: 'oc_1', nonce } },
+      action: { value: { action: 'grant_chat', target_open_ids: ['ou_bot2'], target_names: ['Codex'], target_identities: ['bot'], chat_id: 'oc_1', nonce } },
     };
     const res = await handler.handleCardAction(data, deps, 'h1');
     const patched = JSON.stringify(res);
@@ -335,18 +344,18 @@ describe('card-handler grant actions', () => {
     expect(patched).toContain('Codex');                 // 纯文本名字保留可读信息
   });
 
-  // 名字缺失（target_names 为空）才退回 @ 兜底：飞书据 open_id 展示身份（远比裸 open_id 可读），
-  // 代价=可能偶尔触发一次空会话（产品上可接受，边角情况）。
-  it('终态卡 @：拿不到名字的 bot grantee 用 @ 兜底（而非裸 open_id）', async () => {
+  // 确知 bot 即使缺名字也只能显示纯文本缩略身份，绝不能退回 <at> 唤醒对方。
+  it('终态卡：拿不到名字的 confirmed bot 也不 @，且不登记空名花名册', async () => {
     const { pending, handler } = await fresh();
-    // isHumanMock=false → ou_bot2 判为 bot；target_names 缺失 → 名字取不到。
     const nonce = pending.openPendingMulti('h1', 'oc_1', ['ou_bot2']);
     const data: any = {
       operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
-      action: { value: { action: 'grant_chat', target_open_ids: ['ou_bot2'], target_names: [], chat_id: 'oc_1', nonce } },
+      action: { value: { action: 'grant_chat', target_open_ids: ['ou_bot2'], target_names: [], target_identities: ['bot'], chat_id: 'oc_1', nonce } },
     };
     const res = await handler.handleCardAction(data, deps, 'h1');
-    expect(JSON.stringify(res)).toContain('<at id=ou_bot2></at>');  // 无名字 → @ 兜底
+    expect(JSON.stringify(res)).not.toContain('<at id=ou_bot2');
+    expect(JSON.stringify(res)).toContain('ou_bot2…bot2');
+    expect(recordObservedMock).not.toHaveBeenCalled();
   });
 
   it('终态卡 @：真人 grantee 仍 @ 点名（真人被 @ 不会自动开会话）', async () => {
@@ -355,7 +364,7 @@ describe('card-handler grant actions', () => {
     const nonce = pending.openPendingMulti('h1', 'oc_1', ['ou_human', 'ou_bot2']);
     const data: any = {
       operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
-      action: { value: { action: 'grant_chat', target_open_ids: ['ou_human', 'ou_bot2'], target_names: ['真人', 'Codex'], chat_id: 'oc_1', nonce } },
+      action: { value: { action: 'grant_chat', target_open_ids: ['ou_human', 'ou_bot2'], target_names: ['真人', 'Codex'], target_identities: ['unknown', 'bot'], chat_id: 'oc_1', nonce } },
     };
     const res = await handler.handleCardAction(data, deps, 'h1');
     const patched = JSON.stringify(res);
@@ -370,7 +379,7 @@ describe('card-handler grant actions', () => {
     const nonce = pending.openPendingMulti('h1', 'oc_1', ['ou_human', 'ou_bot2']);
     const data: any = {
       operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
-      action: { value: { action: 'grant_chat', target_open_ids: ['ou_human', 'ou_bot2'], target_names: ['真人', 'Codex'], chat_id: 'oc_1', nonce } },
+      action: { value: { action: 'grant_chat', target_open_ids: ['ou_human', 'ou_bot2'], target_names: ['真人', 'Codex'], target_identities: ['unknown', 'bot'], chat_id: 'oc_1', nonce } },
     };
     await handler.handleCardAction(data, deps, 'h1');
     // 授权本身两个都落库（真人也能获对话权），只是花名册只收 bot
@@ -378,6 +387,67 @@ describe('card-handler grant actions', () => {
     expect(recordObservedMock).toHaveBeenCalledTimes(1);
     const [, , , entries] = recordObservedMock.mock.calls.at(-1)!;
     expect(entries).toEqual([{ openId: 'ou_bot2', name: 'Codex' }]);  // 真人 ou_human 被剔除
+  });
+
+  it('旧卡 + contact 41050：群成员命中仍判真人，终态原生 @ 且不污染 observed-bots', async () => {
+    const { pending, handler } = await fresh();
+    const openId = 'ou_b6fbb69abcdefc599';
+    const masked = `${openId.slice(0, 10)}…${openId.slice(-4)}`;
+    isHumanMock.mockResolvedValue(false); // 仅自己可见：通讯录查询失败，不能据此判 bot
+    findChatUserMemberMock.mockResolvedValue({ openId, name: '群成员甲' });
+    const nonce = pending.openPending('h1', 'oc_1', openId);
+    const data: any = {
+      operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
+      // 无 target_identities、target_names 只有历史 masked 值，模拟升级前已发出的卡。
+      action: { value: { action: 'grant_chat', target_open_ids: [openId], target_names: [masked], chat_id: 'oc_1', nonce } },
+    };
+    const res = await handler.handleCardAction(data, deps, 'h1');
+    expect(JSON.stringify(res)).toContain(`<at id=${openId}></at>`);
+    expect(JSON.stringify(res)).not.toContain(masked);
+    expect(findChatUserMemberMock).toHaveBeenCalledWith('h1', 'oc_1', openId);
+    expect(recordObservedMock).not.toHaveBeenCalled();
+  });
+
+  it('新卡携带 sender_type=user 的 human 事实：即使回调所有查询不可用也 @ 真人且不登记', async () => {
+    const { pending, handler } = await fresh();
+    const nonce = pending.openPending('h1', 'oc_1', 'ou_human');
+    const data: any = {
+      operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
+      action: { value: { action: 'grant_chat', target_open_ids: ['ou_human'], target_names: [''], target_identities: ['human'], chat_id: 'oc_1', nonce } },
+    };
+    const res = await handler.handleCardAction(data, deps, 'h1');
+    expect(JSON.stringify(res)).toContain('<at id=ou_human></at>');
+    expect(isHumanMock).not.toHaveBeenCalled();
+    expect(findChatUserMemberMock).not.toHaveBeenCalled();
+    expect(recordObservedMock).not.toHaveBeenCalled();
+  });
+
+  it('旧卡全部查询失败时保持 unknown：原生 @ 兜底但绝不把 masked 名字登记成 bot', async () => {
+    const { pending, handler } = await fresh();
+    const openId = 'ou_legacy_unknown';
+    const masked = `${openId.slice(0, 10)}…${openId.slice(-4)}`;
+    const nonce = pending.openPending('h1', 'oc_1', openId);
+    const data: any = {
+      operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
+      action: { value: { action: 'grant_chat', target_open_ids: [openId], target_names: [masked], chat_id: 'oc_1', nonce } },
+    };
+    const res = await handler.handleCardAction(data, deps, 'h1');
+    expect(JSON.stringify(res)).toContain(`<at id=${openId}></at>`);
+    expect(recordObservedMock).not.toHaveBeenCalled();
+  });
+
+  it('旧卡通过 observed-bots 补认外部 bot：纯文本、不 @，并保留真实 bot 名登记', async () => {
+    const { pending, handler } = await fresh();
+    listObservedMock.mockReturnValue([{ openId: 'ou_external', name: 'ExternalBot' }]);
+    const nonce = pending.openPending('h1', 'oc_1', 'ou_external');
+    const data: any = {
+      operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
+      action: { value: { action: 'grant_chat', target_open_ids: ['ou_external'], target_names: ['ExternalBot'], chat_id: 'oc_1', nonce } },
+    };
+    const res = await handler.handleCardAction(data, deps, 'h1');
+    expect(JSON.stringify(res)).not.toContain('<at id=ou_external');
+    expect(JSON.stringify(res)).toContain('ExternalBot');
+    expect(recordObservedMock).toHaveBeenCalledWith(expect.any(String), 'h1', 'oc_1', [{ openId: 'ou_external', name: 'ExternalBot' }], 'introduce');
   });
 
   it('co-owner in allowedUsers (not first owner) can also grant access', async () => {
@@ -432,6 +502,23 @@ describe('card-handler grant actions — request card forwarded to the approver 
     expect(content).toContain('<at id=ou_g></at>');
   });
 
+  it('dm_group old card + 41050：原群回告卡同样通过成员列表确认真人并原生 @', async () => {
+    const { pending, handler } = await fresh();
+    const openId = 'ou_g';
+    const masked = `${openId.slice(0, 10)}…${openId.slice(-4)}`;
+    isHumanMock.mockResolvedValue(false);
+    findChatUserMemberMock.mockResolvedValue({ openId, name: '群成员乙' });
+    const nonce = pending.openPending('h1', 'oc_origin', openId, 3);
+    await handler.handleCardAction(dmAction('grant_chat', nonce, 'dm_group', { target_names: [masked] }), deps, 'h1');
+    await flushBackground();
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    const [, chatId, content] = sendMock.mock.calls[0] as any[];
+    expect(chatId).toBe('oc_origin');
+    expect(content).toContain('<at id=ou_g></at>');
+    expect(content).not.toContain(masked);
+    expect(recordObservedMock).not.toHaveBeenCalled();
+  });
+
   it('dm_p2p deny → cooldown + neutral "not approved" notice in the origin chat, no grant', async () => {
     const { registry, pending, handler } = await fresh();
     const nonce = pending.openPending('h1', 'oc_origin', 'ou_g');
@@ -451,7 +538,7 @@ describe('card-handler grant actions — request card forwarded to the approver 
     const { pending, handler } = await fresh();
     isHumanMock.mockImplementation(async () => false);
     const nonce = pending.openPending('h1', 'oc_origin', 'ou_g');
-    await handler.handleCardAction(dmAction('grant_deny', nonce, 'dm_group'), deps, 'h1');
+    await handler.handleCardAction(dmAction('grant_deny', nonce, 'dm_group', { target_identities: ['bot'] }), deps, 'h1');
     await flushBackground();
     const [, , content] = sendMock.mock.calls[0] as any[];
     expect(content).toContain('张三');

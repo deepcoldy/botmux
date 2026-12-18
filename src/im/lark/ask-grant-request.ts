@@ -27,8 +27,19 @@ import {
 import { listObservedBots } from '../../services/observed-bots-store.js';
 import { logger } from '../../utils/logger.js';
 import { buildGrantCard } from './card-builder.js';
-import { getUserProfile, replyMessage, sendMessage } from './client.js';
-import { clearPending, markPendingDelivered, openPending, throttleReason } from './grant-pending.js';
+import { getUserProfile, findChatUserMember, replyMessage, sendMessage } from './client.js';
+import { normalizeGrantTargetName } from './grant-target.js';
+import {
+  beginGrantRequestPreparation,
+  finishGrantRequestPreparation,
+  openPendingMultiIfCurrent,
+  clearPending,
+  checkNonce,
+  markPendingDelivered,
+  openPending,
+  throttleReason,
+  type GrantRequestPreparation,
+} from './grant-pending.js';
 import { resolveGrantApprover } from './grant-owner.js';
 import { evaluateTalk } from './event-dispatcher.js';
 
@@ -68,7 +79,7 @@ export interface AskGrantRequestDeps {
     grantDefaultDurationMs?: number;
   };
   /** 展示名解析（异步，不在 ACK 路径上）。 */
-  resolveTargetName?: (larkAppId: string, chatId: string, openId: string) => Promise<string>;
+  resolveTargetName?: (larkAppId: string, chatId: string, openId: string) => Promise<string | undefined>;
   /** 实际投递授权卡（异步，不在 ACK 路径上）。 */
   deliverCard?: (target: AskGrantRequestTarget, cardJson: string) => Promise<void>;
   /** 群内审批人解析（异步，不在 ACK 路径上）。 */
@@ -105,6 +116,7 @@ export function requestGrantForAskClicker(
   const evaluateTalkOf = deps.evaluateTalk ?? evaluateTalk;
 
   const { larkAppId, chatId } = ask;
+  let preparation: GrantRequestPreparation | undefined;
   try {
     const botConfig = readConfig(larkAppId);
     // 与对话路径同一个开关：owner 关了就一律不弹卡。
@@ -130,7 +142,16 @@ export function requestGrantForAskClicker(
     const quota = botConfig.messageQuota?.defaultLimit ?? DEFAULT_GRANT_QUOTA;
     const durationMs = botConfig.grantDefaultDurationMs ?? DEFAULT_GRANT_DURATION_MS;
     // 第 5 个参数 messageData 故意留空：授权通过后不重放，用户再点一次按钮即可（见文件头）。
-    const nonce = open(larkAppId, chatId, clickerOpenId, quota, undefined, durationMs);
+    // 生产路径在后台交付完成前保持代次活跃；注入 openPending 的纯测试保持原依赖边界。
+    if (!deps.openPending) preparation = beginGrantRequestPreparation(larkAppId, chatId, [clickerOpenId]);
+    const nonce = preparation
+      ? openPendingMultiIfCurrent(preparation, quota, undefined, durationMs)
+      : open(larkAppId, chatId, clickerOpenId, quota, undefined, durationMs);
+    if (!nonce) {
+      if (preparation) finishGrantRequestPreparation(preparation);
+      preparation = undefined;
+      return 'pending';
+    }
 
     // 取名字 + 发卡都不在 ACK 路径上：失败只回滚 pending，不影响本次 toast。
     void (async () => {
@@ -142,7 +163,8 @@ export function requestGrantForAskClicker(
         const cardJson = buildGrantCard(
           {
             ownerOpenId: approver ?? owner,
-            targets: [{ openId: clickerOpenId, name }],
+            // 卡片点击操作人是飞书已验明的真人；即使 contact 41050，也不能在回调时降成 bot。
+            targets: [{ openId: clickerOpenId, name: normalizeGrantTargetName(name, clickerOpenId), identity: 'human' }],
             chatId,
             nonce,
             mode: 'request',
@@ -151,36 +173,52 @@ export function requestGrantForAskClicker(
           },
           localeForBot(larkAppId),
         );
+        // 异步准备可能已被较新申请替换；交付前拒绝陈旧 nonce，且不能误清新卡。
+        if (preparation && !checkNonce(larkAppId, chatId, clickerOpenId, nonce)) return;
         await deliver(ask, cardJson);
       } catch (err) {
-        clear(larkAppId, chatId, clickerOpenId);
+        clear(larkAppId, chatId, clickerOpenId, nonce);
         logger.debug(`ask grant request card send failed: ${err}`);
         return;
       }
       markDelivered(larkAppId, chatId, [clickerOpenId], nonce);
-    })();
+    })().finally(() => {
+      if (preparation) finishGrantRequestPreparation(preparation);
+    });
 
     return 'sent';
   } catch (err) {
+    if (preparation) finishGrantRequestPreparation(preparation);
     // bot 未注册（getBot 抛）等异常一律降级：ask 点击链路绝不能因为升级授权而挂掉。
     logger.debug(`ask grant request skipped: ${err}`);
     return 'unavailable';
   }
 }
 
-/** 名字优先级：observed-bots 花名册（/introduce 登记过的 bot）→ 通讯录 → 截短 open_id。
- *  卡片回调没有 mentions，所以拿不到对话路径那条「本消息 mentions」的免费来源。 */
-async function defaultResolveTargetName(
+/** 名字优先级：observed-bots → 通讯录 → 群成员。卡片回调没有 mentions；
+ *  点击者必为真人，所以所有来源都失败时返回 undefined，让申请卡用原生 <at>，不再生成 masked 假名。 */
+export async function defaultResolveTargetName(
   larkAppId: string,
   chatId: string,
   openId: string,
-): Promise<string> {
-  const observedName = listObservedBots(config.session.dataDir, larkAppId, chatId)
+  deps: {
+    getUserProfile?: typeof getUserProfile;
+    findChatUserMember?: typeof findChatUserMember;
+    listObservedBots?: typeof listObservedBots;
+  } = {},
+): Promise<string | undefined> {
+  const listObserved = deps.listObservedBots ?? listObservedBots;
+  const getProfile = deps.getUserProfile ?? getUserProfile;
+  const findMember = deps.findChatUserMember ?? findChatUserMember;
+  const observedName = listObserved(config.session.dataDir, larkAppId, chatId)
     .find(b => b.openId === openId)?.name;
-  if (observedName) return observedName;
-  const profileName = (await getUserProfile(larkAppId, openId).catch(() => null))?.name;
-  if (profileName) return profileName;
-  return `${openId.slice(0, 10)}…${openId.slice(-4)}`;
+  const normalizedObserved = normalizeGrantTargetName(observedName, openId);
+  if (normalizedObserved) return normalizedObserved;
+  const profileName = (await getProfile(larkAppId, openId).catch(() => null))?.name;
+  const normalizedProfile = normalizeGrantTargetName(profileName, openId);
+  if (normalizedProfile) return normalizedProfile;
+  const member = await findMember(larkAppId, chatId, openId).catch(() => null);
+  return normalizeGrantTargetName(member?.name, openId);
 }
 
 /** 把授权卡贴到 ask 卡片下面：thread-scope 走 reply_in_thread 留在话题里，
