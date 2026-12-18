@@ -1695,6 +1695,7 @@ function codexToolKind(p: any): CodexToolKind | undefined {
     return p.name === 'shell' || p.name === 'shell_command' || p.name === 'write_stdin' ? 'shell' : 'other';
   }
   if (p?.type === 'custom_tool_call') {
+    if (p.name === 'write_stdin') return 'shell';
     return p.name === 'exec' && typeof p.input === 'string' && hasWrappedExecCommand(p.input) ? 'deferred' : 'other';
   }
 }

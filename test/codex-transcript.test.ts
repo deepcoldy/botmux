@@ -1022,14 +1022,18 @@ describe('drainCodexRollout', () => {
     }
   });
 
-  it.each(['', 'Error: stdin failed'])('keeps direct write_stdin failures across polls without keystrokes (%s)', output => {
+  it.each([
+    ['function_call', ''], ['function_call', 'Error: stdin failed'],
+    ['custom_tool_call', ''], ['custom_tool_call', 'Error: stdin failed'],
+  ])('keeps direct write_stdin failures across polls without keystrokes (%s, %s)', (type, output) => {
+    const args = JSON.stringify({ session_id: 123, chars: 'private-keystrokes' });
     writeFileSync(path, ev(userResponseItem('run')) + ev({ type: 'response_item', payload: {
-      type: 'function_call', name: 'write_stdin', call_id: 'stdin',
-      arguments: JSON.stringify({ session_id: 123, chars: 'private-keystrokes' }),
+      type, name: 'write_stdin', call_id: 'stdin',
+      ...(type === 'function_call' ? { arguments: args } : { input: args }),
     } }));
     const first = drainTimeline(path, 0);
     appendFileSync(path, ev({ type: 'response_item', payload: {
-      type: 'function_call_output', call_id: 'stdin', output: JSON.stringify({ output, metadata: { exit_code: 1 } }),
+      type: type + '_output', call_id: 'stdin', output: JSON.stringify({ output, metadata: { exit_code: 1 } }),
     } }));
     for (const start of [0, first.newOffset]) {
       const events = drainTimeline(path, start).events;
