@@ -62259,7 +62259,7 @@ function turnInactivityWatchdogForConfig(): TurnInactivityWatchdog | undefined {
   // These adapters own a native turnTimeoutMs / runner watchdog. Remote backends
   // have no local PTY heartbeat here; applying the local quiet clock to either
   // would double-settle or falsely kill a healthy remote task.
-  const nativeTimeoutCli = ['dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops']
+  const nativeTimeoutCli = ['dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
     .includes(lastInitConfig?.cliId ?? '');
   if (!timeoutMs || nativeTimeoutCli
     || (lastInitConfig && isRemoteBackendType(lastInitConfig.backendType))) {
