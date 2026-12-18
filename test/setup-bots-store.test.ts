@@ -70,6 +70,7 @@ describe('protectedResultTools setup validation', () => {
     { protectedResultTools: { 'data-plugin': { tools: { query: 'metadata' }, denyUnlisted: false } } },
     { protectedResultTools: { 'data-plugin': { tools: { query: 'unknown-mode' } } } },
     { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status' } } } } },
+    { protectedResultTools: { 'data-plugin': { tools: { query: 'projected-status' } } } },
     { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'delivery', hostStatusVisible: true } } } } },
     { protectedResultTools: { 'data-plugin': { tools: { query: { mode: 'projected-status', projection: {
       schemaVersion: 1, successStatus: 'validation_error', issueSummaries: { invalid: 'Invalid request' },
@@ -92,6 +93,9 @@ describe('protectedResultTools setup validation', () => {
       boundToRequestArgument: 'text', issueCodes: ['missing'] } }),
     declarationWithDiagnostics({ names: { type: 'string[]', pattern: '[a-z]+', maxItems: 3,
       boundToRequestArgument: 'text', when: { field: 'missing', values: ['x'] } } }),
+      declarationWithDiagnostics({ code: { type: 'string', pattern: '(a+)+' } }),
+      declarationWithDiagnostics({ names: { type: 'string[]', pattern: '(a|a)*', maxItems: 3,
+        boundToRequestArgument: 'text' } }),
   ])('rejects malformed isolation configuration before daemon startup: %j', change => {
     expect(validateBotConfigEntries([{ ...entry, ...change }])).toMatchObject({ ok: false });
   });

@@ -83,6 +83,10 @@ function boolean(value: unknown, fallback = false): boolean {
 function snapshotTool(value: unknown, allowHostExtensions: boolean): GatewayProtectedResultToolPolicy {
   if (typeof value === 'string') {
     if (!MODES.includes(value as ProtectedResultToolMode)) invalid();
+    // projected-status needs a versioned projection (or host projector); the
+    // bare string shorthand cannot carry either, so reject it at config time
+    // instead of failing deep in the projector on an undefined declaration.
+    if (value === 'projected-status') invalid();
     return Object.freeze({ mode: value as ProtectedResultToolMode });
   }
   if (!isRecord(value) || !MODES.includes(value.mode as ProtectedResultToolMode)

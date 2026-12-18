@@ -93,9 +93,104 @@ function fullMatch(pattern: string, value: string): boolean {
   return new RegExp(`^(?:${pattern})$`).test(value);
 }
 
+const QUANTIFIER_SOURCE = /[*+?]|\{\d+(?:,\d*)?\}/y;
+
+/**
+ * Reject regex sources that can catastrophically backtrack on a value supplied
+ * by an untrusted plugin. JavaScript regex execution is synchronous and has no
+ * timeout, and capping the matched string length does not bound exponential
+ * repetition (the `(a+)+` family stalls on a few dozen chars). This is a
+ * conservative linear-safe subset gate: a quantified group whose subtree
+ * contains another repetition quantifier is refused, as is an unbounded
+ * quantified group containing an alternation (`(a|a)*`). Bounded disjoint
+ * alternation such as `(foo|bar){2}` stays allowed. Built-in/declared patterns
+ * use only fixed char-class quantifiers and pass; richer patterns must stay
+ * linear-time or use a linear engine (RE2).
+ */
+function assertLinearSafePattern(source: string): void {
+  const n = source.length;
+  let i = 0;
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+  const readQuantifier = (at: number): string | null => {
+    QUANTIFIER_SOURCE.lastIndex = at;
+    const m = QUANTIFIER_SOURCE.exec(source);
+    return m && m.index === at ? m[0] : null;
+  };
+  while (i < n) {
+    const ch = source[i]!;
+    if (ch === '\\') { i += 2; continue; }
+    if (ch === '[') {
+      i++;
+      while (i < n) {
+        if (source[i] === '\\') { i += 2; continue; }
+        if (source[i] === ']') { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '|') {
+      const top = stack[stack.length - 1];
+      if (top) top.hasAlternation = true;
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      // Every group gets a frame (incl. non-capturing); skip only the modifier
+      // header so the '?' in (?: / (?= / (?<= / (?<name> is not a quantifier.
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      if (source[i + 1] === '?') {
+        let j = i + 2;
+        if (source[j] === '<' && (source[j + 1] === '=' || source[j + 1] === '!')) j += 2;
+        else if (source[j] === '<') {
+          const gt = source.indexOf('>', j + 1);
+          j = gt < 0 ? n : gt + 1;
+        } else if (source[j] === ':' || source[j] === '=' || source[j] === '!') j += 1;
+        i = j;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (ch === ')') {
+      const frame = stack.pop();
+      const quant = readQuantifier(i + 1);
+      const quantified = quant !== null;
+      const outerUnbounded = quant === '*' || quant === '+' || /^\{\d+,\}$/.test(quant ?? '');
+      if (frame && quantified) {
+        // Exponential nesting needs an unbounded outer repetition multiplying a
+        // variable-length inner match (`(a+)+`). A bounded outer (`?`, `{2}`,
+        // finite `{n,m}`) keeps work polynomial on the length-capped value, so
+        // allow safe identifiers such as `name(?:\.[A-Za-z0-9_]{0,127})?`.
+        if (outerUnbounded && frame.hasQuantifier) invalid();
+        if (outerUnbounded && frame.hasAlternation) invalid();
+      }
+      if (frame) {
+        const parent = stack[stack.length - 1];
+        if (parent) {
+          parent.hasQuantifier = parent.hasQuantifier || frame.hasQuantifier || quantified;
+          parent.hasAlternation = parent.hasAlternation || frame.hasAlternation;
+        }
+      }
+      i += quantified ? quant!.length + 1 : 1;
+      continue;
+    }
+    const quant = readQuantifier(i);
+    if (quant) {
+      const top = stack[stack.length - 1];
+      if (top) top.hasQuantifier = true;
+      i += quant.length;
+      continue;
+    }
+    i++;
+  }
+}
+
 function assertPattern(value: unknown): asserts value is string {
   if (typeof value !== 'string' || !value || value.length > 256) invalid();
-  try { new RegExp(`^(?:${value})$`); } catch { invalid(); }
+  try {
+    new RegExp(`^(?:${value})$`);
+    assertLinearSafePattern(value);
+  } catch { invalid(); }
 }
 
 function snapshotArrayField(value: Record<string, unknown>): ProtectedProjectionStringArrayField {
