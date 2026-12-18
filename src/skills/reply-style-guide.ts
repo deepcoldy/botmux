@@ -1,4 +1,4 @@
-import { SEND_QUICK_START, SEND_RECIPES, SEND_REFERENCES, SEND_REFERENCE_INDEX } from './definitions.js';
+import { SEND_QUICK_START, SEND_RECIPES, SEND_REFERENCES, SEND_REFERENCE_INDEX, SEND_WHEN } from './definitions.js';
 import { isCrossPrincipalInterruptionEnabled } from '../global-config.js';
 
 /**
@@ -123,7 +123,8 @@ export function renderBotmuxSendSkill(
     : '需要主动同步时，仅在取得重要结论或遇到阻碍时汇报。';
   return [
     SEND_QUICK_START,
-    '## 中途进展\n\n' + progress + ' 已在工作卡展示的进展不要再单发。未开启自动展示且需要主动汇报时用 \`botmux send --response-kind progress --no-mention\` 加正文。不要转发内部推理、工具日志或心跳。进展不替代最终交付。',
+    SEND_WHEN,
+    '## 中途进展\n\n' + progress + '已在工作卡展示的进展不要再单发。未开启自动展示且需要主动汇报时用 \`botmux send --response-kind progress --no-mention\` 加正文。不要转发内部推理、工具日志或心跳。进展不替代最终交付。',
     recipesEnabled ? recipe : '',
     layoutEnabled ? LAYOUT_GUIDE : '',
     SEND_REFERENCE_INDEX,

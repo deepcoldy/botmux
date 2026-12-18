@@ -91,6 +91,19 @@ describe('session-scoped botmux-send reply style guide', () => {
     expect(guide).toContain('--layout result');
   });
 
+  it('keeps the when-to-send and do-not-send decision list in the resident guide', () => {
+    const guide = renderBotmuxSendSkill({});
+    for (const marker of [
+      '## 什么时候用',
+      '## 什么时候不用',
+      '纯粹的代码操作',
+      '给自己看的分析笔记',
+      '中间过程的调试输出',
+    ]) {
+      expect(guide).toContain(marker);
+    }
+  });
+
   it('ships a stable loader that delegates to the session-scoped command', () => {
     expect(SEND_SKILL_SESSION_LOADER).toContain('name: botmux-send');
     expect(SEND_SKILL_SESSION_LOADER).toContain('botmux skill show botmux-send');
