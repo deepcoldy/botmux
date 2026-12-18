@@ -8,6 +8,7 @@ import { runCodexInvocation } from './codex-runtime.js';
 import { runClaudeInvocation } from './claude-runtime.js';
 import { runPiInvocation } from './pi-runtime.js';
 import { runOpenCodeInvocation } from './opencode-runtime.js';
+import { runAtomCodeInvocation } from './atomcode-runtime.js';
 import { modelOnlyAssessments } from './support-status.js';
 
 /** Each CLI implements its own native inference/auth contract. Interactive CLI
@@ -46,6 +47,10 @@ const adapters: ReadonlyMap<string, ModelOnlyAdapter> = new Map<string, ModelOnl
   ['opencode', {
     cli: 'opencode', authSubdir: 'opencode', nativeProtocol: 'run-json-policy', modelPolicy: 'caller_selected_native_catalog',
     acceptsIdentity: () => true, run: runOpenCodeInvocation,
+  }],
+  ['atomcode', {
+    cli: 'atomcode', authSubdir: 'atomcode', nativeProtocol: 'prompt-jsonl', modelPolicy: 'caller_selected_native_catalog',
+    acceptsIdentity: () => true, run: runAtomCodeInvocation,
   }],
 ]);
 

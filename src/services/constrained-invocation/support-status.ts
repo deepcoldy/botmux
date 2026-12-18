@@ -43,7 +43,7 @@ export const modelOnlyAssessments: Readonly<Record<CliId, ModelOnlyAssessment>> 
   minimax: { group: 'native-exec', status: 'verification_required', reason: 'mcode_model_only_isolation_unverified', detail: '已升级为 MiniMax Code mcode exec；原生 exec 保留 Agent 工具与插件，尚未验证完全零工具和独立认证的 model-only 契约，不回退 mmx。' },
   zcode: { group: 'native-tui', status: 'verification_required', reason: 'model_only_unverified', detail: '本地接入保留完整 ZCode Agent；未验证纯模型零工具协议，不宣称该能力。' },
   nca: { group: 'native-print', status: 'verification_required', reason: 'native_tool_isolation_unverified', detail: '本地 NCA TUI；原生单次调用的空工具集、配置与认证隔离尚待验证。' },
-  atomcode: { group: 'native-print', status: 'verification_required', reason: 'atomcode_model_only_isolation_unverified', detail: '本地适配器接入 AtomCode ACP；原生 -p --no-tools 的空工具集、配置与独立认证隔离尚待验证。' },
+  atomcode: { group: 'native-print', status: 'implemented', reason: null, detail: '原生 --prompt-file/--output-format jsonl、--ephemeral、--no-tools、--no-review、--no-telemetry、--dev 与隔离 ATOMCODE_HOME；原生合成服务及真实 atomcode 5.2.9 空工具零会话测试通过。' },
   qodercli: { group: 'native-print', status: 'verification_required', reason: 'qodercli_model_only_isolation_unverified', detail: '本地适配器接入 Qoder CLI ACP；原生 -p --tools "" 的空工具集、配置与独立认证隔离尚待验证。' },
   'remote-runner': { group: 'remote-agent', status: 'interface_gap', reason: 'provider_controls_agent_loop', detail: '执行由外置 provider 管理；是否支持纯模型、空工具和隔离凭据取决于 provider 声明与内部验收。' },
   doubao: { group: 'native-print', status: 'verification_required', reason: 'native_model_only_isolation_unverified', detail: '本地适配器接入 Doubao CLI TUI；原生 -p 仍运行完整 Agent 工具，未验证空工具与独立认证的 model-only 契约。' },
