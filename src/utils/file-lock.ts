@@ -90,16 +90,11 @@ interface LockHolder {
   parent?: LockHolder;
 }
 
-let selfProcStartResolved = false;
-let selfProcStart: string | undefined;
 let selfBootIdResolved = false;
 let selfBootId: string | undefined;
 
 function currentLockHolderPayload(): string {
-  if (!selfProcStartResolved) {
-    selfProcStart = readProcessStartIdentity(process.pid);
-    selfProcStartResolved = true;
-  }
+  const selfProcStart = readProcessStartIdentity(process.pid);
   if (!selfBootIdResolved) {
     selfBootId = readLinuxBootIdentity();
     selfBootIdResolved = true;
