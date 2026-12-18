@@ -51,9 +51,10 @@ import {
   usageLimitEvidenceKey,
 } from '../../src/utils/cli-usage-limit.js';
 import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
-import { isCodexAppCliId, isCodexFamilyCliId } from '../../src/adapters/cli/types.js';
 import { larkTransportEnabled } from '../../src/core/types.js';
 import { CompactCodexProgress, cotToolExitCode } from '../../src/services/codex-app-progress.js';
+import { isCodexFamilyCliId } from '../../src/adapters/cli/types.js';
+import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
