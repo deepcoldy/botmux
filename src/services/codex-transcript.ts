@@ -1733,8 +1733,8 @@ function precedingToolCall(
   return found;
 }
 
-function wrappedToolNames(input: string): string[] {
-  return wrappedToolCalls(input).map(call => call.name);
+function isWrappedCommand(call: WrappedToolCall): boolean {
+  return call.name === 'exec_command' || call.name === 'write_stdin';
 }
 
 interface WrappedToolCall {
@@ -1858,7 +1858,7 @@ function wrappedToolCalls(input: string): WrappedToolCall[] {
 }
 
 function hasWrappedExecCommand(input: string): boolean {
-  return wrappedToolNames(input).includes('exec_command');
+  return wrappedToolCalls(input).some(isWrappedCommand);
 }
 
 function nativeCommandCandidates(item: any): string[] {
@@ -2009,17 +2009,18 @@ function terminalExecFallbacks(
       return false;
     });
     if (preserved.length === 0) return [];
-    const preserveOuterShape = call.name === 'exec' && innerCalls.length === 1;
+    // Keep stdin as a separate tool even when alone: the outer script contains keystrokes.
+    const preserveOuterShape = call.name === 'exec' && innerCalls.length === 1 && innerCalls[0].name !== 'write_stdin';
     const toolCalls = preserved.map(inner => {
       const id = preserveOuterShape || preserved.length === 1 ? call.id : `${call.id}:${inner.index}`;
       const name = preserveOuterShape ? call.name : inner.name;
       const args = preserveOuterShape ? call.input : inner.args;
       return toolCallEntry(id, name, args, subjectFromArgsString(args));
     });
-    // A command result belongs to the last surviving exec_command. If native
-    // events already covered every command, don't assign it to a sibling tool.
+    // The wrapper reports a single status. Use the last remaining command
+    // or stdin poll, never a non-command sibling left by native deduplication.
     const outputIndex = call.exitCode === undefined ? toolCalls.length - 1
-      : preserved.map(inner => inner.name).lastIndexOf('exec_command');
+      : preserved.map(isWrappedCommand).lastIndexOf(true);
     const cotEntries: CodexCotEntry[] = toolCalls.flatMap((toolCall, index) => [
       toolCall,
       {

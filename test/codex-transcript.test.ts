@@ -1066,6 +1066,32 @@ describe('drainCodexRollout', () => {
     expect(event?.cotEntries?.[2 * (1 - index) + 1]).toMatchObject({ id: 'mixed:' + (1 - index), result: '' });
   });
 
+  it.each(['mixed', 'native', 'stdin-only'])('keeps wrapped write_stdin failures without exposing keystrokes (%s)', mode => {
+    const stdin = 'tools.write_stdin({ session_id: 7, chars: "private-keystrokes" })';
+    const input = mode === 'stdin-only' ? 'await ' + stdin
+      : 'await Promise.allSettled([tools.web__run({}), tools.exec_command({ cmd: "sleep 1" }), ' + stdin + '])';
+    writeFileSync(path, ev(userResponseItem('run')) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'wrapped', input,
+    } }));
+    const first = drainTimeline(path, 0);
+    appendFileSync(path, ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call_output', call_id: 'wrapped', output: '{"output":"Error: stdin failed","metadata":{"exit_code":1}}',
+    } }) + (mode === 'native' ? ev({ type: 'event_msg', payload: { type: 'item_completed', item: {
+      type: 'CommandExecution', id: 'native-sleep', command: ['bash', '-lc', 'sleep 1'], exit_code: 0, stdout: '',
+    } } }) : '') + ev(assistantFinalResponseItem('done')));
+    const id = mode === 'stdin-only' ? 'wrapped' : 'wrapped:2';
+    for (const events of [drainTimeline(path, 0).events, [...first.events, ...drainTimeline(path, first.newOffset).events]]) {
+      const entries = events.flatMap(e => e.cotEntries ?? []);
+      expect(JSON.stringify(entries)).not.toContain('private-keystrokes');
+      const event = events.find(e => e.cotEntries?.some(entry => entry.kind === 'tool_result' && entry.id === id));
+      expect(event?.cotExitCode).toEqual(mode === 'stdin-only' ? 1 : { [id]: 1 });
+      expect(entries).toContainEqual({ kind: 'tool_result', id, result: 'Error: stdin failed' });
+      const compact = new CompactCodexProgress(60_000, () => 1, 'codex');
+      const projected = events.flatMap(e => compact.project(e.cotEntries ?? [], e.cotExitCode));
+      expect(projected).toContainEqual(expect.objectContaining({ id, compactStatus: 'failed' }));
+    }
+  });
+
   it('does not transfer command failure to web after native deduplication', () => {
     writeFileSync(path, mixedWrapper(0) + ev({ type: 'event_msg', payload: { type: 'item_completed', item: {
       type: 'CommandExecution', id: 'native-test', command: ['bash', '-lc', 'npm test'], exit_code: 1, stderr: 'Error: failed',
