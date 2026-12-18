@@ -19,11 +19,14 @@ import {
   isHistoryPage,
   sessionHistoryRequests,
 } from './history-client.js';
-import { cardHydrationKey, mergeHydratedCards, type CardHydrationTarget } from './card-hydration.js';
+import { mergeHydratedCards } from './card-hydration.js';
 import type { HistoryMessageItem, HistoryReaction, HistoryState } from './types.js';
 
 const REACTIONS_PER_VISIBLE_BATCH = 12;
-const DEFERRED_CARD_HYDRATION_DELAY_MS = 250;
+const CARD_HYDRATION_DEBOUNCE_MS = 250;
+const CARD_HYDRATION_MAX_IDS = 80;
+const CARD_HYDRATION_MAX_ATTEMPTS = 3;
+const CARD_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 
 /**
  * Shared by the sessions modal and Super-Agent conversation pane. A monotonic
@@ -40,30 +43,29 @@ export function useSessionHistoryState() {
   const paginationOperationRef = useRef(0);
   const loadedOlderRef = useRef(false);
   const reactionControllersRef = useRef(new Set<AbortController>());
-  // One bounded full-card pass per loaded segment (latest or a specific older
-  // page token). Keyed timers let a refresh/pagination of another segment not
-  // cancel a still-needed pass; session switch/close clears them all.
-  const cardTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const cardInflightRef = useRef(new Set<string>());
-  // Background all-card passes are serialized so rapid scrolling through many
-  // card-heavy segments cannot stack a burst of Feishu card-detail requests.
-  const cardQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Id-based card hydration, symmetric to reactions: the first paint resolves
+  // only the newest few cards; every other unresolved interactive card is
+  // fetched in one batched `/history/cards` call. Because hydration is keyed by
+  // message id, it works for any loaded segment and survives a cache restore.
+  const cardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cardPendingIdsRef = useRef<Set<string>>(new Set());
+  const cardInflightIdsRef = useRef<Set<string>>(new Set());
+  const cardAttemptsRef = useRef<Map<string, number>>(new Map());
+  const cardControllersRef = useRef<Set<AbortController>>(new Set());
 
-  const cancelAllCardHydration = useCallback(() => {
-    for (const timer of cardTimersRef.current.values()) clearTimeout(timer);
-    cardTimersRef.current.clear();
+  const clearCardHydrationTimer = useCallback(() => {
+    if (cardTimerRef.current) clearTimeout(cardTimerRef.current);
+    cardTimerRef.current = null;
   }, []);
 
-  const cancelCardHydration = useCallback((sessionId: string, target: CardHydrationTarget): void => {
-    const key = cardHydrationKey(sessionId, target);
-    const timer = cardTimersRef.current.get(key);
-    if (timer) {
-      clearTimeout(timer);
-      cardTimersRef.current.delete(key);
-    }
-  }, []);
+  const cancelCardHydration = useCallback(() => {
+    clearCardHydrationTimer();
+    cardPendingIdsRef.current.clear();
+    for (const controller of cardControllersRef.current) controller.abort();
+    cardControllersRef.current.clear();
+  }, [clearCardHydrationTimer]);
 
-  const patchHydratedCards = useCallback((sessionId: string, hydrated: readonly HistoryMessageItem[]): void => {
+  const patchHydratedCards = useCallback((sessionId: string, hydrated: Record<string, { card?: HistoryMessageItem['card']; content?: string }>): void => {
     startTransition(() => {
       setHistoryState(prev => {
         if (!prev || prev.sessionId !== sessionId) return prev;
@@ -73,44 +75,71 @@ export function useSessionHistoryState() {
     });
   }, []);
 
-  const runCardHydration = useCallback((
-    sessionId: string,
-    target: CardHydrationTarget,
-    key: string,
-  ): Promise<void> => {
-    cardInflightRef.current.add(key);
-    const job = cardQueueRef.current.then(async () => {
-      try {
-        const { response, body } = target.kind === 'latest'
-          ? await sessionHistoryRequests.refresh(sessionId, { hydrateCards: true })
-          : await sessionHistoryRequests.earlier(sessionId, target.pageToken, { hydrateCards: true });
-        // A newer session/close supersedes this pass; never patch the wrong list.
-        if (activeSessionRef.current !== sessionId) return;
-        if (!response.ok || body?.ok === false || !Array.isArray(body.messages)) return;
-        patchHydratedCards(sessionId, body.messages as HistoryMessageItem[]);
-        // One background pass per segment: a residual deferral (2.5s budget) is
-        // left for the next open or explicit refresh rather than retrying in a loop.
-      } catch {
-        // Abort/session-switch or best-effort card hydration: first paint already
-        // rendered the degraded cards and live history remains authoritative.
-      } finally {
-        cardInflightRef.current.delete(key);
+  const flushCardHydration = useCallback(async (sessionId: string): Promise<void> => {
+    cardTimerRef.current = null;
+    const ids = [...cardPendingIdsRef.current]
+      .filter(id => !cardInflightIdsRef.current.has(id))
+      .slice(0, CARD_HYDRATION_MAX_IDS);
+    cardPendingIdsRef.current = new Set([...cardPendingIdsRef.current].filter(id => !ids.includes(id)));
+    if (ids.length === 0) return;
+
+    ids.forEach(id => cardInflightIdsRef.current.add(id));
+    const controller = new AbortController();
+    cardControllersRef.current.add(controller);
+    try {
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(sessionId)}/history/cards?messageIds=${encodeURIComponent(ids.join(','))}`,
+        { cache: 'no-store', signal: controller.signal },
+      );
+      if (!res.ok) throw new Error(`cards_${res.status}`);
+      const body = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
+      const cardsByMessageId = body?.cardsByMessageId as Record<string, { card?: HistoryMessageItem['card']; content?: string }> | undefined;
+      if (cardsByMessageId && typeof cardsByMessageId === 'object') {
+        patchHydratedCards(sessionId, cardsByMessageId);
       }
-    });
-    cardQueueRef.current = job.catch(() => { /* keep the chain alive */ });
-    return job;
+      // HTTP 200: the server made its bounded best effort. Returned cards are
+      // patched; unreturned ids are not hot-retried within this trigger.
+      for (const id of ids) cardAttemptsRef.current.delete(id);
+    } catch (error) {
+      if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
+      // Network/5xx: preserve intent and retry, capped per id.
+      const retryable = ids.filter((id) => {
+        const attempts = (cardAttemptsRef.current.get(id) ?? 0) + 1;
+        cardAttemptsRef.current.set(id, attempts);
+        return attempts <= CARD_HYDRATION_MAX_ATTEMPTS;
+      });
+      if (retryable.length > 0) {
+        retryable.forEach(id => cardPendingIdsRef.current.add(id));
+        if (!cardTimerRef.current) {
+          cardTimerRef.current = setTimeout(() => void flushCardHydration(sessionId), CARD_HYDRATION_DEBOUNCE_MS);
+        }
+      }
+    } finally {
+      ids.forEach(id => cardInflightIdsRef.current.delete(id));
+      cardControllersRef.current.delete(controller);
+      // New ids (including ones that overlapped this batch) may be pending.
+      if (cardPendingIdsRef.current.size > 0 && activeSessionRef.current === sessionId && !cardTimerRef.current) {
+        cardTimerRef.current = setTimeout(() => void flushCardHydration(sessionId), CARD_HYDRATION_DEBOUNCE_MS);
+      }
+    }
   }, [patchHydratedCards]);
 
-  const scheduleCardHydration = useCallback((sessionId: string, target: CardHydrationTarget): void => {
-    const key = cardHydrationKey(sessionId, target);
-    if (cardInflightRef.current.has(key) || cardTimersRef.current.has(key)) return;
-    const timer = setTimeout(() => {
-      cardTimersRef.current.delete(key);
-      void runCardHydration(sessionId, target, key);
-    }, DEFERRED_CARD_HYDRATION_DELAY_MS);
-    (timer as { unref?: () => void }).unref?.();
-    cardTimersRef.current.set(key, timer);
-  }, [runCardHydration]);
+  const scheduleCardHydration = useCallback((sessionId: string, messages: readonly HistoryMessageItem[]): void => {
+    for (const message of messages) {
+      const id = message.messageId;
+      if (!id || !CARD_ID_RE.test(id) || message.msgType !== 'interactive' || message.card) continue;
+      if (cardPendingIdsRef.current.has(id)) continue;
+      if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
+      // Add even when in flight: flush excludes in-flight ids from the current
+      // batch but retains them in pending so a follow-up batch covers them.
+      cardPendingIdsRef.current.add(id);
+    }
+    if (cardPendingIdsRef.current.size > 0 && !cardTimerRef.current) {
+      cardTimerRef.current = setTimeout(() => void flushCardHydration(sessionId), CARD_HYDRATION_DEBOUNCE_MS);
+      (cardTimerRef.current as { unref?: () => void }).unref?.();
+    }
+  }, [flushCardHydration]);
 
   const abortReactionHydration = useCallback(() => {
     for (const controller of reactionControllersRef.current) controller.abort();
@@ -165,15 +194,9 @@ export function useSessionHistoryState() {
     })();
   }, []);
 
-  const revalidate = useCallback(async (
-    sessionId: string,
-    options: { hydrateCards?: boolean } = {},
-  ): Promise<void> => {
+  const revalidate = useCallback(async (sessionId: string): Promise<void> => {
     const seq = ++requestGenRef.current;
     paginationOperationRef.current += 1;
-    // A refresh is a newer latest-page fetch: drop the stale pending latest-card
-    // timer; the response re-arms the bounded all-card pass if cards still defer.
-    cancelCardHydration(sessionId, { kind: 'latest' });
     // A refresh supersedes an earlier-page response. Clear its visible busy bit
     // immediately; the stale response will fail the generation check below.
     setHistoryState(prev => (
@@ -182,7 +205,7 @@ export function useSessionHistoryState() {
         : prev
     ));
     try {
-      const { response, body } = await sessionHistoryRequests.refresh(sessionId, options);
+      const { response, body } = await sessionHistoryRequests.refresh(sessionId);
       if (requestGenRef.current !== seq) return;
       if (!response.ok || body?.ok === false || !isHistoryPage(body)) {
         const error = String(body?.error ?? response.status);
@@ -232,23 +255,21 @@ export function useSessionHistoryState() {
         });
       });
       hydrateHistoryReactions(sessionId, latest, seq);
-      // A plain refresh only resolves the newest few cards. If it still defers
-      // cold cards, arm the one bounded all-card pass instead of letting the
-      // earlier 250ms timer have been the only chance (it may have been superseded).
-      if (!options.hydrateCards && Number(body.deferredCardCount ?? 0) > 0) {
-        scheduleCardHydration(sessionId, { kind: 'latest' });
-      }
+      // The bounded list response resolved only the newest few cards; fetch the
+      // remaining unresolved card ids in one background batch.
+      scheduleCardHydration(sessionId, latest);
     } catch (error) {
       if (requestGenRef.current !== seq) return;
       setHistoryState(prev => prev && prev.sessionId === sessionId && prev.loading
         ? { ...prev, loading: false, error: String(error) }
         : prev);
     }
-  }, [cancelCardHydration, hydrateHistoryReactions, scheduleCardHydration]);
+  }, [hydrateHistoryReactions, scheduleCardHydration]);
 
   const openSession = useCallback((sessionId: string, row?: any): void => {
     const seq = ++requestGenRef.current;
-    cancelAllCardHydration();
+    cancelCardHydration();
+    cardAttemptsRef.current.clear();
     abortReactionHydration();
     activeSessionRef.current = sessionId;
     loadedOlderRef.current = false;
@@ -258,7 +279,9 @@ export function useSessionHistoryState() {
     if (cached) {
       loadedOlderRef.current = cached.loadedOlder;
       setHistoryState({ ...cached.state, loading: false, loadingMore: false });
-      void revalidate(sessionId, { hydrateCards: (cached.state.deferredCardCount ?? 0) > 0 });
+      // Re-hydrate unresolved cards across every restored segment (R2 reopen).
+      scheduleCardHydration(sessionId, cached.state.messages);
+      void revalidate(sessionId);
       return;
     }
 
@@ -308,13 +331,12 @@ export function useSessionHistoryState() {
           messages: mergeOptimisticHistoryMessages(pageState.messages, prev.messages),
         } : prev);
         if (body.cacheHit === true) {
-          void revalidate(sessionId, { hydrateCards: Number(body.deferredCardCount ?? 0) > 0 });
+          scheduleCardHydration(sessionId, pageState.messages);
+          void revalidate(sessionId);
           return;
         }
         hydrateHistoryReactions(sessionId, pageState.messages, seq);
-        if (Number(body.deferredCardCount ?? 0) > 0) {
-          scheduleCardHydration(sessionId, { kind: 'latest' });
-        }
+        scheduleCardHydration(sessionId, pageState.messages);
       } catch (error) {
         if (requestGenRef.current !== seq) return;
         setHistoryState(prev => prev && prev.sessionId === sessionId ? {
@@ -324,7 +346,7 @@ export function useSessionHistoryState() {
         } : prev);
       }
     })();
-  }, [abortReactionHydration, cancelAllCardHydration, hydrateHistoryReactions, revalidate, scheduleCardHydration]);
+  }, [abortReactionHydration, cancelCardHydration, hydrateHistoryReactions, revalidate, scheduleCardHydration]);
 
   const openHistoryModal = useCallback((row: any): void => {
     if (!sessionSupports(row, 'history')) return;
@@ -340,11 +362,11 @@ export function useSessionHistoryState() {
     activeSessionRef.current = null;
     requestGenRef.current += 1;
     loadedOlderRef.current = false;
-    cancelAllCardHydration();
+    cancelCardHydration();
     abortReactionHydration();
     if (sessionId) sessionHistoryRequests.deactivate(sessionId);
     setHistoryState(null);
-  }, [abortReactionHydration, cancelAllCardHydration]);
+  }, [abortReactionHydration, cancelCardHydration]);
 
   const loadMoreSessionHistory = useCallback((): void => {
     const current = historyStateRef.current;
@@ -353,9 +375,6 @@ export function useSessionHistoryState() {
     const seq = requestGenRef.current;
     const latestCommitted = latestCommittedRef.current;
     const paginationOperation = ++paginationOperationRef.current;
-    // Do not cancel a pending latest-card pass: the patch-based pass does not
-    // bump the generation and cannot disturb this prepend. Each segment owns
-    // its own card-hydration key.
     setHistoryState(prev => prev && prev.sessionId === sessionId
       ? { ...prev, loadingMore: true, loadMoreFailed: false }
       : prev);
@@ -397,12 +416,9 @@ export function useSessionHistoryState() {
           });
         });
         hydrateHistoryReactions(sessionId, older, seq);
-        // Older segments also only resolve the newest few cards on the blocking
-        // page. Re-fetch this same token with cardResolve=all and patch cards by
-        // id so the rest of the segment is not stuck on fallback forever.
-        if (Number(body.deferredCardCount ?? 0) > 0) {
-          scheduleCardHydration(sessionId, { kind: 'earlier', pageToken });
-        }
+        // Resolve the unresolved cards in this older segment by id. The batch
+        // endpoint works regardless of the page token lifecycle.
+        scheduleCardHydration(sessionId, older);
       } catch {
         if (requestGenRef.current !== seq) return;
         setHistoryState(currentState => currentState?.sessionId === sessionId
@@ -457,12 +473,12 @@ export function useSessionHistoryState() {
 
   useEffect(() => () => {
     requestGenRef.current += 1;
-    cancelAllCardHydration();
+    cancelCardHydration();
     abortReactionHydration();
     const sessionId = activeSessionRef.current;
     activeSessionRef.current = null;
     if (sessionId) sessionHistoryRequests.deactivate(sessionId);
-  }, [abortReactionHydration, cancelAllCardHydration]);
+  }, [abortReactionHydration, cancelCardHydration]);
 
   return {
     historyState,

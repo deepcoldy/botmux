@@ -1907,7 +1907,10 @@ export async function handleSessionHistoryGet(
             signal,
           }).catch(() => null);
           resolvedCards.set(mid, resolved);
-          if (resolved?.structuredContent) {
+          // Do not positively cache a payload that still carries the upgrade
+          // fallback (the degraded B-face): pinning it would suppress later
+          // real resolution. The broad marker check covers JSON fallback cards.
+          if (resolved?.structuredContent && !cardContentHasUpgradeFallback(resolved.structuredContent)) {
             recordCardSnapshot(mid, resolved.structuredContent, { larkAppId: appId, chatId: session.chatId });
           }
         }
@@ -2024,6 +2027,77 @@ export async function handleSessionHistoryReactionsGet(
     reactionsByMessageId[mid] = list;
   }
   sendJson(res, 200, { ok: true, reactionsByMessageId });
+}
+
+/**
+ * `GET /api/sessions/:sessionId/history/cards?messageIds=om_1,om_2`
+ *
+ * Id-based background card hydration, symmetric to `/history/reactions`. The
+ * client resolves exactly the interactive messages that the bounded first paint
+ * left as fallback, across any loaded segment (including segments restored from
+ * the browser cache). Degraded upgrade-fallback payloads are neither returned as
+ * cards nor recorded as a positive snapshot.
+ */
+export async function handleSessionHistoryCardsGet(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sessionId: string,
+  deps: SessionHistoryRouteDeps,
+): Promise<void> {
+  const session = deps.findSessionRecord(sessionId);
+  if (!session) return sendJson(res, 404, { ok: false, error: 'session_not_found' });
+  const appId = deps.resolveAppId(session);
+  if (!appId) return sendJson(res, 422, { ok: false, error: 'no_lark_app' });
+  if (!deps.isTransportEnabled(session, appId)) {
+    return sendJson(res, 200, { ok: true, cardsByMessageId: {} });
+  }
+
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const requestedIds = [...new Set(
+    (url.searchParams.get('messageIds') ?? '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(id => MESSAGE_ID_RE.test(id)),
+  )].slice(0, 80);
+  if (requestedIds.length === 0) {
+    return sendJson(res, 200, { ok: true, cardsByMessageId: {} });
+  }
+
+  const registry = deps.accessRegistry ?? sessionHistoryAccessRegistry;
+  // Only resolve cards for messages verified to belong to this session.
+  const authorizedIds = requestedIds.filter(mid => registry.hasMessage(session.sessionId, session.chatId, mid));
+  if (authorizedIds.length === 0) {
+    return sendJson(res, 200, { ok: true, cardsByMessageId: {} });
+  }
+
+  const resolveCard = deps.resolveMergedCardContent ?? resolveMergedCardContent;
+  const cardsByMessageId: Record<string, { card: HistoryCardData; content: string }> = {};
+  const deadline = Date.now() + CARD_RESOLVE_BACKGROUND_BUDGET_MS;
+  const workers = Math.min(CARD_RESOLVE_CONCURRENCY, authorizedIds.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (cursor < authorizedIds.length && Date.now() < deadline) {
+      const mid = authorizedIds[cursor++]!;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      const signal = AbortSignal.timeout(remainingMs);
+      const resolved = await resolveCard(appId, mid, undefined, {
+        timeoutMs: remainingMs,
+        signal,
+      }).catch(() => null);
+      if (!resolved?.structuredContent) continue;
+      // A payload still carrying the upgrade notice is the degraded B-face, not a
+      // usable card: omit it and never pin it into the positive snapshot cache.
+      if (cardContentHasUpgradeFallback(resolved.structuredContent)) continue;
+      const parsed = tryParseCardJson(resolved.structuredContent);
+      const card = parsed ? normalizeCardData(parsed, 'merged', resolved.text) : null;
+      if (!card) continue;
+      recordCardSnapshot(mid, resolved.structuredContent, { larkAppId: appId, chatId: session.chatId });
+      cardsByMessageId[mid] = { card, content: resolved.text };
+    }
+  }));
+
+  sendJson(res, 200, { ok: true, cardsByMessageId });
 }
 
 /** `GET /api/sessions/:sessionId/history/:messageId/merge-forward` */

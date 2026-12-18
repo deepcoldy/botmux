@@ -28,6 +28,38 @@ async function flush(): Promise<void> {
   });
 }
 
+interface RoutedCall {
+  url: string;
+  init?: RequestInit;
+  resolve: (value: Response) => void;
+}
+
+/** Routes list/cards/reactions fetches so card batches are controllable. */
+function routedFetch() {
+  const history: RoutedCall[] = [];
+  const cards: RoutedCall[] = [];
+  const fetchImpl = vi.fn((url: RequestInfo | URL, init?: RequestInit) => {
+    const u = String(url);
+    if (u.includes('/history/cards')) {
+      return new Promise<Response>(resolve => cards.push({ url: u, init, resolve }));
+    }
+    if (u.includes('/history/reactions')) {
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, reactionsByMessageId: {} }), { status: 200 }));
+    }
+    return new Promise<Response>(resolve => history.push({ url: u, init, resolve }));
+  });
+  return { fetchImpl, history, cards };
+}
+
+function cardsResponse(cardsByMessageId: Record<string, unknown>): Response {
+  return new Response(JSON.stringify({ ok: true, cardsByMessageId }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+const goodCard = { schema: '2.0', elements: [{ tag: 'markdown', content: 'card' }] };
+
 describe('session history SWR controller', () => {
   let renderer: ReactTestRenderer | undefined;
   let api: ReturnType<typeof useSessionHistoryState>;
@@ -106,32 +138,37 @@ describe('session history SWR controller', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('schedules one low-priority all-card hydration only when the first page defers cards', async () => {
+  it('batches unresolved interactive card ids into one /history/cards call and fills by id', async () => {
     vi.useFakeTimers();
-    const calls: Array<{ url: string; resolve: (value: Response) => void }> = [];
-    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => new Promise<Response>(resolve => {
-      calls.push({ url: String(url), resolve });
-    })));
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
     await act(async () => api.openHistoryById('s-cards'));
     await act(async () => {
-      calls[0]!.resolve(response([{ messageId: 'm_card', msgType: 'interactive', content: 'fallback' }], { deferredCardCount: 2 }));
+      router.history[0]!.resolve(response([
+        { messageId: 'om_a', msgType: 'interactive', content: 'fallback-a' },
+        { messageId: 'om_b', msgType: 'interactive', content: 'fallback-b' },
+        { messageId: 'om_c', msgType: 'interactive', content: 'resolved-c', card: goodCard as any },
+      ], { deferredCardCount: 2 }));
     });
     await flush();
-    expect(api.historyState?.messages[0]?.content).toBe('fallback');
-    expect(calls).toHaveLength(1);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+    expect(router.cards[0]!.url).toContain('/history/cards?');
+    const ids = new URL(router.cards[0]!.url, 'http://x').searchParams.get('messageIds')?.split(',') ?? [];
+    expect(ids.sort()).toEqual(['om_a', 'om_b']);
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(250);
-    });
-    expect(calls).toHaveLength(2);
-    expect(calls[1]?.url).toContain('refresh=1');
-    expect(calls[1]?.url).toContain('cardResolve=all');
-    await act(async () => {
-      calls[1]!.resolve(response([{ messageId: 'm_card', msgType: 'interactive', content: 'hydrated' }], { deferredCardCount: 0 }));
+      router.cards[0]!.resolve(cardsResponse({ om_a: { card: goodCard, content: 'hydrated-a' } }));
     });
     await flush();
-    expect(api.historyState?.messages[0]?.content).toBe('hydrated');
-    expect(calls).toHaveLength(2);
+    const a = api.historyState?.messages.find(m => m.messageId === 'om_a');
+    expect(a?.content).toBe('hydrated-a');
+    expect(a?.card).toBeDefined();
+    // om_b was not returned by the server: stays fallback.
+    expect(api.historyState?.messages.find(m => m.messageId === 'om_b')?.content).toBe('fallback-b');
+    // Already-resolved card is untouched.
+    expect(api.historyState?.messages.find(m => m.messageId === 'om_c')?.content).toBe('resolved-c');
   });
 
   it('drops an earlier response based on a stale latest cursor instead of creating a message gap', async () => {
@@ -225,116 +262,160 @@ describe('session history SWR controller', () => {
     expect(api.historyState).toBeNull();
   });
 
-  it('keeps the pending latest card pass when an earlier-page load starts and still runs it', async () => {
+  it('does not issue card hydration after close before the debounce fires', async () => {
     vi.useFakeTimers();
-    const calls: Array<{ url: string; resolve: (value: Response) => void }> = [];
-    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => new Promise<Response>(resolve => {
-      calls.push({ url: String(url), resolve });
-    })));
-    await act(async () => api.openHistoryById('s-paginate-first'));
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-close-early'));
     await act(async () => {
-      calls[0]!.resolve(response([{ messageId: 'm_latest', content: 'latest' }], {
-        hasMore: true, pageToken: 'next-page', deferredCardCount: 1,
-      }));
+      router.history[0]!.resolve(response([{ messageId: 'om_card', msgType: 'interactive', content: 'fb' }]));
     });
     await flush();
-    await act(async () => api.loadMoreSessionHistory());
-    expect(calls).toHaveLength(2);
-    expect(calls[1]?.url).toContain('limit=30');
-    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
-    // Pagination must not permanently cancel the unique latest card pass.
-    const latestCardPass = calls.find(call => call.url.includes('refresh=1') && call.url.includes('cardResolve=all'));
-    expect(latestCardPass).toBeDefined();
-    await act(async () => {
-      calls[1]!.resolve(response([{ messageId: 'm_older', content: 'older' }], { hasMore: false }));
-    });
-    await flush();
-    expect(api.historyState?.messages.map(message => message.content)).toEqual(['older', 'latest']);
-    await act(async () => {
-      latestCardPass!.resolve(response([{ messageId: 'm_latest', content: 'latest-card' }], { deferredCardCount: 0 }));
-    });
-    await flush();
-    expect(api.historyState?.messages.find(m => m.messageId === 'm_latest')?.content).toBe('latest-card');
+    await act(async () => api.closeHistoryModal());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(router.cards).toHaveLength(0);
   });
 
-  it('hydrates deferred cards of an earlier segment via a same-token cardResolve=all pass and patches by id', async () => {
+  it('aborts an in-flight card batch when the modal closes', async () => {
     vi.useFakeTimers();
-    const calls: Array<{ url: string; resolve: (value: Response) => void }> = [];
-    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => new Promise<Response>(resolve => {
-      calls.push({ url: String(url), resolve });
-    })));
-
-    await act(async () => api.openHistoryById('s-earlier-cards'));
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-close-inflight'));
     await act(async () => {
-      calls[0]!.resolve(response([{ messageId: 'latest-1', content: 'latest' }], {
-        hasMore: true, pageToken: 'tok-older',
-      }));
+      router.history[0]!.resolve(response([{ messageId: 'om_card', msgType: 'interactive', content: 'fb' }]));
     });
     await flush();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+    const signal = router.cards[0]!.init?.signal as AbortSignal | undefined;
+    expect(signal?.aborted).toBe(false);
+    await act(async () => api.closeHistoryModal());
+    expect(signal?.aborted).toBe(true);
+  });
 
-    await act(async () => api.loadMoreSessionHistory());
-    expect(calls[1]!.url).toContain('pageToken=tok-older');
-    expect(calls[1]!.url).not.toContain('cardResolve=all');
-    await act(async () => {
-      calls[1]!.resolve(response(
-        Array.from({ length: 10 }, (_, index) => ({
-          messageId: `card-${index}`, msgType: 'interactive', content: `fallback-${index}`,
-        })),
-        { hasMore: false, deferredCardCount: 6 },
-      ));
-    });
+  it('re-hydrates unresolved cards from older segments after a browser-cache restore', async () => {
+    const cached: HistoryState = {
+      sessionId: 's-restore',
+      loading: false,
+      hasMore: true,
+      pageToken: 'next-tok',
+      messages: [
+        { messageId: 'om_old_card', msgType: 'interactive', content: 'old-fallback', createTime: 1 },
+        { messageId: 'om_latest', msgType: 'text', content: 'latest', createTime: 2 },
+      ],
+    };
+    sessionHistoryLruCache.put('s-restore', cached, true);
+
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-restore'));
     await flush();
-    expect(api.historyState?.messages[0]?.content).toBe('fallback-0');
 
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
-    const cardPass = calls.find(call => (
-      call.url.includes('pageToken=tok-older') && call.url.includes('cardResolve=all')
-    ));
-    expect(cardPass).toBeDefined();
+    expect(router.cards).toHaveLength(1);
+    const ids = new URL(router.cards[0]!.url, 'http://x').searchParams.get('messageIds')?.split(',') ?? [];
+    expect(ids).toContain('om_old_card');
 
     await act(async () => {
-      cardPass!.resolve(response([
-        { messageId: 'card-5', msgType: 'interactive', content: 'hydrated-5', card: { schema: '2.0', elements: [] } },
-      ], { hasMore: false, deferredCardCount: 0 }));
+      router.cards[0]!.resolve(cardsResponse({ om_old_card: { card: goodCard, content: 'old-hydrated' } }));
     });
     await flush();
-    const patched = api.historyState?.messages.find(message => message.messageId === 'card-5');
-    expect(patched?.content).toBe('hydrated-5');
+    const patched = api.historyState?.messages.find(m => m.messageId === 'om_old_card');
+    expect(patched?.content).toBe('old-hydrated');
     expect(patched?.card).toBeDefined();
-    expect(api.historyState?.messages.find(message => message.messageId === 'card-0')?.content).toBe('fallback-0');
+
+    // SWR revalidation request should be settled too.
+    await act(async () => { router.history[0]?.resolve(response(cached.messages)); });
+    await flush();
   });
 
-  it('runs the latest all-card pass after a manual refresh within the delay still defers cards', async () => {
+  it('retries a failed card batch and patches once the retry succeeds', async () => {
     vi.useFakeTimers();
-    const calls: Array<{ url: string; resolve: (value: Response) => void }> = [];
-    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => new Promise<Response>(resolve => {
-      calls.push({ url: String(url), resolve });
-    })));
-
-    await act(async () => api.openHistoryById('s-refresh-cards'));
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-retry-cards'));
     await act(async () => {
-      calls[0]!.resolve(response([{ messageId: 'm_a', content: 'a' }], { deferredCardCount: 2 }));
-    });
-    await flush();
-
-    // User refreshes well before the 250ms deferred pass would fire.
-    await act(async () => { void api.refreshHistoryModal('s-refresh-cards'); });
-    const refreshCall = calls[1]!;
-    expect(refreshCall.url).toContain('refresh=1');
-    expect(refreshCall.url).not.toContain('cardResolve=all');
-    await act(async () => {
-      refreshCall.resolve(response([{ messageId: 'm_a', content: 'a2' }], { deferredCardCount: 2 }));
+      router.history[0]!.resolve(response([{ messageId: 'om_a', msgType: 'interactive', content: 'fb' }]));
     });
     await flush();
 
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
-    const allPasses = calls.filter(call => call.url.includes('cardResolve=all'));
-    expect(allPasses).toHaveLength(1);
+    expect(router.cards).toHaveLength(1);
     await act(async () => {
-      allPasses[0]!.resolve(response([{ messageId: 'm_a', content: 'hydrated' }], { deferredCardCount: 0 }));
+      router.cards[0]!.resolve(new Response('{}', { status: 500 }));
     });
     await flush();
-    expect(api.historyState?.messages[0]?.content).toBe('hydrated');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(2);
+    await act(async () => {
+      router.cards[1]!.resolve(cardsResponse({ om_a: { card: goodCard, content: 'hydrated' } }));
+    });
+    await flush();
+    expect(api.historyState?.messages.find(m => m.messageId === 'om_a')?.content).toBe('hydrated');
+  });
+
+  it('keeps hydration intent for an id that overlaps an in-flight batch and sends a follow-up', async () => {
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-overlap'));
+    await act(async () => {
+      router.history[0]!.resolve(response([{ messageId: 'om_a', msgType: 'interactive', content: 'fb' }]));
+    });
+    await flush();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+
+    // A newer refresh reports the same unresolved card while batch A is in flight.
+    await act(async () => { void api.refreshHistoryModal('s-overlap'); });
+    await act(async () => {
+      router.history[1]!.resolve(response([{ messageId: 'om_a', msgType: 'interactive', content: 'fb2' }]));
+    });
+    await flush();
+
+    // Batch A returns no card (budget/degraded). The overlapping intent must
+    // survive and trigger a follow-up batch rather than being suppressed.
+    await act(async () => {
+      router.cards[0]!.resolve(cardsResponse({}));
+    });
+    await flush();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards.length).toBeGreaterThanOrEqual(2);
+
+    const followUp = router.cards[router.cards.length - 1]!;
+    await act(async () => {
+      followUp.resolve(cardsResponse({ om_a: { card: goodCard, content: 'hydrated' } }));
+    });
+    await flush();
+    expect(api.historyState?.messages.find(m => m.messageId === 'om_a')?.card).toBeDefined();
+  });
+
+  it('still hydrates cards when a manual refresh within the debounce window fails', async () => {    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-refresh-fail'));
+    await act(async () => {
+      router.history[0]!.resolve(response([{ messageId: 'om_a', msgType: 'interactive', content: 'fb' }]));
+    });
+    await flush();
+
+    await act(async () => { void api.refreshHistoryModal('s-refresh-fail'); });
+    const refresh = router.history[1]!;
+    expect(refresh.url).toContain('refresh=1');
+    await act(async () => {
+      refresh.resolve(new Response('{}', { status: 500 }));
+    });
+    await flush();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+    await act(async () => {
+      router.cards[0]!.resolve(cardsResponse({ om_a: { card: goodCard, content: 'hydrated' } }));
+    });
+    await flush();
+    expect(api.historyState?.messages.find(m => m.messageId === 'om_a')?.card).toBeDefined();
   });
 
   it('hydrates the boundary-adjacent newest twelve of an earlier segment, not its oldest', async () => {

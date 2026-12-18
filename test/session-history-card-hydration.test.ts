@@ -1,48 +1,40 @@
 import { describe, expect, it } from 'vitest';
-import { cardHydrationKey, mergeHydratedCards } from '../src/dashboard/web/session-history/card-hydration.js';
+import { mergeHydratedCards } from '../src/dashboard/web/session-history/card-hydration.js';
 import type { HistoryMessageItem } from '../src/dashboard/web/session-history/types.js';
 
 function message(overrides: Partial<HistoryMessageItem> & { messageId: string }): HistoryMessageItem {
   return { msgType: 'interactive', ...overrides };
 }
 
+const goodCard = { schema: '2.0' as const, elements: [{ tag: 'markdown', content: 'ok' }] };
+
 describe('mergeHydratedCards', () => {
-  it('patches card/content/parts for matching ids while preserving reactions and optimistic flags', () => {
+  it('fills card/content only for messages that do not already have a card', () => {
     const current = [
       message({ messageId: 'om_1', content: 'fallback-1', reactions: [{ emojiType: 'OK', count: 1 }] }),
-      message({ messageId: 'om_2', content: 'fallback-2', _optimistic: true } as HistoryMessageItem),
+      message({ messageId: 'om_2', content: 'already-good', card: goodCard }),
     ];
-    const hydrated = [
-      message({
-        messageId: 'om_1',
-        content: 'resolved-1',
-        card: { schema: '2.0', elements: [{ tag: 'markdown' }] },
-        parts: [{ type: 'card', card: { schema: '2.0', elements: [] } }],
-      }),
-    ];
+    const hydrated = {
+      om_1: { card: goodCard, content: 'resolved-1' },
+      // A slow/stale batch must not overwrite a newer resolved card.
+      om_2: { card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'stale' }] }, content: 'stale-2' },
+    };
     const next = mergeHydratedCards(current, hydrated);
     expect(next[0]?.content).toBe('resolved-1');
     expect(next[0]?.card?.schema).toBe('2.0');
-    expect(next[0]?.parts).toHaveLength(1);
-    // Client-only fields survive the patch.
     expect(next[0]?.reactions).toHaveLength(1);
-    expect((next[1] as { _optimistic?: boolean })._optimistic).toBe(true);
-    expect(next[1]?.content).toBe('fallback-2');
+    expect(next[1]?.content).toBe('already-good');
+    expect(next[1]?.card?.elements[0]).toMatchObject({ content: 'ok' });
   });
 
-  it('returns the same reference when no id matches or hydration is empty', () => {
-    const current = [message({ messageId: 'om_1' })];
-    expect(mergeHydratedCards(current, [message({ messageId: 'om_other', content: 'x' })])).toBe(current);
-    expect(mergeHydratedCards(current, [])).toBe(current);
-  });
-});
+  it('preserves optimistic markers and returns the same reference when nothing is patchable', () => {
+    const current = [message({ messageId: 'om_1', content: 'fb', _optimistic: true } as HistoryMessageItem)];
+    const next = mergeHydratedCards(current, { om_1: { card: goodCard, content: 'c' } });
+    expect(next[0]?.card).toBeDefined();
+    expect((next[0] as { _optimistic?: boolean })._optimistic).toBe(true);
 
-describe('cardHydrationKey', () => {
-  it('scopes latest and each earlier token separately per session', () => {
-    expect(cardHydrationKey('s1', { kind: 'latest' })).toBe('s1\u0000latest');
-    expect(cardHydrationKey('s1', { kind: 'earlier', pageToken: 't1' })).toBe('s1\u0000earlier\u0000t1');
-    expect(cardHydrationKey('s1', { kind: 'earlier', pageToken: 't2' }))
-      .not.toBe(cardHydrationKey('s1', { kind: 'earlier', pageToken: 't1' }));
-    expect(cardHydrationKey('s2', { kind: 'latest' })).not.toBe(cardHydrationKey('s1', { kind: 'latest' }));
+    const onlyResolved = [message({ messageId: 'om_2', card: goodCard })];
+    expect(mergeHydratedCards(onlyResolved, { om_2: { card: goodCard } })).toBe(onlyResolved);
+    expect(mergeHydratedCards(current, {})).toBe(current);
   });
 });

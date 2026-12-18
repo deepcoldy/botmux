@@ -7,6 +7,7 @@ import { InvalidSessionHistoryCursorError } from '../src/im/lark/client.js';
 import {
   SessionHistoryCardCache,
   deleteCardSnapshot,
+  getCardSnapshotEntry,
   recordCardSnapshot,
 } from '../src/dashboard/session-history-card-cache.js';
 import {
@@ -18,6 +19,7 @@ import {
   detectMediaMime,
   extractHistoryMentions,
   fetchReactionsBatch,
+  handleSessionHistoryCardsGet,
   handleSessionHistoryGet,
   handleSessionHistoryMediaGet,
   handleSessionHistoryMergeForwardGet,
@@ -1132,6 +1134,104 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     }
   });
 
+  it('serves resolved cards by id only for registry-authorized messages', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-cards', chatId: 'oc_cards', scope: 'thread',
+      rootMessageId: 'om_root_cards', larkAppId: 'cli_cards',
+    };
+    const registry = new SessionHistoryAccessRegistry();
+    registry.recordMessages(session.sessionId, session.chatId, ['om_card_ok']);
+    const resolveSpy = vi.fn(async () => ({
+      text: 'resolved',
+      structuredContent: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'ok' }] } }),
+    }));
+    const res = makeMockRes();
+    await handleSessionHistoryCardsGet(
+      makeMockReq('/api/sessions/sess-cards/history/cards?messageIds=om_card_ok,om_card_denied'),
+      res.res, session.sessionId,
+      {
+        findSessionRecord: () => session,
+        resolveAppId: () => session.larkAppId,
+        isTransportEnabled: () => true,
+        resolveMergedCardContent: resolveSpy as any,
+        accessRegistry: registry,
+      } as any,
+    );
+    expect(res.status).toBe(200);
+    const map = res.json().cardsByMessageId;
+    expect(map.om_card_ok?.card?.schema).toBe('2.0');
+    expect(map.om_card_denied).toBeUndefined();
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    expect(getCardSnapshotEntry('om_card_ok')).toBeDefined();
+    deleteCardSnapshot('om_card_ok');
+  });
+
+  it('does not return or positively cache an upgrade-fallback card via the cards endpoint', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-cards-fb', chatId: 'oc_cards_fb', scope: 'chat', larkAppId: 'cli_cards_fb',
+    };
+    const registry = new SessionHistoryAccessRegistry();
+    registry.recordMessages(session.sessionId, session.chatId, ['om_card_fb']);
+    const fallbackJson = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: '请升级至最新版本客户端' }] } });
+    const resolveSpy = vi.fn(async () => ({ text: '请升级至最新版本客户端', structuredContent: fallbackJson }));
+    const res = makeMockRes();
+    await handleSessionHistoryCardsGet(
+      makeMockReq('/api/sessions/sess-cards-fb/history/cards?messageIds=om_card_fb'),
+      res.res, session.sessionId,
+      {
+        findSessionRecord: () => session,
+        resolveAppId: () => session.larkAppId,
+        isTransportEnabled: () => true,
+        resolveMergedCardContent: resolveSpy as any,
+        accessRegistry: registry,
+      } as any,
+    );
+    expect(res.status).toBe(200);
+    expect(res.json().cardsByMessageId).toEqual({});
+    expect(getCardSnapshotEntry('om_card_fb')).toBeUndefined();
+  });
+
+  it('does not pin a list-resolved upgrade fallback into the snapshot cache (R2-2)', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-fb-cache', chatId: 'oc_fb_cache', scope: 'chat', larkAppId: 'cli_fb_cache',
+    };
+    const raw = {
+      message_id: 'om_fb_cache', msg_type: 'interactive', create_time: '1732950000000',
+      chat_id: session.chatId, sender: { id: session.larkAppId, sender_type: 'app' },
+      body: { content: JSON.stringify({ elements: [[{ tag: 'text', text: '请升级至最新版本客户端' }]] }) },
+    };
+    const fallbackJson = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: '请升级至最新版本客户端' }] } });
+    const resolveSpy = vi.fn(async () => ({
+      text: '请升级至最新版本客户端',
+      structuredContent: fallbackJson,
+    }));
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => session.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: String,
+      listSessionMessagesPage: vi.fn(async () => ({ messages: [raw], hasMore: false })) as any,
+      resolveMergedCardContent: resolveSpy as any,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      accessRegistry: new SessionHistoryAccessRegistry(),
+    };
+    try {
+      const first = makeMockRes();
+      await handleSessionHistoryGet(makeMockReq('/api/sessions/sess-fb-cache/history?limit=25'), first.res, session.sessionId, deps);
+      expect(first.status).toBe(200);
+      expect(getCardSnapshotEntry('om_fb_cache')).toBeUndefined();
+
+      const second = makeMockRes();
+      await handleSessionHistoryGet(makeMockReq('/api/sessions/sess-fb-cache/history?limit=25'), second.res, session.sessionId, deps);
+      expect(second.status).toBe(200);
+      // A degraded fallback must not suppress re-resolution on the next read.
+      expect(resolveSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      deleteCardSnapshot('om_fb_cache');
+    }
+  });
+
   it('serves a bound cached page without Feishu reads and keeps reaction authorization', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-cache-hit', chatId: 'oc_cache_hit', rootMessageId: 'om_root_cache_hit',
@@ -1237,10 +1337,11 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(res.json()).toMatchObject({ ok: true, messages: [] });
   });
 
-  it('keeps history, reactions, merge-forward, and media routes behind Dashboard auth (fail-closed)', () => {
+  it('keeps history, reactions, cards, merge-forward, and media routes behind Dashboard auth (fail-closed)', () => {
     const routes = [
       '/api/sessions/s1/history',
       '/api/sessions/s1/history/reactions',
+      '/api/sessions/s1/history/cards',
       '/api/sessions/s1/history/om_1/merge-forward',
       '/api/sessions/s1/media/om_1/img_v3_1',
     ];
