@@ -165,7 +165,7 @@ export type TurnReplyCardEvent =
   | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean }
   | { kind: 'ask'; entry: ReplyCardAsk }
   | { kind: 'progress'; text: string }
-  | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string }
+  | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string; /** The final is a failure diagnostic (e.g. a turnFailed card that precedes its failed terminal). It must not eagerly settle the phase to completed; the authoritative terminal owns the outcome. */ failure?: boolean }
   | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping' }
   | { kind: 'stage'; stage: ReplyCardStage }
   | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[]; silent?: boolean; unprocessedQueuedCount?: number; progressDelivered?: boolean }
@@ -541,6 +541,7 @@ export class TurnReplyCardStore {
       // settles an interrupted/queued display instead of leaving it visually
       // ambiguous forever. Failed/cancelled/superseded outcomes are not rewritten.
       const finalPhaseReconciliation = event.kind === 'final'
+        && event.failure !== true
         && (record.phase === 'ambiguous' || record.phase === 'queued'
           || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
       if (event.kind === 'final' && record.finalDelivered && event.source === 'explicit'

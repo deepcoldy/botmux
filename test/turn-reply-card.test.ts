@@ -374,6 +374,19 @@ describe('one reply card per turn', () => {
     expect(store.read(key)?.disconnected).toBeUndefined();
   });
 
+  it('does not eagerly complete a queued card on a failure final; the failed terminal owns the outcome', async () => {
+    const failFinalKey = { ...key, turnId: 'om_failure_final' };
+    await store.prepare(failFinalKey, input);
+    await store.update(failFinalKey, { ...finalEvent('tool image upload failed'), failure: true }, io);
+    // The failure final is still recorded as the carrier, but must not flip the
+    // phase to completed before the authoritative failed terminal arrives.
+    const afterFinal = store.read(failFinalKey)!;
+    expect(afterFinal.finalDelivered).toBe(true);
+    expect(afterFinal.phase).toBe('queued');
+    await store.update(failFinalKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(failFinalKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
+  });
+
   it('does not upgrade an ambiguous card to completed from a bare completed terminal without a final receipt', async () => {
     const bareKey = { ...key, turnId: 'om_bare_completed_no_final' };
     await store.prepare(bareKey, input);

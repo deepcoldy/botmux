@@ -46743,6 +46743,11 @@ function deliverFinalOutput(
         : !managedReceiver && (!msg.kind || msg.kind === 'bridge')
           ? await updateTurnReplyCard(ds, msg.turnId, {
               kind: 'final', text: safeAssistantText, card: cardJson, source: 'bridge',
+              // A turnFailed final is a failure carrier (e.g. TRAE image upload /
+              // failed-prompt actions) that precedes the authoritative failed
+              // terminal; do not let the late-final reconciliation mark it
+              // completed before that terminal settles the card.
+              ...(msg.turnFailed === true ? { failure: true as const } : {}),
               ...(feedbackPolicy && feedback ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
             }, (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.replyTurnId ?? msg.turnId,
               frozenReplyTarget ? { uuid, beforeWrite, replyTarget: frozenReplyTarget } : { uuid, beforeWrite }),
