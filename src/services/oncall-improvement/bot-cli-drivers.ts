@@ -893,8 +893,9 @@ const traex: ReviewCliDriver = {
           // the native protocol schema to advertise the no-environment and
           // no-capability-root controls before starting a thread.
           try {
+            // TRAE hides experimental isolation fields in the default schema.
             const protocolLaunch = await launchFor('protocol', new Map(),
-              ['app-server', 'generate-json-schema', '--out', '/work/protocol']);
+              ['app-server', 'generate-json-schema', '--experimental', '--out', '/work/protocol']);
             await runNative(protocolLaunch.bin, protocolLaunch.args, '', signal,
             undefined, { cwd: work, env: childEnv, seccompFilter: protocolLaunch.seccompFilter });
             for (const [request, fields] of [
