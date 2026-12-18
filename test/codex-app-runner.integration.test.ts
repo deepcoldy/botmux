@@ -23,6 +23,7 @@ import { parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity } from '
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
 import { applyTrustedCodexAppStateMarker, CodexAppReadyAuthority, CodexAppTurnLiveness } from '../src/utils/codex-app-turn-liveness.js';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
+import { t } from '../src/i18n/index.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
 import { captureTitleBootstrap } from '../src/core/session-title.js';
 import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from '../src/services/codex-app-runner-protocol.js';
@@ -2678,7 +2679,10 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       const control = new ControlCollector(dir);
       control.turnInterrupt = true;
       await control.listen();
-      const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path);
+      const locale = behavior === 'steer-admit-reject-buffered' ? 'zh' : 'en';
+      const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path, {
+        extraArgs: ['--locale', locale],
+      });
       const send = (id: string, token?: string) => {
         const frame = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
           token ? { upgradeSteerToken: token } : true);
@@ -2716,14 +2720,19 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
           return;
         }
         send('om_follow', state.upgradeSteerV1);
-        await waitFor(harness, () => control.finals.length === 2);
+        send('om_follow', state.upgradeSteerV1);
+        await waitFor(harness, () => control.finals.length >= 2);
         expect(control.finals.map(f => f.turnId)).toEqual(['om_root', 'om_follow']);
         if (behavior === 'steer-admit-reject-buffered') expect(control.finals[1].errorCode).toBeTruthy();
         else expect(control.finals[0].disposition).toBe('steer_superseded');
+        // Replaying an accepted or rejected frame must not emit a second final.
+        send('om_follow', state.upgradeSteerV1);
         // Even a still-running autonomous Goal must not consume a late frame.
         send('om_late', state.upgradeSteerV1);
-        await waitFor(harness, () => control.finals.length === 3);
+        await waitFor(harness, () => control.finals.some(f => f.turnId === 'om_late'));
+        expect(control.finals).toHaveLength(3);
         expect(control.finals[2]).toMatchObject({ turnId: 'om_late', errorCode: expect.any(String) });
+        expect(control.finals[2].content).toBe(t('codex.upgrade_steer_rejected', undefined, locale));
         const requests = readRequests(logPath);
         expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(1);
         expect(requests.filter(r => r.method === 'turn/steer')).toHaveLength(1);

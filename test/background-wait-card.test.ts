@@ -1303,6 +1303,14 @@ describe('background-wait label on the live card', () => {
     expect(streamCardLabel(ds)).not.toHaveProperty('queuedMessages');
     await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 2, oldestEnqueuedAt: null });
     expect(streamCardLabel(ds)).toMatchObject({ queuedMessages: 2 });
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 0, oldestEnqueuedAt: null });
+    expect(streamCardLabel(ds)).not.toHaveProperty('queuedMessages');
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 1, oldestEnqueuedAt: null });
+    ds.lastScreenStatus = 'working';
+    expect(streamCardLabel(ds)).toMatchObject({ queuedMessages: 1 });
+    // The silent turn can start before it replaces the previous visible capture.
+    armSilentScheduledTurn(ds, 'schedule:poll:queue');
+    expect(streamCardLabel(ds) ?? {}).not.toHaveProperty('queuedMessages');
   });
 
   it.each([undefined, 1])('uses exact native turn progress at attempt %s and drops it on a successor', async dispatchAttempt => {

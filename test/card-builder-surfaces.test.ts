@@ -299,6 +299,8 @@ describe('streaming execution activity', () => {
     const line = running.elements.find((element: any) => element.element_id === 'botmux_stream_activity');
     expect(line.content).toContain(t('card.status.activity_elapsed', { seconds: 64 }, locale));
     expect(line.content).toContain(t('card.status.activity_progress_age', { seconds: 12 }, locale));
+    const drained = card({ ...activity, queuedMessages: 0 });
+    expect(drained.elements.find((e: any) => e.element_id === 'botmux_stream_activity').content).toBe(line.content);
     const withQueue = card({ ...activity, queuedMessages: 2 });
     expect(withQueue.elements.find((e: any) => e.element_id === 'botmux_stream_activity').content)
       .toContain(locale === 'zh' ? '排队 2 条' : '2 queued');

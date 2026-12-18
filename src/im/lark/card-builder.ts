@@ -1390,7 +1390,7 @@ function pushStreamBody(
       : '';
     const progress = activity.progressAgeSeconds === undefined ? ''
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
-    const queue = activity.queuedMessages === undefined ? ''
+    const queue = activity.queuedMessages === undefined || activity.queuedMessages <= 0 ? ''
       : ` · ${t('card.status.queued_messages', { count: activity.queuedMessages }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
       content: `<font color='grey'>${elapsed}${worker}${progress}${queue}${hint}</font>` });

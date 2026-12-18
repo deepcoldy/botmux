@@ -877,6 +877,9 @@ function reportThreadRuntime(id: string, settings: JsonObject): void {
 }
 let effortUpdateTail: Promise<void> = Promise.resolve();
 const queue: QueuedInput[] = [];
+// Upgrade follow-ups have no retry attempt. Keep their ids until runner
+// replacement so a duplicate cannot emit another final after settlement.
+const upgradeSteerReplyIds = new Set<string>();
 let inputBuffer = '';
 let processing = false;
 /** At most one pre-final Lark `turn/steer` admission runs at a time (checkpoint:
@@ -3354,7 +3357,8 @@ async function drainQueue(): Promise<void> {
         const rejected = queue.shift()!;
         const now = Date.now();
         emitFinalMarker({
-          turnId: rejected.replyTurnId, content: t('codex.upgrade_steer_rejected'),
+          turnId: rejected.replyTurnId,
+          content: t('codex.upgrade_steer_rejected', undefined, args.locale === 'zh' ? 'zh' : 'en'),
           errorCode: 'codex_app_turn_failed', startedAtMs: rejected.receivedAtMs ?? now, completedAtMs: now,
         });
         if (!queue.length) settleRunnerState();
@@ -3508,6 +3512,10 @@ function enqueueLine(line: string): void {
         // `true` for an eligible human input or correlated answer. Any other value is
         // treated as absent → forced serial, never a silent steer authorization.
         const codexAppSteerable = decoded.codexAppSteerable === true;
+        if (targeted && replyTurnId?.startsWith('om_')) {
+          if (upgradeSteerReplyIds.has(replyTurnId)) return;
+          upgradeSteerReplyIds.add(replyTurnId);
+        }
         queue.push({
           content: decoded.content,
           codexAppInput,

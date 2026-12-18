@@ -7040,6 +7040,10 @@ describe('handleCommand', () => {
         return vi.mocked(deps.sessionReply).mock.calls.at(-1)![1];
       };
       expect(await query()).toMatch(/工具执行中.*本轮已运行.*最近执行活动.*排队 2 条/);
+      recordWorkerQueueState(ds.worker!, { pendingCount: 0, oldestEnqueuedAt: null });
+      const drained = await query();
+      expect(drained).toContain(t('card.status.tool_running', undefined, 'zh'));
+      expect(drained).not.toContain(t('card.status.queued_messages', { count: 0 }, 'zh'));
       ds.currentTurnId = 'om_successor';
       expect(await query()).not.toContain('工具执行中');
       expect(ds.worker!.send).not.toHaveBeenCalled();

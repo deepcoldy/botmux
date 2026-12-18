@@ -24,7 +24,7 @@ export function codexAppExecutionLine(
       parts.push(t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale));
     }
   }
-  if (queue?.status === 'known') parts.push(t('card.status.queued_messages', { count: queue.pendingCount }, locale));
+  if (queue?.status === 'known' && queue.pendingCount > 0) parts.push(t('card.status.queued_messages', { count: queue.pendingCount }, locale));
   return parts.join(' · ') || undefined;
 }
 
