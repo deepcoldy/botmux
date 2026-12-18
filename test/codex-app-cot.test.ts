@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { generateKeyPairSync } from 'node:crypto';
 import {
+  boundedPublicCommentary,
   CodexAppCotCollector,
   normalizeCodexAppCotMarker,
   prepareCodexAppCotMarker,
@@ -251,4 +252,39 @@ it('promotes only complete public commentary, independent of streamed fragments'
   const long = marker({ text: '进展'.repeat(2000) });
   expect(long).toBeDefined();
   expect(Buffer.byteLength(JSON.stringify(long))).toBeLessThanOrEqual(CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES);
+});
+
+describe('boundedPublicCommentary memory-citation filtering', () => {
+  const oaiCitation = [
+    '<oai-mem-citation>',
+    '<citation_entries>MEMORY.md:10</citation_entries>',
+    '<rollout_ids>019c1234</rollout_ids>',
+    '</oai-mem-citation>',
+  ].join('\n');
+  const traeCitation = [
+    '<trae-mem-citation>',
+    '<citation_entries>MEMORY.md:10</citation_entries>',
+    '<rollout_ids>019c1234</rollout_ids>',
+    '</trae-mem-citation>',
+  ].join('\n');
+
+  it('strips a complete trailing citation of either family and keeps the prose', () => {
+    expect(boundedPublicCommentary(`进展如下。\n\n${oaiCitation}`)).toBe('进展如下。');
+    expect(boundedPublicCommentary(`进展如下。\n\n${traeCitation}`)).toBe('进展如下。');
+  });
+
+  it('omits commentary when a residual citation tag survives stripping', () => {
+    // Inline / malformed envelopes are preserved by the conservative suffix
+    // stripper and must still fail closed out of the public CoT card.
+    expect(boundedPublicCommentary(`见记忆引用 ${oaiCitation} 末尾`)).toBeUndefined();
+    expect(boundedPublicCommentary(`见记忆引用 ${traeCitation} 末尾`)).toBeUndefined();
+    expect(boundedPublicCommentary('<trae-mem-citation><citation_entries>x</citation_entries>'))
+      .toBeUndefined();
+    expect(boundedPublicCommentary('<oai-mem-citation>'))
+      .toBeUndefined();
+  });
+
+  it('keeps ordinary commentary without citation tags', () => {
+    expect(boundedPublicCommentary('正在核对配置差异。')).toBe('正在核对配置差异。');
+  });
 });
