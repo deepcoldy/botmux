@@ -522,6 +522,7 @@ import { resolveWorkflowEntryLink } from './workflow-entry-link.js';
 import { beginFinalOutputDelivery, onFinalOutputDeliverySettled, waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
 import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnBlocked, isTurnOutcomeExcluded, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
+import { noteNextStepDirectSubmit } from './reply-card-turn-ownership.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
 import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
@@ -34552,7 +34553,10 @@ function setupWorkerHandlers(
         // Legacy workers emit one hook event per submission and have no Re-ACK
         // path, so a bare event retains its original new-turn semantics. New
         // IDs additionally suppress transport duplicates.
-        if (!msg.directSubmitId || newSubmission) ds.usageLimitClearedReplayKey = undefined;
+        if (!msg.directSubmitId || newSubmission) {
+          ds.usageLimitClearedReplayKey = undefined;
+          noteNextStepDirectSubmit(ds, msg.at);
+        }
         // Provenance-only: open the live-work episode even when no prompt_ready
         // / working screen frame follows (stuck-after-terminal). No card write.
         markDirectSubmitEpisode(ds);
@@ -37169,6 +37173,7 @@ function setupWorkerHandlers(
           const newSubmission = noteDirectInputSubmission(ds, msg.directSubmitId, now);
           ds.lastDirectSubmitSeenAtMs = now;
           if (!msg.directSubmitId || newSubmission) {
+            noteNextStepDirectSubmit(ds, msg.at);
             ds.usageLimitClearedReplayKey = undefined;
             ds.directInputEpoch = (ds.directInputEpoch ?? 0) + 1;
           }
@@ -37283,6 +37288,11 @@ function setupWorkerHandlers(
             || msg.dispatchAttempt <= ds.lastTurnTerminalDispatchAttempt);
         if (projectedScreenStatus === 'working' || projectedScreenStatus === 'analyzing') {
           if (msg.directSubmit === true) {
+            // Real hook frames clear the managed turn ID. An earlier submit
+            // must not revoke the reply that arrived before its delayed frame.
+            if (!msg.turnId && (!msg.directSubmitId || noteDirectInputSubmission(ds, msg.directSubmitId, Date.now()))) {
+              noteNextStepDirectSubmit(ds, msg.at);
+            }
             noteNonSilentTurnActivity(ds);
           } else if (!msg.turnId) {
             ds.lastScreenTurnId = undefined;
