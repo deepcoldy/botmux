@@ -43,6 +43,8 @@ import type {
   OutboxAttempt,
   OutboxMutationResult,
   OutboxReservation,
+  PruneTerminalCoordinationRecordsInput,
+  PruneTerminalCoordinationRecordsResult,
   ReconcileControlOperationInput,
   ReconcileControlOperationResult,
   RenewInboxClaimInput,
@@ -66,7 +68,7 @@ import {
 } from './durable-coordination.js';
 import { durableInboxPayloadsAreEquivalent } from './durable-inbox-idempotency.js';
 
-export const SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION = 5;
+export const SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION = 6;
 
 export interface SqliteDurableCoordinationOptions {
   /** 测试 seam；生产默认使用当前进程时钟。 */
@@ -141,6 +143,16 @@ CREATE TABLE IF NOT EXISTS durable_inbox_order (
 );
 INSERT OR IGNORE INTO durable_inbox_order(event_id)
   SELECT event_id FROM durable_inbox ORDER BY created_at, event_id;
+
+-- Permanent compact idempotency evidence left when retention GC removes the
+-- completed payload row. Stable event IDs must never become executable again.
+CREATE TABLE IF NOT EXISTS durable_inbox_retention_tombstone (
+  event_id TEXT PRIMARY KEY,
+  lane TEXT NOT NULL,
+  partition_key TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS durable_outbox (
   message_id TEXT PRIMARY KEY,
@@ -482,6 +494,16 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         ).run(5);
       });
       schemaVersion = 5;
+    }
+    if (schemaVersion === 5) {
+      // v6 adds the permanent compact inbox idempotency tombstone. The
+      // idempotent schema DDL above already created it before this version bump.
+      this.transaction(() => {
+        this.db.prepare(
+          'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
+        ).run(6);
+      });
+      schemaVersion = 6;
     }
     if (schemaVersion !== undefined && schemaVersion !== SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION) {
       throw new Error(`unsupported durable coordination schema version ${schemaVersion}`);
@@ -875,6 +897,19 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     timestamp(event.visibleAt, 'visibleAt');
     timestamp(event.createdAt, 'createdAt');
     const payload = encoded(event.payload);
+    const compacted = this.db.prepare(
+      `SELECT lane, partition_key FROM durable_inbox_retention_tombstone
+         WHERE event_id = ?`,
+    ).get(event.eventId) as { lane: string; partition_key: string } | undefined;
+    if (compacted) {
+      // The payload was compacted, so byte/semantic payload comparison is no
+      // longer possible. Fail closed for the same stable identity: a late
+      // realtime/history replay is duplicate even if its optional payload shape
+      // differs. A reused event ID across lane/partition remains a conflict.
+      return compacted.lane === lane && compacted.partition_key === event.partitionKey
+        ? { kind: 'duplicate' as const }
+        : { kind: 'conflict' as const };
+    }
     const inserted = this.db.prepare(
       'INSERT INTO durable_inbox(event_id, lane, partition_key, payload_json, payload_hash, state, '
       + 'visible_at, created_at, updated_at) VALUES(?, ?, ?, ?, ?, \'queued\', ?, ?, ?) '
@@ -1069,7 +1104,18 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       updated_at: number;
       completed_at: number | null;
     } | undefined;
-    if (!row) return undefined;
+    if (!row) {
+      const compacted = this.db.prepare(
+        `SELECT event_id, updated_at, completed_at
+           FROM durable_inbox_retention_tombstone WHERE event_id = ?`,
+      ).get(eventId) as { event_id: string; updated_at: number; completed_at: number } | undefined;
+      return compacted ? {
+        eventId: compacted.event_id,
+        state: 'completed' as const,
+        updatedAt: compacted.updated_at,
+        completedAt: compacted.completed_at,
+      } : undefined;
+    }
     return {
       eventId: row.event_id,
       state: row.state,
@@ -1849,6 +1895,78 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         ...(controlRow.oldest_ambiguous_at !== null ? { oldestAmbiguousAt: Number(controlRow.oldest_ambiguous_at) } : {}),
       },
     };
+  }
+
+  async pruneTerminalCoordinationRecords(
+    input: PruneTerminalCoordinationRecordsInput,
+  ): Promise<PruneTerminalCoordinationRecordsResult> {
+    if (!Number.isSafeInteger(input.limitPerTable) || input.limitPerTable < 1 || input.limitPerTable > 5_000) {
+      throw new Error('limitPerTable must be a safe integer between 1 and 5000');
+    }
+    if (input.inboxCompletedBefore !== undefined) {
+      timestamp(input.inboxCompletedBefore, 'inboxCompletedBefore');
+    }
+    const probeLimit = input.limitPerTable + 1;
+    return this.transaction(() => {
+      // Sample clock inside BEGIN IMMEDIATE so lock-wait cannot extend an expired lease.
+      const now = this.now();
+      if (!this.leaseIsCurrent(input.lease, now)) {
+        return { kind: 'stale_lease' as const };
+      }
+      let inboxDeleted = 0;
+      let hasMore = false;
+
+      if (input.inboxCompletedBefore !== undefined) {
+        const candidates = this.db.prepare(
+          `SELECT event_id, lane, partition_key, updated_at, completed_at
+             FROM durable_inbox
+             WHERE state = 'completed'
+               AND completed_at IS NOT NULL
+               AND completed_at <= ?
+               AND updated_at <= ?
+             ORDER BY completed_at, event_id
+             LIMIT ?`,
+        ).all(input.inboxCompletedBefore, input.inboxCompletedBefore, probeLimit) as {
+          event_id: string;
+          lane: string;
+          partition_key: string;
+          updated_at: number;
+          completed_at: number;
+        }[];
+        if (candidates.length > input.limitPerTable) hasMore = true;
+        const batch = candidates.slice(0, input.limitPerTable);
+        const delInbox = this.db.prepare("DELETE FROM durable_inbox WHERE event_id = ? AND state = 'completed'");
+        const delOrder = this.db.prepare('DELETE FROM durable_inbox_order WHERE event_id = ?');
+        const insertTombstone = this.db.prepare(
+          `INSERT INTO durable_inbox_retention_tombstone(
+             event_id, lane, partition_key, updated_at, completed_at
+           ) VALUES(?, ?, ?, ?, ?)`,
+        );
+        for (const row of batch) {
+          // Tombstone first, main/order second, all in this same transaction.
+          // Any conflict or later failure rolls back the whole batch.
+          insertTombstone.run(
+            row.event_id,
+            row.lane,
+            row.partition_key,
+            row.updated_at,
+            row.completed_at,
+          );
+          const res = delInbox.run(row.event_id);
+          if (Number(res.changes) !== 1) {
+            throw new Error(`completed inbox row ${row.event_id} changed during retention prune`);
+          }
+          delOrder.run(row.event_id);
+          inboxDeleted += 1;
+        }
+      }
+
+      return {
+        kind: 'pruned' as const,
+        inboxDeleted,
+        hasMore,
+      };
+    });
   }
 
   async close(): Promise<void> {

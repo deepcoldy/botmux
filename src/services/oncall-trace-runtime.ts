@@ -6,6 +6,7 @@ import { normalizeTraceFollowup } from '../core/oncall-trace-followup.js';
 import { getMessageDetail, listChatMessagesUntil, listMessagesByThreadId } from '../im/lark/client.js';
 import type { Session } from '../types.js';
 import { logger } from '../utils/logger.js';
+import { hasTraceRecordingConfigured } from '../utils/trace-group-regex.js';
 import type { FeedbackStore } from './feedback-storage-types.js';
 import { scrubSecrets } from './insight/scrub.js';
 import { isOncallTraceEligible, withOncallTraceSupplement } from './oncall-trace.js';
@@ -210,7 +211,7 @@ export function createOncallTraceFollowupSweeper(appId: string, deps: FollowupDe
     running = true;
     try {
       const bot = getBot(appId).config;
-      if (!bot.defaultOncall?.enabled || !bot.defaultOncall.traceDir) return;
+      if (!hasTraceRecordingConfigured(bot.defaultOncall)) return;
       const thread = normalizeTraceFollowup(bot.defaultOncall.traceThreadFollowup);
       const chat = normalizeTraceFollowup(bot.defaultOncall.traceChatFollowup);
       if (!thread?.enabled && !chat?.enabled) return;

@@ -16,6 +16,9 @@ import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATIO
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
   projectBytedcliCustomCommandEffect, type BytedcliCustomCommandRule, type BytedcliOperationPolicyStatus } from '../../core/bytedcli-operation-policy-config.js';
 import { bytedcliCustomCommandMatches, isBytedcliConfigurableCommandPath } from '../../core/bytedcli-custom-commands.js';
+import type { BytedcliCommandRegistry } from '../../core/bytedcli-config-types.js';
+import { withBytedcliRegistrySync } from '../../core/bytedcli-registry-context.js';
+import { bytedcliConfigCommands } from './bytedcli-config-model.js';
 import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { buildBotLoopBreakerPatch } from '../../core/bot-loop-breaker-config.js';
 import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-delivery-policy.js';
@@ -980,6 +983,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     botToBotSameDir: body.botToBotSameDir,
     autoInviteOwnerOnGroupAdd: body.autoInviteOwnerOnGroupAdd,
     autoStartOnGroupJoin: body.autoStartOnGroupJoin,
+    groupJoinStatusCard: body.groupJoinStatusCard,
+    groupJoinStatusCardBody: body.groupJoinStatusCardBody,
     autoStartOnGroupJoinPrompt: body.autoStartOnGroupJoinPrompt,
     autoStartOnGroupJoinSeed: body.autoStartOnGroupJoinSeed,
     groupJoinCommandEnabled: body.groupJoinCommandEnabled,
@@ -1097,7 +1102,12 @@ export function resolveBotDefaultsTarget(
   // 形状（按钮 / 输入框 / aria-label、无规则时的新增按钮）查找落点。
   const automation = (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id)
     || isOncallAutomationField(link.field);
-  const fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
+  let fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
+  if (!fieldLabel && section.id === 'oncall-traces') {
+    // A deep link can point to an input behind either switch. Focus the switch without enrolling the bot.
+    fieldLabel = (link.field === 'ocTrace.groupRegex' && findLabeledElement(sectionEl, label('ocTrace.groupRegexEnabled')))
+      || findLabeledElement(sectionEl, label('ocTrace.record'));
+  }
   if (automation) {
     // When no rule exists yet, take the user to the action that creates one.
     const addRule = !fieldLabel && OWNER_GROUP_FOLLOW_RULE_FIELDS.has(link.field)
@@ -1799,11 +1809,13 @@ export function BotDefaultsPage() {
   const botChoices = [
     ...dingtalkConnections.map(bot => {
       const name = dingtalkConnectionLabel(bot, tr);
+      const avatar = botAvatarHtml({ name, size: 'sm' });
       return {
         value: `dingtalk:${bot.id}`, label: name, detail: tr('provider.dingtalk'),
         hint: `${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))} · ${bot.clientIdHint ?? bot.id}`,
         searchTerms: [bot.id, bot.clientIdHint ?? '', tr('provider.dingtalk'), 'dingtalk'],
-        avatar: botAvatarHtml({ name, size: 'sm' }),
+        avatar,
+        leading: <Html html={avatar} />,
         select() {
           userTookOverWecomLink();
           setChoosingDingtalk(false);
@@ -1813,11 +1825,14 @@ export function BotDefaultsPage() {
         },
       };
     }),
-    ...wecomConnections.map(bot => ({
-      value: `wecom:${bot.id}`, label: bot.label, detail: tr('provider.wecom'),
-      hint: `${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)} · ${bot.botIdHint ?? bot.id}`,
-      searchTerms: [bot.id, bot.botIdHint ?? '', tr('provider.wecom'), 'wecom'],
-      avatar: botAvatarHtml({ name: bot.label, size: 'sm' }),
+    ...wecomConnections.map(bot => {
+      const avatar = botAvatarHtml({ name: bot.label, size: 'sm' });
+      return {
+        value: `wecom:${bot.id}`, label: bot.label, detail: tr('provider.wecom'),
+        hint: `${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)} · ${bot.botIdHint ?? bot.id}`,
+        searchTerms: [bot.id, bot.botIdHint ?? '', tr('provider.wecom'), 'wecom'],
+        avatar,
+        leading: <Html html={avatar} />,
       select() {
         if (bot.id !== selectedWecomId) userTookOverWecomLink();
         setChoosingDingtalk(false);
@@ -1825,17 +1840,20 @@ export function BotDefaultsPage() {
         setSelectedWecomId(bot.id);
         setSelectedAppId(null);
       },
-    })),
+      };
+    }),
     ...(loadError ? [] : bots).map(bot => {
       const name = bot.botName ?? bot.larkAppId;
       const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
       const platform = tr(bot.apiOnly ? 'botDefaults.localBot' : 'provider.lark');
       const status = tr(bot.startupBlocked ? 'botDefaults.startupBlockedBadge' : bot.online === false ? 'botDefaults.offlineBadge' : 'botDefaults.metaOnline');
+      const avatar = botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' });
       return {
         value: `lark:${bot.larkAppId}`, label: name, detail: cli,
         hint: `${platform} · ${cli} · ${status} · ${bot.larkAppId}`,
         searchTerms: [bot.larkAppId, cli, platform, 'lark'],
-        avatar: botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' }),
+        avatar,
+        leading: <Html html={avatar} />,
         select() {
           userTookOverWecomLink();
           setChoosingDingtalk(false);
@@ -2370,7 +2388,9 @@ export function BotDefaultsCard(props: {
               {(!bot.provider || bot.provider === 'lark') && <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />}
             </section>:null}
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
-              <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent} onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined} />
+              <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
+                onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
+                onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined} />
             </section>:null}
             {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
           </BdTabGrid>
@@ -2408,11 +2428,11 @@ export function BotDefaultsCard(props: {
                 </section>
                 <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'traces'} id={botDefaultsSectionDomId('oncall-traces')}>
                   <TraceViewer bot={bot} active={activeTab === 'oncall' && page === 'traces'}
-                    expand={page === 'search' || props.oncallTarget?.field === 'botDefaults.oncallTraceDirField'}
-                    setup={() => props.onLocate('working-dir')}>
+                    expand={page === 'search' || (props.oncallTarget?.section?.id === 'oncall-traces' && !!props.oncallTarget.field)}>
                     {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
                       <TraceSettings bot={bot} usage={usage}
-                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceRetentionDays])}
+                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.enabled, bot.defaultOncall?.traceDir,
+                          bot.defaultOncall?.traceRetentionDays, bot.defaultOncall?.traceGroupNameRegex, bot.defaultOncall?.traceGroupNameRegexEnabled])}
                         saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
                     </AgentManagedLock>}
                   </TraceViewer>
@@ -5224,6 +5244,10 @@ export function BotAgentSection(props: {
   const [turnTimeoutMin, setTurnTimeoutMin] = useState(turnTimeoutMinFromMs(bot.turnTimeoutMs));
   const [turnTimeoutTouched, setTurnTimeoutTouched] = useState(false);
   const [turnTimeoutError, setTurnTimeoutError] = useState<string | null>(null);
+  // Opt-in quiet-time inactivity watchdog for CLIs without a native turn timeout.
+  const [inactivityMin, setInactivityMin] = useState(turnTimeoutMinFromMs(bot.turnInactivityTimeoutMs));
+  const [inactivityTouched, setInactivityTouched] = useState(false);
+  const [inactivityError, setInactivityError] = useState<string | null>(null);
   // dsh runtime variant: 'official' (JSON-RPC runner) or 'tui' (dsh-tui PTY).
   // Defaults to 'official' so a bot that never touched the toggle stays on the
   // headless runner. `touched` gates whether a save sends the field at all.
@@ -5286,6 +5310,9 @@ export function BotAgentSection(props: {
     setTurnTimeoutMin(turnTimeoutMinFromMs(bot.turnTimeoutMs));
     setTurnTimeoutTouched(false);
     setTurnTimeoutError(null);
+    setInactivityMin(turnTimeoutMinFromMs(bot.turnInactivityTimeoutMs));
+    setInactivityTouched(false);
+    setInactivityError(null);
     setDshRuntime(bot.dshRuntime === 'tui' ? 'tui' : 'official');
     setDshRuntimeTouched(false);
     // Preserve an unconfirmed Qoder draft across the parent resync triggered by
@@ -5317,6 +5344,7 @@ export function BotAgentSection(props: {
     bot.serviceTier,
     bot.nativeSubagentRuntime,
     bot.turnTimeoutMs,
+    bot.turnInactivityTimeoutMs,
     bot.dshRuntime,
     bot.qoderPermissionMode,
     bot.disableCliBypass,
@@ -5577,6 +5605,20 @@ export function BotAgentSection(props: {
       setTurnTimeoutError(null);
       turnTimeoutField = parsed; // number (minutes→ms) or '' (clear)
     }
+    // Quiet-time inactivity watchdog: only offered for CLIs without a native
+    // turn timeout (the worker ignores it for the native-timeout set).
+    let inactivityTimeoutField: number | '' | undefined;
+    if (!supportsTurnTimeout && inactivityTouched) {
+      const parsed = parseTurnTimeoutMinInput(inactivityMin);
+      if (parsed === 'invalid') {
+        const text = tr('botDefaults.agentInactivityTimeoutInvalid');
+        setInactivityError(text);
+        setAgentStatus({ text: `✗ ${text}` });
+        return;
+      }
+      setInactivityError(null);
+      inactivityTimeoutField = parsed;
+    }
     const trimmedNativeModel = nativeModel.trim();
     const saveCliId = selectedAgentCliId(cliKey);
     const overloadThresholdPercent = autoOverloadThresholdPercent.trim() === ''
@@ -5661,6 +5703,7 @@ export function BotAgentSection(props: {
         // Only send a supported budget when edited. For supported runners, the
         // server preserves omitted values; for unsupported CLIs, it deletes them.
         ...(supportsTurnTimeout && turnTimeoutField !== undefined ? { turnTimeoutMs: turnTimeoutField } : {}),
+        ...(!supportsTurnTimeout && inactivityTimeoutField !== undefined ? { turnInactivityTimeoutMs: inactivityTimeoutField } : {}),
         // dsh-only runtime variant: only send when touched, same semantics as
         // turnTimeoutMs. 'official' clears a stored 'tui' selection.
         ...(cliKey === 'dsh' && dshRuntimeTouched ? { dshRuntime } : {}),
@@ -5704,6 +5747,7 @@ export function BotAgentSection(props: {
           serviceTier: res.body.serviceTier ?? undefined,
           nativeSubagentRuntime: res.body.nativeSubagentRuntime ?? undefined,
           turnTimeoutMs: typeof res.body.turnTimeoutMs === 'number' ? res.body.turnTimeoutMs : undefined,
+          turnInactivityTimeoutMs: typeof res.body.turnInactivityTimeoutMs === 'number' ? res.body.turnInactivityTimeoutMs : undefined,
           dshRuntime: typeof res.body.dshRuntime === 'string' ? res.body.dshRuntime : bot.dshRuntime ?? null,
           dshProfile: typeof res.body.dshProfile === 'string' ? res.body.dshProfile : bot.dshProfile ?? null,
           qoderPermissionMode: res.body.qoderPermissionMode === undefined
@@ -5981,7 +6025,7 @@ export function BotAgentSection(props: {
   const effectiveQoderPermissionModeValue = qoderBypassDisabled && qoderPermissionMode === 'yolo'
     ? ''
     : qoderPermissionMode;
-  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops';
+  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops' || selectedCliId === 'linbo';
   const reasoningEffortOptions = useMemo(
     () => {
       const capability = isTraex ? detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase()) : undefined;
@@ -5990,7 +6034,9 @@ export function BotAgentSection(props: {
       // bare catalogue cannot speak for — the static table applies, as on save.
       const live = isTraex
         ? capability?.contextVariants?.find(entry => entry.id === modelBackendVariant)?.reasoningEfforts ?? capability?.reasoningEfforts
-        : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model) : undefined;
+        : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
+        : selectedCliId === 'doubao' ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
+        : undefined;
       if (customLauncherMode) return launcherModelConfirmed ? live?.filter(isCodexReasoningEffort) ?? [] : [];
       const levels = live?.filter(isCodexReasoningEffort)
         ?? reasoningEffortsForCliModel(reasoningCatalogKey(cliKey), model);
@@ -6124,7 +6170,7 @@ export function BotAgentSection(props: {
         onChange={key => {
           if (key === 'custom-local-cli') {
             const currentCommand = launcherCommand;
-            updateCli(supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? selectedCliId : 'codex');
+            updateCli(supportsLocalLauncher(selectedCliId, bot.antigravityTransport, bot.doubaoTransport) && !option?.cliLaunchMode ? selectedCliId : 'codex');
             setCustomLauncherMode(true);
             setLauncherCommand(currentCommand);
             setLauncherTouched(true);
@@ -6141,7 +6187,7 @@ export function BotAgentSection(props: {
             <FieldTitle help={tr('botDefaults.launcherCompatibilityHelp')}>{tr('botDefaults.launcherCompatibility')}</FieldTitle>
             <DropdownField dataInput="agentLauncherCompatibility" ariaLabel={tr('botDefaults.launcherCompatibility')}
               value={cliKey} disabled={agentBusy}
-              options={cliOptions.filter(entry => entry.value === selectedAgentCliId(entry.value) && supportsLocalLauncher(entry.value, bot.antigravityTransport))}
+              options={cliOptions.filter(entry => entry.value === selectedAgentCliId(entry.value) && supportsLocalLauncher(entry.value, bot.antigravityTransport, bot.doubaoTransport))}
               onChange={key => {
                 const command = launcherCommand;
                 updateCli(key);
@@ -6152,7 +6198,7 @@ export function BotAgentSection(props: {
           </div>
         </div>
       ) : null}
-      {customLauncherMode && bot.localLauncherConfigSupported && supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? (
+      {customLauncherMode && bot.localLauncherConfigSupported && supportsLocalLauncher(selectedCliId, bot.antigravityTransport, bot.doubaoTransport) && !option?.cliLaunchMode ? (
         <div className="bd-row" data-local-launcher="">
           <label>
             <FieldTitle help={tr('botDefaults.launcherHelp')}>{tr('botDefaults.launcherTitle')}</FieldTitle>
@@ -6609,6 +6655,29 @@ export function BotAgentSection(props: {
               }}
             />
             {turnTimeoutError ? <small className="hint-warn" data-turn-timeout-error="">{turnTimeoutError}</small> : null}
+          </label>
+        </div>
+      )}
+      {!supportsTurnTimeout && (
+        <div className="bd-row">
+          <label>
+            <FieldTitle help={tr('botDefaults.agentInactivityTimeoutHelp')}>{tr('botDefaults.agentInactivityTimeout')}</FieldTitle>
+            <input
+              type="number"
+              min={0}
+              step="any"
+              inputMode="decimal"
+              data-input="agentInactivityTimeout"
+              placeholder={tr('botDefaults.agentInactivityTimeoutPlaceholder')}
+              value={inactivityMin}
+              disabled={agentBusy}
+              onChange={event => {
+                setInactivityMin(event.currentTarget.value);
+                setInactivityTouched(true);
+                setInactivityError(null);
+              }}
+            />
+            {inactivityError ? <small className="hint-warn" data-inactivity-timeout-error="">{inactivityError}</small> : null}
           </label>
         </div>
       )}
@@ -8093,6 +8162,7 @@ export function WorkingDirSection(props: {
   putCardPref(patch: CardPrefPatch): Promise<JsonResponse>;
   lock?: AgentLockInfo | null;
   onOpenOncall?(): void;
+  onOpenTraces?(): void;
 }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
@@ -8104,6 +8174,7 @@ export function WorkingDirSection(props: {
   const [oncallTraceBytedcli, setOncallTraceBytedcli] = useState(bot.defaultOncall?.traceBytedcli === true);
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
+  const [autoWorktreeFailClosed, setAutoWorktreeFailClosed] = useState(bot.defaultWorkingDirAutoWorktreeFailClosed === true);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
@@ -8113,12 +8184,14 @@ export function WorkingDirSection(props: {
     setWorkingDir(next.workingDir);
     setAutoWorktree(bot.defaultWorkingDirAutoWorktree === true);
     setAutoWorktreeNotify(bot.defaultWorkingDirAutoWorktreeNotify !== false);
+    setAutoWorktreeFailClosed(bot.defaultWorkingDirAutoWorktreeFailClosed === true);
   }, [
     bot.defaultOncall?.enabled,
     bot.defaultOncall?.workingDir,
     bot.defaultWorkingDir,
     bot.defaultWorkingDirAutoWorktree,
     bot.defaultWorkingDirAutoWorktreeNotify,
+    bot.defaultWorkingDirAutoWorktreeFailClosed,
   ]);
   useEffect(() => {
     setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
@@ -8139,6 +8212,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
+        autoWorktreeFailClosed,
         ...(mode === 'oncall' && !props.onOpenOncall ? { traceDir: oncallTraceDir.trim(), createTraceDir: true, traceBytedcli: oncallTraceBytedcli } : {}),
       }),
       setStatus,
@@ -8153,6 +8227,14 @@ export function WorkingDirSection(props: {
           && confirmedNotify !== autoWorktreeNotify) {
           throw new Error(tr('botDefaults.autoWorktreeNotifyUnconfirmed'));
         }
+        const confirmedFailClosed = typeof body.defaultWorkingDirAutoWorktreeFailClosed === 'boolean'
+          ? body.defaultWorkingDirAutoWorktreeFailClosed : undefined;
+        // Fail-closed is a safety boundary, not cosmetic preference. An older
+        // daemon that ignored the new field must not produce a success receipt.
+        if (autoWorktreeFailClosed !== (bot.defaultWorkingDirAutoWorktreeFailClosed === true)
+          && confirmedFailClosed !== autoWorktreeFailClosed) {
+          throw new Error(tr('botDefaults.autoWorktreeFailClosedUnconfirmed'));
+        }
         if (mode === 'oncall' && oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
           && body.traceBytedcli !== oncallTraceBytedcli) {
           throw new Error(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
@@ -8162,6 +8244,7 @@ export function WorkingDirSection(props: {
           defaultWorkingDir: body.defaultWorkingDir ?? null,
           defaultWorkingDirAutoWorktree: body.defaultWorkingDirAutoWorktree === true,
           defaultWorkingDirAutoWorktreeNotify: confirmedNotify ?? autoWorktreeNotify,
+          defaultWorkingDirAutoWorktreeFailClosed: confirmedFailClosed ?? (bot.defaultWorkingDirAutoWorktreeFailClosed === true),
         });
       },
     });
@@ -8179,6 +8262,7 @@ export function WorkingDirSection(props: {
         oncallTraceBytedcli={props.onOpenOncall ? undefined : oncallTraceBytedcli}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
+        autoWorktreeFailClosed={autoWorktreeFailClosed}
         disabled={busy}
         onChange={patch => {
           if (patch.mode !== undefined) setMode(patch.mode);
@@ -8187,6 +8271,7 @@ export function WorkingDirSection(props: {
           if (patch.oncallTraceBytedcli !== undefined) setOncallTraceBytedcli(patch.oncallTraceBytedcli);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
+          if (patch.autoWorktreeFailClosed !== undefined) setAutoWorktreeFailClosed(patch.autoWorktreeFailClosed);
         }}
       >
         <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-status': '' }} /></div>
@@ -8195,6 +8280,10 @@ export function WorkingDirSection(props: {
       {mode === 'oncall' && props.onOpenOncall && !bot.apiOnly && bot.brand !== 'lark' && <div className="oncall-wd-link">
         <div><strong>{tr('botDefaults.oncallV2Entry')}</strong><p>{tr('botDefaults.oncallV2EntryHelp')}</p></div>
         <button type="button" className="btn-sm btn-primary" onClick={props.onOpenOncall}>{tr('botDefaults.oncallV2Enter')}</button>
+      </div>}
+      {mode !== 'oncall' && props.onOpenTraces && <div className="oncall-wd-link">
+        <div><strong>{tr('oncallBoard.traces')}</strong><p>{tr('ocTrace.entryHelp')}</p></div>
+        <button type="button" className="btn-sm" data-action="open-traces" onClick={props.onOpenTraces}>{tr('ocTrace.settings')}</button>
       </div>}
       </AgentManagedLock>
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
@@ -8223,8 +8312,9 @@ export function WorkingDirModeFields(props: {
   oncallTraceBytedcli?: boolean;
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
+  autoWorktreeFailClosed?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean; autoWorktreeFailClosed?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -8307,6 +8397,14 @@ export function WorkingDirModeFields(props: {
         <span className="toggle-tx">
           <strong><FieldTitle help={tr('botDefaults.autoWorktreeNotifyHelp')}>{tr('botDefaults.autoWorktreeNotify')}</FieldTitle></strong>
           <small>{tr(props.autoWorktreeNotify === undefined ? 'botDefaults.autoWorktreeNotifyInherited' : 'botDefaults.autoWorktreeNotifyHelp')}</small>
+        </span>
+      </label>:null}
+      {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-fail-closed-row hidden={mode !== 'default' || !autoWorktree}>
+        <input type="checkbox" data-input="autoWorktreeFailClosed" checked={props.autoWorktreeFailClosed === true} disabled={disabled} onChange={event => props.onChange({ autoWorktreeFailClosed: event.currentTarget.checked })} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx">
+          <strong><FieldTitle help={tr('botDefaults.autoWorktreeFailClosedHelp')}>{tr('botDefaults.autoWorktreeFailClosed')}</FieldTitle></strong>
+          <small>{tr('botDefaults.autoWorktreeFailClosedHelp')}</small>
         </span>
       </label>:null}
     </>
@@ -8574,6 +8672,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const { bot, putCardPref } = props;
   const [inviteOwner, setInviteOwner] = useState(bot.autoInviteOwnerOnGroupAdd !== false);
   const [onJoin, setOnJoin] = useState(bot.autoStartOnGroupJoin === true);
+  const [joinStatusCard, setJoinStatusCard] = useState(bot.groupJoinStatusCard === true);
+  const [joinStatusCardBody, setJoinStatusCardBody] = useState(bot.groupJoinStatusCardBody ?? '');
   const [onTopic, setOnTopic] = useState(bot.autoStartOnNewTopic === true);
   const [showExcluded, setShowExcluded] = useState(false);
   const [excluded, setExcluded] = useState((bot.autoStartExcludedChats ?? []).join('\n'));
@@ -8590,6 +8690,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   useEffect(() => {
     setInviteOwner(bot.autoInviteOwnerOnGroupAdd !== false);
     setOnJoin(bot.autoStartOnGroupJoin === true);
+    setJoinStatusCard(bot.groupJoinStatusCard === true);
+    setJoinStatusCardBody(bot.groupJoinStatusCardBody ?? '');
     setOnTopic(bot.autoStartOnNewTopic === true);
     setExcluded((bot.autoStartExcludedChats ?? []).join('\n'));
     setPrompt(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
@@ -8600,6 +8702,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.larkAppId,
     bot.autoInviteOwnerOnGroupAdd,
     bot.autoStartOnGroupJoin,
+    bot.groupJoinStatusCard,
+    bot.groupJoinStatusCardBody,
     bot.autoStartOnGroupJoinPrompt,
     bot.autoStartOnGroupJoinSeed,
     bot.autoStartOnGroupJoinSeedDefault,
@@ -8656,6 +8760,36 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     />
   </>;
   const greeting = <>
+    <ToggleRow
+      checked={joinStatusCard}
+      disabled={busy === 'joinStatusCard'}
+      dataAction="toggle-group-join-status-card"
+      title={tr('botDefaults.groupJoinStatusCard')}
+      help={tr('botDefaults.groupJoinStatusCardHelp')}
+      onChange={checked => {
+        setJoinStatusCard(checked);
+        void savePatch({ groupJoinStatusCard: checked }, 'joinStatusCard');
+      }}
+    />
+    <div className="bd-row">
+      <label>
+        <FieldTitle help={tr('botDefaults.groupJoinStatusCardBodyHelp')}>{tr('botDefaults.groupJoinStatusCardBody')}</FieldTitle>
+        <textarea
+          data-input="groupJoinStatusCardBody"
+          rows={2}
+          placeholder={bot.groupJoinStatusCardBodyDefault}
+          value={joinStatusCardBody}
+          onChange={event => setJoinStatusCardBody(event.currentTarget.value)}
+        />
+      </label>
+      <div className="actions">
+        <button type="button" data-action="save-group-join-status-card-body" disabled={busy === 'joinStatusCardBody'}
+          onClick={() => void savePatch({ groupJoinStatusCardBody: joinStatusCardBody }, 'joinStatusCardBody')}>
+          {tr('botDefaults.save')}
+        </button>
+        {statusKey === 'joinStatusCardBody' && <StatusSpan status={status} />}
+      </div>
+    </div>
     <div className="bd-row">
       <label>
         <span>{tr('botDefaults.autoStartJoinPrompt')}</span>
@@ -8708,7 +8842,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
           {tr('botDefaults.autoStartJoinSeedReset')}
         </button>
       ) : null}
-      {statusKey === 'excluded' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
+      {statusKey === 'joinStatusCardBody' || statusKey === 'excluded' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
     </div>
   </>;
   const command = <>
@@ -8745,7 +8879,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   if (props.flat) return <div className="bd-subsection">
     <h3 className="bd-section-title" data-oc-section="reply">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
     {inviteAndJoin}{newTopic}
-    {['inviteOwner', 'join', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
+    {['inviteOwner', 'join', 'joinStatusCard', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
     <h3 className="bd-section-title" data-oc-section="greeting">{tr('oncallBoard.greeting')}</h3>
     {greeting}{promptActions}
     <h3 className="bd-section-title" data-oc-section="command">{tr('oncallBoard.command')}</h3>
@@ -8815,7 +8949,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [info, setInfo] = useState<{
-    bytedcliOperationPolicy?: BytedcliOperationPolicyStatus;
+    bytedcliOperationPolicy?: BytedcliOperationPolicyStatus & { registry?: BytedcliCommandRegistry; registryRevision?: string };
     bytedcliOperationPresets?: PluginBytedcliOperationPresetsSnapshot;
     bytedcliCommandDiscoverySupported?: boolean;
     authorizedCount?: number;
@@ -8880,36 +9014,40 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   }, [bot.larkAppId, enabled, strict, policyRefresh]);
 
   const hostPolicy = info?.bytedcliOperationPolicy;
+  const registry = hostPolicy?.registry;
+  const scoped = <T,>(work: () => T): T => withBytedcliRegistrySync(registry, work);
+  const versionFields = { cliVersion: registry?.cliVersion ?? BYTEDCLI_AUDITED_RELEASE,
+    catalogVersion: registry?.catalogVersion ?? BYTEDCLI_OPERATION_CATALOG_VERSION };
   let globalPolicy: ReturnType<typeof parseBytedcliOperationPolicy>;
   let policyState: 'pending' | 'unavailable' | 'invalid' | 'ready' = info === null ? 'pending' : 'unavailable';
-  if (strict && hostPolicy?.schema === BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA && hostPolicy.cliVersion === BYTEDCLI_AUDITED_RELEASE
-    && hostPolicy.catalogVersion === BYTEDCLI_OPERATION_CATALOG_VERSION) {
+  if (strict && hostPolicy?.schema === BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA && (registry
+    || hostPolicy.cliVersion === BYTEDCLI_AUDITED_RELEASE && hostPolicy.catalogVersion === BYTEDCLI_OPERATION_CATALOG_VERSION)) {
     if (hostPolicy.global?.state === 'invalid') policyState = 'invalid';
     else if (hostPolicy.global?.state === 'default' || hostPolicy.global?.state === 'valid') {
       try {
-        globalPolicy = parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
-          catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules: hostPolicy.global.rules,
-          ...(hostPolicy.global.customCommands !== undefined ? {customCommands: hostPolicy.global.customCommands} : {}) });
+        globalPolicy = scoped(() => parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, ...versionFields, rules: hostPolicy.global.rules,
+          ...(hostPolicy.global.customCommands !== undefined ? {customCommands: hostPolicy.global.customCommands} : {}) }));
         policyState = 'ready';
       } catch { policyState = 'unavailable'; }
     }
   }
-  const customCommands = policy?.bytedcliOperationPolicy?.customCommands ?? [];
+  const customCommands = registry ? hostPolicy?.botCustomCommands ?? [] : policy?.bytedcliOperationPolicy?.customCommands ?? [];
+  const effectiveBotPolicy = registry ? { ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+    ...versionFields, rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands } : policy?.bytedcliOperationPolicy;
   const customPaths = [...new Map([...globalPolicy?.customCommands ?? [], ...customCommands]
     .map(row => [row.path.join(' '), row.path])).values()].sort((a, b) => a.join(' ') < b.join(' ') ? -1 : 1);
+  const showOriginalOperation = (row: {id: string; path: readonly string[]; aliases?: readonly (readonly string[])[]}) =>
+    !customPaths.some(path => [row.path, ...row.aliases ?? []].some(registered => registered.length === path.length
+      && registered.every((word, i) => word === path[i]))) || globalPolicy?.rules[row.id] !== undefined
+      || policy?.bytedcliOperationPolicy?.rules[row.id] !== undefined;
   const operationRows = [
     ...customPaths.map(path => ({kind: 'custom' as const, id: `custom.${path.join('.')}`, path,
       effect: projectBytedcliCustomCommandEffect(path, [...globalPolicy?.customCommands??[],...customCommands]
         .filter(row=>bytedcliCustomCommandMatches(row.path,['--site','cn',...path]))), condition: undefined})),
-    ...BYTEDCLI_OPERATION_CATALOG.filter(row => {
-      if (row.effect !== 'read' && row.effect !== 'write') return false;
-      const replaced = customPaths.some(path => [row.path, ...row.aliases].some(registered => registered.length === path.length
-        && registered.every((word,i) => word === path[i])));
-      // Keep an explicit original operationId rule visible/editable beside the
-      // declaration row; it still participates in deny > actor > machine.
-      return !replaced || globalPolicy?.rules[row.id] !== undefined
-        || policy?.bytedcliOperationPolicy?.rules[row.id] !== undefined;
-    }).map(row => ({...row, kind: 'builtin' as const})),
+    ...(registry ? bytedcliConfigCommands(registry).filter(row => row.source !== 'custom' && (row.effect === 'read' || row.effect === 'write'))
+      .filter(showOriginalOperation).map(row => ({ id: row.id, path: row.path, effect: row.effect as 'read' | 'write', execution: row.execution,
+        condition: typeof row.value.condition === 'string' ? row.value.condition : undefined, source: row.source, kind: 'builtin' as const }))
+      : BYTEDCLI_OPERATION_CATALOG.filter(row => row.effect === 'read' || row.effect === 'write').filter(showOriginalOperation).map(row => ({...row, kind: 'builtin' as const}))),
   ];
   const botRuleFor = (row: typeof operationRows[number]) => row.kind === 'custom'
     ? customCommands.find(command => command.path.join(' ') === row.path.join(' '))?.rule
@@ -8927,8 +9065,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (value === '') delete rules[operationId];
     else rules[operationId] = value as 'machine' | 'actor' | 'deny';
     try {
-      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
-        catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules });
+      const parsed = scoped(() => parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+        ...versionFields, rules }));
       return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
     } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
@@ -8956,9 +9094,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       .filter(row => row.path.join(' ') !== previousPath?.join(' '));
     if (command) customCommands.push(command);
     try {
-      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
-        cliVersion: BYTEDCLI_AUDITED_RELEASE, catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION,
-        rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands });
+      const parsed = scoped(() => parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+        ...versionFields, rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands }));
       return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
     } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
@@ -9163,7 +9300,11 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {tr(`botDefaults.bytedcliPolicyState.${policyState}`)}
         </p>
         <p className="bd-section-note">{tr('botDefaults.bytedcliPolicyHelp')}</p>
-        <BytedcliCommandRuleEditor key={bot.larkAppId} botPolicy={policy?.bytedcliOperationPolicy} globalPolicy={globalPolicy}
+        {registry ? <p className="bd-section-note" data-action="bytedcli-registry-version">
+          <a href="#/bytedcli-config">{tr('nav.bytedcliConfig')}</a> · {tr('bytedcliConfig.revision')}: {hostPolicy?.registryRevision ?? registry.catalogVersion}
+        </p> : null}
+        <BytedcliCommandRuleEditor key={bot.larkAppId} botPolicy={effectiveBotPolicy} globalPolicy={globalPolicy}
+          identityOnly={!!registry}
           disabled={busy || policyState !== 'ready'} supported={hostPolicy?.customCommandsSupported === true}
           declarationsSupported={hostPolicy?.commandDeclarationsSupported===true}
           discoverySupported={info?.bytedcliCommandDiscoverySupported === true}
@@ -9209,10 +9350,10 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
               <th key={column} style={{ padding: '8px' }}>{tr(`botDefaults.bytedcliPolicy${column}`)}</th>)}</tr></thead>
             <tbody>{visibleOperations.map(row => {
               const custom = row.kind === 'custom', argv = ['--site', 'cn', ...row.path];
-              const effective = policyState === 'ready' ? custom
-                ? resolveBytedcliCustomCommandRule(argv, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined)
-                : resolveBytedcliOperationRule(row.id, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined, argv) : undefined;
-              const globalCustom = custom && globalPolicy ? resolveBytedcliCustomCommandRule(argv, globalPolicy) : undefined;
+              const effective = policyState === 'ready' ? scoped(() => custom
+                ? resolveBytedcliCustomCommandRule(argv, globalPolicy, effectiveBotPolicy ?? undefined)
+                : resolveBytedcliOperationRule(row.id, globalPolicy, effectiveBotPolicy ?? undefined, argv)) : undefined;
+              const globalCustom = custom && globalPolicy ? scoped(() => resolveBytedcliCustomCommandRule(argv, globalPolicy)) : undefined;
               const globalMatches = custom && globalPolicy?.customCommands?.some(command => bytedcliCustomCommandMatches(command.path, argv));
               const globalRule = custom ? globalMatches && globalCustom ? globalCustom.enabled ? globalCustom.identity : 'deny' : 'inherit'
                 : globalPolicy?.rules[row.id] ?? 'inherit';
@@ -9224,7 +9365,6 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                 <td style={{ padding: '8px', width: '48%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
                   {custom ? <>
                     <code>bytedcli {row.path.join(' ')} …</code>
-                    <span className="bd-command-rule-custom-label">{tr('botDefaults.bytedcliRuleCustomLabel')}</span>
                     {declaration?.parameters?<small data-action={`bytedcli-parameters-${row.id}`} style={{display:'block',marginTop:4}}>
                       {[...declaration.parameters.flags,...declaration.parameters.positionals].map(p=>`${p.name}${p.required?' *':''} (${p.type})`).join(', ')||tr('botDefaults.bytedcliParameters.noArguments')}
                     </small>:null}
@@ -9241,8 +9381,10 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                   </> : <>
                     <code style={{ display: 'block', whiteSpace: 'normal' }}>{row.id}</code>
                     <span style={{ display: 'block', marginTop: '4px' }}>{row.path.join(' ')}</span>
+                    {registry && 'source' in row ? <span className="bd-command-rule-custom-label">{tr(`bytedcliConfig.source.${row.source}`)}</span> : null}
+                    {registry ? <a href={`#/bytedcli-config?command=${encodeURIComponent(row.id)}`}>{tr('bytedcliConfig.edit')}</a> : null}
                     {row.condition ? <small id={conditionId} style={{ display: 'block', marginTop: '4px', lineHeight: 1.5 }}>{row.condition}</small> : null}
-                    {hostPolicy?.builtinCommandDeclarationsSupported && isBytedcliConfigurableCommandPath(row.path) ?
+                    {!registry && hostPolicy?.builtinCommandDeclarationsSupported && isBytedcliConfigurableCommandPath(row.path) ?
                       <button type="button" disabled={customActions.disabled} data-action={`bytedcli-builtin-edit-${row.id}`}
                         aria-label={`${tr('botDefaults.bytedcliRuleEdit')}: ${row.path.join(' ')}`}
                         onClick={() => customActions.edit(row.path)}>{tr('botDefaults.bytedcliRuleEdit')}</button> : null}
@@ -9423,6 +9565,26 @@ export function LarkToolBindingSection(props: { bot: BotDefaultsRow; patchBot: P
     });
   }
 
+  // 内核追溯不到会话进程的后台调用（nohup/setsid、被改挂父进程的子线程、proc 扫描超时）
+  // 凭会话绑定密钥证明成员。默认关；开启即把同 UID 视为同一信任域。依赖应用绑定文件。
+  const sessionKeyProof = bot.sessionKeyProof === true;
+  const [keyProofBusy, setKeyProofBusy] = useState(false);
+  const [keyProofStatus, setKeyProofStatus] = useState<StatusMessage>(null);
+
+  async function saveSessionKeyProof(next: boolean): Promise<void> {
+    const previous = sessionKeyProof;
+    patchBot(bot.larkAppId, { sessionKeyProof: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/session-key-proof`, {
+        enabled: next,
+      }),
+      setStatus: setKeyProofStatus,
+      setBusy: setKeyProofBusy,
+      saved: tr('botDefaults.sessionKeyProofSaved'),
+      rollback: () => patchBot(bot.larkAppId, { sessionKeyProof: previous }),
+    });
+  }
+
   return (
     <section className="bd-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionLarkToolBinding')}</h3>
@@ -9452,6 +9614,20 @@ export function LarkToolBindingSection(props: { bot: BotDefaultsRow; patchBot: P
       ) : null}
       <div className="actions">
         <StatusSpan status={fallbackStatus} attr={{ 'data-lark-user-owner-fallback-status': '' }} />
+      </div>
+      <ToggleRow
+        checked={sessionKeyProof}
+        disabled={keyProofBusy || !bound}
+        dataAction="toggle-session-key-proof"
+        title={tr('botDefaults.sessionKeyProofToggle')}
+        help={tr('botDefaults.sessionKeyProofHelp')}
+        onChange={checked => void saveSessionKeyProof(checked)}
+      />
+      {!bound ? (
+        <p className="bd-section-note" data-session-key-proof-note="unbound">{tr('botDefaults.sessionKeyProofUnbound')}</p>
+      ) : null}
+      <div className="actions">
+        <StatusSpan status={keyProofStatus} attr={{ 'data-session-key-proof-status': '' }} />
       </div>
     </section>
   );
@@ -11537,10 +11713,11 @@ export function CodexAppDisplaySection(props: { bot: BotDefaultsRow; putCardPref
   const [cliNudge, setCliNudge] = useState(props.bot.noProgressNotify?.cliEnabled === true);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState<'clean-input' | 'browser' | 'browser-approval' | 'no-progress' | null>(null);
-  // 无进展提醒（#1162）：null 配置 = 默认（开启，90s）。UI 状态与 bot 配置同步，
+  // 无进展提醒（#1162）：null 配置使用对应平台的默认值。UI 状态与 bot 配置同步，
   // 两个控件独立保存但总是提交完整对象，避免 toggle 顺手丢掉已配置的阈值。
   const noProgress = props.bot.noProgressNotify ?? null;
   const isCodexApp = props.bot.cliId === 'codex-app';
+  const defaultNudgeSeconds = isCodexApp && isWecomSource(props.bot) ? 90 : 300;
   const nudgeOn = noProgress?.enabled !== false;
   const nudgeTimeoutSec = noProgress?.timeoutMs != null ? Math.round(noProgress.timeoutMs / 1000) : null;
   const nudgeLabel = useId();
@@ -11691,7 +11868,7 @@ export function CodexAppDisplaySection(props: { bot: BotDefaultsRow; putCardPref
           max={3600}
           step={1}
           data-input="no-progress-timeout-sec"
-          placeholder={isCodexApp ? '90' : '300'}
+          placeholder={String(defaultNudgeSeconds)}
           value={nudgeInput}
           disabled={busy !== null || (isCodexApp ? !nudgeOn : !cliNudge)}
           onChange={event => setNudgeInput(event.currentTarget.value)}
@@ -11703,7 +11880,7 @@ export function CodexAppDisplaySection(props: { bot: BotDefaultsRow; putCardPref
           {tr(isCodexApp ? copy.noProgressResetCodexApp : copy.noProgressResetCli)}
         </button>
       </div>
-      <small className="bd-section-note">{tr(isCodexApp ? copy.noProgressTimeoutHelpCodexApp : copy.noProgressTimeoutHelpCli, { seconds: isCodexApp ? 90 : 300 })}</small>
+      <small className="bd-section-note">{tr(isCodexApp ? copy.noProgressTimeoutHelpCodexApp : copy.noProgressTimeoutHelpCli, { seconds: defaultNudgeSeconds })}</small>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-codex-app-clean-input-status': '' }} />
       </div>
@@ -11761,19 +11938,19 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
 
 /** 按 Bot 当前行的 CLI / 后端 / 沙盒实时判断（与 daemon 写入时的校验同一个函数），
  *  本页改了沙盒、后端或 CLI 后立即反映，不依赖加载时的快照。 */
-export function zeroPromptSupportedFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode'>): boolean {
+export function zeroPromptSupportedFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode' | 'doubaoTransport'>): boolean {
   return zeroPromptUnsupportedReasonFor(bot) === null;
 }
 
 /** 不支持零注入的具体原因（null = 支持），与 {@link zeroPromptSupportedFor} 同一口径。 */
-export function zeroPromptUnsupportedReasonFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode'>): ZeroPromptUnsupportedReason | null {
+export function zeroPromptUnsupportedReasonFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode' | 'doubaoTransport'>): ZeroPromptUnsupportedReason | null {
   const sandbox = bot.sandboxMode === 'off' || bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch'
     ? bot.sandboxMode
     : bot.sandbox ? 'oncall' : 'off';
   // 后端按新会话 spawn 时的生效值（覆盖值，否则 daemon 默认，再按 CLI 配对），与 daemon
   // 写入校验、spawn 时的强制校验一致。
   const backendType = resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType);
-  return zeroPromptInjectionUnsupportedReason(bot.cliId, { backendType, sandbox });
+  return zeroPromptInjectionUnsupportedReason(bot.cliId, { backendType, sandbox, doubaoTransport: bot.doubaoTransport });
 }
 
 const ZERO_PROMPT_UNSUPPORTED_COPY: Record<ZeroPromptUnsupportedReason, string> = {
@@ -14231,6 +14408,10 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   }
   const [disclosure, setDisclosure] = useState<'prefix' | 'none'>(initial?.disclosure === 'none' ? 'none' : 'prefix');
   const [replyMode, setReplyMode] = useState<'thread' | 'quote'>(initial?.replyMode === 'quote' ? 'quote' : 'thread');
+  const [replyAsOwner, setReplyAsOwner] = useState(initial?.replyAsOwner === true);
+  const [readOnlyTools, setReadOnlyTools] = useState(initial?.readOnlyTools === true);
+  const [ownerSendSignature, setOwnerSendSignature] = useState(initial?.ownerSendSignature ?? '');
+  const [bridgeStatus, setBridgeStatus] = useState<{ kind: 'checking' | 'ready' | 'unavailable'; count: number }>({ kind: 'unavailable', count: 0 });
   const [ignoreMutual, setIgnoreMutual] = useState(initial?.ignoreMentionsBetweenTargets === true);
   const [ignoredSenders, setIgnoredSenders] = useState(() => formatSubstituteChats(initial?.ignoredSenderOpenIds));
   const [controlCard, setControlCard] = useState(initial?.disableControlCard !== true);
@@ -14284,6 +14465,29 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     })();
     return () => { cancelled = true; };
   }, [props.bot.larkAppId]);
+
+  useEffect(() => {
+    if (!replyAsOwner) return;
+    const controller = new AbortController();
+    setBridgeStatus({ kind: 'checking', count: 0 });
+    void (async () => {
+      try {
+        const query = new URLSearchParams({ platform: 'lark', appId: props.bot.larkAppId });
+        const response = await fetch(`/api/im-user-bridge/status?${query}`, { cache: 'no-store', signal: controller.signal });
+        const body = await response.json().catch(() => null) as {
+          bridges?: Array<{ ready?: boolean; authenticated?: boolean; capabilities?: string[] }>;
+        } | null;
+        if (controller.signal.aborted) return;
+        const count = response.ok && body ? (body.bridges ?? []).filter(bridge =>
+          bridge.ready === true && bridge.authenticated === true && bridge.capabilities?.includes('send') === true,
+        ).length : 0;
+        setBridgeStatus({ kind: count > 0 ? 'ready' : 'unavailable', count });
+      } catch {
+        if (!controller.signal.aborted) setBridgeStatus({ kind: 'unavailable', count: 0 });
+      }
+    })();
+    return () => controller.abort();
+  }, [props.bot.larkAppId, replyAsOwner]);
 
   function makeTargetDraft(target?: BotSubstituteTarget): SubstituteTargetDraft {
     const idField = substituteTargetIdField(target);
@@ -14369,6 +14573,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setEnabled(next?.enabled === true);
     setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
     setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
+    setReplyAsOwner(next?.replyAsOwner === true);
+    setReadOnlyTools(next?.readOnlyTools === true);
+    setOwnerSendSignature(next?.ownerSendSignature ?? '');
     setControlCard(next?.disableControlCard !== true);
     setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
     setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14402,6 +14609,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setEnabled(next?.enabled === true);
         setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
         setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
+        setReplyAsOwner(next?.replyAsOwner === true);
+        setReadOnlyTools(next?.readOnlyTools === true);
+        setOwnerSendSignature(next?.ownerSendSignature ?? '');
         setControlCard(next?.disableControlCard !== true);
         setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
         setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14489,7 +14699,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -14512,6 +14722,48 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         help={tr('botDefaults.substituteHelp')}
         onChange={setEnabled}
       />
+      <ToggleRow
+        checked={replyAsOwner}
+        disabled={busy}
+        dataAction="toggle-substitute-reply-as-owner"
+        title={tr('botDefaults.substituteReplyAsOwner')}
+        help={tr('botDefaults.substituteReplyAsOwnerHelp')}
+        onChange={value => {
+          setReplyAsOwner(value);
+          if (value) setReadOnlyTools(true);
+        }}
+      />
+      {replyAsOwner && (
+        <div className="bd-row">
+          <p className="help" data-substitute-bridge-status={bridgeStatus.kind}>
+            {bridgeStatus.kind === 'checking'
+              ? tr('botDefaults.substituteBridgeChecking')
+              : bridgeStatus.kind === 'ready'
+                ? tr('botDefaults.substituteBridgeReady', { count: bridgeStatus.count })
+                : tr('botDefaults.substituteBridgeUnavailable')}
+          </p>
+          <label>
+            <FieldTitle help={tr('botDefaults.substituteOwnerSendSignatureHelp')}>{tr('botDefaults.substituteOwnerSendSignature')}</FieldTitle>
+            <textarea
+              data-input="substituteOwnerSendSignature"
+              rows={2}
+              maxLength={500}
+              value={ownerSendSignature}
+              disabled={busy}
+              onChange={event => setOwnerSendSignature(event.currentTarget.value)}
+            />
+          </label>
+        </div>
+      )}
+      <ToggleRow
+        checked={readOnlyTools}
+        disabled={busy}
+        dataAction="toggle-substitute-read-only-tools"
+        title={tr('botDefaults.substituteReadOnlyTools')}
+        help={tr('botDefaults.substituteReadOnlyToolsHelp')}
+        onChange={setReadOnlyTools}
+      />
+      {readOnlyTools && <p className="help" data-substitute-external-policy="">{tr('botDefaults.substituteExternalReadOnlyHelp')}</p>}
       <div className="bd-row">
         <label>
           <FieldTitle help={tr('botDefaults.substituteKeywordsHelp')}>{tr('botDefaults.substituteKeywords')}</FieldTitle>

@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { botAvatarHtml, t, ui } from '../ui.js';
 import { historySenderKey } from '../sessions.js';
 import { FeishuCardRenderer } from './FeishuCardRenderer.js';
@@ -128,13 +128,13 @@ function MessageRow(props: {
   ownerOpenId?: string;
   groupStart: boolean;
   highlighted: boolean;
-  messageById: ReadonlyMap<string, HistoryMessageItem>;
+  quotedMessage?: HistoryMessageItem;
   onJumpToMessage?: (messageId: string) => void;
   onOpenLightbox: (img: LightboxImage) => void;
   onOpenMergeForward: (messageId: string, title?: string) => void;
   userBridge?: UserBridgeInfo | null;
   onReply?: (target: UserBridgeReplyTarget) => void;
-  onReactionsChange?: (reactions: HistoryReaction[]) => void;
+  onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
   onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element {
   const m = props.message;
@@ -146,6 +146,9 @@ function MessageRow(props: {
     && props.onReply
     && userBridgeFeatureEnabled(props.userBridge, 'quote'),
   );
+  const handleReactionsChange = props.onReactionsChange
+    ? (reactions: HistoryReaction[]) => props.onReactionsChange?.(messageId, reactions)
+    : undefined;
   const interactiveActions = openMessage && (
     canReply || userBridgeFeatureEnabled(props.userBridge, 'react')
   ) ? (
@@ -155,7 +158,7 @@ function MessageRow(props: {
         sessionId={props.sessionId}
         messageId={messageId}
         bridge={props.userBridge}
-        onReactionsChange={props.onReactionsChange}
+        onReactionsChange={handleReactionsChange}
         onRefreshHistory={props.onRefreshHistory}
       />
       {canReply ? (
@@ -205,7 +208,7 @@ function MessageRow(props: {
   const showQuote = Boolean(
     m.parentId && (props.scope === 'chat' || !m.rootId || m.parentId !== m.rootId),
   );
-  const quotedMessage = showQuote && m.parentId ? props.messageById.get(m.parentId) : undefined;
+  const quotedMessage = showQuote ? props.quotedMessage : undefined;
   const fallbackContent = String(m.content ?? '').trim() || `[${m.msgType ?? 'message'}]`;
   const timeText = formatShortTime(m.createTime);
 
@@ -305,6 +308,8 @@ function MessageRow(props: {
   );
 }
 
+const MemoMessageRow = memo(MessageRow);
+
 function ForwardedMessageTree(props: {
   sessionId: string;
   messages: readonly HistoryMessageItem[];
@@ -387,6 +392,7 @@ export interface FeishuHistoryViewProps {
   scope?: 'chat' | 'thread';
   hasMore?: boolean;
   loadingMore?: boolean;
+  loadMoreFailed?: boolean;
   onLoadMore?: () => void;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
   userBridge?: UserBridgeInfo | null;
@@ -410,6 +416,62 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
   const latestReads = useRef(new Map<string, MergeForwardOverlayState>());
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const prependAnchorRef = useRef<{ scrollHeight: number; count: number } | null>(null);
+  const autoLoadPendingRef = useRef(false);
+  const autoLoadFailedRef = useRef(false);
+
+  const requestLoadMore = useCallback(() => {
+    if (!props.onLoadMore || props.loadingMore || autoLoadPendingRef.current) return;
+    const body = props.scrollContainerRef?.current;
+    if (body) prependAnchorRef.current = { scrollHeight: body.scrollHeight, count: props.messages.length };
+    autoLoadPendingRef.current = true;
+    props.onLoadMore();
+  }, [props.loadingMore, props.messages.length, props.onLoadMore, props.scrollContainerRef]);
+
+  // Restore by content-height delta only after the older page has committed.
+  // This runs for both the explicit button and scroll-triggered loads.
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    if (!anchor || props.loadingMore) return;
+    prependAnchorRef.current = null;
+    const body = props.scrollContainerRef?.current;
+    if (body && props.messages.length > anchor.count) {
+      body.scrollTop += body.scrollHeight - anchor.scrollHeight;
+    }
+  }, [props.messages, props.loadingMore, props.scrollContainerRef]);
+
+  useEffect(() => {
+    if (props.loadingMore) return;
+    autoLoadPendingRef.current = false;
+    if (props.loadMoreFailed) autoLoadFailedRef.current = true;
+  }, [props.loadingMore, props.loadMoreFailed, props.messages]);
+
+  useEffect(() => {
+    const body = props.scrollContainerRef?.current;
+    if (!body || !props.onLoadMore) return undefined;
+    let frame: number | null = null;
+    const check = () => {
+      frame = null;
+      if (body.scrollTop > 160 || !props.hasMore || props.loadingMore
+        || props.loadMoreFailed || autoLoadFailedRef.current || autoLoadPendingRef.current) return;
+      requestLoadMore();
+    };
+    const onScroll = () => {
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(check);
+    };
+    body.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      body.removeEventListener('scroll', onScroll);
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
+  }, [props.hasMore, props.loadingMore, props.loadMoreFailed, props.onLoadMore, props.scrollContainerRef, requestLoadMore]);
+
+  const handleManualLoadMore = useCallback(() => {
+    autoLoadFailedRef.current = false;
+    autoLoadPendingRef.current = false;
+    requestLoadMore();
+  }, [requestLoadMore]);
 
   useLayoutEffect(() => {
     const position = restoreScroll.current;
@@ -544,6 +606,11 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
     })();
   }, [props.sessionId]);
 
+  const handleOpenTopLevelMergeForward = useCallback((messageId: string, title?: string) => {
+    setParents([]);
+    handleOpenMergeForward(messageId, title);
+  }, [handleOpenMergeForward]);
+
   const locale = ui.locale;
 
   return (
@@ -554,7 +621,7 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
             type="button"
             className="fh-load-more-btn"
             disabled={props.loadingMore}
-            onClick={props.onLoadMore}
+            onClick={handleManualLoadMore}
           >
             {props.loadingMore ? t('sessions.history.loadingEarlier') : t('sessions.history.loadEarlier')}
           </button>
@@ -580,22 +647,20 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
                   <span>{formatTimeDivider(message.createTime, locale)}</span>
                 </div>
               ) : null}
-              <MessageRow
+              <MemoMessageRow
                 sessionId={props.sessionId}
                 message={message}
                 scope={props.scope}
                 ownerOpenId={props.ownerOpenId}
                 groupStart={groupStart}
                 highlighted={Boolean(message.messageId && highlightedId === message.messageId)}
-                messageById={messageById}
+                quotedMessage={message.parentId ? messageById.get(message.parentId) : undefined}
                 onJumpToMessage={handleJumpToMessage}
                 onOpenLightbox={setLightbox}
-                onOpenMergeForward={(id, title) => { setParents([]); handleOpenMergeForward(id, title); }}
+                onOpenMergeForward={handleOpenTopLevelMergeForward}
                 userBridge={props.userBridge}
                 onReply={props.onReply}
-                onReactionsChange={message.messageId
-                  ? reactions => props.onReactionsChange?.(message.messageId!, reactions)
-                  : undefined}
+                onReactionsChange={props.onReactionsChange}
                 onRefreshHistory={props.onRefreshHistory}
               />
               {props.messageAction?.(message.messageId)}

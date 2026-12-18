@@ -228,7 +228,46 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
       .rejects.toThrow('isolated_cli_no_tool_mode_unverified');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
     expect(deps.spawn.mock.calls[0]![0]).toBe('/test/bwrap');
-    expect(deps.spawn.mock.calls[0]![1]).toEqual(expect.arrayContaining(['app-server', 'generate-json-schema']));
+    expect(deps.spawn.mock.calls[0]![1]).toEqual(expect.arrayContaining(['app-server', 'generate-json-schema', '--experimental']));
+    expectBwrapLaunch(deps.spawn.mock.calls[0]!, true);
+    expect(probe.chunks).toEqual([]);
+  });
+
+  it.each([
+    ['ThreadStartParams', 'ephemeral'],
+    ['ThreadStartParams', 'environments'],
+    ['ThreadStartParams', 'runtimeWorkspaceRoots'],
+    ['ThreadStartParams', 'selectedCapabilityRoots'],
+    ['TurnStartParams', 'environments'],
+    ['TurnStartParams', 'runtimeWorkspaceRoots'],
+    [null, null],
+  ])('requires experimental TRAE isolation fields before model startup (missing %s.%s)', async (request, field) => {
+    const probe = childReturning('');
+    deps.spawn.mockImplementationOnce((_bin: string, args: string[]) => {
+      const command = args.indexOf('generate-json-schema');
+      expect(args.slice(command - 1)).toEqual([
+        'app-server', 'generate-json-schema', '--experimental', '--out', '/work/protocol',
+      ]);
+      // Materialize the files the native exporter would write through /work's bind.
+      const workBind = args.findIndex((value, index) => value === '/work' && args[index - 2] === '--bind');
+      expect(workBind).toBeGreaterThan(1);
+      const work = args[workBind - 1]!;
+      const protocol = join(work, 'protocol', 'v2');
+      mkdirSync(protocol, { recursive: true });
+      for (const [name, fields] of [
+        ['ThreadStartParams', ['ephemeral', 'environments', 'runtimeWorkspaceRoots', 'selectedCapabilityRoots']],
+        ['TurnStartParams', ['environments', 'runtimeWorkspaceRoots']],
+      ] as const) {
+        const properties = Object.fromEntries(fields.filter(key => name !== request || key !== field)
+          .map(key => [key, {}]));
+        writeFileSync(join(protocol, `${name}.json`), JSON.stringify({ properties }));
+      }
+      return probe.child;
+    }).mockImplementationOnce(() => { throw new Error('fixture-model-catalog-startup'); });
+    const result = analyzerFor(settings, fixture('traex'), reviewDataDir).analyze('Review', 'fixture evidence', signal);
+    await expect(result).rejects.toThrow(request === null
+      ? 'fixture-model-catalog-startup' : 'isolated_cli_no_tool_mode_unverified');
+    expect(deps.spawn).toHaveBeenCalledTimes(request === null ? 2 : 1);
     expectBwrapLaunch(deps.spawn.mock.calls[0]!, true);
     expect(probe.chunks).toEqual([]);
   });

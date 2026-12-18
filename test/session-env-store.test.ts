@@ -3,7 +3,7 @@
  * existing bots.json `env` field (= set) plus `envUnset`; the global layer is
  * config.json `sessionEnv`. Untouched configs keep no trace of either field.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { promises as fsp, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -175,6 +175,102 @@ describe('bot layer (bots.json env + envUnset)', () => {
     const coerced = store.coerceConfigValue(spec, 'BYTECLOUD_AUTH_AS, PATH BOTMUX_X  not-valid HTTPS_PROXY');
     expect(coerced).toEqual({ ok: true, value: ['BYTECLOUD_AUTH_AS', 'HTTPS_PROXY'] });
   });
+
+  it.each(['direct', 'merge', 'ops'] as const)('uses the candidate transport for %s env writes', async (path) => {
+    const writeAcp = async (store: any) => path === 'direct'
+      ? store.applyConfigField('app_a', store.findConfigField('env')!, { DOUBAO_BOTMUX_TRANSPORT: 'acp' })
+      : path === 'merge'
+        ? store.applyPerBotEnvChange('app_a', { incoming: { DOUBAO_BOTMUX_TRANSPORT: 'acp' }, mode: 'merge' })
+        : store.applyBotSessionEnvOps('app_a', [{ op: 'set', key: 'DOUBAO_BOTMUX_TRANSPORT', value: 'acp' }]);
+
+    const scratch = await loaded({ cliId: 'doubao', sandbox: 'scratch', promptInjection: 'none' });
+    expect(await writeAcp(scratch.store)).toMatchObject({ ok: true });
+    expect(readBot().env).toEqual({ DOUBAO_BOTMUX_TRANSPORT: 'acp' });
+    expect(scratch.registry.getBot('app_a').config.env).toEqual({ DOUBAO_BOTMUX_TRANSPORT: 'acp' });
+
+    const zmx = await loaded({ cliId: 'doubao', backendType: 'zmx', promptInjection: 'none' });
+    expect(await writeAcp(zmx.store)).toMatchObject({ ok: false, reason: 'zero_prompt_unsupported' });
+    expect(readBot().env).toBeUndefined();
+    expect(zmx.registry.getBot('app_a').config.env).toBeUndefined();
+  });
+
+  it('rejects an envUnset reset that exposes global ACP on zmx', async () => {
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({
+      sessionEnv: { set: { DOUBAO_BOTMUX_TRANSPORT: 'acp' } },
+    }));
+    const { registry, store } = await loaded({
+      cliId: 'doubao', backendType: 'zmx', promptInjection: 'none', envUnset: ['DOUBAO_BOTMUX_TRANSPORT'],
+    });
+    expect(await store.applyBotSessionEnvOps('app_a', [{ op: 'reset', key: 'DOUBAO_BOTMUX_TRANSPORT' }]))
+      .toEqual({ ok: false, reason: 'zero_prompt_unsupported' });
+    expect(await store.applyConfigField('app_a', store.findConfigField('envUnset')!, null))
+      .toMatchObject({ ok: false, reason: 'zero_prompt_unsupported' });
+    expect(readBot().envUnset).toEqual(['DOUBAO_BOTMUX_TRANSPORT']);
+    expect(registry.getBot('app_a').config.envUnset).toEqual(['DOUBAO_BOTMUX_TRANSPORT']);
+  });
+
+  it('allows unrelated legacy edits and an unset that repairs zmx ACP', async () => {
+    const { registry, store } = await loaded({
+      cliId: 'doubao', backendType: 'zmx', promptInjection: 'none', env: { DOUBAO_BOTMUX_TRANSPORT: 'acp' },
+    });
+    expect(await store.applyPerBotEnvChange('app_a', { incoming: { OTHER: 'kept' }, mode: 'merge' }))
+      .toMatchObject({ ok: true });
+    expect(await store.applyBotSessionEnvOps('app_a', [{ op: 'unset', key: 'DOUBAO_BOTMUX_TRANSPORT' }]))
+      .toMatchObject({ ok: true });
+    expect(readBot()).toMatchObject({ env: { OTHER: 'kept' }, envUnset: ['DOUBAO_BOTMUX_TRANSPORT'] });
+    expect(registry.getBot('app_a').config.envUnset).toEqual(['DOUBAO_BOTMUX_TRANSPORT']);
+  });
+
+  it.each([
+    ['direct', 'ops'], ['merge', 'direct'], ['ops', 'merge'],
+  ] as const)('publishes %s → %s in commit order when the older call resumes last', async (first, second) => {
+    const { registry, store } = await loaded({ cliId: 'doubao' });
+    const write = (kind: 'direct' | 'merge' | 'ops', value: 'terminal' | 'acp') => {
+      if (kind === 'direct') return store.applyConfigField('app_a', store.findConfigField('env')!, { DOUBAO_BOTMUX_TRANSPORT: value });
+      if (kind === 'merge') return store.applyPerBotEnvChange('app_a', { incoming: { DOUBAO_BOTMUX_TRANSPORT: value }, mode: 'merge' });
+      return store.applyBotSessionEnvOps('app_a', [{ op: 'set', key: 'DOUBAO_BOTMUX_TRANSPORT', value }]);
+    };
+    const liveTransport = () => registry.getBot('app_a').config.env?.DOUBAO_BOTMUX_TRANSPORT;
+    const diskTransport = () => readBot().env?.DOUBAO_BOTMUX_TRANSPORT;
+
+    const realUnlink = fsp.unlink;
+    let armed = true;
+    let announce!: () => void;
+    let resume!: () => void;
+    const released = new Promise<void>(resolve => { announce = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    (fsp as any).unlink = async (path: any, ...rest: any[]) => {
+      const result = await (realUnlink as any)(path, ...rest);
+      // The first lock pathname is really gone; only its async completion waits.
+      if (armed && String(path) === `${configPath}.lock`) {
+        armed = false;
+        announce();
+        await gate;
+      }
+      return result;
+    };
+    try {
+      const older = write(first, 'terminal');
+      await released;
+      expect(await write(second, 'acp')).toMatchObject({ ok: true });
+      expect({ disk: diskTransport(), live: liveTransport() }).toEqual({ disk: 'acp', live: 'acp' });
+      resume();
+      expect(await older).toMatchObject({ ok: true });
+      // An older successful return must not overwrite the newer live generation.
+      expect({ disk: diskTransport(), live: liveTransport() }).toEqual({ disk: 'acp', live: 'acp' });
+    } finally {
+      resume();
+      (fsp as any).unlink = realUnlink;
+    }
+  });
+
+  it('does not apply the Doubao transport gate to another CLI', async () => {
+    const { store } = await loaded({ cliId: 'opencode', promptInjection: 'none' });
+    expect(await store.applyPerBotEnvChange('app_a', { incoming: { OTHER: 'kept' }, mode: 'merge' }))
+      .toMatchObject({ ok: true });
+    expect(await store.applyBotSessionEnvOps('app_a', [{ op: 'set', key: 'DOUBAO_BOTMUX_TRANSPORT', value: 'acp' }]))
+      .toMatchObject({ ok: true });
+  });
 });
 
 describe('global layer (config.json sessionEnv)', () => {
@@ -200,5 +296,30 @@ describe('global layer (config.json sessionEnv)', () => {
     expect(globalConfig.applyGlobalSessionEnvOps([{ op: 'set', key: 'B', value: 'y'.repeat(3000) }]))
       .toEqual({ ok: false, error: 'layer_too_large' });
     expect(globalConfig.readGlobalConfig().sessionEnv?.set).toEqual({ A: 'x'.repeat(3000) });
+  });
+
+  it('validates a global ACP transition against every affected Bot', async () => {
+    const { globalConfig } = await freshModules();
+    const ops = [{ op: 'set' as const, key: 'DOUBAO_BOTMUX_TRANSPORT', value: 'acp' }];
+    expect(globalConfig.applyGlobalSessionEnvOps(ops)).toEqual({ ok: false, error: 'bot_context_required' });
+
+    const zmxBot = { larkAppId: 'app_zmx', cliId: 'doubao', backendType: 'zmx', promptInjection: 'none' };
+    expect(globalConfig.applyGlobalSessionEnvOps(ops, {
+      botsPath: join(dir, 'bots.json'), loadBots: () => [zmxBot], daemonBackendType: 'pty',
+    }))
+      .toEqual({ ok: false, error: 'zero_prompt_unsupported' });
+    expect(globalConfig.readRawGlobalSessionEnv()).toBeUndefined();
+
+    const accepted = globalConfig.applyGlobalSessionEnvOps(ops, {
+      botsPath: join(dir, 'bots.json'),
+      loadBots: () => [
+        { ...zmxBot, envUnset: ['DOUBAO_BOTMUX_TRANSPORT'] },
+        { larkAppId: 'app_scratch', cliId: 'doubao', sandbox: 'scratch' as const, promptInjection: 'none' },
+        { larkAppId: 'app_other', cliId: 'opencode', promptInjection: 'none' },
+      ],
+      daemonBackendType: 'pty',
+    });
+    expect(accepted.ok).toBe(true);
+    expect(globalConfig.readRawGlobalSessionEnv()).toMatchObject({ set: { DOUBAO_BOTMUX_TRANSPORT: 'acp' } });
   });
 });

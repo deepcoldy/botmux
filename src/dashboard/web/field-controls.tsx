@@ -11,6 +11,9 @@ export type DropdownFieldOption<T extends string> = {
   label: ReactNode;
   searchTerms?: readonly string[];
   hint?: ReactNode;
+  /** Optional leading node (avatar/icon), shown in the popup option and, when
+   *  present on the selected option, in the collapsed trigger. */
+  leading?: ReactNode;
   disabled?: boolean;
 };
 
@@ -26,6 +29,14 @@ export function DropdownField<T extends string>(props: {
   onChange(value: T): void;
 }) {
   const tr = useT();
+  const selected = props.options.find(option => option.value === props.value);
+  // 带头像的选项在收起态也要露出同一颗头像，和 Bot 配置页的 #bd-bot-selector 对齐。
+  const triggerLabel = selected?.leading ? (
+    <span className="dropdown-field-choice">
+      {selected.leading}
+      <span className="dropdown-field-choice-label">{dropdownLabel(props.options, props.value)}</span>
+    </span>
+  ) : dropdownLabel(props.options, props.value);
   return (
     <>
       <DropdownMenu
@@ -33,7 +44,7 @@ export function DropdownField<T extends string>(props: {
         className={['bd-field-menu', props.className].filter(Boolean).join(' ')}
         ariaLabel={props.ariaLabel}
         disabled={props.disabled}
-        label={dropdownLabel(props.options, props.value)}
+        label={triggerLabel}
         value={props.value}
         options={props.options}
         searchable={props.searchable}

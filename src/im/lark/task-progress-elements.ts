@@ -12,7 +12,8 @@ import {
   type SessionTaskProgressSnapshot,
   type TaskProgressChildItem,
 } from '../../services/session-task-progress.js';
-import type { TodoItem } from '../../services/todo-state.js';
+import { redactLocalEndpointSpans, sanitizeLocalAddressText } from './local-address-policy.js';
+import type { OpenTodos, TodoItem } from '../../services/todo-state.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { stripCardMarkdownImages } from './md-card.js';
 
@@ -27,6 +28,40 @@ import {
 export * from './task-progress-element-id.js';
 
 const MAX_INLINE_STEPS_BEFORE_FOLD = 6;
+
+/** Plain text only. The only prose inputs are plan labels and public updates,
+ * never thinking, command arguments, tool output or the original prompt. */
+export function codexProgressSummary(todos: OpenTodos | null | undefined, notes: readonly string[], en: boolean): string | undefined {
+  const line = (raw: string) => {
+    const prose = stripCardMarkdownImages(raw.replace(/```[\s\S]*?(?:```|$)/g, ' ')
+      .replace(/!\[[^\]\n]*\]\([^\n)]*\)/g, ' ')
+      .replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, ' ').replace(/<[^>]*>/g, ' '));
+    const clean = sanitizeLocalAddressText(redactLocalEndpointSpans(prose, '…'))
+      .replace(/\s+/g, ' ').trim();
+    const chars = Array.from(clean);
+    return chars.length > 80 ? chars.slice(0, 79).join('') + '…' : clean;
+  };
+  if (todos?.total) {
+    const rows: string[] = [];
+    for (const status of ['completed', 'in_progress', 'pending'] as const) {
+      const items = todos.items.filter(item => item.status === status);
+      const chosen = status === 'completed' ? items.slice(-2) : items.slice(0, status === 'in_progress' ? 2 : 1);
+      for (const item of chosen) {
+        const label = line(item.text);
+        if (!label) continue;
+        const icon = item.failed ? '✕' : status === 'completed' ? '✓' : status === 'in_progress' ? '▶' : '○';
+        rows.push(`${icon} ${label}`);
+      }
+    }
+    if (rows.length) return [`${en ? 'Plan · completed' : '本轮计划 · 已完成'} ${todos.done}/${todos.total}`, ...rows].join('\n');
+  }
+  const recent: string[] = [];
+  for (let i = notes.length - 1; i >= 0 && recent.length < 3; i--) {
+    const text = line(notes[i]!);
+    if (text && !recent.includes(text)) recent.unshift(text);
+  }
+  return recent.length ? [en ? 'Recent progress' : '本轮进展', ...recent.map(text => '• ' + text)].join('\n') : undefined;
+}
 
 function escapeCardInline(raw: string): string {
   return stripCardMarkdownImages(raw.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
@@ -189,6 +224,7 @@ function summaryMeta(
 export interface BuildTaskProgressElementsOptions {
   elementId: typeof TASK_PROGRESS_TURN_ELEMENT_ID | typeof TASK_PROGRESS_STREAM_ELEMENT_ID;
   collapsed?: boolean;
+  codexSummary?: boolean;
   includeLeadingDivider?: boolean;
   locale?: 'zh' | 'en';
   /** Card 2.0 (unified reply card) supports <text_tag> and grey-50 panel chrome;
@@ -205,7 +241,11 @@ export function buildTaskProgressElements(
   if (!hasTodos && !hasChildren) return [];
 
   const en = opts.locale === 'en';
-  const todoLines = progress.todos ? renderTodoLines(progress.todos.items, en) : [];
+  const summary = opts.codexSummary && !opts.collapsed && (progress.todos?.total ?? 0) > 5
+    ? codexProgressSummary(progress.todos, [], en) : undefined;
+  // The expanded view must still contain steps omitted by the live summary.
+  const todoLines = !progress.todos ? []
+    : summary ? progress.todos.items.map(renderTodoRow) : renderTodoLines(progress.todos.items, en);
   const childLines = progress.children.map((child, idx) =>
     renderChildRow(child, idx === progress.children.length - 1, en),
   );
@@ -213,15 +253,20 @@ export function buildTaskProgressElements(
   const { tagColor, tagText, collapsedTitle } = summaryMeta(progress, en);
 
   const isV1 = opts.schemaVersion === '1.0';
-  if (opts.collapsed) {
+  if (opts.collapsed || summary) {
+    const lead = summary ? [{ tag: 'div', element_id: opts.elementId, text: { tag: 'plain_text', content: summary } }] : [];
+    const panelId = summary ? `${opts.elementId}_details` : opts.elementId;
+    const panelTitle = !summary ? collapsedTitle : tagColor === 'red'
+      ? (en ? '✕ A step or subtask failed' : '✕ 有步骤或子任务失败')
+      : (en ? 'All steps and subtasks' : '全部步骤与子任务');
     if (isV1) {
-      return [{
+      return [...lead, {
         tag: 'collapsible_panel',
-        element_id: opts.elementId,
+        element_id: panelId,
         expanded: false,
         margin: '6px 0px 0px 0px',
         header: {
-          title: { tag: 'plain_text', content: collapsedTitle },
+          title: { tag: 'plain_text', content: panelTitle },
           icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
           icon_position: 'right',
           icon_expanded_angle: -180,
@@ -229,16 +274,16 @@ export function buildTaskProgressElements(
         elements: [{ tag: 'markdown', content: detailBody }],
       }];
     }
-    return [{
+    return [...lead, {
       tag: 'collapsible_panel',
-      element_id: opts.elementId,
+      element_id: panelId,
       expanded: false,
       background_color: 'grey-50',
       padding: '4px 12px 10px 12px',
       margin: '4px 0px 0px 0px',
       border: { color: 'grey-50', corner_radius: '8px' },
       header: {
-        title: { tag: 'plain_text', content: collapsedTitle },
+        title: { tag: 'plain_text', content: panelTitle },
         background_color: 'grey-50',
         padding: '8px 12px 8px 12px',
         icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey', size: '16px 16px' },

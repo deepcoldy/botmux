@@ -252,6 +252,9 @@ describe('DingTalk overview and page integration', () => {
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(0);
     const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
     expect(selector.props.value).toBe(`dingtalk:${row.id}`);
+    const dingtalkOption = selector.props.options.find((option: { value: string }) => option.value === `dingtalk:${row.id}`);
+    expect(dingtalkOption?.leading).toBeTruthy();
+    expect(renderToStaticMarkup(dingtalkOption.leading)).toContain('orb-avatar orb-avatar-sm');
     expect(urls.filter(url => /models|terminal|\/api\/sessions\/|\/api\/wecom\//.test(url))).toEqual([]);
   });
 

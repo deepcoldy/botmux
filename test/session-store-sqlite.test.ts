@@ -217,6 +217,37 @@ describe('first-start JSON import', () => {
     expect(existsSync(join(storeDir, 'sessions.db.tmp'))).toBe(false);
   });
 
+  it('does not report a committed scheduled input as unsent when a subsequent read fails', async () => {
+    const turnId = 'schedule:task0001:unsent';
+    const prototype = process.versions.bun
+      ? (await import('bun:sqlite' as string)).Database.prototype : DatabaseSync.prototype;
+    const prepare = prototype.prepare;
+    const spy = vi.spyOn(prototype, 'prepare').mockImplementation(function (this: DatabaseSync, sql: string) {
+      const statement = prepare.call(this, sql);
+      const get = statement.get.bind(statement);
+      statement.get = (...args: unknown[]) => {
+        const result = get(...args);
+        if (args[0] === 's1' && result?.row && JSON.parse(result.row).lastCliInputTurnId === turnId) {
+          throw new Error('read unavailable after commit');
+        }
+        return result;
+      };
+      return statement;
+    });
+    try {
+      seedJson('sessions-appA.json', { s1: row('s1', { lastCliInputTurnId: 'om_done' }) });
+      init('appA');
+      const session = getSession('s1')!;
+      session.lastCliInputTurnId = turnId;
+      expect(() => updateSession(session)).not.toThrow();
+      expect(getSession('s1')?.lastCliInputTurnId).toBe(turnId);
+    } finally {
+      spy.mockRestore();
+      init('appA');
+    }
+    expect(getSession('s1')?.lastCliInputTurnId).toBe(turnId);
+  });
+
   it('daemon writes after import go to the .db only — the frozen JSON never changes again', () => {
     const jsonFp = seedJson('sessions-appA.json', { s1: row('s1') });
     const jsonBefore = readFileSync(jsonFp, 'utf-8');

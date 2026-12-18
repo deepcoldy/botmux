@@ -124,10 +124,12 @@ export class Remediator {
         task.restartedAt = this.deps.now();
         task.verifyUntil = task.restartedAt + this.limits.restartVerifyMs;
       }, error => {
-        if (error instanceof RestartNotAllowedError) {
-          // This structured rejection comes only from the pre-execution guard:
-          // no stop/start was issued, so the pre-allocated breaker record must
-          // not consume the bot's budget. Timeouts and other failures may have
+        if (error instanceof RestartNotAllowedError
+            || (error as { code?: unknown } | null)?.code === 'RESTART_NOT_STARTED') {
+          // These structured rejections happen before any stop/start was
+          // issued (including failure to acquire the fleet file lock), so the
+          // pre-allocated breaker record must not consume the bot's budget.
+          // Timeouts after entering the drain and other failures may have
           // reached the daemon and deliberately retain their record.
           const index = state.restarts.indexOf(restartRecord);
           if (index >= 0) state.restarts.splice(index, 1);

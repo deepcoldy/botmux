@@ -79,6 +79,41 @@ describe('substitute-mode store', () => {
     expect(readConfig().substituteMode).toEqual(registry.getBot('app_default').config.substituteMode);
   });
 
+  it('persists owner delivery, read-only policy and signature across a reload', async () => {
+    writeConfig();
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const result = await store.updateBotSubstituteMode('app_default', {
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+      replyAsOwner: true,
+      readOnlyTools: true,
+      ownerSendSignature: '  — owner\r\n',
+    });
+    expect(result).toMatchObject({ ok: true, substituteMode: {
+      replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— owner',
+    } });
+    expect(readConfig().substituteMode).toMatchObject({
+      replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— owner',
+    });
+    registry.__testOnly_resetBotRegistry();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(registry.getBot('app_default').config.substituteMode).toMatchObject({
+      replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— owner',
+    });
+  });
+
+  it.each(['opencode', 'codex'])('refuses to persist read-only mode for %s without hard enforcement', async cliId => {
+    writeConfig({ cliId });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const result = await store.updateBotSubstituteMode('app_default', {
+      enabled: true, targets: [{ openId: 'ou_owner' }], readOnlyTools: true,
+    });
+    expect(result).toEqual({ ok: false, reason: 'read_only_cli_unsupported' });
+    expect(readConfig()).not.toHaveProperty('substituteMode');
+  });
+
   it('saves, reloads, edits and clears keywords while preserving the substitute target', async () => {
     writeConfig();
     let { registry, store } = await freshModules();

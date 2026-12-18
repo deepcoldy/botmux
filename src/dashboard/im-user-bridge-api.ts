@@ -1197,11 +1197,20 @@ export async function handleImUserBridgeStatusRequest(
     return;
   }
   const sessionId = url.searchParams.get('sessionId')?.trim() || undefined;
+  const requestedAppId = url.searchParams.get('appId')?.trim() || undefined;
+  if (requestedAppId !== undefined && !/^cli_[a-z0-9]+$/.test(requestedAppId)) {
+    writeJson(res, 400, { ok: false, code: 'invalid_app_id', error: 'invalid_app_id', message: 'appId 格式非法' });
+    return;
+  }
   const session = sessionId ? deps.findSessionRecord?.(sessionId) : undefined;
   const sessionAppId = session ? (session.larkAppId || deps.defaultLarkAppId?.() || undefined) : undefined;
+  if (sessionAppId && requestedAppId && sessionAppId !== requestedAppId) {
+    writeJson(res, 400, { ok: false, code: 'app_id_mismatch', error: 'app_id_mismatch', message: 'appId 与会话不匹配' });
+    return;
+  }
 
   const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
-  const enabledPluginIds = resolveEnabled(sessionAppId);
+  const enabledPluginIds = resolveEnabled(sessionAppId ?? requestedAppId);
   const gateway = getGateway(deps);
   const snapshot = await gateway.probeStatus(rawPlatform, enabledPluginIds);
   const hasReadyBridge = snapshot.bridges.some(
