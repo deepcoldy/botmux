@@ -142,6 +142,17 @@ describe('maybeCreateDefaultWorktree', () => {
     expect(notices[1]).toContain(result.dir);
   });
 
+  it('suppresses the duplicate explicit failure notice when the preparation card owns it', async () => {
+    const repo = makeRepo('explicit-card-failure');
+    await loadWithBot(repo, false);
+    const notify = vi.fn();
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(new Error('checkout failed'));
+    await expect(mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', force: true, suppressCreatingNotice: true, suppressFailureNotice: true, notify,
+    })).rejects.toThrow('checkout failed');
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])('keeps the initial notice preference (%s) through an in-flight configuration change', async enabled => {
     const repo = makeRepo('notice-snapshot');
     await loadWithBot(repo, true, { defaultWorkingDirAutoWorktreeNotify: enabled });

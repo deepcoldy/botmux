@@ -1419,6 +1419,7 @@ export async function runAutoWorktreeCommit(deps: {
       isBotDefaultDir: true, title, prompt, locale: localeForBot(larkAppId), notify: notifyForAudience, force, worktreePath, branch, reuseExisting,
       redactPaths,
       suppressCreatingNotice: worktreeStageVisible,
+      suppressFailureNotice: worktreeStageVisible,
       ...(reuseExisting && worktreePath ? { commitCreated } : {}),
       // The gate consumes the session's FROZEN decision (recorded above before
       // any await), never live bot config — see freezeSessionSandboxDecision.

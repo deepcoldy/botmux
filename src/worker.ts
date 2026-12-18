@@ -13477,6 +13477,10 @@ function advanceQueuedTypeAheadTurn(reason: string): boolean {
   const prevDispatchAttempt = currentBotmuxDispatchAttempt;
   markTurnRetired(prevTurnId);
   setCaptureIdentity(next.turnId, next.dispatchAttempt, next.turnCallerOpenId);
+  // The prompt-ready above belonged to the predecessor. Re-sample the SAME
+  // level under the successor so its following revoke forms a real busy edge;
+  // with seenBusy=false this only records readiness and cannot settle it.
+  if (typeof observeTurnInactivityPromptReady === 'function') observeTurnInactivityPromptReady(isPromptReady);
   currentBotmuxLinkRefMode = next.linkRefMode;
   currentVcMeetingImTurnOrigin = next.vcMeetingImTurnOrigin;
   currentTurnSteerPromoted = true;
@@ -13509,6 +13513,10 @@ function promoteOnlyLoopsQueuedTurn(
   const next = queuedTypeAheadTurns[idx]!;
   queuedTypeAheadTurns.splice(0, idx + 1);
   setCaptureIdentity(next.turnId, next.dispatchAttempt, next.turnCallerOpenId);
+  // The prompt-ready above belonged to the predecessor. Re-sample the SAME
+  // level under the successor so its following revoke forms a real busy edge;
+  // with seenBusy=false this only records readiness and cannot settle it.
+  if (typeof observeTurnInactivityPromptReady === 'function') observeTurnInactivityPromptReady(isPromptReady);
   currentBotmuxLinkRefMode = next.linkRefMode;
   currentVcMeetingImTurnOrigin = next.vcMeetingImTurnOrigin;
   currentTurnSteerPromoted = true;

@@ -452,7 +452,7 @@ export class TurnReplyCardStore {
             delete record.stage;
             record.completedAtMs ??= Date.now();
             reconciledDeliveredFinal = true;
-          } else if (event.finalDelivery) {
+          } else if (event.finalDelivery && record.failureFinal !== true) {
             // A destination/external-final mark is still a render revision on
             // an already-terminal card (it suppresses the missing-answer body).
             reconciledDeliveredFinal = true;
@@ -546,7 +546,7 @@ export class TurnReplyCardStore {
       // settles an interrupted/queued display instead of leaving it visually
       // ambiguous forever. Failed/cancelled/superseded outcomes are not rewritten.
       const finalPhaseReconciliation = event.kind === 'final'
-        && event.failure !== true
+        && event.failure !== true && record.failureFinal !== true
         && (record.phase === 'ambiguous'
           // A normal fast turn can emit its final before `start`; that first
           // final must not lock the phase to completed before a failed terminal
@@ -673,7 +673,7 @@ export class TurnReplyCardStore {
         // ambiguous side-effect warning.
         const deliveredFinalCompletion = terminal
           && record.phase === 'ambiguous' && event.phase === 'completed'
-          && record.finalDelivered === true;
+          && record.finalDelivered === true && record.failureFinal !== true;
         // A provider-authoritative failure may correct an earlier ambiguous
         // observation even after a failure diagnostic was delivered. This is
         // deliberately narrower than the completed upgrade above: no bare

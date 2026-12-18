@@ -424,6 +424,32 @@ describe('one reply card per turn', () => {
     expect(store.read(ambiguousKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
   });
 
+  it('does not upgrade an ambiguous failure-final card to completed on a bare completed terminal', async () => {
+    const bareKey = { ...key, turnId: 'om_failure_final_bare_completed' };
+    await store.prepare(bareKey, input);
+    await store.update(bareKey, { kind: 'start' }, io);
+    await store.update(bareKey, { kind: 'terminal', phase: 'ambiguous' }, io);
+    await store.update(bareKey, { ...finalEvent('failure diagnostic', 'bridge'), failure: true }, io);
+    await store.update(bareKey, { kind: 'terminal', phase: 'completed' }, io);
+    expect(store.read(bareKey)).toMatchObject({ phase: 'ambiguous', failureFinal: true });
+
+    await store.update(bareKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(bareKey)).toMatchObject({ phase: 'failed', failureFinal: true });
+  });
+
+  it('does not let a late normal final upgrade a failure-final card or mask its failed terminal', async () => {
+    const lateKey = { ...key, turnId: 'om_failure_final_late_normal' };
+    await store.prepare(lateKey, input);
+    await store.update(lateKey, { kind: 'start' }, io);
+    await store.update(lateKey, { kind: 'terminal', phase: 'ambiguous' }, io);
+    await store.update(lateKey, { ...finalEvent('FAILURE-DIAGNOSTIC', 'bridge'), failure: true }, io);
+    await store.update(lateKey, finalEvent('delayed normal answer', 'bridge'), io);
+    expect(store.read(lateKey)).toMatchObject({ phase: 'ambiguous', failureFinal: true, finalText: 'FAILURE-DIAGNOSTIC' });
+
+    await store.update(lateKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(lateKey)).toMatchObject({ phase: 'failed', failureFinal: true, finalText: 'FAILURE-DIAGNOSTIC' });
+  });
+
   it('settles an authoritative failed terminal together with its queued-count update', async () => {
     const queuedKey = { ...key, turnId: 'om_failure_with_queued_count' };
     await store.prepare(queuedKey, input);

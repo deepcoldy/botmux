@@ -84,6 +84,48 @@ describe('turn inactivity worker lifecycle wiring', () => {
     expect(watchdog.size()).toBe(0);
   });
 
+  it.each(['advanceQueuedTypeAheadTurn', 'promoteOnlyLoopsQueuedTurn'] as const)('re-samples readiness under the promoted successor identity (%s)', promotion => {
+    const watchdog = new TurnInactivityWatchdog(60_000);
+    watchdog.start('om_successor', undefined, 0, 'submitting', false);
+    const scope: Record<string, unknown> = {
+      currentBotmuxTurnId: 'om_predecessor', currentBotmuxDispatchAttempt: undefined,
+      turnInactivityWatchdogForConfig: () => watchdog,
+      isPromptReady: true, durableTurnInFlight: false,
+      currentTurnHasFinalEvidence: () => false, syncQueuedTurnsFromMarkerDisk: () => false,
+      queuedTypeAheadTurns: [{ turnId: 'om_successor' }], turnTerminalEmitted: () => false,
+      settledAbsorbedTurnsByKey: new Set(), dropQueuedTurnRecord: vi.fn(),
+      setCaptureIdentity: (turnId: string, attempt?: number) => {
+        scope.currentBotmuxTurnId = turnId;
+        scope.currentBotmuxDispatchAttempt = attempt;
+      },
+      markTurnRetired: vi.fn(), rememberQueuedTurnAdvanceForPendingReady: vi.fn(),
+      markActiveTurnStarted: vi.fn(), writeCliPidMarker: vi.fn(), publishSandboxRelayCapability: vi.fn(),
+      cancelAntigravityFoldedReconcilePending: vi.fn(), retireSkippedQueuedPrefix: vi.fn(),
+      log: vi.fn(), promptReadinessRevision: 0,
+    };
+    scope.invalidatePromptReadinessEvidence = loadWorkerFunction('invalidatePromptReadinessEvidence', scope);
+    const observe = loadWorkerFunction<(ready: boolean) => void>('observeTurnInactivityPromptReady', scope);
+    scope.observeTurnInactivityPromptReady = observe;
+    const revoke = loadWorkerFunction<() => void>('revokePromptReadiness', scope);
+    const advance = loadWorkerFunction<(...args: any[]) => boolean>(promotion, scope);
+
+    // This ready edge belongs to the predecessor. Promotion then rotates identity.
+    observe(true);
+    expect(scope.currentBotmuxTurnId).toBe('om_predecessor');
+    const promoted = promotion === 'advanceQueuedTypeAheadTurn'
+      ? advance('prompt_ready')
+      : advance('om_successor', undefined, 'prompt_ready');
+    expect(promoted).toBe(true);
+    expect(scope.currentBotmuxTurnId).toBe('om_successor');
+    expect(watchdog.snapshot('om_successor')).toMatchObject({ lastPromptReady: true, seenBusy: false });
+
+    // No poll is needed: the successor's own revoke and ready now form the edge.
+    revoke();
+    expect(watchdog.snapshot('om_successor')?.seenBusy).toBe(true);
+    observe(true);
+    expect(watchdog.size()).toBe(0);
+  });
+
   it.each(['observer', 'markPromptReady'] as const)('settles a fast successor through synchronous readiness edges (%s)', readyEdge => {
     const watchdog = new TurnInactivityWatchdog(60_000);
     watchdog.start('om_fast_successor', undefined, 0, 'submitting', false);

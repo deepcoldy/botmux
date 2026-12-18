@@ -315,6 +315,15 @@ describe('reply-card recovery under partial writes and overlapping writers', () 
   await expect(store.update(key, { kind: 'recover' },io)).rejects.toThrow('fsync');expect(remote).toBe(expected);expect(store.read(key)?.pendingPatch).toBeDefined();
   fail.mockRestore();await new TurnReplyCardStore(dir).update(key, { kind: 'recover' },io);expect(patches).toBe(2);expect(remote).toBe(expected);expect(store.read(key)?.pendingPatch).toBeUndefined();
  });
+ it('settles a failure-final card as ambiguous rather than refreshing working with ledger card evidence',async()=>{
+  await store.update(key,{kind:'final',text:'FAILURE-DIAGNOSTIC',source:'bridge',failure:true,card:JSON.stringify({schema:'2.0',body:{elements:[{tag:'markdown',content:'FAILURE-DIAGNOSTIC'}]}})},io);
+  expect(store.read(key)).toMatchObject({phase:'working',failureFinal:true,finalDelivered:true});
+  await new TurnSendLedger(dir).execute(key,'final','FAILURE-DIAGNOSTIC',async()=>'om_existing',{marker:{
+   deliveryKind:'current_session_send',content:'FAILURE-DIAGNOSTIC',responseKind:'final',targetChatId:input.chatId,targetRootMessageId:input.rootId,targetSessionId:key.sessionId,
+  }});
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)).toMatchObject({phase:'ambiguous',disconnected:true,failureFinal:true});
+ });
  it('does not complete the source-thread card from a detoured ledger final',async()=>{
   await store.update(key,{kind:'terminal',phase:'ambiguous',disconnected:true},io);
   await new TurnSendLedger(dir).execute(key,'final','detoured answer',async()=>'om_detoured_final',{marker:{

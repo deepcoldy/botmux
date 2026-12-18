@@ -243,6 +243,9 @@ export interface MaybeCreateWorktreeCtx {
   /** Caller already renders "preparing worktree" on the unified turn card;
    * suppress the redundant plain-text creating notice when true. */
   suppressCreatingNotice?: boolean;
+  /** The same card will carry the failure, so the service must not also post a
+   * separate raw error message (explicit /tw included). */
+  suppressFailureNotice?: boolean;
   /** Deterministic worktree target for sharing one /tw topic across multiple bots. */
   worktreePath?: string;
   /** Deterministic branch for `worktreePath`. */
@@ -335,7 +338,7 @@ export async function maybeCreateDefaultWorktree(
     const error = t('worktree.err_not_git', undefined, ctx.locale);
     if (ctx.force) {
       logger.warn(`[auto-worktree:${larkAppId}] explicit worktree refused: ${baseDir} is not a git work tree`);
-      await notify(scrubError(error));
+      if (!ctx.suppressFailureNotice) await notify(scrubError(error));
       throw new Error(error);
     }
     if (failClosed) {
@@ -410,7 +413,7 @@ export async function maybeCreateDefaultWorktree(
     const errPaths = attachedWorktreePaths(e);
     if (ctx.force) {
       logger.warn(`[auto-worktree:${larkAppId}] explicit worktree creation failed for ${baseDir}: ${error}`);
-      await notify(scrubError(error, ...errPaths));
+      if (!ctx.suppressFailureNotice) await notify(scrubError(error, ...errPaths));
       throw e;
     }
     if (failClosed) {

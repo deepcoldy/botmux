@@ -3130,6 +3130,9 @@ describe('preparation-stage failure and ownership', () => {
       });
       expect(store.read(key)).toMatchObject({ phase: 'ambiguous', messageId: `om_card_${key.turnId}` });
       expect(store.read(key)?.stage).toBeUndefined();
+      expect(vi.mocked(maybeCreateDefaultWorktree).mock.calls[0]?.[2]).toMatchObject({
+        suppressCreatingNotice: true, suppressFailureNotice: true,
+      });
       // The card carries the failure; only the recovery instruction needs text.
       expect(notify).toHaveBeenCalledTimes(1);
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
