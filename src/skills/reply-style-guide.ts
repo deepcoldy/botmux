@@ -1,4 +1,4 @@
-import { SEND_QUICK_START, SEND_RECIPES, SEND_REFERENCES, SEND_REFERENCE_INDEX, SEND_WHEN } from './definitions.js';
+import { SEND_QUICK_START, SEND_RECIPES, SEND_REFERENCES, SEND_REFERENCE_INDEX, SEND_WHEN, SEND_SKILL } from './definitions.js';
 import { isCrossPrincipalInterruptionEnabled } from '../global-config.js';
 
 /**
@@ -129,6 +129,32 @@ export function renderBotmuxSendSkill(
     layoutEnabled ? LAYOUT_GUIDE : '',
     SEND_REFERENCE_INDEX,
   ].filter(Boolean).join('\n\n') + '\n';
+}
+
+/**
+ * Render the complete self-contained factory template for
+ * `botmux customize skill show botmux-send`. Every section is inlined (there is
+ * deliberately no virtual `skill read` index: once the exported body is saved
+ * as an override, factory resources are no longer addressable). It still applies
+ * the same full-text transformations the session renderer used to apply to
+ * the monolithic guide — the XPI `--as` gating and the semantic-layout chapter
+ * plus its parameter row — so an export → override round-trip keeps them.
+ */
+export function renderFullSendSkillTemplate(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  let rendered = SEND_SKILL;
+  if (!isCrossPrincipalInterruptionEnabled(env)) {
+    rendered = replaceBetween(rendered, XPI_AS_SECTION_START, XPI_AS_SECTION_END, '');
+  }
+  if (parseReplyStyleGuideConfig(env[SESSION_STYLE_ENV]).layout !== false) {
+    rendered = addLayoutParameterRow(rendered);
+    const attentionHeading = '## 卡住了需要人介入：`--attention`';
+    if (rendered.includes(attentionHeading)) {
+      rendered = rendered.replace(attentionHeading, `${LAYOUT_GUIDE}\n\n${attentionHeading}`);
+    }
+  }
+  return rendered.endsWith('\n') ? rendered : `${rendered}\n`;
 }
 
 /** Only factory resources are addressable. No user path is opened on disk. */

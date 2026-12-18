@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   parseReplyStyleGuideConfig,
   renderBotmuxSendSkill,
+  renderFullSendSkillTemplate,
   readSendReference,
   SEND_SKILL_SESSION_LOADER,
 } from '../src/skills/reply-style-guide.js';
@@ -102,6 +103,33 @@ describe('session-scoped botmux-send reply style guide', () => {
     ]) {
       expect(guide).toContain(marker);
     }
+  });
+
+  it('renders the full export template with layout and XPI gating but no resource index', () => {
+    const tpl = renderFullSendSkillTemplate({ BOTMUX_XPI_ENABLED: 'false' });
+    expect(tpl).toContain('可选语义卡头：`--layout`');
+    expect(tpl).toContain('--layout <result\\|progress\\|risk\\|blocked\\|handoff>');
+    expect(tpl).toContain('## 什么时候不用');
+    expect(tpl).not.toContain('## 按需查阅');
+    expect(tpl).not.toContain('对方正在执行任务时');
+    expect(tpl).not.toContain('--as independent');
+    // The gated section's successor still survives the cut.
+    expect(tpl).toContain('### 引用串联（普通群）');
+  });
+
+  it('keeps the --as section in the full export when XPI is enabled', () => {
+    const tpl = renderFullSendSkillTemplate({ BOTMUX_XPI_ENABLED: 'true' });
+    expect(tpl).toContain('对方正在执行任务时');
+    expect(tpl).toContain('--as independent');
+  });
+
+  it('omits layout chapter and row from the full export when layout is disabled', () => {
+    const tpl = renderFullSendSkillTemplate({
+      BOTMUX_XPI_ENABLED: 'false',
+      BOTMUX_REPLY_STYLE: JSON.stringify({ layout: false }),
+    });
+    expect(tpl).not.toContain('可选语义卡头');
+    expect(tpl).not.toContain('--layout');
   });
 
   it('ships a stable loader that delegates to the session-scoped command', () => {

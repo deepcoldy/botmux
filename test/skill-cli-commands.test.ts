@@ -150,13 +150,36 @@ describe('botmux skill session command', () => {
       expect(show('0')).toEqual(runSkillSessionCommand(['show', 'botmux-send'], {}).stdout);
     });
 
-  it('exports a standalone template and respects custom and disabled send skills', () => {
+  it('exports a self-contained template that survives override round-trip and respects disable', () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'false');
     const exported = runCustomizeCommand(['skill', 'show', 'botmux-send']);
-    expect(exported.stdout.trim()).toBe(SEND_SKILL.trim());
-    setSkillOverrideBody('botmux-send', '# Local guide');
-    expect(runSkillSessionCommand(['show', 'botmux-send'], {}).stdout.trim()).toBe('# Local guide');
+    expect(exported.code).toBe(0);
+    const template = exported.stdout;
+    // The export is the complete inlined template, not the compact guide and
+    // not the raw fragment table: it carries the dynamic layout chapter/row
+    // and the when-to-send list, but no virtual resource index.
+    expect(template).toContain('可选语义卡头');
+    expect(template).toContain('--layout <result');
+    expect(template).toContain('## 什么时候不用');
+    expect(template).not.toContain('## 按需查阅');
+    // XPI is off by default in this env: the experimental --as section is
+    // gated out of the export so an override cannot bypass the gating.
+    expect(template).not.toContain('对方正在执行任务时');
+    expect(template).not.toContain('--as independent');
+
+    // Export → save as override → session show must preserve the same
+    // self-contained body (override bypasses the factory renderer).
+    setSkillOverrideBody('botmux-send', template);
+    const shown = runSkillSessionCommand(['show', 'botmux-send'], {}).stdout;
+    expect(shown.trim()).toBe(template.trim());
+    expect(shown).toContain('可选语义卡头');
+    expect(shown).toContain('--layout <result');
+    expect(shown).not.toContain('对方正在执行任务时');
     expect(runSkillSessionCommand(['resources', 'botmux-send'], {}).stdout.trim()).toBe('');
     expect(runSkillSessionCommand(['read', 'botmux-send', 'cards.md'], {}).code).not.toBe(0);
+
+    setSkillOverrideBody('botmux-send', '# Local guide');
+    expect(runSkillSessionCommand(['show', 'botmux-send'], {}).stdout.trim()).toBe('# Local guide');
     setSkillDisabled('botmux-send', true);
     expect(runSkillSessionCommand(['show', 'botmux-send'], {}).code).not.toBe(0);
     expect(runSkillSessionCommand(['read', 'botmux-send', 'cards.md'], {}).code).not.toBe(0);
