@@ -1,3 +1,7 @@
+import { EventEmitter } from 'node:events';
+import * as control from '../src/utils/codex-app-control.js';
+import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
+import { CodexAppReadyAuthority, CodexAppTurnLiveness, applyTrustedCodexAppStateMarker } from '../src/utils/codex-app-turn-liveness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { describe, expect, it, vi } from 'vitest';
 import { CliProgressNotifier, cliProgressNoticeCard, type CliProgressNotice, type CliProgressNoticeDeps } from '../src/services/cli-progress-notice.js';
@@ -72,6 +76,18 @@ describe('daemon-owned CLI silence notices', () => {
     h.n.progress('om_turn', undefined, 1, 'model_output'); await h.n.poll();
     h.time(300_000); await h.n.poll(); h.time(900_000); await h.n.poll();
     expect(h.deps.send).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not deliver a muted disconnect after notifications resume', async () => {
+    const h = harness(); h.begin();
+    h.allow(false);
+    h.n.fault('om_turn', undefined, 1, 'disconnected');
+    h.allow(true);
+    await h.n.poll();
+    expect(h.deps.send).not.toHaveBeenCalled();
+    h.n.fault('om_turn', undefined, 1, 'disconnected');
+    await h.n.poll();
+    expect(h.deps.send).toHaveBeenCalledOnce();
   });
 
   it('keeps the red alert when a second disconnect races the first acknowledgement', async () => {
@@ -393,6 +409,63 @@ describe('daemon-owned CLI silence notices', () => {
 
 
 describe('worker progress observation independent of display cap', () => {
+  it.each(['same attempt', 'retry', 'different turn', 'channel restart', 'untracked busy'])(
+    'only pairs a reported disconnect with its first ready state (%s)', async scenario => {
+      const queue = new CodexAppTurnDispatchQueue();
+      queue.reserve('om_turn', 1);
+      const socket = Object.assign(new EventEmitter(), { setNoDelay: vi.fn(), write: vi.fn() });
+      const send = vi.fn();
+      const deadline = new control.CodexAppControlProofDeadline();
+      const scope = {
+        ...control, send, log: vi.fn(), lastInitConfig: { cliId: 'codex-app', sessionId: 'test' },
+        codexAppControlChannelId: 1, codexAppControlActiveSocket: socket, codexAppControlConnections: new Map(),
+        codexAppControlProven: true, codexAppSignedStateObserved: false, codexAppInterruptRequests: new Map(),
+        codexAppProofDeadline: deadline, codexAppTurnDispatchQueue: queue,
+        codexAppReadyAuthority: new CodexAppReadyAuthority(), codexAppTurnLiveness: new CodexAppTurnLiveness(),
+        applyTrustedCodexAppStateMarker, captureAttachedCodexAppProcessIdentity: vi.fn(),
+        restoreCodexAppAttestedTurn: vi.fn(), clearCodexAppEngineIdentity: vi.fn(), cleanupCodexAppControlBootstrap: vi.fn(),
+        CODEX_APP_CONTROL_ENDPOINT_RETRY_MS: 1000, queueMicrotask: vi.fn(),
+        settleCodexAppCompactBeforeGenerationChange: vi.fn(), clearCodexAppInterruptTarget: vi.fn(),
+        failPendingAtomcodeControlRequests: vi.fn(), failPendingOnlyLoopsControlRequests: vi.fn(),
+        codexAppPendingDaemonAcks: new Map(),
+      };
+      const accept = loadWorkerFunction('acceptCodexAppControlSocket', scope);
+      const marker = loadWorkerFunction('handleTrustedCodexAppMarker', scope);
+      const busy = (acceptingInput: boolean, activeReplyTurnId = 'om_turn', tracksTurn = true) =>
+        marker('state', { activeReplyTurnId, busy: true, acceptingInput, tracksTurn });
+      try {
+        accept(socket, 'endpoint', 'epoch', 1);
+        await busy(true);
+        expect(send).not.toHaveBeenCalled();
+        socket.emit('close');
+        expect(send).toHaveBeenCalledExactlyOnceWith({
+          type: 'codex_app_activity', event: 'disconnected', turnId: 'om_turn', dispatchAttempt: 1,
+        });
+        send.mockClear();
+        const turnId = scenario === 'different turn' ? 'om_next' : 'om_turn';
+        if (scenario === 'retry' || scenario === 'different turn') {
+          queue.clear();
+          queue.reserve(turnId, scenario === 'retry' ? 2 : 1);
+        }
+        if (scenario === 'channel restart') {
+          loadWorkerFunction('stopCodexAppControlChannel', scope)({ preserveDispatchRecovery: true });
+        }
+        scope.codexAppControlProven = true;
+        await busy(false, turnId);
+        expect(send).not.toHaveBeenCalled();
+        await busy(true, turnId, scenario !== 'untracked busy');
+        expect(send.mock.calls).toEqual(scenario === 'same attempt' ? [[{
+          type: 'codex_app_activity', event: 'reconnected', turnId: 'om_turn', dispatchAttempt: 1,
+        }]] : []);
+        send.mockClear();
+        await busy(true, turnId);
+        expect(send).not.toHaveBeenCalled();
+      } finally {
+        if (scope.codexAppControlConnections.has(socket)) socket.emit('close');
+        deadline.clear();
+      }
+  });
+
   it.each([
     ['codex', true, 'tool_call', 'tool_started'],
     ['codex', true, 'tool_result', 'tool_returned'],

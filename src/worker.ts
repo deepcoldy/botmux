@@ -14223,6 +14223,7 @@ async function waitForCodexAppEngineRoot(
 /** Authentication proves identity, not app-server readiness. These become true
  * only after the active generation publishes a valid signed state marker. */
 let codexAppSignedStateObserved = false;
+let codexAppDisconnectedOwner: { turnId: string; dispatchAttempt?: number } | undefined;
 let codexAppRunnerEmitsTerminalRateLimit = false;
 let codexAppInputReady = false;
 let codexAppControlFatal = false;
@@ -14536,6 +14537,7 @@ function stopCodexAppControlChannel(
   }
   codexAppPendingDaemonAcks.clear();
   codexAppControlChannelId++;
+  codexAppDisconnectedOwner = undefined;
   codexAppControlRotation = undefined;
   codexAppProofDeadline.clear();
   codexAppSignedStateObserved = false;
@@ -15008,6 +15010,7 @@ function acceptCodexAppControlSocket(
           && connection.channelId === codexAppControlChannelId) {
         const owner = codexAppTurnDispatchQueue.noticeOwner();
         if (owner && !closeRequested && !cliRestartInProgress && !codexAutoUpgrade) {
+          codexAppDisconnectedOwner = owner;
           send({ type: 'codex_app_activity', event: 'disconnected', ...owner });
         }
         codexAppProofDeadline.arm(() => {
@@ -36883,9 +36886,14 @@ async function handleTrustedCodexAppMarker(
     // This is the first actual readiness proof. Authentication alone cannot
     // clear startup/reconnect failure detection or release queued input.
     codexAppRunnerEmitsTerminalRateLimit = payload.emitsTerminalRateLimit === true;
-    if (!codexAppSignedStateObserved && state.busy && state.tracksTurn !== false) {
+    // Only the first ready state after a reported loss can clear that attempt's alert.
+    const disconnected = codexAppDisconnectedOwner;
+    codexAppDisconnectedOwner = undefined;
+    if (disconnected && state.busy && state.tracksTurn !== false) {
       const owner = codexAppTurnDispatchQueue.noticeOwner(payload.activeReplyTurnId);
-      if (owner) send({ type: 'codex_app_activity', event: 'reconnected', ...owner });
+      if (owner?.turnId === disconnected.turnId && owner.dispatchAttempt === disconnected.dispatchAttempt) {
+        send({ type: 'codex_app_activity', event: 'reconnected', ...owner });
+      }
     }
     codexAppSignedStateObserved = true;
     codexAppInputReady = true;
