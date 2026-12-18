@@ -19,7 +19,7 @@ import {
   isHistoryPage,
   sessionHistoryRequests,
 } from './history-client.js';
-import { mergeHydratedCards } from './card-hydration.js';
+import { mergeHydratedCards, type CardBaseVersion } from './card-hydration.js';
 import type { HistoryMessageItem, HistoryReaction, HistoryState } from './types.js';
 
 const REACTIONS_PER_VISIBLE_BATCH = 12;
@@ -51,9 +51,10 @@ export function useSessionHistoryState() {
   const cardPendingIdsRef = useRef<Set<string>>(new Set());
   const cardInflightIdsRef = useRef<Set<string>>(new Set());
   const cardAttemptsRef = useRef<Map<string, number>>(new Map());
-  // Ids the server explicitly reported as deferred (partial Format A cards that
-  // must be replaced by the full /cards resolution, not fill-only).
-  const cardReplaceIdsRef = useRef<Set<string>>(new Set());
+  // Per-id nonce for replace intent. An old batch may clear only the generation
+  // it captured, never a newer refresh's re-armed replacement intent.
+  const cardReplaceVersionsRef = useRef(new Map<string, number>());
+  const cardReplaceVersionCounterRef = useRef(0);
   const cardControllersRef = useRef<Set<AbortController>>(new Set());
 
   const clearCardHydrationTimer = useCallback(() => {
@@ -64,7 +65,7 @@ export function useSessionHistoryState() {
   const cancelCardHydration = useCallback(() => {
     clearCardHydrationTimer();
     cardPendingIdsRef.current.clear();
-    cardReplaceIdsRef.current.clear();
+    cardReplaceVersionsRef.current.clear();
     for (const controller of cardControllersRef.current) controller.abort();
     cardControllersRef.current.clear();
   }, [clearCardHydrationTimer]);
@@ -72,7 +73,7 @@ export function useSessionHistoryState() {
   const patchHydratedCards = useCallback((
     sessionId: string,
     hydrated: Record<string, { card?: HistoryMessageItem['card']; content?: string }>,
-    baseVersionById?: ReadonlyMap<string, { content?: string; updateTime?: number }>,
+    baseVersionById?: ReadonlyMap<string, CardBaseVersion>,
     replaceIds?: ReadonlySet<string>,
   ): void => {
     startTransition(() => {
@@ -84,7 +85,10 @@ export function useSessionHistoryState() {
         // LRU projection does not carry stale deferred ids across a reopen.
         const applied = new Set(appliedIds);
         const deferredCardIds = (prev.deferredCardIds ?? []).filter(id => !applied.has(id));
-        return { ...prev, messages, deferredCardIds };
+        const deferredCardCount = prev.deferredCardIds
+          ? deferredCardIds.length
+          : Math.max(0, (prev.deferredCardCount ?? 0) - appliedIds.length);
+        return { ...prev, messages, deferredCardIds, deferredCardCount };
       });
     });
   }, []);
@@ -98,16 +102,24 @@ export function useSessionHistoryState() {
     if (ids.length === 0) return;
 
     ids.forEach(id => cardInflightIdsRef.current.add(id));
-    // Snapshot the content/updateTime each id had when this batch was built.
-    // A newer list refresh that changes either (including a same-text card version
-    // bump) invalidates the stale batch's patch (compare-and-swap).
+    // Snapshot content/updateTime and the immutable card reference. A refresh
+    // that changes any of them invalidates this batch's patch (compare-and-swap).
     const currentMessages = historyStateRef.current?.messages ?? [];
-    const baseVersionById = new Map<string, { content?: string; updateTime?: number }>(
+    const baseVersionById = new Map<string, CardBaseVersion>(
       ids.map(id => {
         const msg = currentMessages.find(m => m.messageId === id);
-        return [id, { content: msg?.content, updateTime: msg?.updateTime }];
+        return [id, { content: msg?.content, updateTime: msg?.updateTime, card: msg?.card }];
       }),
     );
+    // Capture replace generations with the batch. A refresh can re-arm an id
+    // while this request is in flight; this batch must neither consume nor clear
+    // that newer generation.
+    const replaceVersions = new Map<string, number>();
+    for (const id of ids) {
+      const version = cardReplaceVersionsRef.current.get(id);
+      if (version !== undefined) replaceVersions.set(id, version);
+    }
+    const replaceIds = new Set(replaceVersions.keys());
     const controller = new AbortController();
     cardControllersRef.current.add(controller);
     try {
@@ -120,15 +132,15 @@ export function useSessionHistoryState() {
       if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
       const cardsByMessageId = body?.cardsByMessageId as Record<string, { card?: HistoryMessageItem['card']; content?: string }> | undefined;
       if (cardsByMessageId && typeof cardsByMessageId === 'object') {
-        const replaceIds = new Set(ids.filter(id => cardReplaceIdsRef.current.has(id)));
         patchHydratedCards(sessionId, cardsByMessageId, baseVersionById, replaceIds);
       }
-      // HTTP 200: the server made its bounded best effort. Returned cards are
-      // patched; unreturned ids are not hot-retried within this trigger. Clear
-      // replace intent for the batch; a newer page commit re-arms if needed.
+      // HTTP 200: the server made its bounded best effort. Clear only the replace
+      // generations captured by this batch; newer re-arms have a different nonce.
       for (const id of ids) {
         cardAttemptsRef.current.delete(id);
-        cardReplaceIdsRef.current.delete(id);
+        if (cardReplaceVersionsRef.current.get(id) === replaceVersions.get(id)) {
+          cardReplaceVersionsRef.current.delete(id);
+        }
       }
     } catch (error) {
       if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
@@ -166,7 +178,7 @@ export function useSessionHistoryState() {
       if (!CARD_ID_RE.test(id)) continue;
       if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
       cardPendingIdsRef.current.add(id);
-      cardReplaceIdsRef.current.add(id);
+      cardReplaceVersionsRef.current.set(id, ++cardReplaceVersionCounterRef.current);
     }
     for (const message of messages) {
       const id = message.messageId;
@@ -276,6 +288,17 @@ export function useSessionHistoryState() {
             })
             : [];
           const mergedLatest = mergeOptimisticHistoryMessages(latest, prev.messages);
+          const messages = preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest;
+          // Reconcile rather than union forever: older ids survive only with their
+          // preserved messages; latest ids are owned by this fresh page. A latest
+          // card that is now fully resolved therefore leaves the deferred set.
+          const preservedOlderIds = new Set(preservedOlder.map(message => message.messageId).filter(Boolean));
+          const visibleIds = new Set(messages.map(message => message.messageId).filter(Boolean));
+          const deferredCardIds = Array.from(new Set([
+            ...(prev.deferredCardIds ?? []).filter(id => preservedOlderIds.has(id)),
+            ...(Array.isArray(body.deferredCardIds) ? body.deferredCardIds : [])
+              .filter((id: unknown): id is string => typeof id === 'string' && visibleIds.has(id)),
+          ]));
           return {
             ...prev,
             loading: false,
@@ -285,12 +308,9 @@ export function useSessionHistoryState() {
             staleHint: undefined,
             ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
             scope: body.scope === 'chat' ? 'chat' : body.scope === 'thread' ? 'thread' : prev.scope,
-            deferredCardCount: typeof body.deferredCardCount === 'number' ? body.deferredCardCount : 0,
-            deferredCardIds: Array.from(new Set([
-              ...(prev.deferredCardIds ?? []),
-              ...(Array.isArray(body.deferredCardIds) ? body.deferredCardIds : []),
-            ])),
-            messages: preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest,
+            deferredCardCount: deferredCardIds.length,
+            deferredCardIds,
+            messages,
             ...(loadedOlderRef.current
               ? {}
               : {
@@ -375,7 +395,7 @@ export function useSessionHistoryState() {
         setHistoryState(prev => prev && prev.sessionId === sessionId ? {
           ...pageState,
           deferredCardCount: typeof body.deferredCardCount === 'number' ? body.deferredCardCount : 0,
-          deferredCardIds: Array.from(new Set([...(prev.deferredCardIds ?? []), ...deferredIds])),
+          deferredCardIds: Array.from(new Set(deferredIds)),
           messages: mergeOptimisticHistoryMessages(pageState.messages, prev.messages),
         } : prev);
         if (body.cacheHit === true) {
@@ -451,17 +471,21 @@ export function useSessionHistoryState() {
             if (!currentState || currentState.sessionId !== sessionId || requestGenRef.current !== seq) return currentState;
             const seen = new Set(currentState.messages.map(message => message.messageId).filter(Boolean));
             const uniqueOlder = older.filter(message => !message.messageId || !seen.has(message.messageId));
+            const messages = [...uniqueOlder, ...currentState.messages];
+            const visibleIds = new Set(messages.map(message => message.messageId).filter(Boolean));
+            const deferredCardIds = Array.from(new Set([
+              ...(currentState.deferredCardIds ?? []),
+              ...deferredIds,
+            ])).filter(id => visibleIds.has(id));
             return {
               ...currentState,
               loadingMore: false,
               loadMoreFailed: false,
-              messages: [...uniqueOlder, ...currentState.messages],
+              messages,
               hasMore: Boolean(body.hasMore && body.pageToken),
               pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
-              deferredCardCount: typeof body.deferredCardCount === 'number'
-                ? body.deferredCardCount
-                : currentState.deferredCardCount,
-              deferredCardIds: Array.from(new Set([...(currentState.deferredCardIds ?? []), ...deferredIds])),
+              deferredCardCount: deferredCardIds.length,
+              deferredCardIds,
             };
           });
         });

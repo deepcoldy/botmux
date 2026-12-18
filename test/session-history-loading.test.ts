@@ -57,18 +57,20 @@ describe('Dashboard session-history browser LRU', () => {
     expect(cache.has('s-huge')).toBe(false);
   });
 
-  it('never retains a continuation cursor after trimming away its prefix', () => {
-    const cache = new SessionHistoryLruCache({ maxMessagesPerSession: 2 });
-    cache.put('s-trimmed', {
-      ...state('s-trimmed', [message('om_1'), message('om_2'), message('om_3')]),
-      hasMore: true,
-      pageToken: 'cursor-at-om-1',
+  it('drops deferred card ids whose messages were trimmed from the cache', () => {
+    const cache = new SessionHistoryLruCache({ maxMessagesPerSession: 1 });
+    cache.put('s-deferred-trim', {
+      ...state('s-deferred-trim', [
+        { ...message('om_old'), msgType: 'interactive', card: { schema: '1.0', elements: [] } },
+        message('om_new'),
+      ]),
+      deferredCardIds: ['om_old'],
+      deferredCardCount: 1,
     }, true);
-    const cached = cache.get('s-trimmed');
-    expect(cached?.state.messages.map(item => item.messageId)).toEqual(['om_2', 'om_3']);
-    expect(cached?.state.hasMore).toBe(false);
-    expect(cached?.state.pageToken).toBeUndefined();
-    expect(cached?.loadedOlder).toBe(false);
+    const cached = cache.get('s-deferred-trim');
+    expect(cached?.state.messages.map(item => item.messageId)).toEqual(['om_new']);
+    expect(cached?.state.deferredCardIds ?? []).toEqual([]);
+    expect(cached?.state.deferredCardCount).toBe(0);
   });
 });
 

@@ -52,6 +52,16 @@ describe('mergeHydratedCards', () => {
     expect(result.messages[0]?.card?.schema).toBe('2.0');
   });
 
+  it('rejects replacement when the captured card identity changed, even with equal text and updateTime', () => {
+    const previousCard = { schema: '1.0' as const, elements: [] };
+    const freshCard = { schema: '2.0' as const, elements: [{ tag: 'markdown', content: 'fresh' }] };
+    const current = [message({ messageId: 'om_d', content: 'same', updateTime: 5, card: freshCard })];
+    const base = new Map([['om_d', { content: 'same', updateTime: 5, card: previousCard }]]);
+    const result = mergeHydratedCards(current, { om_d: { card: goodCard } }, base, new Set(['om_d']));
+    expect(result.messages).toBe(current);
+    expect(result.appliedIds).toEqual([]);
+  });
+
   it('applies when content/updateTime match and preserves optimistic markers', () => {
     const current = [message({ messageId: 'om_1', content: 'fb', updateTime: 5, _optimistic: true } as HistoryMessageItem)];
     const base = new Map([['om_1', { content: 'fb', updateTime: 5 }]]);

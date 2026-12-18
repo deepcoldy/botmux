@@ -9,6 +9,9 @@ export interface HydratedCardEntry {
 export interface CardBaseVersion {
   content?: string;
   updateTime?: number;
+  /** Immutable card reference captured with the page; any new card projection
+   *  invalidates an older replace batch even when text/updateTime are equal. */
+  card?: HistoryMessageItem['card'];
 }
 
 export interface HydratedCardMergeResult {
@@ -25,9 +28,9 @@ export interface HydratedCardMergeResult {
  * - Fill-only by default: a message that already carries a resolved `card` is
  *   never overwritten. Ids explicitly reported as server-deferred (partial
  *   Format A cards) may be replaced, still under the CAS version guard.
- * - Compare-and-swap on the content/updateTime the batch was built from: if a
- *   newer list refresh changed either (including a same-text card version bump),
- *   the stale batch is skipped entirely.
+ * - Compare-and-swap on the content/updateTime/card reference captured with the
+ *   batch: if a newer list refresh changes any of them, the stale batch is
+ *   skipped entirely (including a same-text/same-updateTime card replacement).
  * - Only `card` is written; the list/refresh owns `content`, so an older batch
  *   can never clobber newer text. Client-only fields (reactions, optimistic
  *   markers) are preserved.
@@ -48,7 +51,9 @@ export function mergeHydratedCards(
     if (existing.card && !forceReplace) return existing;
     if (baseVersionById) {
       const base = baseVersionById.get(id);
-      if (base && (existing.content !== base.content || existing.updateTime !== base.updateTime)) {
+      if (base && (existing.content !== base.content
+        || existing.updateTime !== base.updateTime
+        || existing.card !== base.card)) {
         return existing;
       }
     }

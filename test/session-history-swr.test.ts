@@ -441,6 +441,35 @@ describe('session history SWR controller', () => {
     expect(api.historyState?.messages.find(m => m.messageId === 'om_a')?.card).toBeDefined();
   });
 
+  it('preserves a re-armed replace generation so an overlapping follow-up can replace the partial card', async () => {
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    const partialCard = { schema: '1.0', elements: [{ tag: 'markdown', content: 'partial' }] };
+    const fullCard = { schema: '2.0', elements: [{ tag: 'markdown', content: 'full' }] };
+    await act(async () => api.openHistoryById('s-replace-generation'));
+    await act(async () => router.history[0]!.resolve(response([
+      { messageId: 'om_a', msgType: 'interactive', content: 'fb1', card: partialCard as any },
+    ], { deferredCardIds: ['om_a'], deferredCardCount: 1 })));
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+
+    await act(async () => { void api.refreshHistoryModal('s-replace-generation'); });
+    await act(async () => router.history[1]!.resolve(response([
+      { messageId: 'om_a', msgType: 'interactive', content: 'fb2', card: partialCard as any },
+    ], { deferredCardIds: ['om_a'], deferredCardCount: 1 })));
+    // A's content CAS fails, and its cleanup must not consume B's replace nonce.
+    await act(async () => router.cards[0]!.resolve(cardsResponse({ om_a: { card: fullCard } })));
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(2);
+    await act(async () => router.cards[1]!.resolve(cardsResponse({ om_a: { card: fullCard } })));
+    await flush();
+    const message = api.historyState?.messages[0];
+    expect(message?.content).toBe('fb2');
+    expect(message?.card?.schema).toBe('2.0');
+    expect(api.historyState?.deferredCardIds ?? []).toEqual([]);
+  });
+
   it('discards a stale card batch whose base content a newer refresh changed (R3-2 CAS)', async () => {
     vi.useFakeTimers();
     const router = routedFetch();
@@ -524,6 +553,61 @@ describe('session history SWR controller', () => {
     const msg = api.historyState?.messages.find(m => m.messageId === 'om_deferred');
     expect(msg?.card?.schema).toBe('2.0');
     expect(msg?.card?.elements[0]).toMatchObject({ content: 'full-resolution' });
+  });
+
+  it('reconciles a latest deferred id resolved by refresh and does not rehydrate it after reopen', async () => {
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    const fullCard = { schema: '2.0', elements: [{ tag: 'markdown', content: 'full' }] };
+    await act(async () => api.openHistoryById('s-refresh-reconcile'));
+    await act(async () => router.history[0]!.resolve(response([
+      { messageId: 'om_a', msgType: 'interactive', content: 'partial', card: { schema: '1.0', elements: [] } as any },
+    ], { deferredCardIds: ['om_a'], deferredCardCount: 1 })));
+
+    await act(async () => { void api.refreshHistoryModal('s-refresh-reconcile'); });
+    await act(async () => router.history[1]!.resolve(response([
+      { messageId: 'om_a', msgType: 'interactive', content: 'resolved', card: fullCard as any },
+    ])));
+    expect(api.historyState?.deferredCardIds ?? []).toEqual([]);
+    expect(api.historyState?.deferredCardCount).toBe(0);
+
+    await act(async () => api.closeHistoryModal());
+    await act(async () => api.openHistoryById('s-refresh-reconcile'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(router.cards).toHaveLength(0);
+    await act(async () => router.history[2]!.resolve(response([
+      { messageId: 'om_a', msgType: 'interactive', content: 'resolved', card: fullCard as any },
+    ])));
+    await flush();
+  });
+
+  it('rejects an old replace batch when refresh changes card identity without changing content or updateTime', async () => {
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    const partial = { schema: '1.0', elements: [{ tag: 'markdown', content: 'partial-a' }] };
+    const fresh = { schema: '2.0', elements: [{ tag: 'markdown', content: 'fresh-full-b' }] };
+    const stale = { schema: '2.0', elements: [{ tag: 'markdown', content: 'stale-old-a' }] };
+    await act(async () => api.openHistoryById('s-card-identity-cas'));
+    await act(async () => router.history[0]!.resolve(response([
+      { messageId: 'om_a', msgType: 'interactive', content: 'same', updateTime: 1000, card: partial as any },
+    ], { deferredCardIds: ['om_a'], deferredCardCount: 1 })));
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+
+    await act(async () => { void api.refreshHistoryModal('s-card-identity-cas'); });
+    await act(async () => router.history[1]!.resolve(response([
+      { messageId: 'om_a', msgType: 'interactive', content: 'same', updateTime: 1000, card: fresh as any },
+    ])));
+    expect(api.historyState?.messages[0]?.card?.elements[0]).toMatchObject({ content: 'fresh-full-b' });
+
+    await act(async () => router.cards[0]!.resolve(cardsResponse({ om_a: { card: stale } })));
+    await flush();
+    expect(api.historyState?.messages[0]?.card?.elements[0]).toMatchObject({ content: 'fresh-full-b' });
+    expect(api.historyState?.deferredCardIds ?? []).toEqual([]);
+    expect(sessionHistoryLruCache.get('s-card-identity-cas')?.state.messages[0]?.card?.elements[0])
+      .toMatchObject({ content: 'fresh-full-b' });
   });
 
   it('skips deleted interactive messages when collecting card ids (P3)', async () => {

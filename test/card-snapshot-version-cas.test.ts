@@ -43,9 +43,79 @@ describe('SessionHistoryCardCache version CAS', () => {
 
   it('recordResolved rejects a version-less write over a versioned snapshot', () => {
     const cache = new SessionHistoryCardCache({ now: () => 1_000 });
-    cache.recordResolved('om_1', v2, { messageUpdateTime: 2000 }, 0);
+    const initialRevision = cache.peekRevision('om_1');
+    cache.recordResolved('om_1', v2, { messageUpdateTime: 2000 }, initialRevision);
     const rev = cache.peekRevision('om_1');
     expect(cache.recordResolved('om_1', v1, undefined, rev)).toBe(false);
     expect(cache.getEntry('om_1')?.card).toMatchObject({ body: { elements: [{ content: 'v2' }] } });
+  });
+
+  it('rejects a stale revision even when both writes carry the same message version', () => {
+    const cache = new SessionHistoryCardCache();
+    const expected = cache.peekRevision('om_1');
+    expect(cache.recordResolved('om_1', v1, { messageUpdateTime: 1000 }, expected)).toBe(true);
+    expect(cache.recordResolved('om_1', v2, { messageUpdateTime: 1000 }, expected)).toBe(false);
+    expect(cache.getEntry('om_1')?.card).toMatchObject({ body: { elements: [{ content: 'v1' }] } });
+  });
+
+  it('allows a strictly newer message version to win after the revision moved', () => {
+    const cache = new SessionHistoryCardCache();
+    const expected = cache.peekRevision('om_1');
+    expect(cache.recordResolved('om_1', v1, { messageUpdateTime: 1000 }, expected)).toBe(true);
+    expect(cache.recordResolved('om_1', v2, { messageUpdateTime: 2000 }, expected)).toBe(true);
+    expect(cache.getEntry('om_1')?.card).toMatchObject({ body: { elements: [{ content: 'v2' }] } });
+  });
+
+  it('does not delete a newer action snapshot when a stale resolution is malformed', () => {
+    const cache = new SessionHistoryCardCache();
+    cache.record('om_1', v2);
+    const revision = cache.peekRevision('om_1');
+    expect(cache.recordResolved('om_1', 'not-json', undefined, revision)).toBe(false);
+    expect(cache.peekRevision('om_1')).toBe(revision);
+    expect(cache.getEntry('om_1')?.card).toMatchObject({ body: { elements: [{ content: 'v2' }] } });
+  });
+
+  it('does not reuse revision zero after the current entry is evicted', () => {
+    const cache = new SessionHistoryCardCache({ maxEntries: 1 });
+    const expected = cache.peekRevision('om_1');
+    expect(cache.recordResolved('om_1', v2, undefined, expected)).toBe(true);
+    cache.record('om_other', v1);
+    expect(cache.getEntry('om_1')).toBeUndefined();
+    expect(cache.recordResolved('om_1', v1, undefined, expected)).toBe(false);
+    expect(cache.getEntry('om_1')).toBeUndefined();
+  });
+
+  it('fails closed when bounded revision metadata itself was evicted', () => {
+    const cache = new SessionHistoryCardCache({ maxEntries: 1 });
+    const expected = cache.peekRevision('om_1');
+    cache.peekRevision('om_2');
+    cache.peekRevision('om_3');
+    expect(cache.recordResolved('om_1', v1, undefined, expected)).toBe(false);
+    expect(cache.getEntry('om_1')).toBeUndefined();
+  });
+
+  it.each(['delete', 'ttl', 'invalid-action'])('invalidates an in-flight revision on %s', kind => {
+    let now = 1_000;
+    const cache = new SessionHistoryCardCache({ now: () => now, ttlMs: 1_000 });
+    expect(cache.record('om_1', v2)).toBe(true);
+    const expected = cache.peekRevision('om_1');
+    if (kind === 'delete') cache.delete('om_1');
+    if (kind === 'ttl') {
+      now += 1_001;
+      expect(cache.getEntry('om_1')).toBeUndefined();
+    }
+    if (kind === 'invalid-action') expect(cache.record('om_1', 'not-json')).toBe(false);
+    expect(cache.recordResolved('om_1', v1, undefined, expected)).toBe(false);
+    expect(cache.getEntry('om_1')).toBeUndefined();
+  });
+
+  it('preserves the current winner when a resolved write exceeds its size budget', () => {
+    const cache = new SessionHistoryCardCache({ maxEntryBytes: 256 });
+    const expected = cache.peekRevision('om_1');
+    expect(cache.recordResolved('om_1', v1, { messageUpdateTime: 1000 }, expected)).toBe(true);
+    const revision = cache.peekRevision('om_1');
+    const oversized = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'x'.repeat(1024) }] } });
+    expect(cache.recordResolved('om_1', oversized, { messageUpdateTime: 2000 }, revision)).toBe(false);
+    expect(cache.getEntry('om_1')?.card).toMatchObject({ body: { elements: [{ content: 'v1' }] } });
   });
 });

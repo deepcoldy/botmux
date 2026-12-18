@@ -1896,6 +1896,7 @@ export async function handleSessionHistoryGet(
     // A foreground background-refresh can request the rest; idle preloads never
     // spend Feishu QPS on cold card detail reads at all.
     const resolvedCards = new Map<string, { text: string; structuredContent: string; updateTime?: number } | null>();
+    const fullyResolvedCardIds = new Set<string>();
     const selectedCardIds = preload
       ? []
       : resolveAllCards
@@ -1919,14 +1920,12 @@ export async function handleSessionHistoryGet(
             timeoutMs: remainingMs,
             signal,
           }).catch(() => null);
-          resolvedCards.set(mid, resolved);
+          let accepted = false;
           // Do not positively cache the upgrade placeholder (including its JSON
-          // B-face): pinning it would suppress later real resolution. The
-          // structural test keeps legitimate cards that merely quote the notice.
-          // Strict revision + message-version CAS prevents stale concurrent
-          // resolutions from rolling back a newer snapshot.
+          // B-face): pinning it would suppress later real resolution. Only a
+          // write that wins revision + version CAS may be used as a resolved card.
           if (resolved?.structuredContent && !isUpgradeFallbackCardContent(resolved.structuredContent)) {
-            recordResolvedCardSnapshot(mid, resolved.structuredContent, {
+            accepted = recordResolvedCardSnapshot(mid, resolved.structuredContent, {
               larkAppId: appId,
               chatId: session.chatId,
               ...(resolved.updateTime !== undefined
@@ -1936,13 +1935,21 @@ export async function handleSessionHistoryGet(
                   : {}),
             }, expectedRevision);
           }
+          if (accepted && resolved) {
+            fullyResolvedCardIds.add(mid);
+            resolvedCards.set(mid, resolved);
+          } else {
+            // Preserve useful resolver A-side text, but never adopt a degraded or
+            // CAS-losing B-side card. The id remains deferred for /cards retry.
+            resolvedCards.set(mid, resolved ? { ...resolved, structuredContent: '' } : null);
+          }
         }
       }));
     }
     // Cold cards the first-paint pass did not fully resolve. The client hydrates
     // exactly these ids via /cards — including Format A cards that already carry a
     // partial `card` — so the `!card` scan alone cannot skip them.
-    const deferredCardIds = cardResolveIds.filter(mid => !resolvedCards.get(mid));
+    const deferredCardIds = cardResolveIds.filter(mid => !fullyResolvedCardIds.has(mid));
     const deferredCardCount = deferredCardIds.length;
 
     const structured = page.messages.map((rawMsg: any) => {
@@ -2144,11 +2151,14 @@ export async function handleSessionHistoryCardsGet(
       const parsed = tryParseCardJson(resolved.structuredContent);
       const card = parsed ? normalizeCardData(parsed, 'merged', resolved.text) : null;
       if (!card) continue;
-      recordResolvedCardSnapshot(mid, resolved.structuredContent, {
+      const stored = recordResolvedCardSnapshot(mid, resolved.structuredContent, {
         larkAppId: appId,
         chatId: session.chatId,
         ...(resolved.updateTime !== undefined ? { messageUpdateTime: resolved.updateTime } : {}),
       }, expectedRevision);
+      // A CAS loser must not reach the caller either: leave the id deferred so a
+      // later pass can read/resolve the currently winning version instead.
+      if (!stored) continue;
       cardsByMessageId[mid] = { card, content: resolved.text };
     }
   }));

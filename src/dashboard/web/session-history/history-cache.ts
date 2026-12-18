@@ -36,13 +36,18 @@ function stateForCache(
   messages: HistoryMessageItem[],
   clearCursor: boolean,
 ): HistoryState {
+  const retainedIds = new Set(messages.map(message => message.messageId).filter(Boolean));
+  // Count- or byte-driven truncation must not retain orphan hydration intents.
+  const deferredCardIds = Array.isArray(state.deferredCardIds)
+    ? state.deferredCardIds.filter(id => retainedIds.has(id))
+    : undefined;
   return {
     sessionId,
     loading: false,
     loadingMore: false,
-    deferredCardCount: state.deferredCardCount ?? 0,
-    ...(Array.isArray(state.deferredCardIds) && state.deferredCardIds.length > 0
-      ? { deferredCardIds: state.deferredCardIds }
+    deferredCardCount: deferredCardIds ? deferredCardIds.length : (state.deferredCardCount ?? 0),
+    ...(deferredCardIds && deferredCardIds.length > 0
+      ? { deferredCardIds }
       : {}),
     messages,
     ...(state.ownerOpenId ? { ownerOpenId: state.ownerOpenId } : {}),
