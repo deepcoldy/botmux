@@ -122,6 +122,18 @@ describe('current actor client contract', () => {
     expect(() => resolveBotmuxAncestorContext(20, root)).toThrow(CurrentActorError);
   });
 
+  it.skipIf(process.platform !== 'linux')('rejects conflicting ancestor data dirs for the same BotMux session', () => {
+    const root = mkdtempSync(join(tmpdir(), 'actor-env-'));
+    const env = {
+      BOTMUX: '1', BOTMUX_SESSION_ID: 's1', BOTMUX_LARK_APP_ID: 'cli_app',
+      BOTMUX_DAEMON_IPC_PORT: '7951',
+    };
+    writeProcEnv(root, 20, 10, { ...env, SESSION_DATA_DIR: '/tmp/actor-data-a' });
+    writeProcEnv(root, 10, 1, { ...env, SESSION_DATA_DIR: '/tmp/actor-data-b' });
+    expect(() => resolveBotmuxAncestorContext(20, root)).toThrow(CurrentActorError);
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it.skipIf(process.platform !== 'linux')('skips a narrow tool shell and ignores an outer daemon session', () => {
     const root = mkdtempSync(join(tmpdir(), 'actor-env-'));
     writeProcEnv(root, 30, 20, {

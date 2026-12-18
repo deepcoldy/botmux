@@ -180,8 +180,8 @@ export function resolveBotmuxAncestorContext(
   if (procRoot === '/proc' && process.platform !== 'linux' && process.platform !== 'darwin') {
     throw new CurrentActorError('current actor ancestor attestation is unsupported');
   }
-  const contexts: BotmuxAncestorContext[] = [];
-  let nearestEnv: Record<string, string> | undefined;
+  type AttestedContext = BotmuxAncestorContext & { dataDir?: string };
+  const contexts: AttestedContext[] = [];
   let pid = startPid;
   for (let depth = 0; depth < 32 && pid > 1; depth++) {
     if (isTmuxServerProcess(pid, procRoot)) break;
@@ -199,8 +199,10 @@ export function resolveBotmuxAncestorContext(
           sessionId: env.BOTMUX_SESSION_ID,
           larkAppId: env.BOTMUX_LARK_APP_ID,
           ipcPort,
+          ...(env.SESSION_DATA_DIR?.trim() || env.HOME
+            ? { dataDir: resolveBotmuxDataDir({ env }) }
+            : {}),
         });
-        nearestEnv ??= env;
       }
     }
     const parent = parentPid(pid, procRoot);
@@ -215,6 +217,8 @@ export function resolveBotmuxAncestorContext(
   if (sameSession.some(context => (
     context.larkAppId !== nearest.larkAppId
     || context.ipcPort !== nearest.ipcPort
+    || (context.dataDir !== undefined && nearest.dataDir !== undefined
+      && context.dataDir !== nearest.dataDir)
   ))) {
     throw new CurrentActorError('current actor ancestor attestation failed');
   }
@@ -222,17 +226,18 @@ export function resolveBotmuxAncestorContext(
   // that outer session id above the current worker. Select the nearest complete
   // session; resolveCurrentActor then binds it to the live process marker.
   // The registry location comes from the same kernel-held ancestor env as the
-  // session id; the caller's own SESSION_DATA_DIR/HOME cannot select it. The
-  // descriptor is a routing hint like the env port; only a valid loopback port
-  // may replace the already-valid ancestor port, and the env port stays
-  // available as the fallback for resolveCurrentActor.
-  const ancestorEnv = nearestEnv ?? {};
-  if (!ancestorEnv.SESSION_DATA_DIR?.trim() && !ancestorEnv.HOME) return nearest;
-  const dataDir = resolveBotmuxDataDir({ env: ancestorEnv });
+  // session id; the caller's own SESSION_DATA_DIR/HOME cannot select it. Every
+  // same-session ancestor must agree on that location when both have one, so a
+  // poisoned wrapper cannot override the genuine CLI's registry. The descriptor
+  // is a routing hint like the env port; only a valid loopback port may replace
+  // the already-valid ancestor port, and the env port stays available as the
+  // fallback for resolveCurrentActor.
+  const { dataDir, ...inherited } = nearest;
+  if (!dataDir) return inherited;
   const livePort = parseDaemonIpcPort(findOnlineDaemon(nearest.larkAppId, dataDir)?.ipcPort);
-  return livePort === undefined || livePort === nearest.ipcPort
-    ? nearest
-    : { ...nearest, ipcPort: livePort, fallbackIpcPort: nearest.ipcPort };
+  return livePort === undefined || livePort === inherited.ipcPort
+    ? inherited
+    : { ...inherited, ipcPort: livePort, fallbackIpcPort: inherited.ipcPort };
 }
 
 function isCurrentActorDocument(value: unknown): value is CurrentActorDocument {
