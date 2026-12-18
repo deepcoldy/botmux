@@ -141,6 +141,8 @@ describe('management terminal layout', () => {
     expect(state.resizeSent).toBe(false);
     expect(state.selectedBottom).toBeGreaterThan(state.viewportTop);
     expect(state.selectedBottom).toBeLessThanOrEqual(state.viewportBottom);
+    // 固定原生网格不是「跟随其它端」：容器与网格尺寸不同是设计使然，不能显示接管提示。
+    await expect.poll(() => page.locator('.terminal-follow-badge').count()).toBe(0);
     await expect.poll(() => page.locator('.terminal-empty').count()).toBe(0);
 
     // Reading older output stays under the reader's control; keyboard input returns to the live menu.
@@ -156,6 +158,11 @@ describe('management terminal layout', () => {
     expect(await page.evaluate(() => (window as any).view.element.scrollTop)).toBe(0);
     await page.evaluate(() => (window as any).view.term.input('\x1b[B', true));
     await expect.poll(() => page.evaluate(() => (window as any).view.element.scrollTop)).toBeGreaterThan(100);
+    // 键盘输入会触发 claimSize，但固定网格必须连 resize 控制帧都不发。
+    const resizeAfterInput = await page.evaluate(() => (window as any).socket.sent.some(
+      (data: unknown) => typeof data === 'string' && JSON.parse(data).t === 'resize',
+    ));
+    expect(resizeAfterInput).toBe(false);
     await page.evaluate(() => (window as any).view.setFontSize(17));
     await page.setViewportSize({ width: 1100, height: 500 });
     await expect.poll(() => page.evaluate(() => {

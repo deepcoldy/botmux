@@ -923,6 +923,12 @@ export class HostTerminalView {
 
   /** 网格和本地容器对不上 = 正按别的端的尺寸显示（UI 上提示「跟随其它端」）。 */
   private updateFollowing(): void {
+    // 固定原生网格（托管 tmux）的尺寸由 tmux 窗口决定，刻意不随浏览器容器协商；
+    // 这里不存在「别的端主导尺寸」，也不能点按接管，因此不显示「跟随其它端」徽章。
+    if (this.info?.fixedSize) {
+      if (this.following) { this.following = false; this.onChange(); }
+      return;
+    }
     const want = this.active ? this.containerGrid() : null;
     const following = !!want && (want.cols !== this.term.cols || want.rows !== this.term.rows);
     if (following !== this.following) {
