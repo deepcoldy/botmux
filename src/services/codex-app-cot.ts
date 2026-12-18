@@ -173,8 +173,18 @@ function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
   if (text.length < STREAM_CHUNK_TARGET_CHARS) return 0;
   const space = text.lastIndexOf(' ', STREAM_CHUNK_TARGET_CHARS);
   if (space > STREAM_CHUNK_TARGET_CHARS / 2) return space + 1;
-  // A version prefix or sign can itself be the last character of this delta.
-  const numberStart = text.slice(0, STREAM_CHUNK_TARGET_CHARS).search(/[vV+\d-][\d.]*$/);
+  // At a delta boundary the same character can start a version or end a
+  // token such as 120V or C++. Keep the whole token when it fits.
+  const chunk = text.slice(0, STREAM_CHUNK_TARGET_CHARS);
+  const tokenStart = chunk.search(/[\w.+-]+$/);
+  if (tokenStart > 0) return tokenStart;
+  // For an overlong identifier, confirm a possible numeric prefix before
+  // splitting it off. Otherwise keep advancing even on a run of digits.
+  if (tokenStart === 0 && /[vV+-]$/.test(chunk)) {
+    if (text.length === chunk.length && !trailingWhitespace) return 0;
+    if (/\d/.test(text.charAt(chunk.length))) return chunk.length - 1;
+  }
+  const numberStart = chunk.search(/[vV+-]?\d[\d.]*$/);
   return numberStart > 0 ? numberStart : STREAM_CHUNK_TARGET_CHARS;
 }
 

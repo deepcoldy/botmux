@@ -55,33 +55,33 @@ describe('CodexAppCotCollector', () => {
     expect(collector.observe('item/completed', { item: { ...item, text } })).toEqual([]);
   });
 
-  it('keeps a version together across long unspaced progress chunks', () => {
+  it.each(['3.79.0', 'v3.79.0', 'V3.79.0', '-0.25', '+0.25', '120V', 'C+', 'C++', 'rev3.79.0'])(
+    'keeps %s intact across unspaced progress chunks', value => {
+      for (let length = 1; length < 200; length++) {
+        const prefix = '长'.repeat(length);
+        for (let offset = value.length; offset > 0; offset--) {
+          const collector = new CodexAppCotCollector();
+          const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+          const text = prefix + value + '，继续。结束';
+          const entries = [
+            ...send(prefix + value.slice(0, offset)),
+            ...send(value.slice(offset) + '，继续。'),
+            ...collector.observe('item/completed', { item: { type: 'reasoning', id: 'r', summary: [text] } }),
+          ];
+          const parts = entries.map(entry => entry.kind === 'thinking' ? entry.text : '');
+          expect(parts.join('')).toBe(text);
+          expect(parts.filter(part => part.includes(value))).toHaveLength(1);
+        }
+      }
+    },
+  );
+
+  it('keeps a numeric suffix intact even after an unbroken ASCII identifier', () => {
     for (let length = 1; length < 200; length++) {
       const collector = new CodexAppCotCollector();
       const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
-      const prefix = '长'.repeat(length);
-      const entries = [...send(prefix + '3.79.0'), ...send('已安装。')];
-      expect(entries).toContainEqual({ kind: 'thinking', text: expect.stringContaining('3.79.0') });
-    }
-  });
-
-  it.each(['v3.79.0', 'V3.79.0', '-0.25', '+0.25'])('keeps the prefix of %s with its digits at a hard cut', value => {
-    for (let offset = value.length; offset >= 1; offset--) {
-      const collector = new CodexAppCotCollector();
-      const prefix = '长'.repeat(120 - offset);
-      const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
-      const entries = [
-        ...send(prefix + value.slice(0, offset)),
-        ...send(value.slice(offset) + '已安装。'),
-        ...collector.observe('item/completed', {
-          item: { type: 'reasoning', id: 'r', summary: [prefix + value + '已安装。结束'] },
-        }),
-      ];
-      expect(entries).toEqual([
-        { kind: 'thinking', text: prefix },
-        { kind: 'thinking', text: value + '已安装。' },
-        { kind: 'thinking', text: '结束' },
-      ]);
+      const entries = [...send('x'.repeat(length) + 'v'), ...send('3.79.0'), ...send('，继续。')];
+      expect(entries.some(entry => entry.kind === 'thinking' && entry.text.includes('v3.79.0'))).toBe(true);
     }
   });
 
