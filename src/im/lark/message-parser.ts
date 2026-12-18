@@ -546,6 +546,34 @@ export function isPureCardUpgradeFallback(content: string): boolean {
   return stripped.startsWith(CARD_UPGRADE_FALLBACK);
 }
 
+/**
+ * Structural test for Lark's "upgrade your client" placeholder card, covering
+ * the JSON Schema 2.0 / Format A B-face that {@link isPureCardUpgradeFallback}
+ * misses because the payload starts with `{`.
+ *
+ * A real card that merely quotes the notice (e.g. a release step that mentions
+ * the phrase) has other rendered text lines and is NOT classified as fallback.
+ * The placeholder renders to nothing but the notice line(s).
+ */
+export function isUpgradeFallbackCardContent(content: string): boolean {
+  if (typeof content !== 'string' || !content.includes(CARD_UPGRADE_FALLBACK)) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return isPureCardUpgradeFallback(content);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return isPureCardUpgradeFallback(content);
+  }
+  const lines = extractCardContent(content)
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return isPureCardUpgradeFallback(content);
+  return lines.every(line => isPureCardUpgradeFallback(line));
+}
+
 export interface MessageResource {
   type: 'image' | 'file' | 'video';
   key: string;

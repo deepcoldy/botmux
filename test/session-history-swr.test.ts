@@ -163,7 +163,8 @@ describe('session history SWR controller', () => {
     });
     await flush();
     const a = api.historyState?.messages.find(m => m.messageId === 'om_a');
-    expect(a?.content).toBe('hydrated-a');
+    // Content stays the list-provided text; only the structured card is filled.
+    expect(a?.content).toBe('fallback-a');
     expect(a?.card).toBeDefined();
     // om_b was not returned by the server: stays fallback.
     expect(api.historyState?.messages.find(m => m.messageId === 'om_b')?.content).toBe('fallback-b');
@@ -322,7 +323,8 @@ describe('session history SWR controller', () => {
     });
     await flush();
     const patched = api.historyState?.messages.find(m => m.messageId === 'om_old_card');
-    expect(patched?.content).toBe('old-hydrated');
+    // Content is owned by the cached list state and is preserved; only card fills.
+    expect(patched?.content).toBe('old-fallback');
     expect(patched?.card).toBeDefined();
 
     // SWR revalidation request should be settled too.
@@ -353,7 +355,9 @@ describe('session history SWR controller', () => {
       router.cards[1]!.resolve(cardsResponse({ om_a: { card: goodCard, content: 'hydrated' } }));
     });
     await flush();
-    expect(api.historyState?.messages.find(m => m.messageId === 'om_a')?.content).toBe('hydrated');
+    const retried = api.historyState?.messages.find(m => m.messageId === 'om_a');
+    expect(retried?.content).toBe('fb');
+    expect(retried?.card).toBeDefined();
   });
 
   it('keeps hydration intent for an id that overlaps an in-flight batch and sends a follow-up', async () => {
@@ -390,6 +394,52 @@ describe('session history SWR controller', () => {
     });
     await flush();
     expect(api.historyState?.messages.find(m => m.messageId === 'om_a')?.card).toBeDefined();
+  });
+
+  it('discards a stale card batch whose base content a newer refresh changed (R3-2 CAS)', async () => {
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-cas'));
+    await act(async () => {
+      router.history[0]!.resolve(response([{ messageId: 'om_a', msgType: 'interactive', content: 'older-fallback' }]));
+    });
+    await flush();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+
+    // Newer refresh lands while the old batch is in flight and changes content.
+    await act(async () => { void api.refreshHistoryModal('s-cas'); });
+    await act(async () => {
+      router.history[1]!.resolve(response([{ messageId: 'om_a', msgType: 'interactive', content: 'newer-useful-fallback' }]));
+    });
+    await flush();
+
+    // The stale batch resolves afterwards.
+    await act(async () => {
+      router.cards[0]!.resolve(cardsResponse({ om_a: { card: goodCard, content: 'stale-card' } }));
+    });
+    await flush();
+    const msg = api.historyState?.messages.find(m => m.messageId === 'om_a');
+    expect(msg?.content).toBe('newer-useful-fallback');
+    expect(msg?.card).toBeUndefined();
+  });
+
+  it('skips deleted interactive messages when collecting card ids (P3)', async () => {
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-deleted-card'));
+    await act(async () => {
+      router.history[0]!.resolve(response([
+        { messageId: 'om_live', msgType: 'interactive', content: 'fb' },
+        { messageId: 'om_deleted', msgType: 'interactive', content: 'fb', deleted: true },
+      ]));
+    });
+    await flush();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    const ids = new URL(router.cards[0]!.url, 'http://x').searchParams.get('messageIds')?.split(',') ?? [];
+    expect(ids).toEqual(['om_live']);
   });
 
   it('still hydrates cards when a manual refresh within the debounce window fails', async () => {    vi.useFakeTimers();

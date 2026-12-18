@@ -28,6 +28,7 @@ import {
   extractAudioMeta,
   extractResources,
   isPureCardUpgradeFallback,
+  isUpgradeFallbackCardContent,
   parseApiMessage,
   postMentionRefs,
   resolveMergedCardContent,
@@ -1235,7 +1236,9 @@ export function buildStructuredHistoryMessage(
     }
     if (!card && options.resolvedCard?.structuredContent) {
       const resolvedObj = tryParseCardJson(options.resolvedCard.structuredContent);
-      if (resolvedObj && !isPureCardUpgradeFallback(options.resolvedCard.structuredContent)) {
+      // Use the structural test so a JSON Schema 2.0 upgrade placeholder is not
+      // normalized into a "resolved" card (which would skip background hydration).
+      if (resolvedObj && !isUpgradeFallbackCardContent(options.resolvedCard.structuredContent)) {
         card = normalizeCardData(resolvedObj, 'merged', content) ?? undefined;
       }
     }
@@ -1907,10 +1910,10 @@ export async function handleSessionHistoryGet(
             signal,
           }).catch(() => null);
           resolvedCards.set(mid, resolved);
-          // Do not positively cache a payload that still carries the upgrade
-          // fallback (the degraded B-face): pinning it would suppress later
-          // real resolution. The broad marker check covers JSON fallback cards.
-          if (resolved?.structuredContent && !cardContentHasUpgradeFallback(resolved.structuredContent)) {
+          // Do not positively cache the upgrade placeholder (including its JSON
+          // B-face): pinning it would suppress later real resolution. The
+          // structural test keeps legitimate cards that merely quote the notice.
+          if (resolved?.structuredContent && !isUpgradeFallbackCardContent(resolved.structuredContent)) {
             recordCardSnapshot(mid, resolved.structuredContent, { larkAppId: appId, chatId: session.chatId });
           }
         }
@@ -2064,8 +2067,29 @@ export async function handleSessionHistoryCardsGet(
   }
 
   const registry = deps.accessRegistry ?? sessionHistoryAccessRegistry;
-  // Only resolve cards for messages verified to belong to this session.
+  // Fast path: ids already verified/registered by the history reads.
   const authorizedIds = requestedIds.filter(mid => registry.hasMessage(session.sessionId, session.chatId, mid));
+  const missedIds = requestedIds.filter(mid => !registry.hasMessage(session.sessionId, session.chatId, mid));
+  // The in-memory registry can be empty after a daemon restart/TTL expiry while
+  // the browser still holds restored ids. Re-verify each miss against the current
+  // session binding (chat/thread) before resolving; never resolve an unverified id.
+  if (missedIds.length > 0) {
+    const verifyDeps: OwnershipVerifyDeps = {
+      accessRegistry: registry,
+      ...(deps.getMessageDetail ? { getMessageDetail: deps.getMessageDetail } : {}),
+      ...(deps.getMessageThreadId ? { getMessageThreadId: deps.getMessageThreadId } : {}),
+    };
+    const verifyWorkers = Math.min(CARD_RESOLVE_CONCURRENCY, missedIds.length);
+    let verifyCursor = 0;
+    await Promise.all(Array.from({ length: verifyWorkers }, async () => {
+      while (verifyCursor < missedIds.length) {
+        const mid = missedIds[verifyCursor++]!;
+        const ownership = await verifySessionMessageAccess(session, appId, mid, undefined, verifyDeps)
+          .catch(() => ({ ok: false as const }));
+        if (ownership.ok) authorizedIds.push(mid);
+      }
+    }));
+  }
   if (authorizedIds.length === 0) {
     return sendJson(res, 200, { ok: true, cardsByMessageId: {} });
   }
@@ -2086,9 +2110,9 @@ export async function handleSessionHistoryCardsGet(
         signal,
       }).catch(() => null);
       if (!resolved?.structuredContent) continue;
-      // A payload still carrying the upgrade notice is the degraded B-face, not a
-      // usable card: omit it and never pin it into the positive snapshot cache.
-      if (cardContentHasUpgradeFallback(resolved.structuredContent)) continue;
+      // Skip the upgrade placeholder (JSON B-face included) but keep real cards
+      // that only mention the notice in passing (structural distinction).
+      if (isUpgradeFallbackCardContent(resolved.structuredContent)) continue;
       const parsed = tryParseCardJson(resolved.structuredContent);
       const card = parsed ? normalizeCardData(parsed, 'merged', resolved.text) : null;
       if (!card) continue;

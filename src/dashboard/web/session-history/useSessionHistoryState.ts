@@ -65,11 +65,15 @@ export function useSessionHistoryState() {
     cardControllersRef.current.clear();
   }, [clearCardHydrationTimer]);
 
-  const patchHydratedCards = useCallback((sessionId: string, hydrated: Record<string, { card?: HistoryMessageItem['card']; content?: string }>): void => {
+  const patchHydratedCards = useCallback((
+    sessionId: string,
+    hydrated: Record<string, { card?: HistoryMessageItem['card']; content?: string }>,
+    baseContentById?: ReadonlyMap<string, string | undefined>,
+  ): void => {
     startTransition(() => {
       setHistoryState(prev => {
         if (!prev || prev.sessionId !== sessionId) return prev;
-        const messages = mergeHydratedCards(prev.messages, hydrated);
+        const messages = mergeHydratedCards(prev.messages, hydrated, baseContentById);
         return messages === prev.messages ? prev : { ...prev, messages };
       });
     });
@@ -84,6 +88,12 @@ export function useSessionHistoryState() {
     if (ids.length === 0) return;
 
     ids.forEach(id => cardInflightIdsRef.current.add(id));
+    // Snapshot the content each id had when this batch was built. A newer list
+    // refresh that changes the text invalidates the stale batch's patch (CAS).
+    const currentMessages = historyStateRef.current?.messages ?? [];
+    const baseContentById = new Map<string, string | undefined>(
+      ids.map(id => [id, currentMessages.find(m => m.messageId === id)?.content]),
+    );
     const controller = new AbortController();
     cardControllersRef.current.add(controller);
     try {
@@ -96,7 +106,7 @@ export function useSessionHistoryState() {
       if (controller.signal.aborted || activeSessionRef.current !== sessionId) return;
       const cardsByMessageId = body?.cardsByMessageId as Record<string, { card?: HistoryMessageItem['card']; content?: string }> | undefined;
       if (cardsByMessageId && typeof cardsByMessageId === 'object') {
-        patchHydratedCards(sessionId, cardsByMessageId);
+        patchHydratedCards(sessionId, cardsByMessageId, baseContentById);
       }
       // HTTP 200: the server made its bounded best effort. Returned cards are
       // patched; unreturned ids are not hot-retried within this trigger.
@@ -128,7 +138,7 @@ export function useSessionHistoryState() {
   const scheduleCardHydration = useCallback((sessionId: string, messages: readonly HistoryMessageItem[]): void => {
     for (const message of messages) {
       const id = message.messageId;
-      if (!id || !CARD_ID_RE.test(id) || message.msgType !== 'interactive' || message.card) continue;
+      if (!id || !CARD_ID_RE.test(id) || message.msgType !== 'interactive' || message.deleted || message.card) continue;
       if (cardPendingIdsRef.current.has(id)) continue;
       if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
       // Add even when in flight: flush excludes in-flight ids from the current

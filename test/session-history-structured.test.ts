@@ -1154,6 +1154,9 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
         resolveAppId: () => session.larkAppId,
         isTransportEnabled: () => true,
         resolveMergedCardContent: resolveSpy as any,
+        getMessageDetail: vi.fn(async (_appId: string, mid: string) => ({
+          items: [{ message_id: mid, chat_id: 'oc_other_chat' }],
+        })),
         accessRegistry: registry,
       } as any,
     );
@@ -1230,6 +1233,76 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     } finally {
       deleteCardSnapshot('om_fb_cache');
     }
+  });
+
+  it('keeps a real card that only quotes the upgrade notice (R3-3 structural distinction)', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-rich', chatId: 'oc_rich', scope: 'chat', larkAppId: 'cli_rich',
+    };
+    const registry = new SessionHistoryAccessRegistry();
+    registry.recordMessages(session.sessionId, session.chatId, ['om_rich']);
+    const richCard = JSON.stringify({
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '发布单 #123' } },
+      body: {
+        elements: [
+          { tag: 'markdown', content: '发布步骤：1. 构建 2. 灰度 3. 全量' },
+          { tag: 'markdown', content: '若客户端过旧会显示「请升级至最新版本客户端」，但本卡含真实步骤。' },
+          { tag: 'button', text: { tag: 'plain_text', content: '确认发布' } },
+        ],
+      },
+    });
+    const resolveSpy = vi.fn(async () => ({ text: '发布单', structuredContent: richCard }));
+    const res = makeMockRes();
+    await handleSessionHistoryCardsGet(
+      makeMockReq('/api/sessions/sess-rich/history/cards?messageIds=om_rich'),
+      res.res, session.sessionId,
+      {
+        findSessionRecord: () => session,
+        resolveAppId: () => session.larkAppId,
+        isTransportEnabled: () => true,
+        resolveMergedCardContent: resolveSpy as any,
+        accessRegistry: registry,
+      } as any,
+    );
+    expect(res.status).toBe(200);
+    expect(res.json().cardsByMessageId.om_rich?.card?.schema).toBe('2.0');
+    expect(getCardSnapshotEntry('om_rich')).toBeDefined();
+    deleteCardSnapshot('om_rich');
+  });
+
+  it('re-verifies registry-miss ids against the session binding before resolving (R3-4)', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-remiss', chatId: 'oc_main', scope: 'chat', larkAppId: 'cli_rm',
+    };
+    const registry = new SessionHistoryAccessRegistry(); // intentionally empty
+    const getMessageDetail = vi.fn(async (_appId: string, mid: string) => ({
+      items: [{ message_id: mid, chat_id: mid === 'om_ok' ? 'oc_main' : 'oc_other' }],
+    }));
+    const goodCard = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'real' }] } });
+    const resolveSpy = vi.fn(async () => ({ text: 'real', structuredContent: goodCard }));
+    const res = makeMockRes();
+    await handleSessionHistoryCardsGet(
+      makeMockReq('/api/sessions/sess-remiss/history/cards?messageIds=om_ok,om_bad'),
+      res.res, session.sessionId,
+      {
+        findSessionRecord: () => session,
+        resolveAppId: () => session.larkAppId,
+        isTransportEnabled: () => true,
+        resolveMergedCardContent: resolveSpy as any,
+        getMessageDetail: getMessageDetail as any,
+        accessRegistry: registry,
+      } as any,
+    );
+    expect(res.status).toBe(200);
+    const map = res.json().cardsByMessageId;
+    expect(map.om_ok?.card).toBeDefined();
+    expect(map.om_bad).toBeUndefined();
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    // The live verification registered the good id for later fast-path use.
+    expect(registry.hasMessage(session.sessionId, session.chatId, 'om_ok')).toBe(true);
+    expect(getMessageDetail).toHaveBeenCalledTimes(2);
+    deleteCardSnapshot('om_ok');
   });
 
   it('serves a bound cached page without Feishu reads and keeps reaction authorization', async () => {
