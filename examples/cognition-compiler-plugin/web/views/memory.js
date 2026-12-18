@@ -1,6 +1,6 @@
 // View 2: Memory Wiki — Dual Wiki switcher, L1/L2 tree, safe Markdown reader, frontmatter, backlinks, Git diff & rollback, Lint, Inbox writer.
 
-import { api, isReadAuthRequiredError } from '../lib/api.js';
+import { api, isReadAuthRequiredError, isStaleAuthError } from '../lib/api.js';
 import {
   badge,
   chip,
@@ -12,7 +12,9 @@ import {
   fmtDate,
   fmtNum,
   fmtRelative,
+  getOverlayEpoch,
   icon,
+  isOverlayLocked,
   openDrawer,
   openModal,
   renderEmpty,
@@ -46,11 +48,13 @@ export function createMemoryView(ctx) {
   const collapsedGroups = new Set();
 
   async function render(container, params = {}) {
+    const epoch = getOverlayEpoch();
     clear(container);
     container.appendChild(renderLoading('正在加载 Compiled Wiki…'));
 
     try {
       const listRes = await api.getWikis();
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       wikis = Array.isArray(listRes) ? listRes : Array.isArray(listRes?.wikis) ? listRes.wikis : [];
       if (wikis.length === 0) {
         clear(container);
@@ -71,9 +75,11 @@ export function createMemoryView(ctx) {
       }
 
       treeData = await api.getWikiTree(activeWikiId);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
 
       if (params.path) {
         await selectPathFromLink(params.path, container, false);
+        if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       } else {
         if (!activeSelection || !selectionExistsInTree(activeSelection, treeData)) {
           activeSelection = { kind: 'root', path: 'index.md' };
@@ -81,12 +87,13 @@ export function createMemoryView(ctx) {
         }
         if (activeSelection.kind === 'page') {
           activePageData = await fetchPageSafe(activeWikiId, activeSelection.path);
+          if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
         }
       }
 
       paint(container);
     } catch (err) {
-      if (isReadAuthRequiredError(err)) return;
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       clear(container);
       container.appendChild(renderError('无法加载记忆 Wiki', err, () => render(container, params)));
     }
@@ -101,10 +108,14 @@ export function createMemoryView(ctx) {
   }
 
   async function fetchPageSafe(wikiId, pagePath) {
+    const epoch = getOverlayEpoch();
     try {
       return await api.getWikiPage(wikiId, pagePath);
     } catch (err) {
-      toast(`读取页面失败：${err.message}`, 'danger');
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) {
+        return null;
+      }
+      toast(`读取页面失败：${err.message}`, 'danger', 3600, { epoch });
       return null;
     }
   }
@@ -118,6 +129,7 @@ export function createMemoryView(ctx) {
   }
 
   async function selectPathFromLink(targetPath, container, shouldRepaint = true) {
+    const epoch = getOverlayEpoch();
     const clean = String(targetPath || '').replace(/^\.?\//, '');
     if (ROOT_DOCS.some((r) => r.path === clean)) {
       activeSelection = { kind: 'root', path: clean };
@@ -136,30 +148,41 @@ export function createMemoryView(ctx) {
     }
     activeSelection = { kind: 'page', path: clean };
     activePageData = await fetchPageSafe(activeWikiId, clean);
+    if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
     if (shouldRepaint) paint(container);
   }
 
   async function handleRunLint(container) {
+    const epoch = getOverlayEpoch();
     try {
       const res = await api.lintWiki(activeWikiId);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       const lint = res?.lint || res;
       if (treeData) treeData.lint = lint;
       toast(
         lint?.ok
           ? 'Lint 校验通过（0 错误）'
           : `Lint 发现 ${(lint?.errors || []).length} 个错误`,
-        lint?.ok ? 'success' : 'warning'
+        lint?.ok ? 'success' : 'warning',
+        3600,
+        { epoch }
       );
       paint(container);
-      openLintModal(lint, container);
+      openLintModal(lint, container, epoch);
     } catch (err) {
-      if (err?.code !== 'AUTH_CANCELLED') {
-        toast(`运行 Lint 失败：${err.message}`, 'danger');
+      if (
+        err?.code !== 'AUTH_CANCELLED' &&
+        !isStaleAuthError(err) &&
+        !isReadAuthRequiredError(err) &&
+        epoch === getOverlayEpoch() &&
+        !isOverlayLocked()
+      ) {
+        toast(`运行 Lint 失败：${err.message}`, 'danger', 3600, { epoch });
       }
     }
   }
 
-  function openLintModal(lint, container) {
+  function openLintModal(lint, container, epoch = undefined) {
     const errors = Array.isArray(lint?.errors) ? lint.errors : [];
     const warnings = Array.isArray(lint?.warnings) ? lint.warnings : [];
 
@@ -200,6 +223,7 @@ export function createMemoryView(ctx) {
     openModal({
       title: `Lint 诊断报告 · ${activeWikiId}`,
       size: 'lg',
+      epoch,
       content: el(
         'div',
         { className: 'col' },
@@ -292,6 +316,7 @@ export function createMemoryView(ctx) {
             toast('请填写实体、标题和便签正文', 'warning');
             return;
           }
+          const epoch = getOverlayEpoch();
           submitBtn.disabled = true;
           try {
             const payload = {
@@ -304,12 +329,19 @@ export function createMemoryView(ctx) {
             };
             if (refInput.value.trim()) payload.ref = refInput.value.trim();
             const res = await api.addWikiInbox(activeWikiId, payload);
+            if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
             closeModal();
-            toast(`已写入 Inbox 便签：${res?.filename || title}`, 'success');
+            toast(`已写入 Inbox 便签：${res?.filename || title}`, 'success', 3600, { epoch });
             await render(container, { wiki: activeWikiId });
           } catch (err) {
-            if (err?.code !== 'AUTH_CANCELLED') {
-              toast(`写入 Inbox 失败：${err.message}`, 'danger');
+            if (
+              err?.code !== 'AUTH_CANCELLED' &&
+              !isStaleAuthError(err) &&
+              !isReadAuthRequiredError(err) &&
+              epoch === getOverlayEpoch() &&
+              !isOverlayLocked()
+            ) {
+              toast(`写入 Inbox 失败：${err.message}`, 'danger', 3600, { epoch });
             }
           } finally {
             submitBtn.disabled = false;
@@ -348,15 +380,19 @@ export function createMemoryView(ctx) {
   }
 
   async function openHistoryDrawer(container) {
+    const epoch = getOverlayEpoch();
     const bodyHost = el('div', { className: 'col' }, renderLoading('正在读取 Git 提交历史…'));
-    openDrawer({
+    const opened = openDrawer({
       title: 'Git 历史与安全回滚',
       subtitle: activeWikiId,
       content: bodyHost,
+      epoch,
     });
+    if (!opened) return;
 
     try {
       const res = await api.getWikiHistory(activeWikiId, 20);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       const commits = Array.isArray(res?.commits) ? res.commits : [];
       clear(bodyHost);
 
@@ -373,14 +409,17 @@ export function createMemoryView(ctx) {
           const willOpen = diffSlot.classList.contains('is-hidden');
           diffSlot.classList.toggle('is-hidden', !willOpen);
           if (willOpen && !loaded) {
+            const diffEpoch = getOverlayEpoch();
             clear(diffSlot);
             diffSlot.appendChild(renderLoading('正在加载 unified diff…'));
             try {
               const diffRes = await api.getWikiDiff(activeWikiId, c.sha);
+              if (diffEpoch !== getOverlayEpoch() || isOverlayLocked()) return;
               loaded = true;
               clear(diffSlot);
               diffSlot.appendChild(renderDiff(diffRes?.diff || ''));
             } catch (err) {
+              if (isReadAuthRequiredError(err) || isStaleAuthError(err) || diffEpoch !== getOverlayEpoch() || isOverlayLocked()) return;
               clear(diffSlot);
               diffSlot.appendChild(renderError('加载 diff 失败', err));
             }
@@ -437,6 +476,7 @@ export function createMemoryView(ctx) {
         bodyHost.appendChild(item);
       });
     } catch (err) {
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       clear(bodyHost);
       bodyHost.appendChild(renderError('无法加载 Git 历史', err));
     }
@@ -449,21 +489,30 @@ export function createMemoryView(ctx) {
       text: '确认回滚（git revert）',
       on: {
         click: async () => {
+          const epoch = getOverlayEpoch();
           confirmBtn.disabled = true;
           try {
             const res = await api.rollbackWiki(activeWikiId, commit.sha);
+            if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
             closeModal();
             closeDrawer();
             const lintOk = res?.lint?.ok !== false;
             toast(
               `已安全回滚提交 ${commit.shortSha || commit.sha.slice(0, 8)} → 新提交 ${String(res?.newSha || '').slice(0, 8)}（Lint ${lintOk ? 'PASS' : 'FAIL'}）`,
               lintOk ? 'success' : 'warning',
-              5000
+              5000,
+              { epoch }
             );
             await render(container, { wiki: activeWikiId });
           } catch (err) {
-            if (err?.code !== 'AUTH_CANCELLED') {
-              toast(`回滚失败：${err.message}`, 'danger');
+            if (
+              err?.code !== 'AUTH_CANCELLED' &&
+              !isStaleAuthError(err) &&
+              !isReadAuthRequiredError(err) &&
+              epoch === getOverlayEpoch() &&
+              !isOverlayLocked()
+            ) {
+              toast(`回滚失败：${err.message}`, 'danger', 3600, { epoch });
             }
           } finally {
             confirmBtn.disabled = false;
@@ -714,8 +763,10 @@ export function createMemoryView(ctx) {
                     title: p.path,
                     on: {
                       click: async () => {
+                        const epoch = getOverlayEpoch();
                         activeSelection = { kind: 'page', path: p.path };
                         activePageData = await fetchPageSafe(activeWikiId, p.path);
+                        if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
                         paint(container);
                       },
                     },

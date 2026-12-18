@@ -48,6 +48,7 @@ import {
   SecurityError,
   sha256Hex,
   toSlug,
+  writeFileExclusiveAtomic,
 } from '../src/security.js';
 import { createCognitionServer } from '../src/server.js';
 import { MAX_STATE_FILE_BYTES, PluginStorage } from '../src/storage.js';
@@ -3612,5 +3613,451 @@ describe('R2 review regressions (all 16 Section 9 items + key P1/P2 invariants)'
     } finally {
       await srv.stop();
     }
+  });
+
+  // [R2-4-01] P1-1: atomicWriteFile/writeFileExclusiveAtomic apply exact mode via fchmodSync before publish,
+  // and publishWikiFiles registers appliedWrites immediately after file publish (before post-publish mode sync)
+  // so injected EPERM during mode sync cleanly rolls back both updated and newly created files, HEAD, and index.
+  it('[R2-4-01] sets exact mode pre-publish and rolls back updated/new files cleanly when post-publish mode sync fails with EPERM', async () => {
+    // 1. Verify exactMode sets exact permissions via fchmodSync even under restrictive umask (non-win32).
+    if (process.platform !== 'win32') {
+      const modeDir = join(tmp, 'exact-mode-r24-01');
+      mkdirSync(modeDir, { recursive: true });
+      const prevUmask = process.umask(0o077);
+      try {
+        const atomicPath = join(modeDir, 'atomic-exec.sh');
+        const exclPath = join(modeDir, 'excl-exec.sh');
+        atomicWriteFile(atomicPath, '#!/bin/sh\n', 0o755, modeDir, true);
+        expect(writeFileExclusiveAtomic(exclPath, '#!/bin/sh\n', 0o755, modeDir, true)).toBe(true);
+        expect(lstatSync(atomicPath).mode & 0o777).toBe(0o755);
+        expect(lstatSync(exclPath).mode & 0o777).toBe(0o755);
+      } finally {
+        process.umask(prevUmask);
+      }
+    }
+
+    // 2. Compile updating an existing 100755 file: inject EPERM in syncFileMode and verify full rollback.
+    const updRoot = join(tmp, 'wiki-upd-r24-01');
+    const updStateDir = join(tmp, 'state-upd-r24-01');
+    const updWiki = createGitWiki(updRoot);
+    const execPageRel = 'topics/exec-runbook.md';
+    const execPageAbs = join(updRoot, execPageRel);
+    const origExecContent = '---\ntitle: "Exec Runbook"\ntype: topic\nupdated: 2026-12-18\nsummary: "Executable runbook"\n---\n\n# Exec Runbook\n\nOriginal executable body.\n';
+    writeFileSync(execPageAbs, origExecContent, 'utf8');
+    if (process.platform !== 'win32') chmodSync(execPageAbs, 0o755);
+    const origIndexBase = readFileSync(join(updRoot, 'index.md'), 'utf8').trimEnd();
+    writeFileSync(
+      join(updRoot, 'index.md'),
+      `${origIndexBase}\n- [Exec Runbook](topics/exec-runbook.md) — Executable runbook\n`,
+      'utf8',
+    );
+    git(updRoot, ['add', '-A']);
+    git(updRoot, ['update-index', '--chmod=+x', execPageRel]);
+    git(updRoot, ['commit', '--no-gpg-sign', '-m', 'add executable runbook']);
+    const headBeforeUpd = git(updRoot, ['rev-parse', 'HEAD']);
+    const indexBeforeUpd = git(updRoot, ['ls-files', '--stage', execPageRel]);
+    const origIndexContent = readFileSync(join(updRoot, 'index.md'), 'utf8');
+
+    const updStorage = new PluginStorage(updStateDir, 'L0');
+    const updDriver = new MockCompilerDriver(() => ({
+      wikiUpdates: [{
+        path: execPageRel,
+        type: 'topic',
+        title: 'Exec Runbook',
+        summary: 'Updated runbook',
+        body: 'Mutated body for rollback test.',
+        sources: ['trace:t-upd'],
+        mode: 'merge',
+      }],
+      consumedInboxPaths: [],
+      processedTraceKeys: ['t-upd'],
+      skillProposals: [],
+      openLoops: [],
+      summary: 'update exec runbook',
+    }));
+    let updSyncThrown = false;
+    const updSummary = await runSingleWriterCompile({
+      wiki: updWiki,
+      storage: updStorage,
+      driver: updDriver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [makeTrace({ traceId: 't-upd', mode: 'oncall', summary: { signal: 'exec runbook update' } })],
+      businessRepoSummaries: [],
+      syncFileMode: (targetAbs) => {
+        if (targetAbs.endsWith('exec-runbook.md')) {
+          updSyncThrown = true;
+          throw Object.assign(new Error('EPERM: simulated chmod failure'), { code: 'EPERM' });
+        }
+      },
+    });
+    expect(updSyncThrown).toBe(true);
+    expect(updSummary.status).toBe('failed');
+    expect(updSummary.error).toContain('EPERM');
+    expect(updSummary.error).not.toContain('rollback incomplete');
+    expect(readFileSync(execPageAbs, 'utf8')).toBe(origExecContent);
+    expect(readFileSync(join(updRoot, 'index.md'), 'utf8')).toBe(origIndexContent);
+    expect(git(updRoot, ['rev-parse', 'HEAD'])).toBe(headBeforeUpd);
+    expect(git(updRoot, ['ls-files', '--stage', execPageRel])).toBe(indexBeforeUpd);
+    expect(git(updRoot, ['status', '--porcelain'])).toBe('');
+    if (process.platform !== 'win32') {
+      expect(lstatSync(execPageAbs).mode & 0o777).toBe(0o755);
+    }
+
+    // 3. Compile creating a brand-new file: inject EPERM in syncFileMode and verify new file is removed & repo clean.
+    const newPageRel = 'topics/brand-new-r24.md';
+    const newPageAbs = join(updRoot, newPageRel);
+    const newDriver = new MockCompilerDriver(() => ({
+      wikiUpdates: [{
+        path: newPageRel,
+        type: 'topic',
+        title: 'Brand New',
+        summary: 'New topic',
+        body: 'Should be removed on EPERM.',
+        sources: ['trace:t-new'],
+        mode: 'replace',
+      }],
+      consumedInboxPaths: [],
+      processedTraceKeys: ['t-new'],
+      skillProposals: [],
+      openLoops: [],
+      summary: 'create new topic',
+    }));
+    let newSyncThrown = false;
+    const newSummary = await runSingleWriterCompile({
+      wiki: updWiki,
+      storage: updStorage,
+      driver: newDriver,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLint,
+      newTraces: [makeTrace({ traceId: 't-new', mode: 'oncall', summary: { signal: 'new page trace' } })],
+      businessRepoSummaries: [],
+      syncFileMode: (targetAbs) => {
+        if (targetAbs.endsWith('brand-new-r24.md')) {
+          newSyncThrown = true;
+          throw Object.assign(new Error('EPERM: simulated chmod failure on new file'), { code: 'EPERM' });
+        }
+      },
+    });
+    expect(newSyncThrown).toBe(true);
+    expect(newSummary.status).toBe('failed');
+    expect(newSummary.error).toContain('EPERM');
+    expect(newSummary.error).not.toContain('rollback incomplete');
+    expect(existsSync(newPageAbs)).toBe(false);
+    expect(readFileSync(join(updRoot, 'index.md'), 'utf8')).toBe(origIndexContent);
+    expect(git(updRoot, ['rev-parse', 'HEAD'])).toBe(headBeforeUpd);
+    expect(git(updRoot, ['status', '--porcelain'])).toBe('');
+
+    // 4. Revert commit (both M update and A re-creation paths): inject EPERM in syncFileMode and verify full rollback.
+    const revRoot = join(tmp, 'wiki-rev-r24-01');
+    const revStateDir = join(tmp, 'state-rev-r24-01');
+    mkdirSync(revStateDir, { recursive: true });
+    const revWiki = createGitWiki(revRoot);
+    const revExecAbs = join(revRoot, execPageRel);
+    const revDelRel = 'topics/deleted-then-restored.md';
+    const revDelAbs = join(revRoot, revDelRel);
+    writeFileSync(revExecAbs, origExecContent, 'utf8');
+    if (process.platform !== 'win32') chmodSync(revExecAbs, 0o755);
+    writeFileSync(
+      revDelAbs,
+      '---\ntitle: "Deleted Page"\ntype: topic\nupdated: 2026-12-18\nsummary: "Restorable"\n---\n\n# Deleted Page\n\nRestorable content.\n',
+      'utf8',
+    );
+    const revIndexBase = readFileSync(join(revRoot, 'index.md'), 'utf8').trimEnd();
+    writeFileSync(
+      join(revRoot, 'index.md'),
+      `${revIndexBase}\n- [Deleted Page](topics/deleted-then-restored.md) — Restorable\n- [Exec Runbook](topics/exec-runbook.md) — Executable\n`,
+      'utf8',
+    );
+    git(revRoot, ['add', '-A']);
+    git(revRoot, ['update-index', '--chmod=+x', execPageRel]);
+    git(revRoot, ['commit', '--no-gpg-sign', '-m', 'base commit with exec and deletable page']);
+    expect(realLint(revWiki).ok).toBe(true);
+
+    // Commit to revert: drops exec bit on exec-runbook.md and deletes deleted-then-restored.md.
+    const modifiedExecContent = '---\ntitle: "Exec Runbook"\ntype: topic\nupdated: 2026-12-19\nsummary: "Non-exec"\n---\n\n# Exec Runbook\n\nNon-exec version.\n';
+    writeFileSync(revExecAbs, modifiedExecContent, 'utf8');
+    if (process.platform !== 'win32') chmodSync(revExecAbs, 0o644);
+    unlinkSync(revDelAbs);
+    writeFileSync(
+      join(revRoot, 'index.md'),
+      `${revIndexBase}\n- [Exec Runbook](topics/exec-runbook.md) — Non-exec\n`,
+      'utf8',
+    );
+    git(revRoot, ['add', '-A']);
+    git(revRoot, ['update-index', '--chmod=-x', execPageRel]);
+    git(revRoot, ['commit', '--no-gpg-sign', '-m', 'drop exec and delete page']);
+    expect(realLint(revWiki).ok).toBe(true);
+    const targetRevertSha = git(revRoot, ['rev-parse', 'HEAD']);
+    const indexBeforeRevert = git(revRoot, ['ls-files', '--stage', execPageRel]);
+
+    // Case 4a: fail on newly re-created file (A path).
+    let revNewSyncThrown = false;
+    expect(() => revertWikiCommit(revWiki, targetRevertSha, realLint, {
+      stateDir: revStateDir,
+      syncFileMode: (targetAbs) => {
+        if (targetAbs.endsWith('deleted-then-restored.md')) {
+          revNewSyncThrown = true;
+          throw Object.assign(new Error('EPERM: revert new file chmod'), { code: 'EPERM' });
+        }
+      },
+    })).toThrow(/EPERM: revert new file chmod/);
+    expect(revNewSyncThrown).toBe(true);
+    expect(existsSync(revDelAbs)).toBe(false);
+    expect(readFileSync(revExecAbs, 'utf8')).toBe(modifiedExecContent);
+    expect(git(revRoot, ['rev-parse', 'HEAD'])).toBe(targetRevertSha);
+    expect(git(revRoot, ['ls-files', '--stage', execPageRel])).toBe(indexBeforeRevert);
+    expect(git(revRoot, ['status', '--porcelain'])).toBe('');
+
+    // Case 4b: fail on updated file (M path restoring 100755 from 100644).
+    let revUpdSyncThrown = false;
+    expect(() => revertWikiCommit(revWiki, targetRevertSha, realLint, {
+      stateDir: revStateDir,
+      syncFileMode: (targetAbs) => {
+        if (targetAbs.endsWith('exec-runbook.md')) {
+          revUpdSyncThrown = true;
+          throw Object.assign(new Error('EPERM: revert update chmod'), { code: 'EPERM' });
+        }
+      },
+    })).toThrow(/EPERM: revert update chmod/);
+    expect(revUpdSyncThrown).toBe(true);
+    expect(existsSync(revDelAbs)).toBe(false);
+    expect(readFileSync(revExecAbs, 'utf8')).toBe(modifiedExecContent);
+    expect(git(revRoot, ['rev-parse', 'HEAD'])).toBe(targetRevertSha);
+    expect(git(revRoot, ['ls-files', '--stage', execPageRel])).toBe(indexBeforeRevert);
+    expect(git(revRoot, ['status', '--porcelain'])).toBe('');
+    if (process.platform !== 'win32') {
+      expect((lstatSync(revExecAbs).mode & 0o100) === 0).toBe(true);
+    }
+  });
+
+  // [R2-4-03] P2-1: heuristic driver marks truncatedOrFiltered=true whenever 40-inbox (non-business)
+  // or 30-trace input batch slicing drops overflow items, even when all in-batch items are empty.
+  it('[R2-4-03] sets truncatedOrFiltered=true when heuristic slices >30 empty traces or >40 inbox notes', async () => {
+    const driver = new HeuristicCompilerDriver();
+    const baseWiki: WikiConfig = {
+      id: 'team',
+      label: 'Team',
+      root: join(tmp, 'wiki-r24-03'),
+      template: 'team',
+      traceModes: ['oncall', 'general'],
+      allowedBusinessRepos: ['svc-repo'],
+    };
+
+    const makeEmptyTrace = (idx: number): ExportedTraceRecord => ({
+      schemaVersion: 1,
+      traceId: `trace-empty-${String(idx).padStart(3, '0')}`,
+      sessionId: `sess-empty-${idx}`,
+      mode: 'oncall',
+      scope: 'chat',
+      status: 'closed',
+      createdAt: '2026-12-19T00:00:00.000Z',
+      updatedAt: '2026-12-19T00:05:00.000Z',
+      turnCount: 1,
+      loadedSkills: [],
+      summary: {},
+      origin: {},
+      events: [],
+      metrics: { toolCallCount: 0, errorCount: 0 },
+    });
+
+    // 31 empty traces on wiki track -> sliced to 30, truncatedOrFiltered must be true.
+    const traces31 = Array.from({ length: 31 }, (_, i) => makeEmptyTrace(i + 1));
+    const res31Traces = await driver.compile({
+      wiki: baseWiki,
+      compileTrack: 'wiki',
+      existingIndex: '# Index\n',
+      relevantPages: [],
+      inboxNotes: [],
+      newTraces: traces31,
+      businessRepoSummaries: [],
+      businessSkillContents: [],
+      nowIso: '2026-12-19T00:10:00.000Z',
+    });
+    expect(res31Traces.truncatedOrFiltered).toBe(true);
+    expect(res31Traces.processedTraceKeys?.length).toBe(30);
+
+    // 41 minimal inbox notes on wiki track -> sliced to 40, truncatedOrFiltered must be true.
+    const inbox41 = Array.from({ length: 41 }, (_, i) => ({
+      filename: `note-${String(i + 1).padStart(3, '0')}.md`,
+      relPath: `inbox/note-${String(i + 1).padStart(3, '0')}.md`,
+      title: `Empty Note ${i + 1}`,
+      entity: `svc-${i + 1}`,
+      kind: 'topic',
+      confidence: 'high',
+      content: '---\ntitle: Empty\n---\n\n# Empty\n',
+    }));
+    const res41Inbox = await driver.compile({
+      wiki: baseWiki,
+      compileTrack: 'wiki',
+      existingIndex: '# Index\n',
+      relevantPages: [],
+      inboxNotes: inbox41,
+      newTraces: [],
+      businessRepoSummaries: [],
+      businessSkillContents: [],
+      nowIso: '2026-12-19T00:10:00.000Z',
+    });
+    expect(res41Inbox.truncatedOrFiltered).toBe(true);
+    expect((res41Inbox.consumedInboxPaths?.length ?? 0)).toBeLessThanOrEqual(40);
+
+    // Business track ignores inboxNotes (inbox belongs only to wiki track), so 41 inbox + 2 empty traces is NOT truncated;
+    // whereas 31 eligible oncall traces on business track IS truncated.
+    const resBizInboxOnly = await driver.compile({
+      wiki: baseWiki,
+      compileTrack: 'business',
+      existingIndex: '',
+      relevantPages: [],
+      inboxNotes: inbox41,
+      newTraces: traces31.slice(0, 2),
+      businessRepoSummaries: [],
+      businessSkillContents: [],
+      nowIso: '2026-12-19T00:10:00.000Z',
+    });
+    expect(Boolean(resBizInboxOnly.truncatedOrFiltered)).toBe(false);
+
+    const resBiz31Traces = await driver.compile({
+      wiki: baseWiki,
+      compileTrack: 'business',
+      existingIndex: '',
+      relevantPages: [],
+      inboxNotes: [],
+      newTraces: traces31,
+      businessRepoSummaries: [],
+      businessSkillContents: [],
+      nowIso: '2026-12-19T00:10:00.000Z',
+    });
+    expect(resBiz31Traces.truncatedOrFiltered).toBe(true);
+    expect(resBiz31Traces.processedTraceKeys?.length).toBe(30);
+  });
+
+  // [R2-4-04] P2-2: TurnRedactedJsonlScanner enforces RFC 3629 UTF-8 across the entire stream (including fast path
+  // and byte-by-byte chunk boundaries) and rejects forbidden prototype keys anywhere in the file (including line 201
+  // and \uXXXX escapes), while passing valid multi-byte UTF-8 split across chunks.
+  it('[R2-4-04] rejects malformed UTF-8 and forbidden prototype keys across full stream/chunks while passing valid multi-byte UTF-8', () => {
+    const scanAllAndByteByByte = (buf: Buffer) => {
+      const whole = new TurnRedactedJsonlScanner();
+      whole.feed(buf);
+      const rWhole = whole.finish();
+
+      const bytewise = new TurnRedactedJsonlScanner();
+      for (let i = 0; i < buf.length; i += 1) {
+        bytewise.feed(buf.subarray(i, i + 1));
+      }
+      const rByte = bytewise.finish();
+      expect(rByte).toEqual(rWhole);
+      return rWhole;
+    };
+
+    const wrapMsg = (rawBytes: number[]): Buffer =>
+      Buffer.concat([Buffer.from('{"msg":"'), Buffer.from(rawBytes), Buffer.from('"}\n')]);
+
+    // Invalid UTF-8 sequences in normal string values (fast path):
+    const invalidUtf8Cases: Array<{ name: string; buf: Buffer }> = [
+      { name: 'isolated 0xFF', buf: wrapMsg([0xff]) },
+      { name: 'isolated continuation 0x80', buf: wrapMsg([0x80]) },
+      { name: 'overlong 2-byte 0xC0 0xAF', buf: wrapMsg([0xc0, 0xaf]) },
+      { name: 'overlong 2-byte 0xC1 0x80', buf: wrapMsg([0xc1, 0x80]) },
+      { name: 'overlong 3-byte 0xE0 0x80 0xAF', buf: wrapMsg([0xe0, 0x80, 0xaf]) },
+      { name: 'overlong 4-byte 0xF0 0x80 0x80 0xAF', buf: wrapMsg([0xf0, 0x80, 0x80, 0xaf]) },
+      { name: 'UTF-8 surrogate U+D800', buf: wrapMsg([0xed, 0xa0, 0x80]) },
+      { name: 'UTF-8 surrogate U+DFFF', buf: wrapMsg([0xed, 0xbf, 0xbf]) },
+      { name: 'above U+10FFFF (0xF4 0x90)', buf: wrapMsg([0xf4, 0x90, 0x80, 0x80]) },
+      { name: 'invalid lead 0xF5', buf: wrapMsg([0xf5, 0x80, 0x80, 0x80]) },
+      { name: 'truncated 3-byte before quote', buf: wrapMsg([0xe4, 0xb8]) },
+      { name: 'truncated 3-byte at EOF', buf: Buffer.concat([Buffer.from('{"msg":"'), Buffer.from([0xe4, 0xb8])]) },
+      { name: 'invalid UTF-8 inside object key', buf: Buffer.concat([Buffer.from('{"'), Buffer.from([0xff]), Buffer.from('":1}\n')]) },
+    ];
+    for (const tc of invalidUtf8Cases) {
+      const res = scanAllAndByteByByte(tc.buf);
+      expect(res.malformed).toBe(true);
+      expect(res.hasProtectedMarker).toBe(false);
+    }
+
+    // Valid multi-byte UTF-8 (2-byte, 3-byte CJK, 4-byte emoji, max U+10FFFF) split byte-by-byte passes cleanly.
+    const validUtf8 = Buffer.concat([
+      Buffer.from('{"café":"中文🚀'),
+      Buffer.from([0xf4, 0x8f, 0xbf, 0xbf]),
+      Buffer.from('","type":"user_message"}\n'),
+    ]);
+    const validRes = scanAllAndByteByByte(validUtf8);
+    expect(validRes.malformed).toBe(false);
+    expect(validRes.hasProtectedMarker).toBe(false);
+
+    // Forbidden prototype keys past line 200 (including \uXXXX escapes) fail closed in scanner AND loadAllTraces.
+    const filler200 = Array.from({ length: 200 }, (_, i) => JSON.stringify({ type: 'user_message', idx: i })).join('\n');
+    const forbiddenCases = [
+      { id: 'trace-proto-201', line201: '{"__proto__":{}}' },
+      { id: 'trace-ctor-201', line201: '{"constructor":{}}' },
+      { id: 'trace-prototype-201', line201: '{"prototype":{}}' },
+      { id: 'trace-proto-esc-201', line201: '{"\\u005f_proto__":{}}' },
+      { id: 'trace-bad-utf8-201', raw201: wrapMsg([0x61, 0xff, 0x62]) },
+    ];
+    const traceRoot = join(tmp, 'traces-r24-04');
+    mkdirSync(traceRoot, { recursive: true });
+    for (const fc of forbiddenCases) {
+      const payload = fc.raw201
+        ? Buffer.concat([Buffer.from(`${filler200}\n`), fc.raw201])
+        : Buffer.from(`${filler200}\n${fc.line201}\n`, 'utf8');
+      const scanRes = scanAllAndByteByByte(payload);
+      expect(scanRes.malformed).toBe(true);
+
+      const dir = join(traceRoot, fc.id);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'meta.json'), JSON.stringify({
+        sessionId: fc.id,
+        mode: 'oncall',
+        scope: 'chat',
+        status: 'closed',
+        createdAt: '2026-12-19T00:00:00.000Z',
+        updatedAt: '2026-12-19T00:01:00.000Z',
+      }), 'utf8');
+      writeFileSync(join(dir, 'events.jsonl'), payload);
+    }
+
+    // Control case: "__proto__" as a string VALUE on line 201 is valid JSON and must NOT be flagged malformed.
+    const ctrlId = 'trace-proto-value-ok-201';
+    const ctrlBuf = Buffer.from(`${filler200}\n{"msg":"__proto__","ok":"中文🚀"}\n`, 'utf8');
+    expect(scanAllAndByteByByte(ctrlBuf)).toEqual({ hasProtectedMarker: false, malformed: false });
+    const ctrlDir = join(traceRoot, ctrlId);
+    mkdirSync(ctrlDir, { recursive: true });
+    writeFileSync(join(ctrlDir, 'meta.json'), JSON.stringify({
+      sessionId: ctrlId,
+      mode: 'oncall',
+      scope: 'chat',
+      status: 'closed',
+      createdAt: '2026-12-19T00:00:00.000Z',
+      updatedAt: '2026-12-19T00:01:00.000Z',
+    }), 'utf8');
+    writeFileSync(join(ctrlDir, 'events.jsonl'), ctrlBuf);
+
+    const loadedAll = loadAllTraces({
+      traceDirs: [traceRoot],
+      traceHubDir: join(tmp, 'hub-r24-04'),
+      salt: 'salt-r24-04',
+      includeProtected: true,
+    });
+    const loadedSafeOnly = loadAllTraces({
+      traceDirs: [traceRoot],
+      traceHubDir: join(tmp, 'hub-r24-04'),
+      salt: 'salt-r24-04',
+      includeProtected: false,
+    });
+    for (const fc of forbiddenCases) {
+      const rec = loadedAll.find((t) => t.traceId === fc.id);
+      expect(rec).toBeDefined();
+      expect(rec?.meta?.eventsUnverifiable).toBe(true);
+      expect(rec?.meta?.unverifiable).toBe(true);
+      expect(rec?.meta?.protected).toBe(true);
+      expect(isProtectedTraceRecord(rec!)).toBe(true);
+      expect(loadedSafeOnly.find((t) => t.traceId === fc.id)).toBeUndefined();
+    }
+    const ctrlRec = loadedAll.find((t) => t.traceId === ctrlId);
+    expect(ctrlRec).toBeDefined();
+    expect(ctrlRec?.meta?.eventsUnverifiable).toBeUndefined();
+    expect(isProtectedTraceRecord(ctrlRec!)).toBe(false);
+    expect(loadedSafeOnly.find((t) => t.traceId === ctrlId)).toBeDefined();
   });
 });

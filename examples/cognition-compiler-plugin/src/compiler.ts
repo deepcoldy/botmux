@@ -409,6 +409,7 @@ export interface RunCompileOptions {
   now?: Date;
   onFileWritten?: (relPath: string) => void;
   onBeforeCommit?: () => void;
+  syncFileMode?: (targetAbs: string, desiredMode: number) => void;
 }
 
 export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<CompilerRunSummary> {
@@ -963,6 +964,7 @@ export async function runSingleWriterCompile(opts: RunCompileOptions): Promise<C
         deleteRestoreModes,
         maxFileBytes: MAX_STAGE_FILE_BYTES,
         onFileWritten: opts.onFileWritten,
+        syncFileMode: opts.syncFileMode,
       });
     }
 

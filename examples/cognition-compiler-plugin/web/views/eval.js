@@ -1,6 +1,6 @@
 // View 5: RSI Eval Lab — A/B Benchmark runner, Gate PASS/FAIL Hero, 5-Dimension bars, Per-Case Checkpoint comparison, Eval Case Library, Run History.
 
-import { api, isReadAuthRequiredError } from '../lib/api.js';
+import { api, isReadAuthRequiredError, isStaleAuthError } from '../lib/api.js';
 import { renderComparisonBar } from '../lib/charts.js';
 import {
   badge,
@@ -11,7 +11,9 @@ import {
   fmtDate,
   fmtNum,
   fmtPct,
+  getOverlayEpoch,
   icon,
+  isOverlayLocked,
   progressEl,
   renderEmpty,
   renderError,
@@ -61,24 +63,26 @@ export function createEvalView(ctx) {
   let caseSearch = '';
 
   async function render(container) {
+    const epoch = getOverlayEpoch();
     clear(container);
     container.appendChild(renderLoading('正在加载 RSI 评测实验室…'));
 
     try {
       const [wikisRes, runsRes, casesRes] = await Promise.all([
         api.getWikis().catch((err) => {
-          if (isReadAuthRequiredError(err)) throw err;
+          if (isReadAuthRequiredError(err) || isStaleAuthError(err)) throw err;
           return [];
         }),
         api.getEvalRuns().catch((err) => {
-          if (isReadAuthRequiredError(err)) throw err;
+          if (isReadAuthRequiredError(err) || isStaleAuthError(err)) throw err;
           return { runs: [] };
         }),
         api.getEvalCases().catch((err) => {
-          if (isReadAuthRequiredError(err)) throw err;
+          if (isReadAuthRequiredError(err) || isStaleAuthError(err)) throw err;
           return { cases: [] };
         }),
       ]);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
 
       wikis = Array.isArray(wikisRes) ? wikisRes : Array.isArray(wikisRes?.wikis) ? wikisRes.wikis : [];
       runs = Array.isArray(runsRes?.runs) ? runsRes.runs : Array.isArray(runsRes) ? runsRes : [];
@@ -93,50 +97,63 @@ export function createEvalView(ctx) {
           ? activeRun.runId
           : runs[0].runId;
         activeRun = await api.getEvalRun(targetId).catch((err) => {
-          if (isReadAuthRequiredError(err)) throw err;
+          if (isReadAuthRequiredError(err) || isStaleAuthError(err)) throw err;
           return runs[0];
         });
+        if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       } else {
         activeRun = null;
       }
 
       paint(container);
     } catch (err) {
-      if (isReadAuthRequiredError(err)) return;
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       clear(container);
       container.appendChild(renderError('无法加载 RSI 评测数据', err, () => render(container)));
     }
   }
 
   async function selectRun(runId, container) {
+    const epoch = getOverlayEpoch();
     try {
-      activeRun = await api.getEvalRun(runId);
+      const nextRun = await api.getEvalRun(runId);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
+      activeRun = nextRun;
       paint(container);
     } catch (err) {
-      if (isReadAuthRequiredError(err)) return;
-      toast(`加载评测详情失败：${err.message}`, 'danger');
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
+      toast(`加载评测详情失败：${err.message}`, 'danger', 3600, { epoch });
     }
   }
 
   async function handleRunEval(container) {
     if (runningEval) return;
+    const epoch = getOverlayEpoch();
     runningEval = true;
     try {
       const payload = {};
       if (selectedWikiId) payload.wikiId = selectedWikiId;
 
       const result = await api.runEval(payload);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       activeRun = result;
       const gm = gateMeta(result?.gate);
       toast(
         `A/B 评测完成：Gate ${gm.shortText}（${fmtNum(result?.caseCount)} 题）`,
         gm.tone === 'success' ? 'success' : 'warning',
-        5000
+        5000,
+        { epoch }
       );
       await render(container);
     } catch (err) {
-      if (err?.code !== 'AUTH_CANCELLED') {
-        toast(`运行 A/B 评测失败：${err.message}`, 'danger');
+      if (
+        err?.code !== 'AUTH_CANCELLED' &&
+        !isStaleAuthError(err) &&
+        !isReadAuthRequiredError(err) &&
+        epoch === getOverlayEpoch() &&
+        !isOverlayLocked()
+      ) {
+        toast(`运行 A/B 评测失败：${err.message}`, 'danger', 3600, { epoch });
       }
     } finally {
       runningEval = false;

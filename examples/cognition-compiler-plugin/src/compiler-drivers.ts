@@ -1204,7 +1204,9 @@ export class HeuristicCompilerDriver implements CompilerDriver {
       ? input.newTraces.filter((t) => t.mode === 'oncall' && t.scope !== 'p2p' && !isProtectedTraceRecord(t))
       : input.newTraces;
     const batchTraces = eligibleInputTraces.slice(0, MAX_TRACE_BATCH);
-    let truncatedOrFiltered = false;
+    let truncatedOrFiltered =
+      (track !== 'business' && input.inboxNotes.length > batchInbox.length)
+      || eligibleInputTraces.length > batchTraces.length;
 
     // 1. Ingest bounded inbox notes without silently dropping overflow past page/bucket/loop caps.
     for (const note of batchInbox) {

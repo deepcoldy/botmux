@@ -8,6 +8,7 @@ const TOKEN_STORAGE_KEY = 'botmux_cognition_token';
 
 const authListeners = new Set();
 let memoryToken = '';
+let authEpoch = 0;
 let authRequiredForWrites = true;
 let authRequiredForReads = false;
 let authPolicySynced = false;
@@ -39,7 +40,17 @@ export function isUnlocked() {
   return Boolean(getToken());
 }
 
+export function getAuthEpoch() {
+  return authEpoch;
+}
+
+export function bumpAuthEpoch() {
+  authEpoch += 1;
+  return authEpoch;
+}
+
 export function setToken(token, { remember = false } = {}) {
+  const prevToken = getToken();
   const clean = String(token || '').trim();
   memoryToken = clean;
   try {
@@ -51,11 +62,18 @@ export function setToken(token, { remember = false } = {}) {
   } catch {
     // Ignore storage errors in restricted contexts
   }
+  if (clean !== prevToken) {
+    authEpoch += 1;
+  }
   notifyAuthListeners();
 }
 
 export function clearToken() {
+  const hadToken = Boolean(getToken());
   setToken('', { remember: false });
+  if (!hadToken) {
+    authEpoch += 1;
+  }
 }
 
 export function setAuthRequiredForWrites(flag) {
@@ -85,6 +103,7 @@ export function isAuthPolicySynced() {
 
 export function resetAuthState() {
   memoryToken = '';
+  authEpoch = 0;
   authRequiredForWrites = true;
   authRequiredForReads = false;
   authPolicySynced = false;
@@ -105,6 +124,10 @@ export function syncAuthFlagsFromOverview(overview) {
 
 export function isReadAuthRequiredError(err) {
   return Boolean(err && err.code === 'AUTH_REQUIRED_READ');
+}
+
+export function isStaleAuthError(err) {
+  return Boolean(err && err.code === 'AUTH_STALE');
 }
 
 export function onAuthChange(fn) {
@@ -156,7 +179,7 @@ async function parseJsonSafe(res) {
   }
 }
 
-async function request(method, path, { body = undefined, tokenOverride = null, skipPrompt = false } = {}) {
+async function request(method, path, { body = undefined, tokenOverride = null, skipPrompt = false, allowStale = false } = {}) {
   const isMutation = method !== 'GET' && method !== 'HEAD';
 
   if (isMutation && !tokenOverride && !skipPrompt && authRequiredForWrites && !isUnlocked() && unlockPromptHandler) {
@@ -166,6 +189,7 @@ async function request(method, path, { body = undefined, tokenOverride = null, s
     }
   }
 
+  const reqEpoch = authEpoch;
   const headers = {
     Accept: 'application/json',
   };
@@ -189,13 +213,33 @@ async function request(method, path, { body = undefined, tokenOverride = null, s
       cache: 'no-store',
     });
   } catch (err) {
+    if (!allowStale && reqEpoch !== authEpoch) {
+      throw new ApiError('会话状态已变更，已忽略过期响应', {
+        status: 0,
+        code: 'AUTH_STALE',
+      });
+    }
     throw new ApiError(`无法连接本地 Console 服务：${err instanceof Error ? err.message : String(err)}`, {
       status: 0,
       code: 'NETWORK_ERROR',
     });
   }
 
+  if (!allowStale && reqEpoch !== authEpoch) {
+    throw new ApiError('会话状态已变更，已忽略过期响应', {
+      status: 0,
+      code: 'AUTH_STALE',
+    });
+  }
+
   const payload = await parseJsonSafe(res);
+
+  if (!allowStale && reqEpoch !== authEpoch) {
+    throw new ApiError('会话状态已变更，已忽略过期响应', {
+      status: 0,
+      code: 'AUTH_STALE',
+    });
+  }
 
   if (res.status === 401 && !isMutation) {
     if (tokenOverride === null) {

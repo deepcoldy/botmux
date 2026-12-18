@@ -3,6 +3,7 @@
 import {
   api,
   isReadAuthRequiredError,
+  isStaleAuthError,
   setAuthRequiredForReads,
   setAuthRequiredForWrites,
 } from '../lib/api.js';
@@ -16,7 +17,9 @@ import {
   fmtNum,
   fmtPct,
   fmtRelative,
+  getOverlayEpoch,
   icon,
+  isOverlayLocked,
   openModal,
   closeModal,
   progressEl,
@@ -60,11 +63,13 @@ export function createOverviewView(ctx) {
   let busyTrust = false;
 
   async function render(container) {
+    const epoch = getOverlayEpoch();
     clear(container);
     container.appendChild(renderLoading('正在读取系统总览…'));
 
     try {
       const data = await api.getOverview();
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       latestData = data;
       if (typeof data?.authRequiredForWrites === 'boolean') {
         setAuthRequiredForWrites(data.authRequiredForWrites);
@@ -75,7 +80,7 @@ export function createOverviewView(ctx) {
       ctx.updateGlobalStatus(data);
       paint(container, data);
     } catch (err) {
-      if (isReadAuthRequiredError(err)) return;
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       clear(container);
       container.appendChild(
         renderError('无法加载系统总览', err, () => render(container))
@@ -85,14 +90,22 @@ export function createOverviewView(ctx) {
 
   async function handleTrustChange(level, container) {
     if (busyTrust || latestData?.trustLevel === level) return;
+    const epoch = getOverlayEpoch();
     busyTrust = true;
     try {
       await api.setTrustLevel(level);
-      toast(`信任档位已切换为 ${level}`, 'success');
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
+      toast(`信任档位已切换为 ${level}`, 'success', 3600, { epoch });
       await render(container);
     } catch (err) {
-      if (err?.code !== 'AUTH_CANCELLED') {
-        toast(`切换信任档位失败：${err.message}`, 'danger');
+      if (
+        err?.code !== 'AUTH_CANCELLED' &&
+        !isStaleAuthError(err) &&
+        !isReadAuthRequiredError(err) &&
+        epoch === getOverlayEpoch() &&
+        !isOverlayLocked()
+      ) {
+        toast(`切换信任档位失败：${err.message}`, 'danger', 3600, { epoch });
       }
     } finally {
       busyTrust = false;
@@ -105,11 +118,13 @@ export function createOverviewView(ctx) {
 
     // If multiple wikis exist, offer quick picker or compile default all
     const execute = async (wikiId) => {
+      const epoch = getOverlayEpoch();
       busyCompile = true;
       try {
         const payload = { dryRun: Boolean(dryRun), scanTraces: true };
         if (wikiId) payload.wikiId = wikiId;
         const result = await api.runCompile(payload);
+        if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
         const modeText = dryRun ? 'Dry-Run 预演' : '编译执行';
         const tone =
           result?.status === 'failed'
@@ -120,15 +135,22 @@ export function createOverviewView(ctx) {
         toast(
           `${modeText}完成（${result?.status || 'ok'}）：扫描 ${fmtNum(result?.tracesScanned)} Trace，消费 ${fmtNum(result?.inboxConsumed)} Inbox`,
           tone,
-          5000
+          5000,
+          { epoch }
         );
         if (dryRun || result?.error || result?.status === 'rolled_back') {
-          openCompileResultModal(result);
+          openCompileResultModal(result, epoch);
         }
         await render(container);
       } catch (err) {
-        if (err?.code !== 'AUTH_CANCELLED') {
-          toast(`编译请求失败：${err.message}`, 'danger');
+        if (
+          err?.code !== 'AUTH_CANCELLED' &&
+          !isStaleAuthError(err) &&
+          !isReadAuthRequiredError(err) &&
+          epoch === getOverlayEpoch() &&
+          !isOverlayLocked()
+        ) {
+          toast(`编译请求失败：${err.message}`, 'danger', 3600, { epoch });
         }
       } finally {
         busyCompile = false;
@@ -188,9 +210,10 @@ export function createOverviewView(ctx) {
     });
   }
 
-  function openCompileResultModal(run) {
+  function openCompileResultModal(run, epoch = undefined) {
     openModal({
       title: run?.dryRun ? 'Dry-Run 预演结果' : '编译运行详情',
+      epoch,
       content: el(
         'div',
         { className: 'col' },

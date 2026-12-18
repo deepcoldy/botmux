@@ -1,6 +1,6 @@
 // View 4: Evolution Proposals — OpenLoop 4-state micro-feedback + Feishu card preview, Skill/Role/Repo proposals with bloat traffic-light & diff, Business Repo coverage.
 
-import { api, isReadAuthRequiredError } from '../lib/api.js';
+import { api, isReadAuthRequiredError, isStaleAuthError } from '../lib/api.js';
 import { renderBloatDeltaBar } from '../lib/charts.js';
 import {
   badge,
@@ -13,7 +13,9 @@ import {
   fmtDate,
   fmtNum,
   fmtRelative,
+  getOverlayEpoch,
   icon,
+  isOverlayLocked,
   openModal,
   progressEl,
   renderEmpty,
@@ -175,11 +177,13 @@ function renderFeishuCardSafe(cardJson, items = []) {
 }
 
 export async function openDigestPreviewModal() {
+  const epoch = getOverlayEpoch();
   const bodyHost = el('div', { className: 'col' }, renderLoading('正在生成每日聚合确认卡预览…'));
-  openModal({
+  const opened = openModal({
     title: '每日聚合飞书确认卡预览',
     size: 'lg',
     content: bodyHost,
+    epoch,
     footer: el('button', {
       type: 'button',
       className: 'btn btn--primary',
@@ -187,9 +191,11 @@ export async function openDigestPreviewModal() {
       on: { click: () => closeModal() },
     }),
   });
+  if (!opened) return;
 
   try {
     const data = await api.getDigestPreview();
+    if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
     clear(bodyHost);
 
     const visualPane = renderFeishuCardSafe(data?.cardJson, data?.items);
@@ -253,6 +259,7 @@ export async function openDigestPreviewModal() {
     bodyHost.appendChild(visualPane);
     bodyHost.appendChild(jsonPane);
   } catch (err) {
+    if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
     clear(bodyHost);
     bodyHost.appendChild(renderError('无法加载确认卡预览', err));
   }
@@ -270,6 +277,7 @@ export function createEvolutionView() {
   let repos = [];
 
   async function render(container) {
+    const epoch = getOverlayEpoch();
     clear(container);
     container.appendChild(renderLoading('正在加载 OpenLoop、进化提案与业务仓覆盖率…'));
 
@@ -278,10 +286,11 @@ export function createEvolutionView() {
         api.getLoops(loopStatusFilter),
         api.getProposals({ status: proposalStatusFilter, kind: proposalKindFilter }),
         api.getBusinessRepos().catch((err) => {
-          if (isReadAuthRequiredError(err)) throw err;
+          if (isReadAuthRequiredError(err) || isStaleAuthError(err)) throw err;
           return { repos: [] };
         }),
       ]);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
 
       loops = Array.isArray(loopsRes?.items) ? loopsRes.items : Array.isArray(loopsRes) ? loopsRes : [];
       proposals = Array.isArray(proposalsRes?.items)
@@ -293,27 +302,36 @@ export function createEvolutionView() {
 
       paint(container);
     } catch (err) {
-      if (isReadAuthRequiredError(err)) return;
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       clear(container);
       container.appendChild(renderError('无法加载进化提案视图', err, () => render(container)));
     }
   }
 
   async function submitFeedback(loopId, payload, container) {
+    const epoch = getOverlayEpoch();
     try {
       const res = await api.submitLoopFeedback(loopId, payload);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       const downgraded = res?.autoDowngraded || res?.trustLevel === 'L0' && payload.verdict === 'dismissed_noisy';
       toast(
         downgraded
           ? '已记录「太吵」反馈，连续误扰达到阈值已自动降级为 L0'
           : '微反馈已生效',
         downgraded ? 'warning' : 'success',
-        4200
+        4200,
+        { epoch }
       );
       await render(container);
     } catch (err) {
-      if (err?.code !== 'AUTH_CANCELLED') {
-        toast(`提交微反馈失败：${err.message}`, 'danger');
+      if (
+        err?.code !== 'AUTH_CANCELLED' &&
+        !isStaleAuthError(err) &&
+        !isReadAuthRequiredError(err) &&
+        epoch === getOverlayEpoch() &&
+        !isOverlayLocked()
+      ) {
+        toast(`提交微反馈失败：${err.message}`, 'danger', 3600, { epoch });
       }
     }
   }
@@ -333,23 +351,32 @@ export function createEvolutionView() {
       text: isApprove ? '确认批准（导出补丁）' : '确认拒绝',
       on: {
         click: async () => {
+          const epoch = getOverlayEpoch();
           submitBtn.disabled = true;
           try {
             const res = await api.decideProposal(proposal.proposalId, {
               decision,
               note: noteInput.value.trim() || undefined,
             });
+            if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
             closeModal();
             const patchHint = res?.patchPath ? `，补丁已导出至 ${res.patchPath}` : '';
             toast(
               isApprove ? `提案已批准${patchHint}` : '提案已拒绝',
               isApprove ? 'success' : 'info',
-              4500
+              4500,
+              { epoch }
             );
             await render(container);
           } catch (err) {
-            if (err?.code !== 'AUTH_CANCELLED') {
-              toast(`操作失败：${err.message}`, 'danger');
+            if (
+              err?.code !== 'AUTH_CANCELLED' &&
+              !isStaleAuthError(err) &&
+              !isReadAuthRequiredError(err) &&
+              epoch === getOverlayEpoch() &&
+              !isOverlayLocked()
+            ) {
+              toast(`操作失败：${err.message}`, 'danger', 3600, { epoch });
             }
           } finally {
             submitBtn.disabled = false;

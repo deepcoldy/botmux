@@ -3,6 +3,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import {
   closeSync,
   constants,
+  fchmodSync,
   fstatSync,
   fsyncSync,
   linkSync,
@@ -973,6 +974,7 @@ export function atomicWriteFile(
   content: string | Buffer,
   mode = 0o600,
   trustedRoot?: string,
+  exactMode = false,
 ): void {
   const rawAbs = resolve(targetPath);
   const dirMode = (mode & 0o044) !== 0 ? 0o755 : 0o700;
@@ -1014,6 +1016,12 @@ export function atomicWriteFile(
       offset += writeSync(fd, buf, offset, buf.length - offset);
     }
     fsyncSync(fd);
+    if (exactMode && process.platform !== 'win32') {
+      const desired = mode & 0o777;
+      if ((fstatSync(fd).mode & 0o777) !== desired) {
+        fchmodSync(fd, desired);
+      }
+    }
   } catch (err) {
     try { closeSync(fd); } catch { /* ignore */ }
     try { unlinkSync(tmpPath); } catch { /* ignore */ }
@@ -1041,6 +1049,7 @@ export function writeFileExclusiveAtomic(
   content: string | Buffer,
   mode = 0o600,
   trustedRoot?: string,
+  exactMode = false,
 ): boolean {
   const rawAbs = resolve(targetPath);
   const dirMode = (mode & 0o044) !== 0 ? 0o755 : 0o700;
@@ -1080,6 +1089,12 @@ export function writeFileExclusiveAtomic(
       offset += writeSync(fd, buf, offset, buf.length - offset);
     }
     fsyncSync(fd);
+    if (exactMode && process.platform !== 'win32') {
+      const desired = mode & 0o777;
+      if ((fstatSync(fd).mode & 0o777) !== desired) {
+        fchmodSync(fd, desired);
+      }
+    }
     closeSync(fd);
     fd = undefined;
     linkSync(tmpPath, abs);

@@ -2,10 +2,12 @@
 
 import {
   api,
+  bumpAuthEpoch,
   clearToken,
   getAuthRequiredForReads,
   isAuthPolicySynced,
   isReadAuthRequiredError,
+  isStaleAuthError,
   isUnlocked,
   onAuthChange,
   setReadLockHandler,
@@ -13,7 +15,17 @@ import {
   setUnlockPromptHandler,
   syncAuthFlagsFromOverview,
 } from './lib/api.js';
-import { clear, closeModal, el, icon, openModal, toast } from './lib/dom.js';
+import {
+  clear,
+  closeDrawer,
+  closeModal,
+  el,
+  icon,
+  isOverlayLocked,
+  openModal,
+  setOverlayLocked,
+  toast,
+} from './lib/dom.js';
 import { createEvalView } from './views/eval.js';
 import { createEvolutionView } from './views/evolution.js';
 import { createMemoryView } from './views/memory.js';
@@ -182,7 +194,7 @@ function promptUnlockModal({ reason = '' } = {}) {
       on: { click: verifyAndUnlock },
     });
 
-    openModal({
+    const opened = openModal({
       title: getAuthRequiredForReads() ? '解锁 Console 访问' : '解锁写操作（Console Token）',
       content: el(
         'div',
@@ -227,6 +239,11 @@ function promptUnlockModal({ reason = '' } = {}) {
       ],
       onClose: () => finish(false),
     });
+
+    if (!opened) {
+      finish(false);
+      return;
+    }
 
     window.setTimeout(() => tokenInput.focus(), 40);
   });
@@ -378,6 +395,8 @@ function bootstrap() {
       '当前实例配置了读取鉴权（auth.requireForReads）。请从本机 console.token 文件复制令牌填入下方以解锁访问。';
     const existingLock = lockScreenActive ? mainContent.querySelector('.lock-screen') : null;
     if (existingLock) {
+      closeModal();
+      closeDrawer();
       if (title) {
         const titleEl = existingLock.querySelector('.lock-title');
         if (titleEl) titleEl.textContent = resolvedTitle;
@@ -389,7 +408,8 @@ function bootstrap() {
       return;
     }
     lockScreenActive = true;
-    closeModal();
+    setOverlayLocked(true);
+    bumpAuthEpoch();
     clear(mainContent);
 
     const tokenInput = el('input', {
@@ -419,6 +439,7 @@ function bootstrap() {
         policyCheckSeq += 1;
         pendingPolicyMask = false;
         lockScreenActive = false;
+        setOverlayLocked(false);
         toast('验证通过，Console 已解锁', 'success');
         renderRoute(currentViewId, currentParams);
         if (currentViewId !== 'overview') {
@@ -536,6 +557,11 @@ function bootstrap() {
       return;
     }
     lockScreenActive = false;
+    if (isOverlayLocked()) {
+      setOverlayLocked(false);
+    }
+    closeModal();
+    closeDrawer();
     if (!mainContent) return;
     // Mount into a fresh host node so in-flight pre-lock async views paint into a detached node
     // instead of overwriting the lock screen when renderReadLockScreen() clears mainContent.
@@ -566,7 +592,7 @@ function bootstrap() {
         policyCheckSeq += 1;
         pendingPolicyMask = false;
         renderReadLockScreen({ title: 'Console 已启用访问锁定' });
-        toast('已重新锁定，Token 已清除', 'info');
+        toast('已重新锁定，Token 已清除', 'info', 3600, { allowWhileLocked: true });
       } else if (!isAuthPolicySynced()) {
         // Mask synchronously before sending the policy check so previously rendered content
         // is never exposed while the overview request is in flight or if the check fails.
@@ -576,7 +602,7 @@ function bootstrap() {
           title: 'Console 已锁定 · 正在校验策略',
           reason: 'Token 已清除，当前页面已立即遮蔽。正在校验服务端读取鉴权策略（auth.requireForReads）…',
         });
-        toast('Token 已清除，页面已遮蔽并正在校验访问锁定策略…', 'info');
+        toast('Token 已清除，页面已遮蔽并正在校验访问锁定策略…', 'info', 3600, { allowWhileLocked: true });
         api
           .getOverview()
           .then((overview) => {
@@ -585,6 +611,7 @@ function bootstrap() {
             if (overview && overview.authRequiredForReads === false) {
               updateGlobalStatus(overview);
               lockScreenActive = false;
+              setOverlayLocked(false);
               renderRoute(currentViewId, currentParams);
               toast('已重新锁定为只读模式，Token 已清除', 'info');
             } else {
@@ -598,11 +625,11 @@ function bootstrap() {
                     ? '当前实例配置了读取鉴权（auth.requireForReads）。请从本机 console.token 文件复制令牌填入下方以解锁访问。'
                     : '未能确认服务端读取鉴权策略，页面保持锁定。请从本机 console.token 文件复制令牌解锁或稍后重试。',
               });
-              toast('已重新锁定，Token 已清除', 'info');
+              toast('已重新锁定，Token 已清除', 'info', 3600, { allowWhileLocked: true });
             }
           })
           .catch((err) => {
-            if (seq !== policyCheckSeq || isUnlocked()) return;
+            if (seq !== policyCheckSeq || isUnlocked() || isStaleAuthError(err)) return;
             pendingPolicyMask = false;
             if (isReadAuthRequiredError(err)) {
               renderReadLockScreen({
@@ -647,7 +674,7 @@ function bootstrap() {
       }
       applyOverviewStatus(overview);
     }).catch((err) => {
-      if (initialSeq !== policyCheckSeq) return;
+      if (initialSeq !== policyCheckSeq || isStaleAuthError(err)) return;
       if (isReadAuthRequiredError(err)) {
         syncLockedSidebarStatus();
         return;

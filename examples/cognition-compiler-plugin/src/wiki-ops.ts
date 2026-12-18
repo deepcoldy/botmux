@@ -879,6 +879,7 @@ export function publishWikiFiles(params: {
   deleteRestoreModes?: ReadonlyMap<string, number>;
   maxFileBytes?: number;
   onFileWritten?: (relPath: string) => void;
+  syncFileMode?: (targetAbs: string, desiredMode: number) => void;
 }): void {
   const {
     canonicalRoot,
@@ -895,9 +896,10 @@ export function publishWikiFiles(params: {
     deleteRestoreModes,
     maxFileBytes = DEFAULT_MAX_PUBLISH_FILE_BYTES,
     onFileWritten,
+    syncFileMode,
   } = params;
 
-  const verifyLiveFileMatchesInitial = (relPath: string): { targetAbs: string; currentBuf?: Buffer } => {
+  const verifyLiveFileMatchesInitial = (relPath: string): { targetAbs: string; currentBuf?: Buffer; currentMode?: number } => {
     const resolved = resolveSafePath(canonicalRoot, relPath, { mustExist: false });
     const st = tryLstat(resolved.absPath);
     const initialHash = initialHashes.get(relPath);
@@ -921,24 +923,25 @@ export function publishWikiFiles(params: {
     if (sha256Hex(currentBuf) !== initialHash) {
       throw new SecurityError('concurrent_modification', `File was modified concurrently: ${relPath}`, 409);
     }
-    return { targetAbs: resolved.absPath, currentBuf };
+    return { targetAbs: resolved.absPath, currentBuf, currentMode: st.mode & 0o777 };
   };
 
   for (const w of actualWrites) verifyLiveFileMatchesInitial(w.relPath);
   for (const d of actualDeletes) verifyLiveFileMatchesInitial(d);
 
   for (const w of actualWrites) {
-    const { targetAbs, currentBuf } = verifyLiveFileMatchesInitial(w.relPath);
+    const { targetAbs, currentBuf, currentMode } = verifyLiveFileMatchesInitial(w.relPath);
     let backupAbs: string | undefined;
     if (currentBuf !== undefined) {
       backupAbs = join(backupDir, ...w.relPath.split('/'));
       atomicWriteFile(backupAbs, currentBuf, 0o600, backupTrustedRoot);
     }
     const fileMode = w.mode ?? (w.gitMode ? gitModeToFsMode(w.gitMode) : 0o644);
+    const needExactMode = w.gitMode !== undefined || w.mode !== undefined;
     const publishedSha256 = w.publishedSha256 ?? sha256Hex(w.buf);
     if (currentBuf === undefined) {
       // Strictly exclusive atomic creation for new/restored paths so ignored or concurrently created files are never overwritten.
-      const created = writeFileExclusiveAtomic(targetAbs, w.buf, fileMode, canonicalRoot);
+      const created = writeFileExclusiveAtomic(targetAbs, w.buf, fileMode, canonicalRoot, needExactMode);
       if (!created) {
         throw new SecurityError(
           'concurrent_modification',
@@ -947,25 +950,26 @@ export function publishWikiFiles(params: {
         );
       }
     } else {
-      atomicWriteFile(targetAbs, w.buf, fileMode, canonicalRoot);
+      atomicWriteFile(targetAbs, w.buf, fileMode, canonicalRoot, needExactMode);
     }
-    if (w.gitMode !== undefined || w.mode !== undefined) {
-      syncFileExecBitIfNeeded(targetAbs, fileMode);
-    }
-    // Register strictly AFTER write succeeds so failed writes are never mis-recorded.
+    // Register strictly AFTER write succeeds and BEFORE any post-publish mode sync or callback,
+    // so a failure in mode sync or callback always triggers rollback of this published file.
     appliedWrites.push({
       relPath: w.relPath,
       existed: currentBuf !== undefined,
       ...(backupAbs ? { backupAbs } : {}),
       publishedSha256,
       ...(w.gitMode ? { gitMode: w.gitMode } : {}),
-      restoreMode: w.prevMode ?? fileMode,
+      restoreMode: w.prevMode ?? currentMode ?? fileMode,
     });
+    if (needExactMode) {
+      (syncFileMode ?? syncFileExecBitIfNeeded)(targetAbs, fileMode);
+    }
     onFileWritten?.(w.relPath);
   }
 
   for (const relPath of actualDeletes) {
-    const { targetAbs, currentBuf } = verifyLiveFileMatchesInitial(relPath);
+    const { targetAbs, currentBuf, currentMode } = verifyLiveFileMatchesInitial(relPath);
     if (currentBuf === undefined) {
       throw new SecurityError('concurrent_modification', `File disappeared concurrently: ${relPath}`, 409);
     }
@@ -980,7 +984,7 @@ export function publishWikiFiles(params: {
     appliedDeletes.push({
       relPath,
       backupAbs,
-      restoreMode: deleteRestoreModes?.get(relPath) ?? deleteRestoreMode,
+      restoreMode: deleteRestoreModes?.get(relPath) ?? currentMode ?? deleteRestoreMode,
     });
   }
 }
@@ -1333,7 +1337,7 @@ export function rollbackPublishedWikiChanges(params: {
       if (entry.existed && entry.backupAbs) {
         const backupBuf = readBoundedFileNoFollow(entry.backupAbs, maxFileBytes);
         const restoreMode = entry.restoreMode ?? 0o644;
-        atomicWriteFile(targetAbs, backupBuf, restoreMode, canonicalRoot);
+        atomicWriteFile(targetAbs, backupBuf, restoreMode, canonicalRoot, true);
         syncFileExecBitIfNeeded(targetAbs, restoreMode);
         restoredPaths.add(entry.relPath);
       } else if (!entry.existed) {
@@ -1356,7 +1360,7 @@ export function rollbackPublishedWikiChanges(params: {
       }
       const backupBuf = readBoundedFileNoFollow(entry.backupAbs, maxFileBytes);
       const restoreMode = entry.restoreMode ?? 0o600;
-      const created = writeFileExclusiveAtomic(targetAbs, backupBuf, restoreMode, canonicalRoot);
+      const created = writeFileExclusiveAtomic(targetAbs, backupBuf, restoreMode, canonicalRoot, true);
       if (!created) {
         rollbackErrors.push(`rollback conflict: ${entry.relPath} was recreated concurrently; preserving live entry`);
         continue;
@@ -1548,6 +1552,7 @@ export interface RevertWikiOptions {
   backupsDir?: string;
   onBeforePublish?: () => void;
   onFileWritten?: (relPath: string) => void;
+  syncFileMode?: (targetAbs: string, desiredMode: number) => void;
 }
 
 function parseRawDiffTreeZ(stdout: string): Array<{
@@ -1866,6 +1871,7 @@ export function revertWikiCommit(
         deleteRestoreMode: 0o644,
         deleteRestoreModes,
         onFileWritten: opts.onFileWritten,
+        syncFileMode: opts.syncFileMode,
       });
 
       const committed = commitPublishedWikiChanges({

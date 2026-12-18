@@ -7,6 +7,7 @@ import {
   atomicWriteFile,
   canonicalJson,
   ensureSafeSubdir,
+  FORBIDDEN_OBJECT_KEYS,
   IDENTITY_NAME_KEYS,
   isPathInsideRoot,
   isPlainRecord,
@@ -46,6 +47,9 @@ const MAX_SCAN_JSON_DEPTH = 128;
 const MAX_SCAN_CANDIDATE_BYTES = 16;
 const TYPE_KEY_BYTES = new Uint8Array([0x74, 0x79, 0x70, 0x65]); // "type"
 const KIND_KEY_BYTES = new Uint8Array([0x6b, 0x69, 0x6e, 0x64]); // "kind"
+const FORBIDDEN_KEY_BYTES_LIST: readonly Uint8Array[] = [...FORBIDDEN_OBJECT_KEYS].map(
+  (k) => Uint8Array.from(Buffer.from(k, 'utf8')),
+);
 const TURN_REDACTED_VALUE_BYTES = new Uint8Array([
   0x74, 0x75, 0x72, 0x6e, 0x5f, 0x72, 0x65, 0x64, 0x61, 0x63, 0x74, 0x65, 0x64,
 ]); // "turn_redacted"
@@ -178,6 +182,9 @@ export class TurnRedactedJsonlScanner {
 
   private strMode = STR_NORMAL;
   private strCapture = CAPTURE_NONE;
+  private utf8Remaining = 0;
+  private utf8Min = 0x80;
+  private utf8Max = 0xbf;
   private unicodeDigits = 0;
   private unicodeValue = 0;
   private pendingHighSurrogate = 0;
@@ -204,11 +211,71 @@ export class TurnRedactedJsonlScanner {
     this.mode = MODE_STRING;
     this.strMode = STR_NORMAL;
     this.strCapture = capture;
+    this.utf8Remaining = 0;
+    this.utf8Min = 0x80;
+    this.utf8Max = 0xbf;
     this.unicodeDigits = 0;
     this.unicodeValue = 0;
     this.pendingHighSurrogate = 0;
     this.candLen = 0;
     this.candOverflow = false;
+  }
+
+  private consumeUtf8Byte(b: number): boolean {
+    if (this.utf8Remaining > 0) {
+      if (b < this.utf8Min || b > this.utf8Max) {
+        this.malformed = true;
+        return false;
+      }
+      this.utf8Remaining -= 1;
+      this.utf8Min = 0x80;
+      this.utf8Max = 0xbf;
+      return true;
+    }
+    if (b >= 0xc2 && b <= 0xdf) {
+      this.utf8Remaining = 1;
+      this.utf8Min = 0x80;
+      this.utf8Max = 0xbf;
+      return true;
+    }
+    if (b === 0xe0) {
+      this.utf8Remaining = 2;
+      this.utf8Min = 0xa0;
+      this.utf8Max = 0xbf;
+      return true;
+    }
+    if ((b >= 0xe1 && b <= 0xec) || b === 0xee || b === 0xef) {
+      this.utf8Remaining = 2;
+      this.utf8Min = 0x80;
+      this.utf8Max = 0xbf;
+      return true;
+    }
+    if (b === 0xed) {
+      this.utf8Remaining = 2;
+      this.utf8Min = 0x80;
+      this.utf8Max = 0x9f;
+      return true;
+    }
+    if (b === 0xf0) {
+      this.utf8Remaining = 3;
+      this.utf8Min = 0x90;
+      this.utf8Max = 0xbf;
+      return true;
+    }
+    if (b >= 0xf1 && b <= 0xf3) {
+      this.utf8Remaining = 3;
+      this.utf8Min = 0x80;
+      this.utf8Max = 0xbf;
+      return true;
+    }
+    if (b === 0xf4) {
+      this.utf8Remaining = 3;
+      this.utf8Min = 0x80;
+      this.utf8Max = 0x8f;
+      return true;
+    }
+    this.malformed = true;
+    return false;
   }
 
   private startLiteral(target: Uint8Array): void {
@@ -253,10 +320,23 @@ export class TurnRedactedJsonlScanner {
 
       if (this.mode === MODE_STRING) {
         if (this.strMode === STR_NORMAL) {
+          if (this.utf8Remaining > 0) {
+            if (!this.consumeUtf8Byte(b)) return;
+            continue;
+          }
           if (this.strCapture === CAPTURE_NONE && this.pendingHighSurrogate === 0) {
             // Fast path for non-candidate strings (e.g., multi-megabyte log payloads).
             while (i < len) {
               const c = chunk[i]!;
+              if (c >= 0x80) {
+                if (!this.consumeUtf8Byte(c)) return;
+                i += 1;
+                while (this.utf8Remaining > 0 && i < len) {
+                  if (!this.consumeUtf8Byte(chunk[i]!)) return;
+                  i += 1;
+                }
+                continue;
+              }
               if (c === 0x22) {
                 this.mode = MODE_STRUCT;
                 this.afterValue();
@@ -279,6 +359,14 @@ export class TurnRedactedJsonlScanner {
             const capture = this.strCapture;
             this.mode = MODE_STRUCT;
             if (capture === CAPTURE_KEY) {
+              if (!this.candOverflow) {
+                for (let k = 0; k < FORBIDDEN_KEY_BYTES_LIST.length; k += 1) {
+                  if (bytesEqualSlice(this.candBuf, this.candLen, FORBIDDEN_KEY_BYTES_LIST[k]!)) {
+                    this.malformed = true;
+                    return;
+                  }
+                }
+              }
               this.keyMatchedTarget = !this.candOverflow && (
                 bytesEqualSlice(this.candBuf, this.candLen, TYPE_KEY_BYTES)
                 || bytesEqualSlice(this.candBuf, this.candLen, KIND_KEY_BYTES)
@@ -301,6 +389,7 @@ export class TurnRedactedJsonlScanner {
           } else if (b >= 0x80) {
             this.flushPendingSurrogate();
             this.candOverflow = true;
+            if (!this.consumeUtf8Byte(b)) return;
           } else {
             this.flushPendingSurrogate();
             if (!this.candOverflow) {
@@ -554,7 +643,9 @@ export class TurnRedactedJsonlScanner {
 
   finish(): JsonlProtectedScanResult {
     if (!this.hasProtectedMarker && !this.malformed) {
-      if (this.mode === MODE_NUMBER) {
+      if (this.utf8Remaining !== 0) {
+        this.malformed = true;
+      } else if (this.mode === MODE_NUMBER) {
         if (
           this.numState === NUM_ZERO
           || this.numState === NUM_INT

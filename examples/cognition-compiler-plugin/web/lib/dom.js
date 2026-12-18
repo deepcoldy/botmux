@@ -365,9 +365,56 @@ export function renderError(title, err, onRetry = null) {
   );
 }
 
-/* ---------- Toast ---------- */
+/* ---------- Toast & Overlay Lock State ---------- */
 
-export function toast(message, variant = 'info', durationMs = 3600) {
+let overlayEpoch = 0;
+let overlayLocked = false;
+let activeModalClose = null;
+let activeDrawerClose = null;
+
+export function getOverlayEpoch() {
+  return overlayEpoch;
+}
+
+export function isOverlayLocked() {
+  return overlayLocked;
+}
+
+export function clearToasts() {
+  const root = document.getElementById('toast-root');
+  if (!root) return;
+  clear(root);
+}
+
+export function setOverlayLocked(locked) {
+  const next = Boolean(locked);
+  overlayLocked = next;
+  overlayEpoch += 1;
+  if (next) {
+    try {
+      closeModal();
+    } finally {
+      try {
+        closeDrawer();
+      } finally {
+        clearToasts();
+      }
+    }
+  }
+  return overlayEpoch;
+}
+
+export function resetOverlayState() {
+  overlayEpoch = 0;
+  overlayLocked = false;
+  activeModalClose = null;
+  activeDrawerClose = null;
+}
+
+export function toast(message, variant = 'info', durationMs = 3600, opts = {}) {
+  const allowWhileLocked = Boolean(opts && opts.allowWhileLocked);
+  if (overlayLocked && !allowWhileLocked) return;
+  if (opts && opts.epoch !== undefined && opts.epoch !== overlayEpoch) return;
   const root = document.getElementById('toast-root');
   if (!root) return;
   const item = el(
@@ -388,6 +435,7 @@ export function toast(message, variant = 'info', durationMs = 3600) {
 /* ---------- Clipboard & File Download ---------- */
 
 export async function copyText(text, label = '已复制到剪贴板') {
+  const epoch = getOverlayEpoch();
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       await navigator.clipboard.writeText(String(text));
@@ -398,10 +446,10 @@ export async function copyText(text, label = '已复制到剪贴板') {
       document.execCommand('copy');
       document.body.removeChild(ta);
     }
-    toast(label, 'success');
+    toast(label, 'success', 3600, { epoch });
     return true;
   } catch (err) {
-    toast(`复制失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+    toast(`复制失败：${err instanceof Error ? err.message : String(err)}`, 'danger', 3600, { epoch });
     return false;
   }
 }
@@ -420,9 +468,6 @@ export function downloadJson(filename, data) {
 }
 
 /* ---------- Modal & Drawer ---------- */
-
-let activeModalClose = null;
-let activeDrawerClose = null;
 
 function onEscKey(ev) {
   if (ev.key !== 'Escape') return;
@@ -448,9 +493,20 @@ export function closeModal() {
   }
 }
 
-export function openModal({ title, content, footer = null, size = 'md', onClose = null }) {
+export function openModal({
+  title,
+  content,
+  footer = null,
+  size = 'md',
+  onClose = null,
+  allowWhileLocked = false,
+  epoch = undefined,
+}) {
+  if ((overlayLocked && !allowWhileLocked) || (epoch !== undefined && epoch !== overlayEpoch)) {
+    return false;
+  }
   const root = document.getElementById('modal-root');
-  if (!root) return;
+  if (!root) return false;
   clear(root);
 
   const handleClose = () => {
@@ -498,6 +554,7 @@ export function openModal({ title, content, footer = null, size = 'md', onClose 
   root.appendChild(scrim);
   root.classList.add('is-open');
   root.setAttribute('aria-hidden', 'false');
+  return true;
 }
 
 export function closeDrawer() {
@@ -513,9 +570,20 @@ export function closeDrawer() {
   }
 }
 
-export function openDrawer({ title, subtitle = '', content, footer = null, onClose = null }) {
+export function openDrawer({
+  title,
+  subtitle = '',
+  content,
+  footer = null,
+  onClose = null,
+  allowWhileLocked = false,
+  epoch = undefined,
+}) {
+  if ((overlayLocked && !allowWhileLocked) || (epoch !== undefined && epoch !== overlayEpoch)) {
+    return false;
+  }
   const root = document.getElementById('drawer-root');
-  if (!root) return;
+  if (!root) return false;
   clear(root);
 
   const handleClose = () => {
@@ -568,4 +636,5 @@ export function openDrawer({ title, subtitle = '', content, footer = null, onClo
   root.appendChild(scrim);
   root.classList.add('is-open');
   root.setAttribute('aria-hidden', 'false');
+  return true;
 }

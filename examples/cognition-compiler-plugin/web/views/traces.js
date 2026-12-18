@@ -1,6 +1,6 @@
 // View 3: Traces & Team Hub — Analytics strip, filters, bundle export/import, slide-over detail drawer, distill-eval, contributor & detour insights.
 
-import { api, isReadAuthRequiredError } from '../lib/api.js';
+import { api, isReadAuthRequiredError, isStaleAuthError } from '../lib/api.js';
 import { renderDailyStackedBarChart, renderRatioBar } from '../lib/charts.js';
 import {
   badge,
@@ -16,7 +16,9 @@ import {
   fmtNum,
   fmtPct,
   fmtRelative,
+  getOverlayEpoch,
   icon,
+  isOverlayLocked,
   openDrawer,
   openModal,
   renderEmpty,
@@ -161,6 +163,7 @@ export function createTracesView(ctx) {
   async function render(container, params = {}) {
     if (params.mode !== undefined) filters.mode = params.mode;
     if (params.q !== undefined) filters.q = params.q;
+    const epoch = getOverlayEpoch();
 
     clear(container);
     container.appendChild(renderLoading('正在加载执行轨迹与团队分析…'));
@@ -168,7 +171,7 @@ export function createTracesView(ctx) {
     try {
       const [analyticsRes, listRes] = await Promise.all([
         api.getTracesAnalytics().catch((err) => {
-          if (isReadAuthRequiredError(err)) throw err;
+          if (isReadAuthRequiredError(err) || isStaleAuthError(err)) throw err;
           return null;
         }),
         api.getTraces({
@@ -181,17 +184,19 @@ export function createTracesView(ctx) {
           offset: filters.offset,
         }),
       ]);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       analytics = analyticsRes;
       listData = listRes || { total: 0, items: [] };
       paint(container);
     } catch (err) {
-      if (isReadAuthRequiredError(err)) return;
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       clear(container);
       container.appendChild(renderError('无法加载执行轨迹', err, () => render(container)));
     }
   }
 
   async function reloadListOnly(tableCardHost) {
+    const epoch = getOverlayEpoch();
     clear(tableCardHost);
     tableCardHost.appendChild(renderLoading('正在筛选 Trace…'));
     try {
@@ -204,15 +209,18 @@ export function createTracesView(ctx) {
         limit: PAGE_LIMIT,
         offset: filters.offset,
       });
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       listData = listRes || { total: 0, items: [] };
       paintTraceTable(tableCardHost);
     } catch (err) {
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       clear(tableCardHost);
       tableCardHost.appendChild(renderError('筛选 Trace 失败', err, () => reloadListOnly(tableCardHost)));
     }
   }
 
   async function openTraceDetail(traceId) {
+    const epoch = getOverlayEpoch();
     const bodyHost = el('div', { className: 'col' }, renderLoading('正在加载 Trace 详情…'));
     const distillBtn = el(
       'button',
@@ -224,10 +232,11 @@ export function createTracesView(ctx) {
       '一键蒸馏为评测题'
     );
 
-    openDrawer({
+    const opened = openDrawer({
       title: 'Trace 执行详情',
       subtitle: traceId,
       content: bodyHost,
+      epoch,
       footer: [
         el('button', {
           type: 'button',
@@ -238,24 +247,35 @@ export function createTracesView(ctx) {
         distillBtn,
       ],
     });
+    if (!opened) return;
 
     try {
       const trace = await api.getTrace(traceId);
+      if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       clear(bodyHost);
 
       distillBtn.disabled = false;
       distillBtn.addEventListener('click', async () => {
+        const clickEpoch = getOverlayEpoch();
         distillBtn.disabled = true;
         try {
           const res = await api.distillEvalFromTrace(traceId);
+          if (clickEpoch !== getOverlayEpoch() || isOverlayLocked()) return;
           const ec = res?.evalCase || res;
-          toast(`已蒸馏评测题：${ec?.title || ec?.caseId || traceId}`, 'success', 4500);
+          toast(`已蒸馏评测题：${ec?.title || ec?.caseId || traceId}`, 'success', 4500, { epoch: clickEpoch });
           closeDrawer();
           ctx.navigate('eval');
         } catch (err) {
-          if (err?.code !== 'AUTH_CANCELLED') {
-            toast(`蒸馏评测题失败：${err.message}`, 'danger');
+          if (
+            err?.code !== 'AUTH_CANCELLED' &&
+            !isStaleAuthError(err) &&
+            !isReadAuthRequiredError(err) &&
+            clickEpoch === getOverlayEpoch() &&
+            !isOverlayLocked()
+          ) {
+            toast(`蒸馏评测题失败：${err.message}`, 'danger', 3600, { epoch: clickEpoch });
           }
+        } finally {
           distillBtn.disabled = false;
         }
       });
@@ -446,6 +466,7 @@ export function createTracesView(ctx) {
         )
       );
     } catch (err) {
+      if (isReadAuthRequiredError(err) || isStaleAuthError(err) || epoch !== getOverlayEpoch() || isOverlayLocked()) return;
       clear(bodyHost);
       bodyHost.appendChild(renderError('加载 Trace 详情失败', err));
     }
@@ -480,6 +501,7 @@ export function createTracesView(ctx) {
         className: 'btn btn--primary',
         on: {
           click: async () => {
+            const epoch = getOverlayEpoch();
             exportBtn.disabled = true;
             try {
               const payload = { redact: true };
@@ -488,16 +510,25 @@ export function createTracesView(ctx) {
               if (sinceInput.value.trim()) payload.since = sinceInput.value.trim();
 
               const bundle = await api.exportTraces(payload);
+              if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
               const stamp = new Date().toISOString().slice(0, 10);
               downloadJson(`botmux-trace-bundle-${stamp}.json`, bundle);
               closeModal();
               toast(
                 `已导出脱敏 Bundle（共 ${fmtNum(bundle?.traceCount ?? bundle?.traces?.length ?? 0)} 条 Trace）`,
-                'success'
+                'success',
+                3600,
+                { epoch }
               );
             } catch (err) {
-              if (err?.code !== 'AUTH_CANCELLED') {
-                toast(`导出 Bundle 失败：${err.message}`, 'danger');
+              if (
+                err?.code !== 'AUTH_CANCELLED' &&
+                !isStaleAuthError(err) &&
+                !isReadAuthRequiredError(err) &&
+                epoch === getOverlayEpoch() &&
+                !isOverlayLocked()
+              ) {
+                toast(`导出 Bundle 失败：${err.message}`, 'danger', 3600, { epoch });
               }
             } finally {
               exportBtn.disabled = false;
@@ -545,13 +576,18 @@ export function createTracesView(ctx) {
       className: 'sr-only',
       on: {
         change: async (e) => {
+          const epoch = getOverlayEpoch();
           const file = e.target.files?.[0];
           if (!file) return;
           fileNameLabel.textContent = `${file.name} (${Math.round(file.size / 1024)} KB)`;
           try {
-            jsonArea.value = await file.text();
+            const text = await file.text();
+            if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
+            jsonArea.value = text;
           } catch (err) {
-            toast(`读取文件失败：${err.message}`, 'danger');
+            if (epoch === getOverlayEpoch() && !isOverlayLocked()) {
+              toast(`读取文件失败：${err.message}`, 'danger', 3600, { epoch });
+            }
           }
         },
       },
@@ -576,19 +612,28 @@ export function createTracesView(ctx) {
               toast('JSON 格式无效，请检查内容', 'danger');
               return;
             }
+            const epoch = getOverlayEpoch();
             importBtn.disabled = true;
             try {
               const res = await api.importTraces(parsed);
+              if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
               closeModal();
               toast(
                 `导入完成：新增 ${fmtNum(res?.imported)}，跳过重复 ${fmtNum(res?.skipped)}，总计 ${fmtNum(res?.total)}`,
                 'success',
-                4500
+                4500,
+                { epoch }
               );
               await render(container);
             } catch (err) {
-              if (err?.code !== 'AUTH_CANCELLED') {
-                toast(`导入 Bundle 失败：${err.message}`, 'danger');
+              if (
+                err?.code !== 'AUTH_CANCELLED' &&
+                !isStaleAuthError(err) &&
+                !isReadAuthRequiredError(err) &&
+                epoch === getOverlayEpoch() &&
+                !isOverlayLocked()
+              ) {
+                toast(`导入 Bundle 失败：${err.message}`, 'danger', 3600, { epoch });
               }
             } finally {
               importBtn.disabled = false;
@@ -701,10 +746,14 @@ export function createTracesView(ctx) {
       value: filters.q,
       on: {
         input: (e) => {
+          const epoch = getOverlayEpoch();
           filters.q = e.target.value;
           filters.offset = 0;
           window.clearTimeout(searchTimer);
-          searchTimer = window.setTimeout(() => reloadListOnly(tableCardHost), 260);
+          searchTimer = window.setTimeout(() => {
+            if (epoch !== getOverlayEpoch() || isOverlayLocked()) return;
+            reloadListOnly(tableCardHost);
+          }, 260);
         },
       },
     });

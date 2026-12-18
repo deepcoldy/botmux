@@ -443,7 +443,7 @@ describe('web UI pure-DOM helpers (markdown underscore rules, SVG chart sizing, 
         'main-content', 'sidebar-nav', 'mobile-nav', 'topbar-title', 'topbar-subtitle',
         'sidebar-health-dot', 'sidebar-health-text', 'btn-auth', 'icon-auth', 'label-auth',
         'btn-refresh', 'icon-refresh', 'btn-theme', 'icon-theme', 'label-theme',
-        'modal-root', 'toast-root',
+        'modal-root', 'drawer-root', 'toast-root',
       ]) {
         byId.set(id, makeEl('div', id));
       }
@@ -528,7 +528,9 @@ describe('web UI pure-DOM helpers (markdown underscore rules, SVG chart sizing, 
       };
 
       const apiMod = await import('../web/lib/api.js');
+      const domMod = await import('../web/lib/dom.js');
       apiMod.resetAuthState();
+      domMod.resetOverlayState();
       await import(`../web/app.js?r23-${outcome}-${Date.now()}-${Math.random()}`);
       await Promise.resolve();
 
@@ -601,7 +603,312 @@ describe('web UI pure-DOM helpers (markdown underscore rules, SVG chart sizing, 
       await runScenario('open-false');
     } finally {
       const apiMod = await import('../web/lib/api.js');
+      const domMod = await import('../web/lib/dom.js');
       apiMod.resetAuthState();
+      domMod.resetOverlayState();
+      g.document = prevDoc;
+      if (prevWindow === undefined) delete g.window;
+      else g.window = prevWindow;
+      if (prevFetch === undefined) delete g.fetch;
+      else g.fetch = prevFetch;
+      if (prevHTMLElement === undefined) delete g.HTMLElement;
+      else g.HTMLElement = prevHTMLElement;
+    }
+  });
+
+  // [R2-4-02] P1-2: re-locking synchronously closes Drawer & Modal, clears Toasts, and blocks
+  // delayed Trace Drawer detail, Overview Dry-run Modal, and non-lock Toast responses from leaking
+  // sensitive data; lock status toasts still render, existingLock redraws do not cancel in-flight
+  // unlock/policy checks, and unlocking restores overlays normally.
+  it('[R2-4-02] closes Drawer/Modal/Toasts on lock, blocks delayed Trace Drawer & Dry-run Modal leaks, and preserves unlock recovery', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g.window;
+    const prevFetch = g.fetch;
+    const prevDoc = g.document;
+    const prevHTMLElement = g.HTMLElement;
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 16; i += 1) await Promise.resolve();
+      await new Promise<void>((r) => globalThis.setTimeout(r, 15));
+    };
+
+    const collectText = (node: FakeNode): string => {
+      let out = node.textContent || '';
+      for (const ch of node.childNodes) out += ` ${collectText(ch)}`;
+      return out;
+    };
+
+    const findAll = (root: FakeNode, pred: (n: FakeNode) => boolean): FakeNode[] => {
+      const out: FakeNode[] = [];
+      const walk = (n: FakeNode) => {
+        if (pred(n)) out.push(n);
+        for (const ch of n.childNodes) walk(ch);
+      };
+      walk(root);
+      return out;
+    };
+
+    const createHarness = (initialHash: string) => {
+      const store = new Map<string, string>();
+      store.set('botmux_cognition_token', 'tok-r24-live');
+      const makeStorage = (m = new Map<string, string>()) => ({
+        getItem: (k: string) => m.get(k) ?? null,
+        setItem: (k: string, v: string) => { m.set(k, String(v)); },
+        removeItem: (k: string) => { m.delete(k); },
+      });
+      const makeEl = (tag: string, id = '') => {
+        const n = new FakeNode();
+        n.tagName = tag;
+        if (id) n.id = id;
+        return n;
+      };
+      const byId = new Map<string, FakeNode>();
+      for (const id of [
+        'main-content', 'sidebar-nav', 'mobile-nav', 'topbar-title', 'topbar-subtitle',
+        'sidebar-health-dot', 'sidebar-health-text', 'btn-auth', 'icon-auth', 'label-auth',
+        'btn-refresh', 'icon-refresh', 'btn-theme', 'icon-theme', 'label-theme',
+        'modal-root', 'drawer-root', 'toast-root',
+      ]) {
+        byId.set(id, makeEl('div', id));
+      }
+      g.HTMLElement = FakeNode;
+      g.window = {
+        sessionStorage: makeStorage(store),
+        localStorage: makeStorage(),
+        location: { hash: initialHash },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+      };
+      g.document = {
+        documentElement: makeEl('html'),
+        body: makeEl('body'),
+        getElementById: (id: string) => byId.get(id) ?? null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: (tag: string) => makeEl(tag),
+        createElementNS: (_ns: string, tag: string) => makeEl(tag),
+        createTextNode: (text: string) => {
+          const n = makeEl('#text');
+          n.textContent = String(text);
+          return n;
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+      return {
+        mainContent: byId.get('main-content')!,
+        btnAuth: byId.get('btn-auth')!,
+        modalRoot: byId.get('modal-root')!,
+        drawerRoot: byId.get('drawer-root')!,
+        toastRoot: byId.get('toast-root')!,
+      };
+    };
+
+    try {
+      const apiMod = await import('../web/lib/api.js');
+      const domMod = await import('../web/lib/dom.js');
+
+      // --- Scenario A: Trace Drawer open + delayed GET /api/traces/:id + pre-lock toast -> re-lock ---
+      const hA = createHarness('#traces');
+      let resolveTraceDetail!: (v: unknown) => void;
+      g.fetch = (url: string) => {
+        const u = String(url);
+        if (u.startsWith('/api/overview')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              ok: true,
+              data: { status: 'healthy', trustLevel: 'L1', authRequiredForReads: true, authRequiredForWrites: true },
+            }),
+          });
+        }
+        if (u.startsWith('/api/traces/analytics')) {
+          return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true, data: {} }) });
+        }
+        if (u.startsWith('/api/traces/tr-secret-r24')) {
+          return new Promise((resolve) => { resolveTraceDetail = resolve; });
+        }
+        if (u.startsWith('/api/traces')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              ok: true,
+              data: {
+                total: 1,
+                items: [{ traceId: 'tr-secret-r24', mode: 'oncall', status: 'closed', title: 'Secret Oncall Trace' }],
+              },
+            }),
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true, data: {} }) });
+      };
+
+      apiMod.resetAuthState();
+      domMod.resetOverlayState();
+      await import(`../web/app.js?r24-traces-${Date.now()}-${Math.random()}`);
+      await flushMicrotasks();
+
+      // Open trace detail drawer by clicking the trace row.
+      const traceRows = findAll(hA.mainContent, (n) => n.tagName === 'tr' && n.classList.contains('is-clickable'));
+      expect(traceRows.length).toBe(1);
+      traceRows[0]!.dispatch('click');
+      expect(hA.drawerRoot.classList.contains('is-open')).toBe(true);
+      expect(hA.drawerRoot.childNodes.length).toBeGreaterThan(0);
+
+      // Put a pre-lock sensitive toast on screen.
+      domMod.toast('PRE_LOCK_SENSITIVE_TOAST', 'info');
+      expect(collectText(hA.toastRoot)).toContain('PRE_LOCK_SENSITIVE_TOAST');
+
+      // Re-lock BEFORE trace detail response resolves.
+      hA.btnAuth.dispatch('click');
+      expect(apiMod.isUnlocked()).toBe(false);
+      expect(domMod.isOverlayLocked()).toBe(true);
+      expect(hA.mainContent.querySelector('.lock-screen')).not.toBeNull();
+      expect(hA.drawerRoot.classList.contains('is-open')).toBe(false);
+      expect(hA.drawerRoot.childNodes.length).toBe(0);
+      expect(hA.modalRoot.classList.contains('is-open')).toBe(false);
+      expect(hA.modalRoot.childNodes.length).toBe(0);
+      // Pre-lock toast was cleared, while lock-screen status toast (allowWhileLocked) is shown.
+      expect(collectText(hA.toastRoot)).not.toContain('PRE_LOCK_SENSITIVE_TOAST');
+      expect(collectText(hA.toastRoot)).toContain('已重新锁定');
+
+      // Non-lock toast/modal/drawer calls while locked must be blocked.
+      domMod.toast('BLOCKED_WHILE_LOCKED', 'warning');
+      expect(collectText(hA.toastRoot)).not.toContain('BLOCKED_WHILE_LOCKED');
+      expect(domMod.openModal({ title: 'Blocked', content: domMod.el('div', { text: 'SECRET' }) })).toBe(false);
+      expect(domMod.openDrawer({ title: 'Blocked', content: domMod.el('div', { text: 'SECRET' }) })).toBe(false);
+
+      // Now settle the delayed trace detail response.
+      resolveTraceDetail({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          data: {
+            traceId: 'tr-secret-r24',
+            mode: 'oncall',
+            status: 'closed',
+            summary: { signal: 'TOP_SECRET_TRACE_DETAIL' },
+          },
+        }),
+      });
+      await flushMicrotasks();
+
+      expect(hA.drawerRoot.classList.contains('is-open')).toBe(false);
+      expect(hA.drawerRoot.childNodes.length).toBe(0);
+      expect(collectText(hA.drawerRoot)).not.toContain('TOP_SECRET_TRACE_DETAIL');
+      expect(collectText(hA.mainContent)).not.toContain('TOP_SECRET_TRACE_DETAIL');
+      expect(collectText(hA.toastRoot)).not.toContain('TOP_SECRET_TRACE_DETAIL');
+
+      // --- Scenario B: Overview Dry-Run delayed response -> re-lock -> no Modal/Toast leak -> unlock recovers ---
+      const hB = createHarness('#overview');
+      let resolveDryRun!: (v: unknown) => void;
+      let resolveVerify!: (v: unknown) => void;
+      g.fetch = (url: string, init?: { method?: string }) => {
+        const u = String(url);
+        if (u.startsWith('/api/overview')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              ok: true,
+              data: {
+                status: 'healthy',
+                trustLevel: 'L1',
+                authRequiredForReads: true,
+                authRequiredForWrites: true,
+                wikis: [{ id: 'team', label: 'Team Wiki', pageCount: 2, pendingInboxNotes: 1, lintStatus: 'pass' }],
+                recentRuns: [],
+              },
+            }),
+          });
+        }
+        if (u.startsWith('/api/compile') && init?.method === 'POST') {
+          return new Promise((resolve) => { resolveDryRun = resolve; });
+        }
+        if (u.startsWith('/api/auth/verify') && init?.method === 'POST') {
+          return new Promise((resolve) => { resolveVerify = resolve; });
+        }
+        return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true, data: {} }) });
+      };
+
+      apiMod.resetAuthState();
+      domMod.resetOverlayState();
+      await import(`../web/app.js?r24-overview-${Date.now()}-${Math.random()}`);
+      await flushMicrotasks();
+
+      // Click the Dry-Run button on Overview.
+      const dryRunBtns = findAll(hB.mainContent, (n) => n.tagName === 'button' && collectText(n).includes('Dry-Run'));
+      expect(dryRunBtns.length).toBeGreaterThan(0);
+      dryRunBtns[0]!.dispatch('click');
+      await Promise.resolve();
+
+      // Re-lock while Dry-Run is still in flight.
+      hB.btnAuth.dispatch('click');
+      expect(domMod.isOverlayLocked()).toBe(true);
+      expect(hB.mainContent.querySelector('.lock-screen')).not.toBeNull();
+
+      // Resolve delayed Dry-Run response with sensitive summary & error.
+      resolveDryRun({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          data: {
+            dryRun: true,
+            status: 'completed',
+            tracesScanned: 7,
+            inboxConsumed: 2,
+            summary: 'TOP_SECRET_DRY_RUN_SUMMARY',
+            error: 'TOP_SECRET_DRY_RUN_ERR',
+          },
+        }),
+      });
+      await flushMicrotasks();
+
+      expect(hB.modalRoot.classList.contains('is-open')).toBe(false);
+      expect(hB.modalRoot.childNodes.length).toBe(0);
+      expect(collectText(hB.modalRoot)).not.toContain('TOP_SECRET_DRY_RUN_SUMMARY');
+      expect(collectText(hB.modalRoot)).not.toContain('TOP_SECRET_DRY_RUN_ERR');
+      expect(collectText(hB.toastRoot)).not.toContain('Dry-Run');
+      expect(collectText(hB.toastRoot)).not.toContain('失败');
+      expect(hB.mainContent.querySelector('.lock-screen')).not.toBeNull();
+
+      // Submit unlock on lock screen; while /api/auth/verify is in flight, clicking btn-auth triggers
+      // existingLock redraw which MUST NOT bump authEpoch or abort the in-flight verifyToken request.
+      const lockInput = findAll(hB.mainContent, (n) => n.tagName === 'input' && n.getAttribute('type') === 'password')[0]!;
+      const unlockBtn = findAll(hB.mainContent, (n) => n.tagName === 'button' && collectText(n).includes('验证并解锁'))[0]!;
+      expect(lockInput).toBeDefined();
+      expect(unlockBtn).toBeDefined();
+      lockInput.value = 'tok-r24-new-valid';
+      unlockBtn.dispatch('click');
+      await Promise.resolve();
+
+      // Redraw existingLock while verifyToken is in flight.
+      hB.btnAuth.dispatch('click');
+      resolveVerify({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, data: { valid: true } }),
+      });
+      await flushMicrotasks();
+
+      expect(apiMod.isUnlocked()).toBe(true);
+      expect(domMod.isOverlayLocked()).toBe(false);
+      expect(hB.mainContent.querySelector('.lock-screen')).toBeNull();
+      expect(collectText(hB.toastRoot)).toContain('验证通过，Console 已解锁');
+      // Overlays work again after unlock.
+      expect(domMod.openModal({ title: 'After Unlock', content: domMod.el('div', { text: 'OK' }) })).toBe(true);
+      expect(hB.modalRoot.classList.contains('is-open')).toBe(true);
+    } finally {
+      const apiMod = await import('../web/lib/api.js');
+      const domMod = await import('../web/lib/dom.js');
+      apiMod.resetAuthState();
+      domMod.resetOverlayState();
       g.document = prevDoc;
       if (prevWindow === undefined) delete g.window;
       else g.window = prevWindow;
