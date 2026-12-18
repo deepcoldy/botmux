@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createLarkRequestExecutor, larkRequestIdentityFromBot } from '../im/lark/hosted/request-executor.js';
 import { normalizeVcMeetingEvents } from './normalizer.js';
 import type { NormalizedVcMeetingBatch } from './types.js';
@@ -13,23 +13,125 @@ export interface LarkCliVersionInfo {
   meetsVcBotRequirement: boolean;
 }
 
-/**
- * Run `lark-cli --version` and parse the result. Returns `null` when lark-cli
- * is not installed or the version string cannot be parsed.
- */
-export function checkLarkCliVersion(): LarkCliVersionInfo | null {
-  const result = spawnSync('lark-cli', ['--version'], {
-    encoding: 'utf-8',
-    timeout: 5_000,
+async function runLarkCliVersionProbe(): Promise<string | null> {
+  return new Promise(resolve => {
+    execFile('lark-cli', ['--version'], {
+      encoding: 'utf-8',
+      timeout: 5_000,
+      maxBuffer: 64 * 1024,
+    }, (error, stdout) => resolve(error || typeof stdout !== 'string' ? null : stdout));
   });
-  if (result.status !== 0) return null;
-  const match = (result.stdout ?? '').trim().match(/(\d+\.\d+\.\d+)/);
+}
+
+function parseLarkCliVersion(stdout: string | null): LarkCliVersionInfo | null {
+  const match = stdout?.trim().match(/(\d+\.\d+\.\d+)/);
   if (!match) return null;
   const version = match[1];
   return {
     version,
     meetsVcBotRequirement: compareSemver(version, MIN_LARK_CLI_VERSION_FOR_VC_BOT) >= 0,
   };
+}
+
+/** Async, single-flight version probe with a stale-while-revalidate snapshot for
+ * request-serving readers. The child is spawned with execFile (never spawnSync),
+ * so a cold Dashboard settings request cannot freeze the process event loop. */
+export function createLarkCliVersionCache(options: {
+  ttlMs?: number;
+  /** Defer only the initial, speculative background probe; explicit checks run now. */
+  backgroundDelayMs?: number;
+  now?: () => number;
+  probe?: () => Promise<string | null>;
+} = {}) {
+  const ttlMs = options.ttlMs ?? 60_000;
+  const backgroundDelayMs = options.backgroundDelayMs ?? 0;
+  const now = options.now ?? Date.now;
+  const probe = options.probe ?? runLarkCliVersionProbe;
+  let snapshot: { value: LarkCliVersionInfo | null; expiresAt: number } | undefined;
+  let inFlight: Promise<LarkCliVersionInfo | null> | undefined;
+  let forcedRefresh: Promise<LarkCliVersionInfo | null> | undefined;
+  let backgroundTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const start = (): Promise<LarkCliVersionInfo | null> => {
+    inFlight = Promise.resolve()
+      .then(probe)
+      .then(stdout => parseLarkCliVersion(stdout), () => null)
+      .then(value => {
+        snapshot = { value, expiresAt: now() + ttlMs };
+        return value;
+      })
+      .finally(() => { inFlight = undefined; });
+    return inFlight;
+  };
+
+  const check = (force = false): Promise<LarkCliVersionInfo | null> => {
+    if (backgroundTimer) {
+      clearTimeout(backgroundTimer);
+      backgroundTimer = undefined;
+    }
+    if (force && forcedRefresh) return forcedRefresh;
+    if (!force && snapshot && now() < snapshot.expiresAt) return Promise.resolve(snapshot.value);
+    if (inFlight) {
+      if (!force) return inFlight;
+      // The old child may have started before the operator installed/upgraded.
+      // Chain exactly one new probe after it; concurrent force callers share this
+      // follow-up instead of all receiving the pre-install result.
+      const previous = inFlight;
+      forcedRefresh = previous
+        .then(() => start())
+        .finally(() => { forcedRefresh = undefined; });
+      return forcedRefresh;
+    }
+    const started = start();
+    if (force) {
+      // An idle forced check is itself the shared forced generation. Later
+      // force callers must join it, not mistake it for an old background probe
+      // and queue a redundant second child.
+      forcedRefresh = started;
+      void started.finally(() => {
+        if (forcedRefresh === started) forcedRefresh = undefined;
+      });
+    }
+    return started;
+  };
+
+  const cached = (): LarkCliVersionInfo | null => {
+    if (!snapshot || now() >= snapshot.expiresAt) {
+      if (snapshot || backgroundDelayMs <= 0) {
+        void check();
+      } else if (!backgroundTimer && !inFlight) {
+        backgroundTimer = setTimeout(() => {
+          backgroundTimer = undefined;
+          void check();
+        }, backgroundDelayMs);
+        backgroundTimer.unref?.();
+      }
+    }
+    return snapshot?.value ?? null;
+  };
+
+  return {
+    /** Explicit operator actions use force=true; ordinary callers share TTL data. */
+    check,
+    /** Never waits for a process probe. Cold/stale reads refresh in background. */
+    cached,
+    snapshot(): { value: LarkCliVersionInfo | null; pending: boolean } {
+      const value = cached();
+      return { value, pending: !!(backgroundTimer || inFlight || forcedRefresh) };
+    },
+  };
+}
+
+const larkCliVersionCache = createLarkCliVersionCache({ backgroundDelayMs: 1_000 });
+
+/** Fresh-enough async probe for VC operator actions. */
+export function checkLarkCliVersion(options: { force?: boolean } = {}): Promise<LarkCliVersionInfo | null> {
+  return larkCliVersionCache.check(options.force === true);
+}
+
+/** Non-blocking snapshot + pending marker for GET /api/settings. */
+export function getLarkCliVersionSnapshot(): { value: LarkCliVersionInfo | null; pending: boolean } {
+  return larkCliVersionCache.snapshot();
 }
 
 function compareSemver(a: string, b: string): number {

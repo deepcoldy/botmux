@@ -1,4 +1,5 @@
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { isSessionTitleMode, type SessionTitleMode } from './core/session-title-mode.js';
 import { detectSandboxContext } from './cli/sandbox-host-hint.js';
 import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
 import { parseDeploymentValidationConfig, type DeploymentValidationConfig } from './core/deployment-validation-config.js';
@@ -33,6 +34,7 @@ import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import type { VcMeetingConsumerProfileConfig } from './types.js';
 import { normalizePluginIdList } from './core/plugins/ids.js';
+import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { assertDurableConfigMutationAllowed } from './services/durable-config-mutation.js';
 import { withFileLockSync } from './utils/file-lock.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
@@ -544,16 +546,21 @@ export interface GlobalConfig {
    *  the manager's own proxy settings. Form: `http://host:port` or
    *  `http://user:pass@host:port`. */
   httpProxy?: string;
-  /** OAuth redirect base for user authorization (/login). When set (e.g.
-   *  `http://10.1.2.3:7891`, typically this host's dashboard origin), auth
-   *  links redirect to `<base>/oauth/callback`, which the dashboard receives
-   *  and completes automatically — the zero-copy-paste flow for daemons that
-   *  do NOT run on the user's own machine. Missing → the legacy
-   *  `http://127.0.0.1:9768/callback` paste-back flow. */
-  oauthRedirectBase?: string;
+  /** OAuth redirect base for user authorization (/login). A non-empty value
+   *  redirects to `<base>/oauth/callback`. Undefined means never configured and
+   *  may derive the bound platform's machine Dashboard origin while remote
+   *  access is enabled. Null (or a legacy empty string) is an explicit loopback
+   *  choice and must survive upgrades, restarts and later bind operations. */
+  oauthRedirectBase?: string | null;
+  /** Internal provenance for a value written by `botmux bind`. Absent on every
+   *  user-saved value; manual Dashboard writes clear this marker. */
+  oauthRedirectBaseSource?: 'platform_auto';
   /** Machine-wide user skill registry policy. Skill package storage itself lives under
    *  ~/.botmux/skills and is managed by services/skill-registry-store.ts. */
   skills?: GlobalSkillConfig;
+  /** Machine-wide Compiled Wiki fallback configuration. Per-bot `compiledWiki`
+   *  in `bots.json` overrides this when configured. */
+  compiledWiki?: CompiledWikiConfig;
   /** Plugin ids enabled for every bot. Per-bot plugin ids are additive. */
   plugins?: string[];
   /** Operator-owned bindings for optional protected local MCP capabilities. */
@@ -643,14 +650,6 @@ export interface MaintenanceToggle {
   enabled?: boolean;
 }
 
-export interface HerdrTraexPluginConfig {
-  enabled?: boolean;
-  /** herdr plugin source: `owner/repo[/subdir]` passed to `herdr plugin install`. */
-  source?: string;
-  /** Optional git ref (tag / branch / commit SHA) → `--ref`. Prefer a pinned SHA. */
-  ref?: string;
-}
-
 export interface DashboardGlobalConfig {
   /** When true, dashboard GET/HEAD pages and JSON APIs are public read-only;
    *  mutations still require the active dashboard token. */
@@ -692,6 +691,8 @@ export interface DashboardGlobalConfig {
    *  exact attach target is available. 'resume' keeps the prior direct CLI
    *  resume behavior for supported CLIs. */
   localCliOpenMode?: LocalCliOpenMode;
+  /** Shared across Dashboard views and clients, independent of per-session manual names. */
+  sessionTitleMode?: SessionTitleMode;
   /** Experimental current-chat bot discovery via Lark `/members/bots`. Default
    *  ON (absent ⇒ enabled); set false to disable from the dashboard. Read live
    *  by the daemon — see config.ts `resolveChatBotDiscoveryConfig`. */
@@ -699,8 +700,6 @@ export interface DashboardGlobalConfig {
   /** Installed plugin Dashboard pages pinned into the main sidebar. This is a
    *  machine-wide display preference and does not enable the plugin for a Bot. */
   pinnedPlugins?: string[];
-  /** Opt-in TraeX herdr plugin bootstrap. Default OFF; source/ref are operator-supplied. */
-  herdrTraexPlugin?: HerdrTraexPluginConfig;
   /** Experimental: globally enable RPC input mode for RPC-capable codex-family
    *  bots (codex / traex) — user input goes via the app-server JSON-RPC channel
    *  instead of a tmux paste, bypassing codex's terminal paste-drop. Default OFF
@@ -950,16 +949,6 @@ function readLocalCliOpenMode(raw: unknown): LocalCliOpenMode | undefined {
   return raw === 'attach' || raw === 'resume' ? raw : undefined;
 }
 
-function readHerdrTraexPlugin(raw: unknown): HerdrTraexPluginConfig | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  const out: HerdrTraexPluginConfig = {};
-  if (typeof r.enabled === 'boolean') out.enabled = r.enabled;
-  if (typeof r.source === 'string' && r.source.trim()) out.source = r.source.trim();
-  if (typeof r.ref === 'string' && r.ref.trim()) out.ref = r.ref.trim();
-  return Object.keys(out).length > 0 ? out : undefined;
-}
-
 function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const d = raw as Record<string, unknown>;
@@ -976,11 +965,10 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (typeof d.enableLocalCliOpen === 'boolean') out.enableLocalCliOpen = d.enableLocalCliOpen;
   const localCliOpenMode = readLocalCliOpenMode(d.localCliOpenMode);
   if (localCliOpenMode) out.localCliOpenMode = localCliOpenMode;
+  if (isSessionTitleMode(d.sessionTitleMode)) out.sessionTitleMode = d.sessionTitleMode;
   if (typeof d.chatBotDiscovery === 'boolean') out.chatBotDiscovery = d.chatBotDiscovery;
   const pinnedPlugins = normalizePluginIdList(d.pinnedPlugins);
   if (pinnedPlugins) out.pinnedPlugins = pinnedPlugins;
-  const herdrTraexPlugin = readHerdrTraexPlugin(d.herdrTraexPlugin);
-  if (herdrTraexPlugin) out.herdrTraexPlugin = herdrTraexPlugin;
   if (typeof d.codexRpcInput === 'boolean') out.codexRpcInput = d.codexRpcInput;
   if (typeof d.autoUpgradeCodexSessions === 'boolean') out.autoUpgradeCodexSessions = d.autoUpgradeCodexSessions;
   if (typeof d.terminalEffortWriteback === 'boolean') out.terminalEffortWriteback = d.terminalEffortWriteback;
@@ -1583,12 +1571,19 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   const taskRouting = readGlobalTaskRoutingConfigFromRaw(raw.taskRouting);
   if (taskRouting) out.taskRouting = taskRouting;
   if (typeof raw.httpProxy === 'string' && raw.httpProxy.trim()) out.httpProxy = raw.httpProxy.trim();
-  // Lenient http(s) origin check; resolveOAuthRedirectUri re-validates shape.
-  if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
+  // Keep an explicit null/empty value: unlike an absent key, it opts out of
+  // platform auto derivation and pins the loopback paste-back flow.
+  if (raw.oauthRedirectBase === null
+    || (typeof raw.oauthRedirectBase === 'string' && !raw.oauthRedirectBase.trim())) {
+    out.oauthRedirectBase = null;
+  } else if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
     out.oauthRedirectBase = raw.oauthRedirectBase.trim();
   }
+  if (raw.oauthRedirectBaseSource === 'platform_auto') out.oauthRedirectBaseSource = 'platform_auto';
   const skills = readGlobalSkills(raw.skills);
   if (skills) out.skills = skills;
+  const compiledWiki = normalizeCompiledWikiConfig(raw.compiledWiki);
+  if (compiledWiki) out.compiledWiki = compiledWiki;
   const plugins = normalizePluginIdList(raw.plugins);
   if (plugins) out.plugins = plugins;
   const protectedMcpCapabilities = normalizeProtectedMcpCapabilities(raw.protectedMcpCapabilities);
@@ -2069,7 +2064,8 @@ export function repoPickerScanOptions(): ProjectScanOptions {
 
 /** Merge a patch into the on-disk config, preserving unknown keys. Creates
  *  the file (and parent dir) on first write. Use `null` to explicitly delete
- *  a known key from the file. */
+ *  a known key from the file. Exception: `oauthRedirectBase:null` is persisted
+ *  as an explicit loopback choice, distinct from a never-configured absent key. */
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
   if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
@@ -2077,6 +2073,11 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   const path = globalConfigPath();
   const dir = dirname(path);
   const current = readRawConfig(true);
+  // A normal settings write is manual by definition. bind passes the source
+  // explicitly, so its auto-derived value remains distinguishable after reload.
+  if (Object.hasOwn(patch, 'oauthRedirectBase') && !Object.hasOwn(patch, 'oauthRedirectBaseSource')) {
+    delete current.oauthRedirectBaseSource;
+  }
   if (Object.hasOwn(patch, 'sessionTmpRoot')) {
     const previousRoot = normalizeSessionTmpRoot(current.sessionTmpRoot);
     const nextRoot = normalizeSessionTmpRoot(patch.sessionTmpRoot);
@@ -2088,7 +2089,11 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
     if (history.size > 0) current.sessionTmpRootHistory = [...history];
   }
   for (const [k, v] of Object.entries(patch)) {
-    if (v === null || v === undefined) delete current[k];
+    // Most nulls delete a key. oauthRedirectBase is deliberately tri-state:
+    // persisted null means "explicit loopback", while absent means "never
+    // configured" and therefore eligible for platform auto derivation.
+    if (k === 'oauthRedirectBase' && v === null) current[k] = null;
+    else if (v === null || v === undefined) delete current[k];
     else current[k] = v;
   }
   normalizeExecutionConcurrencyConfig(current.executionConcurrency);

@@ -18,6 +18,7 @@ import { readWecomConfigPaths, wecomConfigId, wecomRoot } from '../../im/wecom/c
 import { inspectWecomProcess, isFreshWecomRuntime, readWecomRuntime, wecomBotRoot } from '../../im/wecom/config/runtime.js';
 import {
   WECOM_GATEWAY_CONTROL_PATHS,
+  type WecomGatewayTarget,
   type WecomSessionOperation,
   type WecomTerminalAuthorization,
 } from '../../im/wecom/contract/gateway-control.js';
@@ -121,34 +122,38 @@ export class WecomDashboardSessions {
     this.runtime = options.runtime ?? fleetProcessIdentityRuntime;
     this.now = options.now ?? Date.now;
   }
-  /** Read-only readiness proof; never opens another platform socket. */
-  async coreReady(id: string): Promise<boolean> {
+  /** Return the exact gateway we proved ready, without opening another platform socket. */
+  async readyGateway(id: string): Promise<WecomGatewayTarget | undefined> {
     try {
       const file = readWecomConfigPaths(this.root).find(path => wecomConfigId(path) === id);
       if (!file) {
-        return false;
+        return;
       }
       const snapshot = readFileSync(file, 'utf8');
       const config = parseWecomConfig(JSON.parse(snapshot));
       if (!config.managedCore) {
-        return false;
+        return;
       }
       const record = readWecomRuntime(config.botId, this.root);
-      if (record?.phase !== 'running' || record.connection !== 'connected' || !record.control) {
-        return false;
+      if (record?.phase !== 'running' || record.connection !== 'connected' || record.configId !== id
+        || !record.control || record.control.instanceId !== record.instanceId) {
+        return;
       }
       const live = await this.live({ file, id, config, coreIdentity: wecomCoreIdentity(config), tasks: [], locks: {}, snapshot });
       const health = await this.fetch(config.managedCore.port, '/healthz', { headers: { [EXPECTED_CORE_BOOT_HEADER]: live.bootInstanceId } });
       if (!health.ok || (await health.json() as { ok?: boolean }).ok !== true
         || this.runtime.readIdentity(live.corePid) !== live.coreProcessStart) {
-        return false;
+        return;
       }
       const current = readWecomRuntime(config.botId, this.root);
-      return readFileSync(file, 'utf8') === snapshot && current?.phase === 'running' && current.connection === 'connected'
+      if (readFileSync(file, 'utf8') === snapshot && current?.phase === 'running' && current.connection === 'connected'
         && current.instanceId === record.instanceId && current.processStart === record.processStart && current.pid === record.pid
-        && current.control?.instanceId === record.control.instanceId && isFreshWecomRuntime(current, this.now());
+        && current.configId === id && current.control?.instanceId === record.control.instanceId
+        && current.control.port === record.control.port && isFreshWecomRuntime(current, this.now())) {
+        return { port: record.control.port, instanceId: record.instanceId, coreIdentity: live.coreIdentity };
+      }
     } catch {
-      return false;
+      return;
     }
   }
   private scopes(): Scope[] {

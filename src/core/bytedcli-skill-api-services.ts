@@ -23,7 +23,11 @@ export function describeServiceSkillApi(id: string, value: unknown): SkillApiDes
   const api = (origin: string, path: string, method: 'GET' | 'POST', body?: unknown): SkillApiDescriptor => ({ ...base, url: origin + path, method, ...(body === undefined ? {} : { body }) });
   if (id.startsWith('skill-api.selfdo.')) {
     const origin = 'https://selfdo.bytedance.net/api';
-    if (id === 'skill-api.selfdo.auth.me') { closedRecord(value, []); return api(origin, '/auth/me', 'GET'); }
+    if (id === 'skill-api.selfdo.auth.me') {
+      const r = closedRecord(value, [], ['view']);
+      if (r.view !== undefined && r.view !== 'draft') rejectSkillApi();
+      return api(origin, '/auth/me?view=draft', 'GET');
+    }
     if (id === 'skill-api.selfdo.draft.get' || id === 'skill-api.selfdo.creation.advance') {
       const creation = id.endsWith('creation.advance'), key = creation ? 'jobId' : 'draftId';
       const r = closedRecord(value, [key]); if (!resource(r[key])) rejectSkillApi();

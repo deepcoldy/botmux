@@ -8,7 +8,12 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { SessionEventGateway } from '../src/core/session-event-gateway.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { CURSOR_FOLLOW_UPS_PANEL, createCursorAdapter } from '../src/adapters/cli/cursor.js';
+import { createAntigravityAdapter, parseAntigravityFooterCounts } from '../src/adapters/cli/antigravity.js';
+import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createPiAdapter } from '../src/adapters/cli/pi.js';
+import { finalizeRawCommandDelivery } from '../src/core/raw-command-writer.js';
+import { IdleDetector } from '../src/utils/idle-detector.js';
+import { STALE_PROGRAM_STATUS_QUIET_MS } from '../src/utils/stale-program-status.js';
 
 /** Real recovery, probe loop, async settle continuation and bounded fallback.
  * Only screen/backend I/O and the final publication are injected. */
@@ -670,6 +675,579 @@ describe('terminal prompt-ready recovery', () => {
     expect(h.scope.idleDetector.reset).toHaveBeenCalled();
     expect(h.scope.isPromptReady).toBe(false);
     expect(h.scope.forceReadyAfterTurnTerminal).toBe(false);
+  });
+
+  it('holds Antigravity post-submit probe and stale-busy fallback while OSC 7501 working is active, then releases on done/idle', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    const idleEdges: string[] = [];
+    detector.onIdle((source) => {
+      idleEdges.push(source);
+      h.scope.markPromptReady();
+    });
+    // Start a real input cycle and accept native OSC 7501 `working`.
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+    expect(detector.programStatusActive()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    h.scope.cliAdapter = {
+      ...agyAdapter,
+      isSessionBusy: () => false,
+    };
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    // Static idle composer with NO `esc to cancel` busy marker — mimics /clear
+    // first turn where transcript and busy footer lag behind OSC `working`.
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    // Advance well past BOTH IDLE_PROBE_INTERVAL_MS (500ms) and
+    // BUSY_READY_FALLBACK_MS (2_000ms) while staying below staleQuietMs (60s).
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(h.scope.log).toHaveBeenCalledWith(
+      'Antigravity post-submit idle probe skipped: program status authoritatively reports working',
+    );
+
+    // Same-turn OSC `done` ends the turn normally and publishes readiness.
+    detector.observeProgramStatus({ state: 'done', app: 'antigravity' });
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(idleEdges).toEqual(['program-status']);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(h.scope.busyPatternIdleProbeTimer).toBeNull();
+  });
+
+  it('re-arms Antigravity ZMX settle continuation when OSC 7501 working arrives during async screen settle', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness({ settle: true });
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    detector.reset({ inputCycle: true });
+
+    h.scope.cliAdapter = {
+      ...agyAdapter,
+      isSessionBusy: () => false,
+    };
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.deferBusyReady = () => {};
+    h.scope.deferPromptReadyWhileBusy = loadWorkerFunction('deferPromptReadyWhileBusy', h.scope);
+    let resolveSettle!: (value: { proceed: boolean }) => void;
+    h.scope.settleBackendScreenBeforeIdle.mockImplementationOnce(
+      () => new Promise(resolve => { resolveSettle = resolve; }),
+    );
+
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.settleBackendScreenBeforeIdle).toHaveBeenCalledTimes(1);
+
+    // Native `working` arrives while async settle is in flight.
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+    resolveSettle({ proceed: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(h.scope.busyPatternIdleProbeTimer).not.toBeNull();
+  });
+
+  it('releases lost Antigravity OSC idle via bounded stale-working backstop without overriding provisionalFinal, background work, or blocked', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    const idleEdges: string[] = [];
+    detector.onIdle((source) => {
+      idleEdges.push(source);
+      h.scope.markPromptReady();
+    });
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    let provisionalFinal: Record<string, unknown> | undefined = { uuid: 'cand-1' };
+    let pendingBg = false;
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.deferPromptReadyWhileBusy = () => false;
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+    h.scope.antigravityBridgeState = () => ({ provisionalFinal });
+    h.scope.hasLiveAntigravityPendingTasks = () => pendingBg;
+
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+
+    // Past 60s, a provisionalFinal MUST stay held so the quiet-final flusher owns it.
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS + 1_000);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // Clearing provisionalFinal while background work is pending MUST still stay held.
+    provisionalFinal = undefined;
+    pendingBg = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // Clearing background work while OSC + PTY are both >= 60s quiet releases cleanly
+    // through releaseStaleProgramStatus() -> onIdle('external').
+    pendingBg = false;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(idleEdges).toEqual(['external']);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('never forces stale-busy fallback over an active OSC 7501 blocked dialog', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'blocked', kind: 'permission', msg: 'Approve Bash', app: 'antigravity' });
+
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.deferPromptReadyWhileBusy = () => false;
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = 'Tool confirmation\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS + 10_000);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(detector.programStatusBlock()).toEqual({ kind: 'permission', msg: 'Approve Bash' });
+  });
+
+  it('keeps Pi post-submit probe releasing on OSC 7501 working when busy marker clears (cross-CLI guard)', async () => {
+    const h = harness();
+    const piAdapter = createPiAdapter('/bin/pi');
+    h.scope.cliAdapter = piAdapter;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.idleDetector = {
+      programStatusActive: () => true,
+      programStatusBlock: () => null,
+      programStatusHeldWorking: () => true,
+    };
+    h.scope.screen = 'done\r\n>\r\n';
+    h.scope.scheduleBusyPatternIdleProbe('Pi post-submit');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles ZMX screen before 60s stale-working release and re-arms on settle abort or inner resync (never deadlocks)', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness({ settle: true });
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    let innerSettleDropped = true;
+    detector.onIdle(() => {
+      // Simulate ZMX onIdle('external') losing its inner settle barrier to a
+      // backend screen resync (leaves isPromptReady=false).
+      if (!innerSettleDropped) h.scope.markPromptReady();
+    });
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    const resolves: Array<(v: { proceed: boolean }) => void> = [];
+    h.scope.settleBackendScreenBeforeIdle = vi.fn(() => new Promise<{ proceed: boolean }>((resolve) => {
+      resolves.push(resolve);
+    }));
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.deferPromptReadyWhileBusy = () => false;
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+    h.scope.antigravityBridgeState = () => ({ provisionalFinal: undefined });
+    h.scope.hasLiveAntigravityPendingTasks = () => false;
+
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    // Reach 60s quiet: must settle BEFORE calling releaseStaleProgramStatus().
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS + 500);
+    expect(h.scope.settleBackendScreenBeforeIdle).toHaveBeenCalledTimes(1);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // First settle aborts -> OSC stays held AND probe timer is re-armed.
+    resolves.shift()!({ proceed: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(h.scope.busyPatternIdleProbeTimer).not.toBeNull();
+
+    // Next tick settles cleanly -> releaseStaleProgramStatus() runs, inner
+    // ZMX settle drops (isPromptReady still false), yet probe stays re-armed.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.settleBackendScreenBeforeIdle).toHaveBeenCalledTimes(2);
+    resolves.shift()!({ proceed: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detector.programStatusActive()).toBe(false);
+    expect(h.scope.isPromptReady).toBe(false);
+    expect(h.scope.busyPatternIdleProbeTimer).not.toBeNull();
+
+    // Subsequent tick recovers via the normal screen probe after settle.
+    innerSettleDropped = false;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.settleBackendScreenBeforeIdle).toHaveBeenCalledTimes(3);
+    resolves.shift()!({ proceed: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(h.scope.isPromptReady).toBe(true);
+  });
+
+  it('re-arms sync probe loop if 60s stale-working release hits a synchronous markPromptReady veto', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    let vetoActive = true;
+    h.scope.markPromptReady = vi.fn(() => {
+      if (vetoActive) return;
+      h.scope.isPromptReady = true;
+      h.scope.stopBusyPatternIdleProbe();
+    });
+    detector.onIdle(() => h.scope.markPromptReady());
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.deferPromptReadyWhileBusy = () => false;
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+    h.scope.antigravityBridgeState = () => ({ provisionalFinal: undefined });
+    h.scope.hasLiveAntigravityPendingTasks = () => false;
+
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS);
+    expect(detector.programStatusActive()).toBe(false);
+    expect(h.scope.isPromptReady).toBe(false);
+    // Probe loop stayed armed despite the veto.
+    expect(h.scope.busyPatternIdleProbeTimer).not.toBeNull();
+
+    vetoActive = false;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.isPromptReady).toBe(true);
+  });
+
+  it('enforces footer-preserving capture, strict Antigravity idle composer, isSessionBusy, and PTY quiet before 60s stale release', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    detector.onIdle(() => h.scope.markPromptReady());
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    let sessionBusy = false;
+    let footerScreen = '────────\r\n>\r\n────────\r\n? for shortcuts · 1 subagent(s)\r\n';
+    // Raw capture stripped horizontal rules (simulating PtyBackend rawSnapshot)
+    h.scope.screen = '\r\n>\r\n\r\n? for shortcuts · 1 subagent(s)\r\n';
+    h.scope.captureAntigravityFooterScreen = () => footerScreen;
+    h.scope.hasLiveAntigravityPendingTasks = (screen: string) => {
+      const counts = parseAntigravityFooterCounts(screen);
+      return !!counts && (counts.tasks > 0 || counts.subagents > 0);
+    };
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => sessionBusy };
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+    h.scope.antigravityBridgeState = () => ({ provisionalFinal: undefined });
+
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+
+    // 1. Preserved footer reports 1 subagent -> MUST stay held past 60s.
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS + 1_000);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // 2. False-idle screens MUST stay held: feedback survey, tall pane with
+    //    live `esc to cancel` + quoted `? for shortcuts`, and user draft.
+    const falseIdleScreens = [
+      'How is Antigravity doing?\r\n1: Bad  2: Good\r\n? for shortcuts\r\n',
+      'Working... esc to cancel\r\nquoted: ? for shortcuts\r\n' + '\r\n'.repeat(40),
+      '────────\r\n> half typed user draft\r\n────────\r\n? for shortcuts\r\n',
+    ];
+    for (const candidate of falseIdleScreens) {
+      footerScreen = candidate;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+      expect(detector.programStatusHeldWorking()).toBe(true);
+    }
+
+    // 3. Clean idle composer + cliAdapter.isSessionBusy() === true -> MUST stay held.
+    footerScreen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    sessionBusy = true;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // 4. Active started turn in codexBridgeQueue without finalText -> MUST stay
+    //    held past 60s even when isSessionBusy() is false and composer is clean.
+    sessionBusy = false;
+    let activeQueueTurns: Array<{ started: boolean; finalText?: string }> = [{ started: true, finalText: undefined }];
+    h.scope.codexBridgeQueue = {
+      hasBlockingTurn: () => false,
+      peek: () => activeQueueTurns,
+    };
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // 5. Recent PTY/Web activity (ptyQuietMs < 60s) -> MUST stay held even when OSC quiet > 60s.
+    activeQueueTurns = [{ started: true, finalText: 'done' }];
+    h.scope.lastWebTerminalInputAtMs = Date.now();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // 6. Once PTY/Web activity also goes quiet for 60s on clean idle composer -> releases cleanly.
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS);
+    expect(detector.programStatusActive()).toBe(false);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes over the persistent busy probe on quietDeferTakeover when OSC holds working or blocked', () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.deferPromptReadyWhileBusy = () => false;
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+
+    // Mirrors releaseFirstPromptTimeout calling probeBusyPatternIdle(..., { requireReadyPattern: true, quietDeferTakeover: true }).
+    const takenOver = h.scope.probeBusyPatternIdle('Antigravity first-prompt-timeout', h.scope.backend, {
+      requireReadyPattern: true,
+      quietDeferTakeover: true,
+    });
+    expect(takenOver).toBe(true);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(h.scope.busyPatternIdleProbeTimer).not.toBeNull();
+  });
+
+  it('re-arms Antigravity busy probe after deliverRawInput (/clear) switches turnId while OSC working remains held', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    detector.onIdle(() => h.scope.markPromptReady());
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.deferPromptReadyWhileBusy = () => false;
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+    h.scope.antigravityBridgeState = () => ({ provisionalFinal: undefined });
+    h.scope.hasLiveAntigravityPendingTasks = () => false;
+
+    // Minimal raw-input wiring to execute real `deliverRawInput` for `/clear`.
+    Object.assign(h.scope, {
+      cliName: () => 'Antigravity',
+      cliRestartInProgress: false,
+      structuredBridgeIs: () => false,
+      rawInputWriteGeneration: 0,
+      renderer: { markNewTurn: vi.fn() },
+      usageLimitTracker: { beginTurn: vi.fn() },
+      currentUsageLimitSnapshot: () => ({}),
+      tmuxScrolledHalfPages: 0,
+      markTurnRetired: vi.fn(),
+      traexAutoModelController: null,
+      setCaptureIdentity: (turnId?: string) => { h.scope.currentBotmuxTurnId = turnId; },
+      currentVcMeetingImTurnOrigin: undefined,
+      activeTurnAuthority: { revoke: vi.fn(), inheritOrStartControl: vi.fn(() => true), snapshot: () => undefined },
+      revokeBackgroundHeldAuthorityForControl: vi.fn(),
+      pendingRawInputs: [],
+      pendingMessages: [],
+      isFlushing: false,
+      revokePromptReadiness: vi.fn(() => { h.scope.isPromptReady = false; }),
+      beginCliWriteCycle: vi.fn(),
+      markTurnExecutionStart: vi.fn(),
+      stampMojoTurnMark: vi.fn(),
+      writeCliPidMarker: vi.fn(),
+      publishSandboxRelayCapability: vi.fn(),
+      claudeSwitchKindForCommand: () => undefined,
+      armSwitchConfirm: vi.fn(),
+      disarmSwitchConfirm: vi.fn(),
+      claudeBtwQuestion: () => undefined,
+      armBtwCapture: vi.fn(),
+      disarmBtwCapture: vi.fn(),
+      classifyRawDispatchFailure: () => 'ordinary',
+      finalizeRawCommandDelivery,
+      isBtwCommand: () => false,
+      armBtwOverlayCapture: vi.fn(),
+      isCompactCommand: () => false,
+      rememberAutoCompactCommand: vi.fn(),
+      noteRawInputSubmitted: vi.fn(),
+      scheduleRawInputCommitAck: vi.fn(),
+      acknowledgeRawInputCommitted: vi.fn(),
+      cliSubmissionInFlight: null,
+      runExclusiveBackendWrite: async (_be: unknown, fn: () => Promise<void>) => fn(),
+      webTerminalInputWireDirty: () => false,
+      sendRawCommandLineWithRecoveryFence: async (_be: unknown, _content: string, beforeWrite: () => void) => {
+        beforeWrite();
+      },
+      applyMojoLivePatch: vi.fn(),
+      SubmissionWriteError: class extends Error {},
+      adoptWriteLock: Promise.resolve(),
+      executeSubmissionTransaction: async (_be: unknown, _opts: unknown, fn: (hooks: any) => Promise<void>) => {
+        await fn({ beforeWrite: () => {}, afterWrite: () => {} });
+      },
+      armLocalPassthroughTurn: vi.fn(),
+      noteAntigravityConversationChange: vi.fn(),
+      isWorkflowWorker: () => false,
+      t: (k: string) => k,
+      send: vi.fn(),
+      emitTurnTerminal: vi.fn(),
+      flushPending: vi.fn(),
+      activeRestartEpisode: 0,
+      effectiveBackendType: 'pty',
+    });
+
+    // Turn 1 arms a probe bound to 'turn-1'.
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    const deliverRawInput = loadWorkerFunction<(msg: any) => Promise<void>>('deliverRawInput', h.scope);
+    await deliverRawInput({ type: 'raw_input', content: '/clear', turnId: 'turn-clear-2' });
+
+    // `deliverRawInput` switched turnId while Antigravity kept OSC working held;
+    // the re-armed probe bound to 'turn-clear-2' MUST still recover after 60s.
+    expect(h.scope.revokePromptReadiness).toHaveBeenCalledTimes(1);
+    expect(h.scope.currentBotmuxTurnId).toBe('turn-clear-2');
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(h.scope.busyPatternIdleProbeTimer).not.toBeNull();
+    // The accepted raw write anchors the new cycle's quiet window.
+    expect(typeof h.scope.lastRawInputWriteAtMs).toBe('number');
+
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS + 1_000);
+    expect(detector.programStatusActive()).toBe(false);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not release on the first raw-cycle tick when the inherited OSC/PTY silence is already past 60s', async () => {
+    // P2 regression: an old working report + old PTY output can be >60s stale
+    // when `/clear` is accepted, but the new cycle's own write must restart the
+    // dual-quiet lower bound so the first 500ms tick cannot clear the hold.
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    detector.onIdle(() => h.scope.markPromptReady());
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now() - (STALE_PROGRAM_STATUS_QUIET_MS + 1_000);
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+    h.scope.antigravityBridgeState = () => ({ provisionalFinal: undefined });
+    h.scope.hasLiveAntigravityPendingTasks = () => false;
+
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS + 1_000);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // Raw `/clear` accepted: reset + turn switch + write anchor + re-arm.
+    detector.reset({ inputCycle: true });
+    h.scope.currentBotmuxTurnId = 'turn-clear-2';
+    h.scope.lastRawInputWriteAtMs = Date.now();
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity raw-input');
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+
+    // Once the new cycle itself ages past the bound with no output, recovery runs.
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS);
+    expect(detector.programStatusActive()).toBe(false);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('resets BusyReadyFallbackGate while OSC blocked holds so post-unblock does not force ready immediately', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const claudeAdapter = createClaudeCodeAdapter('/bin/claude');
+    const detector = new IdleDetector(claudeAdapter);
+    detector.reset({ inputCycle: true });
+
+    h.scope.cliAdapter = { ...claudeAdapter, isSessionBusy: () => false };
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '❯\r\n⏵⏵ accept edits on · esc to interrupt\r\n';
+    h.scope.backendScreenRevision = 10;
+
+    // 1. Observe one pre-OSC stale-busy tick (starts fallback episode at t=0.5s, fallbackMs=2s).
+    h.scope.scheduleBusyPatternIdleProbe('Claude post-submit');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+
+    // 2. OSC blocked arrives and holds past fallbackMs (5s > 2s).
+    detector.observeProgramStatus({ state: 'blocked', kind: 'permission', msg: 'Approve', app: 'claude' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+
+    // 3. Human approves -> transitions to working; the VERY FIRST tick 500ms
+    //    later MUST NOT inherit the pre-blocked episode and force ready immediately.
+    detector.observeProgramStatus({ state: 'working', app: 'claude' });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+  });
+
+  it('re-arms db-only (isSessionBusy) ZMX settle continuation when OSC blocked arrives mid-settle', async () => {
+    const h = harness({ settle: true, dbOnly: true });
+    let resolveSettle!: (v: { proceed: boolean }) => void;
+    h.scope.settleBackendScreenBeforeIdle = vi.fn(() => new Promise<{ proceed: boolean }>((resolve) => {
+      resolveSettle = resolve;
+    }));
+    const detector = new IdleDetector(createAntigravityAdapter('/bin/agy'));
+    detector.reset({ inputCycle: true });
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+
+    h.scope.scheduleBusyPatternIdleProbe('db-only post-submit');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.settleBackendScreenBeforeIdle).toHaveBeenCalledTimes(1);
+
+    // OSC blocked arrives while the db-only async settle is in flight.
+    detector.observeProgramStatus({ state: 'blocked', kind: 'permission', msg: 'Approve', app: 'antigravity' });
+    resolveSettle({ proceed: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(h.scope.busyPatternIdleProbeTimer).not.toBeNull();
   });
 });
 

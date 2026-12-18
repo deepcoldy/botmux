@@ -77,6 +77,15 @@ function samplePayload(overrides?: Partial<PeerTriggerForwardPayload>): PeerTrig
 }
 
 describe('verified webhook connector scope over peer forwarding', () => {
+  it('preserves the signed webhook working-directory authority marker', () => {
+    expect(parsePeerTriggerForwardPayload(samplePayload({ webhookWorkingDir: true }))?.webhookWorkingDir).toBe(true);
+    expect(parsePeerTriggerForwardPayload(samplePayload({ webhookWorkingDir: false }))?.webhookWorkingDir).toBe(false);
+  });
+
+  it.each([null, '1', 1, 0, {}])('rejects a malformed webhook working-directory authority marker: %s', value => {
+    expect(parsePeerTriggerForwardPayload({ ...samplePayload(), webhookWorkingDir: value })).toBeUndefined();
+  });
+
   it.each([{ chatScope: [] }, { chatScope: ['oc_one'] }, { chatScope: ['oc_two', 'oc_one'] }])('preserves the complete scope $chatScope', ({ chatScope }) => {
     const webhookUser = { email: 'person@example.com', credentialProof: 'bound-proof', chatScope };
     expect(parsePeerTriggerForwardPayload(samplePayload({ webhookUser }))?.webhookUser).toEqual(webhookUser);
@@ -528,8 +537,12 @@ describe('signed single-hop peer trigger forwarding transport', () => {
       target: { replicaId: 'replica-b', host: '127.0.0.1', port },
       secret: SECRET,
       payload: samplePayload({
-        request: sampleTriggerRequest({ runAs: 'ou_attacker' }),
+        request: sampleTriggerRequest({
+          runAs: 'ou_attacker',
+          options: { workingDir: '/tmp/workspace' },
+        }),
         webhookUser: { email: 'person@example.com', chatScope: ['oc_fixed'] },
+        webhookWorkingDir: true,
       }),
     });
     expect(denied.kind).toBe('responded');

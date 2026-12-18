@@ -3,12 +3,17 @@
  * boundary (launch args / thread config).
  */
 import { describe, it, expect, vi } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 
 // codex-app buildArgs resolves the codex binary via resolveCommand; return the
 // path as-is so we can assert the emitted flags without shelling out.
-vi.mock('../src/adapters/cli/registry.js', async (orig) => {
-  const actual = await orig<typeof import('../src/adapters/cli/registry.js')>();
-  return { ...actual, resolveCommand: (bin: string) => bin };
+vi.mock('../src/adapters/cli/registry.js', function () {
+  type Registry = typeof import('../src/adapters/cli/registry.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/adapters/cli/registry.js') as Registry,
+    { resolveCommand: (bin: string) => bin },
+  );
 });
 
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
@@ -129,5 +134,44 @@ describe('Codex profile argv', () => {
   });
   it('does not add an explicit profile for the default selection', () => {
     expect(createCodexAdapter('/usr/bin/codex').buildArgs(BASE)).not.toContain('--profile');
+  });
+});
+
+describe('codex adapter buildArgs — shared-thread first remote resume defaults', () => {
+  const remote = { remoteWsUrl: 'unix:///tmp/shared.sock', remoteThreadId: 'thread-1' } as const;
+
+  it('places the captured model and effort before the resume subcommand', () => {
+    const args = createCodexAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, ...remote,
+      sharedThreadDefaults: { model: 'gpt-5.3-codex', reasoningEffort: 'high' },
+    });
+    const resumeIndex = args.indexOf('resume');
+    expect(resumeIndex).toBeGreaterThan(0);
+    const modelIndex = args.indexOf('--model');
+    expect(modelIndex).toBeGreaterThan(-1);
+    expect(args[modelIndex + 1]).toBe('gpt-5.3-codex');
+    expect(modelIndex).toBeLessThan(resumeIndex);
+    const effortIndex = args.indexOf('model_reasoning_effort="high"');
+    expect(effortIndex).toBeGreaterThan(-1);
+    expect(args[effortIndex - 1]).toBe('-c');
+    expect(effortIndex).toBeLessThan(resumeIndex);
+  });
+
+  it('applies each captured field independently and omits them without a snapshot', () => {
+    const modelOnly = createCodexAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, ...remote, sharedThreadDefaults: { model: 'gpt-5.4' },
+    });
+    expect(modelOnly).toContain('gpt-5.4');
+    expect(modelOnly.join(' ')).not.toContain('model_reasoning_effort');
+
+    const effortOnly = createCodexAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, ...remote, sharedThreadDefaults: { reasoningEffort: 'medium' },
+    });
+    expect(effortOnly).toContain('model_reasoning_effort="medium"');
+    expect(effortOnly).not.toContain('--model');
+
+    const none = createCodexAdapter('/usr/bin/codex').buildArgs({ ...BASE, ...remote });
+    expect(none).not.toContain('--model');
+    expect(none.join(' ')).not.toContain('model_reasoning_effort');
   });
 });

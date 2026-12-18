@@ -54,6 +54,8 @@ describe('staticModelChoices（静态候选，shell-free）', () => {
     const models = staticModelChoices('traex');
     expect(models).toContain('DeepSeek-V4-Pro');
     expect(models).toContain('gpt-5.5');
+    expect(models).toContain('gpt-6.2-sol');
+    expect(models).toContain('gpt-6.2-astra');
   });
 
   it('aiden-x-claude 网关键回退到底层 claude-code 候选', () => {

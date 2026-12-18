@@ -13,6 +13,26 @@ import { ANTIGRAVITY_PREVIEW_WAIT_MS, readAntigravityBackgroundDelivery } from '
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
 
+/**
+ * A classified `dispatch_report` is a status report, not proof that the turn's
+ * final answer was delivered. Well-formed report markers carry a finite content
+ * fingerprint so the coverage comparison can still credit a report that actually
+ * contained the whole conclusion. A parseable report row whose fingerprint is
+ * missing or non-finite (a torn/corrupt journal entry, e.g. JSON `1e400` →
+ * `Infinity`) cannot prove coverage: the shared gate's legacy
+ * "unstructured marker proves coverage" credit exists only for genuine
+ * pre-classification rows (`deliveryKind === undefined`), and an `Infinity`
+ * length would otherwise dominate every finite final. Drop only those unprovable
+ * rows at the single wrapper used by every preserved-final gate; structured
+ * reports are retained so a full-body report still deduplicates (no double post).
+ */
+function excludeUnprovableDispatchReports(markers: readonly BridgeSendMarker[]): BridgeSendMarker[] {
+  return markers.filter(marker =>
+    !(marker.deliveryKind === 'dispatch_report'
+      && marker.responseKind !== 'final'
+      && !Number.isFinite(marker.contentLength)));
+}
+
 /** 展示普通进度或后台等待正文；是否完成仍由原有终态证据决定。 */
 export class AntigravityBackgroundReplyPreview {
   constructor(private readonly deliveryJournal?: () => string | undefined) {}
@@ -330,6 +350,10 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   rootMessageId?: string;
 }): boolean {
   if (input.adoptMode) return false;
+  // Single chokepoint for every preserved-final/preview gate (worker defer
+  // entry, recovery closure, take(), settlement): never let an unprovable
+  // classified dispatch_report stand in for the turn's final delivery.
+  const markers = excludeUnprovableDispatchReports(input.markers);
   const gateInput = bridgeGateInputForTurn(
     input.sessionId,
     { turnId: input.turnId, dispatchAttempt: input.dispatchAttempt, supersededTurns: input.supersededTurns },
@@ -344,7 +368,7 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   return shouldSuppressBridgeEmit(
     gateInput,
     input.nextBoundaryMs,
-    input.markers,
+    markers,
     false,
     input.replyDelivery ?? 'send',
   );
@@ -389,7 +413,8 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
     && input.turnFinalText !== undefined
     && hasTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.turnFinalText))) {
     const completedMarkers = input.markers.filter(marker =>
-      marker.responseKind !== 'progress' && marker.responseKind !== 'auxiliary'
+      (marker.deliveryKind !== 'dispatch_report' || marker.responseKind === 'final')
+      && marker.responseKind !== 'progress' && marker.responseKind !== 'auxiliary'
       && marker.replyCardResponseKind !== 'progress' && marker.replyCardResponseKind !== 'auxiliary');
     if (completedMarkers.length > 0 && antigravityPreviewSuppressedByFinalSend({
       ...input,

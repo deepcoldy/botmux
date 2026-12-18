@@ -482,13 +482,13 @@ describe('worker-pool lifecycle hook integration', () => {
     );
   });
 
-  it('starts the FreeLoop steer waiter without posting an acknowledgement', async () => {
+  it('starts the OnlyLoops steer waiter without posting an acknowledgement', async () => {
     botConfig.silentTurnReactions = false;
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn() });
     const worker = makeFakeWorker();
     const ds = makeDs({ worker });
-    ds.session.cliId = 'freeloop';
+    ds.session.cliId = 'onlyloops';
     const start = vi.fn();
     ds.pendingWaitPromises = new Map([['om_guidance', { start, resolve: vi.fn(), reject: vi.fn() }]]);
     __testOnly_setupWorkerHandlers(ds, worker);
@@ -933,7 +933,11 @@ describe('Codex App effort IPC', () => {
     expect(worker.listenerCount('message')).toBe(0);
     expect(worker.listenerCount('exit')).toBe(0);
     expect(worker.send).toHaveBeenCalledTimes(1);
-    expect(ds).toEqual(before);
+    // The confirmed receipt is the feature's intended new state; every
+    // pre-existing business/lifecycle field remains untouched.
+    const { codexAppEffortConfirmed, ...after } = ds;
+    expect(after).toEqual(before);
+    expect(codexAppEffortConfirmed).toMatchObject({ effort: 'high' });
   });
 
   it.each(['timeout', 'exit', 'replacement'] as const)('cleans up on %s without accepting a stale success', async mode => {

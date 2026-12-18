@@ -285,6 +285,7 @@ export interface TraexAutoModelRuntimeState {
   policyKey: string;
   nativeSessionId: string;
   skillCatalogFingerprint?: string;
+  wikiIndexFingerprint?: string;
   sharedSettings?: TraexAutoModelSettings;
   quotaBlocks?: Array<{ model: string; resetAtMs?: number }>;
   stoppedRecoveryTurnId?: string;
@@ -677,6 +678,14 @@ export class TraexAutoModelController {
     return this.awaitingActivity;
   }
 
+  /** Clear only the predecessor activity latch without adopting the new turn.
+   *  Used by ordinary (non-durable) inputs whose turn is registered at the
+   *  write edge: keeping the predecessor id means a later flush still runs the
+   *  independent-turn busy gate instead of the same-turn early return. */
+  clearStaleActivityLatch(): void {
+    this.awaitingActivity = false;
+  }
+
   modelProgressConfirmed(): boolean {
     return this.progressSinceMs !== undefined && Date.now() - this.progressSinceMs >= 2_000;
   }
@@ -710,6 +719,45 @@ export class TraexAutoModelController {
     if (!planned) this.awaitingActivity = false;
   }
 
+  /**
+   * Register a new turn while keeping the current model and clearing the
+   * predecessor activity latch, without running catalog/quota selection.
+   *
+   * Used by at-most-once (`noReplay`) inputs, which must not trigger a model
+   * switch from the reset gate (that would change their delivery semantics).
+   * Unlike {@link beginTurn} with `retainCurrentModel`, a catalog-unavailable
+   * current model does NOT bail out before registration: the write-edge
+   * catalog admission still fences the literal write and rotates/requeues.
+   */
+  beginRetainedTurn(turnId: string): void {
+    if (!turnId || this.turnId === turnId) return;
+    if (this.stoppedRecoveryTurnId !== turnId) this.stoppedRecoveryTurnId = undefined;
+    this.catalogReadFailed = false;
+    if (this.modelAccessRecoveryTurnId !== turnId) {
+      if (this.modelAccessRecoveryTurnId) this.exhausted = false;
+      this.modelAccessRecoveryTurnId = undefined;
+      this.accessBlockedModels.clear();
+      this.accessQueuedModels.clear();
+    }
+    this.commitRetainedTurn(turnId);
+  }
+
+  private commitRetainedTurn(turnId: string): void {
+    this.turnId = turnId;
+    // A different admitted turn no longer waits for its predecessor's first
+    // activity. Same-turn planned switches return above and keep their latch;
+    // an actual preferred-model switch is committed through commitSwitch.
+    this.awaitingActivity = false;
+    this.queueSinceMs = undefined;
+    this.liveCapacityQueued = false;
+    if (this.config.reselectPerTurn) this.exhausted = false;
+    this.searchingBackups = false;
+    this.progressSinceMs = undefined;
+    this.queuePositions.clear();
+    this.loadCheckDone = false;
+    this.loadCheckPending = false;
+  }
+
   beginTurn(turnId: string, options: { retainCurrentModel?: boolean } = {}): TraexAutoModelAction {
     if (!turnId || this.turnId === turnId) return { kind: 'none' };
     if (this.stoppedRecoveryTurnId !== turnId) this.stoppedRecoveryTurnId = undefined;
@@ -734,15 +782,7 @@ export class TraexAutoModelController {
     }
     const preferredIndex = this.config.models.findIndex((_, i) => this.catalogEligible(i));
     if (options.retainCurrentModel || !this.config.reselectPerTurn || this.currentIndex === preferredIndex) {
-      this.turnId = turnId;
-      this.queueSinceMs = undefined;
-      this.liveCapacityQueued = false;
-      if (this.config.reselectPerTurn) this.exhausted = false;
-      this.searchingBackups = false;
-      this.progressSinceMs = undefined;
-      this.queuePositions.clear();
-      this.loadCheckDone = false;
-      this.loadCheckPending = false;
+      this.commitRetainedTurn(turnId);
       return { kind: 'none' };
     }
     return {

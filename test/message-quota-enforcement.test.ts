@@ -139,6 +139,37 @@ describe('message quota enforcement', () => {
     registerQuotaBot();
   });
 
+  // bot-cross-auth：不限额全局授权优先于有额度的本群授权——走真实的 bot 发送方准入链路，
+  // 断言计费落在哪个 key：(a) 只扣全局 key（无额度行 → untracked，放行且本群计数不动）；
+  // (b1)/(b2) 全局授权有额度或有效期时，仍扣本群 key。
+  it('bot sender: unmetered global grant is admitted without charging the exhausted chat grant', async () => {
+    mocks.consumeQuota.mockImplementation(async (_app: string, key: string) =>
+      key === 'chat:oc_1:ou_both' ? { tracked: true, allow: false, used: 3, limit: 3 } : { tracked: false });
+    await expect(enforceMessageQuotaForCliInput(
+      'quota_app', 'oc_1', 'ou_both', 'om_prec_a', 'om_anchor', undefined, undefined, 'group', true,
+    )).resolves.toBe(true);
+    expect(mocks.consumeQuota).toHaveBeenCalledTimes(1);
+    expect(mocks.consumeQuota).toHaveBeenCalledWith('quota_app', 'global:ou_both', undefined, undefined);
+    expect(mocks.removeChatGrant).not.toHaveBeenCalled();
+  });
+
+  it('bot sender: quota-only global grant still charges the chat grant', async () => {
+    getBot('quota_app').config.quotaState = { 'global:ou_both': { limit: 5, used: 0 } };
+    await expect(enforceMessageQuotaForCliInput(
+      'quota_app', 'oc_1', 'ou_both', 'om_prec_b1', 'om_anchor', undefined, undefined, 'group', true,
+    )).resolves.toBe(true);
+    expect(mocks.consumeQuota).toHaveBeenCalledWith('quota_app', 'chat:oc_1:ou_both', undefined, undefined);
+  });
+
+  it('bot sender: expiry-only global grant still charges the chat grant', async () => {
+    mocks.getGrantExpiresAt.mockImplementation((_app: string, key: string) =>
+      key === 'global:ou_both' ? Date.now() + 3_600_000 : undefined);
+    await expect(enforceMessageQuotaForCliInput(
+      'quota_app', 'oc_1', 'ou_both', 'om_prec_b2', 'om_anchor', undefined, undefined, 'group', true,
+    )).resolves.toBe(true);
+    expect(mocks.consumeQuota).toHaveBeenCalledWith('quota_app', 'chat:oc_1:ou_both', undefined, undefined);
+  });
+
   it('does not charge exempt allowedUsers', async () => {
     await expect(enforceMessageQuotaForCliInput('quota_app', 'oc_1', 'ou_owner', 'om_1', 'om_anchor'))
       .resolves.toBe(true);

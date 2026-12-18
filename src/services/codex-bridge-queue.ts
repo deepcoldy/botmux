@@ -396,6 +396,7 @@ export class CodexBridgeQueue {
   private nextRestoredMarkOrder = 0;
   private lastTranscriptEventTimeMs: number | undefined;
   private collecting: CodexPendingTurn | null = null;
+  private readonly firstProgress = new WeakMap<CodexPendingTurn, NonNullable<CodexBridgeEvent['progressCursor']>>();
   private codexRolloutHandoff?: {
     predecessors: Map<CodexPendingTurn, number | undefined>;
     /** Predecessors protected at the previous observed tick. A release edge
@@ -1100,6 +1101,16 @@ export class CodexBridgeQueue {
     return dropped;
   }
 
+  /** Drop every buffered event from an outgoing native session before dropping
+   *  its unstarted marks. At the detach boundary no event from the incoming
+   *  session has been attached yet, so every buffered item belongs to the old
+   *  path — even when its record timestamp is late or ahead of the worker clock.
+   *  Keeping a time-filtered subset would let dropPendingTurn replay old records
+   *  against a newer mark immediately. */
+  discardUnmatched(): void {
+    this.bufferedUnmatched = [];
+  }
+
   /** Remove one exact worker delivery attempt. Submit-confirmation cleanup is
    *  pre-start-only by default: once the transcript has started a turn, only a
    *  structured terminal may retire it. An authoritative failed/ambiguous
@@ -1556,6 +1567,13 @@ export class CodexBridgeQueue {
     });
     return activeRemaining.length > 0 ? Math.max(...activeRemaining) : undefined;
   }
+  /** First tool row actually attributed to this turn, after the submit and
+   *  ownership checks. Offsets from another transcript are not comparable. */
+  firstProgressOffset(turn: CodexPendingTurn, path: string): number | undefined {
+    const cursor = this.firstProgress.get(turn);
+    return cursor?.jsonlPath === path ? cursor.offset : undefined;
+  }
+
   /** Register the CoT observer (see field doc). */
   setCotObserver(fn: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn) => void): void {
     this.cotObserver = fn;
@@ -1972,6 +1990,7 @@ export class CodexBridgeQueue {
         && target.recoveryOffsetAtMark !== undefined
         && ev.progressCursor.offset < target.recoveryOffsetAtMark) return;
       if (target.sourceSessionId && ev.sourceSessionId && target.sourceSessionId !== ev.sourceSessionId) return;
+      if (ev.progressCursor && !this.firstProgress.has(target)) this.firstProgress.set(target, ev.progressCursor);
       if (this.midTurnReplyObserver) {
         try { this.midTurnReplyObserver(ev, target); } catch { /* observer channel — never break attribution */ }
       }

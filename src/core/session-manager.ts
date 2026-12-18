@@ -27,6 +27,7 @@ import { resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIV
 import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { recordScheduledSessionRun } from './scheduled-send.js';
+import { scheduledAuthorityAdmissionKey } from './scheduled-turn-provenance.js';
 import { basename, dirname, join, isAbsolute } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
@@ -38,6 +39,7 @@ import {
   bindRuntimeTaskRootMessageId,
   completeRuntimeTaskRootSession,
   getRuntimeTask,
+  getScheduleAuthorityRecord,
   getRuntimeTaskRootAwaitingSession,
   scheduledWorkingDirSwapReason,
 } from './scheduler.js';
@@ -45,9 +47,10 @@ import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
-import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices } from './worker-pool.js';
+import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
+import { codexPromptHookConfigEnabled, codexInvisiblePromptHookVersionSupported } from '../adapters/cli/codex.js';
 import { hasRecoverableActivationHead } from './deferred-schedule-settlement.js';
 import { isCodexAppCliId, type CliAdapter } from '../adapters/cli/types.js';
 import { readPersistedExecutionContract } from './session-controller.js';
@@ -113,6 +116,7 @@ import { backendSupportsWebTerminal } from '../adapters/backend/capabilities.js'
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
 import { sandboxEnabled } from '../adapters/backend/sandbox.js';
 import { codexRpcEligible } from '../codex-rpc-lifecycle.js';
+import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import type { AcceptedCommandInput, ChatContext, CliTurnPayload, CodexAppAdditionalContextEntry, CodexAppTurnInput, LarkAttachment, LarkMention, ScheduledTask, Session, SubstituteTrigger, TrustedCaller } from '../types.js';
 import { reconcileClosedSessionTurns } from '../services/session-turns.js';
 import { trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
@@ -1156,14 +1160,15 @@ export function renderStewardContextBlock(larkAppId: string | undefined, chatId:
   try {
     const steward = resolveStewardChat(larkAppId, getBot(larkAppId).config.steward);
     if (steward?.enabled !== true || steward.chatId !== chatId) return '';
-    return renderStewardHintBlock(chatId);
+    return renderStewardHintBlock(chatId, steward);
   } catch {
     return '';
   }
 }
 
 /**
- * 构造零注入输入。零注入契约是「除用户原文/附件外什么都不注入」，唯一放行的是
+ * 构造零注入输入。
+ * 零注入契约是「除用户原文/附件外什么都不注入」，唯一放行的是
  * {@link renderStewardContextBlock} 那一行管家身份指针：仅当它非空（该 bot 开启
  * steward 且当前会话所在群正是它的管家群）时前置到正文之前；其余所有情形逐字等于
  * {@link buildZeroPromptInput} 的结果——非管家 bot、管家 bot 在非管家群（普通群/私聊/
@@ -1235,12 +1240,12 @@ export function renderSuperAgentContextBlock(
 function renderApplicationRoleBlock(
   larkAppId: string | undefined,
   chatId: string | undefined,
-  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean; sessionId?: string; senderOpenId?: string; suppressPersistedSenderFallback?: boolean },
+  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean; sessionId?: string; senderOpenId?: string; suppressPersistedSenderFallback?: boolean; omitSteward?: boolean },
 ): string {
   return [
     renderRoleContextBlock(larkAppId, chatId, opts),
     renderProjectGroupModeBlock(larkAppId, chatId),
-    renderStewardContextBlock(larkAppId, chatId),
+    opts?.omitSteward ? '' : renderStewardContextBlock(larkAppId, chatId),
     renderSuperAgentContextBlock(larkAppId, chatId, opts?.sessionId, opts?.senderOpenId,
       opts?.suppressPersistedSenderFallback ? { allowPersistedSenderFallback: false } : undefined),
   ].filter(Boolean).join('\n\n');
@@ -1415,6 +1420,109 @@ export function buildCodexAppTurnInput(opts: {
   };
 }
 
+/**
+ * Blocks whose ENTIRE rendered text is bot/operator-owned static content and is
+ * safe to promote to Codex's developer-role `application` context.
+ *
+ * Classification is default-deny: every key not on this allowlist stays
+ * `untrusted` (user-role). In particular the MIXED blocks `role` (custom role +
+ * project policy + Super-Agent ticket title/summary) and `credentials`
+ * (credential boundary + multi-speaker display names) can embed sender-controlled
+ * text, so they must not be promoted. The Codex RPC engine runs
+ * `approvalPolicy: 'never'` + `dangerFullAccess`, so lifting attacker-controlled
+ * text to developer role is a prompt-injection privilege escalation. Pre-PR
+ * Codex RPC carried all of these bytes as user text in `input[0].text`; keeping
+ * mixed blocks untrusted restores the shipped trust posture instead of creating
+ * the elevation.
+ */
+const CODEX_RPC_APPLICATION_BLOCK_KEYS = new Set([
+  'routing', 'skill', 'identity', 'sessionId', 'steward',
+  'summaryMemory', 'responseStyle', 'formatting', 'whiteboard', 'groupJoin',
+  'chatContextPolicy', 'senderNote', 'reminder', 'attentionPolicy', 'sessionHistory',
+]);
+
+/** Test seam / single source of truth for the Codex RPC trust classification. */
+export function codexRpcBlockKind(key: string): CodexAppAdditionalContextEntry['kind'] {
+  return CODEX_RPC_APPLICATION_BLOCK_KEYS.has(key) ? 'application' : 'untrusted';
+}
+
+function isSelfMentionForRpc(
+  mention: LarkMention,
+  selfMention?: { name?: string | null; openId?: string | null },
+): boolean {
+  if (!selfMention) return false;
+  if (selfMention.openId && mention.openId) return mention.openId === selfMention.openId;
+  return !!selfMention.name && mention.name === selfMention.name;
+}
+
+/** Codex RPC has no Codex App runner declaring routing/credentials out of band.
+ * Build its hidden context from the SAME block set as the legacy prompt, not the
+ * Codex App-specific reduced sidecar. Zero injection returns only its
+ * steward + attachment/mention exceptions because the block builders short-circuit. */
+function buildCodexRpcStructuredInput<K extends string>(
+  blocks: Array<{ key: K; text: string }>,
+  opts: {
+    text: string;
+    attachments?: LarkAttachment[];
+    mentions?: LarkMention[];
+    selfMention?: { name?: string | null; openId?: string | null };
+    locale?: Locale;
+    cliId?: CliId;
+    zeroInjection?: boolean;
+    substituteTrigger?: SubstituteTrigger;
+    applicationContextBlock?: string;
+    messageContextBlock?: string;
+    bufferedFollowUpsBlock?: string;
+  },
+): CodexAppTurnInput {
+  const additionalContext: Record<string, CodexAppAdditionalContextEntry> = {};
+  const grouped = new Map<string, { kind: CodexAppAdditionalContextEntry['kind']; texts: string[] }>();
+  for (const block of blocks) {
+    if (block.key === 'userMessage' || block.key === 'substitute' || !block.text) continue;
+    const kind = codexRpcBlockKind(block.key);
+    const key = `botmux_${block.key}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.texts.push(block.text);
+      if (kind === 'untrusted') existing.kind = 'untrusted';
+    } else grouped.set(key, { kind, texts: [block.text] });
+  }
+  // Zero-injection/bare builders fold attachment lines into the userMessage
+  // block, which this structured sidecar skips (the wire text is the raw user
+  // text). Without this entry a non-image file/video hint would be lost on the
+  // structured happy path; keep the same attachment exception as Codex App.
+  if (!grouped.has('botmux_attachments') && opts.attachments?.length) {
+    const attachmentHint = formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId);
+    if (attachmentHint) grouped.set('botmux_attachments', { kind: 'untrusted', texts: [attachmentHint] });
+  }
+  // Bare (transcript+solo) folds non-self mentions into userMessage and omits
+  // the separate `mentions` block. Compensate with the canonical untrusted
+  // mention entry so the structured happy path does not silently drop them.
+  // Zero injection deliberately excludes mentions (only steward + attachments
+  // are allowed through), so do not compensate there.
+  if (!opts.zeroInjection && !grouped.has('botmux_mentions') && opts.mentions?.length) {
+    const visibleMentions = opts.mentions.filter(m => !isSelfMentionForRpc(m, opts.selfMention));
+    const mentionHint = renderMentionBlock(visibleMentions);
+    if (mentionHint) grouped.set('botmux_mentions', { kind: 'untrusted', texts: [mentionHint] });
+  }
+  for (const [key, group] of grouped) {
+    addCodexAppContext(additionalContext, key, group.texts.join('\n\n'), group.kind);
+  }
+  // Zero injection admits only steward + attachment/mention exceptions; the
+  // substitute policy/target are host routing context and must not ride along.
+  if (!opts.zeroInjection) {
+    addCodexAppContext(additionalContext, 'botmux_substitute_policy',
+      renderSubstitutePolicy(opts.substituteTrigger), 'application');
+    addCodexAppContext(additionalContext, 'botmux_substitute_target',
+      renderSubstituteTarget(opts.substituteTrigger), 'untrusted');
+  }
+  addCodexAppContext(additionalContext, 'botmux_application_context', opts.applicationContextBlock ?? '', 'application');
+  addCodexAppContext(additionalContext, 'botmux_message_context', opts.messageContextBlock ?? '', 'untrusted');
+  addCodexAppContext(additionalContext, 'botmux_buffered_followups', opts.bufferedFollowUpsBlock ?? '', 'untrusted');
+  const base = buildCodexAppTurnInput({ text: opts.text, attachments: opts.attachments });
+  return { ...base, ...(Object.keys(additionalContext).length > 0 ? { additionalContext } : {}) };
+}
+
 /** No-transport session predicate for prompt assembly: apiOnly core-only bot OR
  *  HTTP virtual chat (`http_async_*` / `http_wait_*`). When true the send/@/
  *  silence collaboration routing block is dropped — a program request/response
@@ -1538,11 +1646,11 @@ function replyDeliveryFor(
   cliId?: string,
   promptInjection?: PromptInjection,
   sessionSandbox?: Session['sandbox'],
+  sessionEnv?: { env?: Record<string, string>; envUnset?: readonly string[] },
 ): ReplyDelivery {
   if (!larkAppId || !cliId) return 'send';
   try {
-    return effectiveReplyDelivery(larkAppId, cliId, promptInjection,
-      sessionSandbox !== undefined ? { sessionSandbox } : undefined);
+    return effectiveReplyDelivery(larkAppId, cliId, promptInjection, { sessionSandbox, sessionEnv });
   } catch { return 'send'; }
 }
 
@@ -1579,6 +1687,17 @@ function isTMatesPrompt(session: Session | undefined, cliId?: string, appId?: st
  *  回退 live+env 解析口径；不能让 poisoned store 把续轮信封构造整个抛掉）。 */
 function frozenSessionSandbox(sessionId: string): Session['sandbox'] | undefined {
   try { return sessionStore.getSession(sessionId)?.sandbox; } catch { return undefined; }
+}
+
+/** Environment overlay frozen in the live worker init. Session rows do not carry
+ * this launch snapshot; use the same active-session registry as other runtime
+ * prompt facts. A missing worker/legacy init falls back to the live resolver. */
+function frozenSessionEnv(sessionId: string): { env?: Record<string, string>; envUnset?: readonly string[] } | undefined {
+  try {
+    const registry = getActiveSessionsRegistry();
+    const ds = registry ? [...registry.values()].find(candidate => candidate.session.sessionId === sessionId) : undefined;
+    return ds?.initConfig ? { env: ds.initConfig.env, envUnset: ds.initConfig.envUnset } : undefined;
+  } catch { return undefined; }
 }
 
 /** All public builders share the durable session policy, including callers
@@ -1724,7 +1843,7 @@ type NewTopicOpts = {
   traexRpcContextEnabled?: boolean;
 };
 
-type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role'
+type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role' | 'steward'
   | 'summaryMemory' | 'responseStyle' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
   | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
@@ -1812,14 +1931,14 @@ function buildNewTopicBlocks(
   hookMode = false,
 ): Array<{ key: NewTopicBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection)) {
+    const zeroInput = buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments);
+    const stewardBlock = renderStewardContextBlock(opts?.larkAppId, opts?.chatId);
+    if (hookMode && stewardBlock) {
+      return [{ key: 'steward', text: stewardBlock }, { key: 'userMessage', text: zeroInput }];
+    }
     return [{
       key: 'userMessage',
-      text: buildZeroInjectionPromptText(
-        opts?.larkAppId,
-        opts?.chatId,
-        [userMessage, ...(followUps ?? [])].join('\n\n'),
-        attachments,
-      ),
+      text: stewardBlock ? `${stewardBlock}\n\n${zeroInput}` : zeroInput,
     }];
   }
   const effectiveCliId = cliId === 'dsh' && opts?.larkAppId
@@ -1990,7 +2109,9 @@ function buildNewTopicBlocks(
     escapeTagLikeContent: compactTraexRpcContext,
     sessionId,
     senderOpenId: sender?.openId,
+    omitSteward: hookMode,
   });
+  const stewardBlock = hookMode ? renderStewardContextBlock(opts?.larkAppId, opts?.chatId) : '';
   const whiteboardBlock = tmates ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport,
@@ -2049,6 +2170,7 @@ function buildNewTopicBlocks(
   // Keep the bot/chat role in the reusable prefix, ahead of session-specific
   // credentials and ids. All permission boundaries still precede user content.
   if (roleBlock) blocks.push({ key: 'role', text: roleBlock });
+  if (stewardBlock) blocks.push({ key: 'steward', text: stewardBlock });
   if (!adapter.injectsSessionContext) {
     // Trigger-user auth: the same credential boundary the claude-family adapters
     // get via --append-system-prompt. Without it the inline-prompt CLIs
@@ -2215,6 +2337,11 @@ export function buildNewTopicCliInput(
   // sidecar、仍去 `<user_message>`；缺失 turnId、正文/PTY 文本清洗后以 `!`/`/` 开头
   // （防止触发 Claude 交互式 Bash 或原生斜杠命令）或条件不满足/超限时 fail-closed 回退 inline。
   const hookTurnId = opts?.turnId;
+  const codexRpcStructured = codexRpcStructuredInputEnabled({
+    cliId, cliPathOverride, sessionBackendType: opts?.sessionBackendType,
+    promptInjection: opts?.promptInjection, larkAppId: opts?.larkAppId,
+    sessionId, opening: true, freshColdOpening: opts?.freshColdOpening,
+  });
   const mergedOpeningText = followUps && followUps.length > 0
     ? [userMessage, ...followUps].join('\n\n')
     : userMessage;
@@ -2229,12 +2356,13 @@ export function buildNewTopicCliInput(
       sessionId,
       opening: true,
       freshColdOpening: opts?.freshColdOpening,
+      stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
     }) === 'hook') {
     const blocks = buildNewTopicBlocks(
       userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
       availableBots, followUps, botIdentity, locale, sender, opts, true,
     );
-    const ENVELOPE_KEYS = new Set<NewTopicBlockKey>(['responseStyle', 'whiteboard', 'sender', 'mentions', 'availableBots', 'relatedTopics']);
+    const ENVELOPE_KEYS = new Set<NewTopicBlockKey>(['responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics']);
     const ptyText = blocks
       .filter((b) => !ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
@@ -2271,43 +2399,63 @@ export function buildNewTopicCliInput(
   );
   // Legacy pending buffers contain enriched strings. Only materialize those as
   // clean input when the caller also preserved their matching raw texts.
-  if (cliId !== 'codex-app' || (followUps && followUps.length > 0 && !opts?.codexAppFollowUps)) {
+  if ((cliId !== 'codex-app' && !codexRpcStructured) || (followUps && followUps.length > 0 && !opts?.codexAppFollowUps)) {
     return finalizeCliTurnInput(
       { content, ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}) },
       userMessage,
       { ...opts, attachments, cliId },
     );
   }
-  const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
-    sessionId,
-    senderOpenId: sender?.openId,
-  });
-  const whiteboardBlock = renderWhiteboardBlock({
+  const zeroInjection = zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection);
+  const roleBlock = zeroInjection
+    ? renderStewardContextBlock(opts?.larkAppId, opts?.chatId)
+    : renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
+      sessionId,
+      senderOpenId: sender?.openId,
+    });
+  const whiteboardBlock = zeroInjection ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
     replyDelivery: replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection),
     locale,
   });
-  const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, locale);
-  const groupJoinContextBlock = renderGroupJoinContextBlock(opts?.groupJoinContext);
-  const senderBlock = renderSenderTag(sender, opts?.larkAppId);
+  const summaryMemoryBlock = zeroInjection ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale);
+  const groupJoinContextBlock = zeroInjection ? '' : renderGroupJoinContextBlock(opts?.groupJoinContext);
+  const senderBlock = zeroInjection ? '' : renderSenderTag(sender, opts?.larkAppId);
   // Codex App clean sidecar: carry the optional response-style contract under
   // the same noTransport / zero-injection gates as the block envelope above.
   const responseStyleBlock = renderResponseStyleBlock(locale, {
     noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
-    zeroInjection: zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection),
+    zeroInjection,
   });
-  const substituteTargetBlock = renderSubstituteTarget(opts?.substituteTrigger);
-  const substitutePolicyBlock = renderSubstitutePolicy(opts?.substituteTrigger);
+  const substituteTargetBlock = zeroInjection ? '' : renderSubstituteTarget(opts?.substituteTrigger);
+  const substitutePolicyBlock = zeroInjection ? '' : renderSubstitutePolicy(opts?.substituteTrigger);
   const attachmentBlock = formatAttachmentsHint(attachments, locale, cliId);
-  const mentionBlock = renderMentionBlock(mentions);
-  const availableBotsBlock = renderAvailableBotsBlock(availableBots, mentions, locale);
-  const chatContextPolicyBlock = renderChatContextPolicyBlock(opts?.chatContext, locale);
-  const chatContextBlock = renderChatContextBlock(opts?.chatContext);
-  return finalizeCliTurnInput({
-    content,
-    ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
-    codexAppInput: buildCodexAppTurnInput({
+  const mentionBlock = zeroInjection ? '' : renderMentionBlock(mentions);
+  const availableBotsBlock = zeroInjection ? '' : renderAvailableBotsBlock(availableBots, mentions, locale);
+  const chatContextPolicyBlock = zeroInjection ? '' : renderChatContextPolicyBlock(opts?.chatContext, locale);
+  const chatContextBlock = zeroInjection ? '' : renderChatContextBlock(opts?.chatContext);
+  const structuredInput = codexRpcStructured
+    ? buildCodexRpcStructuredInput(
+      buildNewTopicBlocks(
+        userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
+        availableBots, followUps, botIdentity, locale, sender, opts, true,
+      ),
+      {
+        text: [opts?.codexAppText ?? userMessage, ...(opts?.codexAppFollowUps ?? [])].join('\n\n'),
+        attachments,
+        mentions,
+        selfMention: opts?.selfMention,
+        locale,
+        cliId,
+        zeroInjection,
+        substituteTrigger: opts?.substituteTrigger,
+        applicationContextBlock: zeroInjection ? undefined : opts?.codexAppApplicationContext,
+        messageContextBlock: zeroInjection ? undefined : opts?.codexAppMessageContext,
+        bufferedFollowUpsBlock: zeroInjection ? undefined : opts?.codexAppFollowUpContexts?.filter(Boolean).join('\n\n'),
+      },
+    )
+    : buildCodexAppTurnInput({
       text: [opts?.codexAppText ?? userMessage, ...(opts?.codexAppFollowUps ?? [])].join('\n\n'),
       roleBlock: [roleBlock, summaryMemoryBlock, groupJoinContextBlock].filter(Boolean).join('\n\n'),
       responseStyleBlock,
@@ -2320,13 +2468,17 @@ export function buildNewTopicCliInput(
       availableBotsBlock,
       chatContextPolicyBlock,
       chatContextBlock,
-      groupHistoryBlock: opts?.sharedGroupContext,
+      groupHistoryBlock: zeroInjection ? undefined : opts?.sharedGroupContext,
       relatedTopicsBlock: opts?.promptInjection === 'none' ? undefined : opts?.relatedTopics,
-      applicationContextBlock: opts?.codexAppApplicationContext,
-      messageContextBlock: opts?.codexAppMessageContext,
-      bufferedFollowUpsBlock: opts?.codexAppFollowUpContexts?.filter(Boolean).join('\n\n'),
+      applicationContextBlock: zeroInjection ? undefined : opts?.codexAppApplicationContext,
+      messageContextBlock: zeroInjection ? undefined : opts?.codexAppMessageContext,
+      bufferedFollowUpsBlock: zeroInjection ? undefined : opts?.codexAppFollowUpContexts?.filter(Boolean).join('\n\n'),
       attachments,
-    }),
+    });
+  return finalizeCliTurnInput({
+    content,
+    ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
+    codexAppInput: structuredInput,
   }, userMessage, { ...opts, attachments, cliId });
 }
 
@@ -2335,7 +2487,7 @@ export function buildNewTopicCliInput(
  * Mirrors buildNewTopicPrompt structure but for subsequent messages.
  * Session ID is omitted for adopt mode and CLIs with injectsSessionContext.
  */
-type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'credentials' | 'summaryMemory' | 'responseStyle' | 'formatting' | 'reminder' | 'attentionPolicy' | 'whiteboard' | 'groupHistory' | 'sessionHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
+type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | 'credentials' | 'summaryMemory' | 'responseStyle' | 'formatting' | 'reminder' | 'attentionPolicy' | 'whiteboard' | 'groupHistory' | 'sessionHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
 
 /**
  * 按既有顺序构造 follow-up 的各个块。inline 模式直接 join；hook 模式
@@ -2477,9 +2629,14 @@ function buildFollowUpBlocks(
   hookMode = false,
 ): Array<{ key: FollowUpBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
+    const zeroInput = buildZeroPromptInput(content, opts?.attachments);
+    const stewardBlock = renderStewardContextBlock(opts?.larkAppId, opts?.chatId);
+    if (hookMode && stewardBlock) {
+      return [{ key: 'steward', text: stewardBlock }, { key: 'userMessage', text: zeroInput }];
+    }
     return [{
       key: 'userMessage',
-      text: buildZeroInjectionPromptText(opts?.larkAppId, opts?.chatId, content, opts?.attachments),
+      text: stewardBlock ? `${stewardBlock}\n\n${zeroInput}` : zeroInput,
     }];
   }
   const blocks: Array<{ key: FollowUpBlockKey; text: string }> = [];
@@ -2493,7 +2650,7 @@ function buildFollowUpBlocks(
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
   const transcript = tmates
-    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript');
+    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)) === 'transcript');
   const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
   const attentionSupported = resolveFollowUpAttentionSupport(sessionId, opts, noTransport, session);
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
@@ -2502,7 +2659,9 @@ function buildFollowUpBlocks(
     sessionId,
     senderOpenId: opts?.sender?.openId,
     suppressPersistedSenderFallback: opts?.suppressPersistedSenderFallback,
+    omitSteward: hookMode,
   });
+  const stewardBlock = hookMode ? renderStewardContextBlock(opts?.larkAppId, opts?.chatId) : '';
   const whiteboardBlock = tmates ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport,
@@ -2538,6 +2697,7 @@ function buildFollowUpBlocks(
   // before <user_message> — consistent with new-topic/refork — not after the
   // user's text. Per-turn attribution (sender/attachments/mentions) stays after.
   if (roleBlock) blocks.push({ key: 'role', text: roleBlock });
+  if (stewardBlock) blocks.push({ key: 'steward', text: stewardBlock });
   if (includeSessionId) blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
   {
     const resume = !!session?.cliId || !!session?.lastCliInput || !!session?.backendType;
@@ -2727,9 +2887,9 @@ const PROMPT_HOOK_LOCAL_BACKENDS = new Set(['pty', 'tmux', 'herdr', 'zellij', 'z
 /**
  * 判定该 turn 是否走 hook 注入模式（#794 默认开启）。以下守卫全部满足才走 hook，任一
  * 不满足 fail-closed 回退 inline（不丢上下文）：
- *  1. 非零提示词注入（`promptInjection !== 'none'`）且非 adopt 会话；
+ *  1. 非 adopt；零注入模式仅当本轮确有 steward 块时允许 steward-only 旁路；
  *  2. 会话后端在本地白名单 `PROMPT_HOOK_LOCAL_BACKENDS` 内（远端后端无本地 hook 进程）；
- *  3. 适配器支持不可见 system-reminder 注入（目前仅 `claude-code`）；
+ *  3. 适配器支持不可见用户正文外注入（目前 `claude-code` 与已验证版本的 `codex`）；
  *  4. 启动配置权威解析通过（活 worker 冻结 `initConfig` 优先；仅全新 opening / `/fork`
  *     未启动子会话允许按 planned launch 推导；其余 worker-null / 死亡 worker 一律回退）；
  *  5. 沙盒网络可直连宿主 loopback（`loopbackShared === true`：无 `--unshare-net`、无
@@ -2759,6 +2919,8 @@ type EnvelopeInjectionCfg = {
   larkAppId?: string;
   sessionId?: string;
   isAdoptMode?: boolean;
+  /** Zero injection permits only the steward hint through the native hidden channel. */
+  stewardOnly?: boolean;
   /** A genuinely new opening has no prior worker generation to mirror. */
   opening?: boolean;
   /** True only when an empty-started worker-null session will cold-spawn its
@@ -2775,6 +2937,9 @@ interface PromptHookLaunchPlan {
   protectedHttpEgressPolicy?: unknown;
   loopbackBlocked?: boolean;
   liveWorker?: boolean;
+  cliRuntime?: CliRuntimeSnapshot;
+  cliVersion?: string;
+  existingAppServerEndpoint?: string;
   skipLiveProtectedHttpEgressLookup?: boolean;
 }
 
@@ -2861,7 +3026,15 @@ function resolvePromptHookLaunchPlan(
           wrapperCli: init.wrapperCli,
           credentialsSourceDir: init.credentialsSourceDir,
           backendType: init.backendType,
+          codexRpcInput: init.codexRpcInput,
+          disableCliBypass: init.disableCliBypass,
+          startupCommands: init.startupCommands,
+          codexProfile: init.codexProfile,
+          cliPathOverride: init.cliPathOverride,
         },
+        cliRuntime: init.cliRuntime,
+        cliVersion: init.cliVersion,
+        existingAppServerEndpoint: init.existingAppServerEndpoint,
         cliConfigDir: cliSupportsConfigDir(cfg.cliId) ? init.cliConfigDir : undefined,
         assistantOwnerOpenId: init.assistantOwnerOpenId,
         sandboxNetwork: init.sandboxNetwork,
@@ -2953,8 +3126,37 @@ function promptHookLoopbackShared(
   }).loopbackShared;
 }
 
+/** Codex RPC has its own additionalContext channel. Keep the legacy inline prompt
+ * alongside a structured sidecar instead of also arming the TUI hook sidecar,
+ * which would inject the same envelope twice when app-server accepts the turn. */
+function codexRpcStructuredInputEnabled(cfg: EnvelopeInjectionCfg): boolean {
+  if (cfg.cliId !== 'codex' || cfg.isAdoptMode === true || !cfg.larkAppId || !cfg.sessionBackendType) return false;
+  let botConfig: BotConfig;
+  try { botConfig = getBot(cfg.larkAppId).config; } catch { return false; }
+  const plan = resolvePromptHookLaunchPlan(cfg, botConfig);
+  if (!plan) return false;
+  const launch = plan.launchConfig;
+  const codexRpcInput = resolveCodexRpcInput(
+    'codex', launch.codexRpcInput, config.codexRpcInputDefault, plan.existingAppServerEndpoint ?? launch.existingAppServer,
+  );
+  if (!codexRpcInput) return false;
+  const probe = {
+    ...launch,
+    cliId: 'codex',
+    cliPathOverride: cfg.cliPathOverride ?? launch.cliPathOverride,
+    cliRuntime: plan.cliRuntime ?? launch.cliRuntime,
+    backendType: cfg.sessionBackendType,
+    codexRpcInput,
+    prompt: 'structured-input-probe',
+    resume: false,
+  } as Parameters<typeof codexRpcEligible>[0];
+  return codexRpcEligible(probe);
+}
+
 function resolveEnvelopeInjectionMode(cfg?: EnvelopeInjectionCfg): 'hook' | 'inline' {
-  if (!cfg?.cliId || cfg.isAdoptMode === true || zeroPromptInjectionForBot(cfg.larkAppId, cfg.cliId, cfg.promptInjection)) return 'inline';
+  if (!cfg?.cliId || cfg.isAdoptMode === true || codexRpcStructuredInputEnabled(cfg)) return 'inline';
+  const zeroInjection = zeroPromptInjectionForBot(cfg.larkAppId, cfg.cliId, cfg.promptInjection);
+  if (zeroInjection && !cfg.stewardOnly) return 'inline';
   // 远端后端（riff 等）没有本地 Claude hook 进程，sidecar 写了没人读，
   // 必须用会话冻结（或 opening 计划）的 backendType。
   // 只有确知在本地跑 CLI 的后端才允许 hook 模式（白名单）。未来新增远端后端
@@ -2978,7 +3180,21 @@ function resolveEnvelopeInjectionMode(cfg?: EnvelopeInjectionCfg): 'hook' | 'inl
   } catch { return 'inline'; }
   if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return 'inline';
   const effectivePath = effectivePromptHookConfigPath(adapter, plan, cfg.larkAppId, cfg.sessionBackendType);
-  if (!effectivePath || !hasInstalledPromptHookCached(effectivePath)) return 'inline';
+  if (!effectivePath) return 'inline';
+  if (adapter.id === 'codex') {
+    if (plan.cliVersion !== undefined && !codexInvisiblePromptHookVersionSupported(plan.cliVersion)) return 'inline';
+    // A botmux-owned plain TUI has no human available for Codex's "Press t to
+    // trust" review. Without the process-level bypass, stripped input could
+    // wedge behind that page; restricted/retained-review launches stay inline.
+    if (plan.launchConfig.disableCliBypass === true || config.bypassCodexHookTrust === false) return 'inline';
+    // Config and hook preflight MUST come from the same effective CODEX_HOME,
+    // including oncall BOT_HOME redirects and the frozen launch profile.
+    if (!codexPromptHookConfigEnabled(
+      join(dirname(effectivePath), 'config.toml'),
+      plan.launchConfig.codexProfile,
+    )) return 'inline';
+  }
+  if (!hasInstalledPromptHookCached(effectivePath)) return 'inline';
   return 'hook';
 }
 
@@ -3035,6 +3251,14 @@ function effectivePromptHookConfigPath(
   // and fail closed if redirection is required with no data dir available.
   const dataDir = process.env.SESSION_DATA_DIR?.trim() || config.session.dataDir?.trim() || '';
   const willRedirect = needsRedirect && !!dataDir;
+  if (adapter.id === 'codex') {
+    // Assistant-mode per-owner config is Claude-specific. Codex uses the same
+    // BOT_HOME redirect boundary but its own CODEX_HOME/hooks.json filename.
+    if (plan.assistantOwnerOpenId !== undefined) return undefined;
+    if (!needsRedirect) return base;
+    if (!dataDir) return undefined;
+    return join(botHomePath(dirname(dataDir), larkAppId), 'codex', 'hooks.json');
+  }
   if (plan.assistantOwnerOpenId !== undefined) {
     if (!isValidAssistantOpenId(plan.assistantOwnerOpenId) || sandboxMode !== 'oncall' || !willRedirect) {
       return undefined;
@@ -3073,9 +3297,16 @@ export function promptHookRunsInCli(target: PromptHookTarget): boolean {
     const configDir = plan.cliConfigDir ?? (cliSupportsConfigDir(target.cliId) ? target.cliConfigDir : undefined);
     adapter = createCliAdapterSync(target.cliId, undefined, configDir ? { configDir } : undefined);
   } catch { return false; }
-  if (!adapter.hookInstall?.userPromptSubmitCommand) return false;
+  if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return false;
   const effectivePath = effectivePromptHookConfigPath(adapter, plan, target.larkAppId, target.sessionBackendType);
-  return !!effectivePath && hasInstalledPromptHookCached(effectivePath);
+  if (!effectivePath) return false;
+  if (adapter.id === 'codex'
+    && ((plan.cliVersion !== undefined && !codexInvisiblePromptHookVersionSupported(plan.cliVersion))
+      || plan.launchConfig.disableCliBypass === true || config.bypassCodexHookTrust === false
+      || !codexPromptHookConfigEnabled(
+        join(dirname(effectivePath), 'config.toml'), plan.launchConfig.codexProfile,
+      ))) return false;
+  return hasInstalledPromptHookCached(effectivePath);
 }
 
 /** Extract deduplicated absolute file paths of downloaded image attachments
@@ -3110,7 +3341,7 @@ function finalizeCliTurnInput(
 ): CliTurnPayload {
   // Only opt in when ingress retained the original question. A model prompt
   // can include report context, document excerpts, or generated instructions.
-  if (opts?.cliId === 'freeloop' && opts.displayText?.trim()) {
+  if (opts?.cliId === 'onlyloops' && opts.displayText?.trim()) {
     payload = { ...payload, displayText: opts.displayText };
   }
   // Host-accepted structured input owns its exact content and caller. Keep the
@@ -3127,7 +3358,7 @@ function finalizeCliTurnInput(
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
   }
-  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'freeloop') && opts.attachments?.length) {
+  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops') && opts.attachments?.length) {
     const localImages = extractLocalImagePaths(opts.attachments);
     if (localImages?.length) {
       payload = { ...payload, localImages };
@@ -3199,13 +3430,18 @@ function buildFollowUpCliInputUnmarked(
   // 输入框不再出现 <user_message>/<sender>/<mentions> 标签。代价：hook 注入内容不落
   // transcript，insight 发送者归因对 hook 模式会话降级为「未知用户」（用户已确认接受）。
   const hookTurnId = opts?.turnId;
+  const codexRpcStructured = codexRpcStructuredInputEnabled({ ...opts, sessionId });
   if (hookTurnId
     && !startsWithCliComposerPrefix(content)
-    && resolveEnvelopeInjectionMode({ ...opts, sessionId }) === 'hook') {
+    && resolveEnvelopeInjectionMode({
+      ...opts,
+      sessionId,
+      stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
+    }) === 'hook') {
     const blocks = buildFollowUpBlocks(content, sessionId, opts, true);
     // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope，
     // 输入框与 transcript 仍只有用户正文。
-    const ENVELOPE_KEYS = new Set<FollowUpBlockKey>(['responseStyle', 'formatting', 'reminder', 'whiteboard', 'sender', 'mentions', 'messageLocation', 'sessionHistory', 'relatedTopics']);
+    const ENVELOPE_KEYS = new Set<FollowUpBlockKey>(['responseStyle', 'formatting', 'reminder', 'whiteboard', 'steward', 'sender', 'mentions', 'messageLocation', 'sessionHistory', 'relatedTopics']);
     const ptyText = blocks
       .filter((b) => !ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
@@ -3232,19 +3468,22 @@ function buildFollowUpCliInputUnmarked(
     // 首字节 `!`/`/`、同指纹并发轮、写盘失败或超限（>8k）→ 回退完整 inline。
   }
   const legacyContent = buildFollowUpContent(content, sessionId, opts);
-  if (opts?.cliId !== 'codex-app' || opts.isAdoptMode) {
+  if ((opts?.cliId !== 'codex-app' && !codexRpcStructured) || opts.isAdoptMode) {
     return finalizeCliTurnInput(
       { content: legacyContent, ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}) },
       content,
       opts,
     );
   }
-  const roleBlock = renderApplicationRoleBlock(opts.larkAppId, opts.chatId, {
-    followUp: true,
-    sessionId,
-    senderOpenId: opts.sender?.openId,
-    suppressPersistedSenderFallback: opts.suppressPersistedSenderFallback,
-  });
+  const zeroInjection = zeroPromptInjectionForBot(opts.larkAppId, opts.cliId, opts.promptInjection);
+  const roleBlock = zeroInjection
+    ? renderStewardContextBlock(opts.larkAppId, opts.chatId)
+    : renderApplicationRoleBlock(opts.larkAppId, opts.chatId, {
+      followUp: true,
+      sessionId,
+      senderOpenId: opts.sender?.openId,
+      suppressPersistedSenderFallback: opts.suppressPersistedSenderFallback,
+    });
   const noTransport = sessionIsNoTransport(opts.larkAppId, opts.chatId);
   const formattingBlock = followUpFormattingBlock(opts, {
     noTransport,
@@ -3254,26 +3493,36 @@ function buildFollowUpCliInputUnmarked(
   // visible text, so it rides the same noTransport / zero-injection gates.
   const responseStyleBlock = renderResponseStyleBlock(opts.locale, {
     noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
-    zeroInjection: zeroPromptInjectionForBot(opts.larkAppId, opts.cliId, opts.promptInjection),
+    zeroInjection,
   });
-  const whiteboardBlock = renderWhiteboardBlock({
+  const whiteboardBlock = zeroInjection ? '' : renderWhiteboardBlock({
     whiteboardId: opts.whiteboardId,
     noTransport,
     // 续轮：按本会话冻结沙箱判（与 buildFollowUpBlocks 同一口径）。
-    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId)),
+    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)),
     locale: opts.locale,
   });
-  const summaryMemoryBlock = renderSummaryMemoryBlock(opts.larkAppId, opts.locale);
-  const senderBlock = renderSenderTag(opts.sender, opts.larkAppId);
-  const substitutePolicyBlock = renderSubstitutePolicy(opts.substituteTrigger);
-  const substituteTargetBlock = renderSubstituteTarget(opts.substituteTrigger);
+  const summaryMemoryBlock = zeroInjection ? '' : renderSummaryMemoryBlock(opts.larkAppId, opts.locale);
+  const senderBlock = zeroInjection ? '' : renderSenderTag(opts.sender, opts.larkAppId);
+  const substitutePolicyBlock = zeroInjection ? '' : renderSubstitutePolicy(opts.substituteTrigger);
+  const substituteTargetBlock = zeroInjection ? '' : renderSubstituteTarget(opts.substituteTrigger);
   const attachmentBlock = formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId);
-  const mentionBlock = renderMentionBlock(opts.mentions);
-  const sessionHistoryHint = followUpSessionHistoryHint(sessionStore.getSession(sessionId), opts, noTransport);
-  return finalizeCliTurnInput({
-    content: legacyContent,
-    ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
-    codexAppInput: buildCodexAppTurnInput({
+  const mentionBlock = zeroInjection ? '' : renderMentionBlock(opts.mentions);
+  const sessionHistoryHint = zeroInjection ? '' : followUpSessionHistoryHint(sessionStore.getSession(sessionId), opts, noTransport);
+  const structuredInput = codexRpcStructured
+    ? buildCodexRpcStructuredInput(buildFollowUpBlocks(content, sessionId, opts, true), {
+      text: opts.codexAppText ?? content,
+      attachments: opts.attachments,
+      mentions: opts.mentions,
+      selfMention: opts.selfMention,
+      locale: opts.locale,
+      cliId: opts.cliId,
+      zeroInjection,
+      substituteTrigger: opts.substituteTrigger,
+      applicationContextBlock: zeroInjection ? undefined : opts.codexAppApplicationContext,
+      messageContextBlock: zeroInjection ? undefined : opts.codexAppMessageContext,
+    })
+    : buildCodexAppTurnInput({
       text: opts.codexAppText ?? content,
       roleBlock: [roleBlock, summaryMemoryBlock].filter(Boolean).join('\n\n'),
       responseStyleBlock,
@@ -3284,15 +3533,19 @@ function buildFollowUpCliInputUnmarked(
       substituteTargetBlock,
       attachmentBlock,
       mentionBlock,
-      applicationContextBlock: [opts.codexAppApplicationContext, sessionHistoryHint].filter(Boolean).join('\n\n'),
-      attentionPolicyBlock: !noTransport && opts.attentionSendSupported === false
+      applicationContextBlock: zeroInjection ? undefined : [opts.codexAppApplicationContext, sessionHistoryHint].filter(Boolean).join('\n\n'),
+      attentionPolicyBlock: !zeroInjection && !noTransport && opts.attentionSendSupported === false
         ? `<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, opts.locale)}</botmux_reminder>`
         : undefined,
-      messageContextBlock: opts.codexAppMessageContext,
-      groupHistoryBlock: opts.sharedGroupContext,
+      messageContextBlock: zeroInjection ? undefined : opts.codexAppMessageContext,
+      groupHistoryBlock: zeroInjection ? undefined : opts.sharedGroupContext,
       relatedTopicsBlock: opts.promptInjection === 'none' ? undefined : opts.relatedTopics,
       attachments: opts.attachments,
-    }),
+    });
+  return finalizeCliTurnInput({
+    content: legacyContent,
+    ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
+    codexAppInput: structuredInput,
   }, content, opts);
 }
 
@@ -3662,13 +3915,7 @@ export function rememberLastCliInput(
   if (normalized.hookEnvelope) ds.lastHookEnvelope = normalized.hookEnvelope;
   else delete ds.lastHookEnvelope;
   ds.lastCliInputTurnId = inputTurnId;
-  const botCfg = getBot(ds.larkAppId).config;
-  const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
-  const keepCodexAppInput = opts?.codexAppInputAccepted ?? (
-    effectiveCliId === 'codex-app' &&
-    botCfg.codexAppCleanInput === true &&
-    !ds.adoptedFrom
-  );
+  const keepCodexAppInput = opts?.codexAppInputAccepted ?? codexAppCleanInputAcceptedForSession(ds);
   // steerTargetTurnId is a one-shot host routing constraint for a correlated
   // async answer: it may match only the still-running native turn that asked
   // the question. Strip it before the sidecar is persisted, so a later
@@ -6757,8 +7004,10 @@ export async function executeScheduledTask(
         }
         markSessionActivity(existing);
         if (runtime?.runId) {
+          const authority = getScheduleAuthorityRecord(task.id, larkAppId);
           recordScheduledSessionRun(existing.session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger });
+            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger,
+            ...(authority ? { replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) } : {}) });
           sessionStore.updateSession(existing.session);
         }
         ensureSessionWhiteboard(existing);
@@ -6874,8 +7123,12 @@ export async function executeScheduledTask(
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
-    if (runtime?.runId) recordScheduledSessionRun(session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-      requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger });
+    if (runtime?.runId) {
+      const authority = getScheduleAuthorityRecord(task.id, larkAppId);
+      recordScheduledSessionRun(session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
+        requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger,
+        ...(authority ? { replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) } : {}) });
+    }
     if (scheduledTrustedCaller) {
       // A fresh scheduled session is owned by the authenticated task creator.
       // Persist both ids so an in-turn `botmux schedule add` can create a child

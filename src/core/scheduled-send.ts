@@ -3,12 +3,12 @@ import type { Session } from '../types.js';
 import { config } from '../config.js';
 import { recordScheduleResultRoute, readScheduleResultRoute } from '../services/schedule-result-route-store.js';
 import { scheduleResultTargetKeyPrefix } from './schedule-result-ledger-key.js';
-import type { ScheduleResultTarget } from './schedule-result-targets.js';
+import { normalizeScheduleResultDelivery, type ScheduleResultTarget } from './schedule-result-targets.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
-import { TurnSendLedger, type TurnSendLedgerKey } from '../services/turn-send-ledger.js';
+import { TurnSendLedger, type TurnSendLedgerKey, type TurnSendLedgerRecord } from '../services/turn-send-ledger.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
-import { isManualScheduledTurn, parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import { isManualScheduledTurn, parseScheduledTurnId, scheduledAuthorityAdmissionKey } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 
 type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'projectRouteRevision' | 'scheduledRun' | 'scheduledRuns' | 'scheduledRunOutstanding' | 'ordinaryTurnRecovery'>;
@@ -104,6 +104,35 @@ export function settleScheduledSessionRun(session: Session, turnId: string): boo
   return true;
 }
 
+function assertOriginalScheduleAuthority(
+  original: Session['scheduledRun'], authority: ScheduleAuthorityRecord | undefined,
+): void {
+  if (!authority || !original?.replayAuthorityKey || original.runId !== authority.task.lastRunId
+    || original.replayAuthorityKey !== scheduledAuthorityAdmissionKey(authority)) {
+    throw new Error('scheduled replay authority no longer matches original admission');
+  }
+}
+
+export function assertScheduledReplayAuthority(
+  session: Session, turnId: string, authority: ScheduleAuthorityRecord | undefined,
+): void {
+  const replay = session.failedTurnRecovery;
+  if (!replay?.scheduleReplay || replay.turnId !== turnId) return;
+  assertOriginalScheduleAuthority(scheduledSessionRun(session, replay.originalTurnId), authority);
+}
+
+export function assertScheduledReplayPrincipal(
+  session: Session, turnId: string, actor: { openId: string; unionId?: string } | undefined,
+): void {
+  const replay = session.failedTurnRecovery;
+  if (!actor || !replay?.scheduleReplay || replay.turnId !== turnId) return;
+  const caller = replay.caller;
+  if (caller.requestUserUnionId ? caller.requestUserUnionId !== actor.unionId
+    : caller.requestUserOpenId !== actor.openId) {
+    throw new Error('scheduled replay cannot acquire a different principal');
+  }
+}
+
 /** Only the daemon's recovery coordinator may link its freshly minted turn to
  * the original run. A task prefix alone cannot extend a paused-run permit. */
 export function prepareScheduledRecoveryRun(session: Session, turnId: string, deps: {
@@ -112,20 +141,29 @@ export function prepareScheduledRecoveryRun(session: Session, turnId: string, de
   persist: () => void;
 }): void {
   const recovery = session.ordinaryTurnRecovery;
-  if (!recovery || recovery.currentTurnId !== turnId || recovery.logicalTurnId === turnId
-    || !['dispatching', 'running'].includes(recovery.status)) return;
+  const native = session.failedTurnRecovery;
+  const continuation = recovery?.currentTurnId === turnId && recovery.logicalTurnId !== turnId
+    && ['dispatching', 'running'].includes(recovery.status) ? recovery.logicalTurnId : undefined;
+  // Provider continuations of a host replay keep the original occurrence's
+  // execution anchor, including private tasks with a per-occurrence virtual chat.
+  const hostReplay = native?.scheduleReplay
+    && (native.turnId === turnId || continuation === (native.recoveryLogicalTurnId ?? native.turnId))
+    ? native : undefined;
+  const originalTurnId = hostReplay?.originalTurnId ?? continuation;
+  if (!originalTurnId || originalTurnId === turnId) return;
   const taskId = parseScheduledTurnId(turnId);
-  if (!taskId || parseScheduledTurnId(recovery.logicalTurnId) !== taskId) return;
-  const original = scheduledSessionRun(session, recovery.logicalTurnId);
+  if (!taskId || parseScheduledTurnId(originalTurnId) !== taskId) return;
+  const original = scheduledSessionRun(session, originalTurnId);
   const authority = deps.getAuthority(taskId);
+  if (hostReplay) assertOriginalScheduleAuthority(original, authority);
   if (!original || !authority || original.taskId !== taskId || authority.task.lastRunId !== original.runId
     || (authority.state !== 'active' && !(authority.state === 'completed'
       && authority.task.disabledReason === 'once_completed')
-      && !(authority.state === 'paused' && isManualScheduledTurn(authority.task, recovery.logicalTurnId)
+      && !(authority.state === 'paused' && isManualScheduledTurn(authority.task, originalTurnId)
         && deps.admitManualTurn(taskId, original.runId, turnId)))) {
     throw new Error('scheduled recovery no longer owns its original execution');
   }
-  recordScheduledSessionRun(session, { ...original, turnId, recoveryOfTurnId: recovery.logicalTurnId });
+  recordScheduledSessionRun(session, { ...original, turnId, recoveryOfTurnId: originalTurnId });
   deps.persist();
 }
 
@@ -260,13 +298,22 @@ function settlePrivateResultDelivery(
   dataDir: string,
   key: TurnSendLedgerKey,
   ledger: TurnSendLedger,
+  frozenDelivery: NonNullable<Session['scheduledRun']>['resultDelivery'],
   unknown: (error: string) => ScheduledSendSettlement,
+  treatPartialAsUnknown = false,
 ): ScheduledSendSettlement | undefined {
   let route: ReturnType<typeof readScheduleResultRoute>;
   try {
     route = readScheduleResultRoute(dataDir, key);
+    const frozen = normalizeScheduleResultDelivery(frozenDelivery);
+    if (frozen) {
+      if (route !== undefined && JSON.stringify(route) !== JSON.stringify(frozen)) {
+        return unknown('scheduled result route disagrees with the original run');
+      }
+      route = frozen;
+    }
   } catch {
-    return undefined;
+    return unknown('scheduled result route could not be verified');
   }
   if (!route || (!route.users.length && !route.chats.length)) return undefined;
   const targets: ScheduleResultTarget[] = [
@@ -277,7 +324,7 @@ function settlePrivateResultDelivery(
   try {
     inspections = ledger.inspect({ larkAppId: key.larkAppId, sessionId: key.sessionId });
   } catch {
-    return undefined;
+    return unknown('scheduled result delivery receipts could not be verified');
   }
   let messageId: string | undefined;
   let missingFinal = false;
@@ -295,6 +342,9 @@ function settlePrivateResultDelivery(
     }
     missingFinal = true;
   }
+  if (missingFinal && treatPartialAsUnknown && messageId) {
+    return unknown('scheduled result was already delivered to some of its targets');
+  }
   return missingFinal ? undefined : { state: 'delivered', messageId: messageId! };
 }
 
@@ -303,6 +353,10 @@ export interface ScheduledSendInFlight {
   daemonDelivering?: boolean;
   /** Settlement has waited SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS for the sender. */
   expired?: boolean;
+  /** A model replay must not repeat a private delivery that partly succeeded. */
+  treatPartialAsUnknown?: boolean;
+  /** An authenticated technical notice does not settle the scheduled result. */
+  ignoreReceipt?(record: TurnSendLedgerRecord): boolean;
 }
 
 export function settleScheduledSend(
@@ -349,10 +403,17 @@ export function settleScheduledSend(
   // is pending, not unknown, until it finishes or the wait expires. A confirmed
   // protected primary receipt is already a real external effect and wins even
   // when an older ordinary send is still settling or expired.
-  const whileDelivering = (): ScheduledSendSettlement => {
+  const readReceipt = () => {
     const receipt = ledger.read(key);
+    return receipt && inFlight.ignoreReceipt?.(receipt) ? undefined : receipt;
+  };
+  const readPrivateReceipt = () => settlePrivateResultDelivery(
+    dataDir, key, ledger, run.resultDelivery, unknown, inFlight.treatPartialAsUnknown,
+  );
+  const whileDelivering = (): ScheduledSendSettlement => {
+    const receipt = readReceipt();
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
-    const privateReceipt = settlePrivateResultDelivery(dataDir, key, ledger, unknown);
+    const privateReceipt = readPrivateReceipt();
     if (privateReceipt?.state === 'delivered') return privateReceipt;
     const protectedFinal = readProtectedFinal();
     if (protectedFinal.completed?.length) return protectedDelivered({ ...protectedFinal, completed: protectedFinal.completed });
@@ -361,9 +422,9 @@ export function settleScheduledSend(
       : { state: 'in_flight' };
   };
   const settle = (): ScheduledSendSettlement => {
-    const receipt = ledger.read(key);
+    const receipt = readReceipt();
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
-    const privateReceipt = settlePrivateResultDelivery(dataDir, key, ledger, unknown);
+    const privateReceipt = readPrivateReceipt();
     if (privateReceipt) return privateReceipt;
     // Protected host delivery has its own receipt store and deliberately writes
     // neither the ordinary final ledger nor a ScheduleSendAttempt sidecar. A

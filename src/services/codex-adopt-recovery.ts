@@ -58,6 +58,23 @@ export function checkpointCodexAdoptTurns(
       ? turn.finalText !== undefined ? prior?.nativeUserProof
         : { ...turn.nativeUserProof, trajectoryOffset: safeOffsetAtMark }
       : undefined;
+    const originalOffset = prior?.offsetAtMark ?? capturedOffset;
+    let offsetAtMark = turn.passedBySuccessor
+      ? safeOffsetAtMark
+      : originalOffset ?? safeOffsetAtMark;
+    if (nativeUserProof && turn.finalText === undefined && !turn.passedBySuccessor) {
+      // Only Doubao opts into native proof. Its assignment is already bound,
+      // so only attributed tool rows need recovery before trajectoryOffset.
+      // A later poll can echo the same prompt. Keep the first owned row across
+      // checkpoints and reattaches, even when a new queue sees later progress.
+      const pinned = prior?.nativeUserProof?.uuid === nativeUserProof.uuid
+        && prior.offsetAtMark < prior.nativeUserProof.trajectoryOffset;
+      if (!pinned) {
+        const first = queue.firstProgressOffset(turn, rolloutPath);
+        offsetAtMark = first !== undefined && first >= (originalOffset ?? 0) && first < safeOffsetAtMark
+          ? first : safeOffsetAtMark;
+      }
+    }
     const currentCursor = antigravityCursor?.transcriptPath === rolloutPath
       && antigravityCursor.transcriptFileIdentity
       ? antigravityCursor
@@ -83,9 +100,7 @@ export function checkpointCodexAdoptTurns(
         ...(turn.sourceSessionId ? { sourceSessionId: turn.sourceSessionId } : {}),
         supersededTurnIds,
       } } : {}),
-      offsetAtMark: turn.passedBySuccessor
-        ? safeOffsetAtMark
-        : prior?.offsetAtMark ?? capturedOffset ?? safeOffsetAtMark }];
+      offsetAtMark }];
   });
   if (JSON.stringify(previous) === JSON.stringify(entries)) return;
   if (entries.length === 0) clearBridgeTurnJournal(path);

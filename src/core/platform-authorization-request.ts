@@ -19,9 +19,14 @@ import { withHardTimeout } from '../platform/credential-grant-client.js';
 import { TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { logger } from '../utils/logger.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
-import { hostedTurnGrantSourceFor, platformUnionIdFor } from './platform-credential-source.js';
+import {
+  activePlatformCredentialBindingKey,
+  activePlatformCredentialUrl,
+  platformBindingUrlForTransport,
+  platformUnionIdFor,
+} from './platform-credential-source.js';
+import { rememberPlatformScopeFallback } from './lark-scope-fallback.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
-import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
 import { LINK_RESEND_MS } from './provider-auth-request.js';
 import { frozenReplyContextForTurn } from './reply-target.js';
 
@@ -46,6 +51,9 @@ export type PlatformAuthorizationRequestResult =
   | { kind: 'legacy' }
   /** Several cards were already sent to the person today; nothing was sent. */
   | { kind: 'request_cap'; repeat?: true }
+  /** The platform app cannot enable these Lark scopes. A mixed-tool request was
+   * rejected atomically, so any non-Lark tools were retried without scopes. */
+  | { kind: 'scope_not_enabled'; notEnabledScopes: string[]; otherToolsResult?: PlatformAuthorizationRequestResult }
   /** The platform did not take the request; nothing was sent. `guardRefused`
    * distinguishes a caller's turn fence from a platform/lookup failure so a
    * different, still-valid caller sharing the request can try on its own. */
@@ -156,9 +164,7 @@ export async function askPlatformToAuthorize(
     const tools = platformTools(args.botConfig).filter(tool => !args.tools || args.tools.includes(tool));
     if (!tools.length) return { kind: 'unavailable' };
     const scopes = tools.includes('lark-cli') ? [...new Set(args.scopes ?? [])].sort() : [];
-    const hostedSource = hostedTurnGrantSourceFor(args.botConfig, args.sessionId, args.turnId);
-    if (hostedSource === null) return unavailable('hosted turn source unavailable');
-    const key = JSON.stringify([args.botConfig.larkAppId, who, tools, scopes, hostedSource?.turnGrantId ?? null]);
+    const key = JSON.stringify([args.botConfig.larkAppId, who, tools, scopes]);
     const now = d.now();
     const hit = recent.get(key);
     if (hit && now - hit.at < LINK_RESEND_MS) return asRepeat(hit.answer);
@@ -177,7 +183,7 @@ export async function askPlatformToAuthorize(
       return result;
     }
     let dispatched=false;
-    const pending = withHardTimeout(signal => ask({...args,isCurrent:()=>!signal.aborted && callerAllowed(args)}, tools, scopes, hostedSource, d,
+    const pending = withHardTimeout(signal => ask({...args,isCurrent:()=>!signal.aborted && callerAllowed(args)}, tools, scopes, d,
       ()=>{dispatched=true;}), ASK_TIMEOUT_MS)
       .catch(() => unavailable(`no answer within ${ASK_TIMEOUT_MS}ms`,dispatched));
     inFlight.set(key, pending);
@@ -185,12 +191,7 @@ export async function askPlatformToAuthorize(
     try { result = await pending; } finally {
       if (inFlight.get(key) === pending) inFlight.delete(key);
     }
-    // A hosted `sent` answer is deliberately not cached locally. The next
-    // explicit retry must let the platform observe that the person completed
-    // authorization and answer `ready`; the platform already dedupes the card
-    // by turnGrantId. Keep the local resend window for direct bots and for
-    // failures whose write outcome is unknown.
-    if ((result.kind === 'sent' && !hostedSource) || result.kind === 'undeliverable' || result.kind === 'request_cap'
+    if (result.kind === 'sent' || result.kind === 'undeliverable' || result.kind === 'request_cap'
       || (result.kind === 'unavailable' && result.writeOutcomeUnknown)) recent.set(key, { at: d.now(), answer: result as Remembered });
     return result;
   }
@@ -198,7 +199,7 @@ export async function askPlatformToAuthorize(
 
 async function ask(
   args: PlatformAuthorizationRequestArgs, tools: TriggerUserAuthTool[], scopes: string[],
-  hostedSource: CredentialRequest['hostedTurn'] | null, d: Deps,onDispatch:()=>void,
+  d: Deps,onDispatch:()=>void,
 ): Promise<PlatformAuthorizationRequestResult> {
   const unionId = args.unionId ?? (args.openId ? await d.unionIdFor(args.botConfig.larkAppId, args.openId) : null);
   if (!unionId) return unavailable('sender union_id unresolved');
@@ -209,7 +210,7 @@ async function ask(
   if (liveTools.length !== tools.length || liveTools.some((tool, index) => tool !== tools[index])) {
     return { kind: 'unavailable' };
   }
-  const bindingKey=activePlatformCredentialBindingKey(),epoch=readCliAuthEpoch(args.openId??''),unionEpoch=readCliAuthEpoch(unionId);
+  const bindingKey=activePlatformCredentialBindingKey(platformBindingUrlForTransport(args.botConfig.larkTransport)),epoch=readCliAuthEpoch(args.openId??''),unionEpoch=readCliAuthEpoch(unionId);
   onDispatch();
   const result = await d.request({
     unionId, appId: args.botConfig.larkAppId, tools,
@@ -218,7 +219,6 @@ async function ask(
     ...(args.turnId ? { turnId: args.turnId } : {}),
     ...(args.replyAnchor ? { replyAnchor: args.replyAnchor } : {}),
     ...(args.botConfig.larkTransport?.mode === 'hosted' ? { platformUrl: args.botConfig.larkTransport.platformUrl } : {}),
-    ...(hostedSource ? { hostedTurn: hostedSource } : {}),
   });
   if (result.ok) {
     const metadata: CredentialRequestMetadata = {
@@ -247,6 +247,38 @@ async function ask(
   switch (result.reason) {
     case 'not_deployed': return { kind: 'legacy' };
     case 'request_cap': return { kind: 'request_cap' };
+    case 'scope_not_enabled': {
+      // Only a scoped Lark request has a meaningful fallback. In particular, a
+      // non-Lark-only response must never recurse into the identical tool set.
+      if (!tools.includes('lark-cli') || scopes.length === 0) return unavailable('invalid scope_not_enabled response');
+      const selectedPlatformUrl = platformBindingUrlForTransport(args.botConfig.larkTransport);
+      const authorityStillCurrent = () => (!bindingKey || bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl))
+        && epoch === readCliAuthEpoch(args.openId ?? '') && unionEpoch === readCliAuthEpoch(unionId);
+      if (!callerAllowed(args) || !authorityStillCurrent()) return { kind: 'unavailable', guardRefused: true };
+      const remember = () => rememberPlatformScopeFallback({
+        platformUrl: activePlatformCredentialUrl(selectedPlatformUrl),
+        appId: args.botConfig.larkAppId,
+        ...(args.openId ? { openId: args.openId } : {}),
+        unionId,
+      }, scopes, result.notEnabledScopes, d.now());
+      logger.info(`[platform-auth] platform app has not enabled Lark scopes: ${result.notEnabledScopes.join(' ')}`);
+      const otherTools = tools.filter(tool => tool !== 'lark-cli');
+      if (otherTools.length === 0) {
+        remember();
+        return { kind: 'scope_not_enabled', notEnabledScopes: result.notEnabledScopes };
+      }
+      // Phase 1 rejects the whole mixed request before storing it or sending any
+      // card. Preserve the other tools with a scope-free request under the same
+      // caller fence; never drop them with Lark's fallback.
+      const otherToolsResult = await ask(
+        { ...args, unionId, tools: otherTools, scopes: [] },
+        otherTools, [], d, onDispatch,
+      );
+      if ((otherToolsResult.kind === 'unavailable' && otherToolsResult.guardRefused)
+        || !callerAllowed(args) || !authorityStillCurrent()) return { kind: 'unavailable', guardRefused: true };
+      remember();
+      return { kind: 'scope_not_enabled', notEnabledScopes: result.notEnabledScopes, otherToolsResult };
+    }
     case 'unbound': return unavailable('machine is not bound to a platform');
     case 'failed': return unavailable(result.detail,!!result.writeOutcomeUnknown);
   }

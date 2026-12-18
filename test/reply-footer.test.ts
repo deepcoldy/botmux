@@ -1,9 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { buildReplyCardFooter, buildReplyCardFooterElements, buildCanonicalFinalReplyCard, buildMarkdownCard, cardUsageFooterSegment, cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
+import { buildReplyCardFooter, buildReplyCardFooterElements, buildCanonicalFinalReplyCard, buildContextualReplyCard, buildMarkdownCard, buildBtwReplyCard, cardUsageFooterSegment, cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
 import { normalizeReplyCardRenderSnapshot } from '../src/cli/reply-card-render-normalize.js';
-import { measureReplyTiming } from '../src/services/reply-card-render.js';
+import { REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/reply-card-footer-signature.js';
+import { measureReplyTiming, replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
-import { REPLY_FOOTER_KEYS } from '../src/services/reply-footer.js';
+import { buildTurnTerminalFooterPatch } from '../src/im/lark/card-builder.js';
+import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../src/services/reply-footer.js';
 import { t } from '../src/i18n/index.js';
 
 const facts: CardUsageSnapshot = {
@@ -52,6 +54,49 @@ describe('reply footer display policy', () => {
     const usage: CardUsageSnapshot = { ...facts, reasoningEffort: undefined, reasoningEffortSource: 'selected' };
     expect(cardUsageRuntimeSegment(usage, 'zh', { showEffortSource: false })).toEqual(cardUsageRuntimeSegment(usage, 'zh'));
     expect(cardUsageRuntimeSegment({ ...usage, model: undefined }, 'zh', { showEffortSource: false })).toBeNull();
+  });
+
+  it('appends only the short session ID to each signed footer after a snapshot round trip', () => {
+    const sessionId = 'a1b2c3d4-5678';
+    const render = (presentation: ReturnType<typeof replyFooterPresentation>) => {
+      const props = { brand: 'SIGNATURE', presentation };
+      return [
+        buildCanonicalFinalReplyCard({ ...props, markdown: 'BODY' }),
+        buildContextualReplyCard({ ...props, title: 'TITLE', assistantLabel: 'BOT', assistantText: 'BODY' }),
+        buildMarkdownCard('BODY', undefined, props.brand, 'en', undefined, 'filesystem', undefined, presentation),
+        buildBtwReplyCard({ ...props, question: 'QUESTION', answer: 'BODY' }),
+      ];
+    };
+    const defaults = replyFooterPresentation({}, sessionId);
+    expect(defaults).toEqual({ footerPreferences: {} });
+    expect(render(defaults)).toEqual(render({ footerPreferences: { replyFooterSession: false }, shortSessionId: 'a1b2c3d4' }));
+    const presentation = replyFooterPresentation({ replyFooterSession: true }, sessionId);
+    const serialized = JSON.stringify({ usage: facts, ...presentation });
+    expect(serialized).not.toContain(sessionId);
+    const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(serialized))!;
+    expect(render(snapshot)).toEqual(render(presentation));
+    for (const card of render(snapshot)) {
+      const footer = JSON.parse(card).body.elements.find((e: any) => e.element_id === 'botmux_reply_footer');
+      expect(footer.text_size).toBe('notation');
+      expect(footer.content).toContain(REPLY_CARD_FOOTER_MARKER);
+      expect(footer.content.replace(REPLY_CARD_FOOTER_MARKER, '')).toContain('SIGNATURE · sid: a1b2c3d4</font>');
+    }
+  });
+
+  it('omits missing IDs without a dangling divider and allows a session-only footer', () => {
+    const prefs = { replyFooterSession: true };
+    for (const id of [undefined, '', null, 123, '   ', 'a b', 'a\u0000b', 'a\nb', 'id' + REPLY_CARD_FOOTER_MARKER, '<at>', '[x](y)', 'a\ud800']) {
+      const presentation = replyFooterPresentation(prefs, id);
+      expect(normalizeReplyCardRenderSnapshot({ usage: facts, footerPreferences: prefs, shortSessionId: id }))
+        .not.toHaveProperty('shortSessionId');
+      expect(buildReplyCardFooterElements({ brand: '', presentation })).toEqual([]);
+      expect(buildReplyCardFooter({ ...opts, presentation })).toEqual(buildReplyCardFooter(opts));
+    }
+    const presentation = replyFooterPresentation(prefs, 'abc');
+    expect(buildReplyCardFooter({ brand: '', presentation })?.content).toContain('sid: abc');
+    expect(replyFooterPresentation(prefs, ' abc ').shortSessionId).toBe('abc');
+    expect(replyFooterPresentation(prefs, '1234567😀').shortSessionId).toBe('1234567');
+    expect(replyFooterPresentation(prefs, '123456😀z').shortSessionId).toBe('123456😀');
   });
 
   it('master off removes every footer block and its divider, preserving body and runtime facts', () => {
@@ -233,5 +278,31 @@ describe('reply footer console entry', () => {
   ])('rejects credentials and markup in console entries: %s', consoleUrl => {
     expect(normalizeReplyCardRenderSnapshot({ usage: facts, footerPreferences: {}, consoleUrl })?.consoleUrl).toBeUndefined();
     expect(buildReplyCardFooter({ presentation: { footerPreferences: {}, consoleUrl } })?.content).not.toContain(consoleUrl);
+  });
+});
+
+describe('compact reply layout', () => {
+  const presentation = { footerPreferences: normalizeReplyFooter({ replyFooterCompact: true }), consoleUrl: 'https://example.org/' };
+  const compact = { ...opts, presentation, brand: '✨ Powered by [Demo](https://example.org/demo)', executionDurationMs: 516300 };
+  it('preserves both destinations, time and mention without redundant labels', () => {
+    const line = buildReplyCardFooter({ ...compact, waitingDurationMs: 5000 })!.content;
+    expect(line).toContain('✨ [Demo](https://example.org/demo)');
+    expect(line).toContain('](https://example.org/)');
+    expect(line).toContain('⏱ 8m36s · <at id=ou_test></at>');
+    expect(line).not.toContain('5s');
+    expect(buildReplyCardFooter({ ...compact, waitingDurationMs: 5001, executionDurationMs: 59999 })!.content)
+      .toContain('5s · ⏱ 1m');
+  });
+  it('omits only normal completion and allows an authorization wait to be resolved', () => {
+    const card = buildCanonicalFinalReplyCard({ ...compact, markdown: 'Answer' });
+    const patch = { compact: true };
+    expect(buildTurnTerminalFooterPatch(card, 'completed', 'en', patch)?.alreadyApplied).toBe(true);
+    const wait = buildTurnTerminalFooterPatch(card, 'awaiting_authorization', 'en', patch)!;
+    expect(wait.alreadyApplied).toBe(false);
+    const waiting = JSON.parse(card);
+    waiting.body.elements.at(-1).content = wait.content;
+    const done = buildTurnTerminalFooterPatch(JSON.stringify(waiting), 'completed', 'en', patch)!;
+    expect(done.alreadyApplied).toBe(false);
+    expect(done.content).not.toContain(t('worker.turn_terminal_receipt.awaiting_authorization', undefined, 'en'));
   });
 });

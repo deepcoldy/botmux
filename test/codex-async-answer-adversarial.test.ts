@@ -73,6 +73,7 @@ function daemonScope(): Record<string, any> {
     // The extracted real noteTurnReceived calls the daemon-local hosted binder;
     // this adversarial suite covers async-answer identity, not hosted sources.
     bindHostedTurnSource: () => undefined,
+    noteSessionPrincipal: () => {}, sessionPrincipalOpenId: () => undefined,
     trustedCallerForInboundTurn: vi.fn(async () => ({ senderType: 'user', requestLarkAppId: 'app', requestUserOpenId: 'ou_owner' })),
     asyncInput: { threadId: 'thread', itemId: 'call', nativeTurnId: 'native-original' },
     codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable, larkTransportEnabled: () => true,

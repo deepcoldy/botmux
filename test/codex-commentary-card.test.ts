@@ -1,0 +1,121 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import * as registry from '../src/bot-registry.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { getDaemonStreamingCardUsageSnapshot, notePublicCommentary } from '../src/core/worker-pool.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
+import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
+
+afterEach(() => vi.restoreAllMocks());
+
+function fixture() {
+  const config = { cliId: 'codex-app', taskProgressInCard: true, cotEnabled: true, noCotChats: [] as string[] };
+  vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config }) as any);
+  const execution = { workerGeneration: 1, startedAtMs: 1, completed: false };
+  const ds = {
+    chatId: 'oc_chat', larkAppId: 'app_test', currentTurnId: 'om_turn', workerGeneration: 1,
+    session: { cliId: 'codex-app', sessionId: 'test', rootMessageId: 'om_root', status: 'active' },
+    turnDispatchAttemptHighWater: { turnId: 'om_turn', dispatchAttempt: 2 },
+    replyExecutionStarts: new Map([[JSON.stringify(['om_turn', 2]), execution]]),
+  } as unknown as DaemonSession;
+  const snapshot = () => getDaemonStreamingCardUsageSnapshot(ds, 'codex-app');
+  const add = (text: string) => notePublicCommentary(ds, 'om_turn', 2, text);
+  return { ds, config, execution, snapshot, add };
+}
+
+it('keeps the latest public note visible and older notes folded on the same live card', () => {
+  const { add, snapshot } = fixture();
+  const card = (status: 'working' | 'idle') => JSON.parse(buildStreamingCard(
+    'test', 'om_root', '', 'Test', '', status, 'codex-app', 'hidden', 'nonce',
+    undefined, false, false, 'zh', undefined, undefined, false, snapshot(),
+  )).elements;
+  expect(add('first')).toBe(true);
+  expect(add('first')).toBe(false);
+  expect(JSON.stringify(card('working'))).toContain('first');
+  const note = '<at id=all></at> ![image](img_bad)';
+  expect(add(note)).toBe(true);
+  const elements = card('working');
+  expect(elements).toContainEqual({ tag: 'div', text: { tag: 'plain_text', content: expect.stringContaining('<at id=all></at>') } });
+  expect(JSON.stringify(elements)).not.toContain('img_bad');
+  const early = elements.find((e: any) => JSON.stringify(e).includes('first'));
+  expect(early).toMatchObject({ tag: 'collapsible_panel', expanded: false });
+  expect(JSON.stringify(card('idle'))).not.toContain('<at id=all>');
+  for (let i = 0; i < 50; i++) add('step-' + i);
+  expect(snapshot().commentary).not.toContain('first');
+  expect(snapshot().commentary?.at(-1)).toBe('step-49');
+});
+
+it('shows the opening reply in an existing thread without attributing it to the root or a successor', () => {
+  const { ds, add, snapshot } = fixture();
+  Object.assign(ds, {
+    scope: 'thread', currentTurnId: undefined, openingDisplayTurnId: 'om_turn',
+    worker: { killed: false }, lastScreenStatus: 'working',
+    captureIdentity: { workerGeneration: 1, revision: 1, turnId: 'om_turn', dispatchAttempt: 2 },
+  });
+  beginReplyTargetTurn(ds, ds.session.rootMessageId, 'om_turn');
+  expect(add('checking')).toBe(true);
+  expect(snapshot().commentary).toEqual(['checking']);
+  expect(sessionExecutionActivity(ds, 5001)?.elapsedSeconds).toBe(5);
+  expect(notePublicCommentary(ds, 'om_root', 2, 'wrong root')).toBe(false);
+  ds.currentTurnId = 'om_next';
+  expect(add('late')).toBe(false);
+  expect(snapshot().commentary).toBeUndefined();
+  expect(sessionExecutionActivity(ds, 6001)?.startedAtMs).toBeUndefined();
+});
+
+it('accepts the fresh root before beginNewTurn and fences a successor', () => {
+  const { ds, add, snapshot } = fixture();
+  ds.session.rootMessageId = 'om_turn';
+  ds.currentTurnId = undefined;
+  expect(add('fresh')).toBe(true);
+  expect(snapshot().commentary).toEqual(['fresh']);
+  ds.currentTurnId = 'om_next';
+  expect(snapshot().commentary).toBeUndefined();
+});
+
+it('rejects commentary whose authenticated execution source belongs to another turn or attempt', () => {
+  const { ds, add, snapshot } = fixture();
+  // The fixture's high-water says attempt 2 for om_turn; a managed origin that
+  // positively names a different turn is authoritative and must fence writes.
+  ds.managedTurnOrigin = { capability: 'test', turnId: 'om_other', dispatchAttempt: 9 };
+  expect(add('from-other-origin')).toBe(false);
+  expect(snapshot().commentary).toBeUndefined();
+  ds.managedTurnOrigin = { capability: 'test', turnId: 'om_turn', dispatchAttempt: 1 };
+  expect(add('stale-origin-attempt')).toBe(false);
+  expect(snapshot().commentary).toBeUndefined();
+  // A matching source is accepted.
+  ds.managedTurnOrigin = { capability: 'test', turnId: 'om_turn', dispatchAttempt: 2 };
+  expect(add('matched-origin')).toBe(true);
+  expect(snapshot().commentary).toEqual(['matched-origin']);
+});
+
+it('isolates chat, worker, turn, attempt and terminal, and rechecks visibility at repaint', () => {
+  const { ds, config, execution, snapshot, add } = fixture();
+  expect(notePublicCommentary(ds, 'om_other', 2, 'other')).toBe(false);
+  expect(notePublicCommentary(ds, 'om_turn', 1, 'old')).toBe(false);
+  expect(add('public')).toBe(true);
+  expect(snapshot().commentary).toEqual(['public']);
+  expect(getDaemonStreamingCardUsageSnapshot(ds, 'codex').commentary).toBeUndefined();
+  config.taskProgressInCard = false;
+  expect(snapshot().commentary).toBeUndefined();
+  config.taskProgressInCard = true;
+  config.noCotChats.push(ds.chatId);
+  expect(add('hidden')).toBe(false);
+  expect(snapshot().commentary).toBeUndefined();
+  config.noCotChats = [];
+  ds.chatId = 'oc_elsewhere';
+  expect(snapshot().commentary).toBeUndefined();
+  ds.chatId = 'oc_chat';
+  ds.workerGeneration = 2;
+  expect(snapshot().commentary).toBeUndefined();
+  ds.workerGeneration = 1;
+  ds.currentTurnId = 'om_next';
+  expect(snapshot().commentary).toBeUndefined();
+  ds.currentTurnId = 'om_turn';
+  ds.turnDispatchAttemptHighWater!.dispatchAttempt = 3;
+  expect(add('old')).toBe(false);
+  ds.turnDispatchAttemptHighWater!.dispatchAttempt = 2;
+  execution.completed = true;
+  expect(add('late')).toBe(false);
+  expect(snapshot().commentary).toBeUndefined();
+});

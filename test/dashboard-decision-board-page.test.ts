@@ -19,6 +19,7 @@ import { ConfirmModalRoot } from '../src/dashboard/web/confirm-modal.js';
 import { pendingLeavePrompt } from '../src/dashboard/web/leave-guard.js';
 import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { DecisionBoardService } from '../src/core/decision-board/service.js';
+import { OWNER_SEND_SIGNATURE_MAX } from '../src/core/owner-send-signature.js';
 
 const zh = createDashboardTranslator('zh');
 
@@ -1007,6 +1008,29 @@ describe('Bot config steward section', () => {
     expect(toggle().props.checked).toBe(true);
     await act(async () => toggle().props.onChange({ currentTarget: { checked: false } }));
     expect(calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward).toEqual(original);
+  });
+
+  it('saves and clears the owner-send signature without also saving unsaved instructions', async () => {
+    serve();
+    const original = { enabled: true, chatId: 'oc_1', guideText: '规则A', ownerSendSignature: '-- 旧签名', vars: { owner: 'ou_owner' } };
+    const patchBot = await render(original);
+    const signatureInput = () => renderer!.root.findByProps({ 'aria-label': zh('botDefaults.stewardOwnerSendSignature') });
+    expect(signatureInput().props.value).toBe('-- 旧签名');
+    expect(text()).toContain(zh('botDefaults.stewardOwnerSendSignatureHelp', { max: OWNER_SEND_SIGNATURE_MAX }));
+
+    act(() => renderer!.root.findByProps({ 'aria-label': zh('botDefaults.stewardGuide') }).props.onChange({ currentTarget: { value: '规则B（不随签名保存）' } }));
+    act(() => signatureInput().props.onChange({ currentTarget: { value: '  -- 新签名\r\n第二行  ' } }));
+    await act(async () => { buttonByText(zh('botDefaults.stewardOwnerSendSignatureSave')).props.onClick(); });
+    const saved = { ...original, ownerSendSignature: '-- 新签名\n第二行' };
+    expect(calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body).toEqual({ steward: saved });
+    expect(patchBot).toHaveBeenCalledWith('cli_s', { steward: saved });
+
+    await act(async () => renderer!.update(React.createElement(StewardSection, { bot: { larkAppId: 'cli_s', steward: saved } as BotDefaultsRow, patchBot, active: true })));
+    expect(signatureInput().props.value).toBe('-- 新签名\n第二行');
+    act(() => signatureInput().props.onChange({ currentTarget: { value: '  ' } }));
+    await act(async () => { buttonByText(zh('botDefaults.stewardOwnerSendSignatureSave')).props.onClick(); });
+    const { ownerSendSignature: _cleared, ...withoutSignature } = saved;
+    expect(calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body).toEqual({ steward: withoutSignature });
   });
 
   it.each(['append', 'replace'] as const)('shows a read-only %s preview identical to board guide, including missing variables', async guideMode => {

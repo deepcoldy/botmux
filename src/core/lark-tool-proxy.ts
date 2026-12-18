@@ -1,12 +1,12 @@
 /** Per-invocation native CLI transport. Credentials stay in the daemon's hosted adapter. */
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createServer as createNetServer, createConnection, type Socket } from 'node:net';
+import { createServer as createNetServer, createConnection, type AddressInfo, type Server, type Socket } from 'node:net';
 import type { Client } from '@larksuiteoapi/node-sdk';
 import { canonicalHostedLarkOpenApiPathname } from '../im/lark/hosted/hosted-path.js';
 
@@ -62,8 +62,46 @@ export function buildLarkToolProxyOpenSslArgs(cfgPath: string, keyPath: string, 
   ];
 }
 
+/**
+ * Opt-in loopback port range for both proxy listeners, for sandboxes that can
+ * only allow localhost per port. Each call holds two ports, so a range is
+ * required; concurrent calls take the next free ports in it.
+ */
+export const LARK_TOOL_PROXY_PORTS_ENV = 'BOTMUX_LARK_TOOL_PROXY_PORTS';
+const MAX_PROXY_PORT_RANGE = 1024;
+
+export function parseLarkToolProxyPorts(value: string | undefined): number[] | undefined {
+  if (value === undefined || value.trim() === '') return undefined;
+  const match = /^\s*(\d{1,5})\s*-\s*(\d{1,5})\s*$/.exec(value);
+  const first = Number(match?.[1]), last = Number(match?.[2]);
+  if (!match || first < 1 || last > 65535 || last <= first || last - first >= MAX_PROXY_PORT_RANGE) {
+    throw new Error(`${LARK_TOOL_PROXY_PORTS_ENV} must be a loopback port range such as 49200-49209 (at least two ports; each call uses two)`);
+  }
+  return Array.from({ length: last - first + 1 }, (_, i) => first + i);
+}
+
+/** Binds 127.0.0.1 on a random port, or on the first free port of `ports`. */
+async function listenLoopback(server: Server, ports: readonly number[] | undefined): Promise<number> {
+  for (const port of ports ?? [0]) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onListening = () => resolve();
+        server.once('error', error => { server.off('listening', onListening); reject(error); });
+        server.once('listening', onListening);
+        server.listen(port, '127.0.0.1');
+      });
+      return (server.address() as AddressInfo).port;
+    } catch (error) {
+      if (!ports || (error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
+    }
+  }
+  throw new Error('lark_tool_hosted_proxy_ports_exhausted');
+}
+
 export async function startLarkToolProxy(input: {
   brand: 'feishu' | 'lark'; forward: (request: LarkToolProxyRequest) => Promise<LarkToolProxyResponse>;
+  /** Restrict both listeners to these loopback ports; random ports when absent. */
+  ports?: readonly number[];
 }): Promise<{ env: NodeJS.ProcessEnv; close(): Promise<void> }> {
   const host = input.brand === 'lark' ? 'open.larksuite.com' : 'open.feishu.cn';
   const directory = mkdtempSync(join(tmpdir(), 'botmux-lark-proxy-'));
@@ -81,6 +119,8 @@ export async function startLarkToolProxy(input: {
   try {
     writeFileSync(cfg, `[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=${host}\n[ext]\nsubjectAltName=DNS:${host}\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\n`, { mode: 0o600 });
     execFileSync('openssl', buildLarkToolProxyOpenSslArgs(cfg, key, cert), { timeout: 10_000, stdio: 'ignore' });
+    // lark-cli rejects a group-writable CA file (e.g. OpenSSL under umask 0002).
+    if (process.platform !== 'win32') chmodSync(cert, 0o600);
     const handle = async (req: IncomingMessage, res: import('node:http').ServerResponse) => {
       try {
         if (req.headers.host !== host || req.headers.authorization !== `Bearer ${token}` || !safePath(req.url ?? '')) {
@@ -101,8 +141,7 @@ export async function startLarkToolProxy(input: {
     };
     tls = createHttpsServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => { void handle(req, res); });
     tls.on('connection', track); tls.on('tlsClientError', () => {});
-    await new Promise<void>((r, reject) => { tls!.once('error', reject); tls!.listen(0, '127.0.0.1', r); });
-    const tlsPort = (tls.address() as { port: number }).port;
+    const tlsPort = await listenLoopback(tls, input.ports);
     // A real TLS listener works in both Bun and Node. Feeding an accepted
     // CONNECT socket back through HTTPServer.emit('connection') is Node-only:
     // Bun's native HTTP parser otherwise answers the TLS handshake as HTTP.
@@ -130,9 +169,12 @@ export async function startLarkToolProxy(input: {
       };
       socket.on('data', accept);
     });
-    await new Promise<void>((r, reject) => { proxy!.once('error', reject); proxy!.listen(0, '127.0.0.1', r); });
-    const port = (proxy.address() as { port: number }).port;
+    const port = await listenLoopback(proxy, input.ports);
     return { env: { LARKSUITE_CLI_PROXY_ENABLE: '1', LARKSUITE_CLI_PROXY_ADDRESS: `http://127.0.0.1:${port}`,
       LARKSUITE_CLI_CA_PATH: cert, LARKSUITE_CLI_TENANT_ACCESS_TOKEN: token, LARK_CLI_NO_PROXY_WARN: '1' }, close };
-  } catch { await close(); throw new Error('lark_tool_hosted_proxy_unavailable'); }
+  } catch (error) {
+    await close();
+    throw new Error(error instanceof Error && error.message === 'lark_tool_hosted_proxy_ports_exhausted'
+      ? error.message : 'lark_tool_hosted_proxy_unavailable');
+  }
 }

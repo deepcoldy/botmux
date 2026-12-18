@@ -21,6 +21,11 @@ import {
   DURABLE_INBOX_ADMISSION_EVIDENCE_TTL_MS,
   parseDurableInboxAdmissionEvidence,
 } from './durable-inbox-admission-evidence.js';
+import {
+  DURABLE_SESSION_CONTROL_EFFECT_FENCE_PREFIX,
+  DURABLE_SESSION_CONTROL_EFFECT_FENCE_TTL_MS,
+  parseDurableCloseEffectFence,
+} from './durable-session-control-effect-fence.js';
 import { normalizeReplicaId } from './durable-replica-pool.js';
 import {
   durableTerminalRouteSessionKey,
@@ -58,6 +63,8 @@ export const TRIGGER_SESSION_RETENTION_GRACE_MS = 10 * 60_000;
 export const API_TOKEN_RETENTION_GRACE_MS = API_TOKEN_RETENTION_MS;
 export const INBOX_ADMISSION_EVIDENCE_RETENTION_MS = DURABLE_INBOX_ADMISSION_EVIDENCE_TTL_MS;
 export const INBOX_ADMISSION_EVIDENCE_POST_COMPLETION_GRACE_MS = 10 * 60_000;
+export const SESSION_CONTROL_EFFECT_FENCE_RETENTION_MS = DURABLE_SESSION_CONTROL_EFFECT_FENCE_TTL_MS;
+export const SESSION_CONTROL_EFFECT_FENCE_POST_COMPLETION_GRACE_MS = 10 * 60_000;
 
 export const TERMINAL_ROUTE_GC_PREFIX = 'auxiliary::terminal-route::session::' as const;
 export const PEER_ENDPOINT_GC_PREFIX = 'auxiliary::replica-pool::peer::' as const;
@@ -68,6 +75,7 @@ export const DASHBOARD_SESSION_OUTBOX_GC_PREFIX = DURABLE_DASHBOARD_SESSION_OUTB
 export const WEBHOOK_IDEMPOTENCY_GC_PREFIX = 'auxiliary::webhook-idempotency::' as const;
 export const API_TOKEN_GC_PREFIX = DURABLE_API_TOKEN_PREFIX;
 export const INBOX_ADMISSION_EVIDENCE_GC_PREFIX = DURABLE_INBOX_ADMISSION_EVIDENCE_PREFIX;
+export const SESSION_CONTROL_EFFECT_FENCE_GC_PREFIX = DURABLE_SESSION_CONTROL_EFFECT_FENCE_PREFIX;
 
 export type DeleteAuxiliaryStateFn = (input: {
   lease: SessionLease;
@@ -424,16 +432,30 @@ function inboxAdmissionEvidenceExpiry(
   return now - record.updatedAt >= ttlMs && now - parsed.timestamp >= ttlMs;
 }
 
+function sessionControlEffectFenceExpiry(
+  record: DurableAuxiliaryStateRecord,
+  now: number,
+  ttlMs: number,
+): boolean {
+  if (!Number.isFinite(now) || !Number.isFinite(ttlMs) || ttlMs < 0) return false;
+  const parsed = parseDurableCloseEffectFence(record);
+  if (!parsed) return false;
+  return now - record.updatedAt >= ttlMs && now - parsed.updatedAt >= ttlMs;
+}
+
 export function createDefaultAuxiliaryGcNamespaces(options?: {
   corruptRetentionMs?: number;
   dashboardSessionOutboxRetentionMs?: number;
   inboxAdmissionEvidenceRetentionMs?: number;
+  sessionControlEffectFenceRetentionMs?: number;
 }): DurableAuxiliaryGcNamespacePolicy[] {
   const corruptRetentionMs = options?.corruptRetentionMs ?? DURABLE_AUXILIARY_GC_CORRUPT_RETENTION_DEFAULT_MS;
   const dashboardSessionOutboxRetentionMs = options?.dashboardSessionOutboxRetentionMs
     ?? DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS;
   const inboxAdmissionEvidenceRetentionMs = options?.inboxAdmissionEvidenceRetentionMs
     ?? INBOX_ADMISSION_EVIDENCE_RETENTION_MS;
+  const sessionControlEffectFenceRetentionMs = options?.sessionControlEffectFenceRetentionMs
+    ?? SESSION_CONTROL_EFFECT_FENCE_RETENTION_MS;
   if (
     typeof dashboardSessionOutboxRetentionMs !== 'number'
     || !Number.isFinite(dashboardSessionOutboxRetentionMs)
@@ -447,6 +469,13 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
     || inboxAdmissionEvidenceRetentionMs < 0
   ) {
     throw new Error('inboxAdmissionEvidenceRetentionMs must be a non-negative finite number');
+  }
+  if (
+    typeof sessionControlEffectFenceRetentionMs !== 'number'
+    || !Number.isFinite(sessionControlEffectFenceRetentionMs)
+    || sessionControlEffectFenceRetentionMs < 0
+  ) {
+    throw new Error('sessionControlEffectFenceRetentionMs must be a non-negative finite number');
   }
   return [
     {
@@ -536,6 +565,27 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
           INBOX_ADMISSION_EVIDENCE_POST_COMPLETION_GRACE_MS,
         );
         if (now - terminalAt < postCompletionGraceMs) return 'retain_live';
+        return 'allow';
+      },
+    },
+    {
+      name: 'session-control-effect',
+      prefix: SESSION_CONTROL_EFFECT_FENCE_GC_PREFIX,
+      retentionGraceMs: sessionControlEffectFenceRetentionMs,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => sessionControlEffectFenceExpiry(rec, now, policy.retentionGraceMs),
+      verifyDeletable: async ({ store, record, now }) => {
+        const parsed = parseDurableCloseEffectFence(record);
+        if (!parsed) return 'retain_unknown';
+        const operation = await store.readControlOperation(parsed.operationId);
+        if (!operation) return 'retain_unknown';
+        if (operation.sessionKey !== parsed.sessionKey) return 'retain_unknown';
+        if (operation.state !== 'completed') return 'retain_live';
+        const postCompletionGraceMs = Math.min(
+          sessionControlEffectFenceRetentionMs,
+          SESSION_CONTROL_EFFECT_FENCE_POST_COMPLETION_GRACE_MS,
+        );
+        if (now - operation.updatedAt < postCompletionGraceMs) return 'retain_live';
         return 'allow';
       },
     },

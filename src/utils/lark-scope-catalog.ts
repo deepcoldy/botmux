@@ -47,7 +47,7 @@ export const ON_DEMAND_USER_SCOPES: readonly string[] = RESOURCE_DOWNLOAD_OAUTH_
 const EXTRA_USER_SCOPES: ReadonlySet<string> = new Set([
   'im:chat',
   'im:chat:readonly',
-  'im:message.group_msg:get_as_user',
+  'im:message.group_msg:get_as_user', // 仅供手工显式申请与既有授权的可选回退，不是默认必填项。
   'docs:document.comment:update',
   'docx:document.block:convert',
   'minutes:minutes.artifacts:read',

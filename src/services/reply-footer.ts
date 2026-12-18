@@ -1,9 +1,18 @@
-/** Reply-footer display policy. Missing values preserve existing behavior. */
-export const REPLY_FOOTER_KEYS = [
-  'replyFooterEnabled', 'replyFooterBrand', 'replyFooterConsole', 'replyFooterModel', 'replyFooterEffortSource',
-  'replyFooterUsage', 'replyFooterRecipients', 'replyFooterVoice',
-] as const;
-export type ReplyFooterKey = typeof REPLY_FOOTER_KEYS[number];
+/** 各项默认值也决定 Dashboard 排序和 bots.json 的稀疏存储。 */
+export const REPLY_FOOTER_DEFAULTS = {
+  replyFooterEnabled: true,
+  replyFooterBrand: true,
+  replyFooterConsole: true,
+  replyFooterModel: true,
+  replyFooterEffortSource: true,
+  replyFooterUsage: true,
+  replyFooterRecipients: true,
+  replyFooterSession: false,
+  replyFooterVoice: true,
+  replyFooterCompact: false,
+} as const;
+export type ReplyFooterKey = keyof typeof REPLY_FOOTER_DEFAULTS;
+export const REPLY_FOOTER_KEYS = Object.keys(REPLY_FOOTER_DEFAULTS) as readonly ReplyFooterKey[];
 export type ReplyFooterPreferences = Partial<Record<ReplyFooterKey, boolean>>;
 
 /** Only explicit booleans are accepted; unknown keys never cross IPC/env boundaries. */
@@ -25,6 +34,7 @@ export function resolveReplyFooterPolicy(preferences: ReplyFooterPreferences = {
   const enabled = preferences.replyFooterEnabled !== false;
   return {
     enabled,
+    compact: preferences.replyFooterCompact === true,
     brand: enabled && preferences.replyFooterBrand !== false,
     console: enabled && preferences.replyFooterConsole !== false,
     model: enabled && preferences.replyFooterModel !== false,
@@ -32,6 +42,7 @@ export function resolveReplyFooterPolicy(preferences: ReplyFooterPreferences = {
     effortSource: preferences.replyFooterEffortSource !== false,
     usage: enabled && preferences.replyFooterUsage !== false,
     recipients: enabled && preferences.replyFooterRecipients !== false,
+    session: enabled && preferences.replyFooterSession === true,
     voice: enabled && preferences.replyFooterVoice !== false,
   };
 }

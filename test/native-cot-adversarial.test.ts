@@ -10,7 +10,7 @@ import { trackStartingCardPublication } from '../src/core/starting-card-publicat
 import { updateTurnReplyCard, updateReplyCardNativeThinking } from '../src/core/turn-reply-card.js';
 import { deferred } from './helpers/feedback-deferred.js';
 
-vi.mock('../src/bot-registry.js', () => ({ getBot: vi.fn(), getBotClient: vi.fn(), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: vi.fn(), getBotClient: vi.fn(), normalizeUsageDisplay: () => 'off' }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn() }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
 vi.mock('../src/im/lark/client.js', () => ({

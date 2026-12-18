@@ -558,7 +558,8 @@ describe('group context history attachments', () => {
       resourceRefs: [{ type, key: 'file_v3_clip', name: 'demo.mp4' }], sourceAppId: 'cli_b' });
     const prepared = await prepareGroupContextForTurn({ appId: 'cli_b', chatId: 'oc_room', turnId: 'om_next', createTime: now, query: '看看上面的附件' });
     expect(prepared?.attachments).toEqual([expect.objectContaining({ type, name: 'demo.mp4', resourceKey: 'file_v3_clip' })]);
-    expect(network.download).toHaveBeenCalledWith('cli_b', 'om_clip', 'file_v3_clip', type, expect.any(String), undefined, { allowUserTokenFallback: false, withinRoot: expect.any(String) });
+    expect(network.download).toHaveBeenCalledWith('cli_b', 'om_clip', 'file_v3_clip', type, expect.any(String), undefined,
+      { allowUserTokenFallback: false, withinRoot: expect.any(String), signal: expect.any(AbortSignal) });
   });
 
   const shot = (now: number) => upsertGroupContextMessage('cli_b', { messageId: 'om_shot', chatId: 'oc_room', conversationScope: 'main', senderId: 'ou_user',
@@ -569,21 +570,32 @@ describe('group context history attachments', () => {
   it.each([
     ['after', [shot, clip]],
     ['before', [clip, shot]],
-  ] as const)('keeps a history image when a video posted %s it is still downloading at the budget', async (_, order) => {
+  ] as const)('keeps a history image and cancels the pending video posted %s it at the deadline', async (_, order) => {
     vi.useFakeTimers();
     const now = Date.now();
     network.history.mockResolvedValue([]);
     let videoRequested!: () => void;
     const requested = new Promise<void>(resolve => { videoRequested = resolve; });
-    network.download.mockImplementation(async (_app, _id, key, _type, path) => {
-      if (key === 'file_v3_clip') { videoRequested(); return new Promise(() => {}); }
+    const videoAborted = vi.fn();
+    network.download.mockImplementation(async (_app, _id, key, _type, path, _sender, options) => {
+      if (key === 'file_v3_clip') {
+        videoRequested();
+        return new Promise<never>((_, reject) => {
+          options.signal?.addEventListener('abort', () => {
+            videoAborted();
+            reject(options.signal.reason);
+          }, { once: true });
+        });
+      }
       writeFileSync(path, 'image-bytes');
     });
     for (const seed of order) seed(now);
     const preparing = prepareGroupContextForTurn({ appId: 'cli_b', chatId: 'oc_room', turnId: 'om_next', createTime: now, query: '看看上面的图片' });
     await requested;
+    expect(videoAborted).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(3100);
     const prepared = await preparing;
+    expect(videoAborted).toHaveBeenCalledTimes(1);
     expect(prepared?.attachments).toEqual([expect.objectContaining({ type: 'image', resourceKey: 'img_shot' })]);
     expect(prepared?.incomplete).toBe(true);
   });

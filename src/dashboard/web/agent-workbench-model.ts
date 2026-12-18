@@ -1,4 +1,6 @@
 import type { WorkspaceMetadata } from '../../core/workspace-metadata.js';
+import { resolveSessionDisplayTitle, type SessionDisplayFields } from '../../core/session-display-title.js';
+import type { SessionTitleMode } from '../../core/session-title-mode.js';
 export const WORKBENCH_MAIN_ROUTE = '#/agent-workbench';
 export const WORKBENCH_DOCK_ROUTE = '#/agent-workbench-dock';
 export const WORKBENCH_RAIL_DEFAULT = 300;
@@ -34,14 +36,14 @@ export interface WorkbenchPreviewDescriptor {
   registeredAt: string;
 }
 
-export interface WorkbenchSessionRow {
+export interface WorkbenchSessionRow extends SessionDisplayFields {
   workspace?: WorkspaceMetadata | null;
   sessionId: string;
   status: string;
   larkAppId?: string;
   botName?: string;
   cliId?: string;
-  title?: string;
+  titleMode?: SessionTitleMode;
   workingDir?: string;
   repoName?: string;
   gitBranch?: string;
@@ -338,12 +340,17 @@ export function sessionActivityAt(session: WorkbenchSessionRow): number {
 }
 
 export function workbenchSessionTitle(session: WorkbenchSessionRow): string {
-  return String(session.title ?? '').trim() || String(session.chatDisplayName ?? '').trim() || session.sessionId;
+  return resolveSessionDisplayTitle(session, session.titleMode);
 }
 
 export function sessionSearchText(session: WorkbenchSessionRow): string {
   return [
     workbenchSessionTitle(session),
+    session.title,
+    session.previewCliTitle,
+    session.status !== 'closed' && session.previewTaskTitle,
+    session.previewRuntime?.model,
+    session.previewRuntime?.reasoningEffort,
     session.sessionId,
     session.botName,
     session.cliId,
@@ -650,9 +657,9 @@ export function flattenWorkbenchGroups(
  *  in rather than assumed.
  *  桌面 54px 与 style.css 的 `.wb-session-row { height: 54px }` 一一对应；触屏
  *  60px 对应 620px 断点里的那条。改一处必须同时改另一处。 */
-export function workbenchListItemHeight(item: WorkbenchListItem, touch = false): number {
+export function workbenchListItemHeight(item: WorkbenchListItem, touch = false, stacked = false): number {
   if (item.kind === 'header') return 30;
-  return touch ? 60 : 54;
+  return (touch ? 60 : 54) + (stacked ? 18 : 0);
 }
 
 export function computeVirtualWindow(
@@ -661,11 +668,12 @@ export function computeVirtualWindow(
   viewportHeight: number,
   overscanPx = 240,
   touch = false,
+  stacked = false,
 ): VirtualWindow {
   const positions = new Array<number>(items.length + 1);
   positions[0] = 0;
   for (let index = 0; index < items.length; index += 1) {
-    positions[index + 1] = positions[index] + workbenchListItemHeight(items[index], touch);
+    positions[index + 1] = positions[index] + workbenchListItemHeight(items[index], touch, stacked);
   }
   const totalHeight = positions[items.length] ?? 0;
   const from = Math.max(0, Number.isFinite(scrollTop) ? scrollTop - overscanPx : 0);

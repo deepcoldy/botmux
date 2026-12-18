@@ -19,6 +19,10 @@ import { join } from 'node:path';
 import { startIpcServer, setLarkAppId, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { config } from '../src/config.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
+import * as workerPool from '../src/core/worker-pool.js';
+import { recordTurnAbsorption } from '../src/core/turn-absorption-state.js';
+import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
+import type { DaemonSession } from '../src/core/types.js';
 
 const OWNER = 'app_steer_park_route';
 let handle: IpcServerHandle | null = null;
@@ -45,11 +49,59 @@ describe('GET trigger-result — steer park-chain mirror after a daemon restart'
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     if (handle) { await handle.close(); handle = null; }
     if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
     else process.env.SESSION_DATA_DIR = prevDataDir;
     config.session.dataDir = prevConfigDataDir;
     rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('returns a confirmed gateway host answer before and after restart without folding an independent answer', async () => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '1');
+    const sid = 'sid-gateway-group';
+    asyncTriggerStore.recordPending(sid, 'trg_merged', 1, OWNER);
+    asyncTriggerStore.recordCompletedStrict(sid, 'trg_own', 'independent', 2, OWNER);
+    asyncTriggerStore.recordCompletedStrict(sid, 'trg_host', 'shared', 3, OWNER);
+    asyncTriggerStore.bindGatewayAbsorptionsStrict(sid, OWNER, 'trg_host', ['trg_merged', 'trg_own']);
+    const live = {
+      session: { sessionId: sid, status: 'active', cliId: 'codex', larkAppId: OWNER },
+      chatId: 'http_async_x', larkAppId: OWNER,
+      asyncTriggerResults: new Map(['trg_merged', 'trg_host'].map(id => [id, { status: 'pending', createdAt: 1 }])),
+      idempotentAsyncTurns: new Map(['trg_merged', 'trg_host', 'trg_other'].map(key => [key, {
+        key, workerGeneration: 1, kind: 'turn', ownerLarkAppId: OWNER,
+      }])),
+    } as DaemonSession;
+    recordTurnAbsorption(live, 'trg_own', 'trg_host');
+    const find = vi.spyOn(workerPool, 'findActiveBySessionId');
+    for (const ds of [live, undefined]) {
+      find.mockReturnValue(ds);
+      expect(await (await poll(sid, 'trg_host')).json()).toMatchObject({ state: 'completed', output: { content: 'shared' } });
+      if (ds) {
+        expect(ds.asyncTriggerResults?.get('trg_host')).toMatchObject({ status: 'completed', content: 'shared' });
+        expect(ds.asyncTriggerResults?.get('trg_merged')).toMatchObject({ status: 'completed', content: '' });
+        expect([...ds.idempotentAsyncTurns!.keys()]).toEqual(['trg_other']);
+      }
+      const merged = await (await poll(sid, 'trg_merged')).json();
+      expect(merged).toMatchObject({
+        state: 'completed', output: { content: 'shared' }, absorbedIntoTurnId: 'trg_host',
+      });
+      const own = await (await poll(sid, 'trg_own')).json();
+      expect(own).toMatchObject({ state: 'completed', output: { content: 'independent' } });
+      expect(own.absorbedIntoTurnId).toBeUndefined();
+    }
+    // A core restarted without opt-in must ignore persisted links, but
+    // retain the original in-memory absorption behavior of a live session.
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, undefined);
+    const cold = await (await poll(sid, 'trg_merged')).json();
+    expect(cold).toMatchObject({ state: 'completed', output: { content: '' } });
+    expect(cold.absorbedIntoTurnId).toBeUndefined();
+    find.mockReturnValue(live);
+    expect(await (await poll(sid, 'trg_own')).json()).toMatchObject({
+      state: 'completed', output: { content: 'independent' }, absorbedIntoTurnId: 'trg_host',
+    });
   });
 
   it('mirrors an interrupted steer successor after restart and preserves the interrupt timestamp', async () => {

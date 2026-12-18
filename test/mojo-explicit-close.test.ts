@@ -22,20 +22,8 @@ import {
   type DaemonSession,
 } from '../src/core/types.js';
 
-const { getBotMock, cancelMojoMock } = vi.hoisted(() => ({
-  getBotMock: vi.fn(),
-  cancelMojoMock: vi.fn(async () => ({ kind: 'cancelled' as const })),
-}));
-const { pinMessageMock, unpinMessageMock, listChatPinsMock } = vi.hoisted(() => ({
-  pinMessageMock: vi.fn(async (larkAppId: string, messageId: string) => ({
-    messageId, operatorId: larkAppId, operatorIdType: 'app_id',
-  })),
-  unpinMessageMock: vi.fn(async () => true),
-  listChatPinsMock: vi.fn(async () => []),
-}));
-
 vi.mock('../src/bot-registry.js', () => ({
-  getBot: getBotMock,
+  getBot: vi.fn(),
   getBotBrand: vi.fn(() => 'feishu'),
   getAllBots: vi.fn(() => []),
   loadBotConfigs: vi.fn(),
@@ -43,7 +31,7 @@ vi.mock('../src/bot-registry.js', () => ({
 }));
 
 vi.mock('../src/adapters/backend/mojo-backend.js', () => ({
-  cancelMojoSessionById: cancelMojoMock,
+  cancelMojoSessionById: vi.fn(async () => ({ kind: 'cancelled' as const })),
   MojoBackend: class {},
 }));
 
@@ -61,9 +49,11 @@ vi.mock('../src/im/lark/client.js', () => ({
   addReaction: vi.fn(),
   removeReaction: vi.fn(),
   getMessageChatId: vi.fn(),
-  pinMessage: (...args: any[]) => pinMessageMock(...args),
-  unpinMessage: (...args: any[]) => unpinMessageMock(...args),
-  listChatPins: (...args: any[]) => listChatPinsMock(...args),
+  pinMessage: vi.fn(async (larkAppId: string, messageId: string) => ({
+    messageId, operatorId: larkAppId, operatorIdType: 'app_id',
+  })),
+  unpinMessage: vi.fn(async () => true),
+  listChatPins: vi.fn(async () => []),
   MessageWithdrawnError: class extends Error {},
 }));
 
@@ -77,6 +67,9 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
 }));
 
+import { getBot } from '../src/bot-registry.js';
+import { cancelMojoSessionById } from '../src/adapters/backend/mojo-backend.js';
+import { pinMessage, unpinMessage, listChatPins } from '../src/im/lark/client.js';
 import { config } from '../src/config.js';
 import {
   __testOnly_setupWorkerHandlers,
@@ -97,6 +90,12 @@ import {
   reconcileContainmentHandlesOnBoot,
   revokeContainmentHandles,
 } from '../src/core/mojo-containment.js';
+
+const getBotMock = vi.mocked(getBot) as any;
+const cancelMojoMock = vi.mocked(cancelMojoSessionById) as any;
+const pinMessageMock = vi.mocked(pinMessage) as any;
+const unpinMessageMock = vi.mocked(unpinMessage) as any;
+const listChatPinsMock = vi.mocked(listChatPins) as any;
 
 let dataDir: string;
 let previousDataDir: string;

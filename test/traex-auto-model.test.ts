@@ -716,6 +716,74 @@ describe('controller switch source consistency', () => {
     expect(controller.beginTurn('later')).toMatchObject({ kind: 'switch', toModel: 'core' });
   });
 
+  it.each([
+    { name: 'retained backup model', reselectPerTurn: true, retainCurrentModel: true, moveToBackup: true },
+    { name: 'capacity without per-turn reselection', reselectPerTurn: false, retainCurrentModel: false, moveToBackup: false },
+    { name: 'preferred model with per-turn reselection', reselectPerTurn: true, retainCurrentModel: false, moveToBackup: false },
+  ])('clears a predecessor activity latch for a $name turn', ({ reselectPerTurn, retainCurrentModel, moveToBackup }) => {
+    const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup'],
+      queueTimeoutMs: 5_000, reselectPerTurn });
+    controller.beginTurn('previous');
+    if (moveToBackup) controller.observeRunningModel('backup');
+    controller.markInputSubmitted('previous');
+    expect(controller.awaitingModelActivity()).toBe(true);
+    expect(controller.beginTurn('next', { retainCurrentModel })).toEqual({ kind: 'none' });
+    expect(controller.awaitingModelActivity()).toBe(false);
+  });
+
+  it('clears a predecessor activity latch when quota selection retains the current model', () => {
+    const controller = new TraexAutoModelController({ enabled: true, trigger: 'quota',
+      models: ['core', 'backup'], queueTimeoutMs: 5_000 });
+    controller.beginTurn('previous');
+    controller.markInputSubmitted('previous');
+    expect(controller.beginTurn('next', { retainCurrentModel: true })).toEqual({ kind: 'none' });
+    expect(controller.awaitingModelActivity()).toBe(false);
+  });
+
+  it('keeps the activity latch when a planned switch remains on the same turn', () => {
+    const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup'], queueTimeoutMs: 5_000 });
+    controller.beginTurn('turn');
+    expect(controller.commitSwitch({ kind: 'switch', reason: 'capacity_timeout', turnId: 'turn',
+      fromModel: 'core', toModel: 'backup', toIndex: 1 })).toBe(true);
+    expect(controller.beginTurn('turn', { retainCurrentModel: true })).toEqual({ kind: 'none' });
+    expect(controller.awaitingModelActivity()).toBe(true);
+  });
+
+  it('beginRetainedTurn registers and clears the latch even when the current model left the catalog', () => {
+    const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup'], queueTimeoutMs: 5_000 });
+    controller.beginTurn('previous');
+    controller.markInputSubmitted('previous');
+    // Catalog no longer offers core; ordinary beginTurn would bail on a switch.
+    controller.observeModelCatalog(new Set(['backup']));
+    expect(controller.catalogAdmissionDecision('next')?.kind).toBe('switch');
+
+    controller.beginRetainedTurn('next');
+    expect(controller.currentTurnId()).toBe('next');
+    expect(controller.currentModelIndex()).toBe(0);
+    expect(controller.currentModel()).toBe('core');
+    expect(controller.awaitingModelActivity()).toBe(false);
+  });
+
+  it('beginRetainedTurn is a no-op for the same turn so a live latch is preserved', () => {
+    const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup'], queueTimeoutMs: 5_000 });
+    controller.beginTurn('turn');
+    controller.markInputSubmitted('turn');
+    controller.beginRetainedTurn('turn');
+    expect(controller.currentTurnId()).toBe('turn');
+    expect(controller.awaitingModelActivity()).toBe(true);
+  });
+
+  it('clearStaleActivityLatch releases the predecessor latch without adopting the new turn', () => {
+    const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup'], queueTimeoutMs: 5_000 });
+    controller.beginTurn('previous');
+    controller.markInputSubmitted('previous');
+    expect(controller.awaitingModelActivity()).toBe(true);
+    controller.clearStaleActivityLatch();
+    expect(controller.awaitingModelActivity()).toBe(false);
+    // Identity stays on the predecessor so a re-flush still runs busy gates.
+    expect(controller.currentTurnId()).toBe('previous');
+  });
+
   it('rejects a proposal after the observed model changes without advancing the controller', () => {
     const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup', 'last'], queueTimeoutMs: 5_000 });
     controller.beginTurn('turn');

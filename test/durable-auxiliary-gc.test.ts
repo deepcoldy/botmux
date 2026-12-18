@@ -331,9 +331,9 @@ describe('unified durable auxiliary retention GC', () => {
 
     if (heldLease.kind === 'acquired') await store.releaseSessionLease(heldLease.lease);
 
-    // With maxDeletesPerPass=5 across 8 namespaces, terminal-route cannot starve webhook-idempotency!
-    const fairRes = await gc.sweepOnce({ maxDeletesPerPass: 5 });
-    expect(fairRes.deleted).toBe(3); // 1 from terminal-route (fair share ceil(5/8)=1) + 2 from webhook-idempotency!
+    // With maxDeletesPerPass=6 across 10 namespaces, terminal-route cannot starve webhook-idempotency!
+    const fairRes = await gc.sweepOnce({ maxDeletesPerPass: 6 });
+    expect(fairRes.deleted).toBe(3); // 1 from terminal-route (fair share ceil(6/10)=1) + 2 from webhook-idempotency (ceil(5/4)=2)!
     expect(fairRes.byNamespace['terminal-route']?.deleted).toBe(1);
     expect(fairRes.byNamespace['webhook-idempotency']?.deleted).toBe(2);
 
@@ -345,8 +345,8 @@ describe('unified durable auxiliary retention GC', () => {
       ownerId: 'active-writer',
       leaseDurationMs: 10_000,
     });
-    // Fair share with 8 namespaces is ceil(20/8) = 3 attempts: 1 occupied (old-1) + 2 deleted (old-2, old-3).
-    const nextRes = await gc.sweepOnce({ maxDeletesPerPass: 20 });
+    // Fair share with 10 namespaces is ceil(21/10) = 3 attempts: 1 occupied (old-1) + 2 deleted (old-2, old-3).
+    const nextRes = await gc.sweepOnce({ maxDeletesPerPass: 21 });
     expect(nextRes.skippedOccupied).toBe(1);
     expect(nextRes.byNamespace['terminal-route']?.deleted).toBe(2);
     expect(deletedKeys.has(remainingKey)).toBe(false);

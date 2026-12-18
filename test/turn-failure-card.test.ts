@@ -117,6 +117,12 @@ describe('shouldNotifyTurnFailure', () => {
       .toBe(false);
     expect(turnRetryOffer({ status: 'ambiguous', errorCode: 'antigravity_conversation_retired' }))
       .toBe('none');
+    // Pi native session rotation has the same user-driven replacement semantics,
+    // including queued turns that never reached execution.
+    expect(shouldNotifyTurnFailure({ status: 'ambiguous', errorCode: 'pi_session_rotated' }))
+      .toBe(false);
+    expect(turnRetryOffer({ status: 'ambiguous', errorCode: 'pi_session_rotated' }))
+      .toBe('none');
     // Antigravity newer explicit USER_INPUT supersedes an unfinalized turn
     // (such as one waiting on a background task or subagent). The newer turn
     // owns delivery, so surfacing a failure card is false-positive noise.
@@ -251,6 +257,7 @@ describe('turnRetryOffer', () => {
       'grok_turn_cancelled',
       'antigravity_conversation_retired',
       'antigravity_turn_superseded',
+      'pi_session_rotated',
     ]) {
       expect(turnRetryOffer({ status: 'ambiguous', errorCode })).toBe('none');
     }

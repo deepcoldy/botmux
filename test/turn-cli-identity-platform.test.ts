@@ -48,9 +48,15 @@ vi.mock('../src/services/lark-cli-auth.js', () => ({
 }));
 
 const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.js');
-const { sessionIdentityPath } = await import('../src/core/cli-identity.js');
+const { sessionIdentityPath, writeSessionIdentity } = await import('../src/core/cli-identity.js');
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { __setPlatformCredentialDepsForTest, noteInboundSenderUnionId, noteSenderUnionId, UNION_ID_SHARE_MS } = await import('../src/core/platform-credential-source.js');
+const { resolveUserTokenWithScopes: resolveLocalTokenWithScopes } = await import('../src/utils/user-token.js');
+const {
+  activePlatformScopeFallback,
+  rememberPlatformScopeFallback,
+  __resetPlatformScopeFallbackForTest,
+} = await import('../src/core/lark-scope-fallback.js');
 
 const APP = 'cli_bot';
 const ALICE = 'ou_alice';
@@ -70,6 +76,8 @@ beforeEach(() => {
   resolveLarkCliHomeForTurn.mockClear();
   beginLarkCliLogin.mockClear();
   beginBytedcliLogin.mockClear();
+  vi.mocked(resolveLocalTokenWithScopes).mockReset().mockResolvedValue(null);
+  __resetPlatformScopeFallbackForTest();
   grantCalls = [];
   bound = true;
   unionIds = new Map([[ALICE, 'on_alice']]);
@@ -82,6 +90,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   __setPlatformCredentialDepsForTest(null);
+  __resetPlatformScopeFallbackForTest();
+  vi.useRealTimers();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -103,6 +113,13 @@ const granted = (tool: 'lark-cli' | 'bytedcli') => ({
       : { BYTEDCLI_USER_CLOUD_JWT: 'cloud-jwt', BYTEDCLI_USER_CODE_JWT: 'code-jwt' },
   },
 });
+const platformGrantWithScopes = (scopes: string[]) => {
+  const response = granted('lark-cli') as any;
+  response.value.grantedScopes = scopes;
+  return response;
+};
+const scopeSelector = { platformUrl: BINDING.platformUrl, appId: APP, openId: ALICE };
+const REQUIRED_SCOPE = 'im:message.group_msg:get_as_user';
 
 describe('policy off', () => {
   it('a bot without triggerUserAuth never consults the platform and publishes nothing', async () => {
@@ -259,8 +276,9 @@ describe('credentialSource = auto, machine bound', () => {
   });
 
   it('treats an unresolvable union id as unavailable, never as a different person', async () => {
-    unionIds.set(ALICE, null);
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const SENDER = 'ou_unresolved_sender';
+    unionIds.set(SENDER, null);
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
     expect(read('lark-cli')).toContain('[reason=union_id_unresolved]');
     expect(grantCalls).toHaveLength(0);
@@ -268,12 +286,191 @@ describe('credentialSource = auto, machine bound', () => {
   });
 
   it('with an unresolvable union id, a local HOME is not consulted either', async () => {
-    unionIds.set(ALICE, null);
-    larkHomes.set(ALICE, '/homes/alice');
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const SENDER = 'ou_unresolved_home';
+    unionIds.set(SENDER, null);
+    larkHomes.set(SENDER, '/homes/alice');
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
     expect(read('lark-cli')).not.toContain('/homes/alice');
     expect(grantCalls).toHaveLength(0);
+  });
+
+  it('uses a local Bot token after a definite scope refusal only when its snapshot covers the request', async () => {
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
+    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
+    grantResponse = platformGrantWithScopes([]);
+
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE, 'om_local_scope');
+    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('user');
+    expect(read('lark-cli')).toContain("LARKSUITE_CLI_APP_ID='cli_bot'");
+    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='local-scoped-token'");
+    expect(read('lark-cli')).not.toContain('platform-user-token');
+    expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
+  });
+
+  it('also uses the covering local token when the platform still has no grant for the person', async () => {
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
+    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
+    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('user');
+    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='local-scoped-token'");
+    expect(read('lark-cli')).not.toContain('[reason=platform_not_authorized]');
+  });
+
+  it('keeps the platform grant when the local token lacks any requested scope', async () => {
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE, 'docx:document:readonly'], [REQUIRED_SCOPE]);
+    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'incomplete-local-token', scopes: [REQUIRED_SCOPE] });
+    grantResponse = platformGrantWithScopes([]);
+    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
+    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
+    expect(read('lark-cli')).not.toContain('incomplete-local-token');
+  });
+
+  it('restores platform routing as soon as its grant covers the remembered request', async () => {
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
+    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
+    grantResponse = platformGrantWithScopes([REQUIRED_SCOPE]);
+    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
+    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
+    expect(resolveLocalTokenWithScopes).not.toHaveBeenCalled();
+    expect(activePlatformScopeFallback(scopeSelector)).toBeUndefined();
+  });
+
+  it('never applies a remembered scope fallback in explicit platform mode', async () => {
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
+    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
+    grantResponse = platformGrantWithScopes([]);
+    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' }), ALICE);
+    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
+    expect(resolveLocalTokenWithScopes).not.toHaveBeenCalled();
+  });
+
+  it('expires the local preference and probes the platform again', async () => {
+    const now = Date.now();
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE], now);
+    const active = activePlatformScopeFallback(scopeSelector, now)!;
+    vi.useFakeTimers();
+    vi.setSystemTime(active.expiresAt);
+    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
+    grantResponse = platformGrantWithScopes([]);
+    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
+    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
+    expect(resolveLocalTokenWithScopes).not.toHaveBeenCalled();
+  });
+
+  it('retains an earlier usable local route when a different scope is rejected later', async () => {
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
+    rememberPlatformScopeFallback(scopeSelector, ['docx:document:readonly'], ['docx:document:readonly']);
+    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-token-for-first-scope', scopes: [REQUIRED_SCOPE] });
+    grantResponse = platformGrantWithScopes([]);
+    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
+    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='local-token-for-first-scope'");
+    expect(read('lark-cli')).not.toContain('platform-user-token');
+  });
+
+  it('does not publish a fallback whose TTL expired while the token was resolving', async () => {
+    const now = Date.now();
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE], now);
+    const active = activePlatformScopeFallback(scopeSelector, now)!;
+    let release!: (value: { accessToken: string; scopes: string[] }) => void;
+    let markEntered!: () => void;
+    const entered = new Promise<void>(resolve => { markEntered = resolve; });
+    vi.mocked(resolveLocalTokenWithScopes).mockImplementation(() => {
+      markEntered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    grantResponse = platformGrantWithScopes([]);
+    const publication = publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
+    await entered;
+    vi.setSystemTime(active.expiresAt);
+    release({ accessToken: 'expired-local-fallback', scopes: [REQUIRED_SCOPE] });
+    await publication;
+    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
+    expect(read('lark-cli')).not.toContain('expired-local-fallback');
+  });
+
+  it('drops a local fallback when live policy changes to explicit platform during token resolution', async () => {
+    const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' });
+    let livePolicy = config.triggerUserAuth;
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
+    let release!: (value: { accessToken: string; scopes: string[] }) => void;
+    let markEntered!: () => void;
+    const entered = new Promise<void>(resolve => { markEntered = resolve; });
+    vi.mocked(resolveLocalTokenWithScopes).mockImplementation(() => {
+      markEntered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    grantResponse = platformGrantWithScopes([]);
+    const publication = publishTurnCliIdentity({
+      botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE, turnId: 'om_policy_change',
+      privateChat: true, currentPolicy: () => livePolicy,
+    });
+    await entered;
+    livePolicy = parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
+    release({ accessToken: 'local-token-after-policy-change', scopes: [REQUIRED_SCOPE] });
+    const out = await publication;
+    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('off');
+    expect(existsSync(sessionIdentityPath(dir, SESSION, 'lark-cli'))).toBe(false);
+  });
+
+  it('retires a previously published local token when policy becomes explicit platform', async () => {
+    const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' });
+    let livePolicy = config.triggerUserAuth;
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
+    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'old-local-token', scopes: [REQUIRED_SCOPE] });
+    grantResponse = platformGrantWithScopes([]);
+    await publish(config, ALICE, 'om_republish_policy');
+    expect(read('lark-cli')).toContain('old-local-token');
+
+    let release!: (value: { accessToken: string; scopes: string[] }) => void;
+    let markEntered!: () => void;
+    const entered = new Promise<void>(resolve => { markEntered = resolve; });
+    vi.mocked(resolveLocalTokenWithScopes).mockImplementation(() => {
+      markEntered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const publication = publishTurnCliIdentity({
+      botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE, turnId: 'om_republish_policy',
+      privateChat: true, currentPolicy: () => livePolicy,
+    });
+    await entered;
+    livePolicy = parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
+    release({ accessToken: 'old-local-token', scopes: [REQUIRED_SCOPE] });
+    const out = await publication;
+    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('off');
+    expect(existsSync(sessionIdentityPath(dir, SESSION, 'lark-cli'))).toBe(false);
+  });
+
+  it('does not delete a newer concurrent publication while retiring a superseded one', async () => {
+    const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' });
+    let livePolicy = config.triggerUserAuth;
+    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
+    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'old-local-token', scopes: [REQUIRED_SCOPE] });
+    grantResponse = platformGrantWithScopes([]);
+    await publish(config, ALICE, 'om_republish_concurrent');
+
+    let release!: (value: { accessToken: string; scopes: string[] }) => void;
+    let markEntered!: () => void;
+    const entered = new Promise<void>(resolve => { markEntered = resolve; });
+    vi.mocked(resolveLocalTokenWithScopes).mockImplementation(() => {
+      markEntered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const publication = publishTurnCliIdentity({
+      botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE, turnId: 'om_republish_concurrent',
+      privateChat: true, currentPolicy: () => livePolicy,
+    });
+    await entered;
+    livePolicy = parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'cli_platform', userAccessToken: 'newer-platform-token',
+      turnId: 'om_republish_concurrent', openId: ALICE,
+    }, 'single');
+    release({ accessToken: 'old-local-token', scopes: [REQUIRED_SCOPE] });
+    await publication;
+    expect(read('lark-cli')).toContain('newer-platform-token');
   });
 
   it('withholds for a turn with no human sender without asking the platform', async () => {
@@ -309,28 +506,31 @@ describe('union id learned from the inbound event', () => {
   });
 
   it('without an event the contact lookup is still the fallback, and its failure stays unavailable', async () => {
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const SENDER = 'ou_never_messaged';
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
-    expect(contactLookups).toEqual([ALICE]);
+    expect(contactLookups).toEqual([SENDER]);
     expect(grantCalls).toHaveLength(0);
   });
 
   it('ignores bot senders and malformed ids', async () => {
-    noteInboundSenderUnionId(APP, inbound(ALICE, 'on_alice', 'app'));
-    noteInboundSenderUnionId(APP, inbound(ALICE, '../on_alice'));
+    const SENDER = 'ou_malformed_events';
+    noteInboundSenderUnionId(APP, inbound(SENDER, 'on_alice', 'app'));
+    noteInboundSenderUnionId(APP, inbound(SENDER, '../on_alice'));
     noteInboundSenderUnionId(APP, inbound('not-an-open-id', 'on_alice'));
-    noteInboundSenderUnionId(APP, inbound(ALICE, ALICE)); // an open_id is never a union_id
-    noteSenderUnionId(APP, ALICE, 'ou_someone');
+    noteInboundSenderUnionId(APP, inbound(SENDER, SENDER)); // an open_id is never a union_id
+    noteSenderUnionId(APP, SENDER, 'ou_someone');
     noteInboundSenderUnionId(APP, null);
     noteInboundSenderUnionId(APP, { sender: { sender_type: 'user' } });
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
     expect(grantCalls).toHaveLength(0);
   });
 
   it('is scoped to the app that received the event (open_id is app-scoped)', async () => {
-    noteInboundSenderUnionId('cli_other_bot', inbound(ALICE, 'on_someone_else'));
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
+    const SENDER = 'ou_other_app_sender';
+    noteInboundSenderUnionId('cli_other_bot', inbound(SENDER, 'on_someone_else'));
+    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), SENDER);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
     expect(grantCalls).toHaveLength(0);
   });
@@ -476,21 +676,22 @@ describe('delegated identity (signed cross-bot dispatch)', () => {
 
 describe('both tools from the platform', () => {
   it('asks for both grants at once, with one union_id lookup for the sender', async () => {
+    const SENDER = 'ou_both_tools';
     const lookups: string[] = [];
     const pending: Array<() => void> = [];
     __setPlatformCredentialDepsForTest({
       readBinding: () => BINDING,
-      resolveUnionId: async (_app, openId) => { lookups.push(openId); await new Promise(r => setTimeout(r, 5)); return 'on_alice'; },
+      resolveUnionId: async (_app, openId) => { lookups.push(openId); await new Promise(r => setTimeout(r, 5)); return 'on_both_tools'; },
       requestGrant: (req) => new Promise(resolve => {
         grantCalls.push(req);
         pending.push(() => resolve(granted(req.tool) as any));
       }),
     });
-    const run = publish(botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'], credentialSource: 'platform' }), ALICE);
+    const run = publish(botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'], credentialSource: 'platform' }), SENDER);
     await vi.waitFor(() => expect(grantCalls.map(c => c.tool).sort()).toEqual(['bytedcli', 'lark-cli']));
     pending.forEach(release => release());
     expect((await run).map(o => o.state)).toEqual(['user', 'user']);
-    expect(lookups).toEqual([ALICE]);
+    expect(lookups).toEqual([SENDER]);
     expect(read('lark-cli')).toContain('platform-user-token');
     expect(read('bytedcli')).toContain('cloud-jwt');
   });
@@ -498,25 +699,27 @@ describe('both tools from the platform', () => {
 
 describe('union_id lookup sharing', () => {
   it('a hung contact lookup holds only the turns that joined it, not later ones', async () => {
+    const SENDER = 'ou_hung_lookup';
     vi.useFakeTimers();
     try {
       const calls: string[] = [];
       __setPlatformCredentialDepsForTest({
         readBinding: () => BINDING,
-        resolveUnionId: (_app, openId) => { calls.push(openId); return calls.length === 1 ? new Promise(() => {}) : Promise.resolve('on_alice'); },
+        resolveUnionId: (_app, openId) => { calls.push(openId); return calls.length === 1 ? new Promise(() => {}) : Promise.resolve('on_hung_lookup'); },
         requestGrant: async (req) => { grantCalls.push(req); return granted(req.tool) as any; },
       });
       const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
-      void publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: 'sess-hung', senderOpenId: ALICE, turnId: 'om_hung', privateChat: true });
+      void publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: 'sess-hung', senderOpenId: SENDER, turnId: 'om_hung', privateChat: true });
       await vi.advanceTimersByTimeAsync(UNION_ID_SHARE_MS + 1);
-      const later = publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE, turnId: 'om_later', privateChat: true });
+      const later = publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: SENDER, turnId: 'om_later', privateChat: true });
       await vi.advanceTimersByTimeAsync(1);
       expect((await later).find(o => o.tool === 'lark-cli')?.state).toBe('user');
-      expect(calls).toEqual([ALICE, ALICE]);
+      expect(calls).toEqual([SENDER, SENDER]);
     } finally { vi.useRealTimers(); }
   });
 
   it('a lookup started before the deps were swapped does not seed the new cache', async () => {
+    const SENDER = 'ou_deps_swapped';
     let release!: (v: string) => void;
     __setPlatformCredentialDepsForTest({
       readBinding: () => BINDING,
@@ -524,7 +727,7 @@ describe('union_id lookup sharing', () => {
       requestGrant: async (req) => { grantCalls.push(req); return granted(req.tool) as any; },
     });
     const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
-    const stale = publish(config, ALICE, 'om_stale');
+    const stale = publish(config, SENDER, 'om_stale');
     await vi.waitFor(() => expect(release).toBeTypeOf('function'));
     const fresh: string[] = [];
     __setPlatformCredentialDepsForTest({
@@ -534,8 +737,8 @@ describe('union_id lookup sharing', () => {
     });
     release('on_stale');
     await stale;
-    const out = await publish(config, ALICE, 'om_fresh');
-    expect(fresh).toEqual([ALICE]);
+    const out = await publish(config, SENDER, 'om_fresh');
+    expect(fresh).toEqual([SENDER]);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
   });
 });

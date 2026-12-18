@@ -19,6 +19,7 @@ import {
   createContext,
   createPage,
   navigateToMessenger,
+  MessengerNavigationError,
   STORAGE_STATE_PATH,
 } from './helpers.js';
 import { buildSession, releaseAll } from './session-setup.js';
@@ -147,11 +148,19 @@ export async function openFeishuSession(
       try {
         await navigateToMessenger(page);
       } catch (error) {
-        // navigateToMessenger already bounded-close()d this context; if that close
-        // hung past its bound the 'close' event may never fire and the lane would
-        // stay closed=false, so the next case would reuse a poisoned context.
-        // Drop the lane synchronously; the late close event is identity-guarded.
-        markLaneClosed(laneKey, lane);
+        // A slow-but-alive cold load keeps the lane context (and its IndexedDB
+        // cache) warm for the next case. Only retire the generation when the
+        // navigation layer actually discarded the context, or when an unknown
+        // error/mock shape cannot prove the context is reusable. The explicit
+        // synchronous drop also covers a bounded context.close() whose 'close'
+        // event never fired because the close hung past its bound.
+        const contextStillAlive =
+          error instanceof MessengerNavigationError
+          && !error.contextDiscarded
+          && !lane.context?.isClosed?.();
+        if (!contextStillAlive) {
+          markLaneClosed(laneKey, lane);
+        }
         throw error;
       }
       if (enter) await enter(page, s.agent);

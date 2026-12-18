@@ -5,6 +5,7 @@ import {
   canRestartSession,
   filterSessionRows,
   sessionDisplayTitle,
+  sessionEditableTitle,
   sessionLastActivityAt,
   sessionLocationText,
   sessionRuntimeCounts,
@@ -12,7 +13,7 @@ import {
 } from '../src/dashboard/web/sessions.js';
 import { useSessionCreateEntry } from '../src/dashboard/web/sessions-page.js';
 import { consumePendingCreateSession, requestOpenCreateSession } from '../src/dashboard/web/create-session-entry.js';
-import { larkConsoleUrl, t, ui } from '../src/dashboard/web/ui.js';
+import { larkConsoleUrl, sessionTitleTooltip, t, ui } from '../src/dashboard/web/ui.js';
 import {
   providerNavigationItems,
   providerRosterSnapshot,
@@ -50,11 +51,17 @@ describe('dashboard session residency & support list metadata', () => {
 
   it('derives display titles, latest activity timestamps, and support reasons safely', () => {
     const bootstrap = '你是本群的 oncall 协同助手。入群后先阅读群内可见的最近消息、卡片和转发内容，只做只读总结。首';
-    const row = { title: bootstrap, titleSource: 'initial', chatDisplayName: '规则支持群', chatId: 'oc_example', chatType: 'group' };
+    const row = { title: bootstrap, titleSource: 'initial', creationSource: 'other', chatDisplayName: '规则支持群', chatId: 'oc_example', chatType: 'group' };
     expect(sessionDisplayTitle(row)).toBe('规则支持群');
+    expect(sessionTitleTooltip(row)).toBe('规则支持群');
+    expect(sessionTitleTooltip({ ...row, previewTaskTitle: '排查定时告警' })).toBe('排查定时告警');
     expect(row.title).toBe(bootstrap);
     expect(sessionDisplayTitle({ title: bootstrap, titleSource: 'user', chatDisplayName: 'group' })).toBe(bootstrap);
     expect(sessionDisplayTitle({ title: 'rule 123 failed', chatDisplayName: 'group' })).toBe('rule 123 failed');
+    const task = { title: '@助手 手工命名', previewTaskTitle: '排查网关错误' };
+    expect(sessionTitleTooltip(task)).toContain(task.title);
+    expect(sessionEditableTitle({ ...task, titleSource: 'user' })).toBe(task.title);
+    expect(sessionEditableTitle(task)).toBe('手工命名');
 
     expect(sessionLastActivityAt({ lastActivityAt: 2000, lastMessageAt: 1000 })).toBe(2000);
     expect(sessionLastActivityAt({ lastActivityAt: 'unknown', lastMessageAt: 1000 })).toBe(1000);

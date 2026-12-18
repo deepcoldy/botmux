@@ -22,6 +22,7 @@ import type {
   DeleteSessionInput,
   DeleteSessionResult,
   DurableAuxiliaryStateRecord,
+  DurableCoordinationQueueStats,
   DurableCoordinationStore,
   DurableControlOperationRecord,
   DurableInboxEvent,
@@ -393,6 +394,10 @@ function controlOperationRecord(row: ControlOperationRow): DurableControlOperati
     state: row.state,
     originEpoch: Number(row.origin_epoch),
     attempts: Number(row.attempts),
+    ...(row.attempt_owner ? { attemptOwnerId: String(row.attempt_owner) } : {}),
+    ...(Number.isSafeInteger(Number(row.attempt_epoch)) && Number(row.attempt_epoch) >= 1
+      ? { attemptEpoch: Number(row.attempt_epoch) }
+      : {}),
     ...(row.result_json !== null ? { result: parseJson(row.result_json) } : {}),
     ...(row.reconciliation_json !== null
       ? { reconciliation: parseJson(row.reconciliation_json) }
@@ -778,6 +783,49 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       return {
         kind: 'written' as const,
         record: { stateKey: input.lease.sessionKey, revision, value: input.value, updatedAt: now },
+      };
+    });
+  }
+
+  async writeAuxiliaryStateConditionalOnLease(input: {
+    lease: SessionLease;
+    stateKey: string;
+    expectedRevision: number | null;
+    value: DurableJson;
+  }): Promise<WriteAuxiliaryStateResult> {
+    const now = this.now();
+    if (input.expectedRevision !== null
+        && (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1)) {
+      throw new Error('expectedRevision must be null or a positive safe integer');
+    }
+    const valueJson = canonicalJson(input.value);
+    const stateKey = nonempty(input.stateKey, 'stateKey');
+    return this.transaction(() => {
+      // Atomically validate the real Session lease in the same transaction that
+      // upserts the fence row, closing the read-check-write TOCTOU.
+      if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      const row = this.db.prepare(
+        'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state WHERE state_key = ?',
+      ).get(stateKey) as AuxiliaryStateRow | undefined;
+      if (input.expectedRevision === null ? !!row : !row || Number(row.revision) !== input.expectedRevision) {
+        return { kind: 'conflict' as const, ...(row ? { current: auxiliaryStateRecord(row) } : {}) };
+      }
+      const revision = row
+        ? Number(row.revision) + 1
+        : (() => {
+          const floorRow = this.db.prepare(
+            'SELECT min_create_revision FROM durable_auxiliary_revision_floor WHERE singleton = 1',
+          ).get() as { min_create_revision: number } | undefined;
+          return (floorRow ? Number(floorRow.min_create_revision) : 0) + 1;
+        })();
+      this.db.prepare(
+        'INSERT INTO durable_auxiliary_state(state_key, revision, value_json, updated_at) VALUES(?, ?, ?, ?) '
+        + 'ON CONFLICT(state_key) DO UPDATE SET revision = excluded.revision, '
+        + 'value_json = excluded.value_json, updated_at = excluded.updated_at',
+      ).run(stateKey, revision, valueJson, now);
+      return {
+        kind: 'written' as const,
+        record: { stateKey, revision, value: input.value, updatedAt: now },
       };
     });
   }
@@ -1700,6 +1748,107 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         record: { sessionKey: input.lease.sessionKey, revision, value: input.value, updatedAt: now },
       };
     });
+  }
+
+  async readCoordinationQueueStats(): Promise<DurableCoordinationQueueStats> {
+    const now = this.now();
+    const inboxRow = this.db.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
+         COALESCE(SUM(CASE WHEN state = 'claimed' AND claim_until > ? THEN 1 ELSE 0 END), 0) AS claimed,
+         COALESCE(SUM(CASE WHEN state = 'claimed' AND (claim_until IS NULL OR claim_until <= ?) THEN 1 ELSE 0 END), 0) AS expired_claims,
+         COALESCE(SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END), 0) AS completed,
+         MIN(CASE
+           WHEN (state = 'queued' AND visible_at <= ?)
+             OR (state = 'claimed' AND (claim_until IS NULL OR claim_until <= ?))
+           THEN visible_at
+         END) AS oldest_queued_at
+       FROM durable_inbox`,
+    ).get(now, now, now, now) as {
+      queued: number;
+      claimed: number;
+      expired_claims: number;
+      completed: number;
+      oldest_queued_at: number | null;
+    };
+
+    const outboxRow = this.db.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN state = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+         COALESCE(SUM(CASE WHEN state = 'reserved' THEN 1 ELSE 0 END), 0) AS reserved,
+         COALESCE(SUM(CASE WHEN state = 'attempting' THEN 1 ELSE 0 END), 0) AS attempting,
+         COALESCE(SUM(CASE WHEN state = 'ambiguous' THEN 1 ELSE 0 END), 0) AS ambiguous,
+         COALESCE(SUM(CASE WHEN state = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered,
+         COALESCE(SUM(CASE WHEN state = 'reserved' AND claim_until <= ? THEN 1 ELSE 0 END), 0) AS expired_reserved,
+         COALESCE(SUM(CASE WHEN state = 'attempting' AND claim_until <= ? THEN 1 ELSE 0 END), 0) AS expired_attempting,
+         MIN(CASE
+           WHEN (state = 'pending' AND visible_at <= ?)
+             OR (state = 'reserved' AND visible_at <= ? AND claim_until <= ?)
+           THEN visible_at
+         END) AS oldest_pending_at,
+         MIN(CASE WHEN state = 'ambiguous' THEN updated_at END) AS oldest_ambiguous_at,
+         MIN(CASE WHEN state = 'attempting' AND claim_until <= ? THEN updated_at END) AS oldest_expired_attempting_at
+       FROM durable_outbox`,
+    ).get(now, now, now, now, now, now) as {
+      pending: number;
+      reserved: number;
+      attempting: number;
+      ambiguous: number;
+      delivered: number;
+      expired_reserved: number;
+      expired_attempting: number;
+      oldest_pending_at: number | null;
+      oldest_ambiguous_at: number | null;
+      oldest_expired_attempting_at: number | null;
+    };
+
+    const controlRow = this.db.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN state = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+         COALESCE(SUM(CASE WHEN state = 'attempting' THEN 1 ELSE 0 END), 0) AS attempting,
+         COALESCE(SUM(CASE WHEN state = 'ambiguous' THEN 1 ELSE 0 END), 0) AS ambiguous,
+         COALESCE(SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END), 0) AS completed,
+         MIN(CASE WHEN state = 'ambiguous' THEN updated_at END) AS oldest_ambiguous_at
+       FROM durable_control_operations`,
+    ).get() as {
+      pending: number;
+      attempting: number;
+      ambiguous: number;
+      completed: number;
+      oldest_ambiguous_at: number | null;
+    };
+
+    return {
+      sampledAt: now,
+      inbox: {
+        queued: Number(inboxRow.queued),
+        claimed: Number(inboxRow.claimed),
+        expiredClaims: Number(inboxRow.expired_claims),
+        completed: Number(inboxRow.completed),
+        ...(inboxRow.oldest_queued_at !== null ? { oldestQueuedAt: Number(inboxRow.oldest_queued_at) } : {}),
+      },
+      outbox: {
+        pending: Number(outboxRow.pending),
+        reserved: Number(outboxRow.reserved),
+        attempting: Number(outboxRow.attempting),
+        ambiguous: Number(outboxRow.ambiguous),
+        delivered: Number(outboxRow.delivered),
+        expiredReserved: Number(outboxRow.expired_reserved),
+        expiredAttempting: Number(outboxRow.expired_attempting),
+        ...(outboxRow.oldest_pending_at !== null ? { oldestPendingAt: Number(outboxRow.oldest_pending_at) } : {}),
+        ...(outboxRow.oldest_ambiguous_at !== null ? { oldestAmbiguousAt: Number(outboxRow.oldest_ambiguous_at) } : {}),
+        ...(outboxRow.oldest_expired_attempting_at !== null
+          ? { oldestExpiredAttemptingAt: Number(outboxRow.oldest_expired_attempting_at) }
+          : {}),
+      },
+      controlOperations: {
+        pending: Number(controlRow.pending),
+        attempting: Number(controlRow.attempting),
+        ambiguous: Number(controlRow.ambiguous),
+        completed: Number(controlRow.completed),
+        ...(controlRow.oldest_ambiguous_at !== null ? { oldestAmbiguousAt: Number(controlRow.oldest_ambiguous_at) } : {}),
+      },
+    };
   }
 
   async close(): Promise<void> {
