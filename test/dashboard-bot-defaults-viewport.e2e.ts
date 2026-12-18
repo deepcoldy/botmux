@@ -143,6 +143,47 @@ describe('Bot configuration viewport', () => {
     } finally { await page.close(); }
   });
 
+  it('renders a fixed-size avatar on every selector option without squeezing the text', async () => {
+    const {page, errors} = await openPage(1280, 800);
+    try {
+      await page.locator('#bd-bot-selector .sect-sort-trigger').click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-bot-selector"]');
+      await popup.waitFor({state: 'visible'});
+      const items = popup.locator('.sect-sort-item');
+      expect(await items.count()).toBe(2);
+      for (let i = 0; i < await items.count(); i++) {
+        const item = items.nth(i);
+        const avatar = item.locator('.sect-sort-option-leading .orb-avatar');
+        expect(await avatar.count()).toBe(1);
+        const avatarBox = await avatar.boundingBox();
+        expect(Math.round(avatarBox!.width)).toBe(24);
+        expect(Math.round(avatarBox!.height)).toBe(24);
+        // 文字列保留足够宽度，短名字不被头像挤成省略号。
+        const fits = await item.locator('.sect-sort-option-title').evaluate(
+          el => el.scrollWidth <= el.clientWidth + 1);
+        expect(fits).toBe(true);
+      }
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('keeps avatar options inside the viewport on a narrow screen', async () => {
+    const {page, errors} = await openPage(390, 844);
+    try {
+      await page.locator('#bd-bot-selector .sect-sort-trigger').click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-bot-selector"]');
+      await popup.waitFor({state: 'visible'});
+      const box = await popup.boundingBox();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+      const avatarBox = await popup.locator('.sect-sort-option-leading .orb-avatar').first().boundingBox();
+      expect(avatarBox).not.toBeNull();
+      expect(avatarBox!.width).toBeGreaterThan(0);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it('supports a keyboard choice on mobile without a clipped dropdown', async () => {
     const {page} = await openPage(390, 844);
     try {

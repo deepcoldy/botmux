@@ -1770,11 +1770,13 @@ export function BotDefaultsPage() {
   const botChoices = [
     ...dingtalkConnections.map(bot => {
       const name = dingtalkConnectionLabel(bot, tr);
+      const avatar = botAvatarHtml({ name, size: 'sm' });
       return {
         value: `dingtalk:${bot.id}`, label: name, detail: tr('provider.dingtalk'),
         hint: `${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))} · ${bot.clientIdHint ?? bot.id}`,
         searchTerms: [bot.id, bot.clientIdHint ?? '', tr('provider.dingtalk'), 'dingtalk'],
-        avatar: botAvatarHtml({ name, size: 'sm' }),
+        avatar,
+        leading: <Html html={avatar} />,
         select() {
           userTookOverWecomLink();
           setChoosingDingtalk(false);
@@ -1784,11 +1786,14 @@ export function BotDefaultsPage() {
         },
       };
     }),
-    ...wecomConnections.map(bot => ({
-      value: `wecom:${bot.id}`, label: bot.label, detail: tr('provider.wecom'),
-      hint: `${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)} · ${bot.botIdHint ?? bot.id}`,
-      searchTerms: [bot.id, bot.botIdHint ?? '', tr('provider.wecom'), 'wecom'],
-      avatar: botAvatarHtml({ name: bot.label, size: 'sm' }),
+    ...wecomConnections.map(bot => {
+      const avatar = botAvatarHtml({ name: bot.label, size: 'sm' });
+      return {
+        value: `wecom:${bot.id}`, label: bot.label, detail: tr('provider.wecom'),
+        hint: `${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)} · ${bot.botIdHint ?? bot.id}`,
+        searchTerms: [bot.id, bot.botIdHint ?? '', tr('provider.wecom'), 'wecom'],
+        avatar,
+        leading: <Html html={avatar} />,
       select() {
         if (bot.id !== selectedWecomId) userTookOverWecomLink();
         setChoosingDingtalk(false);
@@ -1796,17 +1801,20 @@ export function BotDefaultsPage() {
         setSelectedWecomId(bot.id);
         setSelectedAppId(null);
       },
-    })),
+      };
+    }),
     ...(loadError ? [] : bots).map(bot => {
       const name = bot.botName ?? bot.larkAppId;
       const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
       const platform = tr(bot.apiOnly ? 'botDefaults.localBot' : 'provider.lark');
       const status = tr(bot.startupBlocked ? 'botDefaults.startupBlockedBadge' : bot.online === false ? 'botDefaults.offlineBadge' : 'botDefaults.metaOnline');
+      const avatar = botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' });
       return {
         value: `lark:${bot.larkAppId}`, label: name, detail: cli,
         hint: `${platform} · ${cli} · ${status} · ${bot.larkAppId}`,
         searchTerms: [bot.larkAppId, cli, platform, 'lark'],
-        avatar: botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' }),
+        avatar,
+        leading: <Html html={avatar} />,
         select() {
           userTookOverWecomLink();
           setChoosingDingtalk(false);
