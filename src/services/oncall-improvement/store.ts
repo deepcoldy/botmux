@@ -60,18 +60,52 @@ export interface ImprovementWikiNote {
 
 export interface AppliedWikiInboxNote {
   digest: string;
+  /** Normalized content-only fact digest (excludes `proposalId`) for cross-review deduplication. */
+  factDigest?: string;
+  /** Full SHA-256 hex digest of the deterministically rendered UTF-8 Markdown file. */
+  contentSha256?: string;
   filename: string;
   entity: string;
   title: string;
   truncated?: boolean;
 }
 
+export interface SkippedDuplicateWikiInboxNote {
+  digest: string;
+  factDigest: string;
+  entity: string;
+  title: string;
+  reason: 'duplicate_fact';
+  existingFilename?: string;
+  evidenceIds: string[];
+}
+
 export interface WikiInboxApplyResult {
   status: 'pending' | 'applied' | 'partial' | 'skipped' | 'failed';
   notes: AppliedWikiInboxNote[];
+  /** Notes skipped because an identical fact was already applied or staged in this wiki. */
+  duplicates?: SkippedDuplicateWikiInboxNote[];
   /** Canonical wiki root pinned when this proposal began applying wiki inbox notes. */
   root?: string;
   error?: string;
+}
+
+/**
+ * Deterministic fact-level digest over normalized `(kind, entity, title, body)`,
+ * intentionally omitting `proposalId` so identical facts across separate reviews
+ * collapse cleanly while proposal-scoped execution digests stay distinct.
+ */
+export function wikiNoteFactDigest(
+  note: Pick<ImprovementWikiNote, 'kind' | 'entity' | 'title' | 'body'>,
+): string {
+  const normSingle = (value: string) => value.replace(/\r\n?/g, '\n').trim().replace(/\s+/g, ' ').toLowerCase();
+  const normBody = (value: string) => value.replace(/\r\n?/g, '\n').split('\n').map(line => line.trimEnd()).join('\n').trim();
+  return sha256(JSON.stringify([
+    normSingle(note.kind),
+    normSingle(note.entity),
+    normSingle(note.title),
+    normBody(note.body),
+  ]));
 }
 
 export interface ImprovementProposal {
@@ -84,6 +118,8 @@ export interface ImprovementProposal {
   state: 'pending' | 'approved' | 'applying' | 'applied' | 'rejected' | 'superseded' | 'conflict' | 'rolling_back' | 'rolled_back';
   edits: ImprovementEdit[];
   wikiNotes?: ImprovementWikiNote[];
+  /** Explicit caller confirmation that `wikiNotes` were reviewed and approved for writing to `inbox/`. */
+  includeWikiNotes?: boolean;
   /** Canonical wiki root pinned at proposal creation so approval cannot be retargeted. */
   wikiRoot?: string;
   wikiInbox?: WikiInboxApplyResult;

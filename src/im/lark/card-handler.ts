@@ -2030,6 +2030,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const result = runtime.decide({ id: value.proposalId, version: value.version, owner: operatorOpenId,
       decision: value.decision, card: { nonce: value.nonce, messageId: cardMessageId } });
     if (result === 'invalid_proposal' || result === 'superseded') return refused;
+    if (result === 'wiki_notes_confirmation_required') {
+      return {
+        toast: {
+          type: 'warning',
+          content: english
+            ? 'Review the full Wiki Markdown and approve in Dashboard'
+            : '请在 Dashboard 查看完整 Wiki 笔记 Markdown 后再批准',
+        },
+      };
+    }
     return {
       toast: { type: 'info', content: english ? 'Decision recorded' : '已记录操作' },
       afterAck: async () => {

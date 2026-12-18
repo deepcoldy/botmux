@@ -40,6 +40,7 @@ const droppedReasons: Record<string, [zh: string, en: string]> = {
   invalid_analyzer_wiki_note_sensitive: ['Wiki 笔记疑似含有凭据或原始飞书 ID', 'contained a secret or raw Feishu ID in a wiki note'],
   unsafe_analyzer_wiki_note: ['Wiki 笔记含有危险指令或外发凭据', 'contained an unsafe instruction in a wiki note'],
   too_many_wiki_notes: ['Wiki 笔记数量超出单次上限', 'exceeded the wiki note count limit'],
+  duplicate_fact: ['与已有 Wiki 事实完全重复，已跳过', 'duplicated an existing wiki fact'],
 };
 
 /** One line per dropped edit: which file and why, so a partial proposal is not mistaken for the whole answer. */
@@ -85,17 +86,25 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
         ? `Wiki inbox: ${wikiInbox.status} (${wikiInbox.notes.length} note(s))${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`
         : `Wiki 收件箱：${wikiInbox.status}（${wikiInbox.notes.length} 条笔记）${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`)
     : undefined;
+  const wikiOnly = noteCount > 0 && proposal.edits.length === 0;
   const state = proposal.state;
   const stateLabel = state === 'applied' ? (english ? 'Changes applied' : '改动已应用')
     : state === 'rejected' ? (english ? 'Proposal rejected' : '提案已忽略')
     : state === 'conflict' ? (english ? 'Files changed. Review the Dashboard.' : '文件存在冲突，请在 Dashboard 查看。')
-    : state === 'rolled_back' ? (english ? 'Changes rolled back' : '改动已回滚')
+    : state === 'rolled_back'
+      ? (wikiInbox?.notes.length
+          ? (english ? 'Role/skill changes rolled back (Wiki inbox/ notes were retained)' : '角色/技能改动已回滚（Wiki inbox/ 笔记不会自动删除）')
+          : (english ? 'Changes rolled back' : '改动已回滚'))
     : (english ? 'Proposal closed. Review the Dashboard.' : '提案已关闭，请在 Dashboard 查看。');
+  const pendingDecisions: ReadonlyArray<'approve' | 'reject'> = wikiOnly ? ['reject'] : ['approve', 'reject'];
+  const approveText = noteCount > 0
+    ? (english ? 'Approve edits only' : '仅应用改动')
+    : (english ? 'Approve all' : '应用全部');
   const buttons = state === 'pending' ? [{
     tag: 'action',
-    actions: (['approve', 'reject'] as const).map(decision => ({
+    actions: pendingDecisions.map(decision => ({
       tag: 'button', type: decision === 'approve' ? 'primary' : 'default',
-      text: { tag: 'plain_text', content: decision === 'approve' ? (english ? 'Approve all' : '应用全部') : (english ? 'Reject' : '忽略') },
+      text: { tag: 'plain_text', content: decision === 'approve' ? approveText : (english ? 'Reject' : '忽略') },
       value: { action: ONCALL_IMPROVEMENT_ACTION, decision, proposalId: proposal.id, version: proposal.version, nonce: proposal.nonce },
     })),
   }] : [];
@@ -112,14 +121,16 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
         ? [{ tag: 'div', text: { tag: 'plain_text', content: droppedEditsSummary(proposal.dropped, english)! } }] : []),
       { tag: 'div', text: { tag: 'plain_text', content: noteCount > 0
         ? (english
-            ? `${proposal.edits.length} change(s) and ${noteCount} wiki inbox note(s). Full diff and rollback in Bot Defaults.`
-            : `共 ${proposal.edits.length} 项改动、${noteCount} 条 Wiki 收件箱笔记。可在 Bot 配置页查看完整差异并回滚。`)
+            ? `${proposal.edits.length} change(s) and ${noteCount} wiki inbox note(s). This card shows summary previews only; review the full Markdown and confirm Wiki notes in Dashboard (Bot Defaults). Wiki inbox/ notes are not deleted automatically on rollback.`
+            : `共 ${proposal.edits.length} 项改动、${noteCount} 条 Wiki 收件箱笔记。飞书卡片仅显示摘要预览，完整 Markdown 需在 Dashboard（Bot 配置页）查看并确认。Wiki inbox/ 笔记不会随回滚自动删除。`)
         : (english
             ? `${proposal.edits.length} change(s). Full diff and rollback in Bot Defaults.`
             : `共 ${proposal.edits.length} 项改动。可在 Bot 配置页查看完整差异并回滚。`) } },
       ...(dashboardUrl ? [{ tag: 'action', actions: [{
-        tag: 'button', type: 'default', url: dashboardUrl,
-        text: { tag: 'plain_text', content: english ? 'View full diff' : '查看完整差异' },
+        tag: 'button', type: wikiOnly && state === 'pending' ? 'primary' : 'default', url: dashboardUrl,
+        text: { tag: 'plain_text', content: noteCount > 0
+          ? (english ? 'View full Markdown & diff' : '查看完整 Markdown 与差异')
+          : (english ? 'View full diff' : '查看完整差异') },
       }] }] : []),
       ...buttons,
       ...(wikiInboxStatusLine ? [{ tag: 'div', text: { tag: 'plain_text', content: wikiInboxStatusLine } }] : []),

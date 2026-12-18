@@ -18603,7 +18603,18 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
       if (selected !== undefined && (!Array.isArray(selected) || !selected.every(id => typeof id === 'string'))) {
         return jsonRes(res, 400, { ok: false, error: 'invalid_targets' });
       }
-      const decision = runtime.decide({ id: body.id, version: body.version, owner, decision: action, selected });
+      const includeWikiNotes = body.includeWikiNotes;
+      if (includeWikiNotes !== undefined && typeof includeWikiNotes !== 'boolean') {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_targets' });
+      }
+      const decision = runtime.decide({
+        id: body.id,
+        version: body.version,
+        owner,
+        decision: action,
+        selected,
+        includeWikiNotes,
+      });
       if (decision === 'approved' || decision === 'rejected') {
         const id = body.id;
         setImmediate(() => {
@@ -18613,8 +18624,8 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
           } catch { logger.warn('[oncall-improvement] deferred application unavailable'); }
         });
       }
-      const accepted = !['invalid_proposal', 'invalid_targets', 'superseded', 'conflict'].includes(decision);
-      return jsonRes(res, accepted ? 202 : 409, { ok: accepted, state: decision });
+      const accepted = !['invalid_proposal', 'invalid_targets', 'wiki_notes_confirmation_required', 'superseded', 'conflict'].includes(decision);
+      return jsonRes(res, accepted ? 202 : 409, { ok: accepted, state: decision, ...(accepted ? {} : { error: decision }) });
     }
     return jsonRes(res, 404, { ok: false, error: 'unknown_action' });
   } catch (error) {

@@ -17,9 +17,9 @@ import type { ImprovementTarget } from './apply.js';
 import type { Evidence } from './collector.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from './input-budget.js';
 import type { AnalyzerConfig } from './policy.js';
-import { MAX_WIKI_NOTE_BODY_LINES, MAX_WIKI_NOTES_PER_REVIEW, oncallReviewSystemPrompt } from './review-prompt.js';
+import { MAX_WIKI_NOTE_BODY_LINES, MAX_WIKI_NOTES_PER_REVIEW, WIKI_INBOX_RECOMMENDED_BODY_LINES, oncallReviewSystemPrompt } from './review-prompt.js';
 import { allowsRewriteAddition, restoreFormattedPrefix } from './rewrite-policy.js';
-import { sha256, type ImprovementEdit, type ImprovementWikiNote } from './store.js';
+import { wikiNoteFactDigest, type ImprovementEdit, type ImprovementWikiNote } from './store.js';
 
 import { analyzerHasNetworkPolicy, currentBotCliAnalyzer } from './bot-cli-drivers.js';
 import { readCliLogin, runNative, withAnalyzerTimeout, type AnalyzerProvider } from './review-process.js';
@@ -506,10 +506,11 @@ export function validateImprovementWikiNotes(
   raw: string,
   evidence: Evidence[],
   dropped?: DroppedEdit[],
+  existingFactDigests?: ReadonlySet<string>,
 ): ImprovementWikiNote[] {
   const parsed = parseModelOutput(raw, true);
   if (!parsed.wikiNotes?.length) return [];
-  return validateModelWikiNotes(parsed.wikiNotes, evidence, dropped, new Set(), MAX_WIKI_NOTES_PER_REVIEW);
+  return validateModelWikiNotes(parsed.wikiNotes, evidence, dropped, new Set(), MAX_WIKI_NOTES_PER_REVIEW, existingFactDigests);
 }
 
 const singleLineControl = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
@@ -558,6 +559,12 @@ function validateWikiNote(
     || Buffer.byteLength(body, 'utf8') > MAX_WIKI_NOTE_BODY_BYTES) {
     throw new Error('invalid_analyzer_wiki_note_shape');
   }
+  // Analyzer accepts up to MAX_WIKI_NOTE_BODY_LINES (40) per Contract §2.2.
+  // Because `formatWikiInboxMarkdown` prepends ~12 lines of frontmatter + heading
+  // inside a hard 50-line total budget, notes exceeding WIKI_INBOX_RECOMMENDED_BODY_LINES
+  // (38) remain valid here and are explicitly marked `truncated: true` in approval
+  // previews and on-disk files.
+  void WIKI_INBOX_RECOMMENDED_BODY_LINES;
   if (body.split('\n').length > MAX_WIKI_NOTE_BODY_LINES) {
     throw new Error('invalid_analyzer_wiki_note_too_long');
   }
@@ -603,6 +610,7 @@ function validateModelWikiNotes(
   dropped: DroppedEdit[] | undefined,
   seenKeys: Set<string>,
   remaining: number,
+  existingFactDigests?: ReadonlySet<string>,
 ): ImprovementWikiNote[] {
   const evidenceLookup = new Map(evidence.map(item => [item.id, item]));
   const notes: ImprovementWikiNote[] = [];
@@ -611,14 +619,21 @@ function validateModelWikiNotes(
       const projected = projectModelWikiNote(rawNote);
       if (!projected) throw new Error('invalid_analyzer_wiki_note_shape');
       const note = validateWikiNote(projected, evidenceLookup);
-      const dedupeKey = sha256(JSON.stringify([note.kind, note.entity.toLowerCase(), note.title.toLowerCase(), note.body]));
-      if (seenKeys.has(dedupeKey)) continue;
+      const factKey = wikiNoteFactDigest(note);
+      if (seenKeys.has(factKey)) continue;
+      if (existingFactDigests?.has(factKey)) {
+        seenKeys.add(factKey);
+        if (dropped && dropped.length < MAX_REPORTED_DROPS) {
+          dropped.push({ targetId: 'wiki-note', reason: 'duplicate_fact' });
+        }
+        continue;
+      }
       if (notes.length >= remaining) {
         if (!dropped) throw new Error('too_many_wiki_notes');
         if (dropped.length < MAX_REPORTED_DROPS) dropped.push({ targetId: 'wiki-note', reason: 'too_many_wiki_notes' });
         break;
       }
-      seenKeys.add(dedupeKey);
+      seenKeys.add(factKey);
       notes.push(note);
     } catch (error) {
       if (!dropped || !(error instanceof Error)) throw error;
@@ -785,6 +800,8 @@ export async function analyzeImprovement(
     onEvidenceOmitted?: (items: Evidence[]) => void;
     wikiInboxEnabled?: boolean;
     wikiNotes?: ImprovementWikiNote[];
+    /** Known fact-level digests already applied or staged in the same wiki. */
+    existingWikiFactDigests?: ReadonlySet<string>;
   },
 ): Promise<ImprovementEdit[]> {
   const wikiInboxEnabled = options?.wikiInboxEnabled === true;
@@ -854,10 +871,21 @@ export async function analyzeImprovement(
       edits.push(...accepted);
       if (wikiInboxEnabled && parsedOutput.wikiNotes?.length) {
         const remaining = MAX_WIKI_NOTES_PER_REVIEW - collectedWikiNotes.length;
-        const acceptedNotes = validateModelWikiNotes(parsedOutput.wikiNotes, batchEvidence, dropped, seenWikiKeys, remaining);
+        const acceptedNotes = validateModelWikiNotes(
+          parsedOutput.wikiNotes,
+          batchEvidence,
+          dropped,
+          seenWikiKeys,
+          remaining,
+          options?.existingWikiFactDigests,
+        );
         collectedWikiNotes.push(...acceptedNotes);
       }
-      if (!firstRejected && dropped && dropped.length > before) firstRejected = { reason: dropped[before]!.reason, raw: diagnostic() };
+      if (!firstRejected && dropped && dropped.length > before) {
+        // Cross-review `duplicate_fact` suppression is expected and not an analyzer error.
+        const firstInvalid = dropped.slice(before).find(item => item.reason !== 'duplicate_fact');
+        if (firstInvalid) firstRejected = { reason: firstInvalid.reason, raw: diagnostic() };
+      }
     } catch (error) {
       const output = diagnostic();
       if (error instanceof Error && output !== undefined) Object.assign(error, { analyzerOutput: output });

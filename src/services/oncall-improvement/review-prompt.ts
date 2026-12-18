@@ -15,7 +15,16 @@ export const DEFAULT_ONCALL_REVIEW_PROMPT = [
 
 export const MAX_ONCALL_REVIEW_PROMPT_CHARS = 4000;
 export const MAX_WIKI_NOTES_PER_REVIEW = 12;
+/** Maximum accepted `body` lines per Contract §2.2. */
 export const MAX_WIKI_NOTE_BODY_LINES = 40;
+/**
+ * Typical YAML frontmatter + heading lines emitted by `formatWikiInboxMarkdown`
+ * (including `confidence` and `refs`, excluding `truncated: true`).
+ * The hard inbox file budget is 50 lines (`WIKI_INBOX_MAX_LINES`), so bodies
+ * above `WIKI_INBOX_RECOMMENDED_BODY_LINES` may be compacted/truncated at write time.
+ */
+export const WIKI_INBOX_TYPICAL_HEADER_LINES = 12;
+export const WIKI_INBOX_RECOMMENDED_BODY_LINES = 50 - WIKI_INBOX_TYPICAL_HEADER_LINES;
 
 export interface OncallReviewPromptOptions {
   wikiInboxEnabled?: boolean;
@@ -46,7 +55,7 @@ const wikiInboxContract = (maxEvidence: number) =>
   + 'keep edits strictly for reusable SOPs, troubleshooting steps, and constraint guardrails so Skills do not bloat. '
   + `Split factual findings, service dependencies, owning teams/roles (never raw Feishu IDs such as cli_/ou_/oc_/on_), historical decisions, recurring patterns, and known pitfalls into the optional wikiNotes array (at most ${MAX_WIKI_NOTES_PER_REVIEW} items). `
   + 'Each item in wikiNotes must have entity, title, kind (one of: entity, topic, decision, preference, pattern, human_feedback, corrected), '
-  + `body (at most ${MAX_WIKI_NOTE_BODY_LINES} lines, no secrets or credentials), confidence (low, medium, or high), `
+  + `body (at most ${MAX_WIKI_NOTE_BODY_LINES} lines, no secrets or credentials; note that the final inbox Markdown file has a hard 50-line total limit including ~${WIKI_INBOX_TYPICAL_HEADER_LINES} lines of YAML frontmatter and title heading, so prefer at most ${WIKI_INBOX_RECOMMENDED_BODY_LINES} body lines to avoid write-time truncation), confidence (low, medium, or high), `
   + `and evidenceIds (array of 1 to ${maxEvidence} IDs from the input, including at least one from the current review period). `
   + 'Omit wikiNotes or return an empty array if there are no durable factual findings.';
 

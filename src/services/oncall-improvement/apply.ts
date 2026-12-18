@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, unlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
@@ -5,17 +6,20 @@ import { ALL_CLI_IDS, createCliAdapterSync } from '../../adapters/cli/registry.j
 import type { CliId } from '../../adapters/cli/types.js';
 import { invalidateTeamRoleCache, readTeamRoleStrict, teamRolePaths, withTeamRoleLock, type RoleInjectMode } from '../../core/role-resolver.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
-import { validateCompiledWikiHostRoot, writeWikiInboxNote } from '../../core/wiki/index.js';
+import { renderWikiInboxNote, validateCompiledWikiHostRoot, writeWikiInboxNote } from '../../core/wiki/index.js';
+import { canonicalWikiRealpath, sameCanonicalWikiPath } from '../../core/wiki/store.js';
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLockSync } from '../../utils/file-lock.js';
 import { planSkillPublication, versionSkill, type SkillPublication, type SkillRegistry } from './skill-source.js';
 import {
   sha256,
+  wikiNoteFactDigest,
   type AppliedWikiInboxNote,
   type FileSnapshot,
   type ImprovementProposal,
   type ImprovementStore,
   type ImprovementWikiNote,
+  type SkippedDuplicateWikiInboxNote,
   type WikiInboxApplyResult,
 } from './store.js';
 
@@ -265,14 +269,41 @@ export interface WikiInboxApplyInput {
   denyRootsUnavailable?: boolean;
 }
 
+export interface WikiInboxNotePreview {
+  markdown: string;
+  lineCount: number;
+  maxLines: number;
+  truncated: boolean;
+  sha256: string;
+  factDigest: string;
+}
+
 export type WikiInboxValidationResult =
-  | { ok: true; canonicalRoot: string }
+  | { ok: true; canonicalRoot: string; dev: number; ino: number }
   | { ok: false; error: 'wiki_root_not_configured' | 'wiki_root_missing' | 'wiki_root_invalid' | 'wiki_root_denied' };
+
+function normalizeDenyRootsForHost(extraDenyRoots: readonly string[] | undefined): string[] | undefined {
+  if (!extraDenyRoots?.length) return undefined;
+  const out = new Set<string>();
+  for (const raw of extraDenyRoots) {
+    out.add(raw);
+    try { out.add(canonicalWikiRealpath(raw)); } catch { /* may not exist yet */ }
+  }
+  return [...out];
+}
 
 /**
  * Validate a bot's Compiled Wiki root before writing staging inbox notes:
- * checks syntax and worker-aligned deny boundaries via `validateCompiledWikiHostRoot`,
- * then verifies the root exists as a real non-symlink directory.
+ * checks syntax and daemon-side deny boundaries via `validateCompiledWikiHostRoot`,
+ * then pins the existing root with `O_NOFOLLOW | O_DIRECTORY` + `fstatSync` and
+ * re-validates `realpathSync.native` (so macOS case-insensitive aliases resolve
+ * to true on-disk casing).
+ *
+ * Note on deny-root parity: `runtime.ts` passes daemon-side deny roots from
+ * `resolveDashboardCompiledWikiHostDenyRoots` plus bot CLI credential roots and
+ * plugin paths. A live worker's effective sandbox snapshot can also incorporate
+ * session-level overrides and runtime credential sources, so the two sets are
+ * aligned on baseline host denies rather than guaranteed strictly identical.
  */
 export function validateWikiInboxTarget(target: WikiInboxApplyInput | undefined): WikiInboxValidationResult {
   if (!target || typeof target.root !== 'string' || !target.root.trim()) {
@@ -281,16 +312,19 @@ export function validateWikiInboxTarget(target: WikiInboxApplyInput | undefined)
   if (target.denyRootsUnavailable) {
     return { ok: false, error: 'wiki_root_denied' };
   }
+  const extraDenyRoots = normalizeDenyRootsForHost(target.extraDenyRoots);
   const hostCheck = validateCompiledWikiHostRoot(target.root, {
     homeDir: target.homeDir,
-    extraDenyRoots: target.extraDenyRoots,
+    extraDenyRoots,
   });
   if (!hostCheck.ok) {
     return { ok: false, error: hostCheck.reason };
   }
-  // Strip trailing slashes before lstatSync because POSIX lstat follows a
-  // symlink when given a trailing slash.
+  // Strip trailing slashes before lstatSync/openSync because POSIX lstat follows
+  // a symlink when given a trailing slash.
   const normalizedExpanded = resolve(hostCheck.expandedRoot);
+  const noFollow = constants.O_NOFOLLOW ?? 0;
+  const dirFlag = constants.O_DIRECTORY ?? 0;
   let expandedStat;
   try {
     expandedStat = lstatSync(normalizedExpanded);
@@ -300,14 +334,43 @@ export function validateWikiInboxTarget(target: WikiInboxApplyInput | undefined)
   }
   if (expandedStat.isSymbolicLink()) return { ok: false, error: 'wiki_root_denied' };
   if (!expandedStat.isDirectory()) return { ok: false, error: 'wiki_root_invalid' };
-  let canonicalRoot: string;
+
+  let fd: number;
   try {
-    canonicalRoot = realpathSync(normalizedExpanded);
-  } catch {
+    fd = openSync(normalizedExpanded, constants.O_RDONLY | dirFlag | noFollow);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { ok: false, error: 'wiki_root_missing' };
+    if (code === 'ELOOP') return { ok: false, error: 'wiki_root_denied' };
     return { ok: false, error: 'wiki_root_invalid' };
   }
-  if (canonicalRoot !== hostCheck.canonicalRoot) return { ok: false, error: 'wiki_root_denied' };
-  return { ok: true, canonicalRoot };
+  try {
+    const st = fstatSync(fd);
+    if (!st.isDirectory()) return { ok: false, error: 'wiki_root_invalid' };
+    if (st.dev !== expandedStat.dev || st.ino !== expandedStat.ino) {
+      return { ok: false, error: 'wiki_root_denied' };
+    }
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = canonicalWikiRealpath(normalizedExpanded);
+    } catch {
+      return { ok: false, error: 'wiki_root_invalid' };
+    }
+    if (!sameCanonicalWikiPath(canonicalRoot, hostCheck.canonicalRoot)) {
+      return { ok: false, error: 'wiki_root_denied' };
+    }
+    // Re-check against the native canonical path (closes Darwin case-alias gaps).
+    const nativeCheck = validateCompiledWikiHostRoot(canonicalRoot, {
+      homeDir: target.homeDir,
+      extraDenyRoots,
+    });
+    if (!nativeCheck.ok) {
+      return { ok: false, error: nativeCheck.reason };
+    }
+    return { ok: true, canonicalRoot, dev: st.dev, ino: st.ino };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 type ApplyOptions = {
@@ -318,6 +381,7 @@ type ApplyOptions = {
   wikiInbox?: () => WikiInboxApplyInput | undefined;
   afterWrite?: (index: number) => void;
   afterWikiNoteWrite?: (index: number, filename: string) => void;
+  beforeWikiNotePublish?: (ctx: { inboxDir: string; tmpPath: string }) => void;
 };
 
 function withTargets<T>(options: ApplyOptions, role: boolean, skillPaths: string[], operation: () => T): T {
@@ -377,57 +441,405 @@ function finish(options: ApplyOptions, id: string, from: ImprovementProposal['st
   });
 }
 
-const WIKI_INBOX_SOURCE = 'oncall-improvement';
-const WIKI_INBOX_HEAD_READ_BYTES = 4096;
+export const WIKI_INBOX_SOURCE = 'oncall-improvement';
+const WIKI_INBOX_MAX_READ_BYTES = 256 * 1024;
+const WIKI_INBOX_SOURCE_FILENAME_RE = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${WIKI_INBOX_SOURCE}-.+\\.md$`);
 
-function wikiNoteDigest(proposalId: string, note: ImprovementWikiNote): string {
+export function wikiNoteDigest(proposalId: string, note: ImprovementWikiNote): string {
   return sha256(JSON.stringify([proposalId, note.kind, note.entity, note.title, note.body]));
 }
 
-function findExistingInboxNoteFilename(
+export function buildWikiInboxNoteInput(proposalId: string, createdAtIso: string, note: ImprovementWikiNote) {
+  const digest = wikiNoteDigest(proposalId, note);
+  const factDigest = wikiNoteFactDigest(note);
+  return {
+    digest,
+    factDigest,
+    input: {
+      source: WIKI_INBOX_SOURCE,
+      entity: note.entity,
+      kind: note.kind,
+      title: note.title,
+      body: note.body,
+      confidence: note.confidence,
+      refs: [
+        `proposal:${proposalId}`,
+        `note:${digest.slice(0, 16)}`,
+        `fact:${factDigest.slice(0, 16)}`,
+        ...note.evidenceIds,
+      ],
+      createdAt: createdAtIso,
+    },
+  };
+}
+
+/**
+ * Pre-render the exact final on-disk Markdown (including frontmatter, heading,
+ * and 50-line budget truncation) for proposal review previews and recovery checks.
+ */
+export function formatWikiInboxNotePreview(
+  proposalId: string,
+  createdAt: number | string,
+  note: ImprovementWikiNote,
+): WikiInboxNotePreview {
+  const date = typeof createdAt === 'string' ? new Date(createdAt) : new Date(createdAt);
+  const createdAtIso = Number.isNaN(date.getTime()) ? '1970-01-01T00:00:00.000Z' : date.toISOString();
+  const { factDigest, input } = buildWikiInboxNoteInput(proposalId, createdAtIso, note);
+  const rendered = renderWikiInboxNote(input);
+  return {
+    markdown: rendered.markdown,
+    lineCount: rendered.lineCount,
+    maxLines: rendered.maxLines,
+    truncated: rendered.truncated,
+    sha256: rendered.sha256,
+    factDigest,
+  };
+}
+
+function readAllBounded(fd: number, maxBytes: number): { bytes: Buffer; tooLarge: boolean } {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const buf = Buffer.allocUnsafe(8192);
+  while (true) {
+    const n = readSync(fd, buf, 0, buf.length, total);
+    if (n <= 0) break;
+    const remaining = maxBytes + 1 - total;
+    const slice = n > remaining ? buf.subarray(0, remaining) : buf.subarray(0, n);
+    chunks.push(Buffer.from(slice));
+    total += slice.length;
+    if (total > maxBytes) {
+      return { bytes: Buffer.concat(chunks, total), tooLarge: true };
+    }
+  }
+  return { bytes: Buffer.concat(chunks, total), tooLarge: false };
+}
+
+interface ParsedInboxNote {
+  entity?: string;
+  kind?: string;
+  title?: string;
+  truncated: boolean;
+  refs?: unknown[];
+  body: string;
+}
+
+function parseInboxNoteMarkdown(text: string): ParsedInboxNote | undefined {
+  if (!text.startsWith('---\n')) return undefined;
+  const endFm = text.indexOf('\n---\n', 4);
+  if (endFm < 0) return undefined;
+  let entity: string | undefined;
+  let kind: string | undefined;
+  let title: string | undefined;
+  let truncated = false;
+  let refs: unknown[] | undefined;
+  for (const line of text.slice(4, endFm).split('\n')) {
+    try {
+      if (line.startsWith('entity: ')) {
+        const parsed = JSON.parse(line.slice('entity: '.length));
+        if (typeof parsed === 'string') entity = parsed;
+      } else if (line.startsWith('title: ')) {
+        const parsed = JSON.parse(line.slice('title: '.length));
+        if (typeof parsed === 'string') title = parsed;
+      } else if (line.startsWith('kind: ')) {
+        kind = line.slice('kind: '.length).trim();
+      } else if (line === 'truncated: true') {
+        truncated = true;
+      } else if (line.startsWith('refs: ')) {
+        const parsed = JSON.parse(line.slice('refs: '.length));
+        if (Array.isArray(parsed)) refs = parsed;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  const afterFm = text.slice(endFm + '\n---\n'.length);
+  const headingMarker = title !== undefined ? `\n# ${title}\n\n` : undefined;
+  let body = '';
+  if (headingMarker && afterFm.startsWith(headingMarker)) {
+    body = afterFm.slice(headingMarker.length);
+  } else {
+    const sepIdx = afterFm.indexOf('\n\n');
+    body = sepIdx >= 0 ? afterFm.slice(sepIdx + 2) : '';
+  }
+  if (body.endsWith('\n')) body = body.slice(0, -1);
+  return { entity, kind, title, truncated, refs, body };
+}
+
+type InboxScanResult =
+  | { kind: 'not_found' }
+  | { kind: 'matched'; filename: string; contentSha256: string }
+  | { kind: 'duplicate_fact'; filename: string }
+  | { kind: 'conflict'; filename: string }
+  | { kind: 'read_error'; error: 'wiki_inbox_read_failed' | 'wiki_root_changed' | 'wiki_inbox_write_failed'; filename?: string };
+
+function openPinnedInboxForScan(
   canonicalRoot: string,
+  expectedRoot: { dev: number; ino: number },
+):
+  | { ok: true; rootFd: number; inboxFd: number; inboxAnchor: string; inboxPath: string }
+  | { ok: false; missing: boolean; error: 'wiki_inbox_read_failed' | 'wiki_root_changed' | 'wiki_inbox_write_failed' } {
+  const dirFlags = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
+  let rootFd: number;
+  try {
+    rootFd = openSync(canonicalRoot, dirFlags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return { ok: false, missing: false, error: code === 'ENOENT' || code === 'ELOOP' ? 'wiki_root_changed' : 'wiki_inbox_read_failed' };
+  }
+  try {
+    const rootStat = fstatSync(rootFd);
+    if (!rootStat.isDirectory() || rootStat.dev !== expectedRoot.dev || rootStat.ino !== expectedRoot.ino) {
+      closeSync(rootFd);
+      return { ok: false, missing: false, error: 'wiki_root_changed' };
+    }
+    const rootAnchor = process.platform === 'linux' ? `/proc/self/fd/${rootFd}` : canonicalRoot;
+    const inboxPath = join(canonicalRoot, 'inbox');
+    const inboxInput = join(rootAnchor, 'inbox');
+    let inboxFd: number;
+    try {
+      inboxFd = openSync(inboxInput, dirFlags);
+    } catch (error) {
+      closeSync(rootFd);
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return { ok: false, missing: true, error: 'wiki_inbox_read_failed' };
+      if (code === 'ELOOP' || code === 'ENOTDIR') return { ok: false, missing: false, error: 'wiki_inbox_write_failed' };
+      return { ok: false, missing: false, error: 'wiki_inbox_read_failed' };
+    }
+    const inboxStat = fstatSync(inboxFd);
+    const inboxLstat = lstatSync(inboxPath);
+    if (
+      !inboxStat.isDirectory() ||
+      inboxLstat.isSymbolicLink() ||
+      !inboxLstat.isDirectory() ||
+      inboxLstat.dev !== inboxStat.dev ||
+      inboxLstat.ino !== inboxStat.ino ||
+      !sameCanonicalWikiPath(canonicalWikiRealpath(inboxPath), inboxPath)
+    ) {
+      closeSync(inboxFd);
+      closeSync(rootFd);
+      return { ok: false, missing: false, error: 'wiki_root_changed' };
+    }
+    const inboxAnchor = process.platform === 'linux' ? `/proc/self/fd/${inboxFd}` : inboxPath;
+    return { ok: true, rootFd, inboxFd, inboxAnchor, inboxPath };
+  } catch {
+    try { closeSync(rootFd); } catch { /* ignore */ }
+    return { ok: false, missing: false, error: 'wiki_inbox_read_failed' };
+  }
+}
+
+function scanInboxForNote(
+  canonicalRoot: string,
+  expectedRoot: { dev: number; ino: number },
   datePrefix: string,
   proposalId: string,
   digest: string,
-): string | undefined {
-  const inboxDir = join(canonicalRoot, 'inbox');
-  let dirStat;
-  try { dirStat = lstatSync(inboxDir); } catch { return undefined; }
-  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return undefined;
-  const prefix = `${datePrefix}-${WIKI_INBOX_SOURCE}-`;
-  const proposalRef = `proposal:${proposalId}`;
-  const noteRef = `note:${digest.slice(0, 16)}`;
-  const noFollow = constants.O_NOFOLLOW ?? 0;
-  const nonBlock = constants.O_NONBLOCK ?? 0;
-  let entries;
-  try { entries = readdirSync(inboxDir, { withFileTypes: true }); } catch { return undefined; }
-  for (const entry of entries) {
-    if (entry.isSymbolicLink() || !entry.isFile()) continue;
-    if (!entry.name.startsWith(prefix) || !entry.name.endsWith('.md')) continue;
-    let fd: number | undefined;
+  factDigest: string,
+  expectedContentSha256: string,
+  expectedTruncated: { kind: string; entity: string; title: string; body: string } | undefined,
+): InboxScanResult {
+  const opened = openPinnedInboxForScan(canonicalRoot, expectedRoot);
+  if (!opened.ok) {
+    return opened.missing ? { kind: 'not_found' } : { kind: 'read_error', error: opened.error };
+  }
+  try {
+    const proposalDatePrefix = `${datePrefix}-${WIKI_INBOX_SOURCE}-`;
+    const proposalRef = `proposal:${proposalId}`;
+    const noteRef = `note:${digest.slice(0, 16)}`;
+    const factRef = `fact:${factDigest.slice(0, 16)}`;
+    const noFollow = constants.O_NOFOLLOW ?? 0;
+    const nonBlock = constants.O_NONBLOCK ?? 0;
+    let entries;
     try {
-      fd = openSync(join(inboxDir, entry.name), constants.O_RDONLY | noFollow | nonBlock);
-      const st = fstatSync(fd);
-      // Accept nlink === 2 on this read-only O_NOFOLLOW scan because writeWikiInboxNote
-      // publishes via linkSync + unlinkSync; a crash between the two leaves nlink === 2.
-      if (!st.isFile() || (st.nlink !== 1 && st.nlink !== 2)) continue;
-      const buf = Buffer.alloc(Math.min(st.size, WIKI_INBOX_HEAD_READ_BYTES));
-      const bytesRead = buf.length > 0 ? readSync(fd, buf, 0, buf.length, 0) : 0;
-      const head = buf.subarray(0, bytesRead).toString('utf8');
-      const endFm = head.indexOf('\n---\n', 4);
-      if (head.startsWith('---\n') && endFm > 0) {
-        const refsLine = head.slice(4, endFm).split('\n').find(line => line.startsWith('refs: '));
-        if (refsLine) {
-          const parsedRefs = JSON.parse(refsLine.slice('refs: '.length));
-          if (Array.isArray(parsedRefs) && parsedRefs.includes(proposalRef) && parsedRefs.includes(noteRef)) {
-            return entry.name;
+      entries = readdirSync(opened.inboxAnchor, { withFileTypes: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      return code === 'ENOENT' ? { kind: 'not_found' } : { kind: 'read_error', error: 'wiki_inbox_read_failed' };
+    }
+    let duplicateFilename: string | undefined;
+    let firstReadError: string | undefined;
+    for (const entry of entries) {
+      if (!WIKI_INBOX_SOURCE_FILENAME_RE.test(entry.name)) continue;
+      const sameDate = entry.name.startsWith(proposalDatePrefix);
+      if (entry.isSymbolicLink() || !entry.isFile()) {
+        if (sameDate && !firstReadError) firstReadError = entry.name;
+        continue;
+      }
+      let fd: number | undefined;
+      try {
+        fd = openSync(join(opened.inboxAnchor, entry.name), constants.O_RDONLY | noFollow | nonBlock);
+        const st = fstatSync(fd);
+        // Accept nlink === 2 on this read-only O_NOFOLLOW scan because writeWikiInboxNote
+        // publishes via linkSync + unlinkSync; a crash between the two leaves nlink === 2.
+        if (!st.isFile() || (st.nlink !== 1 && st.nlink !== 2)) {
+          if (sameDate && !firstReadError) firstReadError = entry.name;
+          continue;
+        }
+        const { bytes, tooLarge } = readAllBounded(fd, WIKI_INBOX_MAX_READ_BYTES);
+        const text = bytes.toString('utf8');
+        const parsed = parseInboxNoteMarkdown(text);
+        const refs = parsed?.refs;
+        const isProposalMatch = sameDate && Array.isArray(refs) && refs.includes(proposalRef) && refs.includes(noteRef);
+        if (isProposalMatch) {
+          if (tooLarge) return { kind: 'conflict', filename: entry.name };
+          const actualSha256 = createHash('sha256').update(bytes).digest('hex');
+          if (actualSha256 === expectedContentSha256) {
+            return { kind: 'matched', filename: entry.name, contentSha256: actualSha256 };
+          }
+          // File carries our proposal/note markers, but its bytes diverge from the
+          // approved deterministic serialization: preserve it and report conflict.
+          return { kind: 'conflict', filename: entry.name };
+        }
+        if (!tooLarge && !duplicateFilename && parsed && parsed.kind && parsed.entity && parsed.title) {
+          if (!parsed.truncated) {
+            const candidateFact = wikiNoteFactDigest({
+              kind: parsed.kind as ImprovementWikiNote['kind'],
+              entity: parsed.entity,
+              title: parsed.title,
+              body: parsed.body,
+            });
+            if (candidateFact === factDigest) {
+              duplicateFilename = entry.name;
+            }
+          } else if (
+            expectedTruncated !== undefined &&
+            Array.isArray(refs) &&
+            refs.includes(factRef) &&
+            parsed.kind === expectedTruncated.kind &&
+            parsed.entity === expectedTruncated.entity &&
+            parsed.title === expectedTruncated.title &&
+            parsed.body === expectedTruncated.body
+          ) {
+            duplicateFilename = entry.name;
           }
         }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') continue;
+        if (sameDate && !firstReadError) firstReadError = entry.name;
+      } finally {
+        if (fd !== undefined) closeSync(fd);
       }
-    } catch { /* Ignore transient or unreadable entries. */ }
-    finally { if (fd !== undefined) closeSync(fd); }
+    }
+    if (firstReadError) {
+      return { kind: 'read_error', error: 'wiki_inbox_read_failed', filename: firstReadError };
+    }
+    if (duplicateFilename) {
+      return { kind: 'duplicate_fact', filename: duplicateFilename };
+    }
+    return { kind: 'not_found' };
+  } finally {
+    closeSync(opened.inboxFd);
+    closeSync(opened.rootFd);
+  }
+}
+
+/**
+ * Collect normalized fact digests already applied (in recent store history) or
+ * currently staged (unconsumed in `inbox/`) for a given canonical wiki root.
+ * Used during analysis to suppress cross-review duplicate facts.
+ */
+export function collectKnownWikiFactDigests(
+  store: ImprovementStore,
+  target: { canonicalRoot: string; dev: number; ino: number },
+): Set<string> {
+  const digests = new Set<string>();
+  try {
+    for (const proposal of store.read().proposals) {
+      const root = proposal.wikiInbox?.root;
+      if (!root || !sameCanonicalWikiPath(root, target.canonicalRoot)) continue;
+      for (const note of proposal.wikiInbox?.notes ?? []) {
+        if (note.factDigest) digests.add(note.factDigest);
+      }
+    }
+  } catch { /* Fail open on history lookup; apply-time dedup re-checks. */ }
+
+  const opened = openPinnedInboxForScan(target.canonicalRoot, { dev: target.dev, ino: target.ino });
+  if (!opened.ok) return digests;
+  const noFollow = constants.O_NOFOLLOW ?? 0;
+  const nonBlock = constants.O_NONBLOCK ?? 0;
+  try {
+    for (const entry of readdirSync(opened.inboxAnchor, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.isSymbolicLink() || !WIKI_INBOX_SOURCE_FILENAME_RE.test(entry.name)) continue;
+      let fd: number | undefined;
+      try {
+        fd = openSync(join(opened.inboxAnchor, entry.name), constants.O_RDONLY | noFollow | nonBlock);
+        const st = fstatSync(fd);
+        if (!st.isFile() || (st.nlink !== 1 && st.nlink !== 2)) continue;
+        const { bytes, tooLarge } = readAllBounded(fd, WIKI_INBOX_MAX_READ_BYTES);
+        if (tooLarge) continue;
+        const parsed = parseInboxNoteMarkdown(bytes.toString('utf8'));
+        if (parsed && !parsed.truncated && parsed.kind && parsed.entity && parsed.title) {
+          digests.add(wikiNoteFactDigest({
+            kind: parsed.kind as ImprovementWikiNote['kind'],
+            entity: parsed.entity,
+            title: parsed.title,
+            body: parsed.body,
+          }));
+        }
+      } catch { /* Ignore unreadable entries during best-effort pre-filter. */ }
+      finally { if (fd !== undefined) closeSync(fd); }
+    }
+  } catch { /* Ignore unreadable inbox during best-effort pre-filter. */ }
+  finally {
+    closeSync(opened.inboxFd);
+    closeSync(opened.rootFd);
+  }
+  return digests;
+}
+
+function findAppliedFactInStore(
+  store: ImprovementStore,
+  excludeProposalId: string,
+  canonicalRoot: string,
+  factDigest: string,
+): string | undefined {
+  for (const proposal of store.read().proposals) {
+    if (proposal.id === excludeProposalId) continue;
+    const root = proposal.wikiInbox?.root;
+    if (!root || !sameCanonicalWikiPath(root, canonicalRoot)) continue;
+    const match = proposal.wikiInbox?.notes.find(item => item.factDigest === factDigest);
+    if (match) return match.filename;
   }
   return undefined;
+}
+
+/**
+ * Settle a proposal's pending `wikiInbox` when evidence authority is confirmed
+ * revoked (without waiting for `configEpoch` to bump). Preserves already-written
+ * notes as `partial` and marks zero-write proposals as `skipped`.
+ */
+export function abortPendingWikiInbox(options: ApplyOptions, id: string, reason: string): void {
+  try {
+    withFileLockSync(`${options.store.path}.wiki-inbox`, () => {
+      options.store.transaction(state => {
+        const proposal = state.proposals.find(
+          p => p.id === id && (p.state === 'applying' || p.state === 'applied') && p.wikiInbox?.status === 'pending',
+        );
+        if (!proposal || !proposal.wikiInbox) return { value: undefined, changed: false };
+        const hasWritten = proposal.wikiInbox.notes.length > 0;
+        proposal.wikiInbox = {
+          ...proposal.wikiInbox,
+          status: hasWritten ? 'partial' : 'skipped',
+          error: reason,
+        };
+        proposal.error = reason;
+        if (proposal.state === 'applying' && !proposal.hasSnapshot) {
+          proposal.state = hasWritten ? 'applied' : 'conflict';
+        }
+        return { value: undefined };
+      });
+    }, { maxWaitMs: 0 });
+  } catch (error) {
+    if (!(error instanceof FileLockTimeoutError)) throw error;
+  }
+}
+
+function classifyWikiWriteError(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'wiki_root_missing' || code === 'wiki_root_changed' || code === 'wiki_root_denied' || code === 'wiki_root_invalid') {
+    return code;
+  }
+  return 'wiki_inbox_write_failed';
 }
 
 function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: ImprovementWikiNote[]): void {
@@ -439,8 +851,11 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
     const wikiOnly = latest.state === 'applying';
     const expectedState = latest.state;
     const written: AppliedWikiInboxNote[] = [...latest.wikiInbox.notes];
+    const duplicates: SkippedDuplicateWikiInboxNote[] = [...(latest.wikiInbox.duplicates ?? [])];
     const byDigest = new Map(written.map(item => [item.digest, item]));
+    const dupByDigest = new Set(duplicates.map(item => item.digest));
     let pinnedRoot = latest.wikiInbox.root ?? latest.wikiRoot;
+    let pinnedIdentity: { dev: number; ino: number } | undefined;
     const persist = (status: WikiInboxApplyResult['status'], error?: string): void => {
       options.store.transaction(state => {
         const proposal = state.proposals.find(p => p.id === id && p.state === expectedState && p.wikiInbox?.status === 'pending');
@@ -448,12 +863,16 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
         proposal.wikiInbox = {
           status,
           notes: [...written],
+          ...(duplicates.length ? { duplicates: [...duplicates] } : {}),
           ...(pinnedRoot ? { root: pinnedRoot } : {}),
           ...(error ? { error } : {}),
         };
         if (status !== 'pending') {
           if (error) proposal.error = error;
-          if (wikiOnly) proposal.state = written.length > 0 ? 'applied' : 'conflict';
+          if (wikiOnly) {
+            const allDeduplicated = written.length === 0 && duplicates.length > 0 && status === 'skipped' && error === 'duplicate_fact';
+            proposal.state = written.length > 0 || allDeduplicated ? 'applied' : 'conflict';
+          }
         }
         return { value: undefined };
       });
@@ -464,6 +883,10 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
     }
     if (!options.current(latest)) {
       persist(written.length > 0 ? 'partial' : 'skipped', 'authority_changed');
+      return;
+    }
+    if (latest.includeWikiNotes !== true) {
+      persist(written.length > 0 ? 'partial' : 'skipped', 'wiki_notes_confirmation_required');
       return;
     }
     const createdDate = typeof latest.createdAt === 'number' && Number.isFinite(latest.createdAt)
@@ -484,12 +907,17 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
         persist(written.length > 0 ? 'partial' : 'skipped', 'authority_changed');
         return;
       }
-      const target = validateWikiInboxTarget(options.wikiInbox?.());
+      const rawTargetInput = options.wikiInbox?.();
+      const target = validateWikiInboxTarget(rawTargetInput);
       if (!target.ok) {
         persist(written.length > 0 ? 'partial' : 'skipped', target.error);
         return;
       }
-      if (pinnedRoot && target.canonicalRoot !== pinnedRoot) {
+      if (pinnedRoot && !sameCanonicalWikiPath(target.canonicalRoot, pinnedRoot)) {
+        persist(written.length > 0 ? 'partial' : 'skipped', 'wiki_root_changed');
+        return;
+      }
+      if (pinnedIdentity && (target.dev !== pinnedIdentity.dev || target.ino !== pinnedIdentity.ino)) {
         persist(written.length > 0 ? 'partial' : 'skipped', 'wiki_root_changed');
         return;
       }
@@ -497,34 +925,91 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
         pinnedRoot = target.canonicalRoot;
         persist('pending');
       }
-      const digest = wikiNoteDigest(latest.id, note);
-      if (byDigest.has(digest)) continue;
-      const existing = findExistingInboxNoteFilename(target.canonicalRoot, datePrefix, latest.id, digest);
-      if (existing) {
-        const record: AppliedWikiInboxNote = { digest, filename: existing, entity: note.entity, title: note.title };
+      pinnedIdentity ??= { dev: target.dev, ino: target.ino };
+
+      const { digest, factDigest, input: noteInput } = buildWikiInboxNoteInput(latest.id, createdAt, note);
+      if (byDigest.has(digest) || dupByDigest.has(digest)) continue;
+      let rendered;
+      try {
+        rendered = renderWikiInboxNote(noteInput);
+      } catch {
+        persist(written.length > 0 ? 'partial' : 'failed', 'wiki_inbox_write_failed');
+        return;
+      }
+      const parsedExpected = rendered.truncated ? parseInboxNoteMarkdown(rendered.content) : undefined;
+      const scan = scanInboxForNote(
+        target.canonicalRoot,
+        { dev: target.dev, ino: target.ino },
+        datePrefix,
+        latest.id,
+        digest,
+        factDigest,
+        rendered.sha256,
+        parsedExpected && parsedExpected.kind && parsedExpected.entity && parsedExpected.title
+          ? { kind: parsedExpected.kind, entity: parsedExpected.entity, title: parsedExpected.title, body: parsedExpected.body }
+          : undefined,
+      );
+      if (scan.kind === 'matched') {
+        const record: AppliedWikiInboxNote = {
+          digest,
+          factDigest,
+          contentSha256: scan.contentSha256,
+          filename: scan.filename,
+          entity: note.entity,
+          title: note.title,
+          ...(rendered.truncated ? { truncated: true } : {}),
+        };
         written.push(record);
         byDigest.set(digest, record);
         persist('pending');
         continue;
       }
+      if (scan.kind === 'conflict') {
+        persist(written.length > 0 ? 'partial' : 'failed', 'wiki_inbox_content_conflict');
+        return;
+      }
+      if (scan.kind === 'read_error') {
+        persist(written.length > 0 ? 'partial' : 'failed', scan.error);
+        return;
+      }
+      const duplicateFilename = scan.kind === 'duplicate_fact'
+        ? scan.filename
+        : findAppliedFactInStore(options.store, latest.id, target.canonicalRoot, factDigest);
+      if (duplicateFilename !== undefined) {
+        duplicates.push({
+          digest,
+          factDigest,
+          entity: note.entity,
+          title: note.title,
+          reason: 'duplicate_fact',
+          existingFilename: duplicateFilename,
+          evidenceIds: note.evidenceIds,
+        });
+        dupByDigest.add(digest);
+        persist('pending');
+        continue;
+      }
       let result;
       try {
-        result = writeWikiInboxNote(target.canonicalRoot, {
-          source: WIKI_INBOX_SOURCE,
-          entity: note.entity,
-          kind: note.kind,
-          title: note.title,
-          body: note.body,
-          confidence: note.confidence,
-          refs: [`proposal:${latest.id}`, `note:${digest.slice(0, 16)}`, ...note.evidenceIds],
-          createdAt,
+        const extraDenyRoots = normalizeDenyRootsForHost(rawTargetInput?.extraDenyRoots);
+        result = writeWikiInboxNote(target.canonicalRoot, noteInput, {
+          createRoot: false,
+          expectedRoot: { canonicalPath: target.canonicalRoot, dev: target.dev, ino: target.ino },
+          validateRoot: root => validateCompiledWikiHostRoot(root, {
+            homeDir: rawTargetInput?.homeDir,
+            extraDenyRoots,
+          }).ok,
+          beforePublish: options.beforeWikiNotePublish,
         });
-      } catch {
-        persist(written.length > 0 ? 'partial' : 'failed', 'wiki_inbox_write_failed');
+      } catch (error) {
+        const errCode = classifyWikiWriteError(error);
+        persist(written.length > 0 ? 'partial' : 'failed', errCode);
         return;
       }
       const record: AppliedWikiInboxNote = {
         digest,
+        factDigest,
+        contentSha256: result.contentSha256 ?? rendered.sha256,
         filename: result.filename,
         entity: note.entity,
         title: note.title,
@@ -534,6 +1019,10 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
       byDigest.set(digest, record);
       persist('pending');
       options.afterWikiNoteWrite?.(written.length - 1, result.filename);
+    }
+    if (written.length === 0 && duplicates.length > 0) {
+      persist('skipped', 'duplicate_fact');
+      return;
     }
     persist('applied');
   }, { maxWaitMs: 0 });
@@ -552,6 +1041,7 @@ export function applyImprovement(options: ApplyOptions, id: string): void {
   const found = options.store.readProposal(id);
   if (!found) return;
   const wikiNotes = found.wikiNotes ?? [];
+  const wikiNotesConfirmed = found.includeWikiNotes === true;
   if (found.state === 'applied') {
     if (found.wikiInbox?.status === 'pending') {
       applyProposalWikiNotesBestEffort(options, id, wikiNotes);
@@ -561,6 +1051,17 @@ export function applyImprovement(options: ApplyOptions, id: string): void {
   if (found.state !== 'approved') return;
   const edits = found.edits.filter(edit => found.selected?.includes(edit.targetId) ?? true);
   if (!edits.length && wikiNotes.length) {
+    if (!wikiNotesConfirmed) {
+      options.store.transaction(state => {
+        const fresh = state.proposals.find(p => p.id === id);
+        if (!fresh || fresh.state !== 'approved') return { value: undefined, changed: false };
+        fresh.state = 'conflict';
+        fresh.error = 'wiki_notes_confirmation_required';
+        fresh.wikiInbox = { status: 'skipped', notes: [], error: 'wiki_notes_confirmation_required' };
+        return { value: undefined };
+      });
+      return;
+    }
     const claimed = options.store.transaction(state => {
       const fresh = state.proposals.find(p => p.id === id);
       if (!fresh || fresh.state !== 'approved') return { value: false, changed: false };
@@ -641,8 +1142,14 @@ export function applyImprovement(options: ApplyOptions, id: string): void {
         if (!proposal) return { value: false, changed: false };
         proposal.state = 'applied';
         if (publications?.length) proposal.publications = publications;
-        if (wikiNotes.length) proposal.wikiInbox ??= { status: 'pending', notes: [] };
-        return { value: wikiNotes.length > 0 };
+        if (wikiNotes.length) {
+          if (wikiNotesConfirmed) {
+            proposal.wikiInbox ??= { status: 'pending', notes: [] };
+            return { value: true };
+          }
+          proposal.wikiInbox = { status: 'skipped', notes: [], error: 'wiki_notes_not_included' };
+        }
+        return { value: false };
       });
     });
   } catch {
