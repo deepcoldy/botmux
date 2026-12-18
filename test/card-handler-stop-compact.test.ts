@@ -2085,7 +2085,7 @@ describe('live card rendering of command buttons and the apply-now effort note',
     expect(offered('codex-app', true)).toHaveLength(0);
     expect(offered('codex-app')).toHaveLength(1);
     expect(offered('codex-app')[0].value).toMatchObject({ detail_token: 'opaque', card_nonce: 'nonce', session_id: SID });
-    expect(offered('codex-app')[0].text.content).toContain('3 条工具记录');
+    expect(offered('codex-app')[0].text.content).toContain(String(details.count));
   });
   const HIDDEN = ['output', 'compact', 'stop', 'substitute'];
 

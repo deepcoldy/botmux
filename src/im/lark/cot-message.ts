@@ -1933,8 +1933,8 @@ export function openCodexAppDetails(ds: DaemonSession, token: string): 'unavaila
   const state = recentStates.get(ds)?.get(key);
   if (state) return state.disabled ? 'unavailable' : 'existing';
   if (retiredKeys.get(ds)?.includes(key)) return 'unavailable';
-  // Only an explicit click on this exact snapshot may create a terminal
-  // bubble. A late worker event must never get the same authority.
+  // Only a click or a failed card delivery for this exact snapshot may
+  // create a terminal bubble. A late worker event has no such authority.
   if (!publishThinkingUpdate(ds, msg, 'legacy', () => currentDetails(ds)?.token === token, true)) return 'unavailable';
   // The native pump now owns the entries. Only keep the button identity.
   details.msg = { ...msg, entries: [] };

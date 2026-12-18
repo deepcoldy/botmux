@@ -19,15 +19,19 @@ export function trackStartingCardPublication<T>(ds: DaemonSession, post: Promise
 
 /** No extra microtask for sessions with no starting card. Disabled cards and
  * non-Lark sessions retain their existing independent thinking policy. */
-export function pendingStartingCardPublication(ds: DaemonSession): Promise<void> | undefined {
+export function pendingStartingCardPublication(ds: DaemonSession, options?: { waitForSettlement?: boolean }): Promise<void> | undefined {
   if (!posts.get(ds)?.size) return undefined;
+  const settled = (async () => {
+    while (posts.get(ds)?.size) await Promise.all([...posts.get(ds)!]);
+  })();
+  // A non-blocking delivery observer needs the actual outcome even when
+  // the native sender's ordering budget has elapsed.
+  if (options?.waitForSettlement) return settled;
   return (async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        (async () => {
-          while (posts.get(ds)?.size) await Promise.all([...posts.get(ds)!]);
-        })(),
+        settled,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('starting card publication timed out')), 15_000);
           timer.unref?.();

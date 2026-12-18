@@ -409,7 +409,7 @@ import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
 import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
-  cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails,
+  cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
@@ -1364,7 +1364,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
     ...(taskProgress ? { taskProgress } : {}),
-    ...(resolvedCli === 'codex-app' ? { executionDetails: codexAppDetailsButton(ds) } : {}),
+    ...(isCodexAppCliId(resolvedCli) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
     ...(commandButtons ? { commandButtons } : {}),
     ...(advisorNote ? { advisorNote } : {}),
     ...(advisorControl ? { advisorControl } : {}),
@@ -7715,6 +7715,10 @@ function isStreamingCardParkedOrPending(ds: DaemonSession): boolean {
   );
 }
 
+// A newer repaint may replace a queued button PATCH. Keep the fallback
+// with the card until delivery, not with a single queued render.
+const pendingDetailsButton = new WeakMap<DaemonSession, { cardId?: string; token: string; owns: () => boolean }>();
+
 /** Defer Codex App's native bubble only when a usable main card can offer it. */
 function deferToStreamingCard(
   ds: DaemonSession,
@@ -7731,20 +7735,24 @@ function deferToStreamingCard(
 
   // The first POST may already have rendered without the button. Don't
   // block IPC or let a late POST repaint a successor card.
-  const pending = posting && pendingStartingCardPublication(ds);
+  const token = codexAppDetailsButton(ds)?.token;
+  if (!token) return true;
+  const pending = posting && pendingStartingCardPublication(ds, { waitForSettlement: true });
+  if (posting && !pending && !hasCard()) return false;
+  pendingDetailsButton.set(ds, { token, owns });
   if (!pending) {
     refreshStreamingCardUsage(ds, { stateChange: true });
     return true;
   }
-  const token = codexAppDetailsButton(ds)?.token;
   void pending.then(() => {
-    if (!owns() || !token || codexAppDetailsButton(ds)?.token !== token) return;
+    const details = pendingDetailsButton.get(ds);
+    // POST reconciliation can already have queued the terminal card with
+    // this button. Never repaint it as working or race its delivery.
+    if (details?.token !== token || details.cardId || !owns() || codexAppDetailsButton(ds)?.token !== token) return;
     if (hasCard()) return refreshStreamingCardUsage(ds, { stateChange: true });
-    // A failed POST leaves a cardless turn. Fall back to the live snapshot.
-    const latest = ds.lastThinkingUpdate;
-    if (latest?.turnId === msg.turnId && latest.dispatchAttempt === msg.dispatchAttempt) {
-      handleCotThinkingUpdate(ds, { type: 'thinking_update', ...latest });
-    }
+    // The terminal may already have cleared lastThinkingUpdate.
+    pendingDetailsButton.delete(ds);
+    openCodexAppDetails(ds, token);
   }).catch(error => logger.warn(`[${tag(ds)}] execution details refresh skipped: ${String(error)}`));
   return true;
 }
@@ -11594,6 +11602,9 @@ export function scheduleCardPatch(
   if (streamingCardDisabled(ds, turnId)) return false;
   const cardId = opts?.detachedCard?.cardId ?? ds.streamCardId;
   if (!cardId || cardId === CARD_POSTING_SENTINEL) return false;
+  const details = pendingDetailsButton.get(ds);
+  if (details && !details.cardId && !opts?.detachedCard && !isStreamingCardParkedOrPending(ds)
+    && codexAppDetailsButton(ds)?.token === details.token) details.cardId = cardId;
   const userOnSettled = opts?.onSettled;
   const dedupRetry = opts?.dedupRetry;
   if (!userOnSettled && !dedupRetry) postTerminalCardSettles.delete(ds);
@@ -11681,8 +11692,11 @@ function flushCardPatch(ds: DaemonSession): void {
     inFlightStreamingCardPatchVisibleStatus.delete(ds);
   }
   let patchSucceeded = false;
+  const details = pendingDetailsButton.get(ds);
+  let writeStarted = false;
   updateMessage(appId, cardId, json, { beforeWrite: () => {
     if (!writeFence?.()) throw new Error('Streaming-card PATCH no longer owns its original card');
+    writeStarted = true;
   } })
     .then(() => {
       patchSucceeded = true;
@@ -11716,6 +11730,14 @@ function flushCardPatch(ds: DaemonSession): void {
           logger.debug(`[${tag(ds)}] Stale card ${cardId.substring(0, 12)} ${reason} (current: ${ds.streamCardId?.substring(0, 12) ?? 'none'})`);
         }
         return;
+      }
+      // Let a queued repaint carrying the same button try first. Preflight
+      // refusals, obsolete cards and withdrawn messages never open a bubble.
+      if (details && details.cardId === cardId && pendingDetailsButton.get(ds) === details
+        && writeStarted && ds.pendingCardId !== cardId && writeFence?.() && details.owns()
+        && !isStreamingCardParkedOrPending(ds)) {
+        pendingDetailsButton.delete(ds);
+        openCodexAppDetails(ds, details.token);
       }
       const response = typeof err === 'object' && err !== null
         ? (err as { response?: { status?: unknown; data?: { code?: unknown; msg?: unknown; log_id?: unknown; logId?: unknown } } }).response
@@ -11754,6 +11776,9 @@ function flushCardPatch(ds: DaemonSession): void {
         if (wasStarting && patchVisibleStatus === 'working') {
           syncUsageRefreshTimer(ds);
         }
+      }
+      if (confirmedDelivery && details && details.cardId === cardId && pendingDetailsButton.get(ds) === details) {
+        pendingDetailsButton.delete(ds);
       }
       onSettled?.(confirmedDelivery);
       // A re-render can queue the exact same state while this PATCH is in
@@ -37230,7 +37255,7 @@ function setupWorkerHandlers(
           }
           break;
         }
-        const deferred = effectiveCliId === 'codex-app' && deferToStreamingCard(ds, msg,
+        const deferred = isCodexAppCliId(effectiveCliId) && deferToStreamingCard(ds, msg,
           () => ownsLifecycleMutation() && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt));
         // Grok public activity is enabled for dynamic replies. Preserve its
         // legacy message layout unless the user explicitly requests /cot show.
