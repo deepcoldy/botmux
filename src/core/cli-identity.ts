@@ -3518,20 +3518,13 @@ export function prepareTriggerUserCliEnv(
   // Lark binding owns lark-cli). Git attribution is an independent opt-in and
   // must still be installed; otherwise an explicit request silently falls back
   // to the host's author/committer.
-  if (!policy?.enabled || (!policy.tools.length && !gitCommitIdentity) || !sessionDataDir) {
-    if (sessionDataDir) {
-      const binDir = sessionIdentityBinDir(sessionDataDir, sessionId);
-      const real = findRealToolBinary('bytedcli', options?.effectivePath ?? childEnv.PATH, [binDir]);
-      if (real) {
-        mkdirSync(binDir, { recursive: true });
-        installBytedcliAuditWrapper(binDir, sessionDataDir, sessionId, execution?.appId ?? '', real, false, options?.canonicalPaths === true);
-        childEnv.PATH = [binDir, ...(childEnv.PATH ?? '').split(delimiter).filter(p => p !== binDir)].join(delimiter);
-        applyLoginShellPathShim(childEnv, binDir, { pathValue: options?.effectivePath ?? childEnv.PATH,
-          effectiveShell: options?.effectiveShell, canonicalPaths: options?.canonicalPaths });
-      }
-    }
-    return [];
-  }
+  //
+  // Contract: when identity policy is off / no governed tools, this path must
+  // leave the real binary and any operator-provided shim untouched. Invocation
+  // auditing for governed bytedcli sessions is attached in the wrapping loop
+  // below; installing an observation wrapper here would change the off-policy
+  // execution PATH and break the native/operator-shim contract.
+  if (!policy?.enabled || (!policy.tools.length && !gitCommitIdentity) || !sessionDataDir) return [];
   const canonicalPaths = options?.canonicalPaths === true;
   sessionDataDir = sessionVisiblePath(sessionDataDir, canonicalPaths);
   childEnv.SESSION_DATA_DIR = sessionDataDir;
@@ -3646,14 +3639,10 @@ export function prepareTriggerUserCliEnv(
       log(`[trigger-user-auth] WARN could not wrap ${tool}: ${(e as Error).message}`);
     }
   }
-  if (!identityTools.includes('bytedcli') && !strictBroker) {
-    const real = findRealToolBinary('bytedcli', toolSearchPath, [wrapperDir]);
-    if (real) {
-      installBytedcliAuditWrapper(wrapperDir, sessionDataDir, sessionId, execution?.appId ?? '',
-        sessionVisiblePath(real, canonicalPaths), false, canonicalPaths);
-      installedAny = true;
-    }
-  }
+  // Do not install an observation-only bytedcli wrapper when bytedcli is not a
+  // governed identity tool: that would alter the native/operator-shim PATH
+  // contract (e.g. lark-cli-only or capability-off sessions). Governed bytedcli
+  // auditing is attached inside the wrapping loop above.
   if (missingTools.length) {
     log(`[trigger-user-auth] WARN governed tool(s) missing from host daemon PATH (${missingTools.join(', ')}); `
       + `calls will exit ${IDENTITY_DENIED_EXIT_CODE} instead of falling back to host credentials — `

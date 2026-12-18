@@ -14,6 +14,11 @@ export function createLegacyBytedcliRegistry(privateRoot:string):BytedcliCommand
   const legacyCustomSources:Record<string,string>={};
   const legacyCustomBaseline:Record<string,NonNullable<ReturnType<typeof parseBytedcliOperationPolicy>>['customCommands']>={};
   const add=(raw:unknown,botAppId?:string)=>withBytedcliRegistrySync(seed,()=>{
+    // A scope with no legacy policy at all (missing global file, or a bot without
+    // bytedcliOperationPolicy) has no legacy declarations to fingerprint or
+    // merge-track. Registering a source key here would both invent an empty
+    // baseline and, for non-`cli_*` local bot IDs, fail the registry key schema.
+    if(raw===undefined||raw===null)return;
     const policy=parseBytedcliOperationPolicy(raw);
     legacyCustomSources[botAppId??'global']=legacyCustomFingerprint(policy?.customCommands);
     legacyCustomBaseline[botAppId??'global']=policy?.customCommands??[];

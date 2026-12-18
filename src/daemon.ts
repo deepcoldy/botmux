@@ -39812,7 +39812,6 @@ async function waitForManagedActivationCommit(index: number, appId: string): Pro
 export async function startDaemon(botIndex?: number): Promise<void> {
   // Fresh and strict even if an earlier module read warmed a valid TTL cache.
   readGlobalConfig({ strict: true });
-  if(!isCoreOnlyProcess())(await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   observeExecutionCapacityStartup(botIndex);
   setProjectWorkstreamPool({ findActiveBySessionId });
   if (feedbackMaintenanceActive(config.session.dataDir)) {
@@ -39839,6 +39838,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // live Lark session too. The rejection is logged loudly at error level — this
   // is a backstop for the next missed `.catch`, not permission to omit them.
   installDaemonRejectionGuard(logger);
+
+  // Initialize the bytedcli command registry AFTER the rejection guard is in
+  // place: the wiring test requires no `await` before the guard, and registry
+  // initialization must remain strict (fail closed) for the daemon.
+  if(!isCoreOnlyProcess())(await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
 
   // Optional provider-neutral coordination process. `shadow` proves the
   // configured provider speaks the public contract without replacing the live
