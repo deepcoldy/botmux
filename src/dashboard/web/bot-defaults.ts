@@ -35,6 +35,19 @@ export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
   'advanced',
 ];
 
+/**
+ * 导航条 role="tablist" 里的纯页内配置分类（顺序即显示顺序）。
+ * Oncall 值班是独立工作台入口，不在 tablist 内：它仍保留在 {@link BOT_DEFAULTS_TABS}
+ * 中，供路由解析、深链归一化、⌘K 索引与区块登记表使用。
+ */
+export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
+  'common',
+  'sessions',
+  'security',
+  'cards',
+  'advanced',
+];
+
 export const BOT_DEFAULTS_TAB_LABEL_KEYS: Readonly<Record<BotDefaultsTab, string>> = {
   common: 'botDefaults.tabCommon',
   oncall: 'botDefaults.tabOncall',

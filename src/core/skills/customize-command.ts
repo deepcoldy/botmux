@@ -56,7 +56,9 @@ import {
   validateFragmentOverride,
 } from '../../skills/prompt-fragments.js';
 import { BUILTIN_SKILLS } from '../../skills/definitions.js';
+import { effectiveBuiltinSkillContent } from '../../skills/effective-builtins.js';
 import { builtinSkillContent } from '../../skills/injection-mode.js';
+import { renderFullSendSkillTemplate } from '../../skills/reply-style-guide.js';
 import {
   exportBundle,
   parseBundle,
@@ -280,7 +282,13 @@ function cmdSkill(args: string[]): CustomizeCommandResult {
     case 'show': {
       const name = rest[0];
       if (!name) return err('用法：botmux customize skill show <name>', 2);
-      const body = builtinSkillContent(name);
+      // An exported template must survive re-import as a standalone override.
+      // The shorter session guide links to factory-only resources, so export
+      // the complete inlined template (layout chapter + XPI gating included)
+      // rather than the compact rendered guide or the raw untransformed body.
+      const body = name === 'botmux-send'
+        ? effectiveBuiltinSkillContent(name, renderFullSendSkillTemplate())
+        : builtinSkillContent(name);
       if (body === undefined) return err(`${name} 已停用或不存在`, 1);
       return ok(body);
     }

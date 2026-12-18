@@ -97,28 +97,77 @@ export const BRIDGE_NOTHING_TO_SEND_SENTINEL = 'BOTMUX_NOTHING_TO_SEND';
  *  instruction surface moved to the new name. */
 export const BRIDGE_NO_REPLY_SENTINEL_LEGACY = 'BOTMUX_NO_REPLY';
 
-const OAI_MEMORY_CITATION_OPEN = '<oai-mem-citation>';
-const OAI_MEMORY_CITATION_SUFFIX = /^<oai-mem-citation>\s*<citation_entries>(?:(?!<\/citation_entries>)[\s\S])*?<\/citation_entries>\s*<rollout_ids>(?:(?!<\/rollout_ids>)[\s\S])*?<\/rollout_ids>\s*<\/oai-mem-citation>\s*$/;
+/** Memory-attribution envelope tag families. Codex emits
+ *  `<oai-mem-citation>`; TRAE CLI 0.223.0+ (traex) renamed it to
+ *  `<trae-mem-citation>` while keeping the identical
+ *  `<citation_entries>` / `<rollout_ids>` body. Every user-facing copy of a
+ *  turn must clean both, with open/close tags matched per family. */
+export const MEMORY_CITATION_TAG_NAMES: readonly ['oai-mem-citation', 'trae-mem-citation'] = [
+  'oai-mem-citation',
+  'trae-mem-citation',
+];
 
-/** Remove TraeX/Codex's internal memory-attribution envelope when it is a
- * complete suffix of an outbound answer. The rollout keeps the block in its
- * source transcript; only the copy headed to a user-facing surface is cleaned.
+function buildMemoryCitationSuffixPattern(tag: string): RegExp {
+  // The tag name is a compile-time constant from MEMORY_CITATION_TAG_NAMES.
+  // The tempered tokens keep the large-malformed-input case linear instead
+  // of backtracking over repeated section markers.
+  return new RegExp(
+    `^<${tag}>\\s*`
+      + '<citation_entries>(?:(?!</citation_entries>)[\\s\\S])*?</citation_entries>\\s*'
+      + '<rollout_ids>(?:(?!</rollout_ids>)[\\s\\S])*?</rollout_ids>\\s*'
+      + `</${tag}>\\s*$`,
+  );
+}
+
+const MEMORY_CITATION_SUFFIX_PATTERNS: ReadonlyMap<string, RegExp> = new Map(
+  MEMORY_CITATION_TAG_NAMES.map(tag => [tag, buildMemoryCitationSuffixPattern(tag)]),
+);
+
+/** True when `text` contains a raw memory-citation envelope OPEN tag of either
+ *  family — including blocks the strict suffix stripper deliberately preserves
+ *  (inline, mid-body, malformed). Fail-closed CoT/evidence surfaces use this
+ *  to avoid rendering a residual internal envelope. Mirrors the historical
+ *  `prose.includes('<oai-mem-citation>')` check. */
+export function containsMemoryCitationOpenTag(text: string): boolean {
+  return MEMORY_CITATION_TAG_NAMES.some(tag => text.includes(`<${tag}>`));
+}
+
+/** Remove Codex/TraeX's internal memory-attribution envelope when it is a
+ *  complete suffix of an outbound answer. The rollout keeps the block in its
+ *  source transcript; only the copy headed to a user-facing surface is cleaned.
+ *
+ *  Supports both `<oai-mem-citation>` (Codex) and `<trae-mem-citation>`
+ *  (TRAE CLI 0.223.0+); the open and close tag of a block must be the same
+ *  family, so a cross-mismatched envelope is left untouched.
  *
  * Deliberately conservative:
  *   - the block must begin at a line boundary and be the final non-whitespace
  *     content;
  *   - both required child sections and every closing tag must be present;
- *   - inline/mid-body mentions, malformed blocks, and fenced examples (whose
- *     closing fence follows the XML) are preserved verbatim. */
-export function stripTrailingOaiMemoryCitation(text: string): string {
-  const start = text.lastIndexOf(OAI_MEMORY_CITATION_OPEN);
-  if (start < 0) return text;
-  if (start > 0 && text[start - 1] !== '\n' && text[start - 1] !== '\r') return text;
-  if (!OAI_MEMORY_CITATION_SUFFIX.test(text.slice(start))) return text;
+ *   - inline/mid-body mentions, malformed blocks, cross-family mismatches, and
+ *     fenced examples (whose closing fence follows the XML) are preserved
+ *     verbatim. */
+export function stripTrailingMemoryCitation(text: string): string {
+  for (const tag of MEMORY_CITATION_TAG_NAMES) {
+    const open = `<${tag}>`;
+    const start = text.lastIndexOf(open);
+    if (start < 0) continue;
+    if (start > 0 && text[start - 1] !== '\n' && text[start - 1] !== '\r') continue;
+    const suffixPattern = MEMORY_CITATION_SUFFIX_PATTERNS.get(tag);
+    if (!suffixPattern || !suffixPattern.test(text.slice(start))) continue;
 
-  // Remove the blank-line separator that belonged to the metadata suffix, but
-  // otherwise leave the visible answer byte-for-byte unchanged.
-  return text.slice(0, start).replace(/[ \t]*(?:\r?\n[ \t]*)+$/, '');
+    // Remove the blank-line separator that belonged to the metadata suffix, but
+    // otherwise leave the visible answer byte-for-byte unchanged.
+    return text.slice(0, start).replace(/[ \t]*(?:\r?\n[ \t]*)+$/, '');
+  }
+  return text;
+}
+
+/** Historical name of {@link stripTrailingMemoryCitation}; retained as a
+ *  compatibility export for existing callers and tests. It now covers both
+ *  the Codex and TRAE envelope families. */
+export function stripTrailingOaiMemoryCitation(text: string): string {
+  return stripTrailingMemoryCitation(text);
 }
 
 const BRIDGE_SENTINEL_TOKENS: readonly string[] = [
