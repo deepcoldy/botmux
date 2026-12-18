@@ -79,7 +79,7 @@ function inlinePurposeCarrier(root: any[], marker: string): boolean {
  * exact text is matched by the legacy projection. */
 function inlineRuntimePurposeCarrier(root: any[], marker: string): boolean {
   const carriers = root.filter(node => node?.tag === 'markdown' && typeof node.content === 'string'
-    && /^botmux_turn_(?:usage|progress_\d+|thinking|tools)$/.test(node.element_id ?? ''));
+    && /^botmux_turn_(?:usage|progress_\d+|progress_missing_final|stage|thinking|tools)$/.test(node.element_id ?? ''));
   const node = carriers.find(node => node.element_id === 'botmux_turn_usage') ?? carriers[carriers.length - 1];
   if (!node) return false;
   node.content = `${stripTrailingGroupContextCardPurposeMarker(node.content)}${marker}`;

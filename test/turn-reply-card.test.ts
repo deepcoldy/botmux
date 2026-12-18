@@ -358,10 +358,22 @@ describe('one reply card per turn', () => {
     if (phase === 'ambiguous') {
       await store.update(lateKey, { kind: 'start' }, io);
       await store.update(lateKey, { kind: 'terminal', phase, disconnected: true }, io);
+    } else {
+      // A queued zombie is already visible; an unpublished first final is the
+      // normal fast-turn shape and must not be treated as recovery evidence.
+      await store.update(lateKey, { kind: 'refresh' }, io);
+      expect(store.read(lateKey)?.messageId).toBeDefined();
     }
     await store.update(lateKey, finalEvent('Late recovered answer'), io);
     expect(store.read(lateKey)).toMatchObject({ phase: 'completed', finalDelivered: true, finalText: 'Late recovered answer' });
     expect(store.read(lateKey)?.disconnected).toBeUndefined();
+  });
+
+  it('keeps a later failed terminal authoritative when the first final arrives before start', async () => {
+    await store.update(key, finalEvent('Failure explanation'), io);
+    expect(store.read(key)?.phase).toBe('queued');
+    await store.update(key, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(key)?.phase).toBe('failed');
   });
 
   it('reconciles an already-delivered final on an ambiguous card during recovery', async () => {

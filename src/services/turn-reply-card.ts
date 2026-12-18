@@ -547,7 +547,12 @@ export class TurnReplyCardStore {
       // ambiguous forever. Failed/cancelled/superseded outcomes are not rewritten.
       const finalPhaseReconciliation = event.kind === 'final'
         && event.failure !== true
-        && (record.phase === 'ambiguous' || record.phase === 'queued'
+        && (record.phase === 'ambiguous'
+          // A normal fast turn can emit its final before `start`; that first
+          // final must not lock the phase to completed before a failed terminal
+          // arrives. Only an already-published queued card is a zombie display
+          // being repaired by a late final.
+          || (record.phase === 'queued' && !!record.messageId)
           || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
       if (event.kind === 'final' && record.finalDelivered && event.source === 'explicit'
         && record.finalText !== event.text) {
