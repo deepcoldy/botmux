@@ -376,6 +376,112 @@ describe('PromptInjectionSection & ReplyDeliverySection', () => {
     const feishuZero = renderReply({ larkAppId: 'app_a', cliId: 'claude-code', promptInjection: 'none', replyDelivery: 'transcript', replyDeliveryDefault: 'send', replyDeliverySupported: true });
     expect(feishuZero.props.disabled).toBe(true);
   });
+
+  function renderReplySection(bot: Partial<BotDefaultsRow> = {}) {
+    const patchBot = vi.fn();
+    let view!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      view = TestRenderer.create(createElement(ReplyDeliverySection, {
+        bot: {
+          larkAppId: 'app_a', cliId: 'claude-code', promptInjection: 'default',
+          replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: true,
+          ...bot,
+        } as BotDefaultsRow,
+        patchBot,
+      }));
+    });
+    activeRenderers.push(view);
+    return { view, patchBot };
+  }
+
+  /** DFS 收集带标记的节点，按文档顺序记录。 */
+  function markerOrder(root: TestRenderer.ReactTestRenderer): string[] {
+    const order: string[] = [];
+    const walk = (node: any): void => {
+      if (!node || typeof node !== 'object') return;
+      const props = node.props ?? {};
+      if (props['data-action'] === 'toggle-reply-delivery') order.push('toggle');
+      if (props['data-topic-unavailable-policy'] !== undefined) order.push('topic');
+      for (const child of node.children ?? []) {
+        if (Array.isArray(child)) child.forEach(walk);
+        else walk(child);
+      }
+    };
+    walk(root);
+    return order;
+  }
+
+  it('orders the main auto-forward switch before the topic fallback subgroup and keeps the dropdown out of the title grid', () => {
+    const { view } = renderReplySection({ topicUnavailablePolicy: 'legacy' });
+    const json = JSON.stringify(view.toJSON());
+    // 白话标题与选项文案。
+    expect(json).toContain('原话题被撤回或失效时');
+    expect(json).toContain('改发到群顶层（默认）');
+    expect(json).toContain('停止发送');
+    expect(json).toContain('当原话题被撤回、删除或状态无法确认时');
+
+    // 核心开关必须在「原话题」子区块之前（标题下不再先悬分割线）。
+    expect(markerOrder(view.root)).toEqual(['toggle', 'topic']);
+
+    // 结构回归：DropdownField 的隐藏 input 不得落在 .bd-field-title 两列标题网格内。
+    let nestedInTitle = false;
+    const walkAncestors = (node: any, classes: string[]): void => {
+      if (!node || typeof node !== 'object') return;
+      const next = [...classes, ...String(node.props?.className ?? '').split(/\s+/).filter(Boolean)];
+      if (node.props?.['data-input'] === 'topic-unavailable-policy') {
+        nestedInTitle = next.includes('bd-field-title');
+      }
+      for (const child of node.children ?? []) {
+        if (Array.isArray(child)) child.forEach(c => walkAncestors(c, next));
+        else walkAncestors(child, next);
+      }
+    };
+    walkAncestors(view.root, []);
+    expect(nestedInTitle).toBe(false);
+  });
+
+  it('keeps the plain visible note free of internal mode terms and shows the default as on/off', () => {
+    const off = renderReplySection();
+    const mainNoteOff = off.view.root.findAll(
+      n => n.type === 'small' && String(n.props.className ?? '').includes('bd-section-note'),
+    ).map(n => String(n.children)).find(text => text.includes('当前默认'))!;
+    expect(mainNoteOff).toContain('当前默认：关闭');
+    expect(mainNoteOff).toContain('新会话或 /restart');
+    for (const forbidden of ['transcript', '"send"', '/adopt', '逐轮信封', 'replyDelivery:']) {
+      expect(mainNoteOff).not.toContain(forbidden);
+    }
+
+    const on = renderReplySection({ replyDelivery: 'transcript', replyDeliveryDefault: 'transcript' });
+    const mainNoteOn = on.view.root.findAll(
+      n => n.type === 'small' && String(n.props.className ?? '').includes('bd-section-note'),
+    ).map(n => String(n.children)).find(text => text.includes('当前默认'))!;
+    expect(mainNoteOn).toContain('当前默认：开启');
+  });
+
+  it('hides the topic subgroup for WeCom and uses the WeCom plain note', () => {
+    const { view } = renderReplySection({ provider: 'wecom', providerBotId: 'wc1', cliId: 'codex' });
+    expect(view.root.findAll(n => n.props?.['data-topic-unavailable-policy'] !== undefined)).toHaveLength(0);
+    const wecomNote = view.root.findAll(
+      n => n.type === 'small' && String(n.props.className ?? '').includes('bd-section-note'),
+    ).map(n => String(n.children)).find(text => text.includes('当前默认'))!;
+    expect(wecomNote).toContain('当前默认：关闭');
+    expect(wecomNote).toContain('无需重启连接');
+    expect(wecomNote).not.toContain('transcript');
+  });
+
+  it('saves the topic-unavailable policy choice to its endpoint and patches the row', async () => {
+    const fetcher = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true, topicUnavailablePolicy: 'stop' }) }));
+    vi.stubGlobal('fetch', fetcher);
+    const { view, patchBot } = renderReplySection();
+    const field = view.root.findAll(n => n.props && n.props.dataInput === 'topic-unavailable-policy')[0];
+    expect(field).toBeTruthy();
+    await act(async () => { field.props.onChange('stop'); });
+    expect(fetcher).toHaveBeenCalledWith(
+      '/api/bots/app_a/topic-unavailable-policy',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ topicUnavailablePolicy: 'stop' }) }),
+    );
+    expect(patchBot).toHaveBeenCalledWith('app_a', { topicUnavailablePolicy: 'stop' });
+  });
 });
 
 describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & AutoStartControls', () => {
