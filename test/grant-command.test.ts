@@ -413,10 +413,10 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
     await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(2));
 
     releaseOlder();
-    await older;
+    await new Promise(resolve => setImmediate(resolve));
     expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(0);
     releaseNewer();
-    await newer;
+    await Promise.all([older, newer]);
 
     const cards = replyMock.mock.calls.filter(call => call[3] === 'interactive');
     expect(cards).toHaveLength(1);

@@ -29,7 +29,16 @@ import { logger } from '../../utils/logger.js';
 import { buildGrantCard } from './card-builder.js';
 import { getUserProfile, findChatUserMember, replyMessage, sendMessage } from './client.js';
 import { normalizeGrantTargetName } from './grant-target.js';
-import { clearPending, markPendingDelivered, openPending, throttleReason } from './grant-pending.js';
+import {
+  beginGrantRequestPreparation,
+  finishGrantRequestPreparation,
+  openPendingMultiIfCurrent,
+  clearPending,
+  markPendingDelivered,
+  openPending,
+  throttleReason,
+  type GrantRequestPreparation,
+} from './grant-pending.js';
 import { resolveGrantApprover } from './grant-owner.js';
 import { evaluateTalk } from './event-dispatcher.js';
 
@@ -106,6 +115,7 @@ export function requestGrantForAskClicker(
   const evaluateTalkOf = deps.evaluateTalk ?? evaluateTalk;
 
   const { larkAppId, chatId } = ask;
+  let preparation: GrantRequestPreparation | undefined;
   try {
     const botConfig = readConfig(larkAppId);
     // 与对话路径同一个开关：owner 关了就一律不弹卡。
@@ -131,7 +141,16 @@ export function requestGrantForAskClicker(
     const quota = botConfig.messageQuota?.defaultLimit ?? DEFAULT_GRANT_QUOTA;
     const durationMs = botConfig.grantDefaultDurationMs ?? DEFAULT_GRANT_DURATION_MS;
     // 第 5 个参数 messageData 故意留空：授权通过后不重放，用户再点一次按钮即可（见文件头）。
-    const nonce = open(larkAppId, chatId, clickerOpenId, quota, undefined, durationMs);
+    // 生产路径在后台交付完成前保持代次活跃；注入 openPending 的纯测试保持原依赖边界。
+    if (!deps.openPending) preparation = beginGrantRequestPreparation(larkAppId, chatId, [clickerOpenId]);
+    const nonce = preparation
+      ? openPendingMultiIfCurrent(preparation, quota, undefined, durationMs)
+      : open(larkAppId, chatId, clickerOpenId, quota, undefined, durationMs);
+    if (!nonce) {
+      if (preparation) finishGrantRequestPreparation(preparation);
+      preparation = undefined;
+      return 'pending';
+    }
 
     // 取名字 + 发卡都不在 ACK 路径上：失败只回滚 pending，不影响本次 toast。
     void (async () => {
@@ -160,10 +179,13 @@ export function requestGrantForAskClicker(
         return;
       }
       markDelivered(larkAppId, chatId, [clickerOpenId], nonce);
-    })();
+    })().finally(() => {
+      if (preparation) finishGrantRequestPreparation(preparation);
+    });
 
     return 'sent';
   } catch (err) {
+    if (preparation) finishGrantRequestPreparation(preparation);
     // bot 未注册（getBot 抛）等异常一律降级：ask 点击链路绝不能因为升级授权而挂掉。
     logger.debug(`ask grant request skipped: ${err}`);
     return 'unavailable';

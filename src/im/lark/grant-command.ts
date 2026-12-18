@@ -13,6 +13,9 @@ import { buildGrantCard } from './card-builder.js';
 import {
   beginGrantRequestPreparation,
   finishGrantRequestPreparation,
+  hasNewerActiveGrantRequestPreparation,
+  isGrantRequestPreparationCurrent,
+  waitForGrantRequestPreparationChange,
   markPendingDelivered,
   openPendingMultiIfCurrent,
   type GrantRequestPreparation,
@@ -338,7 +341,16 @@ export async function tryHandleGrantCommand(
   try {
     // 只读解析期间不占 durable triggered；共享代次覆盖 /grant、自助/ask 开卡及 approve/deny。
     const cardTargets = await Promise.all(targets.map(target => resolveGrantTargetForCard(larkAppId, chatId, target)));
-    // 代次检查、durable claim、openPending 在同一个无 await 区段；任一目标过期即整卡放弃。
+    // 已被取代但最新发起方仍活跃时，保留当前已解析参数作为 completed standby，等待其结果；
+    // 新卡失败会把代次交还并唤醒，成功送达/处置则这里退休并写 durable 墓碑。
+    while (!isGrantRequestPreparationCurrent(execution.preparation)) {
+      if (!hasNewerActiveGrantRequestPreparation(execution.preparation)) {
+        claimGrantCommand(larkAppId, messageId);
+        return true;
+      }
+      await waitForGrantRequestPreparationChange(execution.preparation);
+    }
+    // 最终代次检查、durable claim、openPending 在同一个无 await 区段；任一目标过期即整卡放弃。
     // 被淘汰的旧消息保留 triggered 墓碑，防止重启/重投后又变成最新申请。
     if (!claimGrantCommand(larkAppId, messageId)) return true;
     const nonce = openPendingMultiIfCurrent(

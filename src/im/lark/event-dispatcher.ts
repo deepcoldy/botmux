@@ -118,7 +118,7 @@ import { resolveSubstituteAppMentions, substituteMentionIdentities } from './sub
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
-import { openPending, isThrottled, throttleReason, checkNonce, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
+import { beginGrantRequestPreparation, finishGrantRequestPreparation, openPendingMultiIfCurrent, isThrottled, throttleReason, checkNonce, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
 import { resolveGrantApprover, resolveGrantRequestRoute, type GrantRequestRoute } from './grant-owner.js';
 import { localeForBot, t } from '../../i18n/index.js';
 import {
@@ -3963,15 +3963,11 @@ export async function maybeSendGrantRequestCard(
   const botConfig = getBot(larkAppId).config;
   const quota = botConfig.messageQuota?.defaultLimit ?? DEFAULT_GRANT_QUOTA;
   const durationMs = botConfig.grantDefaultDurationMs ?? DEFAULT_GRANT_DURATION_MS;
-  const nonce = openPending(
-    larkAppId,
-    chatId,
-    requesterOpenId,
-    quota,
-    messageData,
-    durationMs,
-  );
+  const preparation = beginGrantRequestPreparation(larkAppId, chatId, [requesterOpenId]);
+  let nonce: string | undefined;
   try {
+    nonce = openPendingMultiIfCurrent(preparation, quota, messageData, durationMs);
+    if (!nonce) return 'throttled_silent';
     const routePromise: Promise<GrantRequestRoute | undefined> = forwardToOwnerDm
       ? resolveGrantRequestRoute(larkAppId, chatId, chatType, message).catch(() => undefined)
       : resolveGrantApprover(larkAppId, chatId, message)
@@ -4068,9 +4064,12 @@ export async function maybeSendGrantRequestCard(
     return 'card_sent';
   } catch (err) {
     // 提前登记后，身份读取、路由、构卡或发送的任一异常都只按 nonce 回滚自己。
-    clearPending(larkAppId, chatId, requesterOpenId, nonce);
+    if (nonce !== undefined) clearPending(larkAppId, chatId, requesterOpenId, nonce);
     logger.debug(`grant request preparation/send failed: ${err}`);
     return 'send_failed';
+  } finally {
+    // 自助卡查询/发送期间保持活跃代次，给被压制的旧 /grant 留下失败后的恢复机会。
+    finishGrantRequestPreparation(preparation);
   }
 }
 
