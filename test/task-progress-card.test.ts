@@ -5,6 +5,7 @@ import { projectGroupContextCard } from '../src/im/lark/group-context-card.js';
 import { createReplyCard, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
 import {
   buildTaskProgressElements,
+  codexProgressSummary,
   TASK_PROGRESS_STREAM_ELEMENT_ID,
   TASK_PROGRESS_TURN_ELEMENT_ID,
 } from '../src/im/lark/task-progress-elements.js';
@@ -253,6 +254,95 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       },
     );
     expect(turnReplyCardRequestBytes(raw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it('prefers real plan states, otherwise selects bounded public notes without fabricating completion', () => {
+    const progress = sampleRunningProgress();
+    const plan = codexProgressSummary(progress.todos, ['unrelated narration'], true)!;
+    expect(plan).toContain('2/4');
+    expect(plan).toContain('运行回归单测并提交 PR');
+    expect(plan).not.toContain('unrelated narration');
+    const notes = codexProgressSummary(null, [
+      'earlier step', '检查依赖', '检查依赖', '已复现问题', '```sh\ncat ignored\n```',
+      '正在验证 <at id="all"></at> ![img](img_untrusted) http://localhost:5555/path?key=private',
+    ], false)!;
+    expect(notes).toMatch(/检查依赖[\s\S]*已复现问题[\s\S]*正在验证/);
+    expect(notes.match(/检查依赖/g)).toHaveLength(1);
+    expect(notes).not.toMatch(/ignored|earlier step|<at|img_untrusted|private|localhost|✓/);
+    expect(codexProgressSummary(null, [], true)).toBeUndefined();
+    const long = codexProgressSummary(null, ['🚀'.repeat(5000)], false)!;
+    expect(long.length).toBeLessThan(300);
+    expect(long).not.toMatch(/[\uD800-\uDFFF]/u);
+  });
+
+  it('keeps subtask-only progress separate from public updates and out of quoted context', () => {
+    const taskProgress = { ...sampleRunningProgress(), todos: null };
+    const notes = ['old milestone', 'visible milestone'];
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      'nonce', undefined, false, false, 'en', undefined, undefined, false, { context: null, tokens: null, commentary: notes, taskProgress }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'en', taskProgress,
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const ids = elements.map((e: any) => e.element_id).filter(Boolean);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(JSON.stringify(elements)).toContain('visible milestone');
+      expect(JSON.stringify(elements)).toContain('子话题验收回归');
+    }
+    const projected = projectGroupContextCard(JSON.stringify(unified), { botmuxSender: true });
+    expect(JSON.stringify(projected) ?? '').not.toContain('visible milestone');
+  });
+
+  it('keeps a short set of public milestones visible even without a plan', () => {
+    const notes = ['oldest', 'fixed playback', 'validated changes', 'running tests'];
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      'nonce', undefined, false, false, 'en', undefined, undefined, false, { context: null, tokens: null, commentary: notes }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'en',
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const visible = JSON.stringify(elements.filter((e: any) => e.expanded !== false));
+      expect(visible).toMatch(/fixed playback.*validated changes.*running tests/);
+      expect(visible).not.toContain('oldest');
+      expect(JSON.stringify(elements)).toContain('oldest');
+    }
+  });
+
+  it('retains completed rows in the expanded long plan and flags failed subtasks in its header', () => {
+    const progress = sampleRunningProgress();
+    progress.children[0].state = 'failed';
+    const items = Array.from({ length: 8 }, (_, n) => ({ text: 'step-' + n,
+      status: n < 6 ? 'completed' as const : 'pending' as const }));
+    progress.todos = { items, total: 8, done: 6, remaining: 2, hasInProgress: false };
+    const elements = buildTaskProgressElements(progress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID, codexSummary: true,
+    });
+    const panel = elements.find((el: any) => el.tag === 'collapsible_panel') as any;
+    expect(JSON.stringify(panel.elements)).toContain('step-0');
+    expect(panel.header.title.content).toContain('✕');
+  });
+
+  it.each(['codex', 'codex-app'] as const)('keeps the current %s step and next action visible on both live cards', cli => {
+    const taskProgress = sampleRunningProgress();
+    taskProgress.children = [];
+    const backlog = Array.from({ length: 30 }, (_, i) => ({ status: 'pending' as const, text: 'later-' + i }));
+    taskProgress.todos!.items.push(...backlog);
+    taskProgress.todos!.total += backlog.length;
+    taskProgress.todos!.remaining += backlog.length;
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, taskProgress }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord(), {
+      showProcess: true, showToolResults: false, canStop: true, taskProgress, codexSummary: true,
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const visible = JSON.stringify(elements.filter((e: any) => e.expanded !== false));
+      expect(visible).toContain('2/34');
+      expect(visible).toContain('实现增量游标旁路提取');
+      expect(visible).toContain('接入流式卡与统一回复卡渲染');
+      expect(visible).toContain('运行回归单测并提交 PR');
+      expect(visible).not.toContain('later-29');
+      expect(JSON.stringify(elements)).toContain('later-29');
+    }
   });
 
   it('embeds task progress inside buildStreamingCard when usage.taskProgress is present and omits when absent', () => {

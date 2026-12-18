@@ -30,6 +30,7 @@ import { traeSessionsRoot } from '../../src/services/traex-paths.js';
  */
 import { awaySummaryFocusRefusal } from '../../src/services/away-summary-focus.js';
 import { paneReplyDeliveryFromProcessTree } from '../../src/services/pane-reply-delivery.js';
+import { codexAppResumeAppliesPinnedEffort } from '../../src/services/codex-reasoning-effort.js';
 import { createUsageLimitTracker } from '../../src/utils/usage-limit-tracker.js';
 import { REPLY_DELIVERY_ENV } from '../../src/services/send-completion-hint.js';
 import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, heldBotInputAllowsTypeAhead, isHeldBotInput, promoteInteractiveInputPastQuotaSchedules, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
@@ -52,6 +53,8 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason } from '../../src/core/substitute-mode-policy.js';
+import { readPluginRegistry } from '../../src/services/plugin-registry-store.js';
 import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
@@ -365,6 +368,12 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'observationAttachmentAttempted') return (scope.observationAttachmentAttempted ??= false);
   if (key === 'verifyExecutionCapacityObservationAttachment') return loadWorkerFunction(key, scope);
   if (key === 'bridgeNativeAttributionScope' || key === 'reportUnconsumedBridgeAttribution') return loadWorkerFunction(key, scope);
+  // PR #5546 read-only substitute MCP snapshot: refreshCliPluginGeneration now
+  // calls this worker-local helper unconditionally; sliced closures erase it.
+  if (key === 'readOnlyMcpToolsForInit') return loadWorkerFunction(key, scope);
+  if (key === 'substituteReadOnlySupportReason') return substituteReadOnlySupportReason;
+  if (key === 'substituteReadOnlyMcpTools') return substituteReadOnlyMcpTools;
+  if (key === 'readPluginRegistry') return readPluginRegistry;
   if (key === 'tryRestoreCapacityObservationInputs') return loadWorkerFunction(key, scope);
   if (key === 'authorizeExecutionCapacityObservationTermination') return loadWorkerFunction(key, scope);
   if (key === 'antigravityQuietFooterTaskHolds') return (scope[key] ??= new WeakMap());
@@ -634,6 +643,9 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       return dependencies.get(key);
     }
     if (key === 'randomUUID') return randomUUID;
+    // spawnCliBody references the codex-app resume-pin effort predicate as a
+    // free identifier; wire the real pure helper for extracted-function scopes.
+    if (key === 'codexAppResumeAppliesPinnedEffort') return codexAppResumeAppliesPinnedEffort;
     if (key === 'createHash') return createHash;
     if (key === 'join') return join;
     // workflowLarkBindingMode is a worker-module helper introduced alongside the

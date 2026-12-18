@@ -131,6 +131,8 @@ export interface WriteInputContext {
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  /** A recovered busy runner may only steer this input, never start it. */
+  upgradeSteerToken?: string;
   /** Optional local image file paths for runner adapters that load and encode
    *  vision attachments directly at the runner boundary (avoiding base64 over tmux). */
   localImages?: readonly string[];
@@ -376,10 +378,16 @@ export interface CliAdapter {
      *  block. When strict, the adapter emits `--strict-mcp-config` and an
      *  `--mcp-config` allowlist. Absent = today's launch, unchanged. */
     claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
+    /** Effective Claude Code .claude.json used for strict MCP config. Existing
+     * BOT_HOME redirects point at their own gateway, not the previous global copy. */
+    claudeStateJsonPath?: string;
     /** transcript-only: this session is a solo chat (owner + this bot). Drops
      *  the identity routing_rules (no other bot to route to). Ignored for
      *  'send'. */
     solo?: boolean;
+    /** Dedicated substitute read-only session. Adapters that cannot hard-enforce
+     * the policy reject it at admission; no adapter may silently ignore it. */
+    substituteReadOnly?: boolean;
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;
@@ -412,6 +420,18 @@ export interface CliAdapter {
     /** Qoder only: true when an inherited preference may be omitted on an
      * incompatible model; explicit topic pin effort must fail observably. */
     reasoningEffortOptional?: boolean;
+    codexAppResumePin?: 'model' | 'model-effort';
+    /** Codex App only: the worker's authoritative live-gate verdict for the
+     *  rejected pin effort. Serialized to the runner so its fallback gate never
+     *  re-adjudicates (and reverses an `unconfirmed` drop) and notices keep the
+     *  right reason. */
+    codexAppResumePinGateDrop?: {
+      effort: string;
+      model?: string;
+      supported: readonly string[];
+      catalog: boolean;
+      unconfirmed?: boolean;
+    };
     /** Claude Code only: this session's live-card Advisor choice
      *  (services/claude-advisor-session.ts). Other adapters ignore it. */
     claudeAdvisor?: import('../../services/claude-advisor-session.js').ClaudeAdvisorLaunch;

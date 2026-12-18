@@ -78,6 +78,17 @@ export function readLarkToolBinding(path: string): LarkToolBinding {
   return value;
 }
 
+/** This process's bound-session access key for `sessionId`, as the request
+ * header the daemon accepts as proof of session membership. */
+export function sessionAccessKeyHeader(sessionId: string, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const path = env.BOTMUX_LARK_TOOL_BINDING;
+  if (!path) return {};
+  try {
+    const binding = readLarkToolBinding(path);
+    return binding.sessionId === sessionId ? { 'x-botmux-lark-session': binding.accessKey } : {};
+  } catch { return {}; }
+}
+
 /** Tool identity is independent of chat delivery. A local headless runner on
  * a Lark bot can use that bot's tools without acquiring a chat transport. */
 export function larkToolIdentityEnabled(config: { chatId: string; apiOnly?: boolean; headless?: { id: string; source: string } }): boolean {

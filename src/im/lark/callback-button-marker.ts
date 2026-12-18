@@ -111,3 +111,17 @@ export function hasBotmuxCallbackMarker(el: any): boolean {
   }
   return false;
 }
+
+/**
+ * Validate the marker as it round-trips inside a card callback `value`.
+ *
+ * The egress stamp writes numeric `1`, but Feishu may serialize callback value
+ * numbers as strings, so the genuine round-trip shapes are `1` and `'1'`.
+ * Absence is also accepted: cards from older botmux builds and cards returned
+ * through the synchronous callback ACK (which bypasses the client egress
+ * stamp) carry no marker. Any other value is forged/tampered and must be
+ * rejected by strict key parsers.
+ */
+export function isAcceptedBotmuxCallbackMarker(value: unknown): boolean {
+  return value === undefined || value === 1 || value === '1';
+}

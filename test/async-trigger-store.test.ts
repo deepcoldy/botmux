@@ -9,6 +9,7 @@
  * Run:  pnpm vitest run test/async-trigger-store.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -80,6 +81,144 @@ describe('recordPending + lookup', () => {
   it('returns undefined for an unknown triggerId on a known session', () => {
     recordPending('sess1', 'trg_a', 1000, 'cli_test');
     expect(lookup('sess1', 'trg_missing')).toBeUndefined();
+  });
+
+  it('never downgrades completed, failed, or interrupted triggers back to pending', () => {
+    recordPending('sess_term', 'trg_completed', 1000, 'cli_test');
+    recordCompletedStrict('sess_term', 'trg_completed', 'final answer', 2000, 'cli_test');
+    recordPending('sess_term', 'trg_failed_unknown', 1100, 'cli_test');
+    recordFailedStrict('sess_term', 'trg_failed_unknown', 2100, 'cli_test', 'dispatch_unknown');
+    recordPending('sess_term', 'trg_failed_worker', 1200, 'cli_test');
+    recordTerminalFailureStrict('sess_term', 'trg_failed_worker', 2200, 'cli_test', 'provider_500');
+    recordPending('sess_term', 'trg_interrupted', 1300, 'cli_test');
+    recordInterruptedStrict('sess_term', 'trg_interrupted', 2300, 'cli_test');
+    recordPending('sess_term', 'trg_latest', 1400, 'cli_test');
+
+    for (const id of ['trg_completed', 'trg_failed_unknown', 'trg_failed_worker', 'trg_interrupted']) {
+      const before = lookupStrict('sess_term', id)?.result;
+      recordPending('sess_term', id, 9999, 'cli_test');
+      expect(lookupStrict('sess_term', id)?.result).toEqual(before);
+    }
+    // Re-entrant recordPending on settled triggers must not move latestTriggerId backwards.
+    expect(lookupStrict('sess_term')?.triggerId).toBe('trg_latest');
+  });
+
+  it('preserves steerParkedBy, existing pending createdAt, and latestTriggerId on re-entry', () => {
+    recordPending('sess_reentry', 'trg_parked', 1000, 'cli_test');
+    recordPending('sess_reentry', 'trg_plain', 1500, 'cli_test');
+    recordSteerParked('sess_reentry', 'trg_parked', 'trg_plain', 1600, 'cli_test');
+
+    recordPending('sess_reentry', 'trg_parked', 9000, 'cli_test');
+    recordPending('sess_reentry', 'trg_plain', 9500, 'cli_test');
+
+    expect(lookupStrict('sess_reentry', 'trg_parked')?.result).toEqual({
+      status: 'pending',
+      createdAt: 1000,
+      steerParkedBy: 'trg_plain',
+    });
+    expect(lookupStrict('sess_reentry', 'trg_plain')?.result).toEqual({
+      status: 'pending',
+      createdAt: 1500,
+    });
+    expect(lookupStrict('sess_reentry')?.triggerId).toBe('trg_plain');
+  });
+
+  it('preserves absorbedTurnIds on a pending host and absorbedIntoTurnId on an absorbed member', () => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '1');
+    try {
+      recordPending('sess_abs', 'trg_member', 1000, 'cli_test');
+      recordPending('sess_abs', 'trg_host', 1100, 'cli_test');
+      bindGatewayAbsorptionsStrict('sess_abs', 'cli_test', 'trg_host', ['trg_member']);
+
+      // Re-entrant recordPending on a pending host must keep its bound absorption membership.
+      recordPending('sess_abs', 'trg_host', 8000, 'cli_test');
+      expect(lookupStrict('sess_abs', 'trg_host')?.result).toEqual({
+        status: 'pending',
+        createdAt: 1100,
+        absorbedTurnIds: ['trg_member'],
+      });
+
+      recordCompletedStrict('sess_abs', 'trg_host', 'merged host answer', 2000, 'cli_test');
+      const settledHost = lookupStrict('sess_abs', 'trg_host')?.result;
+      const settledMember = lookupStrict('sess_abs', 'trg_member')?.result;
+      expect(settledMember?.absorbedIntoTurnId).toBe('trg_host');
+
+      recordPending('sess_abs', 'trg_host', 9000, 'cli_test');
+      recordPending('sess_abs', 'trg_member', 9100, 'cli_test');
+      expect(lookupStrict('sess_abs', 'trg_host')?.result).toEqual(settledHost);
+      expect(lookupStrict('sess_abs', 'trg_member')?.result).toEqual(settledMember);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses cross-owner writes and leaves corrupt files untouched (best-effort fail-closed)', () => {
+    recordPending('sess_owner', 'trg_a', 1000, 'cli_botA');
+    recordPending('sess_owner', 'trg_b', 2000, 'cli_botB');
+    recordPending('sess_owner', 'trg_c', 3000, '');
+    expect(lookupStrict('sess_owner', 'trg_a')?.ownerLarkAppId).toBe('cli_botA');
+    expect(lookupStrict('sess_owner', 'trg_b')).toBeUndefined();
+    expect(lookupStrict('sess_owner', 'trg_c')).toBeUndefined();
+
+    const dir = join(tempDir, 'async-triggers');
+    mkdirSync(dir, { recursive: true });
+    const corruptPath = join(dir, 'sess_corrupt.json');
+    writeFileSync(corruptPath, '{{corrupt', 'utf-8');
+    expect(() => recordPending('sess_corrupt', 'trg_x', 1000, 'cli_botA')).not.toThrow();
+    expect(readFileSync(corruptPath, 'utf-8')).toBe('{{corrupt');
+  });
+
+  it('serializes under the per-session file lock against a concurrent cross-process writer', async () => {
+    recordPending('sess_lock', 'trg_done', 1000, 'cli_test');
+    const filePath = join(tempDir, 'async-triggers', 'sess_lock.json');
+    const lockPath = `${filePath}.lock`;
+    const childScript = [
+      'const fs = require("node:fs");',
+      'const [filePath, lockPath] = process.argv.slice(1);',
+      'const fd = fs.openSync(lockPath, "wx");',
+      'fs.writeSync(fd, String(process.pid));',
+      'fs.closeSync(fd);',
+      'const data = JSON.parse(fs.readFileSync(filePath, "utf8"));',
+      'process.stdout.write("LOCKED\\n");',
+      'setTimeout(() => {',
+      '  data.results.trg_done = { status: "completed", createdAt: 1000, completedAt: 5000, content: "settled under lock" };',
+      '  fs.writeFileSync(filePath, JSON.stringify(data, null, 2));',
+      '  fs.unlinkSync(lockPath);',
+      '}, 150);',
+    ].join('\n');
+
+    const child = spawn(process.execPath, ['-e', childScript, filePath, lockPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const childExited = new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', code => resolve(code));
+    });
+    await new Promise<void>((resolve, reject) => {
+      let out = '';
+      child.once('error', reject);
+      child.stdout.on('data', (chunk: Buffer) => {
+        out += chunk.toString('utf8');
+        if (out.includes('LOCKED\n')) resolve();
+      });
+    });
+
+    recordPending('sess_lock', 'trg_done', 9999, 'cli_test');
+    recordPending('sess_lock', 'trg_sibling', 2000, 'cli_test');
+    expect(await childExited).toBe(0);
+
+    expect(lookupStrict('sess_lock', 'trg_done')?.result).toEqual({
+      status: 'completed',
+      createdAt: 1000,
+      completedAt: 5000,
+      content: 'settled under lock',
+    });
+    expect(lookupStrict('sess_lock', 'trg_sibling')?.result).toEqual({
+      status: 'pending',
+      createdAt: 2000,
+    });
   });
 });
 
