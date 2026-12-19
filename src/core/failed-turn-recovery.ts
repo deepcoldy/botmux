@@ -31,6 +31,7 @@ import { buildFollowUpCliInput, rememberLastCliInput } from './session-manager.j
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
 import { parseScheduledTurnId } from './scheduled-turn-id.js';
+import { trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import { localeForBot } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
 import { inheritSessionLaunchConfiguration } from './session-launch-inheritance.js';
@@ -450,6 +451,26 @@ function sameFormalTerminalEvidence(
  * principal: a scheduled creator known only by an incomplete union-only id must
  * never be turned into a caller-less service replay once that unverified caller
  * leaves the observed set. */
+/** Stable schedule identity for capture gates across duplicate redeliveries.
+ * The live `scheduledTurnCallers` entry is retired by the first terminal, so a
+ * later identical delivery cannot rely on the snapshot alone. The durable
+ * authority record keeps the task's owner claim; this is what lets a genuinely
+ * owner-less task stay caller-less while a union-only human claim stays blocked.
+ * Returns the raw provenance caller (which may be an un-verified union-only
+ * identity); callers that fail the ou_ gate are rejected inside capture. */
+function resolveScheduledCaptureCaller(
+  ds: DaemonSession,
+  turnId: string,
+  snapshotCaller: TrustedCaller | undefined,
+): { caller: TrustedCaller | undefined; authorityResolved: boolean } {
+  if (snapshotCaller) return { caller: snapshotCaller, authorityResolved: true };
+  const taskId = parseScheduledTurnId(turnId);
+  if (!taskId) return { caller: undefined, authorityResolved: false };
+  const authority = getScheduleAuthorityRecord(taskId, ds.larkAppId);
+  if (!authority) return { caller: undefined, authorityResolved: false };
+  return { caller: trustedCallerForScheduledTask(authority.task, ds.larkAppId), authorityResolved: true };
+}
+
 function capacityReplayEnrichmentPending(
   ds: DaemonSession,
   previous: FailedTurnRecord,
@@ -459,16 +480,23 @@ function capacityReplayEnrichmentPending(
   if (!capacityFailureCodes.has(terminal.errorCode ?? '')) return false;
   if (ds.session.workerGeneration !== context.workerGeneration) return false;
   if (previous.capacityReplay) return false;
-  const verifiedPrincipal = context.caller ?? previous.trustedCaller;
-  if (!verifiedPrincipal) return false;
+  const validatedPrincipal = context.caller ?? previous.trustedCaller;
+  const { caller: stableScheduledCaller, authorityResolved } = resolveScheduledCaptureCaller(
+    ds, terminal.turnId, context.scheduledCaller,
+  );
+  // Without any durable authority identity we cannot distinguish an owner-less
+  // task from an unverified union-only creator; keep the conservative
+  // principal-present gate so a vanished unverified caller is never promoted to
+  // an unrestricted caller-less replay.
+  if (!authorityResolved && !validatedPrincipal) return false;
   const scratch = {
     status: terminal.status,
     errorCode: terminal.errorCode,
     turnId: terminal.turnId,
     silent: context.silent,
-    trustedCaller: verifiedPrincipal,
+    trustedCaller: validatedPrincipal,
   } as FailedTurnRecord;
-  captureCapacityReplay(ds, scratch, context.scheduledCaller);
+  captureCapacityReplay(ds, scratch, stableScheduledCaller);
   return Boolean(scratch.capacityReplay);
 }
 
@@ -591,7 +619,12 @@ export function recordFailedTurnTerminal(
     }
   }
   if (record) {
-    if (ds.session.workerGeneration === context.workerGeneration) captureCapacityReplay(ds, record, context.scheduledCaller);
+    if (ds.session.workerGeneration === context.workerGeneration) {
+      const { caller: captureScheduledCaller } = resolveScheduledCaptureCaller(
+        ds, terminal.turnId, context.scheduledCaller,
+      );
+      captureCapacityReplay(ds, record, captureScheduledCaller);
+    }
     const authentication = authenticationFailureMetadata(ds, record, context.workerGeneration);
     if (authentication) record.authentication = authentication;
     ds.session.lastFailedTurn = record; store.updateSession(ds.session);
