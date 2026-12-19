@@ -2185,7 +2185,13 @@ export async function handleSessionHistoryGet(
       }
       const row = enrichedById.get(mid) ?? structured.find(m => m.messageId === mid)!;
       if (reactionWithheldIds.has(mid)) return { ...row, reactions: [] };
-      return { ...row, reactions: reactionMap?.get(mid) ?? [] };
+      if (reactionMap) {
+        // Explicit includeReactions=1: an absent map entry is a confirmed empty set.
+        return { ...row, reactions: reactionMap.get(mid) ?? [] };
+      }
+      // Reactions were not requested: preserve `reactions === undefined` so the
+      // browser's on-demand hydration still fires (do not fabricate an empty array).
+      return row;
     });
 
     const responseBody = {

@@ -1295,6 +1295,49 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(JSON.stringify(row)).not.toContain('CANON_RAW_SECRET');
   });
 
+  it('leaves reactions undefined (not []) when includeReactions is absent so the browser hydrates', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-no-rx', chatId: 'oc_norx', scope: 'thread',
+      rootMessageId: 'om_root_norx', larkAppId: 'cli_norx',
+    };
+    const listSpy = vi.fn(async () => ({
+      messages: [{
+        message_id: 'om_norx', msg_type: 'text', create_time: '1732950000000',
+        root_id: 'om_root_norx', sender: { id: 'ou_u', sender_type: 'user' },
+        body: { content: JSON.stringify({ text: 'plain' }) },
+      }],
+      hasMore: false,
+    }));
+    const reactionSpy = vi.fn(async () => []);
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-no-rx' ? session : undefined),
+      resolveAppId: s => s.larkAppId, isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: e => String(e),
+      listSessionMessagesPage: listSpy as any, listMessageReactions: reactionSpy as any,
+      getUserProfile: vi.fn(async () => null) as any, listChatBotMembers: vi.fn(async () => []) as any,
+      historyCache: { read: vi.fn(async () => undefined), storeRemote: vi.fn(async () => true) } as any,
+    };
+    const r = makeMockRes();
+    // No includeReactions query param.
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-no-rx/history?cache=prefer'),
+      r.res, 'sess-no-rx', deps,
+    );
+    expect(reactionSpy).not.toHaveBeenCalled();
+    const row = r.json().messages.find((m: any) => m.messageId === 'om_norx');
+    expect(row).toBeTruthy();
+    expect(Object.prototype.hasOwnProperty.call(row, 'reactions')).toBe(false);
+    expect(row.reactions).toBeUndefined();
+
+    // Positive control: explicit includeReactions=1 attaches an (empty) array.
+    const r2 = makeMockRes();
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-no-rx/history?includeReactions=1&cache=prefer'),
+      r2.res, 'sess-no-rx', deps,
+    );
+    expect(r2.json().messages[0].reactions).toEqual([]);
+  });
+
   it('filters protected ids via the default global cache when deps omit historyCache (production shape)', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-prod-rx-default',

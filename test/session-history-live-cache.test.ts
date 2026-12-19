@@ -548,6 +548,51 @@ describe('daemon live session-history write-through', () => {
     persistSpy.mockRestore();
   });
 
+  it('still blocks a second cache when both persist and unlink fail (durable quarantine marker)', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-quarantine-double-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-q-double',
+      turnId: 'om_qd_turn', ownerUnionId: 'on_owner', chatId: 'oc_q_double',
+    };
+    protection.begin(ctx, 'receipt_qd', 'd'.repeat(64));
+    protection.update(ctx, 'receipt_qd', { message: { messageId: 'om_qd_card', kind: 'primary' } });
+    protection.update(ctx, 'receipt_qd', { status: 'delivered' });
+
+    const current = session('s-q-double', 'om_root_qd', 'oc_q_double');
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-qd-cache-'));
+    directories.push(directory);
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_qd_card', msgType: 'interactive', content: 'card', createTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'QUARANTINE_UNLINK_SECRET' }] },
+      }],
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    // Both the atomic write and the stale-file unlink fail; the sidecar marker
+    // must still establish cross-instance / restart fail-closed isolation.
+    const persistSpy = vi.spyOn(cache as any, 'persist').mockRejectedValue(new Error('persist down'));
+    const removeSpy = vi.spyOn(cache as any, 'removeDisk').mockRejectedValue(new Error('unlink down'));
+    const writer = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    await expect(writer.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: 'oc_q_double', messageId: 'om_qd_card',
+      card: { schema: '2.0', elements: [] },
+    })).resolves.toBeUndefined();
+
+    expect(readdirSync(directory).some(name => name.endsWith('.quarantined'))).toBe(true);
+    const restarted = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    const snap = await restarted.read(current, 'cli_live');
+    expect(JSON.stringify(snap ?? {})).not.toContain('QUARANTINE_UNLINK_SECRET');
+    persistSpy.mockRestore();
+    removeSpy.mockRestore();
+  });
+
   it('preserves a redactor-approved card title through the cache instead of the generic mask', async () => {
     const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-live-title-'));
     directories.push(protectRoot);

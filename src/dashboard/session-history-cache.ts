@@ -559,6 +559,10 @@ export class DaemonSessionHistoryCache {
 
   async read(session: SessionHistorySessionRecord, larkAppId: string): Promise<Record<string, unknown> | undefined> {
     const binding = bindingFor(session, larkAppId);
+    // Fail closed for a binding whose stale raw disk entry could not be removed
+    // or replaced by a durable protection projection. The route rebuilds from
+    // the authoritative (re-redacted) Feishu page.
+    if (await this.isQuarantinedDisk(session.sessionId)) return undefined;
     const memory = this.readMemory(binding);
     if (memory) {
       this.promoteDisk(session.sessionId);
@@ -1283,29 +1287,64 @@ export class DaemonSessionHistoryCache {
     return true;
   }
 
+  private quarantineMarkerPath(sessionId: string): string {
+    return join(this.directory, `${this.fileFor(sessionId)}.quarantined`);
+  }
+
+  /**
+   * Whether this session's stale raw disk entry is quarantined: a process-wide
+   * registry covers second cache instances in this process; a durable sidecar
+   * marker (written directly, bypassing the mocked persist/removeDisk seams)
+   * covers restarts / other processes.
+   */
+  private async isQuarantinedDisk(sessionId: string): Promise<boolean> {
+    if (quarantinedDiskKeys.has(quarantineRegistryKey(this.directory, sessionId))) return true;
+    try {
+      await fs.access(this.quarantineMarkerPath(sessionId));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Cross-process fail-closed quarantine: when a protection projection cannot be
-   * durably written, remove the stale on-disk snapshot for the session so a
-   * restart / second cache cannot load the pre-protection raw entry. The live
-   * in-memory protected projection remains available to the current process.
-   * Best effort: a second failure here is environmental and cannot be solved by
-   * the cache, but the caller must not report the fold as durable.
+   * durably written, remove the stale on-disk snapshot for the session and/or
+   * plant a durable quarantine marker so a restart / second cache cannot load the
+   * pre-protection raw entry. The live in-memory protected projection remains
+   * available to the current process. Returns true when cross-process reads are
+   * now blocked (stale file unlinked or marker durable); false only when both the
+   * unlink and the marker write failed, in which case the process-wide registry
+   * still protects same-process cache instances.
    */
-  async quarantineStaleDiskSnapshot(sessionId: string): Promise<void> {
+  async quarantineStaleDiskSnapshot(sessionId: string): Promise<boolean> {
     const timer = this.timers.get(sessionId);
     if (timer) {
       clearTimeout(timer);
       this.timers.delete(sessionId);
     }
+    quarantinedDiskKeys.add(quarantineRegistryKey(this.directory, sessionId));
+    let unlinked = false;
     try {
       await this.removeDisk(sessionId);
-    } catch { /* unlink failure: nothing more the cache can do */ }
+      unlinked = true;
+    } catch { /* unlink failed (EACCES/EROFS): fall back to a marker */ }
+    let markerWritten = false;
+    try {
+      await fs.writeFile(
+        this.quarantineMarkerPath(sessionId),
+        JSON.stringify({ at: this.now(), reason: 'protection_flush_failed' }),
+        { mode: 0o600 },
+      );
+      markerWritten = true;
+    } catch { /* marker unavailable: process registry remains */ }
+    return unlinked || markerWritten;
   }
 
   /**
    * Durably persist a security projection; if the atomic write keeps failing,
    * quarantine the stale raw disk entry so no other process can restore it.
-   * Returns whether the protected projection is durably on disk.
+   * Returns true only when the protected projection is durably on disk.
    */
   async flushProtectionOrQuarantine(sessionId: string): Promise<boolean> {
     if (await this.flushSessionNow(sessionId)) return true;
@@ -1332,6 +1371,9 @@ export class DaemonSessionHistoryCache {
       savedAt: snapshot.savedAt,
     });
     this.diskBytes += bytes;
+    // A successful durable write supersedes any prior quarantine of this session.
+    quarantinedDiskKeys.delete(quarantineRegistryKey(this.directory, snapshot.binding.sessionId));
+    await fs.unlink(this.quarantineMarkerPath(snapshot.binding.sessionId)).catch(() => { /* absent */ });
   }
 
   private async evictDisk(incoming?: { sessionId: string; bytes: number }): Promise<void> {
@@ -1375,6 +1417,17 @@ export class DaemonSessionHistoryCache {
 }
 
 let daemonSessionHistoryCacheInstance: DaemonSessionHistoryCache | undefined;
+
+/**
+ * Process-wide quarantine registry keyed by `directory\0sessionId`. Covers a
+ * second DaemonSessionHistoryCache instance in the same process when the stale
+ * raw snapshot could neither be atomically overwritten nor unlinked. A durable
+ * sidecar marker backs this across restarts (see quarantineMarkerPath).
+ */
+const quarantinedDiskKeys = new Set<string>();
+function quarantineRegistryKey(directory: string, sessionId: string): string {
+  return `${directory}\u0000${sessionId}`;
+}
 
 // Lazily constructed on first use: reading `config.session.dataDir` at module
 // evaluation would run before test config mocks initialize their dataDir and
