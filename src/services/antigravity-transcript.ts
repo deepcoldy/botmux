@@ -3618,8 +3618,16 @@ export interface AntigravityTailScan {
   /** Device/inode captured at scan time, to detect same-size file replacement. */
   dev?: number;
   ino?: number;
-  /** Every currently-pending background task is placed at a safe integer step. */
-  pendingTasksStepAligned?: boolean;
+  /** Every currently-pending background task/subagent is placed at a safe
+   *  integer step (or created by a step-indexed record). */
+  pendingMarkersStepAligned?: boolean;
+  /** Subagent ids created by a STEPLESS record in the retained window. */
+  steplessSubagentIds?: string[];
+  /** SHA-256 of the validated tail byte range + its offset/length, for a
+   *  same-size in-place rewrite check after the DB read. */
+  tailHash?: string;
+  tailOffset?: number;
+  tailLength?: number;
 }
 
 function sortedStepIndices(records: any[]): number[] {
@@ -3631,9 +3639,28 @@ function sortedStepIndices(records: any[]): number[] {
   return [...set].sort((a, b) => a - b);
 }
 
-/** A stepless pending background task cannot be placed inside the verified
- *  step frontier, so the step-boundary DB release must not cover it. */
-function pendingTasksStepAligned(state: AntigravityTranscriptState): boolean {
+/** Subagent ids introduced by records that carry no integer step_index. Such a
+ *  creation cannot be placed inside the verified step frontier. */
+function steplessCreatedSubagentIds(records: any[]): string[] {
+  const ids = new Set<string>();
+  for (const record of records) {
+    if (recordStepIndex(record) !== undefined) continue;
+    const content = typeof record?.content === 'string' ? record.content : '';
+    for (const id of createdSubagentIds(content)) ids.add(id);
+  }
+  return [...ids];
+}
+
+function sha256Hex(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** A stepless pending background task/subagent cannot be placed inside the
+ *  verified step frontier, so the step-boundary DB release must not cover it. */
+function pendingMarkersStepAligned(
+  state: AntigravityTranscriptState,
+  steplessSubagentIds: readonly string[],
+): boolean {
   const runs = new Map((state.taskRuns ?? []).map(run => [run.taskId, run]));
   const ids = state.pendingTaskIds ?? [];
   for (const id of ids) {
@@ -3645,6 +3672,11 @@ function pendingTasksStepAligned(state: AntigravityTranscriptState): boolean {
   if (unidentifiedPending) {
     const step = state.pendingTaskRunningStep;
     if (typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0) return false;
+  }
+  // A pending subagent whose creation record had no step_index is unalignable.
+  const stepless = new Set(steplessSubagentIds);
+  for (const id of state.pendingSubagentIds ?? []) {
+    if (stepless.has(id)) return false;
   }
   return true;
 }
@@ -3665,7 +3697,7 @@ function scanTranscriptTailForPendingTasks(
       let lastHasUnparseableTail = false;
       while (chunkSize <= stats.size) {
         const buf = Buffer.alloc(chunkSize);
-        readSync(fd, buf, 0, chunkSize, stats.size - chunkSize);
+        const bytesRead = readSync(fd, buf, 0, chunkSize, stats.size - chunkSize);
         const text = buf.toString('utf-8');
         const rawLines = text.split('\n');
         const candidateLines = stats.size > chunkSize ? rawLines.slice(1) : rawLines;
@@ -3707,9 +3739,12 @@ function scanTranscriptTailForPendingTasks(
             }
             state = foldRecord(transcriptPath, i, parsed[i], 0, events, state, false);
           }
+          const tailOffset = stats.size - chunkSize;
+          const steplessSubagentIds = steplessCreatedSubagentIds(parsed);
+          const pending = hasAntigravityPendingTasks(state);
           return {
             bounded: true,
-            pending: hasAntigravityPendingTasks(state),
+            pending,
             maxStepIndex,
             currentUserInputStep: state.currentUserInputStep,
             hasUnparseableTail,
@@ -3717,7 +3752,13 @@ function scanTranscriptTailForPendingTasks(
             size: stats.size,
             dev: stats.dev,
             ino: stats.ino,
-            pendingTasksStepAligned: pendingTasksStepAligned(state),
+            pendingMarkersStepAligned: pendingMarkersStepAligned(state, steplessSubagentIds),
+            steplessSubagentIds,
+            // Only the orphan-confirmation path needs a content snapshot; the
+            // common non-pending scan pays no hashing cost.
+            tailHash: pending ? sha256Hex(buf.subarray(0, bytesRead)) : undefined,
+            tailOffset,
+            tailLength: bytesRead,
           };
         }
         if (chunkSize >= stats.size) return { bounded: false, pending: false };
@@ -3745,7 +3786,10 @@ function scanTranscriptTailForPendingTasks(
         size: stats.size,
         dev: stats.dev,
         ino: stats.ino,
-        pendingTasksStepAligned: pendingTasksStepAligned(state),
+        pendingMarkersStepAligned: pendingMarkersStepAligned(
+          state,
+          steplessCreatedSubagentIds(lastParsed),
+        ),
       };
     } finally {
       closeSync(fd);
@@ -3778,8 +3822,8 @@ function currentTurnStepsComplete(scan: AntigravityTailScan): boolean {
     if (step >= userStep && step <= maxStep) inRange += 1;
   }
   if (inRange !== maxStep - userStep + 1) return false;
-  // A stepless pending task cannot be placed in this contiguous frontier.
-  if (scan.pendingTasksStepAligned === false) return false;
+  // A stepless pending task/subagent cannot be placed in this contiguous frontier.
+  if (scan.pendingMarkersStepAligned === false) return false;
   return true;
 }
 
@@ -3815,6 +3859,25 @@ export function confirmAntigravityOrphanScan(
   }
   if (scan.size !== undefined && after.size !== scan.size) return false;
   if (scan.dev !== undefined && (after.dev !== scan.dev || after.ino !== scan.ino)) return false;
+  // Content snapshot: a same-size, same-inode in-place rewrite would pass the
+  // stat checks. Re-read the exact validated tail range and compare its hash so
+  // any byte change in the decision-relevant window invalidates confirmation.
+  if (scan.tailHash !== undefined && scan.tailOffset !== undefined && scan.tailLength !== undefined) {
+    let hash: string | null = null;
+    try {
+      const fh = openSync(transcriptPath, 'r');
+      try {
+        const range = Buffer.alloc(scan.tailLength);
+        const n = readSync(fh, range, 0, scan.tailLength, scan.tailOffset);
+        hash = sha256Hex(range.subarray(0, n));
+      } finally {
+        closeSync(fh);
+      }
+    } catch {
+      return false;
+    }
+    if (hash !== scan.tailHash) return false;
+  }
   return true;
 }
 
@@ -3836,6 +3899,16 @@ function decideBoundedScan(transcriptPath: string, scan: AntigravityTailScan): A
 function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): AntigravityOrphanEvaluation {
   if (!transcriptPath || !existsSync(transcriptPath)) {
     return { decided: true, pending: false, confirmed: false };
+  }
+  // `transcript_full.jsonl` is the authoritative superset of the compact log.
+  // A bounded/confirmed compact can lag the full log (e.g. a newer task only
+  // present in full), so when a non-empty full sibling exists, evaluate against
+  // it instead of releasing from the stale compact view.
+  if (basename(transcriptPath) === COMPACT_TRANSCRIPT_NAME) {
+    const fullPath = antigravityFullSiblingPath(transcriptPath);
+    if (fullPath && existsSync(fullPath) && statSync(fullPath).size > 0) {
+      return evaluateAntigravityTranscriptOrphanUnsafe(fullPath);
+    }
   }
   const fullLimit = antigravityCompactSiblingPath(transcriptPath)
     ? PENDING_SCAN_FULL_MAX_CHUNK

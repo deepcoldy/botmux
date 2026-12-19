@@ -24699,6 +24699,9 @@ function antigravityBridgeState(): AntigravityTranscriptState {
  *  clears the orphaned wait in-place. */
 function reconcileAntigravityBridgePendingWithSummaryDb(): boolean {
   if (!codexBridgeRolloutPath || codexBridgePendingTail) return false;
+  // A pending rebind is swapping the transcript binding: never clear the old
+  // binding's wait from this helper; the rebind/re-attach path owns it.
+  if (antigravityPendingRebind) return false;
   const state = antigravityBridgeState();
   if (!hasAntigravityPendingTasks(state)) return false;
   if (typeof confirmAntigravityOrphanRelease !== 'function') return false;

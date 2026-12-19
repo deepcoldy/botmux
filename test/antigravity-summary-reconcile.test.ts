@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
@@ -824,5 +825,126 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(codexBridgeIngest).not.toHaveBeenCalled();
     scope.tick();
     expect(codexBridgeIngest).toHaveBeenCalledTimes(1);
+  }, 30_000);
+
+  it('does not let a stale compact log release newer work present only in transcript_full', () => {
+    const { appDataDir, transcriptPath } = makeFixture('transcript.jsonl');
+    const fullPath = transcriptPath.replace('transcript.jsonl', 'transcript_full.jsonl');
+    const compactLines = [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE' }),
+      line({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-2` }),
+      line({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'wait3' }),
+    ];
+    writeFileSync(transcriptPath, compactLines.join(''));
+    // Full carries one more step with a brand-new task the compact/DB have not seen.
+    writeFileSync(fullPath, [
+      ...compactLines,
+      line({ step_index: 4, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-4` }),
+    ].join(''));
+    // DB sits at the compact boundary (step_count 4 = compact max 3 + 1).
+    createSummaryDb(appDataDir, {
+      stepCount: 4,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: -1,
+    });
+    // Evaluating the stale compact must delegate to the authoritative full log and hold.
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+    expect(hasAntigravityTranscriptPendingTasks(fullPath)).toBe(true);
+  });
+
+  it('does not release a pending subagent created by a stepless record', () => {
+    const { appDataDir, transcriptPath } = makeFixture();
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE' }),
+      line({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Created the following subagent: {"conversationId":"sub-indexed-1"}' }),
+      line({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'wait' }),
+      // Stepless creation header still yields a pending subagent id.
+      line({ type: 'GENERIC', status: 'DONE', content: 'Created the following subagent: {"conversationId":"sub-stepless-2"}' }),
+    ].join(''));
+    createSummaryDb(appDataDir, {
+      stepCount: 4,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: -1,
+    });
+    const drained = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+    expect(drained.state.pendingSubagentIds).toContain('sub-stepless-2');
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+  });
+
+  it('rejects a same-size in-place rewrite via the tail content hash', () => {
+    const { appDataDir, transcriptPath } = makeFixture();
+    writeOrphanedRunningTurn(transcriptPath);
+    createSummaryDb(appDataDir, {
+      stepCount: 1564,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: 1560,
+    });
+    const original = readFileSync(transcriptPath);
+    const st = statSync(transcriptPath);
+    const tailHash = createHash('sha256').update(original).digest('hex');
+    const scan = {
+      bounded: true,
+      pending: true,
+      maxStepIndex: 1563,
+      currentUserInputStep: 1560,
+      stepIndices: [1560, 1561, 1562, 1563],
+      size: st.size,
+      dev: st.dev,
+      ino: st.ino,
+      pendingMarkersStepAligned: true,
+      tailHash,
+      tailOffset: 0,
+      tailLength: original.length,
+    };
+    expect(confirmAntigravityOrphanScan(transcriptPath, scan)).toBe(true);
+
+    // Same byte length, same inode (truncate+rewrite), but different bytes.
+    const rewrittenText = original.toString('utf8').replaceAll('run_mutations.sh', 'run_mutations.xx');
+    const rewritten = Buffer.from(rewrittenText, 'utf8');
+    expect(rewritten.length).toBe(original.length);
+    expect(rewrittenText).not.toBe(original.toString('utf8'));
+    writeFileSync(transcriptPath, rewritten);
+    expect(statSync(transcriptPath).ino).toBe(st.ino);
+    expect(confirmAntigravityOrphanScan(transcriptPath, scan)).toBe(false);
+  });
+
+  it('does not clear the bridge wait while antigravityPendingRebind is active', () => {
+    const { appDataDir, transcriptPath } = makeFixture('transcript_full.jsonl');
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-1` }),
+    ].join(''));
+    createSummaryDb(appDataDir, {
+      stepCount: 2,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: -1,
+    });
+    const drained = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+    const scope: Record<string, any> = {
+      codexBridgeRolloutPath: transcriptPath,
+      codexBridgePendingTail: '',
+      antigravityPendingRebind: true,
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      structuredBridgeDriverState: drained.state,
+      hasAntigravityPendingTasks,
+      log: vi.fn(),
+    };
+    scope.reconcile = loadWorkerFunction<() => boolean>(
+      'reconcileAntigravityBridgePendingWithSummaryDb',
+      scope,
+    );
+    expect(scope.reconcile()).toBe(false);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(true);
+
+    // Once rebind clears, the same confirming DB permits reconciliation.
+    scope.antigravityPendingRebind = false;
+    expect(scope.reconcile()).toBe(true);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(false);
   }, 30_000);
 });
