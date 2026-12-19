@@ -65,6 +65,9 @@ function isSameOrSubpath(candidateAbs: string, parentAbs: string): boolean {
 }
 
 const MAX_SYMLINK_DEPTH = 40;
+// Generous runaway bound (real paths are bounded by PATH_MAX); the walk itself
+// is linear, so this only guards pathological segment counts.
+const MAX_CANON_SEGMENTS = 100_000;
 
 /**
  * Segment separator regex for the running platform. On POSIX `\` is a valid
@@ -86,38 +89,69 @@ function splitPhysicalPath(path: string): { root: string; segments: string[] } {
 }
 
 /**
+ * Decodes a symlink target read as raw bytes. Symlink payloads are OS byte
+ * strings; the default string `readlinkSync` replaces invalid UTF-8 with
+ * U+FFFD, which can make the reconstructed path diverge from the kernel and
+ * miss a deny root. Treat undecodable payloads as unsafe (fail closed).
+ */
+function decodeLinkTarget(target: Buffer): string | null {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(target);
+  } catch {
+    return null;
+  }
+}
+
+// Prefer the kernel `realpath(3)` binding. Node's default JS `realpathSync` can
+// resolve a symlink payload containing `..` lexically (wrong versus the kernel
+// when an earlier component is itself a symlink), whereas `.native` matches the
+// OS. Only ever called on a prefix whose segments were already lstat-confirmed
+// non-symlinks, so the two normally agree; native removes the engine ambiguity.
+const nativeRealpath: ((path: string) => string) | undefined =
+  (realpathSync as unknown as { native?: (path: string) => string }).native;
+
+function canonicalExistingPrefix(prefix: string): string {
+  try {
+    return nativeRealpath ? nativeRealpath(prefix) : realpathSync(prefix);
+  } catch {
+    return prefix;
+  }
+}
+
+/**
  * Resolves symlinks on the deepest existing ancestor of `targetPath` (including
- * dangling symlinks via `lstatSync` + `readlinkSync`) and re-attaches any
- * non-existent trailing segments.
+ * dangling symlinks) and re-attaches any non-existent trailing segments.
  *
- * Resolution mirrors the kernel's physical ordering: a `..` segment pops the
- * already-resolved directory stack, so `link/../x` where `link` is a symlink
- * resolves to the parent of `link`'s target rather than the lexical parent.
- * This closes the bypass where a symlink payload such as `jump/../safe` was
- * lexically collapsed before `jump` was followed.
+ * The walk mirrors the kernel's physical ordering with an explicit segment
+ * stack (linear time, no per-step queue copying): a `..` pops the already
+ * resolved directory stack, so `link/../x` where `link` is a symlink resolves
+ * to the parent of `link`'s target. Symlink targets are read as bytes and must
+ * be valid UTF-8.
+ *
+ * We deliberately do NOT take a whole-path `realpathSync` fast path: Node's JS
+ * implementation can collapse `..` inside a symlink target before following an
+ * inner symlink, returning a lexical shadow path that bypasses deny checks.
  *
  * Returns `null` when resolution cannot be completed safely: a symlink loop,
- * exceeding {@link MAX_SYMLINK_DEPTH}, a `..` crossing a missing segment, or an
- * unexpected filesystem error. Callers fail closed on `null`.
+ * exceeding {@link MAX_SYMLINK_DEPTH} / {@link MAX_CANON_SEGMENTS}, a `..`
+ * crossing a missing segment, invalid UTF-8 payload, or an unexpected
+ * filesystem error. Callers fail closed on `null`.
  */
 function canonicalizeMaybeMissing(targetPath: string): string | null {
-  // Fast path: the kernel resolves the whole path physically, including any
-  // `..` that follows a symlink.
-  try {
-    return realpathSync(targetPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') return null;
-  }
-
   const start = splitPhysicalPath(isAbsolute(targetPath) ? targetPath : resolve(targetPath));
   let root = start.root;
+  // `parts` is the canonical stack of resolved non-symlink directories.
   const parts: string[] = [];
-  let queue: string[] = start.segments;
+  // LIFO work stack; seeded in reverse so pop() yields left-to-right order.
+  const stack: string[] = [];
+  for (let i = start.segments.length - 1; i >= 0; i--) stack.push(start.segments[i]);
   let symlinksFollowed = 0;
+  let segmentsProcessed = 0;
 
-  while (queue.length > 0) {
-    const segment = queue[0];
-    queue = queue.slice(1);
+  while (stack.length > 0) {
+    const segment = stack.pop() as string;
+    segmentsProcessed += 1;
+    if (segmentsProcessed > MAX_CANON_SEGMENTS) return null;
 
     if (segment === '.') continue;
     if (segment === '..') {
@@ -134,17 +168,13 @@ function canonicalizeMaybeMissing(targetPath: string): string | null {
       if (code === 'ELOOP') return null;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
         // This segment does not exist (or a prior segment is not a directory).
-        // It and the remaining segments are the not-yet-created suffix. A `..`
+        // It and the remaining work are the not-yet-created suffix. A `..`
         // after a missing segment has no physical parent, so do not guess.
-        const suffixSegments = [segment, ...queue].filter((s) => s !== '.');
-        if (suffixSegments.includes('..')) return null;
-        const existingPrefix = join(root, ...parts);
-        let canonicalPrefix = existingPrefix;
-        try {
-          canonicalPrefix = realpathSync(existingPrefix);
-        } catch {
-          // Keep the lexical prefix if it cannot be canonicalized.
-        }
+        const suffix = [segment];
+        while (stack.length > 0) suffix.push(stack.pop() as string);
+        if (suffix.includes('..')) return null;
+        const suffixSegments = suffix.filter((s) => s !== '.');
+        const canonicalPrefix = canonicalExistingPrefix(join(root, ...parts));
         return suffixSegments.length > 0
           ? join(canonicalPrefix, ...suffixSegments)
           : canonicalPrefix;
@@ -156,33 +186,32 @@ function canonicalizeMaybeMissing(targetPath: string): string | null {
     if (st.isSymbolicLink()) {
       symlinksFollowed += 1;
       if (symlinksFollowed > MAX_SYMLINK_DEPTH) return null;
-      let linkTarget: string;
+      let targetBuf: Buffer;
       try {
-        linkTarget = readlinkSync(candidate).toString();
+        targetBuf = readlinkSync(candidate, { encoding: 'buffer' });
       } catch {
         return null;
       }
+      const linkTarget = decodeLinkTarget(targetBuf);
+      if (linkTarget === null) return null;
       const target = splitPhysicalPath(linkTarget);
       if (target.root !== '') {
         // Absolute target restarts from its own root/drive.
         root = target.root;
         parts.length = 0;
       }
-      queue = [...target.segments, ...queue];
+      // Push target segments in reverse so they are processed before the
+      // remaining original segments still on the stack.
+      for (let i = target.segments.length - 1; i >= 0; i--) stack.push(target.segments[i]);
       continue;
     }
 
     parts.push(segment);
   }
 
-  // Every segment was present and traversed (the fast path normally handles
-  // this); canonicalize the assembled prefix as a final guarantee.
-  const assembled = join(root, ...parts);
-  try {
-    return realpathSync(assembled);
-  } catch {
-    return assembled;
-  }
+  // Every segment was present and non-symlink after expansion; canonicalize the
+  // assembled prefix (no symlink components remain) as a final guarantee.
+  return canonicalExistingPrefix(join(root, ...parts));
 }
 
 interface DeniedRootPolicy {
@@ -448,9 +477,19 @@ export function prepareSessionWikiPointer(opts: {
     ? join(home, validatedRoot.slice(2))
     : validatedRoot;
 
-  let canonicalRoot: string;
+  // Use the same physical, engine-independent resolver as host-root validation
+  // rather than the default JS realpathSync, which can mis-resolve a symlink
+  // payload containing '..' on Node and yield a lexical shadow path.
+  const safeCanonicalRoot = canonicalizeMaybeMissing(expandedRoot);
+  if (safeCanonicalRoot === null) {
+    return { pointer: null, diagnostics: ['wiki_root_invalid'] };
+  }
+  const canonicalRoot = safeCanonicalRoot;
+
   try {
-    canonicalRoot = realpathSync(expandedRoot);
+    if (!statSync(canonicalRoot).isDirectory()) {
+      return { pointer: null, diagnostics: ['wiki_root_not_directory'] };
+    }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') {
@@ -459,14 +498,6 @@ export function prepareSessionWikiPointer(opts: {
     if (code === 'ENOTDIR') {
       return { pointer: null, diagnostics: ['wiki_root_not_directory'] };
     }
-    return { pointer: null, diagnostics: ['wiki_root_invalid'] };
-  }
-
-  try {
-    if (!statSync(canonicalRoot).isDirectory()) {
-      return { pointer: null, diagnostics: ['wiki_root_not_directory'] };
-    }
-  } catch {
     return { pointer: null, diagnostics: ['wiki_root_invalid'] };
   }
 

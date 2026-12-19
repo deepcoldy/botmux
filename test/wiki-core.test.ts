@@ -1895,11 +1895,85 @@ describe('validateCompiledWikiHostRoot', () => {
     const backslashNamedLink = `${outer}/lnk\\0`;
     symlinkSync(join(fakeHome, '.aws'), backslashNamedLink);
     const secondary = join(outer, 'secondary');
-    symlinkSync('lnk\\0/future', secondary);
+    symlinkSync('lnk\\0/missing-secondary', secondary);
     expect(validateCompiledWikiHostRoot(secondary, { homeDir: fakeHome })).toEqual({
       ok: false,
       reason: 'wiki_root_denied',
     });
+  });
+
+  it('resolves a symlink payload containing ".." physically on Node, not via lexical realpath shadow', () => {
+    const outer = createTempDir('wiki-validate-node-dotdot-shadow-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws', 'dir'), { recursive: true });
+    mkdirSync(join(outer, 'case', 'wiki'), { recursive: true });
+    symlinkSync(join(fakeHome, '.aws', 'dir'), join(outer, 'case', 'awsJump'));
+    symlinkSync('awsJump/..', join(outer, 'case', 'alias'));
+    const rawRoot = join(outer, 'case', 'alias', 'wiki');
+
+    expect(validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    mkdirSync(rawRoot, { recursive: true });
+    expect(existsSync(join(fakeHome, '.aws', 'wiki'))).toBe(true);
+    expect(realpathSync.native(rawRoot)).toBe(
+      join(realpathSync.native(fakeHome), '.aws', 'wiki'),
+    );
+  });
+
+  it('prepareSessionWikiPointer denies the Node symlink ".." shadow instead of serving the lexical shadow', () => {
+    const outer = createTempDir('wiki-prepare-node-shadow-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws', 'dir'), { recursive: true });
+    mkdirSync(join(fakeHome, '.aws', 'wiki'), { recursive: true });
+    mkdirSync(join(outer, 'case', 'wiki'), { recursive: true });
+    writeFileSync(join(outer, 'case', 'wiki', 'index.md'), '# safe shadow');
+    symlinkSync(join(fakeHome, '.aws', 'dir'), join(outer, 'case', 'awsJump'));
+    symlinkSync('awsJump/..', join(outer, 'case', 'alias'));
+    const root = join(outer, 'case', 'alias', 'wiki');
+
+    const out = prepareSessionWikiPointer({ config: { root }, homeDir: fakeHome });
+    expect(out.pointer).toBeNull();
+    expect(out.diagnostics).toContain('wiki_root_denied');
+  });
+
+  it('fails closed on a symlink target whose bytes are not valid UTF-8', () => {
+    const outer = createTempDir('wiki-validate-invalid-utf8-target-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws'), { recursive: true });
+    const targetBuf = Buffer.concat([
+      Buffer.from(join(fakeHome, '.aws', 'future'), 'utf8'),
+      Buffer.from([0xff]),
+    ]);
+    symlinkSync(targetBuf, join(outer, 'bad-utf8-link'));
+
+    const result = validateCompiledWikiHostRoot(join(outer, 'bad-utf8-link'), {
+      homeDir: fakeHome,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe('wiki_root_invalid');
+    }
+  });
+
+  it('resolves a very long dot-sequence in linear time without quadratic queue copies', () => {
+    const outer = createTempDir('wiki-validate-long-dots-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+    const longDots = '/.'.repeat(80000);
+    const rawRoot = `${fakeHome}${longDots}/missing-leaf`;
+
+    const start = Date.now();
+    const result = validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome });
+    const elapsed = Date.now() - start;
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.canonicalRoot).toBe(join(realpathSync.native(fakeHome), 'missing-leaf'));
+    }
+    expect(elapsed).toBeLessThan(5000);
   });
 });
 
