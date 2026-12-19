@@ -36685,7 +36685,7 @@ async function handleTrustedCodexAppMarker(
     };
     const model = payload.model.trim() || '(CLI default)';
     log(`Codex App fresh fallback reasoning effort ${dropped.effort} is not supported by model=${model}`
-      + ` per the ${dropped.catalog ? 'live catalog' : 'static table'}`
+      + ` per the ${dropped.unconfirmed ? 'unconfirmed catalog' : dropped.catalog ? 'live catalog' : 'static table'}`
       + ` (supported: ${dropped.supported.join('/') || 'none'}); launching without it`);
     // This marker is emitted only AFTER a missing-thread resume has committed
     // to a real fresh thread/start. A successful resume never produces it.

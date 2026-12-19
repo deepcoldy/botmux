@@ -271,6 +271,31 @@ describe('launch-time gate', () => {
     expect(unconfirmed).not.toContain('不适用');
   });
 
+  it('logs the unconfirmed label for the runner fresh-fallback drop marker', async () => {
+    // Second worker log site: the runner forwards the authoritative gate's
+    // verdict as launch_reasoning_dropped, including unconfirmed. The handler
+    // must not relabel it as a static-table verdict.
+    const log = vi.fn();
+    const send = vi.fn();
+    const scope = {
+      lastInitConfig: { cliId: 'codex-app' },
+      resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice,
+      codexAppResumeEffortPreservedNotice, isCodexReasoningEffort, isCodexAppCliId,
+      loadCodexServiceTierCatalog: async () => [],
+      isRemoteBackendType, log, send, currentBotmuxTurnId: 'turn',
+    };
+    const marker = loadWorkerFunction<(...args: any[]) => Promise<boolean>>('handleTrustedCodexAppMarker', scope);
+    expect(await marker('launch_reasoning_dropped', {
+      model: 'gpt-5.6-terra', effort: 'ultra', supported: [], catalog: false, unconfirmed: true,
+    })).toBe(true);
+    expect(log).toHaveBeenCalledOnce();
+    const line = String(log.mock.calls[0][0]);
+    expect(line).toContain('unconfirmed catalog');
+    expect(line).not.toContain('static table');
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0].message).toContain('尚未确认');
+  });
+
   it('drops ultra for gpt-5.5 at the launch gate even though the keep-rule is permissive', async () => {
     // R2 P2: the resume-pin path must run this gate. The keep-rule's non-direct
     // verdict can still vouch for ultra on gpt-5.5, but the full capability
