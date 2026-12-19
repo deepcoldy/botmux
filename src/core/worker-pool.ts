@@ -4689,6 +4689,10 @@ function listenerContinuation(ds: DaemonSession, id: string) {
   const original = ds.session.ordinaryTurnRecovery?.retryInputs?.[id]?.trustedCaller;
   const execution = messageListenerExecutionForTurn(ds.session, id);
   if (!execution && !original?.observedByListener) return undefined;
+  // Human listener turns already used the ordinary transient switch before
+  // this bot-only binding existed. Keep that legacy path: codexTurnSwitches
+  // never lets the listener-only switch authorize a human caller.
+  if (original?.observedByListener === true && original.senderType === 'user') return undefined;
   const bot = getBot(ds.larkAppId);
   const listener = resolveEffectiveMessageListener(bot, ds.chatId);
   if (!execution || execution.turnId !== id || !/^om_[A-Za-z0-9_-]+$/.test(id)

@@ -14233,7 +14233,7 @@ describe('Codex capacity recovery', () => {
 describe('Codex transient (gateway 5xx / connection) recovery', () => {
   /** One live bot object, so a `/botconfig` flip mid-test is visible to the
    *  already-attached coordinator exactly as in production. */
-  async function boot(botOverrides: Record<string, unknown> = {}, listener: boolean | 'no-sender' = false, prepareRawInputTurn?: () => Promise<void>) {
+  async function boot(botOverrides: Record<string, unknown> = {}, listener: boolean | 'no-sender' | 'human' = false, prepareRawInputTurn?: () => Promise<void>) {
     const bot = defaultBot({ codexTransientRecovery: true, ...botOverrides });
     vi.mocked(getBot).mockImplementation(() => bot);
     vi.useFakeTimers();
@@ -14245,8 +14245,8 @@ describe('Codex transient (gateway 5xx / connection) recovery', () => {
       bot.config.globalMessageListener = { enabled: true, prompt: 'observe' };
       ds.session.messageListenerExecution = bindMessageListenerExecution('om_gateway', bot.config.globalMessageListener);
     }
-    forkWorker(ds, listener === true ? { content: 'original task', trustedCaller: {
-      observedByListener: true, senderType: 'bot', requestUserOpenId: 'ou_source',
+    forkWorker(ds, listener === true || listener === 'human' ? { content: 'original task', trustedCaller: {
+      observedByListener: true, senderType: listener === 'human' ? 'user' : 'bot', requestUserOpenId: 'ou_source',
       requestLarkAppId: ds.larkAppId,
     } } : 'original task', 'om_gateway');
     const worker = forkMock.mock.results.at(-1)!.value;
@@ -14362,6 +14362,24 @@ describe('Codex transient (gateway 5xx / connection) recovery', () => {
   });
   it('does not take over ordinary messages in listener-only mode', async () => {
     const { ds, worker, sessionReply } = await boot(listenerOnly);
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+
+  it('keeps existing transient recovery for a human automatic-listener turn', async () => {
+    const { ds, worker, sessionReply } = await boot({}, 'human');
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const [next] = continuations(worker);
+    expect(next).toBeDefined();
+    expect(next.trustedCaller).toBeUndefined();
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('does not let the listener-only switch authorize a human listener turn', async () => {
+    const { ds, worker, sessionReply } = await boot(listenerOnly, 'human');
     fail(ds, worker);
     await vi.advanceTimersByTimeAsync(600_000);
     expect(continuations(worker)).toHaveLength(0);
