@@ -28,6 +28,9 @@ import {
 } from '../src/services/antigravity-transcript.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
+import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { readBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
+import { checkpointCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const CONV_ID = 'c5a3ee52-23a4-433c-8190-3d859935135e';
@@ -1406,6 +1409,66 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
   });
 
+  it('keeps released IDs across an explicit user-cancel notice and isolates the next anonymous task', () => {
+    // Kimi P2 (review 6423058982): release A -> final flush -> explicit
+    // "Cancelled by user" SYSTEM_MESSAGE -> new USER_INPUT -> anonymous B
+    // RUNNING -> late A still-running notice. The cancel branch rebuilt state
+    // without releasedOrphanTaskIds, so A's late notice could settle B.
+    const { transcriptPath } = makeFixture('transcript_full.jsonl');
+    const taskA = `${CONV_ID}/task-A`;
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'go' }),
+      line({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${taskA}\nTask Description: a\n` }),
+    ].join(''));
+    let offset = 0;
+    let drained = drainAntigravityTranscript(transcriptPath, offset, {}, {});
+    offset = drained.newOffset;
+    let state = clearOrphanedAntigravityPendingTasks(drained.state);
+    expect(state.releasedOrphanTaskIds).toContain(taskA);
+
+    // Final-flush cleanup between release and cancel must retain provenance.
+    state = clearAntigravityTranscriptTurnState(state);
+    expect(state.releasedOrphanTaskIds).toContain(taskA);
+
+    // Explicit user cancellation reaches the SYSTEM_CANCEL_RE reset branch.
+    appendFileSync(transcriptPath, line({
+      step_index: 9, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+      content: 'Cancelled by user',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(state.releasedOrphanTaskIds).toContain(taskA);
+
+    // A fresh explicit input opens the next turn and keeps the identity.
+    appendFileSync(transcriptPath, line({
+      step_index: 10, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'next task',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(state.releasedOrphanTaskIds).toContain(taskA);
+
+    // New anonymous task B is running.
+    appendFileSync(transcriptPath, line({
+      step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'RUNNING',
+      content: 'Tool is running as a background task\nTask Description: anon-b\n',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(state.hasPendingAnonymousTask).toBe(true);
+
+    // A's late still-running notice must be isolated and must not clear B.
+    appendFileSync(transcriptPath, line({
+      step_index: 12, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+      content: `[Message] sender=${taskA} priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 600s: a`,
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    expect(drained.state.hasPendingAnonymousTask).toBe(true);
+  });
+
   it('uses the authority turn identity for the footer latch when no queue owner exists', () => {
     const authorityHolds = new Map();
     const scope: Record<string, any> = {
@@ -1469,5 +1532,143 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(pendingMarkersCovered(
       pendingMarkerComponents(bridgeAhead), pendingMarkerComponents(disk),
     )).toBe(false);
+  });
+
+  it('keeps released IDs across the scheduled-turn-start reset branch', () => {
+    // The scheduled wake early-return rebuilds a new turn state; it must carry
+    // bounded released provenance just like the explicit-cancel branch.
+    const { transcriptPath } = makeFixture('transcript_full.jsonl');
+    const taskA = `${CONV_ID}/task-A`;
+    const cronId = `${CONV_ID}/task-cron`;
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'go' }),
+      line({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${taskA}\nTask Description: a\n` }),
+    ].join(''));
+    let offset = 0;
+    let drained = drainAntigravityTranscript(transcriptPath, offset, {}, {});
+    offset = drained.newOffset;
+    let state = clearOrphanedAntigravityPendingTasks(drained.state);
+    // A quiet flush closes the old open turn while keeping provenance.
+    state = clearAntigravityTranscriptTurnState(state);
+    expect(state.hasOpenTurn).toBeUndefined();
+
+    appendFileSync(transcriptPath, line({
+      step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=1800 sender=${cronId} priority=MESSAGE_PRIORITY_HIGH content=定时巡检 fire\n</SYSTEM_MESSAGE>`,
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {
+      knownScheduledTaskIds: new Set([cronId]),
+    });
+    expect(drained.events.some(e => e.kind === 'scheduled_turn_start')).toBe(true);
+    expect(drained.state.releasedOrphanTaskIds).toContain(taskA);
+  });
+
+  it('persists released IDs through the real worker checkpoint/journal chain and restores isolation after restart', () => {
+    // Kimi P2 (review 6423083481): the checkpoint cursor, journal type and read
+    // sanitizer omitted releasedOrphanTaskIds, so a worker restart (CLI still
+    // alive) lost the identity and a late released-task notice could clear a
+    // newer anonymous wait. This drives the real extracted worker checkpoint.
+    const { transcriptPath } = makeFixture('transcript_full.jsonl');
+    const taskA = `${CONV_ID}/task-A`;
+    const journalPath = join(dirname(transcriptPath), 'bridge-turn-journal.json');
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'go' }),
+      line({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${taskA}\nTask Description: a\n` }),
+    ].join(''));
+    let offset = 0;
+    let drained = drainAntigravityTranscript(transcriptPath, offset, {}, {});
+    offset = drained.newOffset;
+
+    const queue = new CodexBridgeQueue(() => 10_000);
+    queue.mark('turn-1', 'go', 10_000);
+    const scope: Record<string, any> = {
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      structuredBridgeJournalPath: () => journalPath,
+      codexBridgeRolloutPath: transcriptPath,
+      codexBridgeQueue: queue,
+      codexBridgeOffset: 0,
+      structuredBridgeRecoveryAttempted: true,
+      structuredBridgeDriverState: {
+        ...drained.state,
+        transcriptPath,
+        transcriptFileIdentity: 'dev:1-ino:1-size',
+      },
+      checkpointCodexAdoptTurns,
+      log: () => {},
+    };
+    const checkpoint = loadWorkerFunction<() => void>('checkpointStructuredBridgeRecovery', scope);
+
+    // First checkpoint predates the DB release: no released identity yet.
+    checkpoint();
+    let entries = readBridgeTurnJournal(journalPath);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.antigravityCursor?.releasedOrphanTaskIds).toBeUndefined();
+
+    // Summary-DB reconciliation releases A on a later quiet tick.
+    const released = clearOrphanedAntigravityPendingTasks(scope.structuredBridgeDriverState);
+    scope.structuredBridgeDriverState = {
+      ...released,
+      transcriptPath,
+      transcriptFileIdentity: 'dev:1-ino:1-size',
+    };
+    checkpoint();
+    entries = readBridgeTurnJournal(journalPath);
+    expect(entries[0]?.antigravityCursor?.releasedOrphanTaskIds).toEqual([taskA]);
+
+    // A restart reads the sanitized cursor into a fresh driver state (the same
+    // mapping as the worker attach restore) and keeps isolating A's late notice.
+    const restoredIds = entries[0]?.antigravityCursor?.releasedOrphanTaskIds;
+    expect(restoredIds).toBeDefined();
+    const restoredState: AntigravityTranscriptState = { releasedOrphanTaskIds: [...restoredIds!] };
+
+    appendFileSync(transcriptPath, line({
+      step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'RUNNING',
+      content: 'Tool is running as a background task\nTask Description: anon-b\n',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, restoredState, {});
+    offset = drained.newOffset;
+    expect(drained.state.hasPendingAnonymousTask).toBe(true);
+
+    appendFileSync(transcriptPath, line({
+      step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+      content: `[Message] sender=${taskA} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskA}" finished with result: code 0`,
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, drained.state, {});
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    expect(drained.state.hasPendingAnonymousTask).toBe(true);
+  });
+
+  it('sanitizes released IDs read from an externally edited journal', () => {
+    // Bounded token list only: oversized lists and control-char tokens are
+    // dropped by the cursor validator rather than restored into state.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-journal-san-'));
+    roots.push(dir);
+    const journalPath = join(dir, 'journal.json');
+    const good = `${CONV_ID}/task-A`;
+    const bad = `${CONV_ID}/task-B\nEVIL`;
+    const writeJournal = (released: unknown) => writeFileSync(journalPath, JSON.stringify({
+      version: 1,
+      pending: [{
+        turnId: 't1',
+        markTimeMs: 1,
+        jsonlPath: '/x/transcript.jsonl',
+        offsetAtMark: 0,
+        fingerprint: 'fp',
+        antigravityCursor: {
+          transcriptPath: '/x/transcript.jsonl',
+          transcriptFileIdentity: 'ident',
+          releasedOrphanTaskIds: released,
+        },
+      }],
+    }));
+    writeJournal([good, bad]);
+    // The whole cursor fails validation when one token is invalid → cursor absent.
+    expect(readBridgeTurnJournal(journalPath)[0]?.antigravityCursor).toBeUndefined();
+
+    writeJournal(Array.from({ length: 257 }, (_, i) => `t${i}`));
+    expect(readBridgeTurnJournal(journalPath)[0]?.antigravityCursor).toBeUndefined();
+
+    writeJournal([good]);
+    expect(readBridgeTurnJournal(journalPath)[0]?.antigravityCursor?.releasedOrphanTaskIds).toEqual([good]);
   });
 });

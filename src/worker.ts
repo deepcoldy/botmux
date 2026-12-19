@@ -19354,6 +19354,8 @@ function checkpointStructuredBridgeRecovery(strict = false): void {
         ? { transcriptCursorComplete: driverState.transcriptCursorComplete } : {}),
       ...(driverState.transcriptGeneration !== undefined
         ? { transcriptGeneration: driverState.transcriptGeneration } : {}),
+      ...(driverState.releasedOrphanTaskIds?.length
+        ? { releasedOrphanTaskIds: [...driverState.releasedOrphanTaskIds] } : {}),
     }
     : undefined;
   try {
@@ -19487,6 +19489,8 @@ function checkpointAntigravityScheduledRecovery(): void {
           transcriptTail: state.transcriptTail,
           transcriptCursorComplete: true as const,
           ...(state.transcriptGeneration !== undefined ? { transcriptGeneration: state.transcriptGeneration } : {}),
+          ...(state.releasedOrphanTaskIds?.length
+            ? { releasedOrphanTaskIds: [...state.releasedOrphanTaskIds] } : {}),
         }
       : undefined;
     if (!cursor || !isSameAntigravityConversation(cursor.transcriptPath, codexBridgeRolloutPath)) return;
@@ -26259,6 +26263,11 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           ? { transcriptCursorComplete: earliestCursor.transcriptCursorComplete } : {}),
         ...(earliestCursor.transcriptGeneration !== undefined
           ? { transcriptGeneration: earliestCursor.transcriptGeneration } : {}),
+        // Released-orphan provenance is identity evidence, not replay state:
+        // restore it so a late stale task notification stays isolated after a
+        // worker restart while the CLI itself is still alive.
+        ...(earliestCursor.releasedOrphanTaskIds?.length
+          ? { releasedOrphanTaskIds: [...earliestCursor.releasedOrphanTaskIds] } : {}),
         // Only the scheduled frontier carries reconciled daemon liveness. The
         // ordinary cursor remains byte/replay evidence, never liveness proof.
         ...(scheduledFrontierEntry?.scheduledFrontier?.activeDaemonTaskIds?.length

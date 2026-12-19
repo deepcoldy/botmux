@@ -3004,6 +3004,10 @@ function foldRecord(
           ...eventTurn,
           ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
           ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
+          // Explicit cancellation is a reset/new-turn boundary too: released
+          // orphan provenance must survive it so a stale late notification for
+          // the forcibly released task cannot clear a newer anonymous wait.
+          ...releasedOrphanState(state),
           ...errorLatchState(state),
         };
       }
@@ -3107,6 +3111,9 @@ function foldRecord(
             activeDaemonTaskIds: [...new Set([...(state.activeDaemonTaskIds ?? []), daemonId])],
             scheduleDaemonTaskIds: [...new Set([...(state.scheduleDaemonTaskIds ?? []), daemonId])],
             ...daemonHintState(state),
+            // A scheduled turn start opens a new owner; keep released-orphan
+            // identities so a stale callback from the prior turn is isolated.
+            ...releasedOrphanState(state),
           };
         }
       }
