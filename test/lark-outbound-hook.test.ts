@@ -327,6 +327,17 @@ describe('Lark outbound hook provider replay suppression', () => {
     ]);
   });
 
+  it('writes the recall tombstone even when acceptWithdrawn defaults to false, but still returns false', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    mocks.delete.mockResolvedValueOnce({ code: 230011, msg: 'message already recalled' });
+    const accepted = await deleteMessage('app', 'om_already_default');
+    expect(accepted).toBe(false);
+    expect(observations).toEqual([
+      expect.objectContaining({ kind: 'recall', larkAppId: 'app', messageId: 'om_already_default' }),
+    ]);
+  });
+
   it('records published content without relying on self-message echo only when opted in', async () => {
     await sendMessage('app', 'oc_chat', 'not recorded');
     expect(mocks.observePublished).not.toHaveBeenCalled();

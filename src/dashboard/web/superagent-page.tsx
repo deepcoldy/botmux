@@ -53,7 +53,7 @@ function TicketConversationPane(props: {
     refreshHistoryModal,
   } = useSessionHistoryState();
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const { initialPinCompleteRef, releaseStickiness } = useHistoryStickToBottom({
+  const { initialPinCompleteRef, initialPinVersion, releaseStickiness } = useHistoryStickToBottom({
     containerRef: scrollRef,
     sessionId: state?.sessionId,
     openGeneration: state?.openGeneration,
@@ -128,6 +128,7 @@ function TicketConversationPane(props: {
             onLoadMore={state.hasMore ? handleLoadMore : undefined}
             scrollContainerRef={scrollRef}
             initialPinCompleteRef={initialPinCompleteRef}
+            initialPinVersion={initialPinVersion}
             onReactionsChange={handleReactionsChange}
             onRefreshHistory={refresh}
           />

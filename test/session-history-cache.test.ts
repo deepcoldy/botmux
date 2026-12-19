@@ -566,6 +566,59 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(snap?.deferredCardIds ?? []).toContain('om_card_edit');
   });
 
+  it('lets a versioned simplified remote edit replace a versionless local full card', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-card-versionless');
+    // Local full card with NO updateTime.
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_vless', msgType: 'interactive', content: 'v1', createTime: 100,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'VERSIONLESS_STALE' }] },
+      }],
+    });
+    // Remote edit carries updateTime but only a simplified card.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_vless', msgType: 'interactive', content: 'v2', createTime: 100, updateTime: 2000,
+        card: { schema: 'simplified' },
+      }],
+      deferredCardIds: ['om_vless'],
+    });
+    const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_vless')!;
+    expect(JSON.stringify(row)).not.toContain('VERSIONLESS_STALE');
+    expect(row.card?.schema).not.toBe('2.0');
+    expect(row.updateTime).toBe(2000);
+    expect((await cache.read(current, 'cli_history'))?.deferredCardIds).toContain('om_vless');
+  });
+
+  it('keeps deleted on a protected row when a later protected projection omits it', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-prot-deleted-merge');
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_pd', msgType: 'text', content: PROTECTED_RESULT_PLACEHOLDER, createTime: 1,
+        updateTime: 100, protectedRedacted: true, deleted: true,
+        parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+      }],
+    });
+    // Fresh protected title-only remote without the deleted flag.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_pd', msgType: 'text', content: `${PROTECTED_TITLE_PREFIX} New Title`,
+        createTime: 1, updateTime: 200, protectedRedacted: true,
+        parts: [{ type: 'text', text: `${PROTECTED_TITLE_PREFIX} New Title` }],
+      }],
+    });
+    const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_pd')!;
+    expect(row.deleted).toBe(true);
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.content).toContain('New Title');
+  });
+
   it('preserves a full card for an equal-version remote simplified projection (positive control)', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });

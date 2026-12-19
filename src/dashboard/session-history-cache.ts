@@ -292,12 +292,25 @@ function mergeLiveMessageLists(
     if (isProtected(previous) || message.protectedRedacted === true) {
       // Protection is a sticky security boundary: collapse to the minimal safe
       // projection regardless of version preference or un-flagged later raw data.
-      const base = message.protectedRedacted === true ? message : previous!;
+      const messageProtected = message.protectedRedacted === true;
+      let base = messageProtected ? message : previous!;
+      // When both sides are protected canonical projections, prefer the newer
+      // safe content (e.g. a fresh title-only projection) without letting the
+      // recall orientation pin the older generic mask. An unflagged `message`
+      // never becomes the content base (sticky protection).
+      if (messageProtected && previous?.protectedRedacted === true) {
+        const prevV = typeof previous.updateTime === 'number' ? previous.updateTime : undefined;
+        const msgV = typeof message.updateTime === 'number' ? message.updateTime : undefined;
+        if (prevV !== undefined && (msgV === undefined || prevV > msgV)) base = previous;
+      }
       nextMessage = toProtectedProjection({
         ...base,
         senderName: message.senderName ?? previous?.senderName ?? base.senderName,
         senderAvatar: message.senderAvatar ?? previous?.senderAvatar ?? base.senderAvatar,
         avatarUrl: message.avatarUrl ?? previous?.avatarUrl ?? base.avatarUrl,
+        // Recall is sticky: a later protected title-only projection that omits
+        // the flag must not un-delete an already recalled protected row.
+        deleted: Boolean(previous?.deleted || message.deleted),
       });
     } else if (previous) {
       nextMessage = keepPreviousLiveMessage(previous, message)
@@ -311,10 +324,13 @@ function mergeLiveMessageLists(
       // preserved separately by exactCardWouldDowngrade.
       const prevVersion = typeof previous.updateTime === 'number' ? previous.updateTime : undefined;
       const inVersion = typeof message.updateTime === 'number' ? message.updateTime : undefined;
-      const incomingStrictlyNewer = prevVersion !== undefined && inVersion !== undefined && inVersion > prevVersion;
+      // A versioned incoming edit is authoritative even when the local full card
+      // has no updateTime; otherwise a versionless stale card would pin forever.
+      const incomingVersionAuthority = inVersion !== undefined
+        && (prevVersion === undefined || inVersion > prevVersion);
       const incomingHasFullCard = Boolean(message.card && message.card.schema !== 'simplified');
       const previousHasFullCard = Boolean(previous.card && previous.card.schema !== 'simplified');
-      if (incomingStrictlyNewer && previousHasFullCard && !incomingHasFullCard) {
+      if (incomingVersionAuthority && previousHasFullCard && !incomingHasFullCard) {
         nextMessage = {
           ...nextMessage,
           card: undefined,
@@ -346,9 +362,13 @@ function reconcileRemoteMessageWithMemory(
   const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
   const currentIsNewer = currentVersion !== undefined && remoteVersion !== undefined && currentVersion > remoteVersion;
   const remoteIsNewer = currentVersion !== undefined && remoteVersion !== undefined && remoteVersion > currentVersion;
+  // A versioned remote edit is authoritative over a local row lacking
+  // updateTime; otherwise the versionless full card would pin forever.
+  const remoteVersionAuthority = remoteVersion !== undefined
+    && (currentVersion === undefined || remoteVersion > currentVersion);
   const recallIsNewer = current.deleted === true && remote.deleted !== true;
-  const editMissingRemotely = !remoteIsNewer && current.updated === true && remote.updated !== true;
-  const exactCardWouldDowngrade = !remoteIsNewer && current.updated === true && current.card
+  const editMissingRemotely = !remoteVersionAuthority && !remoteIsNewer && current.updated === true && remote.updated !== true;
+  const exactCardWouldDowngrade = !remoteVersionAuthority && !remoteIsNewer && current.updated === true && current.card
     && (!remote.card || remote.card.schema === 'simplified');
   // A response already in flight when an edit/recall arrives is a stale snapshot,
   // not authority to roll it back. Equal/newer remote versions still enrich.

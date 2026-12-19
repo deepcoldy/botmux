@@ -70,10 +70,11 @@ function dedupeHistoryById(messages: HistoryMessageItem[]): HistoryMessageItem[]
 /**
  * A redacted projection must never keep any pre-redaction structure: an old
  * card, nested paragraph image/file parts, quote/merge-forward references or
- * file/image keys. Collapse to a single text part carrying the server-provided
- * mask. This is the browser-side fail-closed boundary for a sticky protected row.
+ * file/image keys, merge-forward children and reaction operators. Collapse to a
+ * single text part carrying the server-provided mask/approved title. This is
+ * the browser-side fail-closed boundary for a protected row.
  */
-function sanitizeProtectedMessage(message: HistoryMessageItem): HistoryMessageItem {
+export function sanitizeProtectedMessage(message: HistoryMessageItem): HistoryMessageItem {
   if (message.protectedRedacted !== true) return message;
   const mask = typeof message.content === 'string' && message.content.length > 0 ? message.content : '';
   return {
@@ -92,6 +93,11 @@ function sanitizeProtectedMessage(message: HistoryMessageItem): HistoryMessageIt
   };
 }
 
+/** Defensive whole-page sanitize for raw/initial or restored rows. */
+export function sanitizeProtectedMessages(messages: readonly HistoryMessageItem[]): HistoryMessageItem[] {
+  return messages.map(sanitizeProtectedMessage);
+}
+
 export function preserveConcurrentHistoryUpdates(
   latest: readonly HistoryMessageItem[],
   previous: readonly HistoryMessageItem[],
@@ -108,7 +114,13 @@ export function preserveConcurrentHistoryUpdates(
       // A fresh authoritative protected projection wins over the local mask.
       // This lets a redactor-approved title-only projection replace an earlier
       // generic placeholder; the final sanitize strips any residual structure.
-      merged = { ...remote, senderName: remote.senderName ?? current.senderName };
+      // Recall is sticky too: a protected+deleted row must not lose deleted when
+      // a later protected title-only projection omits the flag.
+      merged = {
+        ...remote,
+        senderName: remote.senderName ?? current.senderName,
+        deleted: current.deleted || remote.deleted,
+      };
     } else if (current.protectedRedacted === true) {
       // Sticky security boundary against an UNFLAGGED remote: once a row is known
       // protected, never adopt a newer-looking raw projection (a re-fetch/
@@ -126,17 +138,24 @@ export function preserveConcurrentHistoryUpdates(
       const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
       const currentIsNewer = currentVersion !== undefined && remoteVersion !== undefined && currentVersion > remoteVersion;
       const remoteIsNewer = currentVersion !== undefined && remoteVersion !== undefined && remoteVersion > currentVersion;
+      // A versioned authoritative remote edit wins over a local row that has no
+      // updateTime (e.g. a full card observed before any version was attached).
+      // Without this the versionless local card was treated as "not older" and
+      // pinned forever, stamping the remote version onto stale secret content.
+      const remoteVersionAuthority = remoteVersion !== undefined
+        && (currentVersion === undefined || remoteVersion > currentVersion);
       // Mirror the daemon: an exact full card must not be rolled back to a
       // simplified projection when the remote is not strictly newer (same version
-      // or equal timestamp).
+      // or equal timestamp). A versioned remote edit over a versionless local
+      // card is newer and must be allowed to replace it.
       const exactCardWouldDowngrade = Boolean(
         current.card && current.card.schema !== 'simplified'
         && (!remote.card || remote.card.schema === 'simplified')
-        && !remoteIsNewer,
+        && !remoteVersionAuthority,
       );
       if (currentIsNewer
         || (current.deleted && !remote.deleted)
-        || (!remoteIsNewer && current.updated && !remote.updated)
+        || (!remoteVersionAuthority && !remoteIsNewer && current.updated && !remote.updated)
         || exactCardWouldDowngrade) {
         merged = { ...remote, ...current };
       } else {
@@ -516,9 +535,12 @@ export function useSessionHistoryState() {
     const cached = sessionHistoryLruCache.get(sessionId);
     if (cached) {
       loadedOlderRef.current = cached.loadedOlder;
-      setHistoryState({ ...cached.state, openGeneration, loading: false, loadingMore: false });
+      // Defensive sanitize: an LRU entry written by an older build could carry
+      // protected reactions/children, so re-apply the fail-closed projection.
+      const cachedMessages = sanitizeProtectedMessages(cached.state.messages);
+      setHistoryState({ ...cached.state, messages: cachedMessages, openGeneration, loading: false, loadingMore: false });
       // Re-hydrate unresolved/deferred cards across every restored segment.
-      scheduleCardHydration(sessionId, cached.state.messages, { deferredIds: cached.state.deferredCardIds });
+      scheduleCardHydration(sessionId, cachedMessages, { deferredIds: cached.state.deferredCardIds });
       // Always silently revalidate an LRU page. The daemon historyRevision is
       // process-local and is not pushed onto already-composed browser rows on
       // every bump (edits/recalls/card frames), so comparing a stale row

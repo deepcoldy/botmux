@@ -2182,9 +2182,14 @@ export async function deleteMessage(
   options?: Pick<OutboundMessageOptions, 'beforeWrite'> & { acceptWithdrawn?: boolean; onRecallExpired?: () => Promise<void> },
 ): Promise<boolean> {
   assertLarkTransport(larkAppId, 'deleteMessage');
+  const withdrawalConfirmed = (code: number | undefined) => code === LARK_CODE_MESSAGE_WITHDRAWN
+    || code === LARK_CODE_MESSAGE_DELETED;
+  // The return contract is governed by acceptWithdrawn; but the provider's
+  // withdrawn/deleted code is itself proof the message is gone, so the cache
+  // tombstone must be written even when the caller keeps receiving `false`.
   const outcomeFor = (code: number | undefined) => {
     if (code === LARK_CODE_MESSAGE_RECALL_EXPIRED) return 'expired';
-    return !!options?.acceptWithdrawn && (code === LARK_CODE_MESSAGE_WITHDRAWN || code === LARK_CODE_MESSAGE_DELETED);
+    return withdrawalConfirmed(code) && !!options?.acceptWithdrawn;
   };
   // A provider-confirmed already-withdrawn/deleted outcome is still a recall for
   // cache warming: the local snapshot must be marked deleted even though the
@@ -2200,17 +2205,16 @@ export async function deleteMessage(
       const res: any = await c.im.v1.message.delete({ path: { message_id: messageId } });
       if (res && typeof res.code === 'number' && res.code !== 0) {
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
-        const accepted = outcomeFor(res.code);
-        if (accepted === true) emitRecallTombstone();
-        return accepted;
+        if (withdrawalConfirmed(res.code)) emitRecallTombstone();
+        return outcomeFor(res.code);
       }
       emitRecallTombstone();
       return true;
     } catch (err) {
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
-      const accepted = outcomeFor(getLarkErrorCode(err));
-      if (accepted === true) emitRecallTombstone();
-      return accepted;
+      const code = getLarkErrorCode(err);
+      if (withdrawalConfirmed(code)) emitRecallTombstone();
+      return outcomeFor(code);
     }
   });
   if (outcome !== 'expired') return outcome;

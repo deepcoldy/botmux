@@ -2002,6 +2002,18 @@ export async function handleSessionHistoryGet(
     });
     registerHistoryAccess(registry, session, structured, page.threadId);
 
+    // Protected rows must never trigger a reactions fetch: reaction operators
+    // are identity-bearing content and the fresh page response bypasses the
+    // browser SWR sanitizer. Exclude them up front and strip any reactions when
+    // attaching below (defense in depth for a reaction map that may contain an
+    // id fetched before the protection marker was known).
+    const protectedMessageIds = new Set(
+      structured.filter(m => m.protectedRedacted === true).map(m => m.messageId),
+    );
+    const reactionIds = structured
+      .filter(m => !m.deleted && m.protectedRedacted !== true)
+      .map(m => m.messageId);
+
     const [enriched, reactionMap] = await Promise.all([
       enrichStructuredMessages(structured, {
         appId,
@@ -2013,18 +2025,20 @@ export async function handleSessionHistoryGet(
       }),
       includeReactions
         ? fetchReactionsBatch(
-          structured.filter(m => !m.deleted).map(m => m.messageId),
+          reactionIds,
           (mid, signal) => fetchReactions(appId, mid, signal ? { signal } : undefined),
         )
         : Promise.resolve(null),
     ]);
 
     const messages = reactionMap
-      ? enriched.map(m => ({
-        ...m,
-        reactions: reactionMap.get(m.messageId) ?? [],
-      }))
-      : enriched;
+      ? enriched.map(m => protectedMessageIds.has(m.messageId)
+        ? { ...m, reactions: [] }
+        : {
+          ...m,
+          reactions: reactionMap.get(m.messageId) ?? [],
+        })
+      : enriched.map(m => (protectedMessageIds.has(m.messageId) ? { ...m, reactions: [] } : m));
 
     const responseBody = {
       ok: true,
@@ -2089,13 +2103,30 @@ export async function handleSessionHistoryReactionsGet(
       authorizedIds.push(mid);
     }
   }
-  if (authorizedIds.length === 0) {
+  // Defense in depth for a direct /reactions probe: never return operator data
+  // for a message the cache has marked protected. The fresh history route
+  // excludes these ids before fetching; the cache may know the marker even when
+  // the registry only tracks membership.
+  let protectedIds = new Set<string>();
+  if (deps.historyCache) {
+    try {
+      const snapshot = await deps.historyCache.read(session, appId);
+      const cachedMessages = Array.isArray(snapshot?.messages)
+        ? snapshot.messages as StructuredHistoryMessage[]
+        : [];
+      protectedIds = new Set(
+        cachedMessages.filter(m => m?.protectedRedacted === true).map(m => m.messageId),
+      );
+    } catch { /* cache read is best-effort; registry still authorizes */ }
+  }
+  const safeIds = authorizedIds.filter(id => !protectedIds.has(id));
+  if (safeIds.length === 0) {
     return sendJson(res, 200, { ok: true, reactionsByMessageId: {} });
   }
 
   const fetchReactions = deps.listMessageReactions ?? listMessageReactions;
   const map = await fetchReactionsBatch(
-    authorizedIds,
+    safeIds,
     (mid, signal) => fetchReactions(appId, mid, signal ? { signal } : undefined),
   );
   const reactionsByMessageId: Record<string, HistoryReaction[]> = {};

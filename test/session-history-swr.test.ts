@@ -968,6 +968,60 @@ describe('preserveConcurrentHistoryUpdates protected stickiness', () => {
     expect(merged.card).toBeUndefined();
   });
 
+  it('lets a versioned simplified remote edit replace a versionless local full card', () => {
+    const STALE = 'VERSIONLESS_STALE_SECRET_5623';
+    const current: HistoryMessageItem = {
+      messageId: 'om_vless_card', msgType: 'interactive', content: 'card', createTime: 100,
+      // No updateTime on the local full card.
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: STALE }] } as any,
+      parts: [{ type: 'card', card: { schema: '2.0' }, fallbackText: 'card' }],
+    };
+    const remote: HistoryMessageItem = {
+      messageId: 'om_vless_card', msgType: 'interactive', content: 'edited', createTime: 100, updateTime: 2000,
+      card: { schema: 'simplified' } as any,
+    };
+    const [merged] = preserveConcurrentHistoryUpdates([remote], [current]);
+    // The stale FULL card must not survive; the authoritative simplified
+    // projection is what remains (and is eligible for deferred hydration).
+    expect(merged.card?.schema).toBe('simplified');
+    expect(JSON.stringify(merged)).not.toContain(STALE);
+    expect(merged.card).not.toMatchObject({ elements: expect.any(Array) });
+    // The remote version is authoritative and must not be stamped onto the old card.
+    expect(merged.updateTime).toBe(2000);
+  });
+
+  it('defensively sanitizes a raw protected row on the very first load (empty previous)', () => {
+    const raw: HistoryMessageItem = {
+      messageId: 'om_first_load', msgType: 'text', content: MASK, createTime: 1,
+      protectedRedacted: true,
+      reactions: [{ emojiType: 'OK', operators: [{ id: 'ou_op_secret' }] }] as any,
+      children: [{ messageId: 'om_child_secret', content: 'nested' }] as any,
+      card: { schema: '2.0' } as any,
+    };
+    const [merged] = preserveConcurrentHistoryUpdates([raw], []);
+    expect(merged.reactions).toEqual([]);
+    expect(merged.children).toBeUndefined();
+    expect(merged.card).toBeUndefined();
+    expect(JSON.stringify(merged)).not.toContain('ou_op_secret');
+    expect(JSON.stringify(merged)).not.toContain('om_child_secret');
+  });
+
+  it('preserves deleted state when a protected title-only remote omits the flag', () => {
+    const TITLE = '[查数结果卡标题] Recalled Title';
+    const current: HistoryMessageItem = {
+      messageId: 'om_prot_del', msgType: 'text', content: MASK, createTime: 1, updateTime: 100,
+      protectedRedacted: true, deleted: true,
+    };
+    const remote: HistoryMessageItem = {
+      messageId: 'om_prot_del', msgType: 'text', content: TITLE, createTime: 1, updateTime: 200,
+      protectedRedacted: true,
+    };
+    const [merged] = preserveConcurrentHistoryUpdates([remote], [current]);
+    expect(merged.protectedRedacted).toBe(true);
+    expect(merged.deleted).toBe(true);
+    expect(merged.content).toBe(TITLE);
+  });
+
   it('prefers a newer flagged title-only projection over the generic local mask', () => {
     const TITLE = '[查数结果卡标题] Permitted Daily Title';
     const current: HistoryMessageItem = {

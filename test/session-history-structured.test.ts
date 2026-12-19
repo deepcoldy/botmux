@@ -865,6 +865,71 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(apiOnlyRes.json()).toEqual({ ok: true, messages: [], hint: 'no_feishu_transport' });
   });
 
+  it('never fetches or returns reaction operators for protected messages on a fresh page', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-protect-rx',
+      chatId: 'oc_prx',
+      rootMessageId: 'om_root_prx',
+      scope: 'thread',
+      larkAppId: 'cli_prx',
+    };
+    const listSpy = vi.fn(async () => ({
+      messages: [
+        {
+          message_id: 'om_protected_rx',
+          msg_type: 'text',
+          create_time: '1732950000000',
+          root_id: 'om_root_prx',
+          sender: { id: 'cli_prx', sender_type: 'app', sender_name: 'Bot' },
+          body: { content: JSON.stringify({ text: '[受保护的查询结果：仅可查询脱敏投递状态]' }) },
+          __protectedRedacted: true,
+        },
+        {
+          message_id: 'om_open_rx',
+          msg_type: 'text',
+          create_time: '1732950010000',
+          root_id: 'om_root_prx',
+          sender: { id: 'ou_u', sender_type: 'user' },
+          body: { content: JSON.stringify({ text: 'open' }) },
+        },
+      ],
+      hasMore: false,
+    }));
+    const reactionSpy = vi.fn(async (_appId: string, mid: string) => [
+      { emojiType: 'THUMBSUP', operatorId: `OPERATOR_SECRET_${mid}`, operatorType: 'user' },
+    ]);
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-protect-rx' ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => undefined,
+      errorText: e => String(e),
+      listSessionMessagesPage: listSpy as any,
+      listMessageReactions: reactionSpy as any,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+    };
+    const r = makeMockRes();
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-protect-rx/history?includeReactions=1'),
+      r.res,
+      'sess-protect-rx',
+      deps,
+    );
+    expect(r.status).toBe(200);
+    const data = r.json();
+    const protectedRow = data.messages.find((m: any) => m.messageId === 'om_protected_rx');
+    const openRow = data.messages.find((m: any) => m.messageId === 'om_open_rx');
+    // The reactions API must not even be called for the protected id.
+    expect(reactionSpy).not.toHaveBeenCalledWith('cli_prx', 'om_protected_rx', expect.anything());
+    expect(reactionSpy).toHaveBeenCalledWith('cli_prx', 'om_open_rx', expect.anything());
+    // No operator secret reaches the fresh response.
+    expect(JSON.stringify(data)).not.toContain('OPERATOR_SECRET_om_protected_rx');
+    expect(protectedRow.reactions).toEqual([]);
+    expect(openRow.reactions).toBeTruthy();
+  });
+
   it('respects reaction batch concurrency limit and aggregates duplicates cleanly', async () => {
     expect(aggregateMessageReactions([
       { emojiType: 'OK', operatorId: 'ou_1', operatorType: 'user' },
