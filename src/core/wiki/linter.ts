@@ -203,6 +203,18 @@ function normalizeMarkdownLinkLabel(raw: string): string {
   return raw.trim().replace(/\s+/g, ' ').toLowerCase().toUpperCase();
 }
 
+/**
+ * Trim only CommonMark inline whitespace (space U+0020 / tab U+0009).
+ * markdown-it's reference/destination/title boundary skip uses `isSpace`, which
+ * matches just those two code points; JS `trim()`/`\s` also strip U+00A0 (NBSP)
+ * and other Unicode whitespace, so using them here would accept definitions
+ * markdown-it rejects (e.g. `<>` followed by NBSP, or `""` followed by NBSP).
+ * Line endings are already normalized to `\n` and handled by line splitting.
+ */
+function trimInlineSpaceTab(value: string): string {
+  return value.replace(/^[ \t]+|[ \t]+$/g, '');
+}
+
 function isUnescapedBangBefore(text: string, bracketIdx: number): boolean {
   if (bracketIdx <= 0 || text[bracketIdx - 1] !== '!') return false;
   let backslashes = 0;
@@ -343,8 +355,10 @@ function matchMultiLineTitle(
 
   for (let lineIdx = startLineIdx; lineIdx < lines.length; lineIdx += 1) {
     const segment = lineIdx === startLineIdx ? firstLineTrimmed.slice(1) : (lines[lineIdx] ?? '');
-    // CommonMark link titles cannot contain blank lines.
-    if (lineIdx > startLineIdx && segment.trim().length === 0) {
+    // CommonMark link titles cannot contain blank lines. A line holding only
+    // Unicode whitespace such as NBSP is NOT blank to markdown-it (its isEmpty
+    // only skips spaces/tabs via tShift), so use the ASCII inline trim here.
+    if (lineIdx > startLineIdx && trimInlineSpaceTab(segment).length === 0) {
       return { kind: 'none' };
     }
     let pos = 0;
@@ -359,7 +373,9 @@ function matchMultiLineTitle(
       }
       if (ch === close) {
         const remainder = segment.slice(pos + 1);
-        if (remainder.trim().length === 0) {
+        // Only space/tab count as harmless trailing whitespace; NBSP and other
+        // Unicode whitespace are garbage to markdown-it here.
+        if (trimInlineSpaceTab(remainder).length === 0) {
           return { kind: 'closed', endLineIdx: lineIdx };
         }
         if (lineIdx === startLineIdx && pos === 0) {
@@ -545,7 +561,7 @@ function parseReferenceDefinitionParagraph(
     }
 
     let consumedTo = destIdx;
-    const trailingTrimmed = dest.trailingAfterTarget.trim();
+    const trailingTrimmed = trimInlineSpaceTab(dest.trailingAfterTarget);
     if (trailingTrimmed.length > 0) {
       // Title started on the same line as the destination (single-line or multi-line).
       if (
@@ -561,7 +577,7 @@ function parseReferenceDefinitionParagraph(
       consumedTo = titleMatch.endLineIdx;
     } else if (destIdx + 1 < lines.length) {
       // Optional standalone title (single-line or multi-line) starting on the next line.
-      const maybeTitleLine = (lines[destIdx + 1] ?? '').trim();
+      const maybeTitleLine = trimInlineSpaceTab(lines[destIdx + 1] ?? '');
       if (maybeTitleLine.length > 0) {
         const titleMatch = matchMultiLineTitle(lines, destIdx + 1, maybeTitleLine);
         if (titleMatch.kind === 'closed') {

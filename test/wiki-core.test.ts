@@ -985,6 +985,61 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     ).toBe(false);
   });
 
+  it('does not treat NBSP (U+00A0) as boundary whitespace around empty targets/titles (#5526 review)', () => {
+    // markdown-it's isSpace accepts only U+0020/U+0009, so a trailing NBSP is
+    // garbage and rejects the definition; JS trim()/\\s would wrongly swallow it.
+    const parser = new MarkdownIt();
+    const nbspCases = [
+      '[x]: <>\u00a0\n\n[x]\n',
+      '[x]: <>\n""\u00a0\n\n[x]\n',
+      "[x]: <>\n''\u00a0\n\n[x]\n",
+      '[x]: <>\n()\u00a0\n\n[x]\n',
+    ];
+    for (const markdown of nbspCases) {
+      const env = {} as { references?: Record<string, unknown> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(0);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+
+    // ASCII space/tab are the legitimate boundary whitespace and stay accepted.
+    for (const whitespace of [' ', '\t']) {
+      const afterTarget = `[x]: <>${whitespace}\n\n[x]\n`;
+      expect(extractReferenceDefinitionLinks(afterTarget)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+      const afterEmptyTitle = `[x]: <>\n""${whitespace}\n\n[x]\n`;
+      expect(extractReferenceDefinitionLinks(afterEmptyTitle)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+    }
+
+    // A NBSP-only continuation line is content, not a blank title line (matches
+    // markdown-it isEmpty, which only skips spaces/tabs).
+    const nbspContinuation = '[x]: <>\n"a\n\u00a0"\n\n[x]\n';
+    expect(parser.render(nbspContinuation)).toContain('href=""');
+    expect(extractReferenceDefinitionLinks(nbspContinuation)).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+
+    // End-to-end: the NBSP garbage construct is prose and raises no Gate 3 error.
+    const root = join(createTempDir(), 'wiki-nbsp-boundary');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    writeFileSync(
+      focusPath,
+      `${readFileSync(focusPath, 'utf8')}\n[x]: <>\u00a0\n\n[x]\n`,
+      'utf8',
+    );
+    const report = lintCompiledWiki(root);
+    expect(
+      report.errors.some(
+        (e) => e.includes('current-focus.md') && e.includes('invalid or absolute link target ""'),
+      ),
+    ).toBe(false);
+  });
+
   it('Gate 2 resolves container references while Gate 3 ignores container code examples', () => {
     const root = join(createTempDir(), 'wiki-container-valid');
     initCompiledWiki(root, { template: 'personal' });
