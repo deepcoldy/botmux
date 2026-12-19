@@ -599,7 +599,12 @@ describe('plugin services on the built-in supervisor', () => {
 
     await startPluginServices(['stale-empty-owner']);
     await ready('stale-empty-owner');
-  }, 45_000);
+    // The outer budget must cover the WHOLE body, not just the ready() wait.
+    // In the #5005 CI failure the pre-ready recovery had already used ~31.7s of
+    // the old 45s case budget before the 12s ready deadline fired at 43.66s; with
+    // ready() now allowed 30s, a 45s outer cap would still preempt it. 90s fits
+    // the observed ~32s pre-ready + 30s ready worst case with headroom.
+  }, 90_000);
 
   it('atomically stops every desired member during stale recovery without starting any entry', async () => {
     mkdirSync(pluginSupervisorDir(), { recursive: true });
