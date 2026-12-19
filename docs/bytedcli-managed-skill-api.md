@@ -26,7 +26,7 @@ Skill 名称仅作来源归档，不能声明权限；同一规范命令被多�
 ## Realm 与宿主前提
 
 - BITS、Argos、SelfDo、MindAI 使用被选择的 ByteCloud lease。release GET、关联研发单 POST list 和 PUT approvers 分别计为 read/read/write。SelfDo `GET /quest/draft/creation/<jobId>` 会推进建单，计为 write。MindAI create/resume/upload 为 write，auth/events 为 read；events 每次最多收集 15 秒完整 SSE 帧，helper 通过 Last-Event-ID 继续监听，原 watch 总超时仍生效。
-- Picko ES 的固定 psm/index/lf/GET DSL 进入 GDPR realm：实际 HTTP POST 是 Kibana console proxy 携带只读搜索 DSL。宿主启动前显式设置 `BOTMUX_BYTEDCLI_GDPR_MACHINE_FILE` 指向已有平台登录缓存中的纯 GDPR JWT；文件须为当前用户持有、私有权限、普通文件、单 hardlink、无 symlink，且有效期超过 60 秒。没有默认路径扫描、交互登录、安装 DoAs 或自动刷新。指纹绑定 GDPR realm、受保护文件和凭据，不把 JWT 自述 subject 伪装为已核验 ByteCloud 账号。actor GDPR 尚无已验证个人来源，直接拒绝，绝不借用 machine cookie。
+- Picko ES 的固定 psm/index/lf/GET DSL 进入 GDPR realm：实际 HTTP POST 是 Kibana console proxy 携带只读搜索 DSL。宿主启动前显式设置 `BOTMUX_BYTEDCLI_GDPR_MACHINE_FILE` 指向已有平台登录缓存中的纯 GDPR JWT；文件须为当前用户持有、私有权限、普通文件、单 hardlink、无 symlink，且有效期超过 60 秒。凭据续期由通用 GDPR resolver 处理，配置与失败语义见下节；不扫描默认凭据路径。指纹绑定 GDPR realm、受保护文件和凭据，不把 JWT 自述 subject 伪装为已核验 ByteCloud 账号。actor GDPR 尚无已验证个人来源，直接拒绝，绝不借用 machine cookie。
 - Oncall retrieval 需要启动时显式设置 `BOTMUX_BYTEDCLI_MCP_PROXY_ROOT` 指向已安装的 `@byted/mcp-proxy@1.3.21`。固定 Node/包树完整性，bwrap 最小环境只注入被选 lease 的 `USER_JWT_TOKEN`；固定 PSM、CN、retrieval 工具、space 12、目录 69/71。代理自身可在启动时发现该固定服务的工具，caller 不能改服务器或工具。没有 npx 下载、Agent JWT 导出或继承宿主 secrets。
 - HTTP 只使用冻结的启动网络环境与 CA 内容，强制 TLS 校验，不跟随 redirect，不回传上游日志正文。`SSL_CERT_DIR` 暂不支持且 HTTP fail closed；不影响原生操作。`SSL_CERT_FILE`/`NODE_EXTRA_CA_CERTS` 支持。没有使用 live 认证或业务网络证明实际账号权限。
 
@@ -42,3 +42,13 @@ python3 docs/artifacts/bytedcli-managed-skills/install.py picko --root /absolute
 ```
 
 默认只校验；确认目标版本后在相同命令追加 `--apply`。所有 input/output SHA-256 都在 manifest，原版本不匹配即拒绝，所有检查先完成再逐文件原子替换，已安装可重复校验。恢复时使用原 source/release 副本；不要把源码提交或安装产物视为已部署版本。安装产物仅适配指定版本，部署状态由本机维护记录单独保存。
+
+## 宿主 GDPR 凭据续期
+
+GDPR realm 只接收宿主配置的 machine 凭据。`BOTMUX_BYTEDCLI_GDPR_MACHINE_FILE` 指向纯 JWT 文件，父目录须私有且无 symlink，文件须当前用户持有、0600、普通文件、单 hardlink。actor realm 没有已验证个人来源时仍拒绝，不能借用 machine 凭据。
+
+宿主冻结已安装的 `~/.local/bin/doas`、`/usr/local/bin/doas` 或 `/usr/bin/doas`；也可用绝对路径 `BOTMUX_BYTEDCLI_GDPR_DOAS_BIN` 明确选定。`BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR` 固定 DoAs 临时根目录，默认是 JWT 文件的父目录；GDPR 登录缓存位于其中的 `doas-<uid>`。`BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR` 固定 identity directory，默认与该缓存目录相同。DoAs GDPR 的登录缓存独立于 `--identity-dir`，因此两处均被冻结并对会话隐藏；复用 `/tmp/doas-<uid>` 的既有授权时显式设置 TMPDIR 为 `/tmp`。首次登录也使用相同 TMPDIR。凭据、续期临时文件及锁均对会话隐藏。首次授权由管理员在宿主完成，不能在 Agent 会话中登录、安装 DoAs 或导出 token。
+
+文件缺失或有效期不足 60 秒时，resolver 使用跨进程锁，重新读取缓存后以固定 `--login-type deviceflow --type gdpr --env cn --no-interaction --identity-dir <目录> --print-env --write <临时文件>` 获取新凭据。只接受安全且足够新鲜的 JWT；文件 fsync 后原子替换并刷新目录，不清理共享 DoAs 缓存。续期期间管理员修改/删除文件时拒绝覆盖。正常查询不触发凭据命令；旧 lease 在换代后失效，结果缓存不能绕过凭据复核。
+
+DoAs 最长执行 30 秒，输出最多 64 KiB，锁等待最多 35 秒；调用者原有 deadline 仍约束整个请求。取消或权限撤销后不发布新缓存、不开始业务请求。非交互登录失败（包括退出码 0 却没有 token 文件）返回 `gdpr_login_required`，客户端提示管理员在同一 identity directory 下重新登录；命令原始 stdout/stderr 不进入响应或审计。续期后查询仅执行一次，不自动重放上游请求。
