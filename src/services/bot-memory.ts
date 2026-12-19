@@ -2412,7 +2412,7 @@ function isTraceEligibleUnderPolicy(
   }
   const scope = resolveEffectiveTraceScope({
     traceScope: policy.traceScope as BotDefaultOncall['traceScope'],
-    traceScopeInvalid: policy.traceScopeInvalid,
+    traceScopeInvalid: policy.traceScopeInvalid || undefined,
     traceGroupNameRegexEnabled: policy.traceGroupNameRegexEnabled,
     traceIncludePrivate: policy.traceIncludePrivate,
   });
@@ -2435,13 +2435,13 @@ function hasTracePolicyTightened(
   if (before.traceIncludePrivate && !after.traceIncludePrivate) return true;
   const beforeScope = resolveEffectiveTraceScope({
     traceScope: before.traceScope as BotDefaultOncall['traceScope'],
-    traceScopeInvalid: before.traceScopeInvalid,
+    traceScopeInvalid: before.traceScopeInvalid || undefined,
     traceGroupNameRegexEnabled: before.traceGroupNameRegexEnabled,
     traceIncludePrivate: before.traceIncludePrivate,
   });
   const afterScope = resolveEffectiveTraceScope({
     traceScope: after.traceScope as BotDefaultOncall['traceScope'],
-    traceScopeInvalid: after.traceScopeInvalid,
+    traceScopeInvalid: after.traceScopeInvalid || undefined,
     traceGroupNameRegexEnabled: after.traceGroupNameRegexEnabled,
     traceIncludePrivate: after.traceIncludePrivate,
   });
