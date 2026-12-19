@@ -549,8 +549,10 @@ function parseReferenceDefinitionParagraph(
       if (nextDestination >= 0 && isContinuingCode(nextIdx, nextDestination)) continue;
       // CommonMark multi-line definition: destination must be on the
       // immediately following non-blank line and must not itself be another
-      // `[other]: ...` definition.
-      if (nextLine.trim().length === 0 || parseReferenceDefinitionHeader(nextLine) !== null) {
+      // `[other]: ...` definition. A line holding only Unicode whitespace such
+      // as NBSP is non-blank to markdown-it (its empty-line test is space/tab
+      // based), so use the ASCII inline trim here too.
+      if (trimInlineSpaceTab(nextLine).length === 0 || parseReferenceDefinitionHeader(nextLine) !== null) {
         continue;
       }
       dest = parseReferenceDestination(nextLine);

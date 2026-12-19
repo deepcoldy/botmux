@@ -1023,6 +1023,28 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
       { rawTarget: '', line: 1, isImage: false },
     ]);
 
+    // Multi-line destination: a line holding only NBSP/ideographic space is not
+    // a blank line to markdown-it; it becomes the (empty-normalized) destination.
+    for (const unicodeWs of ['\u00a0', '\u3000']) {
+      const multilineDest = `[x]:\n${unicodeWs}\n<foo.md>\n\n[x]\n`;
+      const env = {} as { references?: Record<string, { href: string }> };
+      parser.parse(multilineDest, env);
+      expect(env.references?.X?.href).toBe('');
+      expect(extractReferenceDefinitionLinks(multilineDest)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+    }
+    // An ASCII space/tab-only immediate next line is still blank to both
+    // markdown-it and the linter, so the definition is dropped (no skipping to
+    // the line after it).
+    for (const asciiWs of [' ', '\t']) {
+      const multilineDest = `[x]:\n${asciiWs}\n<foo.md>\n\n[x]\n`;
+      const env = {} as { references?: Record<string, unknown> };
+      parser.parse(multilineDest, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(0);
+      expect(extractReferenceDefinitionLinks(multilineDest)).toEqual([]);
+    }
+
     // End-to-end: the NBSP garbage construct is prose and raises no Gate 3 error.
     const root = join(createTempDir(), 'wiki-nbsp-boundary');
     initCompiledWiki(root, { template: 'personal' });
