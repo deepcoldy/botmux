@@ -546,7 +546,17 @@ function observeCurrentCardSnapshot(
 }
 
 function observeCardKitMutation(cardId: string, messageId: string | undefined, accepted: boolean): void {
-  observeCurrentCardSnapshot(sessionHistoryCardCache.resolveMessageId(cardId, messageId), accepted);
+  const resolvedId = sessionHistoryCardCache.resolveMessageId(cardId, messageId);
+  if (!resolvedId) return;
+  if (accepted) {
+    observeCurrentCardSnapshot(resolvedId, true);
+    return;
+  }
+  // A rejected element mutation diverged from the local tree and the cache
+  // invalidated the snapshot (or the card is gone). Notify the daemon so it
+  // drops its stale full card and defers full-card hydration instead of keeping
+  // serving the pre-mutation version.
+  observeSessionHistoryLive({ kind: 'card-invalidate', messageId: resolvedId });
 }
 
 export function recordCardSnapshot(

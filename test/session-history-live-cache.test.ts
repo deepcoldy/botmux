@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DaemonSessionHistoryCache, type DaemonHistoryCacheOptions } from '../src/dashboard/session-history-cache.js';
-import { recordCardSnapshot, sessionHistoryCardCache } from '../src/dashboard/session-history-card-cache.js';
+import { recordCardSnapshot, sessionHistoryCardCache, updateCardSnapshotElementContent } from '../src/dashboard/session-history-card-cache.js';
 import {
   SessionHistoryLiveWriter,
   type SessionHistoryLiveWriterOptions,
@@ -12,12 +12,13 @@ import type {
   SessionHistorySessionRecord,
   StructuredHistoryMessage,
 } from '../src/dashboard/session-history-structured.js';
-import { getSessionHistoryRevision } from '../src/dashboard/session-history-live-bridge.js';
+import { getSessionHistoryRevision, setSessionHistoryLiveObserver } from '../src/dashboard/session-history-live-bridge.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 
 const directories: string[] = [];
 afterEach(() => {
   sessionHistoryCardCache.clear();
+  setSessionHistoryLiveObserver(undefined);
   while (directories.length) rmSync(directories.pop()!, { recursive: true, force: true });
 });
 
@@ -311,5 +312,90 @@ describe('daemon live session-history write-through', () => {
     });
     const cached = await cache.read(current, 'cli_live');
     expect((cached as { deferredCardIds?: string[] }).deferredCardIds).toContain('om_stale_card');
+  });
+
+  it('snapshots the binding so a session migrating chats during await cannot cross-write', async () => {
+    const current = { ...session('s-migrate', 'om_root_A', 'oc_A') };
+    const { cache, writer } = harness([current]);
+    const observation = {
+      kind: 'message' as const, source: 'outbound' as const, larkAppId: 'cli_live',
+      sessionId: 's-migrate', chatId: 'oc_A', rootMessageId: 'om_root_A',
+      message: {
+        message_id: 'om_from_A', chat_id: 'oc_A', root_id: 'om_root_A', msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'A' }) }, create_time: '1000',
+      },
+    };
+    const pending = writer.observe(observation);
+    // The mutable session binding migrates while observe is parked at its first await.
+    current.chatId = 'oc_B';
+    current.rootMessageId = 'om_root_B';
+    await pending;
+    const migratedBinding = { ...current };
+    const migratedMessages = await messages(cache, migratedBinding);
+    expect(migratedMessages.map(message => message.messageId)).not.toContain('om_from_A');
+    const originalBinding = { ...session('s-migrate', 'om_root_A', 'oc_A') };
+    const originalMessages = await messages(cache, originalBinding);
+    expect(originalMessages.map(message => message.messageId)).toContain('om_from_A');
+  });
+
+  it('fans a shared pending seed out to every matching view instead of first-consumer-wins', async () => {
+    const thread = session('s-fan-thread', 'om_seed', 'oc_g');
+    const p2p = { ...session('s-fan-p2p', 'om_seed', 'oc_g'), scope: 'chat' as const, chatType: 'p2p' as const };
+    const sessions: SessionHistorySessionRecord[] = [];
+    const { cache, writer } = harness(sessions);
+    await writer.observe({
+      kind: 'message', source: 'inbound', larkAppId: 'cli_live',
+      message: { message_id: 'om_seed', chat_id: 'oc_g', msg_type: 'text', body: { content: JSON.stringify({ text: 'q' }) }, create_time: '1000' },
+    });
+    sessions.push(thread, p2p);
+    await writer.observe({
+      kind: 'message', source: 'outbound', larkAppId: 'cli_live', chatId: 'oc_g', rootMessageId: 'om_seed',
+      message: { message_id: 'om_answer', chat_id: 'oc_g', root_id: 'om_seed', msg_type: 'text', body: { content: JSON.stringify({ text: 'a' }) }, create_time: '2000' },
+    });
+    expect((await messages(cache, thread)).map(m => m.messageId)).toEqual(['om_seed', 'om_answer']);
+    expect((await messages(cache, p2p)).map(m => m.messageId)).toContain('om_seed');
+  });
+
+  it('flushes pending for a legacy active session lacking larkAppId', async () => {
+    const legacy = { ...session('s-legacy', 'om_root_legacy'), larkAppId: undefined };
+    const sessions: SessionHistorySessionRecord[] = [];
+    const { cache, writer } = harness(sessions);
+    await writer.observe({
+      kind: 'message', source: 'inbound', larkAppId: 'cli_live',
+      message: { message_id: 'om_legacy_q', chat_id: legacy.chatId, root_id: legacy.rootMessageId, msg_type: 'text', body: { content: JSON.stringify({ text: 'q' }) }, create_time: '1000' },
+    });
+    sessions.push(legacy);
+    await writer.observe({
+      kind: 'message', source: 'outbound', larkAppId: 'cli_live', sessionId: 's-legacy', chatId: legacy.chatId,
+      message: { message_id: 'om_legacy_a', chat_id: legacy.chatId, root_id: legacy.rootMessageId, msg_type: 'text', body: { content: JSON.stringify({ text: 'a' }) }, create_time: '2000' },
+    });
+    // The legacy record itself has no larkAppId; reads must use the observation app.
+    const cached = await cache.read(legacy, 'cli_live');
+    const ids = ((cached?.messages as StructuredHistoryMessage[] | undefined) ?? []).map(m => m.messageId);
+    expect(ids).toContain('om_legacy_q');
+    expect(ids).toContain('om_legacy_a');
+  });
+
+  it('propagates a failed CardKit mutation invalidation to clear the daemon card and defer hydration', async () => {
+    const current = session('s-card-invalidate');
+    const { cache, writer } = harness([current]);
+    setSessionHistoryLiveObserver(observation => { void writer.observe(observation).catch(() => undefined); });
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_card_inv', msgType: 'interactive', content: 'card', createTime: 1,
+        card: { schema: '2.0', elements: [{ tag: 'div', element_id: 'el-1', text: { content: 'old' } }] } as any,
+      }],
+    });
+    recordCardSnapshot('om_card_inv', JSON.stringify({
+      schema: '2.0', body: { elements: [{ tag: 'div', element_id: 'el-1', text: { content: 'old' } }] },
+    }), { larkAppId: 'cli_live', chatId: current.chatId });
+    const accepted = updateCardSnapshotElementContent('card-id', 'missing-element', 'new', 'om_card_inv');
+    expect(accepted).toBe(false);
+    expect(sessionHistoryCardCache.getEntry('om_card_inv')).toBeUndefined();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const cached = await cache.read(current, 'cli_live');
+    const cardMessage = (cached?.messages as StructuredHistoryMessage[]).find(m => m.messageId === 'om_card_inv');
+    expect(cardMessage?.card).toBeUndefined();
+    expect((cached as { deferredCardIds?: string[] }).deferredCardIds).toContain('om_card_inv');
   });
 });

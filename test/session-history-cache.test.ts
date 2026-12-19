@@ -383,6 +383,26 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(unflushed.size).toBeLessThanOrEqual(64);
   }, 20_000);
 
+  it('refreshes unflushed recency when an existing session is updated', () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    for (let i = 0; i < 64; i += 1) {
+      cache.store(session(`recency_${i}`), 'cli_history', {
+        messages: [{ ...text(`om_recency_${i}`), createTime: 1 }],
+      });
+    }
+    // Re-update the oldest inserted key; it must become most-recent, not evicted first.
+    cache.store(session('recency_0'), 'cli_history', {
+      messages: [{ ...text('om_recency_b'), createTime: 2 }],
+    });
+    cache.store(session('recency_64'), 'cli_history', {
+      messages: [{ ...text('om_recency_64'), createTime: 3 }],
+    });
+    const unflushed = (cache as unknown as { unflushed: Map<string, unknown> }).unflushed;
+    expect(unflushed.has('recency_0')).toBe(true);
+    expect(unflushed.size).toBe(64);
+  });
+
   it('holds real disk usage at 16 MiB and daemon memory at 8 MiB under sustained writes', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });

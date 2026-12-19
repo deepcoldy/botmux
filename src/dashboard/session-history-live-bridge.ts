@@ -21,6 +21,14 @@ export type SessionHistoryLiveObservation =
       card: Record<string, unknown>;
     }
   | {
+      // A CardKit mutation diverged from the cached snapshot and invalidated it;
+      // the daemon must drop its stale full card and defer re-hydration.
+      kind: 'card-invalidate';
+      larkAppId?: string;
+      chatId?: string;
+      messageId: string;
+    }
+  | {
       kind: 'recall';
       larkAppId: string;
       chatId?: string;

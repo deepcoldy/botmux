@@ -614,6 +614,54 @@ export class DaemonSessionHistoryCache {
     return result;
   }
 
+  /**
+   * Drop a stale full card after the local CardKit tree mutation diverged and
+   * invalidated the snapshot. Registers the id for deferred full-card hydration
+   * so the next /history/cards fetch repairs it.
+   */
+  invalidateCard(
+    session: SessionHistorySessionRecord,
+    larkAppId: string,
+    messageId: string,
+  ): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        const current = await this.read(session, larkAppId);
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        if (!current || !Array.isArray(current.messages)) return false;
+        const messages = current.messages as StructuredHistoryMessage[];
+        const index = messages.findIndex(message => message.messageId === messageId);
+        if (index < 0) return false;
+        const target = messages[index]!;
+        const nextMessage: StructuredHistoryMessage = {
+          ...target,
+          card: undefined,
+          parts: (target.parts ?? []).map(part => (
+            part.type === 'card' ? { type: 'card' as const, fallbackText: part.fallbackText ?? target.content } : part
+          )),
+        };
+        const nextMessages = [...messages];
+        nextMessages[index] = nextMessage;
+        const deferredCardIds = [...new Set([
+          ...cachedDeferredIds(current.deferredCardIds),
+          messageId,
+        ])];
+        return this.store(session, larkAppId, {
+          ...current,
+          messages: nextMessages,
+          deferredCardIds,
+        });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   private toResponse(snapshot: DaemonHistorySnapshot): Record<string, unknown> {
     return {
       ok: true,
@@ -768,6 +816,10 @@ export class DaemonSessionHistoryCache {
     for (const [id, entry] of this.unflushed) {
       if (now - entry.at > UNFLUSHED_MAX_AGE_MS) this.unflushed.delete(id);
     }
+    // Delete-before-set refreshes Map insertion (recency) order; updating an
+    // existing key in place would leave a recently merged session as the oldest
+    // eviction candidate.
+    this.unflushed.delete(sessionId);
     this.unflushed.set(sessionId, { json, at: now });
     let bytes = 0;
     for (const entry of this.unflushed.values()) bytes += Buffer.byteLength(entry.json, 'utf8');

@@ -150,18 +150,25 @@ export class SessionHistoryLiveWriter {
       if (observation.source === 'inbound' && this.isPotentialThreadSeed(message)) {
         this.rememberSeedPending(observation, message);
       }
-      const sessions = this.listSessions().filter(session => (
+      const matched = this.listSessions().filter(session => (
         sameApp(session, observation.larkAppId)
         && messageBelongsToSession(session, message, observation)
       ));
-      if (sessions.length === 0) {
+      if (matched.length === 0) {
         if (observation.source === 'inbound') this.rememberPending(observation, message);
         return;
       }
-      for (const session of sessions) {
-        await this.flushPending(session);
-        await this.flushSeedPending(session);
-        await this.append(session, observation, message);
+      // Snapshot immutable bindings BEFORE any await: a mutable ds.session can
+      // migrate chat/root while a cache write is in flight. Every write must
+      // target the binding that matched this observation, never the migrated one.
+      const bindings = matched.map(session => ({ ...session }));
+      // Deliver shared pending/seed items to every matching view before the
+      // current message, so multi-view groups do not lose the seed to whichever
+      // session consumes the shared list first.
+      await this.flushPendingToBindings(bindings);
+      await this.flushSeedPendingToBindings(bindings);
+      for (const binding of bindings) {
+        await this.append(binding, observation, message);
       }
       return;
     }
@@ -196,11 +203,31 @@ export class SessionHistoryLiveWriter {
       return;
     }
 
+    if (observation.kind === 'card-invalidate') {
+      // The CardKit snapshot was dropped after a divergent mutation. Message ids
+      // are globally unique; when app/chat metadata is absent, try every binding
+      // and let the cache no-op when the id is not present.
+      const sessions = this.listSessions();
+      for (const live of sessions) {
+        if (observation.larkAppId && !sameApp(live, observation.larkAppId)) continue;
+        if (observation.chatId && live.chatId !== observation.chatId) continue;
+        const binding = { ...live };
+        const appId = observation.larkAppId || binding.larkAppId || '';
+        const patched = await this.cache.invalidateCard(binding, appId, observation.messageId);
+        if (patched) bumpSessionHistoryRevision(binding.sessionId);
+      }
+      return;
+    }
+
     const recallTime = Number(observation.recallTime);
     this.rememberRecall(observation, Number.isFinite(recallTime) && recallTime > 0 ? recallTime : undefined);
-    for (const session of this.listSessions()) {
-      if (!sameApp(session, observation.larkAppId)) continue;
-      if (observation.chatId && session.chatId !== observation.chatId) continue;
+    // Snapshot bindings before awaits so a session migration cannot redirect a
+    // recall patch to a different chat cache.
+    const recallSessions = this.listSessions()
+      .filter(session => sameApp(session, observation.larkAppId))
+      .filter(session => !observation.chatId || session.chatId === observation.chatId)
+      .map(session => ({ ...session }));
+    for (const session of recallSessions) {
       const appId = observation.larkAppId || session.larkAppId || '';
       await this.cache.patchMessage(session, appId, observation.messageId, current => ({
         ...current,
@@ -380,32 +407,53 @@ export class SessionHistoryLiveWriter {
     this.trimList(this.seedPending);
   }
 
-  private async flushList(session: LiveHistorySession, list: PendingMessage[]): Promise<void> {
-    const matching = list.filter(item => (
-      item.observation.larkAppId === session.larkAppId
-      && messageBelongsToSession(session, item.message, item.observation)
-    ));
-    if (matching.length === 0) return;
-    for (const item of matching) {
-      const index = list.indexOf(item);
-      if (index >= 0) list.splice(index, 1);
-    }
-    matching.sort((a, b) => Number(a.message.create_time ?? 0) - Number(b.message.create_time ?? 0));
-    for (const item of matching) {
-      await this.append(session, item.observation, item.message);
-    }
+  private itemMatchesBinding(item: PendingMessage, binding: LiveHistorySession): boolean {
+    // Use the same compatibility semantics as the live session filter: legacy
+    // sessions may lack larkAppId and still accept observations for the app.
+    return sameApp(binding, item.observation.larkAppId)
+      && messageBelongsToSession(binding, item.message, item.observation);
   }
 
-  private async flushPending(session: LiveHistorySession): Promise<void> {
+  private async flushPendingToBindings(bindings: readonly LiveHistorySession[]): Promise<void> {
     this.trimPending();
-    await this.flushList(session, this.pending);
+    if (this.pending.length === 0 || bindings.length === 0) return;
+    const items = [...this.pending].sort((a, b) => Number(a.message.create_time ?? 0) - Number(b.message.create_time ?? 0));
+    const delivered = new Set<PendingMessage>();
+    for (const item of items) {
+      const targets = bindings.filter(binding => this.itemMatchesBinding(item, binding));
+      if (targets.length === 0) continue;
+      // Fan out to every matching view before removing the shared item, so the
+      // first session cannot destructively steal a seed another view needs.
+      for (const binding of targets) {
+        await this.append(binding, item.observation, item.message);
+      }
+      delivered.add(item);
+    }
+    if (delivered.size > 0) {
+      this.pending = this.pending.filter(item => !delivered.has(item));
+    }
   }
 
-  private async flushSeedPending(session: LiveHistorySession): Promise<void> {
-    // Chat-scope sessions already received rootless seeds directly; only a
-    // thread session needs the retained seed question.
-    if (session.scope === 'chat') return;
+  private async flushSeedPendingToBindings(bindings: readonly LiveHistorySession[]): Promise<void> {
     this.trimSeedPending();
-    await this.flushList(session, this.seedPending);
+    if (this.seedPending.length === 0 || bindings.length === 0) return;
+    const items = [...this.seedPending].sort((a, b) => Number(a.message.create_time ?? 0) - Number(b.message.create_time ?? 0));
+    const consumed = new Set<PendingMessage>();
+    for (const item of items) {
+      // Seed copies exist for a future TOPIC thread. Chat-scope views already
+      // received the rootless message directly at arrival; only thread bindings
+      // consume the retained seed. Retain the item while no thread matches.
+      const threadTargets = bindings.filter(binding => (
+        binding.scope !== 'chat' && this.itemMatchesBinding(item, binding)
+      ));
+      if (threadTargets.length === 0) continue;
+      for (const binding of threadTargets) {
+        await this.append(binding, item.observation, item.message);
+      }
+      consumed.add(item);
+    }
+    if (consumed.size > 0) {
+      this.seedPending = this.seedPending.filter(item => !consumed.has(item));
+    }
   }
 }
