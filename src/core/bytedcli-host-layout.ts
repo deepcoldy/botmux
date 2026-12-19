@@ -68,7 +68,7 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   // pre-existing custom login cache stays hidden even when DoAs is absent or
   // fails the integrity snapshot.
   const gdprDoasPaths = gdprMachineFile ? deriveBytedcliGdprDoasPaths(gdprMachineFile) : undefined;
-  const gdprDoas = discoverBytedcliGdprDoas(machineHome, gdprMachineFile, networkEnv);
+  const gdprDoas = discoverBytedcliGdprDoas(machineHome, gdprDoasPaths, networkEnv);
   const credentialRoots=[pluginsHome(),pluginRegistryPath(),...(gdprMachineFile ? [gdprMachineFile, dirname(gdprMachineFile)] : []),...(gdprDoasPaths ? [gdprDoasPaths.identityDirectory, gdprDoasPaths.cacheDirectory] : []),join(machineHome,'.local','share','bytedcli'),join(machineHome,'.botmux','data','bytedcli-home'),
     join(machineHome,'.botmux','data','cli-auth-epoch'),join(machineHome,'.botmux','host-authority'),
     join(machineHome,'.botmux','device-auth'),join(machineHome,'.botmux','platform.json'),join(machineHome,'.git-credentials'),join(machineHome,'.gitconfig'),join(machineHome,'.netrc'),join(machineHome,'.ssh'),

@@ -1,5 +1,5 @@
 import { constants, closeSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, basename, isAbsolute, join, resolve } from 'node:path';
 import { snapshotBytedcliTrustedFiles } from './bytedcli-runtime-integrity.js';
 import { bytedcliSafeFingerprint, type BytedcliCredentialLease, type BytedcliLeaseResolver, type BytedcliLeaseRequest } from './bytedcli-broker-credentials.js';
 import { BytedcliBrokerError, bytedcliMinimalEnv, runBoundedBytedcliChild, type BytedcliChildRunner } from './bytedcli-broker-process.js';
@@ -13,17 +13,36 @@ export interface BytedcliGdprDoasPaths {
   readonly identityDirectory: string;
 }
 
+/** Resolve the nearest existing ancestor and append any not-yet-created tail.
+ * macOS /tmp is a symlink to /private/tmp; the private-directory validator
+ * deliberately rejects symlink components, so host paths must be canonicalized
+ * before validation and before being passed to DoAs. */
+function canonicalizeBytedcliGdprDirectory(path: string): string {
+  if (!isAbsolute(path) || resolve(path) !== path) throw new Error('invalid GDPR identity directory');
+  const suffix: string[] = [];
+  let ancestor = path;
+  for (;;) {
+    try { return join(realpathSync(ancestor), ...suffix); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const parent = dirname(ancestor);
+      if (parent === ancestor) throw error;
+      suffix.unshift(basename(ancestor));
+      ancestor = parent;
+    }
+  }
+}
+
 /** Derive the host DoAs login-cache locations from operator config. This is
  * independent of whether the DoAs executable can be discovered/trusted: even
  * with no usable binary, an explicitly configured cache/identity directory may
  * already hold a login and must be hidden from sessions. */
 export function deriveBytedcliGdprDoasPaths(machineFile: string): BytedcliGdprDoasPaths {
-  const temporaryDirectory = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR || dirname(machineFile);
+  const temporaryDirectory = canonicalizeBytedcliGdprDirectory(process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR || dirname(machineFile));
   // DoAs GDPR login state is rooted in TMPDIR/doas-<uid>, independently of
   // --identity-dir (which also serves ZTI). Freeze and protect both locations.
   const cacheDirectory = join(temporaryDirectory, `doas-${process.getuid?.() ?? 'unknown'}`);
-  const identityDirectory = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR || cacheDirectory;
-  if ([temporaryDirectory, identityDirectory].some(path => !isAbsolute(path) || resolve(path) !== path)) throw new Error('invalid GDPR identity directory');
+  const identityDirectory = canonicalizeBytedcliGdprDirectory(process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR || cacheDirectory);
   return Object.freeze({ temporaryDirectory, cacheDirectory, identityDirectory });
 }
 
@@ -33,9 +52,11 @@ export interface BytedcliGdprDoas extends BytedcliGdprDoasPaths {
 }
 /** Discover fixed host locations or an explicit operator selection. Never use
  * session PATH, install code, or take login options from the request. */
-export function discoverBytedcliGdprDoas(home: string, machineFile: string | undefined, networkEnv: Readonly<NodeJS.ProcessEnv>): BytedcliGdprDoas | undefined {
-  if (!machineFile) return undefined;
-  const paths = deriveBytedcliGdprDoasPaths(machineFile);
+export function discoverBytedcliGdprDoas(home: string, paths: BytedcliGdprDoasPaths | undefined, networkEnv: Readonly<NodeJS.ProcessEnv>): BytedcliGdprDoas | undefined {
+  if (!paths) return undefined;
+  // The caller derives and protects these exact paths once. Discovery must never
+  // canonicalize again: a symlink retarget between two reads would split the
+  // sandbox deny roots from the paths actually used by DoAs.
   const configured = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_BIN;
   const candidates = configured ? [configured] : [join(home, '.local', 'bin', 'doas'), '/usr/local/bin/doas', '/usr/bin/doas'];
   for (const candidate of candidates) {
@@ -115,11 +136,11 @@ export function createBytedcliGdprLeaseResolver(machineFile?: string, options: {
               cwd: temporary, env: { ...bytedcliMinimalEnv(doas.home, temporary, '/usr/local/bin:/usr/bin:/bin', doas.networkEnv),
                 TMPDIR: doas.temporaryDirectory, TMP: doas.temporaryDirectory, TEMP: doas.temporaryDirectory },
               signal: request.signal, timeoutMs: 30_000, outputLimitBytes: 64 * 1024,
-              // Delegate the lock to the detached DoAs PID. If this daemon is
-              // SIGKILLed while DoAs survives, the child holder keeps the lock
-              // non-breakable until DoAs exits, so a restarted daemon cannot
-              // start a second concurrent renewal against the same cache.
-              onSpawn: pid => lendToChild(pid) });
+              // The bounded runner start-gates the real DoAs behind a thin
+              // wrapper. Claim the wrapper before releasing its token: exec keeps
+              // the same PID/process group, while parent death before release
+              // closes stdin and exits the wrapper without starting DoAs.
+              claimBeforeExec: lendToChild });
             await check(request);
             if (!doas.stillCurrent()) throw new BytedcliBrokerError('region_auth_required');
             if (result.exitCode !== 0) throw new BytedcliBrokerError('gdpr_login_required');

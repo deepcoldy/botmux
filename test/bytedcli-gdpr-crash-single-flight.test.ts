@@ -27,6 +27,37 @@ describe.skipIf(process.platform === 'win32')('GDPR renewal lock delegates to th
     if (!check()) throw new Error(`timed out waiting for ${label}`);
   };
 
+  it.each(['before', 'after'] as const)('parent SIGKILL %s delegation and before gate release never executes DoAs', async mode => {
+    const root = mkdtempSync(join(tmpdir(), `gdpr-gate-${mode}-`)); roots.push(root);
+    const machineFile = join(root, 'gdpr.jwt'); writeFileSync(machineFile, token(30), { mode: 0o600 });
+    const doas = join(root, 'doas.sh');
+    writeFileSync(doas, '#!/bin/sh\nSD=$(cd "$(dirname "$0")" && pwd)\ntouch "$SD/started"\nexit 99\n', { mode: 0o755 });
+    const victim = spawnTsScript('test/helpers/gdpr-crash-victim.ts', [machineFile, doas, join(root, 'identity'), mode], {
+      env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let victimStderr = ''; victim.stderr?.on('data', chunk => { victimStderr += String(chunk); });
+    const victimExited = new Promise<void>(resolve => victim.once('exit', () => resolve()));
+    try {
+      const gateMarker = join(root, `gate-${mode}`);
+      await waitFor(() => existsSync(gateMarker), 25_000, `${mode} gate marker`);
+      const gatePid = Number(readFileSync(gateMarker, 'utf8')); orphans.push(gatePid);
+      const holder = JSON.parse(readFileSync(`${machineFile}.refresh.lock`, 'utf8')) as { pid: number; parent?: { pid: number } };
+      if (mode === 'before') expect(holder.pid).toBe(victim.pid);
+      else { expect(holder.pid).toBe(gatePid); expect(holder.parent?.pid).toBe(victim.pid); }
+      expect(existsSync(join(root, 'started'))).toBe(false);
+
+      victim.kill('SIGKILL'); await victimExited;
+      await waitFor(() => !alive(gatePid), 15_000, 'gated wrapper EOF exit');
+      expect(existsSync(join(root, 'started'))).toBe(false);
+      await expect(withFileLock(`${machineFile}.refresh`, async () => 'takeover', { maxWaitMs: 8_000 })).resolves.toBe('takeover');
+      expect(existsSync(`${machineFile}.refresh.lock`)).toBe(false);
+    } finally {
+      if (victim.exitCode === null && victim.signalCode === null) victim.kill('SIGKILL');
+      await victimExited.catch(() => undefined);
+      if (victimStderr) process.stderr.write(victimStderr);
+    }
+  }, 60_000);
+
   it('keeps the lock non-breakable while the orphaned DoAs lives, then allows takeover after it exits', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gdpr-crash-'));
     roots.push(root);
