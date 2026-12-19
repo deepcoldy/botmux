@@ -1269,7 +1269,7 @@ export class PluginMcpGateway {
           assertResultIsolation();
           return toolPolicy!.project
             ? toolPolicy!.project(result, request.params.arguments)
-            : projectProtectedStatus(result, toolPolicy!.projection!, request.params.arguments);
+            : projectProtectedStatus(result, toolPolicy!.projection!, request.params.arguments, downstreamParams.arguments);
         }
         if (toolMode === 'metadata' && !mandatoryIsolation && deliveryValue !== undefined) {
           // Metadata alone is not a delivery grant. Legacy array membership is

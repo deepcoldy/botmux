@@ -467,6 +467,34 @@ describe('eligibility', () => {
     expect(requiresResultIsolation(policy, 'custom-report-mcp', 'inspect_catalog')).toBe(false);
   });
 
+  it('freezes lexical array diagnostics in the migrated topic and restores the original declaration on rollback', () => {
+    const originalTools = { 'old-plugin': ['old_tool'] };
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ protectedResultTools: originalTools }) });
+    const tokenRules = { literalQuotes: ["'"], lineComments: ['--'],
+      blockComments: [{ start: '/*', end: '*/', nested: true }] };
+    const field = { type: 'string[]' as const, pattern: '[A-Za-z_][A-Za-z0-9_]*',
+      maxItems: 3, maxItemLength: 257, boundToRequestArgument: 'definition', tokenRules };
+    const migratedTools = { 'custom-report-mcp': { tools: {
+      check_report: { mode: 'projected-status' as const, projection: {
+        schemaVersion: 1 as const, issueSummaries: { invalid_definition: 'Invalid definition' },
+        diagnosticFields: { names: field },
+      } },
+    } } };
+    const expected = structuredClone(migratedTools);
+    const r = enable({ bot: () => protectedBot({ protectedResultTools: migratedTools }) });
+    if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
+    tokenRules.literalQuotes.splice(0);
+    tokenRules.blockComments[0]!.nested = false;
+    field.maxItemLength = 1;
+    const frozen = rows()[SID].protectedResultTools;
+    expect(frozen).toEqual(expected);
+    const policy = protectedResultEgressPolicy(true, frozen)!;
+    const projected = policy['custom-report-mcp']!.tools.check_report!.projection!;
+    expect(projected.diagnosticFields!.names).toEqual(expected['custom-report-mcp'].tools.check_report.projection.diagnosticFields.names);
+    expect(rollback(r.migrationId).outcome).toBe('rolled_back');
+    expect(rows()[SID].protectedResultTools).toEqual(originalTools);
+  });
+
   it('refuses a bot that does not withhold its secret', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
     expect(enable({ bot: () => protectedBot({ sandboxWithholdBotSecret: false }) }))

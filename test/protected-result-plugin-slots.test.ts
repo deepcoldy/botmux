@@ -54,7 +54,11 @@ function declaration(): ProtectedResultPluginDeclaration {
           diagnosticFields: {
             provider_code: { type: 'string', pattern: '[A-Z][A-Z0-9_]{0,63}' },
             echoed_names: {
-              type: 'string[]', maxItems: 3, boundToRequestArgument: 'report_definition',
+              type: 'string[]', maxItems: 3, maxItemLength: 257, boundToRequestArgument: 'report_definition',
+              tokenRules: {
+                quotedNames: ['"', '`'], literalQuotes: ["'"], lineComments: ['--', '#'],
+                blockComments: [{ start: '/*', end: '*/', nested: true }],
+              },
               pattern: '[A-Za-z_][A-Za-z0-9_]{0,127}(?:\\.[A-Za-z_][A-Za-z0-9_]{0,127})?',
               issueCodes: ['invalid_definition'],
               when: { field: 'provider_code', values: ['REPORT_FIELD_UNKNOWN'] },
@@ -103,6 +107,7 @@ describe('generic protected-result plugin slots', () => {
   async function setup(options: {
     configure?: (value: ProtectedResultPluginDeclaration) => void;
     deliver?: GatewayTrustedResultDeliveryHandler;
+    ownerSendSignature?: (pluginId: string) => string | undefined;
   } = {}) {
     const configured = { [PLUGIN]: declaration() };
     options.configure?.(configured[PLUGIN]);
@@ -122,6 +127,7 @@ describe('generic protected-result plugin slots', () => {
       trustedResultStatus: status,
       protectedCallLifetime: lifetime,
       protectedResultDeliveryAvailable: () => true,
+      ownerSendSignature: options.ownerSendSignature,
     });
     const client = new Client({ name: 'custom-report-slot-test', version: '1' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -200,6 +206,44 @@ describe('generic protected-result plugin slots', () => {
     }
     const withoutSource = parse(await client.callTool({ name: 'check_report' }));
     expect(withoutSource).not.toHaveProperty('echoed_names');
+  });
+
+  it('retains long qualified names and excludes literal and comment tokens over real stdio', async () => {
+    const { client } = await setup();
+    const name = `${'a'.repeat(128)}.${'b'.repeat(128)}`;
+    const definition = `read ${name}, weekly_total, 'literal_name' -- line_name\n`
+      + '/* outer_name /* inner_name */ after_inner */ 9numeric_suffix "escaped""name"';
+    const projected = parse(await client.callTool({ name: 'check_report', arguments: {
+      report_definition: definition, mode: 'lexical-bound',
+    } }));
+    expect(projected.echoed_names).toEqual([name, 'weekly_total']);
+  });
+
+  it('binds array names to actual forwarded arguments without authorizing host-added text', async () => {
+    const { client } = await setup({
+      ownerSendSignature: () => 'host_added_name',
+      configure: value => {
+        const existing = value.tools.check_report;
+        if (typeof existing !== 'object' || !existing.projection) throw new Error('missing projection fixture');
+        const projection = existing.projection;
+        const field = projection.diagnosticFields!.echoed_names;
+        if (!field || field.type !== 'string[]') throw new Error('missing array fixture');
+        value.tools.send_message = { mode: 'projected-status', projection: {
+          ...projection, diagnosticFields: { ...projection.diagnosticFields,
+            echoed_names: { ...field, boundToRequestArgument: 'text' },
+          },
+        } };
+      },
+    });
+    const forwardedText = () => readFileSync(join(pluginHome(PLUGIN), 'forwarded-text'), 'utf8');
+    const reply = parse(await client.callTool({ name: 'send_message', arguments: { text: 'original_name' } }));
+    expect(forwardedText()).toBe('original_name\n\nhost_added_name');
+    expect(reply.echoed_names).toEqual(['original_name']);
+    const prefix = 'original_name ';
+    const large = prefix + 'x'.repeat(64_000 - prefix.length);
+    const oversized = parse(await client.callTool({ name: 'send_message', arguments: { text: large } }));
+    expect(forwardedText().length).toBeGreaterThan(64_000);
+    expect(oversized).not.toHaveProperty('echoed_names');
   });
 
   it('advertises only the projection protocol effective for the current tool', async () => {
