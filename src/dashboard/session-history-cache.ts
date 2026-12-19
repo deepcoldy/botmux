@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { config } from '../config.js';
 import { atomicWriteFile, isAtomicWriteTempName } from '../utils/atomic-write.js';
+import { PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
 import type {
   SessionHistorySessionRecord,
   StructuredHistoryMessage,
@@ -21,7 +22,10 @@ const DAEMON_HISTORY_WRITE_DEBOUNCE_MS = 400;
 const UNFLUSHED_MAX_ENTRIES = DAEMON_HISTORY_MAX_SESSIONS;
 const UNFLUSHED_MAX_BYTES = DAEMON_HISTORY_MEMORY_MAX_BYTES;
 const UNFLUSHED_MAX_AGE_MS = 5 * 60 * 1000;
-const CARD_FRAME_VERSION_MAX = 4096;
+// Recall tombstones must outlive an in-flight remote page that may resolve after
+// the recall; bounded like the live writer's pending/recall maps.
+const RECALL_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
+const RECALL_TOMBSTONE_MAX = 256;
 const CACHE_FILE_RE = /^[a-f0-9]{64}\.json$/;
 
 interface UnflushedEntry {
@@ -124,6 +128,7 @@ function messageSummary(message: StructuredHistoryMessage): StructuredHistoryMes
     // or a redacted message loses its protection flag.
     ...(message.liveTail ? { liveTail: true } : {}),
     ...(message.protectedRedacted ? { protectedRedacted: true } : {}),
+    ...(typeof message.cardFence === 'number' ? { cardFence: message.cardFence } : {}),
   };
 }
 
@@ -210,18 +215,34 @@ function keepPreviousLiveMessage(
 }
 
 /**
- * Security boundary: a protected-redacted message must never retain the
- * pre-redaction card or any resource-bearing parts (image/file/audio/media).
- * The masked projection carries only text notice parts. The flag is sticky.
+ * Security boundary: once a message is protected it must reduce to a minimal
+ * safe projection. Every content-bearing or reference field (content, parts,
+ * card, children, reactions, mentions, parent/root/thread ids, merge_forward
+ * message ids, resource keys) is dropped, so a secret cannot hide in a nested
+ * subtree. Only identity, sender presentation and timestamps survive. The flag
+ * is sticky across merges and writes.
  */
-function sanitizeProtectedMessage(message: StructuredHistoryMessage): StructuredHistoryMessage {
-  if (message.protectedRedacted !== true) return message;
-  const safePartTypes = new Set(['paragraph', 'markdown', 'text', 'system']);
+function toProtectedProjection(message: StructuredHistoryMessage): StructuredHistoryMessage {
   return {
-    ...message,
-    card: undefined,
-    parts: (message.parts ?? []).filter(part => safePartTypes.has(part.type)),
+    messageId: message.messageId,
+    senderId: message.senderId ?? '',
+    senderType: message.senderType ?? '',
+    ...(message.senderName ? { senderName: message.senderName } : {}),
+    ...(message.senderAvatar ? { senderAvatar: message.senderAvatar } : {}),
+    ...(message.avatarUrl ? { avatarUrl: message.avatarUrl } : {}),
+    msgType: 'text',
+    content: PROTECTED_RESULT_PLACEHOLDER,
+    ...(typeof message.createTime === 'number' ? { createTime: message.createTime } : {}),
+    ...(typeof message.updateTime === 'number' ? { updateTime: message.updateTime } : {}),
+    ...(message.deleted ? { deleted: true } : {}),
+    protectedRedacted: true,
+    parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
   };
+}
+
+/** Sticky protection: any merge involving a protected message stays collapsed. */
+function isProtected(message: StructuredHistoryMessage | undefined): boolean {
+  return message?.protectedRedacted === true;
 }
 
 function mergeLiveMessageLists(
@@ -255,32 +276,20 @@ function mergeLiveMessageLists(
     // Serialization orders writes; version comparison additionally prevents a
     // delayed older edit from rolling back an already-observed newer one.
     let nextMessage: StructuredHistoryMessage;
-    if (previous && message.protectedRedacted === true) {
-      // Security boundary: the redacted projection is an AUTHORITATIVE replacement
-      // of every content-bearing field (content/parts/card/resources). Do not spread
-      // the old message over it, or old secret text/image/file parts survive. Only
-      // carry forward non-content sender presentation.
-      nextMessage = sanitizeProtectedMessage({
-        ...message,
-        senderName: message.senderName ?? previous.senderName,
-        senderAvatar: message.senderAvatar ?? previous.senderAvatar,
-        avatarUrl: message.avatarUrl ?? previous.avatarUrl,
-      });
-    } else if (previous?.protectedRedacted === true) {
-      // Protection is permanent for this object: a later un-flagged observation
-      // (card frame/edit replay) must not resurrect the secret content/card. Keep
-      // the masked content/parts and only refresh sender presentation.
-      nextMessage = sanitizeProtectedMessage({
-        ...previous,
-        senderName: message.senderName ?? previous.senderName,
-        senderAvatar: message.senderAvatar ?? previous.senderAvatar,
-        avatarUrl: message.avatarUrl ?? previous.avatarUrl,
+    if (isProtected(previous) || message.protectedRedacted === true) {
+      // Protection is a sticky security boundary: collapse to the minimal safe
+      // projection regardless of version preference or un-flagged later raw data.
+      const base = message.protectedRedacted === true ? message : previous!;
+      nextMessage = toProtectedProjection({
+        ...base,
+        senderName: message.senderName ?? previous?.senderName ?? base.senderName,
+        senderAvatar: message.senderAvatar ?? previous?.senderAvatar ?? base.senderAvatar,
+        avatarUrl: message.avatarUrl ?? previous?.avatarUrl ?? base.avatarUrl,
       });
     } else if (previous) {
       nextMessage = keepPreviousLiveMessage(previous, message)
         ? mergeMessagePresentation(message, previous)
         : mergeMessagePresentation(previous, message);
-      if (nextMessage.protectedRedacted === true) nextMessage = sanitizeProtectedMessage(nextMessage);
     } else {
       nextMessage = message;
     }
@@ -387,12 +396,10 @@ export class DaemonSessionHistoryCache {
    */
   private readonly unflushed = new Map<string, UnflushedEntry>();
   /**
-   * Monotonic per-message card-frame version. A synchronous card frame bumps
-   * this; an async invalidation captured before its read aborts if a newer
-   * frame landed while it was parked, so a stale invalidation cannot clear the
-   * newest card.
+   * Shared recall tombstones so a cold recall (message absent from cache) still
+   * suppresses a later stale remote page that resurrects the message.
    */
-  private readonly cardFrameVersion = new Map<string, number>();
+  private readonly recallTombstones = new Map<string, { at: number; recallTime?: number }>();
   private memoryBytes = 0;
   private diskBytes = 0;
   private indexPromise: Promise<void> | undefined;
@@ -486,13 +493,19 @@ export class DaemonSessionHistoryCache {
     const binding = bindingFor(session, larkAppId);
     const sourceMessages = body.messages as StructuredHistoryMessage[];
     let messages = sourceMessages.slice(-this.maxMessages)
+      // Collapse protected messages BEFORE size projection so a large pre-redaction
+      // payload cannot survive truncation/summary with secret content.
+      .map(message => (message.protectedRedacted === true ? toProtectedProjection(message) : message))
       .map(message => persistableMessage(message as StructuredHistoryMessage))
-      .filter((message): message is StructuredHistoryMessage => Boolean(message));
+      .filter((message): message is StructuredHistoryMessage => Boolean(message))
+      .map(message => this.applyRecallTombstone(message));
     let snapshot: DaemonHistorySnapshot | undefined;
     let json = '';
     for (;;) {
       const deferredCardIds = cachedDeferredIds(body.deferredCardIds).filter(id => (
         messages.some(message => message.messageId === id
+          // A protected row must never be re-hydrated with its raw card.
+          && message.protectedRedacted !== true
           && (!message.card || message.card.schema === 'simplified'))
       ));
       snapshot = {
@@ -628,11 +641,22 @@ export class DaemonSessionHistoryCache {
     return result;
   }
 
-  /** High-frequency card updates touch an already-hot in-memory message only. */
-  private cardVersionKey(sessionId: string, messageId: string): string {
-    return `${sessionId}\u0000${messageId}`;
+  /** Read the current per-message card fence from hot memory (0 if absent). */
+  private readCardFence(session: SessionHistorySessionRecord, larkAppId: string, messageId: string): number {
+    let snapshot: DaemonHistorySnapshot | undefined;
+    if (larkAppId) {
+      snapshot = this.readMemory(bindingFor(session, larkAppId));
+    } else {
+      const entry = this.memory.get(session.sessionId);
+      if (entry) {
+        try { snapshot = JSON.parse(entry.json) as DaemonHistorySnapshot; } catch { /* ignore */ }
+      }
+    }
+    const message = snapshot?.messages.find(item => item.messageId === messageId);
+    return typeof message?.cardFence === 'number' ? message.cardFence : 0;
   }
 
+  /** High-frequency card updates touch an already-hot in-memory message only. */
   patchCachedMessage(
     session: SessionHistorySessionRecord,
     larkAppId: string,
@@ -643,24 +667,18 @@ export class DaemonSessionHistoryCache {
     if (!current) return false;
     const index = current.messages.findIndex(message => message.messageId === messageId);
     if (index < 0) return false;
-    const updated = update(current.messages[index]!);
+    const previous = current.messages[index]!;
+    const updated = update(previous);
     if (!updated || updated.messageId !== messageId) return false;
+    // Stamp a per-message fence that lives with the snapshot (bounded by
+    // message/session eviction) so an async invalidation can detect a newer
+    // synchronous card frame without an unbounded external version map.
+    const fenced: StructuredHistoryMessage = updated.card
+      ? { ...updated, cardFence: (previous.cardFence ?? 0) + 1 }
+      : updated;
     const messages = [...current.messages];
-    messages[index] = updated;
-    const stored = this.store(session, larkAppId, { ...current, messages });
-    // A synchronous card frame is the newest card state; invalidate any stale
-    // async invalidation parked on the mutation chain. Bound the map so a long
-    // high-cardinality session churn cannot grow it without limit.
-    if (stored && updated.card) {
-      const key = this.cardVersionKey(session.sessionId, messageId);
-      this.cardFrameVersion.set(key, (this.cardFrameVersion.get(key) ?? 0) + 1);
-      while (this.cardFrameVersion.size > CARD_FRAME_VERSION_MAX) {
-        const oldest = this.cardFrameVersion.keys().next().value;
-        if (oldest === undefined) break;
-        this.cardFrameVersion.delete(oldest);
-      }
-    }
-    return stored;
+    messages[index] = fenced;
+    return this.store(session, larkAppId, { ...current, messages });
   }
 
   /** Low-frequency edit/recall paths may recover an existing snapshot from disk. */
@@ -704,10 +722,10 @@ export class DaemonSessionHistoryCache {
     larkAppId: string,
     messageId: string,
   ): Promise<boolean> {
-    const key = this.cardVersionKey(session.sessionId, messageId);
-    // Capture the card-frame version at ENQUEUE time (synchronously). A newer
-    // frame landing after this point must win over the stale invalidation.
-    const enqueueCardVersion = this.cardFrameVersion.get(key) ?? 0;
+    // Capture the per-message card fence at ENQUEUE time (synchronously). A newer
+    // synchronous card frame increments the fence on the stored message; the run
+    // aborts if it observes a higher fence. The fence is bounded by the message.
+    const enqueueFence = this.readCardFence(session, larkAppId, messageId);
     const run = async (): Promise<boolean> => {
       for (let attempt = 0; attempt < 4; attempt += 1) {
         const versionRecord = this.writeVersionFor(session.sessionId);
@@ -738,8 +756,10 @@ export class DaemonSessionHistoryCache {
         if (this.writeVersions.get(session.sessionId) !== versionRecord
           || versionRecord.value !== versionAtStart) continue;
         // A newer valid card frame landed after this invalidation was enqueued:
-        // keep it and discard the stale clear.
-        if ((this.cardFrameVersion.get(key) ?? 0) > enqueueCardVersion) return false;
+        // keep it and discard the stale clear. Read the fence from the freshest
+        // in-memory snapshot (the awaited `current` may predate the sync frame).
+        const freshFence = this.readCardFence(session, effectiveApp, messageId);
+        if (freshFence > enqueueFence) return false;
         if (!current || !Array.isArray(current.messages)) return false;
         const messages = current.messages as StructuredHistoryMessage[];
         const index = messages.findIndex(message => message.messageId === messageId);
@@ -769,6 +789,41 @@ export class DaemonSessionHistoryCache {
     const result = this.mutationChain.then(run, run);
     this.mutationChain = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  /** Record a recall so a later stale remote page cannot resurrect the message. */
+  rememberRecall(messageId: string, recallTime?: number): void {
+    const now = this.now();
+    for (const [id, tomb] of this.recallTombstones) {
+      if (now - tomb.at > RECALL_TOMBSTONE_TTL_MS) this.recallTombstones.delete(id);
+    }
+    this.recallTombstones.set(messageId, {
+      at: now,
+      ...(Number.isFinite(recallTime) ? { recallTime } : {}),
+    });
+    while (this.recallTombstones.size > RECALL_TOMBSTONE_MAX) {
+      const oldest = this.recallTombstones.keys().next().value;
+      if (oldest === undefined) break;
+      this.recallTombstones.delete(oldest);
+    }
+  }
+
+  private applyRecallTombstone(message: StructuredHistoryMessage): StructuredHistoryMessage {
+    const tomb = this.recallTombstones.get(message.messageId);
+    if (!tomb || this.now() - tomb.at > RECALL_TOMBSTONE_TTL_MS) return message;
+    // Already a recall projection (deleted flag set by the live path) keeps the
+    // established content contract. Only a stale remote/live message that is
+    // NOT yet marked deleted is a resurrection: force deletion and drop the
+    // recalled content/card/resources so it cannot become visible again.
+    if (message.deleted === true) return message;
+    return {
+      ...message,
+      deleted: true,
+      content: '',
+      card: undefined,
+      parts: [{ type: 'system', text: '此消息已撤回' }],
+      ...(tomb.recallTime !== undefined ? { updateTime: tomb.recallTime } : {}),
+    };
   }
 
   private toResponse(snapshot: DaemonHistorySnapshot): Record<string, unknown> {

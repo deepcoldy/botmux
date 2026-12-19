@@ -1169,6 +1169,49 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     deleteCardSnapshot('om_card_ok');
   });
 
+  it('omits a protected card from background hydration and fails closed when the redactor throws', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-cards-protect', chatId: 'oc_cards_p', scope: 'thread',
+      rootMessageId: 'om_root_cards_p', larkAppId: 'cli_cards_p',
+    };
+    const registry = new SessionHistoryAccessRegistry();
+    registry.recordMessages(session.sessionId, session.chatId, ['om_card_secret', 'om_card_allowed', 'om_card_throw']);
+    const secretJson = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'SECRET_CARD_5623' }] } });
+    const allowedJson = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'ALLOWED_CARD_OK' }] } });
+    const resolveSpy = vi.fn(async (_appId: string, mid: string) => ({
+      text: 'resolved', structuredContent: mid === 'om_card_allowed' ? allowedJson : secretJson,
+    }));
+    const redactCardMessage = vi.fn((raw: { message_id: string }) => {
+      if (raw.message_id === 'om_card_secret') return { msg_type: 'text', body: { content: 'masked' } };
+      if (raw.message_id === 'om_card_throw') throw new Error('index down');
+      return raw; // allowed: unchanged interactive raw
+    });
+    const deps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => session.larkAppId,
+      isTransportEnabled: () => true,
+      resolveMergedCardContent: resolveSpy as any,
+      accessRegistry: registry,
+      redactCardMessage,
+    } as any;
+
+    const res = makeMockRes();
+    await handleSessionHistoryCardsGet(
+      makeMockReq('/api/sessions/sess-cards-protect/history/cards?messageIds=om_card_secret,om_card_allowed,om_card_throw'),
+      res.res, session.sessionId, deps,
+    );
+    expect(res.status).toBe(200);
+    const map = res.json().cardsByMessageId as Record<string, unknown>;
+    expect(map.om_card_secret).toBeUndefined();
+    expect(map.om_card_throw).toBeUndefined();
+    // Positive control: an allowed card still hydrates.
+    expect((map.om_card_allowed as { card?: { schema?: string } })?.card?.schema).toBe('2.0');
+    expect(JSON.stringify(map)).not.toContain('SECRET_CARD_5623');
+    expect(getCardSnapshotEntry('om_card_secret')).toBeUndefined();
+    expect(getCardSnapshotEntry('om_card_throw')).toBeUndefined();
+    deleteCardSnapshot('om_card_allowed');
+  });
+
   it('does not return or positively cache an upgrade-fallback card via the cards endpoint', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-cards-fb', chatId: 'oc_cards_fb', scope: 'chat', larkAppId: 'cli_cards_fb',

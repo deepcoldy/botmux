@@ -67,17 +67,28 @@ function dedupeHistoryById(messages: HistoryMessageItem[]): HistoryMessageItem[]
   return result;
 }
 
-/** A redacted projection must never keep a pre-redaction card from an older merge. */
+/**
+ * A redacted projection must never keep any pre-redaction structure: an old
+ * card, nested paragraph image/file parts, quote/merge-forward references or
+ * file/image keys. Collapse to a single text part carrying the server-provided
+ * mask. This is the browser-side fail-closed boundary for a sticky protected row.
+ */
 function sanitizeProtectedMessage(message: HistoryMessageItem): HistoryMessageItem {
   if (message.protectedRedacted !== true) return message;
+  const mask = typeof message.content === 'string' && message.content.length > 0 ? message.content : '';
   return {
     ...message,
+    content: mask,
     card: undefined,
-    parts: (message.parts ?? []).filter(part => part.type !== 'card'),
+    parentId: undefined,
+    rootId: undefined,
+    threadId: undefined,
+    mentions: [],
+    parts: mask ? [{ type: 'text', text: mask }] : [],
   };
 }
 
-function preserveConcurrentHistoryUpdates(
+export function preserveConcurrentHistoryUpdates(
   latest: readonly HistoryMessageItem[],
   previous: readonly HistoryMessageItem[],
 ): HistoryMessageItem[] {
@@ -89,6 +100,18 @@ function preserveConcurrentHistoryUpdates(
     let merged: HistoryMessageItem;
     if (!current) {
       merged = remote;
+    } else if (current.protectedRedacted === true) {
+      // Sticky security boundary: once a row is known protected, never adopt a
+      // newer-looking unflagged remote projection (a re-fetch/version race can
+      // otherwise resurrect the secret body). Keep only non-content display
+      // fields from the fresh remote and recursively re-sanitize the collapse.
+      merged = sanitizeProtectedMessage({
+        ...current,
+        updateTime: remote.updateTime ?? current.updateTime,
+        createTime: remote.createTime ?? current.createTime,
+        senderName: remote.senderName ?? current.senderName,
+        deleted: current.deleted || remote.deleted,
+      });
     } else if (remote.protectedRedacted === true) {
       // Security replacement wins over version preference; do not spread the
       // older live card/parts back in.
@@ -288,17 +311,23 @@ export function useSessionHistoryState() {
     options: { deferredIds?: readonly string[] } = {},
   ): void => {
     // Server-reported cold ids: fetch even if a partial Format A card exists,
-    // and allow the response to replace it (CAS-gated in the merge).
+    // and allow the response to replace it (CAS-gated in the merge). Never ask
+    // for a protected row's raw card: its hydration must stay collapsed.
+    const protectedIds = new Set(
+      messages.filter(message => message.protectedRedacted === true).map(message => message.messageId),
+    );
     for (const rawId of options.deferredIds ?? []) {
       const id = String(rawId ?? '');
       if (!CARD_ID_RE.test(id)) continue;
+      if (protectedIds.has(id)) continue;
       if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
       cardPendingIdsRef.current.add(id);
       cardReplaceVersionsRef.current.set(id, ++cardReplaceVersionCounterRef.current);
     }
     for (const message of messages) {
       const id = message.messageId;
-      if (!id || !CARD_ID_RE.test(id) || message.msgType !== 'interactive' || message.deleted || message.card) continue;
+      if (!id || !CARD_ID_RE.test(id) || message.protectedRedacted === true
+        || message.msgType !== 'interactive' || message.deleted || message.card) continue;
       if (cardPendingIdsRef.current.has(id)) continue;
       if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
       // Add even when in flight: flush excludes in-flight ids from the current

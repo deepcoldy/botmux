@@ -2,7 +2,7 @@ import React from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionHistoryLruCache } from '../src/dashboard/web/session-history/history-cache.js';
-import { useSessionHistoryState } from '../src/dashboard/web/session-history/useSessionHistoryState.js';
+import { preserveConcurrentHistoryUpdates, useSessionHistoryState } from '../src/dashboard/web/session-history/useSessionHistoryState.js';
 import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
 
 function response(messages: HistoryMessageItem[], extra: Record<string, unknown> = {}): Response {
@@ -846,5 +846,92 @@ describe('session history SWR controller', () => {
     // Anchor-preserving prepend makes the newest end of the older segment the
     // first messages reached while scrolling up from the junction.
     expect(ids).toEqual(Array.from({ length: 12 }, (_, i) => `om_${18 + i}`));
+  });
+});
+
+describe('preserveConcurrentHistoryUpdates protected stickiness', () => {
+  const MASK = '[受保护的查询结果：仅可查询脱敏投递状态]';
+  const SECRET = 'BROWSER_RESURRECT_SECRET_5623';
+
+  it('keeps an already-protected row collapsed even when a higher-version unflagged remote arrives', () => {
+    const current: HistoryMessageItem = {
+      messageId: 'om_protected',
+      msgType: 'interactive',
+      content: MASK,
+      createTime: 100,
+      updateTime: 1000,
+      protectedRedacted: true,
+      parentId: 'om_parent_leak',
+      rootId: 'om_root_leak',
+      threadId: 'om_thread_leak',
+      mentions: [{ id: 'ou_mention_leak', name: 'leak' } as any],
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: SECRET }] } as any,
+      parts: [
+        { type: 'text', text: MASK },
+        { type: 'paragraph', children: [
+          { type: 'text', text: SECRET },
+          { type: 'image', imageKey: 'img_secret_key' },
+        ] },
+        { type: 'file', fileKey: 'file_secret_key', fileName: 'secret.bin' },
+        { type: 'quote', parentId: 'om_quote_leak' },
+        { type: 'merge_forward', messageId: 'om_merge_leak', title: SECRET },
+      ],
+    };
+    // A later remote page / re-fetch carries an unflagged, higher updateTime body.
+    const remote: HistoryMessageItem = {
+      messageId: 'om_protected',
+      msgType: 'text',
+      content: SECRET,
+      createTime: 100,
+      updateTime: 9999,
+      parts: [{ type: 'text', text: SECRET }],
+    };
+
+    const [merged] = preserveConcurrentHistoryUpdates([remote], [current]);
+    expect(merged.protectedRedacted).toBe(true);
+    expect(merged.content).toBe(MASK);
+    const serialized = JSON.stringify(merged);
+    expect(serialized).not.toContain(SECRET);
+    expect(serialized).not.toContain('img_secret_key');
+    expect(serialized).not.toContain('file_secret_key');
+    expect(serialized).not.toContain('om_parent_leak');
+    expect(serialized).not.toContain('om_root_leak');
+    expect(serialized).not.toContain('om_quote_leak');
+    expect(serialized).not.toContain('om_merge_leak');
+    expect(merged.card).toBeUndefined();
+    expect(merged.parentId).toBeUndefined();
+    expect(merged.rootId).toBeUndefined();
+    expect(merged.threadId).toBeUndefined();
+    expect(merged.parts).toEqual([{ type: 'text', text: MASK }]);
+  });
+
+  it('still lets a newer unprotected remote win for ordinary rows (positive control)', () => {
+    const current: HistoryMessageItem = {
+      messageId: 'om_plain', msgType: 'text', content: 'old', createTime: 1, updateTime: 100,
+    };
+    const remote: HistoryMessageItem = {
+      messageId: 'om_plain', msgType: 'text', content: 'newer', createTime: 1, updateTime: 200,
+    };
+    const [merged] = preserveConcurrentHistoryUpdates([remote], [current]);
+    expect(merged.content).toBe('newer');
+    expect(merged.protectedRedacted).toBeUndefined();
+  });
+
+  it('adopts a freshly flagged protected remote over an older raw current', () => {
+    const current: HistoryMessageItem = {
+      messageId: 'om_flag', msgType: 'interactive', content: SECRET, createTime: 1, updateTime: 500,
+      card: { schema: '2.0' } as any,
+      parts: [{ type: 'text', text: SECRET }],
+    };
+    const remote: HistoryMessageItem = {
+      messageId: 'om_flag', msgType: 'text', content: MASK, createTime: 1, updateTime: 600,
+      protectedRedacted: true,
+      parts: [{ type: 'text', text: MASK }],
+    };
+    const [merged] = preserveConcurrentHistoryUpdates([remote], [current]);
+    expect(merged.protectedRedacted).toBe(true);
+    expect(merged.content).toBe(MASK);
+    expect(JSON.stringify(merged)).not.toContain(SECRET);
+    expect(merged.card).toBeUndefined();
   });
 });

@@ -15,6 +15,7 @@ import type {
   SessionHistorySessionRecord,
   StructuredHistoryMessage,
 } from '../src/dashboard/session-history-structured.js';
+import { PROTECTED_RESULT_PLACEHOLDER } from '../src/services/protected-result-store.js';
 
 const directories: string[] = [];
 function tempDirectory(): string {
@@ -467,6 +468,139 @@ describe('daemon session-history memory and persistent cache', () => {
     });
     const ids = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[]).map(m => m.messageId);
     expect(ids).toContain('om_big');
+  });
+
+  it('canonically collapses a protected row so no nested resource/reference secret survives', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-protected-canonical');
+    const secret = 'SERVER_SECRET_5623';
+    const residue = {
+      messageId: 'om_sec1',
+      senderId: 'ou_a',
+      senderType: 'user',
+      senderName: 'Alice',
+      msgType: 'interactive',
+      content: `${secret} old body`,
+      createTime: 100,
+      updateTime: 9000,
+      protectedRedacted: true,
+      parentId: 'om_parent_secret',
+      rootId: 'om_root_secret',
+      threadId: 'om_thread_secret',
+      mentions: [{ id: 'ou_mention', name: secret }],
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: `${secret} card` }] },
+      parts: [
+        { type: 'text', text: secret },
+        { type: 'paragraph', children: [
+          { type: 'text', text: `${secret} nested` },
+          { type: 'image', imageKey: 'img_secret_key' },
+        ] },
+        { type: 'image', imageKey: 'img_top_key' },
+        { type: 'file', fileKey: 'file_secret_key', fileName: 'secret.pdf' },
+        { type: 'quote', parentId: 'om_quote_secret' },
+        { type: 'merge_forward', messageId: 'om_merge_secret', title: secret },
+        { type: 'card', card: { schema: '2.0' }, fallbackText: `${secret} fallback` },
+      ],
+    } as unknown as StructuredHistoryMessage;
+
+    await cache.storeRemote(current, 'cli_history', { messages: [residue] });
+    const read = (await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[];
+    const row = read.find(m => m.messageId === 'om_sec1')!;
+    expect(row).toBeTruthy();
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+    expect(row.msgType).toBe('text');
+    expect(row.card).toBeUndefined();
+    expect(row.parentId).toBeUndefined();
+    expect(row.rootId).toBeUndefined();
+    expect(row.threadId).toBeUndefined();
+    expect(row.parts).toEqual([{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }]);
+    const serialized = JSON.stringify(row);
+    for (const leak of [secret, 'img_secret_key', 'img_top_key', 'file_secret_key', 'om_parent_secret',
+      'om_root_secret', 'om_thread_secret', 'om_quote_secret', 'om_merge_secret']) {
+      expect(serialized).not.toContain(leak);
+    }
+  });
+
+  it('drops protected ids from deferred card hydration so no raw card is re-fetched', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-protected-deferred');
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_pd', msgType: 'interactive', content: 'SECRET_CARD', createTime: 100,
+        protectedRedacted: true,
+        card: { schema: '2.0' } as any,
+        parts: [{ type: 'text', text: 'SECRET_CARD' }],
+      }],
+      deferredCardIds: ['om_pd'],
+    });
+    const snapshot = await cache.read(current, 'cli_history');
+    expect(snapshot?.deferredCardIds ?? []).not.toContain('om_pd');
+  });
+
+  it('keeps a protected row sticky against a higher-version unflagged live merge', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-protected-sticky');
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_sticky', senderId: 'ou_a', msgType: 'text', senderType: 'user',
+        content: PROTECTED_RESULT_PLACEHOLDER, createTime: 100, updateTime: 1000,
+        protectedRedacted: true, parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+      }],
+    });
+    // A later unflagged observation claims a much newer updateTime and carries the secret.
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_sticky', senderId: 'ou_a', msgType: 'text', senderType: 'user',
+        content: 'STICKY_RESURRECT_SECRET_5623', createTime: 100, updateTime: 9999,
+        parts: [{ type: 'text', text: 'STICKY_RESURRECT_SECRET_5623' }],
+      }],
+    });
+    const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_sticky')!;
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+    expect(JSON.stringify(row)).not.toContain('STICKY_RESURRECT_SECRET_5623');
+  });
+
+  it('applies a cold recall tombstone to a later in-flight remote page', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-cold-recall');
+    // Recall observed while the message is absent from the cache.
+    cache.rememberRecall('om_cold_recall', 5000);
+    // An in-flight remote page (started before the recall) lands afterwards with no deleted flag.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_cold_recall', msgType: 'text', content: 'RESURRECTED_BY_PAGE_5623',
+        createTime: 100, updateTime: 4000,
+      }],
+    });
+    const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_cold_recall')!;
+    expect(row.deleted).toBe(true);
+    expect(JSON.stringify(row)).not.toContain('RESURRECTED_BY_PAGE_5623');
+  });
+
+  it('preserves the established content contract for an already-deleted recall projection', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-recall-content-contract');
+    cache.rememberRecall('om_contract', 5000);
+    // The live recall path keeps the edited content with deleted:true (existing contract).
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_contract', msgType: 'text', content: 'edited a', createTime: 100,
+        deleted: true, parts: [{ type: 'system', text: '此消息已撤回' }],
+      }],
+    });
+    const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_contract')!;
+    expect(row.deleted).toBe(true);
+    expect(row.content).toBe('edited a');
   });
 
   it('holds real disk usage at 16 MiB and daemon memory at 8 MiB under sustained writes', async () => {

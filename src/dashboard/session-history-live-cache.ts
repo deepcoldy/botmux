@@ -253,7 +253,11 @@ export class SessionHistoryLiveWriter {
     }
 
     const recallTime = Number(observation.recallTime);
-    this.rememberRecall(observation, Number.isFinite(recallTime) && recallTime > 0 ? recallTime : undefined);
+    const finiteRecallTime = Number.isFinite(recallTime) && recallTime > 0 ? recallTime : undefined;
+    this.rememberRecall(observation, finiteRecallTime);
+    // Share the tombstone with the cache so a cold recall (message absent) still
+    // suppresses a later stale storeRemote page that resurrects the message.
+    this.cache.rememberRecall(observation.messageId, finiteRecallTime);
     // Snapshot bindings before awaits so a session migration cannot redirect a
     // recall patch to a different chat cache.
     const recallSessions = this.listSessions()

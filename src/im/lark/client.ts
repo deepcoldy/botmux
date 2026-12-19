@@ -416,12 +416,46 @@ function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, u
   return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
 
-// First request body observed per wire idempotency UUID. On an idempotent UUID
-// replay the provider may return only the original message id (no body); the
-// current attempt's body can differ and was never sent, so recover the body of
-// the original delivery. Bounded to avoid unbounded growth.
-const outboundBodyByWireUuid = new Map<string, string>();
+// First request body + delivery binding observed per wire idempotency UUID.
+// On an idempotent UUID replay the provider may return only the original
+// message id (no body); the current attempt's body can differ and was never
+// sent, so recover the body of the original delivery. The key is scoped by
+// app + operation + UUID because a UUID string is only idempotent within one
+// app/API namespace; the stored binding pins the original destination so a
+// UUID reused across chats/threads/sessions cannot splice the original body
+// into a different binding. Bounded to avoid unbounded growth.
+interface OutboundBodyMemoEntry {
+  body: string;
+  chatId?: string;
+  rootMessageId?: string;
+  sessionId?: string;
+  msgType: string;
+}
+const outboundBodyByWireUuid = new Map<string, OutboundBodyMemoEntry>();
 const OUTBOUND_BODY_MEMO_MAX = 2048;
+
+function outboundMemoKey(larkAppId: string, operation: 'send' | 'reply', wireUuid: string): string {
+  return `${larkAppId}\u0000${operation}\u0000${wireUuid}`;
+}
+
+/** Test-isolation hook: clear the wire-UUID body/binding memo. */
+export function resetOutboundBodyMemoForTest(): void {
+  outboundBodyByWireUuid.clear();
+}
+
+function sameOutboundBinding(
+  entry: OutboundBodyMemoEntry,
+  current: { chatId?: string; rootMessageId?: string; sessionId?: string; msgType: string },
+): boolean {
+  // Every locator that identifies the delivery binding must agree. A missing
+  // current locator against a known stored one means the binding is no longer
+  // recoverable → fail closed (caller suppresses the observation).
+  if (entry.msgType !== current.msgType) return false;
+  if (entry.chatId !== undefined && entry.chatId !== current.chatId) return false;
+  if (entry.rootMessageId !== undefined && entry.rootMessageId !== current.rootMessageId) return false;
+  if (entry.sessionId !== undefined && entry.sessionId !== current.sessionId) return false;
+  return true;
+}
 
 function observeOutboundHistoryMessage(
   larkAppId: string,
@@ -433,25 +467,42 @@ function observeOutboundHistoryMessage(
   hookContext?: Record<string, unknown>,
   rootMessageId?: string,
   wireUuid?: string,
+  operation: 'send' | 'reply' = 'send',
 ): void {
   try {
     const bot = getBot(larkAppId);
+    const sessionId = typeof hookContext?.sessionId === 'string' ? hookContext.sessionId : undefined;
+    const currentBinding = { chatId, rootMessageId, sessionId, msgType };
     const providerContent = typeof data?.body?.content === 'string' && data.body.content.length > 0
       ? data.body.content
       : typeof data?.content === 'string' && data.content.length > 0
         ? data.content
         : undefined;
+
+    const memoKey = wireUuid ? outboundMemoKey(larkAppId, operation, wireUuid) : undefined;
+    const memoEntry = memoKey ? outboundBodyByWireUuid.get(memoKey) : undefined;
+
+    if (memoEntry) {
+      // A repeat sighting of the same app/op/UUID must still land on the exact
+      // original binding. A reused UUID aimed at another chat/thread/session is
+      // a cross-binding write attempt: suppress the observation rather than
+      // attribute the original (possibly secret) body to the new destination.
+      if (!sameOutboundBinding(memoEntry, currentBinding)) return;
+    }
+
     let deliveredContent: string;
     if (providerContent !== undefined) {
       deliveredContent = providerContent;
+    } else if (memoEntry) {
+      // No echoed body on an idempotent replay: recover the original body.
+      deliveredContent = memoEntry.body;
     } else {
-      // No echoed body: recover the original body for this wire UUID (idempotent
-      // replay), otherwise this is the first send and the request body is authoritative.
-      const prior = wireUuid ? outboundBodyByWireUuid.get(wireUuid) : undefined;
-      deliveredContent = prior ?? body;
+      // First send for this app/op/UUID: the request body is authoritative.
+      deliveredContent = body;
     }
-    if (wireUuid && !outboundBodyByWireUuid.has(wireUuid)) {
-      outboundBodyByWireUuid.set(wireUuid, body);
+
+    if (memoKey && !memoEntry) {
+      outboundBodyByWireUuid.set(memoKey, { body, ...currentBinding });
       while (outboundBodyByWireUuid.size > OUTBOUND_BODY_MEMO_MAX) {
         const oldest = outboundBodyByWireUuid.keys().next().value;
         if (oldest === undefined) break;
@@ -464,7 +515,7 @@ function observeOutboundHistoryMessage(
       larkAppId,
       ...(chatId ? { chatId } : {}),
       ...(rootMessageId ? { rootMessageId } : {}),
-      ...(typeof hookContext?.sessionId === 'string' ? { sessionId: hookContext.sessionId } : {}),
+      ...(sessionId ? { sessionId } : {}),
       message: {
         ...data,
         message_id: messageId,
@@ -714,6 +765,7 @@ export async function replyMessage(
         ? res.data.root_id
         : replyInThread ? messageId : undefined,
       wireUuid,
+      'reply',
     );
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,

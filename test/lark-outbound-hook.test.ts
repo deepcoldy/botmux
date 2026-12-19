@@ -37,7 +37,7 @@ vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: mocks.emitHookEvent,
 }));
 
-import { deleteMessage, forwardMessage, replyMessage, sendMessage, sendUserMessage, urgentMessage } from '../src/im/lark/client.js';
+import { deleteMessage, forwardMessage, replyMessage, resetOutboundBodyMemoForTest, sendMessage, sendUserMessage, urgentMessage } from '../src/im/lark/client.js';
 import {
   setSessionHistoryLiveObserver,
   type SessionHistoryLiveObservation,
@@ -52,6 +52,7 @@ describe('Lark outbound hook provider replay suppression', () => {
   });
 
   beforeEach(() => {
+    resetOutboundBodyMemoForTest();
     setSessionHistoryLiveObserver(undefined);
     mocks.create.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_send' } });
     mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_reply' } });
@@ -113,6 +114,72 @@ describe('Lark outbound hook provider replay suppression', () => {
     expect(observations).toHaveLength(2);
     const replayObs = observations[1] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
     expect(replayObs.message.body.content).toBe(original);
+  });
+
+  it('suppresses a UUID replay reused across a different chat binding', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `cross-chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const secretA = JSON.stringify({ text: 'CHAT_A_SECRET_5623' });
+    // First delivery to chat A echoes the secret body.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_a', body: { content: secretA } } });
+    await sendMessage('app', 'oc_A', 'CHAT_A_SECRET_5623', 'text', uuid, { sessionId: 'sidA' });
+    // Same app+UUID replayed aimed at chat B; provider receipt omits the body.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_a' } });
+    await sendMessage('app', 'oc_B', 'a different request body', 'text', uuid, { sessionId: 'sidB' });
+
+    expect(observations).toHaveLength(1);
+    const only = observations[0] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
+    expect(only.chatId).toBe('oc_A');
+    expect(only.message.message_id).toBe('om_a');
+  });
+
+  it('suppresses a UUID replay whose session binding differs', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `cross-sid-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_s', body: { content: '{"text":"sid-A"}' } } });
+    await sendMessage('app', 'oc_chat', 'sid-A', 'text', uuid, { sessionId: 'sidA' });
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_s' } });
+    await sendMessage('app', 'oc_chat', 'sid-B', 'text', uuid, { sessionId: 'sidB' });
+    expect(observations).toHaveLength(1);
+    expect((observations[0] as any).sessionId).toBe('sidA');
+  });
+
+  it('scopes the body memo by lark app so equal UUIDs do not leak across apps', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `cross-app-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    // App A first send: provider omits body, request body is the authoritative secret.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_appA' } });
+    await sendMessage('appA', 'oc_shared', 'BOT_A_SECRET_5623', 'text', uuid);
+    // App B reuses the identical UUID string; it must recover its OWN body, not A's.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_appB' } });
+    await sendMessage('appB', 'oc_shared', 'BOT_B_BODY_5623', 'text', uuid);
+
+    expect(observations).toHaveLength(2);
+    const a = observations[0] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
+    const b = observations[1] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
+    expect(a.larkAppId).toBe('appA');
+    expect(a.message.body.content).toContain('BOT_A_SECRET_5623');
+    expect(b.larkAppId).toBe('appB');
+    expect(b.message.body.content).toContain('BOT_B_BODY_5623');
+    expect(b.message.body.content).not.toContain('BOT_A_SECRET_5623');
+  });
+
+  it('scopes the body memo by operation so send and reply UUIDs do not share a body', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `cross-op-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_send_op' } });
+    await sendMessage('app', 'oc_chat', 'SEND_BODY_5623', 'text', uuid);
+    // Same UUID on the reply API is a distinct operation namespace.
+    mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_reply_op', root_id: 'om_root' } });
+    await replyMessage('app', 'om_root', 'REPLY_BODY_5623', 'text', false, uuid, { chatId: 'oc_chat' });
+    expect(observations).toHaveLength(2);
+    const replyObs = observations[1] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
+    expect(replyObs.message.body.content).toContain('REPLY_BODY_5623');
+    expect(replyObs.message.body.content).not.toContain('SEND_BODY_5623');
   });
 
   it('emits a recall tombstone when an already-withdrawn delete is accepted', async () => {

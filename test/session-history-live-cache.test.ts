@@ -283,6 +283,42 @@ describe('daemon live session-history write-through', () => {
     expect(stored?.card).toBeUndefined();
   });
 
+  it('fails closed when the card-frame redactor throws: collapses body/parts, not just the card', async () => {
+    const current = session('s-redact-throw');
+    const { cache } = harness([current]);
+    const secret = 'THROW_REDACTOR_SECRET_5623';
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_throw_card', msgType: 'interactive', content: secret, createTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: secret }] } as any,
+        parts: [
+          { type: 'text', text: secret },
+          { type: 'paragraph', children: [{ type: 'image', imageKey: 'throw_img_key' }] },
+          { type: 'quote', parentId: 'om_throw_quote' },
+        ],
+        parentId: 'om_throw_parent',
+      }],
+    });
+    const writer = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: () => { throw new Error('protection index unavailable'); },
+    });
+    await writer.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: current.chatId,
+      messageId: 'om_throw_card', card: { schema: '2.0', elements: [] },
+    });
+    const row = (await messages(cache, current)).find(m => m.messageId === 'om_throw_card')!;
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+    expect(row.card).toBeUndefined();
+    expect(row.parentId).toBeUndefined();
+    const serialized = JSON.stringify(row);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain('throw_img_key');
+    expect(serialized).not.toContain('om_throw_quote');
+    expect(row.parts).toEqual([{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }]);
+  });
+
   it('bumps revision for cold recall and cold card observations even when nothing is patched', async () => {
     const current = session('s-cold-rev');
     const { cache, writer } = harness([current]);
@@ -521,8 +557,7 @@ describe('daemon live session-history write-through', () => {
     expect(a.map(m => m.messageId)).toContain('om_A_private');
   });
 
-  it('R6-P2-3 chat-scope does not adopt an explicit foreign thread root reply', async () => {
-    const chatA = { ...session('s-chat-rooted', 'om_root_A', 'oc_g'), scope: 'chat' as const, chatType: 'group' as const };
+  it('R6-P2-3 chat-scope does not adopt an explicit foreign thread root reply', async () => {    const chatA = { ...session('s-chat-rooted', 'om_root_A', 'oc_g'), scope: 'chat' as const, chatType: 'group' as const };
     const { cache, writer } = harness([chatA]);
     await writer.observe({
       kind: 'message', source: 'outbound', larkAppId: 'cli_live', chatId: 'oc_g', rootMessageId: 'om_root_B',
@@ -533,5 +568,24 @@ describe('daemon live session-history write-through', () => {
     });
     const ids = (await messages(cache, chatA)).map(m => m.messageId);
     expect(ids).not.toContain('om_reply_B');
+  });
+
+  it('keeps a cold recall authoritative when a stale remote page resolves afterwards', async () => {
+    const current = session('s-cold-recall', 'om_root', 'oc_chat');
+    const { cache, writer } = harness([current]);
+    // Recall arrives while the message is absent from the cache (cold).
+    await writer.observe({
+      kind: 'recall', larkAppId: 'cli_live', chatId: 'oc_chat', messageId: 'om_gone', recallTime: '5000',
+    });
+    // An in-flight stale remote page then writes the recalled content.
+    await cache.storeRemote(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_gone', msgType: 'text', content: 'recalled secret', createTime: 1000,
+        parts: [{ type: 'text', text: 'recalled secret' }],
+      }] as any,
+    });
+    const stored = (await messages(cache, current)).find(m => m.messageId === 'om_gone');
+    expect(stored?.deleted).toBe(true);
+    expect(JSON.stringify(stored)).not.toContain('recalled secret');
   });
 });

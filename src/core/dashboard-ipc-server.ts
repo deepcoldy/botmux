@@ -11315,6 +11315,10 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
     }
   },
   errorText: err => ipcErrorText(err),
+  redactCardMessage: (raw, chatId) => {
+    sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
+    return sessionHistoryProtection.redactMessage(raw as never, chatId);
+  },
 };
 
 ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, params) => {

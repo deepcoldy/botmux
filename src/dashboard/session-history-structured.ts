@@ -150,6 +150,9 @@ export interface StructuredHistoryMessage extends HistoryMessage {
   /** The raw message was masked by the protected-result boundary. Card frames
    * must not upgrade it back to raw card content. */
   protectedRedacted?: boolean;
+  /** Monotonic per-message card-frame fence used to order sync card frames
+   * against async invalidations. Bounded by the message/session lifetime. */
+  cardFence?: number;
 }
 
 export interface SessionHistorySessionRecord {
@@ -1750,6 +1753,18 @@ export interface SessionHistoryRouteDeps {
   listChatBotMembers?: typeof listChatBotMembers;
   accessRegistry?: SessionHistoryAccessRegistry;
   historyCache?: DaemonSessionHistoryCache;
+  /**
+   * Protected-result boundary for background card hydration. Receives the
+   * resolved interactive raw message; returns a redacted placeholder (whose
+   * `msg_type` is `'text'`) when the card is protected. The cards route then
+   * omits the raw card so hydration cannot restore a secret the list path masked.
+   */
+  redactCardMessage?: (raw: {
+    message_id: string;
+    chat_id?: string;
+    msg_type: string;
+    body: { content: string };
+  }, chatId?: string) => unknown;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -2172,6 +2187,24 @@ export async function handleSessionHistoryCardsGet(
         signal,
       }).catch(() => null);
       if (!resolved?.structuredContent) continue;
+      // Protected-result boundary: a masked card must never be returned by the
+      // hydration endpoint (which otherwise bypasses the list-path redaction).
+      // Fail closed when the redactor throws.
+      if (deps.redactCardMessage) {
+        try {
+          const probe = deps.redactCardMessage({
+            message_id: mid,
+            ...(session.chatId ? { chat_id: session.chatId } : {}),
+            msg_type: 'interactive',
+            body: { content: resolved.structuredContent },
+          }, session.chatId);
+          if (probe && typeof probe === 'object' && (probe as { msg_type?: string }).msg_type === 'text') {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
       // Skip the upgrade placeholder (JSON B-face included) but keep real cards
       // that only mention the notice in passing (structural distinction).
       if (isUpgradeFallbackCardContent(resolved.structuredContent)) continue;
