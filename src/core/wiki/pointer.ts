@@ -7,6 +7,7 @@ import {
   lstatSync,
   openSync,
   readdirSync,
+  readlinkSync,
   readSync,
   realpathSync,
   statSync,
@@ -63,36 +64,58 @@ function isSameOrSubpath(candidateAbs: string, parentAbs: string): boolean {
   return !isAbsolute(rel);
 }
 
+const MAX_SYMLINK_DEPTH = 40;
+
 /**
- * Resolves symlinks on the deepest existing ancestor of `targetPath` and
- * re-attaches any non-existent trailing segments. Ensures macOS `/tmp` ->
- * `/private/tmp` and `/var` -> `/private/var` match canonical paths even when
- * a deny-listed directory does not yet exist.
+ * Resolves symlinks on the deepest existing ancestor of `targetPath` (including
+ * dangling symlinks via `lstatSync` + `readlinkSync`) and re-attaches any
+ * non-existent trailing segments. Returns `null` when symlink resolution hits
+ * a loop (`ELOOP` or exceeding {@link MAX_SYMLINK_DEPTH}).
  */
-function canonicalizeMaybeMissing(targetPath: string): string {
+function canonicalizeMaybeMissing(targetPath: string, depth = 0): string | null {
+  if (depth > MAX_SYMLINK_DEPTH) return null;
   const abs = resolve(targetPath);
   try {
     return realpathSync(abs);
-  } catch {
-    // Walk up until we find an existing ancestor.
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') return null;
+    // Walk up until we find an existing entry or dangling symlink.
   }
 
   const trailing: string[] = [];
   let cursor = abs;
   while (true) {
+    try {
+      const st = lstatSync(cursor);
+      if (st.isSymbolicLink()) {
+        const linkTarget = readlinkSync(cursor);
+        let parentBase = dirname(cursor);
+        try {
+          parentBase = realpathSync(parentBase);
+        } catch {
+          // Fall back to lexical parent if realpath fails.
+        }
+        const resolvedTarget = resolve(parentBase, linkTarget);
+        const nextPath = trailing.length > 0 ? join(resolvedTarget, ...trailing) : resolvedTarget;
+        return canonicalizeMaybeMissing(nextPath, depth + 1);
+      }
+      try {
+        const realCursor = realpathSync(cursor);
+        return trailing.length > 0 ? join(realCursor, ...trailing) : realCursor;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') return null;
+        return abs;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') return null;
+    }
+
     const parent = dirname(cursor);
     if (parent === cursor) {
       return abs;
     }
     trailing.unshift(cursor.slice(parent.length).replace(/^[\\/]+/, ''));
     cursor = parent;
-    if (existsSync(cursor)) {
-      try {
-        return join(realpathSync(cursor), ...trailing);
-      } catch {
-        return abs;
-      }
-    }
   }
 }
 
@@ -106,14 +129,15 @@ function buildDeniedRoots(
   extraDenyRoots?: readonly string[],
 ): DeniedRootPolicy {
   const resolvedHome = resolve(homeDir);
-  const canonicalHome = canonicalizeMaybeMissing(resolvedHome);
+  const canonicalHome = canonicalizeMaybeMissing(resolvedHome) ?? resolvedHome;
   const homeRoots = [...new Set([resolvedHome, canonicalHome])];
 
   const deniedSet = new Set<string>();
   const addDeniedPath = (rawPath: string): void => {
     const abs = resolve(rawPath);
     deniedSet.add(abs);
-    deniedSet.add(canonicalizeMaybeMissing(abs));
+    const canonical = canonicalizeMaybeMissing(abs);
+    if (canonical) deniedSet.add(canonical);
   };
 
   // Defense-in-depth: pull baseline host credential denies from fs-policy for both
@@ -245,6 +269,9 @@ export function validateCompiledWikiHostRoot(
     ? join(home, validatedRoot.slice(2))
     : validatedRoot;
   const canonicalRoot = canonicalizeMaybeMissing(expandedRoot);
+  if (canonicalRoot === null) {
+    return { ok: false, reason: 'wiki_root_invalid' };
+  }
   if (isDeniedWikiRoot(expandedRoot, canonicalRoot, home, opts?.extraDenyRoots)) {
     return { ok: false, reason: 'wiki_root_denied' };
   }

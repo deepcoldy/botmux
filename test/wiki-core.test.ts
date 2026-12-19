@@ -1761,6 +1761,59 @@ describe('validateCompiledWikiHostRoot', () => {
       }
     }
   });
+
+  it('rejects dangling symlinks pointing into denied roots and symlink loops', () => {
+    const outer = createTempDir('wiki-validate-dangling-symlink-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+
+    // Dangling symlink pointing directly to a not-yet-created path under ~/.botmux
+    const danglingToBotmux = join(outer, 'dangling-botmux');
+    symlinkSync(join(fakeHome, '.botmux', 'future-wiki'), danglingToBotmux);
+    expect(validateCompiledWikiHostRoot(danglingToBotmux, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+    expect(
+      validateCompiledWikiHostRoot(join(danglingToBotmux, 'nested'), { homeDir: fakeHome }),
+    ).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    // Chained relative dangling symlink landing under ~/.ssh
+    const chainEnd = join(outer, 'chain-end');
+    symlinkSync(join('home-user', '.ssh', 'not-created'), chainEnd);
+    const chainStart = join(outer, 'chain-start');
+    symlinkSync(join('chain-end', 'sub'), chainStart);
+    expect(validateCompiledWikiHostRoot(chainStart, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    // Dangling symlink targeting a safe non-existent path under home resolves its target canonically
+    const danglingSafe = join(outer, 'dangling-safe');
+    symlinkSync(join(fakeHome, 'team-wiki', 'future'), danglingSafe);
+    const safeResult = validateCompiledWikiHostRoot(danglingSafe, { homeDir: fakeHome });
+    expect(safeResult.ok).toBe(true);
+    if (safeResult.ok) {
+      expect(safeResult.canonicalRoot).toBe(join(realpathSync(fakeHome), 'team-wiki', 'future'));
+    }
+
+    // Symlink loop fails closed instead of looping or passing
+    const loopA = join(outer, 'loop-a');
+    const loopB = join(outer, 'loop-b');
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    expect(validateCompiledWikiHostRoot(loopA, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_invalid',
+    });
+    expect(validateCompiledWikiHostRoot(join(loopA, 'child'), { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_invalid',
+    });
+  });
 });
 
 describe('renderWikiL1Index', () => {
