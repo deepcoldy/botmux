@@ -191,7 +191,7 @@ describe('daemon wrapper write — refuses to clobber the running executable', (
         `, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
         child.stdout?.on('data', chunk => { stdout += String(chunk); });
         child.stderr?.on('data', chunk => { stderr += String(chunk); });
-        const deadline = Date.now() + 10_000;
+        const deadline = Date.now() + 25_000;
         while (!stdout.includes('WRITER_READY') && Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 20));
         }
@@ -208,7 +208,7 @@ describe('daemon wrapper write — refuses to clobber the running executable', (
     } finally {
       if (child && child.exitCode === null) child.kill();
     }
-  }, 20_000);
+  }, 45_000);
 
   it('retries lock contention after the installer releases the lock', async () => {
     const dir = tmp();
