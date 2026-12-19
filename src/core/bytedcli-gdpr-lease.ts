@@ -98,7 +98,7 @@ export function createBytedcliGdprLeaseResolver(machineFile?: string, options: {
         ensureBytedcliPrivateDirectory(doas.cacheDirectory);
         // Each caller owns cancellation. A cancelled refresher releases the
         // lock; another waiter retries rather than inheriting its signal.
-        credential = await withFileLock(machineFile + '.refresh', async () => {
+        credential = await withFileLock(machineFile + '.refresh', async ({ lendToChild }) => {
           await check(request);
           let current: ReturnType<typeof readCredential> | undefined;
           try { current = readCredential(machineFile); }
@@ -114,7 +114,12 @@ export function createBytedcliGdprLeaseResolver(machineFile?: string, options: {
                 '--identity-dir', doas.identityDirectory, '--print-env', '--write', output],
               cwd: temporary, env: { ...bytedcliMinimalEnv(doas.home, temporary, '/usr/local/bin:/usr/bin:/bin', doas.networkEnv),
                 TMPDIR: doas.temporaryDirectory, TMP: doas.temporaryDirectory, TEMP: doas.temporaryDirectory },
-              signal: request.signal, timeoutMs: 30_000, outputLimitBytes: 64 * 1024 });
+              signal: request.signal, timeoutMs: 30_000, outputLimitBytes: 64 * 1024,
+              // Delegate the lock to the detached DoAs PID. If this daemon is
+              // SIGKILLed while DoAs survives, the child holder keeps the lock
+              // non-breakable until DoAs exits, so a restarted daemon cannot
+              // start a second concurrent renewal against the same cache.
+              onSpawn: pid => lendToChild(pid) });
             await check(request);
             if (!doas.stillCurrent()) throw new BytedcliBrokerError('region_auth_required');
             if (result.exitCode !== 0) throw new BytedcliBrokerError('gdpr_login_required');

@@ -206,7 +206,11 @@ export async function atomicWriteFile(
     await handle.close();
     handle = undefined;
     options.preRename?.(filePath);
-    await fsp.rename(tmp, filePath);
+    // When a veto hook is present, commit with a synchronous rename in the same
+    // microtask so no other JS can run between the check and the rename. Without
+    // a hook keep the async rename for non-blocking callers.
+    if (options.preRename) renameSync(tmp, filePath);
+    else await fsp.rename(tmp, filePath);
     if (options.durable) await fsyncDirectory(filePath);
   } catch (err) {
     if (handle) {

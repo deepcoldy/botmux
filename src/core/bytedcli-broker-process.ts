@@ -57,6 +57,10 @@ export interface BytedcliChildInvocation {
   readonly env: Readonly<NodeJS.ProcessEnv>; readonly signal: AbortSignal;
   readonly timeoutMs: number; readonly outputLimitBytes: number;
   readonly reserveOutput?: (bytes: number) => boolean; readonly onDispatch?: () => void;
+  /** Fired once with the direct child PID as soon as it spawns, so callers can
+   *  lend that PID into a lock: a detached child outliving a SIGKILLed parent
+   *  must still count as a live lock holder. */
+  readonly onSpawn?: (pid: number) => void;
 }
 export interface BytedcliChildResult { readonly stdout: Buffer; readonly stderr: Buffer; readonly exitCode: number }
 export type BytedcliChildRunner = (invocation: BytedcliChildInvocation) => Promise<BytedcliChildResult>;
@@ -103,7 +107,10 @@ export const runBoundedBytedcliChild: BytedcliChildRunner = async invocation => 
     const abort = () => fail('cancelled'); const timer = setTimeout(() => fail('timeout'), Math.max(1, invocation.timeoutMs));
     invocation.signal.addEventListener('abort', abort, { once: true });
     child.once('spawn', () => {
-      try { invocation.onDispatch?.(); } catch { fail('execution_stale'); }
+      try {
+        if (child.pid) invocation.onSpawn?.(child.pid);
+        invocation.onDispatch?.();
+      } catch { fail('execution_stale'); }
       if (invocation.signal.aborted) abort();
     });
     const collect = (target: Buffer[], chunk: Buffer) => {
