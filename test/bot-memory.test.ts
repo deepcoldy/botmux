@@ -1891,6 +1891,297 @@ describe('Bot long-term memory service', () => {
     expect(report.ok).toBe(false);
     expect(report.issueDetails?.some((d) => d.file === cjkNoteRel && d.code === 'gate_1')).toBe(true);
   });
+
+  // ---- R3 Review Regressions (R3-P1-06, R3-P1-07, R3-P2-02, R3-P2-05, R3-P3-01) ----
+
+  it('R3-P1-06 & R3-P3-01: preserves replaced .git or replaced root directory on failed init, and forwards maxFileBytes inside initCompiledWiki', async () => {
+    const dirReplaceGit = join(sandbox, 'init-replace-git');
+    const dirReplaceRoot = join(sandbox, 'init-replace-root');
+    const userRepoDonorA = join(sandbox, 'donor-user-repo-a');
+    const userRepoDonorB = join(sandbox, 'donor-user-repo-b');
+    mkdirSync(dirReplaceGit, { recursive: true });
+    mkdirSync(dirReplaceRoot, { recursive: true });
+    mkdirSync(userRepoDonorA, { recursive: true });
+    mkdirSync(userRepoDonorB, { recursive: true });
+
+    // Prepare real donor user Git repositories with distinct user commits
+    for (const [donor, marker] of [
+      [userRepoDonorA, 'USER_DONOR_REPO_A_HISTORY'],
+      [userRepoDonorB, 'USER_DONOR_REPO_B_HISTORY'],
+    ] as const) {
+      execFileSync('git', ['-C', donor, 'init', '-b', 'main']);
+      writeFileSync(join(donor, 'precious.txt'), `${marker}\n`);
+      execFileSync('git', ['-C', donor, 'add', 'precious.txt']);
+      execFileSync('git', ['-C', donor, '-c', 'user.name=User', '-c', 'user.email=user@localhost', 'commit', '-m', marker]);
+    }
+
+    setupBots([
+      { larkAppId: 'cli_r3_replace_git', larkAppSecret: 'sec', name: 'ReplaceGitBot', cliId: 'codex', compiledWiki: { root: dirReplaceGit } },
+      { larkAppId: 'cli_r3_replace_root', larkAppSecret: 'sec', name: 'ReplaceRootBot', cliId: 'codex', compiledWiki: { root: dirReplaceRoot } },
+    ]);
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-r3-init-replace');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'is_commit=0',
+        'target_dir=""',
+        'prev=""',
+        'for arg in "$@"; do',
+        '  if [ "$prev" = "-C" ]; then target_dir="$arg"; fi',
+        '  if [ "$arg" = "commit" ]; then is_commit=1; fi',
+        '  prev="$arg"',
+        'done',
+        'if [ "$is_commit" = "1" ]; then',
+        `  if [ "$target_dir" = "${dirReplaceGit}" ] || [ "$(cd "$target_dir" 2>/dev/null && pwd -P)" = "$(cd "${dirReplaceGit}" 2>/dev/null && pwd -P)" ]; then`,
+        `    rm -rf "${dirReplaceGit}/.git"`,
+        `    cp -R "${userRepoDonorA}/.git" "${dirReplaceGit}/.git"`,
+        '    echo "simulated commit fail after .git swap" >&2',
+        '    exit 1',
+        '  fi',
+        `  if [ "$target_dir" = "${dirReplaceRoot}" ] || [ "$(cd "$target_dir" 2>/dev/null && pwd -P)" = "$(cd "${dirReplaceRoot}" 2>/dev/null && pwd -P)" ]; then`,
+        `    mv "${dirReplaceRoot}" "${sandbox}/displaced-root-orig"`,
+        `    cp -R "${userRepoDonorB}" "${dirReplaceRoot}"`,
+        '    echo "simulated commit fail after root swap" >&2',
+        '    exit 1',
+        '  fi',
+        'fi',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      // Case 1: .git replaced mid-init -> MUST NOT delete user's .git; throws explicit recovery_incomplete
+      await expectMemoryError(enableBotMemory('cli_r3_replace_git', {}, makeOpts()), 500, 'recovery_incomplete');
+      expect(existsSync(join(dirReplaceGit, '.git'))).toBe(true);
+      const logA = execFileSync(realGit, ['-C', dirReplaceGit, 'log', '-n', '1', '--format=%s'], { encoding: 'utf8' }).trim();
+      expect(logA).toBe('USER_DONOR_REPO_A_HISTORY');
+
+      // Case 2: entire root directory replaced mid-init -> MUST preserve replacement repo & all its files
+      await expectMemoryError(enableBotMemory('cli_r3_replace_root', {}, makeOpts()), 500, 'recovery_incomplete');
+      expect(existsSync(join(dirReplaceRoot, '.git'))).toBe(true);
+      expect(readFileSync(join(dirReplaceRoot, 'precious.txt'), 'utf8')).toContain('USER_DONOR_REPO_B_HISTORY');
+      const logB = execFileSync(realGit, ['-C', dirReplaceRoot, 'log', '-n', '1', '--format=%s'], { encoding: 'utf8' }).trim();
+      expect(logB).toBe('USER_DONOR_REPO_B_HISTORY');
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+
+    // R3-P3-01: initCompiledWiki forwards maxFileBytes into internal lintCompiledWiki()
+    const tinyBudgetDir = join(sandbox, 'init-max-bytes-check');
+    const tinyRes = initCompiledWiki(tinyBudgetDir, { template: 'personal', maxFileBytes: 16 });
+    expect(tinyRes.lint.ok).toBe(false);
+    expect(tinyRes.lint.errors.some((e) => e.includes('exceeds') || e.includes('max') || e.includes('bytes'))).toBe(true);
+  });
+
+  it('R3-P1-07: preserves external edits made before Git failure, returns recovery_incomplete, and keeps temp backup material', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'PreserveExternalEditBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const page = await saveBotMemoryPage(APP_ID, {
+      title: '外编保护页',
+      category: 'topic',
+      body: 'Original committed version V1.',
+    }, makeOpts());
+    const pageAbs = join(wikiRoot, page.path);
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-r3-ext-edit');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then',
+        `    printf "# 外编保护页\\n\\nEXTERNAL_USER_EDIT_DURING_GIT_WAIT_7788\\n" > "${pageAbs}"`,
+        '    echo "simulated git commit failure after external edit" >&2',
+        '    exit 1',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      await expectMemoryError(
+        saveBotMemoryPage(APP_ID, {
+          path: page.path,
+          title: '外编保护页',
+          body: 'Transaction version V2.',
+          expectedEtag: page.etag,
+        }, makeOpts()),
+        409,
+        'recovery_incomplete',
+      );
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+    // External edit made during Git wait MUST remain intact (NOT overwritten back to V1)!
+    expect(readFileSync(pageAbs, 'utf8')).toContain('EXTERNAL_USER_EDIT_DURING_GIT_WAIT_7788');
+
+    // Also verify oversized log.md temp backup is NOT disposed on incomplete restore
+    const logAbs = join(wikiRoot, 'log.md');
+    writeFileSync(logAbs, '# Log\n' + 'L'.repeat(BOT_MEMORY_MAX_FILE_BYTES + 8192));
+    const tracker = new __botMemoryCompilerBridge.WikiBackupTracker(wikiRoot);
+    tracker.snapshot('log.md');
+    const txLog = '# Log\nTransaction rotated log.\n';
+    writeFileSync(logAbs, txLog);
+    tracker.recordWritten('log.md', txLog);
+    // Simulate external edit to log.md before restore
+    writeFileSync(logAbs, '# Log\nEXTERNAL_LOG_EDIT_9900\n');
+    let caught: BotMemoryError | undefined;
+    try {
+      tracker.restore();
+    } catch (err) {
+      if (err instanceof BotMemoryError) caught = err;
+    }
+    expect(caught?.code).toBe('recovery_incomplete');
+    expect(readFileSync(logAbs, 'utf8')).toContain('EXTERNAL_LOG_EDIT_9900');
+    const preservedDirs = tracker.getPreservedBackupDirs();
+    expect(preservedDirs.length).toBe(1);
+    expect(existsSync(join(preservedDirs[0]!, 'log.md'))).toBe(true);
+    tracker.dispose();
+  });
+
+  it('R3-P2-02: checks gitResetExactPaths() return value and surfaces explicit git_reset_failed with dirty path evidence', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'ResetFailBot', cliId: 'codex' }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-r3-reset-fail');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then',
+        '    echo "simulated commit failure" >&2',
+        '    exit 1',
+        '  fi',
+        '  if [ "$arg" = "reset" ]; then',
+        '    echo "simulated reset failure" >&2',
+        '    exit 1',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      let caught: BotMemoryError | undefined;
+      try {
+        await saveBotMemoryPage(APP_ID, {
+          title: 'Reset Failure Probe',
+          category: 'topic',
+          body: 'Should trigger git_reset_failed when both commit and reset fail.',
+        }, makeOpts());
+      } catch (err) {
+        if (err instanceof BotMemoryError) caught = err;
+      }
+      expect(caught).toBeInstanceOf(BotMemoryError);
+      expect(caught?.status).toBe(500);
+      expect(caught?.code).toBe('git_reset_failed');
+      expect(caught?.extra?.indexDirty).toBe(true);
+      expect(Array.isArray(caught?.extra?.paths) && (caught?.extra?.paths as string[]).length > 0).toBe(true);
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+  });
+
+  it('R3-P2-05: enforces <=1.5 MiB UTF-8 byte budget on state write preserving config/runSeq/generation/pending, and fails closed on unreadable/oversized state files', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'StateBudgetBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // Turn off autoCompile explicitly so we can verify user config is NEVER reset
+    await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: false, intervalMinutes: 180 } }, makeOpts());
+
+    const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+
+    // 1. Write 4,500 long 450-byte processedInbox keys (> 2 MiB if serialized naively) via state lock helper
+    const longInboxKeys = Array.from({ length: 4_500 }, (_, i) =>
+      `inbox/${'长路径中文测试'.repeat(20)}-${String(i).padStart(5, '0')}.md@${createHash('sha256').update(String(i)).digest('hex').slice(0, 16)}`,
+    );
+    const pendingStub = {
+      batchId: 'batch-preserve-budget-1',
+      runId: 'run-preserve-budget-1',
+      runGeneration: 9,
+      wikiRoot,
+      preCommitHead: 'a'.repeat(40),
+      hasGitRepo: true,
+      compiledAt: '2026-12-19T10:00:00.000Z',
+      newlyProcessedInbox: ['inbox/keep-me.md@1234567890abcdef'],
+      consumedTraceKeys: [],
+      skippedTraceKeys: [],
+      touchedPages: ['topics/keep.md'],
+      expectedFiles: [{ relPath: 'topics/keep.md', postSha256: 'b'.repeat(64) }],
+      stagedPaths: ['topics/keep.md'],
+      archivedInboxPaths: [],
+      lintWarnings: 0,
+      hasWikiMutations: true,
+      isFinalBatch: true,
+      summary: {
+        compiledAt: '2026-12-19T10:00:00.000Z',
+        changed: true,
+        processedInbox: 1,
+        processedTraces: 0,
+        skippedTraces: 0,
+        touchedPages: ['topics/keep.md'],
+      },
+    };
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.processedInbox = longInboxKeys;
+      st.runSeq = 7;
+      st.latestRunGeneration = 9;
+      st.traceScanCursor = { traceDir: '/tmp/traces', day: '2026-12-18', folder: 'sess-cur' };
+      st.skippedTraceWatermark = { traceDir: '/tmp/traces', day: '2026-12-10', folder: 'sess-wm' };
+      st.pendingSettlement = pendingStub;
+    });
+
+    const writtenBuf = readFileSync(stateFile);
+    expect(writtenBuf.byteLength).toBeLessThanOrEqual(Math.floor(1.5 * 1024 * 1024));
+    const reloaded = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(reloaded.autoCompile).toEqual({ enabled: false, intervalMinutes: 180 });
+    expect(reloaded.autoCompileUserDisabled).toBe(true);
+    expect(reloaded.runSeq).toBe(7);
+    expect(reloaded.latestRunGeneration).toBe(9);
+    expect(reloaded.traceScanCursor).toEqual({ traceDir: '/tmp/traces', day: '2026-12-18', folder: 'sess-cur' });
+    expect(reloaded.skippedTraceWatermark).toEqual({ traceDir: '/tmp/traces', day: '2026-12-10', folder: 'sess-wm' });
+    expect(reloaded.pendingSettlement?.batchId).toBe('batch-preserve-budget-1');
+
+    // 2. Oversized (> 2 MiB) existing state file MUST fail closed with `state_file_unreadable` (never reset to default!)
+    const oversizedPayload = `{"autoCompile":{"enabled":false,"intervalMinutes":180},"pad":"${'X'.repeat(2 * 1024 * 1024 + 1024)}"}`;
+    writeFileSync(stateFile, oversizedPayload);
+    await expectMemoryError(getBotMemoryOverview(APP_ID, makeOpts()), 500, 'state_file_unreadable');
+    expect(readFileSync(stateFile).byteLength).toBeGreaterThan(2 * 1024 * 1024);
+
+    // 3. Corrupted JSON state file MUST fail closed with `state_file_unreadable` without overwriting original file
+    writeFileSync(stateFile, '{corrupted_state_json');
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true } }, makeOpts()),
+      500,
+      'state_file_unreadable',
+    );
+    expect(readFileSync(stateFile, 'utf8')).toBe('{corrupted_state_json');
+  });
 });
 
 function unlinkSyncSafe(p: string): void {
@@ -2290,6 +2581,96 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
       await noFactoryIpc.close();
       await timeoutIpc.close();
       setLarkAppId(APP_ID);
+    }
+  });
+
+  it('R3-P1-04: real IPC close() awaits blocked Phase 3 Git commit settlement before resolving', async () => {
+    const csrf = csrfTokens.mint('sess-manager-1');
+    const authHeaders = { origin: proxyBase, 'x-botmux-csrf': csrf, 'content-type': 'application/json' };
+    const base = `${proxyBase}/api/bots/${APP_ID}/memory`;
+
+    const enableRes = await fetch(`${base}/enable`, { method: 'POST', headers: authHeaders, body: '{}' });
+    expect(enableRes.status).toBe(200);
+    const enabled = await enableRes.json() as { root: string };
+    const wikiRoot = enabled.root;
+
+    const noteRes = await fetch(`${base}/notes`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'IPC Close Barrier Note', body: 'Must finish Git + state settlement before IPC close returns.' }),
+    });
+    expect(noteRes.status).toBe(200);
+    const note = await noteRes.json() as { path: string };
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-ipc-close-barrier');
+    mkdirSync(fakeBin, { recursive: true });
+    const startedFlag = join(sandbox, 'ipc-git-commit-started');
+    const releaseFlag = join(sandbox, 'ipc-git-commit-release');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then',
+        `    touch "${startedFlag}"`,
+        `    while [ ! -f "${releaseFlag}" ]; do sleep 0.05; done`,
+        '    break',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      const compileRes = await fetch(`${base}/compile`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ wait: false }),
+      });
+      expect(compileRes.status).toBe(202);
+
+      // Wait until Phase 3 Git commit is actively running and paused on our barrier
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(startedFlag) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(existsSync(startedFlag)).toBe(true);
+
+      let closeResolved = false;
+      const closePromise = ipcHandle.close().then(() => { closeResolved = true; });
+      await new Promise((r) => setTimeout(r, 250));
+      // IPC close() MUST NOT resolve while the Phase 3 Git commit is still blocked!
+      expect(closeResolved).toBe(false);
+
+      // Release Git commit -> close() finishes ONLY after full commit + state settlement
+      writeFileSync(releaseFlag, 'go');
+      await closePromise;
+      expect(closeResolved).toBe(true);
+
+      // Verify disk, Git, and persisted state are all cleanly settled right when close() resolves
+      expect(existsSync(join(wikiRoot, note.path))).toBe(false);
+      const stateDir = join(fakeHome, '.botmux', 'bot-memory');
+      const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+      const settledState = JSON.parse(readFileSync(stateFile, 'utf8')) as {
+        pendingSettlement: unknown;
+        runSeq: number;
+        lastError: string | null;
+        lastResult: { processedInbox: number } | null;
+      };
+      expect(settledState.pendingSettlement).toBeNull();
+      expect(settledState.lastError).toBeNull();
+      expect(settledState.runSeq).toBe(1);
+      expect(settledState.lastResult?.processedInbox).toBe(1);
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+      if (!existsSync(releaseFlag)) {
+        try { writeFileSync(releaseFlag, 'go'); } catch { /* ignore */ }
+      }
     }
   });
 });

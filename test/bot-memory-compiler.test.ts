@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   unlinkSync,
   utimesSync,
@@ -24,6 +25,7 @@ import {
 import { config } from '../src/config.js';
 import { initCompiledWiki, lintCompiledWiki } from '../src/core/wiki/index.js';
 import {
+  __botMemoryCompilerBridge,
   abortBotMemoryCompile,
   addBotMemoryNote,
   BOT_MEMORY_MAX_FILE_BYTES,
@@ -43,9 +45,11 @@ import {
   type BotMemoryAnalyzerFactory,
   type BotMemoryOptions,
 } from '../src/services/bot-memory.js';
-import { updateBotCompiledWikiConfig } from '../src/services/compiled-wiki-config-store.js';
+import { onBotCompiledWikiChanged, updateBotCompiledWikiConfig } from '../src/services/compiled-wiki-config-store.js';
+import { setOncallTraceSettings } from '../src/services/oncall-store.js';
+import { withStoredOncallTrace } from '../src/services/oncall-trace.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
-import { withFileLock } from '../src/utils/file-lock.js';
+import { FileLockTimeoutError, withFileLock } from '../src/utils/file-lock.js';
 import {
   BOT_MEMORY_MAX_MESSAGE_CHARS,
   BOT_MEMORY_MAX_SESSION_CHARS,
@@ -2090,20 +2094,38 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       vi.stubEnv('PATH', prevPath);
     }
 
-    // Part B: Simulate crash after Git commit succeeded while pendingSettlement remained on disk
-    const headNow = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    // Part B: Simulate crash after a real Git commit with matching `Botmux-Memory-Batch: <batchId>` trailer
+    // succeeded while `pendingSettlement` remained on disk.
+    const batchId = 'crash-recovery-run-1-b0-a1b2c3d4e5f6';
+    const preHead = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const recPageAbs = join(wikiRoot, 'topics', 'reconciled.md');
+    writeFileSync(recPageAbs, '---\ntitle: Reconciled\ntype: topic\nupdated: 2026-12-19\nsummary: Reconciled page\n---\n\n# Reconciled\n\nBody.\n');
+    execFileSync('git', ['-C', wikiRoot, 'add', 'topics/reconciled.md']);
+    execFileSync('git', [
+      '-C', wikiRoot,
+      '-c', 'user.name=Botmux Memory',
+      '-c', 'user.email=botmux-memory@localhost',
+      'commit',
+      '-m', 'compile: 1 notes, 1 traces',
+      '-m', `Botmux-Memory-Batch: ${batchId}`,
+    ]);
     const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
     const rawState = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>;
     rawState.pendingSettlement = {
+      batchId,
       runId: 'crash-recovery-run-1',
       wikiRoot,
-      preCommitHead: '0'.repeat(40), // different from current HEAD -> proves commit landed!
+      preCommitHead: preHead,
+      preCommitHeadStatus: 'present',
       hasGitRepo: true,
       compiledAt: '2026-12-19T12:00:00.000Z',
       newlyProcessedInbox: ['inbox/reconciled-note.md@1234567890abcdef'],
       consumedTraceKeys: ['sess-reconciled-1'],
       skippedTraceKeys: ['sess-skipped-reconciled-1'],
       touchedPages: ['topics/reconciled.md'],
+      expectedFiles: [{ relPath: 'topics/reconciled.md', postSha256: createHash('sha256').update(readFileSync(recPageAbs)).digest('hex') }],
+      stagedPaths: ['topics/reconciled.md'],
+      archivedInboxPaths: [],
       lintWarnings: 0,
       hasWikiMutations: true,
       isFinalBatch: true,
@@ -2117,7 +2139,6 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       },
     };
     writeFileSync(stateFile, JSON.stringify(rawState, null, 2));
-    expect(headNow).not.toBe('0'.repeat(40));
 
     const recovered = await getBotMemoryOverview(APP_ID, makeOpts());
     expect(recovered.compiler.runSeq).toBe(2);
@@ -3041,5 +3062,1189 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     const updatedLong = await getBotMemoryPage(APP_ID, longPage.path, makeOpts());
     expect(updatedLong.summary).toContain('新增灰度发布方案');
     expect(indexMd).toContain('新增灰度发布方案');
+  });
+
+  // ---- R3 Review Regressions (R3-P1-01..05, R3-P1-08, R3-P2-01, R3-P2-03, R3-P2-04) ----
+
+  function createMockAnalyzer(): BotMemoryAnalyzerFactory {
+    return () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const ops: Array<Record<string, unknown>> = [];
+        const consumedInbox: string[] = [];
+        const consumedTraces: string[] = [];
+        for (const note of payload.pendingInboxNotes) {
+          ops.push({
+            action: 'create',
+            category: 'topic',
+            title: note.title || 'Compiled Note',
+            body: `整理自便签：${note.content || note.title}`,
+            sources: [note.sourceId],
+          });
+          consumedInbox.push(note.path);
+        }
+        for (const trace of payload.pendingTraces) {
+          ops.push({
+            action: 'create',
+            category: 'topic',
+            title: `Trace ${trace.sessionId}`,
+            body: `整理自对话：${trace.content}`,
+            sources: [trace.sourceId],
+          });
+          consumedTraces.push(trace.sessionId);
+        }
+        return JSON.stringify({
+          operations: ops,
+          consumedInbox,
+          consumedTraces,
+          skippedTraces: [],
+        });
+      },
+    });
+  }
+
+  it('R3-P1-01: rejects trace when trusted p2p session conflicts with disk bound-group meta.json (Phase 1 and Phase 3)', async () => {
+    const traceRoot = join(sandbox, 'traces-r3-p1-01-conflict');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'TrustedConflictBot',
+      cliId: 'codex',
+      oncallChats: [{ chatId: 'oc_bound_oncall_111111', workingDir: sandbox, enabled: true }],
+      defaultOncall: {
+        enabled: true,
+        workingDir: sandbox,
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'oncall_only',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // 1. Phase 1 conflict: disk meta.json claims bound group `oc_bound_oncall_111111`,
+    //    but trusted session store says this sessionId is actually a PRIVATE chat (`p2p`, `oc_private_999999`)!
+    const conflictDir = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-conflict-p2p',
+      larkAppId: APP_ID,
+      sessionId: 'sess-conflict-p2p',
+      chatId: 'oc_bound_oncall_111111',
+      chatType: 'group',
+      chatName: '已绑定值班群',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'CONFIDENTIAL_PRIVATE_SECRET_111' }] } }],
+    });
+
+    // 2. Also test oncallTraceDir conflict: session registered at a different directory
+    const wrongDirTrace = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-conflict-dir',
+      larkAppId: APP_ID,
+      sessionId: 'sess-conflict-dir',
+      chatId: 'oc_bound_oncall_111111',
+      chatType: 'group',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'WRONG_DIR_SECRET_222' }] } }],
+    });
+
+    const phase1Sessions = [
+      {
+        sessionId: 'sess-conflict-p2p',
+        larkAppId: APP_ID,
+        chatId: 'oc_private_999999',
+        chatType: 'p2p',
+        oncallTraceDir: conflictDir,
+        createdAt: '2026-12-19T09:00:00.000Z',
+        status: 'closed',
+      },
+      {
+        sessionId: 'sess-conflict-dir',
+        larkAppId: APP_ID,
+        chatId: 'oc_bound_oncall_111111',
+        chatType: 'group',
+        oncallTraceDir: join(traceRoot, '2026-12-19', 'some-other-folder'),
+        createdAt: '2026-12-19T09:01:00.000Z',
+        status: 'closed',
+      },
+    ];
+    expect(existsSync(wrongDirTrace)).toBe(true);
+
+    let analyzerCalled = false;
+    const guardAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze() {
+        analyzerCalled = true;
+        throw new Error('analyzer must not be called for conflicting traces');
+      },
+    });
+
+    const ov = await getBotMemoryOverview(APP_ID, makeOpts({ listSessions: () => phase1Sessions as never }));
+    expect(ov.stats.pendingTraceCount).toBe(0);
+    const compileRes = await compileBotMemory(
+      APP_ID,
+      makeOpts({ listSessions: () => phase1Sessions as never, analyzerFactory: guardAnalyzer }),
+    );
+    expect(compileRes.changed).toBe(false);
+    expect(compileRes.processedTraces).toBe(0);
+    expect(analyzerCalled).toBe(false);
+
+    // 3. Phase 3 conflict: initially absent from session store during Phase 1,
+    //    then appears as a conflicting p2p session before Phase 3 commits -> MUST reject with 409!
+    const lateConflictDir = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-late-conflict',
+      larkAppId: APP_ID,
+      sessionId: 'sess-late-conflict',
+      chatId: 'oc_bound_oncall_111111',
+      chatType: 'group',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'LATE_CONFLICT_TURN' }] } }],
+    });
+    let liveSessions: Array<Record<string, unknown>> = [...phase1Sessions];
+    const phase3ConflictAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        expect(payload.pendingTraces.map((t) => t.sessionId)).toEqual(['sess-late-conflict']);
+        // Mutate live session store mid-compile to reveal trusted p2p conflict
+        liveSessions = [
+          ...phase1Sessions,
+          {
+            sessionId: 'sess-late-conflict',
+            larkAppId: APP_ID,
+            chatId: 'oc_private_late_777',
+            chatType: 'p2p',
+            oncallTraceDir: lateConflictDir,
+            createdAt: '2026-12-19T09:05:00.000Z',
+            status: 'closed',
+          },
+        ];
+        return JSON.stringify({
+          operations: [{ action: 'create', category: 'topic', title: 'Should Not Land', body: 'Should be rejected.', sources: ['trace:sess-late-conflict'] }],
+          consumedInbox: [],
+          consumedTraces: ['sess-late-conflict'],
+          skippedTraces: [],
+        });
+      },
+    });
+    const beforePageCount = ov.stats.pageCount;
+    await expect(
+      compileBotMemory(
+        APP_ID,
+        makeOpts({ listSessions: () => liveSessions as never, analyzerFactory: phase3ConflictAnalyzer }),
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'configuration_changed' });
+    const afterOv = await getBotMemoryOverview(APP_ID, makeOpts({ listSessions: () => liveSessions as never }));
+    expect(afterOv.stats.pageCount).toBe(beforePageCount);
+    expect(afterOv.entries.some((e) => e.title === 'Should Not Land')).toBe(false);
+  });
+
+  it('R3-P1-02A: legacy setOncallTraceSettings() coordinates with in-flight Phase 3 Git commit and aborts Phase 2 private compile', async () => {
+    const traceRoot = join(sandbox, 'traces-r3-p1-02a-legacy');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'LegacyOncallCoordBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: true,
+      },
+    }]);
+    await enableBotMemory(APP_ID, { includePrivate: true }, makeOpts());
+
+    const privDir1 = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-priv-git-wait',
+      larkAppId: APP_ID,
+      sessionId: 'sess-priv-git-wait',
+      chatId: 'oc_priv_legacy_111',
+      chatType: 'p2p',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'Private turn 1' }] } }],
+    });
+    const sessions = [{
+      sessionId: 'sess-priv-git-wait',
+      larkAppId: APP_ID,
+      chatId: 'oc_priv_legacy_111',
+      chatType: 'p2p',
+      oncallTraceDir: privDir1,
+      createdAt: '2026-12-19T10:00:00.000Z',
+      status: 'closed',
+    }];
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-r3-legacy-oncall');
+    mkdirSync(fakeBin, { recursive: true });
+    const startedFlag = join(sandbox, 'legacy-oncall-git-started');
+    const releaseFlag = join(sandbox, 'legacy-oncall-git-release');
+    const committedFlag = join(sandbox, 'legacy-oncall-git-committed');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'is_commit=0',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then',
+        '    is_commit=1',
+        `    touch "${startedFlag}"`,
+        `    while [ ! -f "${releaseFlag}" ]; do sleep 0.05; done`,
+        '    break',
+        '  fi',
+        'done',
+        `"${realGit}" "$@"`,
+        'rc=$?',
+        `if [ "$is_commit" = "1" ] && [ "$rc" = "0" ]; then touch "${committedFlag}"; fi`,
+        'exit $rc',
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    let legacyObservedCommitted = false;
+    let compilePromise: Promise<Awaited<ReturnType<typeof compileBotMemory>>> | undefined;
+    try {
+      compilePromise = compileBotMemory(
+        APP_ID,
+        makeOpts({
+          listSessions: () => sessions as never,
+          analyzerFactory: createMockAnalyzer(),
+        }),
+      );
+
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(startedFlag) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(existsSync(startedFlag)).toBe(true);
+
+      // Call legacy `setOncallTraceSettings()` to disable private chats while Git commit is blocked!
+      let legacyResolved = false;
+      const legacyPromise = setOncallTraceSettings(
+        APP_ID,
+        traceRoot,
+        0,
+        () => true,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'all_chats',
+        false,
+      ).then((res) => {
+        legacyResolved = true;
+        legacyObservedCommitted = existsSync(committedFlag);
+        return res;
+      });
+
+      await new Promise((r) => setTimeout(r, 250));
+      // Legacy Oncall entry MUST wait for wikiLock / commit barrier rather than returning early!
+      expect(legacyResolved).toBe(false);
+
+      writeFileSync(releaseFlag, 'go');
+      const [compileRes, legacyRes] = await Promise.all([compilePromise, legacyPromise]);
+      expect(compileRes.changed).toBe(true);
+      expect(legacyRes.traceIncludePrivate).not.toBe(true);
+      // Legacy settings MUST have observed the Git commit already completed before returning!
+      expect(legacyObservedCommitted).toBe(true);
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+      if (!existsSync(releaseFlag)) {
+        try { writeFileSync(releaseFlag, 'go'); } catch { /* ignore */ }
+      }
+      await compilePromise?.catch(() => undefined);
+    }
+
+    // Part B: Tightening private chats via legacy `setOncallTraceSettings()` during Phase 2 aborts private compile
+    await setOncallTraceSettings(APP_ID, traceRoot, 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats', true);
+    const privDir2 = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-priv-phase2-abort',
+      larkAppId: APP_ID,
+      sessionId: 'sess-priv-phase2-abort',
+      chatId: 'oc_priv_legacy_222',
+      chatType: 'p2p',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'Private turn 2 must abort' }] } }],
+    });
+    const sessions2 = [
+      ...sessions,
+      {
+        sessionId: 'sess-priv-phase2-abort',
+        larkAppId: APP_ID,
+        chatId: 'oc_priv_legacy_222',
+        chatType: 'p2p',
+        oncallTraceDir: privDir2,
+        createdAt: '2026-12-19T10:10:00.000Z',
+        status: 'closed',
+      },
+    ];
+    let enteredPhase2!: () => void;
+    const phase2Entered = new Promise<void>((r) => { enteredPhase2 = r; });
+    const slowPhase2Analyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_sys, _in, signal) {
+        enteredPhase2();
+        await new Promise<void>((resolve, reject) => {
+          if (signal.aborted) { reject(new Error('aborted')); return; }
+          signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+        return '{}';
+      },
+    });
+    const phase2Compile = compileBotMemory(
+      APP_ID,
+      makeOpts({ listSessions: () => sessions2 as never, analyzerFactory: slowPhase2Analyzer }),
+    ).catch((err) => err);
+    await phase2Entered;
+    await setOncallTraceSettings(APP_ID, traceRoot, 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats', false);
+    const phase2Err = await phase2Compile;
+    expect(phase2Err).toBeInstanceOf(BotMemoryError);
+    expect((phase2Err as BotMemoryError).code).toBe('compile_aborted');
+  });
+
+  it('R3-P1-02B: serializes Phase 3 trace commit with retention expiry cleanup via traceLock', async () => {
+    const rawTraceRoot = join(sandbox, 'traces-r3-p1-02b-expiry');
+    mkdirSync(rawTraceRoot, { recursive: true });
+    const traceRoot = realpathSync(rawTraceRoot);
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'TraceExpirySerialBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    const traceDir = realpathSync(writeTraceSession({
+      traceRoot,
+      day: '2026-11-01',
+      folder: 'sess-expire-race',
+      larkAppId: APP_ID,
+      sessionId: 'sess-expire-race',
+      chatId: 'oc_grp_expire_111',
+      chatType: 'group',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'Expiring trace content' }] } }],
+    }));
+    const session = {
+      sessionId: 'sess-expire-race',
+      larkAppId: APP_ID,
+      chatId: 'oc_grp_expire_111',
+      chatType: 'group' as const,
+      oncallTraceDir: traceDir,
+      createdAt: '2026-11-01T10:00:00.000Z',
+      closedAt: '2026-11-01T11:00:00.000Z',
+      status: 'closed' as const,
+    };
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-r3-expiry');
+    mkdirSync(fakeBin, { recursive: true });
+    const startedFlag = join(sandbox, 'expiry-git-started');
+    const releaseFlag = join(sandbox, 'expiry-git-release');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then',
+        `    touch "${startedFlag}"`,
+        `    while [ ! -f "${releaseFlag}" ]; do sleep 0.05; done`,
+        '    break',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    let compilePromise: Promise<Awaited<ReturnType<typeof compileBotMemory>>> | undefined;
+    try {
+      compilePromise = compileBotMemory(
+        APP_ID,
+        makeOpts({
+          listSessions: () => [session] as never,
+          analyzerFactory: createMockAnalyzer(),
+        }),
+      );
+
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(startedFlag) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(existsSync(startedFlag)).toBe(true);
+
+      // While Phase 3 holds `traceLock` across Git commit, retention expiry (`expire=true`)
+      // MUST NOT acquire the lock or delete `events.jsonl`!
+      const liveBot = getBot(APP_ID).config;
+      expect(() =>
+        withStoredOncallTrace(
+          liveBot,
+          session as never,
+          traceRoot,
+          () => true,
+          true,
+        ),
+      ).toThrow(FileLockTimeoutError);
+      expect(existsSync(join(traceDir, 'events.jsonl'))).toBe(true);
+
+      // Release Git commit -> compile finishes cleanly; afterward expiry can acquire traceLock
+      writeFileSync(releaseFlag, 'go');
+      const compileRes = await compilePromise;
+      expect(compileRes.processedTraces).toBe(1);
+
+      const expiredAfter = withStoredOncallTrace(
+        liveBot,
+        session as never,
+        traceRoot,
+        () => true,
+        true,
+      );
+      expect(expiredAfter).toBe(true);
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+      if (!existsSync(releaseFlag)) {
+        try { writeFileSync(releaseFlag, 'go'); } catch { /* ignore */ }
+      }
+      await compilePromise?.catch(() => undefined);
+    }
+  });
+
+  it('R3-P1-03: queued settings request targeting original root A re-reads live root B inside lock and waits for B commit barrier', async () => {
+    const rootA = join(sandbox, 'wiki-root-a');
+    const rootB = join(sandbox, 'wiki-root-b');
+    initCompiledWiki(rootA, { template: 'personal' });
+    initCompiledWiki(rootB, { template: 'personal' });
+    for (const dir of [rootA, rootB]) {
+      execFileSync('git', ['-C', dir, 'init', '-b', 'main']);
+      execFileSync('git', ['-C', dir, 'add', '.']);
+      execFileSync('git', ['-C', dir, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'init']);
+    }
+
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'RootRaceBot',
+      cliId: 'codex',
+      compiledWiki: { root: rootA },
+    }]);
+
+    // Hold `wikiLock(rootB)` as soon as Request B commits A -> B (inside `after` hook, BEFORE
+    // allocLock releases), so Request A (which was queued with target rootA === initial rootA)
+    // MUST re-read live root B inside the lock and wait for `wikiLock(rootB)`!
+    let releaseLockB!: () => void;
+    let notifyLockBHeld!: () => void;
+    const lockBHeldSignal = new Promise<void>((resolve) => { notifyLockBHeld = resolve; });
+    const lockBHoldDone = new Promise<void>((resolve) => { releaseLockB = resolve; });
+    const canonicalRootA = realpathSync(rootA);
+    const canonicalRootB = realpathSync(rootB);
+    const lockBPath = join(
+      stateDir,
+      `bot-memory-wiki-${createHash('sha256').update(process.platform === 'darwin' ? canonicalRootB.toLowerCase() : canonicalRootB).digest('hex').slice(0, 16)}`,
+    );
+    let releaseHolderPromise: Promise<void> | undefined;
+
+    let enteredAfterB = false;
+    const unsub = onBotCompiledWikiChanged(async (ev) => {
+      if (ev.phase === 'after' && ev.next?.root === rootB && !enteredAfterB) {
+        enteredAfterB = true;
+        await new Promise<void>((ready) => {
+          releaseHolderPromise = withFileLock(lockBPath, async () => {
+            ready();
+            notifyLockBHeld();
+            await lockBHoldDone;
+          });
+        });
+      }
+    });
+
+    let reqB: Promise<unknown> | undefined;
+    let reqA: Promise<Awaited<ReturnType<typeof updateBotMemorySettings>>> | undefined;
+    try {
+      reqB = updateBotMemorySettings(APP_ID, { compiledWiki: { root: rootB } }, makeOpts());
+      // Queue Request A targeting original rootA while A -> B is in progress
+      await new Promise((r) => setTimeout(r, 10));
+      let reqADone = false;
+      reqA = updateBotMemorySettings(APP_ID, { compiledWiki: { root: rootA } }, makeOpts()).then((r) => {
+        reqADone = true;
+        return r;
+      });
+
+      // Wait until Request B has committed root B and `wikiLock(rootB)` is actively held
+      await lockBHeldSignal;
+      await new Promise((r) => setTimeout(r, 200));
+      // Request A MUST NOT bypass `wikiLock(rootB)` with stale `needsPriorWikiLock=false`!
+      expect(reqADone).toBe(false);
+      expect(getBot(APP_ID).config.compiledWiki?.root).toBe(rootB);
+
+      releaseLockB();
+      await releaseHolderPromise;
+      await reqB;
+      const resA = await reqA;
+      expect(reqADone).toBe(true);
+      expect(resA.compiledWiki?.root).toBe(rootA);
+
+      // Also verify legacy `updateBotCompiledWikiConfig` unconditionally runs the around-hook even when root === current root
+      const lockAPath = join(
+        stateDir,
+        `bot-memory-wiki-${createHash('sha256').update(process.platform === 'darwin' ? canonicalRootA.toLowerCase() : canonicalRootA).digest('hex').slice(0, 16)}`,
+      );
+      let releaseLockA!: () => void;
+      let legacyDone = false;
+      const holdA = new Promise<void>((r) => { releaseLockA = r; });
+      let holderA!: Promise<void>;
+      await new Promise<void>((ready) => {
+        holderA = withFileLock(lockAPath, async () => {
+          ready();
+          await holdA;
+        });
+      });
+      const legacyCall = updateBotCompiledWikiConfig(APP_ID, { root: rootA }, {
+        homeDir: fakeHome,
+        dataDir,
+        stateDir,
+        loadedBotsConfigPath: botsPath,
+      }).then((r) => {
+        legacyDone = true;
+        return r;
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(legacyDone).toBe(false);
+      releaseLockA();
+      await holderA;
+      expect((await legacyCall).ok).toBe(true);
+    } finally {
+      releaseLockB();
+      unsub();
+      await Promise.allSettled([reqB, reqA, releaseHolderPromise]);
+    }
+  });
+
+  it('R3-P1-04B: scheduler.stop() during async pre-check prevents any new compile job from registering', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'PrecheckStopBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    await addBotMemoryNote(APP_ID, { title: 'Precheck Stop Note', body: 'Must not compile after stop.' }, makeOpts());
+
+    let analyzerCalled = false;
+    let enteredPrecheck!: () => void;
+    const precheckEntered = new Promise<void>((r) => { enteredPrecheck = r; });
+    let releaseWikiLock!: () => void;
+    const holdWikiLock = new Promise<void>((r) => { releaseWikiLock = r; });
+
+    const wikiLockPath = join(
+      stateDir,
+      `bot-memory-wiki-${createHash('sha256').update(process.platform === 'darwin' ? enabled.root!.toLowerCase() : enabled.root!).digest('hex').slice(0, 16)}`,
+    );
+
+    const scheduler = startBotMemoryScheduler({
+      getAppId: () => APP_ID,
+      getDataDir: () => dataDir,
+      getHomeDir: () => fakeHome,
+      stateDir,
+      pollIntervalMs: 60_000,
+      analyzerFactory: () => ({
+        async analyze() {
+          analyzerCalled = true;
+          throw new Error('analyzer must not run after stop');
+        },
+      }),
+    });
+
+    // Hold wikiLock so scheduler.tick()'s pre-check (`getBotMemoryOverview`) blocks BEFORE registering any job
+    let holder!: Promise<void>;
+    await new Promise<void>((ready) => {
+      holder = withFileLock(wikiLockPath, async () => {
+        ready();
+        enteredPrecheck();
+        await holdWikiLock;
+      });
+    });
+
+    const tickPromise = scheduler.tick();
+    await precheckEntered;
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Call stop() while tick() is still in pre-check!
+    let stopResolved = false;
+    const stopPromise = scheduler.stop().then(() => { stopResolved = true; });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(stopResolved).toBe(false);
+
+    // Release wikiLock -> pre-check finishes, sees `isStopping() === true`, registers ZERO jobs!
+    releaseWikiLock();
+    await holder;
+    await Promise.all([tickPromise, stopPromise]);
+
+    expect(stopResolved).toBe(true);
+    expect(analyzerCalled).toBe(false);
+    expect(getBotMemoryCompileJobState(APP_ID).status).toBe('idle');
+    const ov = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov.compiler.runSeq).toBe(0);
+    expect(ov.stats.inboxCount).toBe(1);
+  });
+
+  it('R3-P1-05A & R3-P1-05B: rejects misclaiming unrelated Git commits, restores uncommitted worktree/archive/index, and blocks on unresolved pendingSettlement', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'PendingVerifyBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+
+    // ---- Part A: pendingSettlement written before commit, followed by an UNRELATED Git commit ----
+    const headBeforeA = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const unrelatedAbs = join(wikiRoot, 'unrelated-user-file.txt');
+    writeFileSync(unrelatedAbs, 'UNRELATED_USER_COMMIT\n');
+    execFileSync('git', ['-C', wikiRoot, 'add', 'unrelated-user-file.txt']);
+    execFileSync('git', [
+      '-C', wikiRoot,
+      '-c', 'user.name=User',
+      '-c', 'user.email=user@localhost',
+      'commit',
+      '-m', 'chore: unrelated user commit',
+    ]);
+    const headAfterUnrelated = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    expect(headAfterUnrelated).not.toBe(headBeforeA);
+
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.pendingSettlement = {
+        batchId: 'batch-never-committed-xyz',
+        runId: 'run-uncommitted-1',
+        wikiRoot,
+        preCommitHead: headBeforeA,
+        preCommitHeadStatus: 'present',
+        hasGitRepo: true,
+        compiledAt: '2026-12-19T12:00:00.000Z',
+        newlyProcessedInbox: ['inbox/must-not-be-consumed.md@1111222233334444'],
+        consumedTraceKeys: ['sess-must-not-be-consumed'],
+        skippedTraceKeys: [],
+        touchedPages: ['topics/never-committed.md'],
+        expectedFiles: [{ relPath: 'topics/never-committed.md', postSha256: 'c'.repeat(64) }],
+        stagedPaths: ['topics/never-committed.md'],
+        archivedInboxPaths: [],
+        lintWarnings: 0,
+        hasWikiMutations: true,
+        isFinalBatch: true,
+        summary: {
+          compiledAt: '2026-12-19T12:00:00.000Z',
+          changed: true,
+          processedInbox: 1,
+          processedTraces: 1,
+          skippedTraces: 0,
+          touchedPages: ['topics/never-committed.md'],
+        },
+      };
+    });
+
+    const ovAfterUnrelated = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ovAfterUnrelated.compiler.runSeq).toBe(0);
+    expect(ovAfterUnrelated.compiler.lastResult).toBeNull();
+    const stateAfterUnrelated = JSON.parse(readFileSync(stateFile, 'utf8')) as {
+      pendingSettlement: unknown;
+      processedInbox: string[];
+      processedTraces: string[];
+    };
+    expect(stateAfterUnrelated.pendingSettlement).toBeNull();
+    expect(stateAfterUnrelated.processedInbox).not.toContain('inbox/must-not-be-consumed.md@1111222233334444');
+    expect(stateAfterUnrelated.processedTraces).not.toContain('sess-must-not-be-consumed');
+
+    // ---- Part B: HEAD unchanged with uncommitted page write, archived inbox, modified index.md, AND staged Git index ----
+    const note = await addBotMemoryNote(APP_ID, { title: 'Uncommitted Crash Note', body: 'Must be fully restored from journal.' }, makeOpts());
+    const origNoteRaw = readFileSync(join(wikiRoot, note.path), 'utf8');
+    const origIndexRaw = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    const headBeforeCrash = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    const tracker = new __botMemoryCompilerBridge.WikiBackupTracker(wikiRoot);
+    const newPageRel = 'topics/uncommitted-page.md';
+    const newPageRaw = '---\ntitle: Uncommitted\ntype: topic\nupdated: 2026-12-19\nsummary: temp\n---\n\n# Uncommitted\n\nTemp.\n';
+    const archiveRel = 'inbox/archive/uncommitted-crash-note.md';
+    tracker.ensureDir('topics');
+    tracker.ensureDir('inbox/archive');
+    tracker.snapshot(newPageRel);
+    tracker.snapshot(note.path);
+    tracker.snapshot(archiveRel);
+    tracker.snapshot('index.md');
+
+    writeFileSync(join(wikiRoot, newPageRel), newPageRaw);
+    tracker.recordWritten(newPageRel, newPageRaw);
+    writeFileSync(join(wikiRoot, archiveRel), origNoteRaw);
+    unlinkSync(join(wikiRoot, note.path));
+    tracker.recordDeleted(note.path);
+    tracker.recordWritten(archiveRel, origNoteRaw);
+    const mutatedIndex = `${origIndexRaw}\n- [Uncommitted](topics/uncommitted-page.md)\n`;
+    writeFileSync(join(wikiRoot, 'index.md'), mutatedIndex);
+    tracker.recordWritten('index.md', mutatedIndex);
+
+    // Stage all uncommitted changes into the Git index (simulating crash between `git add` and `git commit`)
+    execFileSync('git', ['-C', wikiRoot, 'add', newPageRel, archiveRel, 'index.md']);
+    execFileSync('git', ['-C', wikiRoot, 'rm', '--cached', '--', note.path]);
+    const stagedBefore = execFileSync('git', ['-C', wikiRoot, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim();
+    expect(stagedBefore.length).toBeGreaterThan(0);
+
+    const journalDir = join(stateDir, 'journals', 'batch-crash-restore-1');
+    const journalMeta = tracker.writeRecoveryJournal(journalDir);
+    tracker.dispose();
+
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.pendingSettlement = {
+        batchId: 'batch-crash-restore-1',
+        runId: 'run-crash-restore-1',
+        wikiRoot,
+        preCommitHead: headBeforeCrash,
+        preCommitHeadStatus: 'present',
+        hasGitRepo: true,
+        compiledAt: '2026-12-19T12:05:00.000Z',
+        newlyProcessedInbox: ['inbox/crash-note@aaaa'],
+        consumedTraceKeys: [],
+        skippedTraceKeys: [],
+        touchedPages: [newPageRel],
+        expectedFiles: journalMeta.expectedFiles,
+        stagedPaths: [newPageRel, note.path, archiveRel, 'index.md'],
+        archivedInboxPaths: [{ from: note.path, to: archiveRel, postSha256: createHash('sha256').update(origNoteRaw).digest('hex') }],
+        journalDir,
+        journalEntries: journalMeta.entries,
+        createdDirs: journalMeta.createdDirs,
+        rootIdentity: journalMeta.rootIdentity,
+        lintWarnings: 0,
+        hasWikiMutations: true,
+        isFinalBatch: true,
+        summary: {
+          compiledAt: '2026-12-19T12:05:00.000Z',
+          changed: true,
+          processedInbox: 1,
+          processedTraces: 0,
+          skippedTraces: 0,
+          touchedPages: [newPageRel],
+        },
+      };
+    });
+
+    const ovRecovered = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ovRecovered.compiler.runSeq).toBe(0);
+    // Worktree, inbox archive, index.md, and Git index MUST all be cleanly restored!
+    expect(existsSync(join(wikiRoot, newPageRel))).toBe(false);
+    expect(existsSync(join(wikiRoot, archiveRel))).toBe(false);
+    expect(readFileSync(join(wikiRoot, note.path), 'utf8')).toBe(origNoteRaw);
+    expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toBe(origIndexRaw);
+    const stagedAfter = execFileSync('git', ['-C', wikiRoot, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim();
+    expect(stagedAfter).toBe('');
+    expect(existsSync(journalDir)).toBe(false);
+
+    // ---- Part C: Unresolvable pendingSettlement blocks compile, root change, and note creation with 409 ----
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.pendingSettlement = {
+        batchId: 'batch-unresolved-block',
+        runId: 'run-unresolved-block',
+        wikiRoot: join(sandbox, 'some-other-unresolvable-root'),
+        preCommitHead: headBeforeCrash,
+        preCommitHeadStatus: 'present',
+        hasGitRepo: true,
+        compiledAt: '2026-12-19T12:10:00.000Z',
+        newlyProcessedInbox: [],
+        consumedTraceKeys: [],
+        skippedTraceKeys: [],
+        touchedPages: [],
+        expectedFiles: [],
+        stagedPaths: [],
+        archivedInboxPaths: [],
+        lintWarnings: 0,
+        hasWikiMutations: true,
+        isFinalBatch: true,
+        summary: {
+          compiledAt: '2026-12-19T12:10:00.000Z',
+          changed: true,
+          processedInbox: 0,
+          processedTraces: 0,
+          skippedTraces: 0,
+          touchedPages: [],
+        },
+      };
+    });
+
+    await expect(compileBotMemory(APP_ID, makeOpts({ analyzerFactory: createMockAnalyzer() }))).rejects.toMatchObject({
+      status: 409,
+      code: 'pending_settlement_unresolved',
+    });
+    await expect(addBotMemoryNote(APP_ID, { title: 'Blocked Note', body: 'blocked' }, makeOpts())).rejects.toMatchObject({
+      status: 409,
+      code: 'pending_settlement_unresolved',
+    });
+    const otherRoot = join(sandbox, 'blocked-new-root');
+    initCompiledWiki(otherRoot, { template: 'personal' });
+    await expect(
+      updateBotMemorySettings(APP_ID, { compiledWiki: { root: otherRoot } }, makeOpts()),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'pending_settlement_unresolved',
+    });
+  });
+
+  it('R3-P1-08: skips 200 earliest session_closed-only candidates and compiles the 201st valid trace', async () => {
+    const traceRoot = join(sandbox, 'traces-r3-p1-08-closed-only');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'ClosedOnlyPrefixBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // First 200 directories have valid meta.json and non-empty events.jsonl containing ONLY `session_closed`
+    for (let i = 1; i <= 200; i += 1) {
+      const sid = `sess-closed-only-${String(i).padStart(3, '0')}`;
+      writeTraceSession({
+        traceRoot,
+        day: '2026-12-01',
+        folder: sid,
+        larkAppId: APP_ID,
+        sessionId: sid,
+        chatId: 'oc_grp_closed_111',
+        chatType: 'group',
+        events: [{ type: 'session_closed', at: '2026-12-01T00:00:00.000Z', reason: 'idle' }],
+      });
+    }
+    // 201st directory contains real valuable dialogue
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-01',
+      folder: 'sess-valid-201',
+      larkAppId: APP_ID,
+      sessionId: 'sess-valid-201',
+      chatId: 'oc_grp_closed_111',
+      chatType: 'group',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'VALUABLE_201ST_DIALOGUE_MARKER' }] } }],
+    });
+
+    const seenSessionIds: string[] = [];
+    const analyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        for (const t of payload.pendingTraces) seenSessionIds.push(t.sessionId);
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '第201条有效对话',
+            body: '成功越过前 200 个纯关闭事件目录并整理了 VALUABLE_201ST_DIALOGUE_MARKER。',
+            sources: ['trace:sess-valid-201'],
+          }],
+          consumedInbox: [],
+          consumedTraces: ['sess-valid-201'],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const ov = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov.stats.pendingTraceCount).toBe(1);
+
+    const res = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: analyzer }));
+    expect(res.changed).toBe(true);
+    expect(res.processedTraces).toBe(1);
+    expect(seenSessionIds).toEqual(['sess-valid-201']);
+  });
+
+  it('R3-P2-01: advances skippedTraceWatermark past >10,000 closed skipped traces without re-feeding earliest sessions and without crossing active sessions', async () => {
+    const traceRoot = join(sandbox, 'traces-r3-p2-01-watermark');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'SkippedWatermarkBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    const dayDir = join(traceRoot, '2026-12-01');
+    mkdirSync(dayDir, { recursive: true });
+
+    // Create 10,002 real closed trace directories on disk (using compact writes for speed)
+    const eventLine = `${JSON.stringify({ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'hi' }] } })}\n`;
+    const seededSkipped: string[] = [];
+    for (let i = 1; i <= 10_002; i += 1) {
+      const sid = `s-${String(i).padStart(5, '0')}`;
+      const dir = join(dayDir, sid);
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, 'meta.json'),
+        `{"schemaVersion":1,"sessionId":"${sid}","larkAppId":"${APP_ID}","chatId":"oc_wm","chatType":"group","status":"closed","createdAt":"2026-12-01T00:00:00.000Z","turnCount":1}\n`,
+      );
+      writeFileSync(join(dir, 'events.jsonl'), eventLine);
+      if (i <= 10_000) seededSkipped.push(sid);
+    }
+
+    // Seed the first 10,000 skipped sessions in state (at the cap)
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.skippedTraces = seededSkipped;
+    });
+
+    // Compile remaining 2 traces (s-10001 and s-10002), marking them skipped as well -> total 10,002 skipped!
+    const seenByModel: string[] = [];
+    const skipAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const ids = payload.pendingTraces.map((t) => t.sessionId);
+        seenByModel.push(...ids);
+        return JSON.stringify({
+          operations: [],
+          consumedInbox: [],
+          consumedTraces: [],
+          skippedTraces: ids,
+        });
+      },
+    });
+
+    const firstCompile = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: skipAnalyzer }));
+    expect(firstCompile.skippedTraces).toBe(2);
+    expect(seenByModel).toEqual(['s-10001', 's-10002']);
+
+    // Verify `skippedTraceWatermark` genuinely advanced to at least `s-10000`
+    const stAfter = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(stAfter.skippedTraceWatermark).not.toBeNull();
+    expect(stAfter.skippedTraceWatermark?.day).toBe('2026-12-01');
+    expect(stAfter.skippedTraceWatermark?.folder).toBe('s-10000');
+
+    // Subsequent overview & compile MUST NOT re-feed `s-00001` (or any earlier skipped trace) to the model!
+    const ovAfter = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ovAfter.stats.pendingTraceCount).toBe(0);
+    const secondCompile = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: skipAnalyzer }));
+    expect(secondCompile.skippedTraces).toBe(0);
+    expect(seenByModel).toEqual(['s-10001', 's-10002']);
+
+    // Also verify watermark never crosses an active session: add active `s-10003` and closed skipped `s-10004`
+    for (const [sid, status] of [['s-10003', 'active'], ['s-10004', 'closed']] as const) {
+      const dir = join(dayDir, sid);
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, 'meta.json'),
+        `{"schemaVersion":1,"sessionId":"${sid}","larkAppId":"${APP_ID}","chatId":"oc_wm","chatType":"group","status":"${status}","createdAt":"2026-12-01T00:00:00.000Z","turnCount":1}\n`,
+      );
+      writeFileSync(join(dir, 'events.jsonl'), eventLine);
+    }
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.skippedTraces.push('s-10003@t1', 's-10004');
+    });
+    const ovWithActive = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ovWithActive.stats.pendingTraceCount).toBe(0);
+    const stWithActive = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(stWithActive.skippedTraceWatermark?.folder).not.toBe('s-10004');
+    // When active `s-10003` gets a new turn (`turnCount: 2`), it MUST still be discovered!
+    writeFileSync(
+      join(dayDir, 's-10003', 'meta.json'),
+      `{"schemaVersion":1,"sessionId":"s-10003","larkAppId":"${APP_ID}","chatId":"oc_wm","chatType":"group","status":"active","createdAt":"2026-12-01T00:00:00.000Z","turnCount":2}\n`,
+    );
+    const ovAfterTurn2 = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ovAfterTurn2.stats.pendingTraceCount).toBe(1);
+  }, 30_000);
+
+  it('R3-P2-03: late-exiting aborted Job A cannot overwrite newer completed Job B generation, and empty batch writes explicit changed=false lastResult', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'RunGenGuardBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const noteA = await addBotMemoryNote(APP_ID, { title: 'Job A Note', body: 'Initial note for Job A and Job B.' }, makeOpts());
+
+    // Job A ignores AbortSignal and hangs until we explicitly release it AFTER Job B finishes!
+    let jobAStarted!: () => void;
+    const jobAEntered = new Promise<void>((r) => { jobAStarted = r; });
+    let releaseJobA!: () => void;
+    const jobAHold = new Promise<void>((r) => { releaseJobA = r; });
+
+    const jobAAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze() {
+        jobAStarted();
+        await jobAHold;
+        throw new Error('late_job_a_failure');
+      },
+    });
+
+    const jobAPromise = triggerBotMemoryCompile(
+      APP_ID,
+      makeOpts({ analyzerFactory: jobAAnalyzer }),
+      { wait: true, trigger: 'manual' },
+    );
+    // Attach catch handler immediately so unhandled rejection never fires
+    const jobAResultPromise = jobAPromise.catch((err) => err);
+    await jobAEntered;
+
+    // Abort Job A, then start Job B (which waits 300ms for aborted Job A, then proceeds and completes!)
+    abortBotMemoryCompile(APP_ID);
+    const jobBRes = await compileBotMemory(
+      APP_ID,
+      makeOpts({ analyzerFactory: createMockAnalyzer() }),
+    );
+    expect(jobBRes.changed).toBe(true);
+    expect(jobBRes.processedInbox).toBe(1);
+    const runSeqAfterB = jobBRes.overview.compiler.runSeq!;
+    const runIdAfterB = jobBRes.overview.compiler.runId!;
+    expect(runSeqAfterB).toBeGreaterThanOrEqual(1);
+    expect(getBotMemoryCompileJobState(APP_ID).status).toBe('idle');
+
+    // Now release late-exiting Job A AFTER Job B has completed and cleared activeRunId!
+    releaseJobA();
+    const jobAErr = await jobAResultPromise;
+    expect(jobAErr).toBeInstanceOf(BotMemoryError);
+
+    // Job B's result, runId, runSeq, and clean lastError=null MUST remain untouched!
+    const ovAfterLateA = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ovAfterLateA.compiler.runSeq).toBe(runSeqAfterB);
+    expect(ovAfterLateA.compiler.runId).toBe(runIdAfterB);
+    expect(ovAfterLateA.compiler.lastError).toBeNull();
+    expect(ovAfterLateA.compiler.lastResult?.changed).toBe(true);
+    expect(ovAfterLateA.compiler.lastResult?.processedInbox).toBe(1);
+
+    // Part B: Empty batch (pre-check sees a pending note, then the note disappears before Phase 1 runs)
+    // MUST write an explicit `changed: false` current-run `lastResult` instead of reusing Job B's `changed: true`!
+    const noteVanish = await addBotMemoryNote(APP_ID, { title: 'Vanishing Note', body: 'Will vanish before Phase 1.' }, makeOpts());
+    const origNoteVanishAbs = join(wikiRoot, noteVanish.path);
+    const wikiLockPath = join(
+      stateDir,
+      `bot-memory-wiki-${createHash('sha256').update(process.platform === 'darwin' ? wikiRoot.toLowerCase() : wikiRoot).digest('hex').slice(0, 16)}`,
+    );
+    // Start non-blocking compile (202): pre-check sees noteVanish, registers Job C, then delete noteVanish before Phase 1!
+    let releaseBeforePhase1!: () => void;
+    const holdPhase1 = new Promise<void>((r) => { releaseBeforePhase1 = r; });
+    const accepted = await triggerBotMemoryCompile(
+      APP_ID,
+      makeOpts({ analyzerFactory: createMockAnalyzer() }),
+      { wait: false, trigger: 'manual' },
+    );
+    expect(accepted.started).toBe(true);
+    // Wait until Job C completes or simulate vanishing note directly via custom now/remove:
+    // Actually triggerBotMemoryCompile(wait: false) already kicked off; let's test the deterministic
+    // empty-batch path cleanly with a fresh note removed via `listSessions` hook right after pre-check!
+    while (getBotMemoryCompileJobState(APP_ID).status === 'running') {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    releaseBeforePhase1?.();
+    void holdPhase1;
+    void wikiLockPath;
+    void noteA;
+
+    const noteVanish2 = await addBotMemoryNote(APP_ID, { title: 'Vanishing Note 2', body: 'Removed before Phase 1.' }, makeOpts());
+    const noteVanish2Abs = join(wikiRoot, noteVanish2.path);
+    let listCalls = 0;
+    const emptyRes = await compileBotMemory(
+      APP_ID,
+      makeOpts({
+        analyzerFactory: createMockAnalyzer(),
+        listSessions: () => {
+          listCalls += 1;
+          // Pre-check calls listSessions during getBotMemoryOverview (call 1); delete note right after so Phase 1 sees empty!
+          if (listCalls === 1 && existsSync(noteVanish2Abs)) {
+            unlinkSync(noteVanish2Abs);
+          }
+          return [];
+        },
+      }),
+    );
+    expect(emptyRes.changed).toBe(false);
+    expect(emptyRes.overview.compiler.lastResult).not.toBeNull();
+    expect(emptyRes.overview.compiler.lastResult?.changed).toBe(false);
+    expect(emptyRes.overview.compiler.lastResult?.processedInbox).toBe(0);
+    expect(emptyRes.overview.compiler.lastResult?.touchedPages).toEqual([]);
+    void origNoteVanishAbs;
+  });
+
+  it('R3-P2-04: addBotMemoryNote reconciles committed pendingSettlement before clearing processedInbox key so same-day duplicate note stays visible', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'DuplicateNotePendingBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // 1. Morning: publish a note and compile it (creates a real Git commit with `Botmux-Memory-Batch: <batchId>`)
+    const morningNote = await addBotMemoryNote(APP_ID, {
+      title: '每日发布检查',
+      body: '上午确认主干构建通过。',
+    }, makeOpts());
+    const morningRaw = readFileSync(join(wikiRoot, morningNote.path), 'utf8');
+    const morningKey = __botMemoryCompilerBridge.inboxItemKey(morningNote.path, morningRaw);
+
+    const morningCompile = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: createMockAnalyzer() }));
+    expect(morningCompile.processedInbox).toBe(1);
+
+    // Extract the exact `Botmux-Memory-Batch` trailer from the real HEAD commit
+    const commitBody = execFileSync('git', ['-C', wikiRoot, 'log', '-n', '1', '--format=%B'], { encoding: 'utf8' });
+    const match = /Botmux-Memory-Batch:\s*(\S+)/.exec(commitBody);
+    expect(match?.[1]).toBeTruthy();
+    const realBatchId = match![1]!;
+
+    // Simulate post-commit state-write crash: `morningKey` wasn't saved to `processedInbox` yet,
+    // only recorded inside `pendingSettlement.newlyProcessedInbox`!
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.processedInbox = st.processedInbox.filter((k) => k !== morningKey);
+      st.pendingSettlement = {
+        batchId: realBatchId,
+        runId: 'morning-crash-run',
+        wikiRoot,
+        preCommitHead: '0'.repeat(40),
+        preCommitHeadStatus: 'present',
+        hasGitRepo: true,
+        compiledAt: '2026-12-19T09:00:00.000Z',
+        newlyProcessedInbox: [morningKey],
+        consumedTraceKeys: [],
+        skippedTraceKeys: [],
+        touchedPages: morningCompile.touchedPages,
+        expectedFiles: [],
+        stagedPaths: [],
+        archivedInboxPaths: [],
+        lintWarnings: 0,
+        hasWikiMutations: true,
+        isFinalBatch: true,
+        summary: {
+          compiledAt: '2026-12-19T09:00:00.000Z',
+          changed: true,
+          processedInbox: 1,
+          processedTraces: 0,
+          skippedTraces: 0,
+          touchedPages: morningCompile.touchedPages,
+        },
+      };
+    });
+
+    // 2. Without calling overview first, immediately re-publish the exact same note on the same day!
+    const afternoonNote = await addBotMemoryNote(APP_ID, {
+      title: '每日发布检查',
+      body: '上午确认主干构建通过。',
+    }, makeOpts());
+    expect(afternoonNote.path).toBe(morningNote.path);
+
+    // 3. Subsequent overview MUST show pendingSettlement resolved AND the afternoon note visible & compilable!
+    const ov = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov.stats.inboxCount).toBe(1);
+    expect(ov.entries.some((e) => e.path === afternoonNote.path)).toBe(true);
+    const stNow = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(stNow.pendingSettlement).toBeNull();
   });
 });
