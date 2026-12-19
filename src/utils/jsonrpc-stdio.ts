@@ -148,8 +148,15 @@ export class JsonRpcStdioCore {
         this.draining = false;
         return;
       }
-      this.handleLine(line);
-      queueMicrotask(step);
+      try {
+        this.handleLine(line);
+      } finally {
+        if (this.buffer.includes('\n')) {
+          queueMicrotask(step);
+        } else {
+          this.draining = false;
+        }
+      }
     };
     step();
   }

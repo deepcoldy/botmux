@@ -225,4 +225,33 @@ describe('JsonRpcStdioCore dispatch modes', () => {
     await Promise.resolve();
     expect(order).toEqual(['notify:turn/completed', 'continuation']);
   });
+
+  it("'microtask' recovers draining when onMessage throws on a single-line or multi-line chunk", async () => {
+    const seen: string[] = [];
+    const core = new JsonRpcStdioCore({
+      dispatch: 'microtask',
+      mapRpcError: (m, e) => new RpcErr(m, e),
+      onMessage: msg => {
+        if (msg.method === 'boom') throw new Error('handler failure');
+        seen.push(msg.method);
+      },
+    });
+
+    // Single-line throw must reset draining so subsequent pushes still drain.
+    expect(() => core.push(line({ method: 'boom' }))).toThrow('handler failure');
+    core.push(line({ method: 'after-single' }));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(seen).toEqual(['after-single']);
+
+    // Multi-line chunk throwing on the first line must still drain remaining buffered lines
+    // and keep accepting future pushes.
+    expect(() => core.push(line({ method: 'boom' }) + line({ method: 'after-multi' }))).toThrow('handler failure');
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(seen).toEqual(['after-single', 'after-multi']);
+
+    const id = core.nextId();
+    const pending = core.track(id, 'ping');
+    core.push(line({ id, result: 'pong' }));
+    await expect(pending).resolves.toBe('pong');
+  });
 });
