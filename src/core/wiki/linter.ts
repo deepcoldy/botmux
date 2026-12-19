@@ -200,7 +200,7 @@ export function parseWikiFrontmatter(rawContent: string): ParsedFrontmatterResul
 }
 
 function normalizeMarkdownLinkLabel(raw: string): string {
-  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase().toUpperCase();
 }
 
 function isUnescapedBangBefore(text: string, bracketIdx: number): boolean {
@@ -412,10 +412,10 @@ function parseReferenceDestination(rawText: string): ParsedReferenceDestination 
       return { kind: 'invalid' };
     }
     target = trimmed.slice(1, pos).trim();
-    if (target.length === 0) {
-      return { kind: 'invalid' };
-    }
     after = trimmed.slice(pos + 1);
+    if (target.length === 0) {
+      return { kind: 'target', rawTarget: '', trailingAfterTarget: after };
+    }
   } else {
     let pos = 0;
     let parenDepth = 0;
