@@ -15,6 +15,8 @@ const sendWorkerInputMock = vi.fn((..._args: any[]) => true);
 const forkWorkerMock = vi.fn((..._args: any[]) => true);
 const prepareMock = vi.fn(async (..._args: any[]) => {});
 const persisted: any[] = [];
+const rememberMock = vi.fn((..._args: any[]) => {});
+const persistNoticeMock = vi.fn((..._args: any[]) => {});
 const canOperateMock = (_app: string, _chat: string | undefined, openId: string | undefined) => openId === 'ou_admin';
 const canTalkMock = (_app: string, _chat: string | undefined, openId: string | undefined) => openId !== 'ou_blocked';
 
@@ -30,13 +32,14 @@ vi.mock('../src/core/worker-pool.js', () => ({
     const record = ds.session.ordinaryRecoveryNotices?.find((r: any) => r.logicalTurnId === logicalTurnId);
     if (!record) return undefined;
     mutate(record);
+    persistNoticeMock(ds);
     persisted.push(structuredClone(ds.session));
     return record;
   },
 }));
 vi.mock('../src/core/session-manager.js', () => ({
   persistStreamCardState: () => {},
-  rememberLastCliInput: () => {},
+  rememberLastCliInput: (...a: any[]) => rememberMock(...a),
 }));
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
   canOperate: (...a: [string, string | undefined, string | undefined]) => canOperateMock(...a),
@@ -107,6 +110,8 @@ beforeEach(() => {
   prepareMock.mockReset();
   prepareMock.mockImplementation(async () => {});
   persisted.length = 0;
+  rememberMock.mockReset();
+  persistNoticeMock.mockReset();
 });
 
 describe('who may press retry', () => {
@@ -325,4 +330,33 @@ describe('what it re-delivers', () => {
     expect(reply.toast.content).toBe(t('card.action.retry_recovery_missing'));
     expect(sendWorkerInputMock).not.toHaveBeenCalled();
   });
+});
+
+
+describe('accepted retry bookkeeping failure', () => {
+  it.each([true, false])('does not dispatch twice when post-admission metadata persistence fails (live=%s)', async workerAlive => {
+    const ds = session(notice(), workerAlive);
+    rememberMock.mockImplementationOnce(() => { throw new Error('injected transient session-store failure'); });
+    const first = await click(ds, 'ou_asker');
+    const admitted = ds.session.ordinaryRecoveryNotices[0].retried;
+    const next = await click(ds, 'ou_asker');
+    const dispatches = workerAlive ? sendWorkerInputMock.mock.calls.length : forkWorkerMock.mock.calls.length;
+    expect(first.toast.type).toBe('success');
+    expect(next.toast.content).toBe(t('card.action.retry_recovery_already'));
+    expect(dispatches).toBe(1);
+    expect(admitted).toBeDefined();
+  });
+});
+
+
+it.each([true, false])('retains admitted input when accepted notice write fails (live=%s)', async workerAlive => {
+  const ds = session(notice(), workerAlive);
+  persistNoticeMock.mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw new Error('injected acceptance write failure'); });
+  const first = await click(ds, 'ou_asker');
+  const turn = ds.activeInteractiveTurn?.turnId;
+  await click(ds, 'ou_asker');
+  expect(workerAlive ? sendWorkerInputMock : forkWorkerMock).toHaveBeenCalledTimes(1);
+  expect(ds.activeInteractiveTurn?.turnId).toBe(turn);
+  expect(ds.session.ordinaryRecoveryNotices[0].retried).toBeDefined();
+  expect(first.toast.type).toBe('success');
 });
