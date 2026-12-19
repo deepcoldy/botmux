@@ -94,8 +94,8 @@ export function BytedcliAuditPage() {
     <div className="bytedcli-audit-filters">
       <BytedcliReportPeriodEditor value={period} timezone={timezone} onChange={setPeriod} disabled={false}
         label={text('统计时间范围', 'Time range')} locale={locale} />
-      <label>{text('会话 ID', 'Session ID')}<input aria-label={text('会话 ID', 'Session ID')} value={session} onChange={event => setSession(event.target.value)} placeholder={text('全部会话', 'All sessions')} /></label>
-      <label>{text('机器人 App ID', 'Bot App ID')}<select aria-label={text('机器人 App ID', 'Bot App ID')} value={bot} disabled={botsLoading} onChange={event => setBot(event.target.value)}>
+      <label className="bytedcli-filter-field">{text('会话 ID', 'Session ID')}<input aria-label={text('会话 ID', 'Session ID')} value={session} onChange={event => setSession(event.target.value)} placeholder={text('全部会话', 'All sessions')} /></label>
+      <label className="bytedcli-filter-field">{text('机器人 App ID', 'Bot App ID')}<select aria-label={text('机器人 App ID', 'Bot App ID')} value={bot} disabled={botsLoading} onChange={event => setBot(event.target.value)}>
         <option value="">{text('全部机器人', 'All bots')}</option>
         {bots.map(row => <option key={row.larkAppId} value={row.larkAppId}>{row.botName ? `${row.botName} (${row.larkAppId})` : row.larkAppId}</option>)}
       </select>{botsError ? <small role="alert">{text('机器人列表读取失败，请刷新重试。', 'Unable to load bots. Please refresh to retry.')}</small>

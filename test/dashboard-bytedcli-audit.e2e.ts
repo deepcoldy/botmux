@@ -112,16 +112,16 @@ it('queries and exports invocation rows, opens archived session details, and rec
         mkdirSync(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, { recursive: true });
         await page.screenshot({ path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `bytedcli-audit-${width}.png`), fullPage: true });
       }
-      await page.getByText('命令聚合报告', { exact: true }).click();
+      await page.getByText('命令聚合统计', { exact: true }).click();
       await botPicker.selectOption('cli_offline');
       await page.getByText('没有匹配的调用记录。新调用完成后可刷新查看。', { exact: true }).waitFor();
       await expect.poll(() => auditReads.at(-1)).toBe('cli_offline');
-      await page.getByRole('button',{name:'查询报告',exact:true}).click();
+      await page.getByRole('button',{name:'查询',exact:true}).click();
       await expect.poll(() => dailyReads.at(-1)).toBe('cli_offline');
       await botPicker.selectOption('cli_demo');
       await expect.poll(() => page.locator('tbody tr').count()).toBe(3);
       await expect.poll(() => auditReads.at(-1)).toBe('cli_demo');
-      await page.getByRole('button',{name:'查询报告',exact:true}).click();
+      await page.getByRole('button',{name:'查询',exact:true}).click();
       await expect.poll(() => dailyReads.at(-1)).toBe('cli_demo');
       if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) await page.locator('.bytedcli-audit-filters').screenshot({
         path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `bytedcli-audit-bot-picker-${width}.png`) });
@@ -140,7 +140,7 @@ it('queries and exports invocation rows, opens archived session details, and rec
       await page.getByRole('button', { name: '刷新', exact: true }).click();
       await expect.poll(() => botPicker.locator('option').count()).toBe(3);
       await expect.poll(() => page.getByRole('alert').count()).toBe(0);
-      await page.getByText('命令聚合报告', { exact: true }).click();
+      await page.getByText('命令聚合统计', { exact: true }).click();
       await page.getByRole('group', { name: '执行身份', exact: true }).getByRole('checkbox', { name: '用户身份', exact: true }).check();
       await expect.poll(() => page.locator('tbody tr').count()).toBe(2);
       await page.getByRole('group', { name: '调用结果', exact: true }).getByRole('checkbox', { name: '失败', exact: true }).check();

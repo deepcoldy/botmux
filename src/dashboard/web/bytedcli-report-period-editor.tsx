@@ -11,9 +11,10 @@ export function BytedcliReportPeriodEditor({ value, timezone, onChange, disabled
   try { anchor = reportLocalDate(Date.now(), timezone); preview = reportPeriodLabel(resolveReportRanges(value, anchor)); }
   catch { anchor = new Date().toISOString().slice(0, 10); }
   const previous = anchor;
-  return <fieldset className="bytedcli-period-editor" disabled={disabled}>
+  return <>
+    <fieldset className="bytedcli-period-editor" disabled={disabled}>
     <legend>{label}</legend>
-    <label>{text('统计范围', 'Period')}<select aria-label={label} value={mode} onChange={event => {
+    <select aria-label={label} value={mode} onChange={event => {
       const selected = event.currentTarget.value;
       setCustomDays(selected === 'days:custom');
       if (selected.startsWith('days:')) onChange({ kind: 'recent-days', days: selected === 'days:custom' ? 3 : Number(selected.slice(5)) });
@@ -24,8 +25,10 @@ export function BytedcliReportPeriodEditor({ value, timezone, onChange, disabled
       <option value="previous-month">{text('上一个自然月', 'Previous calendar month')}</option>
       <option value="days:custom">{text('自定义连续天数', 'Custom number of days')}</option>
       <option value="custom">{text('自定义多个日期段', 'Custom date ranges')}</option>
-    </select></label>
-    {mode === 'days:custom' && value.kind === 'recent-days' ? <label>{text('连续天数（1–366）', 'Consecutive days (1–366)')}
+    </select>
+    </fieldset>
+    <div className="bytedcli-period-details">
+    {mode === 'days:custom' && value.kind === 'recent-days' ? <label className="bytedcli-period-days">{text('连续天数（1–366）', 'Consecutive days (1–366)')}
       <input type="number" min={1} max={366} value={value.days} aria-label={`${label}: ${text('天数', 'Days')}`}
         onChange={event => onChange({ kind: 'recent-days', days: Number(event.currentTarget.value) })} /></label> : null}
     {value.kind === 'custom' ? <>
@@ -42,7 +45,8 @@ export function BytedcliReportPeriodEditor({ value, timezone, onChange, disabled
       <button type="button" disabled={disabled || value.ranges.length >= 12} aria-label={`${label}: ${text('添加日期段', 'Add range')}`}
         onClick={() => onChange({ kind: 'custom', ranges: [...value.ranges, { start: previous, end: previous }] })}>{text('添加日期段', 'Add range')}</button>
     </> : null}
-    <p className="bytedcli-period-preview">{preview ? `${text('统计期间', 'Report period')}: ${preview}` : text('请检查日期范围。', 'Check the date ranges.')}</p>
-    <small>{text('按当前时区统计完整自然日；多个日期段合并去重。', 'Complete calendar days in the current timezone; overlapping ranges are counted once.')}</small>
-  </fieldset>;
+    <p className="bytedcli-period-preview">{preview ? `${text('统计期间', 'Report period')}: ${preview}` : text('请检查日期范围。', 'Check the date ranges.')}
+      <span>{text('按当前时区统计完整自然日，多个日期段合并去重。', 'Complete calendar days in the current timezone; overlapping ranges are counted once.')}</span></p>
+    </div>
+  </>;
 }
