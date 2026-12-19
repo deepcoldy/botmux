@@ -301,8 +301,6 @@ import { SqliteDurableCoordinationStore } from './services/sqlite-durable-coordi
 import { externalActorAuthorizerFor } from './services/external-actor-authorizer.js';
 import { ExternalAuthorizationCoordinator } from './core/external-authorization-coordinator.js';
 import { buildExternalAuthorizationCard, handleExternalAuthorizationCardAction } from './im/lark/external-authorization-card.js';
-import { createBytedcliDailyHost } from './services/bytedcli-daily-host.js';
-import { handleBytedcliDailyCardAction } from './im/lark/bytedcli-daily-card-handler.js';
 import { beginExternalAuthorizationWait, endExternalAuthorizationWait, setExternalAuthorizationWaitCardObserver } from './core/external-authorization-wait-footer.js';
 import { authorizationContinuationHolds } from './core/external-authorization-lifecycle.js';
 import { effortTaskFingerprint, effortTaskSenderFingerprint, findEffortTaskConfirmation } from './services/codex-effort-task-state.js';
@@ -10376,7 +10374,6 @@ setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body)
 let externalAuthorizationCoordinator: ExternalAuthorizationCoordinator | undefined;
 let localExternalAuthorizationStore: SqliteDurableCoordinationStore | undefined;
 
-let bytedcliDailyHost: ReturnType<typeof createBytedcliDailyHost> | undefined;
 const cardDeps: CardHandlerDeps = {
   activeSessions,
   sessionReply,
@@ -10448,8 +10445,6 @@ const cardDeps: CardHandlerDeps = {
       ? externalAuthorizationCoordinator : undefined,
     localeForBot(appId),
   ),
-  bytedcliDailyCardAction: (data, appId) => handleBytedcliDailyCardAction(data,
-    appId === bytedcliDailyHost?.botAppId ? bytedcliDailyHost.runtime : undefined),
   // 授权成功后重放触发本次申请的原始消息，用户无需再 @ 一遍。
   // replayMessageEvent 由 startLarkEventDispatcher 内部注入到 handlers 上。
   replayGrantedMessage: (data, larkAppId) => {
@@ -44829,15 +44824,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const secretaryV2EscalationTimer = setInterval(escalateSecretaryV2, 2 * 60_000);
   secretaryV2EscalationTimer.unref?.();
 
-  try { bytedcliDailyHost = createBytedcliDailyHost(cfg.larkAppId, config.session.dataDir); }
-  catch (error) { logger.warn(`[bytedcli-daily] initialization failed: ${error instanceof Error ? error.message : String(error)}`); }
-  const scanBytedcliDaily = () => {
-    void bytedcliDailyHost?.runtime.tick().catch(error => logger.warn(`[bytedcli-daily] scan failed: ${error instanceof Error ? error.message : String(error)}`));
-  };
-  const bytedcliDailyTimer = setInterval(scanBytedcliDaily, 60_000);
-  bytedcliDailyTimer.unref?.();
-  scanBytedcliDaily();
-
   const sessionOwnerReminder = new SessionOwnerReminderController({
     load: () => loadSessionOwnerReminderRecords(config.session.dataDir, cfg.larkAppId),
     save: records => saveSessionOwnerReminderRecords(config.session.dataDir, cfg.larkAppId, records),
@@ -46534,8 +46520,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(secretaryV2SweepTimer);
     clearInterval(secretaryV2EscalationTimer);
     clearInterval(sessionOwnerReminderTimer);
-    clearInterval(bytedcliDailyTimer);
-    bytedcliDailyHost?.runtime.stop();
     clearInterval(longTaskReminderTimer);
     clearInterval(grantExpirySweepTimer);
     clearInterval(bytedcliRenewalTimer);
@@ -46834,9 +46818,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(secretaryV2SweepTimer);
     clearInterval(secretaryV2EscalationTimer);
     clearInterval(sessionOwnerReminderTimer);
-    clearInterval(bytedcliDailyTimer);
-    bytedcliDailyHost?.runtime.stop();
-    bytedcliDailyHost?.close();
     clearInterval(longTaskReminderTimer);
     clearInterval(grantExpirySweepTimer);
     clearInterval(bytedcliRenewalTimer);

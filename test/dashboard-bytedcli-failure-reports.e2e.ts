@@ -1,0 +1,87 @@
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { build } from 'esbuild';
+import { chromium } from 'playwright';
+import { expect, it, vi } from 'vitest';
+import { createBytedcliFailurePolicy } from '../src/services/bytedcli-failure-policy.js';
+import { BytedcliFailureReports } from '../src/services/bytedcli-failure-reports.js';
+import { handleBytedcliFailureReportsApi } from '../src/dashboard/bytedcli-failure-reports-api.js';
+import type { BytedcliInvocationView } from '../src/core/bytedcli-invocation-audit.js';
+
+// 非文本断言：真实页面、API、报告组件和配置写入在浏览器中验证；源码 CSS 仅作为浏览器资源。
+it('queries filtered periods and registers one or several commands on desktop and mobile',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'failure-report-browser-'));vi.stubEnv('HOME',root);
+  mkdirSync(join(root,'.botmux'),{mode:0o700});const botsPath=join(root,'.botmux','bots.json');vi.stubEnv('BOTS_CONFIG',botsPath);
+  const bots=[{larkAppId:'cli_demo',larkAppSecret:'fixture-secret',cliId:'codex',triggerUserAuth:{enabled:true,capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'}},
+    {larkAppId:'cli_other',larkAppSecret:'other-secret',cliId:'claude',triggerUserAuth:{enabled:true,capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'}}];
+  const now=Date.parse('2026-12-19T12:00:00Z');
+  const base:BytedcliInvocationView={schema:'botmux.bytedcli-invocation.v1',phase:'result',botAppId:'cli_demo',sessionId:'session-A',requestId:'create',timestamp:'2026-12-19T10:00:00Z',
+    executionMode:'mixed',executionIdentity:'actor',success:false,operationId:'codebase.mr.create',effect:'write',command:['codebase','mr','create','--repo','demo/service','--title','release']};
+  const rows=[base,{...base,requestId:'close',executionIdentity:'none' as const,operationId:'codebase.mr.close',command:['codebase','mr','close','42','--repo','demo/service']},
+    {...base,requestId:'machine',executionIdentity:'machine' as const,operationId:'codebase.repo.get',effect:'read' as const,command:['codebase','repo','get','demo/service']},
+    {...base,requestId:'undeclared',operationId:'unknown.'+'a'.repeat(64),command:['example','item','get']},
+    {...base,requestId:'other',botAppId:'cli_other',operationId:'codebase.mr.close',command:['codebase','mr','close','43','--repo','demo/other']}];
+  const bundle=await build({stdin:{resolveDir:process.cwd(),loader:'tsx',contents:"import {renderBytedcliAuditPage} from './src/dashboard/web/bytedcli-audit-page.tsx';renderBytedcliAuditPage(document.getElementById('root'));"},
+    bundle:true,write:false,platform:'browser',format:'esm',jsx:'automatic',loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"production"'}});
+  const css=readFileSync('src/dashboard/web/design-tokens.css','utf8')+readFileSync('src/dashboard/web/bytedcli-audit.css','utf8');
+  const browser=await chromium.launch({headless:true,args:['--no-sandbox'],...(process.env.BOTMUX_TEST_BROWSER_EXECUTABLE?{executablePath:process.env.BOTMUX_TEST_BROWSER_EXECUTABLE}:{})});
+  try{
+    for(const width of [1280,390]){
+      writeFileSync(botsPath,JSON.stringify(bots),{mode:0o600});const policy=createBytedcliFailurePolicy('cli_demo',botsPath);
+      const reports=new BytedcliFailureReports('cli_demo',{scan:()=>rows,policy:policy.read,apply:policy.apply,now:()=>now,scenario:()=>({text:'示例发布需求',source:'会话输入'})});
+      const otherPolicy=createBytedcliFailurePolicy('cli_other',botsPath),otherReports=new BytedcliFailureReports('cli_other',{scan:()=>rows,policy:otherPolicy.read,apply:otherPolicy.apply,now:()=>now,scenario:()=>({text:'其他机器人示例'})});
+      const context=await browser.newContext({viewport:{width,height:1100},reducedMotion:'reduce'}),writes:any[]=[],queries:any[]=[],errors:string[]=[];
+      await context.addInitScript((at:number)=>{Date.now=()=>at;localStorage.setItem('botmux.dashboard.locale','zh');},now);
+      let hold=false,release:()=>void=()=>{},held:Promise<void>;
+      await context.route('http://failure-report.test/**',async route=>{
+        const request=route.request(),url=new URL(request.url());
+        if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<html lang="zh"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="botmux-csrf" content="fixture-csrf"><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script type="module" src="/entry.js"></script></body></html>'});
+        if(url.pathname==='/entry.js')return route.fulfill({contentType:'application/javascript',body:bundle.outputFiles[0].text});
+        if(url.pathname==='/style.css')return route.fulfill({contentType:'text/css',body:css});
+        if(url.pathname==='/api/bots')return route.fulfill({json:{bots:[{larkAppId:'cli_demo',botName:'示例机器人'},{larkAppId:'cli_other',botName:'其他示例机器人'}]}});
+        if(url.pathname==='/api/bytedcli-audit')return route.fulfill({json:{records:[]}});
+        if(url.pathname.startsWith('/api/bytedcli-failure-reports/')){
+          const body=request.postDataJSON();expect(request.headers()['x-botmux-csrf']).toBe('fixture-csrf');
+          if(url.pathname.endsWith('/register'))writes.push({bot:url.searchParams.get('bot'),body});else queries.push(body);
+          let status=0,output='';
+          await handleBytedcliFailureReportsApi({method:request.method()} as never,{writeHead:(code:number)=>{status=code;},end:(data:string)=>{output=data;}} as never,url,
+            {hostAdmin:true,csrfValid:true,dataDir:root,reports:url.searchParams.get('bot')==='cli_other'?otherReports:reports,validateBot:()=>{},readBody:async()=>body});
+          if(hold&&url.pathname.endsWith('/query')&&url.searchParams.get('bot')==='cli_demo'){hold=false;await held;}
+          return route.fulfill({status,contentType:'application/json',body:output});
+        }
+        return route.fulfill({status:404});
+      });
+      const page=await context.newPage();page.on('pageerror',error=>errors.push(error.message));await page.goto('http://failure-report.test/#/bytedcli-audit');
+      await page.getByLabel('机器人 App ID',{exact:true}).selectOption('cli_demo');await page.getByText('失败报告查询',{exact:true}).click();
+      await page.getByLabel('调用结果',{exact:true}).selectOption('failure');await page.getByLabel('执行身份',{exact:true}).selectOption('user');
+      await page.getByRole('button',{name:'查询报告',exact:true}).click();await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(2);
+      expect(queries.at(-1).filters).toEqual({identity:'user',result:'failure'});
+      await page.getByLabel('执行身份',{exact:true}).selectOption('');await page.getByRole('button',{name:'查询报告',exact:true}).click();
+      await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(4);
+      const create=page.locator('[data-report-item]').filter({hasText:'codebase mr create'}),close=page.locator('[data-report-item]').filter({hasText:'codebase mr close'});
+      await page.getByLabel('选择全部可注册命令',{exact:true}).check();
+      await expect.poll(()=>page.getByRole('button',{name:/批量注册到机器身份/}).isEnabled()).toBe(true);
+      if(process.env.BOTMUX_TEST_WRITE_SCREENSHOTS==='1'){
+        const directory=join(process.cwd(),'docs/assets/bytedcli-failure-reports');mkdirSync(directory,{recursive:true});
+        await create.getByText('查看调用明细与使用场景',{exact:true}).click();
+        await page.screenshot({path:join(directory,`query-${width}.png`),fullPage:true});
+      }
+      await create.getByRole('button',{name:'注册到机器身份',exact:true}).click();
+      await expect.poll(()=>policy.read().botPolicy?.rules['codebase.mr.create']).toBe('machine');
+      await create.getByText('已配置机器身份',{exact:true}).waitFor();expect(writes).toHaveLength(1);
+      await close.getByRole('checkbox').check();await page.getByRole('button',{name:/批量注册到机器身份/}).click();
+      await expect.poll(()=>policy.read().botPolicy?.rules['codebase.mr.close']).toBe('machine');
+      await close.getByText('已配置机器身份',{exact:true}).waitFor();expect(writes).toHaveLength(2);
+      const geometry=await page.evaluate(()=>({width:document.documentElement.scrollWidth,viewport:innerWidth}));expect(geometry.width).toBeLessThanOrEqual(geometry.viewport);
+      // A late query response cannot restore another Bot's report or selection.
+      held=new Promise<void>(resolve=>{release=resolve;});hold=true;
+      await page.getByRole('button',{name:'查询报告',exact:true}).click();await expect.poll(()=>hold).toBe(false);
+      await page.getByLabel('机器人 App ID',{exact:true}).selectOption('cli_other');
+      await page.getByRole('button',{name:'查询报告',exact:true}).click();await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(1);
+      release();await page.locator('[data-report-item]').filter({hasText:'codebase mr close'}).waitFor();
+      expect(writes.every(write=>write.bot==='cli_demo')).toBe(true);expect(otherPolicy.read().botPolicy?.rules).toEqual(undefined);
+      expect(errors).toEqual([]);await context.close();
+    }
+  }finally{await browser.close();vi.unstubAllEnvs();rmSync(root,{recursive:true,force:true});}
+},90_000);

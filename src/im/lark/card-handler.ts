@@ -127,6 +127,7 @@ import { CLEANUP_SESSION_WORKTREE_ACTION, handleSessionWorktreeCleanupAction } f
 import { recordCreatedWorktree } from '../../services/botmux-worktree-store.js';
 import { ttadkConfigModelChoices } from '../../setup/cli-selection.js';
 import { logger } from '../../utils/logger.js';
+import { handleBytedcliDailyCardAction } from './bytedcli-daily-card-handler.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from '../../core/restart-status-card.js';
 import * as sessionStore from '../../services/session-store.js';
 import { applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled } from '../../core/idle-auto-compact.js';
@@ -240,7 +241,6 @@ export interface CardHandlerDeps {
   scheduleIdentityClaimCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** Provider-neutral external actor authorization cards. */
   externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
-  bytedcliDailyCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
   /** 把 passthrough 命令（如 /compact）透传到仍存活的会话。由 daemon 接线到
@@ -2043,8 +2043,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
     return deps.externalAuthorizationCardAction(data, larkAppId);
   }
-  if (value?.action?.startsWith('bytedcli_daily_') && deps.bytedcliDailyCardAction && larkAppId) {
-    return deps.bytedcliDailyCardAction(data, larkAppId);
+  if (value?.action?.startsWith('bytedcli_daily_')) {
+    return handleBytedcliDailyCardAction(data);
   }
 
   // Check ALLOWED_USERS for sensitive actions.

@@ -7,7 +7,6 @@ import { expect, it } from 'vitest';
 import { appendBytedcliInvocation, bytedcliInvocationRoot, type BytedcliInvocationRecord } from '../src/core/bytedcli-invocation-audit.js';
 import { readDashboardBytedcliAudit } from '../src/dashboard/bytedcli-audit-api.js';
 import { selectSessionPage } from '../src/dashboard/session-pagination.js';
-import { DEFAULT_BYTEDCLI_DAILY_SETTINGS } from '../src/core/bytedcli-daily-report.js';
 
 // 非文本断言：真实组件和 CSS 交给浏览器，断言查询、导出、失败恢复和窄屏几何行为。
 it('queries and exports invocation rows, opens archived session details, and recovers from failures on desktop and mobile', async () => {
@@ -65,11 +64,10 @@ it('queries and exports invocation rows, opens archived session details, and rec
         if (url.pathname === '/entry.js') return route.fulfill({ contentType: 'application/javascript', body: bundle.outputFiles[0].text });
         if (url.pathname === '/api/bots') return route.fulfill(botsFail
           ? { status: 503, json: { error: 'unavailable' } } : { json: { bots } });
-        if (url.pathname === '/api/bytedcli-daily') {
+        if (url.pathname.startsWith('/api/bytedcli-failure-reports')) {
           const bot = url.searchParams.get('bot') ?? ''; dailyReads.push(bot);
-          const ownerUnionId = bot === 'cli_demo' ? 'on_demo_owner' : 'on_offline_owner';
-          return route.fulfill({ json: { settings: { ...DEFAULT_BYTEDCLI_DAILY_SETTINGS, ownerUnionId }, revision: bot, reports: [],
-            admins: [{ unionId: ownerUnionId, label: 'Fixture administrator' }], adminsComplete: true } });
+          return route.fulfill({ json: {botAppId:bot,query:{ranges:[],timezone:'Asia/Shanghai',filters:{}},policyRevision:bot,
+            failures:0,unknown:0,successes:0,items:[]} });
         }
         if (url.pathname === '/api/bytedcli-audit') {
           auditReads.push(url.searchParams.get('bot'));
@@ -113,16 +111,17 @@ it('queries and exports invocation rows, opens archived session details, and rec
         mkdirSync(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, { recursive: true });
         await page.screenshot({ path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `bytedcli-audit-${width}.png`), fullPage: true });
       }
-      await page.getByText('定时失败报告与 owner 审批', { exact: true }).click();
+      await page.getByText('失败报告查询', { exact: true }).click();
       await botPicker.selectOption('cli_offline');
       await page.getByText('没有匹配的调用记录。新调用完成后可刷新查看。', { exact: true }).waitFor();
       await expect.poll(() => auditReads.at(-1)).toBe('cli_offline');
+      await page.getByRole('button',{name:'查询报告',exact:true}).click();
       await expect.poll(() => dailyReads.at(-1)).toBe('cli_offline');
-      await expect.poll(() => page.getByLabel('审批 owner（管理员）').inputValue()).toBe('on_offline_owner');
       await botPicker.selectOption('cli_demo');
       await expect.poll(() => page.locator('tbody tr').count()).toBe(3);
       await expect.poll(() => auditReads.at(-1)).toBe('cli_demo');
-      await expect.poll(() => page.getByLabel('审批 owner（管理员）').inputValue()).toBe('on_demo_owner');
+      await page.getByRole('button',{name:'查询报告',exact:true}).click();
+      await expect.poll(() => dailyReads.at(-1)).toBe('cli_demo');
       if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) await page.locator('.bytedcli-audit-filters').screenshot({
         path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `bytedcli-audit-bot-picker-${width}.png`) });
       bots = [initialBots[1]];
@@ -140,7 +139,7 @@ it('queries and exports invocation rows, opens archived session details, and rec
       await page.getByRole('button', { name: '刷新', exact: true }).click();
       await expect.poll(() => botPicker.locator('option').count()).toBe(3);
       await expect.poll(() => page.getByRole('alert').count()).toBe(0);
-      await page.getByText('定时失败报告与 owner 审批', { exact: true }).click();
+      await page.getByText('失败报告查询', { exact: true }).click();
       await page.getByLabel('执行身份', { exact: true }).selectOption('user');
       await expect.poll(() => page.locator('tbody tr').count()).toBe(2);
       await page.getByLabel('调用结果', { exact: true }).selectOption('failure');

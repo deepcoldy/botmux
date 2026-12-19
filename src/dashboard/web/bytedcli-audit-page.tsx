@@ -4,7 +4,7 @@ import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { hashQueryParam } from './dashboard-routes.js';
 import { ui } from './ui.js';
 import './bytedcli-audit.css';
-import { BytedcliDailyPanel } from './bytedcli-daily-panel.js';
+import { BytedcliFailureReportsPanel } from './bytedcli-failure-reports-panel.js';
 import { requestJson } from './dashboard-api.js';
 
 interface AuditBot { larkAppId: string; botName?: string }
@@ -80,7 +80,7 @@ export function BytedcliAuditPage() {
         <option value="">{text('全部结果', 'All results')}</option><option value="success">{text('成功', 'Success')}</option>
         <option value="failure">{text('失败', 'Failure')}</option><option value="unknown">{text('结果未知', 'Unknown')}</option></select></label>
     </div>
-    <BytedcliDailyPanel bot={bot} locale={locale} filters={{ ...(session.trim() ? { session: session.trim() } : {}),
+    <BytedcliFailureReportsPanel bot={bot} locale={locale} filters={{ ...(session.trim() ? { session: session.trim() } : {}),
       ...(identity ? { identity: identity as 'machine' | 'user' | 'none' } : {}), ...(result ? { result: result as 'success' | 'failure' | 'unknown' } : {}) }} />
     {error ? <p role="alert">{error === 'forbidden' ? text('请使用宿主管理员身份查看调用记录。', 'Host administrator access is required.') : text('调用记录读取失败，请刷新重试。', 'Unable to load records. Please retry.')}</p>
       : loading ? <p role="status">{text('正在读取调用记录…', 'Loading invocations…')}</p>

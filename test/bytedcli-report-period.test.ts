@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeReportPeriod, resolveReportRanges, reportRangeContains, reportCron, latestReportCronSlot } from '../src/core/bytedcli-report-period.js';
+import { normalizeReportPeriod, resolveReportRanges, reportRangeContains } from '../src/core/bytedcli-report-period.js';
 
-describe('report date ranges and schedule', () => {
-  it('calculates completed days across months and leap days', () => {
-    expect(resolveReportRanges({ kind: 'recent-days', days: 3 }, '2026-03-02')).toEqual([{ start: '2026-02-27', end: '2026-03-01' }]);
-    expect(resolveReportRanges({ kind: 'recent-days', days: 3 }, '2028-03-02')).toEqual([{ start: '2028-02-28', end: '2028-03-01' }]);
+describe('report query date ranges', () => {
+  it('calculates recent days including today across months and leap days', () => {
+    expect(resolveReportRanges({ kind: 'recent-days', days: 3 }, '2026-03-02')).toEqual([{ start: '2026-02-28', end: '2026-03-02' }]);
+    expect(resolveReportRanges({ kind: 'recent-days', days: 3 }, '2028-03-02')).toEqual([{ start: '2028-02-29', end: '2028-03-02' }]);
     expect(resolveReportRanges({ kind: 'previous-month' }, '2028-03-18')).toEqual([{ start: '2028-02-01', end: '2028-02-29' }]);
   });
   it('merges overlapping and adjacent periods and keeps disjoint ranges', () => {
@@ -22,13 +22,5 @@ describe('report date ranges and schedule', () => {
     expect(() => normalizeReportPeriod({ kind: 'recent-days', days: 0 })).toThrow();
     expect(() => normalizeReportPeriod({ kind: 'custom', ranges: [] })).toThrow();
     expect(() => normalizeReportPeriod({ kind: 'recent-days', days: 3, extra: true })).toThrow();
-  });
-  it('validates five-field cron and finds the latest planned instant in the chosen timezone', () => {
-    const at = Date.parse('2026-12-21T01:00:00Z');
-    expect(latestReportCronSlot('0 9 * * 1', 'Asia/Shanghai', at)).toBe(at);
-    expect(latestReportCronSlot('0 9 * * 1', 'Asia/Shanghai', at + 65_000)).toBe(at);
-    expect(latestReportCronSlot('0 9 * * 1', 'UTC', at)).toBe(Date.parse('2026-12-14T09:00:00Z'));
-    expect(reportCron(' 0 9 * * 1 ', 'Asia/Shanghai').expression).toBe('0 9 * * 1');
-    for (const expr of ['0 25 * * *', '* * * * * *', 'no cron', '0 9 31 2 *']) expect(() => reportCron(expr, 'Asia/Shanghai')).toThrow();
   });
 });

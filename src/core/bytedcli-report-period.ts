@@ -1,5 +1,3 @@
-import { Cron } from 'croner';
-
 export interface BytedcliReportRange { start: string; end: string }
 export type BytedcliReportPeriod = { kind: 'recent-days'; days: number } | { kind: 'previous-month' }
   | { kind: 'custom'; ranges: BytedcliReportRange[] };
@@ -49,12 +47,12 @@ export function normalizeReportPeriod(raw: unknown): BytedcliReportPeriod {
 export function resolveReportRanges(raw: BytedcliReportPeriod, anchor: string): BytedcliReportRange[] {
   if (!validReportDate(anchor)) throw new Error('invalid_report_period');
   const period = normalizeReportPeriod(raw);
-  if (period.kind === 'recent-days') return [{ start: shiftReportDate(anchor, -period.days), end: shiftReportDate(anchor, -1) }];
+  if (period.kind === 'recent-days') return [{ start: shiftReportDate(anchor, 1 - period.days), end: anchor }];
   if (period.kind === 'previous-month') {
     const end = shiftReportDate(anchor.slice(0, 7) + '-01', -1);
     return [{ start: end.slice(0, 7) + '-01', end }];
   }
-  if (period.ranges.some(range => range.end >= anchor)) throw new Error('invalid_report_period');
+  if (period.ranges.some(range => range.end > anchor)) throw new Error('invalid_report_period');
   return period.ranges;
 }
 export function reportRangeContains(ranges: readonly BytedcliReportRange[], date: string): boolean {
@@ -62,26 +60,4 @@ export function reportRangeContains(ranges: readonly BytedcliReportRange[], date
 }
 export function reportPeriodLabel(ranges: readonly BytedcliReportRange[]): string {
   return ranges.map(range => range.start === range.end ? range.start : `${range.start} ~ ${range.end}`).join(' / ');
-}
-export function reportCronWallTime(at: number, timezone: string): string {
-  const parts = new Intl.DateTimeFormat('en', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(at);
-  const value = (kind: string) => parts.find(part => part.type === kind)?.value;
-  return `${value('year')}-${value('month')}-${value('day')}T${value('hour')}:${value('minute')}`;
-}
-export function reportCron(raw: unknown, timezone: string): { expression: string; job: Cron } {
-  if (typeof raw !== 'string' || raw.length > 256 || typeof timezone !== 'string' || timezone.length > 64) throw new Error('invalid_report_cron');
-  const expression = raw.trim().replace(/\s+/g, ' '), parts = expression.split(' ');
-  if (parts.length !== 5 || parts.some(part => !/^[\d*\-,/]+$/.test(part))) throw new Error('invalid_report_cron');
-  try {
-    new Intl.DateTimeFormat('en', { timeZone: timezone }).format();
-    const job = new Cron(expression, { timezone, paused: true });
-    if (!job.nextRun()) throw new Error('no_cron_occurrence');
-    return { expression, job };
-  } catch { throw new Error('invalid_report_cron'); }
-}
-export function latestReportCronSlot(expression: string, timezone: string, now: number): number | undefined {
-  const { job } = reportCron(expression, timezone);
-  // Croner strips milliseconds and searches strictly before its reference.
-  return job.previousRuns(1, new Date(Math.floor(now / 1000) * 1000 + 1000))[0]?.getTime();
 }

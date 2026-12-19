@@ -1,5 +1,7 @@
 # bytedcli 每日失败报告与 owner 身份登记
 
+> 此历史方案已由 [失败报告查询与管理员直接登记](2026-12-19-bytedcli-failure-query-registration.md) 取代；定时投递与 owner 审批已停用。
+
 目标：按天完整统计 Botmux 包装器/broker 记录的失败调用及使用场景，向指定 Bot 的 owner 私信审批卡片；勾选只修改该 Bot 的机器身份规则。
 
 ## 边界

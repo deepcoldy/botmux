@@ -1,5 +1,7 @@
 # bytedcli 定时失败报告
 
+> 此历史方案已由 [失败报告查询与管理员直接登记](2026-12-19-bytedcli-failure-query-registration.md) 取代；定时投递与 owner 审批已停用。
+
 在 `feat/bytedcli-daily-owner-approval` 扩展现有报告与 owner 审批。owner 候选为所选 Bot 的管理员；多个统计期间合并、去重，生成一份报告。
 
 ## 配置与身份

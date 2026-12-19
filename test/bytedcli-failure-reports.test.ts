@@ -1,0 +1,109 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, promises as fsp } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { BytedcliFailureReports } from '../src/services/bytedcli-failure-reports.js';
+import { createBytedcliFailurePolicy } from '../src/services/bytedcli-failure-policy.js';
+import type { BytedcliInvocationView } from '../src/core/bytedcli-invocation-audit.js';
+import { queryBytedcliInvocations } from '../src/core/bytedcli-invocation-audit.js';
+import { BytedcliBrokerAudit } from '../src/core/bytedcli-broker-audit.js';
+import { parseBytedcliOperationPolicy, resolveBytedcliCustomCommandRule } from '../src/core/bytedcli-operation-policy-config.js';
+import { withBytedcliRegistrySync } from '../src/core/bytedcli-registry-context.js';
+const roots: string[] = [];
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); roots.splice(0).forEach(root => rmSync(root, {recursive:true,force:true})); });
+const bot='cli_fixture', now=Date.parse('2026-12-19T12:00:00Z');
+const query={period:{kind:'recent-days',days:1},timezone:'Asia/Shanghai',filters:{result:'failure'}};
+const invocation=(extra:Partial<BytedcliInvocationView>={}):BytedcliInvocationView=>({schema:'botmux.bytedcli-invocation.v1',phase:'result',botAppId:bot,
+  sessionId:'session-A',requestId:'request-A',timestamp:'2026-12-19T10:00:00Z',executionMode:'mixed',executionIdentity:'actor',success:false,
+  operationId:'codebase.mr.create',effect:'write',command:['codebase','mr','create','--repo','demo/service','--title','release'],...extra});
+function fixture(rows:BytedcliInvocationView[]=[invocation()]){
+  const root=mkdtempSync(join(tmpdir(),'failure-reports-'));roots.push(root);vi.stubEnv('HOME',root);
+  const home=join(root,'.botmux');mkdirSync(home,{mode:0o700});const botsPath=join(home,'bots.json');vi.stubEnv('BOTS_CONFIG',botsPath);
+  const bots=[{larkAppId:bot,larkAppSecret:'fixture-secret',cliId:'codex',triggerUserAuth:{enabled:true,capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'}},
+    {larkAppId:'cli_other',larkAppSecret:'other-secret',cliId:'claude',customField:'preserve'}];
+  writeFileSync(botsPath,JSON.stringify(bots),{mode:0o600});const policy=createBytedcliFailurePolicy(bot,botsPath);
+  const reports=new BytedcliFailureReports(bot,{scan:()=>rows,policy:policy.read,apply:policy.apply,scenario:()=>({text:'发布需求'}),now:()=>now});
+  return {reports,policy,bots,botsPath,rows};
+}
+describe('query-backed command registration',()=>{
+  it('registers a failed user-identity command and reports its new effective machine identity',async()=>{
+    const f=fixture(),before=f.reports.query(query),item=before.items[0];expect(item.change).toBeDefined();
+    expect(await f.reports.register(query,before.policyRevision,[item.id],before.revision)).toMatchObject({registered:1});
+    expect(f.policy.read().botPolicy?.rules).toEqual({'codebase.mr.create':'machine'});
+    expect(f.reports.query(query).items[0]).toMatchObject({blockedReason:'already_machine',change:undefined});
+    expect(JSON.parse(readFileSync(f.botsPath,'utf8'))[1]).toEqual(f.bots[1]);
+  });
+  it('validates an entire batch before committing any command',async()=>{
+    const f=fixture([invocation(),invocation({requestId:'missing',operationId:'unknown.'+'a'.repeat(64),command:['unregistered','get']})]);
+    const before=f.reports.query(query);expect(before.items.some(item=>!item.change)).toBe(true);
+    await expect(f.reports.register(query,before.policyRevision,before.items.map(item=>item.id),before.revision)).rejects.toThrow('candidate_not_authorized');
+    expect(JSON.parse(readFileSync(f.botsPath,'utf8'))).toEqual(f.bots);
+  });
+  it('registers multiple commands in one guarded policy update',async()=>{
+    const f=fixture([invocation(),invocation({requestId:'close',operationId:'codebase.mr.close',command:['codebase','mr','close','42','--repo','demo/service']})]);
+    const before=f.reports.query(query);expect(before.items.every(item=>item.change)).toBe(true);
+    expect(await f.reports.register(query,before.policyRevision,before.items.map(item=>item.id),before.revision)).toMatchObject({registered:2});
+    expect(f.policy.read().botPolicy?.rules).toEqual({'codebase.mr.create':'machine','codebase.mr.close':'machine'});
+  });
+  it('preserves a manual edit made after the query',async()=>{
+    const f=fixture(),before=f.reports.query(query),changed=structuredClone(f.bots);changed[1].customField='administrator-edit';
+    writeFileSync(f.botsPath,JSON.stringify(changed));
+    await expect(f.reports.register(query,before.policyRevision,[before.items[0].id],before.revision)).rejects.toThrow('config_changed');
+    expect(JSON.parse(readFileSync(f.botsPath,'utf8'))).toEqual(changed);
+  });
+  it('re-queries audit evidence and refuses a command whose failure was corrected',async()=>{
+    const f=fixture(),before=f.reports.query(query);f.rows[0]={...f.rows[0],success:true};
+    await expect(f.reports.register(query,before.policyRevision,[before.items[0].id],before.revision)).rejects.toThrow('report_changed');
+    expect(JSON.parse(readFileSync(f.botsPath,'utf8'))).toEqual(f.bots);
+  });
+  it('rejects changed evidence even when another failure remains in the same command group',async()=>{
+    const f=fixture([invocation(),invocation({requestId:'request-B'})]),before=f.reports.query(query);
+    f.rows[0]={...f.rows[0],success:true};
+    await expect(f.reports.register(query,before.policyRevision,[before.items[0].id],before.revision)).rejects.toThrow('report_changed');
+    expect(JSON.parse(readFileSync(f.botsPath,'utf8'))).toEqual(f.bots);
+  });
+  it('rechecks persisted audit evidence after a delayed temp write and before atomic rename',async()=>{
+    const f=fixture(),audit=join(f.botsPath.slice(0,f.botsPath.lastIndexOf('/')),'test-audit');
+    const writer=new BytedcliBrokerAudit(audit),record={daemonBootId:'boot-A',botAppId:bot,sessionId:'session-A',turnId:'turn-A',identityTurnId:'identity-A',
+      workerGeneration:1,dispatchAttempt:1,policyFingerprint:'sha256:policy',requestId:'request-A',operationId:'codebase.mr.create',catalogVersion:'2026-11-27.2',
+      effect:'write' as const,accountFingerprint:'sha256:account',source:'local' as const,resources:{repo:'demo/service'},inputDigest:'sha256:input',
+      timestamp:'2026-12-19T10:00:00Z',executionIdentity:'actor' as const,actorOpenId:'ou_fixture'};
+    await writer.append({...record,phase:'result',resultRevision:1,outcome:'failed',success:false});
+    let at=now,release:()=>void=()=>{},enter:()=>void=()=>{};
+    const entered=new Promise<void>(resolve=>{enter=resolve;});
+    const waits:Array<{at:number,resolve:()=>void}>=[];
+    const clock={wait:(ms:number)=>new Promise<void>(resolve=>waits.push({at:at+ms,resolve})),tick:(ms:number)=>{at+=ms;for(const wait of waits)if(wait.at<=at)wait.resolve();}};
+    const reports=new BytedcliFailureReports(bot,{scan:()=>queryBytedcliInvocations([audit],{botAppId:bot,limit:null}),
+      policy:f.policy.read,apply:f.policy.apply,scenario:()=>({text:'持久审计记录'}),now:()=>at});
+    const before=reports.query(query),write=fsp.writeFile;
+    vi.spyOn(fsp,'writeFile').mockImplementation(async(...args:Parameters<typeof fsp.writeFile>)=>{
+      await write(...args);
+      if(String(args[0]).startsWith(f.botsPath+'.tmp.')){enter();await clock.wait(1000);}
+    });
+    const pending=reports.register(query,before.policyRevision,[before.items[0].id],before.revision).then(()=>({error:''}),error=>({error:error.message}));
+    await Promise.race([entered,pending.then(result=>{throw new Error('registration_finished_before_temp_write:'+result.error);})]);
+    release=()=>clock.tick(1000);
+    await writer.append({...record,phase:'result',resultRevision:2,outcome:'completed',success:true,timestamp:new Date(now+500).toISOString()});release();
+    expect(await pending).toEqual({error:'report_changed'});expect(reports.query(query).failures).toBe(0);
+    expect(JSON.parse(readFileSync(f.botsPath,'utf8'))).toEqual(f.bots);
+  });
+  it('retains session, identity and result filters and uses local start dates',()=>{
+    const f=fixture([invocation({startedAt:'2026-12-18T16:30Z'}),invocation({requestId:'other',sessionId:'session-B'}),
+      invocation({requestId:'success',success:true,executionIdentity:'machine'})]);
+    const result=f.reports.query({...query,filters:{session:'session-A',identity:'user',result:'failure'}});
+    expect(result.failures).toBe(1);expect(result.items[0].invocations.map(row=>row.requestId)).toEqual(['request-A']);
+    expect(f.reports.query({...query,filters:{identity:'machine',result:'success'}})).toMatchObject({failures:0,successes:1});
+    expect(f.reports.query({...query,period:{kind:'custom',ranges:[{start:'2026-12-18',end:'2026-12-18'}]}}).items).toEqual([]);
+  });
+  it('changes only identity for an existing parameterized declaration',async()=>{
+    const f=fixture([invocation({operationId:undefined,command:['--json','--site','cn','libra','experiment','report','--flight-id','123'],effect:'read'})]);
+    const initial=f.policy.read(),declaration={path:['libra','experiment','report'],rule:'actor',effect:'read',parameters:{flags:[{name:'--flight-id',type:'integer',min:1,required:true}],positionals:[]}};
+    const policy=withBytedcliRegistrySync(initial.registry,()=>parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v2',cliVersion:initial.registry.cliVersion,
+      catalogVersion:initial.registry.catalogVersion,rules:{},customCommands:[declaration]}));
+    const bots=JSON.parse(readFileSync(f.botsPath,'utf8'));bots[0].triggerUserAuth.bytedcliOperationPolicy=policy;writeFileSync(f.botsPath,JSON.stringify(bots));
+    const before=f.reports.query(query);expect(before.items[0]).toMatchObject({change:expect.anything()});
+    await f.reports.register(query,before.policyRevision,[before.items[0].id],before.revision);const current=f.policy.read();
+    expect(current.botPolicy?.customCommands?.[0].parameters).toEqual(policy!.customCommands![0].parameters);
+    withBytedcliRegistrySync(current.registry,()=>expect(resolveBytedcliCustomCommandRule(['--json','--site','cn','libra','experiment','report','--flight-id','456'],current.globalPolicy,current.botPolicy).identity).toBe('machine'));
+  });
+});

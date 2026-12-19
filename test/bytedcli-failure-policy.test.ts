@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createBytedcliDailyPolicy, dailyTargetPolicy } from '../src/services/bytedcli-daily-policy.js';
-import { buildBytedcliDailyReport, DEFAULT_BYTEDCLI_DAILY_SETTINGS } from '../src/core/bytedcli-daily-report.js';
+import { createBytedcliFailurePolicy, failureReportTargetPolicy } from '../src/services/bytedcli-failure-policy.js';
+import { buildBytedcliFailureReport } from '../src/core/bytedcli-failure-report.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { resolveBytedcliOperationRule } from '../src/core/bytedcli-operation-policy-config.js';
 import { withBytedcliRegistrySync } from '../src/core/bytedcli-registry-context.js';
@@ -17,16 +17,15 @@ function fixture() {
     triggerUserAuth: { enabled: true, capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor' } },
   { larkAppId: 'cli_other', larkAppSecret: 'other-secret', cliId: 'claude', customField: 'preserve' }];
   writeFileSync(botsPath, JSON.stringify(bots), { mode: 0o600 });
-  const policy = createBytedcliDailyPolicy('cli_fixture', botsPath), snapshot = policy.read();
-  const report = buildBytedcliDailyReport({ botAppId: 'cli_fixture', date: '2026-12-18', settings: { ...DEFAULT_BYTEDCLI_DAILY_SETTINGS,
-    enabled: true, ownerUnionId: 'on_owner', allowWrite: true }, settingsRevision: 'settings', snapshot, now: Date.parse('2026-12-19T01:00Z'),
+  const policy = createBytedcliFailurePolicy('cli_fixture', botsPath), snapshot = policy.read();
+  const report = buildBytedcliFailureReport({ botAppId: 'cli_fixture', query: {ranges:[{start:'2026-12-18',end:'2026-12-18'}],timezone:'Asia/Shanghai',filters:{result:'failure'}}, snapshot, now: Date.parse('2026-12-19T01:00Z'),
     rows: [{ schema: 'botmux.bytedcli-invocation.v1', phase: 'result', botAppId: 'cli_fixture', sessionId: 'session', requestId: 'request',
       timestamp: '2026-12-18T10:00Z', command: ['codebase', 'mr', 'create', '--repo', 'demo/service', '--title', 'release'],
       operationId: 'codebase.mr.create', effect: 'write', executionMode: 'mixed', executionIdentity: 'none', success: false }],
     scenario: () => ({ text: '版本发布' }) });
-  return { root, home, botsPath, bots, policy, snapshot, target: dailyTargetPolicy(snapshot, report.items) };
+  return { root, home, botsPath, bots, policy, snapshot, target: failureReportTargetPolicy(snapshot, report.items) };
 }
-describe('owner approval uses the existing Bot policy writer', () => {
+describe('report registration uses the existing Bot policy writer', () => {
   it('makes only the selected Bot command use machine identity and preserves unrelated CLI/Bot settings', async () => {
     const f = fixture(); await f.policy.apply(f.target, f.snapshot.revision, () => {});
     const current = f.policy.read(), stored = JSON.parse(readFileSync(f.botsPath, 'utf8'));
@@ -44,9 +43,9 @@ describe('owner approval uses the existing Bot policy writer', () => {
     await expect(f.policy.apply(f.target, f.snapshot.revision, () => {})).rejects.toThrow('config_changed');
     expect(JSON.parse(readFileSync(f.botsPath, 'utf8'))).toEqual(changed);
   });
-  it('checks the approval guard inside the existing before-commit boundary', async () => {
+  it('checks the registration guard inside the existing before-commit boundary', async () => {
     const f = fixture(); let checks = 0;
-    await expect(f.policy.apply(f.target, f.snapshot.revision, () => { if (++checks >= 2) throw new Error('daily_card_expired'); })).rejects.toThrow('daily_card_expired');
+    await expect(f.policy.apply(f.target, f.snapshot.revision, () => { if (++checks >= 2) throw new Error('registration_cancelled'); })).rejects.toThrow('registration_cancelled');
     expect(JSON.parse(readFileSync(f.botsPath, 'utf8'))).toEqual(f.bots);
   });
 });
