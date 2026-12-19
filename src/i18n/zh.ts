@@ -201,6 +201,11 @@ export const messages: Record<string, string> = {
   'terminal.status.suspended.detail': '该会话当前已挂起，只读链接不会唤醒它。在飞书话题里发一条消息，或登录后重新打开 Web 终端，即可恢复会话。',
 
   // ─── Card buttons ────────────────────────────────────────────────────────
+  'card.btn.execution_details': '📋 查看执行明细',
+  'card.btn.execution_tools': '📋 查看执行明细（{count} 条工具记录）',
+  'card.action.details_unavailable': '本轮执行明细不可用，请查看最新的任务卡片。',
+  'card.action.details_opening': '正在当前会话中打开执行明细。',
+  'card.action.details_existing': '本轮执行明细已在当前会话中显示。',
   'card.btn.open_terminal': '🖥️ 打开 Web 终端',
   'card.btn.open_writable_terminal': '🖥️ 打开可操作 Web 终端',
   'card.group_join.title': '入群预排查',

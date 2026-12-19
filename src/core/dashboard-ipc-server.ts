@@ -577,9 +577,13 @@ import { DEFAULT_LONG_TASK_REMINDER } from '../services/long-task-reminder-polic
 import { updateLongTaskReminderConfig } from '../services/long-task-reminder-config-store.js';
 import { updateSessionTagConfig } from '../services/session-tag-config-store.js';
 import { updateBotCompiledWikiConfig } from '../services/compiled-wiki-config-store.js';
+import { buildPlatformDashboardLoginUrl } from './dashboard-url.js';
+import { resolveDashboardOrigin } from './workbench-link.js';
+import { buildBotMemoryProposalCard } from '../im/lark/bot-memory-card.js';
 import {
   abortBotMemoryCompile,
   addBotMemoryNote,
+  approveBotMemoryProposal,
   BOT_MEMORY_APP_HEADER,
   BotMemoryError,
   deleteBotMemoryPage,
@@ -589,6 +593,8 @@ import {
   getBotMemoryOverview,
   getBotMemoryPage,
   lintBotMemory,
+  registerBotMemoryProposalHooks,
+  rejectBotMemoryProposal,
   rollbackBotMemory,
   saveBotMemoryPage,
   startBotMemoryScheduler,
@@ -597,6 +603,7 @@ import {
   waitForBotMemoryAbortOrCommitSettlement,
   type BotMemoryAnalyzerFactory,
   type BotMemoryOptions,
+  type BotMemoryProposal,
 } from '../services/bot-memory.js';
 import {
   selectIdleSuspendCandidates,
@@ -19760,10 +19767,41 @@ interface RequestBotMemoryLifecycle {
 }
 const requestBotMemoryLifecycles = new WeakMap<IncomingMessage, RequestBotMemoryLifecycle>();
 
+function botMemoryDashboardUrl(appId: string): string | undefined {
+  const path = `/#/bot-defaults?bot=${encodeURIComponent(appId)}&tab=memory`;
+  const login = buildPlatformDashboardLoginUrl(path);
+  if (login?.startsWith('https://')) return login;
+  const base = resolveDashboardOrigin();
+  return base && /^https?:\/\//.test(base) ? base + path : undefined;
+}
+
+function botMemoryCardMeta(appId: string): { botName: string; english: boolean; dashboardUrl?: string } {
+  let botName = appId;
+  try { botName = effectiveBotDisplayName(getBot(appId), appId); } catch { /* fallback to appId */ }
+  return {
+    botName,
+    english: localeForBot(appId) === 'en',
+    dashboardUrl: botMemoryDashboardUrl(appId),
+  };
+}
+
 async function botMemoryRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  action: '' | 'enable' | 'disable' | 'page' | 'notes' | 'compile' | 'settings' | 'lint' | 'history' | 'rollback',
+  action:
+    | ''
+    | 'enable'
+    | 'disable'
+    | 'page'
+    | 'notes'
+    | 'compile'
+    | 'settings'
+    | 'lint'
+    | 'history'
+    | 'rollback'
+    | 'proposal-approve'
+    | 'proposal-reject',
+  rawProposalId?: string,
 ): Promise<void> {
   res.setHeader('cache-control', 'no-store');
   if (!isTrustedHostIpcRequest(req)) {
@@ -19864,6 +19902,21 @@ async function botMemoryRequest(
     if (action === 'rollback' && method === 'POST') {
       return jsonRes(res, 200, await rollbackBotMemory(appId, body, opts));
     }
+    if ((action === 'proposal-approve' || action === 'proposal-reject') && method === 'POST') {
+      let proposalId = '';
+      try {
+        proposalId = decodeURIComponent(rawProposalId ?? '');
+      } catch {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_proposal_id' });
+      }
+      if (!proposalId) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_proposal_id' });
+      }
+      const result = action === 'proposal-approve'
+        ? await approveBotMemoryProposal(appId, proposalId, { ...opts, resolvedBy: 'dashboard' })
+        : await rejectBotMemoryProposal(appId, proposalId, { ...opts, resolvedBy: 'dashboard' });
+      return jsonRes(res, 200, result);
+    }
     return jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
   } catch (err) {
     if (err instanceof BotMemoryError) {
@@ -19886,6 +19939,8 @@ ipcRoute('PUT', '/api/bot-memory/settings', (req, res) => botMemoryRequest(req, 
 ipcRoute('POST', '/api/bot-memory/lint', (req, res) => botMemoryRequest(req, res, 'lint'));
 ipcRoute('GET', '/api/bot-memory/history', (req, res) => botMemoryRequest(req, res, 'history'));
 ipcRoute('POST', '/api/bot-memory/rollback', (req, res) => botMemoryRequest(req, res, 'rollback'));
+ipcRoute('POST', '/api/bot-memory/proposals/:proposalId/approve', (req, res, params) => botMemoryRequest(req, res, 'proposal-approve', params.proposalId));
+ipcRoute('POST', '/api/bot-memory/proposals/:proposalId/reject', (req, res, params) => botMemoryRequest(req, res, 'proposal-reject', params.proposalId));
 
 // Per-bot skill policy. Dashboard uses this for attach/detach; JSON policy
 // still shares the same applyConfigField path as /botconfig.
@@ -20851,6 +20906,39 @@ export function startIpcServer(opts: {
     // barrier. The controller never depends on the removed workspace/process.
     workspaceRecycleRuntime.start();
     let botMemoryReady = !opts.ready;
+    let proposalHooksRegistered = false;
+    if (opts.coreOnlyPublicRoutes !== true) {
+      proposalHooksRegistered = true;
+      registerBotMemoryProposalHooks({
+        onCreated: async (appId: string, proposal: BotMemoryProposal) => {
+          const ownerOpenId = getStrictOwnerOpenId(appId);
+          if (!ownerOpenId) return;
+          try {
+            const cardJson = buildBotMemoryProposalCard(proposal, botMemoryCardMeta(appId));
+            const cardMessageId = await larkClient.sendUserMessage(
+              appId,
+              ownerOpenId,
+              cardJson,
+              'interactive',
+              proposal.id,
+            );
+            return { cardMessageId, ownerOpenId };
+          } catch (err) {
+            logger.warn(`[bot-memory] failed to send proposal card (${appId}/${proposal.id}): ${err instanceof Error ? err.message : String(err)}`);
+            return {};
+          }
+        },
+        onResolved: async (appId: string, proposal: BotMemoryProposal) => {
+          if (!proposal.cardMessageId) return;
+          try {
+            const cardJson = buildBotMemoryProposalCard(proposal, botMemoryCardMeta(appId));
+            await larkClient.updateMessage(appId, proposal.cardMessageId, cardJson);
+          } catch (err) {
+            logger.warn(`[bot-memory] failed to update proposal card (${appId}/${proposal.id}): ${err instanceof Error ? err.message : String(err)}`);
+          }
+        },
+      });
+    }
     const botMemoryScheduler = opts.coreOnlyPublicRoutes === true
       ? undefined
       : startBotMemoryScheduler({
@@ -20867,6 +20955,10 @@ export function startIpcServer(opts: {
     const stopBotMemorySafely = (): Promise<void> => {
       if (!botMemoryStopPromise) {
         botMemoryServerStopping = true;
+        if (proposalHooksRegistered) {
+          proposalHooksRegistered = false;
+          registerBotMemoryProposalHooks({ onCreated: undefined, onResolved: undefined });
+        }
         botMemoryStopPromise = (async () => {
           if (cachedLarkAppId) {
             abortBotMemoryCompile(cachedLarkAppId);

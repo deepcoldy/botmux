@@ -1,5 +1,9 @@
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
+import { BOT_MEMORY_PROPOSAL_ACTION, buildBotMemoryProposalCard } from './bot-memory-card.js';
+import { approveBotMemoryProposal, BotMemoryError, getBotMemoryProposal, rejectBotMemoryProposal } from '../../services/bot-memory.js';
+import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
+import { resolveDashboardOrigin } from '../../core/workbench-link.js';
 import { getOncallImprovementRuntime } from '../../services/oncall-improvement/runtime.js';
 import { recentRepoChoices } from '../../core/recent-repo-choices.js';
 import { answerDispatchTaskConsent, TASK_CONSENT_ACTION } from './dispatch-task-consent.js';
@@ -34,7 +38,7 @@ import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
 import { replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
-import { getBot, getAllBots, getOwnerOpenId } from '../../bot-registry.js';
+import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_PROMPT_FIELD } from './next-step-card.js';
 import { noteReplyCardTurnStarted } from '../../core/reply-card-turn-start.js';
@@ -190,6 +194,7 @@ import { runWorktreeCleanupJob, scrubWorktreeCleanupError } from '../../core/wor
 import { isRemoteBackendSession, resolvePairedSpawnBackendType } from '../../core/persistent-backend.js';
 import { sessionConfiguredRuntimeDisplayName } from '../../core/cli-runtime-display.js';
 import { worktreeSlugFromContextAI } from '../../services/worktree-slug-ai.js';
+import { openCodexAppDetails } from './cot-message.js';
 import { t, localeForBot, isLocale, type Locale } from '../../i18n/index.js';
 import { agentManagedNoteSuffix } from '../../services/agent-managed-config-note.js';
 import { SCHEDULE_IDENTITY_ACTION_PREFIX } from './schedule-identity-claim-card.js';
@@ -2076,6 +2081,84 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       afterAck: async () => {
         if (result === 'approved') runtime.processApplies();
         await runtime.refreshCard(value.proposalId);
+      },
+    };
+  }
+  if (value?.action === BOT_MEMORY_PROPOSAL_ACTION) {
+    const english = !!(larkAppId && localeForBot(larkAppId) === 'en');
+    const refused = { toast: { type: 'warning', content: english ? 'Owner required or card expired' : '仅主人可操作，或卡片已失效' } };
+    if (
+      !larkAppId
+      || !operatorOpenId
+      || !cardMessageId
+      || typeof value.proposalId !== 'string'
+      || typeof value.nonce !== 'string'
+      || (value.decision !== 'approve' && value.decision !== 'reject')
+    ) return refused;
+    const owner = getStrictOwnerOpenId(larkAppId);
+    if (!owner || operatorOpenId !== owner) return refused;
+    const memoryOpts = {
+      dataDir: config.session.dataDir,
+      listSessions: () => sessionStore.listSessionsStrict(),
+    };
+    const proposalId = value.proposalId;
+    const nonce = value.nonce;
+    const decision = value.decision;
+    const proposal = getBotMemoryProposal(larkAppId, proposalId, memoryOpts);
+    if (
+      !proposal
+      || proposal.status !== 'pending'
+      || !proposal.cardMessageId
+      || cardMessageId !== proposal.cardMessageId
+      || nonce !== proposal.nonce
+    ) return refused;
+    const resolveOpts = {
+      ...memoryOpts,
+      resolvedBy: `lark:${operatorOpenId}`,
+      cardNonce: nonce,
+      cardMessageId,
+    };
+    const refreshFallbackCard = async () => {
+      try {
+        const latest = getBotMemoryProposal(larkAppId, proposalId, memoryOpts);
+        if (!latest?.cardMessageId) return;
+        let botName = larkAppId;
+        try { botName = effectiveBotDisplayName(getBot(larkAppId), larkAppId); } catch { /* fallback to appId */ }
+        const path = `/#/bot-defaults?bot=${encodeURIComponent(larkAppId)}&tab=memory`;
+        const login = buildPlatformDashboardLoginUrl(path);
+        const origin = resolveDashboardOrigin();
+        const dashboardUrl = login?.startsWith('https://')
+          ? login
+          : (origin && /^https?:\/\//.test(origin) ? origin + path : undefined);
+        const cardJson = buildBotMemoryProposalCard(latest, { botName, english, dashboardUrl });
+        await updateMessage(larkAppId, latest.cardMessageId, cardJson);
+      } catch (refreshErr) {
+        logger.warn(`[bot-memory] fallback card refresh failed (${larkAppId}/${proposalId}): ${refreshErr instanceof Error ? refreshErr.message : String(refreshErr)}`);
+      }
+    };
+    return {
+      toast: {
+        type: 'info',
+        content: decision === 'approve'
+          ? (english ? 'Applying memory changes…' : '正在应用记忆变更…')
+          : (english ? 'Proposal rejected' : '已忽略本次记忆提案'),
+      },
+      afterAck: async () => {
+        try {
+          if (decision === 'approve') {
+            await approveBotMemoryProposal(larkAppId, proposalId, resolveOpts);
+          } else {
+            await rejectBotMemoryProposal(larkAppId, proposalId, resolveOpts);
+          }
+        } catch (err) {
+          const code = err instanceof BotMemoryError ? err.code : 'unknown';
+          logger.warn(`[bot-memory] card decision failed (${larkAppId}/${proposalId}, ${decision}, ${code}): ${err instanceof Error ? err.message : String(err)}`);
+          // approveBotMemoryProposal already fires onResolved when marking conflict;
+          // only fall back here for non-conflict errors to avoid duplicate updateMessage calls.
+          if (code !== 'proposal_conflict') {
+            await refreshFallbackCard();
+          }
+        }
       },
     };
   }
@@ -6618,6 +6701,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       logger.info(`[${tag(ds)}] compact_session: /compact passthrough sent`);
       return { toast: { type: 'success', content: t('card.action.compact_sent', { cliName: sessionCliDisplayName(ds) }, locDs) } };
+    }
+
+    if (actionType === 'open_execution_details') {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      const rejected = () => ({ toast: { type: 'warning' as const, content: t('card.action.details_unavailable', undefined, loc) } });
+      if (!ds || !operatorOpenId || ds.larkAppId !== larkAppId || ds.session.status !== 'active'
+        || isSessionTransferring(ds) || isStreamingCardParkedOrPending(ds)
+        || rootId !== sessionAnchorId(ds) || value.session_id !== ds.session.sessionId
+        || !cardMessageId || cardMessageId !== ds.streamCardId || !ds.streamCardNonce || value.card_nonce !== ds.streamCardNonce
+        || (data.context?.open_chat_id && data.context.open_chat_id !== ds.chatId)
+        || typeof value.detail_token !== 'string') return rejected();
+      const result = openCodexAppDetails(ds, value.detail_token);
+      if (result === 'unavailable') return rejected();
+      return { toast: { type: 'info' as const, content: t(result === 'opening'
+        ? 'card.action.details_opening' : 'card.action.details_existing', undefined, loc) } };
     }
 
     // bots.json streamingCardCommandButtons: type one configured slash command
