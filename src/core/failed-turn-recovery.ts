@@ -547,7 +547,13 @@ export function recordFailedTurnTerminal(
     // now supply that route, so the fast path must also wait for it.
     const replayAlreadyRecorded = !capacityReplayEnrichmentPending(ds, previous, terminal, context);
     if (authenticationAlreadyRecorded && callerAlreadyRecorded && replayAlreadyRecorded) {
+      // Persist the reflush first; a write failure must skip observation. The
+      // authentication observer is idempotent per credential revision and
+      // notice claim, so an exact redelivery safely retries a transient first
+      // observation failure (e.g. health-store write/ENOSPC) instead of leaving
+      // credential health permanently unknown. No authentication => no-op.
       store.updateSession(ds.session);
+      observeAuthenticationFailure(ds, previous);
       return;
     }
   }

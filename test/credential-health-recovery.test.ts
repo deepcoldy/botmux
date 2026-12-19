@@ -129,6 +129,37 @@ describe('actual native worker credential domain', () => {
     expect(ds.session.lastFailedTurn!.authentication).toEqual({ domain, revision: 1 });
     expect(health.read(domain)).toMatchObject({ state: 'auth-required', revision: 1 });
   });
+
+  it('retries the auth observer on an exact fast-path redelivery after a transient health write failure', () => {
+    vi.spyOn(botRegistry, 'getOwnerOpenId').mockReturnValue(undefined);
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    const health = modelCredentialHealthStore();
+    const domain = credentialDomain('/observer-retry-root', '/native/traecli');
+    const failureSpy = vi.spyOn(health, 'failure');
+    // The first observation's health write fails transiently; the observer swallows it.
+    failureSpy.mockImplementationOnce(() => { throw new Error('ENOSPC'); });
+
+    const turnId = 'schedule:direct01:77777777-7777-4777-8777-777777777777';
+    const caller = { senderType: 'user', source: 'schedule_creator', taskId: 'direct01',
+      requestLarkAppId: 'app', requestUserOpenId: 'ou_original' };
+    const ds = { larkAppId: 'app', chatId: 'oc_chat', workerGeneration: 2,
+      session: { sessionId: 's', status: 'active', workerGeneration: 2,
+        lastFailedTurn: {
+          turnId, status: 'failed', errorCode: 'codex_auth_failed', failedAt: '2026-12-19T07:00:00.000Z',
+          userPrompt: 'p', cliInput: 'i', retryCount: 0, silent: true,
+          trustedCaller: caller, authentication: { domain, revision: 0 },
+        } },
+      lastCliInputTurnId: turnId, lastUserPrompt: 'p', lastCliInput: 'i' } as unknown as DaemonSession;
+    const terminal = { turnId, status: 'failed' as const, errorCode: 'codex_auth_failed' };
+    const context = { workerGeneration: 2, caller: caller as any, silent: true };
+
+    recordFailedTurnTerminal(ds, terminal, context);
+    expect(failureSpy).toHaveBeenCalledTimes(1);
+    // Exact redelivery hits the fast reflush path and must retry the observer.
+    recordFailedTurnTerminal(ds, terminal, context);
+    expect(failureSpy).toHaveBeenCalledTimes(2);
+    expect(health.read(domain)).toMatchObject({ state: 'auth-required', revision: 0 });
+  });
 });
 
 describe('credential health metadata', () => {
