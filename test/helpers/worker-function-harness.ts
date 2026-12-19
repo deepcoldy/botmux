@@ -60,6 +60,7 @@ import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason } from '../
 import { readPluginRegistry } from '../../src/services/plugin-registry-store.js';
 import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
+import { classifyToolActivity, supportsTaskSummary } from '../../src/services/task-progress-activity.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
 import { GOAL_ENV } from '../../src/workflows/v3/contract.js';
@@ -532,6 +533,8 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   }
   // Mirrors the worker's non-authoritative-backend branch: empty snapshot string.
   if (key === 'currentUsageLimitSnapshot') return () => '';
+  if (key === 'supportsTaskSummary') return supportsTaskSummary;
+  if (key === 'classifyToolActivity') return classifyToolActivity;
   // Real CLI-family predicate for extracted IPC cases; explicit scope stubs win.
   if (key === 'isCodexAppCliId') return (scope.isCodexAppCliId as ((id: string | null | undefined) => boolean) | undefined) ?? isCodexAppCliId;
   if (key === 'antigravityNativeQuotaLog') return scope.antigravityNativeQuotaLog;

@@ -832,6 +832,7 @@ import type {
   VcMeetingImTurnOrigin,
 } from './types.js';
 import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexAppSideQuestionResult } from './services/codex-app-side-question.js';
+import { classifyToolActivity, supportsTaskSummary } from './services/task-progress-activity.js';
 import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
 import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
@@ -17986,7 +17987,10 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     || lastInitConfig?.cliId === 'codex'
     || (lastInitConfig?.cliId === 'onlyloops' && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
     const last = wellFormed[wellFormed.length - 1];
+    const toolActivity = last.kind === 'tool_call' && supportsTaskSummary(lastInitConfig?.cliId)
+      ? classifyToolActivity(last) : undefined;
     send({ type: 'turn_progress', turnId: turn.turnId,
+      ...(toolActivity ? { toolActivity } : {}),
       ...(turn.dispatchAttempt === undefined ? {} : { dispatchAttempt: turn.dispatchAttempt }),
       stage: last.kind === 'tool_call' ? 'tool_started'
       : last.kind === 'tool_result' ? 'tool_returned' : 'model_output' });
@@ -18731,6 +18735,13 @@ function publishAntigravityBackgroundReply(
 }
 
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
+  if (ev.publicCommentary && structuredBridgeIs('traex')) {
+    if (!turn.isLocal && !lastInitConfig?.adoptMode && ev.timestampMs >= WORKER_STARTED_AT_MS
+      && ev.sourceTurnId && ev.sourceTurnId === turn.sourceTurnId) {
+      send({ type: 'codex_commentary', turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, text: ev.publicCommentary });
+    }
+    return;
+  }
   if (structuredBridgeIs('antigravity')
     && (ev.antigravityBackgroundProgress || ev.antigravityProgress) && ev.assistantMessage) {
     // Ordinary tool-call narration and speculative quiet-tick background
