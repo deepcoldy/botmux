@@ -164,6 +164,10 @@ export interface PublishTurnIdentityArgs {
    *  before each personal-identity write. If the publication becomes invalid,
    *  only snapshots still owned by this call are removed, never a newer write. */
   validateBeforeWrite?: () => boolean;
+  /** Synchronous post-publication validation/persistence. `revoked=true` runs
+   *  after this call's owner-scoped rollback and may report its own failure;
+   *  otherwise a throw rolls back this call's snapshots and active-turn pin. */
+  afterPublication?: (outcomes: ToolIdentityOutcome[], revoked: boolean) => void;
 }
 
 interface PublicationOwner {
@@ -237,6 +241,23 @@ function writePublicationIdentity(
   writeSessionIdentity(args.sessionDataDir, args.sessionId, identity, args.storageModel);
   recordPublicationWrite(args, tool);
   return true;
+}
+
+function rollbackOwnedPublication(args: PublicationArgs): void {
+  const { sessionDataDir, sessionId, turnId } = args;
+  for (const [tool, body] of args.publicationOwner.written) {
+    const key = snapshotOwnerKey(args, tool);
+    if (publicationSnapshotOwners.get(key)?.id !== args.publicationOwner.id) continue;
+    const cleared = clearSessionIdentityIfUnchanged(
+      sessionDataDir, sessionId, tool, turnId, args.storageModel, body,
+    );
+    if (publicationSnapshotOwners.get(key)?.id === args.publicationOwner.id) publicationSnapshotOwners.delete(key);
+    if (cleared && turnId) transientRefusals.delete(transientKey(sessionDataDir, sessionId, turnId, tool));
+  }
+  if (turnId && activeTurnPublicationOwners.get(activeTurnOwnerKey(sessionDataDir, sessionId, turnId)) === args.publicationOwner.id) {
+    activeTurnPublicationOwners.delete(activeTurnOwnerKey(sessionDataDir, sessionId, turnId));
+    releaseActiveIdentityTurn(sessionDataDir, sessionId, turnId);
+  }
 }
 
 function forgetPublicationOwner(args: PublicationArgs): void {
@@ -337,24 +358,19 @@ async function publishTurnCliIdentityNow(
   // Only an initially eligible personal publication is revoked here. A turn
   // that started with owner credentials disabled keeps its ordinary denial.
   if (personalIdentityAllowedAtStart && args.validateBeforeWrite && !publicationValid(args.validateBeforeWrite)) {
-    for (const [tool, body] of args.publicationOwner.written) {
-      const key = snapshotOwnerKey(args, tool);
-      if (publicationSnapshotOwners.get(key)?.id !== args.publicationOwner.id) continue;
-      const cleared = clearSessionIdentityIfUnchanged(
-        sessionDataDir, sessionId, tool, turnId, args.storageModel, body,
-      );
-      if (publicationSnapshotOwners.get(key)?.id === args.publicationOwner.id) publicationSnapshotOwners.delete(key);
-      if (cleared && turnId) transientRefusals.delete(transientKey(sessionDataDir, sessionId, turnId, tool));
-    }
-    if (turnId && activeTurnPublicationOwners.get(activeTurnOwnerKey(sessionDataDir, sessionId, turnId)) === args.publicationOwner.id) {
-      activeTurnPublicationOwners.delete(activeTurnOwnerKey(sessionDataDir, sessionId, turnId));
-      releaseActiveIdentityTurn(sessionDataDir, sessionId, turnId);
-    }
+    rollbackOwnedPublication(args);
+    args.afterPublication?.([], true);
     return TRIGGER_USER_AUTH_TOOLS.map(tool => ({ tool, state: 'off' as const }));
   }
   for (const result of settled) {
     if (result.status === 'rejected') throw result.reason;
     outcomes.push(result.value);
+  }
+  try {
+    args.afterPublication?.(outcomes, false);
+  } catch (error) {
+    rollbackOwnedPublication(args);
+    throw error;
   }
   return outcomes;
 }

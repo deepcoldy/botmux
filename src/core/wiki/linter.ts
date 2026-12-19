@@ -1,8 +1,13 @@
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   statSync,
 } from 'node:fs';
@@ -18,6 +23,16 @@ import {
   type WikiLintReport,
   type WikiPageType,
 } from './types.js';
+
+export interface WikiLintIssueDetail {
+  file?: string;
+  code?: string;
+  message: string;
+}
+
+export interface DetailedWikiLintReport extends WikiLintReport {
+  issueDetails?: WikiLintIssueDetail[];
+}
 
 export interface ParsedFrontmatterResult {
   readonly ok: boolean;
@@ -1010,12 +1025,19 @@ export function extractReferenceDefinitionLinks(markdown: string): ExtractedMark
 interface WalkOutcome {
   readonly files: DiscoveredFile[];
   readonly symlinkErrors: string[];
+  readonly symlinkIssueDetails: WikiLintIssueDetail[];
 }
 
 function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome {
   const files: DiscoveredFile[] = [];
   const symlinkErrors: string[] = [];
+  const symlinkIssueDetails: WikiLintIssueDetail[] = [];
   const visitedDirs = new Set<string>([canonicalRoot]);
+
+  const pushWalkIssue = (message: string, code: string, file?: string): void => {
+    symlinkErrors.push(message);
+    symlinkIssueDetails.push({ ...(file ? { file } : {}), code, message });
+  };
 
   const visit = (currentDir: string): void => {
     let entries;
@@ -1026,7 +1048,11 @@ function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome 
     } catch (err) {
       const relDir = toPosix(relative(canonicalRoot, currentDir)) || '.';
       const detail = err instanceof Error ? err.message : String(err);
-      symlinkErrors.push(`Gate 1: unable to read wiki directory (${relDir}): ${detail}`);
+      pushWalkIssue(
+        `Gate 1: unable to read wiki directory (${relDir}): ${detail}`,
+        'gate_1',
+        relDir === '.' ? undefined : relDir,
+      );
       return;
     }
     for (const entry of entries) {
@@ -1034,7 +1060,7 @@ function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome 
       const absPath = join(currentDir, entry.name);
       const relPath = toPosix(relative(canonicalRoot, absPath));
       if (entry.isSymbolicLink()) {
-        symlinkErrors.push(`Gate 3: symlink is not allowed inside wiki: ${relPath}`);
+        pushWalkIssue(`Gate 3: symlink is not allowed inside wiki: ${relPath}`, 'gate_3', relPath);
         continue;
       }
       if (entry.isDirectory()) {
@@ -1043,11 +1069,11 @@ function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome 
           realChild = realpathSync(absPath);
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
-          symlinkErrors.push(`Gate 3: unable to resolve wiki directory (${relPath}): ${detail}`);
+          pushWalkIssue(`Gate 3: unable to resolve wiki directory (${relPath}): ${detail}`, 'gate_3', relPath);
           continue;
         }
         if (!isPathInsideRoot(realChild, canonicalRoot)) {
-          symlinkErrors.push(`Gate 3: directory resolves outside wiki root: ${relPath}`);
+          pushWalkIssue(`Gate 3: directory resolves outside wiki root: ${relPath}`, 'gate_3', relPath);
           continue;
         }
         if (!visitedDirs.has(realChild)) {
@@ -1062,7 +1088,7 @@ function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome 
 
   visit(rootDir);
   files.sort((a, b) => compareAscii(a.relPath, b.relPath));
-  return { files, symlinkErrors };
+  return { files, symlinkErrors, symlinkIssueDetails };
 }
 
 function getFormalPageExpectedType(relPath: string): WikiPageType | undefined {
@@ -1107,19 +1133,68 @@ function classifyLinkTarget(
  * - Gate 4: Zero secret leaks across ALL `.md` files (including `inbox/`)
  * - Gate 5: Zero raw private IM identifiers across ALL `.md` files (when `strictPrivacy !== false`)
  */
+function readWikiFileWithLimit(
+  absPath: string,
+  maxFileBytes: number,
+): { ok: true; content: string } | { ok: false; reason: 'too_large' | 'unreadable' } {
+  let fd: number;
+  try {
+    fd = openSync(
+      absPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return { ok: false, reason: 'unreadable' };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, reason: 'unreadable' };
+    if (st.size > maxFileBytes) return { ok: false, reason: 'too_large' };
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, maxFileBytes + 1);
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    for (;;) {
+      const remaining = maxFileBytes + 1 - total;
+      const n = readSync(fd, scratch, 0, Math.min(chunkSize, remaining), null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxFileBytes) return { ok: false, reason: 'too_large' };
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return { ok: true, content: Buffer.concat(chunks, total).toString('utf8') };
+  } catch {
+    return { ok: false, reason: 'unreadable' };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function lintCompiledWiki(
   wikiDir: string,
-  opts?: { strictPrivacy?: boolean },
-): WikiLintReport {
+  opts?: { strictPrivacy?: boolean; maxFileBytes?: number },
+): DetailedWikiLintReport {
   const strictPrivacy = opts?.strictPrivacy !== false;
+  const maxFileBytes =
+    typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+      ? Math.floor(opts.maxFileBytes)
+      : undefined;
   const errors: string[] = [];
+  const issueDetails: WikiLintIssueDetail[] = [];
   const warnings: string[] = [];
+
+  const pushError = (message: string, code: string, file?: string): void => {
+    errors.push(message);
+    issueDetails.push({ ...(file ? { file } : {}), code, message });
+  };
 
   const resolvedInput = resolve(wikiDir);
   if (!existsSync(resolvedInput)) {
+    const msg = `Gate 1: wiki directory does not exist: ${resolvedInput}`;
     return {
       ok: false,
-      errors: [`Gate 1: wiki directory does not exist: ${resolvedInput}`],
+      errors: [msg],
+      issueDetails: [{ code: 'gate_1', message: msg }],
       warnings: [],
       stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
     };
@@ -1129,31 +1204,51 @@ export function lintCompiledWiki(
   try {
     canonicalRoot = realpathSync(resolvedInput);
     if (!statSync(canonicalRoot).isDirectory()) {
+      const msg = `Gate 1: wiki root is not a directory: ${resolvedInput}`;
       return {
         ok: false,
-        errors: [`Gate 1: wiki root is not a directory: ${resolvedInput}`],
+        errors: [msg],
+        issueDetails: [{ code: 'gate_1', message: msg }],
         warnings: [],
         stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
       };
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
+    const msg = `Gate 1: unable to inspect wiki directory: ${detail}`;
     return {
       ok: false,
-      errors: [`Gate 1: unable to inspect wiki directory: ${detail}`],
+      errors: [msg],
+      issueDetails: [{ code: 'gate_1', message: msg }],
       warnings: [],
       stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
     };
   }
 
-  const { files: allMdFiles, symlinkErrors } = walkMarkdownFiles(canonicalRoot, canonicalRoot);
+  const { files: allMdFiles, symlinkErrors, symlinkIssueDetails } = walkMarkdownFiles(canonicalRoot, canonicalRoot);
   errors.push(...symlinkErrors);
+  issueDetails.push(...symlinkIssueDetails);
 
   const contentByRel = new Map<string, string>();
   const absByRel = new Map<string, string>();
+  const unreadableRels = new Set<string>();
   for (const file of allMdFiles) {
-    contentByRel.set(file.relPath, readFileSync(file.absPath, 'utf8'));
     absByRel.set(file.relPath, file.absPath);
+    if (maxFileBytes !== undefined) {
+      const bounded = readWikiFileWithLimit(file.absPath, maxFileBytes);
+      if (!bounded.ok) {
+        unreadableRels.add(file.relPath);
+        if (bounded.reason === 'too_large') {
+          pushError(`Gate 1: ${file.relPath} exceeds ${maxFileBytes}-byte file size limit`, 'gate_1', file.relPath);
+        } else {
+          pushError(`Gate 1: ${file.relPath}: unable to read regular file`, 'gate_1', file.relPath);
+        }
+        continue;
+      }
+      contentByRel.set(file.relPath, bounded.content);
+    } else {
+      contentByRel.set(file.relPath, readFileSync(file.absPath, 'utf8'));
+    }
   }
 
   const formalPages: DiscoveredFile[] = [];
@@ -1173,60 +1268,74 @@ export function lintCompiledWiki(
   const indexContent = contentByRel.get('index.md');
   let indexLines = 0;
   if (indexContent === undefined) {
-    errors.push('Gate 1: missing required index.md');
+    if (!unreadableRels.has('index.md')) {
+      pushError('Gate 1: missing required index.md', 'gate_1', 'index.md');
+    }
   } else {
     indexLines = countWikiLines(indexContent);
     if (indexLines > WIKI_L1_HARD_MAX_LINES) {
-      errors.push(
+      pushError(
         `Gate 1: index.md exceeds ${WIKI_L1_HARD_MAX_LINES}-line budget (${indexLines} lines)`,
+        'gate_1',
+        'index.md',
       );
     }
   }
 
   for (const page of formalPages) {
+    if (unreadableRels.has(page.relPath)) continue;
     const expectedType = getFormalPageExpectedType(page.relPath)!;
     const content = contentByRel.get(page.relPath) ?? '';
     const parsed = parseWikiFrontmatter(content);
     if (!parsed.ok || !parsed.data) {
-      errors.push(`Gate 1: ${page.relPath}: ${parsed.error ?? 'invalid frontmatter'}`);
+      pushError(`Gate 1: ${page.relPath}: ${parsed.error ?? 'invalid frontmatter'}`, 'gate_1', page.relPath);
       continue;
     }
 
     const fm = parsed.data;
     if (typeof fm.title !== 'string' || fm.title.trim().length === 0) {
-      errors.push(`Gate 1: ${page.relPath}: frontmatter "title" must be a non-empty string`);
+      pushError(`Gate 1: ${page.relPath}: frontmatter "title" must be a non-empty string`, 'gate_1', page.relPath);
     }
     if (fm.type !== expectedType) {
-      errors.push(
+      pushError(
         `Gate 1: ${page.relPath}: frontmatter "type" must be "${expectedType}" (got ${JSON.stringify(fm.type)})`,
+        'gate_1',
+        page.relPath,
       );
     }
     if (typeof fm.updated !== 'string' || !isValidCalendarIsoDate(fm.updated.trim())) {
-      errors.push(
+      pushError(
         `Gate 1: ${page.relPath}: frontmatter "updated" must be a valid YYYY-MM-DD date`,
+        'gate_1',
+        page.relPath,
       );
     }
     if (typeof fm.summary !== 'string' || fm.summary.trim().length === 0) {
-      errors.push(`Gate 1: ${page.relPath}: frontmatter "summary" must be a non-empty string`);
+      pushError(`Gate 1: ${page.relPath}: frontmatter "summary" must be a non-empty string`, 'gate_1', page.relPath);
     }
     if (fm.sources !== undefined) {
       const validSources =
         Array.isArray(fm.sources) &&
         fm.sources.every((entry) => typeof entry === 'string' && entry.trim().length > 0);
       if (!validSources) {
-        errors.push(
+        pushError(
           `Gate 1: ${page.relPath}: optional frontmatter "sources" must be an array of non-empty strings`,
+          'gate_1',
+          page.relPath,
         );
       }
     }
   }
 
   for (const note of inboxNotes) {
+    if (unreadableRels.has(note.relPath)) continue;
     const content = contentByRel.get(note.relPath) ?? '';
     const lineCount = countWikiLines(content);
     if (lineCount > WIKI_INBOX_MAX_LINES) {
-      errors.push(
+      pushError(
         `Gate 1: ${note.relPath} exceeds ${WIKI_INBOX_MAX_LINES}-line inbox budget (${lineCount} lines)`,
+        'gate_1',
+        note.relPath,
       );
     }
   }
@@ -1248,23 +1357,27 @@ export function lintCompiledWiki(
         WINDOWS_DRIVE_RE.test(classified.path) ||
         CONTROL_CHAR_RE.test(classified.path)
       ) {
-        errors.push(
+        pushError(
           `Gate 2: index.md:${link.line}: invalid or escaping index link "${link.rawTarget}"`,
+          'gate_2',
+          'index.md',
         );
         continue;
       }
 
       const resolvedTarget = resolve(canonicalRoot, classified.path);
       if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
-        errors.push(
+        pushError(
           `Gate 2: index.md:${link.line}: index link escapes wiki root "${link.rawTarget}"`,
+          'gate_2',
+          'index.md',
         );
         continue;
       }
 
       const relTarget = toPosix(relative(canonicalRoot, resolvedTarget));
       if (indexedTargets.has(relTarget)) {
-        errors.push(`Gate 2: index.md:${link.line}: duplicate index link to ${relTarget}`);
+        pushError(`Gate 2: index.md:${link.line}: duplicate index link to ${relTarget}`, 'gate_2', 'index.md');
       } else {
         indexedTargets.add(relTarget);
       }
@@ -1272,14 +1385,14 @@ export function lintCompiledWiki(
 
     for (const page of formalPages) {
       if (!indexedTargets.has(page.relPath)) {
-        errors.push(`Gate 2: orphan formal page not linked in index.md: ${page.relPath}`);
+        pushError(`Gate 2: orphan formal page not linked in index.md: ${page.relPath}`, 'gate_2', page.relPath);
       }
     }
 
     const sortedIndexedTargets = [...indexedTargets].sort(compareAscii);
     for (const target of sortedIndexedTargets) {
       if (!formalPageSet.has(target)) {
-        errors.push(`Gate 2: stale or non-formal index link in index.md: ${target}`);
+        pushError(`Gate 2: stale or non-formal index link in index.md: ${target}`, 'gate_2', 'index.md');
       }
     }
   }
@@ -1290,6 +1403,7 @@ export function lintCompiledWiki(
   const linkCheckFiles: string[] = allMdFiles.map((file) => file.relPath);
 
   for (const relPath of linkCheckFiles) {
+    if (unreadableRels.has(relPath)) continue;
     const content = contentByRel.get(relPath) ?? '';
     const absPath = absByRel.get(relPath)!;
     const baseDir = dirname(absPath);
@@ -1301,7 +1415,7 @@ export function lintCompiledWiki(
       ];
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      errors.push(`Gate 3: ${relPath}: failed to extract markdown links (${detail})`);
+      pushError(`Gate 3: ${relPath}: failed to extract markdown links (${detail})`, 'gate_3', relPath);
       continue;
     }
 
@@ -1315,16 +1429,20 @@ export function lintCompiledWiki(
         WINDOWS_DRIVE_RE.test(classified.path) ||
         CONTROL_CHAR_RE.test(classified.path)
       ) {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: invalid or absolute link target "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
         continue;
       }
 
       const resolvedTarget = resolve(baseDir, classified.path);
       if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: relative link escapes wiki root "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
         continue;
       }
@@ -1336,14 +1454,18 @@ export function lintCompiledWiki(
         targetLstat = undefined;
       }
       if (!targetLstat) {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: broken relative link "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
         continue;
       }
       if (targetLstat.isSymbolicLink()) {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: relative link points to symlink "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
         continue;
       }
@@ -1351,17 +1473,23 @@ export function lintCompiledWiki(
       try {
         const realTarget = realpathSync(resolvedTarget);
         if (!isPathInsideRoot(realTarget, canonicalRoot)) {
-          errors.push(
+          pushError(
             `Gate 3: ${relPath}:${link.line}: relative link resolves outside wiki root "${link.rawTarget}"`,
+            'gate_3',
+            relPath,
           );
         } else if (realTarget !== resolvedTarget) {
-          errors.push(
+          pushError(
             `Gate 3: ${relPath}:${link.line}: relative link traverses symlink or non-canonical path "${link.rawTarget}"`,
+            'gate_3',
+            relPath,
           );
         }
       } catch {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: relative link points to dangling symlink "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
       }
     }
@@ -1375,8 +1503,10 @@ export function lintCompiledWiki(
       const lineText = lines[idx] ?? '';
       for (const rule of SECRET_RULES) {
         if (rule.pattern.test(lineText)) {
-          errors.push(
+          pushError(
             `Gate 4: secret leak detected (${rule.id}) in ${file.relPath}:${idx + 1}`,
+            'gate_4',
+            file.relPath,
           );
         }
       }
@@ -1398,8 +1528,10 @@ export function lintCompiledWiki(
           matchedPrefixes.add(prefix);
         }
         for (const prefix of [...matchedPrefixes].sort(compareAscii)) {
-          errors.push(
+          pushError(
             `Gate 5: raw private IM identifier (${prefix}_*) detected in ${file.relPath}:${idx + 1}`,
+            'gate_5',
+            file.relPath,
           );
         }
       }
@@ -1409,6 +1541,7 @@ export function lintCompiledWiki(
   return {
     ok: errors.length === 0,
     errors,
+    issueDetails,
     warnings,
     stats: {
       formalPages: formalPages.length,
