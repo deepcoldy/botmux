@@ -243,6 +243,41 @@ describe('controlled failed-turn recovery', () => {
       expect(updated.capacityReplay).toBeTruthy();
     });
 
+    it('recaptures capacity replay when a caller-bearing first record was generation-gated', () => {
+      const turnId = 'schedule:direct01:55555555-5555-4555-8555-555555555555';
+      const task: ScheduledTask = {
+        id: 'direct01', name: 'silent check', schedule: 'every 30m', prompt: 'check',
+        workingDir: '/repo', larkAppId: 'cli_app', chatId: 'oc_chat', executionPosition: 'task',
+        enabled: true, createdAt: '2026-10-15T00:00:00.000Z', lastRunId: 'run-original',
+        ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator',
+      };
+      const original = trustedCallerForScheduledTask(task, ds.larkAppId)!;
+      ds.session.lastFailedTurn = undefined;
+      ds.lastCliInputTurnId = turnId;
+      ds.lastUserPrompt = 'silent scheduled task';
+      ds.lastCliInput = 'exact silent scheduled input';
+      ds.workerGeneration = 2;
+      ds.session.workerGeneration = 2;
+      // Historical gen1 terminal resolves the caller but the generation fence
+      // skips captureCapacityReplay, so the record has a principal but no route.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 1, caller: original, silent: true });
+      const first = ds.session.lastFailedTurn;
+      expect(first.trustedCaller).toEqual(original);
+      expect(first.capacityReplay).toBeUndefined();
+      const firstFailedAt = first.failedAt;
+      // Current gen2 identical redelivery must add the replay route rather than
+      // fast-returning the caller-complete-but-replay-missing record.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 2, scheduledCaller: original, caller: original, silent: true });
+      const updated = ds.session.lastFailedTurn;
+      expect(updated.failedAt).toBe(firstFailedAt);
+      expect(updated.trustedCaller).toEqual(original);
+      expect(updated.capacityReplay).toBeDefined();
+    });
+
     it.each(['om_bot_input', 'trg_connector_input', 'task-local-input'])(
       'replays the exact input without deriving a person from %s', async turnId => {
         const retry = recordUnbound(turnId);

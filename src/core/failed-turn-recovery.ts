@@ -444,6 +444,34 @@ function sameFormalTerminalEvidence(
   return true;
 }
 
+/** A generation-matched redelivery may recapture a capacity replay route that
+ * the generation-fenced first record lacked (its capture call was skipped).
+ * Probe a scratch record through the real capture gates and require a verified
+ * principal: a scheduled creator known only by an incomplete union-only id must
+ * never be turned into a caller-less service replay once that unverified caller
+ * leaves the observed set. */
+function capacityReplayEnrichmentPending(
+  ds: DaemonSession,
+  previous: FailedTurnRecord,
+  terminal: { turnId: string; status: string; errorCode?: string },
+  context: { workerGeneration: number; caller: TrustedCaller | undefined; silent: boolean; scheduledCaller?: TrustedCaller },
+): boolean {
+  if (!capacityFailureCodes.has(terminal.errorCode ?? '')) return false;
+  if (ds.session.workerGeneration !== context.workerGeneration) return false;
+  if (previous.capacityReplay) return false;
+  const verifiedPrincipal = context.caller ?? previous.trustedCaller;
+  if (!verifiedPrincipal) return false;
+  const scratch = {
+    status: terminal.status,
+    errorCode: terminal.errorCode,
+    turnId: terminal.turnId,
+    silent: context.silent,
+    trustedCaller: verifiedPrincipal,
+  } as FailedTurnRecord;
+  captureCapacityReplay(ds, scratch, context.scheduledCaller);
+  return Boolean(scratch.capacityReplay);
+}
+
 /** Terminal bookkeeping shares the provisional snapshot's lifecycle owner.
  * The caller/silent facts are captured by the daemon before releasing the
  * active turn; a late terminal must not erase an already-claimed receipt. */
@@ -514,7 +542,11 @@ export function recordFailedTurnTerminal(
     // replay. An unverified/absent caller must not trigger a rebuild that would
     // lose the first capture's fail-closed caller signal.
     const callerAlreadyRecorded = Boolean(previous.trustedCaller) || !context.caller;
-    if (authenticationAlreadyRecorded && callerAlreadyRecorded) {
+    // The first record may carry a verified caller but no replay route because
+    // its generation fence skipped capture; a current-generation redelivery can
+    // now supply that route, so the fast path must also wait for it.
+    const replayAlreadyRecorded = !capacityReplayEnrichmentPending(ds, previous, terminal, context);
+    if (authenticationAlreadyRecorded && callerAlreadyRecorded && replayAlreadyRecorded) {
       store.updateSession(ds.session);
       return;
     }
