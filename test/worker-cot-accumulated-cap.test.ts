@@ -44,6 +44,26 @@ function worker(realFlush = false) {
 
 const ellipsis: CotEntry = { kind: 'thinking', text: '…' };
 
+it.each(['codex', 'codex-app', 'traex', 'antigravity'])('only exposes allowlisted tool activity for %s', cliId => {
+  const w = worker();
+  w.lastInitConfig = { cliId };
+  const turn = { turnId: 'om_live', dispatchAttempt: 2 };
+  for (const [name, args, label] of [
+    ['shell', JSON.stringify({ command: ['/bin/zsh', '-lc', 'gh pr checks 123 --secret'] }), 'ci'],
+    ['exec_command', '{"cmd":"cd repo && bun run build"}', 'build'],
+    ['exec_command', '{"cmd":"bun test private"}', 'test'],
+    ['apply_patch', 'secret', 'edit'],
+    ['shell', '{"command":"echo bun test"}', undefined],
+    ['shell', '{broken', undefined],
+  ]) {
+    w.observeCotEntries([{ kind: 'tool_call', id: 'id', name, args }], turn);
+    expect(w.send).toHaveBeenLastCalledWith({
+      ...turn, type: 'turn_progress', stage: 'tool_started',
+      ...(label && cliId !== 'antigravity' ? { toolActivity: label } : {}),
+    });
+  }
+});
+
 it.each(['codex-app', 'antigravity'])('reports only redacted activity stages for %s', cliId => {
   const w = worker();
   w.lastInitConfig = { cliId };

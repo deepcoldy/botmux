@@ -739,6 +739,7 @@ export interface DaemonSession {
     stage?: 'model_output' | 'tool_started' | 'tool_returned';
     lastProgressAtMs?: number;
     /** Display only, scoped to the live worker and exact attempt. */
+    toolActivity?: import('../services/task-progress-activity.js').ToolActivity;
     commentary?: { chatId: string; anchor: string; notes: string[] };
     /** Ephemeral Dashboard publication throttle, scoped to this exact turn. */
     lastDashboardPublishedAtMs?: number;

@@ -60,5 +60,24 @@ describe('BoundedMap', () => {
   it('rejects a non-positive cap', () => {
     expect(() => new BoundedMap<string, number>(0)).toThrow();
     expect(() => new BoundedMap<string, number>(-1)).toThrow();
+    expect(() => new BoundedMap<string, number>(Number.NaN)).toThrow();
+    expect(() => new BoundedMap<string, number>(Number.POSITIVE_INFINITY)).toThrow();
+    expect(() => new BoundedMap<string, number>(1.5)).toThrow();
+  });
+
+  it('enforces maxEntries when initialized with more entries than the cap', () => {
+    const m = new BoundedMap<string, number>(2, [['a', 1], ['b', 2], ['c', 3], ['d', 4]]);
+    expect(m.size).toBe(2);
+    expect([...m.entries()]).toEqual([['c', 3], ['d', 4]]);
+  });
+
+  it('evicts an undefined key when it is the oldest entry', () => {
+    const m = new BoundedMap<string | undefined, number>(2);
+    m.set(undefined, 1);
+    m.set('a', 2);
+    m.set('b', 3);
+    expect(m.size).toBe(2);
+    expect(m.has(undefined)).toBe(false);
+    expect([...m.keys()]).toEqual(['a', 'b']);
   });
 });
