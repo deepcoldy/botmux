@@ -8,7 +8,7 @@ import { createBytedcliRegistrySeed } from '../src/core/bytedcli-registry-seed.j
 import { DEFAULT_BYTEDCLI_DAILY_SETTINGS, type DailyPolicySnapshot } from '../src/core/bytedcli-daily-report.js';
 import type { BytedcliInvocationView } from '../src/core/bytedcli-invocation-audit.js';
 import { handleBytedcliDailyCardAction } from '../src/im/lark/bytedcli-daily-card-handler.js';
-import { buildBytedcliDailyCard, parseDailySelections } from '../src/im/lark/bytedcli-daily-card.js';
+import { buildBytedcliDailyCard, dailyReportPages, dailyReportPageItems, parseDailySelections } from '../src/im/lark/bytedcli-daily-card.js';
 const roots: string[] = [], stores: BytedcliDailyStore[] = [];
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); stores.splice(0).forEach(s => s.close()); roots.splice(0).forEach(r => rmSync(r, { recursive: true, force: true })); });
 function fixture(overrides: Partial<BytedcliDailyRuntimeDeps> = {}) {
@@ -34,6 +34,22 @@ function fixture(overrides: Partial<BytedcliDailyRuntimeDeps> = {}) {
   return { root, store, runtime, input, rows, apply, send, deps, get snapshot() { return snapshot; }, setSnapshot: (next: DailyPolicySnapshot) => { snapshot = next; } };
 }
 describe('daily report delivery and owner registration', () => {
+  it('gives every command detail button a unique form field name on all pages', async () => {
+    const f = fixture(); await f.runtime.tick();
+    const original = f.store.reports('cli_fixture')[0];
+    const report = { ...original, items: Array.from({ length: 13 }, (_, i) => ({ ...original.items[0], id: `candidate-${i}`, path: ['fixture', `command-${i}`] })) };
+    for (let page = 0; page < dailyReportPages(report); page++) {
+      const card = buildBytedcliDailyCard(report, page);
+      const form = card.body.elements.find(element => element.tag === 'form') as { elements: { name?: string; tag: string; behaviors?: { value: Record<string, string> }[] }[] };
+      const names = form.elements.map(element => element.name).filter(Boolean);
+      // Feishu rejects the whole form with 230099/11310 when field names repeat.
+      expect(new Set(names).size).toBe(names.length);
+      const callbacks = form.elements.flatMap(element => element.behaviors ?? []).map(behavior => behavior.value);
+      const details = callbacks.filter(value => value.action === 'bytedcli_daily_detail');
+      expect(details.map(value => value.item)).toEqual(dailyReportPageItems(report, page).map(item => item.id));
+      expect(details.every(value => value.report === report.id && value.nonce === report.nonce && value.page === String(page))).toBe(true);
+    }
+  });
   it('does not consume the scheduled slot when a manual request uses another period', async () => {
     const f = fixture(), current = f.store.settings('cli_fixture');
     f.store.enqueueReport('cli_fixture', [{ start: '2026-12-01', end: '2026-12-03' }], current.revision, Date.now());

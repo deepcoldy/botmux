@@ -6,6 +6,7 @@ import { dailyLocalDate } from '../core/bytedcli-daily-report.js';
 import { readReportAdmins, type BytedcliReportAdminRoster } from '../services/bytedcli-report-admins.js';
 import { resolveReportRanges, type BytedcliReportPeriod } from '../core/bytedcli-report-period.js';
 import { normalizeBytedcliDailySettings } from '../core/bytedcli-daily-report.js';
+import { dailyReportPages } from '../im/lark/bytedcli-daily-card.js';
 
 export async function handleBytedcliDailyApi(req: IncomingMessage, res: ServerResponse, url: URL, options: {
   hostAdmin: boolean; csrfValid: boolean; dataDir: string;
@@ -42,7 +43,7 @@ export async function handleBytedcliDailyApi(req: IncomingMessage, res: ServerRe
       const roster = admins(), owner = getBotOwner(options.dataDir, bot)?.unionId;
       return answer(200, { ...store.settings(bot), admins: roster.admins, adminsComplete: roster.complete,
         suggestedOwner: roster.admins.some(admin => admin.unionId === owner) ? owner : undefined,
-        reports: store.reports(bot).map(({ items, ...report }) => ({ ...report, commands: items.length,
+        reports: store.reports(bot).map(({ items, ...report }) => ({ ...report, commands: items.length, pages: dailyReportPages({ ...report, items }),
           deliveries: store!.deliveries({ ...report, items }) })) });
     }
     const raw = await options.readBody(req, 16 * 1024);

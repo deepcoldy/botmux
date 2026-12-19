@@ -17,7 +17,8 @@ function value(report: BytedcliDailyReport, page: number, action: string, extra:
   return { action: BYTEDCLI_DAILY_ACTION_PREFIX + action, report: report.id, revision: report.revision, nonce: report.nonce, page: String(page), ...extra };
 }
 function button(report: BytedcliDailyReport, page: number, action: string, text: string, extra: Record<string, string> = {}, submit = false) {
-  return { tag: 'button', name: `daily_${action}`, text: plain(text), type: action === 'apply' ? 'primary_filled' : 'default',
+  const suffix = extra.item ? `_${report.items.findIndex(item => item.id === extra.item)}` : '';
+  return { tag: 'button', name: `daily_${action}${suffix}`, text: plain(text), type: action === 'apply' ? 'primary_filled' : 'default',
     ...(submit ? { form_action_type: 'submit' } : {}), behaviors: [{ type: 'callback', value: value(report, page, action, extra) }] };
 }
 export function buildBytedcliDailyCard(report: BytedcliDailyReport, page: number, approvals: readonly DailyApproval[] = [], detail?: { item: string; offset: number }) {

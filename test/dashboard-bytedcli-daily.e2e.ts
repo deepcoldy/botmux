@@ -6,7 +6,7 @@ import { chromium } from 'playwright';
 import { expect, it } from 'vitest';
 import { BytedcliDailyStore } from '../src/services/bytedcli-daily-store.js';
 import { handleBytedcliDailyApi } from '../src/dashboard/bytedcli-daily-api.js';
-import { buildBytedcliDailyReport, DEFAULT_BYTEDCLI_DAILY_SETTINGS } from '../src/core/bytedcli-daily-report.js';
+import { buildBytedcliDailyReport, dailyReportId, DEFAULT_BYTEDCLI_DAILY_SETTINGS } from '../src/core/bytedcli-daily-report.js';
 import { createBytedcliRegistrySeed } from '../src/core/bytedcli-registry-seed.js';
 
 // 非文本断言：真实 React 页面/CSS 交给浏览器，验证管理员设置 CAS、完整报告明细、JSON 导出和窄屏布局。
@@ -81,7 +81,7 @@ it('configures daily approval, preserves a conflicted draft and reads full repor
       await page.getByLabel('定时统计期间: 天数', { exact: true }).fill('32');
       await page.getByRole('button', { name: '保存报告设置', exact: true }).click();
       await expect.poll(() => store.settings('cli_fixture').settings.period).toEqual({ kind: 'recent-days', days: 32 });
-      await page.getByRole('button', { name: '查看明细', exact: true }).click(); await page.getByText('2026-12-18 报告明细', { exact: true }).waitFor();
+      await page.getByRole('row', { name: /^2026-12-18 / }).getByRole('button', { name: '查看明细', exact: true }).click(); await page.getByText('2026-12-18 报告明细', { exact: true }).waitFor();
       await page.locator('.bytedcli-daily-detail summary').click(); await page.getByText('创建发布需求 MR', { exact: true }).waitFor();
       expect(await page.getByRole('link', { name: 'session-fixture' }).getAttribute('href')).toBe('#/sessions?session=session-fixture');
       const download = page.waitForEvent('download'); await page.getByRole('button', { name: '导出完整报告 JSON', exact: true }).click();
@@ -91,8 +91,29 @@ it('configures daily approval, preserves a conflicted draft and reads full repor
       await page.getByLabel('本次报告期间: 开始日期 1').fill('2026-12-16'); await page.getByLabel('本次报告期间: 结束日期 1').fill('2026-12-18');
       await page.getByRole('button', { name: '本次报告期间: 添加日期段', exact: true }).click();
       await page.getByLabel('本次报告期间: 开始日期 2').fill('2026-12-17'); await page.getByLabel('本次报告期间: 结束日期 2').fill('2026-12-18');
+      await page.getByLabel('定时发送 cron').fill('0 8 * * *');
       await page.getByRole('button', { name: '生成并投递', exact: true }).click();
       await expect.poll(() => store.requestedReport('cli_fixture')?.ranges).toEqual([{ start: '2026-12-16', end: '2026-12-18' }]);
+      const generation = page.locator('.bytedcli-daily-generate');
+      await generation.getByRole('status').waitFor();
+      expect(await generation.getAttribute('aria-busy')).toBe('true');
+      const queuedText = await generation.getByRole('status').textContent();
+      const request = store.requestedReport('cli_fixture')!, current = store.settings('cli_fixture');
+      const generated = store.saveReport({ ...raw, id: dailyReportId('cli_fixture', request.ranges, current.settings.timezone),
+        ranges: request.ranges, settingsRevision: current.revision, ownerUnionId: current.settings.ownerUnionId, generatedAt: Date.now() }, true);
+      store.delivery(generated, { page: 0, state: 'sent', messageId: 'om_generated' });
+      await expect.poll(() => generation.getAttribute('aria-busy')).toBe('false');
+      expect(await generation.getByRole('status').textContent()).not.toBe(queuedText);
+      expect(await page.locator('.bytedcli-audit-table-wrap').textContent()).toContain('2026-12-16 ~ 2026-12-18');
+      expect(await page.getByLabel('定时发送 cron').inputValue()).toBe('0 8 * * *');
+      await page.getByRole('button', { name: '生成并投递', exact: true }).click();
+      await expect.poll(() => generation.getAttribute('aria-busy')).toBe('true');
+      const rejected = store.saveReport({ ...raw, id: generated.id, ranges: request.ranges, settingsRevision: current.revision,
+        ownerUnionId: current.settings.ownerUnionId, generatedAt: Date.now() }, true);
+      store.delivery(rejected, { page: 0, state: 'unknown', error: 'card_content_rejected' });
+      await generation.getByRole('alert').waitFor();
+      expect(await generation.getAttribute('aria-busy')).toBe('false');
+      expect(await page.locator('.bytedcli-audit-table-wrap').textContent()).toContain('card_content_rejected');
       const geometry = await page.locator('.bytedcli-daily-fields').evaluate(element => ({ width: document.documentElement.scrollWidth, viewport: innerWidth,
         clipped: [...element.querySelectorAll('input')].some(field => field.getBoundingClientRect().right > innerWidth) }));
       expect(geometry.clipped).toBe(false); expect(geometry.width).toBeLessThanOrEqual(geometry.viewport);

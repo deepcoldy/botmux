@@ -35,6 +35,8 @@
 .bytedcli-daily-check { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; font-size: 13px; }
 .bytedcli-daily-check input { flex: 0 0 auto; }
 .bytedcli-daily-generate { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin: 20px 0; }
+.bytedcli-generation-actions { max-width: 260px; }
+.bytedcli-generation-feedback { flex-basis: 100%; margin: 0; }
 .bytedcli-daily-detail details { padding: 12px 0; border-bottom: 1px solid var(--border, #d8dee8); }
 .bytedcli-daily-invocation { padding: 12px 0; overflow-wrap: anywhere; }
 .bytedcli-daily-panel button:disabled { opacity: .55; cursor: not-allowed; }
