@@ -16,6 +16,14 @@ async function hostResponse(reply:(request:any)=>unknown){return host((req:any,r
   let body='';req.on('data',(chunk:Buffer)=>body+=chunk);req.on('end',()=>res.end(JSON.stringify(reply(JSON.parse(body)))));
 });}
 describe('sandbox broker client',()=>{
+  it('reports host GDPR login failure for any operation without exposing credentials',async()=>{
+    const port=await hostResponse(request=>({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
+      operationId:'custom.read',operationEffect:'read',effectiveIdentity:{kind:'none'},outcome:'rejected',
+      stdoutBase64:'',stderrBase64:'',exitCode:77,errorCode:'gdpr_login_required'}));
+    let stderr='';expect(await runBytedcliExecClient({sessionId:'s',port,argv:['custom','read'],stdout:()=>{},stderr:b=>stderr+=b})).toBe(77);
+    // 只钉结构化错误码与退出码；管理员提示文案不做逐字断言（不泄密由 gdpr-renewal 覆盖）。
+    expect(stderr).toContain('gdpr_login_required');
+  });
   it.each([true,false])('accepts host-owned configured API classification with optional declaration proof: %s',async proof=>{
     const argv=['skill-api','selfdo.auth.me','--request','{"view":"draft"}'];
     const declarations=[{path:['skill-api','selfdo.auth.me'],rule:'machine',parameters:{flags:[{name:'--request',type:'string',required:true}],positionals:[]},effect:'write'}];

@@ -199,6 +199,23 @@ describe('Antigravity ACP transport', () => {
     expect(() => process.kill(process.pid, 0)).not.toThrow();
   });
 
+  it('records session/cancel before reaping when the peer acknowledges cancellation', async () => {
+    // #5595: under Bun the immediate stdin.end()+SIGTERM could reach the process
+    // group before the peer's readline consumed session/cancel. The runner now
+    // waits for the cancelled-prompt ACK (bounded by a short grace), so the frame
+    // is durably logged before teardown for an ACK-capable peer.
+    const f = fixture('steer-hold');
+    const controller = new AbortController();
+    const task = runAntigravityAcp(f.options, controller.signal);
+    const rejected = task.catch((error: unknown) => error);
+    await until(() => f.calls().some(call => call.method === 'session/prompt'));
+    controller.abort();
+    const error = await rejected;
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toHaveProperty('message', 'Antigravity ACP cancelled');
+    expect(f.calls().some(call => call.method === 'session/cancel')).toBe(true);
+  });
+
   it('does not send a prompt if the configured model is unavailable', async () => {
     const f = fixture();
     await expect(runAntigravityAcp({ ...f.options, model: 'missing-model' }, new AbortController().signal)).rejects.toThrow('configuration unavailable');

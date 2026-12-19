@@ -82,12 +82,39 @@ export class FakeExecutor implements V3ExternalNodeExecutor {
 }
 
 const bases: string[] = [];
-/** Teardown 总预算：只在真的撞 ENOTEMPTY/EBUSY 时才进入等待循环，正常路径零延迟。 */
-const CLEANUP_RETRY_BUDGET_MS = 30_000;
+/**
+ * cleanupBotRuns 自身的重试总预算（从它开始执行时计时）。
+ *
+ * 专用 afterEach 直接 `afterEach(cleanupBotRuns)` 时整个 hook 就是清理，unit
+ * 项目 hookTimeout=30s；22s 给末尾一轮 250ms sleep + rm 与 CI 调度留余量，让
+ * 真实 ENOTEMPTY/EBUSY 先于 hook 超时抛出（#3245）。
+ *
+ * 复合 afterEach 在清理前还 await 了有界前置 teardown 时，30s 是从整个 hook
+ * 开始计时、不是从 cleanupBotRuns 开始：前置吃掉 >8s 后 22s 清理仍会越过 30s。
+ * 这类 hook 必须把超时显式放宽到 COMPOSITE_CLEANUP_HOOK_TIMEOUT_MS。
+ */
+export const CLEANUP_RETRY_BUDGET_MS = 22_000;
 const CLEANUP_RETRY_DELAY_MS = 250;
 const RETRYABLE_RMDIR_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM']);
 
+/** 复合 afterEach 中清理之前的前置 teardown 上限：refusal 等待 / 子进程 SIGTERM→SIGKILL 宽限。 */
+export const COMPOSITE_TEARDOWN_PREREQ_BOUND_MS = 10_000;
+/** 前置结束后的 server.close/rmSync、清理末尾越界与 CI 调度余量。 */
+const COMPOSITE_TEARDOWN_MARGIN_MS = 8_000;
+/** 复合 afterEach 应传给 `afterEach(fn, timeout)` 的显式超时：前置上限 + 清理预算 + 余量。 */
+export const COMPOSITE_CLEANUP_HOOK_TIMEOUT_MS =
+  COMPOSITE_TEARDOWN_PREREQ_BOUND_MS + CLEANUP_RETRY_BUDGET_MS + COMPOSITE_TEARDOWN_MARGIN_MS;
+
+export interface CleanupBotRunsOptions {
+  /** 覆盖重试预算；仅测试压缩时间用，生产调用走默认 CLEANUP_RETRY_BUDGET_MS。 */
+  budgetMs?: number;
+  /** 覆盖单轮删除；仅测试注入 ENOTEMPTY/EBUSY 故障用，生产走带固定选项的 rmSync。 */
+  remove?: (path: string) => void;
+}
+
 /** Call from afterEach: removes every run dir created since the last call.
+ *  Callers must await or return the promise; a fire-and-forget call is a
+ *  floating promise that teardown cannot wait for.
  *  A refusal the node daemon records fire-and-forget (a registry write behind
  *  `withFileLock` + an atomic rename) can still be landing when the test body
  *  returns. The write itself is quick, but acquiring its file lock on a
@@ -102,14 +129,17 @@ const RETRYABLE_RMDIR_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM']);
  *  rmSync budget cannot win. Here every round re-runs the whole removal (picking
  *  up late files) and `await`s between rounds, which yields the main thread so
  *  the pending write can land. Bounded by a wall-clock cap; teardown-only. */
-export async function cleanupBotRuns(): Promise<void> {
+export async function cleanupBotRuns(options: CleanupBotRunsOptions = {}): Promise<void> {
+  // 直接作为 afterEach 回调时 vitest 会传入 TestContext（无 budgetMs/remove），取默认值。
+  const budgetMs = options.budgetMs ?? CLEANUP_RETRY_BUDGET_MS;
+  const remove = options.remove ?? ((path: string) => rmSync(path, { recursive: true, force: true, maxRetries: 0 }));
   const dirs = bases.splice(0);
-  const deadline = Date.now() + CLEANUP_RETRY_BUDGET_MS;
+  const deadline = Date.now() + budgetMs;
   for (const base of dirs) {
     for (;;) {
       try {
         // maxRetries:0 — one full pass per round; the outer async loop owns retries.
-        rmSync(base, { recursive: true, force: true, maxRetries: 0 });
+        remove(base);
         break;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code ?? '';

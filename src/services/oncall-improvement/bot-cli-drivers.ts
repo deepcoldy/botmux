@@ -12,6 +12,10 @@ import { systemBwrapPath } from '../../core/system-bwrap.js';
 import { applySessionOwnerEnv } from '../../utils/child-env.js';
 import { locateExecutable } from '../../utils/executable.js';
 import { expandHomePath } from '../../utils/working-dir.js';
+import {
+  ANTIGRAVITY_CONFIG_DIRNAME, ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME,
+  ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME, ANTIGRAVITY_UNIFIED_SESSION_BASENAME,
+} from '../antigravity-credentials.js';
 import { stripAtomcodeRefreshToken } from '../atomcode-isolated-home.js';
 import { CLAUDE_MANAGED_SETTINGS_PATHS, claudeAuthOverrideKeys } from '../cli-credential-source.js';
 import { CodexAppServerProbe } from '../codex-app-threads.js';
@@ -436,6 +440,8 @@ async function appServerReview(options: AppServerReviewInput): Promise<string> {
 }
 
 interface ReviewProfile {
+  // Only the host may execute this. Never include it in files or childEnv.
+  apiKeyHelper?: string;
   files: Map<string, string | Buffer>;
   env?: NodeJS.ProcessEnv;
 }
@@ -453,6 +459,8 @@ interface PrintDriver extends SandboxedDriver {
   requiredFlags: readonly string[];
   answer(stdout: string): string;
   promptFile?: string;
+  stdin?: (system: string, input: string) => string;
+  helpOnStderr?: boolean;
 }
 
 type ProfileReader = (file: string, limit?: number) => Buffer | undefined;
@@ -630,6 +638,27 @@ function inspectMacReview(driver: PrintDriver, launch: ReviewLaunch, dataDir: st
   return { ...native, source, env: login };
 }
 
+async function resolveClaudeKey(profile: ReviewProfile, launch: ReviewLaunch, signal: AbortSignal) {
+  if (!profile.apiKeyHelper) return profile.files;
+  try {
+    const output = await runNative('/bin/sh', ['-c', profile.apiKeyHelper], '',
+      AbortSignal.any([signal, AbortSignal.timeout(10_000)]), undefined, {
+        cwd: '/', env: { HOME: launch.home, PATH: '/usr/bin:/bin', CLAUDE_CONFIG_DIR: launch.source },
+        maxOutputBytes: 64 * 1024, sensitive: true,
+      });
+    const key = output.replace(/\r?\n$/, '');
+    if (!/^[!-~]+$/.test(key)) throw new Error();
+    const files = new Map(profile.files);
+    const settings = objectJson(files.get('settings.json')!);
+    files.set('settings.json', JSON.stringify({ ...settings,
+      env: { ...settings.env as Record<string, unknown>, ANTHROPIC_API_KEY: key } }));
+    return files;
+  } catch {
+    signal.throwIfAborted();
+    throw new Error('isolated_cli_login_required');
+  }
+}
+
 function printDriver(driver: PrintDriver): ReviewCliDriver {
   return {
     ...driver,
@@ -664,27 +693,33 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
             const argv = driver.args(system, launch.model);
             const helpLaunch = await launchFor('probe', profile.files, ['--help'], probeWork);
             const help = await runNative(helpLaunch.bin, helpLaunch.args, '', signal,
-              undefined, { cwd: work, env: childEnv, maxOutputBytes: 300_000, seccompFilter: helpLaunch.seccompFilter });
+              undefined, { cwd: work, env: childEnv, maxOutputBytes: 300_000, seccompFilter: helpLaunch.seccompFilter, helpOnStderr: driver.helpOnStderr });
             const requiredFlags = launch.model ? [...driver.requiredFlags, '--model'] : driver.requiredFlags;
             if (requiredFlags.some(flag => !hasHelpFlag(help, flag))) {
               throw new Error('isolated_cli_no_tool_mode_unverified');
             }
             signal.throwIfAborted();
             checkCurrent();
-            const current = inspectSandboxedLaunch(driver, launch, dataDir);
-            if (current.executable !== executable || current.source !== source
-              || !isDeepStrictEqual(executableIdentity, current.executableIdentity) || !isDeepStrictEqual(profile, current.profile)) {
-              throw new Error('authority_changed');
-            }
-            const runLaunch = await launchFor('profile', profile.files, argv, work, driver.promptFile);
+            const verifyProfile = () => {
+              const current = inspectSandboxedLaunch(driver, launch, dataDir);
+              if (current.executable !== executable || current.source !== source
+                || !isDeepStrictEqual(executableIdentity, current.executableIdentity) || !isDeepStrictEqual(profile, current.profile)) {
+                throw new Error('authority_changed');
+              }
+            };
+            verifyProfile();
+            const files = await resolveClaudeKey(profile, launch, signal);
+            const runLaunch = await launchFor('profile', files, argv, work, driver.promptFile);
             signal.throwIfAborted();
             checkCurrent();
+            if (profile.apiKeyHelper) verifyProfile();
             // AtomCode opens a file path, while Node's child stdio can be a
             // socket that cannot be reopened via /dev/stdin. Let bwrap copy
             // fd 5 (fd 3 carries the inherited seccomp filter) into its private
             // tmpfs so evidence stays off host disk.
             const file = driver.promptFile ? { inputFile: system + '\n\n' + input } : undefined;
-            return await runNative(runLaunch.bin, runLaunch.args, file ? '' : input, signal, file, {
+            const stdin = file ? '' : driver.stdin?.(system, input) ?? input;
+            return await runNative(runLaunch.bin, runLaunch.args, stdin, signal, file, {
               cwd: work, env: childEnv, maxOutputBytes: 300_000, answer: driver.answer,
               seccompFilter: runLaunch.seccompFilter,
             });
@@ -721,7 +756,11 @@ const claude = printDriver({
     const raw = read('settings.json');
     const settings = raw ? objectJson(raw) : {};
     const env = settings.env as Record<string, unknown> | undefined;
-    if (settings.apiKeyHelper || claudeLoginOverride(env)) throw new Error('isolated_cli_custom_login');
+    const helper = settings.apiKeyHelper;
+    if (claudeLoginOverride(env) || (helper !== undefined &&
+      (process.platform !== 'linux' || typeof helper !== 'string' || !helper.trim() || helper.includes('\0')))) {
+      throw new Error('isolated_cli_custom_login');
+    }
     if (env && Object.keys(env).some(key => !!env[key] && unsupportedLaunchEnv.test(key))) {
       throw new Error('isolated_cli_environment');
     }
@@ -736,6 +775,7 @@ const claude = printDriver({
     const files = new Map<string, string | Buffer>();
     files.set('settings.json', JSON.stringify({ model: typeof settings.model === 'string' ? settings.model : undefined,
       env: connection, disableAllHooks: true, disableClaudeAiConnectors: true, autoMemoryEnabled: false }));
+    if (typeof helper === 'string') return { files, apiKeyHelper: helper };
     // This is the only auxiliary file granted to a wrapper. Both the
     // profile directories and the file are opened without following links.
     const key = launch.commandOverride ? read('api-key', 128 * 1024) : undefined;
@@ -762,6 +802,54 @@ const claude = printDriver({
     '--system-prompt', '--no-session-persistence', '--permission-mode', '--disable-slash-commands',
     '--output-format', '--verbose'],
   answer: printResult,
+});
+
+const antigravity = printDriver({
+  command: 'agy',
+  profile: { env: 'GEMINI_CONFIG_DIR', dir: ANTIGRAVITY_CONFIG_DIRNAME },
+  readProfile(launch, read) {
+    if (resolve(launch.source) !== join(launch.home, ANTIGRAVITY_CONFIG_DIRNAME)) {
+      throw new Error('isolated_cli_launch_config');
+    }
+    const files = new Map<string, string | Buffer>();
+    const selector = 'antigravity-cli/' + ANTIGRAVITY_UNIFIED_SESSION_BASENAME;
+    const marker = read(selector);
+    const path = 'antigravity-cli/' + (marker ? ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME : ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME);
+    const raw = read(path);
+    const token = raw?.length ? objectJson(raw).token as Record<string, unknown> | undefined : undefined;
+    if (!raw || ![token?.access_token, token?.refresh_token].some(value => typeof value === 'string' && value.trim())) {
+      throw new Error('isolated_cli_login_required');
+    }
+    if (marker) files.set(selector, marker);
+    files.set(path, raw);
+    files.set('config/mcp_config.json', '{"mcpServers":{}}');
+    const command = `printf '%s' '{"decision":"deny","reason":"tools disabled"}'`;
+    files.set('config/hooks.json', JSON.stringify({ botmux: {
+      PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command }] }],
+    } }));
+    return { files, env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } };
+  },
+  helpOnStderr: true,
+  // Exactly one NDJSON turn, including when evidence contains newlines or looks like another event.
+  stdin: (system, input) => JSON.stringify({
+    event: 'user', message: { role: 'user', content: system + '\n\n' + input },
+  }) + '\n',
+  args: (_, model) => ['--no-server', '--disable-slash-commands', '--output-format', 'stream-json',
+    '--print-timeout', ANALYZER_TIMEOUT_MS / 1000 + 's', ...(model ? ['--model', model] : []), '--input-format', 'stream-json', '--print', ''],
+  requiredFlags: ['--input-format', '--no-server', '--disable-slash-commands', '--output-format', '--print-timeout', '--print'],
+  answer(stdout) {
+    let done: Record<string, unknown> | undefined;
+    for (const line of stdout.trim().split('\n')) {
+      const event = objectJson(line);
+      if ((event.step_update as Record<string, unknown> | undefined)?.step_type === 'tool') throw new Error('analyzer_tool_call');
+      done = event;
+    }
+    const result = done?.result as Record<string, unknown> | undefined;
+    if (done?.event !== 'result' || result?.status !== 'SUCCESS' || typeof result.response !== 'string') {
+      throw new Error('invalid_model_response');
+    }
+    return result.response;
+  },
 });
 
 const qoder = printDriver({
@@ -941,6 +1029,7 @@ const drivers = new Map<string, ReviewCliDriver>([
     analyzer: currentCodexAnalyzer,
   }],
   ['claude-code', claude],
+  ['antigravity', antigravity],
   ['traex', traex],
   ['qodercli', qoder],
   ['atomcode', atomcode],

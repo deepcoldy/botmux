@@ -71,6 +71,27 @@ describe('atomicWriteFileSync', () => {
     expect(readdirSync(dir)).toEqual(['a.json']);
   });
 
+  it('preRename 在 rename 前被调用，不抛错则正常提交', () => {
+    const fp = join(dir, 'a.json');
+    writeFileSync(fp, 'old');
+    const calls: string[] = [];
+    atomicWriteFileSync(fp, 'new', { durable: true, preRename: target => calls.push(target) });
+    expect(calls).toEqual([fp]);
+    expect(readFileSync(fp, 'utf8')).toBe('new');
+  });
+
+  it('preRename 抛错时中止 rename、保留目标内容并清理 tmp', () => {
+    const fp = join(dir, 'a.json');
+    writeFileSync(fp, 'old');
+    // 模拟管理员修改落在临时文件 fsync 窗口：preRename 时刻目标已是管理员新内容。
+    expect(() => atomicWriteFileSync(fp, 'doas-fresh', {
+      durable: true,
+      preRename: () => { writeFileSync(fp, 'operator-change'); throw new Error('conflict'); },
+    })).toThrow('conflict');
+    expect(readFileSync(fp, 'utf8')).toBe('operator-change');
+    expect(readdirSync(dir)).toEqual(['a.json']);
+  });
+
   it('写失败（目录不存在）不破坏目标、抛错、不留 tmp', () => {
     const fp = join(dir, 'no-such-dir', 'a.json');
     expect(() => atomicWriteFileSync(fp, 'data')).toThrow();
@@ -151,6 +172,14 @@ describe('atomicWriteFile (async)', () => {
   it('写失败不破坏旧文件', async () => {
     const fp = join(dir, 'no-such-dir', 'a.json');
     await expect(atomicWriteFile(fp, 'data')).rejects.toThrow();
+  });
+
+  it('async preRename 抛错同样中止 rename 并保留目标', async () => {
+    const fp = join(dir, 'a.json');
+    writeFileSync(fp, 'old');
+    await expect(atomicWriteFile(fp, 'new', { preRename: () => { writeFileSync(fp, 'operator'); throw new Error('conflict'); } })).rejects.toThrow('conflict');
+    expect(readFileSync(fp, 'utf8')).toBe('operator');
+    expect(readdirSync(dir)).toEqual(['a.json']);
   });
 
   it('Buffer 内容往返一致（content-addressed blob 场景）', async () => {

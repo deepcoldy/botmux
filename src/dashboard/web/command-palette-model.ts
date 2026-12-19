@@ -21,8 +21,8 @@ const ALL_SCOPE_GROUP_LIMIT: Record<PaletteKind, number> = {
   session: 5,
   skill: 4,
   agent: 4,
-  // 搜「Bot 配置」时六个飞书配置分类能一屏全部露出。
-  setting: 6,
+  // 搜「Bot 配置」时七个飞书配置分类能一屏全部露出。
+  setting: 7,
   bot: 3,
   page: 4,
   action: 3,
