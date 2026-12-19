@@ -40453,7 +40453,18 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (shouldFlushInjectionsFirst(pendingInjections)) {
     void flushPendingInjections();
   } else {
-    flushPending();
+    const readyFlushSettled = flushPending();
+    // Test-only deterministic barrier: the dsh no-replay integration test must
+    // not assert before this ready edge's carry flush has settled (the second
+    // prompt_ready is published before flushPending runs). Gated to test runs;
+    // production never sets BOTMUX_TEST_READY_FLUSH_BARRIER, so this is a no-op.
+    if (process.env.BOTMUX_TEST_READY_FLUSH_BARRIER === '1') {
+      const barrierGeneration = cliSpawnGeneration;
+      const barrierEpisode = activeRestartEpisode ?? 0;
+      void Promise.resolve(readyFlushSettled).then(() => {
+        log(`BOTMUX_TEST_READY_FLUSH_BARRIER gen=${barrierGeneration} episode=${barrierEpisode}`);
+      });
+    }
     if (pendingInjections.length > 0) void flushPendingInjections();
   }
 }
