@@ -708,6 +708,7 @@ describe('target daemon consumes signed message authority', () => {
       getBot: () => ({ config: botConfig({ enabled: true, tools: ['bytedcli'] }) }),
       dispatchConsentCardAvailable: async () => true,
       loadOrCreateDispatchReportBindingSecret: () => secret,
+      personOf: () => undefined,
       resolveTargetAppOpenId, evaluateTalk: (_app: string, chat?: string, _user?: string, botUnion?: string, humanUnion?: string) => ({
         allowed: options.talk !== false && (!!chat || options.botAccess !== false)
           && (!options.taskConsent || (!botUnion && humanUnion === 'on_alice')),
@@ -1882,6 +1883,42 @@ describe('target daemon consumes signed message authority', () => {
     });
   };
 
+  it('refuses a destination change while waiting for group admission', async () => {
+    const h = await targetHarness();
+    enableTalkerPolicy(h);
+    const { task, authority } = talkerSchedule(h);
+    Object.assign(task, { creatorChatId: 'oc_chat', chatType: 'topic_group' });
+    Object.assign(authority, { targetTurnId: 'om_create', runtimeRootRepairProvenance: 'authority' });
+    const publish = vi.fn();
+    h.scopeValues.publishTurnCliIdentity = publish;
+    h.scopeValues.findCurrentChatUserMembers = async () => {
+      h.scopeValues.scheduleAuthorityStore.getRecord = () => ({
+        ...authority, task: { ...task, resultDelivery: { users: [], chats: ['oc_other'] } },
+      });
+      return new Set(['ou_alice_target']);
+    };
+    await expect(h.run(firstScheduledTurn)).rejects.toThrow(/authority changed/);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('publishes the original group creator without a Contact lookup and rechecks membership', async () => {
+    const h = await targetHarness();
+    enableTalkerPolicy(h);
+    const { task, authority } = talkerSchedule(h);
+    Object.assign(task, { creatorChatId: 'oc_chat', chatType: 'topic_group' });
+    Object.assign(authority, { targetTurnId: 'om_create', runtimeRootRepairProvenance: 'authority' });
+    h.resolveTargetAppOpenId.mockResolvedValue({ status: 'definitive' });
+    const membership = vi.fn(async () => new Set(['ou_alice_target']));
+    h.scopeValues.findCurrentChatUserMembers = membership;
+    bytedcliJwts.set('ou_alice_target', { cloudJwt: 'group-creator' });
+    await h.run(firstScheduledTurn);
+    expect(identityBody('bytedcli', firstScheduledTurn)).toContain('group-creator');
+    expect(h.resolveTargetAppOpenId).not.toHaveBeenCalled();
+    expect(membership).toHaveBeenCalledWith(APP, 'oc_chat', ['ou_alice_target']);
+    membership.mockResolvedValue(new Set());
+    await expect(h.run(nextScheduledTurn)).rejects.toThrow(/no longer a target chat member/);
+  });
+
   it('publishes a talker task as its creator while the policy holds', async () => {
     const h = await targetHarness();
     enableTalkerPolicy(h);
@@ -1944,7 +1981,7 @@ describe('target daemon consumes signed message authority', () => {
       h.scopeValues.evaluateTalk = () => ({ allowed: false });
     }, /can no longer talk/],
     ['the creator left the group', (h: Awaited<ReturnType<typeof targetHarness>>) => {
-      h.scopeValues.listChatMemberOpenIds = async () => [];
+      h.scopeValues.findCurrentChatUserMembers = async () => new Set();
     }, /no longer a target chat member/],
   ] as const)('refuses a talker scheduled turn when %s', async (_label, arrange, expected) => {
     const h = await targetHarness();

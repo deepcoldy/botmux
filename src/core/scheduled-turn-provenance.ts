@@ -38,6 +38,7 @@ import { scheduledTaskExecutionChatMatches, type ScheduleExecutionSession } from
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import type { ScheduledTask, TrustedCaller } from '../types.js';
 import { parseScheduleRunAsClaim, scheduledTaskRunAs } from './schedule-run-as.js';
+import { originalTalkerGroupTurn } from './schedule-talker.js';
 import { backgroundAuthorityKey } from './background-execution-policy.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 
@@ -79,6 +80,8 @@ export function assertScheduledAuthorityCurrent(
       : isManualScheduleRun(current.task, context.runId))));
   if (!permitted || !current
     || (context.runId && current.task.lastRunId !== context.runId)
+    || originalTalkerGroupTurn(current, original.task.larkAppId, original.task.chatId)
+      !== originalTalkerGroupTurn(original, original.task.larkAppId, original.task.chatId)
     || scheduledAuthorityAdmissionKey(current) !== scheduledAuthorityAdmissionKey(original)) {
     throw new Error('schedule authority changed during turn admission');
   }
