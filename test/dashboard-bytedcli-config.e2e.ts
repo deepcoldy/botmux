@@ -51,6 +51,7 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       // namespaces in the real API; history rows are keyed by the latter.
       const snapshot = () => ({ registry, revision, storeRevision, migration: { state: 'migrated' }, history: [
         { revision: storeRevision, createdAt: '2026-12-17T08:00:00.000Z' }, { revision: 'store-0', createdAt: '2026-12-16T08:00:00.000Z' },
+        { revision: 'store-incompatible', createdAt: '2026-12-15T08:00:00.000Z', valid: false },
       ] });
       await context.route('http://bytedcli-config.test/**', async route => {
         const request = route.request(), path = new URL(request.url()).pathname;
@@ -120,6 +121,10 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       await currentHistoryRow.getByText('当前', { exact: true }).waitFor();
       expect(await currentHistoryRow.getByRole('button', { name: '恢复此版本: store-1' }).count()).toBe(0);
       await page.getByRole('button', { name: '恢复此版本: store-0', exact: true }).waitFor();
+      const invalidHistoryRow = page.locator('.bytedcli-config-history-row', { hasText: 'store-incompatible' });
+      expect(await invalidHistoryRow.getByRole('button', { name: '恢复此版本: store-incompatible', exact: true }).isDisabled()).toBe(true);
+      expect(await page.getByRole('button', { name: '恢复此版本: store-0', exact: true }).isEnabled()).toBe(true);
+      expect(restored).toHaveLength(0);
       const geometry = await page.locator('.bytedcli-config-filters').evaluate(element => ({
         width: document.documentElement.scrollWidth, viewport: innerWidth,
         clipped: [...element.querySelectorAll('input,select')].some(field => field.getBoundingClientRect().right > innerWidth),
