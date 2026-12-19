@@ -1135,6 +1135,30 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(true);
   }, 30_000);
 
+  it('holds when compact has a stepless RUNNING absent from the full view (write skew)', () => {
+    const { appDataDir, transcriptPath: compactPath } = makeFixture('transcript.jsonl');
+    const fullPath = compactPath.replace('transcript.jsonl', 'transcript_full.jsonl');
+    // compact: USER_INPUT step 0, planner step 1, then a STEPLESS anonymous
+    // RUNNING. maxStep is 1, matching full, so a maxStep-only check would miss
+    // the pending-identity skew.
+    writeFileSync(compactPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'ok' }),
+      line({ type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task\nTask Description: anon\n' }),
+    ].join(''));
+    // full lags the compact write: only the input + a done planner, no RUNNING.
+    writeFileSync(fullPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'ok' }),
+    ].join(''));
+    createSummaryDb(appDataDir, {
+      stepCount: 2, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: -1,
+    });
+    // maxStep is equal (1) on both, so a maxStep-only skew check would wrongly
+    // release; pending identity differs and consensus must hold.
+    expect(hasAntigravityTranscriptPendingTasks(compactPath)).toBe(true);
+  });
+
   it('treats a non-regular full sibling (EISDIR) as inconclusive and holds', () => {
     const { appDataDir, transcriptPath: compactPath } = makeFixture('transcript.jsonl');
     writeFileSync(compactPath, [

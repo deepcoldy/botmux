@@ -3920,6 +3920,22 @@ export function confirmAntigravityOrphanScan(
     }
     if (hash !== scan.tailHash) return false;
   }
+  // Final frontier re-check after the content read closes the stat→hash append
+  // race: a new RUNNING appended after the post-DB stat (but outside the fixed
+  // hash range) would otherwise leave size/ino/hash all unchanged.
+  let finalStat: import('node:fs').Stats;
+  try {
+    finalStat = statSync(transcriptPath);
+  } catch {
+    return false;
+  }
+  if (
+    finalStat.size !== after.size
+    || finalStat.dev !== after.dev
+    || finalStat.ino !== after.ino
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -3947,46 +3963,9 @@ function decideBoundedScan(transcriptPath: string, scan: AntigravityTailScan): A
   return { decided: true, pending: !confirmed, confirmed, ...identity };
 }
 
-function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): AntigravityOrphanEvaluation {
+function evaluateSingleLogOrphan(transcriptPath: string): AntigravityOrphanEvaluation {
   if (!transcriptPath || !existsSync(transcriptPath)) {
     return { decided: true, pending: false, confirmed: false };
-  }
-  // `transcript_full.jsonl` is the authoritative superset of the compact log.
-  // A bounded/confirmed compact can lag the full log (e.g. a newer task only
-  // present in full), so when a non-empty full sibling exists, evaluate against
-  // it instead of releasing from the stale compact view.
-  if (basename(transcriptPath) === COMPACT_TRANSCRIPT_NAME) {
-    const fullPath = antigravityFullSiblingPath(transcriptPath);
-    if (fullPath && existsSync(fullPath)) {
-      // A non-regular sibling (e.g. a directory named transcript_full.jsonl,
-      // EISDIR) is an anomalous/inconclusive view: hold rather than delegate to
-      // a scan whose read error could be mistaken for "no pending task".
-      let fullStat: import('node:fs').Stats;
-      try {
-        fullStat = statSync(fullPath);
-      } catch {
-        return { decided: false, pending: true, confirmed: false };
-      }
-      if (!fullStat.isFile()) return { decided: false, pending: true, confirmed: false };
-      if (fullStat.size > 0) {
-        const fullEval = evaluateAntigravityTranscriptOrphanUnsafe(fullPath);
-        // Reverse skew: the compact view is AHEAD of full (a newer task only
-        // landed in compact). The two logs disagree on the frontier, so this is
-        // inconclusive rather than a release through the behind full log.
-        const compactProbe = scanTranscriptTailForPendingTasks(
-          transcriptPath,
-          PENDING_SCAN_COMPACT_MAX_CHUNK,
-        );
-        if (
-          compactProbe.maxStepIndex !== undefined
-          && fullEval.maxStepIndex !== undefined
-          && compactProbe.maxStepIndex > fullEval.maxStepIndex
-        ) {
-          return { decided: false, pending: true, confirmed: false };
-        }
-        return fullEval;
-      }
-    }
   }
   const fullLimit = antigravityCompactSiblingPath(transcriptPath)
     ? PENDING_SCAN_FULL_MAX_CHUNK
@@ -4004,6 +3983,68 @@ function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): Anti
   const exhaustive = scanTranscriptTailForPendingTasks(transcriptPath, Number.MAX_SAFE_INTEGER);
   if (exhaustive.bounded) return decideBoundedScan(transcriptPath, exhaustive);
   return { decided: false, pending: true, confirmed: false };
+}
+
+const INCONCLUSIVE_ORPHAN: AntigravityOrphanEvaluation = { decided: false, pending: true, confirmed: false };
+
+function samePendingIdSet(a?: string[], b?: string[]): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  const set = new Set(right);
+  return left.every(id => set.has(id));
+}
+
+/** Compact and full are two views of one conversation written within ms of
+ *  each other, so either can transiently lead. A release is only safe when BOTH
+ *  views reach the same corroborated frontier; any disagreement (one sees
+ *  pending the other lacks, different step/pending identity, or an unreadable
+ *  sibling) is inconclusive and keeps the wait for the next tick. */
+function reconcileCompactFullConsensus(
+  compactEval: AntigravityOrphanEvaluation,
+  fullEval: AntigravityOrphanEvaluation,
+): AntigravityOrphanEvaluation {
+  if (!compactEval.decided || !fullEval.decided) return INCONCLUSIVE_ORPHAN;
+  if (!compactEval.pending && !fullEval.pending) {
+    return { decided: true, pending: false, confirmed: false };
+  }
+  if (
+    compactEval.confirmed
+    && fullEval.confirmed
+    && compactEval.maxStepIndex === fullEval.maxStepIndex
+    && compactEval.currentUserInputStep === fullEval.currentUserInputStep
+    && samePendingIdSet(compactEval.pendingTaskIds, fullEval.pendingTaskIds)
+  ) {
+    return compactEval;
+  }
+  return INCONCLUSIVE_ORPHAN;
+}
+
+function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): AntigravityOrphanEvaluation {
+  if (!transcriptPath || !existsSync(transcriptPath)) {
+    return { decided: true, pending: false, confirmed: false };
+  }
+  // When evaluating the compact view, corroborate against the authoritative
+  // full sibling. Neither view may be used alone for a positive release while
+  // the two can transiently disagree (compact written first / full lagging).
+  if (basename(transcriptPath) === COMPACT_TRANSCRIPT_NAME) {
+    const fullPath = antigravityFullSiblingPath(transcriptPath);
+    if (fullPath && existsSync(fullPath)) {
+      let fullStat: import('node:fs').Stats;
+      try {
+        fullStat = statSync(fullPath);
+      } catch {
+        return INCONCLUSIVE_ORPHAN;
+      }
+      if (!fullStat.isFile()) return INCONCLUSIVE_ORPHAN;
+      if (fullStat.size > 0) {
+        const compactEval = evaluateSingleLogOrphan(transcriptPath);
+        const fullEval = evaluateSingleLogOrphan(fullPath);
+        return reconcileCompactFullConsensus(compactEval, fullEval);
+      }
+    }
+  }
+  return evaluateSingleLogOrphan(transcriptPath);
 }
 
 /** Fail-closed wrapper: any unexpected verification error (e.g. a filesystem
