@@ -984,6 +984,48 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(hasAntigravityTranscriptPendingTasks(compactPath)).toBe(true);
   }, 60_000);
 
+  it('keeps released IDs across a planner fold before the newer anonymous task', () => {
+    // Real launch order: A released -> PLANNER_RESPONSE (tool call) -> anonymous
+    // B RUNNING -> late A terminal. The planner projection must not drop the set.
+    const { transcriptPath } = makeFixture('transcript_full.jsonl');
+    const taskA = `${CONV_ID}/task-A`;
+    const sysDone = (step: number) => line({
+      step_index: step, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+      content: `[Message] sender=${taskA} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskA}" finished with result: code 0`,
+    });
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: `task id: ${taskA}\nTask Description: a\n` }),
+    ].join(''));
+    let offset = 0;
+    let drained = drainAntigravityTranscript(transcriptPath, offset, {}, {});
+    offset = drained.newOffset;
+    let state = clearOrphanedAntigravityPendingTasks(drained.state);
+
+    appendFileSync(transcriptPath, line({
+      step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"bash b.sh"' } }], content: 'launch',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(state.releasedOrphanTaskIds).toContain(taskA);
+
+    appendFileSync(transcriptPath, line({
+      step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'RUNNING',
+      content: 'Tool is running as a background task\nTask Description: anon-b\n',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(state.hasPendingAnonymousTask).toBe(true);
+
+    appendFileSync(transcriptPath, sysDone(6));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    expect(drained.state.hasPendingAnonymousTask).toBe(true);
+  });
+
   it('records released task IDs as durable provenance and drops the run journal', () => {
     const state: AntigravityTranscriptState = {
       hasPendingTask: true,
@@ -1207,6 +1249,44 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(anon).not.toBe(empty);
     expect(recovered).not.toBe(empty);
     expect(new Set([taskA, subOnly, anon, recovered, empty]).size).toBe(5);
+  });
+
+  it('passive hasLive footer observation establishes and clears the shared per-turn latch', () => {
+    const owner = { turnId: 't1', started: true, finalText: undefined as string | undefined };
+    const holds = new Map();
+    const scope: Record<string, any> = {
+      codexBridgeQueue: { peek: () => [owner] },
+      antigravityQuietFooterTaskHolds: holds,
+      antigravityBridgeState: () => ({ backgroundWorkSettledUuid: undefined }),
+    };
+    scope.resolveAntigravityFooterHoldOwner = loadWorkerFunction(
+      'resolveAntigravityFooterHoldOwner', scope,
+    );
+    scope.maintainAntigravityFooterHoldFromEvidence = loadWorkerFunction(
+      'maintainAntigravityFooterHoldFromEvidence', scope,
+    );
+    const base = {
+      activeTurnStarted: true,
+      footerTotalDefined: true,
+      effectiveTasksOnly: 0,
+      parsedSubagents: 0,
+      prevSubagents: 0,
+      inconclusiveSubagents: 0,
+      effectiveInconclusiveTasks: 0,
+      taskEvidenceForActiveTurn: true,
+    };
+    // Active task footer -> latch set (this is what hasLive does before return).
+    scope.maintainAntigravityFooterHoldFromEvidence({ ...base, effectiveTasksOnly: 1 });
+    expect(holds.has(owner)).toBe(true);
+    // An occluded frame (no parseable total) must leave the latch intact.
+    scope.maintainAntigravityFooterHoldFromEvidence({ ...base, footerTotalDefined: false });
+    expect(holds.has(owner)).toBe(true);
+    // An authoritative parseable zero clears it.
+    scope.maintainAntigravityFooterHoldFromEvidence(base);
+    expect(holds.has(owner)).toBe(false);
+    // Subagent evidence also sets it.
+    scope.maintainAntigravityFooterHoldFromEvidence({ ...base, parsedSubagents: 1 });
+    expect(holds.has(owner)).toBe(true);
   });
 
   it('treats a non-regular full sibling (EISDIR) as inconclusive and holds', () => {

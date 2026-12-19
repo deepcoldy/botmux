@@ -2428,6 +2428,11 @@ function foldRecord(
     ...eventTurn,
     ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
     ...(state.hasOpenTurn ? { hasOpenTurn: true } : {}),
+    // Turn-scoped released-task provenance must survive every non-USER_INPUT
+    // fold return (planner/generic/system), not only pendingState projections.
+    ...(state.releasedOrphanTaskIds?.length
+      ? { releasedOrphanTaskIds: [...state.releasedOrphanTaskIds] }
+      : {}),
   };
   if (type === 'USER_INPUT') {
     // Only agy's own explicit submits start bridge turns. Any other source is
@@ -4060,24 +4065,27 @@ function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): Anti
   if (!transcriptPath || !existsSync(transcriptPath)) {
     return { decided: true, pending: false, confirmed: false };
   }
-  // When evaluating the compact view, corroborate against the authoritative
-  // full sibling. Neither view may be used alone for a positive release while
-  // the two can transiently disagree (compact written first / full lagging).
-  if (basename(transcriptPath) === COMPACT_TRANSCRIPT_NAME) {
-    const fullPath = antigravityFullSiblingPath(transcriptPath);
-    if (fullPath && existsSync(fullPath)) {
-      let fullStat: import('node:fs').Stats;
-      try {
-        fullStat = statSync(fullPath);
-      } catch {
-        return INCONCLUSIVE_ORPHAN;
-      }
-      if (!fullStat.isFile()) return INCONCLUSIVE_ORPHAN;
-      if (fullStat.size > 0) {
-        const compactEval = evaluateSingleLogOrphan(transcriptPath);
-        const fullEval = evaluateSingleLogOrphan(fullPath);
-        return reconcileCompactFullConsensus(compactEval, fullEval);
-      }
+  // Compact and full are two views of one conversation written within ms of
+  // each other, so either can transiently lead. When a regular non-empty sibling
+  // exists, require cross-view consensus regardless of which path was entered
+  // (a direct full call must not release through a stale/behind compact).
+  const siblingPath = basename(transcriptPath) === COMPACT_TRANSCRIPT_NAME
+    ? antigravityFullSiblingPath(transcriptPath)
+    : basename(transcriptPath) === FULL_TRANSCRIPT_NAME
+      ? antigravityCompactSiblingPath(transcriptPath)
+      : null;
+  if (siblingPath && existsSync(siblingPath)) {
+    let siblingStat: import('node:fs').Stats;
+    try {
+      siblingStat = statSync(siblingPath);
+    } catch {
+      return INCONCLUSIVE_ORPHAN;
+    }
+    if (!siblingStat.isFile()) return INCONCLUSIVE_ORPHAN;
+    if (siblingStat.size > 0) {
+      const primaryEval = evaluateSingleLogOrphan(transcriptPath);
+      const siblingEval = evaluateSingleLogOrphan(siblingPath);
+      return reconcileCompactFullConsensus(primaryEval, siblingEval);
     }
   }
   return evaluateSingleLogOrphan(transcriptPath);

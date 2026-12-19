@@ -24692,6 +24692,52 @@ function antigravityBridgeState(): AntigravityTranscriptState {
   return (structuredBridgeDriverState as AntigravityTranscriptState | undefined) ?? {};
 }
 
+/** Resolve the queue turn that currently owns the Antigravity bridge wait, so
+ *  the quiet-tick footer hold WeakMap and hasLive passive observations key the
+ *  same per-turn latch. */
+function resolveAntigravityFooterHoldOwner(
+  state: AntigravityTranscriptState = antigravityBridgeState(),
+): CodexPendingTurn | undefined {
+  try {
+    return codexBridgeQueue?.peek?.().find((turn: any) => turn?.started && turn.finalText === undefined
+      && (!state?.sourceTurnId || state.sourceTurnId === turn.sourceTurnId));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Maintain the shared per-turn footer-task latch from a parsed viewport:
+ *  positive task/subagent/inconclusive evidence SETS it (so a later occluded
+ *  frame cannot let reconciliation release); an authoritative parseable zero
+ *  CLEARS it; unparseable/occluded frames leave it untouched. */
+function maintainAntigravityFooterHoldFromEvidence(args: {
+  activeTurnStarted: boolean;
+  footerTotalDefined: boolean;
+  effectiveTasksOnly: number | undefined;
+  parsedSubagents: number | undefined;
+  prevSubagents: number;
+  inconclusiveSubagents: number;
+  effectiveInconclusiveTasks: number;
+  taskEvidenceForActiveTurn: boolean;
+}): void {
+  if (!args.activeTurnStarted) return;
+  const owner = resolveAntigravityFooterHoldOwner();
+  if (!owner) return;
+  const subagentWork = (args.parsedSubagents ?? args.prevSubagents) > 0
+    || args.inconclusiveSubagents > 0;
+  const taskWork = args.taskEvidenceForActiveTurn && (args.effectiveTasksOnly ?? 0) > 0;
+  const inconclusiveWork = args.effectiveInconclusiveTasks > 0;
+  if (taskWork || subagentWork || inconclusiveWork) {
+    antigravityQuietFooterTaskHolds.set(owner, {
+      settledUuid: antigravityBridgeState()?.backgroundWorkSettledUuid,
+    });
+    return;
+  }
+  if (args.footerTotalDefined && (args.parsedSubagents ?? 0) === 0) {
+    antigravityQuietFooterTaskHolds.delete(owner);
+  }
+}
+
 /** Reconcile an orphaned `RUNNING` background wait in the Antigravity bridge
  *  state against the on-disk transcript + `conversation_summaries.db`. Returns
  *  `true` only when the strict disk verification (complete current-turn step
@@ -24706,8 +24752,10 @@ function reconcileAntigravityBridgePendingWithSummaryDb(): boolean {
   const state = antigravityBridgeState();
   if (!hasAntigravityPendingTasks(state)) return false;
   // Footer-task hold latch (the quiet-tick "wait for a fresh zero footer"
-  // contract) vetoes release even when hasLive reaches this helper on an
-  // occluded/unparseable frame.
+  // contract, also established by passive hasLive observations) vetoes release
+  // even when hasLive reaches this helper on an occluded/unparseable frame.
+  // Resolve the owner inline (not via a worker-local helper) so the function
+  // harness can evaluate this extracted function with an injected queue.
   try {
     const queue = typeof codexBridgeQueue !== 'undefined' ? codexBridgeQueue : undefined;
     const holds = typeof antigravityQuietFooterTaskHolds !== 'undefined'
@@ -25021,6 +25069,29 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
     // native footer evidence. Never rewrite display totals or task baselines
     // from this hint; it is a temporary fail-closed hold only.
     const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+    // Establish/refresh the shared per-turn footer latch from this passive
+    // observation BEFORE any early return, so a later occluded frame cannot let
+    // reconciliation release. The harness extracts hasLive in isolation, so the
+    // worker-local helper is optional there.
+    if (typeof maintainAntigravityFooterHoldFromEvidence === 'function') {
+      const effectiveInconclusiveTasksForLatch = inconclusiveFooterCounts
+        ? (typeof accountedAntigravityFooterDaemons === 'function'
+          ? Math.max(0, inconclusiveFooterCounts.tasks
+            - accountedAntigravityFooterDaemons(inconclusiveFooterCounts.tasks, { observe: false }))
+          : inconclusiveFooterCounts.tasks)
+        : 0;
+      maintainAntigravityFooterHoldFromEvidence({
+        activeTurnStarted,
+        footerTotalDefined: footerTotal !== undefined,
+        effectiveTasksOnly: effectiveFooterTasksOnly,
+        parsedSubagents,
+        prevSubagents,
+        inconclusiveSubagents: inconclusiveFooterCounts?.subagents ?? 0,
+        effectiveInconclusiveTasks: effectiveInconclusiveTasksForLatch,
+        taskEvidenceForActiveTurn: typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function'
+          || antigravityFooterTaskEvidenceForActiveTurn(),
+      });
+    }
     if (activeTurnStarted && inconclusiveFooterCounts) {
       if (inconclusiveFooterCounts.subagents > 0) {
         antigravityFooterSubagents = Math.max(prevSubagents, inconclusiveFooterCounts.subagents);
