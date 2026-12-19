@@ -192,7 +192,7 @@ import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BytedcliFailureReportsPanel } from './src/dashboard/web/bytedcli-failure-reports-panel.tsx';
 const q={ranges:[{start:'2026-12-19',end:'2026-12-19'}],timezone:'UTC',filters:{}};
-function H(){const [refresh,setRefresh]=useState(0);return (<><button id="race-refresh" onClick={()=>setRefresh(r=>r+1)}>刷新</button><BytedcliFailureReportsPanel bot="cli_demo" locale="zh" query={q} refresh={refresh}/></>);}
+function H(){const [refresh,setRefresh]=useState(0);const [query,setQuery]=useState(q);return (<><button id="race-refresh" onClick={()=>setRefresh(r=>r+1)}>刷新</button><button id="race-invalidate" onClick={()=>setQuery(undefined)}>置空期间</button><BytedcliFailureReportsPanel bot="cli_demo" locale="zh" query={query} refresh={refresh}/></>);}
 createRoot(document.getElementById('root')!).render(<H/>);`},
     bundle:true,write:false,platform:'browser',format:'esm',jsx:'automatic',loader:{'.css':'empty'},
     define:{'process.env.NODE_ENV':'"production"'}});
@@ -260,6 +260,54 @@ it('P2-race: successful register with a failed follow-up query keeps the notice 
     await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(0);
     await expect.poll(()=>page.getByRole('button',{name:'注册到机器身份',exact:true}).count()).toBe(0);
     await page.getByText(/已将 1 条命令注册/).waitFor();
+    expect(env.errors).toEqual([]);
+  }finally{await env.browser.close();rmSync(env.root,{recursive:true,force:true});}
+},30_000);
+
+it('P2-race: a failed register invalidates its own snapshot so stale buttons do not return',async()=>{
+  const env=await mountPanelRaceHarness(async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname.endsWith('/register'))return jsonRace(route,409,{error:'config_changed'});
+    if(url.pathname.endsWith('/query'))return jsonRace(route,200,raceReport(true));
+    return route.fulfill({status:404});
+  });
+  try{
+    const {page}=env;
+    await page.getByText('命令聚合统计',{exact:true}).click();
+    const registerButton=page.getByRole('button',{name:'注册到机器身份',exact:true});
+    await registerButton.waitFor();
+    await registerButton.click();
+    await page.getByRole('alert').filter({hasText:'配置已变化'}).waitFor();
+    await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(0);
+    await expect.poll(()=>page.getByRole('button',{name:'注册到机器身份',exact:true}).count()).toBe(0);
+    expect(env.errors).toEqual([]);
+  }finally{await env.browser.close();rmSync(env.root,{recursive:true,force:true});}
+},30_000);
+
+it('P2-race: invalidating the period mid-register never resurrects the pre-write query after success',async()=>{
+  let queryCount=0;let releaseRegister:()=>void=()=>{};
+  const registerGate=new Promise<void>(resolve=>{releaseRegister=resolve;});
+  let registerArrived:()=>void=()=>{};const registerSeen=new Promise<void>(resolve=>{registerArrived=resolve;});
+  const env=await mountPanelRaceHarness(async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname.endsWith('/register')){registerArrived();await registerGate;return jsonRace(route,200,{registered:1});}
+    if(url.pathname.endsWith('/query')){queryCount+=1;return jsonRace(route,200,raceReport(true));}
+    return route.fulfill({status:404});
+  });
+  try{
+    const {page}=env;
+    await page.getByText('命令聚合统计',{exact:true}).click();
+    const registerButton=page.getByRole('button',{name:'注册到机器身份',exact:true});
+    await registerButton.waitFor();
+    await registerButton.click();
+    await registerSeen;
+    await page.locator('#race-invalidate').click();
+    await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(0);
+    releaseRegister();
+    await page.getByText(/已将 1 条命令注册/).waitFor();
+    await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(0);
+    await expect.poll(()=>page.getByRole('button',{name:'注册到机器身份',exact:true}).count()).toBe(0);
+    expect(queryCount).toBe(1);
     expect(env.errors).toEqual([]);
   }finally{await env.browser.close();rmSync(env.root,{recursive:true,force:true});}
 },30_000);

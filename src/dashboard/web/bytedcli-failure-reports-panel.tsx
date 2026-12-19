@@ -12,6 +12,10 @@ export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery, r
   const signature = JSON.stringify([bot.trim(), reportQuery, refresh]), current = useRef(signature), queryGen = useRef(0);
   const loadedFor = useRef('');
   const latestQuery = useRef(reportQuery); latestQuery.current = reportQuery;
+  // Identity of the report currently held in state, so a failed write only
+  // invalidates its own snapshot and never wipes a newer racing query.
+  const reportRef = useRef<BytedcliFailureReport | undefined>(undefined);
+  const applyReport = (next: BytedcliFailureReport | undefined) => { reportRef.current = next; setReport(next); };
   const report = loadedFor.current === signature && storedReport?.botAppId === bot.trim() ? storedReport : undefined;
   current.current = signature;
   const endpoint = `/api/bytedcli-failure-reports`;
@@ -28,12 +32,12 @@ export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery, r
   };
   useEffect(() => {
     const gen = ++queryGen.current, target = signature, controller = new AbortController();
-    setReport(undefined); setError(''); setNotice(''); setSelected([]);
+    applyReport(undefined); setError(''); setNotice(''); setSelected([]);
     if (!bot.trim() || !reportQuery) { setBusy(false); return () => controller.abort(); }
     setBusy(true);
     const timer = window.setTimeout(() => {
       void request<BytedcliFailureReport>('query', reportQuery, controller.signal).then(result => {
-        if (!controller.signal.aborted && queryGen.current === gen && current.current === target) { loadedFor.current = target; setReport(result); }
+        if (!controller.signal.aborted && queryGen.current === gen && current.current === target) { loadedFor.current = target; applyReport(result); }
       }).catch(error => {
         if (!controller.signal.aborted && queryGen.current === gen && current.current === target) setError(errorText(error));
       }).finally(() => {
@@ -50,15 +54,22 @@ export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery, r
       const result = await request<{ registered: number }>('register', { query: snapshot.query, expectedRevision: snapshot.policyRevision, expectedReportRevision:snapshot.revision, selected: ids });
       // The write committed. The pre-write report is stale even if a filter/refresh
       // changed while the request was in flight: always show the outcome and drop
-      // the old actionable items before reloading the current view.
+      // the old actionable items before reloading the current valid view.
       setNotice(text(`已将 ${result.registered} 条命令注册到该机器人的机器身份。`, `${result.registered} commands registered for this Bot's machine identity.`));
       setSelected([]);
-      setReport(undefined);
+      applyReport(undefined);
       loadedFor.current = '';
+      const currentQuery = latestQuery.current;
+      if (!currentQuery) {
+        // The current period/filters are invalid or absent: do not resurrect the
+        // pre-write query. The invalid-state effect/alert owns the next valid query.
+        setBusy(false);
+        return;
+      }
       const gen = ++queryGen.current;
       try {
-        const refreshed = await request<BytedcliFailureReport>('query', latestQuery.current ?? snapshot.query);
-        if (queryGen.current === gen) { loadedFor.current = current.current; setReport(refreshed); }
+        const refreshed = await request<BytedcliFailureReport>('query', currentQuery);
+        if (queryGen.current === gen) { loadedFor.current = current.current; applyReport(refreshed); }
       } catch (error) {
         // The registration is durable; a failed refresh must not resurrect the
         // pre-write actionable report. Keep the success notice and require refresh.
@@ -66,6 +77,9 @@ export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery, r
       }
     } catch (error) {
       setError(errorText(error)); setSelected([]);
+      // Invalidate only the snapshot this write used. A racing refresh/filter may
+      // already have produced a newer report; never wipe that one with this error.
+      if (reportRef.current === snapshot) { applyReport(undefined); loadedFor.current = ''; }
     } finally {
       setBusy(false);
     }
