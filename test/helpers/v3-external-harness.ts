@@ -82,8 +82,8 @@ export class FakeExecutor implements V3ExternalNodeExecutor {
 }
 
 const bases: string[] = [];
-/** Teardown 总预算：只在真的撞 ENOTEMPTY/EBUSY 时才进入等待循环，正常路径零延迟。 */
-const CLEANUP_RETRY_BUDGET_MS = 30_000;
+/** Teardown 总预算：低于 vitest hookTimeout (30s)，避免超时吞掉真实 ENOTEMPTY/EBUSY 错误。 */
+const CLEANUP_RETRY_BUDGET_MS = 22_000;
 const CLEANUP_RETRY_DELAY_MS = 250;
 const RETRYABLE_RMDIR_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM']);
 
