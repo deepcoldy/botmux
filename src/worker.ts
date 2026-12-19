@@ -29923,6 +29923,28 @@ function drainReliableTerminalBeforeInterrupt(): void {
 const restoredObserverGrantWait = new RestoredObserverGrantWait();
 
 function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
+  const emittedSupersededTurnIds = new Set<string>();
+  const emitSupersededCodexTurn = (
+    member: { turnId?: string; dispatchAttempt?: number },
+    ownerTurnId?: string,
+  ): void => {
+    if (!member.turnId || member.turnId === ownerTurnId) return;
+    // Keep durable attempts on their own turn_terminal / expiry lifecycle,
+    // matching Claude's emitReadyTurns HOL-drop guard.
+    if (member.dispatchAttempt !== undefined) return;
+    if (member.turnId.startsWith('local-') || member.turnId.startsWith('scheduled-')) return;
+    if (emittedSupersededTurnIds.has(member.turnId)) return;
+    emittedSupersededTurnIds.add(member.turnId);
+    if (typeof send !== 'function') return;
+    send({
+      type: 'turn_input_superseded',
+      turnId: member.turnId,
+      reason: 'bridge_head_of_line_dropped',
+    });
+  };
+  for (const dropped of codexBridgeQueue.takeDroppedUnattachedTurns?.() ?? []) {
+    emitSupersededCodexTurn(dropped);
+  }
   let ready = selectedTurns ?? codexBridgeQueue.drainEmittable().filter(turn => !recoverTraexQuotaTurn(turn));
   if (workerSessionEventScope) {
     const scope = workerSessionEventScope;
@@ -30448,6 +30470,13 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
           { absorbedIntoTurnId: turn.turnId, absorbedCoverage: 'host_execution' });
       }
       continue;
+    }
+    // Settle ordinary turns folded into this native execution (active-turn steer /
+    // HOL drop) BEFORE emitting the surviving turn's terminal so the daemon clears
+    // their execution contract and executing_session_capacity.inFlight entries
+    // (preventing suspended_input_outcome_unknown on subsequent idle suspend).
+    for (const member of turn.supersededTurns ?? []) {
+      emitSupersededCodexTurn(member, turn.turnId);
     }
     if (foldedHostFinalDeliveredTurns.has(turn)) {
       log(`Settled superseded Antigravity host turn ${turn.turnId.substring(0, 8)} as completed via exact delivered final receipt`);
