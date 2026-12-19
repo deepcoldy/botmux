@@ -1619,6 +1619,68 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     expect(brokenLint.errors.some((e) => e.includes('broken relative link "does-not-exist.md"'))).toBe(true);
   });
 
+  it('matches markdown-it@14.3.0 for spaceless multiline reference titles while rejecting single-line spaceless and trailing-junk titles (#5708)', () => {
+    const md = new MarkdownIt();
+
+    const acceptedCases = [
+      { label: 'double-quote multiline', doc: '[x]: <missing.md>"\n"\n\n[x]', target: 'missing.md' },
+      { label: 'single-quote multiline', doc: "[x]: <missing.md>'\n'\n\n[x]", target: 'missing.md' },
+      { label: 'paren multiline', doc: '[x]: <missing.md>(\n)\n\n[x]', target: 'missing.md' },
+      { label: 'multiline with body and trailing spaces', doc: '[x]: <foo/bar.md>"\ntitle text"  \n\n[x]', target: 'foo/bar.md' },
+      { label: 'multiline followed by next definition', doc: '[x]: <first.md>"\nline2"\n[y]: <second.md>\n\n[x]', target: 'first.md' },
+    ];
+    for (const tc of acceptedCases) {
+      const env: { references?: Record<string, { href: string; title: string }> } = {};
+      md.render(tc.doc, env);
+      expect(env.references?.X?.href, `markdown-it parity (${tc.label})`).toBe(tc.target);
+
+      const defs = extractReferenceDefinitionLinks(tc.doc);
+      expect(defs.some((d) => d.rawTarget === tc.target), `defs (${tc.label})`).toBe(true);
+      const resolved = extractResolvedMarkdownLinks(tc.doc);
+      expect(resolved.some((d) => d.rawTarget === tc.target), `resolved (${tc.label})`).toBe(true);
+    }
+
+    const rejectedCases = [
+      { label: 'single-line spaceless double quote', doc: '[x]: <missing.md>"a"\n\n[x]' },
+      { label: 'single-line spaceless empty title', doc: '[x]: <missing.md>""\n\n[x]' },
+      { label: 'single-line spaceless empty title with trailing junk', doc: '[x]: <missing.md>""x\n\n[x]' },
+      { label: 'multiline spaceless with trailing junk', doc: '[x]: <missing.md>"\nbar"x\n\n[x]' },
+      { label: 'multiline spaceless with blank line', doc: '[x]: <missing.md>"\n\n"\n\n[x]' },
+      { label: 'non-title trailing token', doc: '[x]: <missing.md>garbage\n\n[x]' },
+    ];
+    for (const tc of rejectedCases) {
+      const env: { references?: Record<string, { href: string; title: string }> } = {};
+      md.render(tc.doc, env);
+      expect(env.references?.X, `markdown-it should reject (${tc.label})`).toBeUndefined();
+      expect(extractReferenceDefinitionLinks(tc.doc), `defs should reject (${tc.label})`).toEqual([]);
+      expect(extractResolvedMarkdownLinks(tc.doc), `resolved should reject (${tc.label})`).toEqual([]);
+    }
+
+    // End-to-end Gate 3 catches a broken target inside a spaceless multiline title definition
+    const root = join(createTempDir(), 'wiki-spaceless-multiline-title');
+    initCompiledWiki(root, { template: 'personal' });
+    writeFileSync(
+      join(root, 'topics', 'current-focus.md'),
+      [
+        '---',
+        'title: "Current Focus"',
+        'type: topic',
+        'updated: 2026-12-19',
+        'summary: "Regression for spaceless multiline reference titles."',
+        '---',
+        '',
+        '[x]: <does-not-exist.md>"',
+        'second line"',
+        '',
+        'See [x].',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const lint = lintCompiledWiki(root);
+    expect(lint.ok).toBe(false);
+    expect(lint.errors.some((e) => e.includes('broken relative link "does-not-exist.md"'))).toBe(true);
+  });
+
   it('CommonMark edge cases (P2-2, P3-2): stray backticks across paragraphs, shortcut ref before colon, multi-line ref titles, masked Gate 3 title inline text, and nested inline links', () => {
     // 1. Cross-paragraph lone backticks cannot swallow inline or reference links between them.
     const backtickDoc = [
