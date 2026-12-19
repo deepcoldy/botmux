@@ -1,4 +1,6 @@
 import { bytecloudExportBlocked, forgetBytedcliSessionPolicyReader } from './bytedcli-strict-session.js';
+import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
+import { bytedcliInvocationRoot } from './bytedcli-invocation-audit.js';
 /**
  * Session credential handoff for trigger-user CLI authentication.
  *
@@ -43,7 +45,7 @@ import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
-import { resolveEntrySpawn } from './self-spawn.js';
+import { resolveEntrySpawn, isStandaloneBinary } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
@@ -1905,6 +1907,8 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
  * interception) before any identity is resolved.
  */
 export interface NativeBytedcliCapabilities {
+  /** The audit supervisor supplies fd 3 for token-free identity observations. */
+  auditObserved?: boolean;
   /** Meego calls run natively. */
   meego?: boolean;
   /** Everything except Meego runs natively. */
@@ -1928,7 +1932,7 @@ function bytedcliNativePassthrough(realBinaryPath: string, native: NativeBytedcl
   const condition = native.meego
     ? '[ -z "$__botmux_sc_unknown" ] && [ "$__botmux_sc_w1" = meego ]'
     : '[ -z "$__botmux_sc_unknown" ] && [ "$__botmux_sc_w1" != meego ] && { [ -z "$__botmux_sc_login" ] || [ -z "$__botmux_sc_websess" ]; }';
-  return [`if ${condition}; then ${refuseBotmuxAs('exit')}; exec ${shellSingleQuote(realBinaryPath)} "$@"; fi`];
+  return [`if ${condition}; then ${refuseBotmuxAs('exit')}; ${native.auditObserved ? '__botmux_audit_mode=machine; __botmux_audit_open=; __botmux_audit_turn=; ' : ''}exec ${shellSingleQuote(realBinaryPath)} "$@"; fi`];
 }
 
 export function renderIdentityWrapper(
@@ -1946,6 +1950,12 @@ export function renderIdentityWrapper(
       ''].join('\n');
   }
   const exportKeys = IDENTITY_ENV_KEYS[tool].join(' ');
+  // The exp-check keep suffix is generated for bytedcli only: the
+  // __botmux_expcheck_keep shell variable is reset by the bytedcli block below.
+  // Codebase/bits wrappers share this run_clean line but must never read an
+  // ambient variable of the same name, which would extend the clean-env
+  // allowlist with an attacker-chosen name.
+  const expcheckKeepSuffix = tool === 'bytedcli' ? '"${__botmux_expcheck_keep:-}"' : '';
   const governsByteCloud = !(tool === 'bytedcli' && nativeCapabilities.bytecloud);
   const governsMeego = tool === 'bytedcli' && !nativeCapabilities.meego;
   const isBytecloudFamily = tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL || tool === BITSCLI_COMPANION_TOOL;
@@ -2029,7 +2039,7 @@ export function renderIdentityWrapper(
     'fi',
     'unset __botmux_live __botmux_live_caller __botmux_key __botmux_live_identity __botmux_published_mode __botmux_turn_mismatch',
   ];
-  return [
+  const lines = [
     '#!/bin/sh',
     IDENTITY_WRAPPER_MARKER,
     '# Loads the identity the daemon holds for the CURRENT turn, then execs the',
@@ -2041,6 +2051,13 @@ export function renderIdentityWrapper(
     // Definitions only. The scan, the auth request and the Meego helpers run at
     // the exec site below, after identity resolution where it applies.
     ...BYTEDCLI_AUTH_REQUEST_FN,
+    ...(tool === 'bytedcli' && nativeCapabilities.auditObserved ? [
+      '__botmux_audit_mode=none; __botmux_audit_open=; __botmux_audit_turn=',
+      '__botmux_audit_exec() {',
+      '  printf "%s\\n%s\\n%s\\n" "$__botmux_audit_mode" "$__botmux_audit_open" "$__botmux_audit_turn" >&3',
+      '  exec "$@"',
+      '}',
+    ] : []),
     ...(isBytecloudFamily ? [...BYTEDCLI_SCAN_FN, ...BYTECLOUD_CLEAN_RUN_FN] : []),
     ...(tool === 'bytedcli' ? ['__botmux_requested_region=', '__botmux_codebase=', '__botmux_followup_region=', ...BYTEDCLI_REGION_FREE_FN] : []),
     ...(governsMeego ? BYTEDCLI_MEEGO_FN : []),
@@ -2081,6 +2098,9 @@ export function renderIdentityWrapper(
     '  __botmux_live_caller=',
     '  __botmux_live_identity=',
     ...resolveBlock.map(line => `  ${line}`),
+    ...(tool === 'bytedcli' && nativeCapabilities.auditObserved ? [
+      `  __botmux_audit_mode=$${MODE_VAR}; __botmux_audit_open=$${OPEN_ID_VAR}; __botmux_audit_turn=$${TURN_VAR}`,
+    ] : []),
     '}',
     ...(isBytecloudFamily ? [
       '__botmux_scan "$@"',
@@ -2248,8 +2268,6 @@ export function renderIdentityWrapper(
       '        *) printf \'%s\n\' "$BYTEDCLI_USER_CODE_JWT" ;;',
       '      esac',
       '      exit 0 ;;',
-      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
-      '      printf \'%s\n\' "botmux: 本轮 Webhook JWT 仅由受管工具使用。" >&2; exit 77 ;;',
       '  esac',
       ...bytedcliRegionalSelection().map(line => `  ${line}`),
     ] : []),
@@ -2297,6 +2315,22 @@ export function renderIdentityWrapper(
     // every other tool keep the machine HOME. Created here, on first use: the
     // daemon publishes only the path. An unset value means the identity
     // carries no HOME and the machine HOME is kept.
+    ...(tool === 'bytedcli' ? [
+      // Native bytedcli skips an injected env JWT whose exp is within its 60s
+      // skew (ENV_JWT_EXPIRY_SKEW_MS) and falls back to SSO, which cannot
+      // complete in an unattended webhook turn. The daemon only publishes a
+      // still-valid, turn-bound caller JWT, so for the export command disable
+      // that client-side skew check and let the real binary own the whole argv
+      // contract (help, --json/--jq, unknown flags, --force-refresh). CLIs
+      // without the knob ignore it. The missing-credential invariant stays
+      // fail-closed with the wrapper's 77.
+      '__botmux_expcheck_keep=',
+      `case "$${TURN_VAR}:$__botmux_sc_w1:$__botmux_sc_w2" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
+      '  [ -n "$BYTEDCLI_USER_CLOUD_JWT" ] || exit 77',
+      '  export BYTEDCLI_ENV_JWT_EXP_CHECK=off',
+      "  __botmux_expcheck_keep=' BYTEDCLI_ENV_JWT_EXP_CHECK' ;;",
+      'esac',
+    ] : []),
     `if [ -n "$${HOME_VAR}" ]; then`,
     `  __botmux_home=$${HOME_VAR}`,
     // `mkdir -p -m 700` modes the LAST level only; every intermediate level is
@@ -2311,10 +2345,30 @@ export function renderIdentityWrapper(
     `    printf '%s\\n' 'botmux: ${tool} 的按人目录无法创建，命令未执行。' >&2`,
     `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '  fi',
+    // bytedcli installs helper CLIs (slardar app-cli: ~110MB, minutes) under
+    // `$HOME/.local/share/bytedcli/dependency` and upgrades them in the
+    // background when `data/*_version_check.json` is stale. Both are about npm
+    // packages, not a person's state, so the person HOME links the machine
+    // HOME's copies: one install, one upgrade schedule.
+    ...(tool === 'bytedcli' ? [
+      '  __botmux_bc_src="$HOME/.local/share/bytedcli"',
+      '  __botmux_bc_dst="$__botmux_home/.local/share/bytedcli"',
+      '  if [ -d "$__botmux_bc_src/dependency" ] && [ ! -e "$__botmux_bc_dst/dependency" ]; then',
+      // `-n` is required: two first-use execs can both pass the existence test.
+      // Without it the losing `ln -s` dereferences the winner's symlink-to-dir
+      // and creates a nested `dependency/dependency` INSIDE the shared machine
+      // tree. `-n` makes ln treat that symlink as the link itself, so the loser
+      // fails harmlessly (suppressed) and the winner's link stays correct.
+      '    (umask 077; mkdir -p "$__botmux_bc_dst/data") 2>/dev/null && ln -sn "$__botmux_bc_src/dependency" "$__botmux_bc_dst/dependency" 2>/dev/null',
+      '    for __botmux_bc_f in "$__botmux_bc_src"/data/*_version_check.json; do',
+      '      [ -f "$__botmux_bc_f" ] && ln -s "$__botmux_bc_f" "$__botmux_bc_dst/data/" 2>/dev/null',
+      '    done',
+      '  fi',
+    ] : []),
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
     ...(tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL ? [
       `  case "$${TURN_VAR}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
-      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
+      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))}${expcheckKeepSuffix} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
       '  esac',
     ] : []),
     `  unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
@@ -2326,7 +2380,12 @@ export function renderIdentityWrapper(
     `unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     `exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '',
-  ].join('\n');
+  ];
+  return (tool === 'bytedcli' && nativeCapabilities.auditObserved
+    ? lines.map(line => line.includes('__botmux_run_clean') && line.includes(shellSingleQuote(realBinaryPath))
+      ? line.replace('__botmux_run_clean', 'printf "%s\\n%s\\n%s\\n" "$__botmux_audit_mode" "$__botmux_audit_open" "$__botmux_audit_turn" >&3; __botmux_run_clean')
+      : line.replaceAll(`exec ${shellSingleQuote(realBinaryPath)}`, `__botmux_audit_exec ${shellSingleQuote(realBinaryPath)}`))
+    : lines).join('\n');
 }
 
 /**
@@ -2923,6 +2982,46 @@ export function installIdentityWrapper(
   return path;
 }
 
+export interface BytedcliAuditRunnerRuntime {
+  readonly spawn: { command: string; args: string[] };
+  /** Interpreter + source/compiled module surfaces needed by a fresh-root sandbox. */
+  readonly readOnlyPaths: readonly string[];
+}
+
+/** Resolve the audit runner and its sandbox mount contract in one place. */
+export function resolveBytedcliAuditRunnerRuntime(moduleDir = dirname(fileURLToPath(import.meta.url))): BytedcliAuditRunnerRuntime {
+  const runner = moduleDir.endsWith('/src/core')
+    ? { command: process.execPath, args: [...(typeof (globalThis as { Bun?: unknown }).Bun === 'undefined'
+      ? ['--import', createRequire(import.meta.url).resolve('tsx')] : []), resolve(moduleDir, '../bytedcli-audit-runner.ts')] }
+    : resolveEntrySpawn('bytedcli-audit-runner', resolve(moduleDir, '..'));
+  const readOnlyPaths = [canonicalPathNearest(dirname(process.execPath))];
+  if (!isStandaloneBinary()) {
+    // `moduleDir` is <root>/src/core or <root>/dist/core. Mount the real module
+    // root and the real dependency target separately: node_modules may itself be
+    // a symlink outside the source checkout (notably shared worktrees).
+    const installRoot = canonicalPathNearest(resolve(moduleDir, '../..'));
+    readOnlyPaths.push(installRoot, canonicalPathNearest(join(installRoot, 'node_modules')));
+  }
+  return { spawn: runner, readOnlyPaths: [...new Set(readOnlyPaths)] };
+}
+
+/** The helper still execs the real CLI; its supervisor observes exit and identity. */
+function installBytedcliAuditWrapper(binDir: string, dataDir: string, sessionId: string, appId: string,
+  real: string, governed: boolean, canonicalPaths: boolean): void {
+  const root = canonicalPathNearest(bytedcliInvocationRoot(dataDir, sessionId));
+  ensureBytedcliPrivateDirectory(root);
+  const runtime = resolveBytedcliAuditRunnerRuntime();
+  let executable = real;
+  if (governed) {
+    executable = join(binDir, '.bytedcli-identity');
+    atomicWriteFileSync(executable, readFileSync(join(binDir, 'bytedcli'), 'utf8'), { mode: 0o755 });
+  }
+  const command = [runtime.spawn.command, ...runtime.spawn.args, root, sessionId, appId, governed ? 'user' : 'native', executable]
+    .map(value => sessionVisiblePath(value, canonicalPaths)).map(shellSingleQuote).join(' ');
+  atomicWriteFileSync(join(binDir, 'bytedcli'), ['#!/bin/sh', governed ? IDENTITY_WRAPPER_MARKER : '# botmux bytedcli invocation audit wrapper',
+    `exec ${command} "$@"`, ''].join('\n'), { mode: 0o755 });
+}
+
 /**
  * Git credential helper, so a push is attributed to the person who asked for it.
  *
@@ -3438,6 +3537,12 @@ export function prepareTriggerUserCliEnv(
   // Lark binding owns lark-cli). Git attribution is an independent opt-in and
   // must still be installed; otherwise an explicit request silently falls back
   // to the host's author/committer.
+  //
+  // Contract: when identity policy is off / no governed tools, this path must
+  // leave the real binary and any operator-provided shim untouched. Invocation
+  // auditing for governed bytedcli sessions is attached in the wrapping loop
+  // below; installing an observation wrapper here would change the off-policy
+  // execution PATH and break the native/operator-shim contract.
   if (!policy?.enabled || (!policy.tools.length && !gitCommitIdentity) || !sessionDataDir) return [];
   const canonicalPaths = options?.canonicalPaths === true;
   sessionDataDir = sessionVisiblePath(sessionDataDir, canonicalPaths);
@@ -3449,7 +3554,7 @@ export function prepareTriggerUserCliEnv(
   let identityResolver: string[] | undefined;
   let gitResolver: string[] | undefined;
   let gitWebhookResolver: string[] | undefined;
-  if (gitCommitIdentity || (model === 'proven' && process.platform === 'linux' && execution)) {
+  if (gitCommitIdentity || (model === 'proven' && execution)) {
     const moduleDir = dirname(fileURLToPath(import.meta.url));
     const sourceExecArgs = process.execArgv.map((arg, index, args) =>
       args[index - 1] === '--import' && arg === 'tsx' ? createRequire(import.meta.url).resolve('tsx') : arg);
@@ -3458,10 +3563,10 @@ export function prepareTriggerUserCliEnv(
       : resolveEntrySpawn('cli-identity-runner', resolve(moduleDir, '..'));
     const launcher = [runner.command, ...runner.args].map(p => sessionVisiblePath(p, canonicalPaths));
     if (gitCommitIdentity) gitResolver = [...launcher, '--git-actor-email'];
-    if (model === 'proven' && process.platform === 'linux' && execution) {
+    if (model === 'proven' && execution) {
       const sessionArgs = ['--session-id', sessionId, '--app-id', execution.appId, '--ipc-port', String(execution.ipcPort)];
       identityResolver = [...launcher, '--data-dir', sessionDataDir, ...sessionArgs, '--tool'];
-      if (webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
+      if (process.platform === 'linux' && webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
         gitWebhookResolver = [...launcher, ...sessionArgs, '--git-webhook-turn'];
       }
     }
@@ -3540,7 +3645,10 @@ export function prepareTriggerUserCliEnv(
       }
       const realInSession = sessionVisiblePath(real, canonicalPaths);
       installIdentityWrapper(wrapperDir, tool, realInSession, model, identityResolver,
-        { meego: !capabilities.has('meego'), bytecloud: !capabilities.has('bytecloud'), ...(brokerClient ? { brokerClient } : {}) }, commandName);
+        { meego: !capabilities.has('meego'), bytecloud: !capabilities.has('bytecloud'),
+          ...(tool === 'bytedcli' && !strictBroker ? { auditObserved: true } : {}), ...(brokerClient ? { brokerClient } : {}) }, commandName);
+      if (tool === 'bytedcli' && !strictBroker) installBytedcliAuditWrapper(wrapperDir, sessionDataDir, sessionId,
+        execution?.appId ?? '', realInSession, true, canonicalPaths);
       installedAny = true;
       log(`[trigger-user-auth] wrapping ${commandName} -> ${realInSession}`);
     } catch (e) {
@@ -3550,6 +3658,10 @@ export function prepareTriggerUserCliEnv(
       log(`[trigger-user-auth] WARN could not wrap ${tool}: ${(e as Error).message}`);
     }
   }
+  // Do not install an observation-only bytedcli wrapper when bytedcli is not a
+  // governed identity tool: that would alter the native/operator-shim PATH
+  // contract (e.g. lark-cli-only or capability-off sessions). Governed bytedcli
+  // auditing is attached inside the wrapping loop above.
   if (missingTools.length) {
     log(`[trigger-user-auth] WARN governed tool(s) missing from host daemon PATH (${missingTools.join(', ')}); `
       + `calls will exit ${IDENTITY_DENIED_EXIT_CODE} instead of falling back to host credentials — `

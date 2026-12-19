@@ -41,7 +41,7 @@ The card body is a **live screenshot** of the terminal: xterm renders the CLI's 
 
 ### "No reply needed" and timing {#no-reply-needed}
 
-- **No reply needed**: when the AI decides a message needs no answer (say, a status line someone posted in the group), no reply card is sent and the status card header reads "✓ Turn ended (AI determined no reply was needed) · Awaiting input", so you can tell it apart from a stuck turn. Automatic, nothing to configure. If the message explicitly @mentioned the bot, an automatic receipt is posted too; to force an answer, @mention it again and ask for a reply explicitly.
+- **No reply needed**. When the AI decides a message needs no answer, the status card header automatically reads "✓ Turn ended (AI determined no reply was needed) · Awaiting input". You still get a status update when you @mention the bot. If another bot sent the mention and the session has moved on to a newer turn, BotMux skips the older turn’s “no reply needed” text receipt to avoid flooding the conversation. To request an answer, @mention the bot again and explicitly ask for a reply.
 - **Waiting / execution time**: off by default; see [Showing timing](#showing-timing) below to turn it on.
 
 ### Card buttons
@@ -279,8 +279,13 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
+| `replyFooterSession` | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available | Off |
 | `replyFooterVoice` | Voice summary button | On |
 | `showReplyTiming` | Waiting and execution time | Off |
+
+When `replyFooterSession` is on, the short ID appears before the recipients. Side answers, progress updates and folded replies also respect the footer settings. A report delivered directly to the original thread uses that thread's session ID. Public reports and reports posted after a failed relay use the publishing session's ID.
+
+Listener prechecks have no session and omit the footer. Custom cards sent as non-final replies only add recipient mentions when needed. In unified mode (`replyCardMode: "unified"`), a failed or empty turn has no reply footer if it produces no final reply card.
 
 ### Where usage is shown
 

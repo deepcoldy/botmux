@@ -1066,6 +1066,18 @@ export function submitAskForm(args: { askId: string; nonce: string; by: string; 
   return submitAskFormWith(args, TALK_AUTHORITY);
 }
 
+/** A cancelled form uses the same deadline, nonce, and answerer checks as a submit. */
+export function cancelAskForm(args: { askId: string; nonce: string; by: string }): AskClickOutcome {
+  gcSettled();
+  const ask = pending.get(args.askId);
+  const gate = gateAskDecision(ask, args, TALK_AUTHORITY);
+  if (gate !== 'ready') return gate;
+  if (ask?.layout !== 'dropdown') return 'stale';
+  settle(args.askId, { kind: 'invalidated', reason: 'user_cancelled', failureCode: 'user_cancelled',
+    selected: null, by: null, comment: null, timedOut: false });
+  return 'accepted';
+}
+
 function submitAskFormWith(
   args: { askId: string; nonce: string; by: string; values: unknown },
   authority: AnswerAuthority,
@@ -1877,7 +1889,8 @@ function settle(askId: string, result: AskResult): void {
   // terminal result BEFORE any live promise is resolved or record removed.
   // Its receipt writer will explicitly release this handoff after fsync.
   if (ask.originKind === 'host_explicit') {
-    persistFromInternal({ ...ask, answeredResult: result, settledAt: Date.now() });
+    const humanCancelled = result.kind === 'invalidated' && result.failureCode === 'user_cancelled';
+    persistFromInternal({ ...ask, answeredResult: result, settledAt: Date.now() }, humanCancelled);
     ask.answeredResult = result;
   }
 

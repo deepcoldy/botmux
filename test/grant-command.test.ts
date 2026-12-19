@@ -11,17 +11,31 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 
 // 拦截发卡/回执，避免真实 Lark API 调用。
 const replyMock = vi.fn(async () => 'om_reply');
+const getUserProfileMock = vi.fn(async (): Promise<{ name: string } | null> => null);
+const findChatUserMemberMock = vi.fn(async (): Promise<{ openId: string; name?: string } | null> => null);
+const listObservedMock = vi.fn((): any[] => []);
 vi.mock('../src/im/lark/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/im/lark/client.js')>();
-  return { ...actual, replyMessage: (...a: any[]) => replyMock(...a) };
+  return {
+    ...actual,
+    replyMessage: (...a: any[]) => replyMock(...a),
+    getUserProfile: (...a: any[]) => getUserProfileMock(...a),
+    findChatUserMember: (...a: any[]) => findChatUserMemberMock(...a),
+  };
+});
+vi.mock('../src/services/observed-bots-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/observed-bots-store.js')>();
+  return { ...actual, listObservedBots: (...a: any[]) => listObservedMock(...a) };
 });
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseGrantTarget, parseGrantTargets, parseGrantQuota, tryHandleGrantCommand, isGrantTargetOnly } from '../src/im/lark/grant-command.js';
+import { parseGrantTarget, parseGrantTargets, parseGrantQuota, tryHandleGrantCommand, isGrantTargetOnly, _resetGrantExecutionForTest } from '../src/im/lark/grant-command.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { maybeSendGrantRequestCard } from '../src/im/lark/event-dispatcher.js';
 import { registerBot, getBot, loadBotConfigs } from '../src/bot-registry.js';
-import { addChatGrant } from '../src/services/grant-store.js';
+import { addChatGrant, addAllowedChatGroup } from '../src/services/grant-store.js';
 import * as pending from '../src/im/lark/grant-pending.js';
 import { hasTriggeredMessage, _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
 
@@ -29,10 +43,15 @@ let executionDataDir: string;
 beforeEach(() => {
   executionDataDir = mkdtempSync(join(tmpdir(), 'botmux-grant-execution-'));
   vi.stubEnv('SESSION_DATA_DIR', executionDataDir);
+  getUserProfileMock.mockReset().mockResolvedValue(null);
+  findChatUserMemberMock.mockReset().mockResolvedValue(null);
+  listObservedMock.mockReset().mockReturnValue([]);
   resetTriggered();
+  _resetGrantExecutionForTest();
 });
 afterEach(() => {
   resetTriggered();
+  _resetGrantExecutionForTest();
   vi.unstubAllEnvs();
   rmSync(executionDataDir, { recursive: true, force: true });
 });
@@ -158,6 +177,24 @@ describe('parseGrantTargets (multi)', () => {
     expect(parseGrantTargets(postMsg, 'ou_bot')).toEqual([{ openId: 'ou_t', name: '张三' }]);
   });
 
+  // 实测回归：飞书 post 的 at.user_id 是占位 key（@_user_N），真实 open_id 只在 mentions 里。
+  // 曾把占位 key 当身份写进全局授权（卡片显示成功、真实 bot 匹配不上）。
+  it('post: maps placeholder at.user_id to the real open_id via mentions key', () => {
+    const postMsg = {
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+        { tag: 'at', user_id: '@_user_3', user_name: '无映射' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', id: { open_id: 'ou_t' }, name: '张三' },
+      ],
+    };
+    expect(parseGrantTargets(postMsg, 'ou_bot')).toEqual([{ openId: 'ou_t', name: '张三' }]);
+  });
+
   it('post fallback: bare /grant (only the bot @ed) → empty (whole-chat)', () => {
     const barePost = {
       content: JSON.stringify({ zh_cn: { content: [[
@@ -257,6 +294,36 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
     expect(pending.getPendingGrantLimits('b1', 'oc_1', 'ou_z')?.durationMs).toBe(60 * 60 * 1000);
   });
 
+  it('contact 不可见且 mention 缺名：/grant 通过群成员补真实姓名并透传 human', async () => {
+    const message: any = grantMessage();
+    message.mentions[1] = { key: '@_user_2', id: { open_id: 'ou_z' }, name: 'ou_z' };
+    findChatUserMemberMock.mockResolvedValue({ openId: 'ou_z', name: '群成员丙' });
+
+    await tryHandleGrantCommand('b1', message, 'ou_owner');
+
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    expect(content).toContain('群成员丙');
+    expect(content).not.toContain('**<at');
+    const grantChat = findCardCallbackValue(JSON.parse(content), 'grant_chat');
+    expect(grantChat.target_names).toEqual(['群成员丙']);
+    expect(grantChat.target_identities).toEqual(['human']);
+  });
+
+  it('/grant @已观察到的外部 bot：纯文本名、不 @，并把 bot 事实透传到回调', async () => {
+    const message: any = grantMessage();
+    message.mentions[1] = { key: '@_user_2', id: { open_id: 'ou_z' }, name: 'ExternalBot' };
+    listObservedMock.mockReturnValue([{ openId: 'ou_z', name: 'ExternalBot' }]);
+
+    await tryHandleGrantCommand('b1', message, 'ou_owner');
+
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    expect(content).toContain('ExternalBot');
+    expect(content).not.toContain('<at id=ou_z>');
+    const grantChat = findCardCallbackValue(JSON.parse(content), 'grant_chat');
+    expect(grantChat.target_names).toEqual(['ExternalBot']);
+    expect(grantChat.target_identities).toEqual(['bot']);
+  });
+
   it('uses the configured finite duration for both the /grant card and pending limits', async () => {
     getBot('b1').config.grantDefaultDurationMs = 8 * 60 * 60 * 1000;
 
@@ -294,7 +361,7 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
     replyMock.mockImplementationOnce(() => new Promise<string>(resolve => { finishSend = resolve; }));
     const first = tryHandleGrantCommand('b1', grantMessage(), 'ou_owner');
     try {
-      expect(replyMock).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(replyMock).toHaveBeenCalledOnce());
       const value = findCardCallbackValue(JSON.parse(replyMock.mock.calls[0][2]), 'grant_chat');
       expect(await tryHandleGrantCommand('b1', grantMessage(), 'ou_owner')).toBe(true);
       expect(replyMock).toHaveBeenCalledOnce();
@@ -303,6 +370,136 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
       finishSend('om_reply');
       await first;
     }
+  });
+
+  it('较旧身份查询晚于新拒绝完成时不得重开 pending 或再发旧卡', async () => {
+    let releaseOlder!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }));
+    const olderMessage = { ...grantMessage(), message_id: 'om_older' };
+    const newerMessage = { ...grantMessage(), message_id: 'om_newer' };
+    const older = tryHandleGrantCommand('b1', olderMessage, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(1));
+
+    // 较新命令完成发卡并被管理员拒绝；旧命令仍卡在 contact 查询。
+    await tryHandleGrantCommand('b1', newerMessage, 'ou_owner');
+    const interactive = () => replyMock.mock.calls.filter(call => call[3] === 'interactive');
+    expect(interactive()).toHaveLength(1);
+    const newerValue = findCardCallbackValue(JSON.parse(interactive()[0]![2]), 'grant_chat');
+    await handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { ...newerValue, action: 'grant_deny' } },
+    } as any, { activeSessions: new Map(), sessionReply: vi.fn(), lastRepoScan: new Map() } as any, 'b1');
+    expect(pending.throttleReason('b1', 'oc_1', 'ou_z')).toBe('denied');
+
+    releaseOlder();
+    await older;
+
+    expect(pending.throttleReason('b1', 'oc_1', 'ou_z')).toBe('denied');
+    expect(interactive()).toHaveLength(1);
+    expect(getBot('b1').config.chatGrants).toBeUndefined();
+    // 被淘汰的旧消息保留 durable 墓碑，重启后的重投也不能变成新申请。
+    expect(hasTriggeredMessage('b1', 'om_older')).toBe(true);
+  });
+
+  it('较新命令已开始解析时，旧命令即使先返回也不能抢发；最终由较新命令发卡', async () => {
+    let releaseOlder!: () => void;
+    let releaseNewer!: () => void;
+    getUserProfileMock
+      .mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }))
+      .mockImplementationOnce(() => new Promise(resolve => { releaseNewer = () => resolve(null); }));
+    const older = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_resolution_older' }, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(1));
+    const newer = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_resolution_newer' }, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(2));
+
+    releaseOlder();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(0);
+    releaseNewer();
+    await Promise.all([older, newer]);
+
+    const cards = replyMock.mock.calls.filter(call => call[3] === 'interactive');
+    expect(cards).toHaveLength(1);
+    expect(cards[0]![1]).toBe('om_resolution_newer');
+  });
+
+  it('较新 /grant 发卡失败会按 nonce 回滚并唤醒旧 standby 补发', async () => {
+    let releaseOlder!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }));
+    const older = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_standby_before_send_failure' }, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(1));
+    replyMock.mockRejectedValueOnce(new Error('newer grant send failed'));
+    const newer = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_newer_grant_send_failure' }, 'ou_owner');
+    await newer;
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+
+    releaseOlder();
+    await older;
+
+    const cards = replyMock.mock.calls.filter(call => call[3] === 'interactive');
+    expect(cards).toHaveLength(2);
+    expect(cards[1]![1]).toBe('om_standby_before_send_failure');
+    const nonce = findCardCallbackValue(JSON.parse(cards[1]![2]), 'grant_chat').nonce;
+    expect(pending.checkNonce('b1', 'oc_1', 'ou_z', nonce)).toBe(true);
+  });
+
+  it.each(['newer-fails-first', 'older-succeeds-first'] as const)('双 deferred 发送中旧 owner 被替换后，新 owner 失败恢复旧 nonce（%s）', async order => {
+    let resolveOlderSend!: () => void;
+    replyMock.mockImplementationOnce(() => new Promise<string>(resolve => { resolveOlderSend = () => resolve('om_old_send'); }));
+    const older = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_older_sending' }, 'ou_owner');
+    await vi.waitFor(() => expect(replyMock).toHaveBeenCalledTimes(1));
+    const olderNonce = findCardCallbackValue(JSON.parse(replyMock.mock.calls[0]![2]), 'grant_chat').nonce;
+    let rejectNewer!: (error: Error) => void;
+    replyMock.mockImplementationOnce(() => new Promise<string>((_resolve, reject) => { rejectNewer = reject; }));
+    const newer = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_newer_sending_fails' }, 'ou_owner');
+    await vi.waitFor(() => expect(replyMock).toHaveBeenCalledTimes(2));
+    const newerNonce = findCardCallbackValue(JSON.parse(replyMock.mock.calls[1]![2]), 'grant_chat').nonce;
+
+    if (order === 'newer-fails-first') {
+      rejectNewer(new Error('newer send failed'));
+      await newer;
+      resolveOlderSend();
+      await older;
+    } else {
+      resolveOlderSend();
+      await older;
+      rejectNewer(new Error('newer send failed after older delivery'));
+      await newer;
+    }
+
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(2);
+    expect(pending.checkNonce('b1', 'oc_1', 'ou_z', olderNonce)).toBe(true);
+    expect(pending.checkNonce('b1', 'oc_1', 'ou_z', newerNonce)).toBe(false);
+    pending._simulateRestartForTest();
+    expect(pending.checkNonce('b1', 'oc_1', 'ou_z', olderNonce)).toBe(true);
+  });
+
+  it('身份查询途中重启没有 durable 假执行记录，同消息重投可重新发卡', async () => {
+    let releaseFirst!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseFirst = () => resolve(null); }));
+    const message = { ...grantMessage(), message_id: 'om_restart_during_lookup' };
+    const first = tryHandleGrantCommand('b1', message, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(1));
+
+    expect(hasTriggeredMessage('b1', 'om_restart_during_lookup')).toBe(false);
+    expect(pending.throttleReason('b1', 'oc_1', 'ou_z')).toBeNull();
+    expect(replyMock).not.toHaveBeenCalled();
+
+    // 模拟进程退出：内存执行代次消失；pending/triggered 只保留已落盘内容（此处为空）。
+    pending._simulateRestartForTest();
+    resetTriggered();
+    _resetGrantExecutionForTest();
+
+    await tryHandleGrantCommand('b1', message, 'ou_owner');
+    expect(getUserProfileMock).toHaveBeenCalledTimes(2);
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    expect(pending.throttleReason('b1', 'oc_1', 'ou_z')).toBe('pending');
+    expect(hasTriggeredMessage('b1', 'om_restart_during_lookup')).toBe(true);
+
+    // 测试里旧 Promise 需要显式收尾；真实旧进程已退出，不可能继续执行到这一步。
+    releaseFirst();
+    await first;
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
   });
 
   it('keeps the execution claim after a cache reload and an uncertain send failure', async () => {
@@ -391,6 +588,49 @@ describe('tryHandleGrantCommand multi-target (@bot /grant @a @b)', () => {
     // one shared nonce validates every target
     expect(pending.checkNonce('bm', 'oc_1', 'ou_a', grantChat.nonce)).toBe(true);
     expect(pending.checkNonce('bm', 'oc_1', 'ou_b', grantChat.nonce)).toBe(true);
+  });
+
+  it('多目标旧卡与任一目标的自助新拒绝相交时，整张旧卡放弃且不缩减目标', async () => {
+    let releaseOlder!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }));
+    const older = tryHandleGrantCommand('bm', multiGrantMsg(), 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(2));
+
+    const message = { message_id: 'om_overlap_self', chat_id: 'oc_1', chat_type: 'group' };
+    const event = { message, sender: { sender_id: { open_id: 'ou_a' }, sender_type: 'app' } };
+    await maybeSendGrantRequestCard('bm', message, 'oc_1', 'ou_a', event);
+    const card = replyMock.mock.calls.filter(call => call[3] === 'interactive').at(-1)!;
+    const value = findCardCallbackValue(JSON.parse(card[2]), 'grant_deny');
+    await handleCardAction({
+      operator: { open_id: 'ou_owner' }, action: { value: { ...value, action: 'grant_deny' } },
+    } as any, { activeSessions: new Map(), sessionReply: vi.fn(), lastRepoScan: new Map() } as any, 'bm');
+    expect(pending.throttleReason('bm', 'oc_1', 'ou_a')).toBe('denied');
+
+    releaseOlder();
+    await older;
+
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    expect(pending.throttleReason('bm', 'oc_1', 'ou_a')).toBe('denied');
+    expect(pending.throttleReason('bm', 'oc_1', 'ou_b')).toBeNull();
+  });
+
+  it('较新单目标自助卡送达使批次退休时，明确回执仍未覆盖的其它目标', async () => {
+    let releaseOlder!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }));
+    const older = tryHandleGrantCommand('bm', multiGrantMsg(), 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(2));
+    const message = { message_id: 'om_overlap_self_delivered', chat_id: 'oc_1', chat_type: 'group' };
+    const event = { message, sender: { sender_id: { open_id: 'ou_a' }, sender_type: 'app' } };
+    await maybeSendGrantRequestCard('bm', message, 'oc_1', 'ou_a', event);
+
+    releaseOlder();
+    await older;
+
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    const warning = replyMock.mock.calls.find(call => call[1] === 'om_m' && call[3] !== 'interactive');
+    expect(warning).toBeTruthy();
+    expect(String(warning?.[2])).toContain('李四');
+    expect(pending.throttleReason('bm', 'oc_1', 'ou_b')).toBeNull();
   });
 });
 
@@ -546,6 +786,143 @@ describe('tryHandleGrantCommand bot-as-target (@operator /grant @thisBot)', () =
     expect(msgType).toBe('interactive');                        // 弹授权卡，不是整群授权
     expect(content).toContain('张三');                           // 目标出现在卡里
     expect(getBot('btb').config.allowedChatGroups ?? []).toEqual([]);  // 整群授权未被误触
+  });
+
+  // 实测回归：飞书 post 的 at.user_id 是占位 key，真实身份只在 mentions 里（按 key 映射）。
+  it('post placeholder: this bot as target (owner sender) → silent, whole-chat NOT opened', async () => {
+    const msg = {
+      message_id: 'om_pph', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Claude' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_op' }, name: 'Claude' },
+        { key: '@_user_2', id: { open_id: 'ou_bot' }, name: 'Codex' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    expect(replyMock).not.toHaveBeenCalled();
+    expect(getBot('btb').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('post placeholder: this bot as app_id target → silent, whole-chat NOT opened', async () => {
+    const msg = {
+      message_id: 'om_ppa', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Claude' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_op' }, name: 'Claude' },
+        { key: '@_user_2', id: 'btb', id_type: 'app_id', name: 'Codex' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    expect(replyMock).not.toHaveBeenCalled();
+    expect(getBot('btb').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('post placeholder: operator with unmapped trailing target → usage, whole-chat NOT opened', async () => {
+    const msg = {
+      message_id: 'om_ppu', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+      ]] }),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' }],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    expect(getBot('btb').config.allowedChatGroups ?? []).toEqual([]);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1) ?? [];
+    expect(msgType ?? 'text').not.toBe('interactive');
+    expect(String(content ?? '')).not.toContain('已授权本群所有成员');
+  });
+
+  it('post placeholder: operator with mapped target → card carries the real open_id', async () => {
+    const msg = {
+      message_id: 'om_ppm', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', id: { open_id: 'ou_t' }, name: '张三' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType).toBe('interactive');
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_t']);
+  });
+
+  it('post placeholder: one mapped + one unmapped target → whole command fails closed, no card for the mapped one', async () => {
+    const msg = {
+      message_id: 'om_ppmix', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+        { tag: 'at', user_id: '@_user_9', user_name: '无映射' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', id: { open_id: 'ou_t' }, name: '张三' },
+        // @_user_9 故意缺失
+      ],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    // 不弹授权卡（否则已解析的 ou_t 会被单独授权，未解析目标被静默丢弃）。
+    const cardCalls = replyMock.mock.calls.filter(c => c[3] === 'interactive');
+    expect(cardCalls).toHaveLength(0);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1) ?? [];
+    expect(msgType ?? 'text').not.toBe('interactive');
+    expect(String(content ?? '')).not.toContain('已授权本群所有成员');
+    expect(getBot('btb').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('post placeholder: dual open_id+app_id target → open_id remains grant subject, appId confirms bot identity', async () => {
+    const msg = {
+      message_id: 'om_ppdual', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', id: { open_id: 'ou_scoped', app_id: 'cli_real' }, name: 'Codex' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType).toBe('interactive');
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_scoped']);
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_identities).toEqual(['bot']);
+  });
+
+  it('post placeholder: normalized top-level openId mention resolves to card (not false unresolved)', async () => {
+    const msg = {
+      message_id: 'om_pptop', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', openId: 'ou_top', name: '张三' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType).toBe('interactive');
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_top']);
   });
 
   it('still pops a card when this bot IS the leading operator (regression guard)', async () => {
@@ -762,5 +1139,196 @@ describe('tryHandleGrantCommand whole-chat grant (@bot /grant, no target)', () =
     await tryHandleGrantCommand('b2', revokeMultiMsg(), 'ou_owner');
     expect(getBot('b2').config.chatGrants?.oc_room).toContain('ou_a');
     expect(replyMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe('self-target after command must not hollow into whole-chat grant (R3)', () => {
+  let configPath: string;
+  beforeEach(() => {
+    replyMock.mockClear();
+    pending._resetForTest();
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-r3self-'));
+    configPath = join(dir, 'bots.json');
+    process.env.BOTS_CONFIG = configPath;
+    process.env.SESSION_DATA_DIR = dir;
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: 'b2', larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_owner'] },
+    ], null, 2), 'utf-8');
+    loadBotConfigs().forEach(c => registerBot(c));
+    const bot = getBot('b2');
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = ['ou_owner'];
+  });
+  afterEach(() => { delete process.env.BOTS_CONFIG; delete process.env.SESSION_DATA_DIR; vi.restoreAllMocks(); });
+
+  const selfSelfPost = (kind: 'grant' | 'revoke') => ({
+    message_id: 'om_r3_' + kind, chat_id: 'oc_room',
+    content: JSON.stringify({ title: '', content: [[
+      { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+      { tag: 'text', text: ' /' + kind + ' ' },
+      { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+    ]] }),
+    mentions: [
+      { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+      { key: '@_user_2', id: { open_id: 'ou_bot' }, name: 'Codex' },
+    ],
+  });
+
+  it('post placeholder @bot /grant @bot → usage, whole-chat NOT opened', async () => {
+    expect(await tryHandleGrantCommand('b2', selfSelfPost('grant') as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+    expect(replyMock).toHaveBeenCalled();
+  });
+
+  it('post placeholder @bot /revoke @bot → usage, whole-chat NOT removed', async () => {
+    await addAllowedChatGroup('b2', 'oc_room');   // 正确落盘的整群授权，供撤销路径读改
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual(['oc_room']);
+    expect(await tryHandleGrantCommand('b2', selfSelfPost('revoke') as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual(['oc_room']);
+    expect(replyMock).toHaveBeenCalled();
+  });
+
+  it('text form @bot /grant @bot → usage, whole-chat NOT opened', async () => {
+    const msg = {
+      message_id: 'om_r3_text', chat_id: 'oc_room',
+      content: JSON.stringify({ text: '@_user_1 /grant @_user_2' }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', id: { open_id: 'ou_bot' }, name: 'Codex' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('positive control: bare /grant still opens the whole chat', async () => {
+    const bare = {
+      message_id: 'om_r3_bare', chat_id: 'oc_room',
+      content: JSON.stringify({ text: '@_user_1 /grant' }),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' }],
+    };
+    expect(await tryHandleGrantCommand('b2', bare as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups).toEqual(['oc_room']);
+  });
+
+  // R4：富文本局部样式把命令拆到相邻 text 节点（'/gr' + 'ant '）。路由按拼接文本识别命令，
+  // 三处逐节点定位却漏判 → self-self 绕过 R3 守卫开整群。统一走拼接定位后必须仍 fail closed。
+  const splitSelfSelf = (kind: 'grant' | 'revoke') => ({
+    message_id: 'om_r4_' + kind, chat_id: 'oc_room',
+    content: JSON.stringify({ content: [[
+      { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+      { tag: 'text', text: '/' + kind.slice(0, 2) },
+      { tag: 'text', text: kind.slice(2) + ' ', style: ['bold'] },
+      { tag: 'at', user_id: '@_user_2', user_name: 'Bot' },
+    ]] }),
+    mentions: [
+      { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Bot' },
+      { key: '@_user_2', id: { open_id: 'ou_bot' }, name: 'Bot' },
+    ],
+  });
+
+  it('split-text self-self /grant → usage, whole-chat NOT opened', async () => {
+    expect(await tryHandleGrantCommand('b2', splitSelfSelf('grant') as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('split-text self-self /revoke → usage, whole-chat NOT removed', async () => {
+    await addAllowedChatGroup('b2', 'oc_room');
+    expect(await tryHandleGrantCommand('b2', splitSelfSelf('revoke') as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual(['oc_room']);
+  });
+
+  it('split-text target-only (@other operator / split cmd / @this bot) → silent yield, no reply, no group', async () => {
+    const msg = {
+      message_id: 'om_r4_to', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Op' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'text', text: 'ant ', style: ['bold'] },
+        { tag: 'at', user_id: '@_user_2', user_name: 'ThisBot' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_op' }, name: 'Op' },
+        { key: '@_user_2', id: { open_id: 'ou_bot' }, name: 'ThisBot' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    expect(replyMock).not.toHaveBeenCalled();
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('split-text normal operator + human target → card carries the real openId', async () => {
+    const msg = {
+      message_id: 'om_r4_human', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'text', text: 'ant ', style: ['bold'] },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Bot' },
+        { key: '@_user_2', id: { open_id: 'ou_human' }, name: '张三' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType).toBe('interactive');
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_human']);
+  });
+
+  it('split-text bare /grant (only leading self) still opens the whole chat', async () => {
+    const bare = {
+      message_id: 'om_r4_bare', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'text', text: 'ant', style: ['bold'] },
+      ]] }),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Bot' }],
+    };
+    expect(await tryHandleGrantCommand('b2', bare as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups).toEqual(['oc_room']);
+  });
+
+  // R4 加固：at 节点夹在拆分命令的两个 text 片段之间（'/gr' @Bot 'ant'）。endSeq 边界会把
+  // 夹在中间的 self 漏判，仍掏空成整群；统一用命令起点 startSeq 判定「命令开始之后」。
+  it('interleaved self at inside split command → usage, whole-chat NOT opened', async () => {
+    const msg = {
+      message_id: 'om_r5_self', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Bot' },
+        { tag: 'text', text: 'ant ' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', name: 'Bot', id: { open_id: 'ou_bot' } },
+        { key: '@_user_2', name: 'Bot', id: { open_id: 'ou_bot' } },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('interleaved human at inside split command is retained as the grant target', async () => {
+    const msg = {
+      message_id: 'om_r5_human', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+        { tag: 'text', text: 'ant ' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', name: 'Bot', id: { open_id: 'ou_bot' } },
+        { key: '@_user_2', name: '张三', id: { open_id: 'ou_human' } },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType).toBe('interactive');
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_human']);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
   });
 });

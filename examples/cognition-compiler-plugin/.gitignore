@@ -1,0 +1,9 @@
+dist/
+.state/
+state/
+data/
+logs/
+*.log
+*.tsbuildinfo
+runtime.json
+config.local.json

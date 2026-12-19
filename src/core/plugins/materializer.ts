@@ -87,6 +87,12 @@ export function materializePlugin(pluginId: string): PluginMaterializedFile {
   if (record.contributions?.imUserBridge) {
     materialized.imUserBridge = record.contributions.imUserBridge;
   }
+  if (record.contributions?.observations) {
+    materialized.observations = record.contributions.observations;
+  }
+  if (record.contributions?.cognitionTelemetry) {
+    materialized.cognitionTelemetry = record.contributions.cognitionTelemetry;
+  }
   writeMaterialized(materialized);
   return materialized;
 }

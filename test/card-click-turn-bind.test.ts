@@ -5,20 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-
-const mocks = vi.hoisted(() => ({
-  forkWorker: vi.fn(() => true),
-  sendWorkerInput: vi.fn(() => true),
-  getIdentity: vi.fn(),
-  createSession: vi.fn(),
-  closeSession: vi.fn(),
-  updateSession: vi.fn(),
-  isTeamBot: vi.fn(() => false),
-  secretPaths: [] as string[],
-  assistantSpawn: { kind: 'off' } as { kind: 'off' } | { kind: 'unclaimed' } | { kind: 'owner'; openId: string; workDir: string },
-  multiUserGroupsOff: false,
-  soloGroupAdmission: vi.fn(async (): Promise<{ ok: boolean; reason?: string }> => ({ ok: true })),
-}));
+import { mocks } from './helpers/card-click-turn-bind-mocks.js';
 vi.mock('../src/core/assistant-spawn.js', () => ({
   resolveAssistantSpawn: () => mocks.assistantSpawn,
   assistantMultiUserGroupsOff: () => mocks.multiUserGroupsOff,

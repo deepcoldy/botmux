@@ -1,3 +1,7 @@
+import { EventEmitter } from 'node:events';
+import * as control from '../src/utils/codex-app-control.js';
+import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
+import { CodexAppReadyAuthority, CodexAppTurnLiveness, applyTrustedCodexAppStateMarker } from '../src/utils/codex-app-turn-liveness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { describe, expect, it, vi } from 'vitest';
 import { CliProgressNotifier, cliProgressNoticeCard, type CliProgressNotice, type CliProgressNoticeDeps } from '../src/services/cli-progress-notice.js';
@@ -18,6 +22,115 @@ function harness(records: CliProgressNotice[] = []) {
 }
 
 describe('daemon-owned CLI silence notices', () => {
+  it('requests only in-place changes at 90s and clears the quiet state on progress', async () => {
+    const h = harness();
+    const quiet = h.deps.quiet = vi.fn();
+    h.begin(); h.time(89_999); await h.n.poll();
+    expect(quiet).not.toHaveBeenCalled();
+    h.time(90_000); await h.n.poll(); await h.n.poll();
+    expect(quiet).toHaveBeenCalledExactlyOnceWith(h.records[0], true);
+    expect(h.deps.send).not.toHaveBeenCalled();
+    h.n.progress('om_turn', undefined, 1, 'tool_started');
+    expect(quiet).toHaveBeenLastCalledWith(h.records[0], false);
+    h.time(179_999); await h.n.poll();
+    expect(quiet).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears the quiet phase on unmute after progress during a mute', async () => {
+    const h = harness(); h.begin();
+    const quiet = h.deps.quiet = vi.fn();
+    h.time(90_000); await h.n.poll();
+    h.allow(false); h.n.progress('om_turn', undefined, 1);
+    h.allow(true); h.time(105_000); await h.n.poll();
+    expect(quiet.mock.calls.map(call => call[1])).toEqual([true, false]);
+  });
+
+  it('drops a summary hidden before transport and retries with only the stage', async () => {
+    const h = harness(); h.begin();
+    let visible = true;
+    h.deps.summary = () => visible ? 'milestone' : undefined;
+    const delivered: (string | undefined)[] = [];
+    h.deps.send = async (_r, _level, guard, summary) => {
+      visible = false; guard(); delivered.push(summary); return 'id';
+    };
+    h.time(300_000); await h.n.poll();
+    expect(delivered).toEqual([]);
+    h.time(315_000); await h.n.poll();
+    expect(delivered).toEqual([undefined]);
+  });
+
+  it('keeps reminders active if an in-place card refresh fails', async () => {
+    const h = harness(); h.begin();
+    h.deps.quiet = () => { throw new Error('card unavailable'); };
+    h.time(300_000); await h.n.poll();
+    expect(h.deps.send).toHaveBeenCalledTimes(1);
+    expect(h.deps.error).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a confirmed loss independently of silence, then preserves the two quiet levels', async () => {
+    const h = harness(); h.begin();
+    h.n.fault('om_turn', undefined, 1, 'exited');
+    await h.n.poll(); await h.n.poll();
+    expect(h.deps.send).toHaveBeenCalledTimes(1);
+    expect(h.records[0].claimed).toBe(0);
+    h.n.progress('om_turn', undefined, 1, 'model_output'); await h.n.poll();
+    h.time(300_000); await h.n.poll(); h.time(900_000); await h.n.poll();
+    expect(h.deps.send).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not deliver a muted disconnect after notifications resume', async () => {
+    const h = harness(); h.begin();
+    h.allow(false);
+    h.n.fault('om_turn', undefined, 1, 'disconnected');
+    h.allow(true);
+    await h.n.poll();
+    expect(h.deps.send).not.toHaveBeenCalled();
+    h.n.fault('om_turn', undefined, 1, 'disconnected');
+    await h.n.poll();
+    expect(h.deps.send).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the red alert when a second disconnect races the first acknowledgement', async () => {
+    const h = harness(); h.begin();
+    const lose = () => h.n.fault('om_turn', undefined, 1, 'disconnected');
+    h.deps.send = vi.fn(async (_r, _level, guard) => {
+      guard();
+      h.time(150); h.n.reconnected('om_turn', undefined, 1);
+      h.time(300); lose();
+      return 'om_red';
+    });
+    lose(); await h.n.poll();
+    h.time(15_000); await h.n.poll();
+    expect(h.records[0]).toMatchObject({ faultMessageId: 'om_red', stalled: true });
+    expect(JSON.parse(cliProgressNoticeCard(h.records[0], 15_000)).header.template).toBe('red');
+    expect(h.deps.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a quiet reminder if a confirmed disconnect wins before transport', async () => {
+    const h = harness(); h.begin(); h.time(300_000);
+    const sent: number[] = [];
+    h.deps.send = async (_r, level, guard) => {
+      h.n.fault('om_turn', undefined, 1, 'disconnected');
+      guard(); sent.push(level); return 'om_red';
+    };
+    await h.n.poll(); await h.n.poll();
+    expect(sent).toEqual([3]);
+    expect(h.records[0].claimed).toBe(0);
+  });
+
+  it('does not deliver a fault that recovered before transport', async () => {
+    const h = harness(); h.begin();
+    const transport = vi.fn();
+    h.deps.send = async (_r, _level, guard) => {
+      h.n.reconnected('om_turn', undefined, 1);
+      guard(); transport(); return 'om_lost';
+    };
+    h.n.fault('om_turn', undefined, 1, 'disconnected'); await h.n.poll();
+    expect(transport).not.toHaveBeenCalled();
+    expect(h.records[0].deliveryPending).toBe(false);
+    expect(h.records[0].faultMessageId).toBeFalsy();
+  });
+
   it('fires without any model callback at 5min, escalates once at 15min, never repeats', async () => {
     const h = harness(); h.begin();
     h.time(299_999); await h.n.poll(); expect(h.deps.send).not.toHaveBeenCalled();
@@ -296,15 +409,81 @@ describe('daemon-owned CLI silence notices', () => {
 
 
 describe('worker progress observation independent of display cap', () => {
+  it.each(['same attempt', 'retry', 'different turn', 'channel restart', 'untracked busy'])(
+    'only pairs a reported disconnect with its first ready state (%s)', async scenario => {
+      const queue = new CodexAppTurnDispatchQueue();
+      queue.reserve('om_turn', 1);
+      const socket = Object.assign(new EventEmitter(), { setNoDelay: vi.fn(), write: vi.fn() });
+      const send = vi.fn();
+      const deadline = new control.CodexAppControlProofDeadline();
+      const scope = {
+        ...control, send, log: vi.fn(), lastInitConfig: { cliId: 'codex-app', sessionId: 'test' },
+        codexAppControlChannelId: 1, codexAppControlActiveSocket: socket, codexAppControlConnections: new Map(),
+        codexAppControlProven: true, codexAppSignedStateObserved: false, codexAppInterruptRequests: new Map(),
+        codexAppProofDeadline: deadline, codexAppTurnDispatchQueue: queue,
+        codexAppReadyAuthority: new CodexAppReadyAuthority(), codexAppTurnLiveness: new CodexAppTurnLiveness(),
+        applyTrustedCodexAppStateMarker, captureAttachedCodexAppProcessIdentity: vi.fn(),
+        restoreCodexAppAttestedTurn: vi.fn(), clearCodexAppEngineIdentity: vi.fn(), cleanupCodexAppControlBootstrap: vi.fn(),
+        CODEX_APP_CONTROL_ENDPOINT_RETRY_MS: 1000, queueMicrotask: vi.fn(),
+        settleCodexAppCompactBeforeGenerationChange: vi.fn(), clearCodexAppInterruptTarget: vi.fn(),
+        failPendingAtomcodeControlRequests: vi.fn(), failPendingOnlyLoopsControlRequests: vi.fn(),
+        codexAppPendingDaemonAcks: new Map(),
+      };
+      const accept = loadWorkerFunction('acceptCodexAppControlSocket', scope);
+      const marker = loadWorkerFunction('handleTrustedCodexAppMarker', scope);
+      const busy = (acceptingInput: boolean, activeReplyTurnId = 'om_turn', tracksTurn = true) =>
+        marker('state', { activeReplyTurnId, busy: true, acceptingInput, tracksTurn });
+      try {
+        accept(socket, 'endpoint', 'epoch', 1);
+        await busy(true);
+        expect(send).not.toHaveBeenCalled();
+        socket.emit('close');
+        expect(send).toHaveBeenCalledExactlyOnceWith({
+          type: 'codex_app_activity', event: 'disconnected', turnId: 'om_turn', dispatchAttempt: 1,
+        });
+        send.mockClear();
+        const turnId = scenario === 'different turn' ? 'om_next' : 'om_turn';
+        if (scenario === 'retry' || scenario === 'different turn') {
+          queue.clear();
+          queue.reserve(turnId, scenario === 'retry' ? 2 : 1);
+        }
+        if (scenario === 'channel restart') {
+          loadWorkerFunction('stopCodexAppControlChannel', scope)({ preserveDispatchRecovery: true });
+        }
+        scope.codexAppControlProven = true;
+        await busy(false, turnId);
+        expect(send).not.toHaveBeenCalled();
+        await busy(true, turnId, scenario !== 'untracked busy');
+        expect(send.mock.calls).toEqual(scenario === 'same attempt' ? [[{
+          type: 'codex_app_activity', event: 'reconnected', turnId: 'om_turn', dispatchAttempt: 1,
+        }]] : []);
+        send.mockClear();
+        await busy(true, turnId);
+        expect(send).not.toHaveBeenCalled();
+      } finally {
+        if (scope.codexAppControlConnections.has(socket)) socket.emit('close');
+        deadline.clear();
+      }
+  });
+
   it.each([
     ['codex', true, 'tool_call', 'tool_started'],
     ['codex', true, 'tool_result', 'tool_returned'],
     ['codex', true, 'thinking', 'model_output'],
-    ['codex', false, 'tool_call', null],
+    ['codex', false, 'tool_call', 'tool_started'],
+    ['onlyloops', false, 'tool_call', null],
     ['traex', false, 'tool_call', 'tool_started'],
     ['traex', false, 'tool_result', 'tool_returned'],
     ['traex', false, 'thinking', 'model_output'],
-    ['codex-app', true, 'tool_call', null],
+    // Both Codex variants need accurate card activity even when separate
+    // notifications are disabled.
+    ['codex-app', true, 'tool_call', 'tool_started'],
+    ['codex-app', false, 'tool_call', 'tool_started'],
+    ['codex-app', false, 'tool_result', 'tool_returned'],
+    ['codex-app', false, 'thinking', 'model_output'],
+    ['antigravity', false, 'tool_call', 'tool_started'],
+    ['antigravity', false, 'tool_result', 'tool_returned'],
+    ['antigravity', false, 'thinking', 'model_output'],
   ])('%s opt-in %s: %s', (cliId, cliEnabled, kind, stage) => {
     const send = vi.fn();
     const scope = {

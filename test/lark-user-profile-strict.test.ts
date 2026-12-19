@@ -29,7 +29,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 });
 
 import { registerBot } from '../src/bot-registry.js';
-import { getUserProfileStrict, getUserProfile } from '../src/im/lark/client.js';
+import { getUserProfileStrict, getUserProfile, findChatUserMember, _clearChatUserMemberLookupCacheForTest } from '../src/im/lark/client.js';
 
 const APP = 'profile_strict_app';
 
@@ -48,6 +48,7 @@ function freshId(): string {
 
 beforeEach(() => {
   requestMock.mockReset();
+  _clearChatUserMemberLookupCacheForTest();
   registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code' });
 });
 
@@ -121,5 +122,42 @@ describe('getUserProfileStrict', () => {
     const transient = freshId();
     requestMock.mockRejectedValueOnce(new Error('timeout'));
     expect(await getUserProfile(APP, transient)).toBeNull();
+  });
+});
+
+describe('findChatUserMember', () => {
+  it('翻到目标真人即早停并返回真实 name；30 秒短缓存避免重复翻页', async () => {
+    const id = freshId();
+    const tokens: Array<string | undefined> = [];
+    requestMock.mockImplementation(async (options: any) => {
+      tokens.push(options?.params?.page_token);
+      if (tokens.length === 1) return {
+        code: 0,
+        data: { items: [{ member_id: 'ou_other', name: '别人' }], has_more: true, page_token: 'next' },
+      };
+      return { code: 0, data: { items: [{ member_id: id, name: '目标成员' }], has_more: true, page_token: 'unused' } };
+    });
+
+    await expect(findChatUserMember(APP, 'oc_members', id)).resolves.toEqual({ openId: id, name: '目标成员' });
+    expect(tokens).toEqual([undefined, 'next']);
+    await expect(findChatUserMember(APP, 'oc_members', id)).resolves.toEqual({ openId: id, name: '目标成员' });
+    expect(requestMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('完整列表未命中返回 null 且短缓存；这不是 bot 证明', async () => {
+    const id = freshId();
+    requestMock.mockResolvedValue({ code: 0, data: { items: [], has_more: false } });
+    await expect(findChatUserMember(APP, 'oc_empty', id)).resolves.toBeNull();
+    await expect(findChatUserMember(APP, 'oc_empty', id)).resolves.toBeNull();
+    expect(requestMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('接口失败不缓存，下一次调用可以恢复；无 name 的命中仍保留真人成员事实', async () => {
+    const id = freshId();
+    requestMock.mockRejectedValueOnce(new Error('member scope missing'))
+      .mockResolvedValueOnce({ code: 0, data: { items: [{ member_id: id }], has_more: false } });
+    await expect(findChatUserMember(APP, 'oc_retry', id)).rejects.toThrow('member scope missing');
+    await expect(findChatUserMember(APP, 'oc_retry', id)).resolves.toEqual({ openId: id });
+    expect(requestMock).toHaveBeenCalledTimes(2);
   });
 });

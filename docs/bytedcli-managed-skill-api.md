@@ -1,6 +1,6 @@
 # 受管 Skill 最终 API
 
-目录版本 `2026-11-27.2`，原生 CLI 审核版本 `0.199.0`。严格模式的 `bytedcli --json skill-api <operationId去掉skill-api.前缀> --request '<JSON>'` 进入原有 broker/executor；目标、方法、headers、effect 和 credential realm 来自内置目录，调用方不能传 URL、JWT、cookie、账号或执行身份。
+原迁移目录版本 `2026-11-27.2`，原生 CLI 审核版本 `0.199.0`。严格模式的 `bytedcli --json skill-api <operationId去掉skill-api.前缀> --request '<JSON>'` 进入原有 broker/executor；目标、方法、headers、effect 和 credential realm 来自当前宿主配置，调用方不能传 URL、JWT、cookie、账号或执行身份。配置与迁移见 [命令配置](bytedcli-command-registry.md)。
 
 大请求使用 `--body-file <Agent文件>` 或 `--body-file -`。现有 CLI client 在 Agent 内快照文件/标准输入，host 只消费有界字节，不读取调用方提供的宿主路径。总输入上限 2 MiB（附件 base64 和 JSON 合计），小请求 argv 上限 64 KiB；提供的 helper 自动写入私有临时 JSON 并清理。host 重解析输入，复用 lease、authority/current 检查、写前 intent、输出限额、脱敏、重复请求缓存和写入结果未知语义；未知结果不自动重试。
 

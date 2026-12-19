@@ -503,6 +503,20 @@ export interface DaemonSession {
    *  chat metadata this is trusted routing context and cannot be reconstructed
    *  from group text. In-memory only; cleared with the opening buffers. */
   pendingGroupJoinContext?: GroupJoinContext;
+  groupJoinStatusCard?: {
+    turnId: string;
+    /** Durable intent identity, used to fence retries and receipt cleanup. */
+    uuid?: string;
+    /** First observed terminal outcome; retained even if its SQLite write fails. */
+    outcome?: 'completed' | 'incomplete';
+    delivery?: Promise<string | undefined>;
+    /** The terminal PATCH is currently in flight; a failure releases this. */
+    settlement?: Promise<void>;
+    retryTimer?: ReturnType<typeof setTimeout>;
+    retryAttempts?: number;
+    /** Set only after a confirmed terminal write, or to veto pre-publication. */
+    settled?: true;
+  };
   /** Exact host-signed caller paired with pendingGroupJoinContext while repo or
    *  worktree setup delays the first fork. Never persisted or reconstructed. */
   pendingTrustedCaller?: TrustedCaller;
@@ -526,6 +540,7 @@ export interface DaemonSession {
    *  the next turn instead of being dropped. In-memory only, like
    *  pendingRawInput. */
   pendingFollowUpInput?: {
+    compactRole?: CliTurnPayload['compactRole'];
     displayText?: string;
     userPrompt: string;
     cliInput: string;
@@ -569,6 +584,14 @@ export interface DaemonSession {
    *  not the current-turn sender. Absent for ownerless/foreign-bot sessions. */
   ownerOpenId?: string;          // receives owner-only links and controls write-enabled access
   streamCardId?: string;         // message_id of the streaming card in group (PATCHed with live output)
+  replyEffortTarget?: {
+    messageId: string;
+    nonce: string;
+    workerGeneration?: number;
+    nativeId?: string;
+    /** First-attempt delivery order; retries inherit it via the message object. */
+    sequence?: number;
+  };
   streamCardNonce?: string;       // unique nonce for the current streaming card — embedded in button values to distinguish old vs current card
   /** Whether the streaming card's terminal-key grid is expanded. Daemon-owned
    *  and carried through every card PATCH so streaming refreshes keep it open. */
@@ -702,6 +725,8 @@ export interface DaemonSession {
   lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
   /** Bounded per-turn admission times for reply timing and Codex task progress. */
   turnReceivedAtMs?: Map<string, number>;
+  /** Dispatch observations only. Prompt builders never consult outstanding turns. */
+  compactRoleObservations?: Map<string, NonNullable<CliTurnPayload['compactRole']>>;
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
     startedAtMs: number; workerGeneration: number;
@@ -713,6 +738,8 @@ export interface DaemonSession {
     completedByTerminal?: boolean;
     stage?: 'model_output' | 'tool_started' | 'tool_returned';
     lastProgressAtMs?: number;
+    /** Display only, scoped to the live worker and exact attempt. */
+    commentary?: { chatId: string; anchor: string; notes: string[] };
     /** Ephemeral Dashboard publication throttle, scoped to this exact turn. */
     lastDashboardPublishedAtMs?: number;
   }>;
@@ -807,6 +834,13 @@ export interface DaemonSession {
   backgroundTaskCount?: number;
   /** 主回合已结束且无新托管回合或终端直连/自唤醒续跑，仅剩后台任务维持忙碌态（内存态，随 SSE 补丁同步）。 */
   backgroundOnly?: boolean;
+  /** In-memory timestamp (ms) of the latest meaningful execution activity
+   *  (screen content/status change, tool/input/reply/terminal event). Used by
+   *  the level-triggered capacity reconciler without adding SQLite writes. */
+  lastExecutionActivityAt?: number;
+  /** Short digest/length signature of the last observed screen content to tell
+   *  real viewport progress apart from unchanged heartbeat frames. */
+  lastScreenContentSignature?: string;
   /** A completed turn whose CoT message is left open while background tasks
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
@@ -967,6 +1001,9 @@ export interface DaemonSession {
    *  the live card. Left undefined for sessions driven only by HTTP/async
    *  triggers, where an unknown-lineage turn stays trusted. In-memory only. */
   currentTurnId?: string;
+  /** Display only. The opening @ may be a reply inside an existing thread.
+   * Unlike pendingTurnId this survives dequeue, without changing reply routing. */
+  openingDisplayTurnId?: string;
   /** Exact user-typed terminal turn reported by this worker generation. Unlike
    *  currentTurnId, local-* turns advance this identity; permission cards use
    *  it to prevent a previous terminal turn's approval reaching the next one. */
@@ -1108,6 +1145,12 @@ export interface DaemonSession {
   };
   /** Latest reasoning effort reported by the live executor. */
   activeReasoningEffort?: string;
+  /** Antigravity non-seeded runtime observations, including same-value edges.
+   * Used to fence an in-place restart's older active-effort snapshot. */
+  activeRuntimeObservationRevision?: number;
+  /** Whether the current Antigravity effort came from a historical seed.
+   * A same-value live event clears this marker even when nothing else changes. */
+  activeReasoningEffortFromSeed?: boolean;
   /** Latest runtime permission/execution mode reported by the live executor (e.g. Qoder ACP `currentModeId`). */
   activeRuntimeMode?: string;
   /** Latest live usage observation pushed by Qoder ACP `usage_update` notifications. */
@@ -1116,6 +1159,8 @@ export interface DaemonSession {
   qoderAvailableCommands?: import('../services/qoder-live-notifications.js').QoderAvailableCommandSummary[];
   /** Native current selection, separate from the last executed turn_context. */
   nativeReasoningObservation?: import('../services/native-reasoning-observation.js').NativeReasoningObservation & { workerGeneration: number };
+  /** Accepted thread settings can differ from the currently executing step. */
+  codexAppEffortConfirmed?: { effort: string; workerGeneration?: number; nativeId?: string; model?: string };
   /** A confirmed native-menu preference awaiting its first new turn. */
   codexCliEffortConfirmed?: { effort: string; workerGeneration?: number };
   /** Undefined means no observation; null means native/default context. */
@@ -1431,6 +1476,9 @@ export interface DaemonSession {
     usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreateTokens: number };
   }>;
   latestAsyncTriggerId?: string;
+  /** Boot-local proof of the one fresh turn owned by a gateway schedule.
+   * Kept through admission rejection until the disposable session closes. */
+  nativeScheduleRegistration?: { idempotencyKey: string; triggerId: string };
   /** Set on a fresh async virtual turn dispatched under an at-most-once
    *  idempotency lease (options.idempotencyKey). Lets the worker-exit handler
    *  converge an INCOMPLETE idempotent async turn to a durable

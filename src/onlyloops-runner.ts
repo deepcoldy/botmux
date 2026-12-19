@@ -604,6 +604,10 @@ function receive(line: string): void {
         const accepted = queue[0] === incoming && active === target && !target.controller.signal.aborted && target.acp
           ? await target.acp.steer(incoming.content, incoming.images)
           : false;
+        // The runner observes ACP acceptance before the independent worker/OSC
+        // path can delay delivery of steer_accepted. Send markers use this same
+        // host clock, so this edge—not worker receipt time—orders attribution.
+        const acceptedAtMs = accepted ? Date.now() : undefined;
         if (accepted && active === target && !closing) {
           queue.shift();
           if (incoming.turnId) {
@@ -614,6 +618,7 @@ function receive(line: string): void {
             if (target.turn.turnId) {
               output.marker('steer_accepted', {
                 turnId: incoming.turnId,
+                ...(acceptedAtMs !== undefined ? { acceptedAtMs } : {}),
                 ...(incoming.dispatchAttempt !== undefined ? { dispatchAttempt: incoming.dispatchAttempt } : {}),
                 hostTurnId: target.turn.turnId,
                 ...(target.turn.dispatchAttempt !== undefined ? { hostDispatchAttempt: target.turn.dispatchAttempt } : {}),

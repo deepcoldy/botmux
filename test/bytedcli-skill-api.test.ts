@@ -51,6 +51,7 @@ describe('closed final Skill API grammar', () => {
 
 it.each([
  ['selfdo.auth.me', {}, 'read'],
+ ['selfdo.auth.me', {view:'draft'}, 'read'],
  ['selfdo.draft.get', {draftId:'draft-1'}, 'read'],
  ['selfdo.creation.advance', {jobId:'job-1'}, 'write'],
  ['selfdo.draft.create', {bizLine:'mix',flowKind:'dev',rawInput:'fix',idempotencyKey:'key-1'}, 'write'],
@@ -72,3 +73,17 @@ it.each([
 });
 
 it('refuses coerced owner array types in the release write body',()=>expect(()=>parseBytedcliOperation(skillArgs('bits.release.owner.update',{ticketId:'123',version:'1',releaseApprovers:[['alice']]}))).toThrow());
+
+it('SelfDo auth always uses the side-effect-free draft view, including legacy empty requests', async()=>{
+ const {matchSkillApi}=await import('../src/core/bytedcli-skill-api.js');
+ for(const body of [{},{view:'draft'}]){
+  const matched=matchSkillApi(skillArgs('selfdo.auth.me',body));
+  expect(matched?.descriptor).toMatchObject({method:'GET',effect:'read'});
+  const url=new URL(matched!.descriptor.url);
+  expect(url.pathname).toBe('/api/auth/me');expect(url.search).toBe('?view=draft');
+ }
+});
+it.each([{view:'full'},{view:null},{view:1},{view:['draft']},{view:'draft',url:'https://other.invalid'}])
+ ('rejects unsupported SelfDo auth views and request fields %j',body=>{
+  expect(()=>parseBytedcliOperation(skillArgs('selfdo.auth.me',body))).toThrow();
+ });

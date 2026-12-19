@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import type { ControlOperation } from '../services/session-contract.js';
 
 /**
  * Who asked for the physical restart. Every in-worker respawn must go through
@@ -45,6 +46,10 @@ export class RestartCoordinator {
     createAttemptId?: () => string;
     persistence?: {
       restore(sessionId: string): { id: string; uncertain: boolean; planned?: boolean } | undefined;
+      /** The durable control plane has replaced this exact restart with a resume.
+       * A terminal restart receipt alone must not trip this fence: the coordinator
+       * still has to resolve that same receipt for its observers. */
+      isSuperseded?(sessionId: string, id: string): boolean;
       record(sessionId: string, id: string, phase: 'requested' | 'started' | 'succeeded' | 'failed' | 'failed_before_effect' | 'timed_out'): 'terminal' | 'uncertain' | 'started' | 'joined' | void;
     };
   } = {}) {}
@@ -54,6 +59,7 @@ export class RestartCoordinator {
     observer: RestartObserver,
     startPhysicalRestart: (attemptId: string) => void | Promise<void>,
   ): { attemptId: string; joined: boolean } {
+    this.retireSupersededAttempt(sessionId);
     const restored = !this.attempts.has(sessionId) ? this.options.persistence?.restore(sessionId) : undefined;
     if (restored && !restored.planned) this.attempts.set(sessionId, { id: restored.id, observers: [], uncertain: restored.uncertain });
     const existing = this.attempts.get(sessionId);
@@ -114,7 +120,14 @@ export class RestartCoordinator {
 
   cancelSession(sessionId: string): boolean {
     const attempt = this.attempts.get(sessionId);
-    if (!attempt) return false;
+    return attempt ? this.cancelAttempt(sessionId, attempt.id) : false;
+  }
+
+  /** Cancel only the named attempt. Late reconciliation for a superseded
+   * restart must not cancel a newer attempt for the same session. */
+  cancelAttempt(sessionId: string, attemptId: string): boolean {
+    const attempt = this.attempts.get(sessionId);
+    if (!attempt || attempt.id !== attemptId) return false;
     this.attempts.delete(sessionId);
     clearTimeout(attempt.timer);
     for (const observer of attempt.observers) this.enqueueNotify(observer, 'cancelled', attempt.id);
@@ -122,10 +135,18 @@ export class RestartCoordinator {
   }
 
   activeAttemptId(sessionId: string): string | undefined {
+    this.retireSupersededAttempt(sessionId);
     const active = this.attempts.get(sessionId);
     if (active) return active.id;
     const restored = this.options.persistence?.restore(sessionId);
     return restored && !restored.planned ? restored.id : undefined;
+  }
+
+  private retireSupersededAttempt(sessionId: string): void {
+    const active = this.attempts.get(sessionId);
+    if (active && this.options.persistence?.isSuperseded?.(sessionId, active.id)) {
+      this.cancelAttempt(sessionId, active.id);
+    }
   }
 
   reset(): void {
@@ -149,4 +170,28 @@ export class RestartCoordinator {
       if (this.notifications.get(observer) === next) this.notifications.delete(observer);
     });
   }
+}
+
+/** Prepare the operation a replacement worker binds, and retire exactly the
+ * restart attempt whose persistent control operation the resume replaced.
+ * Doing this at the start handoff avoids confusing an ordinary successful
+ * restart receipt (contract first, coordinator second) with a supersession. */
+export function prepareWorkerStartWithRestartReconciliation(
+  sessionId: string,
+  coordinator: RestartCoordinator,
+  controller: {
+    prepareWorkerStart(requested?: string): string | undefined;
+    operation(operationId?: string): ControlOperation | undefined;
+  },
+  requested?: string,
+): string | undefined {
+  const previousAttemptId = coordinator.activeAttemptId(sessionId);
+  const operationId = controller.prepareWorkerStart(requested);
+  const current = controller.operation();
+  if (previousAttemptId && previousAttemptId !== operationId
+    && current?.kind === 'resume' && current.operationId === operationId
+    && controller.operation(previousAttemptId)?.kind === 'restart') {
+    coordinator.cancelAttempt(sessionId, previousAttemptId);
+  }
+  return operationId;
 }

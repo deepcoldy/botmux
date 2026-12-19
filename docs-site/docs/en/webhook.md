@@ -81,6 +81,10 @@ For every event, the bot creates a new group to handle it and pulls the bot's **
 
 Groups are never closed automatically; close them yourself once the work is done.
 
+### Working directory of the new session
+
+Once an administrator sets a working directory root `target.workingDirRoot` on a Single turn webhook (see "Advanced settings" below), a request can name the new session's working directory with a `workingDir` body field, for example `{"prompt":"…","workingDir":"/data/worktrees/task-42"}`. It must be an absolute path to an existing directory that stays inside the root after symlinks are resolved; otherwise the request returns `400 bad_request`. The same rule applies with or without a caller identity (see "Delivering a webhook as a user" below). The directory applies only to a session the request opens: a request that lands in an existing session (through `rootMessageId` / `sessionId`, or by joining the group's existing session) whose working directory differs returns `400 bad_request`, and one with the same directory is delivered as usual. When the topic's earlier session has ended, the new session opened in that topic uses the named directory. When the webhook has no root, a `workingDir` in the body is only event data.
+
 ## Telling the bot what to do
 
 ### Instruction
@@ -138,7 +142,7 @@ The old "Workflow" type (Legacy v2) is retired: it can't be created, existing on
 
 A platform that supports user authentication can verify the caller and sign a short-lived, single-use assertion for the bound machine (EdDSA signature bound to the request method, target, routing headers, and body digest). The connector still verifies its own token or HMAC. Authorization for this entry is owned by the connector: the machine derives the trusted chat scope from the connector's target configuration (a fixed chat, or the `allowChats` list for dynamic targets; an empty list means no chat restriction) and checks it again against the real chat of the resolved target session, so a `sessionId` that points at a chat outside the scope is rejected (HTTP `403`, `errorCode: chat_not_allowed`). The caller is still resolved to a Feishu identity scoped to this bot app (open_id / union_id) and bound to the turn's per-call tool credentials, but no longer has to match the bot's operator allowlist (`allowedUsers`), and the caller is not added to the bot's administrators. Ordinary `runAs`, administrative actions, and older Dashboard / peer components that do not carry the trusted chat scope keep the original `canOperate` check; the new behavior requires both Dashboard and daemon to be upgraded, and mixed versions conservatively fall back to the old check rather than granting access from a look-alike header. The event payload is always treated as external data.
 
-With the bot's `triggerUserAuth` ByteCloud capability enabled in `trigger-user` execution mode, managed `bytedcli`, Bits and Codebase commands can use the caller's credential for that turn. Codebase exchanges it at the bot's configured `gitTokenExchangeUrl`. A caller whose JWT expires can trigger a new turn with a valid JWT.
+With the bot's `triggerUserAuth` ByteCloud capability enabled in `trigger-user` execution mode, managed `bytedcli`, Bits and Codebase commands can use the caller's credential for that turn, and `bytedcli auth get-bytecloud-jwt-token` returns the caller's ByteCloud JWT for scripts that call platform APIs directly. Codebase exchanges it at the bot's configured `gitTokenExchangeUrl`. A caller whose JWT expires can trigger a new turn with a valid JWT.
 
 ## Verification
 
@@ -345,6 +349,7 @@ These aren't in the Dashboard form; change them with the management API: `PUT /a
 | `verify.toleranceSeconds` | Allowed HMAC timestamp skew (seconds) | `300` |
 | `verify.signatureHeader` / `timestampHeader` / `nonceHeader` | Header names used for HMAC | `x-botmux-signature` etc. |
 | `rotateSecret: true` | Generate a new token / secret; the new value is in the response | — |
+| `target.workingDirRoot` | Working directory root of a Single turn webhook (absolute path to an existing directory). Requests can only place the new session's working directory inside it; see "Working directory of the new session". Pass `null` to clear | None (no directory can be named) |
 
 Example: at most 30 calls a minute, idempotency key from `event.id`:
 

@@ -19,7 +19,7 @@ import type { CreateAskInput, PendingAsk } from '../src/core/ask-types.js';
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '' } } }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })) }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ getBot: vi.fn(), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: vi.fn(), normalizeUsageDisplay: () => 'off' }));
 vi.mock('../src/im/lark/client.js', () => ({ updateMessage: vi.fn(async () => {}), uploadFile: vi.fn(), MessageWithdrawnError: class extends Error {} }));
 vi.mock('../src/i18n/index.js', () => ({ localeForBot: () => 'zh', t: (key: string) => key }));
 vi.mock('../src/services/group-context-runtime.js', () => ({ observePublishedGroupMessage: vi.fn() }));
@@ -314,6 +314,55 @@ describe('reply-card recovery under partial writes and overlapping writers', () 
   });
   await expect(store.update(key, { kind: 'recover' },io)).rejects.toThrow('fsync');expect(remote).toBe(expected);expect(store.read(key)?.pendingPatch).toBeDefined();
   fail.mockRestore();await new TurnReplyCardStore(dir).update(key, { kind: 'recover' },io);expect(patches).toBe(2);expect(remote).toBe(expected);expect(store.read(key)?.pendingPatch).toBeUndefined();
+ });
+ it('settles a failure-final card as ambiguous rather than refreshing working with ledger card evidence',async()=>{
+  await store.update(key,{kind:'final',text:'FAILURE-DIAGNOSTIC',source:'bridge',failure:true,card:JSON.stringify({schema:'2.0',body:{elements:[{tag:'markdown',content:'FAILURE-DIAGNOSTIC'}]}})},io);
+  expect(store.read(key)).toMatchObject({phase:'working',failureFinal:true,finalDelivered:true});
+  await new TurnSendLedger(dir).execute(key,'final','FAILURE-DIAGNOSTIC',async()=>'om_existing',{marker:{
+   deliveryKind:'current_session_send',content:'FAILURE-DIAGNOSTIC',responseKind:'final',targetChatId:input.chatId,targetRootMessageId:input.rootId,targetSessionId:key.sessionId,
+  }});
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)).toMatchObject({phase:'ambiguous',disconnected:true,failureFinal:true});
+ });
+ it('does not complete the source-thread card from a detoured ledger final',async()=>{
+  await store.update(key,{kind:'terminal',phase:'ambiguous',disconnected:true},io);
+  await new TurnSendLedger(dir).execute(key,'final','detoured answer',async()=>'om_detoured_final',{marker:{
+   deliveryKind:'detoured_send',content:'detoured answer',responseKind:'final',targetChatId:'oc_other',targetRootMessageId:'om_other_root',targetSessionId:key.sessionId,
+  }});
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)).toMatchObject({phase:'ambiguous'});
+  expect(store.read(key)?.externalFinal).not.toBe(true);
+ });
+ it('does not acknowledge an uncertain reply-card final from a separate final message',async()=>{
+  await store.update(key,{kind:'terminal',phase:'ambiguous',disconnected:true},io);
+  io.patch=async()=>{throw Error('card PATCH uncertain')};
+  await expect(store.update(key,{kind:'final',text:'CARD-ONLY-ANSWER',source:'explicit',card:JSON.stringify({schema:'2.0',body:{elements:[{tag:'markdown',content:'CARD-ONLY-ANSWER'}]}})},io)).rejects.toThrow('card PATCH uncertain');
+  expect(store.read(key)?.finalDelivered).not.toBe(true);
+  await new TurnSendLedger(dir).execute(key,'final','separate answer',async()=>'om_separate_final',{marker:{
+   deliveryKind:'current_session_send',content:'separate answer',responseKind:'final',targetChatId:input.chatId,targetRootMessageId:input.rootId,targetSessionId:key.sessionId,
+  }});
+  vi.mocked(updateMessage).mockImplementation(async()=>{throw Error('recovery PATCH still uncertain')});
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)?.messageId).toBe('om_existing');
+  expect(store.read(key)?.finalDelivered).not.toBe(true);
+  expect(store.read(key)?.pendingPatch).toBeDefined();
+ });
+ it('accepts an own-thread external final during recovery',async()=>{
+  await store.update(key,{kind:'terminal',phase:'ambiguous',disconnected:true},io);
+  await new TurnSendLedger(dir).execute(key,'final','own-thread answer',async()=>'om_own_thread_final',{marker:{
+   deliveryKind:'current_session_send',content:'own-thread answer',responseKind:'final',targetChatId:input.chatId,targetRootMessageId:input.rootId,targetSessionId:key.sessionId,
+  }});
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)).toMatchObject({phase:'completed',externalFinal:true});
+ });
+ it('does not inherit initial-attempt progress into a retry terminal',async()=>{
+  const initialKey={...key,turnId:'om_retry_progress'};const retryKey={...initialKey,dispatchAttempt:1};
+  await store.prepare(initialKey,input);await store.update(initialKey,{kind:'start'},io);
+  await store.update(initialKey,{kind:'progress',text:'initial attempt progress'},io);
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+   session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:retryKey.turnId,dispatchAttempt:1,status:'completed'},io.send,()=>true));
+  expect(store.read(retryKey)?.progressDelivered).toBe(false);
  });
 });
 

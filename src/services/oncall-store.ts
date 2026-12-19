@@ -21,6 +21,9 @@ import { readFileSync, statSync } from 'node:fs';
 import { findOncallChat, getBot, listOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
+import {
+  applyTraceScopePatch, normalizeTraceGroupSettings, validateTraceScopePatchTypes, type TraceScope,
+} from '../utils/trace-group-regex.js';
 import { expandHomePath } from '../utils/working-dir.js';
 
 // ─── Manual binding ───────────────────────────────────────────────────────
@@ -169,12 +172,18 @@ export function getBotDefaultOncall(larkAppId: string): {
  */
 export async function updateBotDefaultOncall(
   larkAppId: string,
-  patch: { enabled: boolean; workingDir: string; traceDir?: string },
+  patch: { enabled: boolean; workingDir: string; traceDir?: string; traceScope?: TraceScope; traceIncludePrivate?: boolean },
 ): Promise<{ ok: true; defaultOncall: BotDefaultOncall } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
+  const typeError = validateTraceScopePatchTypes({
+    traceScope: patch.traceScope,
+    traceIncludePrivate: patch.traceIncludePrivate,
+  });
+  if (typeError) return { ok: false, reason: typeError };
 
   let next: BotDefaultOncall | null = null;
+  let rejectReason: string | undefined;
   const r = await rmwBotEntry<BotDefaultOncall>(larkAppId, (entry) => {
     const prior: BotDefaultOncall | undefined = entry.defaultOncall;
     // Cut-off line: every enabled save re-stamps so a workingDir edit while
@@ -190,6 +199,7 @@ export async function updateBotDefaultOncall(
     const traceThreadFollowup = normalizeTraceFollowup(prior?.traceThreadFollowup);
     const traceChatFollowup = normalizeTraceFollowup(prior?.traceChatFollowup);
     next = {
+      ...normalizeTraceGroupSettings(prior),
       ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
       ...(traceChatFollowup ? { traceChatFollowup } : {}),
       enabled: !!patch.enabled,
@@ -199,9 +209,19 @@ export async function updateBotDefaultOncall(
       ...(traceDir && traceDir === prior?.traceDir && prior.traceRetentionDays ? { traceRetentionDays: prior.traceRetentionDays } : {}),
       ...(prior?.traceBytedcli === true ? { traceBytedcli: true } : {}),
     };
+    const scopeResult = applyTraceScopePatch(next, prior, {
+      traceScope: patch.traceScope,
+      traceIncludePrivate: patch.traceIncludePrivate,
+      requireRegexIfGroupScope: Boolean(traceDir && patch.traceDir !== undefined),
+    });
+    if (!scopeResult.ok) {
+      rejectReason = scopeResult.error;
+      return { write: false, result: next };
+    }
     entry.defaultOncall = next;
     return { write: true, result: next };
   }, { onCommitted: () => { bot.config.defaultOncall = next!; } });
+  if (rejectReason) return { ok: false, reason: rejectReason };
   if (!r.ok) return { ok: false, reason: r.reason };
 
   logger.info(
@@ -239,8 +259,11 @@ export async function setWorkingDirMode(
   autoWorktreeNotify?: boolean,
   traceDir?: string,
   traceBytedcli?: boolean,
+  autoWorktreeFailClosed?: boolean,
+  traceScope?: TraceScope,
+  traceIncludePrivate?: boolean,
 ): Promise<
-  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean }
+  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean; defaultWorkingDirAutoWorktreeFailClosed: boolean }
   | { ok: false; reason: string }
 > {
   let bot;
@@ -249,6 +272,11 @@ export async function setWorkingDirMode(
   if (autoWorktreeNotify !== undefined && typeof autoWorktreeNotify !== 'boolean') {
     return { ok: false, reason: 'invalid_auto_worktree_notify' };
   }
+  if (autoWorktreeFailClosed !== undefined && typeof autoWorktreeFailClosed !== 'boolean') {
+    return { ok: false, reason: 'invalid_auto_worktree_fail_closed' };
+  }
+  const typeError = validateTraceScopePatchTypes({ traceScope, traceIncludePrivate });
+  if (typeError) return { ok: false, reason: typeError };
 
   const dir = (workingDir ?? '').trim();
   // The toggle only rides along with 'default' mode; force it off otherwise.
@@ -256,12 +284,15 @@ export async function setWorkingDirMode(
   let nextOncall: BotDefaultOncall | null = null;
   let nextWorkingDir: string | null = null;
   let nextAutoWorktreeNotify = true;
+  let nextAutoWorktreeFailClosed = false;
   let removedAutoboundChats: string[] = [];
+  let rejectReason: string | undefined;
 
   const r = await rmwBotEntry<{
     nextOncall: BotDefaultOncall;
     nextWorkingDir: string | null;
     nextAutoWorktreeNotify: boolean;
+    nextAutoWorktreeFailClosed: boolean;
     removedAutoboundChats: string[];
   }>(larkAppId, (entry) => {
     const prior: BotDefaultOncall | undefined = entry.defaultOncall;
@@ -274,6 +305,19 @@ export async function setWorkingDirMode(
       nextWorkingDir = mode === 'default' ? dir : null;
     }
     const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
+    Object.assign(nextOncall, normalizeTraceGroupSettings(prior));
+    const scopeResult = applyTraceScopePatch(nextOncall, prior, {
+      traceScope,
+      traceIncludePrivate,
+      requireRegexIfGroupScope: Boolean(nextTraceDir && mode === 'oncall' && traceDir !== undefined),
+    });
+    if (!scopeResult.ok) {
+      rejectReason = scopeResult.error;
+      return {
+        write: false,
+        result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, nextAutoWorktreeFailClosed, removedAutoboundChats },
+      };
+    }
     if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
     if (nextTraceDir && nextTraceDir === prior?.traceDir && prior.traceRetentionDays) nextOncall.traceRetentionDays = prior.traceRetentionDays;
     // Explicit Dashboard value wins; an omitted value (older callers) keeps the
@@ -322,7 +366,12 @@ export async function setWorkingDirMode(
     if (autoWorktreeNotify === false) entry.defaultWorkingDirAutoWorktreeNotify = false;
     else if (autoWorktreeNotify === true) delete entry.defaultWorkingDirAutoWorktreeNotify;
     nextAutoWorktreeNotify = entry.defaultWorkingDirAutoWorktreeNotify !== false;
-    return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, removedAutoboundChats } };
+    // Fail-closed defaults off: persist only the explicit true (equal-to-default
+    // false is deleted) so bots.json stays clean. Omitted value preserves prior.
+    if (autoWorktreeFailClosed === true) entry.defaultWorkingDirAutoWorktreeFailClosed = true;
+    else if (autoWorktreeFailClosed === false) delete entry.defaultWorkingDirAutoWorktreeFailClosed;
+    nextAutoWorktreeFailClosed = entry.defaultWorkingDirAutoWorktreeFailClosed === true;
+    return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, nextAutoWorktreeFailClosed, removedAutoboundChats } };
   }, {
     onCommitted: () => {
       // Publish after rename while still holding the write lock. Lock teardown
@@ -332,6 +381,7 @@ export async function setWorkingDirMode(
       bot.config.defaultWorkingDir = nextWorkingDir ?? undefined;
       bot.config.defaultWorkingDirAutoWorktree = nextAutoWorktree || undefined;
       bot.config.defaultWorkingDirAutoWorktreeNotify = nextAutoWorktreeNotify ? undefined : false;
+      bot.config.defaultWorkingDirAutoWorktreeFailClosed = nextAutoWorktreeFailClosed || undefined;
       if (removedAutoboundChats.length > 0 && bot.config.oncallChats) {
         bot.config.oncallChats = bot.config.oncallChats.filter(
           c => !removedAutoboundChats.includes(c.chatId),
@@ -339,6 +389,7 @@ export async function setWorkingDirMode(
       }
     },
   });
+  if (rejectReason) return { ok: false, reason: rejectReason };
   if (!r.ok) return { ok: false, reason: r.reason };
   logger.info(
     `[oncall:${larkAppId}] working-dir mode=${mode} ` +
@@ -348,7 +399,7 @@ export async function setWorkingDirMode(
       ? `, released autobound chats=[${removedAutoboundChats.join(', ')}]`
       : ''),
   );
-  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify };
+  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify, defaultWorkingDirAutoWorktreeFailClosed: r.result.nextAutoWorktreeFailClosed };
 }
 
 /**
@@ -464,15 +515,38 @@ export function _readRawConfigSyncForTesting(path: string): any[] {
 
 /** Saving trace preferences must never advance the auto-bind cutoff. */
 export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean,
-  traceBytedcli?: boolean, traceThreadFollowup?: unknown, traceChatFollowup?: unknown) {
+  traceBytedcli?: boolean, traceThreadFollowup?: unknown, traceChatFollowup?: unknown,
+  traceGroupNameRegex?: string, traceGroupNameRegexEnabled?: boolean,
+  traceScope?: TraceScope, traceIncludePrivate?: boolean) {
   const bot = getBot(appId);
+  traceDir = traceDir.trim();
   if (![0, 7, 30, 90].includes(days) || (!traceDir && days)) throw new Error('invalid_trace_retention');
+  const typeError = validateTraceScopePatchTypes({
+    traceScope,
+    traceIncludePrivate,
+    traceGroupNameRegex,
+    traceGroupNameRegexEnabled,
+  });
+  if (typeError) throw new Error(typeError);
   const check = () => { if (!current()) throw new Error('owner_required'); };
   let next: BotDefaultOncall;
   const result = await rmwBotEntry(appId, entry => {
     check();
-    if (entry.defaultOncall?.enabled !== true) throw new Error('oncall_required');
-    next = { ...entry.defaultOncall };
+    const prior: BotDefaultOncall | undefined = entry.defaultOncall;
+    const workingDir = typeof prior?.workingDir === 'string' ? prior.workingDir : '';
+    next = {
+      ...prior, enabled: prior?.enabled === true && !!workingDir, workingDir,
+      since: prior ? prior.since ?? 0 : Date.now(),
+    };
+    const scopeResult = applyTraceScopePatch(next, prior, {
+      traceScope,
+      traceIncludePrivate,
+      traceGroupNameRegex,
+      traceGroupNameRegexEnabled,
+      requireRegexIfGroupScope: Boolean(traceDir),
+      rejectUnrepairedInvalidPrior: Boolean(traceDir),
+    });
+    if (!scopeResult.ok) throw new Error(scopeResult.error);
     const followup = traceThreadFollowup === undefined
       ? normalizeTraceFollowup(next.traceThreadFollowup) : parseTraceFollowup(traceThreadFollowup);
     if (followup) next.traceThreadFollowup = followup;

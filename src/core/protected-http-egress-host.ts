@@ -123,6 +123,7 @@ export interface ProtectedHttpEgressWarning {
 }
 
 export interface SessionProtectedHttpEgressHost {
+  isLive(): boolean;
   socketPath: string;
   socketDir: string;
   policyId: string;
@@ -942,6 +943,13 @@ export async function startSessionProtectedHttpEgressHost(
   }
 
   return {
+    isLive: () => {
+      if (closing || !server.listening || !ownedSocket) return false;
+      try {
+        const current = lstatSync(socketPath);
+        return current.isSocket() && current.dev === ownedSocket.dev && current.ino === ownedSocket.ino;
+      } catch { return false; }
+    },
     socketPath,
     socketDir,
     policyId: policy.id,

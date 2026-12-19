@@ -803,7 +803,8 @@ describe('plugin MCP Gateway', () => {
   it.each([
     ['bot-authored turn', { senderType: 'bot' as const }],
     ['scheduled turn', { senderType: 'user' as const, source: 'schedule_creator' as const, taskId: 'task_123' }],
-    ['failed-turn recovery', { senderType: 'user' as const, source: 'failed_turn_recovery' as const }],
+    ['failed-turn recovery', { senderType: 'user' as const, source: 'failed_turn_recovery' as const,
+      failedTurnOrigin: { messageId: 'om_original_report', chatId: 'oc_source' } }],
   ])('withholds protected principal metadata for a %s', async (_label, callerFields) => {
     installFixturePlugin('plugin-a', 'alpha', undefined, 'fixture.secret.v1');
     const gateway = new PluginMcpGateway(
@@ -842,6 +843,12 @@ describe('plugin MCP Gateway', () => {
     expect(text).not.toContain('botmuxTrustedPrincipal');
     expect(text).not.toContain('botmuxGrantedCapabilities');
     expect(text).not.toContain('sender@bytedance.com');
+    if (callerFields.source === 'failed_turn_recovery') {
+      expect(text).toContain('"failedTurnOrigin":{"messageId":"om_original_report","chatId":"oc_source"}');
+      expect(text).toContain('"turnId":"om_turn"');
+    } else {
+      expect(text).not.toContain('failedTurnOrigin');
+    }
     await client.close();
     await gateway.close();
   });

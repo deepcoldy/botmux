@@ -1,4 +1,4 @@
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -46,16 +46,20 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
  *                                  groups: chat | chat-topic | new-topic | shared
  *                                  (see chat-reply-mode-store). Default 'chat'.
  */
+import { isCardCostCurrency } from './model-pricing.js';
 import { rmwBotEntry } from './config-store.js';
 import { replyCardRecapDefaultOn, resolveReplyCardRecap } from './reply-card-recap-policy.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji, readReactionEmoji, type ReactionEmojiKey } from '../core/reaction-emoji.js';
 import {
   getBot,
   normalizeUsageDisplay,
+  normalizeCostDisplay,
   normalizeCotEnabled,
   DEFAULT_USAGE_DISPLAY,
+  DEFAULT_COST_DISPLAY,
   type ChatReplyMode,
   type UsageDisplayMode,
+  type CostDisplayMode,
 } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from '../core/dashboard-events.js';
@@ -87,6 +91,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   /** Whether to show 5h / 7d rolling account quota percentages in the card
    *  usage line. Default TRUE (absent = on; only explicit false persists). */
   showUsageQuota: boolean;
+  /** Session-cumulative cost display on cards: 'off' (default), 'usd', or 'cny'. */
+  costDisplay: CostDisplayMode;
   disableStreamingCard: boolean;
   replyCardMode: ReplyCardMode;
   hiddenStreamingCardButtons: StreamingCardButtonId[];
@@ -189,6 +195,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   autoStartOnGroupJoinPrompt: string;
   /** 主动开工 — 场景① custom join seed message ('' = built-in i18n text). */
   autoStartOnGroupJoinSeed: string;
+  groupJoinStatusCard: boolean;
+  groupJoinStatusCardBody: string;
   /** 主动开工 — 场景②: auto-start on every new topic in a topic group. */
   autoStartOnNewTopic: boolean;
   /** 群负责人（默认接待者）开关，默认关。 */
@@ -220,10 +228,12 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
   try {
     const c = getBot(larkAppId).config;
     return {
-      ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, c[key] !== false])),
+      ...REPLY_FOOTER_DEFAULTS,
+      ...normalizeReplyFooter(c),
       showReplyTiming: c.showReplyTiming === true,
       usageDisplay: normalizeUsageDisplay(c),
       showUsageQuota: c.showUsageQuota !== false,
+      costDisplay: normalizeCostDisplay(c),
       disableStreamingCard: c.disableStreamingCard === true,
       replyCardMode: normalizeReplyCardMode(c.replyCardMode),
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(c.hiddenStreamingCardButtons) ?? [],
@@ -272,6 +282,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnGroupJoin: c.autoStartOnGroupJoin === true,
       autoStartOnGroupJoinPrompt: typeof c.autoStartOnGroupJoinPrompt === 'string' ? c.autoStartOnGroupJoinPrompt : '',
       autoStartOnGroupJoinSeed: typeof c.autoStartOnGroupJoinSeed === 'string' ? c.autoStartOnGroupJoinSeed : '',
+      groupJoinStatusCard: c.groupJoinStatusCard === true,
+      groupJoinStatusCardBody: c.groupJoinStatusCardBody ?? '',
       autoStartOnNewTopic: c.autoStartOnNewTopic === true,
       chatManagerEnabled: c.chatManagerEnabled === true,
       chatManagerSharedTopic: c.chatManagerSharedTopic === true,
@@ -287,10 +299,11 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
     };
   } catch {
     return {
-      ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, true])),
+      ...REPLY_FOOTER_DEFAULTS,
       showReplyTiming: false,
       usageDisplay: DEFAULT_USAGE_DISPLAY,
       showUsageQuota: true,
+      costDisplay: DEFAULT_COST_DISPLAY,
       disableStreamingCard: false,
       replyCardMode: 'legacy',
       hiddenStreamingCardButtons: [],
@@ -335,6 +348,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnGroupJoin: false,
       autoStartOnGroupJoinPrompt: '',
       autoStartOnGroupJoinSeed: '',
+      groupJoinStatusCard: false,
+      groupJoinStatusCardBody: '',
       autoStartOnNewTopic: false,
       chatManagerEnabled: false,
       chatManagerSharedTopic: false,
@@ -389,6 +404,7 @@ async function updateBotCardPrefsInternal(
   // Validate the whole submitted pair before entering the write transaction.
   // Omitted fields never clear existing (including legacy/custom) values.
   patch = { ...patch };
+  if (patch.groupJoinStatusCardBody !== undefined) patch.groupJoinStatusCardBody = patch.groupJoinStatusCardBody.trim();
   for (const key of REACTION_EMOJI_KEYS) {
     if (patch[key] === undefined) continue;
     const parsed = parseReactionEmoji(patch[key]);
@@ -444,6 +460,12 @@ async function updateBotCardPrefsInternal(
     if (val === 'footer' || val === 'off') entry[key] = val;
     else delete entry[key];
   };
+  // 会话费用显示：只存非默认模式；'off'（默认）删键保持 bots.json 干净。
+  const applyCostDisplay = (entry: any, key: keyof BotCardPrefs, val: CostDisplayMode | undefined) => {
+    if (val === undefined) return;
+    if (isCardCostCurrency(val)) entry[key] = val;
+    else delete entry[key];
+  };
   const applyHiddenButtons = (entry: any, val: StreamingCardButtonId[] | undefined) => {
     if (val === undefined) return;
     const normalized = normalizeHiddenStreamingCardButtons(val);
@@ -458,10 +480,13 @@ async function updateBotCardPrefsInternal(
       entry.replyCardMode = 'unified';
       entry.disableStreamingCard = true;
     }
-    for (const key of REPLY_FOOTER_KEYS) applyDefaultTrue(entry, key, patch[key]);
+    for (const key of REPLY_FOOTER_KEYS) {
+      (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
+    }
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
+    applyCostDisplay(entry, 'costDisplay', patch.costDisplay);
     apply(entry, 'disableStreamingCard', patch.disableStreamingCard);
     if (patch.replyCardMode !== undefined) {
       if (patch.replyCardMode === 'legacy') delete entry.replyCardMode;
@@ -546,6 +571,8 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'autoStartOnGroupJoin', patch.autoStartOnGroupJoin);
     applyStr(entry, 'autoStartOnGroupJoinPrompt', patch.autoStartOnGroupJoinPrompt);
     applyStr(entry, 'autoStartOnGroupJoinSeed', patch.autoStartOnGroupJoinSeed);
+    apply(entry, 'groupJoinStatusCard', patch.groupJoinStatusCard);
+    applyStr(entry, 'groupJoinStatusCardBody', patch.groupJoinStatusCardBody);
     apply(entry, 'autoStartOnNewTopic', patch.autoStartOnNewTopic);
     apply(entry, 'chatManagerEnabled', patch.chatManagerEnabled);
     apply(entry, 'chatManagerSharedTopic', patch.chatManagerSharedTopic);
@@ -571,10 +598,12 @@ async function updateBotCardPrefsInternal(
     return {
       write: true,
       result: {
+        ...REPLY_FOOTER_DEFAULTS,
         ...normalizeReplyFooter(entry),
         showReplyTiming: entry.showReplyTiming === true,
         usageDisplay: normalizeUsageDisplay(entry),
         showUsageQuota: entry.showUsageQuota !== false,
+        costDisplay: normalizeCostDisplay(entry),
         disableStreamingCard: entry.disableStreamingCard === true,
         replyCardMode: normalizeReplyCardMode(entry.replyCardMode),
         hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons) ?? [],
@@ -625,6 +654,8 @@ async function updateBotCardPrefsInternal(
         autoStartOnGroupJoin: entry.autoStartOnGroupJoin === true,
         autoStartOnGroupJoinPrompt: typeof entry.autoStartOnGroupJoinPrompt === 'string' ? entry.autoStartOnGroupJoinPrompt : '',
         autoStartOnGroupJoinSeed: typeof entry.autoStartOnGroupJoinSeed === 'string' ? entry.autoStartOnGroupJoinSeed : '',
+        groupJoinStatusCard: entry.groupJoinStatusCard === true,
+        groupJoinStatusCardBody: typeof entry.groupJoinStatusCardBody === 'string' ? entry.groupJoinStatusCardBody : '',
         autoStartOnNewTopic: entry.autoStartOnNewTopic === true,
         chatManagerEnabled: entry.chatManagerEnabled === true,
         chatManagerSharedTopic: entry.chatManagerSharedTopic === true,
@@ -660,7 +691,7 @@ async function updateBotCardPrefsInternal(
 
   // Sync in-memory config so live card builders / routing react without a restart.
   for (const key of REPLY_FOOTER_KEYS) {
-    if (patch[key] !== undefined) bot.config[key] = patch[key] === false ? false : undefined;
+    if (patch[key] !== undefined) bot.config[key] = patch[key] === REPLY_FOOTER_DEFAULTS[key] ? undefined : patch[key];
   }
   if (patch.showReplyTiming !== undefined) bot.config.showReplyTiming = patch.showReplyTiming || undefined;
   if (patch.usageDisplay !== undefined) {
@@ -672,6 +703,12 @@ async function updateBotCardPrefsInternal(
   if (patch.showUsageQuota !== undefined) {
     // Default true: store false explicitly, clear (→ default on) when true.
     bot.config.showUsageQuota = patch.showUsageQuota === false ? false : undefined;
+  }
+  if (patch.costDisplay !== undefined) {
+    // Store only a non-default mode; 'off' (default) clears the key.
+    bot.config.costDisplay = isCardCostCurrency(patch.costDisplay)
+      ? patch.costDisplay
+      : undefined;
   }
   if (patch.disableStreamingCard !== undefined) {
     bot.config.disableStreamingCard = patch.disableStreamingCard || undefined;
@@ -799,6 +836,12 @@ async function updateBotCardPrefsInternal(
   if (patch.autoStartOnGroupJoinSeed !== undefined) {
     bot.config.autoStartOnGroupJoinSeed = patch.autoStartOnGroupJoinSeed.trim() ? patch.autoStartOnGroupJoinSeed : undefined;
   }
+  if (patch.groupJoinStatusCard !== undefined) {
+    bot.config.groupJoinStatusCard = patch.groupJoinStatusCard || undefined;
+  }
+  if (patch.groupJoinStatusCardBody !== undefined) {
+    bot.config.groupJoinStatusCardBody = patch.groupJoinStatusCardBody || undefined;
+  }
   if (patch.autoStartExcludedChats !== undefined) bot.config.autoStartExcludedChats = patch.autoStartExcludedChats;
   if (patch.autoStartOnNewTopic !== undefined) {
     bot.config.autoStartOnNewTopic = patch.autoStartOnNewTopic || undefined;
@@ -853,6 +896,7 @@ async function updateBotCardPrefsInternal(
   logger.info(
     `[card-prefs:${larkAppId}] usageDisplay=${r.result.usageDisplay} ` +
     `showUsageQuota=${r.result.showUsageQuota} ` +
+    `costDisplay=${r.result.costDisplay} ` +
     `disableStreamingCard=${r.result.disableStreamingCard} ` +
     `hiddenStreamingCardButtons=${r.result.hiddenStreamingCardButtons.join(',') || '-'} ` +
     `streamingCardAutoTitle=${r.result.streamingCardAutoTitle} ` +

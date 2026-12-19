@@ -79,7 +79,7 @@ vi.mock('../src/config.js', () => ({
     dashboard: { externalHost: 'localhost', port: 7891 },
   },
 }));
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(),
   registerBot: vi.fn(),
   normalizeUsageDisplay: () => 'off',
@@ -337,7 +337,7 @@ describe('Issue #3925: pure absorption, card rendering, store, and recovery rule
     const patchedBody = patch.mock.calls[0][1] as string;
     expect(patchedBody).toContain('执行失败');
     expect(patchedBody).not.toContain('已完成');
-    expect(patchedBody).toContain('本轮没有提供最终答复');
+    expect(patchedBody).toContain(t('worker.turn_terminal_receipt.missing_final_no_output', undefined, 'zh'));
   });
 
   it('keeps phase-changing silent retirement replays at zero POST while allowing only ambiguity resolution', async () => {

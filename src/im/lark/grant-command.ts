@@ -5,17 +5,32 @@
  * 且解析 target 时排除 bot 自身。
  */
 import { getOwnerOpenId, getBotOpenId, getBot } from '../../bot-registry.js';
+import { config } from '../../config.js';
 import { isBotAdmin } from './grant-owner.js';
-import { isBotMentioned, extractMessageTextForRouting } from './event-dispatcher.js';
+import { isBotMentioned, extractMessageTextForRouting, isKnownPeerBot, evaluateTalk } from './event-dispatcher.js';
 import { stripLeadingMentions } from './message-parser.js';
 import { buildGrantCard } from './card-builder.js';
-import { markPendingDelivered, openPendingMulti } from './grant-pending.js';
+import {
+  beginGrantRequestPreparation,
+  finishGrantRequestPreparation,
+  hasNewerActiveGrantRequestPreparation,
+  isGrantRequestPreparationCurrent,
+  waitForGrantRequestPreparationChange,
+  markPendingDelivered,
+  clearPending,
+  throttleReason,
+  openPendingMultiIfCurrent,
+  type GrantRequestPreparation,
+} from './grant-pending.js';
 import { revokeGrant, addAllowedChatGroup, removeAllowedChatGroup } from '../../services/grant-store.js';
-import { replyMessage } from './client.js';
+import { replyMessage, getUserProfile, findChatUserMember } from './client.js';
+import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
+import { listObservedBots } from '../../services/observed-bots-store.js';
 import { localeForBot, t } from '../../i18n/index.js';
 import { logger } from '../../utils/logger.js';
 import {
   parseTargetsAfterCommand, isCommandTargetOnly, stripAllMentions,
+  hasSelfTargetAfterCommand,
 } from './mention-targets.js';
 import { DEFAULT_GRANT_DURATION_MS, DEFAULT_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { hasTriggeredMessage, markMessageTriggered } from '../../services/triggered-message-store.js';
@@ -27,15 +42,40 @@ const GRANT_CMD_PATTERN = /\/(?:grant|revoke)\b/i;
 
 /**
  * receive 和 updated 都会进入本 handler；seen 只挡 receive 重投，不能挡跨事件执行。
- * 在权限 / 参数校验通过后、任何副作用及 await 之前同步检查并占位：既挡并发，也挡
- * updated 先执行、receive 后到。复用持久化 triggered 记录，让后续编辑和重启也能识别。
- * 一旦开始执行便保留记录（包括出站结果不明时），避免重放替换 pending 或重复改授权。
+ * 远程身份解析只用内存执行占位，成功后、任何持久副作用之前再同步写 triggered：这样
+ * 查询途中退出不会留下「已执行但没有 pending/卡片」的假执行记录。一旦进入实际发卡阶段，
+ * 即使出站结果不明也保留记录，避免重放替换 pending 或重复改授权。
  * 未点名本 bot / 未授权 / 参数无效的消息不占位，仍允许编辑补 @ 或修正后首次执行。
  */
 function claimGrantCommand(larkAppId: string, messageId: string): boolean {
   if (hasTriggeredMessage(larkAppId, messageId)) return false;
   markMessageTriggered(larkAppId, messageId);
   return true;
+}
+
+type GrantExecution = {
+  larkAppId: string;
+  messageId: string;
+  preparation: GrantRequestPreparation;
+};
+const grantCommandsInFlight = new Set<string>();
+
+/** 同步占住消息，并在 grant-pending 的共享代次域登记所有目标；无 await。 */
+function beginGrantExecution(larkAppId: string, chatId: string, messageId: string, targetIds: string[]): GrantExecution | undefined {
+  const messageKey = `${larkAppId}:${messageId}`;
+  if (grantCommandsInFlight.has(messageKey)) return undefined;
+  const preparation = beginGrantRequestPreparation(larkAppId, chatId, targetIds, { recoverable: true });
+  grantCommandsInFlight.add(messageKey);
+  return { larkAppId, messageId, preparation };
+}
+
+function finishGrantExecution(execution: GrantExecution): void {
+  grantCommandsInFlight.delete(`${execution.larkAppId}:${execution.messageId}`);
+  finishGrantRequestPreparation(execution.preparation);
+}
+
+export function _resetGrantExecutionForTest(): void {
+  grantCommandsInFlight.clear();
 }
 
 /** 取所有非本 bot 的【授权目标】（可以是真人，也可以是另一个 bot——
@@ -48,13 +88,14 @@ function claimGrantCommand(larkAppId: string, messageId: string): boolean {
  *  （实测 bug）。位置过滤仅在能拿到位置信息（text 形态的 key / post 的节点序）时生效；
  *  纯 mentions 的合成消息（无 content.text）退回历史「全部非本 bot」行为。
  *  实现在 mention-targets.ts（与 /invite 共享）。 */
-export function parseGrantTargets(message: any, botOpenId: string | undefined): Array<{ openId: string; name: string }> {
+export function parseGrantTargets(message: any, botOpenId: string | undefined): Array<{ openId: string; name: string; appId?: string }> {
   // /grant 只接受 open_id 主体（授权对象是人 / 群内 bot）。共享解析器现在也收
   // app_id-only 的 mention（/invite 拉群外 bot 用），但那种目标对授权无意义且过去
-  // 就被 mentionOpenId 直接 drop——过滤掉 openId 为空的项，保持 grant 行为 byte-parity。
+  // 就被 mentionOpenId 直接 drop——过滤掉 openId 为空的项，保持授权主体不变。
+  // 双 open_id+app_id 的 appId 是权威 bot 证据，只供卡片身份/observed 登记使用。
   return parseTargetsAfterCommand(message, botOpenId, GRANT_CMD_PATTERN)
     .filter(t => t.openId)
-    .map(t => ({ openId: t.openId, name: t.name }));
+    .map(t => ({ openId: t.openId, name: t.name, ...(t.appId ? { appId: t.appId } : {}) }));
 }
 
 /**
@@ -68,8 +109,18 @@ export function hasAnyTargetMention(message: any, botOpenId: string | undefined)
   return parseTargetsAfterCommand(message, botOpenId, GRANT_CMD_PATTERN).length > 0;
 }
 
+/**
+ * 命令词之后是否存在「身份无法映射」的 post 占位目标（at.user_id 是 @_user_N
+ * 但 message.mentions 里找不到对应身份）。混合形态（一个已解析、一个未解析）下
+ * 不能只授权已解析的那个而静默丢掉未解析目标——owner 会以为多人都已授权。
+ * 与 /invite 的 unresolved 守卫一致：整条命令 fail closed 回 usage。
+ */
+export function hasUnresolvedTargetMention(message: any, botOpenId: string | undefined): boolean {
+  return parseTargetsAfterCommand(message, botOpenId, GRANT_CMD_PATTERN).some(t => t.unresolved === true);
+}
+
 /** 取第一个非本 bot 的目标（单目标场景的便捷封装）。 */
-export function parseGrantTarget(message: any, botOpenId: string | undefined): { openId: string; name: string } | undefined {
+export function parseGrantTarget(message: any, botOpenId: string | undefined): { openId: string; name: string; appId?: string } | undefined {
   return parseGrantTargets(message, botOpenId)[0];
 }
 
@@ -98,6 +149,46 @@ export function parseGrantQuota(text: string, mentions: any[]): { ok: true; quot
  */
 export function isGrantTargetOnly(message: any, botOpenId: string | undefined, botAppId?: string): boolean {
   return isCommandTargetOnly(message, botOpenId, GRANT_CMD_PATTERN, botAppId);
+}
+
+/** /grant 的 mentions 自带展示名；身份仍以真人来源优先，避免历史 observed 污染把真人压成 bot。
+ *  所有远端读取都是 best-effort：41050/缺 im:chat/翻页失败只得到 unknown，不改变授权语义。 */
+async function resolveGrantTargetForCard(
+  larkAppId: string,
+  chatId: string,
+  target: { openId: string; name: string; appId?: string },
+): Promise<GrantTarget> {
+  let observedName: string | undefined;
+  let observed = false;
+  try {
+    const entry = listObservedBots(config.session.dataDir, larkAppId, chatId)
+      .find(bot => bot.openId === target.openId);
+    observed = entry !== undefined;
+    observedName = normalizeGrantTargetName(entry?.name, target.openId);
+  } catch { /* best-effort identity/name resolution */ }
+  let name = normalizeGrantTargetName(target.name, target.openId) ?? observedName;
+  let identity: GrantTargetIdentity = 'unknown';
+
+  const profile = await getUserProfile(larkAppId, target.openId).catch(() => null);
+  if (profile) {
+    identity = 'human';
+    name ??= normalizeGrantTargetName(profile.name, target.openId);
+  }
+  if (identity === 'unknown') {
+    const member = await findChatUserMember(larkAppId, chatId, target.openId).catch(() => null);
+    if (member) {
+      identity = 'human';
+      name ??= normalizeGrantTargetName(member.name, target.openId);
+    }
+  }
+  let knownPeer = false;
+  try {
+    knownPeer = isKnownPeerBot(config.session.dataDir, larkAppId, target.openId);
+  } catch { /* best-effort identity/name resolution */ }
+  if (identity === 'unknown' && (target.appId || observed || knownPeer)) {
+    identity = 'bot';
+  }
+  return { openId: target.openId, ...(name ? { name } : {}), identity };
 }
 
 /** 返回 true 表示已拦截（不再进入路由/spawn）。 */
@@ -139,6 +230,14 @@ export async function tryHandleGrantCommand(
 
   const targets = parseGrantTargets(message, getBotOpenId(larkAppId));
 
+  // 任一命令后目标的真实身份映射不到（post 占位 key 在 mentions 里缺失）→ 整条命令
+  // fail closed 回 usage：既不写占位 key 授权，也不在混合形态下静默漏掉未解析目标。
+  if (hasUnresolvedTargetMention(message, getBotOpenId(larkAppId))) {
+    await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.usage' : 'cmd.revoke.usage', undefined, loc))
+      .catch(err => logger.debug(`grant unresolved-target guard reply failed: ${err}`));
+    return true;
+  }
+
   // 无 @目标（裸 `/grant`、`/grant all`、裸 `/revoke`）→ 整群 talk 授权：把当前 chat 加入/移出
   // allowedChatGroups（chatId 级 talk-open，仅 canTalk，不授 canOperate）。
   if (targets.length === 0) {
@@ -153,6 +252,15 @@ export async function tryHandleGrantCommand(
     if (hasAnyTargetMention(message, getBotOpenId(larkAppId))) {
       await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.usage' : 'cmd.revoke.usage', undefined, loc))
         .catch(err => logger.debug(`grant app-id-target guard reply failed: ${err}`));
+      return true;
+    }
+    // `@本Bot /grant @本Bot`（前导 @ 是操作 bot、命令后唯一目标也是自己）：尾部 self 被
+    // parseTargetsAfterCommand 按 self 过滤掏空，hasAnyTargetMention 也看不到，若继续会被当成
+    // 裸 /grant 打开整群 talk（提权）。这是定向命令而非裸命令，fail closed 回 usage。
+    // `@其他Bot /grant @本Bot` 的 target-only 静默让路已在上方 isGrantTargetOnly 提前返回，不受影响。
+    if (hasSelfTargetAfterCommand(message, getBotOpenId(larkAppId), GRANT_CMD_PATTERN, larkAppId)) {
+      await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.usage' : 'cmd.revoke.usage', undefined, loc))
+        .catch(err => logger.debug(`grant self-target guard reply failed: ${err}`));
       return true;
     }
     // 无 @目标时只接受"整群"意图：精确 `/grant`（空尾巴）或 `/grant all`。带其它 token
@@ -228,34 +336,65 @@ export async function tryHandleGrantCommand(
   const quota = pq.quota ?? botConfig.messageQuota?.defaultLimit ?? DEFAULT_GRANT_QUOTA;
   const durationMs = botConfig.grantDefaultDurationMs ?? DEFAULT_GRANT_DURATION_MS;
 
-  if (!claimGrantCommand(larkAppId, messageId)) return true;
-
-  // /grant → 弹一张卡（owner 主动态），列出全部目标；owner 点一次范围按钮即对全部生效。额度（若有）对每个目标各自挂在 pending 上。
+  if (hasTriggeredMessage(larkAppId, messageId)) return true;
   const targetIds = targets.map(tgt => tgt.openId);
-  const nonce = openPendingMulti(
-    larkAppId,
-    chatId,
-    targetIds,
-    quota,
-    undefined,
-    durationMs,
-  );
-  const card = buildGrantCard(
-    {
-      ownerOpenId: senderOpenId ?? owner!,
-      targets,
-      chatId,
-      nonce,
-      mode: 'owner',
+  const execution = beginGrantExecution(larkAppId, chatId, messageId, targetIds);
+  if (!execution) return true;
+  try {
+    // 只读解析期间不占 durable triggered；共享代次覆盖 /grant、自助/ask 开卡及 approve/deny。
+    const cardTargets = await Promise.all(targets.map(target => resolveGrantTargetForCard(larkAppId, chatId, target)));
+    // 已被取代但最新发起方仍活跃时，保留当前已解析参数作为 completed standby，等待其结果；
+    // 新卡失败会把代次交还并唤醒，成功送达/处置则这里退休并写 durable 墓碑。
+    while (!isGrantRequestPreparationCurrent(execution.preparation)) {
+      if (!hasNewerActiveGrantRequestPreparation(execution.preparation)) {
+        if (!claimGrantCommand(larkAppId, messageId)) return true;
+        // 多目标批次被较新的单目标卡覆盖时仍不自动拆卡，但必须点名仍未授权、也没有新卡的目标。
+        const uncoveredNames = cardTargets
+          .filter(target => !evaluateTalk(larkAppId, chatId, target.openId).allowed
+            && throttleReason(larkAppId, chatId, target.openId) === null)
+          .map(target => target.name ?? target.openId);
+        if (uncoveredNames.length > 0) {
+          await replyMessage(larkAppId, messageId, t('cmd.grant.superseded_unfinished', {
+            names: uncoveredNames.join('、'),
+          }, loc)).catch(err => logger.debug(`grant superseded warning failed: ${err}`));
+        }
+        return true;
+      }
+      await waitForGrantRequestPreparationChange(execution.preparation);
+    }
+    // 最终代次检查、durable claim、openPending 在同一个无 await 区段；任一目标过期即整卡放弃。
+    // 被淘汰的旧消息保留 triggered 墓碑，防止重启/重投后又变成最新申请。
+    if (!claimGrantCommand(larkAppId, messageId)) return true;
+    const nonce = openPendingMultiIfCurrent(
+      execution.preparation,
       quota,
+      undefined,
       durationMs,
-    },
-    loc,
-  );
-  await replyMessage(larkAppId, messageId, card, 'interactive')
-    // 卡已送达才落盘：daemon 重启后 owner 照样能点这张卡。
-    .then(() => markPendingDelivered(larkAppId, chatId, targetIds, nonce))
-    .catch(err => logger.debug(`grant card reply failed: ${err}`));
-  logger.info(`[grant:${larkAppId}] owner /grant card for ${targets.length} target(s) in ${chatId}`);
-  return true;
+    );
+    if (!nonce) return true;
+    const card = buildGrantCard(
+      {
+        ownerOpenId: senderOpenId ?? owner!,
+        targets: cardTargets,
+        chatId,
+        nonce,
+        mode: 'owner',
+        quota,
+        durationMs,
+      },
+      loc,
+    );
+    await replyMessage(larkAppId, messageId, card, 'interactive')
+      // 卡已送达才落盘：daemon 重启后 owner 照样能点这张卡；若发送期间被更新卡淘汰，nonce 不匹配不会复活旧 pending。
+      .then(() => markPendingDelivered(larkAppId, chatId, targetIds, nonce))
+      .catch(err => {
+        // owner 发卡失败也必须走 nonce 回滚，唤醒被它压制的旧 standby；不能只记录日志。
+        for (const target of targetIds) clearPending(larkAppId, chatId, target, nonce);
+        logger.debug(`grant card reply failed: ${err}`);
+      });
+    logger.info(`[grant:${larkAppId}] owner /grant card for ${targets.length} target(s) in ${chatId}`);
+    return true;
+  } finally {
+    finishGrantExecution(execution);
+  }
 }

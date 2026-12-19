@@ -64,6 +64,16 @@ it('keeps the reviewed HTTP proxy allowlist identical at startup and child invoc
  const layout=bytedcliTrustedHostLayout();const env=bytedcliMinimalEnv('/tmp','/tmp','/usr/bin:/bin',layout.networkEnv);
  expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:9');expect(env.NO_PROXY).toBe('example.test');
 });
+it('freezes host API routes separately from native CLI networking', () => {
+ vi.stubEnv('BOTMUX_BYTEDCLI_API_PROXY_ROUTES', '[{"hostname":"service.example.test","proxy":"http://private:secret@127.0.0.1:9476"}]');
+ const layout = bytedcliTrustedHostLayout();
+ expect(layout.apiProxyRoutes).toEqual([{ hostname: 'service.example.test', proxy: 'http://private:secret@127.0.0.1:9476' }]);
+ expect(layout.networkEnv).not.toHaveProperty('BOTMUX_BYTEDCLI_API_PROXY_ROUTES');
+ expect(bytedcliMinimalEnv('/tmp', '/tmp', '/usr/bin:/bin', layout.networkEnv)).not.toHaveProperty('BOTMUX_BYTEDCLI_API_PROXY_ROUTES');
+ vi.stubEnv('BOTMUX_BYTEDCLI_API_PROXY_ROUTES', 'invalid-private-value');
+ expect(layout.apiProxyRoutes).toHaveLength(1);
+ expect(bytedcliTrustedHostLayout().unavailableReason).toBe('invalid host API proxy routes');
+});
 it.each(['target-write','alias-replace'])('invalidates frozen certificate authority after %s',mode=>{
  const root=mkdtempSync(join(tmpdir(),'broker-cert-'));roots.push(root);
  const target=join(root,'certificate'),alias=join(root,'alias');writeFileSync(target,'original');symlinkSync(target,alias);

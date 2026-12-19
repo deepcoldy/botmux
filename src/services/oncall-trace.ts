@@ -12,6 +12,10 @@ import { turnFinishedStatus, type TurnFinishedTerminalStatus } from '../core/tur
 import { readSkillFrontmatter } from '../core/skills/frontmatter.js';
 import { directSkillNames, packIdsInPolicy } from '../core/skills/references.js';
 import type { Session } from '../types.js';
+import { getCachedChatName } from '../im/lark/client.js';
+import {
+  matchesTraceGroupNameRegex, needsGroupNameForTraceScope, resolveEffectiveTraceScope, validateTraceGroupNameRegex, type TraceMode,
+} from '../utils/trace-group-regex.js';
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../utils/atomic-write.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
 import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
@@ -64,7 +68,9 @@ export interface OncallTraceMeta {
   transcriptPath?: string;
   model?: string;
   chatId: string;
+  chatType?: 'group' | 'p2p';
   chatName?: string;
+  traceMode?: TraceMode;
   rootMessageId?: string;
   scope?: string;
   workingDir?: string;
@@ -276,9 +282,70 @@ export function validateOncallTraceDir(raw: string, opts?: { createIfMissing?: b
   }
 }
 
-export function isOncallTraceEligible(bot: BotConfig, session: Pick<Session, 'chatId' | 'chatType'>): boolean {
-  return bot.defaultOncall?.enabled === true && !!bot.defaultOncall.traceDir?.trim()
-    && session.chatType === 'group' && !!findOncallChat(bot.larkAppId, session.chatId);
+export function resolveOncallTraceMode(
+  bot: BotConfig,
+  session: Pick<Session, 'chatId' | 'chatType' | 'chatDisplayName'>,
+): TraceMode | undefined {
+  const settings = bot.defaultOncall;
+  if (!settings?.traceDir?.trim()) return undefined;
+  if (session.chatType === 'group') {
+    if (settings.enabled === true && findOncallChat(bot.larkAppId, session.chatId)) return 'oncall';
+    const scope = resolveEffectiveTraceScope(settings);
+    if (scope === 'all_chats') return 'general';
+    if (scope === 'group_regex') {
+      // Name matching is for trace collection only. It never creates a chat binding.
+      return matchesTraceGroupNameRegex(
+        settings.traceGroupNameRegex, session.chatDisplayName?.trim() || getCachedChatName(bot.larkAppId, session.chatId),
+      ) ? 'general' : undefined;
+    }
+    return undefined;
+  }
+  if (session.chatType === 'p2p') {
+    if (settings.traceIncludePrivate !== true) return undefined;
+    const scope = resolveEffectiveTraceScope(settings);
+    if (scope === 'all_chats') return 'general';
+    if (scope === 'group_regex') {
+      return validateTraceGroupNameRegex(settings.traceGroupNameRegex) ? 'general' : undefined;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+export function isOncallTraceEligible(bot: BotConfig, session: Pick<Session, 'chatId' | 'chatType' | 'chatDisplayName'>): boolean {
+  return resolveOncallTraceMode(bot, session) !== undefined;
+}
+
+/** Whether Oncall report prompt hints should be injected for this session.
+ *  Bound Oncall groups and matching group_regex groups retain the PR #5531
+ *  hint; unbound all_chats groups and p2p chats are recorded silently. */
+export function isOncallPromptEligible(
+  bot: BotConfig,
+  session: Pick<Session, 'chatId' | 'chatType' | 'chatDisplayName'>,
+): boolean {
+  const settings = bot.defaultOncall;
+  if (session.chatType !== 'group' || !settings?.traceDir?.trim()) return false;
+  if (settings.enabled === true && findOncallChat(bot.larkAppId, session.chatId)) return true;
+  if (resolveEffectiveTraceScope(settings) === 'group_regex') {
+    return matchesTraceGroupNameRegex(
+      settings.traceGroupNameRegex, session.chatDisplayName?.trim() || getCachedChatName(bot.larkAppId, session.chatId),
+    );
+  }
+  return false;
+}
+
+/** Whether daemon admission should look up a group's display name for trace
+ *  matching or prompt eligibility. */
+export function shouldResolveGroupChatNameForTrace(
+  bot: BotConfig,
+  chatId: string,
+  chatType: 'group' | 'p2p' | undefined,
+): boolean {
+  if (chatType !== 'group' || !chatId) return false;
+  const settings = bot.defaultOncall;
+  if (!settings?.traceDir?.trim()) return false;
+  return needsGroupNameForTraceScope(settings)
+    || (settings.enabled === true && !!findOncallChat(bot.larkAppId, chatId));
 }
 
 function traceRoot(bot: BotConfig): string {
@@ -372,11 +439,26 @@ function traceLockTarget(bot: BotConfig, session: TraceSession): string {
   return join(dir, key);
 }
 
+// A cross-process trace critical section performs transcript/skill reads plus
+// a meta + events.jsonl append/fsync commit. Under heavy CI oversubscription a
+// live holder can be descheduled for far longer than the old fixed 5s give-up.
+// Giving up used to throw FileLockTimeoutError that recordOncallTraceTurn then
+// swallowed, so the settlement was permanently lost while the spawned record
+// process still exited 0 (observed as 79/80 missing settlements). Wait
+// generously; the underlying file lock reclaims dead holders via its stale-break
+// protocol, so a live holder is the only thing we wait on. Tests can shrink it.
+const DEFAULT_TRACE_LOCK_WAIT_MS = 60_000;
+function traceLockWaitMs(): number {
+  const raw = Number(process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_TRACE_LOCK_WAIT_MS;
+}
+
 async function withQueuedTraceLock<T>(target: string, operation: () => T): Promise<T> {
   const previous = pendingTraceWrites.get(target);
+  const waitMs = traceLockWaitMs();
   const pending = (async () => {
     await previous?.catch(() => {});
-    const deadline = performance.now() + 5_000;
+    const deadline = performance.now() + waitMs;
     for (;;) {
       try {
         return withFileLockSync(target, operation, { maxWaitMs: 0 });
@@ -591,11 +673,19 @@ function prepareSessionOncallTraceDir({
   stillActive?: () => boolean; captureId: string;
 }): string | undefined {
   return traceAttempt('prepare session directory', () => {
-    if (session.status === 'closed' || !isOncallTraceEligible(bot, session)) return undefined;
+    const traceMode = resolveOncallTraceMode(bot, session);
+    if (session.status === 'closed' || !traceMode) return undefined;
+    // A cold lookup can finish after the daemon's title budget but before
+    // worker launch. Persist the admitting name with the new trace path.
+    if (!session.oncallTraceDir && session.chatType === 'group' && !session.chatDisplayName?.trim()
+      && resolveEffectiveTraceScope(bot.defaultOncall) !== 'oncall_only') {
+      session.chatDisplayName = getCachedChatName(bot.larkAppId, session.chatId);
+    }
     const root = sessionTraceRoot(bot, session);
-    const path = session.oncallTraceDir ?? sessionTracePath(
-      root, session, session.chatDisplayName || (isProtected(bot, session, protection) ? '' : session.title), now,
-    );
+    // Avoid embedding private message titles or personal names in p2p folder names.
+    const dirTitle = session.chatType === 'p2p'
+      ? '' : (session.chatDisplayName || (isProtected(bot, session, protection) ? '' : session.title));
+    const path = session.oncallTraceDir ?? sessionTracePath(root, session, dirTitle, now);
     if (!session.oncallTraceDir) {
       const day = dirname(path);
       mkdirSync(day, { recursive: true, mode: 0o700 });
@@ -638,7 +728,9 @@ function prepareSessionOncallTraceDir({
           transcriptPath,
           model,
           chatId: session.chatId,
+          ...(session.chatType === 'group' || session.chatType === 'p2p' ? { chatType: session.chatType } : {}),
           chatName: session.chatDisplayName ? scrubTraceText(session.chatDisplayName) : undefined,
+          traceMode,
           rootMessageId: session.rootMessageId,
           scope: session.scope,
           workingDir,
@@ -730,6 +822,20 @@ function canScanFirstArtifactWindow(meta: TraceCursors): boolean {
     && !meta.protectedGap && !meta.messageCursor;
 }
 
+export type RecoveredTraceCloseInfo = {
+  larkAppId: string;
+  sessionId: string;
+  chatId: string;
+  traceDir: string;
+};
+
+let recoveredTraceCloseHook: ((info: RecoveredTraceCloseInfo) => void) | undefined;
+
+/** Register a non-blocking hook invoked when `reconcileAppend` recovers an interrupted `session_closed` entry. */
+export function setRecoveredTraceCloseHook(hook: ((info: RecoveredTraceCloseInfo) => void) | undefined): void {
+  recoveredTraceCloseHook = hook;
+}
+
 function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMeta {
   const { pendingAppend: pending, ...previous } = meta;
   if (!pending) return meta;
@@ -770,6 +876,9 @@ function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMet
   }
   fsyncSync(fd);
   writeMeta(files, recovered);
+  if (previous.status === 'active' && recovered.status === 'closed' && recoveredTraceCloseHook) {
+    try { recoveredTraceCloseHook({ larkAppId: recovered.larkAppId, sessionId: recovered.sessionId, chatId: recovered.chatId, traceDir: files.path }); } catch { /* best effort */ }
+  }
   return recovered;
 }
 
@@ -1274,7 +1383,15 @@ export async function recordOncallTraceTurn({
         });
       });
     });
-  } catch (error) { warn('record settled turn', error); }
+  } catch (error) {
+    warn('record settled turn', error);
+    // A settled turn could not be committed within the lock-wait budget.
+    // Swallowing this used to make direct record subprocesses exit 0 while
+    // permanently dropping the settlement (CI 79/80). Propagate so direct
+    // recorders fail non-zero and worker callers can observe/log it; the
+    // business turn itself must not depend on trace recording.
+    if (error instanceof FileLockTimeoutError) throw error;
+  }
   finally {
     capturedInputs.delete(captureKey);
     deleteBytedcliCapture(captureKey);
@@ -1388,7 +1505,7 @@ export async function recordOncallTraceClosed({
           // measure its window from delivery even if the idle close is late.
           const deliveredAt = session.lastTurn?.outcome === 'delivered' ? session.lastTurn.deliveredAt ?? session.lastTurn.at : NaN;
           const start = chat ? deliveredAt : now.getTime();
-          const cursor: FollowupCursor | undefined = settings?.enabled && !meta.expired && !meta.protectedGap
+          const cursor: FollowupCursor | undefined = session.chatType === 'group' && settings?.enabled && !meta.expired && !meta.protectedGap
             && !bot.protectedResults && !session.protectedResults && (chat || session.rootMessageId)
             && (!chat || (Number.isSafeInteger(start) && start >= Date.parse(session.createdAt) && start <= now.getTime()))
             && session.rootMessageId === meta.rootMessageId && isOncallTraceEligible(bot, session)
@@ -1404,7 +1521,40 @@ export async function recordOncallTraceClosed({
     });
     // The durable cursor is committed before any network request or callback.
     if (due && onFollowupDue) void onFollowupDue().catch(() => warn('start thread followup', undefined));
-  } catch (error) { warn('record session close', error); }
+  } catch (error) {
+    warn('record session close', error);
+    // Same durability contract as the turn path: a lock exhaustion must not
+    // look like a successful close (the audit session_closed line would be
+    // permanently missing and a direct recorder would exit 0).
+    if (error instanceof FileLockTimeoutError) throw error;
+  }
+}
+
+/**
+ * Worker/daemon policy seam: trace is best-effort telemetry and must never
+ * reject into the business turn. The strict `recordOncallTraceTurn` /
+ * `recordOncallTraceClosed` propagate durable lock/commit failures so direct
+ * recorders exit non-zero; these wrappers contain and observe them. Keeping the
+ * catch here (rather than inline in worker-pool) makes the contract unit-testable.
+ */
+export async function recordOncallTraceTurnBestEffort(
+  args: Parameters<typeof recordOncallTraceTurn>[0],
+): Promise<void> {
+  try {
+    await recordOncallTraceTurn(args);
+  } catch (error) {
+    logger.error('[oncall-trace] failed to durably record settled turn', error);
+  }
+}
+
+export async function recordOncallTraceClosedBestEffort(
+  args: Parameters<typeof recordOncallTraceClosed>[0],
+): Promise<void> {
+  try {
+    await recordOncallTraceClosed(args);
+  } catch (error) {
+    logger.error('[oncall-trace] failed to durably record session close', error);
+  }
 }
 
 /** Only use session-store paths. Never resolve a path supplied by the browser. */

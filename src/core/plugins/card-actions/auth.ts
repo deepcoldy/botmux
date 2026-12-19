@@ -16,8 +16,10 @@ import { withFileLockSync } from '../../../utils/file-lock.js';
 import { assertValidPluginId } from '../ids.js';
 import {
   pluginCardActionTokenPath,
+  pluginCognitionTelemetryTokenPath,
   pluginHome,
   pluginImUserBridgeTokenPath,
+  pluginObservationsTokenPath,
   pluginPrivateDir,
   pluginSubstituteIntentTokenPath,
   pluginWebhookTokenPath,
@@ -138,3 +140,15 @@ export const readPluginSubstituteIntentToken = (pluginId: string): string =>
 
 export const getOrCreatePluginSubstituteIntentToken = (pluginId: string): string =>
   getOrCreatePrivatePluginToken(pluginId, pluginSubstituteIntentTokenPath, 'plugin_substitute_intent_token');
+
+export const readPluginObservationsToken = (pluginId: string): string =>
+  readPrivatePluginToken(pluginId, pluginObservationsTokenPath, 'plugin_observations_token');
+
+export const getOrCreatePluginObservationsToken = (pluginId: string): string =>
+  getOrCreatePrivatePluginToken(pluginId, pluginObservationsTokenPath, 'plugin_observations_token');
+
+export const readPluginCognitionTelemetryToken = (pluginId: string): string =>
+  readPrivatePluginToken(pluginId, pluginCognitionTelemetryTokenPath, 'plugin_cognition_telemetry_token');
+
+export const getOrCreatePluginCognitionTelemetryToken = (pluginId: string): string =>
+  getOrCreatePrivatePluginToken(pluginId, pluginCognitionTelemetryTokenPath, 'plugin_cognition_telemetry_token');

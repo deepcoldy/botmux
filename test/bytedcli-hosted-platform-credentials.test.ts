@@ -8,13 +8,11 @@ import { createBytedcliHostCredentialResolver } from '../src/core/bytedcli-broke
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { runBytedcliSafeCommand } from '../src/core/bytedcli-safe-commands.js';
-import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
 import { resolveBytedcliAuthority } from '../src/core/bytedcli-broker-authority.js';
 import { __setPlatformCredentialDepsForTest, activePlatformCredentialBindingKey } from '../src/core/platform-credential-source.js';
 import { clearPlatformBinding, setPrimaryPlatformBinding, upsertPlatformBinding, writePlatformBinding } from '../src/platform/binding.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import type { CredentialGrantRequest } from '../src/platform/credential-grant-client.js';
-import { hostedTurnGolden } from './helpers/hosted-turn-proof.js';
 import { bytedcliHomeFor } from '../src/services/bytedcli-auth.js';
 
 const PRIMARY = 'https://primary.example.test';
@@ -23,15 +21,13 @@ const OTHER = 'https://other.example.test';
 const APP = 'cli_example';
 const SESSION = 'session-m4';
 const TURN = 'om_turn_m4';
-const DIGEST = 'f9090bf914e03aa1a3449ba1d33ab739f68280931f0a49fdc38f6bbfa5aa3d55';
 const roots: string[] = [];
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(hostedTurnGolden.iat * 1000 + 1000);
+  vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
 });
 afterEach(() => {
   __setPlatformCredentialDepsForTest(null);
-  hostedTurnProvenance.clearSession(SESSION);
   clearPlatformBinding();
   roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true }));
   vi.useRealTimers();
@@ -48,9 +44,8 @@ function setup(hosted = true) {
   __setPlatformCredentialDepsForTest({ requestGrant: async (request, options) => {
     grants.push({ request, platformUrl: options.binding.platformUrl });
     duringGrant();
-    if (hosted && (options.binding.platformUrl !== HOSTED || request.hostedTurn?.turnGrantId !== 'grant-2026-0001'
-      || request.hostedTurn.requestDigest !== DIGEST)) {
-      return { ok: false, reason: 'forbidden', status: 403, error: 'hosted_turn_required' };
+    if (hosted && options.binding.platformUrl !== HOSTED) {
+      return { ok: false, reason: 'forbidden', status: 403, error: 'wrong_platform_binding' };
     }
     return { ok: true, value: { tool: 'bytedcli', unionId: request.unionId, expiresAt: Date.now() + 60_000,
       variables: { BYTEDCLI_USER_CLOUD_JWT: jwt, BYTEDCLI_USER_CLOUD_JWT_CN: jwt }, cloudJwtRegions: ['cn'] } };
@@ -80,20 +75,14 @@ function setup(hosted = true) {
     recheck: async () => undefined };
   const leaseRequest = { region: 'cn' as const, actor: authority.actor, botAppId: APP, sessionId: SESSION,
     identityTurnId: TURN, recheck: authority.recheck, signal: new AbortController().signal };
-  const bindTurn = () => {
-    const claims = JSON.parse(hostedTurnGolden.payloadJson);
-    const ref = hostedTurnProvenance.capture({ appId: APP, eventId: claims.eventId, eventType: claims.eventType,
-      generation: 42, incarnation: 7, turnProof: hostedTurnGolden.token, turnGrantId: claims.turnGrantId });
-    hostedTurnProvenance.bind(ref, { appId: APP, sessionId: SESSION, turnId: TURN, dispatchAttempt: 1, workerGeneration: 3 });
-  };
-  return { options, authority, leaseRequest, grants, sdkCalls, bindTurn,
+  return { options, authority, leaseRequest, grants, sdkCalls,
     setTransport: (next: BotConfig['larkTransport']) => { transport = next; },
     duringGrant: (run: () => void) => { duringGrant = run; } };
 }
 
 describe('ByteCLI hosted platform credentials through production lease assembly', () => {
-  it.each(['selfdo', 'status'] as const)('carries the executing hosted turn through %s and uses its exact platform binding', async action => {
-    const s = setup(); s.bindTurn();
+  it.each(['selfdo', 'status'] as const)('uses the executing hosted platform binding through %s without turn proof', async action => {
+    const s = setup();
     const leases = await createBytedcliHostCredentialResolver(s.options);
     let businessCalls = 0;
     const executor = new BytedcliExecutor({ privateRoot: join(s.options.machineHome, 'requests'), leases,
@@ -114,22 +103,20 @@ describe('ByteCLI hosted platform credentials through production lease assembly'
       expect(s.grants).toHaveLength(1);
       expect(s.grants[0]).toMatchObject({ platformUrl: HOSTED, request: {
         appId: APP, sessionId: SESSION, turnId: TURN, unionId: 'on_person', cloudJwtRegions: ['cn'],
-        hostedTurn: { turnProof: hostedTurnGolden.token, turnGrantId: 'grant-2026-0001', requestDigest: DIGEST },
       } });
-      expect(output).not.toContain(hostedTurnGolden.token);
+      expect(s.grants[0]?.request.hostedTurn).toBeUndefined();
       expect(s.sdkCalls).toHaveLength(1);
     } finally { await executor.close(); }
   });
 
-  it.each(['absent', 'other-turn', 'released'] as const)('refuses %s hosted provenance before requesting credentials', async state => {
+  it.each([TURN, 'om_unbound'])('issues hosted credentials without hosted-turn provenance (%s)', async identityTurnId => {
     const s = setup();
-    if (state !== 'absent') s.bindTurn();
-    if (state === 'released') hostedTurnProvenance.releaseTurn(APP, SESSION, TURN, 1);
     const leases = await createBytedcliHostCredentialResolver(s.options);
-    await expect(leases.actor({ ...s.leaseRequest, ...(state === 'other-turn' ? { identityTurnId: 'om_unbound' } : {}) }))
-      .rejects.toMatchObject({ code: 'executor_unavailable' });
-    expect(s.grants).toEqual([]);
-    expect(s.sdkCalls).toEqual([]);
+    expect(await leases.actor({ ...s.leaseRequest, identityTurnId })).toMatchObject({ kind: 'actor', source: 'platform' });
+    expect(s.grants).toHaveLength(1);
+    expect(s.grants[0]).toMatchObject({ platformUrl: HOSTED, request: { turnId: identityTurnId } });
+    expect(s.grants[0]?.request.hostedTurn).toBeUndefined();
+    expect(s.sdkCalls).toHaveLength(1);
   });
 
   it('keeps direct bots on their primary platform without hosted turn material', async () => {
@@ -141,7 +128,7 @@ describe('ByteCLI hosted platform credentials through production lease assembly'
   });
 
   it('does not borrow the primary binding or local credentials for an unbound hosted platform', async () => {
-    const s = setup(); s.bindTurn();
+    const s = setup();
     mkdirSync(bytedcliHomeFor('ou_person'), { recursive: true, mode: 0o700 });
     s.setTransport({ mode: 'hosted', platformUrl: 'https://unknown.example.test' });
     const leases = await createBytedcliHostCredentialResolver(s.options);
@@ -151,7 +138,7 @@ describe('ByteCLI hosted platform credentials through production lease assembly'
   });
 
   it('invalidates the lease when the hosted bot changes platform during the grant', async () => {
-    const s = setup(); s.bindTurn();
+    const s = setup();
     s.duringGrant(() => s.setTransport({ mode: 'hosted', platformUrl: PRIMARY }));
     const leases = await createBytedcliHostCredentialResolver(s.options);
     await expect(leases.actor(s.leaseRequest)).rejects.toMatchObject({ code: 'binding_changed' });
@@ -159,7 +146,7 @@ describe('ByteCLI hosted platform credentials through production lease assembly'
   });
 
   it('rechecks the hosted binding after returning a lease', async () => {
-    const s = setup(); s.bindTurn();
+    const s = setup();
     const leases = await createBytedcliHostCredentialResolver(s.options);
     const lease = await leases.actor(s.leaseRequest);
     s.setTransport({ mode: 'hosted', platformUrl: PRIMARY });
@@ -167,7 +154,7 @@ describe('ByteCLI hosted platform credentials through production lease assembly'
   });
 
   it('refuses a host configuration for a different bot before resolving any credentials', async () => {
-    const s = setup(); s.bindTurn();
+    const s = setup();
     const leases = await createBytedcliHostCredentialResolver({ ...s.options,
       botConfig: () => ({ larkAppId: 'cli_other', larkTransport: { mode: 'hosted', platformUrl: HOSTED } }) });
     await expect(leases.actor(s.leaseRequest)).rejects.toMatchObject({ code: 'execution_unverified' });
@@ -176,7 +163,7 @@ describe('ByteCLI hosted platform credentials through production lease assembly'
   });
 
   it('keeps a dispatched hosted write current when only the primary platform changes', async () => {
-    const s = setup(); s.bindTurn();
+    const s = setup();
     upsertPlatformBinding({ platformUrl: OTHER, machineId: 'machine-other', machineToken: 'other-token' });
     const procStart = readProcessStartIdentity(process.pid)!;
     const ds: any = {

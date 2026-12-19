@@ -21,6 +21,7 @@ import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { config } from '../src/config.js';
 import { prepareLarkToolEnv, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { machineLarkFixture } from './helpers/lark-machine-fixture.js';
+import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import * as machineProbe from '../src/services/lark-machine-user-probe.js';
 
 const app = 'cli_background_probe';
@@ -79,7 +80,9 @@ beforeEach(async () => {
     localProcessAttestation: { workerGeneration: 1, cliPid: process.pid, cliProcStart: readProcessStartIdentity(process.pid) },
     managedTurnOrigin: { turnId: turn, callerOpenId: 'ou_bg', dispatchAttempt: 1,
       capability: 'a'.repeat(64), preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] } };
-  bot = { larkAppId: app, larkAppSecret: 'probe-secret', ownerOpenId: 'ou_bg', apiOnly: false };
+  bot = { larkAppId: app, larkAppSecret: 'probe-secret', ownerOpenId: 'ou_bg', apiOnly: false,
+    larkToolBinding: true, brand: 'feishu',
+    triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }) };
   vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot }) as any);
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === sessionId ? ds : undefined);
   vi.spyOn(workerPool, 'identityStorageModelForDaemonSession').mockReturnValue('proven');
@@ -109,6 +112,7 @@ afterEach(async () => {
   await ipc?.close();
   setIpcAuthSecret(null);
   config.session.dataDir = previousDataDir;
+  platformCredentials.__setPlatformCredentialDepsForTest(null);
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
@@ -199,6 +203,41 @@ describe.skipIf(process.platform !== 'linux')('detached scheduled user credentia
     const result = await requestFromRegisteredRoot();
     expect(result.status).toBe(200);
     expect(result.body).toMatchObject({ ok: true, credential: 'late-detached-token' });
+  });
+
+  it('refuses a session-principal fallback after the detached job is revoked during contact resolution', async () => {
+    session.identityPrincipalOpenId = 'ou_new_principal';
+    vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue(null);
+    const requestGrant = vi.fn(async (req: any) => ({ ok: true as const, value: {
+      tool: 'lark-cli', unionId: req.unionId, expiresAt: Date.now() + 3_600_000,
+      variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: `uat-${req.unionId}` },
+    } }));
+    platformCredentials.__setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async (_app, openId) => openId.replace(/^ou_/, 'on_'),
+      requestGrant,
+    });
+    let enterContact!: () => void;
+    let releaseContact!: () => void;
+    const entered = new Promise<void>(resolve => { enterContact = resolve; });
+    const release = new Promise<void>(resolve => { releaseContact = resolve; });
+    vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async () => {
+      enterContact();
+      await release;
+      return null;
+    });
+    vi.spyOn(identities, 'getIdentity').mockReturnValue(undefined);
+    const pending = requestFromRegisteredRoot();
+    await entered;
+    const jobs = store.backgroundExecutions(app, sessionId);
+    expect(jobs).toHaveLength(1);
+    store.revokeBackgroundExecution(jobs[0]!.id);
+    releaseContact();
+    const result = await pending;
+    expect(result.status).toBe(403);
+    expect(JSON.stringify(result.body)).not.toContain('uat-on_new_principal');
+    expect(requestGrant).not.toHaveBeenCalled();
+    expect(store.backgroundExecutions(app, sessionId)).toEqual([]);
   });
 
   it('rejects a detached stored session that becomes headless during resolution', async () => {

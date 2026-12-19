@@ -2,7 +2,8 @@ import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { DropdownMenu, FieldTitle, LoadingState, ToggleRow as BaseToggleRow, dropdownLabel } from './dashboard-components.js';
 import { VcConsumerProfilesGate } from './vc-consumer-profiles-section.js';
-import { useT } from './react-hooks.js';
+import { useStoreSelector, useT } from './react-hooks.js';
+import { DEFAULT_SESSION_TITLE_MODE, isSessionTitleMode, SESSION_TITLE_MODES, type SessionTitleMode } from '../../core/session-title-mode.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
@@ -17,17 +18,27 @@ import {
 } from './update-action.js';
 import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
+import { acceptDashboardSettingsRead, acceptDashboardSettingsSnapshot, beginDashboardSettingsRead } from './settings-snapshot.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
 import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
 import type { OAuthRedirectBaseSource } from '../../utils/oauth-redirect.js';
+import { platformMachineBaseUrlForBinding } from '../../platform/machine-url.js';
+import { FeishuLoginModal } from './feishu-login-modal.js';
+import { callRepairRedirects } from './open-platform-redirect-repair-ui.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
+import {
+  normalizeCompiledWikiConfig,
+  WIKI_L1_HARD_MAX_BYTES,
+  WIKI_L1_HARD_MAX_LINES,
+  type CompiledWikiConfig,
+} from '../../core/wiki/types.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { TASK_ROUTING_LIMITS, type TaskRoutingMatcherMode } from '../../core/task-routing/model.js';
@@ -41,9 +52,45 @@ import {
 } from '../session-cleanup.js';
 
 const GLOBAL_SESSION_ENV_SCOPE: SessionEnvScope = { kind: 'global' };
+// The server owns a 60s single-flight deadline. A browser timeout must not turn
+// a queued latest-address repair into one immediate 409 followed by silence.
+const REDIRECT_REPAIR_IN_FLIGHT_RETRY_DELAY_MS = 2_000;
+const REDIRECT_REPAIR_IN_FLIGHT_MAX_RETRIES = 40;
 
 interface MaintenanceTaskCfg { enabled?: boolean; time?: string }
 interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean; builtinCodexUpdateSource?: 'internal' | 'none' }
+
+export interface SettingsPlatformOption {
+  platformUrl: string;
+  machineId: string;
+  running: boolean;
+  primary: boolean;
+  machineBaseUrl: string;
+}
+
+/** Safe projection returned at the authenticated GET /api/settings top level.
+ * Older daemons omit it; malformed entries simply do not become selectable. */
+export function parseSettingsPlatforms(raw: unknown): SettingsPlatformOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const platforms: SettingsPlatformOption[] = [];
+  for (const value of raw) {
+    if (!value || typeof value !== 'object') continue;
+    const item = value as Record<string, unknown>;
+    if (typeof item.platformUrl !== 'string' || typeof item.machineId !== 'string') continue;
+    const machineBaseUrl = platformMachineBaseUrlForBinding({ platformUrl: item.platformUrl, machineId: item.machineId });
+    if (!machineBaseUrl || seen.has(machineBaseUrl)) continue;
+    seen.add(machineBaseUrl);
+    platforms.push({
+      platformUrl: item.platformUrl,
+      machineId: item.machineId,
+      running: item.running === true,
+      primary: item.primary === true,
+      machineBaseUrl,
+    });
+  }
+  return platforms;
+}
 
 interface DashboardSettings {
   groupNamePrefix: string;
@@ -64,14 +111,8 @@ interface DashboardSettings {
   taskProgressMinSteps?: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
+  sessionTitleMode: SessionTitleMode;
   chatBotDiscovery: boolean;
-  herdrTraexPlugin: {
-    enabled: boolean;
-    source: string;
-    ref: string;
-    recommendedSource: string;
-    recommendedRef: string;
-  };
   codexRpcInput: boolean;
   autoUpgradeCodexSessions: boolean;
   terminalEffortWriteback: boolean;
@@ -133,6 +174,7 @@ interface DashboardSettings {
     enabled: boolean;
     larkCliVersion?: string | null;
     larkCliMeetsRequirement?: boolean;
+    larkCliProbePending?: boolean;
     larkCliMinVersion?: string;
   };
   repoPickerMode: 'all' | 'repos';
@@ -145,6 +187,7 @@ interface DashboardSettings {
   executionConcurrency: import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   promptCache: PromptCacheConfig | null;
   providerRecovery: ProviderRecoveryConfig | null;
+  compiledWiki: CompiledWikiConfig | null;
   multiTopic: { enabled: boolean; taskTreeCard: boolean };
   taskRouting: import('../../core/task-routing/model.js').TaskRoutingGlobalConfig & {
     enabled: boolean;
@@ -233,25 +276,6 @@ function parseAutostartState(value: unknown): AutostartState | null {
     : null;
 }
 
-/** Map a `herdrTraexInstall` result (returned by PUT /api/settings when the
- *  write triggered a live TraeX plugin install) to a settings status message. */
-function traexInstallMessage(install: any, tr: (k: string) => string): StatusMessage {
-  if (!install || typeof install !== 'object') return null;
-  if (install.failed) {
-    const step = install.failed.step === 'install'
-      ? tr('settings.herdrTraexInstallStepInstall')
-      : tr('settings.herdrTraexInstallStepAction');
-    return { text: `${tr('settings.herdrTraexInstallFailed')}（${step}）: ${install.failed.reason ?? ''}`, cls: 'hint-warn-inline' };
-  }
-  if (install.skippedReason === 'plugin_unsupported') {
-    const version = typeof install.herdrVersion === 'string' && install.herdrVersion ? ` (${install.herdrVersion})` : '';
-    return { text: `${tr('settings.herdrTraexUnsupported')}${version}`, cls: 'hint-warn-inline' };
-  }
-  if (install.installed || install.actionInvoked) return { text: tr('settings.herdrTraexInstalled'), cls: 'hint-ok' };
-  if (install.alreadyInstalled) return { text: tr('settings.herdrTraexAlreadyInstalled'), cls: 'hint-ok' };
-  return null;
-}
-
 export function parseSettings(s: any): DashboardSettings {
   return {
     groupNamePrefix: typeof s?.groupNamePrefix === 'string' ? s.groupNamePrefix : '',
@@ -287,14 +311,8 @@ export function parseSettings(s: any): DashboardSettings {
       : 3,
     enableLocalCliOpen: s?.enableLocalCliOpen === true,
     localCliOpenMode: s?.localCliOpenMode === 'resume' ? 'resume' : 'attach',
+    sessionTitleMode: isSessionTitleMode(s?.sessionTitleMode) ? s.sessionTitleMode : DEFAULT_SESSION_TITLE_MODE,
     chatBotDiscovery: s?.chatBotDiscovery !== false,
-    herdrTraexPlugin: {
-      enabled: s?.herdrTraexPlugin?.enabled === true,
-      source: typeof s?.herdrTraexPlugin?.source === 'string' ? s.herdrTraexPlugin.source : '',
-      ref: typeof s?.herdrTraexPlugin?.ref === 'string' ? s.herdrTraexPlugin.ref : '',
-      recommendedSource: typeof s?.herdrTraexPlugin?.recommendedSource === 'string' ? s.herdrTraexPlugin.recommendedSource : '',
-      recommendedRef: typeof s?.herdrTraexPlugin?.recommendedRef === 'string' ? s.herdrTraexPlugin.recommendedRef : '',
-    },
     codexRpcInput: s?.codexRpcInput === true,
     autoUpgradeCodexSessions: s?.autoUpgradeCodexSessions === true,
     terminalEffortWriteback: s?.terminalEffortWriteback === true,
@@ -358,6 +376,7 @@ export function parseSettings(s: any): DashboardSettings {
       enabled: s?.vcMeetingAgent?.enabled !== false,
       larkCliVersion: s?.vcMeetingAgent?.larkCliVersion === undefined ? undefined : (s.vcMeetingAgent.larkCliVersion ?? null),
       larkCliMeetsRequirement: s?.vcMeetingAgent?.larkCliMeetsRequirement === true,
+      larkCliProbePending: s?.vcMeetingAgent?.larkCliProbePending === true,
       larkCliMinVersion: typeof s?.vcMeetingAgent?.larkCliMinVersion === 'string' ? s.vcMeetingAgent.larkCliMinVersion : undefined,
     },
     repoPickerMode: s?.repoPickerMode === 'repos' ? 'repos' : 'all',
@@ -384,6 +403,7 @@ export function parseSettings(s: any): DashboardSettings {
       ? s.executionConcurrency as import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig : null,
     promptCache: readPromptCacheConfig(s?.promptCache) ?? null,
     providerRecovery: readProviderRecoveryConfig(s?.providerRecovery) ?? null,
+    compiledWiki: normalizeCompiledWikiConfig(s?.compiledWiki) ?? null,
     multiTopic: { enabled: s?.multiTopic?.enabled === true, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
     taskRouting: {
       ...s?.taskRouting,
@@ -432,13 +452,24 @@ export function SettingsPage() {
   const timersRef = useRef<Set<number>>(new Set());
   const updatePollStopRef = useRef<(() => void) | null>(null);
   const [settings, setSettings] = useState<DashboardSettings | null>(null);
+  const sharedTitleMode = useStoreSelector(snapshot => snapshot.sessionTitleMode);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [canWrite, setCanWrite] = useState(true);
   const [bound, setBound] = useState(false);
+  const [platforms, setPlatforms] = useState<SettingsPlatformOption[]>([]);
+  const [redirectRepairBusy, setRedirectRepairBusy] = useState(false);
+  const [redirectRepairMsg, setRedirectRepairMsg] = useState<StatusMessage>(null);
+  const [redirectRepairLoginOpen, setRedirectRepairLoginOpen] = useState(false);
+  const redirectRepairInFlightRef = useRef(false);
+  const redirectRepairQueuedRef = useRef(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [settingsMsg, setSettingsMsg] = useState<StatusMessage>(null);
   const [feishuLoginQr, setFeishuLoginQr] = useState<string | null>(null);
+  const larkProbeStartedAtRef = useRef<number | undefined>(undefined);
+  const larkProbeWasPendingRef = useRef(false);
+  const larkProbeTrailingDueRef = useRef(false);
+  const [settingsPollRetry, setSettingsPollRetry] = useState(0);
 
   const versionSnapshot = useSyncExternalStore(dashboardVersionStatus.subscribe, dashboardVersionStatus.getSnapshot);
   const upStatus = versionSnapshot.status as UpdateStatus | null;
@@ -509,26 +540,120 @@ export function SettingsPage() {
     }
   }, []);
 
-  const loadSettings = useCallback(async () => {
+  const runRedirectRepair = useCallback(async (): Promise<void> => {
+    if (redirectRepairInFlightRef.current) {
+      // If the user saves another address during a slow batch, run once more with
+      // the newest server-side config instead of silently losing that trigger.
+      redirectRepairQueuedRef.current = true;
+      return;
+    }
+    redirectRepairInFlightRef.current = true;
+    setRedirectRepairBusy(true);
+    let inFlightRetries = 0;
     try {
-      const r = await fetch('/api/settings');
-      const body = await r.json().catch(() => ({}));
-      if (!mountedRef.current) return;
-      if (!r.ok) {
-        setSettings(null);
-        setLoadError(body?.error ?? `HTTP ${r.status}`);
+      let repeat = true;
+      while (repeat && mountedRef.current) {
+        redirectRepairQueuedRef.current = false;
+        setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairRunning') });
+        const outcome = await callRepairRedirects();
+        if (!mountedRef.current) return;
+        if (outcome.kind === 'login_required') {
+          redirectRepairQueuedRef.current = false;
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairNeedLogin'), cls: 'hint-warn-inline' });
+          setRedirectRepairLoginOpen(true);
+          repeat = false;
+          continue;
+        }
+        if (outcome.kind === 'error' && outcome.code === 'repair_in_flight'
+          && inFlightRetries < REDIRECT_REPAIR_IN_FLIGHT_MAX_RETRIES) {
+          inFlightRetries += 1;
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairWaiting') });
+          await new Promise<void>(resolve => window.setTimeout(resolve, REDIRECT_REPAIR_IN_FLIGHT_RETRY_DELAY_MS));
+          // Keep the current intent alive even when this was the request queued
+          // by a newer save. The next attempt reads the latest persisted config.
+          repeat = mountedRef.current;
+          continue;
+        }
+        inFlightRetries = 0;
+        if (outcome.kind === 'error') {
+          setRedirectRepairMsg({
+            text: tr('settings.oauthRedirectRepairFailed', { reason: outcome.message }),
+            cls: 'hint-warn-inline',
+          });
+        } else if (outcome.items.length === 0) {
+          // 服务端成功但没有任何可修复目标（bots.json 可读但无符合条件的飞书 Bot）。
+          // 这不是「已补齐」：一个 Bot 都没检查，用中性提示而不是绿色成功。
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairNoTargets'), cls: 'hint-muted' });
+        } else {
+          const incomplete = outcome.items.filter(item => item.status !== 'fixed' && item.status !== 'unchanged').length;
+          setRedirectRepairMsg(incomplete > 0
+            ? { text: tr('settings.oauthRedirectRepairPartial', { count: incomplete }), cls: 'hint-warn-inline' }
+            : { text: tr('settings.oauthRedirectRepairSuccess'), cls: 'hint-ok' });
+        }
+        repeat = redirectRepairQueuedRef.current;
+      }
+    } finally {
+      redirectRepairInFlightRef.current = false;
+      if (mountedRef.current) setRedirectRepairBusy(false);
+    }
+  }, [tr]);
+
+  const closeRedirectRepairLogin = useCallback(() => setRedirectRepairLoginOpen(false), []);
+  const resumeRedirectRepairAfterLogin = useCallback(() => {
+    setRedirectRepairLoginOpen(false);
+    void runRedirectRepair();
+  }, [runRedirectRepair]);
+
+  const loadSettings = useCallback(async (background = false, trailing = false) => {
+    const revision = store.sessionTitleModeRevision;
+    const scheduleBackgroundRetry = () => {
+      if (trailing) larkProbeTrailingDueRef.current = true;
+      setSettingsPollRetry(value => value + 1);
+    };
+    // If a PUT or another read supersedes this one, retry once with a fresh
+    // generation rather than committing the older document to the page.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const generation = beginDashboardSettingsRead();
+      try {
+        const r = await fetch('/api/settings');
+        const body = await r.json().catch(() => ({}));
+        if (!mountedRef.current) return;
+        if (!r.ok) {
+          if (background) {
+            scheduleBackgroundRetry();
+          } else {
+            setSettings(null);
+            setLoadError(body?.error ?? `HTTP ${r.status}`);
+            setSettingsLoaded(true);
+          }
+          return;
+        }
+        if (!acceptDashboardSettingsRead(body.settings, generation)) continue;
+        setSettings(parseSettings(body.settings));
+        setPlatforms(parseSettingsPlatforms(body.platforms));
+        store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
+        setCanWrite(body.authed === true);
+        setBound(body.bound === true);
+        setLoadError(null);
         setSettingsLoaded(true);
         return;
+      } catch (e) {
+        if (!mountedRef.current) return;
+        if (background) {
+          // A network rejection must restore the trailing flag too, otherwise a
+          // failed final read stops the trailing lifecycle unlike an HTTP error.
+          scheduleBackgroundRetry();
+        } else {
+          setSettings(null);
+          setLoadError(e instanceof Error ? e.message : String(e));
+          setSettingsLoaded(true);
+        }
+        return;
       }
-      setSettings(parseSettings(body.settings));
-      setCanWrite(body.authed === true);
-      setBound(body.bound === true);
-      setLoadError(null);
-      setSettingsLoaded(true);
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setSettings(null);
-      setLoadError(e instanceof Error ? e.message : String(e));
+    }
+    if (background) scheduleBackgroundRetry();
+    else {
+      setLoadError('settings_read_superseded');
       setSettingsLoaded(true);
     }
   }, []);
@@ -543,6 +668,32 @@ export function SettingsPage() {
       updatePollStopRef.current = null;
     };
   }, [clearTimers, loadSettings]);
+
+  // A cold settings response deliberately does not wait for lark-cli. Keep
+  // following pending state through the full delay + chained-probe budget, then
+  // back off without stopping. A final read after pending=false closes the race
+  // between the last snapshot and a just-completing background probe.
+  useEffect(() => {
+    if (settings?.vcMeetingAgent.larkCliProbePending === true) {
+      larkProbeWasPendingRef.current = true;
+      larkProbeTrailingDueRef.current = false;
+      larkProbeStartedAtRef.current ??= Date.now();
+      const elapsed = Date.now() - larkProbeStartedAtRef.current;
+      const timer = window.setTimeout(() => { void loadSettings(true); }, elapsed >= 11_000 ? 1_000 : 250);
+      return () => window.clearTimeout(timer);
+    }
+    larkProbeStartedAtRef.current = undefined;
+    if (larkProbeWasPendingRef.current) {
+      larkProbeWasPendingRef.current = false;
+      larkProbeTrailingDueRef.current = true;
+    }
+    if (!larkProbeTrailingDueRef.current) return;
+    const timer = window.setTimeout(() => {
+      larkProbeTrailingDueRef.current = false;
+      void loadSettings(true, true);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [settings, settingsPollRetry, loadSettings]);
 
   useEffect(() => {
     if (!settingsLoaded) return;
@@ -591,6 +742,7 @@ export function SettingsPage() {
   ): Promise<void> {
     if (!settings) return;
     const before = settings;
+    const revision = store.sessionTitleModeRevision;
     setSettings(optimistic(settings));
     setSavingKey(key);
     setSettingsMsg({ text: tr('settings.saving') });
@@ -608,42 +760,58 @@ export function SettingsPage() {
       }
       setFeishuLoginQr(null);
       const saved = parseSettings(body.settings);
+      acceptDashboardSettingsSnapshot(body.settings);
+      if (key === 'sessionTitleMode') store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
       setSettings(saved);
       ui.publicReadOnly = saved.publicReadOnly;
       store.setScheduleTimeZone(saved.effectiveScheduleTimeZone);
       if (key === 'taskRouting') {
         dispatchTaskRoutingChanged(saved.taskRouting.enabled);
       }
-      // If this write triggered a live TraeX plugin install, surface its result
-      // instead of the generic "saved" toast.
-      const traexMsg = traexInstallMessage(body.herdrTraexInstall, tr);
-      setSettingsMsg(traexMsg ?? { text: tr('settings.saved'), cls: 'hint-ok' });
-      // 成功轻反馈 1.5s 后淡出；错误/安装结果不自动清
-      if (!traexMsg) {
-        setTimer(() => { if (mountedRef.current) setSettingsMsg(null); }, 1500);
+      setSettingsMsg({ text: tr('settings.saved'), cls: 'hint-ok' });
+      // 成功轻反馈 1.5s 后淡出；错误不自动清
+      setTimer(() => { if (mountedRef.current) setSettingsMsg(null); }, 1500);
+      if (key === 'oauthRedirectBase' && saved.oauthRedirectBase.trim()) {
+        // The setting is already committed. Repair is a separate best-effort
+        // operation: QR/login/network outcomes never enter this save's catch path.
+        void runRedirectRepair();
       }
     } catch (e) {
       if (!mountedRef.current) return;
       // The PUT may have committed before a proxy/browser timeout dropped its
-      // response (TraeX installation can legitimately take minutes). Re-read
+      // response (some settings writes run best-effort local hooks). Re-read
       // the server before deciding whether to roll back the optimistic state.
       let reconciled = false;
+      let confirmationSuperseded = false;
       try {
+        const currentRevision = store.sessionTitleModeRevision;
+        const confirmedGeneration = beginDashboardSettingsRead();
         const confirmedResponse = await fetch('/api/settings');
         const confirmedBody = await confirmedResponse.json().catch(() => ({}));
         if (mountedRef.current && confirmedResponse.ok && confirmedBody?.settings) {
-          const confirmed = parseSettings(confirmedBody.settings);
-          setSettings(confirmed);
-          ui.publicReadOnly = confirmed.publicReadOnly;
-          store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
-          if (key === 'taskRouting') {
-            dispatchTaskRoutingChanged(confirmed.taskRouting.enabled);
+          if (acceptDashboardSettingsRead(confirmedBody.settings, confirmedGeneration)) {
+            const confirmed = parseSettings(confirmedBody.settings);
+            setPlatforms(parseSettingsPlatforms(confirmedBody.platforms));
+            store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
+            setSettings(confirmed);
+            ui.publicReadOnly = confirmed.publicReadOnly;
+            store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
+            if (key === 'taskRouting') {
+              dispatchTaskRoutingChanged(confirmed.taskRouting.enabled);
+            }
+            reconciled = true;
+          } else {
+            confirmationSuperseded = true;
           }
-          reconciled = true;
         }
       } catch { /* still offline: fall back to the pre-save snapshot */ }
       if (!mountedRef.current) return;
-      if (!reconciled) setSettings(before);
+      if (!reconciled) {
+        // A newer read/write already owns the page. Never roll it back to the
+        // pre-PUT snapshot; converge through one fresh read instead.
+        if (confirmationSuperseded) void loadSettings(true);
+        else setSettings(before);
+      }
       const code = e instanceof Error ? e.message : String(e);
       // Known error codes have a sentence; anything else is shown as is.
       const known = tr(`settings.saveError.${code}`);
@@ -935,9 +1103,13 @@ export function SettingsPage() {
 
   const settingsBody = settings ? (
     <SettingsBody
-      settings={settings}
+      settings={savingKey === 'sessionTitleMode' ? settings : { ...settings, sessionTitleMode: sharedTitleMode }}
       canWrite={canWrite}
       bound={bound}
+      platforms={platforms}
+      redirectRepairBusy={redirectRepairBusy}
+      redirectRepairMessage={redirectRepairMsg}
+      onRepairRedirects={() => void runRedirectRepair()}
       savingKey={savingKey}
       message={settingsMsg}
       autostartBlock={autostartBlock}
@@ -962,6 +1134,9 @@ export function SettingsPage() {
         </div>
       </div>
       {settingsBody}
+      {redirectRepairLoginOpen ? (
+        <FeishuLoginModal onClose={closeRedirectRepairLogin} onSuccess={resumeRedirectRepairAfterLogin} />
+      ) : null}
     </section>
   );
 }
@@ -983,6 +1158,10 @@ export function SettingsBody(props: {
   settings: DashboardSettings;
   canWrite: boolean;
   bound: boolean;
+  platforms?: SettingsPlatformOption[];
+  redirectRepairBusy?: boolean;
+  redirectRepairMessage?: StatusMessage;
+  onRepairRedirects?(): void;
   savingKey: string | null;
   message: StatusMessage;
   autostartBlock: ReactNode;
@@ -1002,13 +1181,6 @@ export function SettingsBody(props: {
 
   const saveBoolean = (key: 'groupOwnerNotice' | 'botToBotSerialInput' | 'publicReadOnly' | 'trustLocalPeer' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
-  };
-  const saveHerdrTraexPlugin = (patch: Partial<Pick<DashboardSettings['herdrTraexPlugin'], 'enabled' | 'source' | 'ref'>>) => {
-    return props.onSave(
-      'herdrTraexPlugin',
-      { herdrTraexPlugin: patch },
-      s => ({ ...s, herdrTraexPlugin: { ...s.herdrTraexPlugin, ...patch } }),
-    );
   };
   const saveCodexNotifier = (patch: Partial<Pick<DashboardSettings['codexNotifier'], 'enabled' | 'targetBotAppId' | 'notifyWhen'>>) => {
     return props.onSave(
@@ -1040,6 +1212,7 @@ export function SettingsBody(props: {
     { value: 'all' as const, label: tr('settings.repoPickerModeAll') },
     { value: 'repos' as const, label: tr('settings.repoPickerModeRepos') },
   ], [tr]);
+  const titleOptions = SESSION_TITLE_MODES.map(value => ({ value, label: tr(`settings.sessionTitleMode.${value}`) }));
   const localCliModeOptions = useMemo(() => [
     { value: 'attach' as const, label: tr('settings.localCliOpenModeAttach') },
     { value: 'resume' as const, label: tr('settings.localCliOpenModeResume') },
@@ -1087,6 +1260,10 @@ export function SettingsBody(props: {
             value={settings.oauthRedirectBase}
             effectiveOAuthRedirectBase={settings.effectiveOAuthRedirectBase}
             oauthRedirectBaseSource={settings.oauthRedirectBaseSource}
+            platforms={props.platforms ?? []}
+            repairBusy={props.redirectRepairBusy ?? false}
+            repairMessage={props.redirectRepairMessage ?? null}
+            onRepair={props.onRepairRedirects}
             disabled={dis || savingKey === 'oauthRedirectBase'}
             onSave={value => props.onSave(
               'oauthRedirectBase',
@@ -1122,6 +1299,24 @@ export function SettingsBody(props: {
               s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, lark: value } }),
             )}
           />
+        </SettingsBlock>
+        <SettingsBlock id="settings-sessions" title={tr('settings.sectionSessions')}>
+          <div className="settings-field-row">
+            <FieldTitle>{tr('settings.sessionTitleMode')}</FieldTitle>
+            <DropdownMenu
+              className="settings-field-menu"
+              ariaLabel={tr('settings.sessionTitleMode')}
+              disabled={dis || savingKey === 'sessionTitleMode'}
+              value={settings.sessionTitleMode}
+              label={dropdownLabel(titleOptions, settings.sessionTitleMode)}
+              options={titleOptions}
+              onChange={value => {
+                void props.onSave('sessionTitleMode', { sessionTitleMode: value }, s => ({ ...s, sessionTitleMode: value }));
+              }}
+            />
+          </div>
+          <p className="hint">{tr('settings.sessionTitleModeHelp')}</p>
+          {settings.sessionTitleMode === 'summary' && <p className="hint">{tr('settings.sessionTitleSummaryHelp')}</p>}
         </SettingsBlock>
         <SettingsBlock id="settings-cards" title={tr('settings.sectionCards')}>
           <ToggleRow
@@ -1255,20 +1450,6 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'chatBotDiscovery'}
             onChange={value => saveBoolean('chatBotDiscovery', value)}
           />
-          <ToggleRow
-            title={tr('settings.herdrTraexPlugin')}
-            help={tr('settings.herdrTraexPluginHelp')}
-            checked={settings.herdrTraexPlugin.enabled}
-            disabled={dis || savingKey === 'herdrTraexPlugin'}
-            onChange={value => saveHerdrTraexPlugin({ enabled: value })}
-          />
-          {settings.herdrTraexPlugin.enabled ? (
-            <TraexPluginEditor
-              value={settings.herdrTraexPlugin}
-              disabled={dis || savingKey === 'herdrTraexPlugin'}
-              onSave={patch => saveHerdrTraexPlugin(patch)}
-            />
-          ) : null}
           <ToggleRow
             title={tr('settings.codexRpcInput')}
             help={tr('settings.codexRpcInputHelp')}
@@ -1560,6 +1741,14 @@ export function SettingsBody(props: {
             onSave={next => props.onSave('executionConcurrency', { executionConcurrency: next }, s => ({ ...s, executionConcurrency: next }))}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-compiled-wiki" title={tr('settings.sectionCompiledWiki')}>
+          <p className="settings-help">{tr('settings.compiledWikiNote')}</p>
+          <CompiledWikiSettingsRow
+            value={settings.compiledWiki}
+            disabled={dis || savingKey === 'compiledWiki'}
+            onSave={next => props.onSave('compiledWiki', { compiledWiki: next }, s => ({ ...s, compiledWiki: next }))}
+          />
+        </SettingsBlock>
       </SettingsGroup>
       <SettingsGroup className="settings-group-session-env">
         <SettingsBlock id="settings-session-env" title={tr('sessionEnv.sectionTitle')}>
@@ -1716,7 +1905,7 @@ export function SettingsBody(props: {
             )}
           />
         </SettingsBlock>
-        <div>{props.updateBlock}</div>
+        {props.updateBlock}
       </SettingsGroup>
       </SettingsModule>
       <div className="settings-status-row">
@@ -1800,17 +1989,24 @@ function LarkCliStatus(props: { settings: DashboardSettings['vcMeetingAgent'] })
   const tr = useT();
   const version = props.settings.larkCliVersion;
   const ready = typeof version === 'string' && props.settings.larkCliMeetsRequirement === true;
-  const text = ready
+  const pending = props.settings.larkCliProbePending === true;
+  const text = pending
+    ? tr('settings.larkCliChecking')
+    : ready
     ? tr('settings.larkCliReady', { version })
     : typeof version === 'string'
       ? tr('settings.larkCliOutdated', { version, minimum: props.settings.larkCliMinVersion ?? '-' })
       : tr('settings.larkCliMissing');
 
   return (
-    <div className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`}>
+    <div
+      className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`}
+      role="status"
+      data-lark-cli-state={pending ? 'pending' : ready ? 'ready' : typeof version === 'string' ? 'outdated' : 'missing'}
+    >
       <span aria-hidden="true" />
       <strong>{text}</strong>
-      {ready ? null : <code>npm i -g @larksuite/cli@latest</code>}
+      {ready || pending ? null : <code>npm i -g @larksuite/cli@latest</code>}
     </div>
   );
 }
@@ -2636,6 +2832,141 @@ export function WorktreeRootRow(props: {
   );
 }
 
+export function CompiledWikiSettingsRow(props: {
+  value: CompiledWikiConfig | null;
+  disabled: boolean;
+  onSave(value: CompiledWikiConfig | null): Promise<void> | void;
+}) {
+  const tr = useT();
+  const savedRoot = props.value?.root ?? '';
+  const savedMaxLines = props.value?.maxIndexLines != null ? String(props.value.maxIndexLines) : '';
+  const savedMaxBytes = props.value?.maxIndexBytes != null ? String(props.value.maxIndexBytes) : '';
+  const [root, setRoot] = useState(savedRoot);
+  const [maxLines, setMaxLines] = useState(savedMaxLines);
+  const [maxBytes, setMaxBytes] = useState(savedMaxBytes);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRoot(savedRoot);
+    setMaxLines(savedMaxLines);
+    setMaxBytes(savedMaxBytes);
+    setLocalError(null);
+  }, [savedRoot, savedMaxLines, savedMaxBytes]);
+
+  const submit = () => {
+    if (props.disabled) return;
+    const trimmedRoot = root.trim();
+    if (!trimmedRoot) {
+      setLocalError(tr('settings.compiledWikiInvalidBounds'));
+      return;
+    }
+    let parsedLines: number | undefined;
+    if (maxLines.trim() !== '') {
+      const n = Number(maxLines.trim());
+      if (!Number.isInteger(n) || n < 1 || n > WIKI_L1_HARD_MAX_LINES) {
+        setLocalError(tr('settings.compiledWikiInvalidBounds'));
+        return;
+      }
+      parsedLines = n;
+    }
+    let parsedBytes: number | undefined;
+    if (maxBytes.trim() !== '') {
+      const n = Number(maxBytes.trim());
+      if (!Number.isInteger(n) || n < 1024 || n > WIKI_L1_HARD_MAX_BYTES) {
+        setLocalError(tr('settings.compiledWikiInvalidBounds'));
+        return;
+      }
+      parsedBytes = n;
+    }
+    const next: CompiledWikiConfig = {
+      root: trimmedRoot,
+      ...(parsedLines !== undefined ? { maxIndexLines: parsedLines } : {}),
+      ...(parsedBytes !== undefined ? { maxIndexBytes: parsedBytes } : {}),
+    };
+    if (!normalizeCompiledWikiConfig(next, { strictBounds: true })) {
+      setLocalError(tr('settings.compiledWikiInvalidBounds'));
+      return;
+    }
+    setLocalError(null);
+    void props.onSave(next);
+  };
+
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiRootHelp')}>{tr('settings.compiledWikiRoot')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.root"
+          type="text"
+          value={root}
+          placeholder={tr('settings.compiledWikiRootPlaceholder')}
+          disabled={props.disabled}
+          onChange={event => { setRoot(event.currentTarget.value); setLocalError(null); }}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiMaxLinesHelp')}>{tr('settings.compiledWikiMaxLines')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.maxIndexLines"
+          type="number"
+          min={1}
+          max={WIKI_L1_HARD_MAX_LINES}
+          step={1}
+          value={maxLines}
+          placeholder={String(WIKI_L1_HARD_MAX_LINES)}
+          disabled={props.disabled}
+          onChange={event => { setMaxLines(event.currentTarget.value); setLocalError(null); }}
+        />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiMaxBytesHelp')}>{tr('settings.compiledWikiMaxBytes')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.maxIndexBytes"
+          type="number"
+          min={1024}
+          max={WIKI_L1_HARD_MAX_BYTES}
+          step={1}
+          value={maxBytes}
+          placeholder={String(WIKI_L1_HARD_MAX_BYTES)}
+          disabled={props.disabled}
+          onChange={event => { setMaxBytes(event.currentTarget.value); setLocalError(null); }}
+        />
+      </div>
+      <p className="settings-subfield-hint" data-compiled-wiki-hint>
+        {props.value
+          ? tr('settings.compiledWikiCurrent', { path: props.value.root })
+          : tr('settings.compiledWikiDisabled')}
+      </p>
+      <div className="actions">
+        <button
+          type="button"
+          className="page-primary-action"
+          data-action="compiled-wiki-save"
+          disabled={props.disabled || !root.trim()}
+          onClick={submit}
+        >
+          {tr('settings.compiledWikiSave')}
+        </button>
+        {props.value ? (
+          <button
+            type="button"
+            data-action="compiled-wiki-clear"
+            disabled={props.disabled}
+            onClick={() => { setLocalError(null); void props.onSave(null); }}
+          >
+            {tr('settings.compiledWikiClear')}
+          </button>
+        ) : null}
+        {localError ? <small className="is-error" data-compiled-wiki-error>{`✗ ${localError}`}</small> : null}
+      </div>
+    </div>
+  );
+}
+
 export function SessionTmpRootRow(props: {
   value: string;
   disabled: boolean;
@@ -2887,6 +3218,10 @@ export function OAuthRedirectBaseRow(props: {
   value: string;
   effectiveOAuthRedirectBase: string | null;
   oauthRedirectBaseSource: OAuthRedirectBaseSource;
+  platforms?: SettingsPlatformOption[];
+  repairBusy?: boolean;
+  repairMessage?: StatusMessage;
+  onRepair?(): void;
   disabled: boolean;
   onSave(value: string): Promise<void> | void;
 }) {
@@ -2911,6 +3246,21 @@ export function OAuthRedirectBaseRow(props: {
     if (props.disabled) return;
     void props.onSave('');
   };
+  const platformOptions = [
+    { value: '', label: tr('settings.oauthRedirectBaseSelectPlatform'), disabled: true },
+    ...(props.platforms ?? []).map(platform => {
+      const states = [
+        platform.primary ? tr('settings.oauthRedirectBasePrimaryPlatform') : '',
+        platform.running ? '' : tr('settings.oauthRedirectBaseOfflinePlatform'),
+      ].filter(Boolean).join(' · ');
+      return {
+        value: platform.machineBaseUrl,
+        label: `${new URL(platform.platformUrl).host} · ${platform.machineId}${states ? ` (${states})` : ''}`,
+        hint: tr('settings.oauthRedirectBasePlatformOptionHint', { url: platform.machineBaseUrl }),
+      };
+    }),
+  ];
+  const selectedPlatform = platformOptions.some(option => option.value === trimmed) ? trimmed : '';
 
   return (
     <div className="settings-subfield settings-oauth-redirect-base-editor">
@@ -2927,6 +3277,20 @@ export function OAuthRedirectBaseRow(props: {
           onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
         />
       </div>
+      {(props.platforms?.length ?? 0) > 0 ? (
+        <div className="settings-field-row" data-oauth-platform-picker>
+          <span>{tr('settings.oauthRedirectBaseBoundPlatforms')}</span>
+          <DropdownMenu
+            id="settings-oauth-platform-select"
+            ariaLabel={tr('settings.oauthRedirectBaseBoundPlatforms')}
+            disabled={props.disabled}
+            value={selectedPlatform}
+            label={dropdownLabel(platformOptions, selectedPlatform)}
+            options={platformOptions}
+            onChange={value => { if (value) setDraft(value); }}
+          />
+        </div>
+      ) : null}
       <p className="settings-subfield-hint" data-oauth-redirect-base-preview>
         {automatic && !dirty && trimmed
           ? tr('settings.oauthRedirectBasePlatformAuto', { url: `${trimmed}/oauth/callback` })
@@ -2955,6 +3319,16 @@ export function OAuthRedirectBaseRow(props: {
             {tr('settings.oauthRedirectBaseUseLoopback')}
           </button>
         ) : null}
+        {props.onRepair ? (
+          <button
+            type="button"
+            data-action="oauth-redirect-repair-all"
+            disabled={props.disabled || props.repairBusy}
+            onClick={() => props.onRepair?.()}
+          >
+            {props.repairBusy ? tr('settings.oauthRedirectRepairBusy') : tr('settings.oauthRedirectRepairAll')}
+          </button>
+        ) : null}
         <button
           type="button"
           className="page-primary-action"
@@ -2965,87 +3339,9 @@ export function OAuthRedirectBaseRow(props: {
           {tr('settings.oauthRedirectBaseSave')}
         </button>
       </div>
-    </div>
-  );
-}
-
-function TraexPluginEditor(props: {
-  value: DashboardSettings['herdrTraexPlugin'];
-  disabled: boolean;
-  onSave(patch: { source: string; ref: string }): Promise<void>;
-}) {
-  const tr = useT();
-  const [source, setSource] = useState(props.value.source);
-  const [ref, setRef] = useState(props.value.ref);
-  useEffect(() => {
-    setSource(props.value.source);
-    setRef(props.value.ref);
-  }, [props.value.source, props.value.ref]);
-
-  const normalizedSource = source.trim();
-  const normalizedRef = ref.trim();
-  const dirty = normalizedSource !== props.value.source.trim() || normalizedRef !== props.value.ref.trim();
-  const submit = () => {
-    if (props.disabled || !dirty) return;
-    void props.onSave({ source: normalizedSource, ref: normalizedRef });
-  };
-
-  return (
-    <div className="settings-subfield">
-      <div className="settings-field-row">
-        <FieldTitle help={tr('settings.herdrTraexPluginSourceHelp')}>{tr('settings.herdrTraexPluginSource')}</FieldTitle>
-        <input
-          className="settings-text-input"
-          type="text"
-          value={source}
-          placeholder={tr('settings.herdrTraexPluginSourcePlaceholder')}
-          disabled={props.disabled}
-          onChange={event => setSource(event.currentTarget.value)}
-          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
-        />
-      </div>
-      <div className="settings-field-row">
-        <FieldTitle help={tr('settings.herdrTraexPluginRefHelp')}>{tr('settings.herdrTraexPluginRef')}</FieldTitle>
-        <input
-          className="settings-text-input"
-          type="text"
-          value={ref}
-          placeholder={tr('settings.herdrTraexPluginRefPlaceholder')}
-          disabled={props.disabled}
-          onChange={event => setRef(event.currentTarget.value)}
-          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
-        />
-      </div>
-      {normalizedSource ? null : (
-        <p className="hint-warn-inline settings-subfield-hint">{tr('settings.herdrTraexPluginSourceRequired')}</p>
-      )}
-      {props.value.recommendedSource
-        && (normalizedSource !== props.value.recommendedSource || normalizedRef !== props.value.recommendedRef) ? (
-          <p className="settings-subfield-hint">
-            {tr('settings.herdrTraexPluginRecommended')}{' '}
-            <button
-              type="button"
-              className="settings-inline-link"
-              disabled={props.disabled}
-              onClick={() => {
-                setSource(props.value.recommendedSource);
-                setRef(props.value.recommendedRef);
-              }}
-            >
-              {props.value.recommendedSource}{props.value.recommendedRef ? ` @ ${props.value.recommendedRef}` : ''}
-            </button>
-          </p>
-        ) : null}
-      <div className="actions">
-        <button
-          type="button"
-          className="page-primary-action"
-          disabled={props.disabled || !dirty}
-          onClick={submit}
-        >
-          {tr('settings.herdrTraexPluginSave')}
-        </button>
-      </div>
+      {props.repairMessage ? (
+        <p className={props.repairMessage.cls} data-oauth-redirect-repair-message>{props.repairMessage.text}</p>
+      ) : null}
     </div>
   );
 }

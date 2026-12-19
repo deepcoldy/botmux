@@ -6,6 +6,7 @@ import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { parseBytedcliMachineProfile } from './bytedcli-broker-credentials.js';
 import { snapshotBytedcliRuntimeTrees, snapshotBytedcliTrustedFiles } from './bytedcli-runtime-integrity.js';
 import { bytedcliHostNetworkEnvironment } from './bytedcli-host-network.js';
+import { parseBytedcliHostApiProxyRoutes } from './bytedcli-host-api-proxy.js';
 import { BYTEDCLI_TRUSTED_HELPER_DIRECTORIES, discoverBytedcliDbRuntime } from './bytedcli-broker-process.js';
 import { discoverBytedcliPythonRuntime } from './bytedcli-python-runtime.js';
 import { discoverGitPushRuntime } from './git-push-host.js';
@@ -40,6 +41,9 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   let networkEnv: Readonly<NodeJS.ProcessEnv> = Object.freeze({});
   try { networkEnv = bytedcliHostNetworkEnvironment(process.env); }
   catch (error) { unavailableReason = (error as Error).message; }
+  let apiProxyRoutes: ReturnType<typeof parseBytedcliHostApiProxyRoutes> = Object.freeze([]);
+  try { apiProxyRoutes = parseBytedcliHostApiProxyRoutes(process.env.BOTMUX_BYTEDCLI_API_PROXY_ROUTES); }
+  catch { unavailableReason = 'invalid host API proxy routes'; }
   const certificatePaths = ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR'].flatMap(key=>networkEnv[key]?[networkEnv[key]!]:[]);
   let certificates: ReturnType<typeof snapshotBytedcliTrustedFiles> = { protectedPaths: [], stillCurrent: () => false };
   try { certificates = snapshotBytedcliTrustedFiles(certificatePaths); }
@@ -85,7 +89,7 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   const aliases=canonicalAliases([...credentialRootAliases,...executableRootAliases]);
   return Object.freeze({machineHome,path,gdprMachineFile,candidates:Object.freeze(candidates),runtimeExecutable,dbRuntime,pythonRuntime,mcpRuntime,gitRuntime,
     installationRoots:Object.freeze(installationRoots),privateRoot,auditRoot,machineProfile:parseBytedcliMachineProfile(settings.machineProfile),credentialRoots:credentialRootAliases,
-    executableReadOnlyRoots:executableRootAliases,protectedRoots:aliases,networkEnv:Object.freeze(networkEnv),
+    executableReadOnlyRoots:executableRootAliases,protectedRoots:aliases,networkEnv:Object.freeze(networkEnv),apiProxyRoutes,
     unavailableReason,
     runtimeStillCurrent:()=>!unavailableReason && runtimeProven && runtimeTrees.every(tree=>tree.stillCurrent()) && certificates.stillCurrent()
       && (!entrySnapshot || entrySnapshot.stillCurrent())});

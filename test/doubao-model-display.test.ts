@@ -110,6 +110,57 @@ describe('Doubao display catalog', () => {
   });
 });
 
+describe('Doubao per-model reasoning efforts (2.41.1 model list)', () => {
+  it('parses advertised efforts and default_effort, filtering and de-duplicating', () => {
+    const entries = parseDoubaoModelCapabilitiesJson(json([
+      { id: 'pro', name: 'Doubao 2.1 Pro', efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+      { id: 'flash', name: 'DeepSeek V4.1 Flash', efforts: ['low', 'high', 'max'], default_effort: 'low' },
+      { id: 'astra', name: 'GPT 6.2 Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'high' },
+      // Unknown / non-string / duplicate / out-of-vocabulary levels are dropped.
+      { id: 'weird', name: 'Weird', efforts: ['low', 'ultra', 'low', 42, null, 'max'], default_effort: 'ultra' },
+    ]))!;
+    const bySlug = Object.fromEntries(entries.map(e => [e.slug, e]));
+    expect(bySlug.pro?.reasoningEfforts).toEqual(['low', 'medium', 'high']);
+    expect(bySlug.pro?.defaultReasoningEffort).toBe('high');
+    expect(bySlug.flash?.reasoningEfforts).toEqual(['low', 'high', 'max']);
+    expect(bySlug.flash?.defaultReasoningEffort).toBe('low');
+    expect(bySlug.astra?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(bySlug.weird?.reasoningEfforts).toEqual(['low', 'max']);
+    // An illegal default is omitted rather than trusted.
+    expect(bySlug.weird?.defaultReasoningEffort).toBeUndefined();
+  });
+
+  it('leaves effort fields absent for older catalogs without them', () => {
+    const entries = parseDoubaoModelCapabilitiesJson(json([
+      { id: 'old', name: 'Old model' },
+      { id: 'empty-efforts', name: 'Empty', efforts: [], default_effort: '' },
+    ]))!;
+    expect(entries).toEqual([
+      { slug: 'old', displayName: 'Old model', serviceTiers: [] },
+      { slug: 'empty-efforts', displayName: 'Empty', serviceTiers: [] },
+    ]);
+  });
+
+  it('maps per-model subsets into reasoningEffortsByModel for the Dashboard', async () => {
+    const entries = parseDoubaoModelCapabilitiesJson(json([
+      { id: 'pro', name: 'Doubao 2.1 Pro', efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+      { id: 'flash', name: 'DeepSeek Flash', efforts: ['low', 'high', 'max'], default_effort: 'low' },
+      { id: 'legacy', name: 'Legacy', serviceTiers: [] },
+    ]))!;
+    const response = await buildModelChoicesResponse('doubao', {
+      capabilitiesDetector: async () => entries,
+      runtimeContext: 'doubao-efforts-fixture',
+    });
+    expect(response.reasoningEffortsByModel).toEqual({
+      pro: ['low', 'medium', 'high'],
+      flash: ['low', 'high', 'max'],
+    });
+    // The legacy row has no advertised levels and is absent from the map; the
+    // frontend then falls back to the static full Doubao set.
+    expect(response.reasoningEffortsByModel?.legacy).toBeUndefined();
+  });
+});
+
 describe('model picker display and launch values', () => {
   it('distinguishes generated captions from natural names and default/custom options', () => {
     const models = ['a', 'b', 'c', 'd', 'e'];

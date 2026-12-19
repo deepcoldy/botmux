@@ -10,12 +10,13 @@ import { isOwnerActorTurnId, isWebhookCredentialTurn } from './workflow-event-tu
 import { currentLarkToolDelegation } from './lark-tool-delegation.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { personOf } from '../services/person-directory.js';
+import { registryCustomPolicy } from './bytedcli-registry-migration.js';
 import { activePlatformCredentialBindingKey, platformBindingUrlForTransport } from './platform-credential-source.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, parseScheduledTurnId,
   trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import type { BytedcliFrozenAuthority } from './bytedcli-executor.js';
-import { isBytedcliWriteLike, applyBytedcliOperationDeclarations, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
+import { isBytedcliWriteLike, reparseBytedcliOperation, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
 import type { DaemonSession } from './types.js';
 import { scheduledTaskExecutionChatMatches } from './schedule-execution-target.js';
@@ -29,6 +30,7 @@ import { bytedcliSafeFingerprint } from './bytedcli-broker-credentials.js';
 import { validGitPushHost } from './git-push-operation.js';
 import { messageListenerExecutionForTurn, resolveMessageListenerExecution } from '../services/message-listener-identity.js';
 import type { BotConfig, MessageListenerConfig } from '../bot-registry.js';
+import { withBytedcliRegistrySync } from './bytedcli-registry-context.js';
 export interface BytedcliAuthorityDependencies {
   readonly daemonBootId: string; readonly dataDir: string;
   readonly findSession: CurrentTurnPeerAttestationInput['findSession'];
@@ -52,6 +54,7 @@ export interface BytedcliAuthorityDependencies {
 }
 export interface BytedcliAuthorityRequestContext {
   readonly signal:AbortSignal;
+  readonly operationPolicySnapshot?:BytedcliHostOperationPolicySnapshot;
   /** Host proof publishes its frozen generation before any provider wait. */
   readonly freezeGeneration?:(workerGeneration:number)=>boolean;
 }
@@ -73,6 +76,10 @@ const stable = (value:unknown):string => JSON.stringify(value);
  * a request-owned signal, so an authorized replay has independent cancellation. */
 export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencies,
   sessionId:string, peer:ProcessIdentity, operation:BytedcliOperation,context?:BytedcliAuthorityRequestContext):Promise<BytedcliAuthorityResult> {
+  return resolveConfiguredBytedcliAuthority(deps,sessionId,peer,operation,context);
+}
+async function resolveConfiguredBytedcliAuthority(deps:BytedcliAuthorityDependencies,
+  sessionId:string, peer:ProcessIdentity, operation:BytedcliOperation,context:BytedcliAuthorityRequestContext|undefined):Promise<BytedcliAuthorityResult> {
   const input = {sessionId,peer,findSession:deps.findSession,procRoot:deps.procRoot};
   const proof = attestCurrentExecutionLoopbackPeer(input);
   const execution = resolveDaemonCurrentExecution(input);
@@ -102,18 +109,24 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
   let operationPolicy: BytedcliFrozenAuthority['operationPolicy'];
   let executionIdentity: BytedcliFrozenAuthority['executionIdentity'];
   try {
-    globalSnapshot = deps.operationPolicy?.() ?? { revision: 'audited-default' };
+    globalSnapshot = context?.operationPolicySnapshot??deps.operationPolicy?.()??{revision:'audited-default'};
     if (globalSnapshot.errorCode) return fail('operation_policy_invalid');
+    const current=deps.operationPolicy?.();
+    if(current&&(current.errorCode||current.revision!==globalSnapshot.revision))return fail('policy_changed');
+    const selected=withBytedcliRegistrySync(globalSnapshot.registry,()=>{
     const globalPolicy = parseBytedcliOperationPolicy(globalSnapshot.policy);
-    const botPolicy = parseBytedcliOperationPolicy(policy?.bytedcliOperationPolicy);
+    const botPolicy = registryCustomPolicy(globalSnapshot.registry,parseBytedcliOperationPolicy(policy?.bytedcliOperationPolicy),ds.larkAppId);
     operationPolicy = Object.freeze({ globalRevision: globalSnapshot.revision,
+      ...(globalSnapshot.registry?{registry:globalSnapshot.registry,registryRevision:globalSnapshot.registryRevision}:{}),
       ...(globalPolicy ? { globalPolicy } : {}), ...(botPolicy ? { botPolicy } : {}) });
-    operation = applyBytedcliOperationDeclarations(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
+    operation = reparseBytedcliOperation(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
     if (operation.effect === 'read' || isBytedcliWriteLike(operation.effect)) {
       const selected = resolveBytedcliOperationRule(operation.id, globalPolicy, botPolicy, operation.argv);
       if (!selected.enabled) return fail('operation_disabled');
       executionIdentity = selected.identity;
     }
+    });
+    if(selected)return selected;
   } catch(error) { return fail(error instanceof BytedcliOperationPolicyError ? error.code : 'operation_policy_invalid'); }
   const fingerprint = bytedcliSafeFingerprint([policyKey, globalSnapshot.revision]);
   if (internalOrigin && (operation.effect === 'read' || isBytedcliWriteLike(operation.effect))) executionIdentity = 'actor';

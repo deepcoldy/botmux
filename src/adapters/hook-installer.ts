@@ -18,7 +18,7 @@ import { shellQuote } from '../core/cli-launch-mode.js';
 
 export interface HookInstallConfig {
   readonly configPath: string;
-  readonly format: 'claude-settings' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
+  readonly format: 'claude-settings' | 'codex-hooks' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
   /** Claude read-isolation: merge the shared settings `env` map into a
    *  per-bot settings file before installing hooks. Shared values win so
    *  rotated auth/provider/proxy settings refresh on every cold spawn; global
@@ -36,7 +36,7 @@ export interface HookInstallConfig {
   /** 仅原生 Claude：PreCompact 维护事件，复用 session-ready 的作用域认证。 */
   readonly preCompactCommand?: string;
   /** 可选：UserPromptSubmit per-turn 上下文 hook 命令（#794）。
-   *  仅 claude-settings：写全局 settings.json 的 hooks.UserPromptSubmit。 */
+   *  claude-settings 写 settings.json；codex-hooks 写 hooks.json 的同名事件。 */
   readonly userPromptSubmitCommand?: string;
   /** 可选：StopFailure hook 命令。
    *  仅 claude-settings：写全局 settings.json 的 hooks.StopFailure。 */
@@ -283,9 +283,22 @@ function isBotmuxPromptHookGroup(group: ClaudeHookGroup): boolean {
 
 function removeBotmuxPromptHookGroups(hooks: Record<string, ClaudeHookGroup[]>, eventName: string): void {
   const existing = hooks[eventName] ?? [];
-  const filtered = existing.filter((g) => !isBotmuxPromptHookGroup(g));
-  if (filtered.length === 0) delete hooks[eventName];
-  else hooks[eventName] = filtered;
+  const retainedGroups: ClaudeHookGroup[] = [];
+  for (const group of existing) {
+    if (!Array.isArray(group?.hooks)) {
+      retainedGroups.push(group);
+      continue;
+    }
+    // Filter at ENTRY level: a user may keep their own command (including the
+    // Codex notifier) in the same matcher group as Botmux. Only an emptied
+    // group is removed; matcher and unrelated group fields survive verbatim.
+    const retainedEntries = group.hooks.filter(entry =>
+      !(entry?.type === 'command' && typeof entry.command === 'string'
+        && isBotmuxHookCommand(entry.command, 'user-prompt-hook')));
+    if (retainedEntries.length > 0) retainedGroups.push({ ...group, hooks: retainedEntries });
+  }
+  if (retainedGroups.length === 0) delete hooks[eventName];
+  else hooks[eventName] = retainedGroups;
 }
 
 /** 判断某 hook group 是否是 botmux StopFailure hook（用于幂等替换），同上结构化识别。 */
@@ -338,7 +351,7 @@ export function hasInstalledSessionReadyHook(hookInstall: HookInstallConfig): bo
  */
 export function hasInstalledPromptHook(hookInstall: HookInstallConfig): boolean {
   if (!hookInstall.userPromptSubmitCommand) return false;
-  if (hookInstall.format !== 'claude-settings') return false;
+  if (hookInstall.format !== 'claude-settings' && hookInstall.format !== 'codex-hooks') return false;
   return hasInstalledPromptHookAtPath(hookInstall.configPath);
 }
 
@@ -421,6 +434,28 @@ export function hasInstalledPromptHookCached(configPath: string): boolean {
   return ok;
 }
 
+/** Audited Botmux-only lifecycle hooks for process-only substitute settings.
+ * No user/project/local hook source is merged into this object. */
+export function buildAuditedClaudeHooks(
+  hookCommand: string,
+  sessionStartCommand?: string,
+  userPromptSubmitCommand?: string,
+  stopFailureCommand?: string,
+  preCompactCommand?: string,
+): NonNullable<ClaudeSettings['hooks']> {
+  const hooks: NonNullable<ClaudeSettings['hooks']> = {
+    PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: hookCommand, timeout: 86400 }] }],
+    // The permission bridge needs a bounded client-side refusal before Claude's
+    // own timeout; it must never wait on an interactive terminal prompt.
+    PermissionRequest: [{ hooks: [{ type: 'command', command: hookCommand, timeout: 900 }] }],
+  };
+  if (sessionStartCommand) hooks.SessionStart = [{ hooks: [{ type: 'command', command: sessionStartCommand }] }];
+  if (preCompactCommand) hooks.PreCompact = [{ hooks: [{ type: 'command', command: preCompactCommand, timeout: 10 }] }];
+  if (userPromptSubmitCommand) hooks.UserPromptSubmit = [{ hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: 10 }] }];
+  if (stopFailureCommand) hooks.StopFailure = [{ hooks: [{ type: 'command', command: stopFailureCommand, timeout: 10 }] }];
+  return hooks;
+}
+
 /**
  * 向 Claude settings.json 的 hooks.PreToolUse 合并 botmux ask hook entry。
  * AskUserQuestion 在 bypassPermissions 模式下不会经过 PermissionRequest，
@@ -475,66 +510,27 @@ function installClaudeSettings(
   }
   const existingHooks = settings.hooks ?? {};
 
-  // 构造 botmux PreToolUse hook group（只拦截 AskUserQuestion）
-  const newEntry: ClaudeHookEntry = { type: 'command', command: hookCommand, timeout: 86400 };
-  const newGroup: ClaudeHookGroup = { matcher: 'AskUserQuestion', hooks: [newEntry] };
-
-  // 过滤掉旧的 botmux ask hook group（幂等 + 从 PermissionRequest 迁移到 PreToolUse）
+  // Remove only Botmux's own entries; third-party groups in the same event stay
+  // intact for ordinary sessions. Process-only substitute settings start from
+  // buildAuditedClaudeHooks instead, so no third-party command is carried over.
   removeBotmuxAskHookGroups(existingHooks, 'PermissionRequest', hookCommand);
   removeBotmuxAskHookGroups(existingHooks, 'PreToolUse', hookCommand);
-  existingHooks['PreToolUse'] = [...(existingHooks['PreToolUse'] ?? []), newGroup];
-
-  // 终端权限确认桥：bypassPermissions 下 Claude 仍会为内置安全检查（如「Dangerous rm
-  // operation on possibly-empty variable path」）弹终端确认框，飞书侧看不到 → 会话
-  // 静默卡死。PermissionRequest 恰在弹框时触发，同一个 `botmux hook` 把它转成飞书
-  // 允许/拒绝卡片。不写 matcher = 所有工具；AskUserQuestion 由 hook 客户端自行分流。
-  // timeout 900s 必须大于 hook 客户端的权限等待上限（cli.ts PERMISSION_MAX_TIMEOUT_MS），
-  // 让客户端先到点给出「拒绝」裁决，而不是被 Claude 杀掉后回落到终端弹框。
-  existingHooks['PermissionRequest'] = [
-    ...(existingHooks['PermissionRequest'] ?? []),
-    { hooks: [{ type: 'command', command: hookCommand, timeout: 900 }] },
-  ];
-
-  // SessionStart 就绪 hook（幂等替换旧的 botmux 条目）
-  if (sessionStartCommand) {
-    removeBotmuxReadyHookGroups(existingHooks, 'SessionStart');
-    existingHooks['SessionStart'] = [
-      ...(existingHooks['SessionStart'] ?? []),
-      { hooks: [{ type: 'command', command: sessionStartCommand }] },
-    ];
-  }
-
+  if (sessionStartCommand) removeBotmuxReadyHookGroups(existingHooks, 'SessionStart');
   if (preCompactCommand) {
     removeBotmuxReadyHookGroups(existingHooks, 'PreCompact');
     existingHooks['PreCompact'] = (existingHooks['PreCompact'] ?? []).filter(group =>
       !group.hooks?.some(entry => entry.type === 'command'
         && typeof entry.command === 'string'
         && isBotmuxHookCommand(entry.command, '__claude-compaction-v1')));
-    existingHooks['PreCompact'] = [
-      ...(existingHooks['PreCompact'] ?? []),
-      { hooks: [{ type: 'command', command: preCompactCommand, timeout: 10 }] },
-    ];
   }
+  if (userPromptSubmitCommand) removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
+  if (stopFailureCommand) removeBotmuxStopFailureHookGroups(existingHooks, 'StopFailure');
 
-  // UserPromptSubmit per-turn 上下文 hook（#794，幂等替换旧的 botmux 条目）。
-  // timeout 10s：本地 IPC + 有界的 type-ahead 注册等待远低于该预算；同时防意外挂起。
-  if (userPromptSubmitCommand) {
-    removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
-    existingHooks['UserPromptSubmit'] = [
-      ...(existingHooks['UserPromptSubmit'] ?? []),
-      { hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: 10 }] },
-    ];
-  }
-
-  // StopFailure hook（幂等替换旧的 botmux 条目）。不写 matcher = 所有错误类型，
-  // 分类在 worker 侧做（与 transcript 同一个分类器）。Claude 不等 StopFailure hook
-  // 跑完；timeout 10s 只为收掉意外挂住的子进程（客户端只发一次本地 IPC）。
-  if (stopFailureCommand) {
-    removeBotmuxStopFailureHookGroups(existingHooks, 'StopFailure');
-    existingHooks['StopFailure'] = [
-      ...(existingHooks['StopFailure'] ?? []),
-      { hooks: [{ type: 'command', command: stopFailureCommand, timeout: 10 }] },
-    ];
+  const audited = buildAuditedClaudeHooks(
+    hookCommand, sessionStartCommand, userPromptSubmitCommand, stopFailureCommand, preCompactCommand,
+  );
+  for (const [event, groups] of Object.entries(audited)) {
+    existingHooks[event] = [...(existingHooks[event] ?? []), ...groups];
   }
 
   settings.hooks = existingHooks;
@@ -553,6 +549,36 @@ function installClaudeSettings(
   } else {
     logger.info(`[hook] Claude hook 已是最新，跳过写入 → ${configPath}`);
   }
+}
+
+// ─── Codex hooks.json 格式 ─────────────────────────────────────────────────────
+
+/** Merge only Botmux's user-prompt-hook entry. The Codex notifier owns a separate
+ * codex-watch-hook command in the same event; both coexist with user groups. */
+function installCodexHooks(configPath: string, userPromptSubmitCommand?: string): void {
+  if (!userPromptSubmitCommand) return;
+  let settings: ClaudeSettings = {};
+  if (existsSync(configPath)) {
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
+    if (!isRecord(parsed)) throw new Error('hooks_config_invalid_root');
+    settings = parsed as ClaudeSettings;
+  }
+  if (settings.hooks !== undefined && !isRecord(settings.hooks)) {
+    throw new Error('hooks_config_invalid_hooks');
+  }
+  const existingHooks = (settings.hooks ?? {}) as Record<string, ClaudeHookGroup[]>;
+  if (existingHooks.UserPromptSubmit !== undefined && !Array.isArray(existingHooks.UserPromptSubmit)) {
+    throw new Error('hooks_config_invalid_userpromptsubmit');
+  }
+  removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
+  existingHooks.UserPromptSubmit = [
+    ...(existingHooks.UserPromptSubmit ?? []),
+    { matcher: '*', hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: 10 }] },
+  ];
+  settings.hooks = existingHooks;
+  const changed = writeIfChanged(configPath, JSON.stringify(settings, null, 2) + '\n', 0o600);
+  invalidatePromptHookPreflightCache(configPath);
+  logger.info(`[hook] ${changed ? '已写入' : '已是最新，跳过写入'} Codex UserPromptSubmit hook → ${configPath}`);
 }
 
 // ─── OpenCode plugin 格式 ─────────────────────────────────────────────────────
@@ -1263,6 +1289,9 @@ export function installHook(
           hookInstall.stopFailureCommand,
           hookInstall.preCompactCommand,
         );
+        break;
+      case 'codex-hooks':
+        installCodexHooks(configPath, hookInstall.userPromptSubmitCommand);
         break;
       case 'opencode-plugin':
         // OpenCode 插件走 argv parts（异步 spawn），不复用 shell 字符串，避免被 split 拆坏。

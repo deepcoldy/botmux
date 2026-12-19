@@ -47,6 +47,7 @@ afterEach(() => {
   rmSync(tempDir, { recursive: true, force: true });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   syncBuiltinESMExports();
 });
 
@@ -175,6 +176,63 @@ describe('tryHandleCallbackUrl across module instances', () => {
     expect(first).toMatchObject({ matched: true, ok: true });
     expect(second).toEqual({ matched: false, ok: false, message: 'state not pending for this app' });
     expect(tokenExchanges).toBe(1);
+  });
+
+  it('recognizes a matching token completed before expiry even when restored after it', async () => {
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    const owner = 'ou_completed_before_restart';
+    const a = await import('../src/utils/user-token.js');
+    const generated = a.generateAuthUrl(APP_ID, APP_SECRET, 'feishu', ['im:feed_group_v1:read'], owner);
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input : input.url);
+      if (url.pathname.endsWith('/oauth/token')) {
+        return Response.json({
+          access_token: 'completed-before-restart', refresh_token: 'refresh', token_type: 'Bearer',
+          expires_in: 3600, refresh_token_expires_in: 7200,
+          scope: 'im:message:readonly offline_access im:feed_group_v1:read',
+        });
+      }
+      return Response.json({ code: 0, data: { open_id: owner } });
+    }) as any);
+
+    vi.setSystemTime(startedAt + 240_000);
+    const completed = await a.handleCallbackUrlDetailed(
+      `http://127.0.0.1:9768/callback?code=completed&state=${generated.state}`,
+      { expectedAppId: APP_ID },
+    );
+    expect(completed?.message).toContain('✅');
+
+    vi.resetModules();
+    vi.setSystemTime(startedAt + 301_000);
+    const b = await import('../src/utils/user-token.js');
+    const restored = b.trackAuthorizationCodeRequest({
+      appId: APP_ID, appSecret: APP_SECRET, brand: 'feishu', openId: owner,
+      state: generated.state, authUrl: generated.authUrl,
+      scopes: ['im:message:readonly', 'offline_access', 'im:feed_group_v1:read'],
+      expiresAt: generated.expiresAt,
+    });
+    await expect(restored.poll()).resolves.toEqual({ status: 'ready', token: 'completed-before-restart' });
+  });
+
+  it('resumes an expired card against its original deadline after the pending file is gone', async () => {
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    const a = await import('../src/utils/user-token.js');
+    const generated = a.generateAuthUrl(APP_ID, APP_SECRET, 'feishu', ['im:feed_group_v1:read'], 'ou_card_owner');
+
+    // A fresh module has no issuer memory. Its five-minute pending file is also
+    // stale by now, exactly as after a long-delayed click following a restart.
+    vi.resetModules();
+    vi.setSystemTime(startedAt + 301_000);
+    const b = await import('../src/utils/user-token.js');
+    const restored = b.trackAuthorizationCodeRequest({
+      appId: APP_ID, appSecret: APP_SECRET, brand: 'feishu', openId: 'ou_card_owner',
+      state: generated.state, authUrl: generated.authUrl,
+      scopes: ['im:feed_group_v1:read'], expiresAt: generated.expiresAt,
+    });
+
+    await expect(restored.poll()).resolves.toEqual({ status: 'failed', error: 'expired_token' });
   });
 
   it('still reports matched:false for a state no instance ever generated', async () => {

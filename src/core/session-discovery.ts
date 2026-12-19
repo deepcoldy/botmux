@@ -7,7 +7,7 @@
 import { execFileSync, execSync } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
 import { CLI_DISPLAY_NAMES } from '../adapters/cli/display-names.js';
 import { executableBasename, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
@@ -218,22 +218,26 @@ export function managedCodexLeafExecutable(
   readHead = defaultWrapperFsIo(() => undefined).readHead,
 ): string | undefined {
   if (runtime?.source !== 'configured') return undefined;
-  const head = readHead(runtime.executable);
+  return isCodexNodeLauncher(readHead(runtime.executable)) ? undefined : runtime.executable;
+}
+
+function isCodexNodeLauncher(head: string | undefined): boolean {
   const argv = head?.startsWith('#!') ? head.slice(2).split('\n', 1)[0]!.trim().split(/\s+/) : [];
   const interpreter = basename(argv[0] ?? '');
   const command = basename((interpreter === 'env' ? argv[argv[1] === '-S' ? 2 : 1] : interpreter) ?? '');
-  if (command === 'node' || command === 'nodejs') return undefined;
-  return runtime.executable;
+  return command === 'node' || command === 'nodejs';
 }
 
 export function captureConfiguredCodexExecutable(
   runtime: Pick<CliRuntimeSnapshot, 'source' | 'executable'> | undefined,
   resolvedExecutable: string,
 ): import('../services/session-contract.js').RuntimeIdentity['configuredExecutable'] {
-  if (runtime?.source !== 'configured') return undefined;
+  if (runtime?.source !== 'configured' && runtime?.source !== 'official') return undefined;
+  if (runtime.source === 'official' && !isAbsolute(resolvedExecutable)) return undefined;
   try {
     const resolved = realpathSync(resolvedExecutable);
-    if (managedCodexLeafExecutable({ ...runtime, executable: resolved }) !== undefined) return undefined;
+    const io = defaultWrapperFsIo(() => undefined);
+    if (!io.isFile(resolved) || !isCodexNodeLauncher(io.readHead(resolved))) return undefined;
     return { entry: runtime.executable, resolved };
   } catch { return undefined; }
 }
@@ -919,11 +923,16 @@ export function findLaunchedCliPid(
     /** A matching candidate whose executable identity is unknown: prune its
      * subtree instead of trusting it or a same-comm descendant. */
     isUnknownWrapper?: (pid: number, comm: string) => boolean;
+    /** Refuse to choose between multiple matching candidates at the same BFS
+     * depth. Used by external launch wrappers where no install identity proves
+     * which same-comm process is the long-lived CLI. */
+    rejectAmbiguousMatches?: boolean;
   } = {},
   filterExecutable?: string,
 ): number | null {
   return findLaunchedCliPidWithUnknownState(
-    launcherPid, targetCliId, maxDepth, probes, filterExecutable, { sawUnknownMatch: false },
+    launcherPid, targetCliId, maxDepth, probes, filterExecutable,
+    { sawUnknownMatch: false, sawAmbiguousMatch: false },
   );
 }
 
@@ -933,7 +942,7 @@ function findLaunchedCliPidWithUnknownState(
   maxDepth: number,
   probes: NonNullable<Parameters<typeof findLaunchedCliPid>[3]>,
   filterExecutable: string | undefined,
-  unknownState: { sawUnknownMatch: boolean },
+  unknownState: { sawUnknownMatch: boolean; sawAmbiguousMatch: boolean },
 ): number | null {
   const childrenOf = probes.childrenOf ?? getChildPids;
   const commOf = probes.commOf ?? readComm;
@@ -945,6 +954,7 @@ function findLaunchedCliPidWithUnknownState(
     const next: number[] = [];
     let deferredMatch: number | null = null;
     let nestedMatch: number | null = null;
+    let directMatches = 0;
     for (const pid of frontier) {
       if (seen.has(pid)) continue;
       seen.add(pid);
@@ -981,15 +991,18 @@ function findLaunchedCliPidWithUnknownState(
         // Do not let sibling order decide whether a later wrapper at this depth
         // gets to produce its real CLI first. Without a wrapper, the first match
         // is returned after this level exactly as before.
+        directMatches++;
         if (deferredMatch === null) deferredMatch = pid;
         continue;
       }
       next.push(...childrenOf(pid));
     }
-    if (!unknownState.sawUnknownMatch) {
+    if (probes.rejectAmbiguousMatches && directMatches > 1) unknownState.sawAmbiguousMatch = true;
+    if (!unknownState.sawUnknownMatch && !unknownState.sawAmbiguousMatch) {
       if (nestedMatch !== null) return nestedMatch;
       if (deferredMatch !== null) return deferredMatch;
     }
+    if (unknownState.sawAmbiguousMatch) return null;
     frontier = next;
   }
   return null;

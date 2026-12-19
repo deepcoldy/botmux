@@ -148,10 +148,11 @@ export function resolveDingtalkCoreEntry(moduleUrl: string = import.meta.url): {
     return entry;
   }
   const script = entry.args[entry.args.length - 1].replace(/\.js$/, '.ts');
+  const leadingArgs = entry.args.slice(0, -1);
   // @ts-ignore — the Bun global is absent under Node/tsc.
   const bun = typeof Bun !== 'undefined';
   const loader = bun ? [] : ['--import', createRequire(moduleUrl).resolve('tsx')];
-  return { command: entry.command, args: [...loader, script] };
+  return { command: entry.command, args: [...leadingArgs, ...loader, script] };
 }
 
 function openCoreLogs(logFiles: DingtalkManagedCoreOptions['logFiles']): { out?: number; err?: number } {

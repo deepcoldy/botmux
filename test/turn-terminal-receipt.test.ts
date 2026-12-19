@@ -57,7 +57,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'TraeX'),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: botConfig,
     resolvedAllowedUsers: ['ou_recovery_actor'],
@@ -224,6 +224,12 @@ function bindLarkTurn(ds: DaemonSession, turnId: string, root = 'om_exact_root')
     [turnId]: { target: { mode: 'thread', rootMessageId: root } },
   };
   ds.currentTurnId = turnId;
+}
+
+function bindMention(ds: DaemonSession, turnId: string, requesterIsBot: boolean): void {
+  bindLarkTurn(ds, turnId);
+  ds.session.turnReplyContexts![turnId].requesterIsBot = requesterIsBot;
+  recordTurnExplicitMention(ds, turnId, true);
 }
 
 function terminalMsg(
@@ -2030,6 +2036,80 @@ describe('independent turn terminal receipt', () => {
     expect(buildTurnTerminalReceiptCard).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalledTimes(1));
     expect(sessionReplyMock.mock.calls[0]?.[2]).toBe('text');
+  });
+
+  it('keeps a backlog of silent bot mentions on the latest work card without posting text', async () => {
+    const ds = makeDs();
+    botConfig.cliId = ds.session.cliId = 'codex';
+    ds.workerReady = true;
+    ds.streamCardId = 'om_stream';
+    ds.lastScreenStatus = 'idle';
+    const turns = Array.from({ length: 9 }, (_, i) => 'om_peer_' + i);
+    for (const id of turns) bindMention(ds, id, true);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    for (const id of turns) {
+      await deliver(ds, terminalMsg(id, { outputDisposition: 'nothing_to_send' }));
+      await settle(ds);
+      if (id !== turns.at(-1)) expect(ds.silentIdleTurnId).toBeUndefined();
+    }
+    expect(ds.silentIdleTurnId).toBe(turns.at(-1));
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the original human receipt when a bot takes the card and skips the reverse', async () => {
+    const ds = makeDs();
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    bindMention(ds, 'om_person', false);
+    bindMention(ds, 'om_bot', true);
+    await deliver(ds, terminalMsg('om_person', { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+    const finish = beginFinalOutputDelivery(ds, 'om_bot');
+    try {
+      await deliver(ds, terminalMsg('om_bot', { outputDisposition: 'nothing_to_send' }));
+      bindMention(ds, 'om_followup', false);
+    } finally {
+      finish();
+    }
+    await settle(ds);
+    expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.any(String),
+      'text', ds.larkAppId, 'om_person', expect.anything());
+  });
+
+  it('with cards off, keeps current bot receipts and required warnings but skips older bot receipts', async () => {
+    botConfig.disableStreamingCard = true;
+    const ds = makeDs();
+    ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+    const ids = ['om_bot_old', 'om_bot_required', 'om_bot_current'];
+    for (const id of ids) bindMention(ds, id, true);
+    outputDeliveryJournal(dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, 'om_bot_required', {
+      kind: 'im', context: ds.session.turnReplyContexts!.om_bot_required,
+      chatId: ds.chatId, chatType: ds.chatType, answerRequired: true,
+    });
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    for (const id of ids) {
+      await deliver(ds, terminalMsg(id, { outputDisposition: 'nothing_to_send', dispatchAttempt: 1 }));
+      await settle(ds);
+    }
+    expect(sessionReplyMock.mock.calls.map((call: any[]) => call[4])).toEqual(['om_bot_required', 'om_bot_current']);
+  });
+
+  it('skips a silent bot receipt when a human takes over just before the provider write', async () => {
+    botConfig.disableStreamingCard = true;
+    const ds = makeDs();
+    bindMention(ds, 'om_bot_in_flight', true);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    const sent = vi.fn();
+    sessionReplyMock.mockImplementationOnce(async (...args: any[]) => {
+      bindMention(ds, 'om_person_takeover', false);
+      await args[5].beforeWrite();
+      sent();
+      return 'om_posted';
+    });
+    await deliver(ds, terminalMsg('om_bot_in_flight', { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+    expect(sessionReplyMock).toHaveBeenCalledOnce();
+    expect(sent).not.toHaveBeenCalled();
   });
 
   it('puts the rows on a zero-injection final card that lands after the terminal', async () => {

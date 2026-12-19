@@ -1,7 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
+import { resolveBotmuxDataDir } from '../core/data-dir.js';
+import { sessionAccessKeyHeader } from '../core/lark-tool-binding.js';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
+import { findOnlineDaemon, parseDaemonIpcPort } from '../utils/daemon-discovery.js';
 import {
   darwinReadLiveProcessBsdInfo,
   darwinReadProcessArgsAndEnv,
@@ -48,6 +51,8 @@ export interface ResolveCurrentActorOptions {
   /** When set, the daemon must also prove this exact scheduled turn remains
    *  registered as in-flight before returning the actor document. */
   expectedScheduledTurnId?: string;
+  /** Ancestor env port, tried once when `ipcPort` cannot verify the actor. */
+  fallbackIpcPort?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -55,6 +60,9 @@ export interface BotmuxAncestorContext {
   sessionId: string;
   larkAppId: string;
   ipcPort: number;
+  /** The ancestor env port, present only when the online descriptor moved
+   *  `ipcPort` elsewhere. */
+  fallbackIpcPort?: number;
 }
 
 export class CurrentActorError extends Error {
@@ -162,7 +170,10 @@ function isTmuxServerProcess(pid: number, procRoot: string): boolean {
 }
 
 /** Read routing only from an already-running BotMux CLI ancestor. A child can
- * mutate its own env but cannot rewrite its parent's kernel-held environment. */
+ * mutate its own env but cannot rewrite its parent's kernel-held environment.
+ * The port in that environment is the one the daemon held when the CLI
+ * started; when the bot's daemon is online in the registry named by that same
+ * ancestor environment, its descriptor port is used first. */
 export function resolveBotmuxAncestorContext(
   startPid = process.ppid,
   procRoot = '/proc',
@@ -170,7 +181,8 @@ export function resolveBotmuxAncestorContext(
   if (procRoot === '/proc' && process.platform !== 'linux' && process.platform !== 'darwin') {
     throw new CurrentActorError('current actor ancestor attestation is unsupported');
   }
-  const contexts: BotmuxAncestorContext[] = [];
+  type AttestedContext = BotmuxAncestorContext & { dataDir?: string };
+  const contexts: AttestedContext[] = [];
   let pid = startPid;
   for (let depth = 0; depth < 32 && pid > 1; depth++) {
     if (isTmuxServerProcess(pid, procRoot)) break;
@@ -188,6 +200,9 @@ export function resolveBotmuxAncestorContext(
           sessionId: env.BOTMUX_SESSION_ID,
           larkAppId: env.BOTMUX_LARK_APP_ID,
           ipcPort,
+          ...(env.SESSION_DATA_DIR?.trim() || env.HOME
+            ? { dataDir: resolveBotmuxDataDir({ env }) }
+            : {}),
         });
       }
     }
@@ -203,13 +218,27 @@ export function resolveBotmuxAncestorContext(
   if (sameSession.some(context => (
     context.larkAppId !== nearest.larkAppId
     || context.ipcPort !== nearest.ipcPort
+    || (context.dataDir !== undefined && nearest.dataDir !== undefined
+      && context.dataDir !== nearest.dataDir)
   ))) {
     throw new CurrentActorError('current actor ancestor attestation failed');
   }
   // A daemon restarted from another managed session can legitimately retain
   // that outer session id above the current worker. Select the nearest complete
   // session; resolveCurrentActor then binds it to the live process marker.
-  return nearest;
+  // The registry location comes from the same kernel-held ancestor env as the
+  // session id; the caller's own SESSION_DATA_DIR/HOME cannot select it. Every
+  // same-session ancestor must agree on that location when both have one, so a
+  // poisoned wrapper cannot override the genuine CLI's registry. The descriptor
+  // is a routing hint like the env port; only a valid loopback port may replace
+  // the already-valid ancestor port, and the env port stays available as the
+  // fallback for resolveCurrentActor.
+  const { dataDir, ...inherited } = nearest;
+  if (!dataDir) return inherited;
+  const livePort = parseDaemonIpcPort(findOnlineDaemon(nearest.larkAppId, dataDir)?.ipcPort);
+  return livePort === undefined || livePort === inherited.ipcPort
+    ? inherited
+    : { ...inherited, ipcPort: livePort, fallbackIpcPort: inherited.ipcPort };
 }
 
 function isCurrentActorDocument(value: unknown): value is CurrentActorDocument {
@@ -248,7 +277,23 @@ function isCurrentActorDocument(value: unknown): value is CurrentActorDocument {
 export async function resolveCurrentActor(
   options: ResolveCurrentActorOptions,
 ): Promise<CurrentActorDocument> {
-  if (!Number.isSafeInteger(options.ipcPort) || options.ipcPort <= 0 || options.ipcPort > 65_535) {
+  try {
+    return await requestCurrentActor(options, options.ipcPort);
+  } catch (error) {
+    const fallback = options.fallbackIpcPort;
+    if (fallback === undefined || fallback === options.ipcPort) throw error;
+    // A fresh descriptor can still name a daemon that does not own this
+    // session (restart overlap, duplicate publisher). Only a failed attempt
+    // reaches the kernel-held env port; a verified answer is never replaced.
+    return requestCurrentActor(options, fallback);
+  }
+}
+
+async function requestCurrentActor(
+  options: ResolveCurrentActorOptions,
+  ipcPort: number,
+): Promise<CurrentActorDocument> {
+  if (!Number.isSafeInteger(ipcPort) || ipcPort <= 0 || ipcPort > 65_535) {
     throw new CurrentActorError('owning BotMux daemon port is unavailable');
   }
   if (!options.sessionId || options.sessionId.length > 256) {
@@ -257,10 +302,10 @@ export async function resolveCurrentActor(
   let response: Response;
   try {
     response = await (options.fetchImpl ?? loopbackFetchImpl)(
-      `http://127.0.0.1:${options.ipcPort}${CURRENT_ACTOR_ROUTE}`,
+      `http://127.0.0.1:${ipcPort}${CURRENT_ACTOR_ROUTE}`,
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...sessionAccessKeyHeader(options.sessionId) },
         body: JSON.stringify({
           sessionId: options.sessionId,
           ...(options.expectedScheduledTurnId

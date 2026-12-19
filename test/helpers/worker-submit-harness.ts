@@ -1,5 +1,6 @@
 import { vi } from 'vitest';
 import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
+import { TraexRetiredOwnerIdleGate } from '../../src/core/traex-retired-owner-idle.js';
 import { CodexBridgeQueue } from '../../src/services/codex-bridge-queue.js';
 import { InputDeliveryEvidenceTracker } from '../../src/services/input-delivery-evidence.js';
 import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
@@ -79,6 +80,7 @@ export function workerSubmitHarness() {
     usageLimitTracker: { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false },
     syncQueuedTurnsFromMarkerDisk: vi.fn(), readSendMarkers: () => [], queuedTypeAheadTurns: [],
     retiredTurnIds: new Set<string>(),
+    traexRetiredOwnerIdleGate: new TraexRetiredOwnerIdleGate(),
     turnTerminalEmitted: () => false,
     setCaptureIdentity: vi.fn(), markActiveTurnStarted: vi.fn(),
     inflightInputs: { onWrite: vi.fn(), forget: vi.fn(), retire: vi.fn() },
@@ -172,6 +174,11 @@ export function workerSubmitHarness() {
   scope.probeAuthoritativeQueuedActivationEvidence = loadWorkerFunction('probeAuthoritativeQueuedActivationEvidence', scope);
   scope.observeQueuedActivationReceipt = vi.fn(loadWorkerFunction('observeQueuedActivationReceipt', scope));
   scope.observeUnconfirmedQueuedActivation = vi.fn(loadWorkerFunction('observeUnconfirmedQueuedActivation', scope));
+  // RPC send/steer dispatch routes onDispatch through the once-per-generation
+  // preparation guard (module-level WeakMap in worker.ts). Expose both so the
+  // extracted flushPending closure resolves the seam in every submit harness.
+  scope.codexRpcPreparedGenerations = new WeakMap();
+  scope.prepareCodexRpcInputDispatch = loadWorkerFunction('prepareCodexRpcInputDispatch', scope);
   const flush = loadWorkerFunction<() => Promise<void>>('flushPending', scope);
   scope.flushPending = flush;
   return { scope, queue, flush, schedule, recheck, settlements, submitFailureChains, inputDeliveryEvidence, queuedActivationReceipts };

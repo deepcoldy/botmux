@@ -3,6 +3,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
+import type { DaemonSession } from './types.js';
+import { executionDisplayTurnId, sessionExecutionSource } from './session-execution-activity.js';
 import { effectiveBotDisplayName, getBot, getBotBrand } from '../bot-registry.js';
 import { config } from '../config.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -58,6 +60,24 @@ function lookupCrossProcessBotDisplayName(larkAppId: string, dataDir: string): s
   return larkAppId;
 }
 
+/** A queued message can arrive while its predecessor is still writing plans.
+ * Only the exact native write is the start of this attempt. Null means that
+ * no plan can be attributed yet. Other CLIs retain the session-wide view. */
+export function codexPlanStart(ds: DaemonSession, cliId: string | undefined,
+  key?: { turnId: string; dispatchAttempt?: number }): number | null | undefined {
+  if (cliId !== 'codex' && cliId !== 'codex-app') return;
+  const turnId = executionDisplayTurnId(ds);
+  if (!turnId) return null;
+  const source = sessionExecutionSource(ds);
+  const high = ds.turnDispatchAttemptHighWater;
+  const attempt = high?.turnId === turnId ? high.dispatchAttempt : source?.dispatchAttempt;
+  if ((key && (key.turnId !== turnId || key.dispatchAttempt !== attempt))
+    || (source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
+    || ds.lastScreenStatusFromSuppressedFrame || ds.session.hiddenThinkingTurns?.includes(turnId)) return null;
+  const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
+  return execution && execution.workerGeneration === ds.workerGeneration ? execution.startedAtMs : null;
+}
+
 export function readRenderableSessionTaskProgress(opts: {
   larkAppId: string | undefined;
   sessionId: string;
@@ -65,7 +85,8 @@ export function readRenderableSessionTaskProgress(opts: {
   cliSessionId?: string;
   cwd?: string;
   fresh?: boolean;
-  codexTurnReceivedAtMs?: number;
+  turnReceivedAtMs?: number;
+  planSinceMs?: number | null;
   dataDir?: string;
 }): SessionTaskProgressSnapshot | undefined {
   const resolved = resolveBotTaskProgressConfig(opts.larkAppId);
@@ -90,7 +111,8 @@ export function readRenderableSessionTaskProgress(opts: {
     botDisplayName: appId => lookupCrossProcessBotDisplayName(appId, dataDir),
     brand: getBotBrand(opts.larkAppId),
     fresh: opts.fresh,
-    codexTurnReceivedAtMs: opts.codexTurnReceivedAtMs,
+    turnReceivedAtMs: opts.turnReceivedAtMs,
+    planSinceMs: opts.planSinceMs,
   });
   return shouldRenderTaskProgress(snapshot, resolved.minSteps) ? snapshot : undefined;
 }

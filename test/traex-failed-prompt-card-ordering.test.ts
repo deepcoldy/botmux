@@ -17,7 +17,7 @@ vi.mock('../src/im/lark/client.js', () => ({
 
 let cliId = 'traex';
 let replyCardMode: 'legacy' | 'unified' | undefined;
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId, replyCardMode },
     resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',

@@ -515,8 +515,12 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
     height: 100%;
     min-height: 0;
     display: grid;
-    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
     overflow: hidden;
+  }
+
+  main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(> .bd-page-utilities) {
+    grid-template-rows: auto auto minmax(0, 1fr);
   }
 
   main:has(.page.bot-defaults-page) .bd-layout {
@@ -4635,6 +4639,7 @@ td code,
   border-radius: 8px;
   background: var(--surface-muted);
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .plugin-tab-button {
@@ -5640,33 +5645,6 @@ input.row-select,
   width: min(520px, calc(100vw - 32px));
 }
 
-.bd-hosted-transport {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin: 16px 20px 0;
-  padding: 12px 14px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-lg);
-  background: var(--surface-muted);
-}
-
-.bd-hosted-transport > div {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-
-.bd-hosted-transport small {
-  color: var(--muted);
-  line-height: 1.5;
-}
-
-.bd-hosted-transport > button {
-  flex: 0 0 auto;
-}
-
 .revert-direct-console-link {
   width: fit-content;
 }
@@ -5683,13 +5661,6 @@ input.row-select,
 .revert-direct-force input {
   flex: 0 0 auto;
   margin-top: 3px;
-}
-
-@media (max-width: 560px) {
-  .bd-hosted-transport {
-    align-items: stretch;
-    flex-direction: column;
-  }
 }
 
 .onboarding-card {
@@ -6674,6 +6645,7 @@ dialog.onboarding-dialog::backdrop {
   padding: 0 14px;
   border-bottom: 1px solid var(--border-soft);
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 #g-drawer .g-manage-tabs button {
@@ -9864,16 +9836,20 @@ body.theme-menu-open .topbar-status-pop {
   opacity: 0.65;
   transition: transform 140ms ease;
 }
-body:not(.theme-menu-open) .topbar-status-menu.topbar-status-auto-open .connection-status::after,
 body:not(.theme-menu-open) .topbar-status-menu.is-open .connection-status::after {
   transform: translateY(-35%) rotate(225deg);
 }
+/* 弹层 portal 到 body：fixed + 行内 top/left 由 getBoundingClientRect 计算并夹紧，
+   不再挂在 .topbar-status-menu 的绝对定位上下文里，避免被移动端顶栏下方的导航栏
+   堆叠上下文遮挡或被 overflow 裁切。max-height 同样由 JS 按视口剩余高度给出。 */
 .topbar-status-pop {
-  position: absolute;
-  top: calc(100% + 10px);
-  left: 50%;
-  z-index: 70;
+  position: fixed;
+  z-index: 2000;
   width: 300px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 78px;
   align-items: center;
@@ -9888,30 +9864,27 @@ body:not(.theme-menu-open) .topbar-status-menu.is-open .connection-status::after
   transform-origin: top right;
   opacity: 0;
   pointer-events: none;
-  translate: -50% 0;
   transform: translateY(4px) scale(.98);
   transition:
     opacity var(--t-fast),
     transform var(--t-fast);
 }
-body:not(.theme-menu-open) .topbar-status-menu.topbar-status-auto-open .topbar-status-pop,
-body:not(.theme-menu-open) .topbar-status-menu.is-open .topbar-status-pop {
+body:not(.theme-menu-open) .topbar-status-pop.is-open {
   opacity: 1;
   pointer-events: auto;
   transform: none;
 }
-@media (hover: hover) {
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):hover .connection-status::after,
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):has(.topbar-status-pop:hover) .connection-status::after {
-    transform: translateY(-35%) rotate(225deg);
-  }
-
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):hover .topbar-status-pop,
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):has(.topbar-status-pop:hover) .topbar-status-pop {
-    opacity: 1;
-    pointer-events: auto;
-    transform: none;
-  }
+/* 触发按钮上的无打扰 attention 指示点：不再自动弹层，只在有待处理项时给一个安静信号。 */
+.topbar-status-attention-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--warning);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 70%, transparent);
+  flex: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .topbar-status-pop { transition: none; }
 }
 .topbar-attention-notice {
   grid-column: 1 / -1;
@@ -11394,6 +11367,136 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
   border-color: color-mix(in srgb, var(--danger) 35%, var(--border-soft));
   background: color-mix(in srgb, var(--danger) 10%, var(--surface));
   color: var(--danger);
+}
+/* 档案头 meta 行的紧凑状态胶囊（平台托管 / Oncall 值班），与 ● 在线 胶囊同一视觉语言。
+   取代原先占整行的 .bd-hosted-transport 大横幅和两段长计数文案。 */
+.bd-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  max-width: 100%;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-full);
+  background: var(--surface-muted);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+.bot-defaults-page .bd-meta-chip {
+  min-height: 24px;
+  padding: 0 6px 0 9px;
+  font-size: 10.5px;
+}
+.bd-meta-chip-label {
+  min-width: 0;
+}
+/* 极窄屏（320px 档）英文长文案 + 动作可能超过单行：允许胶囊内部换行而不是溢出，
+   动作按钮保持不拆词；meta 行本身也会把整颗胶囊折到下一行。 */
+@media (max-width: 480px) {
+  .bd-meta-chip {
+    flex-wrap: wrap;
+    row-gap: 3px;
+    white-space: normal;
+  }
+  .bd-meta-chip-label {
+    white-space: normal;
+  }
+  .bd-meta-chip-action {
+    white-space: nowrap;
+  }
+}
+.bd-meta-chip .ui-info-tip {
+  width: 14px;
+  height: 14px;
+}
+.bd-meta-chip .ui-info-mark {
+  width: 13px;
+  height: 13px;
+  font-size: 9px;
+}
+/* 胶囊内的轻量文字动作：不占整块按钮面积，hover/focus 才有淡底。
+   选择器必须带 .bd-meta-chip 祖先：后置的通用 `.page :where(button:not(...))`
+   规则与单类 `.bd-meta-chip-action` 同为 (0,1,0) 且位置更靠后，会用
+   min-height/padding 把动作撑成 32px 通用按钮、把胶囊撑到 34px。提到 (0,2,0)
+   才能稳定压过它（真实浏览器 computed style 回归见
+   dashboard-meta-chip-geometry.e2e.ts）。 */
+.bd-meta-chip .bd-meta-chip-action {
+  flex: 0 0 auto;
+  margin: 0 -2px 0 1px;
+  padding: 3px 7px;
+  min-height: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--accent-strong);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1.2;
+  cursor: pointer;
+}
+.bd-meta-chip .bd-meta-chip-action:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.bd-meta-chip .bd-meta-chip-action:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+/* 正常托管：accent 轻染，能被注意到但不抢在线状态的绿色。 */
+.bd-hosted-chip {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  color: var(--accent-strong);
+}
+/* 恢复未完成：警示色胶囊，保证在 meta 行里不漏提醒。
+   浅色主题下 #b7791f 压在 12% 琥珀底上只有 ~3.2:1（小字不达 AA 4.5），
+   文字改用更深的 #8a5a00（~5.2:1）；深色主题沿用亮琥珀（~6.8:1）。 */
+.bd-hosted-chip.is-pending {
+  --bd-pending-ink: #8a5a00;
+  border-color: color-mix(in srgb, var(--warning) 42%, var(--border-soft));
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface));
+  color: var(--bd-pending-ink);
+}
+:root[data-theme="dark"] .bd-hosted-chip.is-pending {
+  --bd-pending-ink: var(--warning);
+}
+.bd-hosted-chip.is-pending .bd-meta-chip-action {
+  color: var(--bd-pending-ink);
+}
+.bd-hosted-chip.is-pending .bd-meta-chip-action:hover {
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+.bd-hosted-chip.is-pending .bd-meta-chip-action:focus-visible {
+  outline-color: color-mix(in srgb, var(--warning) 60%, transparent);
+}
+/* InfoTip 浮层里的结构化明细（标题 + 多行说明）。 */
+.bd-meta-tip-body {
+  display: grid;
+  gap: 6px;
+}
+.bd-meta-tip-title {
+  font-size: 12.5px;
+}
+.bd-meta-tip-line {
+  display: block;
+}
+.bd-meta-tip-help {
+  color: color-mix(in srgb, var(--fg) 78%, var(--muted));
+  font-weight: 500;
+}
+/* bot.error 降级卡的 header 没有 meta 行，给胶囊一点与错误文案的间距。 */
+.bd-profile-error-meta {
+  margin: 10px 20px 2px;
+}
+@media (max-width: 560px) {
+  .bd-profile-error-meta {
+    margin-left: 14px;
+    margin-right: 14px;
+  }
 }
 .bd-startup-blocked {
   display: flex;
@@ -15602,6 +15705,18 @@ main:has(.whiteboards-page) {
   width: 132px;
 }
 
+#roles-editor-inject-mode,
+.bot-defaults-page .bd-role-inject-menu {
+  width: max-content;
+  min-width: 148px;
+  max-width: 100%;
+}
+
+#roles-editor-inject-mode .sect-sort-value,
+.bd-role-inject-menu .sect-sort-value {
+  max-width: none;
+}
+
 .roles-profile-apply-controls .roles-apply-group-menu {
   --dropdown-align: start;
   width: 100%;
@@ -16229,6 +16344,7 @@ form.dashboard-toolbar > input[type="text"]:focus {
   background: var(--surface);
   box-shadow: none;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .page :where(.roles-subnav, .team-subnav, .connectors-subnav).insight-tabs .itab {
@@ -17098,6 +17214,7 @@ form.dashboard-toolbar > input[type="text"]:focus {
   border-radius: var(--radius-full);
   background: var(--surface);
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .skills-segmented button {
@@ -18633,6 +18750,37 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .settings-group-ops .settings-group-card {
   grid-template-columns: minmax(360px, 5fr) minmax(0, 7fr);
+  /* 左列两行（开机自启 / 版本与更新），右列维护卡跨两行。第二行用 1fr：
+     维护卡比左列两张卡高时，多出的高度被吸收到「版本与更新」行的下方，
+     而不是撑高第一行把自启卡和更新卡拉开。旧布局靠自动放置把三张卡排成
+     「自启/维护」「更新」，再加 align-items: stretch + height:100%，第一行被
+     维护卡拉到同高，自启卡内留下数百 px 空白、更新卡被挤到维护卡下方。 */
+  grid-template-rows: auto 1fr;
+  grid-template-areas:
+    "autostart maintenance"
+    "update maintenance";
+  align-items: start;
+}
+
+.settings-group-ops #settings-autostart {
+  grid-area: autostart;
+}
+
+.settings-group-ops #settings-maintenance {
+  grid-area: maintenance;
+}
+
+.settings-group-ops #settings-update {
+  grid-area: update;
+}
+
+/* 收回通用的 height:100%：左列两张卡按内容取高，不被所在轨道（含 1fr 行）拉伸。
+   维护卡仍可填满跨两行的区域，但内部 align-content:start，内容顶部对齐。 */
+.settings-group-ops #settings-autostart,
+.settings-group-ops #settings-update,
+.settings-group-ops #settings-autostart .settings-card,
+.settings-group-ops #settings-update .settings-card {
+  height: auto;
 }
 
 .settings-group-card > .settings-block {
@@ -19210,6 +19358,15 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
   .settings-group-ops .settings-group-card {
     grid-template-columns: 1fr;
+    grid-template-rows: auto;
+    grid-template-areas: none;
+  }
+
+  /* 单列时取消命名区域放置，按 DOM 顺序自然堆叠（自启 → 维护 → 更新）。 */
+  .settings-group-ops #settings-autostart,
+  .settings-group-ops #settings-maintenance,
+  .settings-group-ops #settings-update {
+    grid-area: auto;
   }
 
   .settings-group-main .settings-vc-block {
@@ -21451,6 +21608,7 @@ main:has(.workflows-page .v3r-runs-section) .v3r-run-list {
   background: var(--surface);
   box-shadow: none;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 .insights-page .itab {
   display: inline-flex;
@@ -22498,7 +22656,35 @@ dialog select[multiple]:hover:not(:disabled) {
 }
 
 .bot-defaults-page .bd-layout {
-  grid-template-columns: 232px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.bot-defaults-page .bd-heading-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  min-width: 0;
+}
+.bot-defaults-page .bd-bot-selector {
+  --dropdown-align: start;
+  width: 280px;
+  max-width: 100%;
+  min-width: 0;
+}
+.bd-bot-selector .sect-sort-trigger { width: 100%; min-height: 38px; }
+.bd-bot-selector .sect-sort-value { flex: 1; min-width: 0; max-width: none; }
+.bd-bot-choice { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bd-bot-choice .orb-avatar { width: 24px; height: 24px; flex: none; }
+.bd-bot-choice strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-bot-choice small { flex: none; margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.sect-sort-pop[data-menu~="bd-bot-selector"] {
+  width: min(420px, calc(100vw - 24px));
+  min-width: min(280px, calc(100vw - 24px));
+}
+@media (max-width: 600px) {
+  .bot-defaults-page .bd-heading-title { width: 100%; }
+  .bot-defaults-page .bd-bot-selector { flex: 1 1 200px; width: auto; }
 }
 
 .bot-defaults-page .bd-detail {
@@ -22513,13 +22699,27 @@ dialog select[multiple]:hover:not(:disabled) {
   background-image: none;
 }
 
+.bot-defaults-page .bd-profile-overview {
+  border: 1px solid var(--border-soft);
+  border-bottom: 0;
+  border-radius: 14px 14px 0 0;
+  background: var(--workspace-card-bg);
+}
+/* 没有分类/筛选导航时，概览自身就是完整卡片：补回底边与下圆角。 */
+.bot-defaults-page .bd-profile-no-nav .bd-profile-overview {
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 14px;
+  box-shadow: var(--sh-sm);
+}
+
+/* Keep only navigation sticky; the identity and summary must not cover the form. */
 .bot-defaults-page .bd-profile-chrome {
   position: sticky;
   top: 0;
   z-index: 40;
   overflow: hidden;
   border: 1px solid var(--border-soft);
-  border-radius: 14px;
+  border-radius: 0 0 14px 14px;
   background: var(--workspace-card-bg);
   box-shadow: var(--sh-sm);
 }
@@ -22590,11 +22790,6 @@ dialog select[multiple]:hover:not(:disabled) {
   font-size: 10.5px;
 }
 
-.bot-defaults-page .bd-profile-meta small[data-oncall-chat-counts] {
-  gap: 5px;
-  padding-right: 4px;
-}
-
 .bot-defaults-page .bd-name-edit {
   width: 28px;
   min-width: 28px;
@@ -22619,6 +22814,12 @@ dialog select[multiple]:hover:not(:disabled) {
   padding: 0 12px;
   border-top: 1px solid var(--border-soft);
   background: var(--workspace-card-bg);
+  /* 单行横向导航：只允许横向滚动，纵向一律不滚动（下划线伪元素严格收在盒内），
+     避免窄窗下 1–2px 的独立纵向滚动吃掉页面纵向手势。不设 touch-action：默认 auto
+     会把纵向平移穿透给外层滚动容器，同时保留双指缩放。 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
 }
 
 .bd-summary-strip {
@@ -22634,7 +22835,7 @@ dialog select[multiple]:hover:not(:disabled) {
   justify-content: stretch;
   justify-items: start;
   min-width: 0;
-  min-height: 52px;
+  min-height: 46px;
   padding: 7px 10px;
   border: 1px solid var(--border-soft);
   border-radius: 10px;
@@ -22780,7 +22981,7 @@ dialog select[multiple]:hover:not(:disabled) {
 .bot-defaults-page .bd-tab::after {
   position: absolute;
   right: 9px;
-  bottom: -1px;
+  bottom: 0;
   left: 9px;
   height: 2px;
   border-radius: 2px 2px 0 0;
@@ -22823,6 +23024,76 @@ dialog select[multiple]:hover:not(:disabled) {
   font-size: 10.5px;
   line-height: 1.3;
   white-space: nowrap;
+}
+
+/* 导航条右端：键盘提示 + Oncall 工作台动作入口。 */
+.bot-defaults-page .bd-tab-bar-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  min-width: 0;
+}
+
+.bot-defaults-page .bd-oncall-divider {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  background: var(--border-soft);
+}
+
+/* Oncall 值班是独立工作台入口，用轻量胶囊动作按钮与下划线配置 Tab 区分。 */
+.bot-defaults-page .bd-oncall-entry {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-full);
+  background: var(--surface-muted);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+}
+
+.bot-defaults-page .bd-oncall-entry:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  color: var(--fg);
+}
+
+.bot-defaults-page .bd-oncall-entry.active,
+.bot-defaults-page .bd-oncall-entry[aria-current="page"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.bot-defaults-page .bd-oncall-entry:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 66%, transparent);
+  outline-offset: 2px;
+}
+
+.bot-defaults-page .bd-oncall-entry .oncall-v2-dot {
+  margin: 0;
+}
+
+.bot-defaults-page .bd-oncall-entry-arrow {
+  flex: none;
+  opacity: 0.72;
+  transition: transform var(--t-fast), opacity var(--t-fast);
+}
+
+.bot-defaults-page .bd-oncall-entry:hover .bd-oncall-entry-arrow {
+  opacity: 1;
+  transform: translate(1px, -1px);
 }
 
 .bot-defaults-page .bd-tab-panels {
@@ -23068,12 +23339,23 @@ dialog select[multiple]:hover:not(:disabled) {
     padding-right: 0;
     padding-left: 0;
     overflow-x: auto;
+    overflow-y: hidden;
     overscroll-behavior-x: contain;
   }
 
   .bot-defaults-page .bd-tabs {
     flex: 0 0 auto;
     padding: 0 6px;
+  }
+
+  .bot-defaults-page .bd-tab-bar-end {
+    flex: 0 0 auto;
+    gap: 8px;
+    padding-right: 8px;
+  }
+
+  .bot-defaults-page .bd-oncall-entry {
+    min-height: 32px;
   }
 
   .bot-defaults-page .bd-tab-hint {
@@ -23453,10 +23735,6 @@ dialog select[multiple]:hover:not(:disabled) {
 
 .bot-defaults-page .bd-role-inject > .bd-subsection-title {
   margin: 0;
-}
-
-.bot-defaults-page .bd-role-inject-menu {
-  min-width: 148px;
 }
 
 /* Bot-config toggle-rows all carry a single-line label, so the switch should
@@ -24018,10 +24296,22 @@ dialog select[multiple]:hover:not(:disabled) {
 }
 
 .sect-sort-pop[data-menu~="bd-field-menu"] {
-  width: var(--anchor-width);
-  min-width: var(--anchor-width);
+  /* 不再锁死成触发器宽度：触发器可能只显示短选项（如「停止发送」），而另一个选项
+     更长（「改发到群顶层（默认）」），锁宽会把长选项裁成省略号。按选项内容自然
+     展开，同时不窄于触发器与全局最小宽度；窄屏用视口宽度兜底，长列表仍可纵向滚动。 */
+  width: max-content;
+  min-width: max(var(--dropdown-popover-min-width), var(--anchor-width, 0px));
+  max-width: min(480px, calc(100vw - 16px));
   max-height: min(280px, 42vh, var(--available-height, 100vh));
   overflow-y: auto;
+}
+
+/* 话题策略下方的场景说明：<small> 默认 inline，纵向 margin 不生效，会紧贴下拉；
+   弹层与触发器之间有 8px 间隙，inline 文字的字顶会露进这条缝、被弹层切成残线。
+   改成 block 并留出 12px，让首行文字整体落在不透明弹层之下。 */
+.bot-defaults-page .bd-subsection > .bd-section-note[data-topic-unavailable-scene] {
+  display: block;
+  margin-top: 12px;
 }
 
 /* 下拉选项的第二行说明（hint）：标题单行省略，副文案可折行，整块按钮变高、
@@ -24065,6 +24355,70 @@ dialog select[multiple]:hover:not(:disabled) {
 
 .sect-sort-pop .sect-sort-item[data-selected] .sect-sort-option-hint {
   color: color-mix(in srgb, var(--accent-strong) 72%, var(--muted));
+}
+
+/* ── 选项前置头像 / 图标（DropdownOption.leading）─────────────────────────
+   只有传了 leading 的选项才带 .sect-sort-item-leading，普通选项的单行 /
+   两行卡片布局逐字不变。头像固定 24px 不收缩，右侧文字列 min-width:0 正常
+   截断 / 换行；这里用更高特异性覆盖上面 :has(.sect-sort-option) 的纵向排列。 */
+.sect-sort-pop .sect-sort-item.sect-sort-item-leading:has(.sect-sort-option-leading) {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+.sect-sort-pop .sect-sort-item .sect-sort-option-leading {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+}
+.sect-sort-pop .sect-sort-item .sect-sort-option-leading .orb-avatar {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.sect-sort-pop .sect-sort-item-leading .sect-sort-option {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.sect-sort-pop .sect-sort-item .sect-sort-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* DropdownField 收起态里选中项的前置头像（Oncall 顶栏 Bot 切换等）。 */
+.dropdown-field-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.dropdown-field-choice .orb-avatar {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.dropdown-field-choice-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Oncall 顶栏 Bot 切换的触发器很窄（面包屑 max-width 220px），而 bd-field-menu
+   弹层默认锁死锚点宽度；加了头像后文字列会被挤到把短名字截成「值班…」。
+   这个菜单的弹层改为按需加宽，移动端仍收进视口。 */
+.sect-sort-pop[data-menu~="oncall-bot-menu"] {
+  width: min(280px, calc(100vw - 24px));
+  min-width: min(210px, calc(100vw - 24px));
+}
+.oncall-bot-menu {
+  --dropdown-align: start;
 }
 /* ═══ 会话/目录模式：紧凑选项组 + 独立示例侧栏（mode-diagrams.tsx） ═══
    主页只放「单选钮 + 名称 + 一句机制说明」，大图收进「查看示例」侧栏。
@@ -24462,6 +24816,7 @@ dialog select[multiple]:hover:not(:disabled) {
   gap: 8px;
   padding: 2px 16px 12px;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
 }
 
@@ -31571,7 +31926,10 @@ button.skills-issue-badge:hover {
    内边距是关键：它把**裁切框**（padding box）撑得比行框大，净空不再取决于字体度量，
    换任何一套中文字体都还剩 ≥1px。改这些数之前先跑 glyphscan 逐像素体检。 */
 .wb-session-title { overflow: hidden; color: var(--wb-text); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.wb-session-meta { display: flex; justify-content: space-between; gap: 6px; min-width: 0; color: var(--text-3); font-size: 11px; }
+.wb-session-meta { display: flex; align-items: center; min-width: 0; color: var(--text-3); font-size: 11px; line-height: 16px; }
+.wb-session-meta > :is(.wb-session-kind, .wb-session-reason) { margin-inline-end: 8px; }
+.wb-session-meta > time { padding-inline-start: 8px; }
+.wb-session-meta > :is(.wb-session-chat, .wb-session-agent, .wb-session-runtime):has(+ .wb-unread-dot) { margin-inline-end: 8px; }
 /* meta 行每一格都是 flex 拉伸项，高度由行里最高的那个（徽标 18px）定；给它们加
    1px 上下内边距只是把行框在**既有高度内**往里缩，meta 行总高不变，不吃预算。 */
 .wb-session-meta > span:not(.wb-session-kind) {
@@ -31580,8 +31938,18 @@ button.skills-issue-badge:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.wb-session-meta time { flex: none; padding-block: 1px; }
-.wb-session-reason { color: var(--wb-warning); }
+.wb-session-meta time { flex: none; padding-block: 1px; margin-left: auto; }
+.wb-session-reason { color: var(--wb-warning); max-width: 42%; }
+.wb-session-chat { color: var(--text-2); font-weight: 500; }
+.wb-session-meta .wb-session-runtime { flex-shrink: 0; max-width: 52%; }
+.wb-session-meta > :is(.wb-session-chat, .wb-session-agent) + :is(.wb-session-agent, .wb-session-runtime)::before {
+  content: ' · ';
+  white-space: pre;
+}
+/* The virtualizer adds 18px when the rail is narrow. Share the two gaps. */
+.wb-session-row .wb-session-copy:has(.wb-session-extra) { gap: 2px; }
+.wb-session-meta.wb-session-extra { min-height: 18px; }
+.wb-session-extra .wb-session-runtime { max-width: 78%; }
 .wb-session-empty { position: absolute; inset: 60px 8px auto; color: var(--wb-faint); text-align: center; }
 
 /* 分栏带整条透明，只留中间一颗握把。原来这 5px 是一条实色带（比会话栏底色还亮，
@@ -32461,9 +32829,6 @@ body:has(.workbench-route-host) { min-width: 0; }
      净空恒 ≥1px。nowrap 仍要保留：两个字的徽标不能折行。 */
   white-space: nowrap;
 }
-/* meta 行是 space-between 的两栏（描述 | 时间）。插进徽标就变成三栏，自由空间
-   会被均分到徽标和描述之间。让描述吃掉剩余空间，恢复「左对齐 + 时间靠右」。 */
-.wb-session-kind + span { margin-right: auto; }
 
 /* 定位成功后的短暂确认态 */
 .wb-session-row-action.is-locate.is-located { color: var(--ok); }
@@ -32484,11 +32849,9 @@ body:has(.workbench-route-host) { min-width: 0; }
   border-radius: 50%;
   background: var(--wb-accent);
 }
-/* meta 行原本靠 space-between 撑成「描述 | 时间」两栏，插进未读点就成了三栏，
-   没有类型徽标的行会把点甩到行中间。让第一栏（没有徽标时就是描述本身）吃掉
-   剩余空间，点和时间就永远贴在右边。有徽标的行由上面的 .wb-session-kind + span
-   规则负责，两条规则互斥，任何一行都只会有一个 auto 外边距。 */
-.wb-session-meta > span:first-child:not(.wb-session-kind) { margin-right: auto; }
+/* 未读点和时间一起靠右。 */
+.wb-session-meta .wb-unread-dot { margin-left: auto; }
+.wb-session-meta .wb-unread-dot + time { margin-left: 0; }
 
 /* 分组维度下拉：和栏头的收起按钮同一套线条语言（透明底 + 1px 描边 + 24px 高）。
    全站的 select 基线规则（min-height 34px / padding 7px 11px / 右侧 30px 留给箭头）
@@ -32699,6 +33062,13 @@ body:has(.workbench-route-host) { min-width: 0; }
     border-radius: 0;
     font-size: 12px;
   }
+  /* 选中时操作按钮常驻，给最下面的模型和思考强度留出完整一行。 */
+  .wb-session-row:has(.wb-session-extra) .wb-session-row-actions {
+    top: 3px;
+    transform: none;
+    height: 44px;
+  }
+  .wb-session-row:has(.wb-session-extra) .wb-session-row-actions > * { height: 44px; }
 }
 
 /* ⋯ 菜单：`⋯` 是单按钮，不套容器底板 —— 给一个按钮加一个盒子只是多一块噪声。
@@ -34228,7 +34598,7 @@ a.card-menu-item {
 .message-listener-tab::after {
   position: absolute;
   right: 10px;
-  bottom: -1px;
+  bottom: 0;
   left: 10px;
   height: 2px;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
@@ -34673,7 +35043,7 @@ a.card-menu-item {
      the same specificity and comes later, so it would otherwise squeeze the
      workspace into a sliver on phones. */
   .message-listener-page .roles-layout { grid-template-columns: minmax(0, 1fr); }
-  .message-listener-tab-bar { padding: 0 8px; overflow-x: auto; overscroll-behavior-x: contain; }
+  .message-listener-tab-bar { padding: 0 8px; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; }
   .message-listener-panel-head { padding: 12px 16px; }
   .message-listener-split { margin: 0 12px 16px; }
   .message-listener-banner { margin: 0 12px 12px; }
@@ -35227,8 +35597,20 @@ a.card-menu-item {
 /* ── 管理 → 终端（宿主网页终端）──────────────────────────────────────────────
    终端区本身固定深色（与会话终端页同一套 Tokyo Night 底色），外框跟随 dashboard 主题。
    终端节点由 host-terminal-client.ts 命令式挂进 .terminal-host，React 不管它的子节点。 */
+.chrome-body:has(.terminal-page) {
+  padding: 0;
+  gap: 0;
+}
+
+.workspace:has(.terminal-page) {
+  margin-left: var(--sidebar-w, 248px);
+  padding: 0;
+}
+
 main:has(.terminal-page) {
-  padding-bottom: 12px;
+  width: 100%;
+  margin-right: 0;
+  padding: 0;
   overflow: hidden;
 }
 
@@ -35238,10 +35620,10 @@ main:has(.terminal-page) {
   gap: 0;
   height: 100%;
   min-height: 0;
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   overflow: hidden;
   background: #1a1b26;
-  box-shadow: var(--sh-md);
+  box-shadow: none;
   animation: none;
 }
 
@@ -35269,6 +35651,7 @@ main:has(.terminal-page) {
   align-items: flex-end;
   gap: 2px;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
 }
 
@@ -35439,7 +35822,7 @@ main:has(.terminal-page) {
 
 .terminal-host {
   position: absolute;
-  inset: 6px 4px 4px 10px;
+  inset: 0;
   /* xterm 内部层（WebGL 的 link-layer 画布、helpers、滚动条）各自带 z-index，不隔离会
      越过下面的退出提示条，把按钮点击吃掉。 */
   z-index: 0;
@@ -35460,6 +35843,15 @@ main:has(.terminal-page) {
 
 .host-terminal-view .xterm {
   height: 100%;
+}
+
+.host-terminal-view.is-fixed-grid {
+  overflow: auto;
+}
+
+.host-terminal-view.is-fixed-grid .xterm {
+  height: auto;
+  min-height: 100%;
 }
 
 .host-terminal-view .xterm-viewport {
@@ -35716,6 +36108,7 @@ html.terminal-immersive-lock body {
   gap: 6px;
   padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
   overflow-x: auto;
+  overflow-y: hidden;
   background: #15161e;
   scrollbar-width: none;
   -webkit-user-select: none;
@@ -35782,15 +36175,17 @@ html.terminal-immersive-lock body {
     padding: 0 8px;
   }
 
-  .terminal-host {
-    inset: 4px 2px 2px 6px;
-  }
-
   .terminal-picker {
     top: 38px;
     width: calc(100% - 12px);
     /* 选择器挂在顶栏里，百分比会按顶栏高度算；按可视区（沉浸时随软键盘变）给上限。 */
     max-height: min(560px, calc(var(--vv-height, 100dvh) - 56px));
+  }
+}
+
+@media (max-width: 980px) {
+  .workspace:has(.terminal-page) {
+    margin-left: 0;
   }
 }
 
@@ -35996,6 +36391,7 @@ dialog.command-palette-dialog::backdrop {
   gap: 4px;
   padding: 8px 12px;
   overflow-x: auto;
+  overflow-y: hidden;
   border-bottom: 1px solid var(--border-soft);
   scrollbar-width: none;
 }
@@ -36371,6 +36767,7 @@ dialog.command-palette-dialog::backdrop {
   background: var(--surface);
   max-width: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 .dboard-tabs > button {
   display: inline-flex;
@@ -38888,7 +39285,10 @@ dialog.workspace-agents-dialog.is-fullscreen {
 .entry-stats th { color: var(--muted); white-space: nowrap; }
 .entry-stats td:nth-last-child(-n+2), .entry-stats th:nth-last-child(-n+2) { text-align: end; font-variant-numeric: tabular-nums; }
 /* Oncall workspace and the compact entry on the Common tab. */
-.bd-summary-strip { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
+.bd-summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container (min-width: 700px) {
+  .bd-summary-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 .bd-summary-strip > [data-bd-summary="oncall-self-improve"] {
   background: color-mix(in srgb, var(--accent) 7%, var(--surface));
   border-color: color-mix(in srgb, var(--accent) 27%, var(--border-soft));
@@ -39115,7 +39515,7 @@ dialog.workspace-agents-dialog.is-fullscreen {
   font: inherit; border: 0; box-shadow: none; padding: 0; border-radius: 0; cursor: pointer;
   background: transparent; text-align: start; color: var(--muted);
 }
-.oc-board .oc-top nav { gap: 24px; border-bottom: 1px solid var(--border-soft); overflow-x: auto; scrollbar-width: thin; }
+.oc-board .oc-top nav { gap: 24px; border-bottom: 1px solid var(--border-soft); overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
 .oc-board .oc-top nav button { white-space: nowrap; padding: 4px 0 12px; border-bottom: 2px solid transparent; font-weight: 550; }
 .oc-board .oc-top nav button[aria-current] { color: var(--accent); border-bottom-color: currentColor; }
 .oc-board .oc-top nav button:hover, .oc-board .oc-link:hover, .oc-board :is(.oc-rule,.oc-row):hover strong { color: var(--accent); }
@@ -39213,13 +39613,14 @@ dialog.workspace-agents-dialog.is-fullscreen {
 /* Only expand a mounted, active Feishu Oncall workspace. */
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) > :is(.page-heading,.bd-page-utilities),
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) .bd-layout > .bd-roster,
-.bd-profile:has(#bd-panel-oncall:not([hidden])) > .bd-profile-chrome { display: none; }
+/* 档案级横幅（Agent 关联 / 启动阻断）同样收进配置页，不能露在工作台顶栏上方：
+   JSX 在 oncall 页签不渲染它们，这里再兜底任何仍挂载的入口。 */
+.bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome, .bd-agent-linked, .bd-startup-blocked) { display: none; }
 main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) {
   grid-template-rows: minmax(0,1fr); gap: 0;
 }
-.page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) .bd-layout {
-  grid-template-columns: minmax(0,1fr); max-width: 1140px; width: 100%; margin-inline: auto;
-}
+/* 宽度与普通 Bot 配置完全一致：.bd-layout 沿用全站 max-width:1680px 与全宽网格，
+   不再单独收到 1140px 居中——否则从配置页切入 Oncall 时整块突然内缩、跳变突兀。 */
 .bd-profile:has(#bd-panel-oncall:not([hidden])) > .bd-tab-panels { margin: 0; }
 .oc-board { gap: 20px; padding-bottom: 8px; }
 .oc-board .oc-top { display: grid; gap: 19px; min-width: 0; }
@@ -39310,6 +39711,13 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .oc-board .oc-layout [data-oc-section="history"] { margin-bottom: 14px; }
 .oc-board .oc-layout [data-oc-section="history"] + .oncall-improve { margin-top: 0; }
 .oc-board .oc-layout .oc-content { min-width: 0; }
+/* 带左侧亚导航的表单页（自动化 / 自我改进）在超宽屏保持可读行长：去掉外层
+   1140 收缩后，单列表单会被拉到 1500px+。这里只收内容列（≤1080px，窄于该值
+   时不生效，1440 档与全宽一致）；轨迹、反馈等无亚导航、依赖全宽的数据页不受影响。 */
+.oc-board .oc-layout .oc-menu + .oc-content { max-width: 1080px; }
+/* 工作台内的启动阻断告警复用 .bd-startup-blocked 视觉，但去掉档案横幅的外边距，
+   改由 .oc-board 的 grid gap 控制间距。 */
+.oc-board > .bd-startup-blocked { margin: 0; }
 .oc-board .oc-layout .oncall-v2-automation .bd-section-title[data-oc-section] {
   color: var(--fg); font-size: 15px; line-height: 22px; margin: 0 0 14px;
 }
@@ -39346,7 +39754,7 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 @container oncall (max-width: 760px) {
   .oc-board .oc-split, .oc-board .oc-layout { grid-template-columns: minmax(0,1fr); gap: 12px; }
   .oc-board .oc-menu {
-    flex-direction: row; overflow-x: auto; white-space: nowrap; scrollbar-width: none;
+    flex-direction: row; overflow-x: auto; overflow-y: hidden; white-space: nowrap; scrollbar-width: none;
     top: var(--oc-head-height,130px); z-index: 3; background: var(--workspace-bg); padding-block: 7px;
   }
   .oc-board .oc-menu button[data-oc-option] { flex: none; }
@@ -39803,6 +40211,15 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .oc-board :is(.oc-filters,.oc-storage,.oc-meta) { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px 0; }
 .oc-board .oc-filters { border-bottom: 1px solid var(--border-soft); }
 .oc-board :is(.oc-filters,.oc-storage) .bd-field-menu { width: auto; min-width: 100px; max-width: min(280px,100%); }
+.oc-board .oc-trace-search {
+  height: 34px; min-width: 160px; flex: 0 1 220px; box-sizing: border-box;
+  border: 1px solid var(--border-soft); border-radius: 8px; padding: 6px 10px;
+  background: var(--surface); color: var(--fg); font: inherit; font-size: 12px;
+}
+.oc-board .oc-session-mode {
+  display: inline-block; padding: 0 5px; border-radius: 4px;
+  font-size: 11px; line-height: 1.5; background: var(--surface-muted); color: var(--fg);
+}
 .oc-board .oc-session {
   width: 100%; display: grid; grid-template-columns: 36px minmax(0,1fr) auto 14px; align-items: center;
   gap: 18px; font: inherit; font-variant-numeric: tabular-nums; color: var(--muted); text-align: left;
@@ -40083,9 +40500,124 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .session-injection-result { margin-top: 12px; }
 .session-injection-result p { margin: 6px 0; }
 
-.session-injection-fleet { margin: 8px 0 16px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
-.session-injection-fleet-all { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-.session-injection-fleet-bots { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 16px; margin: 8px 0; max-height: 220px; overflow-y: auto; }
-.session-injection-fleet-bots label { display: flex; align-items: center; gap: 8px; font-weight: 400; }
-.session-injection-fleet-mode { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
-.session-injection-fleet > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }
+/* Read-only Cognition & Wiki Health monitoring panel */
+.cognition-health-panel {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+}
+
+.cognition-summary-pills {
+  justify-content: flex-start;
+}
+
+.cognition-degraded-banner {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border-soft));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cognition-plugin-cards {
+  display: grid;
+  gap: 12px;
+}
+
+.cognition-plugin-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-muted) 42%, transparent);
+}
+
+.cognition-plugin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cognition-plugin-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cognition-plugin-title strong {
+  font-size: 14px;
+  color: var(--fg);
+}
+
+.cognition-plugin-title span {
+  font-size: 12px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.cognition-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.cognition-metric-card > strong {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Pills nested in a metric card must keep the resource-pill row layout and
+   sizing. The shared descendant rules `.metric-card span` / `.metric-card
+   strong` otherwise force every nested span to `display:block` and every
+   nested strong to 28px, stacking the pill label over its count and
+   overflowing the fixed-height pill. */
+.cognition-metric-card .resource-pill {
+  display: inline-flex;
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.cognition-metric-card .resource-pill > span {
+  display: inline;
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.cognition-metric-card .resource-pill strong {
+  display: inline;
+  margin-top: 0;
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: 0;
+}
+
+.cognition-inline-pill {
+  font-weight: 700;
+}
+
+.cognition-top-loops {
+  display: grid;
+  gap: 6px;
+}
+
+.cognition-top-loops-title {
+  margin: 0;
+  font-size: 12px;
+}
+
+.cognition-metrics-hint {
+  margin: 0;
+  font-size: 12px;
+}

@@ -122,7 +122,7 @@ export const SLASH_COMMAND_SHAPE = /^\/[a-z0-9][a-z0-9:_-]*$/;
  * left 11 PTY quick-action buttons that silently did nothing. Any gate deciding
  * "can this CLI receive typed input" must call the predicate below, never
  * hand-write a member of this set. */
-const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff', 'onlyloops']);
+const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff', 'onlyloops', 'linbo']);
 
 /**
  * True for a CLI with no raw-passthrough surface (see
@@ -160,7 +160,7 @@ export function cliSupportsCompactAction(
   cliId: string | undefined,
   opts?: { dshRuntime?: 'official' | 'tui' },
 ): boolean {
-  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' || !cliHasNoRawPassthroughSurface(cliId, opts);
+  return cliId === 'codex-app' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' || !cliHasNoRawPassthroughSurface(cliId, opts);
 }
 
 /** Framed runner CLIs with no general raw-passthrough TUI surface that still
@@ -170,6 +170,7 @@ export function cliSupportsCompactAction(
  * `/list-slash-command` stay in lockstep while preserving
  * `cliHasNoRawPassthroughSurface(cliId) === true` for TUI-only surfaces. */
 const NARROW_FRAMED_PASSTHROUGH_COMMANDS: Readonly<Record<string, readonly string[]>> = {
+  'codex-app': ['/compact'],
   atomcode: ['/compact'],
   qodercli: ['/compact'],
   onlyloops: ['/compact'],

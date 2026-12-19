@@ -1,3 +1,4 @@
+import { withBytedcliRegistrySync } from './bytedcli-registry-context.js';
 import { createSkillMcpRunner } from './bytedcli-skill-mcp.js';
 import { createBytedcliHostApiRunner } from './bytedcli-skill-api-transport.js';
 import { createGitPushHostRunner } from './git-push-host.js';
@@ -8,16 +9,16 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_SCHEMA, BYTEDCLI_EXEC_ERROR_CODES, parseBytedcliExecRequest,
   type BytedcliExecErrorCode, type BytedcliExecResponse, type BytedcliEffectiveIdentity, type BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
-import { parseBytedcliOperation, applyBytedcliOperationDeclarations, isBytedcliWriteLike, BytedcliOperationPolicyError } from './bytedcli-operation-policy.js';
+import { parseBytedcliOperation, parseBytedcliOperationForRequest, applyBytedcliOperationDeclarations, isBytedcliWriteLike, BytedcliOperationPolicyError } from './bytedcli-operation-policy.js';
 import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
 import {bytedcliCommandFlagArity,type BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
 import { resolveProtectedExecutionPeer } from './bytedcli-protected-loopback.js';
 import type { DaemonSession } from './types.js';
 import type { BytedcliAuthorityResult, BytedcliAuthorityRequestContext } from './bytedcli-broker-authority.js';
 import { resolveBytedcliAuthority } from './bytedcli-broker-authority.js';
-import { BytedcliExecutor, type BytedcliExecutionRequest } from './bytedcli-executor.js';
+import { BytedcliExecutor, bytedcliExecutionAuditBase, type BytedcliExecutionRequest } from './bytedcli-executor.js';
 import { createBytedcliHostCredentialResolver, type BytedcliHostCredentialOptions } from './bytedcli-broker-credentials.js';
-import { BytedcliBrokerAudit, ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
+import { BytedcliBrokerAudit, ensureBytedcliPrivateDirectory, type BytedcliAuditSink, type BytedcliAuditRecord } from './bytedcli-broker-audit.js';
 import { BytedcliBrokerError, discoverBytedcliTrustedCli, reuseBytedcliTrustedCli, type BytedcliTrustedCli } from './bytedcli-broker-process.js';
 import { bytedcliContainmentAvailable, markBytedcliStrictSession } from './bytedcli-broker-containment.js';
 import { bytecloudBrokerEnabled } from './identity-policy.js';
@@ -29,7 +30,10 @@ import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { discoverBytedcliCommand, BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import type { BytedcliCommandDiscovery } from './bytedcli-command-discovery-protocol.js';
 import { parseBytedcliCustomCommandPath } from './bytedcli-custom-commands.js';
+import { withBytedcliRegistry } from './bytedcli-registry-host-context.js';
+import { registryCustomPolicy } from './bytedcli-registry-migration.js';
 export interface BytedcliBrokerDependencies {
+  readonly audit?: BytedcliAuditSink;
   readonly requestActorAuthorization?: (input: Pick<BytedcliExecutionRequest, 'authority' | 'signal'>) => Promise<{
     status: import('./provider-auth-request.js').ProviderAuthStatus;
   }>;
@@ -108,17 +112,21 @@ export class BytedcliBroker {
     }
     finally {clearTimeout(timer); signal.removeEventListener('abort', abort); this.discoveries--; this.owners.delete(owner);}
   }
-  operationPolicyStatus(policy?: TriggerUserAuthConfig) {
+  operationPolicyStatus(policy?: TriggerUserAuthConfig,botAppId?:string) {
     // Only selected strict ByteCloud mode previews host rules. Disabling keeps
     // a dormant admin preview without applying policy to legacy execution.
     if (!policy || !bytecloudBrokerEnabled({ ...policy, enabled: true })) return undefined;
     const snapshot = this.deps.operationPolicy?.();
-    return snapshot ? projectBytedcliOperationPolicyStatus(snapshot, policy?.bytedcliOperationPolicy, bytecloudBrokerEnabled(policy)) : undefined;
+    if(!snapshot)return undefined;
+    const project=()=>projectBytedcliOperationPolicyStatus(snapshot,registryCustomPolicy(snapshot.registry,policy?.bytedcliOperationPolicy,botAppId),bytecloudBrokerEnabled(policy));
+    return snapshot.registry?withBytedcliRegistry(snapshot.registry,project):project();
   }
   handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     const owner:BytedcliRequestOwner={controller:new AbortController(),work:Promise.resolve()};
     this.owners.add(owner);
-    owner.work=this.handleRequest(req,res,owner);
+    const snapshot=this.deps.operationPolicy?.();
+    owner.work=snapshot?.errorCode?Promise.resolve(answer(res,403,refusal('operation_policy_invalid')))
+      :snapshot?.registry?withBytedcliRegistry(snapshot.registry,()=>this.handleRequest(req,res,owner,snapshot)):this.handleRequest(req,res,owner,snapshot);
     void owner.work.then(()=>this.owners.delete(owner),()=>this.owners.delete(owner));
     return owner.work;
   }
@@ -128,7 +136,7 @@ export class BytedcliBroker {
     if(owner.sessionId && this.retiring.has(retirementKey(owner.sessionId,generation))){owner.controller.abort();return false;}
     return true;
   }
-  private async handleRequest(req:IncomingMessage,res:ServerResponse,owner:BytedcliRequestOwner):Promise<void>{
+  private async handleRequest(req:IncomingMessage,res:ServerResponse,owner:BytedcliRequestOwner,snapshot?:BytedcliHostOperationPolicySnapshot):Promise<void>{
     if(this.closed)return answer(res,503,refusal('broker_disabled'));
     if(this.preauth>=Math.min(64,this.deps.maxPreauth??64)){res.setHeader('connection','close');return answer(res,503,refusal('busy'));}
     this.preauth++;let preauthHeld=true;
@@ -143,6 +151,14 @@ export class BytedcliBroker {
     // settled; the hard-deadline callback can read it while a post-result
     // recheck is still in flight.
     let settledUpstream: BytedcliUpstreamDiagnostics | undefined;
+    let auditBase: Omit<BytedcliAuditRecord, 'phase'> | undefined;
+    const started = Date.now();
+    const auditResult = async (response: BytedcliExecResponse, revision: number) => {
+      if (!auditBase || !this.deps.audit) return;
+      await this.deps.audit.append({ ...auditBase, phase: 'result', outcome: response.outcome,
+        success: response.outcome === 'completed', errorCode: response.errorCode, failureCode: response.failureCode,
+        exitCode: response.exitCode, resultRevision: revision, durationMs: Date.now() - started, timestamp: new Date().toISOString() });
+    };
     const unsafeWrite=()=>submitted&&write&&executorOutcome!=='rejected';
     const failed=(code:BytedcliExecErrorCode, upstream?:BytedcliUpstreamDiagnostics):BytedcliExecResponse=>{
       const rejected={...refusal(code,requestId,operationId),...(operationEffect?{operationEffect}:{}),...(commandDeclarations?{commandDeclarations}:{}),
@@ -150,9 +166,12 @@ export class BytedcliBroker {
       if(unsafeWrite()){
         // Preserve the code before the uncertain-write override, mirroring the
         // executor, so a broker deadline/recheck conversion stays diagnosable.
-        return {...rejected,effectiveIdentity,outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown',
+        const response: BytedcliExecResponse = {...rejected,effectiveIdentity,outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown',
           ...((BYTEDCLI_EXEC_ERROR_CODES as readonly unknown[]).includes(code)?{failureCode:code}:{})};
+        void auditResult(response, 3).catch(() => undefined);
+        return response;
       }
+      void auditResult(rejected, 3).catch(() => undefined);
       return rejected;
     };
     const abort=()=>controller.abort();
@@ -165,7 +184,7 @@ export class BytedcliBroker {
       requestId=request.requestId;owner.sessionId=request.sessionId;
       owner.workerGeneration=this.deps.currentWorkerGeneration?.(request.sessionId);
       if(owner.workerGeneration!==undefined&&!this.freezeGeneration(owner,owner.workerGeneration))return answer(res,403,failed('execution_stale'));
-      let operation=parseBytedcliOperation(request.argv,request.inputs);operationId=operation.id;write=isBytedcliWriteLike(operation.effect);
+      let operation=parseBytedcliOperationForRequest(request.argv,request.inputs);operationId=operation.id;write=isBytedcliWriteLike(operation.effect);
       operationEffect=operation.effect;
       const peer=await resolveProtectedExecutionPeer(req,rawBody,request.sessionId,'bytedcli-exec',this.deps.findSession ?? (() => undefined));
       if(controller.signal.aborted)return answer(res,408,failed(deadline?'timeout':'cancelled'));
@@ -173,12 +192,16 @@ export class BytedcliBroker {
       // freezeGeneration runs synchronously from host proof, before identity
       // queries, so retirement owns these provider waits as well as execution.
       const result=await this.deps.authority(request.sessionId,peer.peer,operation,{signal:controller.signal,
+        operationPolicySnapshot:snapshot,
         freezeGeneration:generation=>this.freezeGeneration(owner,generation)});
       if(!result.ok)return answer(res,403,failed(result.errorCode));
+      const declarations = [...result.authority.operationPolicy?.globalPolicy?.customCommands??[],...result.authority.operationPolicy?.botPolicy?.customCommands??[]];
+      operation=withBytedcliRegistrySync(result.authority.operationPolicy?.registry, () => parseBytedcliOperation(request.argv,request.inputs,declarations));
+      operationId=operation.id;operationEffect=operation.effect;write=isBytedcliWriteLike(operation.effect);
+      const matches = declarations.filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)));
+      if (matches.length) commandDeclarations = Object.freeze(matches);
+      auditBase = bytedcliExecutionAuditBase({ requestId, operation, authority: result.authority, signal: controller.signal });
       if (/^unknown\.[a-f0-9]{64}$/.test(operation.id)) {
-        const allCustom = [...result.authority.operationPolicy?.globalPolicy?.customCommands??[],...result.authority.operationPolicy?.botPolicy?.customCommands??[]];
-        const matches = allCustom.filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)));
-        if (matches.length) commandDeclarations = Object.freeze(matches);
         operation=applyBytedcliOperationDeclarations(operation,matches);
         operationEffect=operation.effect;write=isBytedcliWriteLike(operation.effect);
       }
@@ -193,11 +216,17 @@ export class BytedcliBroker {
       effectiveIdentity={kind:result.authority.executionIdentity??(operation.effect==='read'?'machine':'actor')};
       submitted=!safe;
       const execution = {requestId,operation,authority:result.authority,signal:controller.signal};
-      let response=safe ? await runBytedcliSafeCommand(execution,this.deps.personalLeases)
+      auditBase = bytedcliExecutionAuditBase(execution);
+      let response=safe ? await runBytedcliSafeCommand(execution,this.deps.personalLeases,
+        lease => { auditBase = bytedcliExecutionAuditBase(execution, lease); })
         : await this.deps.executor.execute(execution);
       executorOutcome=response.outcome;
       settledUpstream=response.upstream;
       effectiveIdentity=response.effectiveIdentity;
+      auditBase = { ...auditBase, executionIdentity: response.effectiveIdentity.kind,
+        accountFingerprint: response.effectiveIdentity.accountFingerprint ?? auditBase.accountFingerprint,
+        ...(response.effectiveIdentity.kind === 'actor' ? { actorOpenId: result.authority.actor?.credentialOpenId,
+          actorUnionId: result.authority.actor?.unionId, accountEmail: result.authority.actor?.verifiedEmail } : {}) };
       if (response.operationEffect !== undefined && response.operationEffect !== operation.effect) {
         operationEffect=response.operationEffect;
         commandDeclarations=response.commandDeclarations;
@@ -208,7 +237,10 @@ export class BytedcliBroker {
       // successful results still require the frozen result-authority check.
       const refused = response.outcome === 'rejected' || response.outcome === 'write_outcome_unknown';
       const after=refused && result.authority.current ? result.authority.current() : await result.authority.recheck();
-      if(after||controller.signal.aborted)return answer(res,403,failed((after??(deadline?'timeout':'cancelled')) as BytedcliExecErrorCode, response.upstream));
+      if(after||controller.signal.aborted) {
+        const rejected = failed((after??(deadline?'timeout':'cancelled')) as BytedcliExecErrorCode, response.upstream);
+        return answer(res,403,rejected);
+      }
       if (!safe && response.outcome === 'rejected' && response.errorCode === 'actor_auth_required'
         && result.authority.executionIdentity === 'actor' && result.authority.personalAuthOpenId
         && this.deps.requestActorAuthorization) {
@@ -225,6 +257,7 @@ export class BytedcliBroker {
         if (!['ready','delivered','pending','undeliverable','unavailable'].includes(status)) status = 'unavailable';
         response = {...response, stderrBase64: Buffer.from(`botmux: authorization=${status}; retry the command after authorization\n`).toString('base64')};
       }
+      if (safe) await auditResult(response, 1);
       answer(res,200,{...response,operationEffect:operationEffect,commandDeclarations});
     }catch(error){
       const code:BytedcliExecErrorCode=error instanceof BytedcliOperationPolicyError?error.code
@@ -266,6 +299,7 @@ export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-brok
   layout:BytedcliHostLayout=freezeBytedcliHostLayout()):BytedcliBroker{
   let executor:BytedcliExecutor|undefined,pending:Promise<BytedcliExecutor>|undefined,closed=false;
   const operationPolicy = createBytedcliHostOperationPolicyReader(layout.privateRoot);
+  const audit = new BytedcliBrokerAudit(layout.auditRoot);
   const discoverTrustedCli=reuseBytedcliTrustedCli(async(signal:AbortSignal):Promise<BytedcliTrustedCli>=>{
     if (layout.unavailableReason || !layout.runtimeStillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
     ensureBytedcliPrivateDirectory(layout.privateRoot);const root=mkdtempSync(join(layout.privateRoot,'probe-'));
@@ -283,14 +317,14 @@ export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-brok
   const getExecutor=()=>pending??=(async()=>{
     const leases=await getLeases();
     const httpApi = (() => {
-      try { return createBytedcliHostApiRunner(layout.networkEnv,layout.runtimeStillCurrent); }
+      try { return createBytedcliHostApiRunner(layout.networkEnv,layout.runtimeStillCurrent,undefined,layout.apiProxyRoutes); }
       catch { return async () => { throw new BytedcliBrokerError('executor_unavailable'); }; }
     })();
     const mcpApi = createSkillMcpRunner(layout.mcpRuntime,layout.networkEnv);
-    executor=new BytedcliExecutor({privateRoot:layout.privateRoot,trustedCli,leases:{machine:r=>leases.machine(r),actor:r=>leases.actor(r),realm:createBytedcliGdprLeaseResolver(layout.gdprMachineFile)},hostApi: input => input.descriptor.id === 'skill-api.oncall.knowledge.search' ? mcpApi(input) : httpApi(input),hostGit:createGitPushHostRunner({git:layout.gitRuntime,networkEnv:layout.networkEnv}),audit:new BytedcliBrokerAudit(layout.auditRoot),networkEnv:layout.networkEnv,dbRuntime:layout.dbRuntime,pythonRuntime:layout.pythonRuntime});
+    executor=new BytedcliExecutor({privateRoot:layout.privateRoot,trustedCli,leases:{machine:r=>leases.machine(r),actor:r=>leases.actor(r),realm:createBytedcliGdprLeaseResolver(layout.gdprMachineFile)},hostApi: input => input.descriptor.url.startsWith('mcp://') ? mcpApi(input) : httpApi(input),hostGit:createGitPushHostRunner({git:layout.gitRuntime,networkEnv:layout.networkEnv}),audit,networkEnv:layout.networkEnv,dbRuntime:layout.dbRuntime,pythonRuntime:layout.pythonRuntime});
     if(closed)await executor.close();return executor;
   })();
-  return new BytedcliBroker({requestActorAuthorization:host.requestActorAuthorization,discoverCommand: (path, signal) => discoverBytedcliCommand(path, {
+  return new BytedcliBroker({audit,requestActorAuthorization:host.requestActorAuthorization,discoverCommand: (path, signal) => discoverBytedcliCommand(path, {
     privateRoot: layout.privateRoot, trustedCli, networkEnv: layout.networkEnv,
   }, signal),findSession:host.findSession,operationPolicy,personalLeases:getLeases,currentWorkerGeneration:id=>host.findSession(id)?.workerGeneration,authority:(sessionId,peer,operation,context)=>resolveBytedcliAuthority({...host,operationPolicy,contains:ds=>{
     if(bytecloudBrokerEnabled(host.policy(ds)))markBytedcliStrictSession(ds);

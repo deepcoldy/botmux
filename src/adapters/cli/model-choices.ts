@@ -54,6 +54,8 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
   'traex': [
     'Seed-Dogfooding-2.0',
     'Doubao-Seed-2.0-Code',
+    'gpt-6.2-sol',
+    'gpt-6.2-astra',
     'gpt-5.5',
     'gpt-5',
     'o3',
@@ -114,4 +116,6 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
   doubao: ['Auto', '豆包 2.1 Lite', '豆包 2.1 Pro', 'DeepSeek V4.1 Flash', 'GPT-6.1 Sol', '豆包 2.1 Turbo'],
   // Local providers and models are discovered on demand via `onlyloops providers --json`.
   onlyloops: ['auto'],
+  // Local and cloud models are discovered on demand via `linbo model list --json`.
+  linbo: ['local'],
 };

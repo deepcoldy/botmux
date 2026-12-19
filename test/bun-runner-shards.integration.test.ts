@@ -206,6 +206,22 @@ test(${JSON.stringify(label)}, async () => {
     expect(result.output).not.toContain('unrequested failure');
   });
 
+  it('uses recorded durations to split medium-weight files into separate real batches', async () => {
+    const dir = fixture({
+      'test/a.test.ts': passing,
+      'test/b.test.ts': passing,
+      'test/c.test.ts': passing,
+      'test/bun-shard-timings.json': JSON.stringify({
+        perFileOverhead: 0,
+        files: { 'test/a.test.ts': 6, 'test/b.test.ts': 6, 'test/c.test.ts': 6 },
+      }),
+    });
+    const result = await launch(dir, []).completed;
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).toContain('3 batchable in 3 batch(es) of <=50, 0 isolated');
+    expect(result.output).toContain('3/3 files green');
+  });
+
   it('keeps completed-file timings after cancellation and leaves the report incomplete', async () => {
     const dir = fixture({
       'test/a.test.ts': passing,
@@ -424,6 +440,29 @@ test('serial', () => {
       return total + (existsSync(path) ? Number(readFileSync(path, 'utf8')) : 0);
     }, 0);
     expect(serialRuns).toBe(1);
+  });
+
+  it('runs the deployment-continuation readiness suite after parallel files by default', async () => {
+    const marker = (name: string, waitMs = 0) => `import { test } from 'bun:test';
+import { writeFileSync } from 'node:fs';
+test('${name}', async () => {
+  const events = process.env.FIXTURE_DIR! + '/events';
+  writeFileSync(events, '${name}:start\\n', { flag: 'a' });
+  if (${waitMs}) await new Promise(resolve => setTimeout(resolve, ${waitMs}));
+  writeFileSync(events, '${name}:end\\n', { flag: 'a' });
+});`;
+    const dir = fixture({
+      'test/a.integration.test.ts': marker('parallel', 300),
+      'test/worker-deployment-continuation.integration.test.ts': marker('deployment'),
+    });
+    const output = join(dir, 'deployment.json');
+    const result = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', { FIXTURE_DIR: dir }).completed;
+    expect(result.code, result.output).toBe(0);
+    const events = readFileSync(join(dir, 'events'), 'utf8').trim().split('\n');
+    expect(events.indexOf('deployment:start')).toBeGreaterThan(events.indexOf('parallel:end'));
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.complete).toBe(true);
+    expect(report.files.at(-1).file).toBe('test/worker-deployment-continuation.integration.test.ts');
   });
 
   it('keeps serial-after failure output, exit status, and complete timings in the shared ledger', async () => {

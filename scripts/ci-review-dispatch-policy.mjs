@@ -803,6 +803,57 @@ export function formatDispatchReceiptComment({
   return lines.join('\n');
 }
 
+/**
+ * Stable marker every approved-dispatch receipt starts with. Only receipt
+ * comments are a trustworthy registry of ci-dispatch run ids for a PR: user
+ * comments may quote arbitrary run URLs (other workflows, other repos), and
+ * rejection comments belong to gates that never start CI.
+ */
+export const DISPATCH_RECEIPT_MARKER = 'CI dispatched for `';
+// Receipts are posted with the built-in GITHUB_TOKEN, so their author is the
+// Actions bot. Trusting only bot-authored receipts prevents a malicious comment
+// from smuggling arbitrary run ids into the cancellation list.
+export const DISPATCH_BOT_LOGIN = 'github-actions[bot]';
+export const CI_DISPATCH_WORKFLOW_PATH = '.github/workflows/ci-dispatch.yml';
+const ACTIONS_RUN_URL_PATTERN = /\/actions\/runs\/([1-9][0-9]*)/g;
+// The receipt's own run link is the only line the formatter builds from the
+// trusted GITHUB_RUN_ID. Other receipt lines echo PR-controlled data (e.g.
+// sensitive file paths), which may itself contain an `/actions/runs/<id>`
+// fragment — or even the words "Workflow run". The label must therefore be
+// anchored to the START of the structural line emitted by
+// formatDispatchReceiptComment (`- **Workflow run**: <url>`); a substring match
+// would let a crafted filename on another line smuggle an arbitrary run id.
+// The formatter escapes CR/LF in file paths, so a filename cannot forge a fresh
+// line. Only the URL tail after the label is scanned.
+const RECEIPT_RUN_LINE_PATTERN = /^\s*(?:[-*]\s+)?\*\*Workflow run\*\*\s*:\s*(\S+)\s*$/i;
+
+/**
+ * Collect unique numeric workflow-run ids from dispatch receipt comments.
+ * Only receipts authored by the Actions bot are accepted: issue comments are
+ * writable by anyone, so a user comment that quotes the receipt marker must
+ * never become a cancellation target. Within a receipt only the anchored
+ * canonical "Workflow run" line is parsed, because the rest of the body
+ * contains attacker-influenced fields (file paths, SHAs). Pure and defensive.
+ */
+export function extractDispatchRunIdsFromReceipts(comments) {
+  const ids = new Set();
+  if (!Array.isArray(comments)) return [];
+  for (const comment of comments) {
+    if (comment?.user?.login !== DISPATCH_BOT_LOGIN) continue;
+    const body = typeof comment?.body === 'string' ? comment.body : '';
+    if (!body.includes(DISPATCH_RECEIPT_MARKER)) continue;
+    for (const line of body.split(/\r?\n/)) {
+      const runLine = line.match(RECEIPT_RUN_LINE_PATTERN);
+      if (!runLine) continue;
+      for (const match of runLine[1].matchAll(ACTIONS_RUN_URL_PATTERN)) {
+        const runId = Number(match[1]);
+        if (Number.isSafeInteger(runId) && runId > 0) ids.add(runId);
+      }
+    }
+  }
+  return [...ids].sort((a, b) => a - b);
+}
+
 export function formatGateRejectionComment({
   reason,
   requestedSha = null,
@@ -1041,8 +1092,132 @@ async function fetchCommitStatuses({ fetchImpl, sleepImpl, apiBase, token, repos
   return { ok: false, statuses: null, error: 'Commit Statuses history exceeds 1000 entries; freshness is inconclusive' };
 }
 
+// Receipt comments are the per-PR dispatch registry (issue_comment runs do not
+// expose their PR number on the Actions run object). 10 pages * 100 comments
+// is far beyond any real PR and bounds the gate's API budget.
+const DISPATCH_RECEIPT_PAGE_LIMIT = 10;
+
+/**
+ * Actively cancel older ci-dispatch runs of the same PR so repeated `/ci`
+ * generations do not pile up on the runner pool.
+ *
+ * Safety invariants:
+ *   • only run ids found in approved-dispatch receipt comments are targeted;
+ *   • only ids strictly smaller than the current run id are cancelled. Run ids
+ *     are globally monotonic, so a newer dispatch can never be cancelled by an
+ *     older gate, and the current run is excluded;
+ *   • every failure is best-effort and reported, never thrown — the new
+ *     dispatch must proceed even if cancellation is unavailable (e.g. token
+ *     lacks actions:write or the run already finished).
+ */
+export async function cancelSupersededDispatchRuns({
+  fetchImpl = globalThis.fetch,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+  apiBase = 'https://api.github.com',
+  token,
+  repository,
+  prNumber,
+  currentRunId,
+  pageLimit = DISPATCH_RECEIPT_PAGE_LIMIT,
+  log = () => {},
+} = {}) {
+  const result = { candidates: [], canceled: [], alreadyFinished: [], skipped: [], errors: [], receiptScanFailed: false };
+  const currentId = Number(currentRunId);
+  if (!repository || !prNumber || !token || !Number.isSafeInteger(currentId) || currentId <= 0) {
+    return result;
+  }
+
+  const receiptRunIds = new Set();
+  for (let page = 1; page <= pageLimit; page += 1) {
+    const commentsRes = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      path: `/repos/${repository}/issues/${prNumber}/comments?per_page=100&page=${page}`,
+    });
+    if (!commentsRes.ok || !Array.isArray(commentsRes.data)) {
+      result.receiptScanFailed = true;
+      result.errors.push({ stage: 'list-comments', error: commentsRes.error ?? 'Comments API returned a non-array response' });
+      log(`[ci-dispatch] Warning: failed to scan PR #${prNumber} receipt comments on page ${page}: ${commentsRes.error ?? 'unexpected response'}`);
+      break;
+    }
+    for (const runId of extractDispatchRunIdsFromReceipts(commentsRes.data)) receiptRunIds.add(runId);
+    if (commentsRes.data.length < 100) break;
+  }
+
+  // Strictly older generations only. Equality is the current run itself.
+  result.candidates = [...receiptRunIds]
+    .filter((runId) => runId < currentId)
+    .sort((a, b) => a - b);
+
+  for (const runId of result.candidates) {
+    // Defense in depth: re-verify the run is actually a CI Dispatch run before
+    // issuing a state-changing cancel. Receipts are bot-authored, but this also
+    // bounds blast radius if parsing ever drifts.
+    const runRes = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      method: 'GET',
+      path: `/repos/${repository}/actions/runs/${runId}`,
+      maxAttempts: 2,
+    });
+    if (!runRes.ok || typeof runRes.data !== 'object' || runRes.data === null) {
+      result.errors.push({ stage: 'get-run', runId, error: runRes.error ?? 'Run API returned a non-object response' });
+      log(`[ci-dispatch] Warning: refusing to cancel run ${runId}: run lookup failed (${runRes.error ?? 'unexpected response'})`);
+      continue;
+    }
+    if (runRes.data.path !== CI_DISPATCH_WORKFLOW_PATH) {
+      result.skipped.push({ runId, reason: `path=${String(runRes.data.path ?? 'unknown')}` });
+      log(`[ci-dispatch] Skipping run ${runId}: path ${String(runRes.data.path ?? 'unknown')} is not ${CI_DISPATCH_WORKFLOW_PATH}`);
+      continue;
+    }
+    if (runRes.data.status === 'completed') {
+      result.alreadyFinished.push(runId);
+      continue;
+    }
+    const cancelRes = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      method: 'POST',
+      path: `/repos/${repository}/actions/runs/${runId}/cancel`,
+      maxAttempts: 2,
+    });
+    if (cancelRes.ok) {
+      result.canceled.push(runId);
+      log(`[ci-dispatch] Cancelled superseded CI dispatch run ${runId} for PR #${prNumber}`);
+    } else if (cancelRes.status === 400 || cancelRes.status === 409) {
+      // Raced to completion between the GET and cancel — expected for
+      // generations that finished while the new gate was being evaluated.
+      result.alreadyFinished.push(runId);
+    } else {
+      result.errors.push({ stage: 'cancel-run', runId, error: cancelRes.error });
+      log(`[ci-dispatch] Warning: failed to cancel superseded run ${runId}: ${cancelRes.error}`);
+    }
+  }
+
+  return result;
+}
+
 const STATUS_LOCK_REF_PREFIX = 'ci-dispatch-locks/';
 const STATUS_LOCK_LEASE_MS = 15 * 60 * 1000;
+
+// Canonical SHA-1 of Git's empty tree object. It is content-independent and
+// identical in every repository, so a lock commit can carry its JSON metadata
+// in the message without referencing any project tree.
+//
+// The lock ref is created by the Actions GITHUB_TOKEN, which has `contents:
+// write` but NOT `workflows: write`. Reusing the PR head tree (which may modify
+// .github/workflows/*) — and especially a fork PR head reachable only via
+// refs/pull/<n>/head — makes GitHub reject the ref update with
+// `403 Resource not accessible by integration`
+// (`x-accepted-github-permissions: contents=write; ...,workflows=write`).
+// Content-free empty-tree commits keep every lock ref clear of workflow paths.
+export const STATUS_LOCK_EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 function statusLockRef(headSha) {
   if (!isValidLowerSha40(headSha)) throw new Error(`Invalid status-lock head SHA: ${headSha}`);
@@ -1119,18 +1294,11 @@ async function acquireCommitStatusLock({
   const ownedLock = (existing) => existing.ok && existing.lock?.acquisitionId === acquisitionId
     ? { commitSha: existing.lock.commitSha, headSha, ref }
     : null;
-  const createLockCommit = async (parentSha) => {
-    const headCommit = await githubRequest({
-      fetchImpl,
-      sleepImpl,
-      apiBase,
-      token,
-      path: `/repos/${repository}/git/commits/${headSha}`,
-    });
-    const treeSha = headCommit.data?.tree?.sha;
-    if (!headCommit.ok || !isValidSha40(treeSha)) {
-      throw new Error(`Failed to resolve status-lock tree for ${headSha}: ${headCommit.error ?? 'invalid tree'}`);
-    }
+  // Lock commits are pure metadata carriers: their message holds the lease
+  // JSON and their tree is the canonical empty tree. They must never reuse the
+  // PR head tree or parent the head commit, or a workflow-touching fork PR
+  // would make the GITHUB_TOKEN ref update fail with 403 (no workflows scope).
+  const createLockCommit = async (parentShas) => {
     const createdAt = new Date(nowImpl()).toISOString();
     const lockCommit = await githubRequest({
       fetchImpl,
@@ -1141,8 +1309,8 @@ async function acquireCommitStatusLock({
       path: `/repos/${repository}/git/commits`,
       body: {
         message: JSON.stringify({ dispatchGeneration, createdAt, acquisitionId }),
-        tree: treeSha,
-        parents: [parentSha],
+        tree: STATUS_LOCK_EMPTY_TREE_SHA,
+        parents: parentShas,
         committer: { name: 'botmux-ci', email: 'botmux-ci@users.noreply.github.com', date: createdAt },
       },
     });
@@ -1164,11 +1332,25 @@ async function acquireCommitStatusLock({
       continue;
     }
 
-    // First acquisition uses compare-and-create. Expired acquisition instead
-    // creates a successor of the exact observed lock commit and fast-forwards
-    // the ref; a competing successor makes this PATCH non-FF and fails closed.
-    const parentSha = expired ? existing.lock.commitSha : headSha;
-    const commitSha = await createLockCommit(parentSha);
+    // First acquisition uses compare-and-create against an orphan content-free
+    // commit (no parent at all, so the ref cannot reach the PR head or its
+    // workflow diff); POST /git/refs is a genuine atomic create-if-absent CAS
+    // (a duplicate returns 422). Expired acquisition instead creates a successor
+    // whose sole parent is the exact observed lock commit and PATCHes the ref
+    // with force:false.
+    //
+    // Caveat (verified against GitHub 2026-12-18): the Git Data PATCH on a
+    // custom namespace such as refs/ci-dispatch-locks/* does NOT enforce
+    // fast-forward even with force:false — a sibling successor is accepted and
+    // last-writer-wins (only refs/heads/* returns 422 for a non-FF). So the
+    // 409/422 handling below is correct defensive logic but the takeover PATCH
+    // is not itself a hard CAS. The practical safety of an expired takeover
+    // rests on the 15m lease, the release-time commitSha comparison, the short
+    // 5-minute job timeout (a live holder can never outlive the lease), and the
+    // generation-freshness gate on status writes. A real conditional-update
+    // primitive for takeover is tracked as a separate follow-up.
+    const parentShas = expired ? [existing.lock.commitSha] : [];
+    const commitSha = await createLockCommit(parentShas);
     const mutation = expired
       ? await githubRequest({
           fetchImpl,
@@ -1585,6 +1767,25 @@ async function runDispatchGateUnlocked({
     log(`[ci-dispatch] Warning: failed to post dispatch receipt comment: ${commentRes.error}`);
   }
 
+  // Newest dispatch wins the runner pool: actively cancel older generations
+  // of this PR. Concurrency groups intentionally stay per-generation (see
+  // ci.yml) so a re-run of an old attempt can never reverse-cancel this run;
+  // this age-ordered API sweep is the missing forward-cancellation half. It is
+  // best-effort and never blocks the approved dispatch.
+  const cancellation = await cancelSupersededDispatchRuns({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    repository,
+    prNumber,
+    currentRunId: runId,
+    log,
+  });
+  if (cancellation.canceled.length > 0) {
+    log(`[ci-dispatch] Superseded-run cleanup for PR #${prNumber}: cancelled ${cancellation.canceled.length} older dispatch run(s)`);
+  }
+
   if (decision.routingReason === 'explicit-self-hosted-external-fork') {
     log(
       `[ci-dispatch] Maintainer explicitly selected self-hosted for external fork PR #${prNumber} `
@@ -1595,7 +1796,7 @@ async function runDispatchGateUnlocked({
     `[ci-dispatch] Approved PR #${prNumber} head=${decision.headSha} base=${decision.baseSha} `
     + `use_self_hosted=${decision.useSelfHosted} reason=${decision.routingReason} generation=${dispatchGeneration}`,
   );
-  return { ...decision, dispatchGeneration, pendingStatusErrors };
+  return { ...decision, dispatchGeneration, pendingStatusErrors, supersededCancellation: cancellation };
 }
 
 async function fetchAllRunJobs({ fetchImpl, sleepImpl, apiBase, token, repository, runId }) {

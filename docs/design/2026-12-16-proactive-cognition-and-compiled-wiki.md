@@ -1,6 +1,6 @@
 # Proactive Cognition × Compiled Wiki: 主动认知与编译式长期记忆架构设计
 
-> 状态：Design v1.0（PR-1 落地 Compiled Wiki 内核、CLI 与 `SessionStart` L1 只读指针注入；PR-2 ~ PR-4 按独立增量推进）
+> 状态：Design v1.1（PR-1 已落地 Compiled Wiki 内核、CLI 与 `SessionStart` L1 只读指针注入；PR-2 落地主动认知核心契约、插件静态声明 `contributions.observations` 与非阻塞有界观测分发器；PR-3 ~ PR-4 按独立增量推进）
 
 ## 1. 背景与定位
 
@@ -98,6 +98,7 @@ PR-1 聚焦**最小闭环、零后台常驻侵入**的 Compiled Wiki 基础设�
 - `botmux wiki init <dir> [--template personal|team|research] [--overwrite] [--json]`
 - `botmux wiki inbox <dir> --source <src> --entity <entity> --title <title> --body <text> [--kind ...] [--ref <ref>] [--confidence low|medium|high] [--json]`
 - `botmux wiki lint <dir> [--no-strict-privacy] [--json]`（校验通过退出码 `0`，存在 Lint 错误退出码 `1`）
+  - 引用式链接定义的标签可以在同一块内跨行，包括引用块和列表项。索引匹配时，标签中的换行和相邻空白按一个空格处理。即使没有正文引用，检查器也会校验定义的目标，并将断链或越界错误定位到定义首行。
 - `botmux wiki index <dir> [--entity <e>] [--max-lines <1..200>] [--max-bytes <32..16384>] [--json]`
 - **会话/沙箱安全护栏**：在 `cli.ts` 接入 `isolatedCliProcess() || isSessionScopedCliProcess()`；受管会话或沙箱内严格拒绝 `init` / `inbox` 写操作（退出码 `2`），仅放行只读 `lint` / `index`。
 
@@ -130,7 +131,7 @@ export interface CompiledWikiConfig {
 
 | 阶段 | PR 主题 | 核心契约与扩展点 | 关键不变量 |
 | --- | --- | --- | --- |
-| **PR-2** | **主动认知契约与只读 Observation Stream** | 确立 `Observation` / `OpenLoop` / `AttentionBudget` 领域契约；新增插件静态声明 `contributions.observations` 与有界异步分发器，从 IM 准入、VC 归一化、定时任务与 Trigger 结案 4 处非阻塞投递事件流。 | 热路径 O(1) 入队零阻塞；每插件独立有界队列（满队丢弃并上报 `droppedSinceLastDelivery`）、2s 超时、不重试与指数退避熔断；严格按 Bot 启用集隔离。 |
+| **PR-2（已落地）** | **主动认知契约与只读 Observation Stream** | 在 `src/core/cognition/types.ts` 确立 `TrustLevel` / `OpenLoop` / `AttentionBudget` / `PluginObservationEvent` / `PluginObservationBatchEnvelope` 领域无关契约；在 `src/core/plugins/observations/` 落地插件静态声明 `dist/observations/index.json`（`contributions.observations`）、`0600` 独立回环 Token（`private/observations.token`）、固定端口与防伪造保留路径（`collectReservedPluginCallbackEndpoints`），以及非阻塞有界分发器 `PluginObservationDispatcher`；在 IM 准入（跳过 OAuth 回调粘贴与内部重入）、VC 会议归一化（活动项 + 转写修订）、定时任务结案（`emitScheduleFiredHook`）与 Trigger 结案（同步 + 异步终态）4 处接入 O(1) 只读事件流。 | 未安装观测插件时热路径零读取配置、零网络与内存开销；每插件独立队列上限 `256`（满队丢最旧并在每 `(plugin, larkAppId)` 维度保守累计 `droppedSinceLastDelivery` 直至 2xx 成功确认）、最大并发 `2`、硬超时 `2s`、单批请求体上限 `64 KiB`（超限保序拆批、单条毒丸剥离/丢弃防死锁）、响应正文忽略上限 `1 KiB`、`3xx` 重定向按失败隔离、不重试；连续 3 次失败指数退避熔断（`5s → 60s`）并在服务重启变更 `(pid, processStart, port)` 时经 `resolveRunningPluginServiceTarget()` 自动恢复；`includeTextPreview` 默认 `false`（元数据优先），队列驻留与投递前双重按 `resolveEffectivePluginIds` 校验防止跨 Bot 或撤权后泄漏。 |
 | **PR-3** | **结构化人机微反馈路由** | 扩展既有卡片回调网关，保留宿主命名空间 `botmux.micro_feedback.{accepted,snoozed,dismissed_noisy,corrected}`，通过 `CardActionProvenance` 按 `open_message_id` 精确路由回发卡源插件，不与内置 `feedback_*` 冲突。 | 强 Provenance 绑定（校验同 `larkAppId`、插件已启用且声明 `microFeedback: true`），任一不满足即 fail-closed 空 ACK；操作者身份仅采信 SDK envelope，生成确定性 `idempotencyKey`。 |
 | **PR-4** | **Dashboard 只读认知与 Wiki 健康面板** | 新增 `contributions.cognitionTelemetry` 只读探测契约与 `GET /api/cognition/overview` 聚合路由，在 Monitoring 页面条件挂载 `<CognitionHealthPanel />`，展示活跃 `OpenLoop`、Wiki Lint 状态与 Shadow 精度/预算指标。 | 严格只读 `GET` + `Cache-Control: no-store` + 管理员鉴权；单插件 3s 超时与 256 KiB 响应上限，异常隔离至 `degradedPlugins` 不影响监控页；无兼容插件时默认隐藏零干扰。 |
 

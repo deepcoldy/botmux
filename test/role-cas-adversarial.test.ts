@@ -11,6 +11,7 @@ import {
   readTeamRoleForDisplay, readTeamRoleInjectMode, readTeamRoleInjectModeStrict, readTeamRoleStrict,
 } from '../src/core/role-resolver.js';
 import { buildTeamRoster } from '../src/services/team-roster.js';
+import { encodeTeamRoleMode, isRoleInjectMode } from '../src/core/role-inject-mode.js';
 import { setBotCapability, clearBotCapability } from '../src/services/bot-profile-store.js';
 import { jsonRes } from '../src/dashboard/http.js';
 
@@ -44,7 +45,7 @@ function mutatedRoute(): typeof handleFederationSpokeApi {
   const scope = {
     readFileSync, unlinkSync, atomicWriteFileSync, MAX_ROLE_BYTES, TeamRoleReadError, invalidateTeamRoleCache,
     teamRolePaths, withTeamRoleLock, readTeamRoleForDisplay, readTeamRoleStrict, readTeamRoleInjectMode,
-    buildTeamRoster, setBotCapability, clearBotCapability, jsonRes, exports: {},
+    buildTeamRoster, setBotCapability, clearBotCapability, encodeTeamRoleMode, isRoleInjectMode, jsonRes, exports: {},
   };
   return new Function('scope', `with(scope) { ${compiled}; return handleFederationSpokeApi; }`)(scope);
 }
@@ -72,6 +73,15 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); rmSync(dataDir, { recursive: true, force: true }); });
 
 describe('role condition request-stream review', () => {
+  it('compares compact snapshots strictly across a concurrent mode-only edit', async () => {
+    await call({ role: 'original', injectMode: 'compact' });
+    expect(await call()).toMatchObject({ role: 'original', injectMode: 'compact' });
+    const edit = { role: 'new', injectMode: 'compact', expectedRole: 'original', expectedInjectMode: 'compact' };
+    expect(await call(edit, async () => { await call({ role: 'original', injectMode: 'once' }); })).toMatchObject({ status: 409 });
+    expect(await call({ ...edit, expectedInjectMode: 'once' })).toMatchObject({ status: 200, injectMode: 'compact' });
+    expect(await call({ ...edit, expectedRole: 'new', injectMode: 'every' })).toMatchObject({ status: 200, injectMode: 'every' });
+  });
+
   it.each(['role', 'injectMode', 'delete'])('preserves a concurrent %s intervention during body delivery', async kind => {
     await call({ role: 'original', injectMode: 'once' }); const snapshot = await call();
     const result = await call({ role: 'replacement', injectMode: 'every', expectedRole: snapshot.role, expectedInjectMode: snapshot.injectMode }, async () => {
