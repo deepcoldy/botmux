@@ -40763,10 +40763,11 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   .bm-mem-last::before { content: none; }
 }
 
-/* ── Bot 配置页 · Persona 原生设计系统 ── */
-.app-shell:has(.page.bot-defaults-page),
-.page.bot-defaults-page,
-:root:has(.sect-sort-pop[data-menu~="bd-bot-selector"]) {
+/* ── Bot 配置页 · Persona 原生设计系统 ──
+   令牌定义在全局 :root：配置页与 portal 到 body 的下拉弹层（.sect-sort-pop）
+   都在 :root 子树内，可经继承拿到同一套明暗令牌；不要用页面祖先或 :root:has(.sect-sort-pop)
+   把弹层令牌和页面选择器混在同一条规则里（K4 弹层 CSS 结构护栏会红）。 */
+:root {
   --p-canvas: #f1f1f4;
   --p-page: #f7f7f9;
   --p-surface: #ffffff;
@@ -40798,9 +40799,7 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   --p-shadow-knob: 0 2px 4px #00000026, 0 1px 1px #0000000f;
 }
 
-:root[data-theme="dark"] .app-shell:has(.page.bot-defaults-page),
-:root[data-theme="dark"] .page.bot-defaults-page,
-:root[data-theme="dark"]:has(.sect-sort-pop[data-menu~="bd-bot-selector"]) {
+:root[data-theme="dark"] {
   --p-canvas: #0b0b0c;
   --p-page: #111113;
   --p-surface: #161618;
