@@ -42599,6 +42599,24 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   height: 32px;
   min-height: 32px;
 }
+/* 企业微信专属格子仍用旧版 .bd-row/.bd-field 单标题结构，拿不到上面 common 面板的紧凑度量；
+   把其中的单行输入框对齐到重设计后的 32px/13px，保持跨平台同类控件一致（wecom 版式 E2E 守）。 */
+.page.bot-defaults-page .bd-tile[data-provider-only="wecom"] input[type="text"]:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file]):not([type=submit]):not([type=button]),
+.page.bot-defaults-page .bd-tile[data-provider-only="wecom"] input[type="number"]:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file]):not([type=submit]):not([type=button]) {
+  height: 32px;
+  min-height: 32px;
+  max-height: 32px;
+  font-size: 13px;
+}
+.page.bot-defaults-page .bd-tile[data-provider-only="wecom"] button.primary[data-action^="save-wecom-"] {
+  font-size: 12.5px;
+}
+.page.bot-defaults-page .bd-tile[data-provider-only="wecom"] .sect-sort-menu > .sect-sort-trigger {
+  height: 32px;
+  min-height: 32px;
+  max-height: 32px;
+  font-size: 13px;
+}
 .page.bot-defaults-page #bd-panel-common .bd-group-card textarea {
   width: calc(100% - 40px);
   height: 84px;
