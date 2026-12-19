@@ -32,6 +32,9 @@ beforeAll(async () => {
 afterAll(async () => { await browser?.close(); await new Promise<void>(done => server ? server.close(() => done()) : done()); });
 
 /** 企业微信专属格子在某个分类里的 DOM id：取自区块登记表（标了 provider: 'wecom'、自成一格的区块）。 */
+/** 企业微信不渲染仅国内飞书可用的值班台分类。 */
+const WECOM_CONFIG_TABS = BOT_DEFAULTS_CONFIG_TABS.filter(tab => tab !== 'oncall');
+
 const wecomTileIds = (tab: BotDefaultsTab) => BOT_DEFAULTS_SECTIONS
   .filter(section => section.provider === 'wecom' && !section.tile && section.tab === tab)
   .map(section => botDefaultsSectionDomId(section.id));
@@ -119,7 +122,7 @@ describe('WeCom bot card layout in the real browser', () => {
   it('puts every WeCom-only tile in one column of the two-column grid, with no overlap and nothing clipped', async () => {
     const {page, errors} = await openWecomCard(1440);
     try {
-      for (const tab of BOT_DEFAULTS_CONFIG_TABS) {
+      for (const tab of WECOM_CONFIG_TABS) {
         const {grid, tiles} = await measurePanel(page, tab);
         const wecom = tiles.filter(tile => tile.wecom);
         const ordinary = tiles.filter(tile => !tile.wecom);
@@ -142,7 +145,7 @@ describe('WeCom bot card layout in the real browser', () => {
     const {page, errors} = await openWecomCard(1440);
     try {
       const runs: Record<string, string[]> = {};
-      for (const tab of BOT_DEFAULTS_CONFIG_TABS) {
+      for (const tab of WECOM_CONFIG_TABS) {
         const layout = await measurePanel(page, tab);
         // 前提：双栏（行轨道是瀑布流用的细轨道，第二栏里有格子）。
         expect(Number.isFinite(layout.autoRow) && layout.tiles.some(tile => tile.x > layout.grid / 4), `${tab}: grid is not in two-column mode`).toBe(true);
@@ -191,7 +194,7 @@ describe('WeCom bot card layout in the real browser', () => {
       const [input, menu, save] = [common.sharedInputs[0], common.sharedMenus[0], common.sharedSaves[0]];
       expect(input && menu && save, 'shared reference controls on the common tab').toBeTruthy();
       const counts = {inputs: 0, menus: 0, saves: 0};
-      for (const tab of BOT_DEFAULTS_CONFIG_TABS) {
+      for (const tab of WECOM_CONFIG_TABS) {
         await measurePanel(page, tab);
         const found = await looks(tab);
         counts.inputs += found.wecomInputs.length;
@@ -223,7 +226,7 @@ describe('WeCom bot card layout in the real browser', () => {
   it('falls back to a single column on a narrow screen without overlap or horizontal overflow', async () => {
     const {page, errors} = await openWecomCard(820);
     try {
-      for (const tab of BOT_DEFAULTS_CONFIG_TABS) {
+      for (const tab of WECOM_CONFIG_TABS) {
         const {grid, tiles} = await measurePanel(page, tab);
         for (const tile of tiles) expect(Math.abs(tile.w - grid), `${tab}: ${tile.id} is not full width in one column`).toBeLessThanOrEqual(1);
         expect(overlaps(tiles), `${tab}: overlapping tiles`).toEqual([]);
