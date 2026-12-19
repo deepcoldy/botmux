@@ -71,6 +71,18 @@ describe('selectContentEncoding', () => {
   it('数组形式头（Node 原始 headers 类型）可解析', () => {
     expect(selectContentEncoding(['gzip', 'br'])).toBe('br');
   });
+
+  it('同 q 时显式声明的编码优先于 * 通配符', () => {
+    expect(selectContentEncoding('gzip, *')).toBe('gzip');
+    expect(selectContentEncoding('*;q=0.8, gzip;q=0.8')).toBe('gzip');
+    expect(selectContentEncoding('*;q=0.9, gzip;q=0.5')).toBe('br');
+  });
+
+  it('非法 q 参数按 0 处理而不是回退为 1', () => {
+    expect(selectContentEncoding('gzip;q=abc')).toBeNull();
+    expect(selectContentEncoding('br;q=-0.5, gzip;q=0.5')).toBe('gzip');
+    expect(selectContentEncoding('br;q=, gzip')).toBe('gzip');
+  });
 });
 
 describe('parseAcceptEncoding', () => {
@@ -79,6 +91,9 @@ describe('parseAcceptEncoding', () => {
     expect(prefs.get('br')).toBeCloseTo(0.8);
     expect(prefs.get('gzip')).toBe(0);
     expect(parseAcceptEncoding('br;q=9').get('br')).toBe(1);
+    expect(parseAcceptEncoding('gzip;q=abc').get('gzip')).toBe(0);
+    expect(parseAcceptEncoding('gzip;q=-0.5').get('gzip')).toBe(0);
+    expect(parseAcceptEncoding('gzip;q=').get('gzip')).toBe(0);
   });
 });
 
