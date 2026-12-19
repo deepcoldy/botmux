@@ -106,4 +106,33 @@ describe('startWsHeartbeat', () => {
 
     expect(await closedWithin(serverWs, INTERVAL_MS * 4)).toBe(false);
   });
+
+  it('detaches socket listeners on stop(), deduplicates watch(), and ignores watch() after stop()', async () => {
+    const heartbeat = startWsHeartbeat(INTERVAL_MS);
+    const { port, serverSockets } = await startServer(heartbeat);
+    await silentPeer(port);
+    const serverWs = await serverSockets;
+
+    const pongAfterFirst = serverWs.listenerCount('pong');
+    const messageAfterFirst = serverWs.listenerCount('message');
+    const closeAfterFirst = serverWs.listenerCount('close');
+
+    // Watching the same socket again must not add duplicate listeners.
+    heartbeat.watch(serverWs);
+    expect(serverWs.listenerCount('pong')).toBe(pongAfterFirst);
+    expect(serverWs.listenerCount('message')).toBe(messageAfterFirst);
+    expect(serverWs.listenerCount('close')).toBe(closeAfterFirst);
+
+    // Stopping must remove the heartbeat listeners from watched sockets.
+    heartbeat.stop();
+    expect(serverWs.listenerCount('pong')).toBe(pongAfterFirst - 1);
+    expect(serverWs.listenerCount('message')).toBe(messageAfterFirst - 1);
+    expect(serverWs.listenerCount('close')).toBe(closeAfterFirst - 1);
+
+    // Watching after stop() must be a no-op.
+    heartbeat.watch(serverWs);
+    expect(serverWs.listenerCount('pong')).toBe(pongAfterFirst - 1);
+    expect(serverWs.listenerCount('message')).toBe(messageAfterFirst - 1);
+    expect(serverWs.listenerCount('close')).toBe(closeAfterFirst - 1);
+  });
 });
