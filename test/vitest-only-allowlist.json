@@ -23,7 +23,6 @@
   "test/bridge-final-output-retry.test.ts",
   "test/bytedcli-auth.test.ts",
   "test/bytedcli-broker-audit.test.ts",
-  "test/bytedcli-gdpr-renewal-adversarial.test.ts",
   "test/bytedcli-host-operation-policy.test.ts",
   "test/bytedcli-jwt-adversarial.test.ts",
   "test/bytedcli-jwt-merge-adversarial.test.ts",

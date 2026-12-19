@@ -8,31 +8,12 @@ import { createBytedcliGdprLeaseResolver, deriveBytedcliGdprDoasPaths, discoverB
 import { BytedcliBrokerError, type BytedcliChildInvocation } from '../src/core/bytedcli-broker-process.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
-
-// Fault injection leaves the resolver, lock and atomic writer real. The single
-// failing lstat models publication followed by failed post-write validation.
-const fault = vi.hoisted(() => ({ target: '', failAfterRename: false, renamed: false, failures: 0 }));
-vi.mock('node:fs', async importOriginal => {
-  const original = await importOriginal<typeof import('node:fs')>();
-  return { ...original,
-    renameSync: (from: string, to: string) => {
-      original.renameSync(from, to);
-      if (fault.failAfterRename && to === fault.target) fault.renamed = true;
-    },
-    lstatSync: (path: string, ...args: any[]) => {
-      if (fault.failAfterRename && fault.renamed && path === fault.target && fault.failures++ === 0) {
-        throw Object.assign(new Error('fixture post-publication I/O failure'), { code: 'EIO' });
-      }
-      return (original.lstatSync as any)(path, ...args);
-    },
-  };
-});
+import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
 const roots: string[] = [];
 const children = new Set<ChildProcess>();
 afterEach(() => {
-  vi.useRealTimers(); vi.unstubAllEnvs();
+  vi.restoreAllMocks(); vi.unstubAllEnvs();
   children.forEach(child => child.kill('SIGKILL')); children.clear();
-  fault.target = ''; fault.failAfterRename = false; fault.renamed = false; fault.failures = 0;
   roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true }));
 });
 const jwt = (seconds: number) => 'e30.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64url') + '.fixture';
@@ -40,6 +21,16 @@ function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   const promise = new Promise<T>(yes => { resolve = yes; });
   return { promise, resolve };
+}
+/** Only Date.now drives JWT freshness here; leave timers real on both engines. */
+function dateClock() {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  return { advance(ms: number) { now += ms; } };
+}
+async function expectRejection(promise: Promise<unknown>, code: string): Promise<void> {
+  const error = await promise.then(() => { throw new Error(`expected ${code}`); }, reason => reason);
+  expect(error).toMatchObject({ code });
 }
 function fixture() {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'gdpr-adversarial-')); roots.push(root);
@@ -68,19 +59,19 @@ it.each(['public-parent', 'symlink-parent'])('refuses a fresh credential with an
 });
 
 it.each(['public-parent', 'symlink-parent'])('invalidates an issued lease after its %s changes', async mode => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(); writeFileSync(f.file, f.fresh);
   const lease = await f.resolve()('gdpr', 'machine', f.request);
   let actual = f.file;
   if (mode === 'public-parent') chmodSync(f.root, 0o755);
   else { const retired = f.root + '-retired'; roots.push(retired); renameSync(f.root, retired); symlinkSync(retired, f.root); actual = join(retired, 'gdpr.jwt'); }
-  vi.setSystemTime(Date.now() + 5_000);
+  clock.advance(5_000);
   expect(await lease.stillCurrent()).toBe('region_auth_required');
   expect(readFileSync(actual, 'utf8')).toBe(f.fresh); expect(f.calls).toHaveLength(0);
 });
 
 it.each(['lease-return', 'lease-replay'])('revalidates the private directory after the asynchronous authority check at %s', async mode => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(); writeFileSync(f.file, f.fresh); let checks = 0;
   const request = { ...f.request, recheck: async () => {
     if (++checks === (mode === 'lease-return' ? 2 : 3)) { await Promise.resolve(); chmodSync(f.root, 0o755); }
@@ -92,29 +83,31 @@ it.each(['lease-return', 'lease-replay'])('revalidates the private directory aft
 });
 
 it.each(['public-parent', 'symlink-parent'])('does not commit a renewal after its %s becomes unsafe', async mode => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), entered = deferred(), release = deferred();
   f.options.run = async input => { f.calls.push(input); f.output(input); entered.resolve(); await release.promise; return f.result; };
   const pending = f.resolve()('gdpr', 'machine', f.request);
-  const rejected = expect(pending).rejects.toMatchObject({ code: 'region_auth_required' }); await entered.promise;
+  const rejected = pending.then(() => { throw new Error('expected region_auth_required'); }, error => error);
+  await entered.promise;
   let actual = f.file;
   if (mode === 'public-parent') chmodSync(f.root, 0o755);
   else { const retired = f.root + '-retired'; roots.push(retired); renameSync(f.root, retired); symlinkSync(retired, f.root); actual = join(retired, 'gdpr.jwt'); }
-  vi.setSystemTime(Date.now() + 5_000); release.resolve(); await rejected;
+  clock.advance(5_000); release.resolve();
+  expect(await rejected).toMatchObject({ code: 'region_auth_required' });
   expect(readFileSync(actual, 'utf8')).toBe(f.old);
 });
 
 it.each(['delete', 'same-token-replace', 'symlink'])('preserves administrator %s during an in-flight acquisition', async mode => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), entered = deferred(), release = deferred();
   f.options.run = async input => { f.calls.push(input); entered.resolve(); await release.promise; f.output(input); return f.result; };
   const pending = f.resolve()('gdpr', 'machine', f.request);
-  const rejected = expect(pending).rejects.toMatchObject({ code: 'region_auth_required' });
+  const rejected = expectRejection(pending, 'region_auth_required');
   await entered.promise;
   if (mode === 'delete') unlinkSync(f.file);
   else if (mode === 'same-token-replace') { const replacement = join(f.root, 'operator.jwt'); writeFileSync(replacement, f.old, { mode: 0o600 }); renameSync(replacement, f.file); }
   else { const target = join(f.root, 'operator.jwt'); writeFileSync(target, f.fresh, { mode: 0o600 }); unlinkSync(f.file); symlinkSync(target, f.file); }
-  vi.setSystemTime(Date.now() + 5_000); release.resolve(); await rejected;
+  clock.advance(5_000); release.resolve(); await rejected;
   expect(f.calls).toHaveLength(1);
   if (mode === 'delete') expect(existsSync(f.file)).toBe(false);
   else if (mode === 'symlink') { expect(lstatSync(f.file).isSymbolicLink()).toBe(true); expect(readFileSync(f.file, 'utf8')).toBe(f.fresh); }
@@ -123,7 +116,7 @@ it.each(['delete', 'same-token-replace', 'symlink'])('preserves administrator %s
 });
 
 it('a cancelled refresher releases its real lock and an independent waiter renews on its own signal', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), leader = new AbortController(), entered = deferred();
   f.options.run = async input => {
     f.calls.push(input);
@@ -131,26 +124,26 @@ it('a cancelled refresher releases its real lock and an independent waiter renew
     f.output(input); return f.result;
   };
   const first = f.resolve()('gdpr', 'machine', { ...f.request, signal: leader.signal });
-  const rejected = expect(first).rejects.toMatchObject({ code: 'cancelled' }); await entered.promise;
+  const rejected = expectRejection(first, 'cancelled'); await entered.promise;
   const second = f.resolve()('gdpr', 'machine', f.request);
-  vi.setSystemTime(Date.now() + 5_000); leader.abort(); await rejected;
+  clock.advance(5_000); leader.abort(); await rejected;
   expect((await second).jwt).toBe(f.fresh); expect(f.calls).toHaveLength(2);
   expect(readFileSync(f.file, 'utf8')).toBe(f.fresh);
 });
 
 it('a revoked waiter never uses the new credential published by an unrelated lock holder', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), entered = deferred(), release = deferred(); let revoked = false;
   const holder = withFileLock(f.file + '.refresh', async () => { entered.resolve(); await release.promise; writeFileSync(f.file, f.fresh); });
   await entered.promise;
   const pending = f.resolve()('gdpr', 'machine', { ...f.request, recheck: async () => revoked ? 'authorization_revoked' as const : undefined });
-  const rejected = expect(pending).rejects.toMatchObject({ code: 'authorization_revoked' });
-  revoked = true; vi.setSystemTime(Date.now() + 5_000); release.resolve(); await holder; await rejected;
+  const rejected = expectRejection(pending, 'authorization_revoked');
+  revoked = true; clock.advance(5_000); release.resolve(); await holder; await rejected;
   expect(f.calls).toHaveLength(0); expect(readFileSync(f.file, 'utf8')).toBe(f.fresh);
 });
 
 it('cancelling a waiter with a custom reason preserves the independently held cross-process lock', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), controller = new AbortController();
   const source = `import { withFileLock } from './src/utils/file-lock.js';
     await withFileLock(${JSON.stringify(f.file + '.refresh')}, async () => {
@@ -174,61 +167,68 @@ it('cancelling a waiter with a custom reason preserves the independently held cr
 });
 
 it('a timed-out lock waiter leaves its holder and credential intact for the next attempt', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), entered = deferred(), release = deferred();
   const holder = withFileLock(f.file + '.refresh', async () => { entered.resolve(); await release.promise; }); await entered.promise;
   const pending = f.resolve()('gdpr', 'machine', f.request);
-  const rejected = expect(pending).rejects.toMatchObject({ code: 'timeout' });
-  await new Promise(yes => setTimeout(yes, 10)); vi.setSystemTime(Date.now() + 36_000);
+  const rejected = expectRejection(pending, 'timeout');
+  await new Promise(yes => setTimeout(yes, 10)); clock.advance(36_000);
   try { await rejected; expect(readFileSync(f.file, 'utf8')).toBe(f.old); expect(f.calls).toHaveLength(0); }
   finally { release.resolve(); await holder; }
   expect((await f.resolve()('gdpr', 'machine', f.request)).jwt).toBe(f.fresh);
 });
 
 it('does not publish a completed acquisition after the caller cancels its own request', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), controller = new AbortController(), entered = deferred(), release = deferred();
   f.options.run = async input => { f.calls.push(input); f.output(input); entered.resolve(); await release.promise; return f.result; };
   const pending = f.resolve()('gdpr', 'machine', { ...f.request, signal: controller.signal });
-  const rejected = expect(pending).rejects.toMatchObject({ code: 'cancelled' }); await entered.promise;
+  const rejected = expectRejection(pending, 'cancelled'); await entered.promise;
   controller.abort(); release.resolve(); await rejected;
   expect(readFileSync(f.file, 'utf8')).toBe(f.old);
   expect((await f.resolve()('gdpr', 'machine', f.request)).jwt).toBe(f.fresh);
 });
 
 it('reconstruction reuses a published credential after post-publication I/O failure without another refresh', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
-  const f = fixture(); fault.target = f.file; fault.failAfterRename = true;
-  await expect(f.resolve()('gdpr', 'machine', f.request)).rejects.toMatchObject({ code: 'region_auth_required' });
-  expect(fault.renamed).toBe(true); expect(fault.failures).toBeGreaterThan(0);
+  const clock = dateClock();
+  const f = fixture(); let failures = 0;
+  // Run the real durable writer, then model its post-rename directory sync
+  // failing. The fresh inode is already published and must survive for reuse.
+  const write: typeof atomicWriteFileSync = (...args) => {
+    atomicWriteFileSync(...args); failures++;
+    throw Object.assign(new Error('fixture post-publication I/O failure'), { code: 'EIO' });
+  };
+  await expect(createBytedcliGdprLeaseResolver(f.file, { ...f.options, write })('gdpr', 'machine', f.request))
+    .rejects.toMatchObject({ code: 'region_auth_required' });
+  expect(failures).toBe(1);
   expect(readFileSync(f.file, 'utf8')).toBe(f.fresh);
-  fault.failAfterRename = false; vi.setSystemTime(Date.now() + 5_000);
+  clock.advance(5_000);
   const restarted = await f.resolve()('gdpr', 'machine', f.request);
   expect(restarted.jwt).toBe(f.fresh); expect(f.calls).toHaveLength(1); expect(await restarted.stillCurrent()).toBeUndefined();
   expect(readdirSync(f.root).some(name => name.startsWith('.gdpr-refresh-'))).toBe(false);
 });
 
 it('rejects output which enters the safety window during a slow acquisition and allows the next periodic attempt', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), entered = deferred(), release = deferred(), short = jwt(90);
   f.options.run = async input => { f.calls.push(input); f.output(input, short); entered.resolve(); await release.promise; return f.result; };
   const pending = f.resolve()('gdpr', 'machine', f.request);
-  const rejected = expect(pending).rejects.toMatchObject({ code: 'region_auth_required' }); await entered.promise;
-  vi.setSystemTime(Date.now() + 30_000); release.resolve(); await rejected;
+  const rejected = expectRejection(pending, 'region_auth_required'); await entered.promise;
+  clock.advance(30_000); release.resolve(); await rejected;
   expect(readFileSync(f.file, 'utf8')).toBe(f.old);
   const next = jwt(3600); f.options.run = async input => { f.calls.push(input); f.output(input, next); return f.result; };
   expect((await f.resolve()('gdpr', 'machine', f.request)).jwt).toBe(next); expect(f.calls).toHaveLength(2);
 });
 
 it('overlapping periodic resolvers reuse a late publication while the preceding lease stays invalid', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(); writeFileSync(f.file, jwt(70));
   const previous = await f.resolve()('gdpr', 'machine', f.request);
-  vi.setSystemTime(Date.now() + 10_000);
+  clock.advance(10_000);
   const entered = deferred(), release = deferred(); const next = jwt(3600);
   f.options.run = async input => { f.calls.push(input); entered.resolve(); await release.promise; f.output(input, next); return f.result; };
   const leader = f.resolve()('gdpr', 'machine', f.request); await entered.promise;
-  const waiter = f.resolve()('gdpr', 'machine', f.request); vi.setSystemTime(Date.now() + 25_000);
+  const waiter = f.resolve()('gdpr', 'machine', f.request); clock.advance(25_000);
   const priorStatus = await previous.stillCurrent(); release.resolve();
   const leases = await Promise.all([leader, waiter]); expect(leases.map(item => item.jwt)).toEqual([next, next]); expect(f.calls).toHaveLength(1);
   expect(priorStatus).toBe('region_auth_required');
@@ -236,7 +236,7 @@ it('overlapping periodic resolvers reuse a late publication while the preceding 
 });
 
 it('refuses a DoAs executable replaced while acquisition is running', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), executable = join(f.root, 'doas'), entered = deferred(), release = deferred();
   writeFileSync(executable, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
   vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_BIN', executable);
@@ -244,14 +244,14 @@ it('refuses a DoAs executable replaced while acquisition is running', async () =
   const doas = discoverBytedcliGdprDoas(f.root, deriveBytedcliGdprDoasPaths(f.file), {}); expect(doas).toBeDefined();
   const run = async (input: BytedcliChildInvocation) => { f.calls.push(input); entered.resolve(); await release.promise; f.output(input); return f.result; };
   const pending = createBytedcliGdprLeaseResolver(f.file, { doas, run })('gdpr', 'machine', f.request);
-  const rejected = expect(pending).rejects.toMatchObject({ code: 'region_auth_required' }); await entered.promise;
+  const rejected = expectRejection(pending, 'region_auth_required'); await entered.promise;
   const replacement = join(f.root, 'replacement'); writeFileSync(replacement, '#!/bin/sh\nexit 1\n', { mode: 0o700 }); renameSync(replacement, executable);
-  vi.setSystemTime(Date.now() + 5_000); release.resolve(); await rejected;
+  clock.advance(5_000); release.resolve(); await rejected;
   expect(readFileSync(f.file, 'utf8')).toBe(f.old);
 });
 
 it('periodic renewal retains the frozen DoAs identity and temporary directory after host configuration changes', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), executable = join(f.root, 'doas'), identity = join(f.root, 'selected-identity'), entered = deferred(), release = deferred();
   writeFileSync(executable, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
   vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_BIN', executable);
@@ -268,7 +268,7 @@ it('periodic renewal retains the frozen DoAs identity and temporary directory af
   vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR', join(f.root, 'unselected-temporary'));
   vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR', join(f.root, 'unselected-identity'));
   release.resolve(); expect((await first).jwt).toBe(f.fresh);
-  vi.setSystemTime(Date.now() + 3550_000); next = jwt(3600);
+  clock.advance(3550_000); next = jwt(3600);
   expect((await resolve('gdpr', 'machine', f.request)).jwt).toBe(next); expect(f.calls).toHaveLength(2);
   for (const input of f.calls) {
     expect(input.executable).toBe(executable); expect(input.env.TMPDIR).toBe(f.root);
@@ -277,11 +277,11 @@ it('periodic renewal retains the frozen DoAs identity and temporary directory af
 });
 
 it.skipIf(process.platform === 'win32')('actual DoAs child cancellation cleans staging files and leaves a later resolver able to renew', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  const clock = dateClock();
   const f = fixture(), executable = join(f.root, 'doas'), started = join(f.root, 'started'), controller = new AbortController();
   writeFileSync(executable, '#!/bin/sh\nwhile [ "$1" != "--write" ]; do shift; done\nshift\nprintf "%s" "' + f.fresh + '" > "$1"\nchmod 600 "$1"\nprintf started > "' + started + '"\nexec /bin/sleep 20\n', { mode: 0o700 });
   const pending = createBytedcliGdprLeaseResolver(f.file, { doas: { ...f.doas, executable } })('gdpr', 'machine', { ...f.request, signal: controller.signal });
-  const rejected = expect(pending).rejects.toMatchObject({ code: 'cancelled' });
+  const rejected = expectRejection(pending, 'cancelled');
   const until = performance.now() + 3_000;
   while (!existsSync(started) && performance.now() < until) await new Promise(yes => setTimeout(yes, 10));
   try { expect(existsSync(started)).toBe(true); controller.abort(); await rejected; }
