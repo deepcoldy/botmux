@@ -31,6 +31,7 @@ import {
   BOT_MEMORY_MAX_FILE_BYTES,
   BotMemoryError,
   compileBotMemory,
+  defaultBotMemoryTimeZone,
   disableBotMemory,
   enableBotMemory,
   getBotMemoryCompileJobState,
@@ -55,6 +56,7 @@ import {
   BOT_MEMORY_MAX_MESSAGE_CHARS,
   BOT_MEMORY_MAX_SESSION_CHARS,
   clipHeadTail,
+  computeUnifiedDiffPreview,
   escapeBrokenRelativeMarkdownLinks,
   parseAndValidateMemoryCompilePlan,
   readFullTraceSessionText,
@@ -201,6 +203,21 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       listSessions: () => [],
       ...overrides,
     };
+  }
+
+  async function enableDirectCompile(
+    appId = APP_ID,
+    req: Parameters<typeof enableBotMemory>[1] = {},
+    overrides?: Partial<BotMemoryOptions>,
+  ) {
+    const opts = makeOpts(overrides);
+    const res = await enableBotMemory(appId, req, opts);
+    await updateBotMemorySettings(
+      appId,
+      { autoCompile: { enabled: res.autoCompile.enabled, approvalMode: 'auto', scheduleMode: 'interval' } },
+      opts,
+    );
+    return res;
   }
 
   function setupBots(entries: Array<Record<string, unknown>>): void {
@@ -396,7 +413,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       cliId: 'codex',
       defaultOncall: { enabled: false, workingDir: '', since: 0, traceDir: traceRoot, traceScope: 'all_chats' },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     for (let i = 0; i < 26; i += 1) {
       writeTraceSession({
@@ -634,7 +651,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       cliId: 'codex',
       defaultOncall: { enabled: false, workingDir: '', since: 0, traceDir: traceRoot, traceScope: 'all_chats' },
     }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const initialCommits = execFileSync('git', ['-C', enabled.root!, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim();
 
     writeTraceSession({
@@ -686,7 +703,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('releases per-wiki lock during Phase 2 model call and rejects with 409 conflict if user edits the same target page concurrently', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'LockBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
 
     const targetPage = await saveBotMemoryPage(APP_ID, {
       title: '发布流程',
@@ -749,7 +766,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('persists safe error codes on timeout/failure/invalid JSON/lint failure without leaking stderr or marking items processed', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'ErrBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const note = await addBotMemoryNote(APP_ID, {
       title: '失败回滚测试',
       body: '保留待整理素材。',
@@ -835,7 +852,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('supports non-blocking 202 single-flight deduplication and aborts cleanly on disable or root switch without unhandled rejections', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'FlightBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const note = await addBotMemoryNote(APP_ID, {
       title: '单飞并发测试',
       body: '验证 202 非阻塞单飞与去重。',
@@ -924,7 +941,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
     // Also verify root switch via updateBotMemorySettings aborts an in-flight compile,
     // and scheduler skips when a compile job is already running.
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
     await addBotMemoryNote(APP_ID, { title: '切根中断测试', body: '切换目录时中止运行中整理。' }, makeOpts());
     const enteredRootAbort = deferred<void>();
     let rootSwitchAborted = false;
@@ -970,33 +987,42 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       { larkAppId: 'cli_agy_sched', larkAppSecret: 'sec', name: 'AgySchedBot', cliId: 'antigravity' },
     ]);
 
+    const defaultAuto = (overrides?: Record<string, unknown>) => ({
+      enabled: false,
+      scheduleMode: 'daily',
+      time: '22:00',
+      timezone: defaultBotMemoryTimeZone(),
+      intervalMinutes: 60,
+      approvalMode: 'manual',
+      ...overrides,
+    });
+
     // Maintainer R1 #2: Before explicit opt-in (`enableBotMemory`), autoCompile defaults to disabled;
-    // calling `enableBotMemory()` arms `autoCompile.enabled: true` (60m).
+    // calling `enableBotMemory()` arms `autoCompile.enabled: true` (daily 22:00, manual approval, 60m).
     const initialOverview = await getBotMemoryOverview(APP_ID, makeOpts());
-    expect(initialOverview.autoCompile).toEqual({ enabled: false, intervalMinutes: 60 });
+    expect(initialOverview.autoCompile).toEqual(defaultAuto());
 
     const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
-    expect(enabled.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
-    expect(enabled.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
+    expect(enabled.autoCompile).toEqual(defaultAuto({ enabled: true }));
 
     // System disable turns off autoCompile, but re-enable restores it because user never manually disabled it
     const disabled = await disableBotMemory(APP_ID, makeOpts());
     expect(disabled.autoCompile.enabled).toBe(false);
     const reEnabled = await enableBotMemory(APP_ID, {}, makeOpts());
-    expect(reEnabled.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
+    expect(reEnabled.autoCompile).toEqual(defaultAuto({ enabled: true }));
 
     // User manually disables autoCompile -> persists across disable + re-enable
     const userOff = await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: false, intervalMinutes: 120 } }, makeOpts());
-    expect(userOff.autoCompile).toEqual({ enabled: false, intervalMinutes: 120 });
+    expect(userOff.autoCompile).toEqual(defaultAuto({ enabled: false, intervalMinutes: 120 }));
     await disableBotMemory(APP_ID, makeOpts());
     const reEnabledAfterUserOff = await enableBotMemory(APP_ID, {}, makeOpts());
-    expect(reEnabledAfterUserOff.autoCompile).toEqual({ enabled: false, intervalMinutes: 120 });
+    expect(reEnabledAfterUserOff.autoCompile).toEqual(defaultAuto({ enabled: false, intervalMinutes: 120 }));
 
     // User manually re-enables -> clears userDisabled flag so future disable + enable restores enabled=true
     await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, intervalMinutes: 30 } }, makeOpts());
     await disableBotMemory(APP_ID, makeOpts());
     const restored = await enableBotMemory(APP_ID, {}, makeOpts());
-    expect(restored.autoCompile).toEqual({ enabled: true, intervalMinutes: 30 });
+    expect(restored.autoCompile).toEqual(defaultAuto({ enabled: true, intervalMinutes: 30 }));
 
     // Scheduler silently skips when compiler is unavailable (no onCompileError, no state error)
     await enableBotMemory('cli_agy_sched', {}, makeOpts());
@@ -1025,7 +1051,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('P1-01: preserves manual middle body on long truncated pages & non-recent catalog pages, and rejects full-body wipe after sanitization', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'LongPageBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     // 1. Long page (> 2400 chars, truncated excerpt -> fullBodyIncluded=false)
@@ -1160,7 +1186,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('P1-02: aborts entire batch with 409 conflict if any snapshotted inbox note is deleted or modified during Phase 2', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'InboxConflictBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     // Case 1: inbox note deleted while model runs
@@ -1257,7 +1283,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: true,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     writeTraceSession({
       traceRoot,
@@ -1403,7 +1429,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceScope: 'all_chats',
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // Pre-populate 500 already-processed traces (in state) + 501st fresh trace with ONLY events.jsonl (no summary.json)
     const processedIds: string[] = [];
@@ -1438,7 +1464,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
     writeFileSync(stateFile, JSON.stringify({
       version: 1,
-      autoCompile: { enabled: true, intervalMinutes: 60 },
+      autoCompile: { enabled: true, scheduleMode: 'interval', intervalMinutes: 60, approvalMode: 'auto' },
       autoCompileUserDisabled: false,
       processedInbox: [],
       processedTraces: processedIds,
@@ -1546,7 +1572,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('P2-02 & P2-03: skips oversized inbox notes without blocking valid notes, and rejects zero-progress plans with 502', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'QueueHealthBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     // Place a 257 KiB external inbox note alongside a valid normal note
@@ -1612,7 +1638,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('P1-07, P2-06, P2-08: coordinates Phase 3 commit with concurrent disable/re-root/legacy config change and blocks inconsistent reads', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'CommitCoordBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
@@ -1732,7 +1758,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     vi.unstubAllEnvs();
     vi.stubEnv('BOTS_CONFIG', botsPath);
     vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(fakeHome, '.botmux', 'config.json'));
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
     await addBotMemoryNote(APP_ID, { title: '旧入口改根测试', body: '通过 updateBotCompiledWikiConfig 改根应中止整理。' }, makeOpts());
 
     const enteredLegacy = deferred<void>();
@@ -1768,7 +1794,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('P2-07: persists failure lastError & incremented runSeq BEFORE clearing active running job when state lock is contended', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'RunSeqBot', cliId: 'codex' }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // 1. First run succeeds -> runSeq = 1, lastResult populated
     await addBotMemoryNote(APP_ID, { title: '首次成功', body: '第一轮成功内容。' }, makeOpts());
@@ -1851,7 +1877,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('P2-10: rotates oversized log.md keeping header + recent tail lines instead of silently wiping history', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'LogRotateBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     const logAbs = join(wikiRoot, 'log.md');
@@ -1912,6 +1938,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       JSON.stringify({ compiledWiki: { root: sharedCanonical } }),
     );
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'ForceSepBot', cliId: 'codex' }]);
+    await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, approvalMode: 'auto' } }, makeOpts());
 
     const note = await addBotMemoryNote(APP_ID, {
       title: '共享库待提交便签',
@@ -2006,7 +2033,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R2-P1-04: scheduler.stop() during Git commit settles files/git/state consistently, and pendingSettlement reconciles after post-commit crash', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'SchedStopBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     const note = await addBotMemoryNote(APP_ID, {
@@ -2170,7 +2197,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
     const pagesBefore = (await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount;
 
     // Case 1: Retention cleanup expires trace (removes events.jsonl & summary.json, writes expired: true) mid-Phase 2
@@ -2287,7 +2314,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: true,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // 1. Bound oncall group -> ADMITTED
     writeTraceSession({
@@ -2435,7 +2462,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     const gapDir = writeTraceSession({
       traceRoot,
@@ -2487,7 +2514,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // Create 20,000 non-matching directories across 20 days + 1 valid target trace at #20,001 (no summary)
     for (let d = 1; d <= 20; d += 1) {
@@ -2603,7 +2630,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R2-P1-10: marks page fullBodyIncluded=false and forces non-destructive append when sanitization alters body text', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'LosslessGateBot', cliId: 'codex' }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // Short page (< 2400 chars) whose body contains a short non-http query string `?token=short1`
     // that passes public Gate 4 linter yet IS altered by sanitizeCompiledText.
@@ -2669,7 +2696,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     const storedSessions: Array<Record<string, unknown>> = [];
     for (let i = 1; i <= 205; i += 1) {
@@ -2744,7 +2771,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R2-P2-03: skips CJK/space oversized inbox notes and >50-line external inbox notes without blocking healthy notes', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'BadInboxSkipBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     // 1. Oversized (>256 KiB) inbox note with Chinese + space filename
@@ -2804,7 +2831,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R2-P2-04: updateBotMemorySettings overlapping a failing Git commit waits for wikiLock and returns post-rollback overview', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'SettingsOverviewLockBot', cliId: 'codex' }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     await addBotMemoryNote(APP_ID, { title: '将回滚便签', body: '用于验证设置响应不返回中间态。' }, makeOpts());
     const pagesBefore = (await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount;
@@ -2897,7 +2924,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R2-P2-05: multi-batch run keeps runSeq unchanged after batch 1 and stays running while settling aborted batch 2', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'MultiBatchRunSeqBot', cliId: 'codex' }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // Add 14 inbox notes -> requires 2 batches (12 + 2)
     for (let i = 1; i <= 14; i += 1) {
@@ -2985,7 +3012,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R2-P2-07 & R2-P2-09: rotates >4.5 MiB log.md via file-level backup, refreshes summary when model omits it on full replace, and merges summary on append', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'SummaryAndHugeLogBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     // 1. Seed a short full-body formal page with old summary "默认采用 npm"
@@ -3124,7 +3151,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // 1. Phase 1 conflict: disk meta.json claims bound group `oc_bound_oncall_111111`,
     //    but trusted session store says this sessionId is actually a PRIVATE chat (`p2p`, `oc_private_999999`)!
@@ -3259,7 +3286,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: true,
       },
     }]);
-    await enableBotMemory(APP_ID, { includePrivate: true }, makeOpts());
+    await enableDirectCompile(APP_ID, { includePrivate: true });
 
     const privDir1 = writeTraceSession({
       traceRoot,
@@ -3431,7 +3458,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     const traceDir = realpathSync(writeTraceSession({
       traceRoot,
@@ -3642,7 +3669,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R3-P1-04B: scheduler.stop() during async pre-check prevents any new compile job from registering', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'PrecheckStopBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     await addBotMemoryNote(APP_ID, { title: 'Precheck Stop Note', body: 'Must not compile after stop.' }, makeOpts());
 
     let analyzerCalled = false;
@@ -3705,7 +3732,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R3-P1-05A & R3-P1-05B: rejects misclaiming unrelated Git commits, restores uncommitted worktree/archive/index, and blocks on unresolved pendingSettlement', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'PendingVerifyBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
     const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
 
@@ -3915,7 +3942,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // First 200 directories have valid meta.json and non-empty events.jsonl containing ONLY `session_closed`
     for (let i = 1; i <= 200; i += 1) {
@@ -3989,7 +4016,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     const dayDir = join(traceRoot, '2026-12-01');
     mkdirSync(dayDir, { recursive: true });
@@ -4075,7 +4102,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R3-P2-03: late-exiting aborted Job A cannot overwrite newer completed Job B generation, and empty batch writes explicit changed=false lastResult', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'RunGenGuardBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     const noteA = await addBotMemoryNote(APP_ID, { title: 'Job A Note', body: 'Initial note for Job A and Job B.' }, makeOpts());
@@ -4184,7 +4211,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R3-P2-04: addBotMemoryNote reconciles committed pendingSettlement before clearing processedInbox key so same-day duplicate note stays visible', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'DuplicateNotePendingBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     // 1. Morning: publish a note and compile it (creates a real Git commit with `Botmux-Memory-Batch: <batchId>`)
@@ -4279,7 +4306,14 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     // 1. Overview before opt-in shows autoCompile.enabled=false
     const preOv = await getBotMemoryOverview(APP_ID, makeOpts());
     expect(preOv.enabled).toBe(true);
-    expect(preOv.autoCompile).toEqual({ enabled: false, intervalMinutes: 60 });
+    expect(preOv.autoCompile).toEqual({
+      enabled: false,
+      scheduleMode: 'daily',
+      time: '22:00',
+      timezone: defaultBotMemoryTimeZone(),
+      intervalMinutes: 60,
+      approvalMode: 'manual',
+    });
     expect(preOv.stats.inboxCount).toBe(1);
 
     // 2. scheduler.tick() MUST NOT invoke analyzer, write wiki, or create commits
@@ -4304,9 +4338,22 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       expect(execFileSync('git', ['-C', legacyWiki, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()).toBe(headBefore);
       expect(existsSync(join(legacyWiki, 'inbox', '2026-12-19-legacy-note.md'))).toBe(true);
 
-      // 3. Explicit enableBotMemory arms autoCompile.enabled=true (60m), allowing scheduler.tick() to compile
+      // 3. Explicit enableBotMemory arms autoCompile.enabled=true (daily 22:00, manual approval)
       const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
-      expect(enabled.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
+      expect(enabled.autoCompile).toEqual({
+        enabled: true,
+        scheduleMode: 'daily',
+        time: '22:00',
+        timezone: defaultBotMemoryTimeZone(),
+        intervalMinutes: 60,
+        approvalMode: 'manual',
+      });
+      // Switch to interval mode so scheduler.tick() runs deterministically regardless of clock hour.
+      await updateBotMemorySettings(
+        APP_ID,
+        { autoCompile: { enabled: true, scheduleMode: 'interval', approvalMode: 'auto' } },
+        makeOpts(),
+      );
       await scheduler.tick();
       expect(analyzerCalls).toBe(1);
     } finally {
@@ -4316,7 +4363,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('Maintainer R1 #1 & R4-P1-05..08 & R4-P2-03: pre-commit crash recovery enables rollback & next compile, preserves user staged X & unknown journal files, rejects body-only trailer, and throws git_reset_failed', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'CrashRecoveryR4Bot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
 
     const basePage = await saveBotMemoryPage(APP_ID, {
@@ -4652,7 +4699,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     const listSessions = () => [{
       sessionId: 'sess-private-real',
@@ -4699,7 +4746,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: true,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     const entered = deferred<void>();
     const release = deferred<void>();
@@ -4793,7 +4840,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // Pre-set cursor Z AFTER validFolder so Pass 2 wrap-around hits the 200 oversized prefix dirs first
     await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
@@ -4860,7 +4907,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         traceIncludePrivate: false,
       },
     }]);
-    await enableBotMemory(APP_ID, {}, makeOpts());
+    await enableDirectCompile();
 
     // Pre-populate 10,005 skipped trace keys (exceeding 10,000 JSON cap) with sess-skip-0 at index 0
     const manySkipped = Array.from({ length: 10_005 }, (_, i) => `sess-skip-${i}`);
@@ -4887,7 +4934,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
   it('R4-P2-04: empty-batch state persistence failure throws state_write_failed instead of returning ok:true', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'EmptyBatchPersistBot', cliId: 'codex' }]);
-    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const enabled = await enableDirectCompile();
     const wikiRoot = enabled.root!;
     const note = await addBotMemoryNote(APP_ID, { title: 'Vanishing Empty Note', body: 'Disappears before Phase 1.' }, makeOpts());
 
@@ -4906,13 +4953,42 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       throw new BotMemoryError(500, 'state_write_failed');
     });
     try {
-      await expectMemoryError(
-        compileBotMemory(APP_ID, makeOpts({ analyzerFactory: createMockAnalyzer() })),
-        500,
-        'state_write_failed',
-      );
+    await expectMemoryError(
+      compileBotMemory(APP_ID, makeOpts({ analyzerFactory: createMockAnalyzer() })),
+      500,
+      'state_write_failed',
+    );
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('computeUnifiedDiffPreview computes exact counts, hunks, create diffs, and truncation', () => {
+    // Pure create
+    const created = computeUnifiedDiffPreview('', '第一行\n第二行\n第三行');
+    expect(created.addedLines).toBe(3);
+    expect(created.removedLines).toBe(0);
+    expect(created.diffPreview).toBe('+第一行\n+第二行\n+第三行');
+
+    // No changes
+    const same = computeUnifiedDiffPreview('a\nb', 'a\nb');
+    expect(same).toEqual({ diffPreview: '', addedLines: 0, removedLines: 0 });
+
+    // Middle edit with context
+    const before = Array.from({ length: 12 }, (_, i) => `line-${i}`).join('\n');
+    const after = before.replace('line-6', 'line-6-updated').concat('\nline-12');
+    const updated = computeUnifiedDiffPreview(before, after);
+    expect(updated.addedLines).toBe(2);
+    expect(updated.removedLines).toBe(1);
+    expect(updated.diffPreview).toContain('-line-6');
+    expect(updated.diffPreview).toContain('+line-6-updated');
+    expect(updated.diffPreview).toContain('+line-12');
+
+    // Truncation respects maxChars
+    const bigAfter = Array.from({ length: 300 }, (_, i) => `新增行内容-${i}-abcdefghij`).join('\n');
+    const truncated = computeUnifiedDiffPreview('', bigAfter, 200);
+    expect(truncated.addedLines).toBe(300);
+    expect(Array.from(truncated.diffPreview).length).toBeLessThanOrEqual(200);
+    expect(truncated.diffPreview).toContain('已截断');
   });
 });
