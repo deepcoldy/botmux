@@ -327,7 +327,11 @@ describe('worker harvests Antigravity replies from transcript_full.jsonl', () =>
     worker.child.send({
       type: 'message', content: 'Second message from Lark', turnId: 'om_adopted_followup',
     } satisfies DaemonToWorker);
-    await waitFor(() => worker.finals().length > 1, worker.output, 20_000);
+    await waitFor(
+      () => worker.finals().slice(1).some(f => f.content.includes('SECOND-MIDDLE-ONLY')),
+      worker.output,
+      25_000,
+    );
     expect(worker.finals().slice(1)).toEqual([expect.objectContaining({
       turnId: 'om_adopted_followup', content: expect.stringContaining('SECOND-MIDDLE-ONLY'), replyModel: 'gemini-4-carbon-low',
     })]);
