@@ -10,6 +10,7 @@ import {createServer, type Server} from 'node:http';
 import {existsSync, readFileSync} from 'node:fs';
 import {chromium, type Browser, type Page} from 'playwright';
 import {BOT_DEFAULTS_SECTIONS, BOT_DEFAULTS_CONFIG_TABS, botDefaultsSectionDomId, type BotDefaultsTab} from '../src/dashboard/web/bot-defaults.js';
+import {botProfileCapabilities, botProfileTabs} from '../src/dashboard/web/providers/profile.js';
 import {WECOM_FIXTURE_ID, wecomBotDefaultsApi} from './fixtures/wecom-bot-defaults-browser-api.js';
 
 // 非文本断言：真实生产 CSS 作为浏览器夹具，测试只测量渲染出的几何与计算样式。
@@ -31,10 +32,16 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => { await browser?.close(); await new Promise<void>(done => server ? server.close(() => done()) : done()); });
 
-/** 企业微信专属格子在某个分类里的 DOM id：取自区块登记表（标了 provider: 'wecom'、自成一格的区块）。 */
-/** 企业微信不渲染仅国内飞书可用的值班台分类。 */
-const WECOM_CONFIG_TABS = BOT_DEFAULTS_CONFIG_TABS.filter(tab => tab !== 'oncall');
+/**
+ * 企微卡 tablist 实际渲染的纯配置分类：与 BotDefaultsTabs 同取法，先取企微能力表允许的分类，
+ * 再和 CONFIG_TABS 取交集。oncall/memory 等仅国内飞书形态有的分类不会出现在企微卡上，
+ * 直接遍历 CONFIG_TABS 会点到不存在的 #bd-tab-* 而超时。
+ */
+const WECOM_CONFIG_TABS: readonly BotDefaultsTab[] = BOT_DEFAULTS_CONFIG_TABS.filter(tab =>
+  botProfileTabs(botProfileCapabilities('wecom')).includes(tab),
+);
 
+/** 企业微信专属格子在某个分类里的 DOM id：取自区块登记表（标了 provider: 'wecom'、自成一格的区块）。 */
 const wecomTileIds = (tab: BotDefaultsTab) => BOT_DEFAULTS_SECTIONS
   .filter(section => section.provider === 'wecom' && !section.tile && section.tab === tab)
   .map(section => botDefaultsSectionDomId(section.id));
