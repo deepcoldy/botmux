@@ -28,7 +28,11 @@ export function pruneFilesByAge(options: PruneByAgeOptions): number {
   const { dir, maxAgeMs, suffix, now = () => Date.now() } = options;
   if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) return 0;
   const rawRetain = options.retainMin ?? 1;
-  const retainMin = Number.isFinite(rawRetain) ? Math.max(0, Math.floor(rawRetain)) : 1;
+  // retainMin 是「至少保留最新 N 个」的整数下限：非有限或负数无法解释为
+  // 安全下限，直接不删（不能回退成 1/0 而删掉本应保留的文件）；正小数
+  // 向上取整，避免 floor 少保留（如 1.5 应留 2 个、0.5 应留 1 个）。
+  if (!Number.isFinite(rawRetain) || rawRetain < 0) return 0;
+  const retainMin = Math.ceil(rawRetain);
   let names: string[];
   try {
     names = readdirSync(dir, { withFileTypes: true })

@@ -75,17 +75,48 @@ describe('pruneFilesByAge', () => {
     expect(existsSync(join(dir, 'b.json'))).toBe(true);
   });
 
-  it('normalizes fractional and non-finite retainMin instead of crashing', () => {
+  it('rounds fractional retainMin up so at least the requested count is kept', () => {
     touch('old1.json', 100_000);
     touch('old2.json', 90_000);
     touch('new.json', 80_000);
-    expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: 1.5 })).toBe(2);
+    // 「至少保留 1.5 个」只能落实为留 2 个（ceil），只删最旧的 1 个；
+    // 不能 floor 成 1 个而少保留。
+    expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: 1.5 })).toBe(1);
     expect(existsSync(join(dir, 'new.json'))).toBe(true);
+    expect(existsSync(join(dir, 'old2.json'))).toBe(true);
+    expect(existsSync(join(dir, 'old1.json'))).toBe(false);
+  });
 
-    touch('stale.json', 100_000);
-    expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: Number.NaN })).toBe(1);
+  it('keeps at least the newest file when a positive retainMin is below 1', () => {
+    touch('old1.json', 100_000);
+    touch('old2.json', 90_000);
+    touch('new.json', 80_000);
+    // 0.5 向上取整为 1：至少保留最新一个，不能归一化成 0 而全删。
+    expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: 0.5 })).toBe(2);
     expect(existsSync(join(dir, 'new.json'))).toBe(true);
-    expect(existsSync(join(dir, 'stale.json'))).toBe(false);
+    expect(existsSync(join(dir, 'old2.json'))).toBe(false);
+    expect(existsSync(join(dir, 'old1.json'))).toBe(false);
+  });
+
+  it('does not delete files when retainMin is NaN or non-finite', () => {
+    touch('old1.json', 100_000);
+    touch('old2.json', 90_000);
+    touch('new.json', 80_000);
+    for (const badRetain of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: badRetain })).toBe(0);
+    }
+    expect(existsSync(join(dir, 'old1.json'))).toBe(true);
+    expect(existsSync(join(dir, 'old2.json'))).toBe(true);
+    expect(existsSync(join(dir, 'new.json'))).toBe(true);
+  });
+
+  it('does not delete files when retainMin is negative', () => {
+    touch('old1.json', 100_000);
+    touch('new.json', 80_000);
+    expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: -1 })).toBe(0);
+    expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: -0.5 })).toBe(0);
+    expect(existsSync(join(dir, 'old1.json'))).toBe(true);
+    expect(existsSync(join(dir, 'new.json'))).toBe(true);
   });
 
   it('does not delete files when now() returns a non-finite value', () => {
