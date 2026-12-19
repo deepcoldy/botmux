@@ -25,13 +25,13 @@ it('routes only the exact service host before dispatch while retaining ordinary 
  routes[0].proxy = 'http://changed.test:9';
  vi.stubEnv('HTTPS_PROXY', 'http://ambient.test:9');
  try {
-  for (const host of ['service.example.test', 'SERVICE.EXAMPLE.TEST', 'service.example.test.evil.test', 'gateway.example.test', 'bits.bytedance.net', 'open.feishu.cn', 'external.test']) {
+  for (const host of ['service.example.test', 'SERVICE.EXAMPLE.TEST', 'service.example.test.evil.test', 'api.service.example.test', 'gateway.example.test', 'bits.bytedance.net', 'open.feishu.cn', 'external.test']) {
    await runner({ descriptor: { url: `https://${host}/api/read`, realm: 'bytecloud', method: 'GET', headers: {} } as any,
     lease: { jwt: 'fixture-jwt', realm: 'bytecloud' } as any, signal: new AbortController().signal,
     outputLimitBytes: 4096, onDispatch() {}, reserveOutput: () => true });
   }
   expect(seen.map(row => row.proxy)).toEqual(['http://selfdo-proxy.test:9476', 'http://selfdo-proxy.test:9476',
-   'http://ordinary.test:8118', '', '', '', 'http://ordinary.test:8118']);
+   'http://ordinary.test:8118', '', '', '', '', 'http://ordinary.test:8118']);
  } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
 it.each(['success', 'redirect', 'too-large', 'stale'])('fixed HTTP fake traverses actual executor boundaries: %s', async mode => {
