@@ -98,18 +98,32 @@ describe('HostedConnection tunnel health', () => {
     expect(bot.lifecycle.onReconnected).not.toHaveBeenCalled();
   });
 
-  it('reconstructs a missed data disconnect from a revision gap and preserves its start', async () => {
+  it('falls back to the persistent boundary on an ambiguous revision gap instead of trusting a later data T', async () => {
     const bot = setup();
     await Promise.resolve();
     updateHostedLarkTunnelState(bot.appId, snapshot());
-    const since = 1_500;
+    // rev2/3 are missing: the later data outage T may post-date a hidden control
+    // disconnect. The interrupt must therefore carry no T so the dispatcher uses
+    // the real-frame/checkpoint boundary (wider is safe; a later T would miss).
     expect(updateHostedLarkTunnelState(bot.appId, snapshot({
       revision: 3,
-      dataOutageSince: since,
+      dataOutageSince: 1_500,
     }))).toBe('applied');
-    expect(bot.lifecycle.onReconnecting).toHaveBeenCalledExactlyOnceWith(since);
+    expect(bot.lifecycle.onReconnecting).toHaveBeenCalledExactlyOnceWith(undefined);
     expect(bot.lifecycle.onReconnected).toHaveBeenCalledTimes(1);
     expect(getLarkConnectionHealth(bot.appId)?.state).toBe('connected');
+  });
+
+  it('preserves the data outage start on a contiguous observed transition', async () => {
+    const bot = setup();
+    await Promise.resolve();
+    updateHostedLarkTunnelState(bot.appId, snapshot());
+    expect(updateHostedLarkTunnelState(bot.appId, snapshot({
+      revision: 2,
+      dataState: 'reconnecting',
+      dataOutageSince: 1_500,
+    }))).toBe('applied');
+    expect(bot.lifecycle.onReconnecting).toHaveBeenCalledExactlyOnceWith(1_500);
   });
 
   it('treats a replacement tunnel as an interruption and ignores other platform origins', async () => {

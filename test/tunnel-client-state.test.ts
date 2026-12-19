@@ -68,6 +68,17 @@ function openStream(control: FakeWebSocket, streamId: string): FakeWebSocket[] {
   return dataSockets().slice(before);
 }
 
+/** The fake local TCP socket created by the most recent winning data bridge. */
+function latestLocalTcp(): any {
+  return netConnect.mock.results.at(-1)!.value;
+}
+function connectLocalTcp(): void {
+  latestLocalTcp().emit('connect');
+}
+function failLocalTcp(code = 'ECONNREFUSED'): void {
+  latestLocalTcp().emit('error', Object.assign(new Error(`connect ${code}`), { code }));
+}
+
 async function exhaustCurrentStream(dials: FakeWebSocket[], code = 'ECONNREFUSED'): Promise<FakeWebSocket[]> {
   for (const socket of dials) socket.emit('error', Object.assign(new Error('sensitive error body'), { code }));
   await vi.advanceTimersByTimeAsync(150);
@@ -146,6 +157,7 @@ describe('platform tunnel health snapshots', () => {
     const recovery = openStream(control, 'next-stream')[0]!;
     recovery.readyState = FakeWebSocket.OPEN;
     recovery.emit('open');
+    connectLocalTcp();
     expect(bot.states).toHaveLength(baseline);
   });
 
@@ -166,6 +178,9 @@ describe('platform tunnel health snapshots', () => {
     const recovery = openStream(control, 'data-recovered')[0]!;
     recovery.readyState = FakeWebSocket.OPEN;
     recovery.emit('open');
+    // Platform WS open is not enough: the local Dashboard TCP must connect.
+    expect(bot.states.at(-1)?.dataState).toBe('reconnecting');
+    connectLocalTcp();
     expect(bot.states.at(-1)).toMatchObject({
       state: 'connected', dataState: 'connected', dataOutageSince: outageSince,
     });
@@ -204,8 +219,47 @@ describe('platform tunnel health snapshots', () => {
     const recovery = openStream(control, 'data-success-after-window')[0]!;
     recovery.readyState = FakeWebSocket.OPEN;
     recovery.emit('open');
+    connectLocalTcp();
     expect(bot.states.slice(baseline).map(state => state.dataState)).toEqual(['reconnecting', 'connected']);
     expect(bot.states.slice(baseline).every(state => state.dataOutageSince === outageSince)).toBe(true);
+  });
+
+  it('does not clear a sustained outage when only the platform WS opens and local TCP fails pre-connect', async () => {
+    const bot = setup();
+    const control = registerControl();
+    await exhaustCurrentStream(openStream(control, 'local-outage-first'));
+    const outageSince = Date.now();
+    vi.setSystemTime(outageSince + 5 * 60_000);
+    await exhaustCurrentStream(openStream(control, 'local-outage-second'), 'ETIMEDOUT');
+    expect(bot.states.at(-1)?.dataState).toBe('reconnecting');
+
+    // Platform dial wins, but the local Dashboard TCP never connects.
+    const winner = openStream(control, 'local-tcp-refused')[0]!;
+    winner.readyState = FakeWebSocket.OPEN;
+    winner.emit('open');
+    expect(bot.states.at(-1)?.dataState).toBe('reconnecting');
+    failLocalTcp('ECONNREFUSED');
+    // A pre-connect local failure must not emit a false recovery.
+    expect(bot.states.at(-1)?.dataState).toBe('reconnecting');
+  });
+
+  it('counts a pre-connect local TCP failure as the second rectification failure across the window', async () => {
+    const bot = setup();
+    const control = registerControl();
+    await exhaustCurrentStream(openStream(control, 'local-count-first'));
+    const since = Date.now();
+    vi.setSystemTime(since + 5 * 60_000);
+
+    const winner = openStream(control, 'local-count-second')[0]!;
+    winner.readyState = FakeWebSocket.OPEN;
+    winner.emit('open');
+    failLocalTcp('ECONNREFUSED');
+
+    expect(bot.states.at(-1)).toMatchObject({
+      state: 'connected',
+      dataState: 'reconnecting',
+      dataOutageSince: since,
+    });
   });
 });
 

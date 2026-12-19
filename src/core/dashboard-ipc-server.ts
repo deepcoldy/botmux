@@ -865,6 +865,7 @@ import {
   HOSTED_LARK_TUNNEL_STATE_MAX_BODY_BYTES,
   parseHostedTunnelStateSnapshot,
 } from '../im/lark/hosted/tunnel-state.js';
+import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
 import {
   deliverHostedLarkEnvelope,
   updateHostedLarkTunnelState,
@@ -3270,7 +3271,13 @@ ipcRoute('POST', HOSTED_LARK_TUNNEL_STATE_IPC_PATH, requireBoundBot(async (req, 
   let hosted = false;
   try {
     const transport = getBot(cachedLarkAppId).config.larkTransport;
-    hosted = transport?.mode === 'hosted' && transport.platformUrl === snapshot.platformUrl;
+    // Normalize on both sides: the snapshot is already a canonical origin, and a
+    // config row that bypassed the parse-time normalizer must still compare equal
+    // for a trailing slash / default port / host casing.
+    const configuredOrigin = transport?.mode === 'hosted'
+      ? normalizeOpenApiBaseUrl(transport.platformUrl)
+      : undefined;
+    hosted = configuredOrigin === snapshot.platformUrl;
   } catch { /* unknown/changed target is a binding conflict */ }
   if (!hosted) return jsonRes(res, 409, { ok: false, error: 'hosted_binding_changed' });
   const result = updateHostedLarkTunnelState(cachedLarkAppId, snapshot);

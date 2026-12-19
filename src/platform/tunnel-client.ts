@@ -619,9 +619,21 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         machineId: opts.binding.machineId,
         platformUrl: opts.binding.platformUrl,
         onClosed: () => activeDataBridges.delete(bridgeHandle),
+        // 平台 WS open 只证明平台这段通；本地 Dashboard TCP 真正 connect 才算数据面恢复，
+        // 避免本地端口拒连时提前解除断流、清掉补扫断点。
+        onLocalConnect: () => noteDataSuccess(),
+        onLocalConnectError: (error) => {
+          const code = error && typeof error === 'object'
+            ? (error as { code?: unknown }).code
+            : undefined;
+          const reason = typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code)
+            ? `code_${code}`
+            : 'error';
+          opts.log('数据桥本地连接失败', { reason });
+          noteDataFailure();
+        },
       });
       activeDataBridges.add(bridgeHandle);
-      noteDataSuccess();
     };
 
     // 每波并行拨 DATA_DIAL_PARALLEL 条，谁先 open 谁胜出；一波全黑洞/失败才进下一波（有界）。
@@ -774,6 +786,10 @@ export function bridgeDataChannel(
     platformUrl?: string;
     /** Called once when the bridge reaches its hard teardown (natural or forced). */
     onClosed?: () => void;
+    /** Called once when the local Dashboard TCP connection is established. */
+    onLocalConnect?: () => void;
+    /** Called at most once when the local TCP fails before 'connect'. */
+    onLocalConnectError?: (error: unknown) => void;
   },
 ): PlatformDataBridgeHandle {
   const textBase64 = options?.encoding === 'base64';
@@ -781,7 +797,14 @@ export function bridgeDataChannel(
   // Lets the dashboard recognise requests that really came through the
   // platform (and only those) as carrying platform-injected identity headers.
   let forgetBridge = (): void => {};
+  let localConnected = false;
+  let localConnectSettled = false;
   tcp.on('connect', () => {
+    localConnected = true;
+    if (!localConnectSettled) {
+      localConnectSettled = true;
+      try { options?.onLocalConnect?.(); } catch { /* observer must not break the bridge */ }
+    }
     forgetBridge = registerPlatformTunnelBridge(tcp.localPort, {
       textFrames: textBase64,
       machineId: options?.machineId,
@@ -947,7 +970,16 @@ export function bridgeDataChannel(
   // 那会立刻 terminate 掉正在刷出的 WebSocket，把 finish() 的排空又变回截断。
   // 本地 socket 关掉后由 finish()/winner 的 close 事件负责收尾。
   tcp.on('close', () => { if (!ending) kill(); });
-  tcp.on('error', kill);
+  tcp.on('error', (error) => {
+    // A failure before the local TCP connects means the platform WS is open but
+    // this stream cannot deliver locally; count it once instead of treating the
+    // WS open as a data-plane recovery.
+    if (!localConnected && !localConnectSettled) {
+      localConnectSettled = true;
+      try { options?.onLocalConnectError?.(error); } catch { /* observer must not break teardown */ }
+    }
+    kill();
+  });
   // 本地 dashboard 读完即关：半关会让隧道另一头一直等，所以收尾。走 finish() 而非 kill()，
   // 否则 Bun 内部队列里未发出的尾部会被丢掉（见 finish() 上的实测数据）。
   tcp.on('end', finish);

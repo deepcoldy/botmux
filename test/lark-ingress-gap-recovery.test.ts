@@ -389,6 +389,40 @@ describe('单机长断线补收', () => {
     expect(net.historyCalls.at(-1)!.startTimeMs).toBe(outageSince - 2 * MIN);
   });
 
+  it('revision gap hiding an earlier control disconnect conservatively covers the hidden window', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_gap_control';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    start(bot);
+    await drain();
+    // Baseline online frame clears the sub-threshold restart boundary.
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+
+    // rev2 (control disconnect at T0+30s) and rev3 (reconnect) are lost. The
+    // daemon first sees rev4: a later data outage at T0+10min with its own T.
+    const dataSince = T0 + 10 * MIN;
+    vi.setSystemTime(dataSince);
+    hostedTunnel(bot, {
+      revision: 4,
+      state: 'connected',
+      dataState: 'reconnecting',
+      dataOutageSince: dataSince,
+    });
+    // A real message arrived during the hidden control gap at T0+5min.
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_gap_control', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 11 * MIN);
+    hostedTunnel(bot, { revision: 5, dataOutageSince: dataSince });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_gap_control']);
+    // Conservative boundary is the persistent real-frame time T0, not the later
+    // data T (which would start the scan at T0+8min and skip the T0+5min message).
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
+  });
+
   it('断线 7 小时后重连：窗口内真人 @ 经原入口处理一次，实时重推和同窗口第二遍都不重复', async () => {
     const bot = newBot();
     const chatId = 'oc_gap_main';

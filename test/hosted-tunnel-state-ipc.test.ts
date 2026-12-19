@@ -99,6 +99,20 @@ describe('hosted tunnel state daemon IPC', () => {
     expect(bot.lifecycle.onReconnected).toHaveBeenCalledTimes(1);
   });
 
+  it('normalizes a non-canonical stored platformUrl before the origin binding check', async () => {
+    const bot = await setup();
+    // A config row that bypassed parse-time normalization still compares equal.
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      larkTransport: { mode: 'hosted', platformUrl: `${PLATFORM}/`, credentialRef: '/tmp/hosted-tunnel-ipc-credential.json' },
+    } as any);
+    const response = await post(bot.port, snapshot());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
   it('returns retryable not-ready until the hosted runtime owns its connection', async () => {
     registerBot({
       larkAppId: APP_ID,

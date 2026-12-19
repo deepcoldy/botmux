@@ -10652,15 +10652,30 @@ void (async () => {
 })();
 
 // 中心化平台隧道：按规范化 platformUrl 并行维护，主平台只影响默认链接与全局默认值。
+// 投递失败必须可见：daemon 不再用合成 ready 兜底，快照管道若持续不通（混部/配置漂移），
+// 只靠 30s 重放会让托管 bot 静默停在 connecting；按 app+原因节流告警，不记录 URL/报文。
+const hostedTunnelStateWarnAt = new Map<string, number>();
+const warnHostedTunnelStateDelivery = (appId: string, ipcPort: number, reason: string): void => {
+  const key = `${appId}:${reason}`;
+  const now = Date.now();
+  if (now - (hostedTunnelStateWarnAt.get(key) ?? 0) < 60_000) return;
+  hostedTunnelStateWarnAt.set(key, now);
+  logger.warn(`[hosted-tunnel-state] 健康快照投递失败 app=${appId} port=${ipcPort} reason=${reason}；将随对账重放重试`);
+};
 const hostedTunnelStateReporter = new HostedTunnelStateReporter({
   targets: snapshot => hostedTunnelStateTargets(snapshot, loadBotConfigs(), registry.list()),
   post: async (daemon, snapshot) => {
-    await fetchDaemonIpc(daemon.ipcPort, HOSTED_LARK_TUNNEL_STATE_IPC_PATH, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(snapshot),
-      signal: AbortSignal.timeout(10_000),
-    });
+    try {
+      const response = await fetchDaemonIpc(daemon.ipcPort, HOSTED_LARK_TUNNEL_STATE_IPC_PATH, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(snapshot),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) warnHostedTunnelStateDelivery(daemon.larkAppId, daemon.ipcPort, `http_${response.status}`);
+    } catch {
+      warnHostedTunnelStateDelivery(daemon.larkAppId, daemon.ipcPort, 'network');
+    }
   },
 });
 const platformTunnels = new PlatformTunnelSupervisor({

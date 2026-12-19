@@ -171,6 +171,14 @@ export class HostedConnection implements LarkConnection {
     const connected = hostedTunnelSnapshotConnected(snapshot);
     this.tunnelSnapshot = snapshot;
 
+    // Across a revision/tunnel gap at least one edge snapshot was never observed.
+    // The data outage start in this frame may post-date a hidden control disconnect,
+    // so trusting it as the sole boundary can scan past an earlier missed message.
+    // Pass undefined to fall back to the durable real-frame/checkpoint boundary
+    // (conservatively wider; dedup makes the extra scan safe). A contiguous
+    // transition observed every edge keeps the precise data outage start.
+    const interruptSince = missedTransition ? undefined : snapshot.dataOutageSince;
+
     if (!previous) {
       // A daemon can start long after the current tunnel. An initial online
       // snapshot drives only the ordinary startup onReady pass. An initial
@@ -188,7 +196,7 @@ export class HostedConnection implements LarkConnection {
     }
 
     if (!connected) {
-      if (wasConnected) this.markTunnelInterrupted(snapshot.dataOutageSince);
+      if (wasConnected) this.markTunnelInterrupted(interruptSince);
       else this.updateTunnelHealth(snapshot);
       return 'applied';
     }
@@ -197,7 +205,7 @@ export class HostedConnection implements LarkConnection {
       // If the disconnect POST was lost but a later connected replay arrived,
       // reconstruct the edge before recovery. Otherwise ingress-gap sees only a
       // no-op connected callback and has no outage window to scan.
-      if (!this.transportInterrupted) this.markTunnelInterrupted(snapshot.dataOutageSince);
+      if (!this.transportInterrupted) this.markTunnelInterrupted(interruptSince);
       this.notifyTunnelConnected();
       return 'applied';
     }
