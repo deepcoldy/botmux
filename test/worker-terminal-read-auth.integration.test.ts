@@ -441,7 +441,9 @@ setInterval(() => {}, 1_000);
     const childExit = new Promise<void>(resolvePromise => child.once('exit', () => resolvePromise()));
     child.send({ type: 'close' } satisfies DaemonToWorker);
     await childExit;
-  }, 25_000);
+    // 外层用例超时必须大于 waitForReady 的 30s 预算再加 HTTP/WS 断言尾段；
+    // 原来的 25s 上限会先于内层触发，把 ready 预算的放宽抵消掉。
+  }, 45_000);
 
   // P1-5 第二轮：view grant 只有「经中央前门」才算数。之前的实现里，view-link 返回的
   // URL 保留 daemon/worker origin，拿着裸 URL 直连 worker 端口（或直连 daemon 那个
@@ -554,7 +556,8 @@ setInterval(() => {}, 1_000);
     const childExit = new Promise<void>(resolvePromise => child.once('exit', () => resolvePromise()));
     child.send({ type: 'close' } satisfies DaemonToWorker);
     await childExit;
-  }, 25_000);
+    // 与第一个用例一致的 45s 外层上限：要容得下 30s ready 预算。
+  }, 45_000);
 
   // P1-5 回归矩阵的收尾一格：worker 重启后，上一代 boot token 与中央 grant
   // 失效；卡片 token 在同一 session 生命周期内保持稳定；操作链接也继续存活。
