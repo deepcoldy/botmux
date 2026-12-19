@@ -1593,4 +1593,79 @@ describe('pre-header client disconnect reclamation', () => {
     expect(ctx.registry.countSessionStreams('s1')).toBe(0);
     expect(ctx.registry.count('cookie-auth-session')).toBe(0);
   });
+
+  it('forwards WebSocket frames that arrive between upgrade and 101 exactly once and in order', async () => {
+    // Attaching a pre-handshake 'data' listener (needed to observe a client
+    // disconnect) puts the client socket in flowing mode, so bytes that arrive
+    // before the upstream 101 must be buffered and replayed after the handshake;
+    // otherwise the listener consumes and drops them.
+    const frameBytes: Buffer[] = [];
+    let markUpgraded!: () => void;
+    const upgraded = new Promise<void>(resolve => { markUpgraded = resolve; });
+    let send101!: () => void;
+    const handshakeReady = new Promise<void>(resolve => { send101 = resolve; });
+
+    upstream = createServer();
+    upstream.on('upgrade', (_req, socket) => {
+      upstreamSockets.add(socket);
+      socket.on('data', chunk => frameBytes.push(Buffer.from(chunk)));
+      markUpgraded();
+      void handshakeReady.then(() => {
+        socket.write(
+          'HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n',
+        );
+      });
+    });
+    upstream.on('connection', socket => { upstreamSockets.add(socket); });
+    await new Promise<void>(resolve => upstream!.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    const registry = new AuthSessionConnectionRegistry();
+    const manager = createSessionPreviewProxy({
+      authenticated: req => req.headers.cookie?.split(';').some(part => part.trim() === managementCookie()) === true,
+      resolve: () => okTarget(upstreamPort),
+      verifyContentCapability: (capability, sessionId) => capability === CAPABILITY && sessionId === 's1',
+      bindStream: (_req, ctx, close) => registry.register('cookie-auth-session', close, ctx.sessionId),
+    });
+    front = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://dashboard.test');
+      void manager.handleHttp(req, res, url);
+    });
+    front.on('upgrade', (req, socket, head) => {
+      if (!manager.handleUpgrade(req, socket, head)) socket.destroy();
+    });
+    await new Promise<void>(resolve => front!.listen(0, '127.0.0.1', resolve));
+    const frontPort = (front.address() as { port: number }).port;
+
+    const client = connect(frontPort, '127.0.0.1');
+    rawClients.add(client);
+    client.on('error', () => {});
+    client.write(
+      `GET ${contentBase('s1')}/socket HTTP/1.1\r\nHost: dashboard.test\r\nOrigin: null\r\n`
+      + 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+      + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+    );
+
+    await upgraded;
+    // Both frames arrive after the proxy observed the upgrade event but before
+    // the upstream 101, so they take the pre-handshake buffer/replay path.
+    client.write(Buffer.from('PRE101-FRAME-A'));
+    await new Promise(resolve => setTimeout(resolve, 120).unref());
+    client.write(Buffer.from('PRE101-FRAME-B'));
+    await new Promise(resolve => setTimeout(resolve, 120).unref());
+    send101();
+
+    const deadline = Date.now() + 4_000;
+    while (Date.now() < deadline) {
+      const all = Buffer.concat(frameBytes).toString('latin1');
+      if (all.includes('PRE101-FRAME-A') && all.includes('PRE101-FRAME-B')) break;
+      await new Promise(resolve => setTimeout(resolve, 20).unref());
+    }
+    const all = Buffer.concat(frameBytes).toString('latin1');
+    expect(all).toContain('PRE101-FRAME-A');
+    expect(all).toContain('PRE101-FRAME-B');
+    expect(all.split('PRE101-FRAME-A').length - 1).toBe(1);
+    expect(all.split('PRE101-FRAME-B').length - 1).toBe(1);
+    expect(all.indexOf('PRE101-FRAME-A')).toBeLessThan(all.indexOf('PRE101-FRAME-B'));
+  });
 });
