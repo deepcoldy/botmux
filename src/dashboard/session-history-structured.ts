@@ -2104,20 +2104,23 @@ export async function handleSessionHistoryReactionsGet(
     }
   }
   // Defense in depth for a direct /reactions probe: never return operator data
-  // for a message the cache has marked protected. The fresh history route
-  // excludes these ids before fetching; the cache may know the marker even when
-  // the registry only tracks membership.
+  // for a message the cache has marked protected. Resolve the production global
+  // cache by default (the route deps omit historyCache in the real server), so a
+  // pre-warmed protected marker is honored even without an injected dep. A cache
+  // read failure is fail-closed: with protection state unreadable, serve no
+  // operators rather than risk leaking them.
+  const reactionCache = deps.historyCache ?? getDaemonSessionHistoryCache();
   let protectedIds = new Set<string>();
-  if (deps.historyCache) {
-    try {
-      const snapshot = await deps.historyCache.read(session, appId);
-      const cachedMessages = Array.isArray(snapshot?.messages)
-        ? snapshot.messages as StructuredHistoryMessage[]
-        : [];
-      protectedIds = new Set(
-        cachedMessages.filter(m => m?.protectedRedacted === true).map(m => m.messageId),
-      );
-    } catch { /* cache read is best-effort; registry still authorizes */ }
+  try {
+    const snapshot = await reactionCache.read(session, appId);
+    const cachedMessages = Array.isArray(snapshot?.messages)
+      ? snapshot.messages as StructuredHistoryMessage[]
+      : [];
+    protectedIds = new Set(
+      cachedMessages.filter(m => m?.protectedRedacted === true).map(m => m.messageId),
+    );
+  } catch {
+    return sendJson(res, 200, { ok: true, reactionsByMessageId: {} });
   }
   const safeIds = authorizedIds.filter(id => !protectedIds.has(id));
   if (safeIds.length === 0) {

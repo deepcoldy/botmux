@@ -10,6 +10,7 @@ import {
   getCardSnapshotEntry,
   recordCardSnapshot,
 } from '../src/dashboard/session-history-card-cache.js';
+import { getDaemonSessionHistoryCache } from '../src/dashboard/session-history-cache.js';
 import {
   MAX_MEDIA_PROXY_BYTES,
   SessionHistoryAccessRegistry,
@@ -928,6 +929,64 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(JSON.stringify(data)).not.toContain('OPERATOR_SECRET_om_protected_rx');
     expect(protectedRow.reactions).toEqual([]);
     expect(openRow.reactions).toBeTruthy();
+  });
+
+  it('filters protected ids via the default global cache when deps omit historyCache (production shape)', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-prod-rx-default',
+      chatId: 'oc_prod_rx',
+      rootMessageId: 'om_root_prod',
+      scope: 'thread',
+      larkAppId: 'cli_prod_rx',
+    };
+    const cache = getDaemonSessionHistoryCache();
+    await cache.storeRemote(session, 'cli_prod_rx', {
+      messages: [
+        {
+          messageId: 'om_protected_default',
+          msgType: 'text',
+          content: '[受保护的查询结果：仅可查询脱敏投递状态]',
+          createTime: 100,
+          protectedRedacted: true,
+        },
+        { messageId: 'om_open_default', msgType: 'text', content: 'open', createTime: 101 },
+      ],
+    });
+    const registry = new SessionHistoryAccessRegistry();
+    registry.recordMessages(session.sessionId, session.chatId, [
+      'om_protected_default', 'om_open_default',
+    ]);
+    const reactionSpy = vi.fn(async (_appId: string, mid: string) => [
+      { emojiType: 'THUMBSUP', operatorId: `OPERATOR_${mid}`, operatorType: 'user' },
+    ]);
+    // Deliberately NO historyCache dep: mirrors production sessionHistoryRouteDeps.
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === session.sessionId ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => undefined,
+      errorText: e => String(e),
+      listMessageReactions: reactionSpy as any,
+      accessRegistry: registry,
+    };
+    const r = makeMockRes();
+    await handleSessionHistoryReactionsGet(
+      makeMockReq('/api/sessions/sess-prod-rx-default/history/reactions?messageIds=om_protected_default,om_open_default'),
+      r.res,
+      session.sessionId,
+      deps,
+    );
+    expect(r.status).toBe(200);
+    // The protected id is never fetched; the open control id is (proves the
+    // default cache resolved and the response is not blanket fail-closed).
+    expect(reactionSpy).not.toHaveBeenCalledWith('cli_prod_rx', 'om_protected_default', expect.anything());
+    expect(reactionSpy).toHaveBeenCalledWith('cli_prod_rx', 'om_open_default', expect.anything());
+    const body = r.json();
+    expect(body.reactionsByMessageId['om_protected_default']).toBeUndefined();
+    expect(body.reactionsByMessageId['om_open_default']).toBeTruthy();
+    expect(JSON.stringify(body)).not.toContain('OPERATOR_SECRET_DEFAULT');
+    expect(JSON.stringify(body)).not.toContain('OPERATOR_om_protected_default');
   });
 
   it('respects reaction batch concurrency limit and aggregates duplicates cleanly', async () => {

@@ -128,14 +128,31 @@ export class SessionHistoryRequestCoordinator {
         if (existing.background) this.promote(existing);
         return existing.promise;
       }
-      // A local-only idle read remains useful when it hits. On a miss, follow it
-      // with exactly one foreground remote read rather than promoting a request
-      // whose URL contract forbids Feishu access.
-      existing.foregroundFallback ??= existing.promise.then(result => {
-        if (result.body?.cacheMiss !== true || this.foregroundSessionId !== sessionId) return result;
+      // A local-only idle read remains useful when it yields a valid cached page.
+      // On a miss, rejection, non-OK response or an invalid/unusable body, follow
+      // it with exactly one shared foreground remote read rather than promoting a
+      // request whose URL contract forbids Feishu access. The fallback is memoized
+      // on the entry so concurrent open() callers share the single remote read.
+      const localPageUsable = (result: HistoryFetchResult): boolean => Boolean(
+        result?.response?.ok
+        && result.body?.ok !== false
+        && isHistoryPage(result.body)
+        && result.body?.cacheMiss !== true,
+      );
+      const startRemoteFallback = () => {
         if (this.initialRequests.get(sessionId) === existing) this.initialRequests.delete(sessionId);
         return this.startInitial(sessionId, false).promise;
-      });
+      };
+      existing.foregroundFallback ??= existing.promise.then(
+        result => {
+          if (this.foregroundSessionId !== sessionId) return result;
+          return localPageUsable(result) ? result : startRemoteFallback();
+        },
+        err => {
+          if (this.foregroundSessionId !== sessionId) throw err;
+          return startRemoteFallback();
+        },
+      );
       return existing.foregroundFallback;
     }
     return this.startInitial(sessionId, false).promise;

@@ -235,6 +235,43 @@ describe('Dashboard session-history request coordination', () => {
     await middleB;
   });
 
+  it('shares one remote fallback when the cache-only prefetch rejects', async () => {
+    const calls: Array<{ url: string; reject: (e: Error) => void; resolve: (r: Response) => void }> = [];
+    const requests = new SessionHistoryRequestCoordinator({
+      cache: new SessionHistoryLruCache(),
+      fetchImpl: (url) => new Promise<Response>((resolve, reject) => calls.push({ url: String(url), resolve, reject })),
+    });
+    requests.preload('s-reject', { cache: 'only' });
+    const opened = requests.initial('s-reject');
+    await vi.waitFor(() => expect(calls.some(call => call.url.includes('cache=only'))).toBe(true));
+    const local = calls.find(call => call.url.includes('cache=only'))!;
+    local.reject(new Error('transient local failure'));
+    await vi.waitFor(() => expect(calls.some(call => call.url.includes('cache=prefer'))).toBe(true));
+    const remote = calls.find(call => call.url.includes('cache=prefer'))!;
+    remote.resolve(jsonResponse([message('om_after_reject')]));
+    await expect(opened).resolves.toMatchObject({ body: expect.objectContaining({ messages: [expect.objectContaining({ messageId: 'om_after_reject' })] }) });
+  });
+
+  it('falls back to one remote read when the cache-only response is non-OK or invalid', async () => {
+    for (const bad of [
+      new Response('bad gateway', { status: 502 }),
+      new Response('not json', { status: 200, headers: { 'content-type': 'text/plain' } }),
+    ]) {
+      const calls: Array<{ url: string; resolve: (r: Response) => void }> = [];
+      const requests = new SessionHistoryRequestCoordinator({
+        cache: new SessionHistoryLruCache(),
+        fetchImpl: (url) => new Promise<Response>(resolve => calls.push({ url: String(url), resolve })),
+      });
+      requests.preload('s-bad', { cache: 'only' });
+      const opened = requests.initial('s-bad');
+      await vi.waitFor(() => expect(calls.some(call => call.url.includes('cache=only'))).toBe(true));
+      calls.find(call => call.url.includes('cache=only'))!.resolve(bad);
+      await vi.waitFor(() => expect(calls.filter(call => call.url.includes('cache=prefer'))).toHaveLength(1));
+      calls.find(call => call.url.includes('cache=prefer'))!.resolve(jsonResponse([message('om_after_bad')]));
+      await expect(opened).resolves.toMatchObject({ body: expect.objectContaining({ messages: [expect.objectContaining({ messageId: 'om_after_bad' })] }) });
+    }
+  });
+
   it('selects the twelve most recently active supported visible rows', () => {
     const rows = [
       { sessionId: 'unsupported', active: 10_000 },

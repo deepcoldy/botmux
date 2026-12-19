@@ -874,6 +874,42 @@ describe('session history SWR controller', () => {
     expect(ids).toContain('om_normal');
     expect(ids).not.toContain('om_protected');
   });
+
+  it('derives hydration ids from reconciled rows when the sticky mask lives only on the cache', async () => {
+    const reactionUrls: string[] = [];
+    const historyCalls: Array<{ url: string; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes('/history/reactions')) {
+        reactionUrls.push(u);
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, reactionsByMessageId: {} }), { status: 200 }));
+      }
+      return new Promise<Response>(resolve => historyCalls.push({ url: u, resolve }));
+    }));
+
+    // LRU current row is protected (older cached shape, reactions undefined).
+    sessionHistoryLruCache.put('s-sticky-hydration', {
+      sessionId: 's-sticky-hydration', loading: false, hasMore: false,
+      messages: [
+        { messageId: 'om_sticky_protected', msgType: 'text', content: '[受保护的查询结果：仅可查询脱敏投递状态]', createTime: 1, protectedRedacted: true },
+        { messageId: 'om_sticky_normal', msgType: 'text', content: 'normal', createTime: 2 },
+      ],
+    }, false);
+
+    await act(async () => api.openHistoryModal({ sessionId: 's-sticky-hydration', provider: 'lark' }));
+    // Fresh remote returns the protected id UNFLAGGED; the sticky merge keeps the mask.
+    await act(async () => {
+      historyCalls[0]!.resolve(response([
+        { messageId: 'om_sticky_protected', msgType: 'text', content: 'raw unflagged', createTime: 1 },
+        { messageId: 'om_sticky_normal', msgType: 'text', content: 'normal', createTime: 2 },
+      ], { hasMore: false }));
+    });
+    await flush();
+
+    const allIds = reactionUrls.flatMap(u => new URL(u, 'http://x').searchParams.get('messageIds')?.split(',') ?? []);
+    expect(allIds).not.toContain('om_sticky_protected');
+    expect(allIds).toContain('om_sticky_normal');
+  });
 });
 
 describe('preserveConcurrentHistoryUpdates protected stickiness', () => {

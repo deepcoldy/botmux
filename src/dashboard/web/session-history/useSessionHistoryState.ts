@@ -446,6 +446,14 @@ export function useSessionHistoryState() {
       }
       const latest: HistoryMessageItem[] = body.messages;
       latestCommittedRef.current += 1;
+      // Derive hydration inputs from the RECONCILED/sanitized view, not raw
+      // `latest`: a sticky protected mask (or deleted flag) may live only on the
+      // current row while the fresh raw message is unflagged. Feeding raw latest
+      // would still request reactions/cards for the protected id.
+      const hydrationMessages = preserveConcurrentHistoryUpdates(
+        latest,
+        historyStateRef.current?.messages ?? [],
+      );
       startTransition(() => {
         setHistoryState(prev => {
           if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
@@ -507,10 +515,11 @@ export function useSessionHistoryState() {
           };
         });
       });
-      hydrateHistoryReactions(sessionId, latest, seq);
+      hydrateHistoryReactions(sessionId, hydrationMessages, seq);
       // The bounded list response resolved only the newest few cards; fetch the
-      // remaining unresolved/deferred card ids in one background batch.
-      scheduleCardHydration(sessionId, latest, { deferredIds: body.deferredCardIds });
+      // remaining unresolved/deferred card ids in one background batch. IDs are
+      // filtered against the reconciled messages (protected/deleted excluded).
+      scheduleCardHydration(sessionId, hydrationMessages, { deferredIds: body.deferredCardIds });
     } catch (error) {
       if (requestGenRef.current !== seq) return;
       setHistoryState(prev => prev && prev.sessionId === sessionId && prev.loading

@@ -337,6 +337,21 @@ function mergeLiveMessageLists(
           parts: (nextMessage.parts ?? []).filter(part => part.type !== 'card'),
         };
       }
+      // A local CardKit frame advanced cardFence after the last page snapshot.
+      // A slow in-flight remote page can carry a numerically newer updateTime
+      // but causally older card content; let the frame win rather than rolling
+      // LOCAL_NEW_FRAME back to STALE_REMOTE_CARD. Fence-less cards still yield
+      // to version authority above (the versionless-card case).
+      const fenceProtected = typeof previous.cardFence === 'number' && previous.cardFence > 0
+        && previousHasFullCard;
+      if (fenceProtected && message.card) {
+        nextMessage = {
+          ...nextMessage,
+          card: previous.card,
+          parts: previous.parts ?? nextMessage.parts,
+          cardFence: previous.cardFence,
+        };
+      }
     } else {
       nextMessage = message;
     }

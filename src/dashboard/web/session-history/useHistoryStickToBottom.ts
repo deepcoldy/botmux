@@ -99,8 +99,17 @@ export function useHistoryStickToBottom(options: HistoryStickToBottomOptions): {
     const onScroll = () => {
       if (!stickyRef.current || !initialPinCompleteRef.current) return;
       const current = body.scrollTop;
-      if (current < lastScrollTopRef.current - 1) releaseStickiness();
-      else lastScrollTopRef.current = current;
+      if (current < lastScrollTopRef.current - 1) {
+        // A layout shrink (image/resource collapse, viewport resize) makes the
+        // browser clamp scrollTop down to the new bottom maximum and fires a
+        // scroll event. That is a programmatic clamp, not a reading gesture:
+        // stay pinned so later content growth follows the bottom. A genuine
+        // upward scroll lands strictly above the bottom maximum.
+        const maxScrollTop = Math.max(0, body.scrollHeight - body.clientHeight);
+        const clampedToBottom = current >= maxScrollTop - 1;
+        if (!clampedToBottom) releaseStickiness();
+      }
+      lastScrollTopRef.current = current;
     };
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY < 0) releaseStickiness();

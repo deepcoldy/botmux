@@ -176,6 +176,44 @@ describe('session history sticky bottom scrolling', () => {
     expect(body.scrollTop).toBe(2500);
   });
 
+  it('keeps stickiness when a layout shrink clamps scrollTop to the new bottom maximum', async () => {
+    const body = new FakeScrollBody();
+    // Initial content fills the viewport: max scroll = 1200 - 200 = 1000.
+    body.clientHeight = 200;
+    body.scrollHeight = 1200;
+    body.scrollTop = 0;
+    const loadMore = vi.fn();
+    const dialog = {
+      open: false,
+      showModal: vi.fn(() => { dialog.open = true; body.scrollTop = 0; body.emit('scroll'); }),
+      close: vi.fn(),
+    };
+    const props = { onClose: vi.fn(), onLoadMore: loadMore };
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(HistoryModal, { ...props, state: state('s-a') }), {
+        createNodeMock: element => {
+          if (element.type === 'dialog') return dialog;
+          if (element.props.className === 'history-body') return body;
+          return null;
+        },
+      });
+    });
+    await act(async () => flushFrames());
+    expect(body.scrollTop).toBe(1200); // fake pin assigns scrollHeight
+
+    // Layout shrinks; the browser clamps scrollTop to the new bottom max (800)
+    // and fires a scroll event. This must NOT be treated as a user scroll-up.
+    body.scrollHeight = 1000; // max scroll = 800
+    body.scrollTop = 800;
+    await act(async () => body.emit('scroll'));
+
+    // Content grows again; a load/layout event re-pins because stickiness held.
+    body.scrollHeight = 1400; // max scroll = 1200
+    await act(async () => { body.emit('load'); flushFrames(); });
+    expect(body.scrollTop).toBe(1400);
+  });
+
   it('auto-loads older messages after the initial pin on a short page that never scrolls', async () => {
     const body = new FakeScrollBody();
     // Content shorter than the viewport: pin lands at a small scrollTop and no
