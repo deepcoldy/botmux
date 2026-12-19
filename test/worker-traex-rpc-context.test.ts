@@ -664,6 +664,7 @@ function engageHarness(opts: {
     deferredPluginSkillCatalogDigest: 'catalog-version',
     deferredPluginSkillCatalogFingerprint: 'catalog-fingerprint',
     deliveredPluginSkillCatalogFingerprint: undefined,
+    noteDeliveredPromptCatalogDelivery: noop,
     pendingInitialSkillCatalogFingerprint: undefined,
     lastInitConfig: { cliId: 'traex', codexRpcInput: true },
     send: vi.fn(), log: vi.fn(),
@@ -909,6 +910,23 @@ describe('actual worker TraeX RPC engagement', () => {
       .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
         type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'adapter-write' },
       }]);
+  });
+
+  it('persists a fresh first-turn catalog for accepted delivery but never for an ambiguous frame', async () => {
+    const accepted = engageHarness({ firstOutcome: 'accepted' });
+    accepted.base.noteDeliveredPromptCatalogDelivery = vi.fn();
+    await expect(accepted.engage()).resolves.toBe('accepted');
+    expect(accepted.base.noteDeliveredPromptCatalogDelivery).toHaveBeenCalledExactlyOnceWith(
+      { cliId: 'traex', cliSessionId: 'thread-fresh' }, { skill: true, wiki: false },
+    );
+
+    const ambiguous = engageHarness({ firstOutcome: 'ambiguous' });
+    ambiguous.base.noteDeliveredPromptCatalogDelivery = vi.fn();
+    await expect(ambiguous.engage()).resolves.toBe('ambiguous');
+    expect(ambiguous.base.noteDeliveredPromptCatalogDelivery).not.toHaveBeenCalled();
+    // Ambiguous still retains the existing process-local anti-replay boundary.
+    expect(ambiguous.base.deliveredPluginSkillCatalogFingerprint).toBe('catalog-fingerprint');
+    expect(ambiguous.base.deferredPluginSkillCatalog).toBeNull();
   });
 
   it('consumes the catalog with an accepted fresh first turn and fingerprints the sent text', async () => {

@@ -202,7 +202,7 @@ describe.sequential('grok adapter submit delivery (prompt_history.jsonl)', () =>
 
     const result = await adapter.writeInput(pty, '忙时追加\n第二行');
 
-    expect(result).toEqual({ submitted: true });
+    expect(result).toEqual({ submitted: true, ownershipProven: true });
     expect(pty.pasteText).toHaveBeenCalledTimes(1);
     expect(pty.sendSpecialKeys).toHaveBeenCalledTimes(1);
     expect(pty.sendNowCancels()).toBe(0);
@@ -221,7 +221,7 @@ describe.sequential('grok adapter submit delivery (prompt_history.jsonl)', () =>
     expect(await (result as any).recheck()).toBe(false);
 
     pty.flushEnqueueLog();
-    expect(await (result as any).recheck()).toBe(true);
+    expect(await (result as any).recheck()).toEqual({ submitted: true, ownershipProven: true });
   });
 
   it('confirms an idle body containing tabs from prompt_history, with its session id', async () => {

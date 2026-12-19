@@ -1,0 +1,397 @@
+import { describe, expect, it, vi } from 'vitest';
+import { publishCliSessionIdToDaemon } from '../src/core/cli-session-id-publisher.js';
+import { createCodexAdapter } from '../src/adapters/cli/codex.js';
+import { createTraexAdapter } from '../src/adapters/cli/traex.js';
+import { createGrokAdapter } from '../src/adapters/cli/grok.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
+
+function refreshFixture(overrides: Record<string, unknown> = {}) {
+  const prepare = vi.fn((opts: any) => ({
+    pluginManifest: { pluginIds: [] },
+    prompt: opts.prompt,
+    diagnostics: [],
+  }));
+  const scope: Record<string, any> = {
+    lastInitConfig: { cliSessionId: 'native-1' },
+    traexAutoModelRuntimeEligible: () => false,
+    deliveredPluginSkillCatalogFingerprint: undefined,
+    deliveredWikiIndexFingerprint: undefined,
+    resolvePluginGenerationBot: () => ({ larkAppId: 'app-catalog' }),
+    readGlobalConfig: () => ({}),
+    prepareCliPluginGeneration: prepare,
+    config: { session: { dataDir: '/data' } },
+    codexRpcEligible: () => false,
+    sandboxEnabled: () => false,
+    log: vi.fn(),
+    send: vi.fn(),
+    ...overrides,
+  };
+  const refresh = loadWorkerFunction<(cfg: any, adapter: any, preserve?: boolean) => void>(
+    'refreshCliPluginGeneration', scope,
+  );
+  return { scope, prepare, refresh };
+}
+
+function baseInit(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionId: 'session-catalog',
+    workingDir: '/workspace',
+    larkAppId: 'app-catalog',
+    cliId: 'claude-code',
+    cliSessionId: 'native-1',
+    prompt: '[BOTMUX_CONTINUE]\n继续原任务',
+    resume: true,
+    deliveredPromptCatalog: {
+      cliId: 'claude-code',
+      cliSessionId: 'native-1',
+      skillCatalogFingerprint: 'skill-delivered',
+      wikiIndexFingerprint: 'wiki-delivered',
+    },
+    ...overrides,
+  };
+}
+
+describe('deliveredPromptCatalog cold-resume selection', () => {
+  it.each(['claude-code', 'codex'])('reuses the exact persisted %s catalog without changing the continuation', cliId => {
+    const { prepare, refresh } = refreshFixture();
+    const cfg = baseInit({
+      cliId,
+      deliveredPromptCatalog: {
+        cliId,
+        cliSessionId: 'native-1',
+        skillCatalogFingerprint: 'skill-delivered',
+        wikiIndexFingerprint: 'wiki-delivered',
+      },
+    });
+    refresh(cfg, { id: cliId });
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({
+      replacesPriorGeneration: true,
+      previousSkillCatalogFingerprint: 'skill-delivered',
+      previousWikiIndexFingerprint: 'wiki-delivered',
+    }));
+    expect(cfg.prompt).toBe('[BOTMUX_CONTINUE]\n继续原任务');
+  });
+
+  it.each([
+    { name: 'fresh session', cfg: { resume: false } },
+    { name: 'missing native id', cfg: { cliSessionId: undefined } },
+    { name: 'changed native id', cfg: { cliSessionId: 'native-2' } },
+    { name: 'changed CLI', cfg: { cliId: 'codex' } },
+    { name: 'legacy session without a record', cfg: { deliveredPromptCatalog: undefined } },
+  ])('does not reuse a catalog for $name', ({ cfg: override }) => {
+    const { prepare, refresh } = refreshFixture();
+    refresh(baseInit(override), { id: override.cliId ?? 'claude-code' });
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({
+      previousSkillCatalogFingerprint: undefined,
+      previousWikiIndexFingerprint: undefined,
+    }));
+  });
+
+  it('prefers a newer in-worker delivery over the original init snapshot on an exact restart', () => {
+    const { prepare, refresh } = refreshFixture({
+      deliveredPluginSkillCatalogFingerprint: 'skill-newer',
+      deliveredWikiIndexFingerprint: 'wiki-newer',
+    });
+    refresh(baseInit(), { id: 'claude-code' }, true);
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({
+      previousSkillCatalogFingerprint: 'skill-newer',
+      previousWikiIndexFingerprint: 'wiki-newer',
+    }));
+  });
+});
+
+function deliveryFixture(nativeSessionId: string | null | undefined = 'native-1') {
+  let forkPending = false;
+  const scope: Record<string, any> = {
+    sessionId: 'session-catalog',
+    lastInitConfig: { cliId: 'claude-code', cliSessionId: nativeSessionId ?? undefined },
+    deliveredPromptCatalogDirty: false,
+    deliveredPromptCatalog: undefined,
+    promptCatalogNativeIdentityEpoch: 0,
+    promptCatalogWriteIdentities: new WeakMap(),
+    deliveredPluginSkillCatalogFingerprint: undefined,
+    deliveredWikiIndexFingerprint: undefined,
+    pluginSkillCatalogWriteSequence: 0,
+    deliveredPluginSkillCatalogWriteSequence: 0,
+    pluginSkillCatalogWriteSequences: new WeakMap(),
+    wikiIndexWriteSequence: 0,
+    deliveredWikiIndexWriteSequence: 0,
+    pendingItemWikiIndexFingerprints: new WeakMap(),
+    pendingItemWikiIndexWriteSequences: new WeakMap(),
+    inputDeliveryObservedCliSessionId: undefined,
+    currentBotmuxTurnId: undefined,
+    currentBotmuxDispatchAttempt: undefined,
+    nativeSessionForkPending: () => forkPending,
+    traexAutoModelRuntimeEligible: () => false,
+    publishCliSessionIdToDaemon,
+    send: vi.fn(),
+    log: vi.fn(),
+  };
+  scope.publishDeliveredPromptCatalog = loadWorkerFunction<() => void>('publishDeliveredPromptCatalog', scope);
+  scope.noteDeliveredPromptCatalogDelivery = loadWorkerFunction<() => void>('noteDeliveredPromptCatalogDelivery', scope);
+  scope.bindPromptCatalogWriteIdentity = loadWorkerFunction<(item: any, id: string) => void>('bindPromptCatalogWriteIdentity', scope);
+  const noteWrite = loadWorkerFunction<(item: any) => void>('notePluginSkillCatalogWrite', scope);
+  const promote = loadWorkerFunction<(item: any, current: () => boolean) => void>(
+    'promoteDeliveredPluginSkillCatalog', scope,
+  );
+  const publish = loadWorkerFunction<() => void>('publishDeliveredPromptCatalog', scope);
+  const persist = loadWorkerFunction<(id: string) => void>('persistCliSessionId', scope);
+  return {
+    scope, noteWrite, promote, publish, persist,
+    bind: scope.bindPromptCatalogWriteIdentity,
+    setForkPending: (value: boolean) => { forkPending = value; },
+  };
+}
+
+describe('deliveredPromptCatalog worker delivery boundary', () => {
+  it('does not report a stale or failed submission, then reports both fingerprints after confirmation', () => {
+    const { scope, noteWrite, promote, publish } = deliveryFixture();
+    const item: any = { content: 'opening', skillCatalogFingerprint: 'skill-1' };
+    scope.pendingItemWikiIndexFingerprints.set(item, 'wiki-1');
+    noteWrite(item);
+
+    promote(item, () => false);
+    expect(scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+    expect(scope.deliveredWikiIndexFingerprint).toBeUndefined();
+    expect(scope.deliveredPromptCatalogDirty).toBe(false);
+    expect(scope.send).not.toHaveBeenCalled();
+
+    promote(item, () => true);
+    expect(scope.send).toHaveBeenCalledExactlyOnceWith({
+      type: 'delivered_prompt_catalog',
+      cliId: 'claude-code',
+      cliSessionId: 'native-1',
+      skillCatalogFingerprint: 'skill-1',
+      wikiIndexFingerprint: 'wiki-1',
+    });
+    expect(scope.deliveredPromptCatalogDirty).toBe(false);
+    publish();
+    expect(scope.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('never binds an unbound confirmation to a native id observed only later', () => {
+    const { scope, noteWrite, promote, persist } = deliveryFixture(null);
+    const item: any = { content: 'opening', skillCatalogFingerprint: 'skill-fresh' };
+    noteWrite(item);
+    promote(item, () => true);
+
+    expect(scope.deliveredPluginSkillCatalogFingerprint).toBe('skill-fresh');
+    expect(scope.deliveredPromptCatalog).toBeUndefined();
+    expect(scope.deliveredPromptCatalogDirty).toBe(false);
+    expect(scope.send).not.toHaveBeenCalled();
+
+    persist('native-learned-later');
+    expect(scope.send.mock.calls.map(call => call[0])).toEqual([
+      expect.objectContaining({ type: 'cli_session_id', cliSessionId: 'native-learned-later' }),
+    ]);
+    expect(scope.deliveredPromptCatalog).toBeUndefined();
+  });
+
+  it('fences a write confirmed after /clear and allows only its exact result to rebind the new id', () => {
+    const { scope, noteWrite, promote, persist, bind } = deliveryFixture('native-parent');
+    const item: any = { content: 'parent write in flight', skillCatalogFingerprint: 'skill-parent' };
+    noteWrite(item);
+    persist('native-after-clear');
+    promote(item, () => true);
+
+    expect(scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+    expect(scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+
+    bind(item, 'native-after-clear');
+    promote(item, () => true);
+    expect(scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([
+        expect.objectContaining({
+          cliSessionId: 'native-after-clear', skillCatalogFingerprint: 'skill-parent',
+        }),
+      ]);
+  });
+
+  it('drops an unbound fork delivery at the parent/child boundary and reports the next child write', () => {
+    const { scope, noteWrite, promote, persist, setForkPending } = deliveryFixture('native-parent');
+    setForkPending(true);
+    const item: any = { content: 'forked opening', skillCatalogFingerprint: 'skill-child' };
+    noteWrite(item);
+    promote(item, () => true);
+    expect(scope.send).not.toHaveBeenCalled();
+    expect(scope.deliveredPromptCatalogDirty).toBe(true);
+
+    setForkPending(false);
+    persist('native-child');
+    let reports = scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog');
+    expect(reports).toEqual([]);
+    expect(scope.deliveredPromptCatalogDirty).toBe(false);
+    expect(scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+
+    const nextChildWrite: any = { content: 'next child turn', skillCatalogFingerprint: 'skill-child-next' };
+    noteWrite(nextChildWrite);
+    promote(nextChildWrite, () => true);
+    reports = scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog');
+    expect(reports).toEqual([expect.objectContaining({
+      cliSessionId: 'native-child', skillCatalogFingerprint: 'skill-child-next',
+    })]);
+    expect(reports.some(message => message.cliSessionId === 'native-parent')).toBe(false);
+  });
+
+  it('does not let a delayed older receipt overwrite or republish an older catalog', () => {
+    const { scope, noteWrite, promote } = deliveryFixture();
+    const older: any = { content: 'older', skillCatalogFingerprint: 'skill-old' };
+    const newer: any = { content: 'newer', skillCatalogFingerprint: 'skill-new' };
+    noteWrite(older);
+    noteWrite(newer);
+    promote(newer, () => true);
+    promote(older, () => true);
+
+    expect(scope.deliveredPluginSkillCatalogFingerprint).toBe('skill-new');
+    expect(scope.send.mock.calls.map(call => call[0]).filter(message => message.type === 'delivered_prompt_catalog'))
+      .toEqual([expect.objectContaining({ skillCatalogFingerprint: 'skill-new' })]);
+  });
+});
+
+function flushCatalogFixture(
+  submitted: boolean,
+  options: { cliId?: string; result?: Record<string, unknown> } = {},
+) {
+  const h = workerSubmitHarness();
+  h.scope.lastInitConfig = { cliId: options.cliId ?? 'claude-code', cliSessionId: 'native-flush' };
+  if (options.cliId === 'traex' || options.cliId === 'codex') {
+    h.scope.cliAdapter.sharedHistorySubmitEvidence = true;
+  }
+  h.scope.deliveredPromptCatalogDirty = false;
+  h.scope.deliveredPromptCatalog = undefined;
+  h.scope.promptCatalogNativeIdentityEpoch = 0;
+  h.scope.promptCatalogWriteIdentities = new WeakMap();
+  h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+  h.scope.deliveredWikiIndexFingerprint = undefined;
+  h.scope.pluginSkillCatalogWriteSequence = 0;
+  h.scope.deliveredPluginSkillCatalogWriteSequence = 0;
+  h.scope.pluginSkillCatalogWriteSequences = new WeakMap();
+  h.scope.wikiIndexWriteSequence = 0;
+  h.scope.deliveredWikiIndexWriteSequence = 0;
+  h.scope.pendingItemWikiIndexFingerprints = new WeakMap();
+  h.scope.pendingItemWikiIndexWriteSequences = new WeakMap();
+  h.scope.nativeSessionForkPending = () => false;
+  h.scope.codexBridgeNotifyCliSessionId = vi.fn();
+  h.scope.currentCodexObservedPid = () => undefined;
+  h.scope.inflightInputs.onTurnStarted = vi.fn();
+  h.scope.publishDeliveredPromptCatalog = loadWorkerFunction('publishDeliveredPromptCatalog', h.scope);
+  h.scope.noteDeliveredPromptCatalogDelivery = loadWorkerFunction('noteDeliveredPromptCatalogDelivery', h.scope);
+  h.scope.bindPromptCatalogWriteIdentity = loadWorkerFunction('bindPromptCatalogWriteIdentity', h.scope);
+  h.scope.cliAdapter.writeInput = vi.fn(async () => submitted
+    ? { submitted: true, ...options.result }
+    : { submitted: false, failureReason: 'controlled write failure' });
+  h.scope.dropFailedBridgeMark = vi.fn();
+  h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+    content: 'opening with catalog', turnId: `turn-${submitted}`, skillCatalogFingerprint: 'skill-flush',
+  });
+  return h;
+}
+
+describe('deliveredPromptCatalog real flush integration', () => {
+  it('does not persist a failed opening submit, but persists the same fingerprint after a successful write', async () => {
+    const failed = flushCatalogFixture(false);
+    await failed.flush();
+    expect(failed.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+    expect(failed.scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+
+    const succeeded = flushCatalogFixture(true);
+    await succeeded.flush();
+    expect(succeeded.scope.deliveredPluginSkillCatalogFingerprint).toBe('skill-flush');
+    expect(succeeded.scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([{
+        type: 'delivered_prompt_catalog', cliId: 'claude-code', cliSessionId: 'native-flush',
+        skillCatalogFingerprint: 'skill-flush',
+      }]);
+  });
+
+  it.each(['traex', 'codex'])('rejects an unowned %s shared-history match but accepts positive native ownership', async cliId => {
+    const foreign = flushCatalogFixture(true, { cliId, result: {} });
+    await foreign.flush();
+    expect(foreign.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+    expect(foreign.scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+
+    const owned = flushCatalogFixture(true, {
+      cliId,
+      result: { cliSessionId: 'native-flush', ownershipProven: true },
+    });
+    await owned.flush();
+    expect(owned.scope.deliveredPluginSkillCatalogFingerprint).toBe('skill-flush');
+    expect(owned.scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([
+        expect.objectContaining({
+          cliId, cliSessionId: 'native-flush', skillCatalogFingerprint: 'skill-flush',
+        }),
+      ]);
+  });
+
+  it('declares shared-history evidence on the real Codex, TraeX and Grok adapters', () => {
+    expect(createCodexAdapter().sharedHistorySubmitEvidence).toBe(true);
+    expect(createTraexAdapter().sharedHistorySubmitEvidence).toBe(true);
+    expect(createGrokAdapter().sharedHistorySubmitEvidence).toBe(true);
+  });
+});
+
+function daemonFixture() {
+  const worker = {};
+  const updateSession = vi.fn();
+  const ds: any = {
+    worker,
+    workerGeneration: 3,
+    session: {
+      sessionId: 'session-catalog',
+      cliId: 'claude-code',
+      cliSessionId: 'native-1',
+      workerGeneration: 3,
+      deliveredPromptCatalog: {
+        cliId: 'claude-code', cliSessionId: 'native-1', skillCatalogFingerprint: 'skill-old',
+      },
+    },
+  };
+  const handle = loadWorkerPoolMessageHandlers(['delivered_prompt_catalog'], {
+    ds, worker, workerGeneration: 3, effectiveCliId: 'claude-code', sessionStore: { updateSession },
+  });
+  return { ds, worker, updateSession, handle };
+}
+
+describe('deliveredPromptCatalog daemon persistence', () => {
+  it('persists only the current CLI/native conversation and deduplicates an identical report', () => {
+    const { ds, updateSession, handle } = daemonFixture();
+    const report = {
+      type: 'delivered_prompt_catalog',
+      cliId: 'claude-code',
+      cliSessionId: 'native-1',
+      skillCatalogFingerprint: 'skill-new',
+      wikiIndexFingerprint: 'wiki-new',
+    };
+    handle(report);
+    expect(ds.session.deliveredPromptCatalog).toEqual({
+      cliId: 'claude-code', cliSessionId: 'native-1',
+      skillCatalogFingerprint: 'skill-new', wikiIndexFingerprint: 'wiki-new',
+    });
+    expect(updateSession).toHaveBeenCalledExactlyOnceWith(ds.session);
+    handle(report);
+    expect(updateSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { name: 'different CLI', mutate: ({ handle }: any) => handle({ type: 'delivered_prompt_catalog', cliId: 'codex', cliSessionId: 'native-1', skillCatalogFingerprint: 'bad' }) },
+    { name: 'different native id', mutate: ({ handle }: any) => handle({ type: 'delivered_prompt_catalog', cliId: 'claude-code', cliSessionId: 'native-2', skillCatalogFingerprint: 'bad' }) },
+    { name: 'replacement worker', mutate: (f: any) => { f.ds.worker = {}; f.handle({ type: 'delivered_prompt_catalog', cliId: 'claude-code', cliSessionId: 'native-1', skillCatalogFingerprint: 'bad' }); } },
+    { name: 'replacement daemon generation', mutate: (f: any) => { f.ds.workerGeneration = 4; f.handle({ type: 'delivered_prompt_catalog', cliId: 'claude-code', cliSessionId: 'native-1', skillCatalogFingerprint: 'bad' }); } },
+    { name: 'replacement session generation', mutate: (f: any) => { f.ds.session.workerGeneration = 4; f.handle({ type: 'delivered_prompt_catalog', cliId: 'claude-code', cliSessionId: 'native-1', skillCatalogFingerprint: 'bad' }); } },
+    { name: 'empty catalog proof', mutate: ({ handle }: any) => handle({ type: 'delivered_prompt_catalog', cliId: 'claude-code', cliSessionId: 'native-1' }) },
+  ])('rejects a report from $name', ({ mutate }) => {
+    const fixture = daemonFixture();
+    const before = fixture.ds.session.deliveredPromptCatalog;
+    mutate(fixture);
+    expect(fixture.ds.session.deliveredPromptCatalog).toBe(before);
+    expect(fixture.updateSession).not.toHaveBeenCalled();
+  });
+});

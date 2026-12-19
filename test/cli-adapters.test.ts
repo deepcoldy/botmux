@@ -3172,6 +3172,7 @@ describe('oh-my-pi buildArgs', () => {
       nativeKind: 'claude-plugin',
       supportsScopedSession: true,
       supportsExclusive: false,
+      supportsHistoricalCatalogSystemPrompt: true,
     });
 
     const env: Record<string, string> = {};
@@ -3182,6 +3183,7 @@ describe('oh-my-pi buildArgs', () => {
       botOpenId: 'ou_omp123',
       locale: 'zh',
       skillPluginDir: '/tmp/session-skills/claude-plugin',
+      skillSystemPrompt: 'NATIVE_HISTORY_REVOCATION',
       env,
     });
 
@@ -3200,6 +3202,7 @@ describe('oh-my-pi buildArgs', () => {
 
     expect(env.BOTMUX_APPEND_SYSTEM_PROMPT).toContain('omp-bot');
     expect(env.BOTMUX_APPEND_SYSTEM_PROMPT).toContain('ou_omp123');
+    expect(env.BOTMUX_APPEND_SYSTEM_PROMPT).toContain('NATIVE_HISTORY_REVOCATION');
   });
 
   it('throws when turnBoundaryExtension cannot be resolved or materialized for OMP', () => {

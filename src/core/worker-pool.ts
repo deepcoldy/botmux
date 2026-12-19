@@ -31180,6 +31180,8 @@ function forkWorkerPrepared(
       ? { allowSharedResumeImport: true }
       : {}),
     cliSessionId: ds.session.cliSessionId,
+    deliveredPromptCatalog: ds.session.deliveredPromptCatalog
+      ? { ...ds.session.deliveredPromptCatalog } : undefined,
     ownerOpenId: ds.ownerOpenId,
     webPort: ds.session.webPort,
     larkAppId: botCfg.larkAppId,
@@ -37007,6 +37009,14 @@ function setupWorkerHandlers(
             ds.modelLiveProofClaudeSessionId = undefined;
           }
         }
+        if (nativeEpisodeChanged
+          || (ds.session.deliveredPromptCatalog
+            && (ds.session.deliveredPromptCatalog.cliId !== effectiveCliId
+              || ds.session.deliveredPromptCatalog.cliSessionId !== msg.cliSessionId))) {
+          // A native /clear, /resume, fork or CLI switch starts a new prompt
+          // episode. Never carry delivery proof across that identity boundary.
+          ds.session.deliveredPromptCatalog = undefined;
+        }
         ds.session.cliSessionId = msg.cliSessionId;
         try {
           ds.session.codexCleanupTarget = ['codex', 'codex-app'].includes(effectiveCliId)
@@ -37222,6 +37232,28 @@ function setupWorkerHandlers(
             if (title) applyNativeTitle(title);
           }
         }
+        break;
+      }
+
+      case 'delivered_prompt_catalog': {
+        if (ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration) break;
+        if (!msg.cliSessionId || msg.cliId !== effectiveCliId
+          || msg.cliSessionId !== ds.session.cliSessionId
+          || (!msg.skillCatalogFingerprint && !msg.wikiIndexFingerprint)) break;
+        const previous = ds.session.deliveredPromptCatalog;
+        if (previous?.cliId === msg.cliId
+          && previous.cliSessionId === msg.cliSessionId
+          && previous.skillCatalogFingerprint === msg.skillCatalogFingerprint
+          && previous.wikiIndexFingerprint === msg.wikiIndexFingerprint) break;
+        ds.session.deliveredPromptCatalog = {
+          cliId: msg.cliId,
+          cliSessionId: msg.cliSessionId,
+          ...(msg.skillCatalogFingerprint ? { skillCatalogFingerprint: msg.skillCatalogFingerprint } : {}),
+          ...(msg.wikiIndexFingerprint ? { wikiIndexFingerprint: msg.wikiIndexFingerprint } : {}),
+        };
+        sessionStore.updateSession(ds.session);
         break;
       }
 
@@ -40701,6 +40733,7 @@ function setupWorkerHandlers(
             // drop the stale native ID synchronously BEFORE awaiting Lark delivery so
             // a fast replacement `cli_session_id` IPC cannot be overwritten later.
             ds.session.cliSessionId = undefined;
+            ds.session.deliveredPromptCatalog = undefined;
             sessionStore.updateSession(ds.session);
           }
           const auxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
