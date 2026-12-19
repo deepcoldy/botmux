@@ -93,4 +93,14 @@ describe('mergeHydratedCards', () => {
     expect(result.messages[0]?.card).toBeUndefined();
     expect(result.messages[0]?.protectedRedacted).toBe(true);
   });
+
+  it('never attaches a hydrated card to a recalled/deleted row', () => {
+    const current = [message({ messageId: 'om_deleted', deleted: true, content: '' })];
+    const result = mergeHydratedCards(
+      current,
+      { om_deleted: { card: goodCard, content: 'stale' } },
+    );
+    expect(result.appliedIds).toEqual([]);
+    expect(result.messages[0]?.card).toBeUndefined();
+  });
 });

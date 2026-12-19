@@ -92,7 +92,7 @@ describe('Lark outbound hook provider replay suppression', () => {
     const originalContent = JSON.stringify({ text: 'original actually sent' });
     mocks.create.mockResolvedValueOnce({
       code: 0,
-      data: { message_id: 'om_send', body: { content: originalContent } },
+      data: { message_id: 'om_send', chat_id: 'oc_chat', body: { content: originalContent } },
     });
     await sendMessage('app', 'oc_chat', 'changed request was not sent', 'text', 'stable-uuid');
     expect(observations).toHaveLength(1);
@@ -201,8 +201,9 @@ describe('Lark outbound hook provider replay suppression', () => {
     setSessionHistoryLiveObserver(observation => observations.push(observation));
     const uuid = `delivered-body-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const providerA = JSON.stringify({ text: 'PROVIDER_DELIVERED_A_5623' });
-    // First request sends B but the provider echoes the actually-stored A.
-    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_da', body: { content: providerA } } });
+    // First request sends B but the provider echoes the actually-stored A, and
+    // the receipt confirms the same chat binding.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_da', chat_id: 'oc_chat', body: { content: providerA } } });
     await sendMessage('app', 'oc_chat', 'REQUEST_B_NOT_SENT', 'text', uuid);
     // Replay with a changed request C and a receipt that omits the body.
     mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_da' } });
@@ -212,6 +213,42 @@ describe('Lark outbound hook provider replay suppression', () => {
     expect(replay.message.body.content).toBe(providerA);
     expect(replay.message.body.content).not.toContain('REQUEST_B');
     expect(replay.message.body.content).not.toContain('REQUEST_C');
+  });
+
+  it('does not attribute a cold-memo UUID replay echoing another chat secret to the retry chat', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `cold-replay-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const secretA = JSON.stringify({ text: 'CHAT_A_ORIGINAL_SECRET_5623' });
+    // Original delivery to chat A.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_cold_a', chat_id: 'oc_A', body: { content: secretA } } });
+    await sendMessage('app', 'oc_A', 'CHAT_A_ORIGINAL_SECRET_5623', 'text', uuid);
+    expect(observations).toHaveLength(1);
+    // Simulate process restart / memo eviction.
+    resetOutboundBodyMemoForTest();
+    // Replay the same UUID aimed at chat B; provider idempotency returns A's
+    // original message and body, with no chat_id in this receipt variant.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_cold_a', body: { content: secretA } } });
+    await sendMessage('app', 'oc_B', 'CHAT_B_NEW_REQUEST', 'text', uuid);
+    // The ambiguous cross-binding replay must be suppressed, not written under B.
+    expect(observations).toHaveLength(1);
+    expect(JSON.stringify(observations[0])).not.toContain('CHAT_B_NEW_REQUEST');
+    expect((observations[0] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>).chatId).toBe('oc_A');
+  });
+
+  it('suppresses a cold replay whose provider receipt binds a different chat', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `cold-replay-bind-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    resetOutboundBodyMemoForTest();
+    // Cold memo but the receipt authoritatively reports the original chat A while
+    // the retry targets B.
+    mocks.create.mockResolvedValueOnce({
+      code: 0,
+      data: { message_id: 'om_cold_b', chat_id: 'oc_A', body: { content: JSON.stringify({ text: 'A_SECRET' }) } },
+    });
+    await sendMessage('app', 'oc_B', 'B request', 'text', uuid);
+    expect(observations).toHaveLength(0);
   });
 
   it('emits a recall tombstone when an already-withdrawn delete is accepted', async () => {

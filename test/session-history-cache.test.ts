@@ -15,7 +15,7 @@ import type {
   SessionHistorySessionRecord,
   StructuredHistoryMessage,
 } from '../src/dashboard/session-history-structured.js';
-import { PROTECTED_RESULT_PLACEHOLDER } from '../src/services/protected-result-store.js';
+import { PROTECTED_RESULT_PLACEHOLDER, PROTECTED_TITLE_PREFIX } from '../src/services/protected-result-store.js';
 
 const directories: string[] = [];
 function tempDirectory(): string {
@@ -586,6 +586,56 @@ describe('daemon session-history memory and persistent cache', () => {
       .find(m => m.messageId === 'om_card_same')!;
     expect(row.card?.schema).toBe('2.0');
     expect(JSON.stringify(row.card)).toContain('FULL_KEEP');
+  });
+
+  it('preserves a redactor-approved title-only projection but collapses other flagged content', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-title-only');
+    const title = `${PROTECTED_TITLE_PREFIX} Permitted Daily Title`;
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_title', msgType: 'text', content: title, createTime: 100, updateTime: 200,
+        protectedRedacted: true, parts: [{ type: 'text', text: title }],
+      }],
+    });
+    const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_title')!;
+    expect(row.content).toBe(title);
+    expect(row.parts).toEqual([{ type: 'text', text: title }]);
+
+    // A flagged row whose content is NOT the approved title prefix stays masked.
+    const other = session('s-title-dirty');
+    await cache.storeRemote(other, 'cli_history', {
+      messages: [{
+        messageId: 'om_dirty', msgType: 'text', content: 'raw-looking secret', createTime: 1,
+        protectedRedacted: true,
+      }],
+    });
+    const dirty = ((await cache.read(other, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_dirty')!;
+    expect(dirty.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+  });
+
+  it('drops a recalled card id from deferredCardIds so it cannot re-hydrate', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-recall-deferred');
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_recall_card', msgType: 'interactive', content: 'card', createTime: 100,
+      }],
+      deferredCardIds: ['om_recall_card'],
+    });
+    expect((await cache.read(current, 'cli_history'))?.deferredCardIds).toContain('om_recall_card');
+    // Recall patch marks the row deleted (the live recall path).
+    await cache.patchMessage(current, 'cli_history', 'om_recall_card', message => ({
+      ...message, deleted: true, parts: [{ type: 'system', text: '此消息已撤回' }],
+    }));
+    const snap = await cache.read(current, 'cli_history');
+    expect(snap?.deferredCardIds ?? []).not.toContain('om_recall_card');
+    const row = (snap?.messages as StructuredHistoryMessage[]).find(m => m.messageId === 'om_recall_card')!;
+    expect(row.deleted).toBe(true);
   });
 
   it('keeps a protected liveTail row when a stale older remote page arrives', async () => {

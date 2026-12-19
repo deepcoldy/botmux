@@ -482,6 +482,21 @@ function observeOutboundHistoryMessage(
     const memoKey = wireUuid ? outboundMemoKey(larkAppId, operation, wireUuid) : undefined;
     const memoEntry = memoKey ? outboundBodyByWireUuid.get(memoKey) : undefined;
 
+    // The provider receipt's OWN binding (read from raw `data`; the observed
+    // message below overrides chat_id with the request target, so capture it
+    // first). An idempotent UUID replay returns the ORIGINAL message, whose
+    // chat/root may differ from the retry target.
+    const receiptChatId = typeof data?.chat_id === 'string' && data.chat_id ? data.chat_id : undefined;
+    const receiptRootId = typeof data?.root_id === 'string' && data.root_id ? data.root_id : undefined;
+    if (receiptChatId && chatId && receiptChatId !== chatId) {
+      // Receipt confirms the returned message lives in another chat: a
+      // cross-binding UUID replay. Never attribute it to the retry target.
+      return;
+    }
+    if (receiptRootId && rootMessageId && receiptRootId !== rootMessageId) {
+      return;
+    }
+
     if (memoEntry) {
       // A repeat sighting of the same app/op/UUID must still land on the exact
       // original binding. A reused UUID aimed at another chat/thread/session is
@@ -492,6 +507,18 @@ function observeOutboundHistoryMessage(
 
     let deliveredContent: string;
     if (providerContent !== undefined) {
+      if (!memoEntry) {
+        // Cold memo (process restart / LRU eviction): the original binding is no
+        // longer recorded. Trust the provider echo only when the receipt confirms
+        // this binding, or when it is a verbatim echo of the body we transmitted
+        // (our own new message). Otherwise the echo is an ambiguous replay of an
+        // older request into a different binding -> suppress fail closed.
+        const receiptConfirmsBinding = Boolean(
+          (receiptChatId && chatId && receiptChatId === chatId)
+          || (receiptRootId && rootMessageId && receiptRootId === rootMessageId),
+        );
+        if (!receiptConfirmsBinding && providerContent !== body) return;
+      }
       // The provider echo is the authoritative actually-delivered body (it may
       // differ from the request body after local preparation/normalization).
       deliveredContent = providerContent;
@@ -500,7 +527,8 @@ function observeOutboundHistoryMessage(
       deliveredContent = memoEntry.body;
     } else {
       // First send for this app/op/UUID with no echo: the request body is the
-      // best available record of what was sent.
+      // best available record of what was sent. It is our own outbound text, so
+      // attributing it to the current binding cannot leak another chat's secret.
       deliveredContent = body;
     }
 

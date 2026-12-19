@@ -94,14 +94,18 @@ describe('dashboard history pagination in Chromium', () => {
       await page.locator('#history-drawer-btn').click();
       const modal = page.locator('#history-modal');
       await modal.getByText('移动端发布已通过冒烟验证', { exact: true }).waitFor();
-      await modal.getByRole('button', { name: '加载更早消息' }).click();
-      await modal.getByRole('alert').waitFor({ timeout: 2000 });
+      // A short page (single message) now auto-requests the first older segment
+      // once the initial bottom pin completes; that first page-two hits the
+      // injected failure, so the alert appears without a manual click.
+      await expect.poll(() => tokens.filter(token => token !== null).length).toBeGreaterThanOrEqual(1);
+      await modal.getByRole('alert').waitFor({ timeout: 5000 });
       expect(await modal.getByText('移动端发布已通过冒烟验证', { exact: true }).isVisible()).toBe(true);
       const screenshot = process.env.BOTMUX_HISTORY_PAGE_SCREENSHOT;
       if (screenshot && failure === 'HTTP error') {
         mkdirSync(dirname(screenshot), { recursive: true });
         await modal.screenshot({ path: screenshot });
       }
+      // Manual retry requests the second page-two, which the route fulfills.
       await modal.getByRole('button', { name: '加载更早消息' }).click();
       await modal.getByText('请记录本次验收结果', { exact: true }).waitFor();
       expect(tokens).toEqual([null, 'page-two', 'page-two']);

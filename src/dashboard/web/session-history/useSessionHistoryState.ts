@@ -104,11 +104,16 @@ export function preserveConcurrentHistoryUpdates(
     let merged: HistoryMessageItem;
     if (!current) {
       merged = remote;
+    } else if (remote.protectedRedacted === true) {
+      // A fresh authoritative protected projection wins over the local mask.
+      // This lets a redactor-approved title-only projection replace an earlier
+      // generic placeholder; the final sanitize strips any residual structure.
+      merged = { ...remote, senderName: remote.senderName ?? current.senderName };
     } else if (current.protectedRedacted === true) {
-      // Sticky security boundary: once a row is known protected, never adopt a
-      // newer-looking unflagged remote projection (a re-fetch/version race can
-      // otherwise resurrect the secret body). Keep only non-content display
-      // fields from the fresh remote and recursively re-sanitize the collapse.
+      // Sticky security boundary against an UNFLAGGED remote: once a row is known
+      // protected, never adopt a newer-looking raw projection (a re-fetch/
+      // version race can otherwise resurrect the secret body). Keep only
+      // non-content display fields from the fresh remote and re-sanitize.
       merged = sanitizeProtectedMessage({
         ...current,
         updateTime: remote.updateTime ?? current.updateTime,
@@ -116,10 +121,6 @@ export function preserveConcurrentHistoryUpdates(
         senderName: remote.senderName ?? current.senderName,
         deleted: current.deleted || remote.deleted,
       });
-    } else if (remote.protectedRedacted === true) {
-      // Security replacement wins over version preference; do not spread the
-      // older live card/parts back in.
-      merged = { ...remote, senderName: remote.senderName ?? current.senderName };
     } else {
       const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
       const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
@@ -320,10 +321,13 @@ export function useSessionHistoryState() {
     const protectedIds = new Set(
       messages.filter(message => message.protectedRedacted === true).map(message => message.messageId),
     );
+    const deletedIds = new Set(
+      messages.filter(message => message.deleted === true).map(message => message.messageId),
+    );
     for (const rawId of options.deferredIds ?? []) {
       const id = String(rawId ?? '');
       if (!CARD_ID_RE.test(id)) continue;
-      if (protectedIds.has(id)) continue;
+      if (protectedIds.has(id) || deletedIds.has(id)) continue;
       if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
       cardPendingIdsRef.current.add(id);
       cardReplaceVersionsRef.current.set(id, ++cardReplaceVersionCounterRef.current);
@@ -331,7 +335,7 @@ export function useSessionHistoryState() {
     for (const message of messages) {
       const id = message.messageId;
       if (!id || !CARD_ID_RE.test(id) || message.protectedRedacted === true
-        || message.msgType !== 'interactive' || message.deleted || message.card) continue;
+        || message.deleted || message.msgType !== 'interactive' || message.card) continue;
       if (cardPendingIdsRef.current.has(id)) continue;
       if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
       // Add even when in flight: flush excludes in-flight ids from the current

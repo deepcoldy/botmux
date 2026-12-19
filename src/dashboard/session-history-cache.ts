@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { config } from '../config.js';
 import { atomicWriteFile, isAtomicWriteTempName } from '../utils/atomic-write.js';
-import { PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
+import { PROTECTED_RESULT_PLACEHOLDER, PROTECTED_TITLE_PREFIX } from '../services/protected-result-store.js';
 import type {
   SessionHistorySessionRecord,
   StructuredHistoryMessage,
@@ -223,6 +223,14 @@ function keepPreviousLiveMessage(
  * is sticky across merges and writes.
  */
 function toProtectedProjection(message: StructuredHistoryMessage): StructuredHistoryMessage {
+  // A cardTitleOnly redaction is an explicitly approved safe text projection
+  // whose content carries the stable title prefix. Preserve that title; every
+  // other protected row collapses to the generic placeholder. A dirty flagged
+  // content that lacks the prefix is never trusted here.
+  const safeText = typeof message.content === 'string'
+    && message.content.startsWith(PROTECTED_TITLE_PREFIX)
+    ? message.content
+    : PROTECTED_RESULT_PLACEHOLDER;
   return {
     messageId: message.messageId,
     senderId: message.senderId ?? '',
@@ -231,7 +239,7 @@ function toProtectedProjection(message: StructuredHistoryMessage): StructuredHis
     ...(message.senderAvatar ? { senderAvatar: message.senderAvatar } : {}),
     ...(message.avatarUrl ? { avatarUrl: message.avatarUrl } : {}),
     msgType: 'text',
-    content: PROTECTED_RESULT_PLACEHOLDER,
+    content: safeText,
     ...(typeof message.createTime === 'number' ? { createTime: message.createTime } : {}),
     ...(typeof message.updateTime === 'number' ? { updateTime: message.updateTime } : {}),
     ...(message.deleted ? { deleted: true } : {}),
@@ -241,7 +249,7 @@ function toProtectedProjection(message: StructuredHistoryMessage): StructuredHis
     // tail. Keep it so reconcileRemotePage's floor retains the protected row.
     ...(message.liveTail ? { liveTail: true } : {}),
     ...(typeof message.cardFence === 'number' ? { cardFence: message.cardFence } : {}),
-    parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+    parts: [{ type: 'text', text: safeText }],
   };
 }
 
@@ -527,6 +535,8 @@ export class DaemonSessionHistoryCache {
     for (;;) {
       const deferredCardIds = cachedDeferredIds(body.deferredCardIds).filter(id => (
         messages.some(message => message.messageId === id
+          // A recalled/deleted card must never be re-hydrated or re-mounted.
+          && message.deleted !== true
           // A protected row must never be re-hydrated with its raw card.
           && message.protectedRedacted !== true
           && (!message.card || message.card.schema === 'simplified'))

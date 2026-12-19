@@ -175,4 +175,32 @@ describe('session history sticky bottom scrolling', () => {
     });
     expect(body.scrollTop).toBe(2500);
   });
+
+  it('auto-loads older messages after the initial pin on a short page that never scrolls', async () => {
+    const body = new FakeScrollBody();
+    // Content shorter than the viewport: pin lands at a small scrollTop and no
+    // user/scroll event is emitted afterwards.
+    body.clientHeight = 200;
+    body.scrollHeight = 100;
+    body.scrollTop = 0;
+    const loadMore = vi.fn();
+    const dialog = { open: false, showModal: vi.fn(() => { dialog.open = true; }), close: vi.fn() };
+    const props = { onClose: vi.fn(), onLoadMore: loadMore };
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(HistoryModal, { ...props, state: state('s-a') }), {
+        createNodeMock: element => {
+          if (element.type === 'dialog') return dialog;
+          if (element.props.className === 'history-body') return body;
+          return null;
+        },
+      });
+    });
+    // Let the pin RAF and the post-pin re-check RAF run.
+    await act(async () => flushFrames());
+    await act(async () => flushFrames());
+
+    expect(dialog.showModal).toHaveBeenCalledTimes(1);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+  });
 });

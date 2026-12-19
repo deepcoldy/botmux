@@ -967,4 +967,27 @@ describe('preserveConcurrentHistoryUpdates protected stickiness', () => {
     expect(JSON.stringify(merged)).not.toContain(SECRET);
     expect(merged.card).toBeUndefined();
   });
+
+  it('prefers a newer flagged title-only projection over the generic local mask', () => {
+    const TITLE = '[查数结果卡标题] Permitted Daily Title';
+    const current: HistoryMessageItem = {
+      messageId: 'om_title', msgType: 'text', content: MASK, createTime: 100, updateTime: 1000,
+      protectedRedacted: true,
+      parts: [{ type: 'text', text: MASK }],
+    };
+    const remote: HistoryMessageItem = {
+      messageId: 'om_title', msgType: 'text', content: TITLE, createTime: 100, updateTime: 2000,
+      protectedRedacted: true,
+      parts: [{ type: 'text', text: TITLE }],
+      // A stale card/child must still be stripped.
+      card: { schema: '2.0' } as any,
+      children: [{ messageId: 'om_child' }] as any,
+    };
+    const [merged] = preserveConcurrentHistoryUpdates([remote], [current]);
+    expect(merged.protectedRedacted).toBe(true);
+    expect(merged.content).toBe(TITLE);
+    expect(merged.parts).toEqual([{ type: 'text', text: TITLE }]);
+    expect(merged.card).toBeUndefined();
+    expect(merged.children).toBeUndefined();
+  });
 });

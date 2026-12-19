@@ -48,6 +48,10 @@ const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,200}$/;
 const MAX_INDEX_BYTES = 4 * 1024 * 1024;
 const MAX_DELIVERIES = 2_000;
 export const PROTECTED_RESULT_PLACEHOLDER = '[受保护的查询结果：仅可查询脱敏投递状态]';
+// Prefix emitted ONLY by the cardTitleOnly redaction for the explicitly public
+// card header. The history cache uses it to recognise a redactor-approved safe
+// title projection and preserve it instead of collapsing to the generic mask.
+export const PROTECTED_TITLE_PREFIX = '[查数结果卡标题]';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 function validateContext(context: ProtectedResultContext): void {
@@ -520,7 +524,7 @@ export class ProtectedResultStore {
       ...(typeof raw.deleted === 'boolean' ? { deleted: raw.deleted } : {}),
       create_time: raw.create_time, sender: raw.sender, msg_type: 'text',
       body: { content: JSON.stringify({ text: titleOnly
-        ? `[查数结果卡标题] ${title || '无可用标题，请确认分析对象与时间范围'}` : PROTECTED_RESULT_PLACEHOLDER }) },
+        ? `${PROTECTED_TITLE_PREFIX} ${title || '无可用标题，请确认分析对象与时间范围'}` : PROTECTED_RESULT_PLACEHOLDER }) },
     };
   }
   status(context: ProtectedResultContext, deliveryId: string) {

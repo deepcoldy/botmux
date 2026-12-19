@@ -48,6 +48,8 @@ export function mergeHydratedCards(
     // Security boundary: a protected row must never accept a hydrated raw card,
     // even if a stale deferred id / older server snapshot requested one.
     if (existing.protectedRedacted === true) return existing;
+    // A recalled/deleted row must never be re-mounted with a hydrated card.
+    if (existing.deleted === true) return existing;
     const incoming = hydrated[id];
     if (!incoming?.card) return existing;
     const forceReplace = replaceIds?.has(id) === true;

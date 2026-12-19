@@ -437,6 +437,7 @@ export class SessionHistoryCardCache {
     this.entries.clear();
     this.cardIdToMessageId.clear();
     this.revisions.clear();
+    this.invalidationMeta.clear();
     this.totalBytes = 0;
   }
 

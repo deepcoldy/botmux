@@ -1162,7 +1162,7 @@ export function HistoryModal(props: {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [dialogVisible, setDialogVisible] = useState(false);
-  const { initialPinCompleteRef, releaseStickiness } = useHistoryStickToBottom({
+  const { initialPinCompleteRef, initialPinVersion, releaseStickiness } = useHistoryStickToBottom({
     containerRef: bodyRef,
     sessionId: props.state?.sessionId,
     openGeneration: props.state?.openGeneration,
@@ -1244,6 +1244,7 @@ export function HistoryModal(props: {
                 messageAction={props.messageAction}
                 scrollContainerRef={bodyRef}
                 initialPinCompleteRef={initialPinCompleteRef}
+                initialPinVersion={initialPinVersion}
                 userBridge={props.userBridge}
                 onReply={props.onReply}
                 onReactionsChange={props.onReactionsChange}

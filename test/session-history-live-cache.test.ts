@@ -10,7 +10,7 @@ import {
 } from '../src/dashboard/session-history-live-cache.js';
 import { buildStructuredHistoryMessage, type SessionHistorySessionRecord, type StructuredHistoryMessage } from '../src/dashboard/session-history-structured.js';
 import { getSessionHistoryRevision, setSessionHistoryLiveObserver } from '../src/dashboard/session-history-live-bridge.js';
-import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
+import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, PROTECTED_TITLE_PREFIX, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 
 const directories: string[] = [];
 afterEach(() => {
@@ -242,6 +242,45 @@ describe('daemon live session-history write-through', () => {
       card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'SYNTHETIC_SECRET card' }] } });
     const afterFrame = JSON.stringify(await messages(cache, current));
     expect(afterFrame).not.toContain('SYNTHETIC_SECRET');
+  });
+
+  it('preserves a redactor-approved card title through the cache instead of the generic mask', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-live-title-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-title',
+      turnId: 'om_title_turn', ownerUnionId: 'on_owner', chatId: 'oc_shared',
+      readProtection: { resourceOpaque: false, cardTitleOnly: true },
+    };
+    protection.begin(ctx, 'receipt_title', 'b'.repeat(64));
+    protection.update(ctx, 'receipt_title', { message: { messageId: 'om_title_only', kind: 'primary' } });
+    protection.update(ctx, 'receipt_title', { status: 'delivered' });
+
+    const current = session('s-title', 'om_root_title', 'oc_shared');
+    const { cache } = harness([current]);
+    const secured = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    const raw = {
+      message_id: 'om_title_only', chat_id: 'oc_shared', msg_type: 'interactive',
+      body: { content: JSON.stringify({
+        header: { title: { tag: 'plain_text', content: 'Permitted Daily Title' } },
+        elements: [{ tag: 'markdown', content: 'TITLE_ONLY_INNER_SECRET' }],
+      }) },
+    };
+    const redacted = protection.redactMessage(raw);
+    expect(redacted.body.content).toContain(PROTECTED_TITLE_PREFIX);
+    expect(redacted.body.content).toContain('Permitted Daily Title');
+    await secured.observe({ kind: 'message', source: 'outbound', larkAppId: 'cli_live', sessionId: 's-title',
+      chatId: 'oc_shared', message: raw });
+    const row = (await messages(cache, current)).find(m => m.messageId === 'om_title_only')!;
+    expect(row.content).toContain('Permitted Daily Title');
+    expect(row.content.startsWith(PROTECTED_TITLE_PREFIX)).toBe(true);
+    const serialized = JSON.stringify(row);
+    expect(serialized).not.toContain('TITLE_ONLY_INNER_SECRET');
+    expect(row.card).toBeUndefined();
   });
 
   it('re-redaction replaces a pre-existing secret card instead of merging it back', async () => {

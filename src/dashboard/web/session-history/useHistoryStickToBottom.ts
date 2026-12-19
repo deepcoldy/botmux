@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, type RefObject } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
 export interface HistoryStickToBottomOptions {
   containerRef: RefObject<HTMLDivElement | null>;
@@ -19,6 +19,9 @@ export interface HistoryStickToBottomOptions {
  */
 export function useHistoryStickToBottom(options: HistoryStickToBottomOptions): {
   initialPinCompleteRef: RefObject<boolean>;
+  /** Monotonic bump when the initial pin first completes; lets consumers react
+   *  to pin completion (a ref mutation alone does not trigger effects). */
+  initialPinVersion: number;
   releaseStickiness: () => void;
 } {
   const { containerRef, sessionId, active, messages, openGeneration } = options;
@@ -27,6 +30,7 @@ export function useHistoryStickToBottom(options: HistoryStickToBottomOptions): {
   const hasMessages = messages.length > 0;
   const stickyRef = useRef(true);
   const initialPinCompleteRef = useRef(false);
+  const [initialPinVersion, setInitialPinVersion] = useState(0);
   const lastScrollTopRef = useRef(0);
   const lifecycleRef = useRef<string | null>(null);
   const frameRef = useRef<number | null>(null);
@@ -39,6 +43,7 @@ export function useHistoryStickToBottom(options: HistoryStickToBottomOptions): {
     lifecycleRef.current = lifecycleKey;
     stickyRef.current = true;
     initialPinCompleteRef.current = false;
+    setInitialPinVersion(0);
     lastScrollTopRef.current = 0;
   }
 
@@ -61,7 +66,9 @@ export function useHistoryStickToBottom(options: HistoryStickToBottomOptions): {
     if (!body || (body.scrollHeight === 0 && body.clientHeight === 0)) return false;
     body.scrollTop = body.scrollHeight;
     lastScrollTopRef.current = body.scrollTop;
+    const wasComplete = initialPinCompleteRef.current;
     initialPinCompleteRef.current = true;
+    if (!wasComplete) setInitialPinVersion(version => version + 1);
     return true;
   }, [containerRef]);
 
@@ -163,5 +170,5 @@ export function useHistoryStickToBottom(options: HistoryStickToBottomOptions): {
     schedulePin();
   }, [containerRef, enabled, hasMessages, messages, openGeneration, pin, schedulePin, sessionId]);
 
-  return { initialPinCompleteRef, releaseStickiness };
+  return { initialPinCompleteRef, initialPinVersion, releaseStickiness };
 }
