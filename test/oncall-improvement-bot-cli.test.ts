@@ -3,11 +3,24 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, s
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { parse as parseToml } from 'smol-toml';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
+import { CONSTRAINED_CODEX_CONFIG } from '../src/services/constrained-invocation/codex-profile.js';
 import { ANALYZER_TIMEOUT_MS, analyzerFor, currentBotCliUnavailableReason, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
 
 const deps = vi.hoisted(() => ({ spawn: vi.fn(), security: vi.fn(), locate: vi.fn(), supports: vi.fn(), setuid: false, managedSettings: [] as string[] }));
+const rpc = vi.hoisted(() => ({
+  initialize: vi.fn(), request: vi.fn(), generateStructuredTurn: vi.fn(), forceClose: vi.fn(),
+}));
+vi.mock('../src/services/codex-app-threads.js', () => ({
+  CodexAppServerProbe: class {
+    initialize = rpc.initialize;
+    request = rpc.request;
+    generateStructuredTurn = rpc.generateStructuredTurn;
+    forceClose = rpc.forceClose;
+  },
+}));
 vi.mock('node:child_process', async importOriginal => {
   const original = await importOriginal<typeof import('node:child_process')>();
   return { ...original, spawn: deps.spawn,
@@ -58,6 +71,26 @@ function childReturning(value: string) {
     queueMicrotask(() => child.emit('close', 0));
   });
   return { child, chunks, credentials, filter: () => Buffer.concat(filterChunks) };
+}
+
+function writeTraeProtocol(args: string[], missingRequest?: string, missingField?: string) {
+  const command = args.indexOf('generate-json-schema');
+  expect(args.slice(command - 1)).toEqual([
+    'app-server', 'generate-json-schema', '--experimental', '--out', '/work/protocol',
+  ]);
+  // Materialize the native export through /work's host bind.
+  const workBind = args.findIndex((value, index) => value === '/work' && args[index - 2] === '--bind');
+  expect(workBind).toBeGreaterThan(1);
+  const protocol = join(args[workBind - 1]!, 'protocol', 'v2');
+  mkdirSync(protocol, { recursive: true });
+  for (const [name, fields] of [
+    ['ThreadStartParams', ['ephemeral', 'environments', 'runtimeWorkspaceRoots', 'selectedCapabilityRoots']],
+    ['TurnStartParams', ['environments', 'runtimeWorkspaceRoots']],
+  ] as const) {
+    const properties = Object.fromEntries(fields.filter(key => name !== missingRequest || key !== missingField)
+      .map(key => [key, {}]));
+    writeFileSync(join(protocol, `${name}.json`), JSON.stringify({ properties }));
+  }
 }
 
 /** Assert the direct bwrap launch contract: no intermediate shell, filter on fd 3,
@@ -112,6 +145,10 @@ beforeEach(() => {
   deps.spawn.mockReset();
   deps.supports.mockReset().mockReturnValue(true);
   deps.setuid = false;
+  rpc.initialize.mockReset().mockResolvedValue(undefined);
+  rpc.request.mockReset();
+  rpc.generateStructuredTurn.mockReset().mockResolvedValue(answer);
+  rpc.forceClose.mockReset();
 });
 
 afterEach(() => {
@@ -244,24 +281,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
   ])('requires experimental TRAE isolation fields before model startup (missing %s.%s)', async (request, field) => {
     const probe = childReturning('');
     deps.spawn.mockImplementationOnce((_bin: string, args: string[]) => {
-      const command = args.indexOf('generate-json-schema');
-      expect(args.slice(command - 1)).toEqual([
-        'app-server', 'generate-json-schema', '--experimental', '--out', '/work/protocol',
-      ]);
-      // Materialize the files the native exporter would write through /work's bind.
-      const workBind = args.findIndex((value, index) => value === '/work' && args[index - 2] === '--bind');
-      expect(workBind).toBeGreaterThan(1);
-      const work = args[workBind - 1]!;
-      const protocol = join(work, 'protocol', 'v2');
-      mkdirSync(protocol, { recursive: true });
-      for (const [name, fields] of [
-        ['ThreadStartParams', ['ephemeral', 'environments', 'runtimeWorkspaceRoots', 'selectedCapabilityRoots']],
-        ['TurnStartParams', ['environments', 'runtimeWorkspaceRoots']],
-      ] as const) {
-        const properties = Object.fromEntries(fields.filter(key => name !== request || key !== field)
-          .map(key => [key, {}]));
-        writeFileSync(join(protocol, `${name}.json`), JSON.stringify({ properties }));
-      }
+      writeTraeProtocol(args, request ?? undefined, field ?? undefined);
       return probe.child;
     }).mockImplementationOnce(() => { throw new Error('fixture-model-catalog-startup'); });
     const result = analyzerFor(settings, fixture('traex'), reviewDataDir).analyze('Review', 'fixture evidence', signal);
@@ -270,6 +290,82 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(deps.spawn).toHaveBeenCalledTimes(request === null ? 2 : 1);
     expectBwrapLaunch(deps.spawn.mock.calls[0]!, true);
     expect(probe.chunks).toEqual([]);
+  });
+
+  function prepareAppServerReview(cliId: 'traex' | 'codex', started: unknown = {
+    thread: { id: 'review-thread', ephemeral: true }, model: 'fixture-model',
+    instructionSources: [], runtimeWorkspaceRoots: [],
+  }) {
+    if (cliId === 'traex') {
+      deps.spawn.mockImplementationOnce((_bin: string, args: string[]) => {
+        writeTraeProtocol(args);
+        return childReturning('').child;
+      });
+    }
+    deps.spawn.mockReturnValueOnce(childReturning(JSON.stringify({ models: [{
+      slug: 'fixture-model', apply_patch_tool_type: 'freeform', experimental_supported_tools: ['shell'],
+    }] })).child);
+    rpc.request.mockImplementation(async (method: string) => {
+      if (method === 'configRequirements/read') return { requirements: null };
+      if (method === 'config/read') return { config: { mcp_servers: { configured: { command: '/fixture/mcp' } } } };
+      if (method === 'thread/start') return started;
+      throw new Error(`Unexpected review RPC: ${method}`);
+    });
+    return fixture(cliId, { env: cliId === 'traex' ? { TRAE_HOME: profile } : { CODEX_HOME: profile }, sandbox: 'off' });
+  }
+
+  it.each(['traex', 'codex'] as const)('starts a guarded %s review with its native thread config', async cliId => {
+    const bot = prepareAppServerReview(cliId);
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', 'fixture evidence', signal))
+      .resolves.toBe(answer);
+
+    expect(rpc.initialize).toHaveBeenCalledTimes(1);
+    const starts = rpc.request.mock.calls.filter(([method]) => method === 'thread/start');
+    expect(starts).toHaveLength(1);
+    const params = starts[0]![1];
+    expect(params).toMatchObject({
+      ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only', model: 'fixture-model',
+      runtimeWorkspaceRoots: [], selectedCapabilityRoots: [], environments: [], dynamicTools: null,
+      baseInstructions: 'Review only', developerInstructions: '',
+    });
+    const { cli_auth_credentials_store: _authStore, ...expectedConfig } = parseToml(CONSTRAINED_CODEX_CONFIG);
+    if (cliId === 'traex') {
+      delete expectedConfig.agents;
+      expect(params.config).not.toHaveProperty('agents');
+    } else {
+      expect(params.config.agents).toEqual({ enabled: false });
+    }
+    expect(params.config).toEqual({ ...expectedConfig,
+      mcp_servers: { configured: { enabled: false } }, model_catalog_json: expect.any(String),
+    });
+    expect(params.config.features).toMatchObject({ multi_agent: false, multi_agent_v2: false, shell_tool: false });
+    expect(params.config.tools).toEqual({ update_plan: { enabled: false }, experimental_request_user_input: { enabled: false } });
+    // The final boolean enables the RPC client's runtime no-tools guard.
+    expect(rpc.generateStructuredTurn).toHaveBeenCalledExactlyOnceWith('review-thread',
+      [{ type: 'text', text: 'fixture evidence', text_elements: [] }], undefined, undefined, true, expect.any(Number));
+    expect(rpc.forceClose).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['missing thread id', { thread: { ephemeral: true } }],
+    ['non-string thread id', { thread: { id: 7, ephemeral: true } }],
+    ['persistent thread', { thread: { id: 'review-thread', ephemeral: false } }],
+    ['missing ephemeral confirmation', { thread: { id: 'review-thread' } }],
+    ['wrong model', { model: 'unexpected-model' }],
+    ['missing instruction sources', { instructionSources: undefined }],
+    ['inherited instructions', { instructionSources: [{ path: '/fixture/AGENTS.md' }] }],
+    ['missing runtime roots', { runtimeWorkspaceRoots: undefined }],
+    ['active runtime root', { runtimeWorkspaceRoots: ['/fixture/project'] }],
+  ])('rejects a TRAE runtime with %s before sending evidence', async (_name, overrides) => {
+    const bot = prepareAppServerReview('traex', {
+      thread: { id: 'review-thread', ephemeral: true }, model: 'fixture-model',
+      instructionSources: [], runtimeWorkspaceRoots: [], ...overrides,
+    });
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_no_tool_mode_unverified');
+    expect(rpc.request.mock.calls.filter(([method]) => method === 'thread/start')).toHaveLength(1);
+    expect(rpc.generateStructuredTurn).not.toHaveBeenCalled();
+    expect(rpc.forceClose).toHaveBeenCalledTimes(1);
   });
 
   it('reports the unsupported platform before checking the executable', () => {
