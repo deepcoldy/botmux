@@ -812,6 +812,14 @@ export function bridgeDataChannel(
     });
   });
   tcp.on('close', () => forgetBridge());
+  // Shared once-fence for "the data path never became locally ready": either the
+  // local TCP failed before connect OR the platform WS closed/errored first. Both
+  // count as one stream failure so they cannot double-count or mask an outage.
+  const notifyPreConnectFailure = (error: unknown): void => {
+    if (localConnected || localConnectSettled) return;
+    localConnectSettled = true;
+    try { options?.onLocalConnectError?.(error); } catch { /* observer must not break teardown */ }
+  };
   // 交互式终端关 Nagle：终端输出常被拆成「回显字符 + 光标/颜色控制序列」这类分帧小包，
   // Nagle 会把紧随其后的小包扣到对端 delayed-ACK(~40ms)才发出。网页终端经平台隧道中转时
   // 这条桥接 socket 串在链路中间，用户就感到每隔一下卡 ~40ms；本机直连不经隧道故不卡。
@@ -964,20 +972,23 @@ export function bridgeDataChannel(
     }
   });
 
-  winner.on('close', kill);
-  winner.on('error', kill);
+  winner.on('close', (code: number) => {
+    // A platform WS that closes before the local TCP is ready never delivered
+    // locally; count it through the shared once-fence (normal close after connect
+    // is a completed stream and is ignored because localConnected is true).
+    notifyPreConnectFailure({ code: typeof code === 'number' ? `WS_CLOSE_${code}` : 'WS_CLOSE' });
+    kill();
+  });
+  winner.on('error', (error: unknown) => {
+    notifyPreConnectFailure(error);
+    kill();
+  });
   // ⚠️ 不要在 tcp 'close' 上直接 kill：'end'（对端 FIN）之后紧跟就是 'close'，
   // 那会立刻 terminate 掉正在刷出的 WebSocket，把 finish() 的排空又变回截断。
   // 本地 socket 关掉后由 finish()/winner 的 close 事件负责收尾。
   tcp.on('close', () => { if (!ending) kill(); });
   tcp.on('error', (error) => {
-    // A failure before the local TCP connects means the platform WS is open but
-    // this stream cannot deliver locally; count it once instead of treating the
-    // WS open as a data-plane recovery.
-    if (!localConnected && !localConnectSettled) {
-      localConnectSettled = true;
-      try { options?.onLocalConnectError?.(error); } catch { /* observer must not break teardown */ }
-    }
+    notifyPreConnectFailure(error);
     kill();
   });
   // 本地 dashboard 读完即关：半关会让隧道另一头一直等，所以收尾。走 finish() 而非 kill()，

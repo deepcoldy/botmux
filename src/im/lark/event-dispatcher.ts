@@ -5365,7 +5365,7 @@ function startIngressGapTracker(input: {
   sessionsReady: Promise<void>;
   listKnownP2pChats?: () => string[];
   isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
-}): { connected(): void; disconnected(outageSince?: number): void; close(): void } {
+}): { connected(): void; disconnected(outageSince?: number, connectedAnchor?: number): void; close(): void } {
   const { larkAppId } = input;
   const read = readIngressGapCheckpoint(larkAppId);
   if (read.kind === 'corrupt') {
@@ -5517,7 +5517,7 @@ function startIngressGapTracker(input: {
     })();
   };
 
-  const disconnected = (outageSince?: number): void => {
+  const disconnected = (outageSince?: number, connectedAnchor?: number): void => {
     if (closed) return;
     run?.abort(new Error('ingress gap backfill interrupted by disconnect'));
     run = undefined;
@@ -5527,8 +5527,14 @@ function startIngressGapTracker(input: {
     doneChats.clear();
     // A hosted data-plane outage starts when sustained dial failures began,
     // not at the last application message (which may be many hours earlier).
-    // Control/direct transports retain the last-real-frame boundary.
-    const lastFrame = outageSince ?? getLarkConnectionHealth(larkAppId)?.lastInboundAt ?? checkpoint.healthyAt;
+    // Control/direct transports retain the last-real-frame boundary. When no
+    // frame/checkpoint boundary exists (a brand-new idle bot whose first long
+    // outage never saw inbound), fall back to the last confirmed-connected anchor
+    // supplied by the hosted connection so a scan window is still planned.
+    const lastFrame = outageSince
+      ?? getLarkConnectionHealth(larkAppId)?.lastInboundAt
+      ?? checkpoint.healthyAt
+      ?? connectedAnchor;
     if (lastFrame !== undefined && lastFrame !== null && (outageFrom === undefined || lastFrame < outageFrom)) {
       outageFrom = lastFrame;
     }
@@ -11753,9 +11759,9 @@ export function createLarkEventDispatcherRuntime(
     settlePrimaryTransportReady();
     ingressGap?.connected();
   };
-  const transportDisconnected = (outageSince?: number): void => {
+  const transportDisconnected = (outageSince?: number, connectedAnchor?: number): void => {
     restartPrimaryTransportRecovery();
-    ingressGap?.disconnected(outageSince);
+    ingressGap?.disconnected(outageSince, connectedAnchor);
   };
 
   const connect = (): LarkConnection => {

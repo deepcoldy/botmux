@@ -261,6 +261,30 @@ describe('platform tunnel health snapshots', () => {
       dataOutageSince: since,
     });
   });
+
+  it('counts a platform WS close before local TCP connect as a stream failure', async () => {
+    const bot = setup();
+    const control = registerControl();
+    // First stream: platform WS opens then closes 1006 before the local TCP connects.
+    const first = openStream(control, 'ws-close-first')[0]!;
+    first.readyState = FakeWebSocket.OPEN;
+    first.emit('open');
+    first.emit('close', 1006);
+    const since = Date.now();
+
+    // Second stream at the far end of the 5-minute window behaves the same way.
+    vi.setSystemTime(since + 5 * 60_000);
+    const second = openStream(control, 'ws-close-second')[0]!;
+    second.readyState = FakeWebSocket.OPEN;
+    second.emit('open');
+    second.emit('close', 1006);
+
+    expect(bot.states.at(-1)).toMatchObject({
+      state: 'connected',
+      dataState: 'reconnecting',
+      dataOutageSince: since,
+    });
+  });
 });
 
 describe('data dial failure diagnostics', () => {
