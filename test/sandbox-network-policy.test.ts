@@ -37,10 +37,14 @@ describe('network policy', () => {
   it.each(['8.8.8.8','1.1.1.1','2606:4700:4700::1111','::ffff:8.8.8.8'])('public %s', ip => expect(networkZone(ip)).toBe('public'));
   it('normalizes CIDR and IPv4 mappings', () => {
     expect(addressMatches('::ffff:10.2.3.4', '10.0.0.0/8')).toBe(true);
+    expect(addressMatches('10.0.0.0/8', '10.0.0.0/24')).toBe(false);
+    expect(addressMatches('10.0.0.0/24', '10.0.0.0/8')).toBe(true);
     expect(parseSandboxNetworkPolicy({ ...base, private: { mode: 'allowlist', rules: [{ cidr: '::ffff:10.2.3.4/104' }] } }).private.rules![0]!.cidr).toBe('10.0.0.0/8');
   });
   it.each([
-    { ...base, proxyMode: 'allow' }, { ...base, proxyMode: true }, { ...base, version: 2 }, { ...base, public: { mode: 'whitelist' } }, { ...base, proxy: 'http://proxy' },
+    { ...base, proxyMode: 'allow' }, { ...base, proxyMode: true }, { ...base, version: 2 }, { ...base, public: { mode: 'whitelist' } },
+    { ...base, public: { mode: ['allow'] } }, { ...base, private: { mode: ['block'] } },
+    { ...base, proxy: 'http://proxy' },
     { ...base, public: { mode: 'allow', rules: [] } }, { ...base, private: { mode: 'allowlist', rules: [{ cidr: 'example.org' }] } },
     { ...base, private: { mode: 'allowlist', rules: [{ cidr: '10.0.0.0/33' }] } },
     { ...base, private: { mode: 'allowlist', rules: [{ cidr: '10.0.0.0/8', ports: [80] }] } },
@@ -208,6 +212,27 @@ describe('network policy', () => {
     const nft = compileNetworkNft(allowlisted);
     expect(nft.indexOf('ip daddr 10.20.30.40/32 meta l4proto tcp tcp dport { 443 } drop'))
       .toBeLessThan(nft.indexOf('ip daddr 10.0.0.0/8 accept'));
+
+    // Even when the operator allowlist already contains an identical drop rule AFTER
+    // a broader accept grant, protected egress merge must move the drop ahead of it.
+    const trailingDrop = mergeProtectedHttpEgressNetworkPolicy(parseSandboxNetworkPolicy({
+      version: 1,
+      public: { mode: 'allow' },
+      private: {
+        mode: 'allowlist',
+        rules: [
+          { cidr: '10.0.0.0/8' },
+          { cidr: '10.20.30.40/32', protocol: 'tcp', ports: [443], action: 'drop' },
+        ],
+      },
+    }), frozenEgress, []);
+    expect(trailingDrop.private.rules).toEqual([
+      { cidr: '10.20.30.40/32', protocol: 'tcp', ports: [443], action: 'drop' },
+      { cidr: '10.0.0.0/8' },
+    ]);
+    const trailingDropNft = compileNetworkNft(trailingDrop);
+    expect(trailingDropNft.indexOf('ip daddr 10.20.30.40/32 meta l4proto tcp tcp dport { 443 } drop'))
+      .toBeLessThan(trailingDropNft.indexOf('ip daddr 10.0.0.0/8 accept'));
   });
   it('rejects delegated proxy policy conflicts instead of silently changing the operator configuration', () => {
     const operator = parseSandboxNetworkPolicy({
