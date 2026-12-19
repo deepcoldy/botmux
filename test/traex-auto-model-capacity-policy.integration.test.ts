@@ -22,6 +22,10 @@ describe("TraeX auto-model capacity policy real Worker and PTY", () => {
     await f.wait(() => f.messages.some(message => message.type === 'active_runtime' && message.model === 'last'), 'card model identity');
     expect(f.messages).toContainEqual(expect.objectContaining({ type: 'active_runtime', model: 'last',
       reasoningEffort: 'xhigh', modelBackendVariant: 'max' }));
+    await f.wait(
+      () => f.messages.filter(message => message.type === 'user_notify' && message.message.includes('120%')).length >= 2,
+      '120% switch notifications',
+    );
     expect(f.messages.filter(message => message.type === 'user_notify' && message.message.includes('160%'))).toHaveLength(1);
     expect(f.messages.filter(message => message.type === 'user_notify' && message.message.includes('120%'))).toHaveLength(2);
     await new Promise(resolveWait => setTimeout(resolveWait, 2_400));
