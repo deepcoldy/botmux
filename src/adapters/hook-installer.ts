@@ -612,19 +612,7 @@ function installClaudeSettings(
   // Steward board-sync hooks (PostToolUse/Bash + Stop): reconciled only when requested
   // (startup with bot config or explicit sync), preserving unrelated user hooks.
   if (reconcileBoardSync || boardSyncCommand) {
-    stripBotmuxBoardSyncFromGroups(existingHooks, 'PostToolUse');
-    stripBotmuxBoardSyncFromGroups(existingHooks, 'Stop');
-    if (boardSyncCommand) {
-      const handler: ClaudeHookEntry = { type: 'command', command: boardSyncCommand, timeout: BOARD_SYNC_HOOK_TIMEOUT_S };
-      existingHooks['PostToolUse'] = [
-        ...(existingHooks['PostToolUse'] ?? []),
-        { matcher: 'Bash', hooks: [handler] },
-      ];
-      existingHooks['Stop'] = [
-        ...(existingHooks['Stop'] ?? []),
-        { hooks: [handler] },
-      ];
-    }
+    reconcileBoardSyncGroups(existingHooks, boardSyncCommand);
   }
 
   settings.hooks = existingHooks;
@@ -1325,7 +1313,7 @@ function writeAntigravityHooks(configPath: string, parts: { cmd: string; args: s
   }
   const previous = existing[ANTIGRAVITY_HOOK_NAME];
   const installed = isRecord(previous);
-  let boardSync = false;
+  let boardSync: boolean | undefined;
   try {
     boardSync = readBots().some(bot => stewardBoardSyncHookOn(bot.steward)
       && (ensureAsk || installed || bot.cliId === 'antigravity'));
@@ -1342,7 +1330,11 @@ function writeAntigravityHooks(configPath: string, parts: { cmd: string; args: s
       hooks: [{ type: 'command', command: antigravityHookCommand(parts), timeout: ANTIGRAVITY_HOOK_TIMEOUT_S }],
     }],
   };
-  if (boardSync) {
+  if (boardSync === undefined && installed) {
+    // A transient config read failure is not an opt-out. Still repair the ask hook.
+    if (previous.PostToolUse !== undefined) spec.PostToolUse = previous.PostToolUse;
+    if (previous.Stop !== undefined) spec.Stop = previous.Stop;
+  } else if (boardSync) {
     const handler = {
       type: 'command', command: antigravityHookCommand(antigravityBoardSyncHookCommandParts(), true),
       timeout: ANTIGRAVITY_BOARD_SYNC_TIMEOUT_S,
@@ -1370,102 +1362,51 @@ export function syncAntigravityBoardSyncHooks(readBots: ReadHookBots): void {
 
 // ─── Multi-Agent Steward Board-Sync Hook Installers ───────────────────────────
 
-/** Reconcile Claude-family (`claude-code` / `seed` / `relay`) board-sync hooks in settings.json. */
-export function syncClaudeBoardSyncHooksAtPath(configPath: string, cliId: string, enabled: boolean): void {
+/** Reconcile only owned commands. Do not try to spread an unknown event shape. */
+function reconcileBoardSyncGroups(hooks: Record<string, ClaudeHookGroup[]>, command?: string): boolean {
+  if (['PostToolUse', 'Stop'].some(event => hooks[event] !== undefined && !Array.isArray(hooks[event]))) {
+    logger.warn('[hook] PostToolUse/Stop 格式异常，跳过 board-sync 同步');
+    return false;
+  }
+  const removedPost = stripBotmuxBoardSyncFromGroups(hooks, 'PostToolUse');
+  const removedStop = stripBotmuxBoardSyncFromGroups(hooks, 'Stop');
+  if (!command) return removedPost || removedStop;
+  const handler: ClaudeHookEntry = { type: 'command', command, timeout: BOARD_SYNC_HOOK_TIMEOUT_S };
+  hooks.PostToolUse = [...(hooks.PostToolUse ?? []), { matcher: 'Bash', hooks: [handler] }];
+  hooks.Stop = [...(hooks.Stop ?? []), { hooks: [handler] }];
+  return true;
+}
+
+/** Claude, Codex and Grok use the same grouped PostToolUse/Stop event format. */
+function syncGroupedBoardSyncHooks(configPath: string, cliId: string, enabled: boolean): void {
   const expanded = expandHome(configPath);
   if (!enabled && !existsSync(expanded)) return;
-  mkdirSync(dirname(expanded), { recursive: true });
+  const codex = cliId === 'codex' || cliId === 'codex-app';
+  mkdirSync(dirname(expanded), { recursive: true, ...(codex ? { mode: 0o700 } : {}) });
   withFileLockSync(expanded, () => {
-    let settings: ClaudeSettings = {};
-    if (existsSync(expanded)) {
-      const parsed = readJsonFile<unknown>(expanded);
-      if (!isRecord(parsed)) {
-        logger.warn(`[hook] ${expanded} 不是合法 JSON 对象，跳过 ${cliId} board-sync hook 同步`);
-        return;
-      }
-      settings = parsed as ClaudeSettings;
-    }
-    if (settings.hooks !== undefined && !isRecord(settings.hooks)) {
-      logger.warn(`[hook] ${expanded} 的 hooks 字段格式异常，跳过 ${cliId} board-sync hook 同步`);
+    const root = existsSync(expanded) ? readJsonFile<unknown>(expanded) : {};
+    if (!isRecord(root) || (root.hooks !== undefined && !isRecord(root.hooks))) {
+      logger.warn(`[hook] ${expanded} 格式异常，跳过 ${cliId} board-sync hook 同步`);
       return;
     }
-    const existingHooks: Record<string, ClaudeHookGroup[]> = isRecord(settings.hooks) ? { ...settings.hooks } : {};
-    const hadAny = hasBotmuxBoardSyncInGroups(existingHooks);
-    if (!enabled && !hadAny) return;
-    stripBotmuxBoardSyncFromGroups(existingHooks, 'PostToolUse');
-    stripBotmuxBoardSyncFromGroups(existingHooks, 'Stop');
-    if (enabled) {
-      const handler: ClaudeHookEntry = {
-        type: 'command',
-        command: boardSyncHookCommand(cliId),
-        timeout: BOARD_SYNC_HOOK_TIMEOUT_S,
-      };
-      existingHooks['PostToolUse'] = [
-        ...(existingHooks['PostToolUse'] ?? []),
-        { matcher: 'Bash', hooks: [handler] },
-      ];
-      existingHooks['Stop'] = [
-        ...(existingHooks['Stop'] ?? []),
-        { hooks: [handler] },
-      ];
+    const hooks = (root.hooks ?? {}) as Record<string, ClaudeHookGroup[]>;
+    if (!reconcileBoardSyncGroups(hooks, enabled ? boardSyncHookCommand(cliId) : undefined)) return;
+    if (codex || Object.keys(hooks).length) root.hooks = hooks;
+    else delete root.hooks;
+    // Grok 的专用文件也可能有用户自定义项。只有确实移除了托管命令且文件已空，才可删除。
+    if (cliId === 'grok' && !enabled && !Object.keys(root).length) {
+      rmSync(expanded, { force: true });
+      return;
     }
-    if (Object.keys(existingHooks).length > 0) settings.hooks = existingHooks;
-    else delete settings.hooks;
-    const content = JSON.stringify(settings, null, 2) + '\n';
-    const changed = writeIfChanged(expanded, content);
-    if (changed) {
+    const content = JSON.stringify(root, null, 2) + '\n';
+    if (writeIfChanged(expanded, content, codex ? 0o600 : undefined)) {
       logger.info(`[hook] 已同步 ${cliId} board-sync hooks → ${expanded}`);
     }
   });
 }
 
-/** Reconcile Codex (`codex` / `codex-app`) board-sync hooks in `$CODEX_HOME/hooks.json`,
- *  preserving `codex-watch-hook` (codex-notifier) and all unrelated user hooks. */
 export function syncCodexBoardSyncHooksAtPath(configPath: string, enabled: boolean, cliId = 'codex'): void {
-  const expanded = expandHome(configPath);
-  if (!enabled && !existsSync(expanded)) return;
-  mkdirSync(dirname(expanded), { recursive: true, mode: 0o700 });
-  withFileLockSync(expanded, () => {
-    let root: Record<string, unknown> = {};
-    if (existsSync(expanded)) {
-      const parsed = readJsonFile<unknown>(expanded);
-      if (!isRecord(parsed)) {
-        logger.warn(`[hook] ${expanded} 不是合法 JSON 对象，跳过 ${cliId} board-sync hook 同步`);
-        return;
-      }
-      root = { ...parsed };
-    }
-    if (root.hooks !== undefined && !isRecord(root.hooks)) {
-      logger.warn(`[hook] ${expanded} 的 hooks 字段格式异常，跳过 ${cliId} board-sync hook 同步`);
-      return;
-    }
-    const existingHooks: Record<string, ClaudeHookGroup[]> = isRecord(root.hooks) ? { ...(root.hooks as Record<string, ClaudeHookGroup[]>) } : {};
-    const hadAny = hasBotmuxBoardSyncInGroups(existingHooks);
-    if (!enabled && !hadAny) return;
-    stripBotmuxBoardSyncFromGroups(existingHooks, 'PostToolUse');
-    stripBotmuxBoardSyncFromGroups(existingHooks, 'Stop');
-    if (enabled) {
-      const handler: ClaudeHookEntry = {
-        type: 'command',
-        command: boardSyncHookCommand(cliId),
-        timeout: BOARD_SYNC_HOOK_TIMEOUT_S,
-      };
-      existingHooks['PostToolUse'] = [
-        ...(existingHooks['PostToolUse'] ?? []),
-        { matcher: 'Bash', hooks: [handler] },
-      ];
-      existingHooks['Stop'] = [
-        ...(existingHooks['Stop'] ?? []),
-        { hooks: [handler] },
-      ];
-    }
-    root.hooks = existingHooks;
-    const content = JSON.stringify(root, null, 2) + '\n';
-    const changed = writeIfChanged(expanded, content, 0o600);
-    if (changed) {
-      logger.info(`[hook] 已同步 ${cliId} board-sync hooks → ${expanded}`);
-    }
-  });
+  syncGroupedBoardSyncHooks(configPath, cliId, enabled);
 }
 
 function hasBotmuxBoardSyncInCursorHooks(hooks: Record<string, unknown> | undefined): boolean {
@@ -1531,42 +1472,7 @@ export function syncCursorBoardSyncHooksAtPath(configPath: string, enabled: bool
 
 export const GROK_BOARD_SYNC_HOOK_FILE = 'botmux-board-sync.json';
 
-/** Reconcile Grok (`grok`) board-sync hooks in `$GROK_HOME/hooks/botmux-board-sync.json`,
- *  isolated from `botmux-session-ready.json`. */
-export function syncGrokBoardSyncHooksAtPath(configPath: string, enabled: boolean): void {
-  const expanded = expandHome(configPath);
-  if (!enabled) {
-    if (!existsSync(expanded)) return;
-    try {
-      rmSync(expanded, { force: true });
-      logger.info(`[hook] 已移除 Grok board-sync hook → ${expanded}`);
-    } catch (error) {
-      logger.warn(`[hook] 移除 Grok board-sync hook 失败：${String(error)}`);
-    }
-    return;
-  }
-  mkdirSync(dirname(expanded), { recursive: true });
-  withFileLockSync(expanded, () => {
-    const handler: ClaudeHookEntry = {
-      type: 'command',
-      command: boardSyncHookCommand('grok'),
-      timeout: BOARD_SYNC_HOOK_TIMEOUT_S,
-    };
-    const doc = {
-      hooks: {
-        PostToolUse: [{ matcher: 'Bash', hooks: [handler] }],
-        Stop: [{ hooks: [handler] }],
-      },
-    };
-    const content = JSON.stringify(doc, null, 2) + '\n';
-    const changed = writeIfChanged(expanded, content);
-    if (changed) {
-      logger.info(`[hook] 已同步 Grok board-sync hooks → ${expanded}`);
-    }
-  });
-}
-
-function fileHasClaudeBoardSyncHooks(configPath: string): boolean {
+function fileHasGroupedBoardSyncHooks(configPath: string): boolean {
   const parsed = readJsonFile<unknown>(expandHome(configPath));
   return isRecord(parsed) && hasBotmuxBoardSyncInGroups(isRecord(parsed.hooks) ? parsed.hooks : undefined);
 }
@@ -1588,12 +1494,8 @@ function defaultRelaySettingsPath(): string {
 
 /** True when any configured bot currently has `steward.enabled && steward.boardSyncHook`. */
 export function anyStewardBoardSyncHookEnabled(readBots: ReadHookBots): boolean {
-  try {
-    return readBots().some(bot => stewardBoardSyncHookOn(bot.steward));
-  } catch (error) {
-    logger.warn(`[hook] Steward board-sync bot config unavailable: ${String(error)}`);
-    return false;
-  }
+  // Let the installer's catch skip reconciliation if the config could not be read.
+  return readBots().some(bot => stewardBoardSyncHookOn(bot.steward));
 }
 
 /** Reconcile steward board-sync hooks across all supported Agent CLIs without creating
@@ -1616,8 +1518,8 @@ export function syncStewardBoardSyncHooks(readBots: ReadHookBots): void {
     const defaultClaudeSettings = join(homedir(), '.claude', 'settings.json');
     const claudeDefaultEnabled = bots.some(bot =>
       bot.cliId === 'claude-code' && !bot.cliConfigDir?.trim() && stewardBoardSyncHookOn(bot.steward))
-      || (anyEnabled && fileHasClaudeBoardSyncHooks(defaultClaudeSettings));
-    syncClaudeBoardSyncHooksAtPath(defaultClaudeSettings, 'claude-code', claudeDefaultEnabled);
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(defaultClaudeSettings));
+    syncGroupedBoardSyncHooks(defaultClaudeSettings, 'claude-code', claudeDefaultEnabled);
 
     const claudeProfileDirs = new Set(
       bots.filter(bot => bot.cliId === 'claude-code' && bot.cliConfigDir?.trim()).map(bot => bot.cliConfigDir!.trim()),
@@ -1625,7 +1527,7 @@ export function syncStewardBoardSyncHooks(readBots: ReadHookBots): void {
     for (const dir of claudeProfileDirs) {
       const profileEnabled = bots.some(bot =>
         bot.cliId === 'claude-code' && bot.cliConfigDir?.trim() === dir && stewardBoardSyncHookOn(bot.steward));
-      syncClaudeBoardSyncHooksAtPath(join(expandHome(dir), 'settings.json'), 'claude-code', profileEnabled);
+      syncGroupedBoardSyncHooks(join(expandHome(dir), 'settings.json'), 'claude-code', profileEnabled);
     }
   } catch (error) {
     logger.warn(`[hook] Claude board-sync reconcile failed: ${String(error)}`);
@@ -1635,8 +1537,8 @@ export function syncStewardBoardSyncHooks(readBots: ReadHookBots): void {
   try {
     const relaySettings = defaultRelaySettingsPath();
     const relayEnabled = bots.some(bot => bot.cliId === 'relay' && stewardBoardSyncHookOn(bot.steward))
-      || (anyEnabled && fileHasClaudeBoardSyncHooks(relaySettings));
-    syncClaudeBoardSyncHooksAtPath(relaySettings, 'relay', relayEnabled);
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(relaySettings));
+    syncGroupedBoardSyncHooks(relaySettings, 'relay', relayEnabled);
   } catch (error) {
     logger.warn(`[hook] Relay board-sync reconcile failed: ${String(error)}`);
   }
@@ -1645,8 +1547,8 @@ export function syncStewardBoardSyncHooks(readBots: ReadHookBots): void {
   try {
     const seedFallback = join(homedir(), '.claude-runtime', 'settings.json');
     const seedEnabled = bots.some(bot => bot.cliId === 'seed' && stewardBoardSyncHookOn(bot.steward))
-      || (anyEnabled && fileHasClaudeBoardSyncHooks(seedFallback));
-    syncClaudeBoardSyncHooksAtPath(seedFallback, 'seed', seedEnabled);
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(seedFallback));
+    syncGroupedBoardSyncHooks(seedFallback, 'seed', seedEnabled);
   } catch (error) {
     logger.warn(`[hook] Seed board-sync reconcile failed: ${String(error)}`);
   }
@@ -1656,7 +1558,7 @@ export function syncStewardBoardSyncHooks(readBots: ReadHookBots): void {
     const defaultCodexHooks = defaultCodexHooksPath();
     const codexDefaultEnabled = bots.some(bot =>
       (bot.cliId === 'codex' || bot.cliId === 'codex-app') && !bot.cliConfigDir?.trim() && stewardBoardSyncHookOn(bot.steward))
-      || (anyEnabled && fileHasClaudeBoardSyncHooks(defaultCodexHooks));
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(defaultCodexHooks));
     syncCodexBoardSyncHooksAtPath(defaultCodexHooks, codexDefaultEnabled, 'codex');
 
     const codexProfileDirs = new Set(
@@ -1685,8 +1587,8 @@ export function syncStewardBoardSyncHooks(readBots: ReadHookBots): void {
   try {
     const grokBoardSyncPath = join(grokHooksDir(), GROK_BOARD_SYNC_HOOK_FILE);
     const grokEnabled = bots.some(bot => bot.cliId === 'grok' && stewardBoardSyncHookOn(bot.steward))
-      || (anyEnabled && existsSync(grokBoardSyncPath));
-    syncGrokBoardSyncHooksAtPath(grokBoardSyncPath, grokEnabled);
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(grokBoardSyncPath));
+    syncGroupedBoardSyncHooks(grokBoardSyncPath, 'grok', grokEnabled);
   } catch (error) {
     logger.warn(`[hook] Grok board-sync reconcile failed: ${String(error)}`);
   }
@@ -1711,8 +1613,8 @@ export function installHook(
   try {
     const configPath = expandHome(hookInstall.configPath);
     const hasBoardSync = (() => {
-      if (!readBots) return undefined;
-      try { return readBots().some(bot => stewardBoardSyncHookOn(bot.steward)); }
+      if (!readBots || (hookInstall.format !== 'claude-settings' && hookInstall.format !== 'grok-hooks')) return undefined;
+      try { return anyStewardBoardSyncHookEnabled(readBots); }
       catch (error) {
         logger.warn(`[hook] ${cliId} board sync bot config unavailable: ${String(error)}`);
         return undefined;
@@ -1748,7 +1650,7 @@ export function installHook(
         // Grok has no ask-hook surface yet; SessionStart ready-gate + optional board-sync hooks.
         installGrokHooks(configPath, hookInstall.sessionStartCommand);
         if (hasBoardSync !== undefined) {
-          syncGrokBoardSyncHooksAtPath(join(dirname(configPath), GROK_BOARD_SYNC_HOOK_FILE), hasBoardSync);
+          syncGroupedBoardSyncHooks(join(dirname(configPath), GROK_BOARD_SYNC_HOOK_FILE), 'grok', hasBoardSync);
         }
         break;
       case 'zcode-hooks':

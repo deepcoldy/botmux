@@ -252,6 +252,37 @@ describe('multi-agent syncStewardBoardSyncHooks installation & cleanup', () => {
     expect(existsSync(readyFile)).toBe(true);
   });
 
+  it('keeps foreign entries and malformed files at the Grok board-sync path during enable and disable', () => {
+    const dir = join(homeDir, '.grok', 'hooks');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, GROK_BOARD_SYNC_HOOK_FILE);
+    const other = { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'user-tool' }] }] }, custom: 1 };
+    const bots = [{ cliId: 'grok', steward: { enabled: true, boardSyncHook: true } }];
+    writeFileSync(file, JSON.stringify(other));
+    syncStewardBoardSyncHooks(() => []);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(other);
+    syncStewardBoardSyncHooks(() => bots);
+    expect(JSON.parse(readFileSync(file, 'utf8')).hooks.Stop).toHaveLength(2);
+    syncStewardBoardSyncHooks(() => []);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(other);
+    for (const malformed of ['{', '{"hooks":{"Stop":"custom"}}']) {
+      writeFileSync(file, malformed);
+      syncStewardBoardSyncHooks(() => bots);
+      syncStewardBoardSyncHooks(() => []);
+      expect(readFileSync(file, 'utf8')).toBe(malformed);
+    }
+  });
+
+  it('retains previously installed Antigravity board events on a transient startup config error', () => {
+    const target = join(homeDir, '.gemini', 'config', 'hooks.json');
+    const install = { configPath: target, format: 'antigravity-hooks' as const };
+    installHook('antigravity', install, 'unused', () => [{ cliId: 'antigravity', steward: { enabled: true, boardSyncHook: true } }]);
+    const before = JSON.parse(readFileSync(target, 'utf8'))[ANTIGRAVITY_HOOK_NAME];
+    expect(before.Stop).toHaveLength(1);
+    installHook('antigravity', install, 'unused', () => { throw new Error('config unavailable'); });
+    expect(JSON.parse(readFileSync(target, 'utf8'))[ANTIGRAVITY_HOOK_NAME]).toEqual(before);
+  });
+
   it('installs Relay hooks in ~/.relay/settings.json and gracefully skips unsupported CLIs without polluting unused hook files', () => {
     const bots = [
       { cliId: 'relay', steward: { enabled: true, boardSyncHook: true } },
