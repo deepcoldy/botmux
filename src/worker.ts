@@ -831,6 +831,7 @@ import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexA
 import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
 import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
+import { dshTestReadyFlushBarrierContent } from './services/dsh-test-barrier.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
 import { normalizeQoderCotMarker } from './services/qoder-cot.js';
 import { OnlyLoopsRename } from './core/onlyloops-rename.js';
@@ -40453,18 +40454,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (shouldFlushInjectionsFirst(pendingInjections)) {
     void flushPendingInjections();
   } else {
-    const readyFlushSettled = flushPending();
-    // Test-only deterministic barrier: the dsh no-replay integration test must
-    // not assert before this ready edge's carry flush has settled (the second
-    // prompt_ready is published before flushPending runs). Gated to test runs;
-    // production never sets BOTMUX_TEST_READY_FLUSH_BARRIER, so this is a no-op.
-    if (process.env.BOTMUX_TEST_READY_FLUSH_BARRIER === '1') {
-      const barrierGeneration = cliSpawnGeneration;
-      const barrierEpisode = activeRestartEpisode ?? 0;
-      void Promise.resolve(readyFlushSettled).then(() => {
-        log(`BOTMUX_TEST_READY_FLUSH_BARRIER gen=${barrierGeneration} episode=${barrierEpisode}`);
-      });
-    }
+    flushPending();
     if (pendingInjections.length > 0) void flushPendingInjections();
   }
 }
@@ -42670,7 +42660,10 @@ function prepareCodexRpcInputDispatch(item: PendingCliInput, prepare: (reuse: bo
   codexRpcPreparedGenerations.set(item, generation);
 }
 
-async function flushPending(): Promise<void> {
+function flushPending(): Promise<void> {
+  // Keep the implementation inline: worker-function-harness extracts this whole
+  // function by name, so an Impl split would break that established test seam.
+  const settled = (async () => {
   // Fatal error delivery may await an IPC ACK before process exit. This
   // generation must not submit another accepted input during that window.
   if (fatalWorkerErrorPending) return;
@@ -45672,6 +45665,25 @@ async function flushPending(): Promise<void> {
       markPromptReady();
     }
   }
+  })();
+
+  if (process.env.BOTMUX_TEST_READY_FLUSH_BARRIER !== '1' || lastInitConfig?.cliId !== 'dsh') {
+    // Production returns the original implementation promise unchanged. Keeping
+    // the implementation inline also preserves the worker-function test seam.
+    return settled;
+  }
+  const generation = cliSpawnGeneration;
+  const episode = activeRestartEpisode ?? 0;
+  const target = backend;
+  const adapter = cliAdapter;
+  return settled.then(async () => {
+    // A guard can settle without writing (restart fence, flush re-entry, or an
+    // earlier admission hold). Never checkpoint that no-op ahead of a later
+    // replay: the eventual real flush will install the checkpoint instead.
+    if (!target || !adapter || target !== backend || generation !== cliSpawnGeneration
+      || isFlushing || cliRestartInProgress || hasPendingInputForFlush()) return;
+    await adapter.writeInput(target, dshTestReadyFlushBarrierContent(generation, episode));
+  });
 }
 
 /**
