@@ -1247,15 +1247,33 @@ export function sha256Hex(input: string | Buffer): string {
 }
 
 export function toSlug(raw: string, maxLen = 40, fallbackPrefix = 'topic-'): string {
-  const ascii = raw
+  const nfc = raw.normalize('NFC');
+  const ascii = nfc
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, maxLen)
     .replace(/-+$/g, '');
-  if (ascii.length > 0) return ascii;
-  const prefix = fallbackPrefix || 'topic-';
-  return `${prefix}${sha256Hex(raw).slice(0, 12)}`;
+  if (ascii.length === 0) {
+    const prefix = fallbackPrefix || 'topic-';
+    return `${prefix}${sha256Hex(nfc).slice(0, 12)}`;
+  }
+
+  const hasDroppedNonAsciiWord =
+    /[^\x00-\x7f]/.test(nfc)
+    && /[\p{L}\p{N}]/u.test(nfc.replace(/[\x00-\x7f]+/g, ''));
+  if (!hasDroppedNonAsciiWord) {
+    return ascii;
+  }
+
+  const normalized = nfc.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  const hash = sha256Hex(normalized).slice(0, 8);
+  const prefixBudget = maxLen - hash.length - 1;
+  if (prefixBudget <= 0) {
+    return hash.slice(0, Math.max(1, maxLen));
+  }
+  const prefix = ascii.slice(0, prefixBudget).replace(/-+$/g, '');
+  return prefix.length > 0 ? `${prefix}-${hash}` : hash.slice(0, maxLen);
 }
 
 // Secret patterns aligned with src/core/wiki/linter.ts (Gate 4) plus extra credential forms.

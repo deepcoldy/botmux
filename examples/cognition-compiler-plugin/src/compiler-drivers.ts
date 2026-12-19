@@ -88,6 +88,7 @@ const MAX_CORRECTIONS_PER_PAGE = 10;
 const DEFAULT_LLM_TIMEOUT_MS = 60_000;
 const DEFAULT_LLM_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const HASH_FALLBACK_SLUG_RE = /^(?:topic|pref|item|entity|dec|pat|src|u)-[0-9a-f]{8,}$/i;
+const MIXED_TITLE_HASH_LOOP_TOKEN_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{8}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 export function slugPrefixForPageType(type: WikiPageType): string {
@@ -230,6 +231,25 @@ export function validateUnifiedDiffTarget(diff: string, targetPath: string): boo
   if (!minusOk || !plusOk) return false;
   if (minus === '/dev/null' && plus === '/dev/null') return false;
   return true;
+}
+
+function legacyAsciiSlug(raw: string, maxLen = 40): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, maxLen)
+    .replace(/-+$/g, '');
+}
+
+function normalizePageTitleKey(value: string): string {
+  return value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function normalizePageTitleTypographyKey(value: string): string {
+  // Treat only spacing and colons as insignificant. Other punctuation can carry meaning
+  // (for example C++ vs C#, or version numbers), so it remains part of the identity key.
+  return normalizePageTitleKey(value).replace(/[\s:：]+/g, '');
 }
 
 function normalizeInboxPathEntry(raw: string): string {
@@ -1171,9 +1191,70 @@ export class HeuristicCompilerDriver implements CompilerDriver {
     const consumedInboxPaths: string[] = [];
     const processedTraceKeys: string[] = [];
     const existingByPath = new Map(input.relevantPages.map((p) => [p.path, p]));
+    const existingPathByCanonicalTitleSlug = new Map<string, string | null>();
+    for (const existing of existingByPath.values()) {
+      if (!VALID_PAGE_TYPES.has(existing.type)) continue;
+      const existingType = existing.type as WikiPageType;
+      if (!existing.path.startsWith(`${WIKI_PAGE_DIRS[existingType]}/`)) continue;
+      // Persisted loops historically normalize every target with item-, even for non-entity pages.
+      const titleSlugs = new Set([
+        toSlug(existing.title, 40, slugPrefixForPageType(existingType)),
+        toSlug(existing.title, 40, 'item-'),
+      ]);
+      for (const titleSlug of titleSlugs) {
+        const key = `${existingType}:${titleSlug}`;
+        const previous = existingPathByCanonicalTitleSlug.get(key);
+        if (previous === undefined) {
+          existingPathByCanonicalTitleSlug.set(key, existing.path);
+        } else if (previous !== existing.path) {
+          // Never pick arbitrarily when duplicate title identities have already split.
+          existingPathByCanonicalTitleSlug.set(key, null);
+        }
+      }
+    }
 
-    const buildBucketPath = (type: WikiPageType, slugBase: string): string =>
-      `${WIKI_PAGE_DIRS[type]}/${toSlug(slugBase, 40, slugPrefixForPageType(type))}.md`;
+    const buildBucketPath = (type: WikiPageType, slugBase: string, title?: string): string => {
+      const dir = WIKI_PAGE_DIRS[type];
+      const canonicalSlug = toSlug(slugBase, 40, slugPrefixForPageType(type));
+      const canonical = `${dir}/${canonicalSlug}.md`;
+      if (existingByPath.has(canonical)) {
+        return canonical;
+      }
+      const legacy = legacyAsciiSlug(slugBase, 40);
+      if (legacy) {
+        const legacyPath = `${dir}/${legacy}.md`;
+        if (legacyPath !== canonical) {
+          const existing = existingByPath.get(legacyPath);
+          if (existing && existing.type === type) {
+            const existingTitleKey = normalizePageTitleKey(existing.title);
+            const slugTitleKey = normalizePageTitleKey(slugBase);
+            const explicitTitleKey = title ? normalizePageTitleKey(title) : '';
+            const existingTypographyKey = normalizePageTitleTypographyKey(existing.title);
+            const slugTypographyKey = normalizePageTitleTypographyKey(slugBase);
+            const explicitTypographyKey = title ? normalizePageTitleTypographyKey(title) : '';
+            if (
+              (slugTitleKey.length > 0 && existingTitleKey === slugTitleKey)
+              || (explicitTitleKey.length > 0 && existingTitleKey === explicitTitleKey)
+              || (slugTypographyKey.length > 0 && existingTypographyKey === slugTypographyKey)
+              || (explicitTypographyKey.length > 0 && existingTypographyKey === explicitTypographyKey)
+            ) {
+              return legacyPath;
+            }
+          }
+        }
+      }
+      // Reverse lookup is safe only for hash-bearing canonical identities: both a raw mixed title
+      // and its persisted loop token must resolve to the same alias. Lossy pure-ASCII raw titles
+      // such as C#, Order/API, or Build#deadbeef can collide with another entity and are excluded;
+      // an exact canonical token remains eligible for persisted-loop migration.
+      const hasHashIdentity = MIXED_TITLE_HASH_LOOP_TOKEN_RE.test(canonicalSlug)
+        || isHashFallbackSlug(canonicalSlug);
+      const isExactCanonicalToken = slugBase === canonicalSlug;
+      const hasNonAsciiWordIdentity = /[\p{L}\p{N}]/u.test(slugBase.replace(/[\x00-\x7f]+/g, ''));
+      if (!hasHashIdentity || (!isExactCanonicalToken && !hasNonAsciiWordIdentity)) return canonical;
+      const titleAlias = existingPathByCanonicalTitleSlug.get(`${type}:${canonicalSlug}`);
+      return titleAlias ?? canonical;
+    };
 
     const upsertBucket = (
       type: WikiPageType,
@@ -1181,7 +1262,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
       title: string,
       summary: string,
     ) => {
-      const relPath = buildBucketPath(type, slugBase);
+      const relPath = buildBucketPath(type, slugBase, title);
       let bucket = updatesByPath.get(relPath);
       if (!bucket) {
         const existing = existingByPath.get(relPath);
@@ -1224,13 +1305,17 @@ export class HeuristicCompilerDriver implements CompilerDriver {
       const entity = cleanLine(note.entity || noteTitle, 80);
       let pageType = mapInboxKindToPageType(note.kind);
       if (note.kind === 'corrected' || note.kind === 'human_feedback') {
-        const entityPath = `entities/${toSlug(entity, 40, 'item-')}.md`;
+        const entityPath = buildBucketPath('entity', entity, entity);
         if (existingByPath.has(entityPath) || extractEntitiesFromText(entity).length > 0) {
           pageType = 'entity';
         }
       }
 
-      const relPath = buildBucketPath(pageType, entity);
+      const bucketTitle = pageType === 'entity' ? entity : noteTitle;
+      const relPath = buildBucketPath(pageType, entity, bucketTitle);
+      // Once an alias is reused, future loops must use the persisted page title rather than
+      // this note's typography so the next hash token resolves back to the same page.
+      const loopEntityTitle = existingByPath.get(relPath)?.title ?? entity;
       const existingBucket = updatesByPath.get(relPath);
       if (bodyLines.length > 0 && !existingBucket && updatesByPath.size >= MAX_WIKI_UPDATES) {
         truncatedOrFiltered = true;
@@ -1256,7 +1341,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
         const bucket = upsertBucket(
           pageType,
           entity,
-          pageType === 'entity' ? entity : noteTitle,
+          bucketTitle,
           bodyLines[0] || noteTitle,
         );
         bucket.sources.add(`inbox:${note.filename}`);
@@ -1270,7 +1355,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
         openLoops.push({
           kind: 'question',
           title: cleanLine(`待核实低置信度记录：${noteTitle}`, 160),
-          entities: [toSlug(entity, 40, 'item-')],
+          entities: [toSlug(loopEntityTitle, 40, 'item-')],
           hypothesis: bodyLines[0] || noteTitle,
           evidenceRefs: [`inbox:${note.filename}`],
         });
@@ -1279,7 +1364,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
         openLoops.push({
           kind: 'contradiction',
           title: cleanLine(`已收到人工纠正，需确认上下游页一致：${noteTitle}`, 160),
-          entities: [toSlug(entity, 40, 'item-')],
+          entities: [toSlug(loopEntityTitle, 40, 'item-')],
           hypothesis: bodyLines[0] || 'Human correction received via inbox',
           evidenceRefs: [`inbox:${note.filename}`],
         });
@@ -1334,7 +1419,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
           title: entity,
           summary: `Operational findings and notes for ${entity}.`,
           bullets: [`[${trace.mode}] ${traceTitle} — ${primaryFinding}`],
-          relPath: buildBucketPath('entity', entity),
+          relPath: buildBucketPath('entity', entity, entity),
         });
       }
 
@@ -1348,7 +1433,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
             `Context: ${cleanLine(info.signal || info.originText || traceTitle, 220)}`,
             `Outcome: ${primaryFinding}`,
           ],
-          relPath: buildBucketPath('decision', traceTitle),
+          relPath: buildBucketPath('decision', traceTitle, traceTitle),
         });
       } else if (PREFERENCE_RE.test(combined)) {
         plannedWrites.push({
@@ -1357,7 +1442,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
           title: traceTitle,
           summary: primaryFinding,
           bullets: [primaryFinding],
-          relPath: buildBucketPath('preference', traceTitle),
+          relPath: buildBucketPath('preference', traceTitle, traceTitle),
         });
       } else if (info.finding || info.problem || PATTERN_RE.test(combined)) {
         const slugSeed = entities[0] ? `${entities[0]}-troubleshooting` : traceTitle;
@@ -1375,7 +1460,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
             title: pageTitle,
             summary: primaryFinding,
             bullets,
-            relPath: buildBucketPath('pattern', slugSeed),
+            relPath: buildBucketPath('pattern', slugSeed, pageTitle),
           });
         }
       } else if (entities.length === 0) {
@@ -1385,7 +1470,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
           title: traceTitle,
           summary: primaryFinding,
           bullets: [primaryFinding],
-          relPath: buildBucketPath('topic', traceTitle),
+          relPath: buildBucketPath('topic', traceTitle, traceTitle),
         });
       }
 
