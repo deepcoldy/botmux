@@ -232,6 +232,19 @@ export function validateUnifiedDiffTarget(diff: string, targetPath: string): boo
   return true;
 }
 
+function legacyAsciiSlug(raw: string, maxLen = 40): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, maxLen)
+    .replace(/-+$/g, '');
+}
+
+function normalizePageTitleKey(value: string): string {
+  return value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
 function normalizeInboxPathEntry(raw: string): string {
   const cleaned = raw.trim().replace(/\\/g, '/').replace(/^inbox:/, '');
   if (!cleaned) return '';
@@ -1172,8 +1185,32 @@ export class HeuristicCompilerDriver implements CompilerDriver {
     const processedTraceKeys: string[] = [];
     const existingByPath = new Map(input.relevantPages.map((p) => [p.path, p]));
 
-    const buildBucketPath = (type: WikiPageType, slugBase: string): string =>
-      `${WIKI_PAGE_DIRS[type]}/${toSlug(slugBase, 40, slugPrefixForPageType(type))}.md`;
+    const buildBucketPath = (type: WikiPageType, slugBase: string, title?: string): string => {
+      const dir = WIKI_PAGE_DIRS[type];
+      const canonical = `${dir}/${toSlug(slugBase, 40, slugPrefixForPageType(type))}.md`;
+      if (existingByPath.has(canonical)) {
+        return canonical;
+      }
+      const legacy = legacyAsciiSlug(slugBase, 40);
+      if (legacy) {
+        const legacyPath = `${dir}/${legacy}.md`;
+        if (legacyPath !== canonical) {
+          const existing = existingByPath.get(legacyPath);
+          if (existing && existing.type === type) {
+            const existingTitleKey = normalizePageTitleKey(existing.title);
+            const slugTitleKey = normalizePageTitleKey(slugBase);
+            const explicitTitleKey = title ? normalizePageTitleKey(title) : '';
+            if (
+              (slugTitleKey.length > 0 && existingTitleKey === slugTitleKey)
+              || (explicitTitleKey.length > 0 && existingTitleKey === explicitTitleKey)
+            ) {
+              return legacyPath;
+            }
+          }
+        }
+      }
+      return canonical;
+    };
 
     const upsertBucket = (
       type: WikiPageType,
@@ -1181,7 +1218,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
       title: string,
       summary: string,
     ) => {
-      const relPath = buildBucketPath(type, slugBase);
+      const relPath = buildBucketPath(type, slugBase, title);
       let bucket = updatesByPath.get(relPath);
       if (!bucket) {
         const existing = existingByPath.get(relPath);
@@ -1224,13 +1261,14 @@ export class HeuristicCompilerDriver implements CompilerDriver {
       const entity = cleanLine(note.entity || noteTitle, 80);
       let pageType = mapInboxKindToPageType(note.kind);
       if (note.kind === 'corrected' || note.kind === 'human_feedback') {
-        const entityPath = `entities/${toSlug(entity, 40, 'item-')}.md`;
+        const entityPath = buildBucketPath('entity', entity, entity);
         if (existingByPath.has(entityPath) || extractEntitiesFromText(entity).length > 0) {
           pageType = 'entity';
         }
       }
 
-      const relPath = buildBucketPath(pageType, entity);
+      const bucketTitle = pageType === 'entity' ? entity : noteTitle;
+      const relPath = buildBucketPath(pageType, entity, bucketTitle);
       const existingBucket = updatesByPath.get(relPath);
       if (bodyLines.length > 0 && !existingBucket && updatesByPath.size >= MAX_WIKI_UPDATES) {
         truncatedOrFiltered = true;
@@ -1256,7 +1294,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
         const bucket = upsertBucket(
           pageType,
           entity,
-          pageType === 'entity' ? entity : noteTitle,
+          bucketTitle,
           bodyLines[0] || noteTitle,
         );
         bucket.sources.add(`inbox:${note.filename}`);
@@ -1334,7 +1372,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
           title: entity,
           summary: `Operational findings and notes for ${entity}.`,
           bullets: [`[${trace.mode}] ${traceTitle} — ${primaryFinding}`],
-          relPath: buildBucketPath('entity', entity),
+          relPath: buildBucketPath('entity', entity, entity),
         });
       }
 
@@ -1348,7 +1386,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
             `Context: ${cleanLine(info.signal || info.originText || traceTitle, 220)}`,
             `Outcome: ${primaryFinding}`,
           ],
-          relPath: buildBucketPath('decision', traceTitle),
+          relPath: buildBucketPath('decision', traceTitle, traceTitle),
         });
       } else if (PREFERENCE_RE.test(combined)) {
         plannedWrites.push({
@@ -1357,7 +1395,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
           title: traceTitle,
           summary: primaryFinding,
           bullets: [primaryFinding],
-          relPath: buildBucketPath('preference', traceTitle),
+          relPath: buildBucketPath('preference', traceTitle, traceTitle),
         });
       } else if (info.finding || info.problem || PATTERN_RE.test(combined)) {
         const slugSeed = entities[0] ? `${entities[0]}-troubleshooting` : traceTitle;
@@ -1375,7 +1413,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
             title: pageTitle,
             summary: primaryFinding,
             bullets,
-            relPath: buildBucketPath('pattern', slugSeed),
+            relPath: buildBucketPath('pattern', slugSeed, pageTitle),
           });
         }
       } else if (entities.length === 0) {
@@ -1385,7 +1423,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
           title: traceTitle,
           summary: primaryFinding,
           bullets: [primaryFinding],
-          relPath: buildBucketPath('topic', traceTitle),
+          relPath: buildBucketPath('topic', traceTitle, traceTitle),
         });
       }
 

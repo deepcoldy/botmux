@@ -1247,7 +1247,8 @@ export function sha256Hex(input: string | Buffer): string {
 }
 
 export function toSlug(raw: string, maxLen = 40, fallbackPrefix = 'topic-'): string {
-  const ascii = raw
+  const nfc = raw.normalize('NFC');
+  const ascii = nfc
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
@@ -1255,17 +1256,17 @@ export function toSlug(raw: string, maxLen = 40, fallbackPrefix = 'topic-'): str
     .replace(/-+$/g, '');
   if (ascii.length === 0) {
     const prefix = fallbackPrefix || 'topic-';
-    return `${prefix}${sha256Hex(raw).slice(0, 12)}`;
+    return `${prefix}${sha256Hex(nfc).slice(0, 12)}`;
   }
 
   const hasDroppedNonAsciiWord =
-    /[^\x00-\x7f]/.test(raw)
-    && /[\p{L}\p{N}]/u.test(raw.normalize('NFC').replace(/[\x00-\x7f]+/g, ''));
+    /[^\x00-\x7f]/.test(nfc)
+    && /[\p{L}\p{N}]/u.test(nfc.replace(/[\x00-\x7f]+/g, ''));
   if (!hasDroppedNonAsciiWord) {
     return ascii;
   }
 
-  const normalized = raw.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  const normalized = nfc.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
   const hash = sha256Hex(normalized).slice(0, 8);
   const prefixBudget = maxLen - hash.length - 1;
   if (prefixBudget <= 0) {

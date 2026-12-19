@@ -238,11 +238,15 @@ describe('security primitives and HTTP auth boundaries', () => {
     const plainApiSlug = toSlug('API');
     const jpSlug = toSlug('日本語 API');
     const cafeSlug = toSlug('café API');
+    const cafeNfdSlug = toSlug('cafe\u0301 API');
 
     expect(paySlug).toMatch(/^api-[0-9a-f]{8}$/);
     expect(orderSlug).toMatch(/^api-[0-9a-f]{8}$/);
     expect(jpSlug).toMatch(/^api-[0-9a-f]{8}$/);
     expect(cafeSlug).toMatch(/^caf-api-[0-9a-f]{8}$/);
+    expect(cafeNfdSlug).toBe(cafeSlug);
+    expect(toSlug('é')).toBe(toSlug('e\u0301'));
+    expect(toSlug('é')).toMatch(/^topic-[0-9a-f]{12}$/);
     expect(plainApiSlug).toBe('api');
     expect(new Set([paySlug, orderSlug, plainApiSlug, jpSlug]).size).toBe(4);
     expect(cafeSlug).not.toBe(toSlug('caf API'));
