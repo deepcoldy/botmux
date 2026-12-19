@@ -782,8 +782,30 @@ describe('task board synchronization', () => {
     await service.cardsIdle();
   });
 
+  it('completes a cross-state group beyond 200 items from its actual callback and refreshes the board once', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [] };
+    const store = service.store();
+    const links = [{ kind: 'thread' as const, ref: 'oc_dm/omt_large' }];
+    const first = store.addItem(APP, { title: 'First', links }).item;
+    const second = store.addItem(APP, { title: 'Second', links, state: 'waiting', waitingOn: 'owner' }).item;
+    for (let i = 0; i < 199; i++) store.addItem(APP, { title: 'Child ' + i, parentSeq: first.seq });
+    const outside = add('Other topic');
+    await service.taskBoardCard!.refresh();
+    const refresh = vi.spyOn(service.taskBoardCard!, 'refresh');
+    const actions = sent[0]!.card.body.elements.flatMap((el: any) =>
+      el.columns?.at(-1)?.elements?.[0]?.behaviors?.map((b: any) => b.value) ?? []);
+    const value = actions.find((v: any) => v.kind === 'task_done_group');
+    expect(value.seqs).toHaveLength(200);
+    expect(value.seqs).toContain(second.seq);
+    const result = service.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value });
+    expect(result.toast).toBeUndefined();
+    expect(store.listItems(APP, 'all').filter(i => i.state !== 'done').map(i => i.seq)).toEqual([outside.seq]);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await service.cardsIdle();
+  });
+
   it('syncs thread positions for active subtask dispatch links merged into the top-level main task without rendering a subtask panel', async () => {
-    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapseSubtasks: true, collapsedStates: [], threadJumpMode: 'latest' };
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [], threadJumpMode: 'latest' };
     const root = add('主线任务');
     const sub = add('派发子任务');
     service.store().updateItem(APP, root.seq, {

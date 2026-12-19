@@ -11,6 +11,7 @@ export const BOARD_CARD_TIP_MAX_LENGTH = 500;
 export interface BoardCardConfig {
   layout?: 'compact' | 'table';
   groupBy?: BoardCardGroupBy;
+  /** Legacy compatibility only; rendered cards no longer use this option. */
   collapseSubtasks?: boolean;
   columns?: readonly (typeof BOARD_CARD_COLUMNS)[number][];
   collapsedStates?: readonly (typeof TASK_BOARD_STATES)[number][];
@@ -22,13 +23,14 @@ export interface BoardCardConfig {
   footerTip?: string;
 }
 
-export function resolveBoardCardConfig(config: BoardCardConfig = {}): Required<BoardCardConfig> {
+export type ResolvedBoardCardConfig = Omit<Required<BoardCardConfig>, 'collapseSubtasks'>;
+
+export function resolveBoardCardConfig(config: BoardCardConfig = {}): ResolvedBoardCardConfig {
   const layout = config.layout ?? 'compact';
   const table = layout === 'table';
   return {
     layout,
     groupBy: config.groupBy ?? 'state',
-    collapseSubtasks: config.collapseSubtasks ?? false,
     columns: config.columns ?? BOARD_CARD_COLUMNS,
     collapsedStates: config.collapsedStates ?? ['active', 'waiting'],
     sort: config.sort ?? 'updatedDesc',

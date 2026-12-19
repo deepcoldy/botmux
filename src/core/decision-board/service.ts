@@ -73,6 +73,7 @@ import {
   DecisionCards,
   TaskBoardCard,
   TASK_BOARD_ACTION_DONE,
+  MAX_TASK_BOARD_GROUP_DONE_SEQS,
   cardNoteText,
   decisionAskKey,
 } from './card.js';
@@ -379,8 +380,15 @@ export class DecisionBoardService {
 
   /** 卡片同步不挡看板写入：失败只记日志（DecisionCards 内部已兜住）。 */
   private syncCard(seq: number, create = false): void {
-    this.markThreadPositionsDirty(seq);
-    if (this.cards) void this.cards.sync(seq, { create });
+    this.syncChangedCards([seq], create);
+  }
+
+  private syncChangedCards(seqs: readonly number[], create = false): void {
+    for (const seq of seqs) {
+      this.markThreadPositionsDirty(seq);
+      if (this.cards) void this.cards.sync(seq, { create });
+    }
+    // 一个事务只需要重算一次整张任务看板。
     if (this.taskBoardCard) void this.taskBoardCard.refresh();
   }
 
@@ -1553,17 +1561,20 @@ export class DecisionBoardService {
       const seq = typeof v.seq === 'number' ? v.seq : typeof v.seq === 'string' && /^\d{1,9}$/.test(v.seq) ? Number(v.seq) : NaN;
       if (!Number.isSafeInteger(seq) || seq <= 0) return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
       const cascade = v.cascade === true || v.cascade === 'true';
-      changedSeqs = this.store().finishTasksFromCard(this.appId, [seq], actor, undefined, this.deps.locale(), {
-        cascadeChildren: cascade,
-        groupAction: false,
-      });
+      if (cascade) {
+        changedSeqs = this.store().finishTasksFromCard(this.appId, [seq], actor, undefined, this.deps.locale(), {
+          cascadeChildren: true, groupAction: false,
+        });
+      } else {
+        changedSeqs = this.store().finishTaskFromCard(this.appId, seq, actor, undefined, this.deps.locale()) ? [seq] : [];
+      }
     } else {
       const rawSeqs = Array.isArray(v.seqs)
         ? v.seqs
         : typeof v.seqs === 'string' && v.seqs.trim()
           ? v.seqs.split(',')
           : undefined;
-      if (!rawSeqs || rawSeqs.length === 0 || rawSeqs.length > 200) {
+      if (!rawSeqs || rawSeqs.length === 0 || rawSeqs.length > MAX_TASK_BOARD_GROUP_DONE_SEQS) {
         return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
       }
       const parsedSeqs: number[] = [];
@@ -1604,7 +1615,7 @@ export class DecisionBoardService {
         : CARD_TOASTS[this.deps.locale()].unavailable } };
     } finally {
       if (changed) {
-        for (const s of changedSeqs) this.syncCard(s);
+        this.syncChangedCards(changedSeqs);
       } else if (!current) {
         void board.refresh();
       }

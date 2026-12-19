@@ -1295,10 +1295,9 @@ export class DecisionBoardStore {
     actorRef: string,
     now = Date.now(),
     locale: Locale = 'zh',
-    options?: { cascadeChildren?: boolean },
   ): boolean {
     return this.finishTasksFromCard(appId, [seq], actorRef, now, locale, {
-      cascadeChildren: options?.cascadeChildren === true,
+      cascadeChildren: false,
       groupAction: false,
     }).length > 0;
   }

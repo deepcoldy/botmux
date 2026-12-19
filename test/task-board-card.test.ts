@@ -888,7 +888,7 @@ describe('task board card groupBy originThread', () => {
     expect(json).toContain('**Waiting · 1 (1 topic)**');
     expect(json).toContain('In progress · 24 (6 topics)');
     expect(json).toContain('💬 **[Urgent Decision]');
-    // All 6 active origin topics are preserved (0 omitted into "more topics"), while excess subtasks fold into per-group preview lines.
+    // All 6 active origin topics are preserved (0 omitted into "more topics"), while excess main tasks use per-group previews.
     expect(json).not.toMatch(/\d+ more topics?/);
     for (let g = 0; g < 6; g++) {
       expect(json).toContain(`open_thread_id=omt_act_${g}`);
@@ -1126,7 +1126,7 @@ describe('task board card groupBy originThread', () => {
     expect(JSON.stringify(enOuter[0])).toContain('[3 more dispatched topics](https://dash.example/board/cli_s/9)');
   });
 
-  it('preserves ALL 6 origin topics when first 2 large groups carry 6-8 subtasks and 10+ dispatch topics each (compressing dispatch & subtasks first)', () => {
+  it('preserves ALL 6 origin topics when first 2 large groups carry 6-8 subtasks and 10+ dispatch topics each (compressing dispatch links first)', () => {
     const makeDispatch = (prefix: string, count: number): BoardLink[] =>
       Array.from({ length: count }, (_, i) => ({
         kind: 'thread',
@@ -1212,7 +1212,7 @@ describe('task board card groupBy originThread', () => {
         expect(json, `${layout}/${groupBy} missing ${title}`).toContain(title);
         expect(json, `${layout}/${groupBy} missing ${threadId}`).toContain(`open_thread_id=${threadId}`);
       }
-      // Excess subtasks in the 2 giant groups were compressed/trimmed to fit budget.
+      // Subtasks contribute dispatch links without using separate rows.
       if (layout === 'table') {
         expect(callbacks(result).length).toBeLessThan(items.length);
       }
@@ -1366,6 +1366,59 @@ describe('task board card groupBy originThread', () => {
     }
   });
 
+  it.each(['table', 'compact'] as const)('offers one whole-topic completion across state sections in %s, never for unrelated unbound roots', layout => {
+    const links: BoardLink[] = [{ kind: 'thread', ref: 'oc_steward/omt_shared' }];
+    const items = [
+      entryWith(1, { links }), entryWith(2, { links, state: 'waiting' }),
+      entryWith(3, { parentSeq: 1, state: 'decide' }), entryWith(4, { parentSeq: 2, state: 'closed' }),
+      entryWith(5, { parentSeq: 4 }), entryWith(6), entryWith(7),
+    ];
+    for (const groupBy of ['stateAndOriginThread', 'originThread']) {
+      const result = table(items, { layout, groupBy, collapsedStates: [] });
+      const actions = groupDoneCallbacks(result);
+      expect(actions).toHaveLength(1);
+      expect(new Set(actions[0].seqs)).toEqual(new Set([1, 2, 3, 5]));
+      expect(taskCallbacks(result).map(v => v.seq).sort()).toEqual([1, 2, 6, 7]);
+    }
+  });
+
+  it.each(['table', 'compact'] as const)('keeps all roots within the group callback limit and refuses a partial group in %s', layout => {
+    const links: BoardLink[] = [{ kind: 'thread', ref: 'oc_steward/omt_big' }];
+    const roots = Array.from({ length: 201 }, (_, i) => entryWith(i + 1, { links }));
+    const tree = [roots[0]!, roots[1]!, ...roots.slice(2).map(e => entryWith(e.item.seq, { parentSeq: 1 }))];
+    for (const groupBy of ['stateAndOriginThread', 'originThread']) {
+      const options = { layout, groupBy, collapsedStates: [] };
+      const over = table(roots, options);
+      expect(groupDoneCallbacks(over)).toEqual([]);
+      expect(componentCount(over)).toBeLessThanOrEqual(180);
+      expect(requestBytes(over)).toBeLessThanOrEqual(28_000);
+      const result = table(tree, options);
+      const [action] = groupDoneCallbacks(result);
+      expect(action.seqs).toHaveLength(200);
+      expect(action.seqs.slice(0, 2)).toEqual([1, 2]);
+      expect(buttons(result).find(b => b.behaviors[0].value === action).confirm.text.content).toContain('201');
+    }
+  });
+
+  it('inherits a non-steward origin through multiple dispatch levels even after the root ends', () => {
+    const dispatch = (seq: number, parentSeq?: number) => entryWith(seq, {
+      parentSeq, links: [{ kind: 'thread', ref: 'oc_external/omt_' + seq }],
+    });
+    const root = dispatch(1);
+    const items = [dispatch(3, 2), dispatch(2, 1), root];
+    for (const layout of ['table', 'compact']) {
+      for (const groupBy of ['originThread', 'stateAndOriginThread']) {
+        const options = { layout, groupBy, collapsedStates: [], threadJumpMode: 'latest' };
+        const active = table(items, options);
+        expect(taskCallbacks(active).map(v => v.seq)).toEqual([1]);
+        expect(taskBoardThreadIds(active).sort()).toEqual(['omt_1', 'omt_2', 'omt_3']);
+        const ended = table([...items.slice(0, 2), { ...root, item: { ...root.item, state: 'closed' as const } }], options);
+        expect(taskCallbacks(ended)).toEqual([]);
+        expect(taskBoardThreadIds(ended)).toEqual([]);
+      }
+    }
+  });
+
   it('converges subtasks into parent dispatch links without subtask panels (keeping collapseSubtasks backward compatible) across table/compact and 10-project scale', () => {
     const pos = vi.fn((id: string) => ({ omt_p1: 11, omt_sub1: 21, omt_sub2: 22 }[id]));
     const items = [
@@ -1433,7 +1486,7 @@ describe('task board card groupBy originThread', () => {
     // 2) Collapsed outer state -> strictly ZERO nested collapsible_panel, no "已折叠 N 个子任务" line.
     const collapsedTable = table(
       items,
-      { groupBy: 'stateAndOriginThread', collapseSubtasks: true, collapsedStates: ['active'] },
+      { groupBy: 'stateAndOriginThread', collapsedStates: ['active'] },
       { threadPosition: pos },
     );
     expect(hasNestedCollapsiblePanel(collapsedTable)).toBe(false);
@@ -1444,11 +1497,11 @@ describe('task board card groupBy originThread', () => {
     expect(JSON.stringify(outerPanels[0])).toContain('open_thread_id=omt_sub1');
     expect(JSON.stringify(outerPanels[0])).toContain('open_thread_id=omt_sub2');
 
-    // 3) Compact + originThread + en locale + collapseSubtasks: true
+    // 3) Compact + originThread + en locale
     const enCompact = card(items, {
       locale: 'en',
       stewardChatId: 'oc_steward',
-      boardCard: { layout: 'compact', groupBy: 'originThread', collapseSubtasks: true, threadJumpMode: 'latest' },
+      boardCard: { layout: 'compact', groupBy: 'originThread', threadJumpMode: 'latest' },
       threadPosition: pos,
     });
     expect(hasNestedCollapsiblePanel(enCompact)).toBe(false);
@@ -1484,7 +1537,7 @@ describe('task board card groupBy originThread', () => {
         }));
       }
     }
-    const bigCard = table(sixtyItems, { groupBy: 'stateAndOriginThread', collapseSubtasks: true, collapsedStates: [] });
+    const bigCard = table(sixtyItems, { groupBy: 'stateAndOriginThread', collapsedStates: [] });
     const bigJson = JSON.stringify(bigCard);
     expect(hasNestedCollapsiblePanel(bigCard)).toBe(false);
     expect(componentCount(bigCard)).toBeLessThanOrEqual(180);
@@ -1528,7 +1581,7 @@ describe('task board card groupBy originThread', () => {
     ];
     const pos = vi.fn((id: string) => ({ omt_source117: 11, omt_exec314: 21 }[id]));
 
-    const result = table(items, { groupBy: 'stateAndOriginThread', collapseSubtasks: true, collapsedStates: [] }, { threadPosition: pos });
+    const result = table(items, { groupBy: 'stateAndOriginThread', collapsedStates: [] }, { threadPosition: pos });
     const json = JSON.stringify(result);
     expect(json).toContain('进行中 · 1（1 个原话题）');
     expect(hasNestedCollapsiblePanel(result)).toBe(false);
@@ -1544,7 +1597,7 @@ describe('task board card groupBy originThread', () => {
 
     const compact = card(items, {
       stewardChatId: 'oc_steward',
-      boardCard: { layout: 'compact', groupBy: 'originThread', collapseSubtasks: true, threadJumpMode: 'latest' },
+      boardCard: { layout: 'compact', groupBy: 'originThread', threadJumpMode: 'latest' },
       threadPosition: pos,
     });
     const compactJson = JSON.stringify(compact);

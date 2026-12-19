@@ -1,6 +1,6 @@
 /**
  * 决策看板按「原话题（Origin Thread）」分组的共享纯契约：不碰磁盘、网络和 DOM，
- * 供飞书任务看板卡片（card.ts）与 Dashboard Web 决策看板（decision-board-model.ts / page）共用。
+ * 用于飞书任务看板卡片（card.ts）。
  *
  * 严格遵守浏览器导入边界：仅 type-import 模型与语言类型，仅值导入纯函数模块 overview.ts。
  */
@@ -192,7 +192,7 @@ export function resolveDirectOriginThread(
  * - 当事项自身已有 `explicit` 或 `steward_link` 原话题时直接采用，不被祖先覆盖；
  * - 否则沿父链向上查找：若存在 `explicit` / `steward_link` 祖先，优先继承最近的该类祖先
  *   （即使中间隔着 `first_thread_link`）；
- * - 若父链上没有 `explicit` / `steward_link` 祖先，则继承最近的有原话题的祖先（包含非管家群的
+ * - 若父链上没有 `explicit` / `steward_link` 祖先，则沿用父项已解析的原话题（即最上层的非管家群
  *   `first_thread_link`），即使子任务自身挂着派发执行话题（`first_thread_link`）也不拆成新原话题；
  * - 没有任何祖先原话题时才回退到自身话题；父链环路由 `effectiveParents` 打断。
  */
@@ -222,9 +222,8 @@ export function resolveOriginThreadMap<T extends OriginThreadItemInput>(
         inherited = { ...ancestor, source: 'inherited' };
         break;
       }
-      if (!inherited) {
-        inherited = { ...ancestor, source: 'inherited' };
-      }
+      // 中间层的第一条链接也可能只是派发目的地，不能截断更上层的来源。
+      inherited = { ...ancestor, source: 'inherited' };
     }
     const chosen = inherited ?? own;
     if (chosen) resolved.set(item.seq, chosen);

@@ -114,40 +114,20 @@ describe('Dashboard task board card settings', () => {
       .toBe(tr('botDefaults.boardCardDefault'));
   });
 
-  it('shows collapseSubtasks toggle only in origin-thread grouping modes, saves/summarizes/resets cleanly in zh and en', async () => {
-    const tr = createDashboardTranslator('zh');
-    const h = await mount({ enabled: true, taskBoardCard: true });
+  it('keeps legacy collapseSubtasks config when editing other settings without exposing its removed toggle', async () => {
+    const h = await mount({ enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread', collapseSubtasks: true } });
     await open();
 
-    // Hidden when groupBy === 'state' (default).
     expect(renderer!.root.findAllByProps({ 'data-action': 'toggle-board-card-collapse-subtasks' })).toHaveLength(0);
-
-    await choose('boardCardGroupBy', 'stateAndOriginThread');
-    const toggle = () => action('toggle-board-card-collapse-subtasks');
-    expect(toggle().props.checked).toBe(false);
-    await act(async () => toggle().props.onChange({ currentTarget: { checked: true } }));
-    expect(toggle().props.checked).toBe(true);
+    expect(dropdown('boardCardGroupBy').props.value).toBe('stateAndOriginThread');
+    expect(String(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children).split(' · ')).toHaveLength(3);
+    await choose('boardCardLayout', 'table');
     await save();
     expect(puts.at(-1)!.body).toEqual({
-      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread', collapseSubtasks: true } },
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread', collapseSubtasks: true, layout: 'table' } },
     });
-    expect(h.saved().boardCard).toEqual({ groupBy: 'stateAndOriginThread', collapseSubtasks: true });
-    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
-      .toContain(tr('botDefaults.boardCardSummaryCollapseSubtasks'));
-
-    // Turning off omits redundant false field on save.
-    await act(async () => toggle().props.onChange({ currentTarget: { checked: false } }));
-    await save();
-    expect(puts.at(-1)!.body).toEqual({
-      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread' } },
-    });
-    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
-      .not.toContain(tr('botDefaults.boardCardSummaryCollapseSubtasks'));
-
-    // English copy check.
-    const trEn = createDashboardTranslator('en');
-    expect(trEn('botDefaults.boardCardCollapseSubtasks')).toBe('Collapse subtasks by default');
-    expect(trEn('botDefaults.boardCardSummaryCollapseSubtasks')).toBe('collapsed subtasks');
+    expect(h.saved().boardCard).toEqual({ groupBy: 'stateAndOriginThread', collapseSubtasks: true, layout: 'table' });
+    expect(dropdown('boardCardLayout').props.value).toBe('table');
   });
 
   it.each([undefined, null, {}])('omits empty card settings (%j) from forms and unrelated requests', boardCard => {

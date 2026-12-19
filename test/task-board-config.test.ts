@@ -13,7 +13,8 @@ describe('task board steward configuration', () => {
   });
   it('defaults old configs to compact and derives table-only defaults without writing them', () => {
     expect(normalizeStewardConfig({ boardCard: {} })).toEqual({ ok: true, value: null });
-    expect(resolveBoardCardConfig()).toMatchObject({ layout: 'compact', groupBy: 'state', collapseSubtasks: false, threadJumpMode: 'top', showStats: false });
+    expect(resolveBoardCardConfig()).toMatchObject({ layout: 'compact', groupBy: 'state', threadJumpMode: 'top', showStats: false });
+    expect(resolveBoardCardConfig()).not.toHaveProperty('collapseSubtasks');
     expect(normalizeBoardCardConfig({ collapseSubtasks: false })).toEqual({ ok: true });
     expect(normalizeBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: false })).toEqual({
       ok: true, value: { groupBy: 'stateAndOriginThread' },
@@ -21,9 +22,16 @@ describe('task board steward configuration', () => {
     expect(normalizeBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: true })).toEqual({
       ok: true, value: { groupBy: 'stateAndOriginThread', collapseSubtasks: true },
     });
-    expect(resolveBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: true })).toMatchObject({
-      groupBy: 'stateAndOriginThread', collapseSubtasks: true,
+    expect(resolveBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: true })).toMatchObject({ groupBy: 'stateAndOriginThread' });
+    expect(resolveBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: true })).not.toHaveProperty('collapseSubtasks');
+    expect(normalizeStewardConfig({ enabled: true, boardCard: { groupBy: 'originThread', collapseSubtasks: false } })).toEqual({
+      ok: true, value: { enabled: true, boardCard: { groupBy: 'originThread' } },
     });
+    const legacyTrue = { enabled: true, boardCard: { groupBy: 'originThread' as const, collapseSubtasks: true } };
+    expect(normalizeStewardConfig(legacyTrue)).toEqual({ ok: true, value: legacyTrue });
+    expect(stewardPayload(stewardFormFrom(legacyTrue))).toEqual(legacyTrue);
+    expect(stewardPayload(stewardFormFrom({ ...legacyTrue, boardCard: { ...legacyTrue.boardCard, collapseSubtasks: false } })))
+      .toEqual({ ...legacyTrue, boardCard: { ...legacyTrue.boardCard, collapseSubtasks: false } });
     expect(normalizeStewardConfig({ boardCard: { layout: 'table' } })).toEqual({
       ok: true, value: { enabled: false, boardCard: { layout: 'table' } },
     });

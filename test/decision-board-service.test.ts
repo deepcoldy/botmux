@@ -1534,7 +1534,7 @@ describe('事项关联群', () => {
     expect(shown.links[0]).toMatchObject({ kind: 'thread', url: expect.stringContaining('thread/open') });
   });
 
-  it('finishTasksFromCard 与 finishTaskFromCard(cascadeChildren) 单事务级联完成多层后代、防环且叶子不误伤兄弟', async () => {
+  it('finishTasksFromCard 与 finishTaskFromCard 单事务级联完成多层后代、防环且叶子不误伤兄弟', async () => {
     const p = await cli({ action: 'add', title: '父任务', links: ['chat=oc_a'] });
     const c1 = await cli({ action: 'add', title: '子任务1', parent: String(p.item.seq), links: ['chat=oc_a'] });
     const c2 = await cli({ action: 'add', title: '子任务2', parent: String(p.item.seq), links: ['chat=oc_a'] });
