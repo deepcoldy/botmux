@@ -522,6 +522,12 @@ export interface AntigravityTranscriptState {
    *  finish the work; send_message does not re-arm this wait because it does
    *  not promise a reply. An array keeps carried worker state serializable. */
   pendingSubagentIds?: string[];
+  /** Turn-scoped IDs of ordinary background tasks forcibly released by the
+   *  summary-DB idle reconciliation. They are excluded from the pending
+   *  predicate and their late still-running/terminal notifications are
+   *  isolated in SYSTEM_MESSAGE routing so they cannot be mis-paired onto a
+   *  newer anonymous task. Dropped on the next explicit USER_INPUT. */
+  releasedOrphanTaskIds?: string[];
   /** Daemon task IDs intentionally excluded from turn-blocking waits. Their
    *  completion/scheduled notifications must not settle an anonymous command. */
   ignoredDaemonTaskIds?: string[];
@@ -1171,6 +1177,16 @@ export function clearOrphanedAntigravityPendingTasks(
 ): AntigravityTranscriptState {
   if (!hasAntigravityPendingTasks(state)) return state;
   const next: AntigravityTranscriptState = { ...state };
+  // Record every identifiable task authority we are releasing (active ids plus
+  // any run journal, including recovered runs). This turn-scoped set survives
+  // commandState pruning and lets SYSTEM_MESSAGE routing isolate the stale
+  // notifications instead of mis-pairing them onto a newer anonymous task.
+  const released = new Set<string>(state.releasedOrphanTaskIds ?? []);
+  for (const id of state.pendingTaskIds ?? []) released.add(id);
+  for (const run of state.taskRuns ?? []) {
+    if (run.taskId) released.add(run.taskId);
+  }
+  if (released.size) next.releasedOrphanTaskIds = [...released];
   delete next.hasPendingTask;
   delete next.pendingTaskIds;
   delete next.hasPendingAnonymousTask;
@@ -1178,14 +1194,19 @@ export function clearOrphanedAntigravityPendingTasks(
   delete next.hasPendingTaskResult;
   delete next.pendingTaskResultIds;
   delete next.pendingSubagentIds;
-  // Preserve `taskRuns` provenance: a late "still running"/result notification
-  // for an identified old task must still resolve against its run rather than be
-  // mis-paired onto a newer anonymous task. The predicate does not count
-  // non-recovered runs, so retaining them does not keep the wait alive.
+  // Drop the run journal: a retained `recovered:true` run would keep
+  // hasUnresolvedRecoveredTask true. Routing provenance now lives in
+  // releasedOrphanTaskIds.
+  delete next.taskRuns;
   delete next.unmatchedDoneSteps;
   delete next.pendingTimerHints;
   delete next.pendingWakeupSignals;
   return next;
+}
+
+/** Whether a task notification id belongs to an already released orphan. */
+function isReleasedOrphanTaskId(state: AntigravityTranscriptState | undefined, id: string | undefined): boolean {
+  return !!id && (state?.releasedOrphanTaskIds?.includes(id) ?? false);
 }
 
 export interface AntigravitySummaryIdleEvidence {
@@ -1459,6 +1480,9 @@ function pendingState(state: AntigravityTranscriptState | undefined): Antigravit
   return {
     ...commandState(state),
     ...(state?.pendingSubagentIds?.length ? { pendingSubagentIds: [...state.pendingSubagentIds] } : {}),
+    ...(state?.releasedOrphanTaskIds?.length
+      ? { releasedOrphanTaskIds: [...state.releasedOrphanTaskIds] }
+      : {}),
     ...ignoredDaemonTaskState(state),
     ...turnDaemonState(state),
   };
@@ -2857,6 +2881,13 @@ function foldRecord(
     const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
     const legacyTaskResult = !!legacyMatch;
     const legacyTaskId = legacyMatch?.[1];
+    // Isolate stale notifications for a task the summary-DB reconciliation
+    // already released: they must not settle a newer anonymous task that now
+    // owns the wait (the run journal was pruned, so normal matching cannot
+    // attribute them). Return state unchanged.
+    if (isReleasedOrphanTaskId(state, sender) || isReleasedOrphanTaskId(state, legacyTaskId)) {
+      return state;
+    }
     const terminalTaskId = taskCompletion ? sender : legacyTaskId;
     const wakingSender = extractWakingMessageSender(header, sender, legacyTaskId);
     const completionMatchesKnownRun = !!terminalTaskId

@@ -983,7 +983,7 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(hasAntigravityTranscriptPendingTasks(compactPath)).toBe(true);
   }, 60_000);
 
-  it('preserves taskRuns provenance when clearing the orphan wait', () => {
+  it('records released task IDs as durable provenance and drops the run journal', () => {
     const state: AntigravityTranscriptState = {
       hasPendingTask: true,
       pendingTaskIds: ['cid/task-A'],
@@ -991,8 +991,70 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     };
     const cleared = clearOrphanedAntigravityPendingTasks(state);
     expect(hasAntigravityPendingTasks(cleared)).toBe(false);
-    // Late notifications for the old identified task must still resolve to its run.
-    expect(cleared.taskRuns).toEqual([{ taskId: 'cid/task-A', runningStep: 2 }]);
+    // Routing provenance survives commandState pruning via the turn-scoped set.
+    expect(cleared.releasedOrphanTaskIds).toContain('cid/task-A');
+    // The run journal is dropped so a recovered run cannot keep the predicate alive.
+    expect(cleared.taskRuns).toBeUndefined();
+
+    const recovered: AntigravityTranscriptState = {
+      hasPendingTask: true,
+      pendingTaskIds: ['cid/task-R'],
+      taskRuns: [{ taskId: 'cid/task-R', runningStep: 2, recovered: true }],
+    };
+    const clearedRecovered = clearOrphanedAntigravityPendingTasks(recovered);
+    expect(hasAntigravityPendingTasks(clearedRecovered)).toBe(false);
+    expect(clearedRecovered.releasedOrphanTaskIds).toContain('cid/task-R');
+  });
+
+  it('isolates late notifications for a released task so a newer anonymous task stays pending', () => {
+    const { transcriptPath } = makeFixture('transcript_full.jsonl');
+    const taskA = `${CONV_ID}/task-A`;
+    const sysMsg = (step: number, text: string) => line({
+      step_index: step,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=${taskA} priority=MESSAGE_PRIORITY_HIGH content=${text}\n</SYSTEM_MESSAGE>`,
+    });
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'go' }),
+      line({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${taskA}\nTask Description: a\n` }),
+    ].join(''));
+
+    let offset = 0;
+    let drained = drainAntigravityTranscript(transcriptPath, offset, {}, {});
+    offset = drained.newOffset;
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+
+    // Summary-DB reconciliation releases A.
+    let state = clearOrphanedAntigravityPendingTasks(drained.state);
+    expect(state.releasedOrphanTaskIds).toContain(taskA);
+
+    // A newer anonymous task B starts; the released set must survive folding.
+    appendFileSync(transcriptPath, line({
+      step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'RUNNING',
+      content: 'Tool is running as a background task\nTask Description: anonymous-b\n',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(state.hasPendingAnonymousTask).toBe(true);
+    expect(state.releasedOrphanTaskIds).toContain(taskA);
+
+    // A late terminal notification for A must not settle B.
+    appendFileSync(transcriptPath, sysMsg(6, `Task id "${taskA}" finished with result: code 0`));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(hasAntigravityPendingTasks(state)).toBe(true);
+    expect(state.hasPendingAnonymousTask).toBe(true);
+
+    // A later still-running reminder for A is likewise isolated.
+    appendFileSync(transcriptPath, sysMsg(7, `Background command is still running after 600s: a`));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    state = drained.state;
+    expect(hasAntigravityPendingTasks(state)).toBe(true);
+    expect(state.hasPendingAnonymousTask).toBe(true);
   });
 
   it('keeps the bridge wait when a footer-task hold latch is present (hasLive path)', () => {
