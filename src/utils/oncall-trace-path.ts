@@ -1,6 +1,7 @@
 /** Shared by the host and the browser. Working directories use POSIX paths. */
 function normalizeBotTraceSlug(botName?: string): string {
   const cleaned = (botName ?? '')
+    .normalize('NFC')
     .trim()
     .toLowerCase()
     .replace(/[^\p{L}\p{N}_-]+/gu, '-')

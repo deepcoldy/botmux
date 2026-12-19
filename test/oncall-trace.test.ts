@@ -207,6 +207,12 @@ describe('Oncall trace selection and path validation', () => {
     expect(suggestOncallTraceDir(workingDir, botName)).toBe(expected);
   });
 
+  it('normalizes NFC and NFD bot names to the same suggested trace directory', () => {
+    expect(suggestOncallTraceDir('', 'Café')).toBe('~/botmux-trace-café');
+    expect(suggestOncallTraceDir('', 'Cafe\u0301')).toBe('~/botmux-trace-café');
+    expect(suggestOncallTraceDir('', 'Café')).toBe(suggestOncallTraceDir('', 'Cafe\u0301'));
+  });
+
   it('falls back to -2..-32 on directory collision without overwriting occupied dirs or symlinks, and reuses own dir', () => {
     const root = bot.defaultOncall!.traceDir!;
     const day = join(root, '2026-12-07');
@@ -283,6 +289,59 @@ describe('Oncall trace selection and path validation', () => {
     const exhausted = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
     expect(exhausted).toBeUndefined();
     expect(existsSync(join(basePath, 'meta.json'))).toBe(false);
+
+    // 7. Reuses existing owned -2 even after basePath is deleted (Pass 1 before Pass 2)
+    rmSync(day, { recursive: true, force: true });
+    mkdirSync(basePath, { recursive: true, mode: 0o700 });
+    writeFileSync(join(basePath, 'meta.json'), JSON.stringify(otherMeta({ sessionId: 'abcdefgh-other-session' })));
+    const allocatedOn2 = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(allocatedOn2).toBe(`${basePath}-2`);
+    rmSync(basePath, { recursive: true, force: true });
+    const reusedOn2 = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(reusedOn2).toBe(`${basePath}-2`);
+    expect(existsSync(basePath)).toBe(false);
+
+    // 8. Allocates boundary slot -32 when basePath and -2..-31 are occupied
+    rmSync(day, { recursive: true, force: true });
+    mkdirSync(day, { recursive: true, mode: 0o700 });
+    for (let i = 1; i <= 31; i++) {
+      mkdirSync(i === 1 ? basePath : `${basePath}-${i}`, { mode: 0o700 });
+    }
+    const boundary = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(boundary).toBe(`${basePath}-32`);
+    expect(readMeta(boundary!).sessionId).toBe(session.sessionId);
+
+    // 9. Identity matches but meta.json is structurally invalid (missing recordedTurnIds) -> skip & preserve, allocate -2
+    rmSync(day, { recursive: true, force: true });
+    mkdirSync(basePath, { recursive: true, mode: 0o700 });
+    const { recordedTurnIds: _omitted, ...corruptMeta } = otherMeta({});
+    const corruptRaw = JSON.stringify(corruptMeta);
+    writeFileSync(join(basePath, 'meta.json'), corruptRaw);
+    const allocatedAfterCorrupt = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(allocatedAfterCorrupt).toBe(`${basePath}-2`);
+    expect(readFileSync(join(basePath, 'meta.json'), 'utf8')).toBe(corruptRaw);
+    expect(readMeta(allocatedAfterCorrupt!).recordedTurnIds).toEqual([]);
+
+    // 10. Session lock held -> unpersisted init fails cleanly without creating basePath or -2; after release allocates unique dir
+    rmSync(day, { recursive: true, force: true });
+    const lockDir = join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks');
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    const lockKey = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lease = acquireFileLockSync(join(lockDir, lockKey));
+    try {
+      const blocked = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+      expect(blocked).toBeUndefined();
+      expect(existsSync(basePath)).toBe(false);
+      expect(existsSync(`${basePath}-2`)).toBe(false);
+    } finally {
+      lease.release();
+    }
+    const afterRelease = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(afterRelease).toBe(basePath);
+    expect(existsSync(`${basePath}-2`)).toBe(false);
+    const secondAfterRelease = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(secondAfterRelease).toBe(basePath);
+    expect(existsSync(`${basePath}-2`)).toBe(false);
   });
 
   it('canonicalizes an existing directory and only creates a missing path when requested', () => {

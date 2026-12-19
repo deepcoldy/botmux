@@ -668,30 +668,77 @@ async function recordStartVersions(
 
 const maxSessionTraceDirAttempts = 32;
 
-function isOwnSessionTraceDir(root: string, candidate: string, bot: BotConfig, session: TraceSession): boolean {
+function isClaimableMeta(meta: DiskMeta): boolean {
+  if (!Array.isArray(meta.recordedTurnIds) || !Array.isArray(meta.loadedSkills)) return false;
+  if (typeof meta.turnCount !== 'number' || !Number.isFinite(meta.turnCount)) return false;
+  if (meta.status === 'active') return true;
+  return meta.status === 'closed'
+    && typeof meta.closedAt === 'string'
+    && Number.isFinite(Date.parse(meta.closedAt));
+}
+
+function tryWithClaimedSessionTraceDir<T>(
+  root: string,
+  candidate: string,
+  bot: BotConfig,
+  session: TraceSession,
+  use: (path: string, files: TraceFiles, claimedMeta: DiskMeta) => T,
+): { matched: true; value: T } | { matched: false } {
+  let invoked = false;
   try {
     const stat = lstatSync(candidate);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-    withTraceFiles(root, candidate, files => readMeta(files, bot, session));
-    return true;
-  } catch {
-    return false;
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return { matched: false };
+    return withTraceFiles(root, candidate, files => {
+      const meta = readMeta(files, bot, session);
+      if (!isClaimableMeta(meta)) return { matched: false as const };
+      invoked = true;
+      return { matched: true as const, value: use(candidate, files, meta) };
+    });
+  } catch (error) {
+    if (invoked) throw error;
+    return { matched: false };
   }
 }
 
-function allocateSessionTraceDir(root: string, basePath: string, bot: BotConfig, session: TraceSession): string {
+function withAllocatedSessionTraceDir<T>(
+  root: string,
+  basePath: string,
+  bot: BotConfig,
+  session: TraceSession,
+  use: (path: string, files: TraceFiles, claimedMeta: DiskMeta | undefined) => T,
+): T {
   const day = dirname(basePath);
+  // Pass 1: prefer reusing an already-owned, structurally valid directory
+  // (e.g. -2 when basePath was removed) before allocating a fresh slot.
+  let dayExists = false;
+  try {
+    const dayStat = lstatSync(day);
+    dayExists = dayStat.isDirectory() && !dayStat.isSymbolicLink();
+  } catch {
+    dayExists = false;
+  }
+  if (dayExists) {
+    for (let attempt = 1; attempt <= maxSessionTraceDirAttempts; attempt++) {
+      const candidate = attempt === 1 ? basePath : `${basePath}-${attempt}`;
+      const claimed = tryWithClaimedSessionTraceDir(root, candidate, bot, session, use);
+      if (claimed.matched) return claimed.value;
+    }
+  }
+
+  // Pass 2: atomically claim a free slot or adopt a valid slot raced into existence.
   mkdirSync(day, { recursive: true, mode: 0o700 });
   checkTraceDirectory(root, day);
   for (let attempt = 1; attempt <= maxSessionTraceDirAttempts; attempt++) {
     const candidate = attempt === 1 ? basePath : `${basePath}-${attempt}`;
     try {
       mkdirSync(candidate, { mode: 0o700 });
-      return candidate;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      if (isOwnSessionTraceDir(root, candidate, bot, session)) return candidate;
+      const claimed = tryWithClaimedSessionTraceDir(root, candidate, bot, session, use);
+      if (claimed.matched) return claimed.value;
+      continue;
     }
+    return withTraceFiles(root, candidate, files => use(candidate, files, undefined));
   }
   throw new Error('session_trace_directory_collision');
 }
@@ -715,8 +762,8 @@ function prepareSessionOncallTraceDir({
     // Avoid embedding private message titles or personal names in p2p folder names.
     const dirTitle = session.chatType === 'p2p'
       ? '' : (session.chatDisplayName || (isProtected(bot, session, protection) ? '' : session.title));
-    const path = session.oncallTraceDir
-      ?? allocateSessionTraceDir(root, sessionTracePath(root, session, dirTitle, now), bot, session);
+    const existingPath = session.oncallTraceDir;
+    const basePath = existingPath ? undefined : sessionTracePath(root, session, dirTitle, now);
 
     const target = traceLockTarget(bot, session);
     const cliSessionId = session.cliSessionId;
@@ -729,7 +776,7 @@ function prepareSessionOncallTraceDir({
     // The worker can start as soon as this method returns, even if metadata
     // refresh is queued. Capture its launch boundary before waiting for a lock.
     const opened = readCheckpoint();
-    const prepare = () => withTraceFiles(root, path, files => {
+    const prepareInFiles = (path: string, files: TraceFiles, initialMeta: DiskMeta | undefined): string | undefined => {
       const readback = readCheckpoint();
       const observed = readback === 'missing' ? undefined : readback;
       const transcriptPath = observed?.path;
@@ -737,13 +784,9 @@ function prepareSessionOncallTraceDir({
       const checkpoint = opened && opened !== 'missing' && observed
         && sameArtifactFile(opened, observed) && opened.offset <= observed.offset
         ? opened : undefined;
-      let meta: DiskMeta;
-      try {
-        meta = readMeta(files, bot, session);
-      } catch (error) {
-        if (session.oncallTraceDir || !isMissing(error)) throw error;
+      if (initialMeta === undefined) {
         const at = now.toISOString();
-        meta = {
+        const freshMeta: DiskMeta = {
           schemaVersion: 1,
           startVersionsCaptureId: captureId,
           sessionId: session.sessionId,
@@ -770,9 +813,10 @@ function prepareSessionOncallTraceDir({
           artifactBaselineRequired: !checkpoint && !emptyAtOpen || undefined,
           artifactBaselineEmpty: !checkpoint && emptyAtOpen || undefined,
         };
-        writeMeta(files, meta);
+        writeMeta(files, freshMeta);
         return path;
       }
+      let meta = initialMeta;
       if (meta.pendingAppend) {
         const pending = meta;
         withEventFile(join(files.dir, 'events.jsonl'), fd => { meta = reconcileAppend(files, fd, pending); });
@@ -818,21 +862,42 @@ function prepareSessionOncallTraceDir({
         status: 'active', expired: undefined, threadFollowup: undefined, chatFollowup: undefined, closedAt: null, updatedAt: now.toISOString(),
       });
       return path;
+    };
+
+    if (!existingPath) {
+      if (pendingTraceWrites.has(target)) throw new Error('session_trace_lock_busy');
+      return withFileLockSync(
+        target,
+        () => withAllocatedSessionTraceDir(root, basePath!, bot, session, (path, files, claimedMeta) =>
+          prepareInFiles(path, files, claimedMeta)),
+        { maxWaitMs: 0 },
+      );
+    }
+
+    const prepareExisting = () => withTraceFiles(root, existingPath, files => {
+      let meta: DiskMeta;
+      try {
+        meta = readMeta(files, bot, session);
+      } catch (error) {
+        if (session.oncallTraceDir || !isMissing(error)) throw error;
+        return prepareInFiles(existingPath, files, undefined);
+      }
+      return prepareInFiles(existingPath, files, meta);
     });
     if (!pendingTraceWrites.has(target)) {
-      try { return withFileLockSync(target, prepare, { maxWaitMs: 0 }); }
+      try { return withFileLockSync(target, prepareExisting, { maxWaitMs: 0 }); }
       catch (error) {
-        if (!(error instanceof FileLockTimeoutError) || !session.oncallTraceDir) throw error;
+        if (!(error instanceof FileLockTimeoutError)) throw error;
       }
     }
     // Reuse the durable directory without stalling launch. Queue metadata
     // refresh/reactivation ahead of upcoming turns and later launches.
-    withTraceFiles(root, path, files => readMeta(files, bot, session));
+    withTraceFiles(root, existingPath, files => readMeta(files, bot, session));
     void withQueuedTraceLock(target, () => {
       if (session.status !== 'active' || stillActive && !stillActive() || !isOncallTraceEligible(bot, session)) return;
-      prepare();
+      prepareExisting();
     }).catch(error => warn('refresh session directory', error));
-    return path;
+    return existingPath;
   });
 }
 

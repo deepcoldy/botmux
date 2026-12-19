@@ -54,6 +54,29 @@ describe('WorkingDirSection trace shortcut', () => {
     expect(patchBot).not.toHaveBeenCalled();
     expect(renderer.root.findAllByProps({ 'data-input': 'oncallTraceDir' })).toHaveLength(0);
   });
+
+  it('keeps the long-term memory shortcut outside the inert workspace AgentManagedLock container', async () => {
+    const onOpenMemory = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_agent_locked', defaultWorkingDir: '/repo' },
+        lock: { id: 'agent-1', name: 'Ops Agent', sections: ['workspace'] },
+        onOpenTraces: vi.fn(),
+        onOpenMemory,
+        onOpenOncall: vi.fn(),
+        patchBot: vi.fn(),
+        putCardPref: vi.fn(),
+      }));
+    });
+    activeRenderers.push(renderer);
+    const lockBody = renderer.root.findByProps({ className: 'bd-agent-lock-body' });
+    expect(lockBody.props.inert).toBe(true);
+    expect(lockBody.findAllByProps({ 'data-action': 'open-memory' })).toHaveLength(0);
+    const memoryButton = renderer.root.findByProps({ 'data-action': 'open-memory' });
+    await act(async () => memoryButton.props.onClick());
+    expect(onOpenMemory).toHaveBeenCalledOnce();
+  });
 });
 
 describe('WorkingDirSection automatic worktree notices', () => {

@@ -1,6 +1,6 @@
 import { useOncallWrite } from './oncall-request.js';
 import { TraceViewer, TraceSettings } from './oncall-traces.js';
-import { OncallWorkbench, OncallSheet, type OncallReviewPanel } from './oncall-workbench.js';
+import { OncallWorkbench, OncallSheet, type OncallReviewPanel, type OncallWorkbenchPage } from './oncall-workbench.js';
 import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
@@ -1306,6 +1306,7 @@ export function BotDefaultsPage() {
     persistTabToHash(tab);
   };
   const handleOncallBack = () => {
+    setSummaryTarget(null);
     clearFilter();
     // 点击时再读一次当前条目 token：跨页导航会真实 remount 本组件，而恢复 Oncall 的那次
     // hashchange 可能发生在新页面监听挂载之前，导致 ref 停在初始 false；token 仍随条目恢复。
@@ -1922,7 +1923,12 @@ export function BotDefaultsPage() {
           : retainedVisibilitySaves.get(selectedBot.larkAppId) ?? visibilitySaves.get(selectedBot.larkAppId)}
         refreshBot={() => { void refresh(); }}
         oncallTarget={summaryTarget ?? deepLinkRef.current}
-        selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setSelectedAppId(id); }}
+        selectOncallBot={(id, oncallPage) => {
+          const section = oncallPage === 'traces' ? findBotDefaultsSection('oncall-traces') : null;
+          setSummaryTarget(section ? { tab: 'oncall', section, field: null } : null);
+          clearFilter();
+          setSelectedAppId(id);
+        }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
         onTabChange={handleTabChange}
@@ -2254,7 +2260,7 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsO
 
 export function BotDefaultsCard(props: {
   oncallTarget?: BotDefaultsDeepLink | null;
-  selectOncallBot?(appId: string): void;
+  selectOncallBot?(appId: string, oncallPage?: OncallWorkbenchPage): void;
   bot: BotDefaultsRow;
   bots: BotDefaultsRow[];
   cliState: CliOptionsState;
@@ -8428,11 +8434,11 @@ export function WorkingDirSection(props: {
         <div><strong>{tr('oncallBoard.traces')}</strong><p>{tr('ocTrace.entryHelp')}</p></div>
         <button type="button" className="btn-sm" data-action="open-traces" onClick={props.onOpenTraces}>{tr('ocTrace.settings')}</button>
       </div>}
+      </AgentManagedLock>
       {mode !== 'oncall' && props.onOpenMemory && <div className="oncall-wd-link">
         <div><strong>{tr('botDefaults.compiledWikiEntry')}</strong><p>{tr('botDefaults.compiledWikiEntryHelp')}</p></div>
         <button type="button" className="btn-sm" data-action="open-memory" onClick={props.onOpenMemory}>{tr('botDefaults.compiledWikiEntryAction')}</button>
       </div>}
-      </AgentManagedLock>
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
         <OwnerGroupFollowControls bot={bot} patchBot={props.patchBot} />
         <AutoStartControls bot={bot} putCardPref={props.putCardPref} />

@@ -33,7 +33,8 @@ export interface OncallReviewPanel {
 }
 
 const pages = ['home', 'groups', 'automation', 'traces', 'review', 'feedback'] as const;
-type Page = typeof pages[number];
+export type OncallWorkbenchPage = typeof pages[number];
+type Page = OncallWorkbenchPage;
 const icons = {
   traces: 'M2 12h5l3-8 4 16 3-8h5',
   folder: 'M3 5h6l2 2h10v12H3z',
@@ -286,7 +287,7 @@ function useSectionNavigation(page: Page | 'search', active: boolean, enabled: b
 }
 
 export function OncallWorkbench(props: {
-  filterBar?: ReactNode; bots?: BotDefaultsRow[]; selectBot?(id: string): void; back?(): void;
+  filterBar?: ReactNode; bots?: BotDefaultsRow[]; selectBot?(id: string, page?: Page): void; back?(): void;
   bot: BotDefaultsRow; review: OncallReviewPanel; target?: BotDefaultsDeepLink | null;
   active: boolean; filtering: boolean; onClear(): void; onAdjustDirectory(): void; onOpenMemory?(): void; refreshBot?(): void;
   children(page: Page | 'search'): ReactNode;
@@ -298,7 +299,9 @@ export function OncallWorkbench(props: {
   const [search, setSearch] = useState(false);
   const [detail, setDetail] = useState<string>();
   const page = props.filtering ? 'search' : tab;
-  const navigation = useSectionNavigation(page, active, bot.defaultOncall?.enabled === true);
+  const on = bot.defaultOncall?.enabled === true;
+  const standaloneTraces = !on && page === 'traces';
+  const navigation = useSectionNavigation(page, active, on);
   useLayoutEffect(() => {
     if (!active || target?.tab !== 'oncall') return;
     const section = target.section?.id;
@@ -307,6 +310,9 @@ export function OncallWorkbench(props: {
       : section ? 'automation' : 'home');
     setDetail(undefined);
   }, [target, active]);
+  useLayoutEffect(() => {
+    if (standaloneTraces && search) setSearch(false);
+  }, [standaloneTraces, search]);
 
   const open = (next: Page, choice?: Pane) => {
     const destination = choice ?? null;
@@ -318,7 +324,6 @@ export function OncallWorkbench(props: {
     setDetail(undefined);
     setTab(next);
   };
-  const on = bot.defaultOncall?.enabled === true;
   const unbound = on && bot.oncallChatCount === 0;
   const { running, busy, runNotice } = review;
   const pending = view?.proposals.filter(item => item.state === 'pending') ?? [];
@@ -357,7 +362,6 @@ export function OncallWorkbench(props: {
   const showReview = () => open('review');
   const badge = view && pendingCount > 0 ? <span className="oc-badge">{pendingCount}</span> : null;
   const setup = !on || unbound;
-  const standaloneTraces = !on && page === 'traces';
   const choices = page === 'automation' ? automation : page === 'review' && on ? reviewSections : [];
   const roster = props.bots?.filter(b => !b.apiOnly && b.brand !== 'lark' && !b.error) ?? [];
   return <div ref={navigation.root} className="oc-board" data-oc-page={page} data-standalone-traces={standaloneTraces ? 'true' : undefined}>
@@ -371,7 +375,7 @@ export function OncallWorkbench(props: {
             const avatar = botAvatarHtml({ name, larkAppId: b.larkAppId, size: 'sm' });
             return { value: b.larkAppId, label: name, hint: b.larkAppId, leading: <Html html={avatar} /> };
           })}
-          searchable={roster.length > 6} onChange={props.selectBot} /> : <b>{bot.botName || bot.larkAppId}</b>}
+          searchable={roster.length > 6} onChange={id => props.selectBot?.(id, page === 'search' ? undefined : page)} /> : <b>{bot.botName || bot.larkAppId}</b>}
         {!standaloneTraces && <button className="oc-link oc-find" type="button" data-action="oncall-search" aria-label={tr('oncallBoard.searchSettings')} aria-expanded={search || props.filtering}
           onClick={() => { if (props.filtering) props.onClear(); setSearch(!search && !props.filtering); }}>
           {icon('search')}{tr('oncallBoard.searchSettings')}
@@ -410,7 +414,7 @@ export function OncallWorkbench(props: {
     {/* 启动阻断是 Bot 级硬状态：Oncall 隐藏了档案横幅，这里在工作台内保留同一条告警与修复指引；
         切换到受阻 Bot 时随 bot 属性更新，不会因留在 Oncall 页签而消失。 */}
     {bot.startupBlocked ? <StartupBlockedNotice block={bot.startupBlocked} className="oc-startup-blocked" /> : null}
-    {active && (search || props.filtering) && props.filterBar}
+    {active && !standaloneTraces && (search || props.filtering) && props.filterBar}
     {page === 'home' && <>
       {setup && <section className="oc-card oc-welcome">
         <div>
