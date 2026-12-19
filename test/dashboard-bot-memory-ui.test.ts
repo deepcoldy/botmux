@@ -2,6 +2,7 @@ import React from 'react';
 import Renderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { it, expect, vi, afterEach } from 'vitest';
 import { BotMemoryPanel } from '../src/dashboard/web/bot-memory-panel.js';
+import { toast } from '../src/dashboard/web/toast.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
 import { pendingLeavePrompt } from '../src/dashboard/web/leave-guard.js';
 import { t } from '../src/dashboard/web/ui.js';
@@ -41,8 +42,8 @@ const overview = {
 const off = { ...overview, enabled: false, source: 'none', entries: [] };
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const patchBot = vi.fn();
-const panel = (id = 'a', apiOnly = false) =>
-  React.createElement(BotMemoryPanel, { active: true, bot: { larkAppId: id, apiOnly }, patchBot });
+const panel = (id = 'a', apiOnly = false, active = true) =>
+  React.createElement(BotMemoryPanel, { active, bot: { larkAppId: id, apiOnly }, patchBot });
 let renderer: Renderer.ReactTestRenderer;
 const requests = vi.fn<(url: string, init: RequestInit) => Response | Promise<Response>>();
 async function mount(data: unknown = overview, apiOnly = false) {
@@ -56,6 +57,7 @@ async function mount(data: unknown = overview, apiOnly = false) {
 }
 afterEach(() => {
   act(() => renderer?.unmount());
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -287,4 +289,191 @@ it('patches the bot with the saved custom folder and limits', async () => {
   await act(async () => form.props.onSubmit({ preventDefault() {} }));
   expect(write('PUT', '/settings')).toEqual({ compiledWiki });
   expect(patchBot).toHaveBeenCalledWith('a', { compiledWiki });
+});
+
+const scheduled = { ...overview, autoCompile: { enabled: true, intervalMinutes: 60 } };
+const running = { ...scheduled, compiler: { available: true, status: 'running' } };
+const started = () => json({ ok: true, started: true, alreadyRunning: false, overview: running }, 202);
+const result = { changed: true, processedInbox: 3, processedTraces: 4, skippedTraces: 0, touchedPages: ['one'] };
+const complete = {
+  ...scheduled,
+  entries: [...overview.entries, page('Gamma')],
+  compiler: { available: true, status: 'idle', lastResult: result },
+};
+async function advance(ms = 2500) {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+}
+it('starts asynchronously, allows navigation and refreshes the latest selection on completion', async () => {
+  vi.useFakeTimers();
+  await mount(scheduled);
+  expect(text(renderer.root)).toContain(t('botMemory.schedule', { interval: label('hour') }));
+  requests.mockReturnValueOnce(started());
+  await press('compile');
+  expect(write('POST', '/compile')).toEqual({});
+  expect(toast).not.toHaveBeenCalled();
+  expect(button('compiling').props.disabled).toBe(true);
+  expect(text(renderer.root)).toContain(label('running'));
+  await press('advanced');
+  expect(button('disable').props.disabled).toBe(true);
+  requests.mockClear();
+  await advance(2499);
+  expect(requests).not.toHaveBeenCalled();
+  let finish!: (value: Response) => void;
+  requests.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await advance(1);
+  expect(requests).toHaveBeenCalledWith(base, expect.objectContaining({ method: 'GET' }));
+  await click(renderer.root.findAllByProps({ className: 'bm-mem-item' })[1]);
+  requests.mockReturnValueOnce(json({ ...page('Beta'), body: 'updated' }));
+  await act(async () => finish(json(complete)));
+  expect(requests.mock.calls.at(-1)?.[0]).toBe(base + '/page?path=topics%2FBeta.md');
+  expect(all('article')[0].props.dangerouslySetInnerHTML.__html).toContain('updated');
+  expect(text(renderer.root)).toContain('Gamma');
+  expect(toast).toHaveBeenCalledWith(t('botMemory.compiled', { n: 3, m: 4, pages: 1 }), { kind: 'success' });
+  requests.mockClear();
+  await advance(5000);
+  expect(requests).not.toHaveBeenCalled();
+});
+
+it('updates the list but preserves the draft and its original revision when a job ends', async () => {
+  vi.useFakeTimers();
+  await mount(running);
+  await press('edit');
+  await change(all('textarea')[0], 'my changes');
+  requests.mockClear().mockReturnValueOnce(json({
+    ...complete,
+    compiler: { ...complete.compiler, lastResult: { ...result, changed: false, processedTraces: 0, skippedTraces: 2 } },
+  }));
+  await advance();
+  expect(requests).toHaveBeenCalledTimes(1);
+  expect(text(renderer.root)).toContain('Gamma');
+  expect(all('textarea')[0].props.value).toBe('my changes');
+  expect(toast).toHaveBeenCalledWith(label('checked'), { kind: 'success' });
+  requests.mockReturnValueOnce(json(page('Alpha')));
+  await press('save');
+  expect(write('PUT', '/page')).toMatchObject({ body: 'my changes', expectedEtag: 'revision-Alpha' });
+});
+
+it.each(['tab', 'bot', 'unmount'])('cancels polling and ignores late results on %s change', async (action) => {
+  vi.useFakeTimers();
+  await mount(running);
+  let finish!: (value: Response) => void;
+  requests.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await advance();
+  const signal = requests.mock.calls.at(-1)![1].signal!;
+  requests.mockImplementation(url => json(url.includes('/page?') ? page('Alpha') : overview));
+  await act(async () => {
+    if (action === 'unmount') renderer.unmount();
+    else renderer.update(action === 'bot' ? panel('b') : panel('a', false, false));
+  });
+  expect(signal.aborted).toBe(true);
+  requests.mockClear();
+  await act(async () => finish(json(complete)));
+  await advance(7500);
+  expect(requests).not.toHaveBeenCalled();
+  expect(toast).not.toHaveBeenCalled();
+  if (action !== 'unmount') expect(text(renderer.root)).not.toContain('Gamma');
+});
+
+it('reports a failed job and retries from the notice, including a no-work response', async () => {
+  vi.useFakeTimers();
+  await mount(running);
+  const failed = { ...scheduled, compiler: { available: true, status: 'idle', lastError: 'analyzer_timeout' } };
+  requests.mockReturnValueOnce(json(failed));
+  await advance();
+  expect(toast).toHaveBeenCalledWith(label('error.analyzer_timeout'), { kind: 'error' });
+  expect(text(renderer.root.findByProps({ role: 'alert' }))).toContain(label('error.analyzer_timeout'));
+  requests.mockReturnValueOnce(started());
+  await press('retry');
+  expect(write('POST', '/compile')).toEqual({});
+  expect(button('retry')).toBeUndefined();
+  requests.mockReturnValueOnce(json(complete));
+  await advance();
+  requests.mockReturnValueOnce(json({ ok: true, started: false, changed: false, overview: complete }));
+  await press('compile');
+  expect(toast).toHaveBeenLastCalledWith(label('unchanged'), { kind: 'success' });
+});
+
+it.each([
+  ['isolated_cli_adapter', 'unsupported'],
+  ['isolated_cli_login_required', 'login'],
+  ['analyzer_network_policy_unsupported', 'network'],
+])('keeps manual memory available for %s', async (unavailableReason, key) => {
+  const compiler = { status: 'idle', available: false, unavailableReason };
+  const data = { ...scheduled, compiler };
+  await mount({ ...off, compiler });
+  expect(text(renderer.root)).toContain(label(key));
+  expect(text(renderer.root)).toContain(label('manualIntro'));
+  expect(text(renderer.root)).not.toContain(label('intro'));
+  requests.mockImplementation(url => json(url.includes('/page?') ? page('Alpha') : data));
+  await press('enable');
+  expect(text(renderer.root)).toContain(label(key));
+  expect(text(renderer.root)).not.toContain(unavailableReason);
+  expect(button('compile').props).toMatchObject({ disabled: true, title: label(key) });
+  expect(text(renderer.root)).not.toContain(label('hour'));
+  await press('advanced');
+  expect(text(all('fieldset')[0])).toContain(label('unsupported'));
+  await press('advanced');
+  await press('add');
+  await change(all('dialog')[0].findAllByType('input')[0], 'New');
+  await change(all('textarea')[0], 'manual');
+  requests.mockReturnValueOnce(json(page('Alpha')));
+  await press('saveNew');
+  expect(write('PUT', '/page')).toMatchObject({ title: 'New', body: 'manual' });
+  requests.mockClear();
+  await press('edit');
+  await change(all('textarea')[0], 'revised');
+  requests.mockReturnValueOnce(json(page('Alpha')));
+  await press('save');
+  expect(write('PUT', '/page')).toMatchObject({ body: 'revised', expectedEtag: 'revision-Alpha' });
+});
+
+it('renders a custom interval and maps a rejected start to a readable reason', async () => {
+  await mount({ ...scheduled, autoCompile: { enabled: true, intervalMinutes: 30 } });
+  expect(text(renderer.root)).toContain(t('botMemory.schedule', { interval: t('botMemory.minutes', { n: 30 }) }));
+  requests.mockReturnValueOnce(json({ ok: false, error: 'compiler_unavailable', reason: 'isolated_cli_isolated_login_required' }, 409));
+  await press('compile');
+  expect(toast).toHaveBeenCalledWith(label('login'), { kind: 'error' });
+});
+
+it('ignores a late start response after leaving and reopening the tab', async () => {
+  vi.useFakeTimers();
+  await mount();
+  let finish!: (value: Response) => void;
+  requests.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  act(() => { void button('compile').props.onClick(); });
+  await act(async () => renderer.update(panel('a', false, false)));
+  await act(async () => renderer.update(panel()));
+  requests.mockClear();
+  await act(async () => finish(started()));
+  await advance();
+  expect(requests).not.toHaveBeenCalled();
+  expect(button('compile').props.disabled).toBe(false);
+  expect(toast).not.toHaveBeenCalled();
+});
+
+it('recovers from a missed poll and cancels the next timer on tab exit', async () => {
+  vi.useFakeTimers();
+  await mount(running);
+  requests.mockClear().mockRejectedValueOnce(new Error());
+  await advance();
+  await advance();
+  expect(requests).toHaveBeenCalledTimes(2);
+  expect(toast).not.toHaveBeenCalled();
+  await act(async () => renderer.update(panel('a', false, false)));
+  await advance();
+  expect(requests).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  'compiler_unavailable',
+  'analyzer_timeout',
+  'invalid_compiler_output',
+  'compiler_failed',
+  'compile_aborted',
+])('shows a localized explanation and retry for %s', async (lastError) => {
+  await mount({ ...overview, compiler: { available: true, status: 'idle', lastError } });
+  const alert = text(renderer.root.findByProps({ role: 'alert' }));
+  expect(alert).toContain(label('error.' + lastError));
+  expect(alert).not.toContain(lastError);
+  expect(button('retry').props.disabled).toBe(false);
 });

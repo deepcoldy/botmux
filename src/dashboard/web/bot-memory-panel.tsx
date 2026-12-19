@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import type { BotDefaultsRow } from './bot-defaults.js';
 import type { PatchBot } from './bot-defaults-page.js';
 import { providerBotKey } from './providers/registry.js';
@@ -19,7 +19,8 @@ import {
   type BotMemoryPageDetail,
   type BotMemoryEntrySummary,
   type BotMemoryHistoryResult,
-  type CompileBotMemoryResult,
+  type CompileBotMemoryResponse,
+  type BotMemoryCompilerStatus,
   type LintBotMemoryResult,
   type UpdateBotMemorySettingsRequest,
   type EnableBotMemoryRequest,
@@ -41,6 +42,32 @@ const groups = ['inbox', 'preference', 'topic', 'decision', 'entity', 'pattern']
 const group = (e: BotMemoryEntrySummary) => (e.kind === 'page' ? (e.category ?? 'topic') : e.kind);
 const blank: Draft = { title: '', body: '', category: 'topic' };
 const valid = (d: Draft) => !!d.title.trim() && !!d.body.trim();
+const idleCompiler: BotMemoryCompilerStatus = {
+  mode: 'bot-cli',
+  available: true,
+  status: 'idle',
+  startedAt: null,
+  lastError: null,
+  lastErrorAt: null,
+  lastResult: null,
+};
+function reasonKey(reason?: string) {
+  switch (reason) {
+    case 'isolated_cli_adapter':
+    case 'isolated_cli_platform':
+      return 'unsupported';
+    case 'isolated_cli_login_required':
+    case 'isolated_cli_isolated_login_required':
+      return 'login';
+    case 'analyzer_network_policy_unsupported':
+      return 'network';
+    default:
+      return 'error.compiler_unavailable';
+  }
+}
+function intervalLabel(n: number, t: ReturnType<typeof useMemoryText>) {
+  return n === 60 ? t('hour') : n % 60 ? t('minutes', { n }) : t('hours', { n: n / 60 });
+}
 function useMemoryText() {
   const tr = useT();
   return (key: string, args?: Record<string, string | number>) => tr('botMemory.' + key, args);
@@ -59,6 +86,8 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   const tr = useT(),
     t = useMemoryText();
   const [overview, setOverview] = useState<BotMemoryOverview>();
+  const compiler = overview?.compiler ?? idleCompiler;
+  const running = compiler.status === 'running';
   const [error, setError] = useState('');
   const [pageError, setPageError] = useState('');
   const [page, setPage] = useState<BotMemoryPageDetail>();
@@ -77,6 +106,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   const overviewSeqRef = useRef(0);
   const selectSeqRef = useRef(0);
   const controller = useRef(new AbortController());
+  const tab = useRef(new AbortController());
   const renewed = useRef('');
   const locked = useRef(false);
   const base = '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/memory';
@@ -85,14 +115,20 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
     page &&
     (edit.body !== page.body || edit.title !== page.title || edit.category !== (page.category ?? 'topic'));
   function message(e: unknown) {
+    if (e instanceof DashboardRequestError && e.body?.error === 'compiler_unavailable')
+      return t(reasonKey(e.body.reason));
     return tr(
       memoryErrorKey(
         e instanceof DashboardRequestError ? (e.status === 413 ? 'too_large' : e.body?.error) : undefined,
       ),
     );
   }
-  async function request<T extends { ok: true }>(route: string, method = 'GET', payload?: unknown): Promise<T> {
-    const { signal } = controller.current;
+  async function request<T extends { ok: true }>(
+    route: string,
+    method = 'GET',
+    payload?: unknown,
+    signal = controller.current.signal,
+  ): Promise<T> {
     const send = () =>
       requestJson<T>(base + route, {
         method,
@@ -153,11 +189,27 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       if (seq === selectSeqRef.current) setPageError(message(e));
     }
   }
-  function apply(data: BotMemoryOverview, preferred = '') {
+  function announce(status: BotMemoryCompilerStatus) {
+    if (status.lastError) {
+      toast(tr(memoryErrorKey(status.lastError)), { kind: 'error' });
+      return;
+    }
+    const result = status.lastResult;
+    let summary = t('done');
+    if (result) {
+      summary = !result.changed && (result.processedTraces > 0 || result.skippedTraces > 0)
+        ? t('checked')
+        : t('compiled', { n: result.processedInbox, m: result.processedTraces, pages: result.touchedPages.length });
+    }
+    toast(summary, { kind: 'success' });
+  }
+  function apply(data: BotMemoryOverview, preferred = '', preservePage = false) {
     if (!Array.isArray(data.entries) || !data.stats || !data.autoCompile) throw new Error();
     setOverview(data);
     setError('');
-    setLint(undefined);
+    if (data.compiler?.status !== 'running') setLint(undefined);
+    if (active && running && data.compiler?.status === 'idle') announce(data.compiler);
+    if (preservePage) return;
     const entries = data.entries;
     const next =
       entries.find((e) => e.path === preferred) ??
@@ -190,11 +242,43 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
     };
   }, []);
   useEffect(() => {
-    if (active && !edit && !adding && !locked.current) {
+    if (!active) return;
+    tab.current = new AbortController();
+    if (!edit && !adding && (!locked.current || busy === 'compile')) {
       setOverview(undefined);
       void load(path);
     }
+    return () => {
+      tab.current.abort();
+      overviewSeqRef.current++;
+      selectSeqRef.current++;
+    };
   }, [active]);
+  // Read the selection and draft at response time, even if the user switched pages mid-request.
+  const receivePoll = useEffectEvent((data: BotMemoryOverview) => {
+    if (active && running && !locked.current)
+      apply(data, path, !!edit || data.compiler?.status === 'running');
+  });
+  useEffect(() => {
+    if (!active || !running || busy) return;
+    const poll = new AbortController();
+    const { signal } = poll;
+    let timer: ReturnType<typeof setTimeout>;
+    async function tick() {
+      try {
+        const data = await request<BotMemoryOverview>('', 'GET', undefined, signal);
+        if (!signal.aborted) receivePoll(data);
+      } catch {
+        // A transient read failure says nothing about the background job. Retry on the next tick.
+      }
+      if (!signal.aborted) timer = setTimeout(tick, 2500);
+    }
+    timer = setTimeout(tick, 2500);
+    return () => {
+      clearTimeout(timer);
+      poll.abort();
+    };
+  }, [active, running, busy, base]);
   useEffect(() => {
     if (!dirty) return;
     return setLeaveGuard(() => ({
@@ -221,13 +305,14 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   }, [dirty]);
   async function run(key: string, work: () => Promise<void>) {
     if (locked.current || controller.current.signal.aborted) return;
+    const signal = key === 'compile' ? tab.current.signal : controller.current.signal;
     locked.current = true;
     setBusy(key);
     setActionError('');
     try {
       await work();
     } catch (e) {
-      if (!controller.current.signal.aborted) {
+      if (!signal.aborted) {
         setActionError(message(e));
         toast(message(e), { kind: 'error' });
       }
@@ -313,6 +398,17 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
     );
   const o = overview;
   const blocked = !!busy || !!edit;
+  const reason = t(reasonKey(compiler.unavailableReason));
+  const notice = !compiler.available && (
+    <div className="bm-mem-notice" role="status">{reason}{t(o.enabled ? 'manual' : 'manualIntro')}</div>
+  );
+  function compile() {
+    return run('compile', async () => {
+      const result = await request<CompileBotMemoryResponse>('/compile', 'POST', {}, tab.current.signal);
+      setOverview(result.overview);
+      if (!result.started) toast(t('unchanged'), { kind: 'success' });
+    });
+  }
   if (!o.enabled || o.needsRepair) {
     const repair = o.needsRepair;
     const offer = o.traceSupported && !o.traceEnabled && !o.hasSavedTracePolicy;
@@ -333,7 +429,8 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
           </svg>
         </div>
         <h2>{repair ? t('repair') : t('start', { name: bot.botName || bot.larkAppId })}</h2>
-        <p>{t(repair ? 'repairHint' : 'intro')}</p>
+        {(repair || compiler.available) && <p>{t(repair ? 'repairHint' : 'intro')}</p>}
+        {notice}
         {o.traceSupported &&
           (offer ? (
             <label>
@@ -363,7 +460,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
             {t(busy === 'enable' ? 'enabling' : repair ? 'rebuild' : 'enable')}
           </button>
           {repair && o.source === 'bot' && (
-            <button disabled={blocked} onClick={disable}>
+            <button disabled={blocked || running} onClick={disable}>
               {t('unbind')}
             </button>
           )}
@@ -385,7 +482,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       key={e.path}
       className="bm-mem-item"
       aria-current={e.path === path}
-      disabled={!!busy}
+      disabled={!!busy && busy !== 'compile'}
       onClick={async () => {
         if (await leave()) void select(e.path);
       }}
@@ -399,6 +496,14 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       <header className="bm-mem-header">
         <div className="bm-mem-row">
           <span className="bm-mem-enabled">{t('enabled')}</span>
+          {o.autoCompile.enabled && compiler.available && (
+            <span className="bm-mem-badge">{t('schedule', { interval: intervalLabel(o.autoCompile.intervalMinutes, t) })}</span>
+          )}
+          {running && (
+            <span className="bm-mem-running" role="status">
+              <span className="bm-mem-spinner" aria-hidden="true" />{t('running')}
+            </span>
+          )}
           {o.source === 'global' && <span className="bm-mem-badge">{t('shared')}</span>}
           <span>{t('count', { n: o.stats.pageCount })} ·</span>
           <span className={pending ? 'bm-mem-highlight' : ''}>{t('pending', { n: pending })}</span>
@@ -419,21 +524,11 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
             {t('add')}
           </button>
           <button
-            disabled={blocked}
-            onClick={() =>
-              run('compile', async () => {
-                const result = await request<CompileBotMemoryResult>('/compile', 'POST', {});
-                apply(result.overview, path);
-                toast(
-                  result.changed
-                    ? t('compiled', { n: result.processedInbox, m: result.processedTraces })
-                    : t('unchanged'),
-                  { kind: 'success' },
-                );
-              })
-            }
+            disabled={blocked || running || !compiler.available}
+            title={!compiler.available ? reason : undefined}
+            onClick={compile}
           >
-            {t(busy === 'compile' ? 'compiling' : 'compile')}
+            {t(running || busy === 'compile' ? 'compiling' : 'compile')}
             {pending > 0 && <span className="bm-mem-count">{pending}</span>}
           </button>
           <button aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
@@ -441,6 +536,13 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
           </button>
         </div>
       </header>
+      {notice}
+      {compiler.available && !running && compiler.lastError && (
+        <div className="bm-mem-notice" role="alert">
+          <span>{tr(memoryErrorKey(compiler.lastError))}</span>
+          <button disabled={blocked} onClick={compile}>{t('retry')}</button>
+        </div>
+      )}
       {!adding && !history && problem}
       {advanced && (
         <Settings
@@ -667,7 +769,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
                   <div>{c.message}</div>
                 </div>
                 <button
-                  disabled={blocked}
+                  disabled={blocked || running}
                   onClick={async () => {
                     if (await ask('restore', 'restoreHint'))
                       void run('rollback', async () => {
@@ -731,6 +833,7 @@ function Settings({
           />
           {t('auto')}
         </label>
+        {o.compiler?.available === false && <small>{t('unsupported')}</small>}
         <select
           aria-label={t('auto')}
           value={auto.intervalMinutes}
@@ -738,7 +841,7 @@ function Settings({
         >
           {intervals.map((n) => (
             <option key={n} value={n}>
-              {n === 60 ? t('hour') : n % 60 ? t('minutes', { n }) : t('hours', { n: n / 60 })}
+              {intervalLabel(n, t)}
             </option>
           ))}
         </select>
@@ -819,7 +922,7 @@ function Settings({
         <button onClick={history}>{t('history')}</button>
         <button onClick={check}>{t('lint')}</button>
         {o.source === 'bot' ? (
-          <button className="bm-mem-danger" onClick={disable}>
+          <button className="bm-mem-danger" disabled={o.compiler?.status === 'running'} onClick={disable}>
             {t('disable')}
           </button>
         ) : (

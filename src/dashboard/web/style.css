@@ -40678,6 +40678,17 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .bm-mem-book { display: grid; place-items: center; width: 48px; height: 48px; border-radius: 14px; color: var(--accent); background: var(--accent-soft); }
 .bm-mem-book[data-repair=true] { color: var(--warning); background: var(--warning-soft); }
 .bm-mem-onboarding button.bm-mem-primary { min-height: 44px; padding: 0 28px; border-radius: 10px; font-size: 14px; font-weight: 600; }
+.bm-mem-notice {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 14px; border-radius: 8px; background: var(--surface-muted); color: var(--muted);
+}
+.bm-mem-notice[role=alert] { color: var(--danger); }
+.bm-mem-notice button { flex-shrink: 0; }
+.bm-mem-running { display: inline-flex; align-items: center; gap: 6px; color: var(--accent); }
+.bm-mem-running .bm-mem-spinner { width: 10px; height: 10px; }
+@media (prefers-reduced-motion: reduce) {
+  .bm-mem-running .bm-mem-spinner { animation: none; }
+}
 .bm-mem-header { padding: 14px 18px; color: var(--muted); }
 .bm-mem-enabled, .bm-mem-badge, .bm-mem-count { font-size: 12px; border-radius: 24px; padding: 3px 9px; background: var(--surface-muted); }
 .bm-mem-enabled { color: var(--success); background: var(--success-soft); }

@@ -21,7 +21,34 @@ export interface BotMemoryEntrySummary {
   deletable: boolean;      // formal page 与 inbox 为 true，meta 为 false
 }
 
+export interface BotMemoryCompileSummary {
+  compiledAt: string;
+  changed: boolean;
+  processedInbox: number;
+  processedTraces: number;
+  skippedTraces: number;
+  touchedPages: string[];
+}
+
+export interface BotMemoryCompilerStatus {
+  mode: 'bot-cli';
+  /** 当前 Bot 是否支持本体无工具沙箱模型提炼 */
+  available: boolean;
+  /** available === false 时的稳定原因码（来自 currentBotCliUnavailableReason） */
+  unavailableReason?: string;
+  /** 后台整理作业实时状态 */
+  status: 'idle' | 'running';
+  /** status === 'running' 时的开始时间 ISO-8601 */
+  startedAt: string | null;
+  /** 最近一次整理失败的稳定错误码（成功整理后清空为 null） */
+  lastError: string | null;
+  lastErrorAt: string | null;
+  /** 最近一次成功整理的结果摘要 */
+  lastResult: BotMemoryCompileSummary | null;
+}
+
 export interface BotMemoryOverview {
+  compiler?: BotMemoryCompilerStatus;
   ok: true;
   enabled: boolean;                // source !== 'none' && wikiValid
   needsRepair: boolean;            // source !== 'none' && !wikiValid（如目录被删）
@@ -102,16 +129,26 @@ export interface AddBotMemoryNoteRequest {
 // 响应：{ ok: true; path: string; entry: BotMemoryEntrySummary }
 
 // POST /compile 响应
-export interface CompileBotMemoryResult {
-  ok: true;
-  changed: boolean;
-  processedInbox: number;
-  processedTraces: number;
-  touchedPages: string[];
-  commitSha: string | null;
-  compiledAt: string;
-  overview: BotMemoryOverview;
-}
+export type CompileBotMemoryResponse =
+  | {
+      ok: true;
+      started: true;
+      alreadyRunning: boolean;
+      overview: BotMemoryOverview;
+    }
+  | {
+      ok: true;
+      started?: false;
+      alreadyRunning?: false;
+      changed: boolean;
+      processedInbox: number;
+      processedTraces: number;
+      skippedTraces?: number;
+      touchedPages: string[];
+      commitSha: string | null;
+      compiledAt: string;
+      overview: BotMemoryOverview;
+    };
 
 // PUT /settings 请求体
 export interface UpdateBotMemorySettingsRequest {
@@ -141,6 +178,11 @@ export interface BotMemoryHistoryResult {
 // 响应：{ ok: true; restoredSha: string; newCommitSha: string; overview: BotMemoryOverview }
 
 const errors = new Set([
+  'compiler_unavailable',
+  'analyzer_timeout',
+  'invalid_compiler_output',
+  'compiler_failed',
+  'compile_aborted',
   'conflict',
   'wiki_dir_not_empty',
   'global_config_unreadable',
