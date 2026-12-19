@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useId, useRef, useState } from 'react';
 import type { BotDefaultsRow } from './bot-defaults.js';
 import type { PatchBot } from './bot-defaults-page.js';
 import { providerBotKey } from './providers/registry.js';
@@ -82,7 +82,7 @@ function intervalLabel(n: number, t: ReturnType<typeof useMemoryText>) {
 }
 function useMemoryText() {
   const tr = useT();
-  return (key: string, args?: Record<string, string | number>) => tr('botMemory.' + key, args);
+  return (key: string, args?: Record<string, string | number>) => tr(`botMemory.${key}`, args);
 }
 
 export function BotMemoryPanel(props: Props) {
@@ -111,6 +111,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   const [later, setLater] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [includePrivate, setPrivate] = useState(false);
+  const privateHintId = useId();
   const [query, setQuery] = useState('');
   const [system, setSystem] = useState(false);
   const [history, setHistory] = useState<BotMemoryHistoryResult>();
@@ -355,7 +356,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       const data = await request<ConfigResult>('/' + action, action === 'settings' ? 'PUT' : 'POST', body);
       if (data.compiledWiki !== undefined) patchBot(providerBotKey(bot), { compiledWiki: data.compiledWiki });
       apply(data, path);
-      if (action === 'settings') toast(t('saved'), { kind: 'success' });
+      if (action === 'settings') toast(t('updated'), { kind: 'success' });
       if (action !== 'settings') refreshBot?.();
     });
   }
@@ -474,15 +475,19 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
         {notice}
         {o.traceSupported &&
           (offer ? (
-            <label>
-              <input
-                type="checkbox"
-                checked={includePrivate}
-                disabled={blocked}
-                onChange={(e) => setPrivate(e.target.checked)}
-              />
-              {t('private')}
-            </label>
+            <div className="bm-mem-toggle-field">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={includePrivate}
+                  disabled={blocked}
+                  aria-describedby={privateHintId}
+                  onChange={(e) => setPrivate(e.target.checked)}
+                />
+                {t('private')}
+              </label>
+              <small id={privateHintId} className="bm-mem-field-hint">{t('privateHint')}</small>
+            </div>
           ) : (
             <span>{t('preserve')}</span>
           ))}
@@ -546,10 +551,14 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
             </span>
           )}
           {o.source === 'global' && <span className="bm-mem-badge">{t('shared')}</span>}
-          <span>{t('count', { n: o.stats.pageCount })} ·</span>
+          <span>{t('count', { n: o.stats.pageCount })}</span>
+          <span aria-hidden="true">·</span>
           <span className={pending ? 'bm-mem-highlight' : ''}>{t('pending', { n: pending })}</span>
+          <span aria-hidden="true">·</span>
           <span className="bm-mem-last">
-            {t('last', { time: o.stats.lastCompiledAt ? relative(o.stats.lastCompiledAt) : t('never') })}
+            {o.stats.lastCompiledAt
+              ? t('last', { time: relative(o.stats.lastCompiledAt) })
+              : t('neverCompiled')}
           </span>
         </div>
         <div className="bm-mem-row">
@@ -587,7 +596,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       {!adding && !history && problem}
       {advanced && (
         <Settings
-          key={JSON.stringify([o.root, o.maxIndexLines, o.maxIndexBytes, o.autoCompile])}
+          key={JSON.stringify([o.root, o.maxIndexLines, o.maxIndexBytes])}
           o={o}
           blocked={blocked}
           save={(body) => configure('settings', body)}
@@ -681,7 +690,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
                   <h2>{page.path === 'index.md' ? t('index') : page.title}</h2>
                   <div className="bm-mem-row">
                     <span className="bm-mem-badge">{t(group(page))}</span>
-                    {t('updated', { time: relative(page.updatedAt), n: page.lineCount })}
+                    {t('pageUpdated', { time: relative(page.updatedAt), n: page.lineCount })}
                   </div>
                 </div>
                 <div className="bm-mem-row">
@@ -853,10 +862,16 @@ function Settings({
   lint?: LintBotMemoryResult;
 }) {
   const t = useMemoryText();
-  const [auto, setAuto] = useState(o.autoCompile);
+  const privateHintId = useId();
   const [root, setRoot] = useState(o.root ?? '');
   const [lines, setLines] = useState(String(o.maxIndexLines ?? ''));
   const [bytes, setBytes] = useState(String(o.maxIndexBytes ?? ''));
+  const trimmedRoot = root.trim();
+  const canSaveStorage = !!trimmedRoot && (
+    trimmedRoot !== (o.root ?? '') ||
+    lines !== String(o.maxIndexLines ?? '') ||
+    bytes !== String(o.maxIndexBytes ?? '')
+  );
   const intervals = [...new Set([15, 30, 60, 180, 360, 720, 1440, o.autoCompile.intervalMinutes])].sort((a, b) => a - b);
   return (
     <fieldset className="bm-mem-advanced" disabled={blocked}>
@@ -865,8 +880,8 @@ function Settings({
           <input
             type="checkbox"
             role="switch"
-            checked={auto.enabled}
-            onChange={(e) => setAuto({ ...auto, enabled: e.target.checked })}
+            checked={o.autoCompile.enabled}
+            onChange={(e) => save({ autoCompile: { ...o.autoCompile, enabled: e.target.checked } })}
           />
           {t('auto')}
         </label>
@@ -874,8 +889,8 @@ function Settings({
         <span className="bm-mem-interval">
           <select
             aria-label={t('auto')}
-            value={auto.intervalMinutes}
-            onChange={(e) => setAuto({ ...auto, intervalMinutes: Number(e.target.value) })}
+            value={o.autoCompile.intervalMinutes}
+            onChange={(e) => save({ autoCompile: { ...o.autoCompile, intervalMinutes: Number(e.target.value) } })}
           >
             {intervals.map((n) => (
               <option key={n} value={n}>
@@ -884,23 +899,29 @@ function Settings({
             ))}
           </select>
         </span>
-        <button onClick={() => save({ autoCompile: auto })}>{t('save')}</button>
       </div>
       {o.traceSupported && (
-        <label>
-          <input
-            type="checkbox"
-            role="switch"
-            checked={o.traceIncludePrivate}
-            onChange={(e) => save({ traceIncludePrivate: e.target.checked })}
-          />
-          {t('private')}
-        </label>
+        <div className="bm-mem-toggle-field">
+          <label>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={o.traceIncludePrivate}
+              aria-describedby={privateHintId}
+              onChange={(e) => save({ traceIncludePrivate: e.target.checked })}
+            />
+            {t('private')}
+          </label>
+          <small id={privateHintId} className="bm-mem-field-hint">{t('privateHint')}</small>
+        </div>
       )}
-      <div>
-        <div className="bm-mem-row">
+      <details>
+        <summary>{t('custom')}</summary>
+        <div className="bm-mem-root-row">
+          <span>{t('currentRoot')}</span>
           <code>{o.root}</code>
           <button
+            type="button"
             onClick={async () => {
               try {
                 await navigator.clipboard.writeText(o.root ?? '');
@@ -913,50 +934,47 @@ function Settings({
             {t('copy')}
           </button>
         </div>
-        <details>
-          <summary>{t('custom')}</summary>
-          <form
-            className="bm-mem-row"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (root.trim())
-                save({
-                  compiledWiki: {
-                    root: root.trim(),
-                    maxIndexLines: lines ? Number(lines) : undefined,
-                    maxIndexBytes: bytes ? Number(bytes) : undefined,
-                  },
-                });
-            }}
-          >
-            <label>
-              {t('root')}
-              <input required value={root} onChange={(e) => setRoot(e.target.value)} />
-            </label>
-            <label>
-              {t('lines')}
-              <input
-                type="number"
-                min={1}
-                max={WIKI_L1_HARD_MAX_LINES}
-                value={lines}
-                onChange={(e) => setLines(e.target.value)}
-              />
-            </label>
-            <label>
-              {t('bytes')}
-              <input
-                type="number"
-                min={1024}
-                max={WIKI_L1_HARD_MAX_BYTES}
-                value={bytes}
-                onChange={(e) => setBytes(e.target.value)}
-              />
-            </label>
-            <button type="submit">{t('save')}</button>
-          </form>
-        </details>
-      </div>
+        <form
+          className="bm-mem-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (canSaveStorage)
+              save({
+                compiledWiki: {
+                  root: trimmedRoot,
+                  maxIndexLines: lines ? Number(lines) : undefined,
+                  maxIndexBytes: bytes ? Number(bytes) : undefined,
+                },
+              });
+          }}
+        >
+          <label>
+            {t('root')}
+            <input required value={root} onChange={(e) => setRoot(e.target.value)} />
+          </label>
+          <label>
+            {t('lines')}
+            <input
+              type="number"
+              min={1}
+              max={WIKI_L1_HARD_MAX_LINES}
+              value={lines}
+              onChange={(e) => setLines(e.target.value)}
+            />
+          </label>
+          <label>
+            {t('bytes')}
+            <input
+              type="number"
+              min={1024}
+              max={WIKI_L1_HARD_MAX_BYTES}
+              value={bytes}
+              onChange={(e) => setBytes(e.target.value)}
+            />
+          </label>
+          <button type="submit" disabled={!canSaveStorage}>{t('save')}</button>
+        </form>
+      </details>
       <div className="bm-mem-row">
         <button onClick={history}>{t('history')}</button>
         <button onClick={check}>{t('lint')}</button>
