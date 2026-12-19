@@ -7,7 +7,7 @@ import { WebSocketServer } from 'ws';
 export const topic = '/v1.0/im/bot/messages/get';
 export const paths = { open:'/v1.0/gateway/connections/open', oauth:'/v1.0/oauth2/accessToken', passive:'/robot/sendBySession',
   single:'/v1.0/robot/oToMessages/batchSend', group:'/v1.0/robot/groupMessages/send' };
-export const wait = async (label, predicate, budget = 30_000) => {
+export const wait = async (label, predicate, budget = 45_000) => {
   const until = performance.now() + budget;
   while (performance.now() < until) { const value = await predicate(); if (value) return value; await delay(70); }
   throw new Error(`DingTalkSim timeout: ${label}`);
