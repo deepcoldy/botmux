@@ -938,6 +938,53 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     }
   });
 
+  it('rejects an empty next-line title with trailing garbage but keeps non-empty-title rollback (#5526 review)', () => {
+    // markdown-it treats an empty parsed title as falsy and does not roll back
+    // the trailing-garbage recovery, so `""x` / `()x` invalidate the definition.
+    const parser = new MarkdownIt();
+    for (const garbageTitle of ['""x', '"" x', "''x", '()x']) {
+      const markdown = `[x]: <>\n${garbageTitle}\n\n[x]\n`;
+      const env = {} as { references?: Record<string, unknown> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(0);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+    // Same shared-title defect class for a non-empty angle target.
+    expect(extractReferenceDefinitionLinks('[x]: <foo>\n""x\n')).toEqual([]);
+
+    // Positive contrast: a NON-empty title with trailing garbage is rolled back
+    // by markdown-it into a title-less definition; do not reject these.
+    for (const rolledBackTitle of ['"a"x', "'a'x", '(a)x']) {
+      const markdown = `[x]: <>\n${rolledBackTitle}\n\n[x]\n`;
+      const env = {} as { references?: Record<string, { href: string }> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(1);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([
+        { rawTarget: '', line: 4, isImage: false },
+      ]);
+    }
+
+    // End-to-end: the rejected construct stays prose and raises no Gate 3 error.
+    const root = join(createTempDir(), 'wiki-empty-title-garbage');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    writeFileSync(
+      focusPath,
+      `${readFileSync(focusPath, 'utf8')}\n[x]: <>\n""x\n\n[x]\n`,
+      'utf8',
+    );
+    const report = lintCompiledWiki(root);
+    expect(
+      report.errors.some(
+        (e) => e.includes('current-focus.md') && e.includes('invalid or absolute link target ""'),
+      ),
+    ).toBe(false);
+  });
+
   it('Gate 2 resolves container references while Gate 3 ignores container code examples', () => {
     const root = join(createTempDir(), 'wiki-container-valid');
     initCompiledWiki(root, { template: 'personal' });

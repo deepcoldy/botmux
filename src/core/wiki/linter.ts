@@ -316,23 +316,36 @@ function inlineCodeStartByPosition(text: string): Int32Array {
  * Matches a CommonMark link title (`"..."`, `'...'`, or `(...)`) starting with
  * `firstLineTrimmed` on `startLineIdx`, allowing non-blank continuation lines
  * and requiring only optional horizontal whitespace after the closing delimiter.
- * Returns the 0-based closing line index, or `null` if invalid/unclosed.
+ *
+ * Result kinds:
+ * - `closed`: a title closed cleanly; `endLineIdx` is its 0-based closing line.
+ * - `empty-title-garbage`: the closing delimiter is the first char after the
+ *   opener (empty title) but non-whitespace follows on the same line, e.g. `""x`
+ *   or `()x`. markdown-it parses an empty title as falsy and does not roll back,
+ *   so trailing garbage invalidates the whole reference definition.
+ * - `none`: unclosed, nested paren, blank continuation, or a non-empty title
+ *   followed by garbage (markdown-it rolls that back to a title-less definition).
  */
+type MultiLineTitleMatch =
+  | { readonly kind: 'closed'; readonly endLineIdx: number }
+  | { readonly kind: 'empty-title-garbage' }
+  | { readonly kind: 'none' };
+
 function matchMultiLineTitle(
   lines: readonly string[],
   startLineIdx: number,
   firstLineTrimmed: string,
-): number | null {
-  if (firstLineTrimmed.length === 0) return null;
+): MultiLineTitleMatch {
+  if (firstLineTrimmed.length === 0) return { kind: 'none' };
   const open = firstLineTrimmed[0];
-  if (open !== '"' && open !== "'" && open !== '(') return null;
+  if (open !== '"' && open !== "'" && open !== '(') return { kind: 'none' };
   const close = open === '(' ? ')' : open;
 
   for (let lineIdx = startLineIdx; lineIdx < lines.length; lineIdx += 1) {
     const segment = lineIdx === startLineIdx ? firstLineTrimmed.slice(1) : (lines[lineIdx] ?? '');
     // CommonMark link titles cannot contain blank lines.
     if (lineIdx > startLineIdx && segment.trim().length === 0) {
-      return null;
+      return { kind: 'none' };
     }
     let pos = 0;
     while (pos < segment.length) {
@@ -342,15 +355,22 @@ function matchMultiLineTitle(
         continue;
       }
       if (open === '(' && ch === '(') {
-        return null;
+        return { kind: 'none' };
       }
       if (ch === close) {
-        return segment.slice(pos + 1).trim().length === 0 ? lineIdx : null;
+        const remainder = segment.slice(pos + 1);
+        if (remainder.trim().length === 0) {
+          return { kind: 'closed', endLineIdx: lineIdx };
+        }
+        if (lineIdx === startLineIdx && pos === 0) {
+          return { kind: 'empty-title-garbage' };
+        }
+        return { kind: 'none' };
       }
       pos += 1;
     }
   }
-  return null;
+  return { kind: 'none' };
 }
 
 function parseReferenceDefinitionHeader(
@@ -534,18 +554,24 @@ function parseReferenceDefinitionParagraph(
       ) {
         continue;
       }
-      const titleEndIdx = matchMultiLineTitle(lines, destIdx, trailingTrimmed);
-      if (titleEndIdx === null) {
+      const titleMatch = matchMultiLineTitle(lines, destIdx, trailingTrimmed);
+      if (titleMatch.kind !== 'closed') {
         continue;
       }
-      consumedTo = titleEndIdx;
+      consumedTo = titleMatch.endLineIdx;
     } else if (destIdx + 1 < lines.length) {
       // Optional standalone title (single-line or multi-line) starting on the next line.
       const maybeTitleLine = (lines[destIdx + 1] ?? '').trim();
       if (maybeTitleLine.length > 0) {
-        const titleEndIdx = matchMultiLineTitle(lines, destIdx + 1, maybeTitleLine);
-        if (titleEndIdx !== null) {
-          consumedTo = titleEndIdx;
+        const titleMatch = matchMultiLineTitle(lines, destIdx + 1, maybeTitleLine);
+        if (titleMatch.kind === 'closed') {
+          consumedTo = titleMatch.endLineIdx;
+        } else if (titleMatch.kind === 'empty-title-garbage') {
+          // Empty title with trailing garbage (`""x`, `()x`) invalidates the
+          // definition under markdown-it; drop it instead of accepting a
+          // title-less target. Non-empty-title garbage (`"a"x`) is `none` and
+          // falls through to a title-less definition with the line left as prose.
+          continue;
         }
       }
     }
