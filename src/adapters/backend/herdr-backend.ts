@@ -138,6 +138,9 @@ type WatchedStatus = HerdrAgentStatus;
 
 type JsonCommandResult = { ok: true; value: any | undefined } | { ok: false };
 
+/** Result of one `herdr --session <host> agent list` (see HerdrBackend.listAgents). */
+export type HerdrAgentListing = { ok: true; agents: readonly any[] } | { ok: false };
+
 const PANE_AGENT_KIND_BY_EXECUTABLE: Readonly<Record<string, string>> = {
   pi: 'pi',
   claude: 'claude',
@@ -740,18 +743,32 @@ export class HerdrBackend implements SessionBackend {
 
   /** Tri-state probe for a Botmux-managed agent inside a shared session. */
   static probeAgent(sessionName: string, agentName: string): SessionProbe {
-    const result = tryJsonCommand(
-      herdrSessionArgs(sessionName, ['agent', 'list']),
-      { timeout: 5000 },
-    );
-    if (!result.ok) {
+    return HerdrBackend.probeAgentInListing(sessionName, agentName, HerdrBackend.listAgents(sessionName));
+  }
+
+  /** probeAgent's verdict given an `agent list` result for `sessionName`. */
+  static probeAgentInListing(sessionName: string, agentName: string, listing: HerdrAgentListing): SessionProbe {
+    if (!listing.ok) {
       // `agent list` can fail because this specific host session disappeared,
       // not only because the Herdr server is unavailable. Preserve the same
       // missing-vs-unknown distinction as whole-session lifecycle probes.
       return HerdrBackend.probeSession(sessionName) === 'missing' ? 'missing' : 'unknown';
     }
-    const agent = extractAgents(result.value).find((row: any) => row?.name === agentName);
+    const agent = listing.agents.find((row: any) => row?.name === agentName);
     return agent && !agentRowExited(agent) ? 'exists' : 'missing';
+  }
+
+  /**
+   * One `agent list` snapshot of a host session. A failed command stays
+   * `{ ok: false }` so probeAgentInListing keeps probeAgent's missing-vs-unknown
+   * fallback instead of reading the failure as an empty host.
+   */
+  static listAgents(sessionName: string): HerdrAgentListing {
+    const result = tryJsonCommand(
+      herdrSessionArgs(sessionName, ['agent', 'list']),
+      { timeout: 5000 },
+    );
+    return result.ok ? { ok: true, agents: extractAgents(result.value) } : { ok: false };
   }
 
   /**
