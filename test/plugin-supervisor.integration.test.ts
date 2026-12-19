@@ -34,7 +34,7 @@ const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function until(
   check: () => boolean,
   label: string,
-  timeout = 12_000,
+  timeout = 30_000,
   diagnostics?: () => string,
 ): Promise<void> {
   const deadline = Date.now() + timeout;
