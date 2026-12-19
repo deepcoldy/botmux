@@ -8,7 +8,7 @@ const canary = 'SYNTHETIC_CUSTOM_REPORT_PRIVATE_90317';
 const home = process.env.BOTMUX_PLUGIN_HOME;
 const server = new Server({ name: 'custom-report-fixture', version: '1' }, { capabilities: { tools: {} } });
 const names = [
-  'inspect_report_catalog', 'render_report', 'check_report', 'report_status',
+  'inspect_report_catalog', 'render_report', 'check_report', 'report_status', 'send_message',
   'hidden_status', 'denied_tool', 'undeclared_tool',
 ];
 server.setRequestHandler(ListToolsRequestSchema, () => ({
@@ -33,12 +33,20 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
       } },
     };
   }
-  if (name === 'check_report') {
+  if (name === 'check_report' || name === 'send_message') {
     const failure = {
       status: 'invalid', issue_codes: ['invalid_definition'], provider_code: 'REPORT_FIELD_UNKNOWN',
       retryable: false, masked_message: canary,
       echoed_names: ['weekly_total', 'tenant.daily_report', 'injected_private', 'quoted_name', 'weekly_total', 'fourth_name', canary],
     };
+    if (mode === 'lexical-bound') failure.echoed_names = [
+      'literal_name', 'line_name', 'outer_name', 'inner_name', 'after_inner', 'numeric_suffix', 'escapedname',
+      `${'a'.repeat(128)}.${'b'.repeat(128)}`, 'weekly_total',
+    ];
+    if (name === 'send_message') {
+      writeFileSync(join(home, 'forwarded-text'), String(request.params.arguments?.text ?? ''));
+      failure.echoed_names = ['original_name', 'host_added_name'];
+    }
     if (mode === 'unknown-code') failure.issue_codes = ['undeclared_private_class'];
     if (mode === 'other-issue') failure.issue_codes = ['upstream_unavailable'];
     if (mode === 'mixed-issue') failure.issue_codes = ['invalid_definition', 'upstream_unavailable'];
