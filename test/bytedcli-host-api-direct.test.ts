@@ -57,15 +57,33 @@ it('reaches verified IPv6 HTTPS when IPv4 connects but never completes TLS', asy
   const root=mkdtempSync(join(tmpdir(),'host-api-family-')),sockets=new Set<import('node:net').Socket>();
   execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',join(root,'key'),
     '-out',join(root,'cert'),'-days','1','-subj','/CN=service.example.test','-addext','subjectAltName=DNS:service.example.test'],{stdio:'ignore'});
-  let requests=0;
-  const target=createHttpsServer({key:readFileSync(join(root,'key')),cert:readFileSync(join(root,'cert'))},(_request,response)=>{
-    requests++;response.end('{"success":true,"data":{"via":"ipv6"}}');
-  });
-  const blackhole=createTcpServer(socket=>{sockets.add(socket);socket.on('error',()=>{});socket.once('close',()=>sockets.delete(socket));});
+  let requests=0, target: ReturnType<typeof createHttpsServer> | undefined, blackhole: ReturnType<typeof createTcpServer> | undefined;
+  // A port handed to the ::1 socket can already be taken on 127.0.0.1 by an
+  // IPv4-only service on a busy host (the v6 socket is ipv6Only and does not
+  // reserve the v4 port). Retry the paired bind with a fresh port instead of
+  // flaking on EADDRINUSE.
+  let port=0;
+  for (let attempt=0; attempt<20; attempt++) {
+    const t=createHttpsServer({key:readFileSync(join(root,'key')),cert:readFileSync(join(root,'cert'))},(_request,response)=>{
+      requests++;response.end('{"success":true,"data":{"via":"ipv6"}}');
+    });
+    const b=createTcpServer(socket=>{sockets.add(socket);socket.on('error',()=>{});socket.once('close',()=>sockets.delete(socket));});
+    try {
+      await new Promise<void>((resolve,reject)=>{
+        t.once('error',reject); b.once('error',reject);
+        t.listen({host:'::1',port:0,ipv6Only:true},()=>{
+          const candidate=(t.address() as any).port;
+          b.listen(candidate,'127.0.0.1',()=>{ port=candidate; resolve(); });
+        });
+      });
+      target=t; blackhole=b; break;
+    } catch (error) {
+      await new Promise<void>(yes=>t.close(()=>yes()));
+      await new Promise<void>(yes=>b.close(()=>yes()));
+      if ((error as NodeJS.ErrnoException).code!=='EADDRINUSE' || attempt===19) throw error;
+    }
+  }
   try {
-    await new Promise<void>(yes=>target.listen({host:'::1',port:0,ipv6Only:true},yes));
-    const port=(target.address() as any).port;
-    await new Promise<void>(yes=>blackhole.listen(port,'127.0.0.1',yes));
     const transport: any=(url:string,options:any,callback:any)=>httpsRequest(url,{...options,
       lookup:(_host:string,lookupOptions:any,done:any)=>{
         const address=lookupOptions.family===6?'::1':'127.0.0.1',family=lookupOptions.family===6?6:4;
@@ -80,8 +98,8 @@ it('reaches verified IPv6 HTTPS when IPv4 connects but never completes TLS', asy
     await expect(untrusted({...input,signal:AbortSignal.timeout(2000)})).rejects.toMatchObject({code:'upstream_failed'});
     expect(requests).toBe(1);
   } finally {
-    for(const socket of sockets)socket.destroy();target.closeAllConnections();
-    await Promise.all([new Promise<void>(yes=>target.close(()=>yes())),new Promise<void>(yes=>blackhole.close(()=>yes()))]);
+    for(const socket of sockets)socket.destroy(); target?.closeAllConnections();
+    await Promise.all([new Promise<void>(yes=>target?.close(()=>yes())),new Promise<void>(yes=>blackhole?.close(()=>yes()))]);
     rmSync(root,{recursive:true,force:true});
   }
 },10000);
