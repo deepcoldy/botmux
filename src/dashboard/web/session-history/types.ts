@@ -202,6 +202,8 @@ export interface HistoryMessageItem {
   children?: HistoryMessageItem[];
   /** Live write-through tail not yet confirmed by a remote page. */
   liveTail?: boolean;
+  /** Content was masked by the protected-result boundary; never retain old card. */
+  protectedRedacted?: boolean;
 }
 
 export interface HistoryState {

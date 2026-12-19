@@ -247,6 +247,45 @@ describe('daemon live session-history write-through', () => {
     expect(afterFrame).not.toContain('SYNTHETIC_SECRET');
   });
 
+  it('re-redaction replaces a pre-existing secret card instead of merging it back', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-live-protect2-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-protect-merge',
+      turnId: 'om_delivery_turn', ownerUnionId: 'on_owner', chatId: 'oc_shared',
+    };
+    const current = session('s-protect-merge', 'om_root_protect2', 'oc_shared');
+    const { cache } = harness([current]);
+    // First observation: a readable full card lands in the cache.
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_secret_card', msgType: 'interactive', content: 'card', createTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'TOP_SECRET_CARD' }] } as any,
+      }],
+    });
+    // Protection is established afterwards, then the same message is re-observed.
+    protection.begin(ctx, 'receipt_two', 'b'.repeat(64));
+    protection.update(ctx, 'receipt_two', { message: { messageId: 'om_secret_card', kind: 'primary' } });
+    protection.update(ctx, 'receipt_two', { status: 'delivered' });
+    const secured = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    await secured.observe({
+      kind: 'message', source: 'outbound', larkAppId: 'cli_live', sessionId: current.sessionId,
+      chatId: current.chatId, message: {
+        message_id: 'om_secret_card', chat_id: 'oc_shared', msg_type: 'interactive',
+        body: { content: JSON.stringify({ text: 'TOP_SECRET_CARD' }) },
+      },
+    });
+    const serialized = JSON.stringify(await messages(cache, current));
+    expect(serialized).toContain(PROTECTED_RESULT_PLACEHOLDER);
+    expect(serialized).not.toContain('TOP_SECRET_CARD');
+    const stored = (await messages(cache, current)).find(m => m.messageId === 'om_secret_card');
+    expect(stored?.card).toBeUndefined();
+  });
+
   it('bumps revision for cold recall and cold card observations even when nothing is patched', async () => {
     const current = session('s-cold-rev');
     const { cache, writer } = harness([current]);

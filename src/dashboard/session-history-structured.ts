@@ -1327,6 +1327,9 @@ export function buildStructuredHistoryMessage(
     ...(updated ? { updated: true } : {}),
     ...(updateTime ? { updateTime } : {}),
     ...(card ? { card } : {}),
+    ...((rawMsg as { __protectedRedacted?: boolean } | null | undefined)?.__protectedRedacted === true
+      ? { protectedRedacted: true }
+      : {}),
   };
 }
 

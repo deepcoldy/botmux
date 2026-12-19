@@ -205,13 +205,15 @@ export class SessionHistoryLiveWriter {
 
     if (observation.kind === 'card-invalidate') {
       // The CardKit snapshot was dropped after a divergent mutation. Message ids
-      // are globally unique; when app/chat metadata is absent, try every binding
-      // and let the cache no-op when the id is not present.
-      const sessions = this.listSessions();
-      for (const live of sessions) {
-        if (observation.larkAppId && !sameApp(live, observation.larkAppId)) continue;
-        if (observation.chatId && live.chatId !== observation.chatId) continue;
-        const binding = { ...live };
+      // are globally unique; when app/chat metadata is present filter, otherwise
+      // try every binding and let the cache no-op when the id is absent.
+      // Snapshot the whole batch before any await so a session migrating during
+      // the first invalidation cannot make a later binding miss its original A.
+      const bindings = this.listSessions()
+        .filter(live => !observation.larkAppId || sameApp(live, observation.larkAppId))
+        .filter(live => !observation.chatId || live.chatId === observation.chatId)
+        .map(live => ({ ...live }));
+      for (const binding of bindings) {
         const appId = observation.larkAppId || binding.larkAppId || '';
         const patched = await this.cache.invalidateCard(binding, appId, observation.messageId);
         if (patched) bumpSessionHistoryRevision(binding.sessionId);

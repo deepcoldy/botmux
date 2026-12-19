@@ -67,6 +67,16 @@ function dedupeHistoryById(messages: HistoryMessageItem[]): HistoryMessageItem[]
   return result;
 }
 
+/** A redacted projection must never keep a pre-redaction card from an older merge. */
+function sanitizeProtectedMessage(message: HistoryMessageItem): HistoryMessageItem {
+  if (message.protectedRedacted !== true) return message;
+  return {
+    ...message,
+    card: undefined,
+    parts: (message.parts ?? []).filter(part => part.type !== 'card'),
+  };
+}
+
 function preserveConcurrentHistoryUpdates(
   latest: readonly HistoryMessageItem[],
   previous: readonly HistoryMessageItem[],
@@ -79,6 +89,10 @@ function preserveConcurrentHistoryUpdates(
     let merged: HistoryMessageItem;
     if (!current) {
       merged = remote;
+    } else if (remote.protectedRedacted === true) {
+      // Security replacement wins over version preference; do not spread the
+      // older live card/parts back in.
+      merged = { ...remote, senderName: remote.senderName ?? current.senderName };
     } else {
       const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
       const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
@@ -92,18 +106,28 @@ function preserveConcurrentHistoryUpdates(
         merged = remote;
       }
     }
-    return stripConfirmedLiveTail(merged);
+    return sanitizeProtectedMessage(stripConfirmedLiveTail(merged));
   });
   const latestIds = new Set(latest.map(message => message.messageId).filter(Boolean));
+  // Window floor: a tail older than the authoritative page's oldest item is an
+  // ancient edit/replay and belongs to older pages, not the latest window.
+  const remoteTimes = latest
+    .map(message => message.createTime)
+    .filter((time): time is number => typeof time === 'number' && Number.isFinite(time));
+  const minRemoteTime = remoteTimes.length > 0 ? Math.min(...remoteTimes) : undefined;
   // Retain exactly the live write-through tails the in-flight remote page omitted.
   // Identity/marker based, not createTime: a delayed live event can carry an
-  // older timestamp than the remote page's newest item. Older pagination pages
-  // are not tagged liveTail, so they are not re-added here.
-  const concurrentTail = previous.filter(message => (
-    !(message as HistoryMessageItem & { _optimistic?: boolean })._optimistic
-    && message.liveTail === true
-    && message.messageId && !latestIds.has(message.messageId)
-  ));
+  // older timestamp than the remote page's newest item (but not below its floor).
+  // Older pagination pages are not tagged liveTail, so they are not re-added here.
+  const concurrentTail = previous
+    .filter(message => (
+      !(message as HistoryMessageItem & { _optimistic?: boolean })._optimistic
+      && message.liveTail === true
+      && message.messageId && !latestIds.has(message.messageId)
+      && (minRemoteTime === undefined
+        || (typeof message.createTime === 'number' && message.createTime >= minRemoteTime))
+    ))
+    .map(sanitizeProtectedMessage);
   return sortHistoryByCreateTime([...reconciled, ...concurrentTail]);
 }
 

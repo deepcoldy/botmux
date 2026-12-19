@@ -403,6 +403,58 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(unflushed.size).toBe(64);
   });
 
+  it('does not let a stale invalidation clear a newer card frame', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-card-race');
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_card_race', msgType: 'interactive', content: 'old', createTime: 1,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'old-card' }] } as any,
+      }],
+    });
+    const invalidation = cache.invalidateCard(current, 'cli_history', 'om_card_race');
+    // A synchronous newer valid frame lands while the async invalidation is parked.
+    cache.patchCachedMessage(current, 'cli_history', 'om_card_race', message => ({
+      ...message,
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'new-card' }] } as any,
+    }));
+    await invalidation;
+    const recovered = (await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[];
+    expect(JSON.stringify(recovered.find(m => m.messageId === 'om_card_race')?.card)).toContain('new-card');
+  });
+
+  it('drops an ancient edited liveTail when reconciling the newest page floor', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-ancient');
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{ messageId: 'om_ancient', msgType: 'text', content: 'ancient edit', createTime: 1, updated: true }],
+    });
+    const page = Array.from({ length: 25 }, (_, i) => ({
+      messageId: `om_page_${i}`, msgType: 'text', content: `p${i}`, createTime: 100 + i,
+    }));
+    await cache.storeRemote(current, 'cli_history', { messages: page as unknown as StructuredHistoryMessage[] });
+    await cache.storeRemote(current, 'cli_history', { messages: page as unknown as StructuredHistoryMessage[] });
+    const ids = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[]).map(m => m.messageId);
+    expect(ids).not.toContain('om_ancient');
+  });
+
+  it('preserves liveTail when an oversized message is reduced to a summary', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-big-summary');
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{ messageId: 'om_big', msgType: 'text', content: 'x'.repeat(40_000), createTime: 500 }],
+    });
+    // An OLD remote page (timestamps below the live message) that omits the big one.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ messageId: 'om_old_base', msgType: 'text', content: 'base', createTime: 100 }],
+    });
+    const ids = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[]).map(m => m.messageId);
+    expect(ids).toContain('om_big');
+  });
+
   it('holds real disk usage at 16 MiB and daemon memory at 8 MiB under sustained writes', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });

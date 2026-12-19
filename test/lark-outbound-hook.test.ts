@@ -83,6 +83,20 @@ describe('Lark outbound hook provider replay suppression', () => {
     });
   });
 
+  it('prefers the provider-returned body for idempotent replay over the current request body', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const originalContent = JSON.stringify({ text: 'original actually sent' });
+    mocks.create.mockResolvedValueOnce({
+      code: 0,
+      data: { message_id: 'om_send', body: { content: originalContent } },
+    });
+    await sendMessage('app', 'oc_chat', 'changed request was not sent', 'text', 'stable-uuid');
+    expect(observations).toHaveLength(1);
+    const observed = observations[0] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
+    expect(observed.message.body.content).toBe(originalContent);
+  });
+
   it('records published content without relying on self-message echo only when opted in', async () => {
     await sendMessage('app', 'oc_chat', 'not recorded');
     expect(mocks.observePublished).not.toHaveBeenCalled();

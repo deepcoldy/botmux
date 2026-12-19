@@ -428,6 +428,15 @@ function observeOutboundHistoryMessage(
 ): void {
   try {
     const bot = getBot(larkAppId);
+    // On an idempotent UUID replay the provider returns the ORIGINAL message
+    // (which may differ from this attempt's request body). Warm the cache with
+    // what was actually delivered, falling back to the request body only when
+    // the response carries no content.
+    const deliveredContent = typeof data?.body?.content === 'string' && data.body.content.length > 0
+      ? data.body.content
+      : typeof data?.content === 'string' && data.content.length > 0
+        ? data.content
+        : body;
     observeSessionHistoryLive({
       kind: 'message',
       source: 'outbound',
@@ -440,7 +449,7 @@ function observeOutboundHistoryMessage(
         message_id: messageId,
         ...(chatId ? { chat_id: chatId } : {}),
         msg_type: msgType,
-        body: { content: body },
+        body: { content: deliveredContent },
         sender: data?.sender ?? {
           id: bot?.botOpenId ?? larkAppId,
           sender_type: 'app',
@@ -3896,9 +3905,13 @@ export async function listSessionMessagesPage(
     if (res.code !== 0) {
       throw larkApiError(containerType === 'thread' ? 'list thread messages' : 'list chat messages', res);
     }
-    const pageItems = (res.data?.items ?? []).map((item: unknown) =>
-      protection.redactMessage(item, containerType === 'chat' ? containerId : undefined),
-    );
+    const pageItems = (res.data?.items ?? []).map((item: unknown) => {
+      const redacted = protection.redactMessage(item, containerType === 'chat' ? containerId : undefined);
+      // Mark the masked projection so the structured/cache merge treats it as a
+      // security replacement and does not retain a pre-redaction card.
+      if (redacted !== item) (redacted as { __protectedRedacted?: boolean }).__protectedRedacted = true;
+      return redacted;
+    });
     if (filterByRootId) {
       for (const item of pageItems) {
         if (item.message_id === filterByRootId || item.root_id === filterByRootId) {

@@ -143,6 +143,19 @@ export class SessionHistoryCardCache {
   /** Last revision per message, retained independently of the payload entry.
    *  Metadata is bounded and fail-closed if its own LRU slot is reclaimed. */
   private readonly revisions = new Map<string, number>();
+  /**
+   * App/chat metadata of the most recently invalidated snapshot per message.
+   * Captured before the payload is dropped so the card-invalidate observation
+   * can reach legacy sessions whose own larkAppId is absent. Bounded.
+   */
+  private readonly invalidationMeta = new Map<string, { larkAppId?: string; chatId?: string }>();
+
+  /** Consume app/chat metadata captured at invalidation time. */
+  consumeInvalidationMeta(messageId: string): { larkAppId?: string; chatId?: string } | undefined {
+    const meta = this.invalidationMeta.get(messageId);
+    this.invalidationMeta.delete(messageId);
+    return meta;
+  }
 
   constructor(options: SessionHistoryCardCacheOptions = {}) {
     this.maxEntries = Math.max(1, Math.floor(options.maxEntries ?? DEFAULT_CARD_CACHE_MAX_ENTRIES));
@@ -182,6 +195,18 @@ export class SessionHistoryCardCache {
   /** External invalidation (delete/TTL/LRU/invalid action) retires the current
    *  generation even when no payload remains, so an older in-flight read loses. */
   private invalidate(messageId: string): void {
+    const existing = this.entries.get(messageId);
+    if (existing) {
+      this.invalidationMeta.set(messageId, {
+        ...(existing.larkAppId ? { larkAppId: existing.larkAppId } : {}),
+        ...(existing.chatId ? { chatId: existing.chatId } : {}),
+      });
+      while (this.invalidationMeta.size > this.maxEntries * 2) {
+        const oldest = this.invalidationMeta.keys().next().value;
+        if (oldest === undefined) break;
+        this.invalidationMeta.delete(oldest);
+      }
+    }
     this.removePayload(messageId);
     this.rememberRevision(messageId, ++this.revisionCounter);
   }
@@ -555,8 +580,15 @@ function observeCardKitMutation(cardId: string, messageId: string | undefined, a
   // A rejected element mutation diverged from the local tree and the cache
   // invalidated the snapshot (or the card is gone). Notify the daemon so it
   // drops its stale full card and defers full-card hydration instead of keeping
-  // serving the pre-mutation version.
-  observeSessionHistoryLive({ kind: 'card-invalidate', messageId: resolvedId });
+  // serving the pre-mutation version. Carry the pre-invalidation app/chat so
+  // legacy sessions without larkAppId still match.
+  const meta = sessionHistoryCardCache.consumeInvalidationMeta(resolvedId);
+  observeSessionHistoryLive({
+    kind: 'card-invalidate',
+    messageId: resolvedId,
+    ...(meta?.larkAppId ? { larkAppId: meta.larkAppId } : {}),
+    ...(meta?.chatId ? { chatId: meta.chatId } : {}),
+  });
 }
 
 export function recordCardSnapshot(

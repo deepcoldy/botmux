@@ -118,6 +118,11 @@ function messageSummary(message: StructuredHistoryMessage): StructuredHistoryMes
     ...(message.deleted ? { deleted: true } : {}),
     ...(message.updated ? { updated: true } : {}),
     ...(message.updateTime ? { updateTime: message.updateTime } : {}),
+    // Summary projection must not drop the identity/security markers, otherwise
+    // a large live tail loses liveTail and is deleted by the next remote page,
+    // or a redacted message loses its protection flag.
+    ...(message.liveTail ? { liveTail: true } : {}),
+    ...(message.protectedRedacted ? { protectedRedacted: true } : {}),
   };
 }
 
@@ -203,6 +208,19 @@ function keepPreviousLiveMessage(
     || (previous.updated === true && incomingVersion === undefined);
 }
 
+/**
+ * Security boundary: a protected-redacted projection must never retain the
+ * pre-redaction card/parts from an older merge. The flag is sticky once set.
+ */
+function sanitizeProtectedMessage(message: StructuredHistoryMessage): StructuredHistoryMessage {
+  if (message.protectedRedacted !== true) return message;
+  return {
+    ...message,
+    card: undefined,
+    parts: (message.parts ?? []).filter(part => part.type !== 'card'),
+  };
+}
+
 function mergeLiveMessageLists(
   existing: readonly StructuredHistoryMessage[],
   incoming: readonly StructuredHistoryMessage[],
@@ -233,11 +251,18 @@ function mergeLiveMessageLists(
     const previous = merged.get(message.messageId)?.message;
     // Serialization orders writes; version comparison additionally prevents a
     // delayed older edit from rolling back an already-observed newer one.
-    const nextMessage = previous
-      ? keepPreviousLiveMessage(previous, message)
+    // A redaction is a security boundary and always wins over version preference.
+    let nextMessage: StructuredHistoryMessage;
+    if (previous && message.protectedRedacted === true) {
+      nextMessage = mergeMessagePresentation(message, previous);
+    } else if (previous) {
+      nextMessage = keepPreviousLiveMessage(previous, message)
         ? mergeMessagePresentation(message, previous)
-        : mergeMessagePresentation(previous, message)
-      : message;
+        : mergeMessagePresentation(previous, message);
+    } else {
+      nextMessage = message;
+    }
+    nextMessage = sanitizeProtectedMessage(nextMessage);
     merged.set(message.messageId, {
       message: nextMessage,
       order: merged.get(message.messageId)?.order ?? order++,
@@ -290,12 +315,19 @@ function reconcileRemotePage(
     return stripLiveTail(existing ? reconcileRemoteMessageWithMemory(existing, remoteMessage) : remoteMessage);
   });
   const remoteIds = new Set(reconciled.map(message => message?.messageId).filter(Boolean));
-  // Retain exactly the live-observed ids the stale remote page omitted. Create
-  // time is not a valid concurrency marker: a delayed live event can carry an
-  // older timestamp than the remote page's newest item. The 50-message cap and
-  // ascending-time sort keep the union bounded and ordered.
+  // The authoritative latest page spans [minTime, maxTime]. A live tail is only
+  // retained when it could plausibly belong to that window (at/above the page
+  // floor). Ancient edits/replays far below the floor belong to older pages and
+  // must not be resurrected on every repeated latest-page write. When the page
+  // has no usable timestamps, fall back to marker-only retention.
+  const remoteTimes = reconciled
+    .map(message => message?.createTime)
+    .filter((time): time is number => typeof time === 'number' && Number.isFinite(time));
+  const minRemoteTime = remoteTimes.length > 0 ? Math.min(...remoteTimes) : undefined;
   const liveTail = current.filter(message => !remoteIds.has(message.messageId)
-    && message.liveTail === true);
+    && message.liveTail === true
+    && (minRemoteTime === undefined
+      || (typeof message.createTime === 'number' && message.createTime >= minRemoteTime)));
   return mergeLiveMessageLists(reconciled, liveTail);
 }
 
@@ -330,6 +362,13 @@ export class DaemonSessionHistoryCache {
    * is cancelled by the next store.
    */
   private readonly unflushed = new Map<string, UnflushedEntry>();
+  /**
+   * Monotonic per-message card-frame version. A synchronous card frame bumps
+   * this; an async invalidation captured before its read aborts if a newer
+   * frame landed while it was parked, so a stale invalidation cannot clear the
+   * newest card.
+   */
+  private readonly cardFrameVersion = new Map<string, number>();
   private memoryBytes = 0;
   private diskBytes = 0;
   private indexPromise: Promise<void> | undefined;
@@ -566,6 +605,10 @@ export class DaemonSessionHistoryCache {
   }
 
   /** High-frequency card updates touch an already-hot in-memory message only. */
+  private cardVersionKey(sessionId: string, messageId: string): string {
+    return `${sessionId}\u0000${messageId}`;
+  }
+
   patchCachedMessage(
     session: SessionHistorySessionRecord,
     larkAppId: string,
@@ -580,7 +623,14 @@ export class DaemonSessionHistoryCache {
     if (!updated || updated.messageId !== messageId) return false;
     const messages = [...current.messages];
     messages[index] = updated;
-    return this.store(session, larkAppId, { ...current, messages });
+    const stored = this.store(session, larkAppId, { ...current, messages });
+    // A synchronous card frame is the newest card state; invalidate any stale
+    // async invalidation parked on the mutation chain.
+    if (stored && updated.card) {
+      const key = this.cardVersionKey(session.sessionId, messageId);
+      this.cardFrameVersion.set(key, (this.cardFrameVersion.get(key) ?? 0) + 1);
+    }
+    return stored;
   }
 
   /** Low-frequency edit/recall paths may recover an existing snapshot from disk. */
@@ -624,13 +674,38 @@ export class DaemonSessionHistoryCache {
     larkAppId: string,
     messageId: string,
   ): Promise<boolean> {
+    const key = this.cardVersionKey(session.sessionId, messageId);
+    // Capture the card-frame version at ENQUEUE time (synchronously). A newer
+    // frame landing after this point must win over the stale invalidation.
+    const enqueueCardVersion = this.cardFrameVersion.get(key) ?? 0;
     const run = async (): Promise<boolean> => {
       for (let attempt = 0; attempt < 4; attempt += 1) {
         const versionRecord = this.writeVersionFor(session.sessionId);
         const versionAtStart = versionRecord.value;
-        const current = await this.read(session, larkAppId);
+        let current: Record<string, unknown> | undefined;
+        let effectiveApp = larkAppId;
+        if (larkAppId) {
+          current = await this.read(session, larkAppId);
+        } else {
+          // Metadata-less invalidation for a legacy session missing larkAppId:
+          // the memory map is keyed by sessionId and message ids are globally
+          // unique, so locate the snapshot and recover its real app binding.
+          const entry = this.memory.get(session.sessionId);
+          if (entry) {
+            try {
+              const parsed = JSON.parse(entry.json) as DaemonHistorySnapshot;
+              if (validSnapshot(parsed)) {
+                current = this.toResponse(parsed);
+                effectiveApp = parsed.binding.larkAppId || '';
+              }
+            } catch { /* fall through */ }
+          }
+        }
         if (this.writeVersions.get(session.sessionId) !== versionRecord
           || versionRecord.value !== versionAtStart) continue;
+        // A newer valid card frame landed after this invalidation was enqueued:
+        // keep it and discard the stale clear.
+        if ((this.cardFrameVersion.get(key) ?? 0) > enqueueCardVersion) return false;
         if (!current || !Array.isArray(current.messages)) return false;
         const messages = current.messages as StructuredHistoryMessage[];
         const index = messages.findIndex(message => message.messageId === messageId);
@@ -649,7 +724,7 @@ export class DaemonSessionHistoryCache {
           ...cachedDeferredIds(current.deferredCardIds),
           messageId,
         ])];
-        return this.store(session, larkAppId, {
+        return this.store(session, effectiveApp, {
           ...current,
           messages: nextMessages,
           deferredCardIds,
