@@ -16,6 +16,7 @@ import { getCachedChatName, getChatNameAndMode } from '../src/im/lark/client.js'
 import { oncallReportHint } from '../src/im/lark/oncall-trace-origin.js';
 import { DEFAULT_TRACE_GROUP_NAME_REGEX } from '../src/utils/trace-group-regex.js';
 import {
+  __testOnly_setBeforeOpenCreatedSessionTraceDir,
   captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallPromptEligible, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceClosedBestEffort, recordOncallTraceTurn, recordOncallTraceTurnBestEffort,
   shouldResolveGroupChatNameForTrace, suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
 } from '../src/services/oncall-trace.js';
@@ -69,6 +70,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __testOnly_setBeforeOpenCreatedSessionTraceDir(undefined);
   if (session) clearOncallTraceInputs(session.sessionId);
   if (transcript) rmSync(dirname(transcript), { recursive: true, force: true });
   if (dir) rmSync(dir, { recursive: true, force: true });
@@ -342,6 +344,109 @@ describe('Oncall trace selection and path validation', () => {
     const secondAfterRelease = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
     expect(secondAfterRelease).toBe(basePath);
     expect(existsSync(`${basePath}-2`)).toBe(false);
+  });
+
+  it('uses O_EXCL on first meta.json write when a newly created dir is swapped before open', () => {
+    const root = bot.defaultOncall!.traceDir!;
+    const day = join(root, '2026-12-07');
+    const baseName = '20261207-080910-业务-Ops-abcdefgh';
+    const basePath = join(day, baseName);
+    const makeMeta = (override: Partial<OncallTraceMeta>): OncallTraceMeta => ({
+      schemaVersion: 1,
+      sessionId: session.sessionId,
+      larkAppId: bot.larkAppId,
+      cliId: bot.cliId,
+      chatId: session.chatId,
+      createdAt: start.toISOString(),
+      updatedAt: start.toISOString(),
+      closedAt: null,
+      status: 'active',
+      turnCount: 0,
+      recordedTurnIds: [],
+      loadedSkills: [],
+      ...override,
+    });
+
+    // Scenario A: swapped to a regular directory with foreign meta.json -> untouched, allocate -2
+    const foreignDir = join(dir, 'swapped-foreign');
+    mkdirSync(foreignDir, { recursive: true, mode: 0o700 });
+    const foreignRaw = JSON.stringify(makeMeta({ sessionId: 'abcdefgh-other-session' }));
+    writeFileSync(join(foreignDir, 'meta.json'), foreignRaw);
+    let swappedForeign = 0;
+    __testOnly_setBeforeOpenCreatedSessionTraceDir(candidate => {
+      if (candidate === basePath && swappedForeign === 0) {
+        swappedForeign++;
+        rmSync(basePath, { recursive: true, force: true });
+        renameSync(foreignDir, basePath);
+      }
+    });
+    try {
+      const allocated = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+      expect(swappedForeign).toBe(1);
+      expect(allocated).toBe(`${basePath}-2`);
+      expect(readFileSync(join(basePath, 'meta.json'), 'utf8')).toBe(foreignRaw);
+      expect(readMeta(allocated!).sessionId).toBe(session.sessionId);
+    } finally {
+      __testOnly_setBeforeOpenCreatedSessionTraceDir(undefined);
+    }
+
+    // Scenario A2: swapped to a regular directory whose meta.json is a symlink -> target untouched, allocate -2
+    rmSync(day, { recursive: true, force: true });
+    const symlinkDir = join(dir, 'swapped-symlink-meta');
+    const outsideTarget = join(dir, 'outside-meta-target.json');
+    mkdirSync(symlinkDir, { recursive: true, mode: 0o700 });
+    writeFileSync(outsideTarget, 'outside-untouched');
+    symlinkSync(outsideTarget, join(symlinkDir, 'meta.json'));
+    let swappedSymlink = 0;
+    __testOnly_setBeforeOpenCreatedSessionTraceDir(candidate => {
+      if (candidate === basePath && swappedSymlink === 0) {
+        swappedSymlink++;
+        rmSync(basePath, { recursive: true, force: true });
+        renameSync(symlinkDir, basePath);
+      }
+    });
+    try {
+      const allocated = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+      expect(swappedSymlink).toBe(1);
+      expect(allocated).toBe(`${basePath}-2`);
+      expect(readFileSync(outsideTarget, 'utf8')).toBe('outside-untouched');
+      expect(readMeta(allocated!).sessionId).toBe(session.sessionId);
+    } finally {
+      __testOnly_setBeforeOpenCreatedSessionTraceDir(undefined);
+    }
+
+    // Scenario B: swapped to a regular directory with same-identity valid meta.json -> reuse basePath & refresh
+    rmSync(day, { recursive: true, force: true });
+    const ownDir = join(dir, 'swapped-own');
+    mkdirSync(ownDir, { recursive: true, mode: 0o700 });
+    const earlier = new Date(start.getTime() - 60_000).toISOString();
+    writeFileSync(join(ownDir, 'meta.json'), JSON.stringify(makeMeta({
+      model: 'old-model',
+      updatedAt: earlier,
+      turnCount: 3,
+      recordedTurnIds: ['["turn-1",1]'],
+    })));
+    let swappedOwn = 0;
+    __testOnly_setBeforeOpenCreatedSessionTraceDir(candidate => {
+      if (candidate === basePath && swappedOwn === 0) {
+        swappedOwn++;
+        rmSync(basePath, { recursive: true, force: true });
+        renameSync(ownDir, basePath);
+      }
+    });
+    try {
+      const reused = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'refreshed-model', now: start });
+      expect(swappedOwn).toBe(1);
+      expect(reused).toBe(basePath);
+      expect(existsSync(`${basePath}-2`)).toBe(false);
+      const refreshed = readMeta(basePath);
+      expect(refreshed.turnCount).toBe(3);
+      expect(refreshed.recordedTurnIds).toEqual(['["turn-1",1]']);
+      expect(refreshed.model).toBe('refreshed-model');
+      expect(refreshed.updatedAt).toBe(start.toISOString());
+    } finally {
+      __testOnly_setBeforeOpenCreatedSessionTraceDir(undefined);
+    }
   });
 
   it('canonicalizes an existing directory and only creates a missing path when requested', () => {

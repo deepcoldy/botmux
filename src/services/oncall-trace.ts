@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, lstatSync,
-  mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, writeFileSync,
+  mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -498,12 +498,44 @@ function readMeta(files: TraceFiles, bot: BotConfig, session: TraceSession): Dis
   } finally { closeSync(fd); }
 }
 
+class SessionTraceMetaExistsError extends Error {
+  constructor() {
+    super('session_trace_meta_exists');
+  }
+}
+
 function writeMeta(files: TraceFiles, meta: DiskMeta): void {
   const data = JSON.stringify(meta, null, 2) + '\n';
   if (Buffer.byteLength(data) > maxMetaBytes) throw new Error('session_trace_meta_too_large');
   const opts = { mode: 0o600, durable: true, followTargetSymlink: false };
   if (files.fd === undefined) atomicWriteFileSync(join(files.dir, 'meta.json'), data, opts);
   else atomicWriteFileAtSync(files.fd, 'meta.json', data, opts);
+}
+
+function writeMetaExclusive(files: TraceFiles, meta: DiskMeta): void {
+  const data = JSON.stringify(meta, null, 2) + '\n';
+  if (Buffer.byteLength(data) > maxMetaBytes) throw new Error('session_trace_meta_too_large');
+  const metaPath = join(files.dir, 'meta.json');
+  let fd: number;
+  try {
+    fd = openSync(metaPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow, 0o600);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST' || code === 'ELOOP') throw new SessionTraceMetaExistsError();
+    throw error;
+  }
+  let closed = false;
+  try {
+    writeFileSync(fd, data, 'utf8');
+    fsyncSync(fd);
+  } catch (error) {
+    try { closeSync(fd); closed = true; } catch {}
+    try { unlinkSync(metaPath); } catch {}
+    throw error;
+  } finally {
+    if (!closed) closeSync(fd);
+  }
+  if (files.fd !== undefined) fsyncSync(files.fd);
 }
 
 /** An improvement can span multiple sessions. Store its receipt at the Oncall trace root. */
@@ -700,6 +732,14 @@ function tryWithClaimedSessionTraceDir<T>(
   }
 }
 
+let beforeOpenCreatedDirForTest: ((candidate: string) => void) | undefined;
+
+export function __testOnly_setBeforeOpenCreatedSessionTraceDir(
+  hook: ((candidate: string) => void) | undefined,
+): void {
+  beforeOpenCreatedDirForTest = hook;
+}
+
 function withAllocatedSessionTraceDir<T>(
   root: string,
   basePath: string,
@@ -738,7 +778,25 @@ function withAllocatedSessionTraceDir<T>(
       if (claimed.matched) return claimed.value;
       continue;
     }
-    return withTraceFiles(root, candidate, files => use(candidate, files, undefined));
+    beforeOpenCreatedDirForTest?.(candidate);
+    const created = withTraceFiles(root, candidate, (files): { done: true; value: T } | { done: false } => {
+      try {
+        return { done: true, value: use(candidate, files, undefined) };
+      } catch (error) {
+        if (!(error instanceof SessionTraceMetaExistsError)) throw error;
+        let invoked = false;
+        try {
+          const meta = readMeta(files, bot, session);
+          if (!isClaimableMeta(meta)) return { done: false };
+          invoked = true;
+          return { done: true, value: use(candidate, files, meta) };
+        } catch (claimError) {
+          if (invoked) throw claimError;
+          return { done: false };
+        }
+      }
+    });
+    if (created.done) return created.value;
   }
   throw new Error('session_trace_directory_collision');
 }
@@ -813,7 +871,7 @@ function prepareSessionOncallTraceDir({
           artifactBaselineRequired: !checkpoint && !emptyAtOpen || undefined,
           artifactBaselineEmpty: !checkpoint && emptyAtOpen || undefined,
         };
-        writeMeta(files, freshMeta);
+        writeMetaExclusive(files, freshMeta);
         return path;
       }
       let meta = initialMeta;
