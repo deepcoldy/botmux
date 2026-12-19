@@ -82,7 +82,7 @@ function intervalLabel(n: number, t: ReturnType<typeof useMemoryText>) {
 }
 function useMemoryText() {
   const tr = useT();
-  return (key: string, args?: Record<string, string | number>) => tr('botMemory.' + key, args);
+  return (key: string, args?: Record<string, string | number>) => tr(`botMemory.${key}`, args);
 }
 
 export function BotMemoryPanel(props: Props) {
