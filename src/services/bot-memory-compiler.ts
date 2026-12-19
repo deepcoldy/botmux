@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
   constants,
@@ -31,11 +31,12 @@ import {
   BOT_MEMORY_MAX_FILE_BYTES,
   BotMemoryError,
   getBotMemoryOverview,
-  parseLintIssue,
   toMemorySlug,
   type BotMemoryCategory,
+  type BotMemoryLintIssue,
   type BotMemoryOptions,
   type BotMemoryOverview,
+  type PendingCompileSettlement,
 } from './bot-memory.js';
 
 export type BotMemoryAnalyzerFactory = (
@@ -63,18 +64,21 @@ export interface BotMemoryCompilerStatus {
   status: 'idle' | 'running';
   /** status === 'running' 时的开始时间 ISO-8601 */
   startedAt: string | null;
+  /** 当前或最近一次整理作业的唯一运行标识 */
+  runId?: string;
   /** 最近一次整理失败的稳定错误码（成功整理后清空为 null） */
   lastError: string | null;
   lastErrorAt: string | null;
   /** 最近一次成功整理的结果摘要 */
   lastResult: BotMemoryCompileSummary | null;
-  /** 单调递增的整理运行结算序号（每次成功或失败结算 +1） */
+  /** 单调递增的整理运行结算序号（每轮作业最终结算时 +1 一次） */
   runSeq?: number;
 }
 
 export interface BotMemoryCompileJobState {
   status: 'idle' | 'running';
   startedAt: string | null;
+  runId?: string;
 }
 
 export type BotMemoryCompilerAvailability =
@@ -124,6 +128,39 @@ export interface PendingInboxMaterial {
   promptText: string;
 }
 
+export interface TraceFileFingerprint {
+  exists: boolean;
+  dev?: number;
+  ino?: number;
+  size?: number;
+  mtimeMs?: number;
+  sha256?: string;
+  headSha256?: string;
+  tailSha256?: string;
+}
+
+export interface TraceSessionSnapshot {
+  sessionDir: string;
+  dirDev: number;
+  dirIno: number;
+  meta: TraceFileFingerprint;
+  summary: TraceFileFingerprint;
+  events: TraceFileFingerprint;
+}
+
+export interface PendingTraceCandidate {
+  traceKey: string;
+  sessionId: string;
+  sessionDir: string;
+  dayDir: string;
+  folderName: string;
+  createdAt: string;
+  chatId?: string;
+  chatType: 'group' | 'p2p';
+  chatName?: string;
+  topicHint?: string;
+}
+
 export interface PendingTraceMaterial {
   traceKey: string;
   sessionId: string;
@@ -133,17 +170,22 @@ export interface PendingTraceMaterial {
   chatType?: 'group' | 'p2p';
   chatId?: string;
   chatName?: string;
+  dayDir?: string;
+  folderName?: string;
   promptText: string;
+  snapshot?: TraceSessionSnapshot;
 }
 
 export interface BotMemoryTracePolicySnapshot {
   traceDir: string | null;
+  defaultOncallEnabled: boolean;
   traceScope: string | undefined;
   traceScopeInvalid: boolean;
   traceGroupNameRegexEnabled: boolean | undefined;
   traceGroupNameRegex: string | undefined;
   traceIncludePrivate: boolean;
   protectedResults: boolean;
+  boundOncallChatIds: string[];
 }
 
 export interface BotMemoryCatalogEntry {
@@ -209,6 +251,7 @@ export type BotMemoryCompileOperation =
       targetPath: string;
       title: string;
       summary: string;
+      summaryProvided: boolean;
       body: string;
       sources: string[];
       referencedInboxPaths: string[];
@@ -249,6 +292,8 @@ const REF_LINK_DEF_RE = /^([ \t]{0,3})\[([^\]\n]+)\]:[ \t]*(\S+)([ \t]+.*)?$/;
 
 interface ActiveCompileJob {
   appId: string;
+  runId: string;
+  stateDir: string;
   startedAt: string;
   controller: AbortController;
   promise: Promise<CompileBotMemorySyncResult>;
@@ -350,17 +395,25 @@ export function resolveBotMemoryAnalyzer(
   return currentBotCliAnalyzer(bot, dataDir, currentBot);
 }
 
-function readHeadTailRegularFile(
+function readHeadTailRegularFileWithFingerprint(
   absPath: string,
   maxTotalBytes: number,
-): { mode: 'full'; headText: string; tailText: '' } | { mode: 'head_tail'; headText: string; tailText: string } | undefined {
+):
+  | { mode: 'missing'; fingerprint: TraceFileFingerprint }
+  | { mode: 'full'; headText: string; tailText: ''; fingerprint: TraceFileFingerprint }
+  | { mode: 'head_tail'; headText: string; tailText: string; fingerprint: TraceFileFingerprint }
+  | undefined {
   let fd: number;
   try {
     fd = openSync(
       absPath,
       constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
     );
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return { mode: 'missing', fingerprint: { exists: false } };
+    }
     return undefined;
   }
   try {
@@ -374,7 +427,20 @@ function readHeadTailRegularFile(
         if (n <= 0) break;
         offset += n;
       }
-      return { mode: 'full', headText: buf.subarray(0, offset).toString('utf8'), tailText: '' };
+      const exact = buf.subarray(0, offset);
+      return {
+        mode: 'full',
+        headText: exact.toString('utf8'),
+        tailText: '',
+        fingerprint: {
+          exists: true,
+          dev: stat.dev,
+          ino: stat.ino,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          sha256: sha256Hex(exact),
+        },
+      };
     }
 
     const halfBytes = Math.floor(maxTotalBytes / 2);
@@ -385,7 +451,8 @@ function readHeadTailRegularFile(
       if (n <= 0) break;
       headOffset += n;
     }
-    let headText = headBuf.subarray(0, headOffset).toString('utf8');
+    const exactHead = headBuf.subarray(0, headOffset);
+    let headText = exactHead.toString('utf8');
     const lastHeadNl = headText.lastIndexOf('\n');
     headText = lastHeadNl > 0 ? headText.slice(0, lastHeadNl) : '';
 
@@ -398,11 +465,25 @@ function readHeadTailRegularFile(
       if (n <= 0) break;
       tailOffset += n;
     }
-    let tailText = tailBuf.subarray(0, tailOffset).toString('utf8');
+    const exactTail = tailBuf.subarray(0, tailOffset);
+    let tailText = exactTail.toString('utf8');
     const firstTailNl = tailText.indexOf('\n');
     tailText = firstTailNl >= 0 ? tailText.slice(firstTailNl + 1) : '';
 
-    return { mode: 'head_tail', headText, tailText };
+    return {
+      mode: 'head_tail',
+      headText,
+      tailText,
+      fingerprint: {
+        exists: true,
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        headSha256: sha256Hex(exactHead),
+        tailSha256: sha256Hex(exactTail),
+      },
+    };
   } catch {
     return undefined;
   } finally {
@@ -410,13 +491,12 @@ function readHeadTailRegularFile(
   }
 }
 
-function extractDialogueLinesFromJsonl(
-  jsonlText: string,
+function extractDialogueLinesFromJsonlRecords(
+  jsonlLines: readonly string[],
   sanitizeText: (raw: string) => string,
 ): string[] {
   const dialogueLines: string[] = [];
-  if (!jsonlText) return dialogueLines;
-  for (const line of jsonlText.split('\n')) {
+  for (const line of jsonlLines) {
     if (!line.trim()) continue;
     let parsed: unknown;
     try {
@@ -444,18 +524,45 @@ function extractDialogueLinesFromJsonl(
   return dialogueLines;
 }
 
+function combineHeadTailDialogue(
+  headStr: string,
+  tailStr: string,
+  summaryText: string,
+): string {
+  if (!headStr || !tailStr) return headStr || tailStr;
+  const summaryOverhead = summaryText
+    ? Array.from(`【摘要】\n${summaryText}\n\n【对话】\n`).length
+    : Array.from('【对话】\n').length;
+  const dialogueBudget = Math.max(200, BOT_MEMORY_MAX_SESSION_CHARS - summaryOverhead);
+  const markerLen = Array.from(MIDDLE_OMITTED_MARKER).length;
+  const avail = Math.max(0, dialogueBudget - markerLen);
+  const headBudget = Math.floor(avail * 0.6);
+  const tailBudget = avail - headBudget;
+  const headChars = Array.from(headStr);
+  const tailChars = Array.from(tailStr);
+  const keptHead = headChars.length <= headBudget ? headStr : headChars.slice(0, headBudget).join('');
+  const keptTail = tailChars.length <= tailBudget ? tailStr : tailChars.slice(tailChars.length - tailBudget).join('');
+  return `${keptHead}${MIDDLE_OMITTED_MARKER}${keptTail}`;
+}
+
 /**
- * Reads full trace content from `summary.json` (if present) AND `events.jsonl`.
- * - Files <= 512 KiB: reads the entire file and extracts ALL complete JSONL turns
- *   before applying the head 60% / tail 40% session budget (preserving lines past 400).
- * - Files > 512 KiB: reads the first 256 KiB and last 256 KiB of complete JSONL lines
- *   and combines them with a 60% head / 40% tail budget so final conclusions are retained.
+ * R2-P2-02: Reads full trace content from `summary.json` (if present) AND `events.jsonl`
+ * together with an immutable file fingerprint.
+ * Enforces a UNIFIED 400-line JSONL record budget (first 200 + last 200 JSONL lines)
+ * and byte budget across BOTH <= 512 KiB and > 512 KiB files so opening context
+ * and final conclusions are consistently preserved.
  */
-export function readFullTraceSessionText(
+export function readFullTraceSessionTextWithFingerprint(
   sessionDir: string,
   meta: Pick<OncallTraceMeta, 'sessionId' | 'chatId' | 'larkAppId'>,
   sanitizeText: (raw: string) => string = (raw) => __botMemoryCompilerBridge.sanitizeCompiledText(raw),
-): { summaryText: string; dialogueText: string; fullText: string; titleHint: string } {
+): {
+  summaryText: string;
+  dialogueText: string;
+  fullText: string;
+  titleHint: string;
+  eventsFingerprint: TraceFileFingerprint | undefined;
+} {
   const summaryLines: string[] = [];
   let titleHint = '';
   try {
@@ -495,41 +602,30 @@ export function readFullTraceSessionText(
   const summaryText = summaryLines.join('\n');
   let dialogueText = '';
   const eventsAbs = join(sessionDir, 'events.jsonl');
-  const eventsRead = readHeadTailRegularFile(eventsAbs, BOT_MEMORY_MAX_TRACE_FILE_BYTES);
-  if (eventsRead) {
+  const eventsRead = readHeadTailRegularFileWithFingerprint(eventsAbs, BOT_MEMORY_MAX_TRACE_FILE_BYTES);
+  const headRecordBudget = Math.floor(BOT_MEMORY_MAX_TRACE_LINES / 2); // 200 JSONL lines
+  const tailRecordBudget = BOT_MEMORY_MAX_TRACE_LINES - headRecordBudget; // 200 JSONL lines
+
+  if (eventsRead && eventsRead.mode !== 'missing') {
     if (eventsRead.mode === 'full') {
-      const allLines = extractDialogueLinesFromJsonl(eventsRead.headText, sanitizeText);
-      if (allLines.length > BOT_MEMORY_MAX_TRACE_LINES) {
-        const headCount = Math.floor(BOT_MEMORY_MAX_TRACE_LINES * 0.6);
-        const tailCount = BOT_MEMORY_MAX_TRACE_LINES - headCount;
-        dialogueText = [
-          ...allLines.slice(0, headCount),
-          '[...中间对话已省略...]',
-          ...allLines.slice(allLines.length - tailCount),
-        ].join('\n');
+      const nonEmptyRecords = eventsRead.headText.split('\n').filter((l) => l.trim().length > 0);
+      if (nonEmptyRecords.length > BOT_MEMORY_MAX_TRACE_LINES) {
+        const headRecords = nonEmptyRecords.slice(0, headRecordBudget);
+        const tailRecords = nonEmptyRecords.slice(nonEmptyRecords.length - tailRecordBudget);
+        const headStr = extractDialogueLinesFromJsonlRecords(headRecords, sanitizeText).join('\n');
+        const tailStr = extractDialogueLinesFromJsonlRecords(tailRecords, sanitizeText).join('\n');
+        dialogueText = combineHeadTailDialogue(headStr, tailStr, summaryText);
       } else {
-        dialogueText = allLines.join('\n');
+        dialogueText = extractDialogueLinesFromJsonlRecords(nonEmptyRecords, sanitizeText).join('\n');
       }
     } else {
-      const headLines = extractDialogueLinesFromJsonl(eventsRead.headText, sanitizeText);
-      const tailLines = extractDialogueLinesFromJsonl(eventsRead.tailText, sanitizeText);
-      const headStr = headLines.join('\n');
-      const tailStr = tailLines.join('\n');
-      if (headStr && tailStr) {
-        const summaryOverhead = summaryText ? Array.from(`【摘要】\n${summaryText}\n\n【对话】\n`).length : Array.from('【对话】\n').length;
-        const dialogueBudget = Math.max(200, BOT_MEMORY_MAX_SESSION_CHARS - summaryOverhead);
-        const markerLen = Array.from(MIDDLE_OMITTED_MARKER).length;
-        const avail = Math.max(0, dialogueBudget - markerLen);
-        const headBudget = Math.floor(avail * 0.6);
-        const tailBudget = avail - headBudget;
-        const headChars = Array.from(headStr);
-        const tailChars = Array.from(tailStr);
-        const keptHead = headChars.length <= headBudget ? headStr : headChars.slice(0, headBudget).join('');
-        const keptTail = tailChars.length <= tailBudget ? tailStr : tailChars.slice(tailChars.length - tailBudget).join('');
-        dialogueText = `${keptHead}${MIDDLE_OMITTED_MARKER}${keptTail}`;
-      } else {
-        dialogueText = headStr || tailStr;
-      }
+      const headNonEmpty = eventsRead.headText.split('\n').filter((l) => l.trim().length > 0);
+      const tailNonEmpty = eventsRead.tailText.split('\n').filter((l) => l.trim().length > 0);
+      const headRecords = headNonEmpty.slice(0, headRecordBudget);
+      const tailRecords = tailNonEmpty.slice(Math.max(0, tailNonEmpty.length - tailRecordBudget));
+      const headStr = extractDialogueLinesFromJsonlRecords(headRecords, sanitizeText).join('\n');
+      const tailStr = extractDialogueLinesFromJsonlRecords(tailRecords, sanitizeText).join('\n');
+      dialogueText = combineHeadTailDialogue(headStr, tailStr, summaryText);
     }
   }
 
@@ -538,6 +634,25 @@ export function readFullTraceSessionText(
   if (dialogueText) parts.push(`【对话】\n${dialogueText}`);
   const combined = parts.join('\n\n');
   const fullText = combined ? clipHeadTail(combined, BOT_MEMORY_MAX_SESSION_CHARS) : '';
+  return {
+    summaryText,
+    dialogueText,
+    fullText,
+    titleHint,
+    eventsFingerprint: eventsRead?.fingerprint,
+  };
+}
+
+export function readFullTraceSessionText(
+  sessionDir: string,
+  meta: Pick<OncallTraceMeta, 'sessionId' | 'chatId' | 'larkAppId'>,
+  sanitizeText: (raw: string) => string = (raw) => __botMemoryCompilerBridge.sanitizeCompiledText(raw),
+): { summaryText: string; dialogueText: string; fullText: string; titleHint: string } {
+  const { summaryText, dialogueText, fullText, titleHint } = readFullTraceSessionTextWithFingerprint(
+    sessionDir,
+    meta,
+    sanitizeText,
+  );
   return { summaryText, dialogueText, fullText, titleHint };
 }
 
@@ -876,7 +991,8 @@ export function parseAndValidateMemoryCompilePlan(
         action: 'update',
         targetPath: rawOp.targetPath,
         title: cleanTitle,
-        summary: cleanSummary || existing.summary,
+        summary: cleanSummary,
+        summaryProvided: cleanSummary.length > 0,
         body: rawOp.body,
         sources,
         referencedInboxPaths,
@@ -1179,10 +1295,14 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
     const remaining = BOT_MEMORY_MAX_RECENT_TOTAL_CHARS - recentTotalChars;
     if (remaining < 100) break;
     const perPageLimit = Math.min(BOT_MEMORY_MAX_RECENT_PAGE_CHARS, remaining);
+    const normalizedOriginal = page.body.replace(/\r\n?/g, '\n').trim();
     const sanitizedBody = __botMemoryCompilerBridge.sanitizeCompiledText(page.body).trim();
     const sanitizedChars = Array.from(sanitizedBody).length;
-    const isFullBody = sanitizedChars <= perPageLimit;
-    const excerpt = isFullBody ? sanitizedBody : clipHeadTail(sanitizedBody, perPageLimit);
+    // R2-P1-10: Full-page replacement is ONLY permitted when sanitization is 100% lossless
+    // AND the entire body fits inside the prompt budget.
+    const isLossless = sanitizedBody === normalizedOriginal;
+    const isFullBody = isLossless && sanitizedChars <= perPageLimit;
+    const excerpt = sanitizedChars <= perPageLimit ? sanitizedBody : clipHeadTail(sanitizedBody, perPageLimit);
     page.fullBodyIncluded = isFullBody;
     recentTotalChars += Array.from(excerpt).length;
     recentPages.push({
@@ -1217,16 +1337,41 @@ interface SingleBatchOutcome {
   commitSha: string | null;
   compiledAt: string;
   queueProgressed: boolean;
+  hasRemainingWork: boolean;
+  settledFinalRunSeq: boolean;
 }
 
-function isIgnorableSkippedInboxLintError(
-  rawError: string,
+function isIgnorableSkippedInboxLintIssue(
+  issue: BotMemoryLintIssue,
   skippedInboxSet: ReadonlySet<string>,
 ): boolean {
   if (skippedInboxSet.size === 0) return false;
-  const issue = parseLintIssue(rawError);
   if (!issue.file || !skippedInboxSet.has(issue.file)) return false;
   return issue.code === 'gate_1' || issue.code === 'gate_3';
+}
+
+function mergeAppendSummary(existingSummary: string, modelSummary: string): string {
+  const existingClean = existingSummary.trim();
+  const nextClean = modelSummary.trim();
+  if (!nextClean) return existingClean;
+  if (!existingClean || nextClean.includes(existingClean)) {
+    return truncateChars(nextClean, BOT_MEMORY_MAX_OP_SUMMARY_CHARS);
+  }
+  if (existingClean.includes(nextClean)) {
+    return truncateChars(existingClean, BOT_MEMORY_MAX_OP_SUMMARY_CHARS);
+  }
+  const combined = `${existingClean}；${nextClean}`;
+  if (Array.from(combined).length <= BOT_MEMORY_MAX_OP_SUMMARY_CHARS) {
+    return combined;
+  }
+  // Keep both existing context and newly appended summary within the 140-char limit.
+  const sepStr = '；';
+  const nextBudget = Math.min(
+    Array.from(nextClean).length,
+    Math.floor((BOT_MEMORY_MAX_OP_SUMMARY_CHARS - sepStr.length) * 0.55),
+  );
+  const existingBudget = Math.max(16, BOT_MEMORY_MAX_OP_SUMMARY_CHARS - sepStr.length - nextBudget);
+  return `${truncateChars(existingClean, existingBudget)}${sepStr}${truncateChars(nextClean, nextBudget)}`;
 }
 
 async function runSingleCompileBatch(
@@ -1241,7 +1386,12 @@ async function runSingleCompileBatch(
     skippedTraces: number;
     touchedPages: Set<string>;
   },
-  jobHandle?: ActiveCompileJob,
+  runMeta: {
+    runId: string;
+    batchIdx: number;
+    maxBatches: number;
+    jobHandle?: ActiveCompileJob;
+  },
 ): Promise<SingleBatchOutcome> {
   const bridge = __botMemoryCompilerBridge;
   const resolved = bridge.resolveOptions(opts);
@@ -1253,20 +1403,21 @@ async function runSingleCompileBatch(
     throw new BotMemoryError(409, 'compile_aborted');
   }
 
-  // Phase 1 (inside per-wiki lock): snapshot pending materials, existing pages, etags, and trace policy.
-  const snapshot = await bridge.withPinnedWikiLock(appId, opts, async ({ bot, inspected }) => {
+  // Phase 1 (inside per-wiki lock): reconcile any pending settlement, discover candidates,
+  // load ONLY the selected batch's full trace content + fingerprints, snapshot existing pages.
+  const phase1 = await bridge.withPinnedWikiLock(appId, opts, async ({ bot, inspected }) => {
     if (signal.aborted) {
       throw new BotMemoryError(409, 'compile_aborted');
     }
     const canonicalRoot = inspected.canonicalRoot;
-    const state = bridge.readBotMemoryState(resolved.stateDir, appId);
+    let state = await bridge.reconcilePendingSettlement(appId, canonicalRoot, resolved);
     const processedInboxSet = new Set(state.processedInbox);
     const processedTraceSet = new Set(state.processedTraces);
+    const skippedTraceSet = new Set(state.skippedTraces);
     const traceState = bridge.resolveTraceState(bot, resolved.homeDir);
     const tracePolicy = bridge.captureTracePolicySnapshot(bot, resolved.homeDir);
 
-    // P2-02: Reuse unified readable inbox collector so oversized/symlink/non-regular inbox notes
-    // are skipped with a warning (left untouched) without blocking healthy notes and traces.
+    // P2-02 / R2-P2-03: Skip unreadable, oversized (>256 KiB), >50-line, symlink, or non-regular inbox notes.
     const { readable: readableInboxFiles, skippedPaths: skippedInboxPaths } =
       bridge.collectReadablePendingInboxFiles(canonicalRoot, processedInboxSet);
 
@@ -1296,15 +1447,26 @@ async function runSingleCompileBatch(
 
     const traceSources = bridge.collectFormalPageTraceSources(canonicalRoot);
     for (const s of traceSources) processedTraceSet.add(s);
-    const pendingTraces = await bridge.collectPendingTracesForCompiler(
+
+    const discovery = await bridge.discoverPendingTraceCandidates(
       appId,
       bot,
       resolved,
       traceState,
       processedTraceSet,
+      skippedTraceSet,
+      state.skippedTraceWatermark,
+      state.traceScanCursor,
+    );
+    state = await bridge.persistTraceScanStateIfChanged(
+      resolved,
+      appId,
+      state,
+      discovery,
+      traceState.resolvedTraceDir,
     );
 
-    // Re-verify binding & root after async trace scan.
+    // Re-verify binding & root after async trace candidate discovery.
     bridge.assertBotCurrent(appId, bot, resolved);
     const postScanGlobal = bridge.readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
     const postScanInspected = bridge.requireValidWikiForOperation(bot, resolved, postScanGlobal);
@@ -1312,11 +1474,55 @@ async function runSingleCompileBatch(
       throw new BotMemoryError(409, 'configuration_changed');
     }
 
-    if (pendingInbox.length === 0 && pendingTraces.length === 0) {
+    // R2-P2-02: Separate candidate discovery from content loading.
+    // First select inbox items up to batch cap, then load ONLY the selected <= 8 traces from disk.
+    const inboxSelected = selectMemoryCompileBatch(pendingInbox, [], {
+      maxInbox: BOT_MEMORY_MAX_BATCH_INBOX,
+      maxTraces: 0,
+      maxChars: BOT_MEMORY_MAX_BATCH_CHARS,
+    });
+    const batchInbox = inboxSelected.batchInbox;
+    let totalChars = inboxSelected.totalChars;
+    const batchTraces: PendingTraceMaterial[] = [];
+    const protection = new bridge.ProtectedResultStore(resolved.dataDir);
+    let inspectedCandidateCount = 0;
+
+    if (traceState.resolvedTraceDir && discovery.candidates.length > 0) {
+      for (const candidate of discovery.candidates) {
+        if (batchTraces.length >= BOT_MEMORY_MAX_BATCH_TRACES) break;
+        inspectedCandidateCount += 1;
+        const loaded = bridge.loadPendingTraceMaterial(
+          candidate,
+          appId,
+          bot,
+          tracePolicy,
+          discovery.restrictedSessions,
+          protection,
+          traceState.resolvedTraceDir,
+        );
+        if (!loaded) continue;
+        const normalizedPrompt = clipHeadTail(loaded.promptText, BOT_MEMORY_MAX_BATCH_CHARS);
+        const chars = Array.from(normalizedPrompt).length;
+        if (batchInbox.length + batchTraces.length > 0 && totalChars + chars > BOT_MEMORY_MAX_BATCH_CHARS) {
+          // Put this candidate back as remaining work for the next batch.
+          inspectedCandidateCount -= 1;
+          break;
+        }
+        batchTraces.push(
+          normalizedPrompt === loaded.promptText ? loaded : { ...loaded, promptText: normalizedPrompt },
+        );
+        totalChars += chars;
+      }
+    }
+
+    if (batchInbox.length === 0 && batchTraces.length === 0) {
       return null;
     }
 
-    const { batchInbox, batchTraces } = selectMemoryCompileBatch(pendingInbox, pendingTraces);
+    const hasRemainingWork =
+      pendingInbox.length > batchInbox.length
+      || discovery.candidates.length > inspectedCandidateCount;
+
     const { catalog, recentPages, editablePages } = snapshotExistingFormalPages(canonicalRoot);
 
     const inboxByRelPath = new Map<string, PendingInboxMaterial>();
@@ -1333,7 +1539,7 @@ async function runSingleCompileBatch(
       traceBySourceId.set(`trace:${trace.traceKey}`, trace);
     }
 
-    return {
+    const snapshot: BotMemoryCompileBatchSnapshot = {
       canonicalRoot,
       compiledAt,
       dateStr,
@@ -1348,10 +1554,11 @@ async function runSingleCompileBatch(
       editablePages,
       tracePolicy,
       skippedInboxPaths,
-    } satisfies BotMemoryCompileBatchSnapshot;
+    };
+    return { snapshot, hasRemainingWork };
   });
 
-  if (!snapshot) {
+  if (!phase1) {
     return {
       hasWork: false,
       changed: false,
@@ -1362,8 +1569,12 @@ async function runSingleCompileBatch(
       commitSha: null,
       compiledAt,
       queueProgressed: false,
+      hasRemainingWork: false,
+      settledFinalRunSeq: false,
     };
   }
+
+  const { snapshot, hasRemainingWork } = phase1;
 
   // Phase 2 (OUTSIDE any lock): invoke the bot's own no-tool sandboxed analyzer.
   if (signal.aborted) {
@@ -1391,8 +1602,8 @@ async function runSingleCompileBatch(
   const plan = parseAndValidateMemoryCompilePlan(rawOutput, snapshot);
 
   // Phase 3 (inside per-wiki lock): re-verify binding, root, target etags, inbox hashes,
-  // live trace policy & protection store, apply mutations, lint (full rollback on failure),
-  // single git --only commit, persist state.
+  // live trace policy, protection store, AND every trace's meta/summary/events snapshot,
+  // apply mutations, lint, journal pendingSettlement, single git --only commit, settle state.
   return bridge.withPinnedWikiLock(appId, opts, async ({ bot, inspected }) => {
     if (signal.aborted) {
       throw new BotMemoryError(409, 'compile_aborted');
@@ -1421,9 +1632,7 @@ async function runSingleCompileBatch(
       }
     }
 
-    // P1-02: Re-verify ALL inbox notes that entered this batch snapshot (covering every
-    // snapshotted, referenced, and consumed note). If any was deleted, replaced with a
-    // symlink/non-regular file, or modified, abort the entire batch with 409 conflict.
+    // P1-02: Re-verify ALL inbox notes that entered this batch snapshot.
     for (const snapInbox of snapshot.batchInbox) {
       const st = tryLstat(snapInbox.absPath);
       if (!st || st.isSymbolicLink() || !st.isFile()) {
@@ -1449,8 +1658,8 @@ async function runSingleCompileBatch(
       }
     }
 
-    // P1-03: Re-read live bot configuration and ProtectedResultStore inside the lock to
-    // verify that every trace in this batch is still eligible and policy has not tightened.
+    // R2-P1-01 & R2-P1-02: Re-verify live bot config, ProtectedResultStore, AND every
+    // snapshotted trace's directory identity + meta/summary/events content right before writes.
     if (snapshot.batchTraces.length > 0) {
       const liveBot = bridge.getRegisteredBotOrThrow(appId);
       const livePolicy = bridge.captureTracePolicySnapshot(liveBot, resolved.homeDir);
@@ -1471,21 +1680,14 @@ async function runSingleCompileBatch(
         }
       }
       for (const trace of snapshot.batchTraces) {
-        if (!bridge.isTraceEligibleUnderPolicy(livePolicy, trace)) {
-          throw new BotMemoryError(409, 'configuration_changed');
-        }
-        if (liveRestrictedSessions.has(trace.sessionId)) {
-          throw new BotMemoryError(409, 'configuration_changed');
-        }
-        let sessionProtected = true;
-        try {
-          sessionProtected = liveProtection.sessionHasProtection(appId, trace.sessionId);
-        } catch {
-          sessionProtected = true;
-        }
-        if (sessionProtected) {
-          throw new BotMemoryError(409, 'configuration_changed');
-        }
+        bridge.verifyTraceSessionSnapshot(
+          trace,
+          appId,
+          liveBot,
+          livePolicy,
+          liveRestrictedSessions,
+          liveProtection,
+        );
       }
     }
 
@@ -1501,32 +1703,42 @@ async function runSingleCompileBatch(
       .map((sid) => snapshot.traceBySessionId.get(sid)?.traceKey)
       .filter((k): k is string => Boolean(k));
 
+    const queueProgressed =
+      newlyProcessedInbox.length > 0 || consumedTraceKeys.length > 0 || skippedTraceKeys.length > 0;
+    const isFinalBatch =
+      !hasRemainingWork
+      || !queueProgressed
+      || runMeta.batchIdx >= runMeta.maxBatches - 1;
+
     const hasWikiMutations = plan.operations.length > 0 || verifiedInboxToArchive.length > 0;
     let commitSha: string | null = null;
     let finalTouchedPages: string[] = [];
     let lintWarnings = 0;
 
-    // P1-07: Once we enter the atomic commit phase (disk writes -> lint -> git -> state),
-    // expose a settlement barrier on the active job so concurrent disable/re-root waits
-    // for the full sequence to finish cleanly before mutating bot wiki config.
+    // P1-07 / R2-P1-04: Expose settlement barrier once entering irreversible commit phase.
     let releaseCommitPhase: (() => void) | undefined;
-    if (jobHandle) {
-      jobHandle.commitPhasePromise = new Promise<void>((resolvePhase) => {
+    if (runMeta.jobHandle) {
+      runMeta.jobHandle.commitPhasePromise = new Promise<void>((resolvePhase) => {
         releaseCommitPhase = resolvePhase;
       });
     }
 
     try {
+      let backup: InstanceType<typeof bridge.WikiBackupTracker> | undefined;
+      let touchedGitPaths: string[] = [];
       if (hasWikiMutations) {
         const skippedInboxSet = new Set(snapshot.skippedInboxPaths ?? []);
-        const preExistingSkippedErrors = skippedInboxSet.size > 0
+        const preExistingSkippedErrorMessages = skippedInboxSet.size > 0
           ? new Set(
-              lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES })
-                .errors.filter((e) => isIgnorableSkippedInboxLintError(e, skippedInboxSet)),
+              bridge.lintReportIssues(
+                lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES }),
+              )
+                .filter((issue) => isIgnorableSkippedInboxLintIssue(issue, skippedInboxSet))
+                .map((issue) => issue.message),
             )
           : new Set<string>();
 
-        const backup = new bridge.WikiBackupTracker(canonicalRoot);
+        backup = new bridge.WikiBackupTracker(canonicalRoot);
         const touchedPageSet = new Set<string>();
         const touchedGitSet = new Set<string>();
 
@@ -1607,26 +1819,30 @@ async function runSingleCompileBatch(
               let finalTitle: string;
               let finalSummary: string;
               let finalBody: string;
+              const sanitizedModelSummary = op.summaryProvided
+                ? bridge.sanitizeCompiledText(op.summary).trim()
+                : '';
 
               if (existing.fullBodyIncluded === true) {
-                // P1-01: Full-page replacement is only permitted when the model received the
-                // complete untruncated body, and the cleaned final body must also pass the
-                // non-wipe guard.
+                // R2-P1-10 & R2-P2-09: Full-page replacement only when sanitization was lossless
+                // and full body fit in budget; when model omits summary, derive from new body (never stale summary).
                 if (existing.bodyChars >= 200 && Array.from(sanitizedBody).length < 20) {
                   throw new BotMemoryError(502, 'invalid_compiler_output');
                 }
                 finalTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
                 finalBody = sanitizedBody;
-                finalSummary = bridge.sanitizeCompiledText(op.summary) || bridge.deriveSummary(finalBody, finalTitle);
+                finalSummary = sanitizedModelSummary || bridge.deriveSummary(finalBody, finalTitle);
               } else {
-                // P1-01: Non-destructive append mode for pages whose full body was NOT sent to
-                // the model (catalog-only or truncated excerpt). Never overwrite manual disk body.
+                // Non-destructive append mode preserves original disk body intact.
+                // R2-P2-09: Merge model-supplied summary with existing summary when provided.
                 const sectionTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
                 const preservedOriginal = existing.body.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
                 const appendBlock = `### ${dateStr} · ${sectionTitle}\n\n${sanitizedBody}`;
                 finalTitle = existing.title;
                 finalBody = preservedOriginal ? `${preservedOriginal}\n\n${appendBlock}` : appendBlock;
-                finalSummary = existing.summary || bridge.deriveSummary(finalBody, finalTitle);
+                finalSummary = sanitizedModelSummary
+                  ? mergeAppendSummary(existing.summary, sanitizedModelSummary)
+                  : (existing.summary || bridge.deriveSummary(finalBody, finalTitle));
               }
 
               const mergedSources = [...existing.sources, ...op.sources];
@@ -1685,48 +1901,95 @@ async function runSingleCompileBatch(
           touchedGitSet.add('log.md');
 
           const lint = lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
-          const blockingLintErrors = lint.errors.filter((e) => !preExistingSkippedErrors.has(e));
-          if (blockingLintErrors.length > 0) {
+          const lintIssues = bridge.lintReportIssues(lint);
+          const blockingIssues = lintIssues.filter((issue) => !preExistingSkippedErrorMessages.has(issue.message));
+          if (blockingIssues.length > 0) {
             throw new BotMemoryError(409, 'lint_failed', {
-              errors: blockingLintErrors.map(parseLintIssue),
+              errors: blockingIssues,
             });
           }
           lintWarnings = lint.warnings.length;
           finalTouchedPages = touchedPages;
+          touchedGitPaths = [...touchedGitSet].sort(compareAscii);
         } catch (err) {
           backup.restore();
+          throw err;
+        }
+      }
+
+      const batchChanged = finalTouchedPages.length > 0 || newlyProcessedInbox.length > 0;
+      const nextSummary: BotMemoryCompileSummary = {
+        compiledAt,
+        changed: accumulatedSummary.changed || batchChanged,
+        processedInbox: accumulatedSummary.processedInbox + newlyProcessedInbox.length,
+        processedTraces: accumulatedSummary.processedTraces + consumedTraceKeys.length,
+        skippedTraces: accumulatedSummary.skippedTraces + skippedTraceKeys.length,
+        touchedPages: [...new Set([...accumulatedSummary.touchedPages, ...finalTouchedPages])].sort(compareAscii),
+      };
+
+      // R2-P1-04: Persist durable `pendingSettlement` right BEFORE `git commit` inside
+      // `wikiLock -> stateLock` so any post-commit crash or state-write error auto-recovers.
+      if (hasWikiMutations) {
+        const repoState = await bridge.inspectGitRepoState(canonicalRoot, resolved.homeDir);
+        const hasGitRepo = repoState === 'git_repo';
+        let preCommitHead: string | null = null;
+        if (hasGitRepo) {
+          const headProbe = await bridge.probeGitHead(canonicalRoot, resolved.homeDir);
+          if (headProbe.status === 'present') preCommitHead = headProbe.sha;
+        }
+        const pendingRecord: PendingCompileSettlement = {
+          runId: runMeta.runId,
+          wikiRoot: canonicalRoot,
+          preCommitHead,
+          hasGitRepo,
+          compiledAt,
+          newlyProcessedInbox,
+          consumedTraceKeys,
+          skippedTraceKeys,
+          touchedPages: finalTouchedPages,
+          lintWarnings,
+          hasWikiMutations,
+          summary: nextSummary,
+          isFinalBatch,
+        };
+        try {
+          await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+            fresh.pendingSettlement = pendingRecord;
+          });
+        } catch (err) {
+          backup?.restore();
           throw err;
         }
 
         const commitRes = await bridge.gitCommitExactPaths(
           canonicalRoot,
           resolved.homeDir,
-          [...touchedGitSet].sort(compareAscii),
+          touchedGitPaths,
           `compile: ${newlyProcessedInbox.length} notes, ${consumedTraceKeys.length} traces`,
         );
         if (!commitRes.ok) {
-          backup.restore();
+          backup?.restore();
+          try {
+            await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+              if (fresh.pendingSettlement?.runId === runMeta.runId) {
+                fresh.pendingSettlement = null;
+              }
+            });
+          } catch { /* best effort */ }
           throw new BotMemoryError(commitRes.status, commitRes.error);
         }
+        backup?.dispose();
         commitSha = commitRes.sha;
       }
 
-      const batchChanged = finalTouchedPages.length > 0 || newlyProcessedInbox.length > 0;
-      accumulatedSummary.changed = accumulatedSummary.changed || batchChanged;
-      accumulatedSummary.processedInbox += newlyProcessedInbox.length;
-      accumulatedSummary.processedTraces += consumedTraceKeys.length;
-      accumulatedSummary.skippedTraces += skippedTraceKeys.length;
+      accumulatedSummary.changed = nextSummary.changed;
+      accumulatedSummary.processedInbox = nextSummary.processedInbox;
+      accumulatedSummary.processedTraces = nextSummary.processedTraces;
+      accumulatedSummary.skippedTraces = nextSummary.skippedTraces;
       for (const p of finalTouchedPages) accumulatedSummary.touchedPages.add(p);
 
-      const runSummary: BotMemoryCompileSummary = {
-        compiledAt,
-        changed: accumulatedSummary.changed,
-        processedInbox: accumulatedSummary.processedInbox,
-        processedTraces: accumulatedSummary.processedTraces,
-        skippedTraces: accumulatedSummary.skippedTraces,
-        touchedPages: [...accumulatedSummary.touchedPages].sort(compareAscii),
-      };
-
+      // Post-commit state settlement inside `wikiLock -> stateLock`.
+      // R2-P2-05: Only increment `runSeq` once on final run settlement (`isFinalBatch === true`).
       await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
         bridge.assertBotCurrent(appId, bot, resolved);
         const stateGlobal = bridge.readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
@@ -1734,20 +1997,28 @@ async function runSingleCompileBatch(
         if (!stateInspected.valid || !sameCanonicalWikiPath(stateInspected.canonicalRoot, canonicalRoot)) {
           throw new BotMemoryError(409, 'configuration_changed');
         }
+        if (fresh.activeRunId && fresh.activeRunId !== runMeta.runId) {
+          return;
+        }
         fresh.processedInbox.push(...newlyProcessedInbox);
-        fresh.processedTraces.push(...consumedTraceKeys, ...skippedTraceKeys);
+        fresh.processedTraces.push(...consumedTraceKeys);
+        fresh.skippedTraces.push(...skippedTraceKeys);
         fresh.lastCompiledAt = compiledAt;
         fresh.lastError = null;
         fresh.lastErrorAt = null;
-        fresh.lastResult = runSummary;
-        fresh.runSeq = (fresh.runSeq ?? 0) + 1;
+        fresh.lastResult = nextSummary;
+        fresh.pendingSettlement = null;
         if (hasWikiMutations) {
           fresh.lastLint = { status: 'pass', warnings: lintWarnings, errors: 0 };
         }
+        if (isFinalBatch) {
+          fresh.runSeq = (fresh.runSeq ?? 0) + 1;
+          fresh.lastRunId = runMeta.runId;
+          if (fresh.activeRunId === runMeta.runId) {
+            fresh.activeRunId = null;
+          }
+        }
       });
-
-      const queueProgressed =
-        newlyProcessedInbox.length > 0 || consumedTraceKeys.length > 0 || skippedTraceKeys.length > 0;
 
       return {
         hasWork: true,
@@ -1759,19 +2030,54 @@ async function runSingleCompileBatch(
         commitSha,
         compiledAt,
         queueProgressed,
+        hasRemainingWork,
+        settledFinalRunSeq: isFinalBatch,
       };
     } finally {
-      if (jobHandle) {
-        jobHandle.commitPhasePromise = null;
+      if (runMeta.jobHandle) {
+        runMeta.jobHandle.commitPhasePromise = null;
       }
       releaseCommitPhase?.();
     }
   });
 }
 
+async function persistCompileSuccessSettlementSafely(
+  appId: string,
+  opts: BotMemoryOptions | undefined,
+  runId: string,
+  summary: BotMemoryCompileSummary | null,
+): Promise<void> {
+  const bridge = __botMemoryCompilerBridge;
+  const resolved = bridge.resolveOptions(opts);
+  if (resolved.current && !resolved.current()) return;
+  if (!existsSync(resolved.stateDir)) return;
+  try {
+    bridge.getRegisteredBotOrThrow(appId);
+  } catch {
+    return;
+  }
+  try {
+    await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+      if (fresh.activeRunId && fresh.activeRunId !== runId) return;
+      fresh.lastError = null;
+      fresh.lastErrorAt = null;
+      if (summary) fresh.lastResult = summary;
+      fresh.lastRunId = runId;
+      if (fresh.activeRunId === runId) {
+        fresh.activeRunId = null;
+      }
+      fresh.runSeq = (fresh.runSeq ?? 0) + 1;
+    });
+  } catch (persistErr) {
+    logger.warn(`[bot-memory] failed to persist compile success state: ${persistErr instanceof Error ? persistErr.message : String(persistErr)}`);
+  }
+}
+
 async function persistCompileFailureSafely(
   appId: string,
   opts: BotMemoryOptions | undefined,
+  runId: string,
   err: unknown,
 ): Promise<void> {
   const bridge = __botMemoryCompilerBridge;
@@ -1787,8 +2093,13 @@ async function persistCompileFailureSafely(
   const errorAt = resolved.now().toISOString();
   try {
     await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+      if (fresh.activeRunId && fresh.activeRunId !== runId) return;
       fresh.lastError = code;
       fresh.lastErrorAt = errorAt;
+      fresh.lastRunId = runId;
+      if (fresh.activeRunId === runId) {
+        fresh.activeRunId = null;
+      }
       fresh.runSeq = (fresh.runSeq ?? 0) + 1;
     });
   } catch (persistErr) {
@@ -1798,10 +2109,16 @@ async function persistCompileFailureSafely(
 
 export function getBotMemoryCompileJobState(appId: string): BotMemoryCompileJobState {
   const job = activeCompileJobs.get(appId);
-  if (!job || job.aborted) {
+  // R2-P2-05: Keep reporting `running` while an aborted job is still settling state,
+  // so UI polls never observe `idle` before `lastError` & `runSeq` are durably persisted.
+  if (!job) {
     return { status: 'idle', startedAt: null };
   }
-  return { status: 'running', startedAt: job.startedAt };
+  return { status: 'running', startedAt: job.startedAt, runId: job.runId };
+}
+
+export function getActiveBotMemoryCompileStateDir(appId: string): string | undefined {
+  return activeCompileJobs.get(appId)?.stateDir;
 }
 
 export async function waitForBotMemoryCommitSettlement(appId: string): Promise<void> {
@@ -1810,13 +2127,36 @@ export async function waitForBotMemoryCommitSettlement(appId: string): Promise<v
   await job.commitPhasePromise.catch(() => undefined);
 }
 
+/**
+ * Waits unconditionally for any active Phase 3 commit barrier, and if the job has been
+ * aborted (not in commit phase), gives it a brief window to finish its final state settlement
+ * without blocking forever if an external analyzer ignores AbortSignal.
+ * MUST NOT be called while holding `botMemoryStateLock(appId)`.
+ */
+export async function waitForBotMemoryAbortOrCommitSettlement(appId: string): Promise<void> {
+  const job = activeCompileJobs.get(appId);
+  if (!job) return;
+  if (job.commitPhasePromise) {
+    await job.commitPhasePromise.catch(() => undefined);
+  }
+  if (activeCompileJobs.get(appId) === job && job.aborted) {
+    await Promise.race([
+      job.promise.catch(() => undefined),
+      new Promise<void>((resolveTimer) => {
+        const t = setTimeout(resolveTimer, 300);
+        t.unref?.();
+      }),
+    ]);
+  }
+}
+
 export function abortBotMemoryCompile(appId?: string): void {
   if (appId !== undefined) {
     const job = activeCompileJobs.get(appId);
     if (!job) return;
     job.aborted = true;
-    // P1-07: Never delete activeCompileJobs here; the job's finally block removes it
-    // only after rollback/state settlement completes.
+    // Never delete activeCompileJobs here; the job's finally block removes it
+    // only after rollback & final state settlement complete.
     job.controller.abort(new BotMemoryError(409, 'compile_aborted'));
     return;
   }
@@ -1862,10 +2202,8 @@ export async function triggerBotMemoryCompile(
         overview,
       };
     }
-    // Wait for any in-flight commit settlement of a previously aborted job before starting anew.
-    if (existing.commitPhasePromise) {
-      await existing.commitPhasePromise.catch(() => undefined);
-    }
+    // Wait for any in-flight commit or abort settlement of the previously aborted job before starting anew.
+    await waitForBotMemoryAbortOrCommitSettlement(appId);
   }
 
   // Quick check whether there is any pending work before starting a background job.
@@ -1903,6 +2241,7 @@ export async function triggerBotMemoryCompile(
 
   const controller = new AbortController();
   const startedAt = resolved.now().toISOString();
+  const runId = `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
 
   let kickOff!: () => void;
   const readyToRun = new Promise<void>((resolveReady) => {
@@ -1911,6 +2250,8 @@ export async function triggerBotMemoryCompile(
 
   const job: ActiveCompileJob = {
     appId,
+    runId,
+    stateDir: resolved.stateDir,
     startedAt,
     controller,
     aborted: false,
@@ -1930,15 +2271,11 @@ export async function triggerBotMemoryCompile(
     let lastCommitSha: string | null = null;
     let lastCompiledAt = startedAt;
     let committedBatches = 0;
+    let settledFinalRunSeq = false;
 
     try {
       for (let batchIdx = 0; batchIdx < BOT_MEMORY_MAX_BATCHES_PER_RUN; batchIdx += 1) {
         if (controller.signal.aborted) {
-          if (committedBatches > 0) {
-            // An earlier batch already finished its atomic commit + state settlement;
-            // stop cleanly without starting another batch or overwriting lastError.
-            break;
-          }
           throw new BotMemoryError(409, 'compile_aborted');
         }
         const outcome = await runSingleCompileBatch(
@@ -1947,16 +2284,39 @@ export async function triggerBotMemoryCompile(
           opts,
           controller.signal,
           accumulated,
-          job,
+          {
+            runId,
+            batchIdx,
+            maxBatches: BOT_MEMORY_MAX_BATCHES_PER_RUN,
+            jobHandle: job,
+          },
         );
         if (!outcome.hasWork) break;
         committedBatches += 1;
         if (outcome.commitSha) lastCommitSha = outcome.commitSha;
         lastCompiledAt = outcome.compiledAt;
-        if (!outcome.queueProgressed) break;
+        if (outcome.settledFinalRunSeq) {
+          settledFinalRunSeq = true;
+          break;
+        }
+        if (!outcome.queueProgressed || !outcome.hasRemainingWork) break;
       }
 
-      // All batch state (lastResult, lastError=null, runSeq) is already persisted;
+      if (!settledFinalRunSeq) {
+        const finalSummary: BotMemoryCompileSummary | null = committedBatches > 0
+          ? {
+              compiledAt: lastCompiledAt,
+              changed: accumulated.changed,
+              processedInbox: accumulated.processedInbox,
+              processedTraces: accumulated.processedTraces,
+              skippedTraces: accumulated.skippedTraces,
+              touchedPages: [...accumulated.touchedPages].sort(compareAscii),
+            }
+          : null;
+        await persistCompileSuccessSettlementSafely(appId, opts, runId, finalSummary);
+      }
+
+      // Final run state (lastResult, lastError=null, lastRunId, runSeq) is now durably persisted;
       // mark job idle before building the final sync overview.
       if (activeCompileJobs.get(appId) === job) {
         activeCompileJobs.delete(appId);
@@ -1984,10 +2344,10 @@ export async function triggerBotMemoryCompile(
           : new BotMemoryError(502, 'compiler_failed');
 
       const replaced = activeCompileJobs.has(appId) && activeCompileJobs.get(appId) !== job;
-      if (!replaced) {
-        // P2-07: Persist failure state (lastError, lastErrorAt, runSeq) BEFORE removing
-        // the active job entry in finally so polls never observe idle + stale lastResult.
-        await persistCompileFailureSafely(appId, opts, normalizedErr);
+      if (!replaced && !settledFinalRunSeq) {
+        // R2-P2-05: Persist failure state (lastError, lastErrorAt, lastRunId, runSeq) BEFORE
+        // removing the active job entry in finally so polls never observe idle + stale lastResult.
+        await persistCompileFailureSafely(appId, opts, runId, normalizedErr);
       }
       throw normalizedErr;
     } finally {
@@ -2002,9 +2362,10 @@ export async function triggerBotMemoryCompile(
   job.promise.catch(() => undefined);
   activeCompileJobs.set(appId, job);
 
-  // Clear previous error state before returning 202 so the UI sees clean running status.
+  // Record activeRunId and clear previous error state before returning 202 so the UI sees clean running status.
   try {
     await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+      fresh.activeRunId = runId;
       fresh.lastError = null;
       fresh.lastErrorAt = null;
     });

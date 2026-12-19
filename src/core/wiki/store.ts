@@ -643,7 +643,8 @@ export function writeWikiInboxNote(
       safeCleanupTmp();
     }
 
-    throw new Error(
+    throw taggedWikiError(
+      'slug_exhausted',
       `Unable to allocate unique inbox note filename for "${rendered.baseStem}" after ${MAX_COLLISION_ATTEMPTS} attempts: ${
         lastError instanceof Error ? lastError.message : String(lastError)
       }`,
