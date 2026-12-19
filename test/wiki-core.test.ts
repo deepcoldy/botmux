@@ -1016,8 +1016,9 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     }
 
     // A NBSP-only continuation line is content, not a blank title line (matches
-    // markdown-it isEmpty, which only skips spaces/tabs).
-    const nbspContinuation = '[x]: <>\n"a\n\u00a0"\n\n[x]\n';
+    // markdown-it isEmpty, which only skips spaces/tabs). The NBSP must sit on
+    // its own continuation line so this actually exercises the blank-line guard.
+    const nbspContinuation = '[x]: <> "a\n\u00a0\n"\n\n[x]\n';
     expect(parser.render(nbspContinuation)).toContain('href=""');
     expect(extractReferenceDefinitionLinks(nbspContinuation)).toEqual([
       { rawTarget: '', line: 1, isImage: false },
