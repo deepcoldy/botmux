@@ -150,6 +150,24 @@ describe('session history SWR controller', () => {
     ]);
   });
 
+  it('keeps a warm-only tail whose createTime ties the newest remote timestamp', async () => {
+    sessionHistoryLruCache.put('s-equal-ms', {
+      sessionId: 's-equal-ms', loading: false, hasMore: false, needsRevalidate: true,
+      messages: [
+        { messageId: 'm_old', msgType: 'text', content: 'old', createTime: 1000 },
+        { messageId: 'm_warm_equal_ms', msgType: 'text', content: 'warm equal-ms', createTime: 1000 },
+      ],
+    }, false);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
+      { messageId: 'm_old', msgType: 'text', content: 'old', createTime: 1000 },
+    ]))));
+
+    await act(async () => api.openHistoryById('s-equal-ms'));
+    expect(api.historyState?.messages.map(message => message.messageId)).toEqual(['m_old', 'm_warm_equal_ms']);
+    await flush();
+    expect(api.historyState?.messages.map(message => message.messageId)).toEqual(['m_old', 'm_warm_equal_ms']);
+  });
+
   it('shows a cache hit immediately, revalidates in the background, and drops a late prior-session response', async () => {
     sessionHistoryLruCache.put('s-a', cachedState('s-a', 'old-a'), false);
     sessionHistoryLruCache.put('s-b', cachedState('s-b', 'old-b'), false);

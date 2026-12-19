@@ -64,10 +64,12 @@ function preserveConcurrentHistoryUpdates(
   const latestIds = new Set(latest.map(message => message.messageId).filter(Boolean));
   // A live write shown from the warm cache can be newer than a list response that
   // was already in flight. Keep that tail instead of visibly deleting it on SWR.
+  // Equal timestamps are common on the wire (millisecond clocks tie adjacent
+  // messages) and are not evidence of staleness; match the daemon's `>=` boundary.
   const concurrentTail = previous.filter(message => (
     !(message as HistoryMessageItem & { _optimistic?: boolean })._optimistic
     && message.messageId && !latestIds.has(message.messageId)
-    && typeof message.createTime === 'number' && message.createTime > newestRemoteTime
+    && typeof message.createTime === 'number' && message.createTime >= newestRemoteTime
   ));
   return [...reconciled, ...concurrentTail];
 }
