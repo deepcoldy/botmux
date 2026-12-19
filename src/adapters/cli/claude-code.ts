@@ -1252,7 +1252,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // state file here had zero isolation benefit and only side-effected the (unrelated)
     // file sandbox — binding ~/.claude.json real+writable, weakening its write isolation.
     authPaths: variant.authPaths,
-    skillDelivery: { nativeKind: 'claude-plugin', supportsScopedSession: true, supportsExclusive: false },
+    skillDelivery: { nativeKind: 'claude-plugin', supportsScopedSession: true, supportsExclusive: false, supportsHistoricalCatalogSystemPrompt: true },
 
     /** Prove the resume JSONL exists (or at least the project dir does, so the
      *  sessionId lookup will find it). Conservative: only returns true when we
@@ -1307,7 +1307,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1484,8 +1484,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
       const systemPrompt = buildBotmuxSystemPromptText({ locale, botName, botOpenId, larkAppId, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery: effectiveReplyDelivery, solo, leadOnly: leadOnlyActive, cliId: 'claude-code' });
       // Keep the latest Wiki at the tail so the stable Botmux system prefix
-      // remains cacheable across cold resume and Wiki edits.
-      args.push('--append-system-prompt', wikiSystemPrompt ? `${systemPrompt}\n\n${wikiSystemPrompt}` : systemPrompt);
+      // remains cacheable across cold resume and Wiki edits. Native Skill
+      // revocation sits between the stable prefix and that latest Wiki block.
+      args.push('--append-system-prompt', [systemPrompt, skillSystemPrompt, wikiSystemPrompt].filter(Boolean).join('\n\n'));
       return args;
     },
 

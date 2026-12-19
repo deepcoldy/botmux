@@ -230,7 +230,7 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       global: { plugins: [] },
       dataDir,
       cliId: 'claude-code' as const,
-      adapter: { id: 'claude-code', skillDelivery: { nativeKind: 'claude-plugin' } } as CliAdapter,
+      adapter: { id: 'claude-code', skillDelivery: { nativeKind: 'claude-plugin', supportsHistoricalCatalogSystemPrompt: true } } as CliAdapter,
       workingDir: join(home, 'workspace'),
     };
     const first = prepareCliPluginGeneration({

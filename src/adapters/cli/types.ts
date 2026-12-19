@@ -182,6 +182,9 @@ export interface SkillDeliveryCapability {
   readonly nativeKind: 'claude-plugin' | 'skill-root';
   readonly supportsScopedSession: boolean;
   readonly supportsExclusive: boolean;
+  /** The adapter accepts skillSystemPrompt in buildArgs and delivers it through
+   *  its native system-context channel. Absence selects a visible resume fallback. */
+  readonly supportsHistoricalCatalogSystemPrompt?: true;
 }
 
 export interface McpGatewayInstallSpec {
@@ -483,6 +486,9 @@ export interface CliAdapter {
     hideRateLimitModelNudge?: boolean;
     /** Optional session-scoped skill plugin/root prepared by botmux. */
     skillPluginDir?: string;
+    /** Claude-family native resume: system-level revocation of historical
+     * text Skill catalogs, including sessions upgraded without a ledger. */
+    skillSystemPrompt?: string;
     /** Claude Code only: latest Compiled Wiki block appended to the system prompt,
      * never to the visible PTY user turn. Recomputed on every spawn/resume. */
     wikiSystemPrompt?: string;
@@ -746,8 +752,8 @@ export interface CliAdapter {
 
   /** Immediate submit evidence may come from a history shared by sibling
    *  conversations. Workers must require positive native ownership before using
-   *  it as durable prompt-catalog delivery proof. Direct adapter writes and RPC
-   *  acknowledgements do not set this marker. */
+   *  it as durable prompt-catalog delivery proof. Transports with their own
+   *  direct/RPC acknowledgement leave this marker unset. */
   readonly sharedHistorySubmitEvidence?: true;
 
   /** Write user input to PTY. May fire writes asynchronously (e.g. Aiden delayed Enter).

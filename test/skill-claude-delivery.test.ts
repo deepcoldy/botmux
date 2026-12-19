@@ -81,6 +81,25 @@ describe('Claude scoped skill delivery', () => {
     expect(zero.join('\n')).not.toContain('botmux_wiki_index');
   });
 
+  it('places native Skill revocation before the latest Wiki and keeps both out of zero injection', () => {
+    const adapter = createCliAdapterSync('claude-code');
+    const revocation = 'NATIVE_SKILL_HISTORY_REVOCATION';
+    const wiki = '<botmux_wiki_index root="/wiki">latest index</botmux_wiki_index>';
+    const args = adapter.buildArgs({
+      sessionId: 's1', resume: true, resumeSessionId: 'native-1', skillSystemPrompt: revocation, wikiSystemPrompt: wiki,
+    });
+    const system = args[args.indexOf('--append-system-prompt') + 1] ?? '';
+    expect(system).toContain(revocation);
+    expect(system.indexOf(revocation)).toBeLessThan(system.indexOf(wiki));
+    expect(system.endsWith(`\n\n${wiki}`)).toBe(true);
+
+    const zero = adapter.buildArgs({
+      sessionId: 's1', resume: true, promptInjection: 'none', skillSystemPrompt: revocation, wikiSystemPrompt: wiki,
+    });
+    expect(zero).not.toContain('--append-system-prompt');
+    expect(zero.join('\n')).not.toContain(revocation);
+  });
+
   it('fails native delivery explicitly when the CLI has no scoped native support', () => {
     write(join(root, 'deploy', 'SKILL.md'), '# Deploy');
     const manifest: SessionSkillManifest = {

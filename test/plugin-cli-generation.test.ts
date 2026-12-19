@@ -14,6 +14,9 @@ import { pluginMcpPrivatePath } from '../src/core/plugins/paths.js';
 import { readSessionPluginManifest } from '../src/core/plugins/session-manifest.js';
 import { readSessionSkillManifest, sessionSkillManifestPath } from '../src/core/skills/manifest-store.js';
 import { installLocalSkill } from '../src/services/skill-registry-store.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
+import { createCursorAdapter } from '../src/adapters/cli/cursor.js';
+import { createOhMyPiAdapter } from '../src/adapters/cli/oh-my-pi.js';
 import { accessForPath, buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
 
 function write(file: string, content: string): void {
@@ -38,6 +41,9 @@ describe('CLI plugin generation', () => {
   });
 
   it('zero injection emits no replacement or deferred skill catalog on resume', () => {
+    // Clearing the runtime is independent of global delivery parsing; even a
+    // malformed global file must not break this no-injection path.
+    write(join(home, '.botmux', 'config.json'), '{not-json');
     for (const prompt of ['', '只运行测试']) {
       const result = prepareCliPluginGeneration({ sessionId: 'zero', bot: { larkAppId: 'sub' },
         cliId: 'claude-code', adapter: { id: 'claude-code' } as CliAdapter,
@@ -166,13 +172,14 @@ describe('CLI plugin generation', () => {
       bot: { larkAppId: 'app', skills: { include: ['skill:demo'] } },
       dataDir,
       cliId: 'claude-code' as const,
-      adapter: { id: 'claude-code', skillDelivery: { nativeKind: 'claude-plugin' } } as CliAdapter,
+      adapter: { id: 'claude-code', skillDelivery: { nativeKind: 'claude-plugin', supportsHistoricalCatalogSystemPrompt: true } } as CliAdapter,
       workingDir: join(home, 'proj'),
     };
     const first = prepareCliPluginGeneration({ ...opts, prompt: 'first', replacesPriorGeneration: false });
     expect(first.prompt).toBe('first');
     expect(first.skillCatalog).toBeUndefined();
     expect(first.skillCatalogFingerprint).toBeUndefined();
+    expect(first.skillSystemPrompt).toBeUndefined();
     expect(first.deferredSkillCatalog).toBeUndefined();
     expect(first.skillPluginDir).toBeTruthy();
 
@@ -182,6 +189,7 @@ describe('CLI plugin generation', () => {
     });
     expect(resumed.prompt).toBe('[BOTMUX_CONTINUE]\n继续原任务');
     expect(resumed.skillCatalog).toBeUndefined();
+    expect(resumed.skillSystemPrompt).toContain('historical and revoked');
     expect(resumed.deferredSkillCatalog).toBeUndefined();
 
     write(skillFile, '---\nname: demo\ndescription: Native changed\n---\n# Changed natively');
@@ -192,6 +200,87 @@ describe('CLI plugin generation', () => {
     expect(changed.prompt).toBe('[BOTMUX_CONTINUE]\n继续原任务');
     expect(readFileSync(join(changed.skillPluginDir!, 'skills', 'demo', 'SKILL.md'), 'utf8'))
       .toContain('# Changed natively');
+  });
+
+  it('revokes historical Claude text catalogs through the native resume system prompt, including legacy rows', () => {
+    const source = join(home, 'skill-src', 'legacy');
+    write(join(source, 'SKILL.md'), '---\nname: legacy\ndescription: Legacy visible catalog\n---\n# Legacy');
+    installLocalSkill(source, { link: true });
+    write(join(home, '.botmux', 'config.json'), JSON.stringify({ skills: { delivery: 'prompt' } }));
+    const adapter = { id: 'claude-code', skillDelivery: { nativeKind: 'claude-plugin', supportsHistoricalCatalogSystemPrompt: true } } as CliAdapter;
+    const opts = {
+      sessionId: 'claude-native-legacy-revocation', dataDir, cliId: 'claude-code' as const, adapter,
+      workingDir: join(home, 'proj'),
+    };
+    const visible = prepareCliPluginGeneration({
+      ...opts, bot: { larkAppId: 'app', skills: { include: ['skill:legacy'] } },
+      prompt: 'first', replacesPriorGeneration: false,
+    });
+    expect(visible.prompt).toContain('<botmux_skills');
+
+    write(join(home, '.botmux', 'config.json'), JSON.stringify({ skills: { delivery: 'auto' } }));
+    invalidateGlobalConfigCache();
+    for (const previousSkillCatalogFingerprint of [visible.skillCatalogFingerprint, undefined]) {
+      const resumed = prepareCliPluginGeneration({
+        ...opts, bot: { larkAppId: 'app' }, prompt: '[BOTMUX_CONTINUE]\ncontinue',
+        replacesPriorGeneration: true, previousSkillCatalogFingerprint,
+      });
+      expect(resumed.prompt).toBe('[BOTMUX_CONTINUE]\ncontinue');
+      expect(resumed.skillCatalog).toBeUndefined();
+      expect(resumed.skillSystemPrompt).toBeDefined();
+      expect(resumed.skillSystemPrompt).toContain('<botmux_skills_refresh>');
+      expect(resumed.skillSystemPrompt).toContain('native plugin');
+    }
+
+    // Explicit prompt delivery keeps the existing visible empty replacement,
+    // even when the removed Skill was the final entry and no manifest remains.
+    write(join(home, '.botmux', 'config.json'), JSON.stringify({ skills: { delivery: 'prompt' } }));
+    invalidateGlobalConfigCache();
+    const promptCleared = prepareCliPluginGeneration({
+      ...opts, bot: { larkAppId: 'app' }, prompt: '[BOTMUX_CONTINUE]\ncontinue',
+      replacesPriorGeneration: true, previousSkillCatalogFingerprint: visible.skillCatalogFingerprint,
+    });
+    expect(promptCleared.prompt).toContain('<botmux_skills_refresh>');
+    expect(promptCleared.prompt).toContain('Skills not listed here are no longer available');
+    expect(promptCleared.skillSystemPrompt).toBeUndefined();
+  });
+
+  it('delivers native historical-catalog revocation on Cursor and OMP without weakening fresh delivery', () => {
+    write(join(home, '.botmux', 'config.json'), JSON.stringify({ skills: { delivery: 'auto' } }));
+    invalidateGlobalConfigCache();
+
+    const cursorAdapter = createCursorAdapter('/usr/bin/cursor-agent');
+    const cursorResume = prepareCliPluginGeneration({
+      sessionId: 'cursor-native-revocation', bot: { larkAppId: 'app' }, dataDir,
+      cliId: 'cursor', adapter: cursorAdapter, workingDir: join(home, 'proj'),
+      prompt: '[BOTMUX_CONTINUE]\ncursor', replacesPriorGeneration: true,
+    });
+    expect(cursorResume.skillSystemPrompt).toBeUndefined();
+    expect(cursorResume.prompt).toContain('<botmux_skills_refresh>');
+    expect(cursorResume.prompt).toContain('Skills not listed here are no longer available');
+
+    const cursorFresh = prepareCliPluginGeneration({
+      sessionId: 'cursor-native-revocation-fresh', bot: { larkAppId: 'app' }, dataDir,
+      cliId: 'cursor', adapter: cursorAdapter, workingDir: join(home, 'proj'),
+      prompt: 'fresh', replacesPriorGeneration: false,
+    });
+    expect(cursorFresh.prompt).toBe('fresh');
+    expect(cursorFresh.skillCatalog).toBeUndefined();
+
+    const ompAdapter = createOhMyPiAdapter('/usr/bin/omp');
+    const ompResume = prepareCliPluginGeneration({
+      sessionId: 'omp-native-revocation', bot: { larkAppId: 'app' }, dataDir,
+      cliId: 'oh-my-pi', adapter: ompAdapter, workingDir: join(home, 'proj'),
+      prompt: '[BOTMUX_CONTINUE]\nomp', replacesPriorGeneration: true,
+    });
+    expect(ompResume.prompt).toBe('[BOTMUX_CONTINUE]\nomp');
+    expect(ompResume.skillSystemPrompt).toBeDefined();
+    const env: Record<string, string> = {};
+    ompAdapter.buildArgs({
+      sessionId: 'omp-native-revocation', workingDir: join(home, 'proj'), resume: true,
+      skillSystemPrompt: ompResume.skillSystemPrompt, env,
+    });
+    expect(env.BOTMUX_APPEND_SYSTEM_PROMPT).toContain(ompResume.skillSystemPrompt);
   });
 
   it('keeps explicit prompt delivery as a visible Claude catalog even with native plugin capability', () => {

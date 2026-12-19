@@ -2692,7 +2692,10 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         firstTurnWikiIndexDelivered = true;
         delete cfg.pendingWikiIndexFingerprint;
       }
-      if (firstTurnPromptCatalogDelivered && typeof noteDeliveredPromptCatalogDelivery === 'function') {
+      // Durable delivery needs an accepted turn (or equivalent positive native
+      // proof). Ambiguous means dispatched without ACK/rollout evidence: retain
+      // the in-memory anti-replay state above, but never persist that fingerprint.
+      if (first.outcome === 'accepted' && firstTurnPromptCatalogDelivered && typeof noteDeliveredPromptCatalogDelivery === 'function') {
         noteDeliveredPromptCatalogDelivery(
           { cliId: cfg.cliId, cliSessionId: threadId },
           { skill: firstTurnSkillCatalogDelivered, wiki: firstTurnWikiIndexDelivered },
@@ -4473,6 +4476,7 @@ function refreshCliPluginGeneration(
     );
   }
   cfg.skillPluginDir = generation.skillPluginDir;
+  cfg.skillSystemPrompt = generation.skillSystemPrompt;
   cfg.skillReadonlyRoots = generation.skillReadonlyRoots;
   cfg.wikiReadonlyRoots = generation.wikiReadonlyRoots;
   cfg.wikiRoot = generation.wikiRoot;
@@ -4518,6 +4522,17 @@ function refreshCliPluginGenerationAfterFreshFallback(
   adapter: CliAdapter,
   isolatedDataHome?: string,
 ): void {
+  // The old native target is abandoned for this launch. Do not let a fresh
+  // opening write inherit that identity merely because the daemon has not yet
+  // observed the replacement id. Its next exact native result may rebind the
+  // write; until then a durable report stays unbound and fails safe to re-inject.
+  promptCatalogNativeIdentityEpoch++;
+  cfg.cliSessionId = undefined;
+  if (lastInitConfig?.sessionId === cfg.sessionId) lastInitConfig.cliSessionId = undefined;
+  deliveredPromptCatalog = undefined;
+  deliveredPromptCatalogDirty = false;
+  deliveredPluginSkillCatalogFingerprint = undefined;
+  deliveredWikiIndexFingerprint = undefined;
   const pristine = typeof preRefreshPluginPrompts !== 'undefined'
     ? preRefreshPluginPrompts.get(cfg) : undefined;
   if (pristine) {
@@ -51549,6 +51564,11 @@ async function spawnCliBody(
     effectiveCliSessionId = undefined;
     effectiveAdapterSessionId = cfg.sessionId;
     refreshCliPluginGenerationAfterFreshFallback(cfg, cliAdapter, isolatedAtomcodeHome);
+    // The first generation may have suppressed an unchanged catalog. Fallback
+    // rebuilt it from pristine input, so publish the NEW pending fingerprints to
+    // the init queue instead of returning the stale pre-fallback snapshots.
+    lastSpawnInitialSkillCatalogFingerprint = pendingInitialSkillCatalogFingerprint;
+    lastSpawnInitialWikiIndexFingerprint = pendingInitialWikiIndexFingerprint;
     if (cfg.forkSession) {
       cfg.forkSession = false;
       if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
@@ -52372,6 +52392,7 @@ async function spawnCliBody(
     bypassHookTrust: config.bypassCodexHookTrust,
     hideRateLimitModelNudge: config.hideCodexRateLimitModelNudge,
     skillPluginDir: cfg.skillPluginDir,
+    skillSystemPrompt: cfg.skillSystemPrompt,
     wikiSystemPrompt: cfg.wikiSystemPrompt,
     sandboxSessionDir,
     // Per-bot CODEX_HOME can be enabled without the OS sandbox. Only the latter
@@ -65767,6 +65788,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // tmux panes gone seconds after a cold start), the restart re-delivers
           // it instead of coming up empty, and the turn's end retires it. RPC
           // engines own an accepted turn themselves (same exclusion as flushPending).
+          let argvInput: PendingCliInput | undefined;
           if (!codexRpcEngine && cliAdapter?.passesInitialPromptViaArgs === true) {
             if (effectiveInitialSkillCatalogFingerprint) {
               deliveredPluginSkillCatalogFingerprint = effectiveInitialSkillCatalogFingerprint;
@@ -65774,18 +65796,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             if (effectiveInitialWikiIndexFingerprint) {
               deliveredWikiIndexFingerprint = effectiveInitialWikiIndexFingerprint;
             }
-            if ((effectiveInitialSkillCatalogFingerprint || effectiveInitialWikiIndexFingerprint)
-              && typeof noteDeliveredPromptCatalogDelivery === 'function') {
-              noteDeliveredPromptCatalogDelivery(
-                { cliId: msg.cliId, cliSessionId: msg.cliSessionId },
-                {
-                  skill: !!effectiveInitialSkillCatalogFingerprint,
-                  wiki: !!effectiveInitialWikiIndexFingerprint,
-                },
-              );
-            }
-            const argvInput: PendingCliInput = {
+            // spawn() returning only proves that argv was handed to the process,
+            // not that the CLI consumed its opening turn. Keep the process-local
+            // fingerprints for anti-replay, but leave the durable ledger untouched
+            // until an adapter supplies exact native submission evidence.
+            argvInput = {
               content: effectiveInitialPrompt,
+              ...(effectiveInitialSkillCatalogFingerprint
+                ? { skillCatalogFingerprint: effectiveInitialSkillCatalogFingerprint } : {}),
               ...(msg.turnId ? { turnId: msg.turnId } : {}),
               ...(msg.replyTurnId ? { replyTurnId: msg.replyTurnId } : {}),
               ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
@@ -65796,6 +65814,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               ...(msg.turnCallerOpenId ? { turnCallerOpenId: msg.turnCallerOpenId } : {}),
               ...(msg.atMostOnce ? { noReplay: true } : {}),
             };
+            if (effectiveInitialWikiIndexFingerprint) {
+              pendingItemWikiIndexFingerprints.set(argvInput, effectiveInitialWikiIndexFingerprint);
+            }
+            notePluginSkillCatalogWrite(argvInput);
             inflightInputs.onWrite(argvInput);
           }
           if (lastSpawnArgvDurableInitialPrompt) {
@@ -65816,6 +65838,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               };
             }
             const argvGeneration = cliSpawnGeneration;
+            const argvNativeIdentityEpoch = promptCatalogNativeIdentityEpoch;
             const argvBackend = backend;
             const argvEvidenceTurnId = msg.turnId ?? argvBridgeTurnId;
             const argvWriteStartedAtMs = argvEvidenceStartedAtMs;
@@ -65832,12 +65855,17 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
                 cliInterruptGeneration,
               );
             }
-            const argvIsCurrent = (): boolean => (
+            const argvTransportIsCurrent = (): boolean => (
               cliSpawnGeneration === argvGeneration
               && argvBackend !== null
               && backend === argvBackend
               && !cliRestartInProgress
             );
+            // Validate the write-time native epoch BEFORE the first persist.
+            // Otherwise a delayed proof for A can undo an intervening /clear to B.
+            // The proof's own first-ID transition is handled after this fence.
+            const argvIsCurrent = (): boolean => argvTransportIsCurrent()
+              && promptCatalogNativeIdentityEpoch === argvNativeIdentityEpoch;
             let argvChainKey: SubmitFailureChainKey | undefined;
             const needsArgvDurableCompletionWatcher = !!submission
               && submission.baseline !== null
@@ -65849,8 +65877,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               if (!argvIsCurrent()) return;
               if (cliSessionId) {
                 persistCliSessionId(cliSessionId);
+                if (argvInput && typeof bindPromptCatalogWriteIdentity === 'function') {
+                  bindPromptCatalogWriteIdentity(argvInput, cliSessionId);
+                }
                 if (msg.cliId === 'opencode' && codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId);
               }
+              // Only this exact accepted/deferred proof may promote the argv
+              // opening. Spawn-only, ambiguous and replaced-generation outcomes
+              // never reach this durable delivery boundary.
+              if (argvInput) promoteDeliveredPluginSkillCatalog(argvInput, argvTransportIsCurrent);
               if (msg.turnId && workerSessionEventScope?.canSubmit(msg.turnId, msg.dispatchAttempt, msg.sessionCommand?.execution)) {
                 const scopeBinding = workerSessionEventScope.currentBinding();
                 if (scopeBinding) {
@@ -65939,7 +65974,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               try {
                 const result = await confirm(submission.baseline, submission.content);
                 if (argvIsCurrent()) {
-                  if (result.cliSessionId) persistCliSessionId(result.cliSessionId);
                   if (result.submitted) {
                     finalizeArgvSubmission(result.cliSessionId);
                   } else {

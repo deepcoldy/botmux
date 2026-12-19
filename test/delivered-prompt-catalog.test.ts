@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { publishCliSessionIdToDaemon } from '../src/core/cli-session-id-publisher.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
+import { createGrokAdapter } from '../src/adapters/cli/grok.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
@@ -330,9 +331,10 @@ describe('deliveredPromptCatalog real flush integration', () => {
       ]);
   });
 
-  it('declares shared-history evidence on the real Codex and TraeX adapters', () => {
+  it('declares shared-history evidence on the real Codex, TraeX and Grok adapters', () => {
     expect(createCodexAdapter().sharedHistorySubmitEvidence).toBe(true);
     expect(createTraexAdapter().sharedHistorySubmitEvidence).toBe(true);
+    expect(createGrokAdapter().sharedHistorySubmitEvidence).toBe(true);
   });
 });
 
