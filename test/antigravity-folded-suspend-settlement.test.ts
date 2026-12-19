@@ -1179,6 +1179,7 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
             { type: 'PLANNER_RESPONSE', ranges: [{ start: 11, end: 11 }] },
           ],
           transcriptCursorComplete: true,
+          releasedOrphanTaskIds: ['cid/task-released-A'],
         },
       });
 
@@ -1193,6 +1194,10 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
         .toHaveLength(1);
       expect(result.scope.codexBridgeOffset).toBeLessThan(1_000_000);
       expect(result.scope.structuredBridgeDriverState.transcriptGeneration).toBe(1);
+      // Released-orphan provenance is part of the restored cursor and survives
+      // the reanchor drain, so a late stale task notice stays isolated.
+      expect(result.scope.structuredBridgeDriverState.releasedOrphanTaskIds)
+        .toContain('cid/task-released-A');
     });
 
     it('uses the earliest consistent cursor for pending marks at different offsets', () => {

@@ -5,6 +5,9 @@ export const zmxSnapshot = {
   unhealthySessions: [] as string[],
 };
 export const herdrProbe = { result: 'exists' as 'exists' | 'missing' | 'unknown' };
+// Per-host `agent list` rows for HerdrBackend.listAgents; null = every listing
+// fails, so restore falls back to the per-row probeAgent (herdrProbe.result).
+export const herdrListing = { byHost: null as Record<string, Array<{ name: string; running?: boolean }>> | null };
 export const zellijRestore = { resolution: { status: 'alive' } as any };
 
 // Mutable bot-side wrapperCli for the wrapper-axis mismatch tests.

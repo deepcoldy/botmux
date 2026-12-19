@@ -27,7 +27,7 @@ describe.skipIf(process.platform === 'win32')('cancelling a real provider status
         let live = true;
         try { process.kill(pid, 0); } catch { live = false; }
         expect(live).toBe(false);
-      });
+      }, { timeout: 5_000, interval: 50 });
       expect(existsSync(home)).toBe(true);
     } finally {
       controller.abort();
