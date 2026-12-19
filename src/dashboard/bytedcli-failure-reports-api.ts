@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { loadBotConfigsCached } from '../bot-registry.js';
 import { createBytedcliFailureReports, type BytedcliFailureReports } from '../services/bytedcli-failure-reports.js';
+import { useExistingBytedcliConfiguration } from '../core/bytedcli-registry-host-context.js';
 
 export async function handleBytedcliFailureReportsApi(req: IncomingMessage, res: ServerResponse, url: URL, options: {
   hostAdmin: boolean; csrfValid: boolean; dataDir: string;
@@ -15,6 +16,9 @@ export async function handleBytedcliFailureReportsApi(req: IncomingMessage, res:
   if (!options.hostAdmin) return answer(403, { error: 'bytedcli_report_admin_required' });
   if (!options.csrfValid) return answer(403, { error: 'csrf_required' });
   if (req.method !== 'POST') return answer(405, { error: 'method_not_allowed' });
+  // Standalone/legacy callers must parse Bot policies against the same release
+  // as the configured registry, including policies written by this endpoint.
+  if (!options.reports) useExistingBytedcliConfiguration();
   try {
     const bot = url.searchParams.get('bot') ?? '';
     if (!/^cli_[A-Za-z0-9_-]{1,128}$/.test(bot)) throw new Error('invalid_report_bot');
