@@ -1,14 +1,18 @@
 import { createHash } from 'node:crypto';
+import { dirname } from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import { getBot } from '../bot-registry.js';
+import { findOncallChat, getBot, type BotConfig } from '../bot-registry.js';
 import { config } from '../config.js';
 import { normalizeTraceFollowup } from '../core/oncall-trace-followup.js';
+import type { TraceSettledMode, TraceSettledObservationInput } from '../core/plugins/observations/emitters.js';
 import { getMessageDetail, listChatMessagesUntil, listMessagesByThreadId } from '../im/lark/client.js';
 import type { Session } from '../types.js';
 import { logger } from '../utils/logger.js';
+import { hasExplicitOncallMetaMarker, hasTraceRecordingConfigured, resolveStoredTraceMode } from '../utils/trace-group-regex.js';
 import type { FeedbackStore } from './feedback-storage-types.js';
 import { scrubSecrets } from './insight/scrub.js';
-import { isOncallTraceEligible, withOncallTraceSupplement } from './oncall-trace.js';
+import { isOncallTraceEligible, setRecoveredTraceCloseHook, withOncallTraceSupplement, withStoredOncallTrace } from './oncall-trace.js';
+import { readTraceSummary, type Report } from './oncall-trace-report.js';
 import { boundedTraceText, traceLabel } from './oncall-trace-artifact.js';
 import { advanceFollowup, projectFollowup, type ReadThread, type FollowupRead } from './oncall-trace-followup.js';
 import { scrubTraceArtifactText } from './oncall-trace-scrub.js';
@@ -17,6 +21,279 @@ import { getSessionFresh, listSessionsStrict } from './session-store.js';
 
 type Delivery = NonNullable<Awaited<ReturnType<FeedbackStore['findDeliveryByPlatformMessage']>>>;
 type Revision = Awaited<ReturnType<FeedbackStore['recordFeedback']>>['feedback'];
+
+export type TraceSettledObserver = (
+  larkAppId: string,
+  resolve: () => TraceSettledObservationInput | undefined,
+) => void;
+
+export type TraceSettledContext = {
+  bot: BotConfig;
+  session: Parameters<typeof withStoredOncallTrace>[1];
+};
+
+let traceSettledObserver: TraceSettledObserver | undefined;
+const pendingTraceSettledTasks = new Set<Promise<unknown>>();
+
+/**
+ * Returns `true` when a daemon-level `trace.settled` observer is installed.
+ * Callers can skip scheduling or context lookup (`getBot`/`getSessionFresh`)
+ * when `false`.
+ */
+export function hasTraceSettledObserver(): boolean {
+  return traceSettledObserver !== undefined;
+}
+
+/**
+ * Track an in-flight asynchronous `trace.settled` persistence/notification task
+ * so graceful shutdown can perform a bounded drain before detaching the observer.
+ */
+export function trackTraceSettledTask<T>(task: Promise<T>): Promise<T> {
+  const tracked = Promise.resolve(task);
+  pendingTraceSettledTasks.add(tracked);
+  const cleanup = () => { pendingTraceSettledTasks.delete(tracked); };
+  tracked.then(cleanup, cleanup);
+  return task;
+}
+
+/**
+ * Wait up to `timeoutMs` (default 2000ms) for currently tracked `trace.settled`
+ * tasks to settle without ever rejecting or blocking shutdown indefinitely.
+ */
+export async function drainPendingTraceSettledNotifications(
+  timeoutMs = 2_000,
+): Promise<{ drained: boolean; pending: number }> {
+  const bounded = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 2_000;
+  if (pendingTraceSettledTasks.size === 0) return { drained: true, pending: 0 };
+  if (bounded === 0) return { drained: false, pending: pendingTraceSettledTasks.size };
+  const deadline = Date.now() + bounded;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    while (pendingTraceSettledTasks.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const snapshot = [...pendingTraceSettledTasks];
+      const timedOut = await new Promise<boolean>(resolve => {
+        timer = setTimeout(() => resolve(true), remaining);
+        timer.unref?.();
+        void Promise.allSettled(snapshot).then(() => resolve(false));
+      });
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (timedOut) break;
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  return { drained: pendingTraceSettledTasks.size === 0, pending: pendingTraceSettledTasks.size };
+}
+
+/**
+ * Register a daemon-level read-only observer notified lazily after a trace
+ * summary update or session close commits (outside the trace lock). Also wires
+ * the `reconcileAppend` recovery hook so crashed `session_closed` records emit
+ * on a deferred, tracked tick once locks unwind.
+ *
+ * `trace.settled` is a best-effort wakeup event with a deterministic `eventId`;
+ * downstream durable completeness relies on incremental cursor scanning.
+ * Undefined by default so storage/CLI tests incur zero overhead and side effects.
+ */
+export function setTraceSettledObserver(observer: TraceSettledObserver | undefined): void {
+  traceSettledObserver = observer;
+  if (!observer) {
+    setRecoveredTraceCloseHook(undefined);
+    return;
+  }
+  setRecoveredTraceCloseHook(info => {
+    // Runs synchronously inside `reconcileAppend` while the trace lock is held:
+    // ONLY schedule a deferred, tracked `setImmediate` wakeup (zero I/O/locks here).
+    scheduleTraceSettledNotification(info.larkAppId, 'closed', () => {
+      let freshBot: BotConfig;
+      try { freshBot = getBot(info.larkAppId).config; } catch { return undefined; }
+      const freshSession = getSessionFresh(info.sessionId);
+      if (!freshSession || freshSession.status === 'active'
+        || freshSession.protectedResults || freshBot.protectedResults
+        || freshSession.oncallTraceDir !== info.traceDir) {
+        return undefined;
+      }
+      return { bot: freshBot, session: freshSession };
+    });
+  });
+}
+
+/**
+ * Resolve the observation `mode` from disk trace metadata:
+ * 1. Prefer `meta.traceMode` (PR-B), falling back to legacy `meta.mode`.
+ *    Explicit `'general'` / `'oncall'` are preserved; `'unknown'`, any other
+ *    non-empty string, or non-string non-nullish value maps to `'unknown'`.
+ * 2. When absent: `meta.chatType === 'p2p'` -> `'general'`; bound Oncall group
+ *    -> `'oncall'`; otherwise `'unknown'` (never silently coerced to `'oncall'`).
+ */
+export function resolveTraceSettledMode(
+  meta: {
+    traceMode?: unknown;
+    mode?: unknown;
+    chatType?: unknown;
+    oncallBound?: unknown;
+    traceSource?: unknown;
+    isOncall?: unknown;
+  },
+  isBoundOncallChat: boolean,
+): TraceSettledMode {
+  // Single source of truth with the Dashboard/CLI stored resolver so the same
+  // persisted meta cannot classify differently across surfaces. Persisted
+  // oncall markers are historical facts and must count even when the chat is
+  // no longer in the current oncall binding.
+  return resolveStoredTraceMode({
+    traceMode: meta.traceMode,
+    mode: meta.mode,
+    chatType: meta.chatType,
+    isBoundOncallChat,
+    hasExplicitOncallMarker: hasExplicitOncallMetaMarker(meta as Record<string, unknown>),
+  });
+}
+
+function formatTraceSummarySignal(summary: Report | undefined): string | undefined {
+  if (!summary) return undefined;
+  const parts = [summary.signal, summary.finding, !summary.signal ? summary.problem : undefined]
+    .filter((part): part is string => typeof part === 'string' && part.trim().length > 0);
+  return parts.length > 0 ? parts.join(' | ') : undefined;
+}
+
+type TraceSettledProtection = Pick<ProtectedResultStore, 'sessionHasProtection'>
+  & Partial<Pick<ProtectedResultStore, 'withTraceProtectionFence'>>;
+
+function readTraceSettledSnapshot(
+  bot: BotConfig,
+  session: Parameters<typeof withStoredOncallTrace>[1],
+  status: TraceSettledObservationInput['status'],
+  protection?: TraceSettledProtection,
+): TraceSettledObservationInput | undefined {
+  const traceDir = session.oncallTraceDir;
+  if (!traceDir || bot.protectedResults || session.protectedResults) return undefined;
+  const guard: TraceSettledProtection = protection ?? new ProtectedResultStore(config.session.dataDir);
+  const read = (): TraceSettledObservationInput | undefined => {
+    if (guard.sessionHasProtection(bot.larkAppId, session.sessionId)) return undefined;
+    const root = session.oncallTraceRoot ?? dirname(dirname(traceDir));
+    return withStoredOncallTrace(bot, session, root, (files, meta) => {
+      if (meta.expired || (meta as { protectedGap?: boolean }).protectedGap === true) return undefined;
+      if (status === 'closed' && meta.status !== 'closed') return undefined;
+      let summary: Report | undefined;
+      try {
+        summary = readTraceSummary(files, meta);
+      } catch {
+        // Isolate malformed agent-writable summary.json so trace close still settles.
+        summary = undefined;
+      }
+      if (status === 'updated' && !summary) return undefined;
+      const metaFields = meta as { traceMode?: unknown; mode?: unknown; chatType?: unknown };
+      const hasExplicitMode = [metaFields.traceMode, metaFields.mode].some(
+        value => value !== undefined && value !== null && (typeof value !== 'string' || value.trim().length > 0),
+      );
+      let isBoundOncallChat = false;
+      if (!hasExplicitMode && metaFields.chatType !== 'p2p' && meta.chatId) {
+        try { isBoundOncallChat = Boolean(findOncallChat(bot.larkAppId, meta.chatId)); } catch { isBoundOncallChat = false; }
+      }
+      return {
+        sessionId: meta.sessionId,
+        chatId: meta.chatId,
+        traceDir,
+        traceRoot: root,
+        mode: resolveTraceSettledMode(metaFields, isBoundOncallChat),
+        status,
+        updatedAt: status === 'closed' ? (meta.closedAt ?? meta.updatedAt) : meta.updatedAt,
+        turnCount: meta.turnCount,
+        hasSummary: summary !== undefined,
+        loadedSkillCount: Array.isArray(meta.loadedSkills) ? meta.loadedSkills.length : 0,
+        summarySignal: formatTraceSummarySignal(summary),
+        summaryDigest: summary
+          ? createHash('sha256').update(JSON.stringify(summary), 'utf8').digest('hex').slice(0, 16)
+          : undefined,
+      };
+    });
+  };
+  return guard.withTraceProtectionFence && session.chatId
+    ? guard.withTraceProtectionFence(session.chatId, read)
+    : read();
+}
+
+/**
+ * Lazy-context variant of {@link notifyOncallTraceSettled}: exits immediately
+ * when no observer is installed, and defers `loadContext()` (e.g. `getBot` /
+ * `getSessionFresh`) into the observer's lazy resolver so zero bot/session reads
+ * occur when no plugin subscribes to `trace.settled` for `larkAppId`.
+ */
+export function notifyOncallTraceSettledLazy(
+  larkAppId: string,
+  status: TraceSettledObservationInput['status'],
+  loadContext: () => TraceSettledContext | undefined,
+  opts?: { protection?: TraceSettledProtection },
+): void {
+  const observer = traceSettledObserver;
+  if (!observer || !larkAppId) return;
+  try {
+    observer(larkAppId, () => {
+      try {
+        const ctx = loadContext();
+        if (!ctx?.bot?.larkAppId || !ctx.session?.oncallTraceDir
+          || ctx.bot.protectedResults || ctx.session.protectedResults) {
+          return undefined;
+        }
+        return readTraceSettledSnapshot(ctx.bot, ctx.session, status, opts?.protection);
+      } catch {
+        return undefined;
+      }
+    });
+  } catch {
+    // Read-only observers must never perturb trace persistence or IPC replies.
+  }
+}
+
+/**
+ * Schedule a tracked `setImmediate` `trace.settled` wakeup (e.g. after an IPC
+ * HTTP response is written or inside a lock-holding recovery path). Returns
+ * immediately with zero allocations when no observer is registered.
+ */
+export function scheduleTraceSettledNotification(
+  larkAppId: string,
+  status: TraceSettledObservationInput['status'],
+  loadContext: () => TraceSettledContext | undefined,
+  opts?: { protection?: TraceSettledProtection },
+): void {
+  if (!traceSettledObserver || !larkAppId) return;
+  const task = new Promise<void>(resolve => {
+    setImmediate(() => {
+      try {
+        notifyOncallTraceSettledLazy(larkAppId, status, loadContext, opts);
+      } catch {
+        // Fail closed; never reject tracked shutdown promises.
+      } finally {
+        resolve();
+      }
+    });
+  });
+  trackTraceSettledTask(task);
+}
+
+/**
+ * O(1) non-blocking best-effort notification seam for trace summary updates and
+ * closes. Exits immediately when no observer is installed; the lazy snapshot
+ * callback is invoked only when a plugin subscribes to `trace.settled` for `bot`.
+ * Never throws or perturbs trace persistence.
+ */
+export function notifyOncallTraceSettled(
+  bot: BotConfig,
+  session: Parameters<typeof withStoredOncallTrace>[1],
+  status: TraceSettledObservationInput['status'],
+  opts?: { protection?: TraceSettledProtection },
+): void {
+  if (!bot?.larkAppId || !session?.oncallTraceDir || bot.protectedResults || session.protectedResults) {
+    return;
+  }
+  notifyOncallTraceSettledLazy(bot.larkAppId, status, () => ({ bot, session }), opts);
+}
 
 function context(appId: string, session: Session, requireClosed = false) {
   const bot = getBot(appId).config;
@@ -132,7 +409,7 @@ export async function collectOncallTraceFollowup(
   collecting.add(key);
   try {
     const session = getSessionFresh(id);
-    if (!session?.oncallTraceDir || session.status !== 'closed') return;
+    if (!session?.oncallTraceDir || session.status !== 'closed' || session.chatType !== 'group') return;
     const chat = session.scope === 'chat';
     if (chat ? session.lastTurn?.outcome !== 'delivered' : !session.rootMessageId) return;
     const field = chat ? 'chatFollowup' : 'threadFollowup';
@@ -210,7 +487,7 @@ export function createOncallTraceFollowupSweeper(appId: string, deps: FollowupDe
     running = true;
     try {
       const bot = getBot(appId).config;
-      if (!bot.defaultOncall?.enabled || !bot.defaultOncall.traceDir) return;
+      if (!hasTraceRecordingConfigured(bot.defaultOncall)) return;
       const thread = normalizeTraceFollowup(bot.defaultOncall.traceThreadFollowup);
       const chat = normalizeTraceFollowup(bot.defaultOncall.traceChatFollowup);
       if (!thread?.enabled && !chat?.enabled) return;

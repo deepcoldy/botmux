@@ -60,6 +60,26 @@ const MIN_STALE_AGE_MS = 100;
 // conservative grace period so crash recovery cannot deadlock forever.
 const MIN_INVALID_HOLDER_STALE_AGE_MS = 1_000;
 const STALE_CLAIM_PREFIX = '.botmux-stale-claim-';
+
+/** Interruptible retry sleep built on the GLOBAL timer. Fake-timer harnesses
+ * (Vitest and the Bun shim) patch the global `setTimeout` but not
+ * `node:timers/promises`'s timer, so using `timers/promises.delay` here makes
+ * fake-timer lock tests hang until their wall-clock timeout. Abort clears the
+ * timer and rejects with the signal reason so a cancelled waiter leaves promptly. */
+function sleepForLockRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new Error('aborted')); return; }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason ?? new Error('aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 export function isFileLockArtifactName(name: string, target: string): boolean {
   return name === `${target}.lock` || name.startsWith(STALE_CLAIM_PREFIX);
 }
@@ -90,16 +110,11 @@ interface LockHolder {
   parent?: LockHolder;
 }
 
-let selfProcStartResolved = false;
-let selfProcStart: string | undefined;
 let selfBootIdResolved = false;
 let selfBootId: string | undefined;
 
 function currentLockHolderPayload(): string {
-  if (!selfProcStartResolved) {
-    selfProcStart = readProcessStartIdentity(process.pid);
-    selfProcStartResolved = true;
-  }
+  const selfProcStart = readProcessStartIdentity(process.pid);
   if (!selfBootIdResolved) {
     selfBootId = readLinuxBootIdentity();
     selfBootIdResolved = true;
@@ -871,6 +886,8 @@ export class FileLockTimeoutError extends Error {
 }
 
 export interface FileLockOptions {
+  /** Cancel asynchronous acquisition, leaving unrelated holders intact. */
+  signal?: AbortSignal;
   /** Max time to wait for the lock before throwing (default MAX_WAIT_MS). */
   maxWaitMs?: number;
   /** Min lock age before a dead-PID lock is stale-breakable (default MIN_STALE_AGE_MS). */
@@ -891,6 +908,7 @@ export async function withFileLock<T>(
   // tiny synchronous step rather than a seconds-long stale-break window.
   const holderPayload = currentLockHolderPayload();
   while (true) {
+    opts.signal?.throwIfAborted();
     let fh: import('node:fs/promises').FileHandle | undefined;
     try {
       fh = await fsp.open(lockPath, 'wx');
@@ -912,6 +930,7 @@ export async function withFileLock<T>(
         throw writeErr;
       }
       try {
+        opts.signal?.throwIfAborted();
         return await fn({ lendToChild: pid => writeChildLockHolder(fh.fd, pid) });
       } finally {
         try { if (owned) await releaseOwnedLock(lockPath, owned); } catch { /* tolerate */ }
@@ -952,6 +971,7 @@ export async function withFileLock<T>(
     const breakable = lockAgeMs >= staleAge &&
       (!holder || !(await isHolderAlive(holder)));
     if (breakable) {
+      opts.signal?.throwIfAborted();
       const stalePath = staleClaimPathFor(lockPath, observed);
       let claimWasCreated = false;
       try {
@@ -975,7 +995,7 @@ export async function withFileLock<T>(
     if (Date.now() - start > maxWaitMs) {
       throw new FileLockTimeoutError(lockPath, holder?.pid, lockAgeMs);
     }
-    await new Promise(r => setTimeout(r, RETRY_BASE_MS + Math.random() * RETRY_BASE_MS));
+    await sleepForLockRetry(RETRY_BASE_MS + Math.random() * RETRY_BASE_MS, opts.signal);
   }
 }
 

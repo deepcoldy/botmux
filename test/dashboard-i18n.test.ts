@@ -18,6 +18,29 @@ function expectCliListed(text: string, cliId: string): void {
 }
 
 describe('dashboard i18n helpers', () => {
+  it('localizes dynamically selected trace labels in Chinese and English', () => {
+    const zh = createDashboardTranslator('zh');
+    const en = createDashboardTranslator('en');
+    for (const key of [
+      'ocTrace.empty', 'ocTrace.emptyHint', 'ocTrace.off', 'ocTrace.offHint',
+      'ocTrace.scope', 'ocTrace.scopeOncallOnly', 'ocTrace.scopeGroupRegex', 'ocTrace.scopeAllChats',
+      'ocTrace.scopeHelpOncallOnly', 'ocTrace.scopeHelpGroupRegex', 'ocTrace.scopeHelpAllChats',
+      'ocTrace.scopeInvalid', 'ocTrace.includePrivate', 'ocTrace.includePrivateHelp', 'ocTrace.privateChat',
+      'ocTrace.mode', 'ocTrace.modeAll', 'ocTrace.modeGeneral', 'ocTrace.modeUnknown',
+      'ocTrace.status', 'ocTrace.statusAll', 'ocTrace.statusActive', 'ocTrace.statusClosed', 'ocTrace.statusUnknown',
+      'botDefaults.oncallTraceScopeUnconfirmed',
+      'ocTrace.skillsAll', 'ocTrace.search',
+    ]) {
+      expect(zh(key)).not.toBe(key);
+      expect(en(key)).not.toBe(key);
+      expect(zh(key)).not.toBe(en(key));
+    }
+    for (const shared of ['ocTrace.modeOncall', 'ocTrace.skill']) {
+      expect(zh(shared)).not.toBe(shared);
+      expect(en(shared)).not.toBe(shared);
+    }
+  });
+
   it('defines every literal tr() key used by the Dashboard UI', () => {
     const root = fileURLToPath(new URL('../src/dashboard/web/', import.meta.url));
     const keys = new Set<string>();
@@ -39,6 +62,23 @@ describe('dashboard i18n helpers', () => {
     for (const key of [...keys].sort()) {
       expect(zh(key), `missing zh translation: ${key}`).not.toBe(key);
       expect(en(key), `missing en translation: ${key}`).not.toBe(key);
+    }
+  });
+
+  // 源码结构护栏(K4)：useMemoryText 在运行时添加 namespace，通用 tr() 字面量扫描
+  // 无法看到完整 key；从真实 t() 调用提取 suffix，验证动态 namespace 不失覆盖。
+  it('defines every botMemory helper key in both locales', () => {
+    const source = readFileSync(fileURLToPath(new URL('../src/dashboard/web/bot-memory-panel.tsx', import.meta.url)), 'utf8');
+    const suffixes = new Set<string>();
+    for (const match of source.matchAll(/\bt\(\s*['"]([^'"]+)['"]/g)) suffixes.add(match[1]);
+    expect(suffixes.size).toBeGreaterThan(0);
+
+    const zh = createDashboardTranslator('zh');
+    const en = createDashboardTranslator('en');
+    for (const suffix of [...suffixes].sort()) {
+      const key = `botMemory.${suffix}`;
+      expect(zh(key), `missing zh botMemory translation: ${key}`).not.toBe(key);
+      expect(en(key), `missing en botMemory translation: ${key}`).not.toBe(key);
     }
   });
 

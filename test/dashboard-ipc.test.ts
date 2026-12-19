@@ -5245,6 +5245,52 @@ describe('PUT + GET /api/bot-auto-avoid-approval — 卡审批自动避开开关
   });
 });
 
+describe('PUT + GET /api/bot-session-key-proof — 会话密钥证明默认关，开关即时回显', () => {
+  it.each([undefined, false, true] as const)('persists and echoes sessionKeyProof (initial=%s)', async initial => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-session-key-proof-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'cli_session_key_proof';
+    const previousConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId, larkAppSecret: 'fixture-secret', cliId: 'claude-code',
+        ...(initial === undefined ? {} : { sessionKeyProof: initial }),
+      }]));
+      loadBotConfigs().forEach((entry: any) => registerBot(entry));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const readDefaults = async () => {
+        const response = await fetch(`${base}/api/bot-default-oncall`);
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      expect(!!botDefaultsPayload({ larkAppId: appId }, await readDefaults()).sessionKeyProof).toBe(initial === true);
+
+      for (const enabled of [true, false]) {
+        const saved = await fetch(`${base}/api/bot-session-key-proof`, {
+          method: 'PUT', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled }),
+        });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, sessionKeyProof: enabled });
+        const persisted = JSON.parse(readFileSync(configPath, 'utf8'))[0];
+        expect(persisted.sessionKeyProof === true).toBe(enabled);
+        expect(getBot(appId).config.sessionKeyProof === true).toBe(enabled);
+        const refreshed = await readDefaults();
+        expect(!!botDefaultsPayload({ larkAppId: appId }, refreshed).sessionKeyProof).toBe(enabled);
+      }
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (previousConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('PUT + GET /api/bot-trigger-user-auth — 开关刷新回显', () => {
   it('turning it on echoes the normalized policy back through GET /api/bot-default-oncall', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-trigger-user-auth-'));
@@ -10559,7 +10605,7 @@ describe('PUT /api/bot-substitute-mode', () => {
       writeFileSync(configPath, JSON.stringify([{
         larkAppId: appId,
         larkAppSecret: 'secret',
-        cliId: 'codex',
+        cliId: 'claude-code',
       }], null, 2));
       loadBotConfigs().forEach((c: any) => registerBot(c));
       setLarkAppId(appId);
@@ -10575,6 +10621,9 @@ describe('PUT /api/bot-substitute-mode', () => {
           targets: [{ userId: 'u_alice', name: 'Alice' }],
           disclosure: 'prefix',
           replyMode: 'quote',
+          replyAsOwner: true,
+          readOnlyTools: true,
+          ownerSendSignature: '— owner',
           excludedChats: ['oc_x', ' oc_y ', '', 'oc_x'],
           keywords: [' incident ', 'Oncall', '', 'incident'],
         }),
@@ -10583,12 +10632,18 @@ describe('PUT /api/bot-substitute-mode', () => {
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({
         ok: true,
-        substituteMode: { replyMode: 'quote', excludedChats: ['oc_x', 'oc_y'], keywords: ['incident', 'Oncall'] },
+        substituteMode: {
+          replyMode: 'quote', replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— owner',
+          excludedChats: ['oc_x', 'oc_y'], keywords: ['incident', 'Oncall'],
+        },
       });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).toMatchObject({
         ignoreMentionsBetweenTargets: true,
         ignoredSenderOpenIds: ['ou_colleague'],
         replyMode: 'quote',
+        replyAsOwner: true,
+        readOnlyTools: true,
+        ownerSendSignature: '— owner',
         excludedChats: ['oc_x', 'oc_y'],
         keywords: ['incident', 'Oncall'],
       });
@@ -14931,6 +14986,14 @@ describe('role profile IPC routes', () => {
         injectMode: 'once',
         dispatchCompletionEnabled: false,
       });
+
+      const compact = await fetch(roleUrl, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ injectMode: 'compact' }),
+      });
+      expect(await compact.json()).toMatchObject({ ok: true, changed: false });
+      expect(await (await fetch(roleUrl)).json()).toMatchObject({ injectMode: 'compact', content: '# Dispatcher' });
 
       await fetch(roleUrl, {
         method: 'PUT',

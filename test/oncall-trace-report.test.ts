@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, registerBot, loadBotConfigs } from '../src/bot-registry.js';
-import { ensureSessionOncallTraceDir, recordOncallTraceClosed } from '../src/services/oncall-trace.js';
+import { ensureSessionOncallTraceDir, recordOncallTraceClosed, shouldResolveGroupChatNameForTrace } from '../src/services/oncall-trace.js';
 import { recordTraceOrigin, traceReportRequest, type TraceReportContext, type Signal } from '../src/services/oncall-trace-report.js';
-import { oncallReportHint, resolveOncallReference, stageOncallOrigin, flushOncallOrigin } from '../src/im/lark/oncall-trace-origin.js';
+import { canRememberOncallOrigin, oncallReportHint, resolveOncallReference, stageOncallOrigin, flushOncallOrigin } from '../src/im/lark/oncall-trace-origin.js';
 import { readOncallTraces, expireOncallTraces } from '../src/services/oncall-trace-view.js';
 import { collectImprovementEvidence } from '../src/services/oncall-improvement/collector.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from '../src/services/oncall-improvement/input-budget.js';
@@ -15,6 +15,7 @@ import type { Session } from '../src/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
+import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 
 let dir: string;
 let ctx: TraceReportContext;
@@ -83,6 +84,93 @@ it('captures the Feishu input before any completed turn, even without an AI repo
   }
   expect(oncallReportHint(ctx.bot, 'oc_trace', 'p2p')).toBe('');
   expect(oncallReportHint(ctx.bot, 'oc_other', 'group')).toBe('');
+});
+
+it('stages and persists origin.json for p2p via daemon rememberOncallOrigin while keeping exclusions and skipping Oncall hints in all_chats', async () => {
+  const dmBot = {
+    ...ctx.bot,
+    defaultOncall: {
+      enabled: false,
+      workingDir: ctx.bot.defaultOncall!.workingDir,
+      since: 1,
+      traceDir: ctx.bot.defaultOncall!.traceDir,
+      traceScope: 'all_chats' as const,
+      traceIncludePrivate: true,
+      traceGroupNameRegex: '告警',
+    },
+  };
+  const rememberOncallOrigin = productionFunction('src/daemon.ts', 'rememberOncallOrigin', {
+    canRememberOncallOrigin,
+    getBot: () => ({ config: dmBot }),
+    stageOncallOrigin,
+    ProtectedResultStore,
+    config: { session: { dataDir: dir } },
+  });
+  const resolveGroupChatNameForOncallTrace = productionFunction('src/daemon.ts', 'resolveGroupChatNameForOncallTrace', {
+    shouldResolveGroupChatNameForTrace,
+    getBot: () => ({ config: { ...dmBot, defaultOncall: { ...dmBot.defaultOncall, traceScope: 'group_regex', traceGroupNameRegex: '^ops' } } }),
+    getChatNameAndMode: async (_appId: string, chatId: string) => ({ name: chatId === 'oc_ops_cold' ? 'ops-cold' : 'casual' }),
+    NATIVE_TITLE_CHAT_NAME_TIMEOUT_MS: 500,
+  });
+
+  // Cold lookup works when only traceScope='group_regex' is set (no legacy traceGroupNameRegexEnabled).
+  expect(await resolveGroupChatNameForOncallTrace(dmBot.larkAppId, 'oc_ops_cold', 'group')).toBe('ops-cold');
+  expect(await resolveGroupChatNameForOncallTrace(dmBot.larkAppId, 'oc_dm_1', 'p2p')).toBeUndefined();
+
+  // Ordinary unbound group under all_chats (even when stale regex matches) gets no Oncall prompt hint; p2p gets none.
+  expect(oncallReportHint(dmBot, 'oc_casual_alert', 'group', false, '服务告警')).toBe('');
+  expect(oncallReportHint(dmBot, 'oc_dm_1', 'p2p')).toBe('');
+  // Bound Oncall group still gets the hint when defaultOncall.enabled is true.
+  expect(oncallReportHint({ ...dmBot, defaultOncall: { ...dmBot.defaultOncall, enabled: true } }, 'oc_trace', 'group')).toBeTruthy();
+
+  const makeDm = (sessionId: string, overrides?: Partial<Session>) => {
+    const session = {
+      sessionId, chatId: 'oc_dm_1', larkAppId: dmBot.larkAppId, chatType: 'p2p',
+      status: 'active', scope: 'chat', rootMessageId: 'om_dm_trigger', cliId: 'codex', title: 'dm',
+      createdAt: '2026-11-01T00:00:00Z', workingDir: ctx.bot.defaultOncall!.workingDir, ...overrides,
+    } as Session;
+    const ds = { session, chatType: 'p2p' as const, larkAppId: dmBot.larkAppId };
+    const event = {
+      sender: { sender_id: {}, sender_type: 'user' },
+      message: { message_type: 'text', chat_id: 'oc_dm_1', chat_type: 'p2p', message_id: 'om_dm_trigger', create_time: '1796800000000', content: JSON.stringify({ text: '私聊问题详情' }) },
+    };
+    return { session, ds, event };
+  };
+
+  // Admitted p2p inbound message is staged by rememberOncallOrigin and flushed to origin.json once trace dir exists.
+  const admitted = makeDm('dm-admitted-1');
+  rememberOncallOrigin(admitted.ds, admitted.event, {});
+  const dmCtx: TraceReportContext = { bot: dmBot, session: admitted.session, protection: new ProtectedResultStore(dir) };
+  const dmDir = ensureSessionOncallTraceDir(dmCtx)!;
+  expect(dmDir).toBeDefined();
+  admitted.session.oncallTraceDir = dmDir;
+  admitted.session.oncallTraceRoot = dirname(dirname(dmDir));
+  flushOncallOrigin(admitted.ds, dmCtx);
+  const res = await traceReportRequest(dmCtx, { operation: 'origin' });
+  expect(res).toMatchObject({ ok: true, origin: [{ kind: 'trigger', messageId: 'om_dm_trigger', text: '私聊问题详情' }] });
+
+  // Existing exclusions remain blocked for p2p.
+  for (const [label, routingCtx, sessionOverrides] of [
+    ['crossChat', { crossChatThreadFollowUp: true }, {}],
+    ['proposal', { completionProposalContinuation: true }, {}],
+    ['privateIntake', { oncallPrivateIntake: true }, {}],
+    ['protected', {}, { protectedResults: true }],
+  ] as const) {
+    const blocked = makeDm(`${label.slice(0, 6)}dm-1`, sessionOverrides);
+    rememberOncallOrigin(blocked.ds, blocked.event, routingCtx);
+    const bCtx: TraceReportContext = { bot: dmBot, session: blocked.session, protection: new ProtectedResultStore(dir) };
+    const bDir = ensureSessionOncallTraceDir(bCtx);
+    if (!bDir) {
+      expect(label).toBe('protected');
+      continue;
+    }
+    expect(bDir, label).toBeDefined();
+    blocked.session.oncallTraceDir = bDir;
+    blocked.session.oncallTraceRoot = dirname(dirname(bDir));
+    flushOncallOrigin(blocked.ds, bCtx);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(existsSync(join(bDir, 'origin.json')), label).toBe(false);
+  }
 });
 
 it('fetches only matching, non-recalled messages from the same chat and preserves card content', async () => {

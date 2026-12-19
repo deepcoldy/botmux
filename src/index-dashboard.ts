@@ -106,6 +106,7 @@ process.env.TERM = 'xterm-256color';
 //    dashboard.ts" cannot work: dashboard.ts's own static imports (config.ts
 //    included) run before its first statement.
 try {
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   await import('./dashboard.js');
 } catch (err) {
   console.error(`Fatal error: ${err}`);

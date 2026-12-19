@@ -16,7 +16,7 @@ export function failedTurnCrossChatOrigin(
 export function failedTurnCaller(
   ds: DaemonSession,
   turnId: string,
-  opts?: { includeRecordedCaller?: boolean },
+  opts?: { includeRecordedCaller?: boolean; scheduledCaller?: TrustedCaller },
 ): TrustedCaller | undefined {
   const failed = opts?.includeRecordedCaller && ds.session.lastFailedTurn?.turnId === turnId
     ? ds.session.lastFailedTurn
@@ -26,7 +26,7 @@ export function failedTurnCaller(
     ? ds.session.failedTurnRecovery.caller
     : ds.activeInteractiveTurn?.turnId === turnId
       ? ds.activeInteractiveTurn.caller
-      : ds.scheduledTurnCallers?.get(turnId) ?? failed?.trustedCaller;
+      : opts?.scheduledCaller ?? ds.scheduledTurnCallers?.get(turnId) ?? failed?.trustedCaller;
   if (caller) {
     if (
       (caller.senderType === 'user' || caller.source === 'schedule_creator')

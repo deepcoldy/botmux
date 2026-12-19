@@ -105,4 +105,15 @@ describe('parseDeploymentValidationConfig — strict host gate configuration', (
     expect(parsed?.providers[0]?.inputFiles).not.toBe(inputFiles);
     expect(raw.providers[0].runner).toEqual(['/usr/local/bin/bun']);
   });
+
+  it('validates explicit Bot configuration inputs without replacing strict file inputs',()=>{
+    const input={path:'/fixture/bots.json',primaryAppId:'cli_primary',testAppId:'cli_test'};
+    const result=parse({providers:[{...validProvider,botConfigInputs:[input],inputFiles:['/fixture/script.mjs']}]});
+    expect(result?.providers[0]?.botConfigInputs).toEqual([input]);
+    expect(result?.providers[0]?.botConfigInputs?.[0]).not.toBe(input);
+    for(const entries of [[{...input,path:'relative'}],[{...input,primaryAppId:'bad'}],[{...input,testAppId:'cli_primary'}],
+      [input,input],[{...input,extra:true}],Array.from({length:9},(_,i)=>({...input,path:'/fixture/'+i}))])
+      expect(()=>parse({providers:[{...validProvider,botConfigInputs:entries}]})).toThrow('deployment_validation_config_invalid');
+    expect(()=>parse({providers:[{...validProvider,botConfigInputs:[input],inputFiles:[input.path]}]})).toThrow('deployment_validation_config_invalid');
+  });
 });

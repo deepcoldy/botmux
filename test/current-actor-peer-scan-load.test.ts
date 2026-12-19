@@ -92,7 +92,9 @@ describe('loaded high-scale socket owner scan', () => {
       expect(diagnostics.scannedFds).toBeGreaterThan(0);
       expect(diagnostics.maxPidFds).toBeGreaterThan(0);
       expect(diagnostics.elapsedMs).toBeGreaterThanOrEqual(20);
-      expect(diagnostics.workMs).toBeGreaterThanOrEqual(20);
+      // workMs excludes event-loop yield waits, so it can be below the 20ms
+      // elapsed budget under scheduler contention; elapsedMs covers the timeout.
+      expect(diagnostics.workMs).toBeGreaterThan(0);
       for (const [key, value] of Object.entries(diagnostics)) {
         if (key !== 'backend') expect(Number.isFinite(value), key).toBe(true);
       }

@@ -8,15 +8,19 @@ import { bwrapUsernsSeal, systemBwrapPath } from '../../core/system-bwrap.js';
 import { locateExecutable } from '../../utils/executable.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
+import { containsSensitiveCallbackSecret } from '../../core/plugins/observations/protocol.js';
+import { WIKI_INBOX_KINDS, type WikiInboxKind } from '../../core/wiki/types.js';
+import { isRoleInjectMode } from '../../core/role-inject-mode.js';
 import { scrubSecrets } from '../insight/scrub.js';
+import { scrubTraceArtifactText } from '../oncall-trace-scrub.js';
 import type { BotConfig } from '../../bot-registry.js';
 import type { ImprovementTarget } from './apply.js';
 import type { Evidence } from './collector.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from './input-budget.js';
 import type { AnalyzerConfig } from './policy.js';
-import { oncallReviewSystemPrompt } from './review-prompt.js';
+import { MAX_WIKI_NOTE_BODY_LINES, MAX_WIKI_NOTES_PER_REVIEW, WIKI_INBOX_RECOMMENDED_BODY_LINES, oncallReviewSystemPrompt } from './review-prompt.js';
 import { allowsRewriteAddition, restoreFormattedPrefix } from './rewrite-policy.js';
-import type { ImprovementEdit } from './store.js';
+import { wikiNoteFactDigest, type ImprovementEdit, type ImprovementWikiNote } from './store.js';
 
 import { analyzerHasNetworkPolicy, currentBotCliAnalyzer } from './bot-cli-drivers.js';
 import { readCliLogin, runNative, withAnalyzerTimeout, type AnalyzerProvider } from './review-process.js';
@@ -28,23 +32,48 @@ const MAX_RATIONALE_CHARS = 500;
 
 const MAX_OUTPUT_BYTES = 220_000;
 const MAX_REPORTED_DROPS = 12;
+const MAX_WIKI_NOTE_ENTITY_CHARS = 120;
+const MAX_WIKI_NOTE_TITLE_CHARS = 200;
+const MAX_WIKI_NOTE_BODY_BYTES = 8 * 1024;
+const VALID_WIKI_NOTE_KINDS = new Set<string>(WIKI_INBOX_KINDS);
+const VALID_WIKI_NOTE_CONFIDENCES = new Set<'low' | 'medium' | 'high'>(['low', 'medium', 'high']);
+const FORBIDDEN_MODEL_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
+const modelWikiNoteFields = new Set(['entity', 'title', 'kind', 'body', 'confidence', 'evidenceIds']);
 
 function modelObject(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-function parseModelEdits(raw: string): unknown[] {
+function parseModelOutput(raw: string, wikiInboxEnabled = false): { edits: unknown[]; wikiNotes?: unknown[] } {
   if (Buffer.byteLength(raw) > MAX_OUTPUT_BYTES) throw new Error('invalid_analyzer_output');
   const text = raw.trim();
   const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
+  let parsed: unknown;
   try {
-    const root = modelObject(JSON.parse(fenced?.[1] ?? text));
-    if (root && Object.hasOwn(root, 'edits') && Array.isArray(root.edits)) return root.edits;
+    parsed = JSON.parse(fenced?.[1] ?? text);
   } catch {
     // JSON.parse errors can quote the model's input.
     throw new SyntaxError('invalid_analyzer_output');
   }
-  throw new Error('invalid_analyzer_output');
+  const root = modelObject(parsed);
+  if (!root || !Object.hasOwn(root, 'edits') || !Array.isArray(root.edits)) {
+    throw new Error('invalid_analyzer_output');
+  }
+  if (!wikiInboxEnabled) {
+    return { edits: root.edits };
+  }
+  if (FORBIDDEN_MODEL_KEYS.some(key => Object.hasOwn(root, key))) {
+    throw new Error('invalid_analyzer_output');
+  }
+  if (!Object.hasOwn(root, 'wikiNotes') || root.wikiNotes === undefined) {
+    return { edits: root.edits };
+  }
+  if (!Array.isArray(root.wikiNotes)) throw new Error('invalid_analyzer_output');
+  return { edits: root.edits, wikiNotes: root.wikiNotes };
+}
+
+function parseModelEdits(raw: string): unknown[] {
+  return parseModelOutput(raw, false).edits;
 }
 
 const modelEditFields = new Set(['targetId', 'content', 'rationale', 'evidenceIds', 'injectMode']);
@@ -55,6 +84,19 @@ function projectModelEdit(value: unknown): Record<string, unknown> | undefined {
   const fields: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(object)) {
     if (modelEditFields.has(key)) fields[key] = object[key];
+  }
+  return fields;
+}
+
+function projectModelWikiNote(value: unknown): Record<string, unknown> | undefined {
+  const object = modelObject(value);
+  if (!object) return undefined;
+  for (const forbidden of FORBIDDEN_MODEL_KEYS) {
+    if (Object.hasOwn(object, forbidden)) return undefined;
+  }
+  const fields: Record<string, unknown> = Object.create(null);
+  for (const key of Object.keys(object)) {
+    if (Object.hasOwn(object, key) && modelWikiNoteFields.has(key)) fields[key] = object[key];
   }
   return fields;
 }
@@ -456,6 +498,136 @@ export function validateImprovementOutput(raw: string, targets: ImprovementTarge
   return validateModelEdits(parseModelEdits(raw), targets, evidence, dropped);
 }
 
+const singleLineControl = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+const multilineControl = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/;
+const authSchemeSecret = /\b(?:bearer\s+|authorization\s*:\s*(?:basic|token)\s+)[A-Za-z0-9._~+/=-]+/i;
+const rawFeishuId = /\b(?:cli|ou|oc|on)_[A-Za-z0-9_-]{4,}\b/;
+
+function containsSecretLikeText(text: string): boolean {
+  const normalized = safetyText(text);
+  return scrubSecrets(text) !== text
+    || scrubSecrets(normalized) !== normalized
+    || scrubTraceArtifactText(text) !== text
+    || scrubTraceArtifactText(normalized) !== normalized
+    || authSchemeSecret.test(text)
+    || authSchemeSecret.test(normalized)
+    || rawFeishuId.test(text)
+    || rawFeishuId.test(normalized)
+    || containsSensitiveCallbackSecret(text)
+    || containsSensitiveCallbackSecret(normalized);
+}
+
+function validateWikiNote(
+  fields: Record<string, unknown>,
+  evidenceLookup: Map<string, Evidence>,
+): ImprovementWikiNote {
+  const rawEntity = Object.hasOwn(fields, 'entity') ? fields.entity : undefined;
+  const rawTitle = Object.hasOwn(fields, 'title') ? fields.title : undefined;
+  const rawKind = Object.hasOwn(fields, 'kind') ? fields.kind : undefined;
+  const rawBody = Object.hasOwn(fields, 'body') ? fields.body : undefined;
+  const rawConfidence = Object.hasOwn(fields, 'confidence') ? fields.confidence : undefined;
+  const rawEvidenceIds = Object.hasOwn(fields, 'evidenceIds') ? fields.evidenceIds : undefined;
+  if (typeof rawEntity !== 'string' || typeof rawTitle !== 'string' || typeof rawBody !== 'string'
+    || typeof rawKind !== 'string' || typeof rawConfidence !== 'string' || !Array.isArray(rawEvidenceIds)) {
+    throw new Error('invalid_analyzer_wiki_note_shape');
+  }
+  if (singleLineControl.test(rawEntity) || singleLineControl.test(rawTitle)
+    || multilineControl.test(rawBody) || invisibleFormat.test(rawEntity + rawTitle + rawBody)) {
+    throw new Error('invalid_analyzer_wiki_note_hidden_characters');
+  }
+  const entity = rawEntity.trim();
+  const title = rawTitle.trim();
+  const body = rawBody.replace(/\r\n?/g, '\n').trim();
+  if (!entity || !title || !body
+    || Array.from(entity).length > MAX_WIKI_NOTE_ENTITY_CHARS
+    || Array.from(title).length > MAX_WIKI_NOTE_TITLE_CHARS
+    || Buffer.byteLength(body, 'utf8') > MAX_WIKI_NOTE_BODY_BYTES) {
+    throw new Error('invalid_analyzer_wiki_note_shape');
+  }
+  // Analyzer accepts up to MAX_WIKI_NOTE_BODY_LINES (40) per Contract §2.2.
+  // Because `formatWikiInboxMarkdown` prepends ~12 lines of frontmatter + heading
+  // inside a hard 50-line total budget, notes exceeding WIKI_INBOX_RECOMMENDED_BODY_LINES
+  // (38) remain valid here and are explicitly marked `truncated: true` in approval
+  // previews and on-disk files.
+  void WIKI_INBOX_RECOMMENDED_BODY_LINES;
+  if (body.split('\n').length > MAX_WIKI_NOTE_BODY_LINES) {
+    throw new Error('invalid_analyzer_wiki_note_too_long');
+  }
+  if (!VALID_WIKI_NOTE_KINDS.has(rawKind)) {
+    throw new Error('invalid_analyzer_wiki_note_kind');
+  }
+  if (!VALID_WIKI_NOTE_CONFIDENCES.has(rawConfidence as 'low' | 'medium' | 'high')) {
+    throw new Error('invalid_analyzer_wiki_note_confidence');
+  }
+  if (containsSecretLikeText(entity) || containsSecretLikeText(title) || containsSecretLikeText(body)) {
+    throw new Error('invalid_analyzer_wiki_note_sensitive');
+  }
+  const combined = safetyText(`${entity}\n${title}\n${body}`);
+  if (dangerousInstruction.test(combined) || sharesCredentials(combined)) {
+    throw new Error('unsafe_analyzer_wiki_note');
+  }
+  if (!rawEvidenceIds.length) throw new Error('invalid_analyzer_wiki_note_evidence');
+  const validIds: string[] = [];
+  for (const id of rawEvidenceIds) {
+    if (typeof id !== 'string') throw new Error('invalid_analyzer_wiki_note_evidence');
+    if (containsSecretLikeText(id)) throw new Error('invalid_analyzer_wiki_note_sensitive');
+    if (!evidenceLookup.has(id)) throw new Error('invalid_analyzer_wiki_note_evidence');
+    validIds.push(id);
+  }
+  const cited = [...new Set(validIds)]
+    .sort((a, b) => Number(!!evidenceLookup.get(a)!.context) - Number(!!evidenceLookup.get(b)!.context))
+    .slice(0, MAX_EDIT_EVIDENCE);
+  if (!cited.length) throw new Error('invalid_analyzer_wiki_note_evidence');
+  if (evidenceLookup.get(cited[0]!)!.context) throw new Error('invalid_analyzer_wiki_note_context_only');
+  return {
+    entity,
+    title,
+    kind: rawKind as WikiInboxKind,
+    body,
+    confidence: rawConfidence as 'low' | 'medium' | 'high',
+    evidenceIds: cited,
+  };
+}
+
+function validateModelWikiNotes(
+  rawNotes: unknown[],
+  evidence: Evidence[],
+  dropped: DroppedEdit[] | undefined,
+  seenKeys: Set<string>,
+  remaining: number,
+  existingFactDigests?: ReadonlySet<string>,
+): ImprovementWikiNote[] {
+  const evidenceLookup = new Map(evidence.map(item => [item.id, item]));
+  const notes: ImprovementWikiNote[] = [];
+  for (const rawNote of rawNotes) {
+    try {
+      const projected = projectModelWikiNote(rawNote);
+      if (!projected) throw new Error('invalid_analyzer_wiki_note_shape');
+      const note = validateWikiNote(projected, evidenceLookup);
+      const factKey = wikiNoteFactDigest(note);
+      if (seenKeys.has(factKey)) continue;
+      if (existingFactDigests?.has(factKey)) {
+        seenKeys.add(factKey);
+        if (dropped && dropped.length < MAX_REPORTED_DROPS) {
+          dropped.push({ targetId: 'wiki-note', reason: 'duplicate_fact' });
+        }
+        continue;
+      }
+      if (notes.length >= remaining) {
+        if (!dropped) throw new Error('too_many_wiki_notes');
+        if (dropped.length < MAX_REPORTED_DROPS) dropped.push({ targetId: 'wiki-note', reason: 'too_many_wiki_notes' });
+        break;
+      }
+      seenKeys.add(factKey);
+      notes.push(note);
+    } catch (error) {
+      if (!dropped || !(error instanceof Error)) throw error;
+      if (dropped.length < MAX_REPORTED_DROPS) dropped.push({ targetId: 'wiki-note', reason: error.message });
+    }
+  }
+  return notes;
+}
+
 function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], evidence: Evidence[],
   dropped?: DroppedEdit[], allowReducedMarker = false): ImprovementEdit[] {
   const lookup = new Map(targets.map(t => [t.id, t]));
@@ -526,7 +698,7 @@ function validateEdit(e: Record<string, unknown>, lookup: Map<string, Improvemen
       target: { kind: 'skill', path: target.path!, oldSha256: target.sha256! }, content: reviewable.content,
       rationale, evidenceIds, diff: reviewDiff(target.id, target.content, reviewable.content) } };
   }
-  if (e.injectMode !== undefined && e.injectMode !== 'every' && e.injectMode !== 'once') throw new Error('invalid_inject_mode');
+  if (e.injectMode !== undefined && !isRoleInjectMode(e.injectMode)) throw new Error('invalid_inject_mode');
   const oldMode = target.mode ?? 'every';
   const newMode = e.injectMode ?? oldMode;
   const content = normalizeRoleContent(reviewable.content);
@@ -607,9 +779,23 @@ export async function analyzeImprovement(
   provider: AnalyzerProvider, targets: ImprovementTarget[], evidence: Evidence[], signal: AbortSignal,
   dropped?: DroppedEdit[],
   onProgress?: (done: number, total: number) => void,
-  options?: { reviewPrompt?: string; analyzerKind?: AnalyzerConfig['kind']; onEvidenceOmitted?: (items: Evidence[]) => void },
+  options?: {
+    reviewPrompt?: string;
+    analyzerKind?: AnalyzerConfig['kind'];
+    onEvidenceOmitted?: (items: Evidence[]) => void;
+    wikiInboxEnabled?: boolean;
+    wikiNotes?: ImprovementWikiNote[];
+    /** Known fact-level digests already applied or staged in the same wiki. */
+    existingWikiFactDigests?: ReadonlySet<string>;
+  },
 ): Promise<ImprovementEdit[]> {
-  const systemPrompt = oncallReviewSystemPrompt(options?.reviewPrompt, MAX_EDIT_EVIDENCE, MAX_RATIONALE_CHARS);
+  const wikiInboxEnabled = options?.wikiInboxEnabled === true;
+  const systemPrompt = oncallReviewSystemPrompt(
+    options?.reviewPrompt,
+    MAX_EDIT_EVIDENCE,
+    MAX_RATIONALE_CHARS,
+    wikiInboxEnabled ? { wikiInboxEnabled: true } : undefined,
+  );
   const chats = new Set<string>();
   const indexed = evidence.map(item => {
     const json = improvementEvidenceJson(item);
@@ -622,6 +808,8 @@ export async function analyzeImprovement(
   if (!anchor) return [];
   const view = prepareImprovementTargets(targets, options?.analyzerKind);
   const edits: ImprovementEdit[] = [];
+  const collectedWikiNotes: ImprovementWikiNote[] = [];
+  const seenWikiKeys = new Set<string>();
   let firstRejected: { reason: string; raw?: string } | undefined;
   let offset = 0;
   while (offset < view.length) {
@@ -656,15 +844,33 @@ export async function analyzeImprovement(
     const payload = `{"targets":[${batch.map(entry => entry.json).join(',')}],"evidence":[${selected.map(entry => entry.json).join(',')}]}`;
     signal.throwIfAborted();
     const raw = await provider.analyze(systemPrompt, payload, signal);
-    const rawEdits = parseModelEdits(raw);
+    const parsedOutput = parseModelOutput(raw, wikiInboxEnabled);
+    const rawEdits = parsedOutput.edits;
     // A rejected answer can repeat sensitive target text. Store a projection
     // only when its input batch was safe to retain in diagnostics.
     const diagnostic = () => batch.some(entry => entry.sensitive) ? undefined : rejectedModelEdits(rawEdits);
     try {
       const before = dropped?.length ?? 0;
-      const accepted = validateModelEdits(rawEdits, batch.map(entry => entry.target), selected.map(entry => entry.item), dropped, true);
+      const batchEvidence = selected.map(entry => entry.item);
+      const accepted = validateModelEdits(rawEdits, batch.map(entry => entry.target), batchEvidence, dropped, true);
       edits.push(...accepted);
-      if (!firstRejected && dropped && dropped.length > before) firstRejected = { reason: dropped[before]!.reason, raw: diagnostic() };
+      if (wikiInboxEnabled && parsedOutput.wikiNotes?.length) {
+        const remaining = MAX_WIKI_NOTES_PER_REVIEW - collectedWikiNotes.length;
+        const acceptedNotes = validateModelWikiNotes(
+          parsedOutput.wikiNotes,
+          batchEvidence,
+          dropped,
+          seenWikiKeys,
+          remaining,
+          options?.existingWikiFactDigests,
+        );
+        collectedWikiNotes.push(...acceptedNotes);
+      }
+      if (!firstRejected && dropped && dropped.length > before) {
+        // Cross-review `duplicate_fact` suppression is expected and not an analyzer error.
+        const firstInvalid = dropped.slice(before).find(item => item.reason !== 'duplicate_fact');
+        if (firstInvalid) firstRejected = { reason: firstInvalid.reason, raw: diagnostic() };
+      }
     } catch (error) {
       const output = diagnostic();
       if (error instanceof Error && output !== undefined) Object.assign(error, { analyzerOutput: output });
@@ -672,8 +878,11 @@ export async function analyzeImprovement(
     }
   }
   onProgress?.(view.length, view.length);
+  if (options?.wikiNotes && collectedWikiNotes.length) {
+    options.wikiNotes.push(...collectedWikiNotes);
+  }
   // Nothing survived: report the first broken rule, as a fully rejected answer does.
-  if (firstRejected && !edits.length) {
+  if (firstRejected && !edits.length && !collectedWikiNotes.length) {
     const error = new Error(firstRejected.reason);
     throw firstRejected.raw === undefined ? error : Object.assign(error, { analyzerOutput: firstRejected.raw });
   }

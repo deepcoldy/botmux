@@ -1,5 +1,6 @@
 import { Cron } from 'croner';
 import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
+import { nextCronAfter } from '../../utils/cron-time.js';
 
 export type ScheduleRowBase = Record<string, any> & {
   id: string;
@@ -11,16 +12,22 @@ export type ScheduleRowBase = Record<string, any> & {
   chatIds?: string[];
   chatDisplayName?: string;
   larkAppId?: string;
+  wecom?: { connectionId: string; taskId: string; timeZone: string; revision: string; lastRunId?: string };
   botName?: string;
   enabled?: boolean;
   nextRunAt?: string;
   lastRunAt?: string;
-  lastStatus?: 'running' | 'ok' | 'error' | 'skipped';
+  lastStatus?: 'running' | 'ok' | 'error' | 'skipped' | 'deferred';
   lastError?: string;
   parsed?: { kind?: string; display?: string; runAt?: string; expr?: string; minutes?: number };
   model?: string;
   reasoningEffort?: string;
 };
+
+/** Keys used by the mixed list and its bot picker, never sent to Lark. */
+export function scheduleBotKey(row: ScheduleRowBase): string | undefined {
+  return row.wecom ? `wecom:${row.wecom.connectionId}` : row.larkAppId;
+}
 
 export type ScheduleStatusFilter = 'all' | 'enabled' | 'paused' | 'error';
 export type ScheduleSortKey = 'next_run' | 'last_run' | 'name';
@@ -107,7 +114,7 @@ export function filterSchedules<T extends ScheduleRowBase>(
 
   const filtered = rows
     .filter(s => !filters.kind || s.parsed?.kind === filters.kind)
-    .filter(s => !filters.botAppId || s.larkAppId === filters.botAppId)
+    .filter(s => !filters.botAppId || scheduleBotKey(s) === filters.botAppId)
     .filter(s => {
       if (status === 'enabled') return Boolean(s.enabled);
       if (status === 'paused') return !s.enabled;
@@ -118,7 +125,7 @@ export function filterSchedules<T extends ScheduleRowBase>(
       if (!q) return true;
       const chatIds = targetChatIdsOf(s);
       const chatNames = chatIds.map(id => (
-        resolvers?.chatTitle?.(id, s.chatId === id ? s.chatDisplayName : undefined)
+        (s.wecom ? undefined : resolvers?.chatTitle?.(id, s.chatId === id ? s.chatDisplayName : undefined))
         ?? (s.chatId === id ? s.chatDisplayName : undefined)
         ?? ''
       ));
@@ -131,7 +138,7 @@ export function filterSchedules<T extends ScheduleRowBase>(
         s.workingDir,
         s.larkAppId,
         s.botName,
-        resolvers?.botName?.(s.larkAppId),
+        s.wecom ? undefined : resolvers?.botName?.(s.larkAppId),
         s.model,
         s.lastError,
         s.topicTitle,
@@ -239,6 +246,13 @@ function localOffsetString(date: Date): string {
   return `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
 }
 
+/** Browser-local fields for an absolute instant, independent of its source offset. */
+function localDateTimeString(date: Date): string {
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return `${String(local.getUTCFullYear()).padStart(4, '0')}-${pad2(local.getUTCMonth() + 1)}-${pad2(local.getUTCDate())}`
+    + `T${pad2(local.getUTCHours())}:${pad2(local.getUTCMinutes())}`;
+}
+
 export function defaultScheduleBuilderState(nowMs: number = Date.now()): ScheduleBuilderState {
   return {
     mode: 'daily',
@@ -324,13 +338,18 @@ export function parseExpressionToVisual(
 
   const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
   if (isoMatch) {
-    const onceDateTime = `${isoMatch[1]}T${isoMatch[2]}`;
-    const onceSource = Number.isNaN(Date.parse(s))
+    const sourceDateTime = `${isoMatch[1]}T${isoMatch[2]}`;
+    const parsedAt = Date.parse(s);
+    // The editor works in the browser's zone. Convert an existing instant before
+    // editing it; otherwise changing 09:00 to 10:00 would also replace the source
+    // offset with the browser offset and can move the instant by many hours.
+    const onceDateTime = Number.isNaN(parsedAt) ? sourceDateTime : localDateTimeString(new Date(parsedAt));
+    const onceSource = Number.isNaN(parsedAt)
       ? undefined
       : { dateTime: onceDateTime, expression: expr };
     return {
       mode: 'once',
-      time: isoMatch[2]!,
+      time: onceDateTime.slice(11),
       weekdays: [1, 3, 5],
       intervalValue: 30,
       intervalUnit: 'm',
@@ -404,12 +423,12 @@ export function previewNextScheduleRuns(
     try {
       const cron = new Cron(expr, timeZone ? { timezone: timeZone } : undefined);
       const out: string[] = [];
-      let cursor = new Date(nowMs);
+      let cursor = nowMs;
       for (let i = 0; i < count; i++) {
-        const next = cron.nextRun(cursor);
+        const next = nextCronAfter(cron, cursor);
         if (!next) break;
         out.push(next.toISOString());
-        cursor = next;
+        cursor = next.getTime();
       }
       return out;
     } catch {

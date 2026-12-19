@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   __setDarwinLibprocProviderForTest,
   __setForceNodeBunBridgeForTest,
+  collectDarwinExecutableImage,
   collectDarwinUserExecutableImages,
   parseDarwinExecutableVnode,
   DARWIN_PROC_REGIONWITHPATHINFO_SIZE,
@@ -42,6 +43,7 @@ describe('Darwin mapped vnode evidence', () => {
     view.setBigUint64(88, 16_384n, true);
     view.setUint32(96, 16_777_233, true);
     view.setUint16(100, 0o100755, true);
+    view.setUint16(102, 1, true);
     view.setBigUint64(104, 9_007_199_254_740_993n, true);
     view.setInt32(232, 1, true);
     buf.set(Buffer.from('/fixture/traex'), 248);
@@ -52,6 +54,31 @@ describe('Darwin mapped vnode evidence', () => {
     expect(parseDarwinExecutableVnode(encoded())).toEqual({
       path: '/fixture/traex', dev: '16777233', ino: '9007199254740993',
     });
+  });
+
+  it('allows only a stable unlinked mapping to survive loss of proc_pidpath for a single observed process', () => {
+    const p = provider();
+    const buf = encoded();
+    p.readExecutableVnode = () => parseDarwinExecutableVnode(buf);
+    p.readProcessPath = () => undefined;
+    const observe = () => collectDarwinExecutableImage(p, 101, uid, { allowUnlinked: true });
+    expect(observe()).toBeUndefined();
+    new DataView(buf.buffer).setUint16(102, 0, true);
+    expect(observe()).toMatchObject({ unlinked: true, pid: 101, ino: '9007199254740993' });
+    expect(collectDarwinExecutableImage(p, 101, uid)).toBeUndefined();
+    expect(collectDarwinUserExecutableImages(p, uid, 999, () => false)).toBeUndefined();
+    p.readProcessPath = () => '/other/program';
+    expect(observe()).toBeUndefined();
+    p.readProcessPath = () => undefined;
+    let reads = 0;
+    p.readExecutableVnode = () => ({ ...parseDarwinExecutableVnode(buf)!, ino: String(++reads) });
+    expect(observe()).toBeUndefined();
+    p.readExecutableVnode = () => {
+      const evidence = parseDarwinExecutableVnode(buf);
+      new DataView(buf.buffer).setUint16(102, 1, true);
+      return evidence;
+    };
+    expect(observe()).toBeUndefined();
   });
 
   it.each(['short', 'anonymous', 'zero-inode', 'directory', 'unterminated'] as const)(
@@ -130,11 +157,13 @@ describe('complete current-user process inventory', () => {
 });
 
 describe('Node-to-Bun writer scan protocol', () => {
-  it.each(['complete', 'unreadable', 'reused', 'reexecuted', 'zombie', 'partial-list', 'missing-caller'] as const)(
+  it.each(['complete', 'unreadable', 'reused', 'reexecuted', 'zombie', 'partial-list', 'missing-caller',
+    'unlinked', 'linked-no-path', 'relinked', 'strict'] as const)(
     'preserves %s evidence through the embedded bridge',
     scenario => {
       let bsdReads = 0;
       let vnodeReads = 0;
+      const missingPath = ['unlinked', 'linked-no-path', 'relinked', 'strict'].includes(scenario);
       const symbols = {
         proc_listpids: (type: number, selectedUid: number, buffer: Uint8Array | null) => {
           expect(type).toBe(4);
@@ -161,12 +190,15 @@ describe('Node-to-Bun writer scan protocol', () => {
           view.setBigUint64(88, 16_384n, true);
           view.setUint32(96, 1, true);
           view.setUint16(100, 0o100755, true);
+          const unlinked = scenario === 'unlinked' || scenario === 'strict' || (scenario === 'relinked' && vnodeReads++ === 0);
+          view.setUint16(102, unlinked ? 0 : 1, true);
           view.setBigUint64(104, scenario === 'reexecuted' ? BigInt(++vnodeReads) : 9_007_199_254_740_993n, true);
           view.setInt32(232, 1, true);
           buffer.set(Buffer.from('/fixture/traex'), 248);
           return 1272;
         },
         proc_pidpath: (_pid: number, buffer: Uint8Array) => {
+          if (missingPath) return 0;
           const path = Buffer.from('/fixture/traex');
           buffer.set(path);
           return path.length;
@@ -175,6 +207,15 @@ describe('Node-to-Bun writer scan protocol', () => {
       const outputs: string[] = [];
       const run = new Function('dlopen', 'ptr', 'process', 'console',
         NODE_BUN_BRIDGE_SCRIPT.replace(/^import \{[^}]*\} from 'bun:ffi';$/m, ''));
+      if (missingPath) {
+        expect(() => run(() => ({ symbols }), (buffer: Uint8Array) => buffer, {
+          argv: ['node', 'image', String(uid), '101', ...(scenario === 'strict' ? [] : ['allow-unlinked'])],
+          geteuid: () => uid, exit: () => { throw new Error('image done'); },
+        }, { log: (text: string) => outputs.push(text) })).toThrow('image done');
+        expect(JSON.parse(outputs[0])).toEqual(scenario === 'unlinked'
+          ? expect.objectContaining({ pid: 101, unlinked: true, ino: '9007199254740993' }) : null);
+        return;
+      }
       run(() => ({ symbols }), (buffer: Uint8Array) => buffer, {
         argv: ['node', 'user-images', String(uid), '999'],
         geteuid: () => uid, kill: () => {}, exit: () => { throw new Error('unexpected bridge exit'); },

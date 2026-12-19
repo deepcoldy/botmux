@@ -37,6 +37,7 @@ import {
   type BotDefaultsTab,
 } from '../src/dashboard/web/bot-defaults.js';
 import { AutoStartControls, BotAgentSection, BotDefaultsTabs, OncallImprovementSection, OwnerGroupFollowControls, readBotDefaultsDeepLink, resolveBotDefaultsTarget } from '../src/dashboard/web/bot-defaults-page.js';
+import { TraceSettings } from '../src/dashboard/web/oncall-traces.js';
 import { botProfileCapabilities, botProfileTabs } from '../src/dashboard/web/providers/profile.js';
 import { dashboardRoutes, findDashboardRoute } from '../src/dashboard/web/dashboard-routes.js';
 import { INSIGHT_TABS } from '../src/dashboard/web/insight-tabs.js';
@@ -304,6 +305,10 @@ function renderedOncallLabels(): Set<string> {
   act(() => {
     const bot = { larkAppId: 'cli_palette', ownerGroupFollow: { includeRules: [{ field: 'name', op: 'contains', pattern: 'sample' } as const] } };
     renderer = TestRenderer.create(createElement('div', null,
+      createElement(TraceSettings, {
+        bot: { ...bot, defaultOncall: { enabled: false, traceDir: '/traces', traceGroupNameRegexEnabled: true, traceGroupNameRegex: 'incident' } },
+        saved: vi.fn(),
+      }),
       createElement(OwnerGroupFollowControls, { bot, patchBot: () => {}, flat: true }),
       createElement(AutoStartControls, { bot, putCardPref: async () => ({ ok: true, status: 200, body: {} }), flat: true }),
       createElement(OncallImprovementSection, {
@@ -919,7 +924,10 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
         ui.setLocale(locale);
         try {
           const items = fullItems();
-          // 搜页面自己的名字（两种语言）：五个分类都在「全部」的首屏里，不被区块 / 配置项挤掉。
+          for (const alias of ['记忆', '长期记忆', 'memory', 'wiki']) {
+            expect(visible(items, alias).map(item => item.primary.href)).toContain(botDefaultsHref({ section: 'bot-memory' }));
+          }
+          // 搜页面自己的名字（两种语言）：七个分类都在「全部」的首屏里，不被区块 / 配置项挤掉。
           for (const query of [zh('nav.botDefaults'), en('nav.botDefaults')]) {
             const keys = visible(items, query).map(item => item.key);
             expect(keys[0], query).toBe('page:bot-defaults');

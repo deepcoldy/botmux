@@ -22,7 +22,7 @@ import { resolveDaemonCurrentActor } from '../src/core/current-actor-attestation
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
 import { clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { logger } from '../src/utils/logger.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -163,7 +163,7 @@ function startScenario() {
   const boot = async () => {
     await scope.run(binding, () => toDaemon({ type: 'ready', port: 0, token: 'token' }));
     await scope.run(binding, () => toDaemon({ type: 'local_process_attestation', backendType: 'tmux', credentialIsolated: false,
-      cliPid: process.pid, cliProcStart: readProcessStartIdentity(process.pid) }));
+      cliPid: process.pid, cliProcStart: readAttestedProcessStartIdentity(process.pid) }));
     await scope.run(binding, () => toDaemon({ type: 'prompt_ready' }));
   };
   // The relay swaps its launcher pid for the real CLI pid and re-announces the
@@ -298,7 +298,7 @@ describe('ordinary IM follow-up turn origin', () => {
     }
     await publication;
 
-    const peer = { pid: process.pid, procStart: readProcessStartIdentity(process.pid)! };
+    const peer = { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid)! };
     const actor = await resolveDaemonCurrentActor({
       sessionId: SESSION, peer, findSession: id => id === SESSION ? s.ds : undefined,
       resolveIdentity: async (_appId, openId) => ({ openId, type: 'user', email: `${openId}@example.test` }) as any,

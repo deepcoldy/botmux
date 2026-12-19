@@ -1,0 +1,63 @@
+{
+  "host": "127.0.0.1",
+  "port": 18792,
+  "stateDir": "./.state",
+  "botmuxBin": "botmux",
+  "wikis": [
+    {
+      "id": "team",
+      "label": "Team Wiki",
+      "root": "/path/to/your/compiled-wiki",
+      "template": "team",
+      "strictPrivacy": true,
+      "traceModes": ["oncall"],
+      "allowedBusinessRepos": ["example-service"]
+    }
+  ],
+  "traceDirs": [
+    "/path/to/your/oncall-traces"
+  ],
+  "traceHubDir": "./.state/trace-hub",
+  "evalDir": "./.state/eval",
+  "businessRepos": [
+    {
+      "name": "example-service",
+      "root": "/path/to/your/business-repo",
+      "skillGlobs": ["**/SKILL.md"],
+      "knowledgeGlobs": ["docs/**/*.md"]
+    }
+  ],
+  "compiler": {
+    "driver": "heuristic",
+    "schedule": {
+      "enabled": false,
+      "intervalMinutes": 60
+    },
+    "llm": {
+      "baseUrl": "https://api.example.com/v1",
+      "model": "gpt-4o-mini",
+      "apiKeyEnv": "COGNITION_COMPILER_API_KEY"
+    }
+  },
+  "budget": {
+    "trustLevel": "L0",
+    "dailyNudgeCap": 1,
+    "maxItemsPerDigest": 3,
+    "quietHoursStart": 22,
+    "quietHoursEnd": 9,
+    "timezone": "Asia/Shanghai",
+    "cooldownMinutes": 120,
+    "snoozeMinutes": 240,
+    "noisyDowngradeThreshold": 3
+  },
+  "auth": {
+    "requireForReads": false
+  },
+  "requireRedactedImport": false,
+  "tokens": {
+    "consoleTokenFile": "/path/to/console.token",
+    "observationsTokenFile": "/path/to/observations.token",
+    "cardActionTokenFile": "/path/to/card-actions.token",
+    "telemetryTokenFile": "/path/to/telemetry.token"
+  }
+}

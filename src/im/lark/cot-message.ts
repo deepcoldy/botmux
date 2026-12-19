@@ -52,10 +52,11 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { getBot, getBotClient } from '../../bot-registry.js';
 import { boundSubjectForTitle, isCodemodeToolName, pathSubjectFromArgsString, pathSubjectFromInputObject, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
-import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from '../../services/bridge-fallback-gate.js';
+import { stripTrailingMemoryCitation, stripTrailingMemoryCitationAndSentinel } from '../../services/bridge-fallback-gate.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
 import { isSilentMessageListenerSession } from '../../core/message-listener-silence.js';
+import { isGroupJoinStatusTurn } from '../../core/group-join-status-turn.js';
 import { pendingStartingCardPublication } from '../../core/starting-card-publication.js';
 import { TopicSendError } from '../../cli/topic-send-guard.js';
 import { privateReplyEnabled } from '../../core/private-reply.js';
@@ -856,8 +857,9 @@ function shouldStripCotSentinels(ds: Pick<DaemonSession, 'session'> & Partial<Pi
  *  `TEXT_MESSAGE_*` nodes. In adopt mode the model is unaware of botmux, so
  *  literal tokens are preserved to stay consistent with the reply card. */
 export function sanitizeCotText(text: string, stripSentinels = true): string {
-  const withoutCitation = stripTrailingOaiMemoryCitation(text);
-  const cleaned = stripSentinels ? stripTrailingBridgeSentinelLine(withoutCitation) : withoutCitation;
+  const cleaned = stripSentinels
+    ? stripTrailingMemoryCitationAndSentinel(text)
+    : stripTrailingMemoryCitation(text);
   return cleaned.trim().length > 0 ? cleaned : '';
 }
 
@@ -1277,7 +1279,11 @@ function toolTitleSubject(entry: { args: string; subject?: string }): ToolSubjec
 }
 
 /** Category label plus the concrete subject when one can be extracted. */
-function toolTitle(ds: DaemonSession, entry: { name: string; args: string }, labelKey: string, subject: string): string {
+function toolTitle(ds: DaemonSession, entry: Extract<CotEntry, { kind: 'tool_call' }>, labelKey: string, subject: string): string {
+  if (entry.compact && entry.name !== 'apply_patch') {
+    if (entry.name === 'shell' && subject) return subject;
+    if (entry.name !== 'shell') return subject ? `${entry.name} ${subject}` : entry.name;
+  }
   const label = t(labelKey, { name: entry.name }, localeForBot(ds.larkAppId));
   return subject.length > 0 ? `${label} · ${subject}` : label;
 }
@@ -1408,12 +1414,17 @@ function buildToolCallResultContent(
   ds: DaemonSession,
   basePayload: Record<string, unknown>,
   script: string | undefined,
-  resultText: string,
+  entry: Extract<CotEntry, { kind: 'tool_result' }>,
   language: string | undefined,
   showToolResult: boolean,
 ): string {
+  const resultText = entry.failed
+    ? [t('cot.compact.failed', undefined, localeForBot(ds.larkAppId)), entry.result].filter(Boolean).join('\n')
+    : entry.result;
   if (!showToolResult || (!script && resultText.length === 0)) {
-    return JSON.stringify({ type: 'text', text: t('cot.tool.result_done', undefined, localeForBot(ds.larkAppId)) });
+    const marker = entry.failed || entry.compactStatus === 'failed' ? 'cot.compact.failed'
+      : entry.compactStatus === 'unknown' ? 'cot.compact.unknown' : 'cot.tool.result_done';
+    return JSON.stringify({ type: 'text', text: t(marker, undefined, localeForBot(ds.larkAppId)) });
   }
   const localCtx = localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
   const safeScript = script ? sanitizeLocalAddressText(script, localCtx) : undefined;
@@ -1673,7 +1684,7 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
   return [
     ev('TOOL_CALL_RESULT', {
       ...basePayload,
-      content: buildToolCallResultContent(ds, basePayload, script, entry.result, language, showToolResult),
+      content: buildToolCallResultContent(ds, basePayload, script, entry, language, showToolResult),
     }, state),
   ];
 }
@@ -1873,7 +1884,8 @@ export function handleCotThinkingUpdate(
 ): boolean {
   // Thinking bubbles are outbound messages too. Keep silent fires quiet even
   // when /cot show is armed, without suppressing another turn in this session.
-  if (isSilentScheduledTurn(ds, msg.turnId) || ds.session.hiddenThinkingTurns?.includes(msg.turnId)) return false;
+  if (isGroupJoinStatusTurn(ds, msg.turnId)
+    || isSilentScheduledTurn(ds, msg.turnId) || ds.session.hiddenThinkingTurns?.includes(msg.turnId)) return false;
   retireSupersededCotMarkers(ds, msg);
   if (!cotEnabled(ds, mode)) return false;
   const key = turnKeyOf(msg);

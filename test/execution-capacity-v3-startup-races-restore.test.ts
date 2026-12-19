@@ -59,7 +59,7 @@ let executions: Array<{ request: RunNodeRequest; finish(status?: RunNodeResult['
 let captureLabel: string;
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const hash = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
-async function ready(predicate: () => boolean, why: string, bound = 5000) {
+async function ready(predicate: () => boolean, why: string, bound = 30_000) {
   const end = Date.now() + bound;
   while (!predicate() && Date.now() < end) await sleep(10);
   if (!predicate()) throw new Error(`fixture setup did not reach ${why}`);

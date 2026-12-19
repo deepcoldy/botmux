@@ -1,3 +1,4 @@
+import { codexAppExecutionLine } from './stream-card-activity.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
@@ -123,7 +124,7 @@ import {
   getAvailableBots,
   resumeSession,
 } from './session-manager.js';
-import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from './initial-user-turn.js';
+import { buildPendingRawFollowUp, claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from './initial-user-turn.js';
 import { clearSessionTagViaSubmit, resendSessionTagCard, sessionTagSnapshot } from '../services/session-tag.js';
 import { discoverSlashCommandsForAdapter, listMcpServerNames, supportsFilesystemCommandDiscovery } from './command-discovery.js';
 import { validateWorkingDir } from './working-dir.js';
@@ -196,7 +197,7 @@ import {
   readRoleProfileEntry,
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
-import type { LarkMessage, CodexAppTurnInput, FrozenSessionReplyTarget, ScheduleExecutionPosition, CliTurnPayload } from '../types.js';
+import type { LarkMessage, FrozenSessionReplyTarget, ScheduleExecutionPosition, CliTurnPayload } from '../types.js';
 import type { ResolvedSender } from '../im/lark/identity-cache.js';
 import { activeSessionKey, sessionKey, sessionAnchorId, storedSessionAnchorId, principalLaneRoutingAnchorId, markRepoCardConsumed } from './types.js';
 import type { DaemonSession } from './types.js';
@@ -258,6 +259,7 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, narrowFramedPassthroughCommands, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
 import { antigravityTransport } from '../services/antigravity-transport.js';
+import { doubaoTransport } from '../services/doubao-transport.js';
 
 const LOCAL_LOGIN_CARD_RECOVERY_KIND = 'local-login-v1';
 
@@ -354,6 +356,14 @@ function guardTransportFromEnv(env?: Readonly<Record<string, string>>): 'termina
   }
 }
 
+function guardDoubaoTransportFromEnv(env?: Readonly<Record<string, string>>): 'terminal' | 'acp' {
+  try {
+    return doubaoTransport(env);
+  } catch {
+    return 'terminal';
+  }
+}
+
 /**
  * Daemon commands that act on the chat itself rather than opening a
  * conversation. `/group` (`/g`) just creates a Lark group and replies once —
@@ -444,7 +454,8 @@ function getAdapterPassthroughCapabilities(cliId: CliId, transport?: 'terminal' 
     undefined,
     // Antigravity's ACP adapter is runner-framed and declares no TUI modal
     // lists; the transport selects the terminal vs ACP capability set.
-    cliId === 'antigravity' && transport ? { antigravityTransport: transport } : undefined,
+    cliId === 'antigravity' && transport ? { antigravityTransport: transport }
+      : cliId === 'doubao' && transport ? { doubaoTransport: transport } : undefined,
   );
   const caps: AdapterPassthroughCapabilities = {
     defaults: normalizeCapabilityList(adapter.defaultPassthroughCommands),
@@ -5289,7 +5300,7 @@ export async function handleCommand(
               || (current.pendingFollowUps?.length ?? 0) > 0
               || current.pendingChatContext !== undefined
               || current.pendingGroupJoinContext !== undefined;
-            let wrappedInput: { content: string; displayText?: string; codexAppInput?: CodexAppTurnInput; localImages?: string[] } | undefined;
+            let wrappedInput: CliTurnPayload | undefined;
             if (hasBufferedInput) {
               const { buildNewTopicCliInput: buildInput, ensureSessionWhiteboard, getAvailableBots } = await import('./session-manager.js');
               ensureSessionWhiteboard(current);
@@ -5341,25 +5352,9 @@ export async function handleCommand(
               );
             }
             if (pendingRawInput && hasBufferedInput && wrappedInput) {
-              current.pendingFollowUpInput = {
-                userPrompt: current.pendingCodexAppText !== undefined || current.pendingCodexAppFollowUps
-                  ? [current.pendingCodexAppText ?? '', ...(current.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
-                  : pendingPrompt || current.pendingFollowUps?.join('\n\n') || '',
-                cliInput: wrappedInput.content,
-                ...(typeof current.pendingPromptEnqueuedAt === 'number'
-                  && Number.isFinite(current.pendingPromptEnqueuedAt) && current.pendingPromptEnqueuedAt >= 0
-                  ? { enqueuedAt: current.pendingPromptEnqueuedAt }
-                  : {}),
-                ...((current.pendingFollowUpTurnIds?.at(-1) ?? current.pendingFollowUpTurnId)
-                  ? { turnId: current.pendingFollowUpTurnIds?.at(-1) ?? current.pendingFollowUpTurnId }
-                  : {}),
-                ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
-                  ? { codexAppInput: wrappedInput.codexAppInput }
-                  : {}),
-                ...(wrappedInput.displayText ? { displayText: wrappedInput.displayText } : {}),
-                ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
-                codexAppInputGateFrozen: true,
-              };
+              current.pendingFollowUpInput = buildPendingRawFollowUp(
+                current, wrappedInput, effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true,
+              );
             }
             if (pendingRawInput) rememberLastCliInput(current, pendingRawInput, pendingRawInput, current.pendingRawTurnId ?? current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);
             else if (hasBufferedInput && wrappedInput) rememberLastCliInput(current, pendingPrompt, wrappedInput, current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);
@@ -6553,8 +6548,10 @@ export async function handleCommand(
           const qoderModeValue = effectiveCliId === 'qodercli'
             ? (ds.activeRuntimeMode ?? ds.session.qoderMode)
             : undefined;
+          const execution = alive && effectiveCliId === 'codex-app' ? codexAppExecutionLine(ds, loc) : undefined;
           const lines = [
             `Session: ${ds.session.sessionId}`,
+            ...(execution ? [execution] : []),
             ...[modelPinText(resolveSessionModelPinView(ds, botCfg))].filter((s): s is string => !!s),
             ...(ds.session.cliInstanceBinding ? [`Codex instance: ${ds.session.cliInstanceBinding.instanceId ?? 'legacy'} (${ds.session.cliInstanceBinding.source}; ${ds.session.creationSource ?? 'legacy'})`] : []),
             ...(agyAccountLine ? [agyAccountLine] : []),
@@ -9729,7 +9726,9 @@ export async function handleCommand(
         // config): an Antigravity ACP session has no TUI modal lists to show.
         const listTransport = effectiveCliId === 'antigravity'
           ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
-          : undefined;
+          : effectiveCliId === 'doubao'
+            ? guardDoubaoTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+            : undefined;
         const adapterExcluded = noPassthrough ? new Set<string>() : new Set(resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, listTransport));
         const botDisabled = noPassthrough && narrowFramed.length === 0
           ? new Set<string>()
@@ -9778,6 +9777,7 @@ export async function handleCommand(
               {
                 ...(adapterConfigDir ? { configDir: adapterConfigDir } : {}),
                 ...(effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : {}),
+                ...(effectiveCliId === 'doubao' && listTransport ? { doubaoTransport: listTransport } : {}),
               },
             );
           } catch (err) {
@@ -9810,7 +9810,9 @@ export async function handleCommand(
         const helpCliIdForPassthrough = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId;
         const helpTransport = helpCliIdForPassthrough === 'antigravity'
           ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
-          : undefined;
+          : helpCliIdForPassthrough === 'doubao'
+            ? guardDoubaoTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+            : undefined;
         const passthroughCommands = [...resolvePassthroughCommands(helpAppId, helpCliIdForPassthrough, true, helpTransport)];
         const delegatedCommands = sessionDelegatedSlashCommands(botCfg, ds, config.daemon.backendType);
         const helpCliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg?.cliId ?? '';

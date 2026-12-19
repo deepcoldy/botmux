@@ -503,6 +503,20 @@ export interface DaemonSession {
    *  chat metadata this is trusted routing context and cannot be reconstructed
    *  from group text. In-memory only; cleared with the opening buffers. */
   pendingGroupJoinContext?: GroupJoinContext;
+  groupJoinStatusCard?: {
+    turnId: string;
+    /** Durable intent identity, used to fence retries and receipt cleanup. */
+    uuid?: string;
+    /** First observed terminal outcome; retained even if its SQLite write fails. */
+    outcome?: 'completed' | 'incomplete';
+    delivery?: Promise<string | undefined>;
+    /** The terminal PATCH is currently in flight; a failure releases this. */
+    settlement?: Promise<void>;
+    retryTimer?: ReturnType<typeof setTimeout>;
+    retryAttempts?: number;
+    /** Set only after a confirmed terminal write, or to veto pre-publication. */
+    settled?: true;
+  };
   /** Exact host-signed caller paired with pendingGroupJoinContext while repo or
    *  worktree setup delays the first fork. Never persisted or reconstructed. */
   pendingTrustedCaller?: TrustedCaller;
@@ -526,6 +540,7 @@ export interface DaemonSession {
    *  the next turn instead of being dropped. In-memory only, like
    *  pendingRawInput. */
   pendingFollowUpInput?: {
+    compactRole?: CliTurnPayload['compactRole'];
     displayText?: string;
     userPrompt: string;
     cliInput: string;
@@ -710,6 +725,8 @@ export interface DaemonSession {
   lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
   /** Bounded per-turn admission times for reply timing and Codex task progress. */
   turnReceivedAtMs?: Map<string, number>;
+  /** Dispatch observations only. Prompt builders never consult outstanding turns. */
+  compactRoleObservations?: Map<string, NonNullable<CliTurnPayload['compactRole']>>;
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
     startedAtMs: number; workerGeneration: number;
@@ -1022,6 +1039,8 @@ export interface DaemonSession {
   preparingInteractiveTurn?: {
     turnId: string;
     caller: import('../types.js').TrustedCaller;
+    /** Canonical bot-owner proof completed for this exact preparation. */
+    identityRebound?: true;
     userPrompt?: string;
   };
   /** Exact scheduled turns accepted by this worker generation. */
@@ -1459,6 +1478,9 @@ export interface DaemonSession {
     usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreateTokens: number };
   }>;
   latestAsyncTriggerId?: string;
+  /** Boot-local proof of the one fresh turn owned by a gateway schedule.
+   * Kept through admission rejection until the disposable session closes. */
+  nativeScheduleRegistration?: { idempotencyKey: string; triggerId: string };
   /** Set on a fresh async virtual turn dispatched under an at-most-once
    *  idempotency lease (options.idempotencyKey). Lets the worker-exit handler
    *  converge an INCOMPLETE idempotent async turn to a durable
@@ -1596,6 +1618,11 @@ export interface DaemonSession {
    *  worker re-reports proven, and that must still count as a real flip even
    *  though no prior report exists. */
   lastPublishedIdentityModel?: import('./lark-tool-binding.js').IdentityStorageModel;
+  /** Monotonic ownership token for {@link lastPublishedIdentityModel}. Bumped
+   *  on every publication-baseline write so a stale preparation that settles
+   *  after a newer turn published cannot clear the newer baseline. In-memory
+   *  like the model field; a restart starts a fresh token. */
+  lastPublishedIdentityToken?: number;
   /** Last replay outcome of the identity-decision flip handler. A successful
    *  replay moves the publication baseline (so identical reports stop
    *  flipping); recording `ok:false` lets a later report of the OTHER model

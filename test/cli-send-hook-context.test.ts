@@ -123,6 +123,47 @@ describe('cmdSend hook context wiring', () => {
     expect(body).not.toContain('MEMORY.md:10-12');
   }, 40_000);
 
+  it('strips a trailing trae-mem-citation before the direct send renders the reply', () => {
+    const citation = [
+      '<trae-mem-citation>', '<citation_entries>', 'MEMORY.md:10-12|note=[routing context]',
+      '</citation_entries>', '<rollout_ids>', '019c1234', '</rollout_ids>', '</trae-mem-citation>',
+    ].join('\n');
+    const result = runCapturedSend(
+      ['--no-mention', '--response-kind', 'final', `Visible answer.\n\n${citation}`],
+      {},
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
+    const body = JSON.stringify(result.requests[0].body);
+    expect(body).toContain('Visible answer.');
+    expect(body).not.toContain('trae-mem-citation');
+    expect(body).not.toContain('oai-mem-citation');
+    expect(body).not.toContain('MEMORY.md:10-12');
+  }, 40_000);
+
+  it('strips stacked consecutive trailing citations (mixed and adjacent) before direct send renders the reply (#5562)', () => {
+    const oaiCitation = [
+      '<oai-mem-citation>', '<citation_entries>', 'MEMORY.md:10-12|note=[oai context]',
+      '</citation_entries>', '<rollout_ids>', '019c1111', '</rollout_ids>', '</oai-mem-citation>',
+    ].join('\n');
+    const traeCitation = [
+      '<trae-mem-citation>', '<citation_entries>', 'MEMORY.md:20-22|note=[trae context]',
+      '</citation_entries>', '<rollout_ids>', '019c2222', '</rollout_ids>', '</trae-mem-citation>',
+    ].join('\n');
+    const result = runCapturedSend(
+      ['--no-mention', '--response-kind', 'final', `Visible stacked answer.\n\n${oaiCitation}${traeCitation}\n\n${traeCitation}`],
+      {},
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
+    const body = JSON.stringify(result.requests[0].body);
+    expect(body).toContain('Visible stacked answer.');
+    expect(body).not.toContain('oai-mem-citation');
+    expect(body).not.toContain('trae-mem-citation');
+    expect(body).not.toContain('MEMORY.md:10-12');
+    expect(body).not.toContain('MEMORY.md:20-22');
+  }, 40_000);
+
   // #750: --mention-back @s the sender of the EXACT current turn. An evicted
   // exact-turn record must resolve to no sender — never the global latest slot,
   // which may already belong to a different turn B.

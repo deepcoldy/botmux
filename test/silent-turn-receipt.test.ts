@@ -6,10 +6,8 @@
  * daemon must
  *   ① mark the session (ds.silentIdleTurnId) so idle-card rebuilds render
  *     「已处理 · 判定无需回复」 instead of a hung-looking 「等待输入」, and
- *   ② when the triggering Lark message explicitly @-mentioned this bot (a
- *     dispatched task), post ONE auto receipt into the thread — silence is a
- *     final status that must be reported, and must never be double-posted on
- *     dispatchAttempt replays.
+ *   ② close an explicit @ with at most one receipt across dispatch attempts.
+ *     Superseded bot mentions are covered in turn-terminal-receipt.test.ts.
  *
  * These drive the real worker-pool IPC handler via __testOnly_setupWorkerHandlers
  * + a fake worker (mirrors async-terminal-settle.test.ts) so the guards are
@@ -40,6 +38,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
+  DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex' },
     resolvedAllowedUsers: [],

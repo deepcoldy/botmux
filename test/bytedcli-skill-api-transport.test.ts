@@ -11,6 +11,29 @@ import { parseBytedcliExecResponse } from '../src/cli/bytedcli-exec-protocol.js'
 const PREFIXED_JWT = 'ERR_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2ln';
 const roots: string[] = [];
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
+it('routes only the exact service host before dispatch while retaining ordinary proxy exclusions', async () => {
+ const seen: Array<{ url: string; proxy: string }> = [];
+ const server = createServer((_request, response) => response.end('{"success":true,"data":{}}'));
+ await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+ const port = (server.address() as any).port;
+ const transport: any = (url: string, options: any, callback: any) => {
+  seen.push({ url, proxy: options.agent.getProxyForUrl(url) });
+  return httpRequest({ hostname: '127.0.0.1', port, signal: options.signal }, callback);
+ };
+ const routes = [{ hostname: 'service.example.test', proxy: 'http://selfdo-proxy.test:9476' }];
+ const runner = createBytedcliHostApiRunner({ HTTPS_PROXY: 'http://ordinary.test:8118', NO_PROXY: '.example.test,.bytedance.net,open.feishu.cn' }, () => true, transport, routes);
+ routes[0].proxy = 'http://changed.test:9';
+ vi.stubEnv('HTTPS_PROXY', 'http://ambient.test:9');
+ try {
+  for (const host of ['service.example.test', 'SERVICE.EXAMPLE.TEST', 'service.example.test.evil.test', 'api.service.example.test', 'gateway.example.test', 'bits.bytedance.net', 'open.feishu.cn', 'external.test']) {
+   await runner({ descriptor: { url: `https://${host}/api/read`, realm: 'bytecloud', method: 'GET', headers: {} } as any,
+    lease: { jwt: 'fixture-jwt', realm: 'bytecloud' } as any, signal: new AbortController().signal,
+    outputLimitBytes: 4096, onDispatch() {}, reserveOutput: () => true });
+  }
+  expect(seen.map(row => row.proxy)).toEqual(['http://selfdo-proxy.test:9476', 'http://selfdo-proxy.test:9476',
+   'http://ordinary.test:8118', '', '', '', '', 'http://ordinary.test:8118']);
+ } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
 it.each(['success', 'redirect', 'too-large', 'stale'])('fixed HTTP fake traverses actual executor boundaries: %s', async mode => {
  const seen: any[] = [], audits: any[] = []; let current = true;
  const server = createServer((req,res) => {
@@ -59,7 +82,7 @@ it('returns an SSE continuation when the host deliberately closes the bounded st
  }, response => { callback(response); response.once('data', () => received()); });
  const runner = createBytedcliHostApiRunner({}, () => true, transport);
  try {
-  const running = runner({ descriptor: { id: 'skill-api.mindai.tasks.events', effect: 'read', realm: 'bytecloud', method: 'GET', url: 'https://api.example.test/events', headers: {} },
+  const running = runner({ descriptor: { id: 'skill-api.custom.events', effect: 'read', realm: 'bytecloud', method: 'GET', url: 'https://api.example.test/events', headers: {}, responseMode: 'sse' },
    lease: { jwt: 'lease-secret', realm: 'bytecloud' } as any, signal: new AbortController().signal,
    outputLimitBytes: 4096, reserveOutput: () => true, onDispatch: () => {} });
   const finished = running.then(result => ({ result: JSON.parse(result.stdout.toString('utf8')) }), error => ({ error }));

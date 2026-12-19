@@ -48,11 +48,23 @@ export function createAntigravityAcpAdapter(pathOverride?: string): CliAdapter {
     buildResumeCommand({ cliSessionId }) { return cliSessionId ? `agy --conversation '${cliSessionId.replace(/'/g, "'\\''")}'` : null; },
     writeInput(pty, content, context) {
       if (!context?.turnId) return Promise.resolve({ submitted: false, submissionDisposition: 'untouched' as const });
-      return writeRunnerInput(pty, '::botmux-antigravity:', content, undefined, context.turnId);
+      return writeRunnerInput(
+        pty,
+        '::botmux-antigravity:',
+        content,
+        undefined,
+        context.turnId,
+        undefined,
+        undefined,
+        context.dispatchAttempt,
+        undefined,
+        undefined,
+        context.displayText,
+      );
     },
     runnerFramedInput: true,
     reliableTurnTerminal: true,
-    supportsTypeAhead: false,
+    supportsTypeAhead: true,
     readyPattern: /^›\r?$/m,
     staticBusyPattern: /\[Antigravity ACP\] running…/,
     staticBusyClearPattern: /^›\r?$/m,

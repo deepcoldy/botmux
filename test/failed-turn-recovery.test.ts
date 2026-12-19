@@ -9,7 +9,7 @@ import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { dispatchDeferredTopicSend } from '../src/cli/deferred-topic-send.js';
 import { prepareScheduledRecoveryRun, recordScheduledSessionRun } from '../src/core/scheduled-send.js';
 import { advanceDeferredScheduleReplay } from '../src/core/deferred-schedule-replay.js';
-import { scheduledAuthorityAdmissionKey } from '../src/core/scheduled-turn-provenance.js';
+import { scheduledAuthorityAdmissionKey, trustedCallerForScheduledTask } from '../src/core/scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../src/services/schedule-authority-store.js';
 import type { ScheduledTask } from '../src/types.js';
 import * as scheduler from '../src/core/scheduler.js';
@@ -110,11 +110,11 @@ describe('controlled failed-turn recovery', () => {
       return { ...request, turnId, failedAt: ds.session.lastFailedTurn.failedAt };
     }
 
-    function recordDeferredCapacityFailure() {
+    function recordDeferredCapacityFailure(owner?: Pick<ScheduledTask, 'ownerOpenId' | 'ownerUnionId'>) {
       const originalTurnId = 'schedule:direct01:11111111-1234-1234-1234-123456789abc';
       const routingAnchor = 'schedule-task:direct01';
       const task: ScheduledTask = {
-        id: 'direct01', name: 'silent check', schedule: 'every 30m', prompt: 'check',
+        ...owner, id: 'direct01', name: 'silent check', schedule: 'every 30m', prompt: 'check',
         workingDir: '/repo', larkAppId: 'cli_app', chatId: 'oc_chat', executionPosition: 'task',
         enabled: true, createdAt: '2026-10-15T00:00:00.000Z', lastRunId: 'run-original',
       };
@@ -135,8 +135,9 @@ describe('controlled failed-turn recovery', () => {
       ds.lastUserPrompt = 'silent scheduled task';
       ds.lastCliInput = 'exact silent scheduled input';
       ds.session.workerGeneration = 1;
+      const scheduledCaller = trustedCallerForScheduledTask(task, ds.larkAppId);
       recordFailedTurnTerminal(ds, { turnId: originalTurnId, status: 'failed', errorCode: 'codex_rate_limited' },
-        { workerGeneration: 1, caller: undefined, silent: true });
+        { workerGeneration: 1, scheduledCaller, caller: failedTurnCaller(ds, originalTurnId, { scheduledCaller }), silent: true });
       return {
         authority, originalTurnId,
         retry: { ...request, turnId: originalTurnId, failedAt: ds.session.lastFailedTurn.failedAt },
@@ -156,6 +157,196 @@ describe('controlled failed-turn recovery', () => {
         afterPrepare?.();
       });
     }
+
+    it.each(['unchanged', 'permission revoked', 'owner changed', 'next occurrence'] as const)(
+      'rechecks the original scheduled actor before a capacity retry (%s)', async scenario => {
+        const { authority, originalTurnId, retry } = recordDeferredCapacityFailure({
+          ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator',
+        });
+        const original = trustedCallerForScheduledTask(authority.task, ds.larkAppId)!;
+        expect(ds.session.lastFailedTurn.trustedCaller).toEqual(original);
+        prepareDeferredReplay(authority, () => {
+          if (scenario === 'permission revoked') vi.mocked(permissions.canTalk).mockReturnValue(false);
+          if (scenario === 'owner changed') authority.task.ownerUnionId = 'on_other';
+          if (scenario === 'next occurrence') authority.task.lastRunId = 'run-next';
+        });
+        const result = await recoverFailedTurn('old', retry);
+        expect(permissions.canTalk).toHaveBeenCalledWith('cli_app', 'oc_chat', 'ou_creator', undefined, 'on_creator', 'group');
+        if (scenario === 'unchanged') {
+          expect(result).toMatchObject({ ok: true, state: 'accepted', originalTurnId });
+          expect(await recoverFailedTurn('old', retry)).toEqual(result);
+          expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);
+          expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds, expect.objectContaining({ content: 'exact silent scheduled input' }),
+            expect.stringMatching(/^schedule:direct01:/), expect.objectContaining({ trustedCaller: original, atMostOnce: true }));
+          expect(ds.session.scheduledRun).toMatchObject({ runId: 'run-original', recoveryOfTurnId: originalTurnId });
+        } else {
+          expect(result).toMatchObject({ ok: true, state: scenario === 'permission revoked' ? 'cancelled' : 'dispatch_unknown' });
+          expect(ds.session.deferredScheduleRun.turnId).toBe(originalTurnId);
+          expect(ds.deferredScheduleUnconfirmedTurnId).toBe(originalTurnId);
+          expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+          expect(pool.forkWorker).not.toHaveBeenCalled();
+        }
+      });
+
+    it('inherits the verified caller when a semantic terminal rebuilds after live identity is retired', () => {
+      const { authority, originalTurnId } = recordDeferredCapacityFailure({
+        ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator',
+      });
+      const original = trustedCallerForScheduledTask(authority.task, ds.larkAppId)!;
+      const firstFailedAt = ds.session.lastFailedTurn.failedAt;
+      // The replacement producer's terminal reaches bookkeeping with no live
+      // map entry (worker generation changed / historical replay).
+      recordFailedTurnTerminal(ds, {
+        turnId: originalTurnId, status: 'failed', errorCode: 'codex_auth_failed', directFailure: true,
+      }, { workerGeneration: 1, caller: undefined, silent: true });
+      const updated = ds.session.lastFailedTurn;
+      expect(updated.errorCode).toBe('codex_auth_failed');
+      expect(updated.directFailure).toBe(true);
+      expect(updated.failedAt).toBe(firstFailedAt);
+      expect(updated.trustedCaller).toEqual(original);
+    });
+
+    it('enriches an identical capacity redelivery when the current generation now carries the verified caller', () => {
+      const turnId = 'schedule:direct01:22222222-2222-4222-8222-222222222222';
+      const task: ScheduledTask = {
+        id: 'direct01', name: 'silent check', schedule: 'every 30m', prompt: 'check',
+        workingDir: '/repo', larkAppId: 'cli_app', chatId: 'oc_chat', executionPosition: 'task',
+        enabled: true, createdAt: '2026-10-15T00:00:00.000Z', lastRunId: 'run-original',
+        ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator',
+      };
+      const original = trustedCallerForScheduledTask(task, ds.larkAppId)!;
+      ds.session.lastFailedTurn = undefined;
+      ds.lastCliInputTurnId = turnId;
+      ds.lastUserPrompt = 'silent scheduled task';
+      ds.lastCliInput = 'exact silent scheduled input';
+      ds.workerGeneration = 2;
+      ds.session.workerGeneration = 2;
+      // A stale-generation historical terminal lands before the current
+      // generation can supply the verified principal / capacity replay.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 1, caller: undefined, silent: true });
+      const first = ds.session.lastFailedTurn;
+      expect(first.trustedCaller).toBeUndefined();
+      expect(first.capacityReplay).toBeUndefined();
+      const firstFailedAt = first.failedAt;
+      // The identical evidence is redelivered by the current generation with
+      // the daemon-verified caller; the fast path must rebuild, not reflush
+      // the incomplete first record.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 2, scheduledCaller: original, caller: original, silent: true });
+      const updated = ds.session.lastFailedTurn;
+      expect(updated.errorCode).toBe('codex_rate_limited');
+      expect(updated.failedAt).toBe(firstFailedAt);
+      expect(updated.trustedCaller).toEqual(original);
+      expect(updated.capacityReplay).toBeTruthy();
+    });
+
+    it('recaptures capacity replay when a caller-bearing first record was generation-gated', () => {
+      const turnId = 'schedule:direct01:55555555-5555-4555-8555-555555555555';
+      const task: ScheduledTask = {
+        id: 'direct01', name: 'silent check', schedule: 'every 30m', prompt: 'check',
+        workingDir: '/repo', larkAppId: 'cli_app', chatId: 'oc_chat', executionPosition: 'task',
+        enabled: true, createdAt: '2026-10-15T00:00:00.000Z', lastRunId: 'run-original',
+        ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator',
+      };
+      const original = trustedCallerForScheduledTask(task, ds.larkAppId)!;
+      ds.session.lastFailedTurn = undefined;
+      ds.lastCliInputTurnId = turnId;
+      ds.lastUserPrompt = 'silent scheduled task';
+      ds.lastCliInput = 'exact silent scheduled input';
+      ds.workerGeneration = 2;
+      ds.session.workerGeneration = 2;
+      // Historical gen1 terminal resolves the caller but the generation fence
+      // skips captureCapacityReplay, so the record has a principal but no route.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 1, caller: original, silent: true });
+      const first = ds.session.lastFailedTurn;
+      expect(first.trustedCaller).toEqual(original);
+      expect(first.capacityReplay).toBeUndefined();
+      const firstFailedAt = first.failedAt;
+      // Current gen2 identical redelivery must add the replay route rather than
+      // fast-returning the caller-complete-but-replay-missing record.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 2, scheduledCaller: original, caller: original, silent: true });
+      const updated = ds.session.lastFailedTurn;
+      expect(updated.failedAt).toBe(firstFailedAt);
+      expect(updated.trustedCaller).toEqual(original);
+      expect(updated.capacityReplay).toBeDefined();
+    });
+
+    it('enriches replay for a genuinely owner-less scheduled task on a current-generation redelivery', () => {
+      const turnId = 'schedule:direct01:66666666-6666-4666-8666-666666666666';
+      const task: ScheduledTask = {
+        id: 'direct01', name: 'system check', schedule: 'every 30m', prompt: 'check',
+        workingDir: '/repo', larkAppId: 'cli_app', chatId: 'oc_chat', executionPosition: 'task',
+        enabled: true, createdAt: '2026-10-15T00:00:00.000Z', lastRunId: 'run-original',
+      };
+      vi.spyOn(scheduler, 'getScheduleAuthorityRecord').mockReturnValue({
+        kind: 'direct', state: 'active', task, runScopes: [], selfManage: false,
+      } as ScheduleAuthorityRecord);
+      ds.session.lastFailedTurn = undefined;
+      ds.lastCliInputTurnId = turnId;
+      ds.lastUserPrompt = 'system scheduled task';
+      ds.lastCliInput = 'exact system scheduled input';
+      ds.workerGeneration = 2;
+      ds.session.workerGeneration = 2;
+      // Stale-generation historical record: no caller and the gen fence skips
+      // capture, so it has neither principal nor replay route.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 1, caller: undefined, silent: true });
+      expect(ds.session.lastFailedTurn.trustedCaller).toBeUndefined();
+      expect(ds.session.lastFailedTurn.capacityReplay).toBeUndefined();
+      const firstFailedAt = ds.session.lastFailedTurn.failedAt;
+      // Current-generation identical redelivery must let the real capture gates
+      // produce a caller-less replay for the owner-less task.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 2, caller: undefined, silent: true });
+      const updated = ds.session.lastFailedTurn;
+      expect(updated.failedAt).toBe(firstFailedAt);
+      expect(updated.trustedCaller).toBeUndefined();
+      expect(updated.capacityReplay).toBeTruthy();
+    });
+
+    it('keeps a union-only creator fail-closed when its transient caller is gone on redelivery', () => {
+      const turnId = 'schedule:direct01:77777777-7777-4777-8777-777777777777';
+      const task: ScheduledTask = {
+        id: 'direct01', name: 'union-only human', schedule: 'every 30m', prompt: 'check',
+        workingDir: '/repo', larkAppId: 'cli_app', chatId: 'oc_chat', executionPosition: 'task',
+        enabled: true, createdAt: '2026-10-15T00:00:00.000Z', lastRunId: 'run-original',
+        ownerUnionId: 'on_creator_only',
+      };
+      vi.spyOn(scheduler, 'getScheduleAuthorityRecord').mockReturnValue({
+        kind: 'direct', state: 'active', task, runScopes: [], selfManage: false,
+      } as ScheduleAuthorityRecord);
+      ds.session.lastFailedTurn = undefined;
+      ds.lastCliInputTurnId = turnId;
+      ds.lastUserPrompt = 'union task';
+      ds.lastCliInput = 'exact union scheduled input';
+      ds.workerGeneration = 2;
+      ds.session.workerGeneration = 2;
+      // First current-generation terminal carries the raw unverified snapshot;
+      // the real capture gate refuses caller-less replay.
+      const raw = trustedCallerForScheduledTask(task, ds.larkAppId);
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 2, caller: undefined, scheduledCaller: raw, silent: true });
+      expect(ds.session.lastFailedTurn.trustedCaller).toBeUndefined();
+      expect(ds.session.lastFailedTurn.capacityReplay).toBeUndefined();
+      // Redelivery after the live map entry was retired: no snapshot and no
+      // validated caller, but the durable authority still names the human claim.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 2, caller: undefined, silent: true });
+      const updated = ds.session.lastFailedTurn;
+      expect(updated.trustedCaller).toBeUndefined();
+      expect(updated.capacityReplay).toBeUndefined();
+    });
 
     it.each(['om_bot_input', 'trg_connector_input', 'task-local-input'])(
       'replays the exact input without deriving a person from %s', async turnId => {

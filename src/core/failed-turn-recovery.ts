@@ -31,6 +31,7 @@ import { buildFollowUpCliInput, rememberLastCliInput } from './session-manager.j
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
 import { parseScheduledTurnId } from './scheduled-turn-id.js';
+import { trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import { localeForBot } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
 import { inheritSessionLaunchConfiguration } from './session-launch-inheritance.js';
@@ -215,7 +216,7 @@ const capacityFailureCodes = new Set([
   'rate_limit_exceeded', 'insufficient_quota',
 ]);
 
-function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord): void {
+function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord, scheduledCaller?: TrustedCaller): void {
   if (record.status !== 'failed' || !capacityFailureCodes.has(record.errorCode ?? '')
     || ds.session.larkAppId !== ds.larkAppId || ds.session.chatId !== ds.chatId
     || record.crossChatOrigin || failedTurnCrossChatOrigin(ds.session, record.turnId)
@@ -224,7 +225,7 @@ function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord): voi
   const observedCallers = [
     ds.activeInteractiveTurn?.turnId === record.turnId ? ds.activeInteractiveTurn.caller : undefined,
     ds.managedTurnOrigin?.turnId === record.turnId ? ds.managedTurnOrigin.trustedCaller ?? undefined : undefined,
-    ds.scheduledTurnCallers?.get(record.turnId),
+    scheduledCaller ?? ds.scheduledTurnCallers?.get(record.turnId),
     ds.session.failedTurnRecovery?.turnId === record.turnId
       ? ds.session.failedTurnRecovery.caller : undefined,
   ].filter((caller): caller is TrustedCaller => !!caller);
@@ -415,13 +416,97 @@ export function clearLimitedFailedTurn(
   }
 }
 
+/** Terminal evidence fields that distinguish a true redelivery from a later
+ * semantic update for the same scheduled execution. Compare the effective
+ * record values so omitted/undefined normalization matches buildFailedTurnRecord. */
+function sameFormalTerminalEvidence(
+  previous: FailedTurnRecord,
+  terminal: {
+    status: string;
+    errorCode?: string;
+    retryable?: boolean;
+    directFailure?: true;
+    recoveredRemoteTurn?: true;
+    traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"];
+  },
+): boolean {
+  if (previous.status !== terminal.status) return false;
+  if ((previous.errorCode ?? undefined) !== (terminal.errorCode ?? undefined)) return false;
+  if ((previous.retryable ?? undefined) !== (terminal.retryable ?? undefined)) return false;
+  const previousDirectFailure = terminal.status === 'failed' && previous.directFailure === true;
+  const nextDirectFailure = terminal.status === 'failed' && terminal.directFailure === true;
+  if (previousDirectFailure !== nextDirectFailure) return false;
+  if ((previous.recoveredRemoteTurn === true) !== (terminal.recoveredRemoteTurn === true)) return false;
+  // Checkpoint is produced by the same path and redelivered verbatim; a value
+  // change always changes the JSON. Key-only reordering can only miss a fast
+  // path (rebuild), never drop new evidence.
+  if (JSON.stringify(previous.traexPromptCheckpoint ?? null)
+      !== JSON.stringify(terminal.traexPromptCheckpoint ?? null)) return false;
+  return true;
+}
+
+/** A generation-matched redelivery may recapture a capacity replay route that
+ * the generation-fenced first record lacked (its capture call was skipped).
+ * Probe a scratch record through the real capture gates and require a verified
+ * principal: a scheduled creator known only by an incomplete union-only id must
+ * never be turned into a caller-less service replay once that unverified caller
+ * leaves the observed set. */
+/** Stable schedule identity for capture gates across duplicate redeliveries.
+ * The live `scheduledTurnCallers` entry is retired by the first terminal, so a
+ * later identical delivery cannot rely on the snapshot alone. The durable
+ * authority record keeps the task's owner claim; this is what lets a genuinely
+ * owner-less task stay caller-less while a union-only human claim stays blocked.
+ * Returns the raw provenance caller (which may be an un-verified union-only
+ * identity); callers that fail the ou_ gate are rejected inside capture. */
+function resolveScheduledCaptureCaller(
+  ds: DaemonSession,
+  turnId: string,
+  snapshotCaller: TrustedCaller | undefined,
+): { caller: TrustedCaller | undefined; authorityResolved: boolean } {
+  if (snapshotCaller) return { caller: snapshotCaller, authorityResolved: true };
+  const taskId = parseScheduledTurnId(turnId);
+  if (!taskId) return { caller: undefined, authorityResolved: false };
+  const authority = getScheduleAuthorityRecord(taskId, ds.larkAppId);
+  if (!authority) return { caller: undefined, authorityResolved: false };
+  return { caller: trustedCallerForScheduledTask(authority.task, ds.larkAppId), authorityResolved: true };
+}
+
+function capacityReplayEnrichmentPending(
+  ds: DaemonSession,
+  previous: FailedTurnRecord,
+  terminal: { turnId: string; status: string; errorCode?: string },
+  context: { workerGeneration: number; caller: TrustedCaller | undefined; silent: boolean; scheduledCaller?: TrustedCaller },
+): boolean {
+  if (!capacityFailureCodes.has(terminal.errorCode ?? '')) return false;
+  if (ds.session.workerGeneration !== context.workerGeneration) return false;
+  if (previous.capacityReplay) return false;
+  const validatedPrincipal = context.caller ?? previous.trustedCaller;
+  const { caller: stableScheduledCaller, authorityResolved } = resolveScheduledCaptureCaller(
+    ds, terminal.turnId, context.scheduledCaller,
+  );
+  // Without any durable authority identity we cannot distinguish an owner-less
+  // task from an unverified union-only creator; keep the conservative
+  // principal-present gate so a vanished unverified caller is never promoted to
+  // an unrestricted caller-less replay.
+  if (!authorityResolved && !validatedPrincipal) return false;
+  const scratch = {
+    status: terminal.status,
+    errorCode: terminal.errorCode,
+    turnId: terminal.turnId,
+    silent: context.silent,
+    trustedCaller: validatedPrincipal,
+  } as FailedTurnRecord;
+  captureCapacityReplay(ds, scratch, stableScheduledCaller);
+  return Boolean(scratch.capacityReplay);
+}
+
 /** Terminal bookkeeping shares the provisional snapshot's lifecycle owner.
  * The caller/silent facts are captured by the daemon before releasing the
  * active turn; a late terminal must not erase an already-claimed receipt. */
 export function recordFailedTurnTerminal(
   ds: DaemonSession,
   terminal: { turnId: string; status: string; errorCode?: string; retryable?: boolean; directFailure?: true; recoveredRemoteTurn?: true; traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"] },
-  context: { workerGeneration: number; caller: TrustedCaller | undefined; silent: boolean },
+  context: { workerGeneration: number; caller: TrustedCaller | undefined; silent: boolean; scheduledCaller?: TrustedCaller },
 ): void {
   const pendingRecordRetry = limitedFailedTurnRecordRetries.get(ds);
   if (pendingRecordRetry?.turnId === terminal.turnId) {
@@ -457,6 +542,49 @@ export function recordFailedTurnTerminal(
   if (isAutoCompactSafeComposerRefusal(terminal)) return;
   if (ds.lastCliInputTurnId !== terminal.turnId
       || ds.session.lastFailedTurn?.turnId === terminal.turnId && ds.session.lastFailedTurn.recovery) return;
+  // A duplicate scheduled terminal arrives after live authority was retired.
+  // Fast-return only for an exact redelivery of the same formal evidence;
+  // reflush the same record in case the first store write threw. A later
+  // producer can report a real semantic change for the same execution (e.g.
+  // rate limit -> auth failure after a worker replacement), so a same-status
+  // terminal with new error/evidence must flow through the rebuild below.
+  const previous = ds.session.lastFailedTurn;
+  if (previous?.turnId === terminal.turnId && !previous.limitedSnapshot
+      && parseScheduledTurnId(terminal.turnId)
+      && sameFormalTerminalEvidence(previous, terminal)) {
+    // An evidence-identical redelivery from the current worker generation can
+    // carry credential auth metadata the older-generation first record could
+    // not attach (an old generation must not borrow the new revision). Only
+    // fast-path when this context adds no new/different authentication;
+    // otherwise fall through to the rebuild, metadata and observer below.
+    const currentAuthentication = authenticationFailureMetadata(
+      ds, { errorCode: terminal.errorCode ?? '' } as FailedTurnRecord, context.workerGeneration);
+    const authenticationAlreadyRecorded = !currentAuthentication
+      || (previous.authentication?.domain === currentAuthentication.domain
+        && previous.authentication?.revision === currentAuthentication.revision);
+    // A stale-generation/historical first record can be missing the verified
+    // principal because the generation fence skipped the caller/capture paths.
+    // An evidence-identical redelivery from the current generation may now carry
+    // a validated caller; the fast path must not reflush that incomplete record,
+    // so fall through to rebuild, bind the principal and recapture capacity
+    // replay. An unverified/absent caller must not trigger a rebuild that would
+    // lose the first capture's fail-closed caller signal.
+    const callerAlreadyRecorded = Boolean(previous.trustedCaller) || !context.caller;
+    // The first record may carry a verified caller but no replay route because
+    // its generation fence skipped capture; a current-generation redelivery can
+    // now supply that route, so the fast path must also wait for it.
+    const replayAlreadyRecorded = !capacityReplayEnrichmentPending(ds, previous, terminal, context);
+    if (authenticationAlreadyRecorded && callerAlreadyRecorded && replayAlreadyRecorded) {
+      // Persist the reflush first; a write failure must skip observation. The
+      // authentication observer is idempotent per credential revision and
+      // notice claim, so an exact redelivery safely retries a transient first
+      // observation failure (e.g. health-store write/ENOSPC) instead of leaving
+      // credential health permanently unknown. No authentication => no-op.
+      store.updateSession(ds.session);
+      observeAuthenticationFailure(ds, previous);
+      return;
+    }
+  }
   const originalTurnId = ds.session.failedTurnRecovery?.turnId === terminal.turnId
     ? ds.session.failedTurnRecovery.originalTurnId : terminal.turnId;
   const crossChatOrigin = failedTurnCrossChatOrigin(ds.session, terminal.turnId)
@@ -475,8 +603,28 @@ export function recordFailedTurnTerminal(
   if (record && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
   if (record && terminal.recoveredRemoteTurn) record.recoveredRemoteTurn = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
+  if (record && previous?.turnId === terminal.turnId && !previous.limitedSnapshot
+      && parseScheduledTurnId(terminal.turnId)) {
+    // The watchdog keys its retry on the first failure timestamp; keep that
+    // key stable even when a later terminal refines the failure evidence. The
+    // turn's verified principal is immutable for a scheduled occurrence, so a
+    // rebuilt record that lost the live map entry inherits the prior decision
+    // instead of downgrading to a caller-less service turn.
+    record.failedAt = previous.failedAt;
+    if (!record.trustedCaller) {
+      // Reuse the daemon's recorded-caller resolution so the app/open_id and
+      // cross-chat checks still gate the inherited principal.
+      const inheritedCaller = failedTurnCaller(ds, terminal.turnId, { includeRecordedCaller: true });
+      if (inheritedCaller) record.trustedCaller = inheritedCaller;
+    }
+  }
   if (record) {
-    if (ds.session.workerGeneration === context.workerGeneration) captureCapacityReplay(ds, record);
+    if (ds.session.workerGeneration === context.workerGeneration) {
+      const { caller: captureScheduledCaller } = resolveScheduledCaptureCaller(
+        ds, terminal.turnId, context.scheduledCaller,
+      );
+      captureCapacityReplay(ds, record, captureScheduledCaller);
+    }
     const authentication = authenticationFailureMetadata(ds, record, context.workerGeneration);
     if (authentication) record.authentication = authentication;
     ds.session.lastFailedTurn = record; store.updateSession(ds.session);
@@ -624,7 +772,6 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       const previousDeferredScheduleRun = ds.session.deferredScheduleRun
         ? { ...ds.session.deferredScheduleRun } : undefined;
       const previousDeferredUnconfirmedTurnId = ds.deferredScheduleUnconfirmedTurnId;
-      let deferredScheduleRunTransferred = false;
       const abandonUndispatched = () => {
         disarmSilentScheduledTurn(target, turnId);
         if (target !== ds) {
@@ -639,7 +786,11 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           target.session.replyTargets = previousReplyTargets;
           target.session.turnReplyContexts = previousReplyContexts;
           target.session.replyTargetsPrunedThrough = previousReplyPruned;
-          if (deferredScheduleRunTransferred) {
+          // Identity preparation can transfer the unpublished topic before
+          // the final authority check throws. Only undo our own transfer.
+          if (scheduledReplay && previousDeferredScheduleRun
+            && previousDeferredScheduleRun.turnId !== turnId
+            && target.session.deferredScheduleRun?.turnId === turnId) {
             target.session.deferredScheduleRun = previousDeferredScheduleRun;
             target.deferredScheduleUnconfirmedTurnId = previousDeferredUnconfirmedTurnId;
           }
@@ -720,7 +871,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
             larkAppId: target.larkAppId, chatId: target.chatId, cliId: target.session.cliId,
             locale: localeForBot(target.larkAppId), turnId, codexAppText: codexAppInput?.text,
             attachments: record.attachments,
-            isRefork: true,
+            isRefork: true, freshConversation: true,
           })
           : {
             content: record.cliInput,
@@ -743,11 +894,6 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         await prepareFailedTurnRecoveryIdentity(target, turnId);
         if (scheduledReplay && taskId) {
           assertScheduledReplayAuthority(target.session, turnId, getScheduleAuthorityRecord(taskId, target.larkAppId));
-        }
-        if (scheduledReplay && previousDeferredScheduleRun
-            && previousDeferredScheduleRun.turnId !== turnId
-            && target.session.deferredScheduleRun?.turnId === turnId) {
-          deferredScheduleRunTransferred = true;
         }
         if (record.silent) armSilentScheduledTurn(target, turnId);
         // Synchronous final check + worker admission is the linearization edge.

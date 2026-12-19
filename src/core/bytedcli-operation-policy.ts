@@ -1,3 +1,4 @@
+import { currentBytedcliRegistry, withBytedcliRegistrySync } from './bytedcli-registry-context.js';
 import { matchSkillApi } from './bytedcli-skill-api.js';
 import { matchGitPushOperation, GIT_PUSH_OPERATION_ID } from './git-push-operation.js';
 import {
@@ -11,8 +12,7 @@ import { evaluateBytedcliCommandDeclarations, bytedcliCommandFlagArity, type Byt
 import {bytedcliCustomCommandMatches, bytedcliClassifyCommandPath, tokenizeBytedcliContent} from './bytedcli-custom-commands.js';
 
 import {
-  BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION, BYTEDCLI_OPERATION_GRAMMAR,
-  BYTEDCLI_OPERATION_CATALOG,
+  BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION, getBytedcliOperationGrammar, getBytedcliOperationCatalog,
   type BytedcliFlagValidator, type BytedcliGrammarFlag, type BytedcliGrammarEntry,
   type BytedcliOperationEffect, type BytedcliOperationRegion, type BytedcliOperationExecution,
 } from './bytedcli-operation-catalog.js';
@@ -38,8 +38,8 @@ export interface BytedcliOperation {
   readonly region: BytedcliOperationRegion;
   readonly resources: Readonly<Record<string, string>>;
   readonly stagedInputs: readonly BytedcliStagedInput[];
-  readonly cliVersion: typeof BYTEDCLI_AUDITED_RELEASE;
-  readonly catalogVersion: typeof BYTEDCLI_OPERATION_CATALOG_VERSION;
+  readonly cliVersion: string;
+  readonly catalogVersion: string;
   readonly timeoutMs: number;
   readonly outputLimitBytes: number;
   readonly inputLimitBytes: number;
@@ -55,7 +55,7 @@ export class BytedcliOperationPolicyError extends Error {
 }
 function deny(): never { throw new BytedcliOperationPolicyError(); }
 export function assertBytedcliAuditedRelease(release: string): void {
-  if (release !== BYTEDCLI_AUDITED_RELEASE) throw new BytedcliOperationPolicyError('unsupported_cli_version');
+  if (release !== (currentBytedcliRegistry()?.cliVersion ?? BYTEDCLI_AUDITED_RELEASE)) throw new BytedcliOperationPolicyError('unsupported_cli_version');
 }
 /** Reclassify only fallback descriptors, preserving their canonical ID and bytes. */
 export function applyBytedcliOperationDeclarations(operation: BytedcliOperation,
@@ -86,19 +86,19 @@ function compileValidator(spec: BytedcliFlagValidator): Validator {
     case 'split': { const valid = compileValidator(spec.validator); return value => value.split(spec.separator).every(valid); }
   }
 }
-const compileFlag = (flag: BytedcliGrammarFlag): Flag => ({ ...flag, valid: compileValidator(BYTEDCLI_OPERATION_GRAMMAR.validators[flag.validator]!) });
-const entries: readonly Entry[] = BYTEDCLI_OPERATION_GRAMMAR.entries.map(entry => ({ ...entry, flags: entry.flags.map(compileFlag) }));
-const common = BYTEDCLI_OPERATION_GRAMMAR.commonFlags.map(compileFlag);
-const positionalValidators = {
-  repo: compileValidator(BYTEDCLI_OPERATION_GRAMMAR.validators[BYTEDCLI_OPERATION_GRAMMAR.positionalValidators.repo]!),
-  mr: compileValidator(BYTEDCLI_OPERATION_GRAMMAR.validators[BYTEDCLI_OPERATION_GRAMMAR.positionalValidators.mr]!),
-};
+const compileFlag = (flag: BytedcliGrammarFlag): Flag => ({ ...flag, valid: compileValidator(getBytedcliOperationGrammar().validators[flag.validator]!) });
+const entries = (): readonly Entry[] => getBytedcliOperationGrammar().entries.map(entry => ({ ...entry, flags: entry.flags.map(compileFlag) }));
+const common = () => getBytedcliOperationGrammar().commonFlags.map(compileFlag);
+const positionalValidators = () => ({
+  repo: compileValidator(getBytedcliOperationGrammar().validators[getBytedcliOperationGrammar().positionalValidators.repo]!),
+  mr: compileValidator(getBytedcliOperationGrammar().validators[getBytedcliOperationGrammar().positionalValidators.mr]!),
+});
 const boolean: Validator = value => value === 'true' || value === 'false';
 
 interface Parsed { words: string[]; values: Map<string, string[]>; flags: readonly Flag[] }
 function parseTokens(argv: readonly string[], entry: Entry): Parsed {
   // A command-local --version takes precedence over the root version flag.
-  const flags = [...entry.flags, ...common.filter(global => !entry.flags.some(local => local.name === global.name))];
+  const flags = [...entry.flags, ...common().filter(global => !entry.flags.some(local => local.name === global.name))];
   const values = new Map<string, string[]>(); const words: string[] = [];
   let separator = false;
   for (let index = 0; index < argv.length; index++) {
@@ -141,9 +141,9 @@ const nativeGlobalArities = new Map<string, 'flag' | 'value'>([
     '--http-print', '--http-trace-file', '--http-body-limit', '--http-timeout-ms', '--http-retry-count',
     '--http-retry-base-delay-ms', '--http-retry-max-delay-ms'].map(name => [name, 'value'] as const),
 ]);
-function hasRegisteredLegacyCommand(argv: readonly string[], candidates: readonly Pick<Entry,'path'|'aliases'|'flags'>[] = entries): boolean {
+function hasRegisteredLegacyCommand(argv: readonly string[], candidates: readonly Pick<Entry,'path'|'aliases'|'flags'>[] = entries()): boolean {
   return candidates.some(entry => paths(entry).filter(path=>path.length>0).some(path => {
-    const flags = [...entry.flags, ...common]; // command-local arity wins
+    const flags = [...entry.flags, ...common()]; // command-local arity wins
     const memo = new Map<string, boolean>();
     const visit = (index: number, matched: number, separator = false): boolean => {
       if (matched === path.length) return true;
@@ -173,18 +173,19 @@ function hasRegisteredLegacyCommand(argv: readonly string[], candidates: readonl
 export function hasBytedcliRemoteFileSelector(argv: readonly string[]): boolean {
   try {
     const args = validateBytedcliArgv(argv);
-    return hasRegisteredLegacyCommand(args, entries.filter(entry => entry.flags.some(flag => flag.name === '--file')));
+    return hasRegisteredLegacyCommand(args, entries().filter(entry => entry.flags.some(flag => flag.name === '--file')));
   } catch { return false; }
 }
 function result(id: string, effect: BytedcliOperationEffect, argv: string[], resources: Record<string, string>,
   stagedInputs: BytedcliStagedInput[] = [], execution: BytedcliOperationExecution = effect === 'auth' || effect === 'help' ? 'host-api' : 'audited-native', requiredRuntime?: 'db-cli' | 'python3'): BytedcliOperation {
-  return Object.freeze({ id, effect, execution, ...(requiredRuntime ? { requiredRuntime } : {}), argv: Object.freeze(argv), region: 'cn', resources: Object.freeze(resources),
-    stagedInputs: Object.freeze(stagedInputs.map(input => Object.freeze(input))), cliVersion: BYTEDCLI_AUDITED_RELEASE,
-    catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, timeoutMs: BYTEDCLI_EXEC_LIMITS.defaultTimeoutMs,
+  const wireId=effect==='help'&&id.length>128?'help.'+bytedcliFallbackOperationId(argv).slice('unknown.'.length):id;
+  return Object.freeze({ id:wireId, effect, execution, ...(requiredRuntime ? { requiredRuntime } : {}), argv: Object.freeze(argv), region: 'cn', resources: Object.freeze(resources),
+    stagedInputs: Object.freeze(stagedInputs.map(input => Object.freeze(input))), cliVersion: currentBytedcliRegistry()?.cliVersion ?? BYTEDCLI_AUDITED_RELEASE,
+    catalogVersion: currentBytedcliRegistry()?.catalogVersion ?? BYTEDCLI_OPERATION_CATALOG_VERSION, timeoutMs: BYTEDCLI_EXEC_LIMITS.defaultTimeoutMs,
     outputLimitBytes: BYTEDCLI_EXEC_LIMITS.outputBytes, inputLimitBytes: BYTEDCLI_EXEC_LIMITS.inputBytes,
     outputPolicy: 'credential-redaction' });
 }
-type NativeCatalogEntry = typeof BYTEDCLI_OPERATION_CATALOG[number];
+type NativeCatalogEntry = ReturnType<typeof getBytedcliOperationCatalog>[number];
 const isNativeCatalogEntry = (entry: NativeCatalogEntry) => entry.execution === 'audited-native' || entry.execution === 'isolated-native';
 const sameCommandPath = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((word, index) => word === b[index]);
 function combinedDeclarationArity(commands: readonly BytedcliCustomCommandRule[]) {
@@ -197,7 +198,7 @@ function combinedDeclarationArity(commands: readonly BytedcliCustomCommandRule[]
 /** Replace alias words at their arity-aware token positions, preserving every
  * interleaved flag/value. The returned canonical form is stable on reparse. */
 function canonicalizeDeclaredNativeAlias(canonical: string[], declarations: readonly BytedcliCustomCommandRule[]): string[] {
-  for (const entry of BYTEDCLI_OPERATION_CATALOG) {
+  for (const entry of getBytedcliOperationCatalog()) {
     if (!isNativeCatalogEntry(entry)) continue;
     const arity = combinedDeclarationArity(declarations.filter(row => sameCommandPath(row.path, entry.path)));
     for (const alias of [entry.path, ...entry.aliases]) {
@@ -213,7 +214,7 @@ function canonicalizeDeclaredNativeAlias(canonical: string[], declarations: read
 }
 function matchingNativeCatalogEntries(canonical: readonly string[], declarations: readonly BytedcliCustomCommandRule[]) {
   const paths = declarations.filter(row => bytedcliCustomCommandMatches(row.path, canonical, bytedcliCommandFlagArity(row))).map(row => row.path);
-  return BYTEDCLI_OPERATION_CATALOG.filter(entry => isNativeCatalogEntry(entry) && paths.some(path => sameCommandPath(path, entry.path)));
+  return getBytedcliOperationCatalog().filter(entry => isNativeCatalogEntry(entry) && paths.some(path => sameCommandPath(path, entry.path)));
 }
 /** A declaration may widen syntax, but it cannot manufacture read evidence.
  * Shared paths keep the any-write floor; generic execution mechanisms must
@@ -228,14 +229,14 @@ function assertDeclaredNativeReadAllowed(canonical: readonly string[], declarati
 }
 function declaredNativeOperation(args: readonly string[], snapshots: BytedcliExecInputs,
   declarations: readonly BytedcliCustomCommandRule[], preflight = false): BytedcliOperation | undefined {
-  const nativePath = (path: readonly string[]) => BYTEDCLI_OPERATION_CATALOG.some(entry => isNativeCatalogEntry(entry) && sameCommandPath(entry.path, path));
+  const nativePath = (path: readonly string[]) => getBytedcliOperationCatalog().some(entry => isNativeCatalogEntry(entry) && sameCommandPath(entry.path, path));
   if (!preflight && !declarations.some(row => row.parameters && nativePath(row.path))) return undefined;
   let canonical: string[];
   try { canonical = parseBytedcliFallbackArgv(args); } catch { return undefined; }
   canonical = canonicalizeDeclaredNativeAlias(canonical, declarations);
   const configured = declarations.filter(row => row.parameters && nativePath(row.path)
     && bytedcliCustomCommandMatches(row.path, canonical, bytedcliCommandFlagArity(row)));
-  const native = BYTEDCLI_OPERATION_CATALOG.find(row => isNativeCatalogEntry(row)
+  const native = getBytedcliOperationCatalog().find(row => isNativeCatalogEntry(row)
     && [row.path, ...row.aliases].some(path => path.length && (configured.length
       ? configured.some(command => sameCommandPath(path, command.path))
       : preflight ? bytedcliClassifyCommandPath(path, canonical) !== 'none' : bytedcliCustomCommandMatches(path, canonical))));
@@ -289,17 +290,17 @@ function buildOperation(entry: Entry, parsed: Parsed, rest: string[], inputs: By
   if (rest.length > (entry.positional ? 1 : 0)) deny();
   if (rest.length) {
     const key = entry.positional === 'repo' ? '--repo' : '--mr';
-    const valid = positionalValidators[entry.positional!];
+    const valid = positionalValidators()[entry.positional!];
     if (!valid(rest[0]!) || values.has(key)) deny(); values.set(key, [rest[0]!]);
   }
   const first = (key: string) => values.get(key)?.[0];
-  if (entry.repo && BYTEDCLI_OPERATION_GRAMMAR.resourceSelectors.repo.filter(key => values.has(key)).length !== 1) deny();
-  if (entry.selector && BYTEDCLI_OPERATION_GRAMMAR.resourceSelectors.mr.filter(key => values.has(key)).length !== 1) deny();
+  if (entry.repo && getBytedcliOperationGrammar().resourceSelectors.repo.filter(key => values.has(key)).length !== 1) deny();
+  if (entry.selector && getBytedcliOperationGrammar().resourceSelectors.mr.filter(key => values.has(key)).length !== 1) deny();
   if (entry.required?.some(key => !values.has(key))) deny();
   if (entry.changes && !entry.changes.some(key => values.has(key))) deny();
-  if (BYTEDCLI_OPERATION_GRAMMAR.exclusiveFlags.some(flags => flags.filter(key => values.has(key)).length > 1)) deny();
+  if (getBytedcliOperationGrammar().exclusiveFlags.some(flags => flags.filter(key => values.has(key)).length > 1)) deny();
   const resources: Record<string, string> = {};
-  for (const { flag, name } of BYTEDCLI_OPERATION_GRAMMAR.resources) {
+  for (const { flag, name } of getBytedcliOperationGrammar().resources) {
     const selected = first(flag); if (selected !== undefined) resources[name] = selected;
   }
   // Fresh argv from validated fields only; no original token is passed through.
@@ -337,14 +338,33 @@ function buildOperation(entry: Entry, parsed: Parsed, rest: string[], inputs: By
  * than generic business CLI execution. */
 function parseBytedcliDefaultOperation(argv: readonly string[], inputs?: BytedcliExecInputs,
   declarations: readonly BytedcliCustomCommandRule[] = []): BytedcliOperation {
+  const registry=currentBytedcliRegistry();
+  return registry?withBytedcliRegistrySync(registry,()=>parseConfiguredBytedcliOperation(argv,inputs,declarations)):parseConfiguredBytedcliOperation(argv,inputs,declarations);
+}
+function parseConfiguredBytedcliOperation(argv: readonly string[], inputs?: BytedcliExecInputs,
+  declarations: readonly BytedcliCustomCommandRule[] = []): BytedcliOperation {
   const args = validateBytedcliArgv(argv);
   const snapshots = inputs === undefined ? {} : parseBytedcliExecInputs(inputs);
   try {
-    const git = matchGitPushOperation(args, snapshots);
-    if (git) return Object.freeze({ ...result(GIT_PUSH_OPERATION_ID, 'write', [...git.argv],
+    const registry=currentBytedcliRegistry();
+    const adapters=(registry?.grammar as any)?.adapters as any[]|undefined;
+    const adapter=adapters?.find(e=>[e.path,...e.aliases??[]].some((path:string[])=>path.every((word,i)=>args[i]===word)));
+    const matchedPath=adapter&&[adapter.path,...adapter.aliases??[]].find((path:string[])=>path.every((word,i)=>args[i]===word));
+    const gitArgs=adapter?['botmux-git','push',...args.slice(matchedPath.length)]:args;
+    const git = matchGitPushOperation(gitArgs, snapshots);
+    if (git && registry && !adapter)deny();
+    if (git && adapter && git.argv.slice(2).some((flag,index)=>index%2===0&&!adapter.allowedFlags.includes(flag)))deny();
+    const canonicalGit=git&&(adapter?[...adapter.path,...git.argv.slice(2)]:[...git.argv]);
+    if (git) return Object.freeze({ ...result(adapter?.id??GIT_PUSH_OPERATION_ID, 'write', canonicalGit!,
       { repo: git.repo, branch: git.branch, commit: git.commit }, git.bundle ? [{ id: git.bundle.id,
-        flag: '--body-file', argvIndex: 9, dataBase64: git.bundle.dataBase64, encoding: 'binary' }] : [], 'host-git'), timeoutMs: BYTEDCLI_EXEC_LIMITS.maxTimeoutMs });
+        flag: '--body-file', argvIndex: canonicalGit!.indexOf('--body-file')+1, dataBase64: git.bundle.dataBase64, encoding: 'binary' }] : [], 'host-git'), timeoutMs: BYTEDCLI_EXEC_LIMITS.maxTimeoutMs });
   } catch { deny(); }
+  if(currentBytedcliRegistry()&&args.includes('--help')) {
+    const words=args.filter(a=>!['--help','--json','-j','--no-auto-upgrade'].includes(a));
+    if(words.length&&words.every(a=>!a.startsWith('-'))&&getBytedcliOperationCatalog().some(e=>words.length<=e.path.length&&words.every((w,i)=>w===e.path[i]))) {
+      if(Object.keys(snapshots).length)deny();return result('help.'+words.join('.'),'help',[...words,'--help'],{});
+    }
+  }
   const skillApi = matchSkillApi(args, snapshots);
   if (skillApi) {
     const staged: BytedcliStagedInput[] = skillApi.stagedRequest ? [{...skillApi.stagedRequest, id:skillApi.stagedRequest.id === '-' ? 'stdin' : skillApi.stagedRequest.id, flag:'--body-file', argvIndex:skillApi.argv.indexOf('--body-file')+1, encoding:'utf8'}] : [];
@@ -352,7 +372,7 @@ function parseBytedcliDefaultOperation(argv: readonly string[], inputs?: Bytedcl
   }
   const configured = declaredNativeOperation(args, snapshots, declarations);
   if (configured) return configured;
-  for (const entry of entries) {
+  for (const entry of entries()) {
     let parsed: Parsed;
     try { parsed = parseTokens(args, entry); } catch (error) {
       if (error instanceof BytedcliOperationPolicyError) continue; throw error;
@@ -370,13 +390,13 @@ function parseBytedcliDefaultOperation(argv: readonly string[], inputs?: Bytedcl
   if (hasRegisteredLegacyCommand(args)) deny();
   let help: Parsed | undefined;
   try { help = parseTokens(args, { id: 'help', path: [], aliases: [], effect: 'help', flags: [] }); } catch { /* business path */ }
-  if (!help || !BYTEDCLI_OPERATION_GRAMMAR.helpGroups.some(({ path }) => path.length === help.words.length && path.every((word, index) => help.words[index] === word))) {
+  if (!help || !getBytedcliOperationGrammar().helpGroups.some(({ path }) => path.length === help.words.length && path.every((word, index) => help.words[index] === word))) {
     try {
       // Built-in tokenizers know their own boolean flags. A validated manual
       // path has no catalog overlap and uses its declaration's arities instead.
       let declaredCanonical: string[] | undefined;
       try { const canonical = parseBytedcliFallbackArgv(args);
-        const catalogMatch = hasRegisteredLegacyCommand(args,BYTEDCLI_OPERATION_CATALOG.map(entry=>({...entry,flags:[]})));
+        const catalogMatch = hasRegisteredLegacyCommand(args,getBytedcliOperationCatalog().map(entry=>({...entry,flags:[]})));
         if (!catalogMatch) declaredCanonical = canonical;
       } catch { /* registered parsers still decide */ }
       const businessHelp = declaredCanonical ? undefined : matchBytedcliBusinessHelp(args);
@@ -424,7 +444,7 @@ function parseBytedcliDefaultOperation(argv: readonly string[], inputs?: Bytedcl
     }
   }
   const parsed = help;
-  const group = BYTEDCLI_OPERATION_GRAMMAR.helpGroups.find(({ path }) => path.length === parsed.words.length && path.every((word, index) => parsed.words[index] === word));
+  const group = getBytedcliOperationGrammar().helpGroups.find(({ path }) => path.length === parsed.words.length && path.every((word, index) => parsed.words[index] === word));
   if (!group || Object.keys(snapshots).length || [...parsed.values.keys()].some(key => !['--help', '--version', '--json', '--site', '--no-auto-upgrade'].includes(key))) deny();
   if (parsed.values.has('--version') && group.path.length > 0) deny();
   const canonicalGroup = group.canonicalPath;

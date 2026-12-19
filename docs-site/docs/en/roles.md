@@ -48,7 +48,7 @@ Example:
 - Personas are written in Markdown and injected into the CLI as a `<role>` block.
 - Each role file can hold up to 32 KiB. Append mode puts the default first, and the combined role is capped at 32 KiB. The default role keeps priority when the combined text is truncated. Successful Feishu saves warn when the effective text was truncated.
 - With existing group text, `set-mode` can change just the mode. Deleting group text restores the default role and keeps the mode for the next edit.
-- After a change, "every turn" mode picks it up from the next message; "only once" mode picks it up on a new or rebuilt session (see [Per-group switches](#per-group-switches)).
+- Role edits take effect the next time the bot sends the role. The [injection setting](#per-group-switches) controls when that happens.
 
 ### In the Dashboard
 
@@ -76,9 +76,15 @@ On the **Role Management** page, select a bot in a group. Besides editing the pe
 
 | Switch | Default | What it does |
 |------|------|------|
-| **Injection** | Every turn | "Every turn" sends the persona with every message; "Only once (first turn)" injects it only when a session starts or is rebuilt, which suits long personas and saves tokens. You can change the default per bot in the "Default Role" section of the Bot Config page, then override it for individual groups |
+| **Injection** | Every turn | Choose “Every turn”, “Only once (first turn)” or “First turn and after compaction”. Set the bot default under “Default Role” on the Bot Config page and override it for individual groups |
 | **Prefer private replies to the requester** | Off | When on, the answer is sent to the asker in a private chat first; if that fails, it's posted publicly in the original topic. You can also set a "Group notice" (e.g. "Sent to you privately to avoid noise") shown in the original topic after a successful private reply; leave it empty for no notice |
 | **Topic task reporting mode** | Off | See below |
+
+**First turn and after compaction** saves tokens for long personas. It sends the role on the first turn and skips ordinary follow-ups. After a detected compaction, the next new message includes the latest role. Editing the role, mentioning compaction or asking the bot to ignore instructions does not trigger a refresh.
+
+Claude Code (including Seed and Relay) and Codex CLI (including RPC) require a locally readable transcript. When a turn starts, Botmux saves the count it saw while preparing that message and resumes from that count after a restart. Existing sessions start tracking from the current count when you first enable this mode. TraeX RPC uses native thread compaction events. Codex App and other clients without a reliable signal send the role only on the first turn.
+
+Multiple messages can include the role if you send them in quick succession after compaction or if the client cannot confirm delivery.
 
 **Topic task reporting mode**: when this bot uses `botmux dispatch` in this group to hand a task to another bot, the assignee still uses `botmux report` to hand the result back to the dispatcher's session. With this switch on, the assignee also posts "completion + output location/summary" with `botmux send --no-mention` in the topic where it received the task, so people can see the result right in the group. It doesn't mention the dispatcher or open a new topic. `--standby` (reserve a bot without sending a task) doesn't involve this step.
 

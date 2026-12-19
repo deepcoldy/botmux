@@ -120,6 +120,8 @@ vi.mock('../src/core/worker-pool.js', () => ({
   sweepDeadPidMarkers: vi.fn(),
   getActiveSessionsRegistry: vi.fn(() => undefined),
   getCurrentCliVersion: vi.fn(() => '1.0.0'),
+  codexAppCleanInputAcceptedForSession: vi.fn(() => false),
+  findActiveBySessionId: vi.fn(() => undefined),
 }));
 
 // ─── Imports ──────────────────────────────────────────────────────────────
@@ -606,6 +608,26 @@ describe('buildNewTopicPrompt', () => {
 
     expect(prompt.indexOf('<sender ')).toBeGreaterThan(prompt.indexOf('<user_message>'));
     expect(prompt.indexOf('<mentions>')).toBeGreaterThan(prompt.indexOf('<user_message>'));
+  });
+  it('uses transcript guidance for a new owner-identity substitute session', () => {
+    const trigger = { target: { openId: 'ou_owner' }, disclosure: 'prefix' as const };
+    const opts = (replyAsOwner?: boolean) => ({
+      larkAppId: 'app_test', chatId: 'oc_chat',
+      substituteTrigger: { ...trigger, ...(replyAsOwner ? { replyAsOwner } : {}) },
+    });
+    const ordinary = buildNewTopicPrompt('hello', SESSION_ID, 'codex', undefined, undefined, undefined,
+      undefined, undefined, undefined, 'zh', undefined, opts());
+    const owner = buildNewTopicPrompt('hello', SESSION_ID, 'codex', undefined, undefined, undefined,
+      undefined, undefined, undefined, 'zh', undefined, opts(true));
+    expect(ordinary).not.toContain(t('ai.shell.intro_transcript', undefined, 'zh'));
+    expect(owner).toContain(t('ai.shell.intro_transcript', undefined, 'zh'));
+    expect(owner).toContain('<substitute_trigger>');
+    const readOnly = buildNewTopicPrompt('hello', SESSION_ID, 'codex', undefined, undefined, undefined,
+      undefined, undefined, undefined, 'zh', undefined, {
+        larkAppId: 'app_test', chatId: 'oc_chat',
+        substituteTrigger: { ...trigger, readOnly: { external: true, trust: 'unknown' } },
+      });
+    expect(readOnly).toContain(t('ai.shell.intro_transcript', undefined, 'zh'));
   });
 });
 

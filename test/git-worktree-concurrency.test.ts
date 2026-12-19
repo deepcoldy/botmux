@@ -1,0 +1,659 @@
+/**
+ * Concurrent automatic worktree creation against one repository.
+ *
+ * Real git, local "remote" clone source. Automatic sessions with the same
+ * semantic seed (two topics with the same title, retries, multiple bots sharing
+ * one default checkout) must each get their own branch/dir, a contended
+ * `git fetch` must not turn into a spurious strict-fetch failure, and an
+ * unregistered reservation must be rolled back without touching pre-existing
+ * state. A failed add that DID register a checkout is retained instead: git has
+ * no identity-conditional removal, and a path-based remove could delete a clean
+ * external replacement just as easily as our own partial checkout.
+ * Checkouts themselves run outside the per-repository lock, side by side.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+import { createRepoWorktree, removeCleanWorktree } from '../src/services/git-worktree.js';
+
+let tempRoot: string;
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf-8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t',
+      GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
+    },
+  }).trim();
+}
+
+function makeUpstreamAndClone(): { upstream: string; repo: string } {
+  const upstream = join(tempRoot, 'upstream');
+  mkdirSync(upstream);
+  git(upstream, 'init', '-b', 'master');
+  git(upstream, 'commit', '--allow-empty', '-m', 'init');
+  const repo = join(tempRoot, 'repo');
+  git(tempRoot, 'clone', upstream, repo);
+  return { upstream, repo };
+}
+
+function registeredWorktrees(repo: string): string[] {
+  return git(repo, 'worktree', 'list', '--porcelain')
+    .split('\n')
+    .filter(line => line.startsWith('worktree '))
+    .map(line => line.slice('worktree '.length));
+}
+
+/**
+ * Put a `git` in front of the real one that can log each fetch and, while
+ * botmux fetches a given branch, create that branch the way a person would.
+ */
+function useGitShim(env: Record<string, string>): void {
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+  const dir = join(tempRoot, 'shim');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'git'), [
+    '#!/bin/sh',
+    'if [ "$1" = fetch ]; then',
+    '  if [ -n "$WT_TEST_FETCH_LOG" ]; then echo "$3" >> "$WT_TEST_FETCH_LOG"; fi',
+    '  if [ -n "$WT_TEST_FETCH_HOLD_READY" ] && [ ! -e "$WT_TEST_FETCH_HOLD_READY" ]; then',
+    '    touch "$WT_TEST_FETCH_HOLD_READY"',
+    '    i=0; while [ ! -e "$WT_TEST_FETCH_HOLD_GO" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
+    '  fi',
+    '  if [ -n "$WT_TEST_BRANCH_ON_FETCH" ] && [ "$3" = "$WT_TEST_BRANCH_ON_FETCH" ]; then',
+    `    "${real}" branch "$3" "$WT_TEST_BRANCH_AT"`,
+    '  fi',
+    'fi',
+    // Records that a creation has passed its requestedAt timestamp (the
+    // timestamp is taken immediately before this call). The burst test waits
+    // for every queued creation to reach this point before releasing the held
+    // fetch, instead of relying on a fixed sleep.
+    'if [ "$1" = rev-parse ] && [ "$2" = --git-common-dir ] && [ -n "$WT_TEST_COMMON_DIR_LOG" ]; then',
+    '  echo cd >> "$WT_TEST_COMMON_DIR_LOG"',
+    'fi',
+    // Move a just-created branch before the old implementation can read its
+    // OID back. The fixed implementation resolved the start OID beforehand.
+    'if [ "$1" = branch ] && { [ "$2" = -- ] || [ "$2" = --track ]; } && [ -n "$WT_TEST_MOVE_BRANCH_AFTER_CREATE" ]; then',
+    `  "${real}" "$@" || exit $?`,
+    `  "${real}" update-ref "refs/heads/$WT_TEST_MOVE_BRANCH_AFTER_CREATE" "$WT_TEST_BRANCH_AT" || exit $?`,
+    '  exit 0',
+    'fi',
+    // One inconclusive compatibility probe on a non-empty reuse target.
+    'if [ "$1" = branch ] && [ "$2" = --show-current ] && [ -n "$WT_TEST_FAIL_SHOW_CURRENT_ONCE" ]; then',
+    '  if [ ! -e "$WT_TEST_FAIL_SHOW_CURRENT_ONCE" ]; then touch "$WT_TEST_FAIL_SHOW_CURRENT_ONCE"; exit 1; fi',
+    'fi',
+    // Fail one exact worktree-list call; later reads recover.
+    'if [ "$1" = worktree ] && [ "$2" = list ] && [ "$3" = --porcelain ] && [ -n "$WT_TEST_LIST_COUNT" ]; then',
+    '  count=0; if [ -f "$WT_TEST_LIST_COUNT" ]; then read -r count < "$WT_TEST_LIST_COUNT"; fi',
+    '  count=$((count+1)); printf "%s\\n" "$count" > "$WT_TEST_LIST_COUNT"',
+    '  if [ "$count" -eq "$WT_TEST_FAIL_LIST_CALL" ]; then exit 1; fi',
+    'fi',
+    'add_target=',
+    'if [ "$1" = worktree ] && [ "$2" = add ]; then',
+    '  if [ "$3" = --lock ]; then add_target=$6; else add_target=$3; fi',
+    'fi',
+    // Production must never issue a path-based remove for a failed registration.
+    'if [ "$1" = worktree ] && [ "$2" = remove ] && [ -n "$WT_TEST_REMOVE_LOG" ]; then',
+    '  printf "%s\\n" "$*" >> "$WT_TEST_REMOVE_LOG"',
+    'fi',
+    // A real, non-cooperating git process occupies our empty reservation.
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_FOREIGN_TARGET" ] && [ -n "$WT_TEST_FOREIGN_TARGET" ]; then',
+    '  if [ ! -e "$WT_TEST_FOREIGN_DONE" ]; then',
+    '    touch "$WT_TEST_FOREIGN_DONE"',
+    `    "${real}" -C "$WT_TEST_REPO" branch "$WT_TEST_FOREIGN_BRANCH"`,
+    `    "${real}" -C "$WT_TEST_REPO" -c core.hooksPath=/dev/null worktree add "$WT_TEST_FOREIGN_TARGET" "$WT_TEST_FOREIGN_BRANCH"`,
+    '    printf "foreign user work\\n" > "$WT_TEST_FOREIGN_TARGET/user-work.txt"',
+    '  fi',
+    'fi',
+    // Deterministic A-cleanup × B-add interleaving. On the fixed path B waits
+    // on the branch lock, so A's bounded wait expires before B can enter add.
+    'if [ "$1" = update-ref ] && [ "$2" = -d ] && [ "$3" = "refs/heads/$WT_TEST_CLEANUP_BRANCH" ] && [ -n "$WT_TEST_CLEANUP_BRANCH" ]; then',
+    '  touch "$WT_TEST_CLEANUP_READY"',
+    `  "${real}" "$@"`,
+    '  status=$?; touch "$WT_TEST_CLEANUP_DONE"; exit "$status"',
+    'fi',
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_FIRST_TARGET" ] && [ -n "$WT_TEST_FIRST_TARGET" ]; then',
+    '  touch "$WT_TEST_FIRST_ADD_READY"',
+    '  i=0; while [ ! -e "$WT_TEST_FIRST_ADD_GO" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
+    'fi',
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_SECOND_TARGET" ] && [ -n "$WT_TEST_SECOND_TARGET" ]; then',
+    '  touch "$WT_TEST_SECOND_ADD_READY"',
+    '  i=0; while [ ! -e "$WT_TEST_CLEANUP_DONE" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
+    'fi',
+    // Fail after planning/branch creation but before git registers a checkout.
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_FAIL_ADD_TARGET" ] && [ -n "$WT_TEST_FAIL_ADD_TARGET" ]; then exit 1; fi',
+    `exec "${real}" "$@"`,
+  ].join('\n') + '\n', { mode: 0o755 });
+  vi.stubEnv('PATH', `${dir}:${process.env.PATH}`);
+  for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+}
+
+function failCheckout(repo: string, body = ''): void {
+  writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\n${body}exit 7\n`, { mode: 0o755 });
+}
+
+beforeEach(() => {
+  tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'git-worktree-concurrency-')));
+  // A host-level core.hooksPath would make git ignore the repo-local hooks below.
+  vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+});
+
+describe('createRepoWorktree concurrency', () => {
+  it('gives every concurrent same-slug request its own branch and directory', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const results = await Promise.allSettled(
+      Array.from({ length: 4 }, () => createRepoWorktree(repo, { slug: 'same topic' })),
+    );
+
+    const rejected = results.filter(r => r.status === 'rejected');
+    expect(rejected.map(r => String((r as PromiseRejectedResult).reason))).toEqual([]);
+    const created = results.map(r => (r as PromiseFulfilledResult<{ path: string; branch: string }>).value);
+    expect(new Set(created.map(c => c.branch))).toEqual(new Set([
+      'wt/same-topic', 'wt/same-topic-2', 'wt/same-topic-3', 'wt/same-topic-4',
+    ]));
+    expect(new Set(created.map(c => c.path)).size).toBe(4);
+    for (const c of created) {
+      expect(git(c.path, 'branch', '--show-current')).toBe(c.branch);
+    }
+    expect(registeredWorktrees(repo)).toHaveLength(5);
+  });
+
+  it('serializes the base-ref fetch so strict fetch does not fail on a contended ref lock', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    // Several rounds with the remote moving between them: concurrent fetches
+    // updating refs/remotes/origin/master collide on the ref lock unless the
+    // per-repository creation lock serializes them.
+    for (let round = 0; round < 4; round++) {
+      git(upstream, 'commit', '--allow-empty', '-m', `advance ${round}`);
+      const head = git(upstream, 'rev-parse', 'HEAD');
+      const results = await Promise.allSettled(
+        Array.from({ length: 4 }, (_, i) => createRepoWorktree(repo, { slug: `r${round}-${i}`, strictFetch: true })),
+      );
+      const rejected = results.filter(r => r.status === 'rejected');
+      expect(rejected.map(r => String((r as PromiseRejectedResult).reason))).toEqual([]);
+      for (const r of results) {
+        const { path } = (r as PromiseFulfilledResult<{ path: string }>).value;
+        expect(git(path, 'rev-parse', 'HEAD')).toBe(head);
+      }
+    }
+  });
+
+  it('retains a registered failed checkout and gives its retry a fresh slot', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const hook = join(repo, '.git', 'hooks', 'post-checkout');
+    writeFileSync(hook, '#!/bin/sh\nexit 7\n', { mode: 0o755 });
+    const target = join(tempRoot, 'repo-wt-hook-fails');
+
+    await expect(createRepoWorktree(repo, { slug: 'hook fails' })).rejects.toThrow();
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+    expect(git(target, 'branch', '--show-current')).toBe('wt/hook-fails');
+    expect(existsSync(target)).toBe(true);
+
+    rmSync(hook);
+    const retry = await createRepoWorktree(repo, { slug: 'hook fails' });
+    // The retained checkout is never mistaken for something safe to delete;
+    // a later independent creation takes the next unique branch and path.
+    expect(retry.branch).toBe('wt/hook-fails-2');
+    expect(retry.path).toBe(join(tempRoot, 'repo-wt-hook-fails-2'));
+  });
+
+  it('keeps a complete checkout that a reuseExisting add left behind after a hook failure', async () => {
+    const { repo } = makeUpstreamAndClone();
+    failCheckout(repo);
+    const target = join(tempRoot, 'reuse-hook-wt');
+
+    // A failing post-checkout hook makes `worktree add` exit non-zero but git
+    // still registers the fully checked-out worktree. reuseExisting callers
+    // (principal lanes, shared topics) historically salvaged it; the
+    // reservation cleanup must not destroy that usable checkout.
+    const created = await createRepoWorktree(repo, {
+      branch: 'wt/reuse-hook',
+      worktreePath: target,
+      reuseExisting: true,
+    });
+    expect(created.reused).toBe(true);
+    expect(created.path).toBe(realpathSync(target));
+    expect(git(target, 'branch', '--show-current')).toBe('wt/reuse-hook');
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+    // The creation token must not turn into a persistent lock after salvage.
+    await removeCleanWorktree(repo, target);
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it('retains a checkout registered by an add killed by the creation timeout', async () => {
+    const { repo } = makeUpstreamAndClone();
+    vi.stubEnv('BOTMUX_WORKTREE_CREATE_TIMEOUT_MS', '400');
+    writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\nsleep 5\n', { mode: 0o755 });
+    const target = join(tempRoot, 'repo-wt-slow');
+
+    await expect(createRepoWorktree(repo, { slug: 'slow' })).rejects.toThrow();
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+    expect(git(target, 'branch', '--show-current')).toBe('wt/slow');
+    expect(existsSync(target)).toBe(true);
+  });
+
+  it('leaves no lock artifact next to the repository or inside its git dir', async () => {
+    const { repo } = makeUpstreamAndClone();
+    await Promise.all([
+      createRepoWorktree(repo, { slug: 'a' }),
+      createRepoWorktree(repo, { slug: 'a' }),
+    ]);
+    const gitDir = join(repo, '.git');
+    expect(readdirSync(gitDir).filter(name => name.endsWith('.lock'))).toEqual([]);
+    expect(readdirSync(tempRoot).filter(name => name.endsWith('.lock'))).toEqual([]);
+  });
+
+  it('checks out concurrent creations side by side instead of queueing them behind one lock', async () => {
+    const { repo } = makeUpstreamAndClone();
+    // Each checkout hook waits until all four checkouts are inside their hooks:
+    // checkouts run one at a time would never meet, and fail after 15 s.
+    const barrier = join(tempRoot, 'barrier');
+    mkdirSync(barrier);
+    writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), [
+      '#!/bin/sh',
+      `touch "${barrier}/$$"`,
+      'i=0',
+      `while [ "$(ls "${barrier}" | wc -l)" -lt 4 ]; do`,
+      '  i=$((i+1)); if [ "$i" -gt 150 ]; then exit 9; fi',
+      '  sleep 0.1',
+      'done',
+    ].join('\n') + '\n', { mode: 0o755 });
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 4 }, () => createRepoWorktree(repo, { slug: 'busy topic' })),
+    );
+    expect(results.filter(r => r.status === 'rejected').map(r => String((r as PromiseRejectedResult).reason))).toEqual([]);
+  }, 60_000);
+
+  it('lets a burst of queued creations share one base fetch, while a later creation fetches again', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const fetchLog = join(tempRoot, 'fetches.log');
+    const commonDirLog = join(tempRoot, 'common-dir.log');
+    const holdReady = join(tempRoot, 'fetch-hold.ready');
+    const holdGo = join(tempRoot, 'fetch-hold.go');
+    useGitShim({
+      WT_TEST_FETCH_LOG: fetchLog,
+      WT_TEST_COMMON_DIR_LOG: commonDirLog,
+      WT_TEST_FETCH_HOLD_READY: holdReady,
+      WT_TEST_FETCH_HOLD_GO: holdGo,
+    });
+    const fetches = () => (existsSync(fetchLog) ? readFileSync(fetchLog, 'utf-8').trim().split('\n') : []);
+    const commonDirCalls = () => (existsSync(commonDirLog)
+      ? readFileSync(commonDirLog, 'utf-8').trim().split('\n').filter(Boolean).length
+      : 0);
+
+    const first = createRepoWorktree(repo, { slug: 'burst' });
+    await vi.waitFor(() => expect(existsSync(holdReady)).toBe(true), { timeout: 5_000, interval: 10 });
+    const rest = Array.from({ length: 5 }, () => createRepoWorktree(repo, { slug: 'burst' }));
+    // Every creation records requestedAt immediately before its
+    // `rev-parse --git-common-dir` call. Wait for all six (the holder plus the
+    // five queued ones) before releasing the first fetch; a fixed delay cannot
+    // prove the queued requests reached that timestamp under load.
+    await vi.waitFor(() => expect(commonDirCalls()).toBeGreaterThanOrEqual(6), { timeout: 5_000, interval: 5 });
+    writeFileSync(holdGo, '');
+    await Promise.all([first, ...rest]);
+    // The first fetch started before any of the others asked, so the second
+    // lock holder fetches once; its start timestamp then postdates every
+    // remaining request's requestedAt, so they all skip it. Exactly two.
+    const burst = fetches().length;
+    expect(burst).toBe(2);
+
+    await createRepoWorktree(repo, { slug: 'later' });
+    expect(fetches()).toHaveLength(burst + 1);
+  });
+
+  it('keeps a branch someone creates while botmux fetches it, even when the checkout then fails', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const userCommit = git(repo, 'commit-tree', '-m', 'user work', 'HEAD^{tree}', '-p', 'HEAD');
+    useGitShim({ WT_TEST_BRANCH_ON_FETCH: 'feature-x', WT_TEST_BRANCH_AT: userCommit });
+    failCheckout(repo);
+
+    await expect(createRepoWorktree(repo, { branch: 'feature-x' })).rejects.toThrow();
+    expect(git(repo, 'rev-parse', 'refs/heads/feature-x')).toBe(userCommit);
+    expect(registeredWorktrees(repo)).toContain(realpathSync(join(tempRoot, 'repo-feature-x')));
+  });
+
+  it('checks out a branch someone creates while botmux fetches it instead of failing on it', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const userCommit = git(repo, 'commit-tree', '-m', 'user work', 'HEAD^{tree}', '-p', 'HEAD');
+    useGitShim({ WT_TEST_BRANCH_ON_FETCH: 'feature-y', WT_TEST_BRANCH_AT: userCommit });
+
+    const created = await createRepoWorktree(repo, { branch: 'feature-y' });
+    expect(created.baseRef).toBe('feature-y');
+    expect(git(created.path, 'rev-parse', 'HEAD')).toBe(userCommit);
+  });
+
+  it('keeps a new branch that gained a commit before its checkout failed', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const base = git(repo, 'rev-parse', 'HEAD');
+    failCheckout(repo, 'git -c user.name=t -c user.email=t@t commit -q --allow-empty -m "work in hook"\n');
+
+    await expect(createRepoWorktree(repo, { slug: 'moved' })).rejects.toThrow();
+    expect(registeredWorktrees(repo)).toContain(realpathSync(join(tempRoot, 'repo-wt-moved')));
+    expect(git(repo, 'rev-parse', 'refs/heads/wt/moved^')).toBe(base);
+  });
+
+  it('never removes a worktree registration it did not make', async () => {
+    const { repo } = makeUpstreamAndClone();
+    // Someone's worktree on a drive that is currently unplugged, sitting at the
+    // first automatic target path.
+    const offline = join(tempRoot, 'repo-wt-1');
+    git(repo, 'worktree', 'add', '-q', '-b', 'user-offline', offline);
+    git(repo, 'worktree', 'lock', '--reason', 'offline drive', offline);
+    rmSync(offline, { recursive: true, force: true });
+
+    const created = await createRepoWorktree(repo, {});
+    expect(created.path).toBe(join(tempRoot, 'repo-wt-2'));
+
+    await expect(createRepoWorktree(repo, { branch: 'explicit', worktreePath: offline })).rejects.toThrow();
+    expect(registeredWorktrees(repo)).toContain(offline);
+    expect(git(repo, 'worktree', 'list', '--porcelain')).toContain('locked offline drive');
+    expect(existsSync(offline)).toBe(false);
+    expect(git(repo, 'branch', '--list', 'explicit')).toBe('');
+  });
+
+  it('treats a requested branch name that looks like an option as a name, not as a git option', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const branchesBefore = git(repo, 'branch', '--list');
+
+    // Read as an option, `-f` would force-create a stray local branch.
+    await expect(createRepoWorktree(repo, { branch: '-f' })).rejects.toThrow();
+    expect(git(repo, 'branch', '--list')).toBe(branchesBefore);
+    expect(registeredWorktrees(repo)).toEqual([repo]);
+    expect(readdirSync(tempRoot).filter(name => name.startsWith('repo-'))).toEqual([]);
+  });
+
+  it('retains a failed registered checkout reached through a symlinked directory', async () => {
+    const { repo } = makeUpstreamAndClone();
+    mkdirSync(join(tempRoot, 'real'));
+    symlinkSync(join(tempRoot, 'real'), join(tempRoot, 'link'));
+    failCheckout(repo);
+    const target = join(tempRoot, 'link', 'wt-d');
+
+    await expect(createRepoWorktree(repo, { branch: 'feat-d', worktreePath: target })).rejects.toThrow();
+    expect(registeredWorktrees(repo)).toContain(realpathSync(join(tempRoot, 'real', 'wt-d')));
+    expect(existsSync(join(tempRoot, 'real', 'wt-d'))).toBe(true);
+    expect(git(join(tempRoot, 'real', 'wt-d'), 'branch', '--show-current')).toBe('feat-d');
+  });
+
+  it('keeps a complete reuse checkout when its compatibility probe is inconclusive', async () => {
+    const { repo } = makeUpstreamAndClone();
+    failCheckout(repo, 'printf "work produced by hook\\n" > hook-work.txt\n');
+    const target = join(tempRoot, 'reuse-probe-error');
+    const probeFailure = join(tempRoot, 'show-current-failed');
+    useGitShim({ WT_TEST_FAIL_SHOW_CURRENT_ONCE: probeFailure });
+
+    await expect(createRepoWorktree(repo, {
+      branch: 'wt/reuse-probe-error', worktreePath: target, reuseExisting: true,
+    })).rejects.toThrow();
+
+    expect(existsSync(probeFailure)).toBe(true);
+    expect(readFileSync(join(target, 'hook-work.txt'), 'utf8')).toBe('work produced by hook\n');
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+  });
+
+  it('keeps a pre-existing registration when its planning snapshot cannot be read', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const offline = join(tempRoot, 'repo-wt-1');
+    git(repo, 'worktree', 'add', '-b', 'user-offline', offline);
+    git(repo, 'worktree', 'lock', '--reason', 'offline user volume', offline);
+    rmSync(offline, { recursive: true, force: true });
+    const listCount = join(tempRoot, 'list-count');
+    // Call 1 resolves the main worktree; call 2 is the new planning snapshot.
+    useGitShim({ WT_TEST_LIST_COUNT: listCount, WT_TEST_FAIL_LIST_CALL: '2' });
+
+    await expect(createRepoWorktree(repo, {})).rejects.toThrow();
+
+    expect(registeredWorktrees(repo)).toContain(offline);
+    expect(git(repo, 'worktree', 'list', '--porcelain')).toContain('locked offline user volume');
+    expect(existsSync(offline)).toBe(false);
+    expect(git(repo, 'branch', '--list', 'wt/1')).toBe('');
+  });
+
+  it.each(['foreign-user', 'wt/mine'])('never removes a foreign checkout (%s) occupying the empty reservation before our add', async foreignBranch => {
+    const { repo } = makeUpstreamAndClone();
+    const target = join(tempRoot, 'external-target');
+    useGitShim({
+      WT_TEST_REPO: repo,
+      WT_TEST_FOREIGN_BRANCH: foreignBranch,
+      WT_TEST_FOREIGN_TARGET: target,
+      WT_TEST_FOREIGN_DONE: join(tempRoot, 'foreign-added'),
+    });
+
+    await expect(createRepoWorktree(repo, { branch: 'wt/mine', worktreePath: target })).rejects.toThrow();
+
+    expect(readFileSync(join(target, 'user-work.txt'), 'utf8')).toBe('foreign user work\n');
+    expect(git(target, 'branch', '--show-current')).toBe(foreignBranch);
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+  });
+
+  it.each(['wt/shared-inflight', 'wt/reuse-other-branch'])('does not let reuse (%s) return a same-target ordinary add before it settles', async reuseBranch => {
+    const { repo } = makeUpstreamAndClone();
+    const target = join(tempRoot, 'shared-inflight');
+    const hook = join(repo, '.git', 'hooks', 'post-checkout');
+    const hookStarted = join(tempRoot, 'ordinary-hook-started');
+    const releaseHook = join(tempRoot, 'release-ordinary-hook');
+    writeFileSync(hook, [
+      '#!/bin/sh',
+      `touch "${hookStarted}"`,
+      `while [ ! -e "${releaseHook}" ]; do sleep 0.02; done`,
+      'exit 7',
+    ].join('\n') + '\n', { mode: 0o755 });
+
+    const ordinary = createRepoWorktree(repo, { branch: 'wt/shared-inflight', worktreePath: target });
+    let ordinarySettled = false;
+    void ordinary.then(
+      () => { ordinarySettled = true; },
+      () => { ordinarySettled = true; },
+    );
+    try {
+      await vi.waitFor(() => expect(existsSync(hookStarted)).toBe(true), { timeout: 5_000, interval: 20 });
+    } catch (error) {
+      writeFileSync(releaseHook, 'release');
+      await ordinary.catch(() => {});
+      throw error;
+    }
+
+    const reuse = createRepoWorktree(repo, {
+      branch: reuseBranch, worktreePath: target, reuseExisting: true,
+    });
+    let reuseSettled = false;
+    void reuse.then(
+      () => { reuseSettled = true; },
+      () => { reuseSettled = true; },
+    );
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const reuseReturnedBeforeOrdinarySettled = reuseSettled && !ordinarySettled;
+
+    // The retry after the ordinary failure gets a clean, successful checkout.
+    rmSync(hook);
+    writeFileSync(releaseHook, 'release');
+    const [ordinaryResult, reuseResult] = await Promise.allSettled([ordinary, reuse]);
+
+    expect(reuseReturnedBeforeOrdinarySettled).toBe(false);
+    expect(ordinaryResult.status).toBe('rejected');
+    expect(reuseResult.status).toBe(reuseBranch === 'wt/shared-inflight' ? 'fulfilled' : 'rejected');
+    expect(existsSync(join(target, '.git'))).toBe(true);
+    // A different branch must refuse the retained target, never replace it.
+    expect(git(target, 'branch', '--show-current')).toBe('wt/shared-inflight');
+  }, 10_000);
+
+  it('does not adopt a branch update landing between branch creation and its OID record', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const userCommit = git(repo, 'commit-tree', '-m', 'user update during reservation', 'HEAD^{tree}', '-p', 'HEAD');
+    useGitShim({
+      WT_TEST_MOVE_BRANCH_AFTER_CREATE: 'wt/oid-race',
+      WT_TEST_BRANCH_AT: userCommit,
+      WT_TEST_FAIL_ADD_TARGET: join(tempRoot, 'repo-wt-oid-race'),
+    });
+
+    await expect(createRepoWorktree(repo, { slug: 'oid-race' })).rejects.toThrow();
+
+    expect(git(repo, 'rev-parse', 'refs/heads/wt/oid-race')).toBe(userCommit);
+  });
+
+  it('serializes a failed branch cleanup with a later explicit-branch reservation', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const firstTarget = join(tempRoot, 'first-cleanup');
+    const secondTarget = join(tempRoot, 'second-reservation');
+    const firstAddReady = join(tempRoot, 'first-add-ready');
+    const firstAddGo = join(tempRoot, 'first-add-go');
+    const secondAddReady = join(tempRoot, 'second-add-ready');
+    useGitShim({
+      WT_TEST_CLEANUP_BRANCH: 'wt/shared-cleanup',
+      WT_TEST_CLEANUP_READY: join(tempRoot, 'cleanup-ready'),
+      WT_TEST_CLEANUP_DONE: join(tempRoot, 'cleanup-done'),
+      WT_TEST_FIRST_TARGET: firstTarget,
+      WT_TEST_FIRST_ADD_READY: firstAddReady,
+      WT_TEST_FIRST_ADD_GO: firstAddGo,
+      WT_TEST_FAIL_ADD_TARGET: firstTarget,
+      WT_TEST_SECOND_TARGET: secondTarget,
+      WT_TEST_SECOND_ADD_READY: secondAddReady,
+    });
+
+    const first = createRepoWorktree(repo, { branch: 'wt/shared-cleanup', worktreePath: firstTarget });
+    try {
+      await vi.waitFor(() => expect(existsSync(firstAddReady)).toBe(true), { timeout: 5_000, interval: 20 });
+    } catch (error) {
+      writeFileSync(firstAddGo, 'release');
+      await first.catch(() => {});
+      throw error;
+    }
+    const second = createRepoWorktree(repo, { branch: 'wt/shared-cleanup', worktreePath: secondTarget });
+    // Without the branch lock, B reaches its add while A is still unregistered.
+    // With it, B cannot pass planning until A's failure cleanup has settled.
+    for (let i = 0; i < 50 && !existsSync(secondAddReady); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    writeFileSync(firstAddGo, 'release');
+    const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+
+    expect(firstResult.status).toBe('rejected');
+    expect(secondResult.status).toBe('fulfilled');
+    expect(git(secondTarget, 'branch', '--show-current')).toBe('wt/shared-cleanup');
+  }, 10_000);
+
+  it('does not let a future wall-clock fetch stamp skip a strict fetch', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    await createRepoWorktree(repo, { slug: 'before-rollback' });
+    const stamps = readdirSync(join(repo, '.git')).filter(name => name.startsWith('botmux-worktree-fetch-'));
+    expect(stamps).toHaveLength(1);
+    // This is the persisted state left by a successful fetch before the host
+    // clock is corrected backwards; no runner clock or timers are mocked.
+    writeFileSync(join(repo, '.git', stamps[0]!), String(Date.now() + 120_000));
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance after clock rollback');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+
+    const created = await createRepoWorktree(repo, { slug: 'after-rollback', strictFetch: true });
+
+    expect(git(created.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+  });
+
+  it('runs independent reuseExisting checkouts concurrently instead of holding the repo lock', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const barrier = join(tempRoot, 'reuse-barrier');
+    const serialized = join(tempRoot, 'reuse-serialized');
+    mkdirSync(barrier);
+    vi.stubEnv('WT_TEST_REUSE_SERIALIZED', serialized);
+    writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), [
+      '#!/bin/sh',
+      `touch "${barrier}/$$"`,
+      'i=0',
+      `while [ "$(ls "${barrier}" | wc -l)" -lt 6 ]; do`,
+      '  i=$((i+1)); if [ "$i" -gt 50 ]; then touch "$WT_TEST_REUSE_SERIALIZED"; break; fi',
+      '  sleep 0.1',
+      'done',
+      'exit 0',
+    ].join('\n') + '\n', { mode: 0o755 });
+
+    const results = await Promise.allSettled(Array.from({ length: 6 }, (_, i) => createRepoWorktree(repo, {
+      branch: `wt/reuse-parallel-${i}`,
+      worktreePath: join(tempRoot, `reuse-parallel-${i}`),
+      reuseExisting: true,
+    })));
+
+    expect(results.every(result => result.status === 'fulfilled')).toBe(true);
+    expect(existsSync(serialized)).toBe(false);
+  }, 40_000);
+
+  it('never issues a path-based remove for a failed registered checkout', async () => {
+    const { repo } = makeUpstreamAndClone();
+    failCheckout(repo);
+    const target = join(tempRoot, 'repo-wt-registered-failure');
+    const removeLog = join(tempRoot, 'production-remove.log');
+    useGitShim({ WT_TEST_REMOVE_LOG: removeLog });
+
+    await expect(createRepoWorktree(repo, { slug: 'registered-failure' })).rejects.toThrow();
+
+    expect(existsSync(removeLog)).toBe(false);
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+    expect(git(target, 'branch', '--show-current')).toBe('wt/registered-failure');
+    expect(existsSync(target)).toBe(true);
+  });
+
+  it('coordinates different branches that collide on an implicit target', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const target = join(tempRoot, 'repo-wt-collide');
+    const hook = join(repo, '.git', 'hooks', 'post-checkout');
+    const started = join(tempRoot, 'implicit-hook-started');
+    const release = join(tempRoot, 'release-implicit-hook');
+    writeFileSync(hook, `#!/bin/sh\ntouch "${started}"\nwhile [ ! -e "${release}" ]; do sleep 0.02; done\nexit 7\n`, { mode: 0o755 });
+
+    const first = createRepoWorktree(repo, { branch: 'wt/collide' });
+    let firstSettled = false;
+    void first.then(() => { firstSettled = true; }, () => { firstSettled = true; });
+    try {
+      await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 5_000, interval: 20 });
+    } catch (error) {
+      writeFileSync(release, 'release');
+      await first.catch(() => {});
+      throw error;
+    }
+    const second = createRepoWorktree(repo, { branch: 'wt-collide', reuseExisting: true });
+    let secondSettled = false;
+    void second.then(() => { secondSettled = true; }, () => { secondSettled = true; });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const secondReturnedEarly = secondSettled && !firstSettled;
+
+    rmSync(hook);
+    writeFileSync(release, 'release');
+    const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+
+    expect(secondReturnedEarly).toBe(false);
+    expect(firstResult.status).toBe('rejected');
+    // The first registered checkout is retained; a different branch rejects
+    // its target after waiting rather than deleting it and taking over.
+    expect(secondResult.status).toBe('rejected');
+    expect(git(target, 'branch', '--show-current')).toBe('wt/collide');
+  }, 10_000);
+
+  it('removes tracking configuration with a failed new branch and can recreate it cleanly', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'switch', '-c', 'feature-config');
+    git(upstream, 'commit', '--allow-empty', '-m', 'remote feature');
+    git(upstream, 'switch', 'master');
+    const target = join(tempRoot, 'repo-feature-config');
+    useGitShim({ WT_TEST_FAIL_ADD_TARGET: target });
+
+    await expect(createRepoWorktree(repo, { branch: 'feature-config' })).rejects.toThrow();
+
+    expect(git(repo, 'branch', '--list', 'feature-config')).toBe('');
+    expect(() => git(repo, 'config', '--get-regexp', '^branch\\.feature-config\\.')).toThrow();
+
+    vi.stubEnv('WT_TEST_FAIL_ADD_TARGET', '');
+    const retry = await createRepoWorktree(repo, { branch: 'feature-config' });
+    expect(git(retry.path, 'branch', '--show-current')).toBe('feature-config');
+    expect(git(retry.path, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}')).toBe('origin/feature-config');
+  });
+});
