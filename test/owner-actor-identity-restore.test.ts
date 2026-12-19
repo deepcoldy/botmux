@@ -741,4 +741,28 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
     await expect(preparing).rejects.toThrow('listener_recovery_preparation_superseded');
     expect(w.material()).toBeUndefined();
   });
+
+  it('preserves a newer turn published baseline when a stale listener preparation aborts early', async () => {
+    const entered = deferred<void>();
+    const gate = deferred<undefined>();
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const ownerlessCaller = { ...botCaller, botOwner: undefined };
+    const w = world({
+      turn: 'bmx-recovery-early-cancel-crossturn', allowBotActorOwner: true, botReplyParticipant: true,
+      preparingRecovery: { originalTurnId: 'om_original', trustedCaller: ownerlessCaller, principalOpenId: 'ou_globalowner' },
+      dispatchUserForTurn: async () => { entered.resolve(); return gate.promise; },
+    });
+    // A newer turn already published under the fail-closed single model while
+    // this stale recovery's first delegation await was in flight.
+    w.ds.lastPublishedIdentityModel = 'single';
+    const preparing = w.prepare();
+    await entered.promise;
+    w.ds.preparingInteractiveTurn = undefined;
+    w.ds.session.ordinaryTurnRecovery.status = 'cancelled';
+    gate.resolve(undefined);
+    await expect(preparing).rejects.toThrow('listener_recovery_preparation_superseded');
+    expect(w.material()).toBeUndefined();
+    // The stale abort must not erase the newer turn's single->proven flip baseline.
+    expect(w.ds.lastPublishedIdentityModel).toBe('single');
+  });
 });

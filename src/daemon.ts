@@ -6339,7 +6339,12 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
       && ds.session.ordinaryTurnRecovery?.status === 'dispatching'
       && ds.session.ordinaryTurnRecovery.currentTurnId === turnId;
     if (!preparationStillExact) {
-      ds.lastPublishedIdentityModel = undefined;
+      // Do NOT clear lastPublishedIdentityModel here: this invocation has not
+      // published anything yet, and that session-global baseline may belong to
+      // a newer turn that published while this await was in flight. Clearing it
+      // would make that turn's later single->proven flip look like no change
+      // and skip the purge/replay. Only a call that actually owns a publication
+      // may invalidate the baseline (the write-fence paths below).
       throw new Error('listener_recovery_preparation_superseded');
     }
   }
