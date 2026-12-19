@@ -143,6 +143,26 @@ describe('createRepoWorktree concurrency', () => {
     expect(retry.path).toBe(join(tempRoot, 'repo-wt-hook-fails'));
   });
 
+  it('keeps a complete checkout that a reuseExisting add left behind after a hook failure', async () => {
+    const { repo } = makeUpstreamAndClone();
+    failCheckout(repo);
+    const target = join(tempRoot, 'reuse-hook-wt');
+
+    // A failing post-checkout hook makes `worktree add` exit non-zero but git
+    // still registers the fully checked-out worktree. reuseExisting callers
+    // (principal lanes, shared topics) historically salvaged it; the
+    // reservation cleanup must not destroy that usable checkout.
+    const created = await createRepoWorktree(repo, {
+      branch: 'wt/reuse-hook',
+      worktreePath: target,
+      reuseExisting: true,
+    });
+    expect(created.reused).toBe(true);
+    expect(created.path).toBe(realpathSync(target));
+    expect(git(target, 'branch', '--show-current')).toBe('wt/reuse-hook');
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+  });
+
   it('cleans up a checkout killed by the creation timeout', async () => {
     const { repo } = makeUpstreamAndClone();
     vi.stubEnv('BOTMUX_WORKTREE_CREATE_TIMEOUT_MS', '400');

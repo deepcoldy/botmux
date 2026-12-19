@@ -673,6 +673,20 @@ async function addReservedWorktree(
   try {
     await git(['worktree', 'add', wtPath, branch], repo, resolveWorktreeCreateTimeoutMs());
   } catch (error) {
+    if (reuseExisting) {
+      // A failed `worktree add` can still leave a complete, usable checkout
+      // (e.g. a post-checkout hook exited non-zero after the files were
+      // written). Preserve the historical reuseExisting salvage and keep it
+      // instead of destroying it. The empty directory this reservation created
+      // makes the compatibility probe throw, which is the signal to clean up.
+      try {
+        const salvaged = await reuseWorktreeForBranch(repo, wtPath, branch);
+        if (salvaged) return salvaged;
+      } catch {
+        // Not a usable checkout at the target: fall through to reservation
+        // cleanup, then try the branch-wide lookup again.
+      }
+    }
     // Released first: the reuse lookup must not mistake the reserved empty
     // directory for a foreign checkout at the target.
     await releaseWorktreeReservation(repo, reservation);
