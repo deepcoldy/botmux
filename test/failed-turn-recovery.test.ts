@@ -206,6 +206,43 @@ describe('controlled failed-turn recovery', () => {
       expect(updated.trustedCaller).toEqual(original);
     });
 
+    it('enriches an identical capacity redelivery when the current generation now carries the verified caller', () => {
+      const turnId = 'schedule:direct01:22222222-2222-4222-8222-222222222222';
+      const task: ScheduledTask = {
+        id: 'direct01', name: 'silent check', schedule: 'every 30m', prompt: 'check',
+        workingDir: '/repo', larkAppId: 'cli_app', chatId: 'oc_chat', executionPosition: 'task',
+        enabled: true, createdAt: '2026-10-15T00:00:00.000Z', lastRunId: 'run-original',
+        ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator',
+      };
+      const original = trustedCallerForScheduledTask(task, ds.larkAppId)!;
+      ds.session.lastFailedTurn = undefined;
+      ds.lastCliInputTurnId = turnId;
+      ds.lastUserPrompt = 'silent scheduled task';
+      ds.lastCliInput = 'exact silent scheduled input';
+      ds.workerGeneration = 2;
+      ds.session.workerGeneration = 2;
+      // A stale-generation historical terminal lands before the current
+      // generation can supply the verified principal / capacity replay.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 1, caller: undefined, silent: true });
+      const first = ds.session.lastFailedTurn;
+      expect(first.trustedCaller).toBeUndefined();
+      expect(first.capacityReplay).toBeUndefined();
+      const firstFailedAt = first.failedAt;
+      // The identical evidence is redelivered by the current generation with
+      // the daemon-verified caller; the fast path must rebuild, not reflush
+      // the incomplete first record.
+      recordFailedTurnTerminal(ds,
+        { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 2, scheduledCaller: original, caller: original, silent: true });
+      const updated = ds.session.lastFailedTurn;
+      expect(updated.errorCode).toBe('codex_rate_limited');
+      expect(updated.failedAt).toBe(firstFailedAt);
+      expect(updated.trustedCaller).toEqual(original);
+      expect(updated.capacityReplay).toBeTruthy();
+    });
+
     it.each(['om_bot_input', 'trg_connector_input', 'task-local-input'])(
       'replays the exact input without deriving a person from %s', async turnId => {
         const retry = recordUnbound(turnId);

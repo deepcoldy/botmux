@@ -506,7 +506,15 @@ export function recordFailedTurnTerminal(
     const authenticationAlreadyRecorded = !currentAuthentication
       || (previous.authentication?.domain === currentAuthentication.domain
         && previous.authentication?.revision === currentAuthentication.revision);
-    if (authenticationAlreadyRecorded) {
+    // A stale-generation/historical first record can be missing the verified
+    // principal because the generation fence skipped the caller/capture paths.
+    // An evidence-identical redelivery from the current generation may now carry
+    // a validated caller; the fast path must not reflush that incomplete record,
+    // so fall through to rebuild, bind the principal and recapture capacity
+    // replay. An unverified/absent caller must not trigger a rebuild that would
+    // lose the first capture's fail-closed caller signal.
+    const callerAlreadyRecorded = Boolean(previous.trustedCaller) || !context.caller;
+    if (authenticationAlreadyRecorded && callerAlreadyRecorded) {
       store.updateSession(ds.session);
       return;
     }
