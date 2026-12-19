@@ -44,6 +44,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
+  getBotBrand: () => 'feishu',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex', noProgressNotify: policy, ...progressConfig },
     resolvedAllowedUsers: [],
@@ -121,6 +122,7 @@ import {
   __testOnly_setSuspendBackingVerifier,
   __testOnly_setupWorkerHandlers,
   initWorkerPool,
+  getDaemonStreamingCardUsageSnapshot,
   notePublicCommentary,
 } from '../src/core/worker-pool.js';
 import { createWorkflowNodeDaemon, type WorkflowNodeDaemonDeps } from '../src/core/workflow-node-daemon.js';
@@ -410,6 +412,29 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.reply).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['codex-app', 'codex', 'traex'] as const)('keeps %s activity within the active, visible attempt', cli => {
+    const h = setup('p2p', cli, false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, cli);
+    const emit = (stage: string, toolActivity?: string, dispatchAttempt?: number) =>
+      h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage, toolActivity, dispatchAttempt });
+    emit('tool_started', 'ci');
+    expect(snapshot().toolActivity).toBe('ci');
+    emit('tool_started', 'build', 42);
+    expect(snapshot().toolActivity).toBe('ci');
+    h.ds.session.hiddenThinkingTurns = ['om_turn'];
+    expect(snapshot().toolActivity).toBeUndefined();
+    h.ds.session.hiddenThinkingTurns = [];
+    emit('tool_returned', 'ci');
+    expect(snapshot().toolActivity).toBeUndefined();
+    emit('tool_started', 'untrusted text');
+    expect(snapshot().toolActivity).toBeUndefined();
+    if (cli === 'traex') {
+      h.worker.emit('message', { type: 'codex_commentary', turnId: 'om_turn', text: '已确认复现路径' });
+      expect(snapshot().commentary).toEqual(['已确认复现路径']);
+    }
+  });
+
   it('never creates a missing execution card on a quiet App screen frame', async () => {
     const h = setup('p2p', 'codex-app', false, false, { streamingCardForced: true, streamCardPending: true,
       streamCardPendingTurnId: 'om_turn', currentTurnId: 'om_turn' });
@@ -431,7 +456,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     for (const call of h.reply.mock.calls) {
       const text = JSON.parse(call[1]).body.elements.find((e: any) => e.tag === 'div')?.text;
       expect(text?.tag).toBe('plain_text');
-      expect(text?.content).toMatch(/已确认复现路径[\s\S]*正在跑回归测试/);
+      expect(text?.content).toMatch(/任务总结[\s\S]*▶ 当前 · 跑回归测试[\s\S]*✓ 结果 · 已确认复现路径/);
     }
     h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage: 'model_output' });
     await advance(15_000);
