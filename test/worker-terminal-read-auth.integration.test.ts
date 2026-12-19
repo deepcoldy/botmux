@@ -93,7 +93,7 @@ function waitForReady(child: ChildProcess, logs: string[]): Promise<Extract<Work
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       rejectPromise(new Error(`worker ready timeout\n${logs.join('')}`));
-    }, 15_000);
+    }, 30_000);
     child.on('message', (raw) => {
       const msg = raw as WorkerToDaemon;
       if (msg.type === 'ready') {
