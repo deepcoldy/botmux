@@ -339,5 +339,36 @@ describe('boundedPublicCommentary memory-citation filtering', () => {
 
   it('keeps ordinary commentary without citation tags', () => {
     expect(boundedPublicCommentary('正在核对配置差异。')).toBe('正在核对配置差异。');
+    expect(boundedPublicCommentary('正在核对 trae-mem-citation 与 oai-mem-citation 兼容逻辑。'))
+      .toBe('正在核对 trae-mem-citation 与 oai-mem-citation 兼容逻辑。');
+  });
+
+  it('fails closed on orphan closing citation tags in any position or casing (#5562)', () => {
+    expect(boundedPublicCommentary('Visible answer.\n\n</trae-mem-citation>')).toBeUndefined();
+    expect(boundedPublicCommentary('Visible answer.\n\n</oai-mem-citation>')).toBeUndefined();
+    expect(boundedPublicCommentary('</trae-mem-citation>')).toBeUndefined();
+    expect(boundedPublicCommentary('</oai-mem-citation>')).toBeUndefined();
+    expect(boundedPublicCommentary('进展 </trae-mem-citation> 继续核对')).toBeUndefined();
+    expect(boundedPublicCommentary('进展 </oai-mem-citation > 继续核对')).toBeUndefined();
+    expect(boundedPublicCommentary('Visible answer.\n\n</TRAE-MEM-CITATION>')).toBeUndefined();
+    expect(boundedPublicCommentary('进展如下。\n\n</trae-mem-citation>\n\nBOTMUX_NOTHING_TO_SEND')).toBeUndefined();
+  });
+
+  it('strips stacked trailing complete envelopes and citation-before-sentinel while keeping mid-body fail-closed (#5562)', () => {
+    expect(boundedPublicCommentary(`进展如下。\n\n${traeCitation}\n${traeCitation}`)).toBe('进展如下。');
+    expect(boundedPublicCommentary(`进展如下。\n\n${oaiCitation}\n\n${traeCitation}`)).toBe('进展如下。');
+    expect(boundedPublicCommentary(`进展如下。\n\n${oaiCitation}${traeCitation}`)).toBe('进展如下。');
+    expect(boundedPublicCommentary(`进展如下。\n\n${traeCitation}\n\nBOTMUX_NOTHING_TO_SEND`)).toBe('进展如下。');
+    expect(prepareCodexCommentaryMarker('om_turn', 'item/completed', {
+      type: 'agentMessage',
+      phase: 'commentary',
+      text: `${traeCitation}\n\nBOTMUX_NOTHING_TO_SEND`,
+    })).toBeUndefined();
+
+    // Mid-body envelope before visible prose is preserved by the conservative
+    // stripper and must still fail closed out of the public CoT card.
+    expect(boundedPublicCommentary(`${traeCitation}\n\n后续核对进展。`)).toBeUndefined();
+    expect(boundedPublicCommentary(`进展。\n\n<oai-mem-citation>\n<citation_entries>x</citation_entries>\n<rollout_ids>1</rollout_ids>\n</trae-mem-citation>`))
+      .toBeUndefined();
   });
 });

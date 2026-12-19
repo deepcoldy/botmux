@@ -1613,6 +1613,26 @@ describe('CoT stop policy', () => {
     expect(deltas).toEqual(['已检查完毕']);
   });
 
+  it('strips stacked trailing memory citations and citation-before-sentinel from CoT text entries (#5562)', async () => {
+    const oai = '<oai-mem-citation>\n<citation_entries>MEMORY.md:10</citation_entries>\n<rollout_ids>1</rollout_ids>\n</oai-mem-citation>';
+    const trae = '<trae-mem-citation>\n<citation_entries>MEMORY.md:12</citation_entries>\n<rollout_ids>2</rollout_ids>\n</trae-mem-citation>';
+
+    const ds = makeDs();
+    // Citation before sentinel leaves no visible prose and creates no bubble.
+    expect(handleCotThinkingUpdate(ds, upd([say(`${trae}\n\nBOTMUX_NOTHING_TO_SEND`)]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // Stacked citations and citation-before-sentinel after prose leave only clean prose.
+    expect(handleCotThinkingUpdate(ds, upd([
+      say(`步骤一完成\n\n${oai}\n${trae}`),
+      say(`步骤二完成\n\n${trae}\n\nBOTMUX_NOTHING_TO_SEND`),
+    ]))).toBe(true);
+    await flush();
+    const deltas = pushedEvents().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
+    expect(deltas).toEqual(['步骤一完成', '步骤二完成']);
+  });
+
   it('creates no CoT bubble and no orphan marker for a thinking-only turn when cotShowThinking is false', async () => {
     vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
     const ds = makeDs();

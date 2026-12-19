@@ -107,7 +107,7 @@ export const MEMORY_CITATION_TAG_NAMES: readonly ['oai-mem-citation', 'trae-mem-
   'trae-mem-citation',
 ];
 
-function buildMemoryCitationSuffixPattern(tag: string): RegExp {
+function buildMemoryCitationBlockPattern(tag: string): RegExp {
   // The tag name is a compile-time constant from MEMORY_CITATION_TAG_NAMES.
   // The tempered tokens keep the large-malformed-input case linear instead
   // of backtracking over repeated section markers.
@@ -115,57 +115,119 @@ function buildMemoryCitationSuffixPattern(tag: string): RegExp {
     `^<${tag}>\\s*`
       + '<citation_entries>(?:(?!</citation_entries>)[\\s\\S])*?</citation_entries>\\s*'
       + '<rollout_ids>(?:(?!</rollout_ids>)[\\s\\S])*?</rollout_ids>\\s*'
-      + `</${tag}>\\s*$`,
+      + `</${tag}>$`,
   );
 }
 
-const MEMORY_CITATION_SUFFIX_PATTERNS: ReadonlyMap<string, RegExp> = new Map(
-  MEMORY_CITATION_TAG_NAMES.map(tag => [tag, buildMemoryCitationSuffixPattern(tag)]),
+const MEMORY_CITATION_BLOCK_PATTERNS: ReadonlyMap<string, RegExp> = new Map(
+  MEMORY_CITATION_TAG_NAMES.map(tag => [tag, buildMemoryCitationBlockPattern(tag)]),
 );
 
-/** True when `text` contains a raw memory-citation envelope OPEN tag of either
- *  family — including blocks the strict suffix stripper deliberately preserves
- *  (inline, mid-body, malformed). Fail-closed CoT/evidence surfaces use this
- *  to avoid rendering a residual internal envelope. Mirrors the historical
- *  `prose.includes('<oai-mem-citation>')` check. */
-export function containsMemoryCitationOpenTag(text: string): boolean {
-  return MEMORY_CITATION_TAG_NAMES.some(tag => text.includes(`<${tag}>`));
+/** Matches any raw memory-citation open or close tag (case-insensitive, incl.
+ *  trailing spaces, self-closing, attributes, or truncated tag without `>`).
+ *  Plain prose mentioning the tag name without `<` does not match. */
+const MEMORY_CITATION_TAG_PATTERN = new RegExp(
+  `<\\/?(?:${MEMORY_CITATION_TAG_NAMES.join('|')})(?=[\\s/>]|$)`,
+  'i',
+);
+
+/** Matches a standalone well-formed open or close memory-citation tag token
+ *  (no attributes) for silence-only classification. */
+const MEMORY_CITATION_STANDALONE_TAG_GLOBAL_PATTERN = new RegExp(
+  `<\\/?(?:${MEMORY_CITATION_TAG_NAMES.join('|')})\\s*\\/?>`,
+  'gi',
+);
+
+/** True when `text` contains any raw memory-citation envelope tag (open or
+ *  close, case-insensitive) of either family — including orphan closing tags
+ *  and blocks the conservative suffix stripper deliberately preserves
+ *  (inline, mid-body, malformed, cross-family). Fail-closed CoT and delivery
+ *  recovery surfaces share this check so residual internal tags never reach
+ *  user-visible UI. */
+export function containsMemoryCitationTag(text: string): boolean {
+  return MEMORY_CITATION_TAG_PATTERN.test(text);
 }
 
-/** Remove Codex/TraeX's internal memory-attribution envelope when it is a
- *  complete suffix of an outbound answer. The rollout keeps the block in its
- *  source transcript; only the copy headed to a user-facing surface is cleaned.
+function isLineBoundaryBefore(text: string, index: number): boolean {
+  return index === 0 || text[index - 1] === '\n' || text[index - 1] === '\r';
+}
+
+function skipTrailingWhitespace(text: string, end: number, horizontalOnly: boolean): number {
+  let cursor = end;
+  if (horizontalOnly) {
+    while (cursor > 0 && (text[cursor - 1] === ' ' || text[cursor - 1] === '\t')) {
+      cursor -= 1;
+    }
+    return cursor;
+  }
+  while (cursor > 0 && /\s/.test(text[cursor - 1]!)) {
+    cursor -= 1;
+  }
+  return cursor;
+}
+
+function matchTrailingEnvelopeAt(text: string, end: number): number | undefined {
+  for (const tag of MEMORY_CITATION_TAG_NAMES) {
+    const close = `</${tag}>`;
+    if (!text.endsWith(close, end)) continue;
+    const open = `<${tag}>`;
+    const start = text.lastIndexOf(open, end - close.length);
+    if (start < 0) return undefined;
+    const pattern = MEMORY_CITATION_BLOCK_PATTERNS.get(tag);
+    if (!pattern || !pattern.test(text.slice(start, end))) return undefined;
+    return start;
+  }
+  return undefined;
+}
+
+/** Remove Codex/TraeX's internal memory-attribution envelope(s) when they form
+ *  a consecutive trailing suffix of an outbound answer. The rollout keeps the
+ *  blocks in its source transcript; only the copy headed to a user-facing
+ *  surface is cleaned.
  *
  *  Supports both `<oai-mem-citation>` (Codex) and `<trae-mem-citation>`
- *  (TRAE CLI 0.223.0+); the open and close tag of a block must be the same
- *  family, so a cross-mismatched envelope is left untouched.
+ *  (TRAE CLI 0.223.0+), including stacked consecutive trailing blocks of the
+ *  same or mixed families (newline-separated, blank-line-separated, or
+ *  adjacent on a line that starts at column 0). The open and close tag of each
+ *  block must be the same family, so a cross-mismatched envelope is left
+ *  untouched.
  *
  * Deliberately conservative:
- *   - the block must begin at a line boundary and be the final non-whitespace
- *     content;
+ *   - each stripped trailing run must begin at a line boundary (column 0) and
+ *     be the final non-whitespace content;
  *   - both required child sections and every closing tag must be present;
- *   - inline/mid-body mentions, malformed blocks, cross-family mismatches, and
- *     fenced examples (whose closing fence follows the XML) are preserved
- *     verbatim. */
+ *   - inline/mid-body mentions, indented blocks, malformed/orphan tags,
+ *     cross-family mismatches, and fenced examples (whose closing fence
+ *     follows the XML) are preserved verbatim. */
 export function stripTrailingMemoryCitation(text: string): string {
-  for (const tag of MEMORY_CITATION_TAG_NAMES) {
-    const open = `<${tag}>`;
-    const start = text.lastIndexOf(open);
-    if (start < 0) continue;
-    if (start > 0 && text[start - 1] !== '\n' && text[start - 1] !== '\r') continue;
-    const suffixPattern = MEMORY_CITATION_SUFFIX_PATTERNS.get(tag);
-    if (!suffixPattern || !suffixPattern.test(text.slice(start))) continue;
+  let cursor = text.length;
+  let committedCut: number | undefined;
+  let needsLineBoundary = false;
 
-    // Remove the blank-line separator that belonged to the metadata suffix, but
-    // otherwise leave the visible answer byte-for-byte unchanged.
-    return text.slice(0, start).replace(/[ \t]*(?:\r?\n[ \t]*)+$/, '');
+  while (cursor > 0) {
+    const end = skipTrailingWhitespace(text, cursor, needsLineBoundary);
+    if (end === 0) break;
+    const start = matchTrailingEnvelopeAt(text, end);
+    if (start === undefined) break;
+    if (isLineBoundaryBefore(text, start)) {
+      committedCut = start;
+      needsLineBoundary = false;
+    } else {
+      needsLineBoundary = true;
+    }
+    cursor = start;
   }
-  return text;
+
+  if (committedCut === undefined) return text;
+
+  // Remove the blank-line separator that belonged to the metadata suffix, but
+  // otherwise leave the visible answer byte-for-byte unchanged.
+  return text.slice(0, committedCut).replace(/[ \t]*(?:\r?\n[ \t]*)+$/, '');
 }
 
 /** Historical name of {@link stripTrailingMemoryCitation}; retained as a
  *  compatibility export for existing callers and tests. It now covers both
- *  the Codex and TRAE envelope families. */
+ *  the Codex and TRAE envelope families and stacked trailing runs. */
 export function stripTrailingOaiMemoryCitation(text: string): string {
   return stripTrailingMemoryCitation(text);
 }
@@ -175,9 +237,68 @@ const BRIDGE_SENTINEL_TOKENS: readonly string[] = [
   BRIDGE_NO_REPLY_SENTINEL_LEGACY,
 ];
 
+function hasAnyBridgeSentinelToken(text: string): boolean {
+  return BRIDGE_SENTINEL_TOKENS.some(token => text.includes(token));
+}
+
+/** Remove all complete same-family memory-citation envelopes anywhere in `text`
+ *  in linear time, replacing each with a newline so surrounding tokens cannot
+ *  fuse across a stripped envelope. Used strictly for silence classification;
+ *  outbound text delivery keeps the conservative trailing-only stripper. */
+function stripAllCompleteMemoryCitationsForSilenceCheck(text: string): string {
+  if (!text.includes('</citation_entries>') || !text.includes('</rollout_ids>')) {
+    return text;
+  }
+
+  let out = '';
+  let emittedUpTo = 0;
+  let searchFrom = 0;
+  const minOpenByTag = new Map<string, number>(
+    MEMORY_CITATION_TAG_NAMES.map(tag => [tag, 0]),
+  );
+
+  while (searchFrom < text.length) {
+    let nextCloseIdx = -1;
+    let nextTag = '';
+    for (const tag of MEMORY_CITATION_TAG_NAMES) {
+      const idx = text.indexOf(`</${tag}>`, searchFrom);
+      if (idx >= 0 && (nextCloseIdx < 0 || idx < nextCloseIdx)) {
+        nextCloseIdx = idx;
+        nextTag = tag;
+      }
+    }
+    if (nextCloseIdx < 0) break;
+
+    const closeEnd = nextCloseIdx + nextTag.length + 3;
+    const minOpen = Math.max(emittedUpTo, minOpenByTag.get(nextTag) ?? 0);
+    const openIdx = nextCloseIdx > 0 ? text.lastIndexOf(`<${nextTag}>`, nextCloseIdx - 1) : -1;
+    minOpenByTag.set(nextTag, closeEnd);
+    searchFrom = closeEnd;
+
+    if (openIdx < minOpen) continue;
+    const pattern = MEMORY_CITATION_BLOCK_PATTERNS.get(nextTag);
+    if (!pattern || !pattern.test(text.slice(openIdx, closeEnd))) continue;
+
+    out += text.slice(emittedUpTo, openIdx);
+    out += '\n';
+    emittedUpTo = closeEnd;
+  }
+
+  if (emittedUpTo === 0) return text;
+  return out + text.slice(emittedUpTo);
+}
+
+function stripMemoryCitationsForSilenceCheck(text: string): string {
+  const withoutComplete = stripAllCompleteMemoryCitationsForSilenceCheck(text);
+  return withoutComplete.replace(MEMORY_CITATION_STANDALONE_TAG_GLOBAL_PATTERN, '\n');
+}
+
 export function isBridgeNothingToSendFinal(finalText: string | undefined): boolean {
-  if (finalText === undefined) return false;
-  const visibleFinalText = stripTrailingOaiMemoryCitation(finalText);
+  if (finalText === undefined || !hasAnyBridgeSentinelToken(finalText)) return false;
+  // Remove complete envelopes (in any position) and standalone orphan citation
+  // tags (replacing with newlines so adjacent fragments never fuse into a fake
+  // sentinel) before checking whether only standalone sentinel line(s) remain.
+  const withoutCitations = stripMemoryCitationsForSilenceCheck(finalText);
   // "Genuine silence" signal: the final, after stripping a trailing sentinel
   // line, has NOTHING left. This is the #554 case the sentinel exists for — the
   // model was triggered (e.g. ambient group chatter, or a message addressed to
@@ -193,8 +314,8 @@ export function isBridgeNothingToSendFinal(finalText: string | undefined): boole
   // that already `botmux send`-ed is still suppressed, but an un-sent answer is
   // delivered instead of lost). Only a final that is EMPTY once the sentinel is
   // stripped counts as silence here.
-  return stripTrailingBridgeSentinelLine(visibleFinalText).trim().length === 0
-    && hasTrailingBridgeSentinelLine(visibleFinalText);
+  return stripTrailingBridgeSentinelLine(withoutCitations).trim().length === 0
+    && hasTrailingBridgeSentinelLine(withoutCitations);
 }
 
 /** True when the LAST non-empty line of `finalText` is exactly a sentinel token
@@ -277,11 +398,25 @@ export function hasUserVisibleText(text: string): boolean {
   return String(text ?? '').replace(/[\p{White_Space}\p{Cf}]/gu, '').length > 0;
 }
 
+/** Remove any alternating trailing run of complete memory-citation envelopes
+ *  and standalone bridge sentinel lines (current or legacy). Non-adopt
+ *  outbound, dedup, and CoT paths use this so a citation immediately before a
+ *  trailing sentinel (`<prose>\n<citation>\nBOTMUX_NOTHING_TO_SEND`) is also
+ *  cleaned once the sentinel is peeled, while mid-body citations followed by
+ *  visible prose stay untouched. */
+export function stripTrailingMemoryCitationAndSentinel(text: string): string {
+  let current = text;
+  while (true) {
+    const next = stripTrailingBridgeSentinelLine(stripTrailingMemoryCitation(current));
+    if (next === current) return current;
+    current = next;
+  }
+}
+
 export function bridgePostText(finalText: string, adoptMode: boolean): string {
-  const withoutMemoryCitation = stripTrailingOaiMemoryCitation(finalText);
   const postText = adoptMode
-    ? withoutMemoryCitation
-    : stripTrailingBridgeSentinelLine(withoutMemoryCitation);
+    ? stripTrailingMemoryCitation(finalText)
+    : stripTrailingMemoryCitationAndSentinel(finalText);
   return hasUserVisibleText(postText) ? postText : '';
 }
 
@@ -901,7 +1036,7 @@ export function shouldSuppressBridgeEmit(
   // `botmux send` and defeats dedup.
   const gatedFinal = visibleFinalText === undefined
     ? undefined
-    : stripTrailingBridgeSentinelLine(visibleFinalText);
+    : stripTrailingMemoryCitationAndSentinel(visibleFinalText);
   if (replyDelivery === 'transcript') {
     return markerSetDuplicatesFinal(markersInWindow, gatedFinal);
   }

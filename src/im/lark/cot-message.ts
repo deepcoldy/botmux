@@ -52,7 +52,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { getBot, getBotClient } from '../../bot-registry.js';
 import { boundSubjectForTitle, isCodemodeToolName, pathSubjectFromArgsString, pathSubjectFromInputObject, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
-import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from '../../services/bridge-fallback-gate.js';
+import { stripTrailingMemoryCitation, stripTrailingMemoryCitationAndSentinel } from '../../services/bridge-fallback-gate.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
 import { isSilentMessageListenerSession } from '../../core/message-listener-silence.js';
@@ -857,8 +857,9 @@ function shouldStripCotSentinels(ds: Pick<DaemonSession, 'session'> & Partial<Pi
  *  `TEXT_MESSAGE_*` nodes. In adopt mode the model is unaware of botmux, so
  *  literal tokens are preserved to stay consistent with the reply card. */
 export function sanitizeCotText(text: string, stripSentinels = true): string {
-  const withoutCitation = stripTrailingOaiMemoryCitation(text);
-  const cleaned = stripSentinels ? stripTrailingBridgeSentinelLine(withoutCitation) : withoutCitation;
+  const cleaned = stripSentinels
+    ? stripTrailingMemoryCitationAndSentinel(text)
+    : stripTrailingMemoryCitation(text);
   return cleaned.trim().length > 0 ? cleaned : '';
 }
 
