@@ -1519,6 +1519,30 @@ describe('one reply card per turn', () => {
     expect(processPanelContent()).toBe('💭 同一段\n思考');
   });
 
+  it('strips stacked trailing citations and citation-before-sentinel in publicReplyCardActivity (#5562)', () => {
+    const oai = '<oai-mem-citation>\n<citation_entries>MEMORY.md:10</citation_entries>\n<rollout_ids>1</rollout_ids>\n</oai-mem-citation>';
+    const trae = '<trae-mem-citation>\n<citation_entries>MEMORY.md:12</citation_entries>\n<rollout_ids>2</rollout_ids>\n</trae-mem-citation>';
+
+    const activity = publicReplyCardActivity([
+      { kind: 'text', text: `${trae}\n\nBOTMUX_NOTHING_TO_SEND` },
+      { kind: 'text', text: `阶段一\n\n${oai}${trae}` },
+      { kind: 'text', text: `阶段二\n\n${trae}\n\nBOTMUX_NOTHING_TO_SEND` },
+    ], true, true);
+    expect(activity).toEqual([
+      { kind: 'thinking', id: 'thinking:1', text: '阶段一' },
+      { kind: 'thinking', id: 'thinking:2', text: '阶段二' },
+    ]);
+
+    // Adopt mode (stripSentinels=false) still removes stacked trailing envelopes
+    // while preserving literal sentinel lines verbatim.
+    const adoptActivity = publicReplyCardActivity([
+      { kind: 'text', text: `阶段三\n\nBOTMUX_NOTHING_TO_SEND\n\n${oai}\n${trae}` },
+    ], true, false);
+    expect(adoptActivity).toEqual([
+      { kind: 'thinking', id: 'thinking:0', text: '阶段三\n\nBOTMUX_NOTHING_TO_SEND' },
+    ]);
+  });
+
   it('serializes independent publishers and fences progress after final delivery', async () => {
     const secondProcess = new TurnReplyCardStore(dir);
     let release!: () => void;
