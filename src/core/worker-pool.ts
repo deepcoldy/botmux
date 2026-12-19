@@ -4145,8 +4145,8 @@ function trimOldest(set: Set<string>, max: number): void {
 
 /** Record, at dispatch time, whether the Lark message that opened `turnId`
  *  explicitly @-mentioned this bot. Read back at turn_terminal to decide if a
- *  deliberately-silent turn owes an auto receipt (an explicit @ is a dispatched
- *  task — its final status must be reported, silence included).
+ *  deliberately-silent turn is eligible for an auto receipt. The dispatch
+ *  alone cannot tell whether a later turn will supersede a peer bot's @.
  *
  *  Only positives are stored: at read time "absent" already means "not
  *  mentioned", so keeping `false` rows would spend the bound on turns that can
@@ -41281,7 +41281,7 @@ function setupWorkerHandlers(
         }
         let requiredReplyMissingPublisher: (() => void) | undefined;
         let requiredReplyMissingPublishRequested = false;
-        const requiredReplyMissingSuppressed = new Error('required reply already delivered');
+        const receiptSuppressedBeforeWrite = new Error('terminal receipt no longer needed');
         const publishRequiredReplyMissing = (): void => {
           // A durable final can land while the terminal persistence callback is
           // awaited. Re-read it at the actual publish edge so an earlier zero
@@ -42111,19 +42111,24 @@ function setupWorkerHandlers(
         //     tell "chose silence" from "hung" on the bare idle label), and
         //     re-patch the live card if it already settled to idle before this
         //     terminal arrived (the common ordering);
-        //   ② an explicitly-@'d turn is a dispatched task — its final status
-        //     must be reported even when that status is "no reply needed", so
-        //     post a small auto receipt into the thread. No @ in the receipt:
-        //     it must never re-trigger the bot (or a peer bot) that went quiet.
+        //   ② report an explicit @ even when silent, except for superseded
+        //     bot turns: draining a queue of peer updates would flood the
+        //     thread with one identical text receipt per old turn.
         // The explicit-@ text receipt of a deliberately silent turn. Posted
         // below when the terminal strip route does not apply, and by that route
         // when a newer turn left it nothing to render.
         let silentExplicitMention = false;
-        /** `fromReceiptRoute`: the receipt route claimed this turn and gave up
+        /** `fromStaleRoute`: the receipt route claimed this turn and gave up
          * to this receipt; a failure releases that claim too, so a replayed
          * terminal routes — and falls back here — again. */
-        const postSilentTextReceipt = (fromReceiptRoute = false): void => {
-          if (protectedReceiptBlocked()) return;
+        const postSilentTextReceipt = (fromStaleRoute = false): void => {
+          // Use this turn's requester, never the newest sender. The receipt
+          // route falls back here only after it has already detected staleness.
+          // A direct text send may also become stale during transport setup.
+          const supersededBotReceipt = () => !requiresReply
+            && terminalReplyContext?.requesterIsBot === true
+            && (fromStaleRoute || (!!ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId)));
+          if (supersededBotReceipt() || protectedReceiptBlocked()) return;
           const posted = ds.silentReceiptTurnIds ?? (ds.silentReceiptTurnIds = new Set());
           if (posted.has(msg.turnId)) return;
           // Claim BEFORE sending so a replay racing this await cannot double-post;
@@ -42138,29 +42143,29 @@ function setupWorkerHandlers(
             msg.turnId,
             { uuid: silentTurnReceiptUuid(ds.session.sessionId, msg.turnId),
               beforeWrite: () => {
-                if (protectedReceiptBlocked()) {
-                  throw requiredReplyMissingSuppressed;
+                if (supersededBotReceipt() || protectedReceiptBlocked()) {
+                  throw receiptSuppressedBeforeWrite;
                 }
-                if (requiresReply && answered()) throw requiredReplyMissingSuppressed;
+                if (requiresReply && answered()) throw receiptSuppressedBeforeWrite;
                 // #4429 empty-answer recovery: re-assert lifecycle/currency at
                 // write time. The closure is only installed on the requiresReply
                 // recovery path, so this preserves its original branch scope.
                 if (verifyRecoveryWrite) {
-                  try { verifyRecoveryWrite(); } catch { throw requiredReplyMissingSuppressed; }
+                  try { verifyRecoveryWrite(); } catch { throw receiptSuppressedBeforeWrite; }
                 }
               },
               ...(requiresReply ? {
                 replyTarget: frozenSink.context.target,
               } : {}) },
           ).catch(err => {
-            // The exact final won the last provider-boundary race. Keep the
-            // dedupe claim: this closure is now satisfied and must not retry.
-            if (err === requiredReplyMissingSuppressed) return;
+            // Intentionally suppressed at the write boundary. Keep the claim
+            // so replay cannot resurrect the obsolete receipt.
+            if (err === receiptSuppressedBeforeWrite) return;
             // Nothing reached the thread: drop the claim AND restore the
             // (already consumed) origin record, so a dispatchAttempt replay
             // retries instead of losing the closure for good.
             posted.delete(msg.turnId);
-            if (fromReceiptRoute) ds.terminalReceiptTurnIds?.delete(msg.turnId);
+            if (fromStaleRoute) ds.terminalReceiptTurnIds?.delete(msg.turnId);
             if (!requiresReply) recordTurnExplicitMention(ds, msg.turnId, true);
             logger.warn(`[${t}] Failed to post silent-turn receipt for ${msg.turnId.substring(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);
           }).finally(finish);
@@ -42184,8 +42189,8 @@ function setupWorkerHandlers(
           const receiptSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
           const explicitMention = receiptSuppressed ? false : takeTurnExplicitMention(ds, msg.turnId);
           silentExplicitMention = explicitMention;
-          // Lineage gate on the LABEL only: with type-ahead, a follow-up turn is
-          // admitted while the previous one still runs, so this terminal can land
+          // With type-ahead, a follow-up turn is admitted while the previous
+          // one still runs, so this terminal can land
           // after a newer turn already opened. Relabelling the live card then
           // would advertise 「已处理 · 判定无需回复」 over a turn that is still
           // working — and beginNewTurn has already passed, so nothing clears it.
@@ -42194,8 +42199,6 @@ function setupWorkerHandlers(
             ds.silentIdleTurnId = msg.turnId;
             if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
           }
-          // The RECEIPT is owed regardless of lineage — a dispatched task must
-          // report its final status even if a newer turn has since opened.
           if (explicitMention && !shouldPostTerminalReceipt) postSilentTextReceipt();
         }
         // Daemon-owned auto terminal state for ordinary Lark turns in the
@@ -42340,7 +42343,7 @@ function setupWorkerHandlers(
                   'interactive',
                   msg.turnId,
                   { uuid: receiptUuid, replyTarget, beforeWrite: () => {
-                    if (protectedReceiptBlocked()) throw requiredReplyMissingSuppressed;
+                    if (protectedReceiptBlocked()) throw receiptSuppressedBeforeWrite;
                   } },
                 );
                 return undefined;
@@ -42373,8 +42376,8 @@ function setupWorkerHandlers(
                   await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
                   if (!ownsTerminalLifecycle()) return;
                   const outcome = await routeAfterDrain(terminalReceiptKind);
-                  // A dispatched (explicitly @'d) silent turn still owes the
-                  // thread its closure when a newer turn took the card.
+                  // Human and unknown requesters still get the explicit-@
+                  // receipt after a newer turn takes the card.
                   if (outcome === 'stale' && terminalReceiptKind === 'silent' && silentExplicitMention) {
                     postSilentTextReceipt(true);
                   }
