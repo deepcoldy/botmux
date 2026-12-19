@@ -1900,6 +1900,37 @@ Fix the failing test now
     expect(pty.claudeJsonlPath).toBe(newPath);
   });
 
+  it('writeInput confirms a pasted transcript after Claude strips U+2060–U+2064', async () => {
+    const { oldPath, newPath } = makeClaudeJsonlPaths('sanitized-invisible-format-chars');
+    const adapter = createClaudeCodeAdapter('/bin/claude');
+    const rawPrompt = '<user_message>clean\u2061\u2062\u2063\u2064 prefix payload line</user_message>';
+    // Model the CLI's observed on-disk behaviour independently of botmux's
+    // sanitizer; otherwise this regression cannot catch a missing character.
+    const recordedPrompt = rawPrompt.replace(/[\u2060-\u2064]/g, '');
+    const recorded = `<pasted_content id="paste-invisible">\n${recordedPrompt}\n</pasted_content id="paste-invisible">`;
+
+    let wroteNewTranscript = false;
+    const pty: PtyHandle = {
+      claudeJsonlPath: oldPath,
+      cliPid: 98765,
+      cliCwd: '/tmp/sanitized-invisible-format-cwd',
+      write: vi.fn(),
+      sendText: vi.fn(),
+      sendSpecialKeys: vi.fn((key: string) => {
+        if (key !== 'Enter' || wroteNewTranscript) return;
+        wroteNewTranscript = true;
+        writeFileSync(newPath, JSON.stringify({
+          type: 'user', timestamp: new Date().toISOString(),
+          message: { role: 'user', content: recorded },
+        }) + '\n');
+      }),
+    };
+
+    const result = await adapter.writeInput(pty, rawPrompt);
+    expect(result).toBeUndefined();
+    expect(pty.claudeJsonlPath).toBe(newPath);
+  });
+
   it('writeInput fallback fingerprint search does not match sibling session for short inputs (< 10 chars)', async () => {
     const cwd = '/tmp/sibling-short-nomatch';
     const sidA = '11111111-aaaa-4aaa-8aaa-111111111111';

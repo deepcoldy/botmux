@@ -20661,13 +20661,23 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
     const expiryAnchorMs = entry.markTimeMs > restoreNowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS
       ? restoreNowMs
       : undefined;
+    const restoredSanitized = entry.contentNormalized === undefined ? undefined
+      : normaliseForFingerprint(sanitizeClaudeInput(entry.contentNormalized));
+    const restoredExactContents = restoredSanitized && restoredSanitized !== entry.contentNormalized
+      ? [restoredSanitized]
+      : undefined;
     bridgeQueue.mark(
       entry.turnId,
       entry.fingerprint,
       entry.markTimeMs,
       entry.contentNormalized,
       entry.dispatchAttempt,
-      { restoredFromJournal: true, linkRefMode: entry.linkRefMode, ...(expiryAnchorMs !== undefined ? { expiryAnchorMs } : {}) },
+      { restoredFromJournal: true, linkRefMode: entry.linkRefMode,
+        // The journal intentionally stores the logical raw identity. Rebuild the
+        // exact transcript spelling on restore instead of adding a second durable
+        // source that could drift from contentNormalized.
+        ...(restoredExactContents ? { extraExactContents: restoredExactContents } : {}),
+        ...(expiryAnchorMs !== undefined ? { expiryAnchorMs } : {}) },
     );
   }
   bridgeOffset = drained.newOffset;

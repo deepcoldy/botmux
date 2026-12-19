@@ -1588,6 +1588,39 @@ function hasCurrentFooterMarker(value: unknown): value is string {
   return typeof value === 'string' && value.includes(REPLY_CARD_FOOTER_MARKER);
 }
 
+/** Lark may split the four-character signature across adjacent inline text
+ * nodes. Coalesce only a run that proves a signature OUTSIDE any trailing
+ * 12–17 character purpose carrier. A purpose-only run must stay uncoalesced:
+ * otherwise its embedded four-character substring would masquerade as a signed
+ * footer before the paragraph-level purpose cleanup can remove it. */
+function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
+  const out: any[] = [];
+  for (let index = 0; index < paragraph.length;) {
+    const node = paragraph[index];
+    if (node?.tag !== 'text' || typeof node.text !== 'string') {
+      out.push(node);
+      index++;
+      continue;
+    }
+    let end = index + 1;
+    while (end < paragraph.length
+      && paragraph[end]?.tag === 'text' && typeof paragraph[end].text === 'string') end++;
+    const run = paragraph.slice(index, end);
+    if (run.length > 1 && !run.some(item => hasCurrentFooterMarker(item.text))) {
+      const text = run.map(item => item.text).join('');
+      if (hasCurrentFooterMarker(stripTrailingGroupContextCardPurposeMarker(text))) {
+        out.push({ ...run[0], text });
+      } else {
+        out.push(...run);
+      }
+    } else {
+      out.push(...run);
+    }
+    index = end;
+  }
+  return out;
+}
+
 function isSignedFormatBFooterLine(line: string): boolean {
   const inner = greyFontInner(line);
   return inner !== null && (hasCurrentFooterMarker(inner) || hasExactMarkerMarkdown(inner));
@@ -1807,11 +1840,12 @@ export function isFooterOnlyBotCardMention(message: {
       }
     }
     for (let paragraphIndex = 0; paragraphIndex < rootElements.length; paragraphIndex++) {
-      const paragraph = rootElements[paragraphIndex];
-      if (!Array.isArray(paragraph)) {
-        visit(paragraph);
+      const rawParagraph = rootElements[paragraphIndex];
+      if (!Array.isArray(rawParagraph)) {
+        visit(rawParagraph);
         continue;
       }
+      const paragraph = coalesceSplitFormatAFooterMarkers(rawParagraph);
       // Multiple reserved markers make the paragraph's signed span ambiguous.
       // Fail open for the WHOLE paragraph; otherwise the legacy scan below can
       // re-sign a trailing at even after the strict recognizer rejected it.
@@ -1939,8 +1973,9 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
           }
         }
         for (let paragraphIndex = 0; paragraphIndex < rootElements.length; paragraphIndex++) {
-          const paragraph = rootElements[paragraphIndex];
-          if (!Array.isArray(paragraph)) continue;
+          const rawParagraph = rootElements[paragraphIndex];
+          if (!Array.isArray(rawParagraph)) continue;
+          const paragraph = coalesceSplitFormatAFooterMarkers(rawParagraph);
           if (
             paragraphIndex === lastMeaningfulParagraphIndex
             && isLegacyFormatAFooterParagraph(paragraph)
@@ -2022,7 +2057,12 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
               buttons.push(opts.length ? `${head} | 选项: ${opts.join(' / ')}]` : `${head}]`);
             }
           }
-          const line = textNodes.join('').trim();
+          // Lark can split one trailing purpose carrier across several inline
+          // text nodes. In that shape no individual node contains the four-char
+          // footer signature, so the node-level checks above cannot see it.
+          // Strip once more after joining; signed footers have already latched
+          // `inSignedFooter` and never reach the ordinary body append below.
+          const line = stripTrailingGroupContextCardPurposeMarker(textNodes.join('')).trim();
           if (line) {
             if (inSignedFooter) {
               const lastBreak = line.lastIndexOf('\n');

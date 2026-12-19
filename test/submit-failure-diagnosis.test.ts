@@ -594,10 +594,11 @@ describe('shouldWaitThroughBusyTurn', () => {
     ].join('\n');
     expect(claudeComposerHoldsInput(scrolledScreen, fullHookOpening)).toBe(true);
 
-    // Plain single-line bare hook draft (no XML tags) + ZWJ/ZWSP sanitization match.
+    // Plain single-line bare hook draft (no XML tags) + the complete invisible
+    // character class Claude removes, including U+2060–U+2064.
     const zwsp = String.fromCharCode(0x200B);
     const zwj = String.fromCharCode(0x200D);
-    const bareHookInput = `${zwsp}👨${zwj}👩 排查登录接口超时`;
+    const bareHookInput = `${zwsp}👨${zwj}👩 排查\u2061登录\u2062接口\u2063超时\u2064`;
     const plainScreen = [
       rule,
       '❯ 👨👩 排查登录接口超时',

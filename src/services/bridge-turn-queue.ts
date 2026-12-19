@@ -29,6 +29,7 @@
  * their uuids as already-seen so future ingest doesn't double-attribute.
  */
 import {
+  CLAUDE_STRIPPED_INVISIBLE_RE,
   normaliseForFingerprint,
   normaliseTranscriptFingerprintCandidateSet,
   isClaudeApiRequestBlob,
@@ -666,8 +667,16 @@ function matchTranscriptAgainstMark(
   const candidates = candidateSet.candidates;
   const legacy = candidates.slice(0, 1);
   const residue = candidates.slice(1);
-  const fingerprint = (texts: readonly string[]) => !!contentFingerprint
-    && texts.some(text => text.includes(contentFingerprint));
+  // The persisted mark predates (or deliberately preserves) the logical input's
+  // raw spelling, while Claude may already have stripped invisible characters
+  // from the transcript. Compare both prefix forms without rewriting the raw
+  // full-content identity used by exact-consumption evidence.
+  const fingerprints = contentFingerprint === undefined ? [] : [...new Set([
+    contentFingerprint,
+    contentFingerprint.replace(CLAUDE_STRIPPED_INVISIBLE_RE, ''),
+  ].filter(value => value.length > 0))];
+  const fingerprint = (texts: readonly string[]) => fingerprints.length > 0
+    && texts.some(text => fingerprints.some(value => text.includes(value)));
   const full = (texts: readonly string[]) => !!contentNormalized
     && texts.some(text => text.includes(contentNormalized));
   const exact = (texts: readonly string[]) => (!!contentNormalized || (extraExactContents?.length ?? 0) > 0)

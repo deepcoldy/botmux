@@ -17,6 +17,8 @@ import { readFileSync } from 'node:fs';
 import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, PROVISIONAL_EXIT_WATCH_MS, isHeldInCliQueue, isHeldPendingMark, makeFingerprint, isTruncatedMatch, normaliseForFingerprint, takeAbsorbedReplyCandidates, type BridgePendingTurn } from '../src/services/bridge-turn-queue.js';
 import { shouldSuppressBridgeEmit, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
 import type { AbsorbedReplyCollector, TranscriptEvent } from '../src/services/claude-transcript.js';
+import { normaliseTranscriptFingerprintCandidateSet } from '../src/services/claude-transcript.js';
+import { sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
 
 function user(uuid: string, content: string = `<input ${uuid}>`, timestamp?: string): TranscriptEvent {
   return { type: 'user', uuid, timestamp, message: { role: 'user', content } };
@@ -2518,6 +2520,67 @@ describe('BridgeTurnQueue — bare (solo transcript) input fingerprint', () => {
     expect(ready.map(t => t.turnId)).toEqual(['t1', 't2']);
     expect(ready[0].assistantUuids).toEqual(['a1']);
     expect(ready[1].assistantUuids).toEqual(['a2']);
+  });
+});
+
+describe('BridgeTurnQueue — Claude-stripped invisible input attribution', () => {
+  it('binds a sanitized pasted record to the original managed IM turn with exact evidence', () => {
+    const raw = '请检查这段\u2061外部\u2062卡片\u2063正文\u2064，保留全部可见内容'
+      + '\u2063'.repeat(13);
+    // Independent wire fixture: Claude removes these characters before writing
+    // JSONL. Do not derive this expected text with the production sanitizer.
+    const recorded = raw.replace(/[\u2060-\u2064]/g, '');
+    const wrapped = `<pasted_content id="paste-native">\n${recorded}\n</pasted_content id="paste-native">`;
+    const sanitized = sanitizeClaudeInput(raw);
+    expect(sanitized).toBe(recorded);
+    expect(normaliseTranscriptFingerprintCandidateSet(wrapped).exactCandidates)
+      .toContain(normaliseForFingerprint(recorded));
+
+    const source = '/fixture/native-purpose.jsonl';
+    const scope = { nativeSessionId: 'native-purpose', physicalId: '123:456', jsonlPath: source };
+    const seen: unknown[] = [];
+    const q = new BridgeTurnQueue(undefined, undefined, (turn, evidence) => {
+      seen.push([turn.turnId, evidence]);
+    });
+    // Mirror bridgeMarkPendingTurn: raw full identity is retained, while the
+    // exact variants contain sanitizeClaudeInput only when it changes the text.
+    const exactVariants = sanitized === raw ? [] : [normaliseForFingerprint(sanitized)];
+    q.mark('om_purpose', makeFingerprint(raw), Date.now(), normaliseForFingerprint(raw), undefined, {
+      nativeAttributionScope: scope,
+      ...(exactVariants.length ? { extraExactContents: exactVariants } : {}),
+    });
+
+    q.ingest([
+      { ...user('u-purpose', wrapped), sessionId: scope.nativeSessionId },
+      assistant('a-purpose', '已处理原 IM 请求'),
+    ], source, undefined, undefined, undefined, undefined, { nativeAttributionScope: scope });
+
+    expect(seen).toEqual([['om_purpose', {
+      fullContentMatch: true, exactContentMatch: true, sourceJsonlPath: source,
+    }]]);
+    q.ingest([{
+      type: 'system', subtype: 'turn_duration', uuid: 'd-purpose', sessionId: scope.nativeSessionId,
+    }], source, undefined, undefined, undefined, undefined, { nativeAttributionScope: scope });
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    expect(ready.map(turn => turn.turnId)).toEqual(['om_purpose']);
+    expect(ready[0]?.isLocal).not.toBe(true);
+    expect(ready[0]?.assistantUuids).toEqual(['a-purpose']);
+  });
+  it('binds a unique cleaned record without native scope instead of synthesising a local turn', () => {
+    const raw = '请\u2063检查唯一输入，且正文长度足以避免其它匹配';
+    const recorded = raw.replace(/[\u2060-\u2064]/g, '');
+    const q = new BridgeTurnQueue();
+    q.mark('om_unique_cleaned', makeFingerprint(raw), Date.now(), normaliseForFingerprint(raw), undefined, {
+      extraExactContents: [normaliseForFingerprint(sanitizeClaudeInput(raw))],
+    });
+
+    q.ingest([user('u-unique-cleaned', recorded), assistant('a-unique-cleaned', 'done')]);
+    const ready = q.drainEmittable();
+    expect(ready.map(turn => turn.turnId)).toEqual(['om_unique_cleaned']);
+    expect(ready[0]?.isLocal).not.toBe(true);
+    expect(ready[0]).toMatchObject({
+      exactContentMatch: true, assistantUuids: ['a-unique-cleaned'],
+    });
   });
 });
 
