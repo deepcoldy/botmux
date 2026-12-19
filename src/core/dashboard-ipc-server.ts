@@ -11277,11 +11277,14 @@ ipcRoute('POST', '/api/chat-reply-mode', requireBoundBot(async (req, res) => {
 // observer is installed once per daemon process; standalone Lark client users
 // keep the dependency-free bridge's no-op default.
 let sessionHistoryLiveWriter: SessionHistoryLiveWriter | undefined;
+let sessionHistoryProtection: ProtectedResultStore | undefined;
 setSessionHistoryLiveObserver(observation => {
   try {
+    sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
     sessionHistoryLiveWriter ??= new SessionHistoryLiveWriter({
       cache: getDaemonSessionHistoryCache(),
       listSessions: () => listActiveSessions().map(ds => ds.session),
+      redactMessage: (raw, chatId) => sessionHistoryProtection!.redactMessage(raw, chatId),
     });
     void sessionHistoryLiveWriter.observe(observation).catch(() => { /* best-effort warm cache */ });
   } catch { /* configuration/cache initialization is non-fatal to delivery */ }

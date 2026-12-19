@@ -84,28 +84,29 @@ describe('session history SWR controller', () => {
     vi.useRealTimers();
   });
 
-  it('skips revalidation for an unchanged remotely validated row but refreshes on newer activity', async () => {
+  it('always silently revalidates a cached page on open even when row activity/revision match', async () => {
+    // Regression for review #2: the daemon historyRevision is process-local and
+    // is not pushed onto already-composed browser rows on every bump, so a
+    // revision-equality skip could keep pre-edit/pre-recall content forever.
     const fetchSpy = vi.fn(() => Promise.resolve(response([{ messageId: 'm_new', msgType: 'text', content: 'new' }])));
     vi.stubGlobal('fetch', fetchSpy);
     sessionHistoryLruCache.put('s-activity', {
       ...cachedState('s-activity', 'validated'),
       activityAt: 100,
+      historyRevision: 1,
       needsRevalidate: false,
     }, false);
 
-    await act(async () => api.openHistoryModal({ sessionId: 's-activity', provider: 'lark', lastMessageAt: 100 }));
-    expect(api.historyState?.messages[0]?.content).toBe('validated');
-    expect(fetchSpy).not.toHaveBeenCalled();
-    await act(async () => api.closeHistoryModal());
-
-    await act(async () => api.openHistoryModal({ sessionId: 's-activity', provider: 'lark', lastMessageAt: 101 }));
+    await act(async () => api.openHistoryModal({ sessionId: 's-activity', provider: 'lark', lastMessageAt: 100, historyRevision: 1 }));
+    // The cached page is painted immediately and a silent refresh is always issued.
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toContain('refresh=1');
     await flush();
-    expect(api.historyState?.activityAt).toBe(101);
+    expect(api.historyState?.messages[0]?.content).toBe('new');
     expect(api.historyState?.needsRevalidate).toBe(false);
   });
 
-  it('invalidates an unchanged-timestamp cache when the daemon history revision advances', async () => {
+  it('records the row activity/revision onto the revalidated state', async () => {
     const fetchSpy = vi.fn(() => Promise.resolve(response([{ messageId: 'm_edited', msgType: 'text', content: 'edited remotely' }])));
     vi.stubGlobal('fetch', fetchSpy);
     sessionHistoryLruCache.put('s-revision', {
@@ -115,16 +116,10 @@ describe('session history SWR controller', () => {
       needsRevalidate: false,
     }, false);
     await act(async () => api.openHistoryModal({
-      sessionId: 's-revision', provider: 'lark', lastMessageAt: 100, historyRevision: 1,
-    }));
-    expect(fetchSpy).not.toHaveBeenCalled();
-    await act(async () => api.closeHistoryModal());
-
-    await act(async () => api.openHistoryModal({
       sessionId: 's-revision', provider: 'lark', lastMessageAt: 100, historyRevision: 2,
     }));
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
     await flush();
+    expect(api.historyState?.activityAt).toBe(100);
     expect(api.historyState?.historyRevision).toBe(2);
     expect(api.historyState?.messages[0]?.content).toBe('edited remotely');
   });
@@ -134,7 +129,7 @@ describe('session history SWR controller', () => {
       sessionId: 's-concurrent', loading: false, hasMore: false, needsRevalidate: true,
       messages: [
         { messageId: 'm_old', msgType: 'text', content: 'local-edit', createTime: 1000, updated: true, updateTime: 5000 },
-        { messageId: 'm_warm_tail', msgType: 'text', content: 'warm-new-message', createTime: 2000 },
+        { messageId: 'm_warm_tail', msgType: 'text', content: 'warm-new-message', createTime: 2000, liveTail: true },
       ],
     }, false);
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
@@ -150,22 +145,26 @@ describe('session history SWR controller', () => {
     ]);
   });
 
-  it('keeps a warm-only tail whose createTime ties the newest remote timestamp', async () => {
-    sessionHistoryLruCache.put('s-equal-ms', {
-      sessionId: 's-equal-ms', loading: false, hasMore: false, needsRevalidate: true,
+  it('keeps a liveTail message whose createTime is older than the remote newest item', async () => {
+    // Review #5: createTime must not decide concurrency. A delayed live event can
+    // carry an older timestamp than the stale in-flight remote page's newest.
+    sessionHistoryLruCache.put('s-delayed', {
+      sessionId: 's-delayed', loading: false, hasMore: false, needsRevalidate: true,
       messages: [
-        { messageId: 'm_old', msgType: 'text', content: 'old', createTime: 1000 },
-        { messageId: 'm_warm_equal_ms', msgType: 'text', content: 'warm equal-ms', createTime: 1000 },
+        { messageId: 'm_base', msgType: 'text', content: 'base', createTime: 500 },
+        { messageId: 'm_delayed', msgType: 'text', content: 'delayed', createTime: 1000, liveTail: true },
       ],
     }, false);
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
-      { messageId: 'm_old', msgType: 'text', content: 'old', createTime: 1000 },
+      { messageId: 'm_base', msgType: 'text', content: 'base', createTime: 500 },
+      { messageId: 'm_remote_new', msgType: 'text', content: 'remote-new', createTime: 2000 },
     ]))));
 
-    await act(async () => api.openHistoryById('s-equal-ms'));
-    expect(api.historyState?.messages.map(message => message.messageId)).toEqual(['m_old', 'm_warm_equal_ms']);
+    await act(async () => api.openHistoryById('s-delayed'));
     await flush();
-    expect(api.historyState?.messages.map(message => message.messageId)).toEqual(['m_old', 'm_warm_equal_ms']);
+    expect(api.historyState?.messages.map(message => message.messageId)).toEqual([
+      'm_base', 'm_remote_new', 'm_delayed',
+    ]);
   });
 
   it('shows a cache hit immediately, revalidates in the background, and drops a late prior-session response', async () => {

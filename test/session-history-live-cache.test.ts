@@ -13,6 +13,7 @@ import type {
   StructuredHistoryMessage,
 } from '../src/dashboard/session-history-structured.js';
 import { getSessionHistoryRevision } from '../src/dashboard/session-history-live-bridge.js';
+import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 
 const directories: string[] = [];
 afterEach(() => {
@@ -205,5 +206,71 @@ describe('daemon live session-history write-through', () => {
     await vi.waitFor(async () => {
       expect((await messages(cache, current))[0]).toMatchObject({ deleted: true, updateTime: 5000 });
     });
+  });
+
+  it('redacts protected outbound content before it enters the cache and blocks card-frame restore', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-live-protect-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-protect',
+      turnId: 'om_delivery_turn', ownerUnionId: 'on_owner', chatId: 'oc_shared',
+    };
+    protection.begin(ctx, 'receipt_one', 'a'.repeat(64));
+    protection.update(ctx, 'receipt_one', { message: { messageId: 'om_secret', kind: 'primary' }, resource: 'file_private' });
+    protection.update(ctx, 'receipt_one', { status: 'delivered' });
+
+    const current = session('s-protect', 'om_root_protect', 'oc_shared');
+    const { cache, writer } = harness([current]);
+    // Production wiring injects the same boundary the remote read path uses.
+    const secured = new SessionHistoryLiveWriter({
+      cache,
+      listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    const raw = {
+      message_id: 'om_secret', chat_id: 'oc_shared', msg_type: 'interactive',
+      body: { content: JSON.stringify({ text: 'SYNTHETIC_SECRET', file_key: 'file_private' }) },
+    };
+    expect(protection.redactMessage(raw).body.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
+    await secured.observe({ kind: 'message', source: 'outbound', larkAppId: 'cli_live', sessionId: 's-protect',
+      chatId: 'oc_shared', message: raw });
+    const cachedJson = JSON.stringify(await messages(cache, current));
+    expect(cachedJson).not.toContain('SYNTHETIC_SECRET');
+    expect(cachedJson).toContain(PROTECTED_RESULT_PLACEHOLDER);
+
+    // A later CardKit frame must not upgrade the masked placeholder back to raw card.
+    await secured.observe({ kind: 'card', larkAppId: 'cli_live', chatId: 'oc_shared', messageId: 'om_secret',
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'SYNTHETIC_SECRET card' }] } });
+    const afterFrame = JSON.stringify(await messages(cache, current));
+    expect(afterFrame).not.toContain('SYNTHETIC_SECRET');
+  });
+
+  it('bumps revision for cold recall and cold card observations even when nothing is patched', async () => {
+    const current = session('s-cold-rev');
+    const { cache, writer } = harness([current]);
+    expect(getSessionHistoryRevision(current.sessionId)).toBeUndefined();
+    await writer.observe({ kind: 'recall', larkAppId: 'cli_live', chatId: current.chatId, messageId: 'om_cold' });
+    const recallRevision = getSessionHistoryRevision(current.sessionId);
+    expect(recallRevision).toBeGreaterThan(0);
+    await writer.observe({ kind: 'card', larkAppId: 'cli_live', chatId: current.chatId,
+      messageId: 'om_cold_card', card: { schema: '2.0', elements: [] } });
+    expect(getSessionHistoryRevision(current.sessionId)).toBeGreaterThan(recallRevision!);
+  });
+
+  it('matches a thread root edit whose readback carries only the root message id', async () => {
+    const current = session('s-root-edit', 'om_root_edit');
+    const { cache, writer } = harness([current]);
+    await writer.observe(inbound('om_root_edit', current.rootMessageId!, current.chatId, 'original', 1000));
+    // im.message.updated readback can omit root_id on the root item itself.
+    await writer.observe({
+      kind: 'message', source: 'inbound', larkAppId: 'cli_live',
+      message: {
+        message_id: 'om_root_edit', chat_id: current.chatId, msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'edited' }) }, create_time: '2000',
+        updated: true, update_time: '2000',
+      },
+    });
+    expect((await messages(cache, current))[0]?.content).toContain('edited');
   });
 });

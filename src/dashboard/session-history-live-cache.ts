@@ -29,6 +29,12 @@ export interface SessionHistoryLiveWriterOptions {
   cache: DaemonSessionHistoryCache;
   listSessions: () => readonly LiveHistorySession[];
   now?: () => number;
+  /**
+   * Same protected-result boundary used by the remote Feishu read path. When
+   * omitted (standalone clients / unit harnesses) no redaction is applied.
+   * A throwing redactor fails closed: the observation is not cached raw.
+   */
+  redactMessage?: (raw: any, chatId?: string) => any;
 }
 
 const PENDING_TTL_MS = 5 * 60 * 1000;
@@ -91,9 +97,14 @@ function messageBelongsToSession(
   const rootId = textValue(message?.root_id)
     ?? (session.scope !== 'chat' ? observation.rootMessageId : undefined);
   const threadId = textValue(message?.thread_id);
+  const messageId = textValue(message?.message_id);
   if (session.scope !== 'chat') {
     return Boolean(
-      (rootId && rootId === session.rootMessageId)
+      // The thread root item may carry only its own message_id and no root_id
+      // (e.g. an im.message.updated readback); the remote read path accepts the
+      // root's own id for the same membership.
+      (messageId && messageId === session.rootMessageId)
+      || (rootId && rootId === session.rootMessageId)
       || (threadId && session.larkThreadId === threadId)
       || (observation.sessionId === session.sessionId && !rootId && !threadId),
     );
@@ -112,6 +123,7 @@ export class SessionHistoryLiveWriter {
   private readonly cache: DaemonSessionHistoryCache;
   private readonly listSessions: () => readonly LiveHistorySession[];
   private readonly now: () => number;
+  private readonly redactMessage?: (raw: any, chatId?: string) => any;
   private pending: PendingMessage[] = [];
   private readonly recalls = new Map<string, RecallTombstone>();
 
@@ -119,6 +131,7 @@ export class SessionHistoryLiveWriter {
     this.cache = options.cache;
     this.listSessions = options.listSessions;
     this.now = options.now ?? (() => Date.now());
+    this.redactMessage = options.redactMessage;
   }
 
   async observe(observation: SessionHistoryLiveObservation): Promise<void> {
@@ -143,10 +156,17 @@ export class SessionHistoryLiveWriter {
     if (observation.kind === 'card') {
       // CardKit streaming can be frequent: only patch already-hot memory entries,
       // never fan out into disk reads or a remote detail request per frame.
+      // Resolve the protection decision once per frame; indices() reads are
+      // small and the outcome is identical across sessions sharing the chat.
+      const cardProtected = this.cardObservationProtected(
+        observation.messageId, observation.chatId, observation.card,
+      );
       for (const session of this.listSessions()) {
         if (!sameApp(session, observation.larkAppId)) continue;
         if (observation.chatId && session.chatId !== observation.chatId) continue;
-        const patched = this.cache.patchCachedMessage(session, observation.larkAppId ?? session.larkAppId ?? '', observation.messageId, current => {
+        const appId = observation.larkAppId ?? session.larkAppId ?? '';
+        this.cache.patchCachedMessage(session, appId, observation.messageId, current => {
+          if (current.protectedRedacted || cardProtected) return current;
           const card = normalizeCardData(observation.card, 'cache', current.content);
           if (!card) return current;
           return {
@@ -156,7 +176,9 @@ export class SessionHistoryLiveWriter {
             updated: true,
           };
         });
-        if (patched) bumpSessionHistoryRevision(session.sessionId);
+        // The revision invalidates the browser LRU even when the daemon snapshot
+        // was cold and this frame patched nothing.
+        bumpSessionHistoryRevision(session.sessionId);
       }
       return;
     }
@@ -167,13 +189,33 @@ export class SessionHistoryLiveWriter {
       if (!sameApp(session, observation.larkAppId)) continue;
       if (observation.chatId && session.chatId !== observation.chatId) continue;
       const appId = observation.larkAppId || session.larkAppId || '';
-      const patched = await this.cache.patchMessage(session, appId, observation.messageId, current => ({
+      await this.cache.patchMessage(session, appId, observation.messageId, current => ({
         ...current,
         deleted: true,
         parts: [{ type: 'system', text: '此消息已撤回' }],
         ...(Number.isFinite(recallTime) && recallTime > 0 ? { updateTime: recallTime } : {}),
       }));
-      if (patched) bumpSessionHistoryRevision(session.sessionId);
+      // Even a cold/evicted daemon snapshot must invalidate the browser's own
+      // LRU: its revision is independent of whether this patch landed.
+      bumpSessionHistoryRevision(session.sessionId);
+    }
+  }
+
+  private cardObservationProtected(messageId: string, chatId: string | undefined, card: unknown): boolean {
+    if (!this.redactMessage) return false;
+    try {
+      const probe = this.redactMessage({
+        message_id: messageId,
+        ...(chatId ? { chat_id: chatId } : {}),
+        msg_type: 'interactive',
+        body: { content: JSON.stringify(card ?? {}) },
+      }, chatId);
+      // The boundary returns the same interactive raw when allowed and a fresh
+      // text placeholder when masked.
+      return Boolean(probe) && probe.msg_type === 'text';
+    } catch {
+      // An unreadable protection index must fail closed for the cache write.
+      return true;
     }
   }
 
@@ -182,21 +224,40 @@ export class SessionHistoryLiveWriter {
     observation: Extract<SessionHistoryLiveObservation, { kind: 'message' }>,
     message: any,
   ): Promise<void> {
-    const snapshot = message.msg_type === 'interactive'
-      ? getCardSnapshotEntry(message.message_id)
+    // Apply the same protected-result boundary as the remote read path before the
+    // raw body becomes structured/cached. A redactor failure skips the write:
+    // the authoritative Feishu read + SWR still recovers the message.
+    let safeMessage = message;
+    let protectedRedacted = false;
+    if (this.redactMessage) {
+      try {
+        const redacted = this.redactMessage(message, message?.chat_id ?? observation.chatId);
+        if (redacted && redacted !== message) {
+          safeMessage = redacted;
+          protectedRedacted = true;
+        }
+      } catch {
+        return;
+      }
+    }
+    const snapshot = safeMessage.msg_type === 'interactive'
+      ? getCardSnapshotEntry(safeMessage.message_id)
       : undefined;
-    const structured = buildStructuredHistoryMessage(message, { cardSnapshot: snapshot });
-    const recall = this.recallFor(observation.larkAppId, message.message_id);
-    const projected = recall ? {
+    const structured = buildStructuredHistoryMessage(safeMessage, { cardSnapshot: snapshot });
+    const recall = this.recallFor(observation.larkAppId, safeMessage.message_id);
+    const projectedBase = recall ? {
       ...structured,
       deleted: true as const,
       parts: [{ type: 'system' as const, text: '此消息已撤回' }],
       ...(recall.recallTime !== undefined ? { updateTime: recall.recallTime } : {}),
       ...(session.scope !== 'chat' && !structured.rootId ? { rootId: session.rootMessageId } : {}),
     } : structured;
-    const deferredCardIds = message.msg_type === 'interactive' && !projected.deleted
+    const projected = protectedRedacted
+      ? { ...projectedBase, protectedRedacted: true as const }
+      : projectedBase;
+    const deferredCardIds = safeMessage.msg_type === 'interactive' && !projected.deleted
       && (!projected.card || (!snapshot && projected.card.schema === 'simplified'))
-      ? [message.message_id]
+      ? [safeMessage.message_id]
       : [];
     bumpSessionHistoryRevision(session.sessionId);
     await this.cache.mergeMessages(session, observation.larkAppId, {

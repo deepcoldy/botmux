@@ -200,6 +200,8 @@ export interface HistoryMessageItem {
   reactions?: HistoryReaction[];
   card?: HistoryCardData;
   children?: HistoryMessageItem[];
+  /** Live write-through tail not yet confirmed by a remote page. */
+  liveTail?: boolean;
 }
 
 export interface HistoryState {

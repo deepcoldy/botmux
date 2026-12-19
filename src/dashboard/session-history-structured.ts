@@ -141,6 +141,15 @@ export interface StructuredHistoryMessage extends HistoryMessage {
   reactions?: HistoryReaction[];
   card?: HistoryCardData;
   children?: StructuredHistoryMessage[];
+  /**
+   * Observed through the live write-through path and not yet confirmed by a
+   * remote latest-page response. Used to retain concurrent tails that a stale
+   * remote page may omit; never derived from createTime ordering.
+   */
+  liveTail?: boolean;
+  /** The raw message was masked by the protected-result boundary. Card frames
+   * must not upgrade it back to raw card content. */
+  protectedRedacted?: boolean;
 }
 
 export interface SessionHistorySessionRecord {

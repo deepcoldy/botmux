@@ -320,6 +320,53 @@ describe('daemon session-history memory and persistent cache', () => {
     });
   });
 
+  it('retains a liveTail message whose createTime is older than the remote newest item', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-delayed-tail');
+    cache.store(current, 'cli_history', { messages: [{ ...text('om_base'), createTime: 500 }] });
+    await cache.mergeMessages(current, 'cli_history', {
+      // Delayed live event carries an older timestamp than the remote page's newest.
+      messages: [{ ...text('om_delayed'), createTime: 1000 }],
+    });
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [
+        { ...text('om_base'), createTime: 500 },
+        { ...text('om_remote_new'), createTime: 2000 },
+      ],
+    });
+    const recovered = (await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[];
+    expect(recovered.map(message => message.messageId)).toEqual(['om_base', 'om_delayed', 'om_remote_new']);
+  });
+
+  it('does not lose an unflushed snapshot when memory eviction and a later increment cancel its timer', async () => {
+    const directory = tempDirectory();
+    // Tiny memory cap forces the first session out before its debounce flushes.
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 120, memoryMaxBytes: 1200 });
+    const current = session('s-evict');
+    cache.store(current, 'cli_history', {
+      messages: [{ ...text('om_a'), content: 'A1-'.repeat(20), createTime: 1 }],
+    });
+    for (let i = 0; i < 12; i += 1) {
+      const pressure = session(`pressure_${i}`);
+      cache.store(pressure, 'cli_history', {
+        messages: [{ ...text(`om_p_${i}`), content: `pressure-${i}-`.repeat(20), createTime: 1 }],
+      });
+    }
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{ ...text('om_b'), content: 'B2', createTime: 2 }],
+    });
+    // The in-process read must still see A through the unflushed tracking map.
+    const immediate = (await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[];
+    expect(immediate.map(message => message.messageId)).toEqual(expect.arrayContaining(['om_a', 'om_b']));
+    // Eventually the coalesced snapshot is durable with both messages.
+    await vi.waitFor(() => {
+      const json = readFileSync(cacheFile(directory, current.sessionId), 'utf8');
+      expect(json).toContain('om_a');
+      expect(json).toContain('om_b');
+    }, { timeout: 10_000 });
+  });
+
   it('holds real disk usage at 16 MiB and daemon memory at 8 MiB under sustained writes', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });

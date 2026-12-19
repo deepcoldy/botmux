@@ -57,19 +57,16 @@ function preserveConcurrentHistoryUpdates(
     }
     return remote;
   });
-  const newestRemoteTime = latest.reduce((latestTime, message) => (
-    typeof message.createTime === 'number' ? Math.max(latestTime, message.createTime) : latestTime
-  ), 0);
-  if (newestRemoteTime === 0) return reconciled;
   const latestIds = new Set(latest.map(message => message.messageId).filter(Boolean));
-  // A live write shown from the warm cache can be newer than a list response that
-  // was already in flight. Keep that tail instead of visibly deleting it on SWR.
-  // Equal timestamps are common on the wire (millisecond clocks tie adjacent
-  // messages) and are not evidence of staleness; match the daemon's `>=` boundary.
+  // Retain exactly the live write-through tails the in-flight remote page omitted.
+  // Identity/marker based, not createTime: a delayed live event can carry an
+  // older timestamp than the remote page's newest item. Older pagination pages
+  // are not tagged liveTail, so they are not re-added here (the caller keeps
+  // them separately to avoid duplication).
   const concurrentTail = previous.filter(message => (
     !(message as HistoryMessageItem & { _optimistic?: boolean })._optimistic
+    && message.liveTail === true
     && message.messageId && !latestIds.has(message.messageId)
-    && typeof message.createTime === 'number' && message.createTime >= newestRemoteTime
   ));
   return [...reconciled, ...concurrentTail];
 }
@@ -406,10 +403,12 @@ export function useSessionHistoryState() {
       setHistoryState({ ...cached.state, openGeneration, loading: false, loadingMore: false });
       // Re-hydrate unresolved/deferred cards across every restored segment.
       scheduleCardHydration(sessionId, cached.state.messages, { deferredIds: cached.state.deferredCardIds });
-      const activityChanged = activeActivityAtRef.current === undefined
-        || cached.state.activityAt !== activeActivityAtRef.current;
-      const revisionChanged = cached.state.historyRevision !== activeHistoryRevisionRef.current;
-      if (cached.state.needsRevalidate || activityChanged || revisionChanged) void revalidate(sessionId);
+      // Always silently revalidate an LRU page. The daemon historyRevision is
+      // process-local and is not pushed onto already-composed browser rows on
+      // every bump (edits/recalls/card frames), so comparing a stale row
+      // revision could skip the refresh and keep pre-edit/pre-recall content.
+      // The instant cache paint stays; this restores the pre-optimization SWR.
+      void revalidate(sessionId);
       return;
     }
 

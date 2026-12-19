@@ -262,6 +262,12 @@ function reconcileRemoteMessageWithMemory(
   return mergeLiveMessageLists([current], [remote])[0]!;
 }
 
+function stripLiveTail(message: StructuredHistoryMessage): StructuredHistoryMessage {
+  if (message.liveTail === undefined) return message;
+  const { liveTail: _liveTail, ...confirmed } = message;
+  return confirmed;
+}
+
 function reconcileRemotePage(
   current: readonly StructuredHistoryMessage[],
   remote: readonly StructuredHistoryMessage[],
@@ -269,18 +275,17 @@ function reconcileRemotePage(
   const currentById = new Map(current.map(message => [message.messageId, message]));
   const reconciled = remote.map(remoteMessage => {
     const existing = remoteMessage?.messageId ? currentById.get(remoteMessage.messageId) : undefined;
-    return existing ? reconcileRemoteMessageWithMemory(existing, remoteMessage) : remoteMessage;
+    // A remote page that contains this id confirms it; it is no longer an
+    // unconfirmed live tail, even when the local version wins on content.
+    return stripLiveTail(existing ? reconcileRemoteMessageWithMemory(existing, remoteMessage) : remoteMessage);
   });
   const remoteIds = new Set(reconciled.map(message => message?.messageId).filter(Boolean));
-  const newestRemoteTime = reconciled.reduce((latest, message) => (
-    typeof message?.createTime === 'number' && Number.isFinite(message.createTime)
-      ? Math.max(latest, message.createTime)
-      : latest
-  ), 0);
-  // Equal timestamps are common on the wire and are not evidence of staleness.
+  // Retain exactly the live-observed ids the stale remote page omitted. Create
+  // time is not a valid concurrency marker: a delayed live event can carry an
+  // older timestamp than the remote page's newest item. The 50-message cap and
+  // ascending-time sort keep the union bounded and ordered.
   const liveTail = current.filter(message => !remoteIds.has(message.messageId)
-    && typeof message.createTime === 'number'
-    && (newestRemoteTime === 0 || message.createTime >= newestRemoteTime));
+    && message.liveTail === true);
   return mergeLiveMessageLists(reconciled, liveTail);
 }
 
@@ -308,6 +313,13 @@ export class DaemonSessionHistoryCache {
   private readonly writeVersions = new Map<string, { value: number }>();
   private readonly disk = new Map<string, DiskEntry>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * Latest serialized snapshot per session that has not yet been confirmed
+   * persisted. Survives memory eviction so a merge that follows eviction can
+   * still read the unflushed tail instead of losing it when the debounce timer
+   * is cancelled by the next store.
+   */
+  private readonly unflushed = new Map<string, string>();
   private memoryBytes = 0;
   private diskBytes = 0;
   private indexPromise: Promise<void> | undefined;
@@ -343,6 +355,19 @@ export class DaemonSessionHistoryCache {
     if (memory) {
       this.promoteDisk(session.sessionId);
       return this.toResponse(memory);
+    }
+    const pendingJson = this.unflushed.get(session.sessionId);
+    if (pendingJson) {
+      try {
+        const pending: unknown = JSON.parse(pendingJson);
+        if (validSnapshot(pending) && bindingMatches(pending.binding, binding)
+          && !this.isExpired(pending.savedAt)) {
+          // Promote the not-yet-durable tail back into memory so subsequent
+          // merges build on it instead of re-reading a stale/empty disk page.
+          this.remember(pending, pendingJson);
+          return this.toResponse(pending);
+        }
+      } catch { /* fall through to disk */ }
     }
     const versionRecord = this.writeVersionFor(session.sessionId);
     const versionAtStart = versionRecord.value;
@@ -421,6 +446,7 @@ export class DaemonSessionHistoryCache {
 
     this.writeVersionFor(session.sessionId).value += 1;
     this.remember(snapshot, json);
+    this.unflushed.set(session.sessionId, json);
     const previousTimer = this.timers.get(session.sessionId);
     if (previousTimer) {
       clearTimeout(previousTimer);
@@ -428,7 +454,12 @@ export class DaemonSessionHistoryCache {
     }
     const timer = setTimeout(() => {
       this.timers.delete(session.sessionId);
-      const persist = () => this.persist(snapshot!, json);
+      const persist = () => this.persist(snapshot!, json).then(() => {
+        // Only clear when no newer store has replaced this snapshot.
+        if (this.unflushed.get(session.sessionId) === json) {
+          this.unflushed.delete(session.sessionId);
+        }
+      });
       this.writeChain = this.writeChain.then(persist, persist).catch(() => { /* best-effort disk */ });
     }, this.writeDebounceMs);
     (timer as { unref?: () => void }).unref?.();
@@ -438,6 +469,8 @@ export class DaemonSessionHistoryCache {
       if (oldest === undefined) break;
       clearTimeout(this.timers.get(oldest));
       this.timers.delete(oldest);
+      // Do not drop an unflushed snapshot merely because its timer was evicted.
+      this.flushUnflushed(oldest);
     }
     return true;
   }
@@ -498,7 +531,10 @@ export class DaemonSessionHistoryCache {
         const previous = Array.isArray(existing?.messages)
           ? existing.messages as StructuredHistoryMessage[]
           : [];
-        const messages = mergeLiveMessageLists(previous, body.messages);
+        // Every incremental write-through observation is a live tail until a
+        // remote latest-page response confirms its id.
+        const liveIncoming = body.messages.map(message => ({ ...message, liveTail: true as const }));
+        const messages = mergeLiveMessageLists(previous, liveIncoming);
         const visibleIds = new Set(messages.map(message => message.messageId));
         const resolvedIds = new Set(messages.filter(message => message.card && message.card.schema !== 'simplified').map(message => message.messageId));
         const deferredCardIds = [...new Set([
@@ -714,6 +750,23 @@ export class DaemonSessionHistoryCache {
       this.indexPromise = undefined;
       throw error;
     }
+  }
+
+  private flushUnflushed(sessionId: string): void {
+    const json = this.unflushed.get(sessionId);
+    if (!json) return;
+    let snapshot: DaemonHistorySnapshot;
+    try {
+      const parsed: unknown = JSON.parse(json);
+      if (!validSnapshot(parsed)) return;
+      snapshot = parsed;
+    } catch {
+      return;
+    }
+    const persist = () => this.persist(snapshot, json).then(() => {
+      if (this.unflushed.get(sessionId) === json) this.unflushed.delete(sessionId);
+    });
+    this.writeChain = this.writeChain.then(persist, persist).catch(() => { /* best-effort disk */ });
   }
 
   private async persist(snapshot: DaemonHistorySnapshot, json: string): Promise<void> {

@@ -189,7 +189,7 @@ describe('dashboard history pagination in Chromium', () => {
     }
   });
 
-  it('pins an instant cached dialog through SWR growth, releases on upward intent, and reopens without a redundant refresh', async () => {
+  it('pins an instant cached dialog through SWR growth, releases on upward intent, and silently revalidates on reopen', async () => {
     const routePath = '**/api/sessions/s-0001/history?*';
     const calls: string[] = [];
     let releaseRefresh!: () => void;
@@ -246,7 +246,10 @@ describe('dashboard history pagination in Chromium', () => {
       await page.locator('#history-close').click();
       await page.locator('#history-drawer-btn').click();
       await expect.poll(() => body.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThanOrEqual(2);
-      expect(calls.filter(value => value.includes('refresh=1'))).toHaveLength(1);
+      // Reopen always issues one silent refresh: the daemon revision is not
+      // pushed onto composed browser rows on every bump, so a revision-equality
+      // skip could show stale edit/recall content. First open + reopen = 2.
+      await expect.poll(() => calls.filter(value => value.includes('refresh=1'))).toHaveLength(2);
     } finally {
       releaseRefresh();
       refreshGate = Promise.resolve();
