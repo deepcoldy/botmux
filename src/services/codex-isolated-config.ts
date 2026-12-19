@@ -1,14 +1,15 @@
 /**
- * Per-bot Codex `config.toml` / `AGENTS.md` under an isolated CODEX_HOME.
+ * Per-bot Codex `config.toml` / `AGENTS.md` / `AGENTS.override.md` under an isolated CODEX_HOME.
  *
  * The worker seeds `<BOT_HOME>/codex/config.toml` from the host
  * `~/.codex/config.toml` ONCE (the per-bot copy may carry customizations
- * afterwards), so later host edits never reach the bot; `AGENTS.md` is seeded at
- * the same first provisioning. The Dashboard shows the path and offers an
- * explicit "re-sync from host" that backs the current copies up first. Both only
+ * afterwards), so later host edits never reach the bot. Both instruction files
+ * are seeded at the same first provisioning. The Dashboard shows the path and offers an
+ * explicit "re-sync from host" that backs the current copies up first. Changes only
  * matter for NEW sessions: a running Codex already read them.
  */
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parse, stringify } from 'smol-toml';
@@ -19,6 +20,7 @@ import { provisionCodexAuth, secureCodexHome, type CodexAuthSyncMode } from './c
 
 export const CODEX_CONFIG_FILE = 'config.toml';
 export const CODEX_AGENTS_FILE = 'AGENTS.md';
+export const CODEX_AGENTS_OVERRIDE_FILE = 'AGENTS.override.md';
 
 /**
  * Top-level `config.toml` keys that hold the host operator's personal
@@ -78,8 +80,8 @@ export function hostCodexConfigPath(home: string = homedir()): string {
 }
 
 /** The host Codex global instructions an isolated bot is seeded from. */
-export function hostCodexAgentsPath(home: string = homedir()): string {
-  return join(home, '.codex', CODEX_AGENTS_FILE);
+export function hostCodexAgentsPath(home: string = homedir(), file: string = CODEX_AGENTS_FILE): string {
+  return join(home, '.codex', file);
 }
 
 /** `<dirname(SESSION_DATA_DIR)>/bots/<appId>` — the worker's BOT_HOME derivation. */
@@ -93,15 +95,15 @@ export function isolatedCodexConfigPath(sessionDataDir: string, appId: string): 
 }
 
 /** The per-bot AGENTS.md isolated Codex reads as its global instructions. */
-export function isolatedCodexAgentsPath(sessionDataDir: string, appId: string): string {
-  return join(botHomeForSessionDataDir(sessionDataDir, appId), 'codex', CODEX_AGENTS_FILE);
+export function isolatedCodexAgentsPath(sessionDataDir: string, appId: string, file: string = CODEX_AGENTS_FILE): string {
+  return join(botHomeForSessionDataDir(sessionDataDir, appId), 'codex', file);
 }
 
 /**
  * Provision a bot's isolated CODEX_HOME for a cold spawn: auth per policy, then
  * seed from the host `~/.codex`. config.toml is copied only while the bot has
- * none. AGENTS.md is copied at the same first provisioning only (this call
- * created the codex dir, or seeded its config.toml) and never over an existing
+ * none. Both instruction files are copied at the same first provisioning only
+ * (this call created the codex dir, or seeded its config.toml) and never over an existing
  * entry, so a bot provisioned before AGENTS.md seeding existed keeps exactly
  * what it had; the Dashboard re-sync is the explicit way to pull it later.
  */
@@ -149,25 +151,41 @@ export function seedIsolatedCodexHome(opts: {
       }
     }
   }
-  if (firstProvision || seedConfig) seedIsolatedCodexAgents(codexHome, hostCodexAgentsPath(opts.hostHome), opts.log);
+  if (firstProvision || seedConfig) {
+    for (const file of [CODEX_AGENTS_FILE, CODEX_AGENTS_OVERRIDE_FILE]) {
+      seedIsolatedCodexAgents(codexHome, hostCodexAgentsPath(opts.hostHome, file), file, opts.log);
+    }
+  }
   return codexHome;
 }
 
-function seedIsolatedCodexAgents(codexHome: string, hostPath: string, log: (message: string) => void): void {
+function seedIsolatedCodexAgents(codexHome: string, hostPath: string, file: string, log: (message: string) => void): void {
   const host = readHostFile(hostPath);
   if (host === null) return;
   if (host === 'not_file') {
-    log(`[codex-config] WARN host ${hostPath} is not a regular file; AGENTS.md not seeded`);
+    log(`[codex-config] WARN host ${hostPath} is not a regular file; ${file} not seeded`);
     return;
   }
-  const target = join(codexHome, CODEX_AGENTS_FILE);
+  const target = join(codexHome, file);
   try {
     lstatSync(target);
     return;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  atomicWriteFileSync(target, host, { mode: 0o600, followTargetSymlink: false });
+  // Publish a complete file only if still absent: a concurrent re-sync or
+  // operator edit must win over this first-provisioning snapshot.
+  const staged = join(codexHome, `.${file}.${randomUUID()}.seed`);
+  try {
+    atomicWriteFileSync(staged, host, { mode: 0o600, followTargetSymlink: false });
+    try { linkSync(staged, target); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+      throw error;
+    }
+  } finally {
+    try { unlinkSync(staged); } catch { /* best-effort staging cleanup */ }
+  }
   log(`[codex-config] seeded ${target} from ${hostPath}`);
 }
 
@@ -273,9 +291,11 @@ export type CodexConfigResyncResult =
     /** Per-bot AGENTS.md replaced from the host; null when the host has none (the bot's copy is left alone). */
     agentsPath: string | null;
     agentsBackupPath: string | null;
+    agentsOverridePath: string | null;
+    agentsOverrideBackupPath: string | null;
   }
   | { ok: false; error: 'host_config_missing' | 'host_config_not_file' | 'host_config_invalid_toml' | 'target_not_regular_file' | HostAgentsError }
-  | { ok: false; error: 'host_agents_changed'; hostAgentsExists: boolean }
+  | { ok: false; error: 'host_agents_changed'; hostAgentsExists: boolean; hostAgentsOverrideExists: boolean }
   | { ok: false; error: 'agents_resync_unconfirmed'; backupPath: string | null; message: string };
 
 /** Read a regular file without following a leaf symlink; null when absent. */
@@ -303,18 +323,21 @@ export function codexConfigBackupName(now: Date, file: string = CODEX_CONFIG_FIL
 }
 
 /**
- * Replace the bot's isolated config.toml with the host copy, and its AGENTS.md
- * too when the host has one. Each existing per-bot file is backed up to
+ * Replace the bot's isolated config.toml and each instruction file present on
+ * the host, keeping AGENTS.override.md separate for Codex's native precedence.
+ * Each existing per-bot file is backed up to
  * `<name>.bak-<timestamp>` first; every file lands 0600. The bot home is
  * bot-writable, so the codex dir is resolved through {@link secureCodexHome}
- * (rejects planted symlinks), leaves are never followed, and both targets are
+ * (rejects planted symlinks), leaves are never followed, and all targets are
  * checked before anything is written.
  */
 export function resyncIsolatedCodexConfig(opts: {
   botHome: string;
   hostConfigPath?: string;
   hostAgentsPath?: string;
+  hostAgentsOverridePath?: string;
   expectedHostAgents?: boolean;
+  expectedHostAgentsOverride?: boolean;
   now?: Date;
   /** Strip host personal MCP/plugin/hook/project/skill sections (oncall sandbox). */
   stripHostExtensions?: boolean;
@@ -330,8 +353,11 @@ export function resyncIsolatedCodexConfig(opts: {
   }
   const hostAgents = withHostAgentsFile(opts.hostAgentsPath ?? hostCodexAgentsPath(), fd => readFileSync(fd));
   if (typeof hostAgents === 'string') return { ok: false, error: hostAgents };
-  if (opts.expectedHostAgents !== undefined && opts.expectedHostAgents !== (hostAgents !== null)) {
-    return { ok: false, error: 'host_agents_changed', hostAgentsExists: hostAgents !== null };
+  const hostOverride = withHostAgentsFile(opts.hostAgentsOverridePath ?? hostCodexAgentsPath(undefined, CODEX_AGENTS_OVERRIDE_FILE), fd => readFileSync(fd));
+  if (typeof hostOverride === 'string') return { ok: false, error: hostOverride };
+  if ((opts.expectedHostAgents !== undefined && opts.expectedHostAgents !== (hostAgents !== null))
+    || (opts.expectedHostAgentsOverride !== undefined && opts.expectedHostAgentsOverride !== (hostOverride !== null))) {
+    return { ok: false, error: 'host_agents_changed', hostAgentsExists: hostAgents !== null, hostAgentsOverrideExists: hostOverride !== null };
   }
   const codexHome = secureCodexHome(opts.botHome);
   const target = join(codexHome, CODEX_CONFIG_FILE);
@@ -340,6 +366,9 @@ export function resyncIsolatedCodexConfig(opts: {
   const agentsTarget = join(codexHome, CODEX_AGENTS_FILE);
   const agentsCurrent = Buffer.isBuffer(hostAgents) ? readRegularFileNoFollow(agentsTarget) : null;
   if (agentsCurrent === 'not_regular') return { ok: false, error: 'target_not_regular_file' };
+  const overrideTarget = join(codexHome, CODEX_AGENTS_OVERRIDE_FILE);
+  const overrideCurrent = Buffer.isBuffer(hostOverride) ? readRegularFileNoFollow(overrideTarget) : null;
+  if (overrideCurrent === 'not_regular') return { ok: false, error: 'target_not_regular_file' };
   const now = opts.now ?? new Date();
   const replace = (path: string, file: string, body: Buffer, existing: Buffer | null): string | null => {
     let backupPath: string | null = null;
@@ -351,10 +380,14 @@ export function resyncIsolatedCodexConfig(opts: {
     return backupPath;
   };
   const backupPath = replace(target, CODEX_CONFIG_FILE, configBody, current);
-  if (!Buffer.isBuffer(hostAgents)) return { ok: true, path: target, backupPath, agentsPath: null, agentsBackupPath: null };
   try {
-    const agentsBackupPath = replace(agentsTarget, CODEX_AGENTS_FILE, hostAgents, agentsCurrent);
-    return { ok: true, path: target, backupPath, agentsPath: agentsTarget, agentsBackupPath };
+    const agentsBackupPath = Buffer.isBuffer(hostAgents) ? replace(agentsTarget, CODEX_AGENTS_FILE, hostAgents, agentsCurrent) : null;
+    const agentsOverrideBackupPath = Buffer.isBuffer(hostOverride) ? replace(overrideTarget, CODEX_AGENTS_OVERRIDE_FILE, hostOverride, overrideCurrent) : null;
+    return {
+      ok: true, path: target, backupPath,
+      agentsPath: Buffer.isBuffer(hostAgents) ? agentsTarget : null, agentsBackupPath,
+      agentsOverridePath: Buffer.isBuffer(hostOverride) ? overrideTarget : null, agentsOverrideBackupPath,
+    };
   } catch (error) {
     return { ok: false, error: 'agents_resync_unconfirmed', backupPath, message: error instanceof Error ? error.message : String(error) };
   }

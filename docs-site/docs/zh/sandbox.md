@@ -166,6 +166,7 @@ Claude Code、Codex、Antigravity、OpenCode、Pi、oh-my-pi、Grok、Kimi。
 
 - **Codex 独立登录态（`codexAuthSync: "isolated"`）**：`CODEX_HOME` 指向 `<BOTMUX_HOME>/bots/<appId>/codex`，不读也不改全局 `~/.codex`。关闭沙盒和白名单隔离下都能用；**不能和 `scratch` 或 `wrapperCli` 一起配**（会拒绝启动）。会话绑定了非旧式 Codex 实例时，以实例自己的认证方式为准。
 - **Codex 的 `config.toml`**：Codex 用 Bot 专属目录时（白名单隔离，或 `codexAuthSync: "isolated"`；scratch 和配了 `wrapperCli` 时不算），里面的 `config.toml` 在第一个新会话启动时从宿主 `~/.codex/config.toml` 复制一次，之后宿主改动不会自动同步。Dashboard「Codex 登录凭证」里会显示路径，可以点「从宿主重新同步」（旧文件先备份为 `config.toml.bak-<时间>`），下个新会话生效。
+- **Codex 全局指令**：新的独立目录会同时复制宿主已有的 `AGENTS.md` 和 `AGENTS.override.md`，保留两个文件，由 Codex 按原生优先级选择。已有 Bot 和后续冷启动保留各自的定制；需要更新时使用「从宿主重新同步」，确认框会列出要替换的指令文件，每个旧文件先备份为 `<文件名>.bak-<时间>` 并保持私有权限。宿主没有的文件不会清除 Bot 的副本。更新对新会话生效。
 - **Claude 按 Bot 分账号（`credentialsSourceDir`）**：`claude-code` Bot 每次冷启动都从这个目录取 OAuth 凭证，白名单隔离（oncall）或关闭沙盒时可用；非沙盒 Bot 会因此使用 Bot 专属数据目录（不增加文件读写限制）。不能和 `codexAuthSync: "isolated"` 或 `scratch` 同时配。
 - **lark-cli**：沙盒遮住了共享的 `~/.lark-cli`。想在沙盒里用 lark-cli，机器要先按 Bot 拆分配置，见 [lark-cli 按 bot 隔离配置](https://github.com/deepcoldy/botmux/blob/master/docs/lark-cli-per-bot.md)。
 
