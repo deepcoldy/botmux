@@ -367,28 +367,39 @@ export function hasTrailingBridgeSentinelLine(finalText: string): boolean {
  *    - `TOKEN\n\n<more prose>`                  → unchanged (token not trailing)
  *  When the last non-empty line is NOT a sentinel, the input is returned as-is;
  *  leading content is untouched. Mixed current/legacy tokens in the run all peel. */
-export function stripTrailingBridgeSentinelLine(finalText: string): string {
-  const lines = finalText.split('\n');
-  // Walk back from the end, skipping blank lines and standalone sentinel lines.
-  // Stop at the first line that is real prose (or run off the top).
-  let end = lines.length - 1;
-  let strippedASentinel = false;
-  while (end >= 0) {
-    const trimmed = lines[end].trim();
-    if (trimmed.length === 0) { end--; continue; }          // blank — peel
-    if (BRIDGE_SENTINEL_TOKENS.includes(trimmed)) {          // standalone token — peel
-      strippedASentinel = true;
-      end--;
+/** Index-only core of the trailing sentinel-line peel used by
+ *  {@link stripTrailingBridgeSentinelLine} and the linear alternating stripper.
+ *  Given an exclusive end `pos` of the prefix under consideration, walks its
+ *  trailing lines backwards without allocating a line array and returns the new
+ *  end plus whether a standalone sentinel line was peeled. Moving only an index
+ *  keeps repeated alternation with citation envelopes linear instead of
+ *  re-splitting the whole remaining string on every layer. */
+function sentinelLineTailCutAt(text: string, pos: number): { pos: number; hit: boolean } {
+  let p = pos;
+  let hit = false;
+  while (p > 0) {
+    const nl = text.lastIndexOf('\n', p - 1);
+    const lineStart = nl + 1;
+    const trimmed = text.slice(lineStart, p).trim();
+    if (trimmed.length === 0) {
+      p = nl === -1 ? 0 : nl; // drop this blank line, end before its newline
       continue;
     }
-    break;                                                   // real prose — stop
+    if (BRIDGE_SENTINEL_TOKENS.includes(trimmed)) {
+      hit = true;
+      p = nl === -1 ? 0 : nl; // drop the token line, end before its newline
+      continue;
+    }
+    break; // real prose — keep this line and stop
   }
+  return { pos: p, hit };
+}
+
+export function stripTrailingBridgeSentinelLine(finalText: string): string {
+  const { pos, hit } = sentinelLineTailCutAt(finalText, finalText.length);
   // If the tail had no standalone sentinel at all, return verbatim (don't trim
   // trailing blanks of an ordinary answer — matches prior behavior).
-  if (!strippedASentinel) return finalText;
-  // Drop any blank lines now orphaned before the first surviving prose line.
-  while (end >= 0 && lines[end].trim().length === 0) end--;
-  return lines.slice(0, end + 1).join('\n');
+  return hit ? finalText.slice(0, pos) : finalText;
 }
 
 /** The text a transcript-drain emit path should actually post for `finalText`.
@@ -413,18 +424,88 @@ export function hasUserVisibleText(text: string): boolean {
   return String(text ?? '').replace(/[\p{White_Space}\p{Cf}]/gu, '').length > 0;
 }
 
+/** Index equivalent of the trailing separator cleanup in
+ *  {@link stripTrailingMemoryCitation}: it removes
+ *  `/[ \t]*(?:\r?\n[ \t]*)+$/` from `text.slice(0, cut)` and returns the new
+ *  exclusive end. Returns `cut` unchanged when the tail has no newline (the
+ *  regex then cannot match). Walking backwards avoids building the prefix. */
+function trailingSeparatorCutEnd(text: string, cut: number): number {
+  let q = cut;
+  let sawNewline = false;
+  for (;;) {
+    while (q > 0 && (text[q - 1] === ' ' || text[q - 1] === '\t')) q -= 1;
+    if (q > 0 && text[q - 1] === '\n') {
+      sawNewline = true;
+      q -= 1; // consume '\n'
+      if (q > 0 && text[q - 1] === '\r') q -= 1; // consume optional CR (CRLF)
+      continue;
+    }
+    break;
+  }
+  return sawNewline ? q : cut;
+}
+
+/** Index-only core of {@link stripTrailingMemoryCitation} on the prefix
+ *  `text[0..pos)`. Returns the new exclusive end after the conservative run of
+ *  trailing complete envelopes plus its separator cleanup, or `undefined` when
+ *  nothing is stripped. Reuses the same boundary/match primitives so the
+ *  conservative semantics are unchanged. */
+function memoryCitationTailCutAt(text: string, pos: number): number | undefined {
+  let cursor = pos;
+  let committedCut: number | undefined;
+  let needsLineBoundary = false;
+
+  while (cursor > 0) {
+    const end = skipTrailingWhitespace(text, cursor, needsLineBoundary);
+    if (end === 0) break;
+    const start = matchTrailingEnvelopeAt(text, end);
+    if (start === undefined) break;
+    if (isLineBoundaryBefore(text, start)) {
+      committedCut = start;
+      needsLineBoundary = false;
+    } else {
+      needsLineBoundary = true;
+    }
+    cursor = start;
+  }
+
+  if (committedCut === undefined) return undefined;
+  return trailingSeparatorCutEnd(text, committedCut);
+}
+
 /** Remove any alternating trailing run of complete memory-citation envelopes
  *  and standalone bridge sentinel lines (current or legacy). Non-adopt
  *  outbound, dedup, and CoT paths use this so a citation immediately before a
  *  trailing sentinel (`<prose>\n<citation>\nBOTMUX_NOTHING_TO_SEND`) is also
  *  cleaned once the sentinel is peeled, while mid-body citations followed by
- *  visible prose stay untouched. */
+ *  visible prose stay untouched.
+ *
+ *  The alternating peel is driven by a single moving end index; the final
+ *  prefix is sliced once. Rebuilding the whole string (split/join/slice) on
+ *  every layer made stacked `envelope/sentinel` alternations O(n²). */
 export function stripTrailingMemoryCitationAndSentinel(text: string): string {
-  let current = text;
-  while (true) {
-    const next = stripTrailingBridgeSentinelLine(stripTrailingMemoryCitation(current));
-    if (next === current) return current;
-    current = next;
+  let pos = text.length;
+  for (;;) {
+    let moved = false;
+
+    // One memory-citation trailing run (already loops over stacked envelopes).
+    const memoryEnd = memoryCitationTailCutAt(text, pos);
+    let afterMemory = pos;
+    if (memoryEnd !== undefined && memoryEnd < pos) {
+      afterMemory = memoryEnd;
+      moved = true;
+    }
+
+    // Then the trailing standalone sentinel run, exactly as S(M(x)).
+    const sentinel = sentinelLineTailCutAt(text, afterMemory);
+    if (sentinel.hit && sentinel.pos < afterMemory) {
+      pos = sentinel.pos;
+      moved = true;
+    } else {
+      pos = afterMemory;
+    }
+
+    if (!moved) return text.slice(0, pos);
   }
 }
 

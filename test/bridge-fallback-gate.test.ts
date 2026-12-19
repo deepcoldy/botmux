@@ -663,6 +663,37 @@ describe('isBridgeNothingToSendFinal', () => {
     const withProse = `${hugeTrae}${'</trae-mem-citation>'.repeat(20_000)}\n真实可见结论\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
     expect(isBridgeNothingToSendFinal(withProse)).toBe(false);
   });
+
+  it('does not treat a structurally malformed closed envelope carrying real prose as a whole citation', () => {
+    // These contain the child marker substrings (so the cheap pre-filter passes)
+    // but violate the strict citation_entries-then-rollout_ids structure. The
+    // structural gate must reject them as complete envelopes; the real prose
+    // inside must keep the final non-silent. Removing the pattern validation
+    // would swallow the prose and wrongly classify these as silence.
+    const wrongChildOrder = [
+      '<trae-mem-citation>',
+      'Important real answer line one',
+      '<rollout_ids>r1</rollout_ids>',
+      '<citation_entries>e1</citation_entries>',
+      '</trae-mem-citation>',
+      BRIDGE_NOTHING_TO_SEND_SENTINEL,
+    ].join('\n');
+    expect(isBridgeNothingToSendFinal(wrongChildOrder)).toBe(false);
+
+    const proseBetweenSections = [
+      '<oai-mem-citation>',
+      '<citation_entries>e1</citation_entries>',
+      '这里是模型给出的真实结论，不能被当作信封内容吞掉。',
+      '<rollout_ids>r1</rollout_ids>',
+      '</oai-mem-citation>',
+      BRIDGE_NOTHING_TO_SEND_SENTINEL,
+    ].join('\n');
+    expect(isBridgeNothingToSendFinal(proseBetweenSections)).toBe(false);
+
+    // The same malformed block must also leave its prose in the outbound text.
+    expect(bridgePostText(proseBetweenSections, false))
+      .toContain('这里是模型给出的真实结论');
+  });
 });
 
 describe('buildBridgeSendMarkerContent', () => {
