@@ -176,6 +176,63 @@ describe('session history sticky bottom scrolling', () => {
     expect(body.scrollTop).toBe(2500);
   });
 
+  it('restores bottom pin after a same-batch close+reopen that skips the null commit', async () => {
+    const body = new FakeScrollBody();
+    // Pre-measured sizes like the passing clamp case: the first pin layout effect
+    // runs before the passive showModal effect in the initial commit.
+    body.clientHeight = 200;
+    body.scrollHeight = 1200;
+    body.scrollTop = 0;
+    const loadMore = vi.fn();
+    const dialog = {
+      open: false,
+      showModal: vi.fn(() => {
+        dialog.open = true;
+        body.clientHeight = 200;
+        body.scrollHeight = 1200;
+        body.scrollTop = 0;
+        body.emit('scroll');
+      }),
+      close: vi.fn(),
+    };
+    const props = { onClose: vi.fn(), onLoadMore: loadMore };
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(HistoryModal, { ...props, state: state('s-a') }), {
+        createNodeMock: element => {
+          if (element.type === 'dialog') return dialog;
+          if (element.props.className === 'history-body') return body;
+          return null;
+        },
+      });
+    });
+    await act(async () => flushFrames());
+    expect(body.scrollTop).toBe(1200);
+    expect(dialog.showModal).toHaveBeenCalledTimes(1);
+
+    // Click close (local dialogVisible=false) and reopen with a new generation
+    // in the same act, without ever committing a null props.state. The reopened
+    // page carries more content and starts at top, as a fresh open layout does.
+    const closeControl = renderer!.root.findAll(node => node.props && node.props.id === 'history-close')[0];
+    expect(closeControl).toBeTruthy();
+    await act(async () => {
+      closeControl.props.onClick({ stopPropagation: () => {}, currentTarget: {} });
+      body.scrollHeight = 1800;
+      body.scrollTop = 0;
+      renderer!.update(React.createElement(HistoryModal, {
+        ...props,
+        state: { ...state('s-a', 3), openGeneration: 2 },
+      }));
+    });
+    await act(async () => flushFrames());
+    await act(async () => flushFrames());
+    // The native dialog never re-showed (open stayed true across the batch), so
+    // the committed open generation must itself restore visibility and re-pin.
+    expect(dialog.showModal).toHaveBeenCalledTimes(1);
+    expect(dialog.close).not.toHaveBeenCalled();
+    expect(body.scrollTop).toBe(1800);
+  });
+
   it('keeps stickiness when a layout shrink clamps scrollTop to the new bottom maximum', async () => {
     const body = new FakeScrollBody();
     // Initial content fills the viewport: max scroll = 1200 - 200 = 1000.

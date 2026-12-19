@@ -479,6 +479,27 @@ export class ProtectedResultStore {
   isProtected(messageId: string, chatId?: string): boolean {
     return this.isObjectProtected({ kind: 'message', id: messageId, chatId });
   }
+
+  /**
+   * Batch membership check for reaction/card authorization. Loads the index
+   * directory ONCE instead of rescanning every chat index per message id (a
+   * reaction request can carry up to 80 ids). Returns the subset of ids that a
+   * non-aborted delivery record (or pending fence) protects. Throws when the
+   * store is unreadable so callers can fail closed for the whole batch.
+   */
+  protectedMessageIds(messageIds: readonly string[], chatId?: string): Set<string> {
+    const wanted = new Set(messageIds);
+    const protectedIds = new Set<string>();
+    if (wanted.size === 0) return protectedIds;
+    const indices = this.indices();
+    for (const id of wanted) {
+      const object: ProtectedResultObject = { kind: 'message', id, chatId };
+      const protected_ = indices.some(index => Object.values(index.deliveries).some(record =>
+        this.objectMatches(record, object) || this.pendingObjectFence(record, object)));
+      if (protected_) protectedIds.add(id);
+    }
+    return protectedIds;
+  }
   assertResourceReadable(messageId: string, resource: string, chatId?: string): void {
     try {
       this.checkObjectReadable({ kind: 'message', id: messageId, chatId });

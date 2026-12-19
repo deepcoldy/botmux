@@ -199,7 +199,7 @@ export class SessionHistoryLiveWriter {
         if (!sameApp(session, observation.larkAppId)) continue;
         if (observation.chatId && session.chatId !== observation.chatId) continue;
         const appId = observation.larkAppId ?? session.larkAppId ?? '';
-        this.cache.patchCachedMessage(session, appId, observation.messageId, current => {
+        const patched = this.cache.patchCachedMessage(session, appId, observation.messageId, current => {
           if (redaction) {
             // A protected card frame must replace the existing raw card/content,
             // not keep the pre-protection projection. Fail closed when the
@@ -227,6 +227,13 @@ export class SessionHistoryLiveWriter {
             updated: true,
           };
         });
+        // A protection-determined frame that missed hot memory must still fold a
+        // raw row that was evicted to disk (and the unflushed snapshot); otherwise
+        // a fresh cache read restores DISK_RAW_SECRET. collapseToProtected covers
+        // memory/unflushed/disk and is a rare security-only disk path.
+        if (!patched && redaction) {
+          await this.cache.collapseToProtected(session, appId, observation.messageId);
+        }
         // The revision invalidates the browser LRU even when the daemon snapshot
         // was cold and this frame patched nothing.
         bumpSessionHistoryRevision(session.sessionId);

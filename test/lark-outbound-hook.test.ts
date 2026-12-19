@@ -106,8 +106,8 @@ describe('Lark outbound hook provider replay suppression', () => {
     setSessionHistoryLiveObserver(observation => observations.push(observation));
     const original = JSON.stringify({ text: 'original sent' });
     const replayUuid = `replay-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    // First send: provider echoes the original body.
-    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_replay', body: { content: original } } });
+    // First send: provider echoes the original body and confirms the chat.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_replay', chat_id: 'oc_chat', body: { content: original } } });
     await sendMessage('app', 'oc_chat', 'original sent', 'text', replayUuid);
     // Replay with a changed request body; provider returns only the original id, no content.
     mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_replay' } });
@@ -122,8 +122,8 @@ describe('Lark outbound hook provider replay suppression', () => {
     setSessionHistoryLiveObserver(observation => observations.push(observation));
     const uuid = `cross-chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const secretA = JSON.stringify({ text: 'CHAT_A_SECRET_5623' });
-    // First delivery to chat A echoes the secret body.
-    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_a', body: { content: secretA } } });
+    // First delivery to chat A echoes the secret body and confirms chat A.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_a', chat_id: 'oc_A', body: { content: secretA } } });
     await sendMessage('app', 'oc_A', 'CHAT_A_SECRET_5623', 'text', uuid, { sessionId: 'sidA' });
     // Same app+UUID replayed aimed at chat B; provider receipt omits the body.
     mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_a' } });
@@ -139,7 +139,7 @@ describe('Lark outbound hook provider replay suppression', () => {
     const observations: SessionHistoryLiveObservation[] = [];
     setSessionHistoryLiveObserver(observation => observations.push(observation));
     const uuid = `cross-sid-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_s', body: { content: '{"text":"sid-A"}' } } });
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_s', chat_id: 'oc_chat', body: { content: '{"text":"sid-A"}' } } });
     await sendMessage('app', 'oc_chat', 'sid-A', 'text', uuid, { sessionId: 'sidA' });
     mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_s' } });
     await sendMessage('app', 'oc_chat', 'sid-B', 'text', uuid, { sessionId: 'sidB' });
@@ -250,6 +250,31 @@ describe('Lark outbound hook provider replay suppression', () => {
     });
     await sendMessage('app', 'oc_B', 'B request', 'text', uuid);
     expect(observations).toHaveLength(0);
+  });
+
+  it('rejects a cold stable-UUID verbatim echo that lacks binding metadata', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `cold-verbatim-stable-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    resetOutboundBodyMemoForTest();
+    // Same body text but the receipt carries no chat/root: the returned message id
+    // could belong to another binding. A caller-stable UUID must not be accepted
+    // on verbatim content alone.
+    const verbatim = JSON.stringify({ text: 'SAME_BODY_5623' });
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_original_other_binding', body: { content: verbatim } } });
+    await sendMessage('app', 'oc_B', 'SAME_BODY_5623', 'text', uuid);
+    expect(observations).toHaveLength(0);
+  });
+
+  it('accepts a cold random-UUID verbatim echo (necessarily a new send)', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    resetOutboundBodyMemoForTest();
+    const verbatim = JSON.stringify({ text: 'RANDOM_NEW_SEND_5623' });
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_random_new', body: { content: verbatim } } });
+    // No explicit uuid -> dedupeUuid mints a fresh random one.
+    await sendMessage('app', 'oc_chat', 'RANDOM_NEW_SEND_5623', 'text');
+    expect(observations).toHaveLength(1);
   });
 
   it('rejects a cold reply echo when only chat matches but the required root is unconfirmed', async () => {

@@ -605,19 +605,23 @@ export function useSessionHistoryState() {
         };
         latestCommittedRef.current += 1;
         const deferredIds: string[] = Array.isArray(body.deferredCardIds) ? body.deferredCardIds : [];
+        // The non-SWR initial application path does not run preserveConcurrentHistoryUpdates;
+        // sanitize the raw page here so protected card/children/reaction operators
+        // can never reach historyState/render directly.
+        const safePageMessages = sanitizeProtectedMessages(pageState.messages);
         setHistoryState(prev => prev && prev.sessionId === sessionId ? {
           ...pageState,
           deferredCardCount: typeof body.deferredCardCount === 'number' ? body.deferredCardCount : 0,
           deferredCardIds: Array.from(new Set(deferredIds)),
-          messages: mergeOptimisticHistoryMessages(pageState.messages, prev.messages),
+          messages: mergeOptimisticHistoryMessages(safePageMessages, prev.messages),
         } : prev);
         if (body.cacheHit === true) {
-          scheduleCardHydration(sessionId, pageState.messages, { deferredIds });
+          scheduleCardHydration(sessionId, safePageMessages, { deferredIds });
           void revalidate(sessionId);
           return;
         }
-        hydrateHistoryReactions(sessionId, pageState.messages, seq);
-        scheduleCardHydration(sessionId, pageState.messages, { deferredIds });
+        hydrateHistoryReactions(sessionId, safePageMessages, seq);
+        scheduleCardHydration(sessionId, safePageMessages, { deferredIds });
       } catch (error) {
         if (requestGenRef.current !== seq) return;
         setHistoryState(prev => prev && prev.sessionId === sessionId ? {
@@ -678,7 +682,9 @@ export function useSessionHistoryState() {
         if (!response.ok || body?.ok === false || !isHistoryPage(body, pageToken)) {
           throw new Error('history_page_unavailable');
         }
-        const older: HistoryMessageItem[] = body.messages;
+        // Older-page application also bypasses preserveConcurrentHistoryUpdates;
+        // sanitize before prepend and before reaction/card hydration.
+        const older: HistoryMessageItem[] = sanitizeProtectedMessages(body.messages);
         const deferredIds: string[] = Array.isArray(body.deferredCardIds) ? body.deferredCardIds : [];
         loadedOlderRef.current = true;
         startTransition(() => {

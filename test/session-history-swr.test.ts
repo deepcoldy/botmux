@@ -910,6 +910,85 @@ describe('session history SWR controller', () => {
     expect(allIds).not.toContain('om_sticky_protected');
     expect(allIds).toContain('om_sticky_normal');
   });
+
+  it('sanitizes residual protected card/children/reactions when the initial page is applied', async () => {
+    const historyCalls: Array<{ url: string; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes('/history/reactions')) {
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, reactionsByMessageId: {} }), { status: 200 }));
+      }
+      return new Promise<Response>(resolve => historyCalls.push({ url: u, resolve }));
+    }));
+
+    await act(async () => api.openHistoryById('s-initial-sanitize'));
+    await act(async () => {
+      historyCalls[0]!.resolve(response([
+        {
+          messageId: 'om_initial_protected', msgType: 'interactive', content: 'masked', createTime: 1,
+          protectedRedacted: true,
+          card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'INITIAL_CARD_SECRET' }] } as any,
+          children: [{ messageId: 'om_initial_child', content: 'INITIAL_CHILD_SECRET' }] as any,
+          reactions: [{ emojiType: 'OK', operators: [{ id: 'ou_initial_op' }] }] as any,
+        },
+      ], { hasMore: false }));
+    });
+    await flush();
+
+    const committed = JSON.stringify(api.historyState?.messages ?? []);
+    expect(committed).not.toContain('INITIAL_CARD_SECRET');
+    expect(committed).not.toContain('INITIAL_CHILD_SECRET');
+    expect(committed).not.toContain('ou_initial_op');
+    const row = api.historyState?.messages.find(m => m.messageId === 'om_initial_protected');
+    expect(row?.card).toBeUndefined();
+    expect(row?.children).toBeUndefined();
+    expect(row?.reactions).toEqual([]);
+  });
+
+  it('sanitizes residual protected structure when an older page is prepended', async () => {
+    const historyCalls: Array<{ url: string; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes('/history/reactions')) {
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, reactionsByMessageId: {} }), { status: 200 }));
+      }
+      return new Promise<Response>(resolve => historyCalls.push({ url: u, resolve }));
+    }));
+
+    await act(async () => api.openHistoryById('s-older-sanitize'));
+    await act(async () => {
+      historyCalls[0]!.resolve(response([
+        { messageId: 'om_newest', msgType: 'text', content: 'newest', createTime: 20 },
+      ], { hasMore: true, pageToken: 'before-20' }));
+    });
+    await flush();
+
+    await act(async () => api.loadMoreSessionHistory());
+    expect(historyCalls).toHaveLength(2);
+    await act(async () => {
+      historyCalls[1]!.resolve(response([
+        {
+          messageId: 'om_older_protected', msgType: 'interactive', content: 'masked', createTime: 1,
+          protectedRedacted: true,
+          card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'OLDER_CARD_SECRET' }] } as any,
+          children: [{ messageId: 'om_older_child', content: 'OLDER_CHILD_SECRET' }] as any,
+          reactions: [{ emojiType: 'OK', operators: [{ id: 'ou_older_op' }] }] as any,
+        },
+      ], { hasMore: false }));
+    });
+    await flush();
+
+    const committed = JSON.stringify(api.historyState?.messages ?? []);
+    expect(committed).not.toContain('OLDER_CARD_SECRET');
+    expect(committed).not.toContain('OLDER_CHILD_SECRET');
+    expect(committed).not.toContain('ou_older_op');
+    const row = api.historyState?.messages.find(m => m.messageId === 'om_older_protected');
+    expect(row?.card).toBeUndefined();
+    expect(row?.children).toBeUndefined();
+    expect(row?.reactions).toEqual([]);
+    // The older row is prepended ahead of the newest row.
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['om_older_protected', 'om_newest']);
+  });
 });
 
 describe('preserveConcurrentHistoryUpdates protected stickiness', () => {

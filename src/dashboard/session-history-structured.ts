@@ -50,6 +50,18 @@ import {
   type CardSnapshotEntry,
 } from './session-history-card-cache.js';
 import { getDaemonSessionHistoryCache, type DaemonSessionHistoryCache } from './session-history-cache.js';
+import { config } from '../config.js';
+import { ProtectedResultStore } from '../services/protected-result-store.js';
+
+// Lazily shared default protection boundary for direct reaction/card probes
+// that do not inject a checker. Reads the same durable index the daemon writer
+// uses (config.session.dataDir). A read/construction failure is fail-closed by
+// the caller (the batch throws and every id is treated as protected).
+let defaultProtectionStore: ProtectedResultStore | undefined;
+function defaultProtectedMessageIds(messageIds: readonly string[], chatId?: string): Set<string> {
+  defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
+  return defaultProtectionStore.protectedMessageIds(messageIds, chatId);
+}
 
 // ─── Structured AST Types ────────────────────────────────────────────────────
 
@@ -1765,6 +1777,14 @@ export interface SessionHistoryRouteDeps {
     msg_type: string;
     body: { content: string };
   }, chatId?: string) => unknown;
+  /**
+   * Authoritative batch protection check for direct reaction probes. Returns the
+   * ids that must be withheld. When absent the handler uses the durable
+   * ProtectedResultStore on config.session.dataDir with a single index scan.
+   * A thrown error is fail-closed for the whole batch.
+   */
+  protectedMessageIds?: (messageIds: readonly string[], chatId?: string) =>
+    ReadonlySet<string> | string[] | Promise<ReadonlySet<string> | string[]>;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -1904,6 +1924,11 @@ export async function handleSessionHistoryGet(
   }
 
   try {
+    // Snapshot card fences before the slow Feishu fetch so a CardKit frame that
+    // lands in flight can win over the returned page's stale card (generation guard).
+    const cardFenceBaseline = typeof historyCache.captureCardFenceBaseline === 'function'
+      ? await historyCache.captureCardFenceBaseline(session, appId)
+      : undefined;
     const page = await listPage(appId, {
       scope: session.scope === 'chat' ? 'chat' : 'thread',
       chatId: session.chatId,
@@ -2054,7 +2079,7 @@ export async function handleSessionHistoryGet(
       // Projection and disk I/O happen after the response. The bounded memory
       // copy is immediately visible to the next cache-preferred open.
       try {
-        void historyCache.storeRemote(session, appId, responseBody)
+        void historyCache.storeRemote(session, appId, responseBody, { cardFenceBaseline })
           .catch(() => { /* cache projection must never change the history response */ });
       } catch { /* cache projection must never change the history response */ }
     }
@@ -2122,7 +2147,18 @@ export async function handleSessionHistoryReactionsGet(
   } catch {
     return sendJson(res, 200, { ok: true, reactionsByMessageId: {} });
   }
-  const safeIds = authorizedIds.filter(id => !protectedIds.has(id));
+  const cacheSafeIds = authorizedIds.filter(id => !protectedIds.has(id));
+  // Cache miss/eviction must not imply "unprotected": consult the durable
+  // ProtectedResultStore boundary (or an injected batch checker) once for every
+  // remaining id. A checker error is fail-closed for the whole batch.
+  const batchCheck = deps.protectedMessageIds ?? defaultProtectedMessageIds;
+  let storeProtected = new Set<string>();
+  try {
+    storeProtected = new Set(await batchCheck(cacheSafeIds, session.chatId));
+  } catch {
+    storeProtected = new Set(cacheSafeIds);
+  }
+  const safeIds = cacheSafeIds.filter(id => !storeProtected.has(id));
   if (safeIds.length === 0) {
     return sendJson(res, 200, { ok: true, reactionsByMessageId: {} });
   }

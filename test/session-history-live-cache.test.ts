@@ -244,6 +244,45 @@ describe('daemon live session-history write-through', () => {
     expect(afterFrame).not.toContain('SYNTHETIC_SECRET');
   });
 
+  it('collapses a disk-only raw card when a protected card frame misses hot memory', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-disk-card-'));
+    directories.push(directory);
+    // Tiny hot memory so the raw card is persisted to disk/unflushed but not hot.
+    const cache = new DaemonSessionHistoryCache({
+      directory, writeDebounceMs: 0, memoryMaxBytes: 1, diskMaxBytes: 64 * 1024 * 1024,
+    });
+    const current = session('s-disk-card');
+    const secret = 'DISK_RAW_SECRET_5623';
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_disk_card', msgType: 'interactive', content: 'card', createTime: 100,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: secret }] },
+      }],
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    const writer = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: () => { throw new Error('protection index down'); },
+    });
+    // Protected card frame; hot patch misses because memory is capped.
+    await writer.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: current.chatId, messageId: 'om_disk_card',
+      card: { schema: '2.0', elements: [] },
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    // A fresh cache recovering from disk must not restore the raw secret.
+    const recovered = new DaemonSessionHistoryCache({
+      directory, writeDebounceMs: 0, memoryMaxBytes: 64 * 1024 * 1024,
+    });
+    const snap = await recovered.read(current, 'cli_live');
+    const row = (snap?.messages as StructuredHistoryMessage[] | undefined)?.find(m => m.messageId === 'om_disk_card');
+    expect(row).toBeTruthy();
+    expect(JSON.stringify(row)).not.toContain(secret);
+    expect(row?.protectedRedacted).toBe(true);
+  });
+
   it('preserves a redactor-approved card title through the cache instead of the generic mask', async () => {
     const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-live-title-'));
     directories.push(protectRoot);

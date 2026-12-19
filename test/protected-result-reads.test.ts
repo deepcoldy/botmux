@@ -53,6 +53,17 @@ describe('protected result reads through production IM clients', () => {
       expect(result.items[0]).not.toHaveProperty('alternateRepresentation');
     }
   });
+  it('batch-protects only registered message ids in a single index scan', () => {
+    const store = new ProtectedResultStore(root);
+    const protectedIds = store.protectedMessageIds(
+      ['om_primary', 'om_file', 'om_ordinary', 'om_not_registered'],
+      ctx.chatId,
+    );
+    expect([...protectedIds].sort()).toEqual(['om_file', 'om_primary']);
+    expect(store.protectedMessageIds([], ctx.chatId).size).toBe(0);
+    // Chat scope is carried for non-message objects; message ids are globally unique.
+    expect(store.protectedMessageIds(['om_primary'], 'oc_other_chat').has('om_primary')).toBe(true);
+  });
   it('filters before full/index history search and raw card expansion, preserving ordinary text', async () => {
     request.mockResolvedValue({ code: 0, data: { items: [card(), message('om_ordinary', 'text', { text: 'ordinary message' })], has_more: false } });
     const rows = await listChatMessages('cli_other_reader', ctx.chatId, 50);

@@ -579,12 +579,15 @@ function resolveWireDelivery(input: WireDeliveryInput): WireVerdict {
   const rootConfirmed = binding.rootMessageId === undefined
     || (receipt.rootId !== undefined && receipt.rootId === binding.rootMessageId);
   const receiptConfirmsBinding = chatConfirmed && rootConfirmed;
-  // sessionId is internal and cannot be proven by a chat/root receipt; a
-  // non-verbatim foreign echo still needs the memo (absent here).
-  const sessionProven = binding.sessionId === undefined || verbatimEcho;
+  // sessionId is botmux-local routing context (not a Feishu locator that gates
+  // reaction/card/media authorization); the WARM memo still compares it exactly.
+  // A verbatim echo proves a fresh random-UUID send (the UUID is necessarily new)
+  // and must NOT confirm a caller-stable UUID cold replay, whose returned message
+  // id may belong to another chat/root even when the body text is identical.
+  const verbatimNewSend = !input.explicitUuid && verbatimEcho;
 
   if (receipt.content !== undefined) {
-    if (verbatimEcho || (receiptConfirmsBinding && sessionProven)) {
+    if (verbatimNewSend || receiptConfirmsBinding) {
       return upsert(receipt.content, messageId);
     }
     // Foreign provider echo whose binding is not fully confirmed: ambiguous
@@ -598,7 +601,7 @@ function resolveWireDelivery(input: WireDeliveryInput): WireVerdict {
   if (!input.explicitUuid) {
     return upsert(input.requestBody, messageId);
   }
-  if (receiptConfirmsBinding && sessionProven) {
+  if (receiptConfirmsBinding) {
     return upsert(input.requestBody, messageId);
   }
   return { ...WIRE_REJECT, messageId };

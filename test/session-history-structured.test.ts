@@ -11,6 +11,8 @@ import {
   recordCardSnapshot,
 } from '../src/dashboard/session-history-card-cache.js';
 import { getDaemonSessionHistoryCache } from '../src/dashboard/session-history-cache.js';
+import { config } from '../src/config.js';
+import { ProtectedResultStore, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 import {
   MAX_MEDIA_PROXY_BYTES,
   SessionHistoryAccessRegistry,
@@ -987,6 +989,54 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(body.reactionsByMessageId['om_open_default']).toBeTruthy();
     expect(JSON.stringify(body)).not.toContain('OPERATOR_SECRET_DEFAULT');
     expect(JSON.stringify(body)).not.toContain('OPERATOR_om_protected_default');
+  });
+
+  it('authoritatively blocks reactions when the cache misses but ProtectedResultStore has a delivered record', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-sec3-store',
+      chatId: 'oc_sec3',
+      rootMessageId: 'om_root_sec3',
+      scope: 'thread',
+      larkAppId: 'cli_sec3',
+    };
+    // Register a delivered protected message in the SAME durable data dir the
+    // handler's default checker reads. The history cache is intentionally cold.
+    const protection = new ProtectedResultStore(config.session.dataDir);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_sec3', pluginId: 'test-plugin', sessionId: 'sess-sec3-store',
+      turnId: 'om_sec3_turn', ownerUnionId: 'on_owner', chatId: 'oc_sec3',
+    };
+    protection.begin(ctx, 'receipt_sec3', 'c'.repeat(64));
+    protection.update(ctx, 'receipt_sec3', { message: { messageId: 'om_sec3_protected', kind: 'primary' } });
+    protection.update(ctx, 'receipt_sec3', { status: 'delivered' });
+
+    const registry = new SessionHistoryAccessRegistry();
+    registry.recordMessages(session.sessionId, session.chatId, ['om_sec3_protected']);
+    const reactionSpy = vi.fn(async () => [
+      { emojiType: 'THUMBSUP', operatorId: 'OPERATOR_SECRET_STORE', operatorType: 'user' },
+    ]);
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === session.sessionId ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => undefined,
+      errorText: e => String(e),
+      listMessageReactions: reactionSpy as any,
+      accessRegistry: registry,
+      // No historyCache dep -> handler uses the global cache (cold for this id)
+      // and then the durable ProtectedResultStore checker.
+    };
+    const r = makeMockRes();
+    await handleSessionHistoryReactionsGet(
+      makeMockReq('/api/sessions/sess-sec3-store/history/reactions?messageIds=om_sec3_protected'),
+      r.res,
+      session.sessionId,
+      deps,
+    );
+    expect(reactionSpy).not.toHaveBeenCalled();
+    expect(r.json().reactionsByMessageId).toEqual({});
+    expect(JSON.stringify(r.json())).not.toContain('OPERATOR_SECRET_STORE');
   });
 
   it('respects reaction batch concurrency limit and aggregates duplicates cleanly', async () => {

@@ -593,7 +593,7 @@ describe('daemon session-history memory and persistent cache', () => {
     expect((await cache.read(current, 'cli_history'))?.deferredCardIds).toContain('om_vless');
   });
 
-  it('does not let a slow remote page roll back a newer local CardKit frame (cardFence)', async () => {
+  it('does not let a slow remote page roll back a newer local CardKit frame (cardFence baseline)', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
     const current = session('s-fence-rollback');
@@ -603,6 +603,8 @@ describe('daemon session-history memory and persistent cache', () => {
         card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'ORIGINAL_CARD' }] },
       }],
     });
+    // Baseline captured at remote-request start (before the frame lands).
+    const baseline = await cache.captureCardFenceBaseline(current, 'cli_history');
     // A live CardKit frame lands locally and advances the per-message fence.
     cache.patchCachedMessage(current, 'cli_history', 'om_fence', message => ({
       ...message,
@@ -614,12 +616,39 @@ describe('daemon session-history memory and persistent cache', () => {
         messageId: 'om_fence', msgType: 'interactive', content: 'v2', createTime: 100, updateTime: 200,
         card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'STALE_REMOTE_CARD' }] },
       }],
-    });
+    }, { cardFenceBaseline: baseline });
     const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
       .find(m => m.messageId === 'om_fence')!;
     expect(JSON.stringify(row.card)).toContain('LOCAL_NEW_FRAME');
     expect(JSON.stringify(row.card)).not.toContain('STALE_REMOTE_CARD');
     expect(row.cardFence).toBeGreaterThan(0);
+  });
+
+  it('lets a genuine authoritative remote edit yield the fence when no frame raced the request', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-fence-yield');
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_yield', msgType: 'interactive', content: 'v1', createTime: 100, updateTime: 100,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'LOCAL_STALE' }] },
+      }],
+    });
+    cache.patchCachedMessage(current, 'cli_history', 'om_yield', message => ({
+      ...message,
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'LOCAL_STALE_FRAME' }] },
+    }));
+    // Direct authoritative remote write with no in-flight baseline -> remote wins.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_yield', msgType: 'interactive', content: 'v2', createTime: 100, updateTime: 200,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'REMOTE_NEWER_EDIT' }] },
+      }],
+    });
+    const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_yield')!;
+    expect(JSON.stringify(row.card)).toContain('REMOTE_NEWER_EDIT');
+    expect(JSON.stringify(row.card)).not.toContain('LOCAL_STALE_FRAME');
   });
 
   it('keeps deleted on a protected row when a later protected projection omits it', async () => {

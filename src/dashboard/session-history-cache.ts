@@ -261,6 +261,7 @@ function isProtected(message: StructuredHistoryMessage | undefined): boolean {
 function mergeLiveMessageLists(
   existing: readonly StructuredHistoryMessage[],
   incoming: readonly StructuredHistoryMessage[],
+  cardFenceBaseline?: ReadonlyMap<string, number>,
 ): StructuredHistoryMessage[] {
   const merged = new Map<string, { message: StructuredHistoryMessage; order: number }>();
   const senderPresentation = new Map<string, Pick<StructuredHistoryMessage, 'senderName' | 'senderAvatar' | 'avatarUrl'>>();
@@ -337,13 +338,16 @@ function mergeLiveMessageLists(
           parts: (nextMessage.parts ?? []).filter(part => part.type !== 'card'),
         };
       }
-      // A local CardKit frame advanced cardFence after the last page snapshot.
-      // A slow in-flight remote page can carry a numerically newer updateTime
-      // but causally older card content; let the frame win rather than rolling
-      // LOCAL_NEW_FRAME back to STALE_REMOTE_CARD. Fence-less cards still yield
-      // to version authority above (the versionless-card case).
-      const fenceProtected = typeof previous.cardFence === 'number' && previous.cardFence > 0
-        && previousHasFullCard;
+      // A local CardKit frame advanced cardFence DURING the remote request
+      // (fence > the baseline captured at request start). A slow in-flight page
+      // can carry a numerically newer updateTime but causally older card content;
+      // let the frame win once. When no baseline is supplied (direct authoritative
+      // storeRemote call) or the fence did not advance during the request, the
+      // remote edit is authoritative and may yield/clear the fence lock.
+      const baselineFence = cardFenceBaseline?.get(message.messageId) ?? 0;
+      const frameInFlight = cardFenceBaseline !== undefined
+        && typeof previous.cardFence === 'number' && previous.cardFence > baselineFence;
+      const fenceProtected = frameInFlight && previousHasFullCard;
       if (fenceProtected && message.card) {
         nextMessage = {
           ...nextMessage,
@@ -372,6 +376,7 @@ function mergeLiveMessageLists(
 function reconcileRemoteMessageWithMemory(
   current: StructuredHistoryMessage,
   remote: StructuredHistoryMessage,
+  cardFenceBaseline?: ReadonlyMap<string, number>,
 ): StructuredHistoryMessage {
   const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
   const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
@@ -388,9 +393,9 @@ function reconcileRemoteMessageWithMemory(
   // A response already in flight when an edit/recall arrives is a stale snapshot,
   // not authority to roll it back. Equal/newer remote versions still enrich.
   if (currentIsNewer || recallIsNewer || editMissingRemotely || exactCardWouldDowngrade) {
-    return mergeLiveMessageLists([remote], [current])[0]!;
+    return mergeLiveMessageLists([remote], [current], cardFenceBaseline)[0]!;
   }
-  return mergeLiveMessageLists([current], [remote])[0]!;
+  return mergeLiveMessageLists([current], [remote], cardFenceBaseline)[0]!;
 }
 
 function stripLiveTail(message: StructuredHistoryMessage): StructuredHistoryMessage {
@@ -402,13 +407,16 @@ function stripLiveTail(message: StructuredHistoryMessage): StructuredHistoryMess
 function reconcileRemotePage(
   current: readonly StructuredHistoryMessage[],
   remote: readonly StructuredHistoryMessage[],
+  cardFenceBaseline?: ReadonlyMap<string, number>,
 ): StructuredHistoryMessage[] {
   const currentById = new Map(current.map(message => [message.messageId, message]));
   const reconciled = remote.map(remoteMessage => {
     const existing = remoteMessage?.messageId ? currentById.get(remoteMessage.messageId) : undefined;
     // A remote page that contains this id confirms it; it is no longer an
     // unconfirmed live tail, even when the local version wins on content.
-    return stripLiveTail(existing ? reconcileRemoteMessageWithMemory(existing, remoteMessage) : remoteMessage);
+    return stripLiveTail(existing
+      ? reconcileRemoteMessageWithMemory(existing, remoteMessage, cardFenceBaseline)
+      : remoteMessage);
   });
   const remoteIds = new Set(reconciled.map(message => message?.messageId).filter(Boolean));
   // The authoritative latest page spans [minTime, maxTime]. A live tail is only
@@ -635,7 +643,7 @@ export class DaemonSessionHistoryCache {
     deferredCardCount?: unknown;
     deferredCardIds?: unknown;
     messages?: unknown;
-  }): Promise<boolean> {
+  }, options: { cardFenceBaseline?: ReadonlyMap<string, number> } = {}): Promise<boolean> {
     const run = async (): Promise<boolean> => {
       if (!Array.isArray(body.messages)) return false;
       for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -647,7 +655,11 @@ export class DaemonSessionHistoryCache {
         const previous = Array.isArray(existing?.messages)
           ? existing.messages as StructuredHistoryMessage[]
           : [];
-        const messages = reconcileRemotePage(previous, body.messages as StructuredHistoryMessage[]);
+        const messages = reconcileRemotePage(
+          previous,
+          body.messages as StructuredHistoryMessage[],
+          options.cardFenceBaseline,
+        );
         const visibleIds = new Set(messages.map(message => message.messageId));
         const deferredCardIds = [...new Set([
           ...cachedDeferredIds(existing?.deferredCardIds),
@@ -666,6 +678,32 @@ export class DaemonSessionHistoryCache {
     const result = this.mutationChain.then(run, run);
     this.mutationChain = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  /**
+   * Capture per-message cardFence values at remote-request start. Pass the result
+   * to storeRemote({ cardFenceBaseline }) so a CardKit frame landing while the
+   * page fetch is in flight can be distinguished from a later authoritative edit.
+   */
+  async captureCardFenceBaseline(
+    session: SessionHistorySessionRecord,
+    larkAppId: string,
+  ): Promise<Map<string, number>> {
+    const baseline = new Map<string, number>();
+    try {
+      const snapshot = await this.read(session, larkAppId);
+      for (const message of (Array.isArray(snapshot?.messages) ? snapshot.messages : []) as StructuredHistoryMessage[]) {
+        if (typeof message.cardFence === 'number' && message.messageId) {
+          baseline.set(message.messageId, message.cardFence);
+        }
+      }
+    } catch {
+      // Baseline unreadable: keep the empty map (defined, not undefined), so any
+      // existing fence is conservatively treated as racing this request and is
+      // not rolled back by a stale page. The next successful capture re-enables
+      // generation-scoped yielding; this is a one-request degradation, not a lock.
+    }
+    return baseline;
   }
 
   /** Serialize incremental reads/merges so two live events cannot lose each other. */

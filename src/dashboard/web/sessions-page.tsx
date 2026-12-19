@@ -1175,9 +1175,14 @@ export function HistoryModal(props: {
     props.onClose();
   }, [props.onClose]);
   const handleDialogOpen = useCallback(() => setDialogVisible(true), []);
+  // Recover visibility from the committed open state. A same-batch close+reopen
+  // can skip the intermediate null commit, so the native onOpen callback (which
+  // fires once per showModal) does not re-run and dialogVisible would stay false,
+  // disabling the stick-to-bottom pin for the reopened generation.
+  const historyOpenGeneration = props.state?.openGeneration;
   useEffect(() => {
-    if (!props.state) setDialogVisible(false);
-  }, [props.state]);
+    setDialogVisible(Boolean(props.state));
+  }, [props.state, historyOpenGeneration]);
   const handleLoadMore = useCallback(() => {
     releaseStickiness();
     props.onLoadMore?.();
