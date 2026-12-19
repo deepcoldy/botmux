@@ -15,7 +15,9 @@ import type {
   SessionHistorySessionRecord,
   StructuredHistoryMessage,
 } from '../src/dashboard/session-history-structured.js';
-import { PROTECTED_RESULT_PLACEHOLDER, PROTECTED_TITLE_PREFIX } from '../src/services/protected-result-store.js';
+import { PROTECTED_RESULT_PLACEHOLDER, PROTECTED_TITLE_PREFIX, ProtectedResultStore, type ProtectedResultContext } from '../src/services/protected-result-store.js';
+import { config } from '../src/config.js';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const directories: string[] = [];
 function tempDirectory(): string {
@@ -927,4 +929,62 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(await recovered.read(session('s-global-0'), 'cli_history')).toBeDefined();
     expect(await recovered.read(session('s-global-1'), 'cli_history')).toBeUndefined();
   }, 20_000);
+
+  it('fails closed when the quarantine marker access returns a non-ENOENT error', async () => {
+    const directory = tempDirectory();
+    const current = session('s-r19-eacces');
+    // A real raw snapshot exists; without fail-closed marker handling it would be served.
+    writeSnapshot(directory, current, [{ messageId: 'om_eacces', msgType: 'text', content: 'EACCES_RAW_SECRET', createTime: 1 }]);
+    const cache = new DaemonSessionHistoryCache({ directory });
+    const marker = join(directory, `${createHash('sha256').update(current.sessionId).digest('hex')}.json.quarantined`);
+    writeFileSync(marker, '{}');
+    const accessSpy = vi.spyOn(fs, 'access').mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+    try {
+      const snap = await cache.read(current, 'cli_history');
+      expect(snap).toBeUndefined();
+    } finally {
+      accessSpy.mockRestore();
+    }
+  });
+
+  it('blocks a real new-process restart from serving raw content when the ledger protects the message', async () => {
+    const directory = tempDirectory();
+    const current = session('s-r19-sub');
+    writeSnapshot(directory, current, [{
+      messageId: 'om_r19_sub', msgType: 'interactive', content: 'card', createTime: 1,
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'RESTART_LEDGER_SECRET' }] },
+    }]);
+    // Durable protection ledger in the canonical data dir the subprocess reads.
+    const store = new ProtectedResultStore(config.session.dataDir);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_history', pluginId: 'test', sessionId: current.sessionId,
+      turnId: 'om_r19_turn', ownerUnionId: 'on_owner', chatId: current.chatId,
+    };
+    store.begin(ctx, 'receipt_r19', 'a'.repeat(64));
+    store.update(ctx, 'receipt_r19', { message: { messageId: 'om_r19_sub', kind: 'primary' } });
+    store.update(ctx, 'receipt_r19', { status: 'delivered' });
+
+    const output = await new Promise<string>((resolve, reject) => {
+      const child = spawnTsEvalWithRepoImports(
+        `
+        const { DaemonSessionHistoryCache } = await import('./src/dashboard/session-history-cache.js');
+        const cache = new DaemonSessionHistoryCache({ directory: process.env.R19_CACHE_DIR });
+        const snap = await cache.read({
+          sessionId: process.env.R19_SESSION_ID, larkAppId: 'cli_history',
+          chatId: 'oc_s-r19-sub', rootMessageId: 'om_root_s-r19-sub', scope: 'thread',
+        }, 'cli_history');
+        console.log('R19CHILD ' + JSON.stringify(snap ?? null));
+        `,
+        { env: { ...process.env, R19_CACHE_DIR: directory, R19_SESSION_ID: current.sessionId } },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.on('data', chunk => { stdout += String(chunk); });
+      child.stderr?.on('data', chunk => { stderr += String(chunk); });
+      child.on('error', reject);
+      child.on('close', code => (code === 0 ? resolve(stdout) : reject(new Error(`child exit ${code}: ${stderr}`))));
+    });
+    expect(output).not.toContain('RESTART_LEDGER_SECRET');
+    expect(output).toContain('R19CHILD null');
+  }, 30_000);
 });

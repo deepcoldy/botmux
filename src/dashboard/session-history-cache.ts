@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { config } from '../config.js';
 import { atomicWriteFile, isAtomicWriteTempName } from '../utils/atomic-write.js';
-import { PROTECTED_RESULT_PLACEHOLDER, PROTECTED_TITLE_PREFIX } from '../services/protected-result-store.js';
+import { PROTECTED_RESULT_PLACEHOLDER, PROTECTED_TITLE_PREFIX, ProtectedResultStore } from '../services/protected-result-store.js';
 import type {
   SessionHistorySessionRecord,
   StructuredHistoryMessage,
@@ -73,6 +73,14 @@ export interface DaemonHistoryCacheOptions {
   maxMessages?: number;
   ttlMs?: number;
   writeDebounceMs?: number;
+  /**
+   * Authoritative protection ledger consulted on disk-load so a stale raw
+   * snapshot cannot be served to a restart / second process even when every
+   * cache-dir mutation (write/unlink/marker) failed. Defaults to the durable
+   * ProtectedResultStore under config.session.dataDir. A thrown error is fail-closed.
+   */
+  protectedMessageIds?: (messageIds: readonly string[], chatId?: string) =>
+    Iterable<string> | Promise<Iterable<string>>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -533,6 +541,8 @@ export class DaemonSessionHistoryCache {
   private indexPromise: Promise<void> | undefined;
   private writeChain: Promise<void> = Promise.resolve();
   private mutationChain: Promise<void> = Promise.resolve();
+  private readonly protectedMessageIdsAuthority?: DaemonHistoryCacheOptions['protectedMessageIds'];
+  private defaultProtectionStore?: ProtectedResultStore;
 
   constructor(options: DaemonHistoryCacheOptions) {
     this.directory = options.directory;
@@ -547,6 +557,31 @@ export class DaemonSessionHistoryCache {
     )));
     this.ttlMs = Math.max(1, Math.floor(options.ttlMs ?? DAEMON_HISTORY_TTL_MS));
     this.writeDebounceMs = Math.max(0, Math.floor(options.writeDebounceMs ?? DAEMON_HISTORY_WRITE_DEBOUNCE_MS));
+    this.protectedMessageIdsAuthority = options.protectedMessageIds;
+  }
+
+  /**
+   * Cross-process fail-closed check for a disk snapshot: consult the independent
+   * authoritative protection ledger. Returns true when any message in the page is
+   * currently protected (durable delivery or active fence). Any checker error is
+   * treated as protected so a restart never serves unverified raw content.
+   */
+  private async diskSnapshotIsProtected(snapshot: DaemonHistorySnapshot): Promise<boolean> {
+    const ids = snapshot.messages.map(message => message.messageId).filter(Boolean);
+    if (ids.length === 0) return false;
+    try {
+      let protectedIds: Iterable<string>;
+      if (this.protectedMessageIdsAuthority) {
+        protectedIds = await this.protectedMessageIdsAuthority(ids, snapshot.binding.chatId);
+      } else {
+        this.defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
+        protectedIds = this.defaultProtectionStore.protectedMessageIds(ids, snapshot.binding.chatId);
+      }
+      const set = new Set(protectedIds);
+      return ids.some(id => set.has(id));
+    } catch {
+      return true;
+    }
   }
 
   get memoryEntryCount(): number {
@@ -599,6 +634,10 @@ export class DaemonSessionHistoryCache {
         await this.removeDisk(session.sessionId);
         return undefined;
       }
+      // Independent authoritative protection ledger: even when every cache-dir
+      // mutation (write/unlink/marker) failed and the raw file survived, a restart
+      // must not serve a snapshot containing a currently-protected message.
+      if (await this.diskSnapshotIsProtected(snapshot)) return undefined;
       this.promoteDisk(session.sessionId);
       const currentVersion = this.writeVersions.get(session.sessionId);
       if (currentVersion !== versionRecord || currentVersion.value !== versionAtStart) {
@@ -1302,8 +1341,10 @@ export class DaemonSessionHistoryCache {
     try {
       await fs.access(this.quarantineMarkerPath(sessionId));
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // Only a definitive ENOENT means "no marker". EACCES/EIO/unknown errors
+      // must fail closed rather than treat an unreadable marker as absent.
+      return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ? false : true;
     }
   }
 
@@ -1324,21 +1365,44 @@ export class DaemonSessionHistoryCache {
       this.timers.delete(sessionId);
     }
     quarantinedDiskKeys.add(quarantineRegistryKey(this.directory, sessionId));
-    let unlinked = false;
+    const markerPath = this.quarantineMarkerPath(sessionId);
+    const meta = this.disk.get(sessionId);
+    const rawPath = meta ? join(this.directory, meta.file) : join(this.directory, this.fileFor(sessionId));
+
+    let isolated = false;
+    // 1) Atomically RENAME the stale snapshot onto the sidecar name. This is a
+    //    metadata operation that needs no content write and the result is ignored
+    //    by ensureIndex's CACHE_FILE_RE, so it survives injected persist/writeFile
+    //    failures that reject content writes.
     try {
-      await this.removeDisk(sessionId);
-      unlinked = true;
-    } catch { /* unlink failed (EACCES/EROFS): fall back to a marker */ }
-    let markerWritten = false;
-    try {
-      await fs.writeFile(
-        this.quarantineMarkerPath(sessionId),
-        JSON.stringify({ at: this.now(), reason: 'protection_flush_failed' }),
-        { mode: 0o600 },
-      );
-      markerWritten = true;
-    } catch { /* marker unavailable: process registry remains */ }
-    return unlinked || markerWritten;
+      await fs.rename(rawPath, markerPath);
+      isolated = true;
+    } catch { /* rename blocked: try unlink */ }
+    // 2) Unlink the stale entry (also updates the in-memory disk index).
+    if (!isolated) {
+      try {
+        await this.removeDisk(sessionId);
+        isolated = true;
+      } catch { /* unlink failed: try a marker write */ }
+    }
+    // 3) Ensure a durable marker exists at the sidecar path.
+    if (!isolated) {
+      try {
+        await fs.access(markerPath);
+        isolated = true;
+      } catch {
+        try {
+          await fs.writeFile(
+            markerPath,
+            JSON.stringify({ at: this.now(), reason: 'protection_flush_failed' }),
+            { mode: 0o600 },
+          );
+          isolated = true;
+        } catch { /* every cache-dir mutation failed */ }
+      }
+    }
+    this.disk.delete(sessionId);
+    return isolated;
   }
 
   /**
