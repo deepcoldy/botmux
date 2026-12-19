@@ -9,6 +9,7 @@ import {
   readFileSync,
   readSync,
   realpathSync,
+  rmdirSync,
   statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -19,7 +20,8 @@ import type { CliAdapter, McpGatewayInstallSpec } from '../../../adapters/cli/ty
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../../../utils/atomic-write.js';
 import { withFileLockSync } from '../../../utils/file-lock.js';
 import { expandHomePath } from '../../../utils/working-dir.js';
-import { isPluginRegistryCompleteForCleanup, readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import { assertValidPluginId } from '../ids.js';
 import { pluginRegistryPath } from '../paths.js';
 import {
   QODER_DEFAULT_DIR_NAME,
@@ -288,11 +290,39 @@ function ensureCodexEntry(path: string, entry: GatewayEntry): boolean {
   return true;
 }
 
+function isOwnedCodexBotmuxTable(tomlText: string): boolean {
+  if (tomlText.includes(GATEWAY_START) || tomlText.includes(GATEWAY_END)) return true;
+  try {
+    const parsed = parseToml(tomlText) as Record<string, unknown>;
+    const servers = parsed.mcp_servers;
+    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return false;
+    const botmux = (servers as Record<string, unknown>).botmux;
+    if (!botmux || typeof botmux !== 'object' || Array.isArray(botmux)) return false;
+    const rec = botmux as Record<string, unknown>;
+    if (Array.isArray(rec.args) && rec.args.length === 2 && rec.args[0] === 'mcp' && rec.args[1] === 'serve') {
+      return true;
+    }
+    if (Array.isArray(rec.env_vars) && rec.env_vars.some(v => v === 'BOTMUX_MCP_GATEWAY_SOCKET' || v === 'BOTMUX_SESSION_ID')) {
+      return true;
+    }
+    const env = rec.env;
+    if (env && typeof env === 'object' && !Array.isArray(env) && (env as Record<string, unknown>)[MCP_GATEWAY_OWNER_ENV] === '1') {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function removeCodexEntry(path: string): boolean {
   if (!existsSync(path)) return false;
   const current = readFileSync(path, 'utf-8');
-  const withoutOwned = dropMarkerLines(stripLegacyPluginBlocks(current), GATEWAY_START, GATEWAY_END);
-  const cleaned = stripCodexBotmuxSections(withoutOwned);
+  const withoutLegacyBlocks = stripLegacyPluginBlocks(current);
+  const withoutLegacyNames = stripCodexNamedMcpSections(withoutLegacyBlocks, legacyMaterializedCodexNames());
+  const cleaned = isOwnedCodexBotmuxTable(current)
+    ? stripCodexBotmuxSections(dropMarkerLines(withoutLegacyNames, GATEWAY_START, GATEWAY_END))
+    : withoutLegacyNames.trimEnd();
   const next = cleaned ? `${cleaned}\n` : '';
   if (next === current || sameCodexToml(next, current)) return false;
   atomicWriteFileSync(path, next, { mode: 0o600 });
@@ -463,20 +493,42 @@ function ensureClaudeEntry(path: string, entry: GatewayEntry): boolean {
 }
 
 function removeClaudeEntry(path: string): boolean {
-  const snap = readJsonConfigSnapshot(path);
-  if (snap.raw === undefined) return false;
-  const servers = snap.data.mcpServers;
-  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return false;
-  const record = servers as Record<string, unknown>;
-  if (!isOwnedJsonEntry(record.botmux)) return false;
-  const { botmux: _removed, ...rest } = record;
-  const next = { ...snap.data, mcpServers: rest };
-  assertSafeJsonWriteTarget(path);
-  atomicWriteFileSync(path, `${JSON.stringify(next, null, 2)}\n`, {
-    mode: 0o600,
-    followTargetSymlink: false,
-  });
-  return true;
+  // Fast read-only pre-check before acquiring Claude's mkdir lock.
+  const precheck = readJsonConfigSnapshot(path);
+  if (precheck.raw === undefined) return false;
+  const preServers = precheck.data.mcpServers;
+  if (!preServers || typeof preServers !== 'object' || Array.isArray(preServers)) return false;
+  if (!isOwnedJsonEntry((preServers as Record<string, unknown>).botmux)) return false;
+
+  // Match Claude's shared mkdir-lock protocol (see updateClaudeStateFile in
+  // claude-folder-trust.ts) so concurrent state writes are never clobbered.
+  const lock = `${path}.lock`;
+  try {
+    mkdirSync(lock, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      throw new Error('cli_mcp_json_config_changed');
+    }
+    throw err;
+  }
+  try {
+    const snap = readJsonConfigSnapshot(path);
+    if (snap.raw === undefined) return false;
+    const servers = snap.data.mcpServers;
+    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return false;
+    const record = servers as Record<string, unknown>;
+    if (!isOwnedJsonEntry(record.botmux)) return false;
+    const { botmux: _removed, ...rest } = record;
+    const next = { ...snap.data, mcpServers: rest };
+    assertSafeJsonWriteTarget(path);
+    atomicWriteFileSync(path, `${JSON.stringify(next, null, 2)}\n`, {
+      mode: 0o600,
+      followTargetSymlink: false,
+    });
+    return true;
+  } finally {
+    try { rmdirSync(lock); } catch { /* best effort */ }
+  }
 }
 
 function managedJsonServers(data: Record<string, unknown>): Record<string, unknown> {
@@ -996,15 +1048,46 @@ function configPath(spec: McpGatewayInstallSpec): string {
   return expandHomePath(spec.configPath);
 }
 
+/**
+ * Lock-free, single-snapshot check for whether any installed plugin declares
+ * an MCP server contribution.
+ *
+ * Returns `false` only when the registry file is confirmed missing (`ENOENT`)
+ * or parses cleanly as a valid v1 registry with zero MCP contributions. Any
+ * read error (e.g. `EACCES`), corrupt JSON, or unrecognized plugin record
+ * fails open (`true`) so a needed gateway is never stripped.
+ */
 export function hasRegisteredPluginMcpServers(): boolean {
+  let text: string;
   try {
-    const registryFile = pluginRegistryPath();
-    if (!existsSync(registryFile)) return false;
-    if (!isPluginRegistryCompleteForCleanup()) return true;
-    const registry = readPluginRegistry();
-    return Object.values(registry.plugins).some(record => Boolean(record.contributions?.mcp));
+    text = readFileSync(pluginRegistryPath(), 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(text) as { schemaVersion?: unknown; plugins?: unknown };
+    if (
+      !parsed
+      || typeof parsed !== 'object'
+      || Array.isArray(parsed)
+      || parsed.schemaVersion !== 1
+      || !parsed.plugins
+      || typeof parsed.plugins !== 'object'
+      || Array.isArray(parsed.plugins)
+    ) {
+      return true;
+    }
+    for (const [id, raw] of Object.entries(parsed.plugins as Record<string, unknown>)) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return true;
+      const rec = raw as Record<string, unknown>;
+      if (rec.id !== id || !rec.packageName || !rec.version || !rec.manifest) return true;
+      try { assertValidPluginId(id); } catch { return true; }
+      const contributions = rec.contributions as { mcp?: unknown } | undefined;
+      if (contributions?.mcp !== undefined) return true;
+    }
+    return false;
   } catch {
-    // Fail-open on unreadable/corrupt registry so we never strip a needed gateway.
     return true;
   }
 }
@@ -1063,6 +1146,7 @@ export function syncGatewayEntry(
   adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
   opts?: { entry?: GatewayEntry; required?: boolean },
 ): GatewayEntryReport {
+  if (!adapter.mcpGateway) return { cliId: adapter.id, state: 'adapter-required' };
   const shouldInstall = opts?.required ?? hasRegisteredPluginMcpServers();
   return shouldInstall
     ? ensureGatewayEntry(adapter, opts?.entry)

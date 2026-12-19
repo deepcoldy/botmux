@@ -4877,6 +4877,12 @@ async function prepareCliPluginGenerationAndGateway(
     }
   }
   if (adapter.mcpGateway && (manifest?.entries.length || cfg.substituteReadOnly)) {
+    // Reconcile the shared-home gateway entry when a session starts or restarts
+    // after the first MCP plugin was enabled without a daemon restart.
+    if (!isolatedRpcHome && (!cfg.cliInstanceBinding || cfg.cliInstanceBinding.source === 'legacy')) {
+      const report = ensureGatewayEntry(adapter);
+      if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+    }
     await startAndRecordSessionMcpGatewayHost(cfg.sessionId);
     log(`[mcp-gateway] trusted host listening for ${manifest?.entries.length ?? 0} plugin server(s)${cfg.substituteReadOnly ? ' with substitute session reads' : ''}`);
   } else {

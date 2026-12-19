@@ -61,10 +61,16 @@ if (directCoreOnly) {
   // Claude waits for the context claim on each prompt. Riff keeps its host
   // dispatch in the full CLI, and this local hook owns its stdout flush.
   await (await import('./services/user-prompt-hook-command.js')).runUserPromptHook();
-} else if (process.argv[2] === 'mcp' && process.argv[3] === 'serve' && process.argv.length === 4) {
+} else if (
+  process.argv[2] === 'mcp'
+  && process.argv[3] === 'serve'
+  && process.argv.length === 4
+  && process.env.BOTMUX_RIFF_HOST_TOOLS !== '1'
+) {
   // mcp serve is spawned by CLI runtimes (Codex, Antigravity, etc.) as a stdio
   // relay process. Enter the leaf gateway module directly instead of evaluating
-  // the full cli.js command dispatch graph.
+  // the full cli.js command dispatch graph. Riff host-tool routing stays on the
+  // full dispatcher, matching session-ready and user-prompt-hook above.
   if (!process.env.SESSION_DATA_DIR?.trim()) {
     const { resolveBotmuxDataDir } = await import('./core/data-dir.js');
     process.env.SESSION_DATA_DIR = resolveBotmuxDataDir();
