@@ -256,9 +256,9 @@ export class SessionHistoryLiveWriter {
           // Hot patch only updated memory and scheduled the long-debounced disk
           // write. Flush the protected projection atomically before observe()
           // resolves so an immediate restart / second cache cannot recover the old
-          // raw card from the on-disk entry. flushSessionNow retains the unflushed
-          // entry on write failure for a later retry.
-          await this.cache.flushSessionNow(session.sessionId);
+          // raw card from the on-disk entry. If the write cannot be made durable,
+          // quarantine the stale raw file (cross-process fail-closed).
+          await this.cache.flushProtectionOrQuarantine(session.sessionId);
         }
         // The revision invalidates the browser LRU even when the daemon snapshot
         // was cold and this frame patched nothing.
@@ -410,9 +410,10 @@ export class SessionHistoryLiveWriter {
     });
     // A protection-marked live projection must be durable before observe()
     // resolves: mergeMessages only schedules a debounced disk write, so an
-    // immediate restart could otherwise restore the prior raw row.
+    // immediate restart could otherwise restore the prior raw row. On durable
+    // write failure quarantine the stale disk entry (cross-process fail-closed).
     if (protectedRedacted || fenceOnly) {
-      await this.cache.flushSessionNow(session.sessionId);
+      await this.cache.flushProtectionOrQuarantine(session.sessionId);
     }
   }
 

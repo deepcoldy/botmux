@@ -222,7 +222,7 @@ function keepPreviousLiveMessage(
  * subtree. Only identity, sender presentation and timestamps survive. The flag
  * is sticky across merges and writes.
  */
-function toProtectedProjection(message: StructuredHistoryMessage, transientFence = false): StructuredHistoryMessage {
+export function toProtectedProjection(message: StructuredHistoryMessage, transientFence = false): StructuredHistoryMessage {
   // A cardTitleOnly redaction is an explicitly approved safe text projection
   // whose content carries the stable title prefix. Preserve that title; every
   // other protected row collapses to the generic placeholder. A dirty flagged
@@ -901,11 +901,11 @@ export class DaemonSessionHistoryCache {
         if (target.protectedRedacted === true) {
           // Already durably folded; durable protection is stronger than a fence.
           // Still make sure any pending projection is durable before success.
-          return this.flushSessionNow(session.sessionId);
+          return this.flushProtectionOrQuarantine(session.sessionId);
         }
         if (wantFence && target.protectionFence === true) {
           // Already a transient fence mask; persist it durably for the window.
-          return this.flushSessionNow(session.sessionId);
+          return this.flushProtectionOrQuarantine(session.sessionId);
         }
         const nextMessages = [...messages];
         nextMessages[index] = toProtectedProjection(target, wantFence);
@@ -913,8 +913,9 @@ export class DaemonSessionHistoryCache {
         if (!stored) return false;
         // The fold is a security boundary: resolve only once the protected
         // projection is atomically on disk, so an immediate restart/new cache
-        // cannot recover the pre-fold raw row from the old disk entry.
-        return this.flushSessionNow(session.sessionId);
+        // cannot recover the pre-fold raw row from the old disk entry. If the
+        // atomic write cannot be made durable, quarantine the stale raw file.
+        return this.flushProtectionOrQuarantine(session.sessionId);
       }
       return false;
     };
@@ -1232,8 +1233,10 @@ export class DaemonSessionHistoryCache {
    * and await the disk write. Security folds must not resolve while the pre-fold
    * raw JSON is still the only copy on disk: a crash or a fresh cache opened in
    * the window would restore the secret. Cancels the debounce timer so the
-   * scheduled write cannot race this flush. Returns false when there is nothing
-   * valid to flush or the atomic write failed (caller treats it as not durable).
+   * scheduled write cannot race this flush. Retries transient atomic-write
+   * failures a bounded number of times. Returns false when there is nothing valid
+   * to flush or the atomic write failed after retries (caller must fail closed,
+   * e.g. quarantine the stale disk entry).
    */
   async flushSessionNow(sessionId: string): Promise<boolean> {
     const timer = this.timers.get(sessionId);
@@ -1256,7 +1259,20 @@ export class DaemonSessionHistoryCache {
       return false;
     }
     const json = entry.json;
-    const write = this.writeChain.then(() => this.persist(snapshot, json));
+    const write = this.writeChain.then(async () => {
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await this.persist(snapshot, json);
+          lastError = undefined;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 20 * 2 ** attempt));
+        }
+      }
+      if (lastError !== undefined) throw lastError;
+    });
     this.writeChain = write.then(() => undefined, () => undefined);
     try {
       await write;
@@ -1265,6 +1281,36 @@ export class DaemonSessionHistoryCache {
     }
     if (this.unflushed.get(sessionId)?.json === json) this.unflushed.delete(sessionId);
     return true;
+  }
+
+  /**
+   * Cross-process fail-closed quarantine: when a protection projection cannot be
+   * durably written, remove the stale on-disk snapshot for the session so a
+   * restart / second cache cannot load the pre-protection raw entry. The live
+   * in-memory protected projection remains available to the current process.
+   * Best effort: a second failure here is environmental and cannot be solved by
+   * the cache, but the caller must not report the fold as durable.
+   */
+  async quarantineStaleDiskSnapshot(sessionId: string): Promise<void> {
+    const timer = this.timers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(sessionId);
+    }
+    try {
+      await this.removeDisk(sessionId);
+    } catch { /* unlink failure: nothing more the cache can do */ }
+  }
+
+  /**
+   * Durably persist a security projection; if the atomic write keeps failing,
+   * quarantine the stale raw disk entry so no other process can restore it.
+   * Returns whether the protected projection is durably on disk.
+   */
+  async flushProtectionOrQuarantine(sessionId: string): Promise<boolean> {
+    if (await this.flushSessionNow(sessionId)) return true;
+    await this.quarantineStaleDiskSnapshot(sessionId);
+    return false;
   }
 
   private async persist(snapshot: DaemonHistorySnapshot, json: string): Promise<void> {

@@ -1084,6 +1084,18 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     const reactionSpy = vi.fn(async () => [{ emojiType: 'OK', operatorId: 'LATE_OPERATOR_SECRET' }]);
     let fenceActive = false;
     const chatFenceActive = vi.fn(async () => fenceActive);
+    // Synchronous authoritative redactor mirroring the real store: masks every
+    // row with a fence marker while the fence is active.
+    const redactMessage = vi.fn((raw: any) => {
+      if (!fenceActive) return raw;
+      return {
+        message_id: raw?.message_id,
+        chat_id: raw?.chat_id,
+        msg_type: 'text',
+        body: { content: JSON.stringify({ text: PROTECTED_RESULT_PLACEHOLDER }) },
+        __protectionFence: true,
+      };
+    });
     const deps: SessionHistoryRouteDeps = {
       findSessionRecord: id => (id === 'sess-late-fence' ? session : undefined),
       resolveAppId: s => s.larkAppId,
@@ -1095,6 +1107,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       resolveMergedCardContent: resolveSpy as any,
       listMessageReactions: reactionSpy as any,
       chatFenceActive,
+      redactMessage: redactMessage as any,
       getUserProfile: vi.fn(async () => null) as any,
       listChatBotMembers: vi.fn(async () => []) as any,
       historyCache: { read: vi.fn(async () => undefined), storeRemote: vi.fn(async () => true) } as any,
@@ -1175,6 +1188,111 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     } finally {
       deleteCardSnapshot('om_a_side');
     }
+  });
+
+  it('re-masks when protection becomes durable (delivered) during the slow resolve', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-durable-late', chatId: 'oc_dl', scope: 'thread',
+      rootMessageId: 'om_root_dl', larkAppId: 'cli_dl',
+    };
+    const listSpy = vi.fn(async () => ({
+      messages: [
+        {
+          message_id: 'om_durable_late', msg_type: 'text', create_time: '1732950000000',
+          root_id: 'om_root_dl', sender: { id: 'ou_u', sender_type: 'user' },
+          body: { content: JSON.stringify({ text: 'DURABLE_LATE_SECRET' }) },
+        },
+        {
+          message_id: 'om_durable_card', msg_type: 'interactive', create_time: '1732950010000',
+          root_id: 'om_root_dl', sender: { id: 'cli_dl', sender_type: 'app' },
+          body: { content: JSON.stringify({ elements: [[{ tag: 'text', text: '请升级至最新版本客户端' }]] }) },
+        },
+      ],
+      hasMore: false,
+    }));
+    let releaseResolve: () => void = () => undefined;
+    const gate = new Promise<void>(resolve => { releaseResolve = resolve; });
+    const resolveSpy = vi.fn(async () => { await gate; return { text: 'c', structuredContent: JSON.stringify({ schema: '2.0', body: { elements: [] } }) }; });
+    const reactionSpy = vi.fn(async () => [{ emojiType: 'OK', operatorId: 'DURABLE_LATE_OPERATOR_om_durable_late' }]);
+    let durable = false;
+    const redactMessage = vi.fn((raw: any) => {
+      if (!durable) return raw;
+      return {
+        message_id: raw?.message_id, chat_id: raw?.chat_id, msg_type: 'text',
+        body: { content: JSON.stringify({ text: PROTECTED_RESULT_PLACEHOLDER }) },
+      }; // durable: no __protectionFence marker
+    });
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-durable-late' ? session : undefined),
+      resolveAppId: s => s.larkAppId, isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: e => String(e),
+      listSessionMessagesPage: listSpy as any, resolveMergedCardContent: resolveSpy as any,
+      listMessageReactions: reactionSpy as any, redactMessage: redactMessage as any,
+      getUserProfile: vi.fn(async () => null) as any, listChatBotMembers: vi.fn(async () => []) as any,
+      historyCache: { read: vi.fn(async () => undefined), storeRemote: vi.fn(async () => true) } as any,
+    };
+    const r = makeMockRes();
+    const request = handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-durable-late/history?includeReactions=1&cache=prefer'),
+      r.res, 'sess-durable-late', deps,
+    );
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalled(), { timeout: 5_000 });
+    durable = true; // begin -> register -> delivered while resolver blocked
+    releaseResolve();
+    await request;
+    expect(r.status).toBe(200);
+    expect(reactionSpy).not.toHaveBeenCalledWith('cli_dl', 'om_durable_late', expect.anything());
+    const data = r.json();
+    expect(JSON.stringify(data)).not.toContain('DURABLE_LATE_SECRET');
+    expect(JSON.stringify(data)).not.toContain('DURABLE_LATE_OPERATOR_om_durable_late');
+    const row = data.messages.find((m: any) => m.messageId === 'om_durable_late');
+    expect(row.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.reactions).toEqual([]);
+  });
+
+  it('uses the canonical projection at send time, stripping mentions and reference ids', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-canonical', chatId: 'oc_canon', scope: 'thread',
+      rootMessageId: 'om_root_canon', larkAppId: 'cli_canon',
+    };
+    const rawWithRefs = {
+      message_id: 'om_canon', msg_type: 'text', create_time: '1732950000000',
+      root_id: 'om_root', parent_id: 'om_parent_sensitive', thread_id: 'omt_sensitive',
+      sender: { id: 'ou_u', sender_type: 'user' },
+      mentions: [{ key: '@_user_1', name: 'Protected Mention Name', id: 'ou_protected_mention', open_id: 'ou_protected_mention' }],
+      body: { content: JSON.stringify({ text: 'CANON_RAW_SECRET' }) },
+    };
+    const listSpy = vi.fn(async () => ({ messages: [rawWithRefs], hasMore: false }));
+    const redactMessage = vi.fn((raw: any) => ({
+      ...raw,
+      msg_type: 'text',
+      // The store redactor retains routing ids; the canonical constructor must drop them.
+      body: { content: JSON.stringify({ text: PROTECTED_RESULT_PLACEHOLDER }) },
+    }));
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-canonical' ? session : undefined),
+      resolveAppId: s => s.larkAppId, isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: e => String(e),
+      listSessionMessagesPage: listSpy as any, redactMessage: redactMessage as any,
+      getUserProfile: vi.fn(async () => null) as any, listChatBotMembers: vi.fn(async () => []) as any,
+      historyCache: { read: vi.fn(async () => undefined), storeRemote: vi.fn(async () => true) } as any,
+    };
+    const r = makeMockRes();
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-canonical/history?cache=prefer'),
+      r.res, 'sess-canonical', deps,
+    );
+    const row = r.json().messages.find((m: any) => m.messageId === 'om_canon');
+    expect(row.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+    expect(row.mentions).toBeUndefined();
+    expect(row.parentId).toBeUndefined();
+    expect(row.rootId).toBeUndefined();
+    expect(row.threadId).toBeUndefined();
+    expect(JSON.stringify(row)).not.toContain('ou_protected_mention');
+    expect(JSON.stringify(row)).not.toContain('om_parent_sensitive');
+    expect(JSON.stringify(row)).not.toContain('omt_sensitive');
+    expect(JSON.stringify(row)).not.toContain('CANON_RAW_SECRET');
   });
 
   it('filters protected ids via the default global cache when deps omit historyCache (production shape)', async () => {

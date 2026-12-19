@@ -505,6 +505,49 @@ describe('daemon live session-history write-through', () => {
     expect(row.protectedRedacted).not.toBe(true);
   });
 
+  it('quarantines the stale raw disk entry when the hot protection flush fails', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-flush-fail-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-flush-fail',
+      turnId: 'om_ff_turn', ownerUnionId: 'on_owner', chatId: 'oc_flush_fail',
+    };
+    protection.begin(ctx, 'receipt_ff', 'c'.repeat(64));
+    protection.update(ctx, 'receipt_ff', { message: { messageId: 'om_ff_card', kind: 'primary' } });
+    protection.update(ctx, 'receipt_ff', { status: 'delivered' });
+
+    const current = session('s-flush-fail', 'om_root_ff', 'oc_flush_fail');
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-flush-fail-cache-'));
+    directories.push(directory);
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_ff_card', msgType: 'interactive', content: 'card', createTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'HOT_FLUSH_FAILURE_SECRET' }] },
+      }],
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    // Force every protected atomic persist to fail after the raw seed is on disk.
+    const persistSpy = vi.spyOn(cache as any, 'persist').mockRejectedValue(new Error('disk unavailable'));
+    const writer = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    // observe must resolve (fail-closed quarantine happens inside).
+    await expect(writer.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: 'oc_flush_fail', messageId: 'om_ff_card',
+      card: { schema: '2.0', elements: [] },
+    })).resolves.toBeUndefined();
+
+    // A second cache / restart must not recover the stale raw card.
+    const restarted = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    const snap = await restarted.read(current, 'cli_live');
+    expect(JSON.stringify(snap ?? {})).not.toContain('HOT_FLUSH_FAILURE_SECRET');
+    persistSpy.mockRestore();
+  });
+
   it('preserves a redactor-approved card title through the cache instead of the generic mask', async () => {
     const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-live-title-'));
     directories.push(protectRoot);

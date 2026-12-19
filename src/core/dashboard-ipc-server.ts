@@ -11382,6 +11382,10 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
     sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
     return sessionHistoryProtection.redactMessage(raw as never, chatId);
   },
+  redactMessage: (raw, chatId) => {
+    sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
+    return sessionHistoryProtection.redactMessage(raw as never, chatId);
+  },
   protectedMessageIds: (messageIds, chatId) => {
     sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
     return sessionHistoryProtection.protectedMessageIds(messageIds, chatId);

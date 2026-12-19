@@ -49,7 +49,7 @@ import {
   recordResolvedCardSnapshot,
   type CardSnapshotEntry,
 } from './session-history-card-cache.js';
-import { getDaemonSessionHistoryCache, type DaemonSessionHistoryCache } from './session-history-cache.js';
+import { getDaemonSessionHistoryCache, toProtectedProjection, type DaemonSessionHistoryCache } from './session-history-cache.js';
 import { config } from '../config.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
 
@@ -61,6 +61,11 @@ let defaultProtectionStore: ProtectedResultStore | undefined;
 function defaultProtectedMessageIds(messageIds: readonly string[], chatId?: string): Set<string> {
   defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
   return defaultProtectionStore.protectedMessageIds(messageIds, chatId);
+}
+/** Synchronous authoritative re-redaction for the send-time finalize. */
+function defaultRedactMessage(raw: unknown, chatId?: string): unknown {
+  defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
+  return defaultProtectionStore.redactMessage(raw as never, chatId);
 }
 
 // ─── Structured AST Types ────────────────────────────────────────────────────
@@ -1785,6 +1790,13 @@ export interface SessionHistoryRouteDeps {
     body: { content: string };
   }, chatId?: string) => unknown;
   /**
+   * Synchronous authoritative message redactor used in the send-time finalize so
+   * a protection state transition (pending fence -> delivered durable, or a fence
+   * begun in an await gap) is captured without an async microtask window. When
+   * absent the default durable ProtectedResultStore on config dir is used.
+   */
+  redactMessage?: (raw: any, chatId?: string) => unknown;
+  /**
    * Authoritative batch protection check for direct reaction probes. Returns the
    * ids that must be withheld. When absent the handler uses the durable
    * ProtectedResultStore on config.session.dataDir with a single index scan.
@@ -2086,38 +2098,43 @@ export async function handleSessionHistoryGet(
     });
     registerHistoryAccess(registry, session, structured, page.threadId);
 
-    // The slow first-paint card resolution / enrichment can span the moment a
-    // chat-wide pending fence begins. Re-query the live fence boundary AFTER the
-    // slow awaits and again immediately before sending, so a pre-fence page that
-    // crossed the fence start cannot leak its raw body or reaction operators.
-    const resolveFenceActive = async (): Promise<boolean> => {
-      if (!deps.chatFenceActive) return false;
+    // The slow first-paint card resolution / enrichment can span protection
+    // state transitions (pending fence -> delivered durable, or a fence begun in
+    // an await gap). Re-run the SYNCHRONOUS authoritative redactor over the raw
+    // page at the two latest points: before the reaction fetch (so operators are
+    // not requested for now-protected ids) and again in the send-time critical
+    // section. The final pass has no await before sendJson, so no microtask can
+    // open a check-then-act window, and it reuses the canonical projection (no
+    // mentions / parent / root / thread references survive).
+    const redactNow: (raw: any, chatId?: string) => unknown = deps.redactMessage ?? defaultRedactMessage;
+    const classifyLive = (rawMsg: any): { masked: boolean; redacted: any; fence: boolean } => {
       try {
-        return Boolean(await deps.chatFenceActive(session.chatId));
+        const redacted = redactNow(rawMsg, session.chatId);
+        const masked = redacted !== rawMsg;
+        return {
+          masked,
+          redacted: masked ? redacted : rawMsg,
+          fence: masked && (redacted as { __protectionFence?: boolean })?.__protectionFence === true,
+        };
       } catch {
-        return true; // probe unavailable: fail closed
+        // Redactor unavailable: fail closed with a generic canonical mask.
+        return { masked: true, redacted: undefined, fence: false };
       }
     };
-    const fenceActiveBeforeReactions = await resolveFenceActive();
 
-    // Protected rows must never trigger a reactions fetch: reaction operators
-    // are identity-bearing content and the fresh page response bypasses the
-    // browser SWR sanitizer. Exclude them up front and strip any reactions when
-    // attaching below (defense in depth for a reaction map that may contain an
-    // id fetched before the protection marker was known). A temporary chat-wide
-    // pending fence withholds operators just like durable protection while active;
-    // the marker is cleared on a later post-fence authoritative page. When a fence
-    // started during the slow card phase, withhold EVERY row (chat-wide fence).
-    const reactionWithheldIds = new Set(
-      structured
-        .filter(m => fenceActiveBeforeReactions || m.protectedRedacted === true || m.protectionFence === true)
-        .map(m => m.messageId),
-    );
-    const reactionIds = fenceActiveBeforeReactions
-      ? []
-      : structured
-        .filter(m => !m.deleted && m.protectedRedacted !== true && m.protectionFence !== true)
-        .map(m => m.messageId);
+    const preProtection = new Map<string, ReturnType<typeof classifyLive>>();
+    for (const rawMsg of page.messages) {
+      const mid = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
+      if (mid) preProtection.set(mid, classifyLive(rawMsg));
+    }
+
+    const reactionWithheldIds = new Set<string>([
+      ...structured.filter(m => m.protectedRedacted === true || m.protectionFence === true).map(m => m.messageId),
+      ...[...preProtection.entries()].filter(([, decision]) => decision.masked).map(([mid]) => mid),
+    ]);
+    const reactionIds = structured
+      .filter(m => !m.deleted && !reactionWithheldIds.has(m.messageId))
+      .map(m => m.messageId);
 
     const [enriched, reactionMap] = await Promise.all([
       enrichStructuredMessages(structured, {
@@ -2128,7 +2145,7 @@ export async function handleSessionHistoryGet(
         getUserProfile: deps.getUserProfile,
         listChatBotMembers: deps.listChatBotMembers,
       }),
-      includeReactions && reactionIds.length > 0 && !fenceActiveBeforeReactions
+      includeReactions && reactionIds.length > 0
         ? fetchReactionsBatch(
           reactionIds,
           (mid, signal) => fetchReactions(appId, mid, signal ? { signal } : undefined),
@@ -2136,33 +2153,40 @@ export async function handleSessionHistoryGet(
         : Promise.resolve(null),
     ]);
 
-    // Final-mile check: a fence may have begun during the reaction/enrichment
-    // await. Collapse every outgoing row to the canonical safe projection and
-    // drop all operators rather than trust the pre-fence page.
-    const fenceActiveAtSend = fenceActiveBeforeReactions || await resolveFenceActive();
-    const collapseForActiveFence = (m: StructuredHistoryMessage): StructuredHistoryMessage => ({
-      ...m,
-      msgType: 'text',
-      content: PROTECTED_RESULT_PLACEHOLDER,
-      card: undefined,
-      children: undefined,
-      parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
-      reactions: [],
-      // Preserve durable protection; only ordinary pre-fence rows become transient.
-      protectedRedacted: m.protectedRedacted === true,
-      protectionFence: true,
+    // Send-time critical section: re-classify every raw row synchronously and
+    // build the final rows with NO await between this loop and sendJson. A
+    // protection transition during the reaction/enrichment await is caught here;
+    // a transition scheduled after this synchronous block cannot alter the
+    // already-stringified response.
+    const enrichedById = new Map(enriched.map(m => [m.messageId, m]));
+    const messages: StructuredHistoryMessage[] = page.messages.map((rawMsg: any) => {
+      const mid = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
+      const decision = classifyLive(rawMsg);
+      if (decision.masked) {
+        let canonical: StructuredHistoryMessage;
+        if (decision.redacted && typeof decision.redacted === 'object') {
+          const built = buildStructuredHistoryMessage(decision.redacted, {
+            cardSnapshot: undefined,
+            resolvedCard: null,
+          });
+          canonical = toProtectedProjection(built, decision.fence);
+        } else {
+          canonical = toProtectedProjection({
+            messageId: mid,
+            senderId: '',
+            senderType: 'unknown',
+            msgType: 'text',
+            content: PROTECTED_RESULT_PLACEHOLDER,
+            createTime: typeof rawMsg?.create_time === 'string' ? Number(rawMsg.create_time) || undefined : undefined,
+            parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+          }, decision.fence);
+        }
+        return { ...canonical, reactions: [] };
+      }
+      const row = enrichedById.get(mid) ?? structured.find(m => m.messageId === mid)!;
+      if (reactionWithheldIds.has(mid)) return { ...row, reactions: [] };
+      return { ...row, reactions: reactionMap?.get(mid) ?? [] };
     });
-
-    const messages = fenceActiveAtSend
-      ? enriched.map(collapseForActiveFence)
-      : reactionMap
-        ? enriched.map(m => reactionWithheldIds.has(m.messageId)
-          ? { ...m, reactions: [] }
-          : {
-            ...m,
-            reactions: reactionMap.get(m.messageId) ?? [],
-          })
-        : enriched.map(m => (reactionWithheldIds.has(m.messageId) ? { ...m, reactions: [] } : m));
 
     const responseBody = {
       ok: true,
