@@ -26,7 +26,10 @@ import { buildSeededQoderSettings, QODER_PAT_ENV_KEYS } from '../qoder-isolated-
 import { buildOneShotEnv, hostRequiresCredentialIsolation, oneShotProfileEnv } from '../session-group-title.js';
 import { isCurrentBotCliFailure, type CurrentBotCliFailure } from './cli-diagnostics.js';
 import { canonicalReviewPath, createReviewSandboxLauncher, withinReviewPath, type ReviewSandboxLaunch } from './review-sandbox.js';
-import { claudeKeychainLookup, inspectDarwinBinary, readDarwinProfile, runDarwinClaude, sandboxArgs } from './darwin-review.js';
+import {
+  antigravityKeychainLookup, claudeKeychainLookup, DARWIN_SSL_CERT_FILE, decodeAntigravityKeychainCredential, inspectDarwinBinary,
+  readDarwinProfile, runDarwinAntigravity, runDarwinClaude, sandboxArgs, type AntigravityInspection,
+} from './darwin-review.js';
 import { ANALYZER_TIMEOUT_MS, readRegular, runNative, withAnalyzerTimeout, type AnalyzerProvider } from './review-process.js';
 
 type ConfigFailure = CurrentBotCliFailure | 'analyzer_network_policy_unsupported';
@@ -104,7 +107,7 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string, driver: ReviewCliD
       appId: bot.larkAppId, cliId: bot.cliId, backendType: bot.backendType,
       command: expandHomePath(bot.cliPathOverride?.trim() || driver.command),
       commandOverride: !!bot.cliPathOverride?.trim(), searchPath: env.PATH, home, source,
-      user: process.platform === 'darwin' && bot.cliId === 'claude-code' ? env.USER : undefined,
+      user: process.platform === 'darwin' && ['claude-code', 'antigravity'].includes(bot.cliId) ? env.USER : undefined,
       botCodexHome, sandbox: !driver.preserveCodexLaunch || mode !== 'off',
       paths,
       workingDir: workingDir ? resolve(expandHomePath(workingDir)) : undefined,
@@ -116,7 +119,7 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string, driver: ReviewCliD
 function checkedLaunch(bot: BotConfig, dataDir: string) {
   if (analyzerHasNetworkPolicy(bot)) return 'analyzer_network_policy_unsupported';
   if (!['linux', 'darwin'].includes(process.platform)) return 'isolated_cli_platform';
-  if (process.platform === 'darwin' && !['claude-code', 'codex'].includes(bot.cliId)) return 'isolated_cli_adapter';
+  if (process.platform === 'darwin' && !['claude-code', 'codex', 'antigravity'].includes(bot.cliId)) return 'isolated_cli_adapter';
   const driver = drivers.get(bot.cliId);
   if (!driver) return 'isolated_cli_adapter';
   const launch = currentBotCliLaunch(bot, dataDir, driver);
@@ -310,7 +313,10 @@ async function macCodexReview(launch: ReviewLaunch, dataDir: string, checkCurren
     if (auth) await writeFile(join(source, 'auth.json'), JSON.stringify({ ...auth, last_refresh: new Date().toISOString() }), { mode: 0o600 });
     const config = { ...parseToml(CONSTRAINED_CODEX_CONFIG), ...initial.config };
     await writeFile(join(source, 'config.toml'), stringifyToml(config), { mode: 0o600 });
-    const childEnv = { ...proxy, HOME: scratch, CODEX_HOME: source, TMPDIR: scratch, PATH: '/no-executables', LANG: 'en_US.UTF-8' };
+    const childEnv = {
+      ...proxy, HOME: scratch, CODEX_HOME: source, TMPDIR: scratch, PATH: '/no-executables',
+      LANG: 'en_US.UTF-8', SSL_CERT_FILE: DARWIN_SSL_CERT_FILE,
+    };
     applySessionOwnerEnv(childEnv, undefined);
     const verify = () => {
       checkCurrent();
@@ -461,6 +467,9 @@ interface PrintDriver extends SandboxedDriver {
   promptFile?: string;
   stdin?: (system: string, input: string) => string;
   helpOnStderr?: boolean;
+  inspectDarwin?: (launch: ReviewLaunch, dataDir: string, probe?: boolean) => void;
+  runDarwin?: (launch: ReviewLaunch, dataDir: string, checkCurrent: () => void,
+    system: string, input: string, signal: AbortSignal) => Promise<string>;
 }
 
 type ProfileReader = (file: string, limit?: number) => Buffer | undefined;
@@ -663,8 +672,10 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
   return {
     ...driver,
     inspect(launch, dataDir) {
-      if (process.platform === 'darwin') inspectMacReview(driver, launch, dataDir, true);
-      else inspectSandboxedLaunch(driver, launch, dataDir);
+      if (process.platform === 'darwin') {
+        if (driver.inspectDarwin) driver.inspectDarwin(launch, dataDir, true);
+        else inspectMacReview(driver, launch, dataDir, true);
+      } else inspectSandboxedLaunch(driver, launch, dataDir);
     },
     analyzer(launch, dataDir, checkCurrent) {
       return withAnalyzerTimeout({
@@ -672,6 +683,7 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
           checkCurrent();
           if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
           if (process.platform === 'darwin') {
+            if (driver.runDarwin) return driver.runDarwin(launch, dataDir, checkCurrent, system, input, signal);
             return runDarwinClaude(() => {
               checkCurrent();
               return inspectMacReview(driver, launch, dataDir);
@@ -804,6 +816,100 @@ const claude = printDriver({
   answer: printResult,
 });
 
+function hasAntigravityToken(raw: Buffer): boolean {
+  const token = objectJson(raw).token as Record<string, unknown> | undefined;
+  return [token?.access_token, token?.refresh_token].some(value => typeof value === 'string' && value.trim());
+}
+
+function readMacAntigravityFiles(source: string): { files: Map<string, string | Buffer>; hasFileCredential: boolean } {
+  const cliDir = join(source, 'antigravity-cli');
+  const selector = 'antigravity-cli/' + ANTIGRAVITY_UNIFIED_SESSION_BASENAME;
+  const unifiedPath = 'antigravity-cli/' + ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME;
+  const legacyPath = 'antigravity-cli/' + ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME;
+  const files = new Map<string, string | Buffer>();
+  try {
+    const marker = readDarwinProfile(cliDir, ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
+    if (marker !== undefined) {
+      const unifiedRaw = readDarwinProfile(cliDir, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
+      if (!unifiedRaw?.length || !hasAntigravityToken(unifiedRaw)) throw new Error('isolated_cli_login_required');
+      files.set(selector, marker);
+      files.set(unifiedPath, unifiedRaw);
+      return { files, hasFileCredential: true };
+    }
+    const legacyRaw = readDarwinProfile(cliDir, ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME);
+    if (legacyRaw?.length) {
+      if (!hasAntigravityToken(legacyRaw)) throw new Error('isolated_cli_login_required');
+      files.set(legacyPath, legacyRaw);
+      return { files, hasFileCredential: true };
+    }
+    const unifiedRaw = readDarwinProfile(cliDir, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
+    if (unifiedRaw?.length) {
+      if (!hasAntigravityToken(unifiedRaw)) throw new Error('isolated_cli_login_required');
+      files.set(selector, '1');
+      files.set(unifiedPath, unifiedRaw);
+      return { files, hasFileCredential: true };
+    }
+    return { files, hasFileCredential: false };
+  } catch (error) {
+    if (error instanceof Error && (isCurrentBotCliFailure(error.message) || error.message === 'isolated_cli_login_required')) {
+      throw error;
+    }
+    throw new Error('isolated_cli_profile_unreadable');
+  }
+}
+
+function inspectMacAntigravity(launch: ReviewLaunch, dataDir: string, probe = false): AntigravityInspection {
+  if (launch.cliId !== 'antigravity' || launch.paths?.deny?.length) throw new Error('isolated_cli_sandbox');
+  if (resolve(launch.source) !== join(launch.home, ANTIGRAVITY_CONFIG_DIRNAME)) {
+    throw new Error('isolated_cli_launch_config');
+  }
+  const native = inspectDarwinBinary(launch.command, launch.searchPath);
+  const source = reviewProfileRoot(launch, dataDir);
+  const { files, hasFileCredential } = readMacAntigravityFiles(source);
+  if (!hasFileCredential) {
+    const keychain = antigravityKeychainLookup(launch, probe);
+    if (keychain.status === 'absent') throw new Error('isolated_cli_login_required');
+    if (keychain.status === 'unavailable') throw new Error('isolated_cli_profile_unreadable');
+    if (!probe) {
+      if (!keychain.credential) throw new Error('isolated_cli_profile_unreadable');
+      const decoded = decodeAntigravityKeychainCredential(keychain.credential);
+      let valid = false;
+      try { valid = hasAntigravityToken(decoded); }
+      catch { throw new Error('isolated_cli_profile_unreadable'); }
+      if (!valid) throw new Error('isolated_cli_login_required');
+      files.set('antigravity-cli/' + ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME, decoded);
+    }
+  }
+  files.set('config/mcp_config.json', '{"mcpServers":{}}');
+  // Omit config/hooks.json on darwin: under Seatbelt's (deny process-exec) +
+  // PATH=/no-executables, PreToolUse command hooks cannot run to deny tools.
+  // The real guardrails are Seatbelt, empty mcp_config.json, and answer().
+  return { ...native, source, files, env: { ...launch.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } };
+}
+
+const antigravityRequiredFlags = ['--input-format', '--no-server', '--disable-slash-commands', '--output-format',
+  '--print-timeout', '--print'] as const;
+// Exactly one NDJSON turn, including when evidence contains newlines or looks like another event.
+const antigravityStdin = (system: string, input: string) => JSON.stringify({
+  event: 'user', message: { role: 'user', content: system + '\n\n' + input },
+}) + '\n';
+const antigravityArgs = (_: string, model?: string) => ['--no-server', '--disable-slash-commands',
+  '--output-format', 'stream-json', '--print-timeout', ANALYZER_TIMEOUT_MS / 1000 + 's',
+  ...(model ? ['--model', model] : []), '--input-format', 'stream-json', '--print', ''];
+function antigravityAnswer(stdout: string): string {
+  let done: Record<string, unknown> | undefined;
+  for (const line of stdout.trim().split('\n')) {
+    const event = objectJson(line);
+    if ((event.step_update as Record<string, unknown> | undefined)?.step_type === 'tool') throw new Error('analyzer_tool_call');
+    done = event;
+  }
+  const result = done?.result as Record<string, unknown> | undefined;
+  if (done?.event !== 'result' || result?.status !== 'SUCCESS' || typeof result.response !== 'string') {
+    throw new Error('invalid_model_response');
+  }
+  return result.response;
+}
+
 const antigravity = printDriver({
   command: 'agy',
   profile: { env: 'GEMINI_CONFIG_DIR', dir: ANTIGRAVITY_CONFIG_DIRNAME },
@@ -816,8 +922,7 @@ const antigravity = printDriver({
     const marker = read(selector);
     const path = 'antigravity-cli/' + (marker ? ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME : ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME);
     const raw = read(path);
-    const token = raw?.length ? objectJson(raw).token as Record<string, unknown> | undefined : undefined;
-    if (!raw || ![token?.access_token, token?.refresh_token].some(value => typeof value === 'string' && value.trim())) {
+    if (!raw?.length || !hasAntigravityToken(raw)) {
       throw new Error('isolated_cli_login_required');
     }
     if (marker) files.set(selector, marker);
@@ -830,25 +935,28 @@ const antigravity = printDriver({
     return { files, env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } };
   },
   helpOnStderr: true,
-  // Exactly one NDJSON turn, including when evidence contains newlines or looks like another event.
-  stdin: (system, input) => JSON.stringify({
-    event: 'user', message: { role: 'user', content: system + '\n\n' + input },
-  }) + '\n',
-  args: (_, model) => ['--no-server', '--disable-slash-commands', '--output-format', 'stream-json',
-    '--print-timeout', ANALYZER_TIMEOUT_MS / 1000 + 's', ...(model ? ['--model', model] : []), '--input-format', 'stream-json', '--print', ''],
-  requiredFlags: ['--input-format', '--no-server', '--disable-slash-commands', '--output-format', '--print-timeout', '--print'],
-  answer(stdout) {
-    let done: Record<string, unknown> | undefined;
-    for (const line of stdout.trim().split('\n')) {
-      const event = objectJson(line);
-      if ((event.step_update as Record<string, unknown> | undefined)?.step_type === 'tool') throw new Error('analyzer_tool_call');
-      done = event;
-    }
-    const result = done?.result as Record<string, unknown> | undefined;
-    if (done?.event !== 'result' || result?.status !== 'SUCCESS' || typeof result.response !== 'string') {
-      throw new Error('invalid_model_response');
-    }
-    return result.response;
+  stdin: antigravityStdin,
+  args: antigravityArgs,
+  requiredFlags: antigravityRequiredFlags,
+  answer: antigravityAnswer,
+  inspectDarwin(launch, dataDir, probe) { inspectMacAntigravity(launch, dataDir, probe); },
+  runDarwin(launch, dataDir, checkCurrent, system, input, signal) {
+    return runDarwinAntigravity(
+      () => {
+        checkCurrent();
+        return inspectMacAntigravity(launch, dataDir);
+      },
+      antigravityArgs(system, launch.model),
+      antigravityStdin(system, input),
+      signal,
+      help => {
+        const requiredFlags = launch.model ? [...antigravityRequiredFlags, '--model'] : antigravityRequiredFlags;
+        if (requiredFlags.some(flag => !hasHelpFlag(help, flag))) {
+          throw new Error('isolated_cli_no_tool_mode_unverified');
+        }
+      },
+      antigravityAnswer,
+    );
   },
 });
 

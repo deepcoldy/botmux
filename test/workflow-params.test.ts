@@ -70,6 +70,11 @@ describe('coerceWorkflowParamsFromStrings — IM key=value path', () => {
     expect(() =>
       coerceWorkflowParamsFromStrings(DEF, { name: 'a', retries: 'abc' }),
     ).toThrow(/参数 retries 必须是 number/);
+    for (const blank of ['', '   ', '\t\n']) {
+      expect(() =>
+        coerceWorkflowParamsFromStrings(DEF, { name: 'a', retries: blank }),
+      ).toThrow(/参数 retries 必须是 number/);
+    }
   });
 
   it('rejects non-boolean strings for type=boolean', () => {
