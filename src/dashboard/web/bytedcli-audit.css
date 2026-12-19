@@ -3,10 +3,11 @@
 .bytedcli-audit-heading h1 { margin: 0 0 8px; font-size: 24px; }
 .bytedcli-audit-heading p, .bytedcli-audit-count { color: var(--muted, #667085); font-size: 14px; }
 .bytedcli-audit-actions { display: flex; gap: 8px; }
-.bytedcli-audit-page button, .bytedcli-audit-filters input, .bytedcli-audit-filters select { padding: 9px 12px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; background: var(--surface, #fff); color: inherit; }
+.bytedcli-audit-page button, .bytedcli-audit-filters input, .bytedcli-audit-filters select { padding: 9px 12px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; background-color: var(--surface, #fff); color: inherit; }
 .bytedcli-audit-filters { display: grid; grid-template-columns: 2fr 2fr 1fr 1fr; gap: 16px; margin-bottom: 20px; }
 .bytedcli-audit-filters label { display: flex; flex-direction: column; gap: 8px; min-width: 0; font-size: 13px; font-weight: 600; }
 .bytedcli-audit-filters input, .bytedcli-audit-filters select { width: 100%; box-sizing: border-box; font-weight: 400; }
+.bytedcli-audit-filters select { padding-right: 30px; }
 .bytedcli-audit-table-wrap { overflow-x: auto; border: 1px solid var(--border, #d8dee8); border-radius: 12px; background: var(--surface, #fff); }
 .bytedcli-audit-page table { width: 100%; border-collapse: collapse; text-align: left; }
 .bytedcli-audit-page th { background: var(--surface-muted, #f8fafc); font-size: 13px; padding: 14px 16px; white-space: nowrap; }

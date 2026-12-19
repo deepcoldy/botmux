@@ -5,18 +5,38 @@ import { hashQueryParam } from './dashboard-routes.js';
 import { ui } from './ui.js';
 import './bytedcli-audit.css';
 import { BytedcliDailyPanel } from './bytedcli-daily-panel.js';
+import { requestJson } from './dashboard-api.js';
+
+interface AuditBot { larkAppId: string; botName?: string }
 
 export function BytedcliAuditPage() {
   const locale = useSyncExternalStore(listener => ui.on(listener), () => ui.locale);
   const text = (zh: string, en: string) => locale === 'en' ? en : zh;
   const [session, setSession] = useState(() => hashQueryParam('session') ?? '');
   const [bot, setBot] = useState('');
+  const [bots, setBots] = useState<AuditBot[]>([]);
+  const [botsLoading, setBotsLoading] = useState(true), [botsError, setBotsError] = useState(false);
   const [identity, setIdentity] = useState('');
   const [result, setResult] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [records, setRecords] = useState<BytedcliInvocationRecord[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    const controller = new AbortController();
+    setBotsLoading(true); setBotsError(false);
+    void requestJson<{ bots: AuditBot[] }>('/api/bots', { signal: controller.signal }).then(body => {
+      if (!Array.isArray(body.bots)) throw new Error('unavailable');
+      const choices = body.bots.filter(row => typeof row?.larkAppId === 'string' && row.larkAppId.length > 0)
+        .map(row => ({ larkAppId: row.larkAppId, botName: typeof row.botName === 'string' ? row.botName : undefined }));
+      if (!controller.signal.aborted) {
+        setBots(choices);
+        setBot(current => choices.some(row => row.larkAppId === current) ? current : '');
+      }
+    }).catch(() => { if (!controller.signal.aborted) setBotsError(true); })
+      .finally(() => { if (!controller.signal.aborted) setBotsLoading(false); });
+    return () => controller.abort();
+  }, [refresh]);
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setError('');
@@ -48,7 +68,11 @@ export function BytedcliAuditPage() {
         <button type="button" disabled={loading || !!error || !records.length} onClick={exportJson}>{text('导出 JSON', 'Export JSON')}</button></div></div>
     <div className="bytedcli-audit-filters">
       <label>{text('会话 ID', 'Session ID')}<input aria-label={text('会话 ID', 'Session ID')} value={session} onChange={event => setSession(event.target.value)} placeholder={text('全部会话', 'All sessions')} /></label>
-      <label>{text('机器人 App ID', 'Bot App ID')}<input aria-label={text('机器人 App ID', 'Bot App ID')} value={bot} onChange={event => setBot(event.target.value)} placeholder={text('全部机器人', 'All bots')} /></label>
+      <label>{text('机器人 App ID', 'Bot App ID')}<select aria-label={text('机器人 App ID', 'Bot App ID')} value={bot} disabled={botsLoading} onChange={event => setBot(event.target.value)}>
+        <option value="">{text('全部机器人', 'All bots')}</option>
+        {bots.map(row => <option key={row.larkAppId} value={row.larkAppId}>{row.botName ? `${row.botName} (${row.larkAppId})` : row.larkAppId}</option>)}
+      </select>{botsError ? <small role="alert">{text('机器人列表读取失败，请刷新重试。', 'Unable to load bots. Please refresh to retry.')}</small>
+        : botsLoading ? <small role="status">{text('正在读取机器人列表…', 'Loading bots…')}</small> : null}</label>
       <label>{text('执行身份', 'Identity')}<select aria-label={text('执行身份', 'Identity')} value={identity} onChange={event => setIdentity(event.target.value)}>
         <option value="">{text('全部身份', 'All identities')}</option><option value="machine">{text('机器身份', 'Machine')}</option>
         <option value="user">{text('用户身份', 'User')}</option><option value="none">{text('未使用身份', 'No identity')}</option></select></label>

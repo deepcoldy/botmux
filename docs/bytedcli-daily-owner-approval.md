@@ -1,6 +1,6 @@
 # bytedcli 每日失败报告与 owner 审批
 
-Dashboard → 数据 → **bytedcli 调用记录**，填写机器人 App ID，展开「每日失败报告与 owner 审批」。宿主管理员配置 owner 的飞书 union ID（`on_…`）、时区和发送时间，勾选启用后保存。已配置 Bot owner 时会提供 union ID 草稿，保存前仍需核对。默认关闭；默认时区 `Asia/Shanghai`、每天 09:00 统计前一天。
+Dashboard → 数据 → **bytedcli 调用记录**，从「机器人 App ID」下拉框选择已绑定机器人，展开「每日失败报告与 owner 审批」。下拉框显示机器人名称和 App ID，包含离线机器人；选择「全部机器人」查看全部调用记录。刷新会同时更新机器人列表。宿主管理员配置 owner 的飞书 union ID（`on_…`）、时区和发送时间，勾选启用后保存。已配置 Bot owner 时会提供 union ID 草稿，保存前仍需核对。默认关闭；默认时区 `Asia/Shanghai`、每天 09:00 统计前一天。
 
 读取命令审批随日报启用。允许 owner 将写入命令、效果未知的已声明命令改为机器身份，分别需要管理员明确开启相应选项。暂停或修改 owner/设置都会使旧卡片失效。
 

@@ -56,7 +56,7 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
   };
   return <details className="bytedcli-daily-panel">
     <summary>{text('每日失败报告与 owner 审批', 'Daily failure reports and owner approval')}</summary>
-    {!bot.trim() ? <p>{text('填写上方机器人 App ID 后，可配置该 Bot 的日报和身份审批范围。', 'Enter a Bot App ID above to configure daily reports and approval scope.')}</p> : <>
+    {!bot.trim() ? <p>{text('选择上方机器人后，可配置该 Bot 的日报和身份审批范围。', 'Select a Bot above to configure daily reports and approval scope.')}</p> : <>
       <p>{text('向指定 owner 私信失败命令和使用场景；勾选只修改本 Bot 的机器身份规则。', 'DM failed commands and scenarios to the owner. Approval changes this Bot’s machine identity rules.')}</p>
       <button type="button" disabled={busy} onClick={() => setRefresh(v => v + 1)}>{text('刷新日报', 'Refresh reports')}</button>
       {settings && snapshot ? <form onSubmit={event => { event.preventDefault(); void save(); }}>
