@@ -24,10 +24,11 @@ import {
 } from '../../services/qoder-permission-mode.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
-export type BotDefaultsTab = 'common' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
+export type BotDefaultsTab = 'common' | 'memory' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
 
 export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
   'common',
+  'memory',
   'oncall',
   'sessions',
   'security',
@@ -42,6 +43,7 @@ export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
  */
 export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
   'common',
+  'memory',
   'sessions',
   'security',
   'cards',
@@ -50,6 +52,7 @@ export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
 
 export const BOT_DEFAULTS_TAB_LABEL_KEYS: Readonly<Record<BotDefaultsTab, string>> = {
   common: 'botDefaults.tabCommon',
+  memory: 'botDefaults.tabMemory',
   oncall: 'botDefaults.tabOncall',
   sessions: 'botDefaults.tabSessions',
   security: 'botDefaults.tabSecurity',
@@ -175,6 +178,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.oncallImproveAnalyzer', 'botDefaults.oncallImproveEndpoint', 'botDefaults.oncallImproveModel', 'botDefaults.oncallImproveKeyEnv',
     'botDefaults.oncallV2WikiInbox',
   ], aliasKeys: ['botDefaults.oncallV2Frequency', 'botDefaults.oncallV2ReviewPrompt', 'botDefaults.oncallImproveCurrentBotCli'] },
+  { id: 'bot-memory', tab: 'memory', titleKey: 'botMemory.title', aliasKeys: ['botDefaults.tabMemory', 'botMemory.alias'] },
   { id: 'role', tab: 'common', titleKey: 'botDefaults.sectionRole', fieldKeys: ['botDefaults.profileRoles', 'roles.injectModeLabel'] },
   {
     id: 'session-mode',

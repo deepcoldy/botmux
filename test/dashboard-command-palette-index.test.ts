@@ -924,7 +924,10 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
         ui.setLocale(locale);
         try {
           const items = fullItems();
-          // 搜页面自己的名字（两种语言）：五个分类都在「全部」的首屏里，不被区块 / 配置项挤掉。
+          for (const alias of ['记忆', '长期记忆', 'memory', 'wiki']) {
+            expect(visible(items, alias).map(item => item.primary.href)).toContain(botDefaultsHref({ section: 'bot-memory' }));
+          }
+          // 搜页面自己的名字（两种语言）：七个分类都在「全部」的首屏里，不被区块 / 配置项挤掉。
           for (const query of [zh('nav.botDefaults'), en('nav.botDefaults')]) {
             const keys = visible(items, query).map(item => item.key);
             expect(keys[0], query).toBe('page:bot-defaults');
