@@ -20,7 +20,11 @@ vi.mock('../src/bot-registry.js', () => ({
 import { mkdtempSync, existsSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages, settleCotMessageForShutdown, prepareCotMessageBeforeReply } from '../src/im/lark/cot-message.js';
+import {
+  handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages,
+  settleCotMessageForShutdown, prepareCotMessageBeforeReply, deferCodexAppDetails, codexAppDetailsButton,
+  openCodexAppDetails, handleCotThinkingSuperseded,
+} from '../src/im/lark/cot-message.js';
 import { getBot } from '../src/bot-registry.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { t, localeForBot } from '../src/i18n/index.js';
@@ -75,6 +79,142 @@ beforeEach(() => {
 });
 
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
+
+describe('Codex App execution details on demand', () => {
+  const main = () => makeDs({ workerGeneration: 1, streamCardId: 'om_card', streamCardNonce: 'nonce',
+    currentTurnId: 'om_turn1', session: { status: 'active', cliId: 'codex-app' } });
+  const tool = { kind: 'tool_call', id: 'tool', name: 'shell', args: '{"command":"bun test"}' };
+  const result = { kind: 'tool_result', id: 'tool', result: 'verified' };
+  const creates = () => request.mock.calls.filter(([r]) => r.method === 'POST' && r.url === '/open-apis/im/v1/message_cot').length;
+
+  it('waits for a click, creates once and streams later entries into the same bubble', async () => {
+    const ds = main();
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('refresh');
+    const { token, count } = codexAppDetailsButton(ds)!;
+    expect(count).toBe(1);
+    expect(creates()).toBe(0);
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    const update = upd([tool, result, { ...tool, id: 'second' }]);
+    expect(deferCodexAppDetails(ds, update)).toBe('native');
+    expect(codexAppDetailsButton(ds)).toEqual({ token, count: 2 });
+    handleCotThinkingUpdate(ds, update);
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    await flush();
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    expect(creates()).toBe(1);
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(1);
+    expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it.each(['completed', 'failed', 'cancelled'] as const)('can first open after %s without reviving the turn', async status => {
+    const ds = main();
+    const msg = { ...upd([tool, result]), dispatchAttempt: 2 };
+    ds.turnDispatchAttemptHighWater = { turnId: msg.turnId, dispatchAttempt: 2 };
+    deferCodexAppDetails(ds, msg);
+    const token = codexAppDetailsButton(ds)!.token;
+    finalizeCotMessage(ds, msg.turnId, status, 2);
+    ds.currentTurnId = undefined;
+    ds.lastThinkingUpdate = undefined;
+    ds.lastScreenStatus = 'idle';
+    expect(handleCotThinkingUpdate(ds, msg)).toBe(false);
+    expect(creates()).toBe(0);
+    expect(codexAppDetailsButton(ds)?.token).toBe(token);
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    await flush();
+    expect(creates()).toBe(1);
+    expect(pushedEvents().some(e => e.type === 'TOOL_CALL_RESULT')).toBe(true);
+    if (status === 'completed') expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+    else expect(request.mock.calls.at(-1)![0].params).toMatchObject({ reason: 'error' });
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    expect(ds.currentTurnId).toBeUndefined();
+    expect(ds.cotForced).toBeUndefined();
+  });
+
+  it('rejects old buttons across retries, newer turns, visibility changes and worker replacement', () => {
+    const ds = main();
+    deferCodexAppDetails(ds, upd([tool]));
+    const first = codexAppDetailsButton(ds)!.token;
+    ds.turnDispatchAttemptHighWater = { turnId: 'om_turn1', dispatchAttempt: 2 };
+    expect(openCodexAppDetails(ds, first)).toBe('unavailable');
+    deferCodexAppDetails(ds, { ...upd([tool]), dispatchAttempt: 2 });
+    const second = codexAppDetailsButton(ds)!.token;
+    expect(second).not.toBe(first);
+    expect(openCodexAppDetails(ds, first)).toBe('unavailable');
+    ds.currentTurnId = 'om_turn2';
+    expect(openCodexAppDetails(ds, second)).toBe('unavailable');
+    ds.currentTurnId = 'om_turn1';
+    ds.session.hiddenThinkingTurns = ['om_turn1'];
+    expect(openCodexAppDetails(ds, second)).toBe('unavailable');
+    ds.session.hiddenThinkingTurns = [];
+    ds.workerGeneration++;
+    expect(openCodexAppDetails(ds, second)).toBe('unavailable');
+    expect(creates()).toBe(0);
+  });
+
+  it('does not revive old snapshots or publish stale updates after retry or card turnover', () => {
+    const ds = main();
+    const msg = { ...upd([tool]), dispatchAttempt: 2 };
+    ds.turnDispatchAttemptHighWater = { turnId: msg.turnId, dispatchAttempt: 2 };
+    deferCodexAppDetails(ds, msg);
+    const { token } = codexAppDetailsButton(ds)!;
+    expect(deferCodexAppDetails(ds, { ...msg, dispatchAttempt: 1 })).toBe('deferred');
+    expect(deferCodexAppDetails(ds, upd([tool], 'om_prior'))).toBe('deferred');
+    expect(codexAppDetailsButton(ds)?.token).toBe(token);
+    ds.streamCardTurnGeneration = 1;
+    ds.currentTurnId = undefined;
+    expect(codexAppDetailsButton(ds)).toBeUndefined();
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    expect(creates()).toBe(0);
+  });
+
+  it('honors explicit display, filtered events and a superseded snapshot', () => {
+    const ds = main();
+    vi.mocked(getBot).mockReturnValue({ config: { cotShowThinking: false } } as any);
+    expect(deferCodexAppDetails(ds, upd([think('hidden')]))).toBe('deferred');
+    expect(codexAppDetailsButton(ds)).toBeUndefined();
+    ds.cotForced = true;
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('native');
+    ds.cotForced = undefined;
+    deferCodexAppDetails(ds, upd([tool]));
+    const { token } = codexAppDetailsButton(ds)!;
+    handleCotThinkingSuperseded(ds, { type: 'thinking_superseded', sessionId: 's1', turnId: 'om_turn1' });
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('deferred');
+  });
+
+  it('reports failed creation without retrying an uncertain POST', async () => {
+    const ds = main();
+    deferCodexAppDetails(ds, upd([tool]));
+    const { token } = codexAppDetailsButton(ds)!;
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    request.mockRejectedValueOnce(new Error('connection lost'));
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    expect(creates()).toBe(1);
+  });
+
+  it('honors chat opt-outs, hidden output and other CLI modes', async () => {
+    for (const cliId of ['codex', 'traex', 'claude-code']) {
+      const ds = main();
+      ds.session.cliId = cliId;
+      expect(deferCodexAppDetails(ds, upd([tool]))).toBe('native');
+      expect(codexAppDetailsButton(ds)).toBeUndefined();
+    }
+    const ds = main();
+    deferCodexAppDetails(ds, upd([tool, result]));
+    const token = codexAppDetailsButton(ds)!.token;
+    vi.mocked(getBot).mockReturnValue({ config: { noCotChats: [ds.chatId] } } as any);
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    vi.mocked(getBot).mockReturnValue({ config: { thinkingCardToolResult: false } } as any);
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    expect(JSON.stringify(pushedEvents())).not.toContain('verified');
+  });
+});
 
 // The local-address cases in this file are for bots that turned on
 // BotConfig.hideLocalAddresses (default off; the off path is covered in

@@ -198,6 +198,11 @@ export const messages: Record<string, string> = {
   'terminal.status.suspended.detail': 'This session is suspended, and a read-only link does not wake it. Send a message in its Lark topic, or sign in and reopen the Web Terminal, to resume it.',
 
   // ─── Card buttons ────────────────────────────────────────────────────────
+  'card.btn.execution_details': '📋 View execution details',
+  'card.btn.execution_tools': '📋 View execution details ({count} tool records)',
+  'card.action.details_unavailable': 'Execution details unavailable. Check the latest task card.',
+  'card.action.details_opening': 'Opening execution details in this conversation.',
+  'card.action.details_existing': 'Execution details are already in this conversation.',
   'card.btn.open_terminal': '🖥️ Open Web Terminal',
   'card.btn.open_writable_terminal': '🖥️ Open Writable Web Terminal',
   'card.group_join.title': 'Initial triage',
