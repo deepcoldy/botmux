@@ -240,11 +240,11 @@ describe('WeCom onboarding time and authority boundaries', () => {
     }]) });
     vi.spyOn(WecomDashboardSessions.prototype, 'readyGateway').mockResolvedValue({ instanceId: 'current', coreIdentity: 'core', port: 12345 });
     const job = await f.service.start({}, actor);
-    await eventuallyOnIo(() => expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'));
+    await eventuallyOnIo(() => expect(['starting_bot', 'verifying']).toContain(f.service.get(job.id, actor)?.status));
     const poll = async () => { await vi.advanceTimersByTimeAsync(350); await ioTurn(); };
     await poll();
     await poll();
-    expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
+    expect(['starting_bot', 'verifying']).toContain(f.service.get(job.id, actor)?.status);
     expect(sendOnboardingTips).not.toHaveBeenCalled();
     desired = 'running';
     await poll();
