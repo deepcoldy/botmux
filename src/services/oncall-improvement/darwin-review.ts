@@ -1,13 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { compileToSeatbelt, type FsRule } from '../../adapters/cli/fs-policy.js';
 import { secureHostFilePath } from '../../platform/secure-host-file.js';
 import { applySessionOwnerEnv } from '../../utils/child-env.js';
 import { locateExecutable } from '../../utils/executable.js';
+import { ANTIGRAVITY_CONFIG_DIRNAME } from '../antigravity-credentials.js';
 import { claudeKeychainServiceName, SECURITY_ITEM_NOT_FOUND } from '../cli-credential-source.js';
 import { canonicalReviewPath } from './review-sandbox.js';
 import { readRegular, runNative } from './review-process.js';
@@ -44,16 +45,22 @@ const keychainProbeCache = new Map<string, { at: number; status: KeychainStatus 
 // Test-only isolation for the short probe cache.
 export function __resetKeychainProbeCache(): void { keychainProbeCache.clear(); }
 
-// Status polling caches only the lookup outcome. The real review looks up the
-// Bot's account afresh and the caller forwards only its short-lived access token.
-export function claudeKeychainLookup(source: string, { home, user }: { home: string; user?: string },
-  probe = false, now = Date.now()): { status: KeychainStatus; credential?: Buffer } {
-  const service = claudeKeychainServiceFor(source, home);
-  const account = user || userInfo().username;
-  const key = JSON.stringify([home, account, service]);
+export const ANTIGRAVITY_KEYCHAIN_SERVICE = 'gemini';
+export const ANTIGRAVITY_KEYCHAIN_ACCOUNT = 'antigravity';
+const ANTIGRAVITY_KEYCHAIN_BASE64_PREFIX = 'go-keyring-base64:';
+
+function lookupKeychainPassword(
+  home: string,
+  envUser: string,
+  service: string,
+  account: string,
+  probe: boolean,
+  now: number,
+): { status: KeychainStatus; credential?: Buffer } {
+  const key = JSON.stringify([home, envUser, service, account]);
   const cached = probe ? keychainProbeCache.get(key) : undefined;
   if (cached && now >= cached.at && now - cached.at < KEYCHAIN_PROBE_TTL_MS) return { status: cached.status };
-  const env: NodeJS.ProcessEnv = { HOME: home, USER: account, PATH: '/usr/bin:/bin' };
+  const env: NodeJS.ProcessEnv = { HOME: home, USER: envUser, PATH: '/usr/bin:/bin' };
   applySessionOwnerEnv(env, undefined);
   const result = spawnSync('/usr/bin/security',
     ['find-generic-password', '-s', service, '-a', account, ...(probe ? [] : ['-w'])],
@@ -62,6 +69,38 @@ export function claudeKeychainLookup(source: string, { home, user }: { home: str
     : result.status === SECURITY_ITEM_NOT_FOUND ? 'absent' : 'unavailable';
   if (probe) keychainProbeCache.set(key, { at: now, status });
   return status === 'found' && !probe ? { status, credential: result.stdout } : { status };
+}
+
+// Status polling caches only the lookup outcome. The real review looks up the
+// Bot's account afresh and the caller forwards only its short-lived access token.
+export function claudeKeychainLookup(source: string, { home, user }: { home: string; user?: string },
+  probe = false, now = Date.now()): { status: KeychainStatus; credential?: Buffer } {
+  const service = claudeKeychainServiceFor(source, home);
+  const account = user || userInfo().username;
+  return lookupKeychainPassword(home, account, service, account, probe, now);
+}
+
+export function antigravityKeychainLookup({ home, user }: { home: string; user?: string },
+  probe = false, now = Date.now()): { status: KeychainStatus; credential?: Buffer } {
+  const envUser = user || userInfo().username;
+  return lookupKeychainPassword(home, envUser, ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT, probe, now);
+}
+
+// agy's macOS Keychain item stores `go-keyring-base64:<base64(json)>`.
+// Also accept raw UTF-8 JSON in case a future version drops the prefix.
+export function decodeAntigravityKeychainCredential(raw: Buffer): Buffer {
+  const text = raw.toString('utf8').trim();
+  if (!text) throw new Error('isolated_cli_profile_unreadable');
+  if (text.startsWith(ANTIGRAVITY_KEYCHAIN_BASE64_PREFIX)) {
+    const encoded = text.slice(ANTIGRAVITY_KEYCHAIN_BASE64_PREFIX.length).trim();
+    if (!encoded || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
+      throw new Error('isolated_cli_profile_unreadable');
+    }
+    const decoded = Buffer.from(encoded, 'base64');
+    if (!decoded.length) throw new Error('isolated_cli_profile_unreadable');
+    return decoded;
+  }
+  return Buffer.from(text, 'utf8');
 }
 
 // Accept only a transparent launcher (proxy exports + exec). Never run shell
@@ -105,10 +144,12 @@ export function inspectDarwinBinary(command: string, searchPath?: string, codex 
   } finally { closeSync(fd); }
 }
 
+export const DARWIN_SSL_CERT_FILE = '/private/etc/ssl/cert.pem';
+
 function profile(executable: string, scratch: string) {
   const rules: FsRule[] = [
     '/System', '/usr/lib', '/usr/share/icu', '/private/etc/hosts', '/private/etc/resolv.conf',
-    '/private/etc/ssl/cert.pem', '/private/var/run/resolv.conf', '/private/var/db/timezone', executable,
+    DARWIN_SSL_CERT_FILE, '/private/var/run/resolv.conf', '/private/var/db/timezone', executable,
   ].map(path => ({ path, access: 'readOnly', source: 'internal' }));
   rules.push({ path: scratch, access: 'readWrite', source: 'internal' });
   return compileToSeatbelt({ rules, net: true, hideHostProcessInfo: true, writeRegexes: [] })
@@ -140,7 +181,7 @@ export async function runDarwinClaude(inspect: () => Inspection, argv: string[],
       if (!probe && !isDeepStrictEqual(initial, inspect())) throw new Error('authority_changed');
       const env: NodeJS.ProcessEnv = {
         ...(probe ? {} : initial.env),
-        PATH: '/no-executables', LANG: 'en_US.UTF-8', HOME: dir, TMPDIR: dir, CLAUDE_CODE_TMPDIR: dir, CLAUDE_CONFIG_DIR: config,
+        PATH: '/no-executables', LANG: 'en_US.UTF-8', SSL_CERT_FILE: DARWIN_SSL_CERT_FILE, HOME: dir, TMPDIR: dir, CLAUDE_CODE_TMPDIR: dir, CLAUDE_CONFIG_DIR: config,
         ENABLE_CLAUDEAI_MCP_SERVERS: 'false', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
         DISABLE_TELEMETRY: '1', DISABLE_AUTOUPDATER: '1',
       };
@@ -153,6 +194,64 @@ export async function runDarwinClaude(inspect: () => Inspection, argv: string[],
       });
     };
     verifyHelp(await invoke(true), bare);
+    return await invoke(false);
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
+export type AntigravityInspection = ReturnType<typeof inspectDarwinBinary> & {
+  source: string;
+  files: Map<string, string | Buffer>;
+  env: NodeJS.ProcessEnv;
+};
+
+export async function runDarwinAntigravity(
+  inspect: () => AntigravityInspection,
+  argv: string[],
+  stdin: string,
+  signal: AbortSignal,
+  verifyHelp: (help: string) => void,
+  answer: (output: string) => string,
+): Promise<string> {
+  const initial = inspect();
+  const { sandbox } = initial;
+  const scratch = realpathSync(await mkdtemp(join(tmpdir(), 'oncall-review-')));
+  try {
+    const invoke = async (probe: boolean) => {
+      signal.throwIfAborted();
+      const dir = join(scratch, probe ? 'probe' : 'review');
+      const cwd = join(dir, 'work');
+      await mkdir(cwd, { recursive: true, mode: 0o700 });
+      if (!probe) {
+        if (!isDeepStrictEqual(initial, inspect())) throw new Error('authority_changed');
+        const geminiDir = join(dir, ANTIGRAVITY_CONFIG_DIRNAME);
+        for (const [relPath, contents] of initial.files) {
+          const dest = join(geminiDir, relPath);
+          await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
+          await writeFile(dest, contents, { mode: 0o600, flag: 'wx' });
+        }
+      }
+      const args = sandboxArgs(initial, dir);
+      const env: NodeJS.ProcessEnv = {
+        ...(probe ? {} : initial.env),
+        PATH: '/no-executables',
+        LANG: 'en_US.UTF-8',
+        SSL_CERT_FILE: DARWIN_SSL_CERT_FILE,
+        HOME: dir,
+        TMPDIR: dir,
+        AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+      };
+      applySessionOwnerEnv(env, undefined);
+      const flags = probe ? ['--help'] : argv;
+      return runNative(sandbox, [...args, ...flags], probe ? '' : stdin, signal, undefined, {
+        cwd,
+        env,
+        maxOutputBytes: probe ? 300_000 : 2_000_000,
+        helpOnStderr: probe ? true : undefined,
+        answer: probe ? undefined : answer,
+      });
+    };
+    verifyHelp(await invoke(true));
     return await invoke(false);
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }

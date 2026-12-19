@@ -42,6 +42,9 @@ type BotMemoryAction =
 const MEMORY_ROUTE_RE =
   /^\/api\/bots\/([^/]+)\/memory(?:\/(enable|disable|page|notes|compile|settings|lint|history|rollback))?$/;
 
+const MEMORY_PROPOSAL_ROUTE_RE =
+  /^\/api\/bots\/([^/]+)\/memory\/proposals\/([^/]+)\/(approve|reject)$/;
+
 const ALLOWED_METHODS: Readonly<Record<BotMemoryAction, ReadonlySet<string>>> = {
   '': new Set(['GET']),
   enable: new Set(['POST']),
@@ -95,12 +98,14 @@ export async function handleBotMemoryProxy(
   identity: Pick<DashboardRequestIdentity, 'canManageHost' | 'authSessionId'> | null,
   csrfTokens: ControlCsrfTokens,
 ): Promise<boolean> {
-  const match = MEMORY_ROUTE_RE.exec(url.pathname);
-  if (!match) return false;
+  const proposalMatch = MEMORY_PROPOSAL_ROUTE_RE.exec(url.pathname);
+  const match = proposalMatch ? null : MEMORY_ROUTE_RE.exec(url.pathname);
+  if (!proposalMatch && !match) return false;
 
-  const action = (match[2] ?? '') as BotMemoryAction;
   const method = (req.method ?? 'GET').toUpperCase();
-  if (!ALLOWED_METHODS[action].has(method)) {
+  const action = (match?.[2] ?? '') as BotMemoryAction;
+  const proposalAction = proposalMatch?.[3] as 'approve' | 'reject' | undefined;
+  if (proposalMatch ? method !== 'POST' : !ALLOWED_METHODS[action].has(method)) {
     return replyNoStore(res, 405, { ok: false, error: 'method_not_allowed' });
   }
   if (!identity?.canManageHost) {
@@ -109,12 +114,24 @@ export async function handleBotMemoryProxy(
 
   let appId: string;
   try {
-    appId = decodeURIComponent(match[1]!);
+    appId = decodeURIComponent((proposalMatch ?? match)![1]!);
   } catch {
     return replyNoStore(res, 400, { ok: false, error: 'invalid_app_id' });
   }
   if (!appId) {
     return replyNoStore(res, 400, { ok: false, error: 'invalid_app_id' });
+  }
+
+  let proposalId: string | undefined;
+  if (proposalMatch) {
+    try {
+      proposalId = decodeURIComponent(proposalMatch[2]!);
+    } catch {
+      return replyNoStore(res, 400, { ok: false, error: 'invalid_proposal_id' });
+    }
+    if (!proposalId || /[\\/]|\.\./.test(proposalId)) {
+      return replyNoStore(res, 400, { ok: false, error: 'invalid_proposal_id' });
+    }
   }
 
   let body: string | undefined;
@@ -134,7 +151,7 @@ export async function handleBotMemoryProxy(
       });
     }
 
-    const maxBytes = maxBodyBytesFor(action, method);
+    const maxBytes = proposalMatch ? BOT_MEMORY_DEFAULT_MUTATION_MAX_BYTES : maxBodyBytesFor(action, method);
     if (method === 'DELETE') {
       const withinCap = await ensureBoundedEmptyOrSmallBody(req, maxBytes);
       if (!withinCap) {
@@ -153,7 +170,7 @@ export async function handleBotMemoryProxy(
   }
 
   let query = '';
-  if (action === 'page' && (method === 'GET' || method === 'DELETE')) {
+  if (!proposalMatch && action === 'page' && (method === 'GET' || method === 'DELETE')) {
     const rawPath = url.searchParams.get('path');
     if (!validateRelativeMemoryPathSyntax(rawPath)) {
       return replyNoStore(res, 400, { ok: false, error: 'invalid_path' });
@@ -169,7 +186,9 @@ export async function handleBotMemoryProxy(
     query = `?${params.toString()}`;
   }
 
-  const upstreamPath = `/api/bot-memory${action ? `/${action}` : ''}${query}`;
+  const upstreamPath = proposalMatch
+    ? `/api/bot-memory/proposals/${encodeURIComponent(proposalId!)}/${proposalAction!}`
+    : `/api/bot-memory${action ? `/${action}` : ''}${query}`;
   const response = await deps.proxyToDaemon(appId, upstreamPath, {
     method,
     ...(body !== undefined ? { body } : {}),
