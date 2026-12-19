@@ -38,6 +38,7 @@ import {
   probe,
   zmxSnapshot,
   herdrProbe,
+  herdrListing,
   zellijRestore,
   bot,
   wp,
@@ -232,6 +233,16 @@ vi.mock('../src/adapters/backend/herdr-backend.js', () => ({
     sessionName: vi.fn((id: string) => `bmx-${id.slice(0, 8)}`),
     probeSession: vi.fn(() => herdrProbe.result),
     probeAgent: vi.fn(() => herdrProbe.result),
+    // Copies, like a fresh subprocess parse: a snapshot must not follow later edits.
+    listAgents: vi.fn((host: string) => {
+      const agents = herdrListing.byHost?.[host];
+      return agents ? { ok: true, agents: agents.map(agent => ({ ...agent })) } : { ok: false };
+    }),
+    probeAgentInListing: vi.fn((_host: string, name: string, listing: { ok: boolean; agents?: Array<{ name: string; running?: boolean }> }) => {
+      if (!listing.ok) return herdrProbe.result;
+      const row = listing.agents!.find(agent => agent.name === name);
+      return row && row.running !== false ? 'exists' : 'missing';
+    }),
     killSession: vi.fn(),
     killAgent: vi.fn(),
   },
@@ -302,6 +313,9 @@ beforeEach(() => {
   zmxSnapshot.sessions = [];
   zmxSnapshot.unhealthySessions = [];
   herdrProbe.result = 'exists';
+  herdrListing.byHost = null;
+  vi.mocked(HerdrBackend.listAgents).mockClear();
+  vi.mocked(HerdrBackend.probeAgent).mockClear();
   zellijRestore.resolution = { status: 'alive' };
   bot.cliId = 'claude-code';
   bot.cliRuntime = undefined;
@@ -1083,13 +1097,100 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
 
     await restoreActiveSessions(map);
 
-    expect(HerdrBackend.probeAgent).toHaveBeenCalledWith(
+    expect(HerdrBackend.listAgents).toHaveBeenCalledWith('work');
+    expect(HerdrBackend.probeAgentInListing).toHaveBeenCalledWith(
       'work',
       `botmux-${s.sessionId.slice(0, 8)}`,
+      expect.anything(),
     );
     expect(HerdrBackend.probeSession).not.toHaveBeenCalled();
     expect(closeSession).not.toHaveBeenCalled();
     expect(forkWorker).toHaveBeenCalledWith(expect.objectContaining({ session: s }), '', true, expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }));
+  });
+
+  function makeSharedHerdrSession(rootMessageId: string, host: string) {
+    const s = makeActivePersistentSession(rootMessageId);
+    s.backendType = 'herdr';
+    s.persistentBackendTarget = {
+      backendType: 'herdr',
+      sessionName: host,
+      agentName: `botmux-${s.sessionId.slice(0, 8)}`,
+    };
+    sessionStore.updateSession(s);
+    return s;
+  }
+
+  function listAgentsCallsFor(host: string) {
+    return vi.mocked(HerdrBackend.listAgents).mock.calls.filter(([name]) => name === host);
+  }
+
+  it('shared Herdr restore lists each host once and keeps the per-row verdicts', async () => {
+    const onBotmux = Array.from({ length: 5 }, (_, i) => makeSharedHerdrSession(`om_herdr_batch_${i}`, 'botmux'));
+    const onWork = [makeSharedHerdrSession('om_herdr_batch_w0', 'work'), makeSharedHerdrSession('om_herdr_batch_w1', 'work')];
+    const agent = (s: { sessionId: string }) => `botmux-${s.sessionId.slice(0, 8)}`;
+    herdrListing.byHost = {
+      botmux: [
+        { name: agent(onBotmux[0]!) },
+        { name: agent(onBotmux[1]!) },
+        { name: agent(onBotmux[2]!), running: false },
+        { name: 'user-sibling' },
+      ],
+      work: [{ name: agent(onWork[1]!) }],
+    };
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    expect(listAgentsCallsFor('botmux')).toHaveLength(1);
+    expect(listAgentsCallsFor('work')).toHaveLength(1);
+    expect(HerdrBackend.probeAgent).not.toHaveBeenCalled();
+    expect(closeSession).not.toHaveBeenCalled();
+    const reattached = vi.mocked(forkWorker).mock.calls
+      .filter(call => (call[3] as { reattachLiveBackend?: boolean } | undefined)?.reattachLiveBackend)
+      .map(call => (call[0] as DaemonSession).session.sessionId)
+      .sort();
+    expect(reattached).toEqual([onBotmux[0]!, onBotmux[1]!, onWork[1]!].map(s => s.sessionId).sort());
+    for (const kept of [onBotmux[2]!, onBotmux[3]!, onBotmux[4]!, onWork[0]!]) {
+      expect(sessionStore.getSession(kept.sessionId)?.status).toBe('active');
+    }
+  });
+
+  it.each(['returns', 'throws'] as const)('shared Herdr restore lists the host again after a mismatch close that %s', async outcome => {
+    const rows = Array.from({ length: 3 }, (_, i) => makeSharedHerdrSession(`om_herdr_relist_${i}`, 'botmux'));
+    herdrListing.byHost = { botmux: rows.map(s => ({ name: `botmux-${s.sessionId.slice(0, 8)}` })) };
+    // Every row registered under a matching bot; switching the bot's CLI after
+    // registration makes each row's reattach-path mismatch close really run.
+    vi.mocked(ensureOrdinaryTurnRecoveryAttached).mockImplementationOnce(() => { bot.cliId = 'codex'; });
+    if (outcome === 'throws') {
+      for (let i = 0; i < rows.length; i++) {
+        vi.mocked(closeSession).mockRejectedValueOnce(new Error('close interrupted'));
+      }
+    }
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    expect(closeSession).toHaveBeenCalledTimes(3);
+    expect(listAgentsCallsFor('botmux')).toHaveLength(3);
+    expect(HerdrBackend.probeAgent).not.toHaveBeenCalled();
+  });
+
+  it('shared Herdr restore keeps an inconclusive verdict when the host listing fails', async () => {
+    const rows = Array.from({ length: 3 }, (_, i) => makeSharedHerdrSession(`om_herdr_fallback_${i}`, 'botmux'));
+    herdrListing.byHost = {};
+    herdrProbe.result = 'unknown';
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    await restoreActiveSessions(map);
+
+    // A failed listing is not reused: every row tries again on its own.
+    expect(listAgentsCallsFor('botmux')).toHaveLength(3);
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(closeSession).not.toHaveBeenCalled();
+    for (const s of rows) expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
   });
 
   it('isolates a collision-loser close refusal and continues restoring later rows', async () => {
