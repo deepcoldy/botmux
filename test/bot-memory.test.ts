@@ -3014,6 +3014,7 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
   let dataDir = '';
   let stateDir = '';
   let botsPath = '';
+  let prevSessionDataDir: string | undefined;
   const APP_ID = 'cli_mem_proposal_bot';
 
   beforeEach(() => {
@@ -3026,7 +3027,10 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     botsPath = join(fakeHome, '.botmux', 'bots.json');
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(stateDir, { recursive: true });
-    vi.spyOn(config.session, 'dataDir', 'get').mockReturnValue(dataDir);
+    // Bun's vi shim does not support spying on accessor properties; the
+    // config.session.dataDir setter writes SESSION_DATA_DIR, so set it directly.
+    prevSessionDataDir = process.env.SESSION_DATA_DIR;
+    config.session.dataDir = dataDir;
     setupTestBots();
   });
 
@@ -3035,6 +3039,11 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     abortBotMemoryCompile();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    if (prevSessionDataDir === undefined) {
+      delete process.env.SESSION_DATA_DIR;
+    } else {
+      process.env.SESSION_DATA_DIR = prevSessionDataDir;
+    }
     __testOnly_resetBotRegistry();
     if (sandbox) rmSync(sandbox, { recursive: true, force: true });
   });
