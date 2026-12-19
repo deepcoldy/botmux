@@ -105,7 +105,7 @@ export function BytedcliAuditPage() {
       <FilterSelection label={text('调用结果', 'Result')} allLabel={text('全部结果', 'All results')} value={result} onChange={setResult}
         options={[{ value: 'success', label: text('成功', 'Success') }, { value: 'failure', label: text('失败', 'Failure') }, { value: 'unknown', label: text('结果未知', 'Unknown') }]} />
     </div>
-    <BytedcliFailureReportsPanel bot={bot} locale={locale} query={reportQuery} />
+    <BytedcliFailureReportsPanel bot={bot} locale={locale} query={reportQuery} refresh={refresh} />
     {error ? <p role="alert">{error === 'invalid_period' ? text('请检查统计时间范围。', 'Check the time range.') : error === 'forbidden' ? text('请使用宿主管理员身份查看调用记录。', 'Host administrator access is required.') : text('调用记录读取失败，请刷新重试。', 'Unable to load records. Please retry.')}</p>
       : loading ? <p role="status">{text('正在读取调用记录…', 'Loading invocations…')}</p>
         : !records.length ? <p role="status">{text('没有匹配的调用记录。新调用完成后可刷新查看。', 'No matching invocations. Refresh after a new call.')}</p>

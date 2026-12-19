@@ -4,38 +4,43 @@ import { reportPeriodLabel } from '../../core/bytedcli-report-period.js';
 import { requestJson } from './dashboard-api.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 
-export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery }: { bot: string; locale: string; query?: BytedcliFailureReportQuery }) {
+export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery, refresh = 0 }: { bot: string; locale: string; query?: BytedcliFailureReportQuery; refresh?: number }) {
   const text = (zh: string, en: string) => locale === 'en' ? en : zh;
   const [storedReport, setReport] = useState<BytedcliFailureReport>();
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
-  const signature = JSON.stringify([bot.trim(), reportQuery]), current = useRef(signature), operation = useRef(0);
+  const signature = JSON.stringify([bot.trim(), reportQuery, refresh]), current = useRef(signature), operation = useRef(0);
   const loadedFor = useRef('');
   const report = loadedFor.current === signature && storedReport?.botAppId === bot.trim() ? storedReport : undefined;
   current.current = signature;
-  useEffect(() => { operation.current++; setReport(undefined); setSelected([]); setError(''); setNotice(''); setBusy(false); }, [signature]);
   const endpoint = `/api/bytedcli-failure-reports`;
-  const request = <T,>(action: string, body: unknown) => requestJson<T>(`${endpoint}/${action}?bot=${encodeURIComponent(bot.trim())}`, {
-    method: 'POST', headers: { 'content-type': 'application/json', ...controlCsrfHeaders() }, body: JSON.stringify(body),
+  const request = <T,>(action: string, body: unknown, signal?: AbortSignal) => requestJson<T>(`${endpoint}/${action}?bot=${encodeURIComponent(bot.trim())}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...controlCsrfHeaders() }, body: JSON.stringify(body), signal,
   });
   const errorText = (error: unknown) => {
     const code = error instanceof Error ? error.message : 'bytedcli_report_unavailable';
     if (code === 'control_csrf_invalid' || code === 'control_origin_forbidden') return text('页面校验凭据已失效，请完整刷新页面后重试。', 'Reload the page to refresh its validation credentials.');
-    if (code === 'config_changed') return text('命令配置已变化，请重新查询后选择命令。', 'Command configuration changed. Query again before selecting commands.');
-    if (code === 'report_changed') return text('调用记录已变化，请重新查询后选择命令。', 'Invocation records changed. Query again before selecting commands.');
-    if (code === 'candidate_not_authorized') return text('部分命令已注册或不符合注册条件，请重新查询。', 'Some commands are already registered or ineligible. Query again.');
+    if (code === 'config_changed') return text('命令配置已变化，请点击上方刷新后重新选择命令。', 'Command configuration changed. Refresh above before selecting commands.');
+    if (code === 'report_changed') return text('调用记录已变化，请点击上方刷新后重新选择命令。', 'Invocation records changed. Refresh above before selecting commands.');
+    if (code === 'candidate_not_authorized') return text('部分命令已注册或不符合注册条件，请点击上方刷新。', 'Some commands are already registered or ineligible. Refresh above.');
     return `${text('请求失败，请核对筛选条件和日期范围。', 'Request failed. Check filters and date ranges.')} ${code}`;
   };
-  const query = async () => {
-    if (!reportQuery) return;
-    const token = ++operation.current, target = signature;
-    setBusy(true); setError(''); setNotice(''); setSelected([]);
-    try {
-      const result = await request<BytedcliFailureReport>('query', reportQuery);
-      if (operation.current === token && current.current === target) { loadedFor.current = target; setReport(result); }
-    } catch (error) { if (operation.current === token && current.current === target) setError(errorText(error)); }
-    finally { if (operation.current === token && current.current === target) setBusy(false); }
-  };
+  useEffect(() => {
+    const token = ++operation.current, target = signature, controller = new AbortController();
+    setReport(undefined); setError(''); setNotice(''); setSelected([]);
+    if (!bot.trim() || !reportQuery) { setBusy(false); return () => controller.abort(); }
+    setBusy(true);
+    const timer = window.setTimeout(() => {
+      void request<BytedcliFailureReport>('query', reportQuery, controller.signal).then(result => {
+        if (!controller.signal.aborted && operation.current === token && current.current === target) { loadedFor.current = target; setReport(result); }
+      }).catch(error => {
+        if (!controller.signal.aborted && operation.current === token && current.current === target) setError(errorText(error));
+      }).finally(() => {
+        if (!controller.signal.aborted && operation.current === token && current.current === target) setBusy(false);
+      });
+    }, 250);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [signature]);
   const register = async (ids: string[]) => {
     if (!report || !ids.length) return;
     const token = ++operation.current, target = signature, snapshot = report;
@@ -72,13 +77,11 @@ export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery }:
     control_command: text('此身份控制或宿主 Git 命令不支持在此登记。', 'This identity control or host Git command cannot be registered here.'),
     declaration_identity_conflict: text('命令声明之间的身份限制冲突，请先修正配置。', 'Resolve conflicting identity declarations in the command configuration first.'),
   }[item.blockedReason ?? ''] ?? text('未返回可登记的身份规则，请检查命令声明和机器人配置。', 'No registrable identity rule was returned. Check the command declaration and Bot configuration.'));
-  return <details className="bytedcli-failure-panel">
+  return <details className="bytedcli-failure-panel" aria-busy={busy}>
     <summary>{text('命令聚合统计', 'Command aggregate statistics')}</summary>
     {!bot.trim() ? <p>{text('选择上方机器人后查询报告。', 'Select a Bot above to query reports.')}</p> : <>
       <p>{text('按上方时间范围和筛选条件聚合命令，调用记录使用相同条件。注册将按已有命令声明更新所选机器人的机器身份规则。', 'Aggregate commands using the same time range and filters as the invocation list. Registration uses existing declarations to update this Bot’s machine identity rules.')}</p>
-      <form className="bytedcli-report-query" onSubmit={event => { event.preventDefault(); void query(); }}>
-        <button type="submit" disabled={busy || !reportQuery}>{busy ? text('处理中…', 'Processing…') : text('查询', 'Query')}</button>
-      </form>
+      {busy ? <p role="status">{text('正在更新命令聚合统计…', 'Updating command statistics…')}</p> : null}
       {notice ? <p role="status">{notice}</p> : null}{error ? <p role="alert">{error}</p> : null}
       {report ? <section className="bytedcli-report-results" aria-label={text('报告明细', 'Report details')}>
         <div className="bytedcli-report-heading">

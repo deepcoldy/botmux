@@ -116,12 +116,10 @@ it('queries and exports invocation rows, opens archived session details, and rec
       await botPicker.selectOption('cli_offline');
       await page.getByText('没有匹配的调用记录。新调用完成后可刷新查看。', { exact: true }).waitFor();
       await expect.poll(() => auditReads.at(-1)).toBe('cli_offline');
-      await page.getByRole('button',{name:'查询',exact:true}).click();
       await expect.poll(() => dailyReads.at(-1)).toBe('cli_offline');
       await botPicker.selectOption('cli_demo');
       await expect.poll(() => page.locator('tbody tr').count()).toBe(3);
       await expect.poll(() => auditReads.at(-1)).toBe('cli_demo');
-      await page.getByRole('button',{name:'查询',exact:true}).click();
       await expect.poll(() => dailyReads.at(-1)).toBe('cli_demo');
       if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) await page.locator('.bytedcli-audit-filters').screenshot({
         path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `bytedcli-audit-bot-picker-${width}.png`) });

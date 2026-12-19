@@ -35,8 +35,7 @@
 .bytedcli-failure-panel summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
 .bytedcli-failure-panel p { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .bytedcli-failure-panel select, .bytedcli-failure-panel input:not([type=checkbox]) { width: 100%; min-width: 0; box-sizing: border-box; padding: 9px 12px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; background: var(--surface, #fff); color: inherit; }
-.bytedcli-report-query, .bytedcli-report-heading, .bytedcli-report-item-heading { display: flex; align-items: center; gap: 12px; justify-content: space-between; flex-wrap: wrap; }
-.bytedcli-report-query { justify-content: flex-end; }
+.bytedcli-report-heading, .bytedcli-report-item-heading { display: flex; align-items: center; gap: 12px; justify-content: space-between; flex-wrap: wrap; }
 .bytedcli-report-heading { margin-top: 20px; }
 .bytedcli-report-item { margin: 14px 0; padding: 14px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; }
 .bytedcli-report-item-heading label, .bytedcli-report-select-all { display: flex; align-items: center; gap: 8px; }
