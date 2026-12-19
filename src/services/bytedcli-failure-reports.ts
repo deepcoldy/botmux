@@ -1,7 +1,8 @@
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { bytedcliInvocationRoot, queryBytedcliInvocations, type BytedcliInvocationView } from '../core/bytedcli-invocation-audit.js';
-import { buildBytedcliFailureReport, normalizeFailureReportQuery, type BytedcliFailureReport, type FailureReportPolicySnapshot } from '../core/bytedcli-failure-report.js';
+import { bytedcliInvocationRoot, existingBytedcliAuditRoot, queryBytedcliInvocations, type BytedcliInvocationView } from '../core/bytedcli-invocation-audit.js';
+import { withBytedcliAuditCommitLockSync, withBytedcliAuditLocksSync } from '../core/bytedcli-audit-lock.js';
+import { buildBytedcliFailureReport, normalizeFailureReportQuery, type BytedcliFailureReport, type FailureReportPolicySnapshot, type FailureReportItem } from '../core/bytedcli-failure-report.js';
 import type { BytedcliOperationPolicy } from '../core/bytedcli-operation-policy-config.js';
 import { createBytedcliFailurePolicy, failureReportTargetPolicy } from './bytedcli-failure-policy.js';
 import { readSessionRowFromDisk } from './session-store.js';
@@ -11,7 +12,10 @@ export interface BytedcliFailureReportsDeps {
   scan(): readonly BytedcliInvocationView[];
   policy(): FailureReportPolicySnapshot;
   scenario(row: BytedcliInvocationView): { text: string; source?: string };
-  apply(target: BytedcliOperationPolicy, expected: string, guard: () => void): Promise<void>;
+  apply(target: BytedcliOperationPolicy, expected: string, guard: () => void,
+    commitSync: (commit: () => void) => void): Promise<void>;
+  /** Hold every selected invocation's audit root through the final guard + rename. */
+  commitEvidenceSync(items: readonly FailureReportItem[], commit: () => void): void;
   now?: () => number;
 }
 
@@ -46,7 +50,8 @@ export class BytedcliFailureReports {
     };
     guard();
     const target = failureReportTargetPolicy(snapshot, items as NonNullable<typeof items[number]>[]);
-    await this.deps.apply(target, expected, guard);
+    await this.deps.apply(target, expected, guard,
+      commit => this.deps.commitEvidenceSync(items as NonNullable<typeof items[number]>[], commit));
     const commands = new Set(items.map(item => item!.change!.operationId ?? JSON.stringify(item!.change!.declaration!.path)));
     return { registered: commands.size, registeredItems: selected };
   }
@@ -63,10 +68,23 @@ export function bytedcliReportAuditRoots(dataDir: string, brokerRoot: string): s
   return roots;
 }
 
+export function withBytedcliReportEvidenceCommitSync(dataDir: string, brokerRoot: string,
+  items: readonly FailureReportItem[], commit: () => void): void {
+  return withBytedcliAuditCommitLockSync(dataDir, () => {
+    const candidates = new Set<string>([brokerRoot]);
+    for (const item of items) for (const invocation of item.invocations)
+      candidates.add(bytedcliInvocationRoot(dataDir, invocation.sessionId));
+    const roots = [...candidates].map(root => existingBytedcliAuditRoot(root))
+      .filter((root): root is string => root !== undefined);
+    return withBytedcliAuditLocksSync(roots, commit);
+  });
+}
+
 export function createBytedcliFailureReports(botAppId: string, dataDir: string): BytedcliFailureReports {
   const policy = createBytedcliFailurePolicy(botAppId);
   return new BytedcliFailureReports(botAppId, {
     policy: policy.read, apply: policy.apply,
+    commitEvidenceSync: (items, commit) => withBytedcliReportEvidenceCommitSync(dataDir, policy.brokerAuditRoot, items, commit),
     scan: () => queryBytedcliInvocations(bytedcliReportAuditRoots(dataDir, policy.brokerAuditRoot), { botAppId, limit: null }),
     scenario: row => {
       const session = readSessionRowFromDisk(row.sessionId, botAppId, dataDir);

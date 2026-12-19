@@ -36,8 +36,8 @@ it('queries filtered periods and registers one or several commands on desktop an
   try{
     for(const width of [1280,390]){
       writeFileSync(botsPath,JSON.stringify(bots),{mode:0o600});const policy=createBytedcliFailurePolicy('cli_demo',botsPath);
-      const reports=new BytedcliFailureReports('cli_demo',{scan:()=>rows,policy:policy.read,apply:policy.apply,now:()=>now,scenario:()=>({text:'示例发布需求',source:'会话输入'})});
-      const otherPolicy=createBytedcliFailurePolicy('cli_other',botsPath),otherReports=new BytedcliFailureReports('cli_other',{scan:()=>rows,policy:otherPolicy.read,apply:otherPolicy.apply,now:()=>now,scenario:()=>({text:'其他机器人示例'})});
+      const reports=new BytedcliFailureReports('cli_demo',{scan:()=>rows,policy:policy.read,apply:policy.apply,now:()=>now,scenario:()=>({text:'示例发布需求',source:'会话输入'}),commitEvidenceSync:(_items,commit)=>commit()});
+      const otherPolicy=createBytedcliFailurePolicy('cli_other',botsPath),otherReports=new BytedcliFailureReports('cli_other',{scan:()=>rows,policy:otherPolicy.read,apply:otherPolicy.apply,now:()=>now,scenario:()=>({text:'其他机器人示例'}),commitEvidenceSync:(_items,commit)=>commit()});
       const context=await browser.newContext({viewport:{width,height:1100},reducedMotion:'reduce',timezoneId:'Pacific/Honolulu'}),writes:any[]=[],queries:any[]=[],auditQueries:URL[]=[],errors:string[]=[];
       await context.addInitScript((at:number)=>{Date.now=()=>at;localStorage.setItem('botmux.dashboard.locale','zh');},now);
       let hold=false,failNextQuery=false,release:()=>void=()=>{},held:Promise<void>;

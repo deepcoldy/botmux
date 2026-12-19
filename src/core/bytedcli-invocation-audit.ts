@@ -3,21 +3,33 @@ import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { BytedcliAuditRecord } from './bytedcli-broker-audit.js';
 import { parseBytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
+import { bytedcliAuditCommitLockRoot, withBytedcliAuditCommitLockSync, withBytedcliAuditLocksSync } from './bytedcli-audit-lock.js';
 
 export function bytedcliInvocationRoot(dataDir: string, sessionId: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId) || sessionId === '.' || sessionId === '..') throw new Error('invalid_audit_session');
   return join(dataDir, 'bytedcli-audit', sessionId);
 }
 
-/** A sandbox grants only its own pre-created observation directory. */
-export function existingBytedcliInvocationRoot(dataDir: string, sessionId: string): string | undefined {
-  const root = bytedcliInvocationRoot(dataDir, sessionId);
+export function existingBytedcliAuditRoot(root: string): string | undefined {
   try {
     const stat = lstatSync(root);
     if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0
       || process.getuid && stat.uid !== process.getuid()) throw new Error('unsafe_audit_root');
     return realpathSync(root);
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+}
+
+/** A sandbox grants only its own pre-created observation directory. */
+export function existingBytedcliInvocationRoot(dataDir: string, sessionId: string): string | undefined {
+  return existingBytedcliAuditRoot(bytedcliInvocationRoot(dataDir, sessionId));
+}
+
+/** Every sandbox grants this same pair: its own evidence plus the shared lock. */
+export function existingBytedcliAuditSandboxRoots(dataDir: string, sessionId: string): string[] {
+  const own = existingBytedcliInvocationRoot(dataDir, sessionId);
+  if (!own) return [];
+  return [own, existingBytedcliAuditRoot(bytedcliAuditCommitLockRoot(dataDir))]
+    .filter((root): root is string => root !== undefined);
 }
 
 export interface BytedcliInvocationRecord {
@@ -131,19 +143,29 @@ function ensureInvocationDirectory(path: string, syncParent = false, sync: typeo
 }
 
 /** Session-local observation, distinct from the broker's host-authority journal. */
-export function appendBytedcliInvocation(root: string, record: BytedcliInvocationRecord, io: BytedcliInvocationIo = nodeInvocationIo): void {
+export function appendBytedcliInvocation(root: string, record: BytedcliInvocationRecord, io: BytedcliInvocationIo = nodeInvocationIo,
+  commitDataDir: string | undefined = process.env.SESSION_DATA_DIR, requireExistingCommitRoot = false): void {
+  if (!commitDataDir) throw new Error('unsafe_audit_data_root');
+  const canonicalCommitDataDir = realpathSync(commitDataDir);
+  if (requireExistingCommitRoot && !existingBytedcliAuditRoot(bytedcliAuditCommitLockRoot(canonicalCommitDataDir)))
+    throw new Error('unsafe_audit_commit_root');
   if (!validInvocation(record)) throw new Error('unsafe_audit_record');
   const bytes = JSON.stringify(record) + '\n';
   if (Buffer.byteLength(bytes) > 16 * 1024) throw new Error('audit_record_limit');
   ensureInvocationDirectory(root, false, io.fsyncSync);
   const records = join(root, 'records');
-  ensureInvocationDirectory(records, true, io.fsyncSync);
-  const id = randomUUID(), pending = join(records, id + '.pending');
-  const fd = openSync(pending, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try { io.writeFileSync(fd, bytes); io.fsyncSync(fd); renameSync(pending, join(records, id + '.json')); }
-  finally { closeSync(fd); }
-  const directory = openSync(records, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try { io.fsyncSync(directory); } finally { closeSync(directory); }
+  // The dataDir lock also covers newly-created sibling roots; the per-root lock
+  // is inside the existing sandbox bind. Registration holds both through its
+  // final evidence scan and bots.json rename.
+  withBytedcliAuditCommitLockSync(canonicalCommitDataDir, () => withBytedcliAuditLocksSync([root], () => {
+    ensureInvocationDirectory(records, true, io.fsyncSync);
+    const id = randomUUID(), pending = join(records, id + '.pending');
+    const fd = openSync(pending, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try { io.writeFileSync(fd, bytes); io.fsyncSync(fd); renameSync(pending, join(records, id + '.json')); }
+    finally { closeSync(fd); }
+    const directory = openSync(records, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { io.fsyncSync(directory); } finally { closeSync(directory); }
+  }));
 }
 
 function readRecords(root: string): unknown[] {

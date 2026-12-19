@@ -299,7 +299,7 @@ export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-brok
   layout:BytedcliHostLayout=freezeBytedcliHostLayout()):BytedcliBroker{
   let executor:BytedcliExecutor|undefined,pending:Promise<BytedcliExecutor>|undefined,closed=false;
   const operationPolicy = createBytedcliHostOperationPolicyReader(layout.privateRoot);
-  const audit = new BytedcliBrokerAudit(layout.auditRoot);
+  const audit = new BytedcliBrokerAudit(layout.auditRoot, undefined, host.dataDir);
   const discoverTrustedCli=reuseBytedcliTrustedCli(async(signal:AbortSignal):Promise<BytedcliTrustedCli>=>{
     if (layout.unavailableReason || !layout.runtimeStillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
     ensureBytedcliPrivateDirectory(layout.privateRoot);const root=mkdtempSync(join(layout.privateRoot,'probe-'));

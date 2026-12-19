@@ -19,7 +19,7 @@ it('keeps standalone Dashboard configuration readable after registration on an u
   const registry={...snapshot.registry,cliVersion:version,grammar:{...snapshot.registry.grammar,cliVersion:version,
     adapters:(snapshot.registry.grammar.adapters as any[]).map(row=>({...row,cliVersion:version}))}};
   store.apply(registry,snapshot.revision);
-  const writer=new BytedcliBrokerAudit(join(store.privateRoot,'audit'));
+  const writer=new BytedcliBrokerAudit(join(store.privateRoot,'audit'),undefined,root);
   await writer.append({phase:'result',daemonBootId:'boot',botAppId:'cli_fixture',sessionId:'session',turnId:'turn',identityTurnId:'identity',
     workerGeneration:1,dispatchAttempt:1,policyFingerprint:'sha256:policy',requestId:'request',operationId:'codebase.mr.create',catalogVersion:registry.catalogVersion,
     effect:'write',accountFingerprint:'sha256:account',source:'local',resources:{repo:'demo/service'},inputDigest:'sha256:input',

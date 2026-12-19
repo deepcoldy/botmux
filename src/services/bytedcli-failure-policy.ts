@@ -46,7 +46,8 @@ export function createBytedcliFailurePolicy(botAppId: string, botsPath = require
         && (auth.capabilities?.includes('bytecloud') || auth.tools?.includes('bytedcli')),
       revision: failureReportDigest([control.revision, host.revision, auth, stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs]) };
   };
-  const apply = async (target: BytedcliOperationPolicy, expected: string, guard: () => void): Promise<void> => {
+  const apply = async (target: BytedcliOperationPolicy, expected: string, guard: () => void,
+    commitSync?: (commit: () => void) => void): Promise<void> => {
     let nextAuth: unknown;
     const check = () => { guard(); if (read().revision !== expected) throw new Error('config_changed'); };
     const result = await rmwBotEntry(botAppId, entry => {
@@ -54,7 +55,7 @@ export function createBytedcliFailurePolicy(botAppId: string, botsPath = require
       nextAuth = { ...entry.triggerUserAuth, bytedcliOperationPolicy: target };
       entry.triggerUserAuth = nextAuth;
       return { write: true, result: undefined };
-    }, { path: botsPath, beforeRenameSync: check, onCommitted: () => {
+    }, { path: botsPath, beforeRenameSync: check, commitSync, onCommitted: () => {
       try { getBot(botAppId).config.triggerUserAuth = nextAuth as never; } catch { /* Host CLI tests may not load the Bot registry. */ }
     } });
     if (!result.ok) throw new Error(result.reason);
