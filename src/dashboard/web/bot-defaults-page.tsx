@@ -2287,6 +2287,7 @@ export function BotDefaultsCard(props: {
   const caps = botProfileCapabilities('lark');
   const sectionProps = botProfileSectionProps(caps);
   const supportsOncall = !bot.apiOnly && bot.brand !== 'lark';
+  const supportsCompiledWiki = Boolean(caps.advancedOther && (!caps.supportedSections || caps.supportedSections.includes('compiled-wiki')));
   const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
   const [oncallStatus, setOncallStatus] = useState<OncallSummaryState>();
   const [feedbackSaving, setFeedbackSaving] = useState(false);
@@ -2398,7 +2399,8 @@ export function BotDefaultsCard(props: {
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
               <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
                 onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
-                onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined} />
+                onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined}
+                onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined} />
             </section>:null}
             {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
           </BdTabGrid>
@@ -2416,7 +2418,8 @@ export function BotDefaultsCard(props: {
               }}
               target={props.oncallTarget} active={activeTab === 'oncall'} refreshBot={props.refreshBot}
               filtering={!!props.filterQuery.trim() || props.modifiedOnly} onClear={props.onClearFilter}
-              onAdjustDirectory={() => props.onLocate('working-dir')}>
+              onAdjustDirectory={() => props.onLocate('working-dir')}
+              onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined}>
               {page => <BdTabGrid layout="oncall" className="bd-oncall-workspace-grid" filter={filterForTab('oncall')}>
                 <section className="bd-tile oncall-v2-automation" hidden={page !== 'automation'} id={botDefaultsSectionDomId('oncall-owner-group-follow')}>
                   <OwnerGroupFollowControls bot={bot} patchBot={patchBot} flat />
@@ -8301,6 +8304,7 @@ export function WorkingDirSection(props: {
   lock?: AgentLockInfo | null;
   onOpenOncall?(): void;
   onOpenTraces?(): void;
+  onOpenMemory?(): void;
 }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
@@ -8396,6 +8400,7 @@ export function WorkingDirSection(props: {
         supportsAutoWorktree={props.capabilities?.worktree}
         mode={mode}
         workingDir={workingDir}
+        botName={bot.botName || bot.larkAppId}
         oncallTraceDir={props.onOpenOncall ? undefined : oncallTraceDir}
         oncallTraceBytedcli={props.onOpenOncall ? undefined : oncallTraceBytedcli}
         autoWorktree={autoWorktree}
@@ -8423,6 +8428,10 @@ export function WorkingDirSection(props: {
         <div><strong>{tr('oncallBoard.traces')}</strong><p>{tr('ocTrace.entryHelp')}</p></div>
         <button type="button" className="btn-sm" data-action="open-traces" onClick={props.onOpenTraces}>{tr('ocTrace.settings')}</button>
       </div>}
+      {mode !== 'oncall' && props.onOpenMemory && <div className="oncall-wd-link">
+        <div><strong>{tr('botDefaults.compiledWikiEntry')}</strong><p>{tr('botDefaults.compiledWikiEntryHelp')}</p></div>
+        <button type="button" className="btn-sm" data-action="open-memory" onClick={props.onOpenMemory}>{tr('botDefaults.compiledWikiEntryAction')}</button>
+      </div>}
       </AgentManagedLock>
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
         <OwnerGroupFollowControls bot={bot} patchBot={props.patchBot} />
@@ -8444,6 +8453,7 @@ export function WorkingDirModeFields(props: {
   supportsAutoWorktree?:boolean;
   mode: WorkingDirMode;
   workingDir: string;
+  botName?: string;
   /** Bot-only field. Agent workspace profiles do not manage trace roots. */
   oncallTraceDir?: string;
   /** Bot-only forensic capture of bytedcli invocations under the trace root. */
@@ -8511,7 +8521,7 @@ export function WorkingDirModeFields(props: {
           </label>
           <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir"
             disabled={disabled || !workingDir.trim()}
-            onClick={() => props.onChange({ oncallTraceDir: suggestOncallTraceDir(workingDir) })}>
+            onClick={() => props.onChange({ oncallTraceDir: suggestOncallTraceDir(workingDir, props.botName) })}>
             {tr('botDefaults.oncallTraceDirSuggest')}
           </button>
           <small>{tr('botDefaults.oncallTraceDirHelp')}</small>

@@ -195,6 +195,96 @@ describe('Oncall trace selection and path validation', () => {
     expect(suggestOncallTraceDir(workingDir)).toBe(expected);
   });
 
+  it.each([
+    ['', 'codex', '~/botmux-trace-codex'],
+    ['', 'My Bot!', '~/botmux-trace-my-bot'],
+    ['', '中文机器人', '~/botmux-trace-中文机器人'],
+    ['', '...', '~/botmux-oncall-trace'],
+    ['~/', '  Bot_01  ', '~/botmux-trace-bot_01'],
+    ['', 'a'.repeat(40), `~/botmux-trace-${'a'.repeat(32)}`],
+    ['~/proj', 'codex', '~/proj-oncall-trace'],
+  ])('distinguishes suggested trace directory by botName (%s, %s)', (workingDir, botName, expected) => {
+    expect(suggestOncallTraceDir(workingDir, botName)).toBe(expected);
+  });
+
+  it('falls back to -2..-32 on directory collision without overwriting occupied dirs or symlinks, and reuses own dir', () => {
+    const root = bot.defaultOncall!.traceDir!;
+    const day = join(root, '2026-12-07');
+    const baseName = '20261207-080910-业务-Ops-abcdefgh';
+    const basePath = join(day, baseName);
+    const otherMeta = (override: Partial<OncallTraceMeta>): OncallTraceMeta => ({
+      schemaVersion: 1,
+      sessionId: session.sessionId,
+      larkAppId: bot.larkAppId,
+      cliId: bot.cliId,
+      chatId: session.chatId,
+      createdAt: start.toISOString(),
+      updatedAt: start.toISOString(),
+      closedAt: null,
+      status: 'active',
+      turnCount: 0,
+      recordedTurnIds: [],
+      loadedSkills: [],
+      ...override,
+    });
+
+    // 1. Pre-occupied with another sessionId's meta.json -> falls back to -2, preserves original
+    mkdirSync(basePath, { recursive: true, mode: 0o700 });
+    const otherSessionMeta = otherMeta({ sessionId: 'abcdefgh-other-session' });
+    writeFileSync(join(basePath, 'meta.json'), JSON.stringify(otherSessionMeta));
+    const allocated1 = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(allocated1).toBe(`${basePath}-2`);
+    expect(readMeta(basePath).sessionId).toBe('abcdefgh-other-session');
+    expect(readMeta(allocated1!).sessionId).toBe(session.sessionId);
+
+    // 2. Pre-occupied with another larkAppId's meta.json -> falls back to -2, preserves original
+    rmSync(day, { recursive: true, force: true });
+    mkdirSync(basePath, { recursive: true, mode: 0o700 });
+    const otherAppMeta = otherMeta({ larkAppId: 'cli_other_bot' });
+    writeFileSync(join(basePath, 'meta.json'), JSON.stringify(otherAppMeta));
+    const allocated2 = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(allocated2).toBe(`${basePath}-2`);
+    expect(readMeta(basePath).larkAppId).toBe('cli_other_bot');
+    expect(readMeta(allocated2!).larkAppId).toBe(bot.larkAppId);
+
+    // 3. Pre-occupied empty directory -> falls back to -2 without writing into empty dir
+    rmSync(day, { recursive: true, force: true });
+    mkdirSync(basePath, { recursive: true, mode: 0o700 });
+    const allocated3 = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(allocated3).toBe(`${basePath}-2`);
+    expect(existsSync(join(basePath, 'meta.json'))).toBe(false);
+    expect(readMeta(allocated3!).sessionId).toBe(session.sessionId);
+
+    // 4. Pre-occupied with matching (larkAppId, sessionId, chatId) -> idempotently reuses basePath
+    rmSync(day, { recursive: true, force: true });
+    const first = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(first).toBe(basePath);
+    const retry = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(retry).toBe(basePath);
+    expect(existsSync(`${basePath}-2`)).toBe(false);
+
+    // 5. Pre-occupied symlink -> skips symlink and falls back to -2 without writing into symlink target
+    rmSync(day, { recursive: true, force: true });
+    mkdirSync(day, { recursive: true, mode: 0o700 });
+    const outsideTarget = join(dir, 'symlink-outside-target');
+    mkdirSync(outsideTarget, { recursive: true, mode: 0o700 });
+    symlinkSync(outsideTarget, basePath);
+    const allocated5 = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(allocated5).toBe(`${basePath}-2`);
+    expect(existsSync(join(outsideTarget, 'meta.json'))).toBe(false);
+    expect(readMeta(allocated5!).sessionId).toBe(session.sessionId);
+
+    // 6. All 32 slots occupied -> fails safely with undefined without overwriting any slot
+    rmSync(day, { recursive: true, force: true });
+    mkdirSync(day, { recursive: true, mode: 0o700 });
+    for (let i = 1; i <= 32; i++) {
+      mkdirSync(i === 1 ? basePath : `${basePath}-${i}`, { mode: 0o700 });
+    }
+    const exhausted = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, model: 'm', now: start });
+    expect(exhausted).toBeUndefined();
+    expect(existsSync(join(basePath, 'meta.json'))).toBe(false);
+  });
+
   it('canonicalizes an existing directory and only creates a missing path when requested', () => {
     const root = bot.defaultOncall!.traceDir!;
     const alias = join(dir, 'alias');

@@ -666,6 +666,36 @@ async function recordStartVersions(
   } catch (error) { warn('record start versions', error); }
 }
 
+const maxSessionTraceDirAttempts = 32;
+
+function isOwnSessionTraceDir(root: string, candidate: string, bot: BotConfig, session: TraceSession): boolean {
+  try {
+    const stat = lstatSync(candidate);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    withTraceFiles(root, candidate, files => readMeta(files, bot, session));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function allocateSessionTraceDir(root: string, basePath: string, bot: BotConfig, session: TraceSession): string {
+  const day = dirname(basePath);
+  mkdirSync(day, { recursive: true, mode: 0o700 });
+  checkTraceDirectory(root, day);
+  for (let attempt = 1; attempt <= maxSessionTraceDirAttempts; attempt++) {
+    const candidate = attempt === 1 ? basePath : `${basePath}-${attempt}`;
+    try {
+      mkdirSync(candidate, { mode: 0o700 });
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (isOwnSessionTraceDir(root, candidate, bot, session)) return candidate;
+    }
+  }
+  throw new Error('session_trace_directory_collision');
+}
+
 function prepareSessionOncallTraceDir({
   bot, session, protection, now, cliId, model, workingDir, stillActive, captureId,
 }: TraceContext & {
@@ -685,13 +715,8 @@ function prepareSessionOncallTraceDir({
     // Avoid embedding private message titles or personal names in p2p folder names.
     const dirTitle = session.chatType === 'p2p'
       ? '' : (session.chatDisplayName || (isProtected(bot, session, protection) ? '' : session.title));
-    const path = session.oncallTraceDir ?? sessionTracePath(root, session, dirTitle, now);
-    if (!session.oncallTraceDir) {
-      const day = dirname(path);
-      mkdirSync(day, { recursive: true, mode: 0o700 });
-      checkTraceDirectory(root, day);
-      mkdirSync(path, { recursive: true, mode: 0o700 });
-    }
+    const path = session.oncallTraceDir
+      ?? allocateSessionTraceDir(root, sessionTracePath(root, session, dirTitle, now), bot, session);
 
     const target = traceLockTarget(bot, session);
     const cliSessionId = session.cliSessionId;

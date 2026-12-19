@@ -288,7 +288,7 @@ function useSectionNavigation(page: Page | 'search', active: boolean, enabled: b
 export function OncallWorkbench(props: {
   filterBar?: ReactNode; bots?: BotDefaultsRow[]; selectBot?(id: string): void; back?(): void;
   bot: BotDefaultsRow; review: OncallReviewPanel; target?: BotDefaultsDeepLink | null;
-  active: boolean; filtering: boolean; onClear(): void; onAdjustDirectory(): void; refreshBot?(): void;
+  active: boolean; filtering: boolean; onClear(): void; onAdjustDirectory(): void; onOpenMemory?(): void; refreshBot?(): void;
   children(page: Page | 'search'): ReactNode;
 }) {
   const tr = useT();
@@ -357,9 +357,10 @@ export function OncallWorkbench(props: {
   const showReview = () => open('review');
   const badge = view && pendingCount > 0 ? <span className="oc-badge">{pendingCount}</span> : null;
   const setup = !on || unbound;
+  const standaloneTraces = !on && page === 'traces';
   const choices = page === 'automation' ? automation : page === 'review' && on ? reviewSections : [];
   const roster = props.bots?.filter(b => !b.apiOnly && b.brand !== 'lark' && !b.error) ?? [];
-  return <div ref={navigation.root} className="oc-board" data-oc-page={page}>
+  return <div ref={navigation.root} className="oc-board" data-oc-page={page} data-standalone-traces={standaloneTraces ? 'true' : undefined}>
     <div className="oc-top">
       <div className="oc-crumb">
         <button className="oc-link" type="button" onClick={props.back}>{icon('back')}{tr('botDefaults.title')}</button>
@@ -371,11 +372,22 @@ export function OncallWorkbench(props: {
             return { value: b.larkAppId, label: name, hint: b.larkAppId, leading: <Html html={avatar} /> };
           })}
           searchable={roster.length > 6} onChange={props.selectBot} /> : <b>{bot.botName || bot.larkAppId}</b>}
-        <button className="oc-link oc-find" type="button" data-action="oncall-search" aria-label={tr('oncallBoard.searchSettings')} aria-expanded={search || props.filtering}
+        {!standaloneTraces && <button className="oc-link oc-find" type="button" data-action="oncall-search" aria-label={tr('oncallBoard.searchSettings')} aria-expanded={search || props.filtering}
           onClick={() => { if (props.filtering) props.onClear(); setSearch(!search && !props.filtering); }}>
           {icon('search')}{tr('oncallBoard.searchSettings')}
-        </button>
+        </button>}
       </div>
+      {standaloneTraces ? <div className="oc-head">
+        <h2>{tr('oncallBoard.traces')}</h2>
+        <div className="oc-actions">
+          {props.onOpenMemory && <button type="button" className="btn-sm" data-action="open-memory" onClick={props.onOpenMemory}>
+            {icon('folder')}{tr('ocTrace.memorySettings')}
+          </button>}
+          <button type="button" className="oc-link" data-action="open-oncall" onClick={() => open('home')}>
+            {tr('ocTrace.viewOncall')}{icon('arrow')}
+          </button>
+        </div>
+      </div> : <>
       <div className="oc-head">
         <h2>{tr('oncallBoard.title')} <span className={'oc-status is-' + status}>{tr(BOARD_STATUS_KEY[status])}</span></h2>
         <div className="oc-actions">
@@ -393,6 +405,7 @@ export function OncallWorkbench(props: {
       <button key={key} type="button" data-oncall-page={key} aria-current={page === key ? 'page' : undefined} onClick={() => open(key)}>
         {icon(key)}{tr(BOARD_PAGE_KEY[key])}{key === 'review' && badge}
       </button>)}</nav>
+      </>}
     </div>
     {/* 启动阻断是 Bot 级硬状态：Oncall 隐藏了档案横幅，这里在工作台内保留同一条告警与修复指引；
         切换到受阻 Bot 时随 bot 属性更新，不会因留在 Oncall 页签而消失。 */}

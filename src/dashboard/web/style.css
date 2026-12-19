@@ -39699,6 +39699,7 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .oc-board .oc-crumb { grid-row: 1; grid-column: 1 / -1; }
 .oc-board .oc-head { grid-row: 2; grid-column: 1 / -1; }
 .oc-board .oc-top nav { grid-row: 3; grid-column: 1 / -1; }
+.oc-board[data-standalone-traces="true"] .oc-top { padding-bottom: 12px; border-bottom: 1px solid var(--border-soft); }
 .oc-board .oc-top nav button { min-height: 34px; }
 .oc-board .oc-menu { position: sticky; top: calc(var(--oc-head-height,140px) + 14px); align-self: start; }
 .oc-board .oc-layout [data-oc-section] { scroll-margin-top: calc(var(--oc-inset,140px) + 14px); }
