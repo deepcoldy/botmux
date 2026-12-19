@@ -1,19 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BytedcliFailureReport, FailureReportItem } from '../../core/bytedcli-failure-report.js';
-import type { BytedcliReportFilters } from '../../core/bytedcli-report-filters.js';
-import { reportPeriodLabel, type BytedcliReportPeriod } from '../../core/bytedcli-report-period.js';
-import { BytedcliReportPeriodEditor } from './bytedcli-report-period-editor.js';
+import type { BytedcliFailureReport, BytedcliFailureReportQuery, FailureReportItem } from '../../core/bytedcli-failure-report.js';
+import { reportPeriodLabel } from '../../core/bytedcli-report-period.js';
 import { requestJson } from './dashboard-api.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 
-export function BytedcliFailureReportsPanel({ bot, locale, filters = {} }: { bot: string; locale: string; filters?: BytedcliReportFilters }) {
+export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery }: { bot: string; locale: string; query?: BytedcliFailureReportQuery }) {
   const text = (zh: string, en: string) => locale === 'en' ? en : zh;
-  const [period, setPeriod] = useState<BytedcliReportPeriod>({ kind: 'recent-days', days: 1 });
-  const [timezone, setTimezone] = useState('Asia/Shanghai');
   const [storedReport, setReport] = useState<BytedcliFailureReport>();
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
-  const signature = JSON.stringify([bot.trim(), filters, period, timezone]), current = useRef(signature), operation = useRef(0);
+  const signature = JSON.stringify([bot.trim(), reportQuery]), current = useRef(signature), operation = useRef(0);
   const loadedFor = useRef('');
   const report = loadedFor.current === signature && storedReport?.botAppId === bot.trim() ? storedReport : undefined;
   current.current = signature;
@@ -31,10 +27,11 @@ export function BytedcliFailureReportsPanel({ bot, locale, filters = {} }: { bot
     return `${text('请求失败，请核对筛选条件和日期范围。', 'Request failed. Check filters and date ranges.')} ${code}`;
   };
   const query = async () => {
+    if (!reportQuery) return;
     const token = ++operation.current, target = signature;
     setBusy(true); setError(''); setNotice(''); setSelected([]);
     try {
-      const result = await request<BytedcliFailureReport>('query', { period, timezone, filters });
+      const result = await request<BytedcliFailureReport>('query', reportQuery);
       if (operation.current === token && current.current === target) { loadedFor.current = target; setReport(result); }
     } catch (error) { if (operation.current === token && current.current === target) setError(errorText(error)); }
     finally { if (operation.current === token && current.current === target) setBusy(false); }
@@ -61,6 +58,7 @@ export function BytedcliFailureReportsPanel({ bot, locale, filters = {} }: { bot
   };
   const eligible = report?.items.filter(item => !!item.change) ?? [];
   const identityLabel = (identity: string) => ({machine:text('机器身份','Machine'),actor:text('用户身份','User'),none:text('未使用身份','No identity')}[identity] ?? identity);
+  const resultLabel = (result: string | undefined) => ({success:text('成功','Success'),failure:text('失败','Failure'),unknown:text('结果未知','Unknown')}[result ?? 'unknown']);
   const effectLabel = (effect: string) => ({read:text('读取','Read'),write:text('写入','Write'),unknown:text('效果未知','Unknown effect')}[effect] ?? effect);
   const command = (item: FailureReportItem) => item.path.join(' ') || item.invocations[0]?.command.join(' ') || text('未识别命令', 'Unrecognized command');
   const reason = (item: FailureReportItem) => ({
@@ -75,15 +73,11 @@ export function BytedcliFailureReportsPanel({ bot, locale, filters = {} }: { bot
     declaration_identity_conflict: text('命令声明存在身份限制冲突', 'Conflicting command identity declarations'),
   }[item.blockedReason ?? ''] ?? text('不符合注册条件', 'Ineligible for registration'));
   return <details className="bytedcli-failure-panel">
-    <summary>{text('失败报告查询', 'Failure report query')}</summary>
+    <summary>{text('命令聚合报告', 'Command aggregate report')}</summary>
     {!bot.trim() ? <p>{text('选择上方机器人后查询报告。', 'Select a Bot above to query reports.')}</p> : <>
-      <p>{text('按上方筛选和统计期间查询调用报告。注册将按已有命令声明更新所选机器人的机器身份规则。', 'Query by the filters above and selected periods. Registration uses existing declarations to update this Bot’s machine identity rules.')}</p>
+      <p>{text('按上方时间范围和筛选条件聚合命令，调用记录使用相同条件。注册将按已有命令声明更新所选机器人的机器身份规则。', 'Aggregate commands using the same time range and filters as the invocation list. Registration uses existing declarations to update this Bot’s machine identity rules.')}</p>
       <form className="bytedcli-report-query" onSubmit={event => { event.preventDefault(); void query(); }}>
-        <BytedcliReportPeriodEditor value={period} timezone={timezone} onChange={setPeriod} disabled={busy} label={text('报告期间', 'Report period')} locale={locale} />
-        <div className="bytedcli-report-query-actions">
-          <label>{text('时区', 'Timezone')}<input value={timezone} disabled={busy} onChange={event => setTimezone(event.currentTarget.value)} /></label>
-          <button type="submit" disabled={busy}>{busy ? text('处理中…', 'Processing…') : text('查询报告', 'Query report')}</button>
-        </div>
+        <button type="submit" disabled={busy || !reportQuery}>{busy ? text('处理中…', 'Processing…') : text('查询报告', 'Query report')}</button>
       </form>
       {notice ? <p role="status">{notice}</p> : null}{error ? <p role="alert">{error}</p> : null}
       {report ? <section className="bytedcli-report-results" aria-label={text('报告明细', 'Report details')}>
@@ -103,14 +97,14 @@ export function BytedcliFailureReportsPanel({ bot, locale, filters = {} }: { bot
             {item.blockedReason === 'already_machine' ? <span>{reason(item)}</span> : <button type="button" disabled={busy || !item.change}
               title={item.change ? undefined : reason(item)} onClick={() => void register([item.id])}>{text('注册到机器身份', 'Register machine identity')}</button>}
           </div>
-          <p>{item.count} {text('次调用', 'calls')} · {item.sessions} {text('个会话', 'sessions')} · {text('执行身份', 'Identity')}: {identityLabel(item.identity)} · {effectLabel(item.effect)}
+          <p>{item.count} {text('次调用', 'calls')} · {item.sessions} {text('个会话', 'sessions')} · {text('执行身份', 'Identity')}: {identityLabel(item.identity)} · {effectLabel(item.effect)} · {resultLabel(item.result)}
             {!item.change && item.blockedReason !== 'already_machine' ? ` · ${reason(item)}` : ''}</p>
           {['declaration_required', 'effect_declaration_required'].includes(item.blockedReason ?? '') ? <a href="#/bytedcli-config">{text('打开命令配置', 'Open command configuration')}</a> : null}
           <details><summary>{text('查看调用明细与使用场景', 'Invocation details and scenarios')}</summary>
             {item.invocations.map(invocation => <div className="bytedcli-report-invocation" key={invocation.id}>
               <time>{new Date(invocation.at).toLocaleString(locale === 'en' ? 'en' : 'zh-CN', { timeZone: report.query.timezone })}</time>
               <code>bytedcli {invocation.command.join(' ')}</code><p>{invocation.scenario}</p>
-              <small>{invocation.errorCode ?? '—'}{invocation.exitCode !== undefined ? ` · exit ${invocation.exitCode}` : ''} · {invocation.requestId}</small>
+              <small>{resultLabel(invocation.result)} · {invocation.errorCode ?? '—'}{invocation.exitCode !== undefined ? ` · exit ${invocation.exitCode}` : ''} · {invocation.requestId}</small>
               <a href={`#/sessions?session=${encodeURIComponent(invocation.sessionId)}`}>{text('打开会话', 'Open session')} {invocation.sessionId}</a>
             </div>)}
           </details>

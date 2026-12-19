@@ -9,7 +9,7 @@ import { bytedcliCommandFlagArity, type BytedcliCustomCommandRule } from './byte
 import { bytedcliAuditCommand } from './bytedcli-audit-command.js';
 import { maskCredentialShapes } from './stuck-page-catalog.js';
 import { redactJwtRuns } from './credential-shapes.js';
-import { normalizeReportPeriod, normalizeReportRanges, reportRangeContains, reportLocalDate,
+import { currentReportTimezone, normalizeReportPeriod, normalizeReportRanges, reportRangeContains, reportLocalDate,
   resolveReportRanges, type BytedcliReportRange } from './bytedcli-report-period.js';
 import { bytedcliReportResult, matchesBytedcliReportFilters, normalizeBytedcliReportFilters, type BytedcliReportFilters } from './bytedcli-report-filters.js';
 
@@ -67,7 +67,7 @@ export function normalizeFailureReportQuery(raw: unknown, now: number): Bytedcli
   const input = raw as Record<string, unknown>;
   if (Object.keys(input).some(key => !['period', 'ranges', 'timezone', 'filters'].includes(key))
     || input.period !== undefined && input.ranges !== undefined) throw new Error('invalid_report_query');
-  const timezone = input.timezone ?? 'Asia/Shanghai';
+  const timezone = input.timezone ?? currentReportTimezone();
   if (typeof timezone !== 'string' || timezone.length > 64) throw new Error('invalid_report_timezone');
   let today: string;
   try { today = reportLocalDate(now, timezone); } catch { throw new Error('invalid_report_timezone'); }
@@ -75,7 +75,12 @@ export function normalizeFailureReportQuery(raw: unknown, now: number): Bytedcli
     : normalizeReportPeriod(input.period ?? {kind:'recent-days',days:1});
   const ranges = resolveReportRanges(period, today);
   const supplied = normalizeBytedcliReportFilters(input.filters ?? {});
-  return {ranges,timezone,filters:{...supplied,result:supplied.result ?? 'failure'}};
+  return {ranges,timezone,filters:supplied};
+}
+export function matchesBytedcliReportQuery(row: BytedcliInvocationView, query: BytedcliFailureReportQuery): boolean {
+  const at = row.startedAt ?? row.timestamp;
+  return Number.isFinite(Date.parse(at)) && reportRangeContains(query.ranges, reportLocalDate(at, query.timezone))
+    && matchesBytedcliReportFilters(row, query.filters);
 }
 export function failureReportCommandCandidate(row: BytedcliInvocationView, botAppId: string,
   snapshot: FailureReportPolicySnapshot): Pick<FailureReportItem, 'path' | 'operationId' | 'effect' | 'change' | 'blockedReason'> {
@@ -134,12 +139,10 @@ export function buildBytedcliFailureReport(input: {
   rows: readonly BytedcliInvocationView[]; now: number;
   scenario: (row: BytedcliInvocationView) => {text:string;source?:string};
 }): BytedcliFailureReport {
-  const {ranges,timezone,filters}=input.query;
+  const {filters}=input.query;
   const groups = new Map<string, FailureReportItem>(), seen = new Set<string>(); let failures = 0, unknown = 0, successes = 0;
   for (const row of input.rows) {
-    if (row.botAppId !== input.botAppId || !Number.isFinite(Date.parse(row.startedAt ?? row.timestamp))
-      || !reportRangeContains(ranges, reportLocalDate(row.startedAt ?? row.timestamp, timezone))
-      || filters !== undefined && !matchesBytedcliReportFilters(row, filters)) continue;
+    if (row.botAppId !== input.botAppId || !matchesBytedcliReportQuery(row, input.query)) continue;
     const invocationId = row.invocationId ?? failureReportDigest([row.botAppId, row.sessionId, row.requestId]);
     if (seen.has(invocationId)) continue;
     seen.add(invocationId);

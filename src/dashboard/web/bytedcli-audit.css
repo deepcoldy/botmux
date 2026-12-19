@@ -8,6 +8,11 @@
 .bytedcli-audit-filters label { display: flex; flex-direction: column; gap: 8px; min-width: 0; font-size: 13px; font-weight: 600; }
 .bytedcli-audit-filters input, .bytedcli-audit-filters select { width: 100%; box-sizing: border-box; font-weight: 400; }
 .bytedcli-audit-filters select { padding-right: 30px; }
+.bytedcli-audit-filters > .bytedcli-period-editor { grid-column: 1 / -1; margin: 0; }
+.bytedcli-filter-selection { min-width: 0; margin: 0; padding: 10px 12px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; }
+.bytedcli-filter-selection legend { padding: 0 4px; font-size: 13px; font-weight: 600; }
+.bytedcli-audit-filters .bytedcli-filter-selection label { flex-direction: row; align-items: center; gap: 8px; font-weight: 400; margin: 6px 0; }
+.bytedcli-audit-filters .bytedcli-filter-selection input { width: auto; margin: 0; }
 .bytedcli-audit-table-wrap { overflow-x: auto; border: 1px solid var(--border, #d8dee8); border-radius: 12px; background: var(--surface, #fff); }
 .bytedcli-audit-page table { width: 100%; border-collapse: collapse; text-align: left; }
 .bytedcli-audit-page th { background: var(--surface-muted, #f8fafc); font-size: 13px; padding: 14px 16px; white-space: nowrap; }
@@ -29,9 +34,7 @@
 .bytedcli-failure-panel p { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .bytedcli-failure-panel select, .bytedcli-failure-panel input:not([type=checkbox]) { width: 100%; min-width: 0; box-sizing: border-box; padding: 9px 12px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; background: var(--surface, #fff); color: inherit; }
 .bytedcli-report-query, .bytedcli-report-heading, .bytedcli-report-item-heading { display: flex; align-items: center; gap: 12px; justify-content: space-between; flex-wrap: wrap; }
-.bytedcli-report-query > fieldset { flex: 1; }
-.bytedcli-report-query-actions { display: flex; flex-direction: column; gap: 12px; min-width: 180px; }
-.bytedcli-report-query-actions label { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.bytedcli-report-query { justify-content: flex-end; }
 .bytedcli-report-heading { margin-top: 20px; }
 .bytedcli-report-item { margin: 14px 0; padding: 14px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; }
 .bytedcli-report-item-heading label, .bytedcli-report-select-all { display: flex; align-items: center; gap: 8px; }
@@ -40,7 +43,6 @@
 .bytedcli-report-invocation { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border, #d8dee8); }
 .bytedcli-report-invocation code { display: block; }
 .bytedcli-failure-panel button:disabled { opacity: .55; cursor: not-allowed; }
-@media (max-width: 700px) { .bytedcli-report-query { align-items: stretch; flex-direction: column; } .bytedcli-report-query > fieldset { width: 100%; box-sizing: border-box; } }
 .bytedcli-audit-command { display: block; margin: 10px 0; white-space: pre-wrap; }
 .bytedcli-audit-session-link { color: var(--accent, #4f56e8); text-decoration: underline; text-underline-offset: 3px; }
 .bytedcli-audit-session-link:focus-visible { outline: 2px solid var(--accent, #4f56e8); outline-offset: 3px; border-radius: 3px; }

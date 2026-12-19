@@ -1,6 +1,8 @@
 # bytedcli 报告查询与管理员直接登记
 
-定时投递及 owner 审批停止使用。Dashboard 根据所选机器人、会话、执行身份、调用结果和多组时间段直接查询调用记录；默认查询今天的失败调用。重叠时间段合并，每次调用只统计一次，再按命令、身份和失败分类聚合。
+定时投递及 owner 审批停止使用。Dashboard 的「命令聚合报告」根据所选机器人、会话、执行身份、调用结果和多组时间段直接查询调用记录；默认查询今天的全部调用。重叠时间段合并，每次调用只统计一次，再按命令、身份、结果和错误分类聚合。
+
+统计时间范围放在页面顶部，与机器人、会话、执行身份和调用结果并列，命令聚合报告与下方调用记录共用一份解析后的日期范围。时区自动取浏览器当前时区，不提供可编辑选项。身份与结果支持多选：每项内部匹配任一所选值，各项之间同时满足；未选择时匹配全部。调用记录先按完整审计数据筛选，再截取最新 200 条；完整聚合报告不受显示条数限制。筛选或日期变化立即清除旧报告和选择，过期响应不能覆盖当前条件。
 
 报告显示完整命令组和调用明细、使用场景。每组提供单条登记，报告右侧提供勾选批量登记。登记依据当前有效身份配置，失败时使用过用户身份也可登记；已配置机器身份、缺少完整声明、非混合模式、非确认失败及宿主明确限制的命令禁止登记。没有声明的命令可从明细进入命令配置页。
 
@@ -17,3 +19,5 @@
 对抗探针发现并修复 P1：真实审计的后续结果在 bots.json 临时文件落盘等待窗口中将失败更正为成功，旧实现仍登记机器身份。修复后返回 `report_changed` 并保留原配置；同组两条失败更正一条后也拒绝旧选择。探针控制 1000ms 等待窗口，使用真实审计读取和原子配置写入。另验证中途禁用身份模式、删除目标 Bot、并发重复登记、批量 rename 前后异常和切换机器人后的旧响应。变异复验：去掉混合模式与确认失败守卫各咬红 1 条，去掉提交前检查咬红 2 条，去掉提交时证据检查咬红 1 条。
 
 额外版本探针：将真实临时 registry 的 CLI 兼容元数据改为 0.220.0，在直接/旧入口独立调用报告 API 时，登记写入新版策略后默认 Bot 配置校验曾返回 503。现在默认服务路径在校验 Bot 前读取现有 registry 上下文，登记后的配置读取与报告刷新均为 200。标准 `index-dashboard` 入口原本已初始化此上下文。
+
+统一查询筛选的实际验证：`bun run test -- test/bytedcli-report-filters.test.ts test/bytedcli-audit-filters.test.ts test/bytedcli-failure-report.test.ts test/bytedcli-failure-reports.test.ts test/bytedcli-failure-reports-api.test.ts test/bytedcli-failure-reports-version.test.ts test/bytedcli-invocation-audit.test.ts test/bytedcli-invocation-lifecycle.test.ts test/bytedcli-report-period.test.ts test/test-hygiene.test.ts`，10 个文件 75 项通过；Bun 腿 4 个报告及筛选文件 23 项通过。`bun run test:e2e -- test/dashboard-bytedcli-failure-reports.e2e.ts test/dashboard-bytedcli-audit.e2e.ts`，2 项场景在桌面与手机通过，覆盖当前时区、多选交集、多日期段、无效日期、筛选后的导出与历史会话。`bun run build` 通过。移除日期守卫、将多选并集改成全值匹配、恢复隐藏的失败过滤三种变异均被新增测试拒绝；恢复实现后筛选测试通过。这次仅改变查询与展示，登记资格和原子写入语义不变；CLI 执行与 PTY/Tmux 后端不受影响。

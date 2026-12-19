@@ -2,6 +2,7 @@ export interface BytedcliReportRange { start: string; end: string }
 export type BytedcliReportPeriod = { kind: 'recent-days'; days: number } | { kind: 'previous-month' }
   | { kind: 'custom'; ranges: BytedcliReportRange[] };
 const DAY = 86_400_000;
+export function currentReportTimezone(): string { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; }
 export function reportLocalDate(at: number | string, timezone: string): string {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(at));
   const get = (type: string) => parts.find(part => part.type === type)?.value;

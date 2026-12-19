@@ -42,7 +42,7 @@ export function BytedcliReportPeriodEditor({ value, timezone, onChange, disabled
       <button type="button" disabled={disabled || value.ranges.length >= 12} aria-label={`${label}: ${text('添加日期段', 'Add range')}`}
         onClick={() => onChange({ kind: 'custom', ranges: [...value.ranges, { start: previous, end: previous }] })}>{text('添加日期段', 'Add range')}</button>
     </> : null}
-    <p className="bytedcli-period-preview">{preview ? `${text('统计期间', 'Report period')}: ${preview}` : text('请检查日期范围和时区。', 'Check the date ranges and timezone.')}</p>
-    <small>{text('按所选时区统计完整自然日；多个日期段合并去重。', 'Complete calendar days in the selected timezone; overlapping ranges are counted once.')}</small>
+    <p className="bytedcli-period-preview">{preview ? `${text('统计期间', 'Report period')}: ${preview}` : text('请检查日期范围。', 'Check the date ranges.')}</p>
+    <small>{text('按当前时区统计完整自然日；多个日期段合并去重。', 'Complete calendar days in the current timezone; overlapping ranges are counted once.')}</small>
   </fieldset>;
 }

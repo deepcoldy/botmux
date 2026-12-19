@@ -8,6 +8,8 @@ import { createBytedcliFailurePolicy } from '../src/services/bytedcli-failure-po
 import { BytedcliFailureReports } from '../src/services/bytedcli-failure-reports.js';
 import { handleBytedcliFailureReportsApi } from '../src/dashboard/bytedcli-failure-reports-api.js';
 import type { BytedcliInvocationView } from '../src/core/bytedcli-invocation-audit.js';
+import { appendBytedcliInvocation, bytedcliInvocationRoot } from '../src/core/bytedcli-invocation-audit.js';
+import { readDashboardBytedcliAudit } from '../src/dashboard/bytedcli-audit-api.js';
 
 // 非文本断言：真实页面、API、报告组件和配置写入在浏览器中验证；源码 CSS 仅作为浏览器资源。
 it('queries filtered periods and registers one or several commands on desktop and mobile',async()=>{
@@ -21,7 +23,12 @@ it('queries filtered periods and registers one or several commands on desktop an
   const rows=[base,{...base,requestId:'close',executionIdentity:'none' as const,operationId:'codebase.mr.close',command:['codebase','mr','close','42','--repo','demo/service']},
     {...base,requestId:'machine',executionIdentity:'machine' as const,operationId:'codebase.repo.get',effect:'read' as const,command:['codebase','repo','get','demo/service']},
     {...base,requestId:'undeclared',operationId:'unknown.'+'a'.repeat(64),command:['example','item','get']},
-    {...base,requestId:'other',botAppId:'cli_other',operationId:'codebase.mr.close',command:['codebase','mr','close','43','--repo','demo/other']}];
+    {...base,requestId:'other',botAppId:'cli_other',operationId:'codebase.mr.close',command:['codebase','mr','close','43','--repo','demo/other']},
+    {...base,requestId:'earlier',timestamp:'2026-12-17T10:00:00Z'},
+    {...base,requestId:'success',success:true,operationId:'codebase.repo.get',executionIdentity:'machine' as const,effect:'read' as const,command:['codebase','repo','get','demo/service']},
+    {...base,requestId:'uncertain',success:null,operationId:'codebase.mr.close',executionIdentity:'none' as const,command:['codebase','mr','close','44']}];
+  const audit=bytedcliInvocationRoot(root,'session-A');mkdirSync(audit,{recursive:true,mode:0o700});
+  for(const {operationId:_operationId,effect:_effect,...row} of rows)appendBytedcliInvocation(audit,row);
   const bundle=await build({stdin:{resolveDir:process.cwd(),loader:'tsx',contents:"import {renderBytedcliAuditPage} from './src/dashboard/web/bytedcli-audit-page.tsx';renderBytedcliAuditPage(document.getElementById('root'));"},
     bundle:true,write:false,platform:'browser',format:'esm',jsx:'automatic',loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"production"'}});
   const css=readFileSync('src/dashboard/web/design-tokens.css','utf8')+readFileSync('src/dashboard/web/bytedcli-audit.css','utf8');
@@ -31,7 +38,7 @@ it('queries filtered periods and registers one or several commands on desktop an
       writeFileSync(botsPath,JSON.stringify(bots),{mode:0o600});const policy=createBytedcliFailurePolicy('cli_demo',botsPath);
       const reports=new BytedcliFailureReports('cli_demo',{scan:()=>rows,policy:policy.read,apply:policy.apply,now:()=>now,scenario:()=>({text:'示例发布需求',source:'会话输入'})});
       const otherPolicy=createBytedcliFailurePolicy('cli_other',botsPath),otherReports=new BytedcliFailureReports('cli_other',{scan:()=>rows,policy:otherPolicy.read,apply:otherPolicy.apply,now:()=>now,scenario:()=>({text:'其他机器人示例'})});
-      const context=await browser.newContext({viewport:{width,height:1100},reducedMotion:'reduce'}),writes:any[]=[],queries:any[]=[],errors:string[]=[];
+      const context=await browser.newContext({viewport:{width,height:1100},reducedMotion:'reduce',timezoneId:'Pacific/Honolulu'}),writes:any[]=[],queries:any[]=[],auditQueries:URL[]=[],errors:string[]=[];
       await context.addInitScript((at:number)=>{Date.now=()=>at;localStorage.setItem('botmux.dashboard.locale','zh');},now);
       let hold=false,release:()=>void=()=>{},held:Promise<void>;
       await context.route('http://failure-report.test/**',async route=>{
@@ -40,7 +47,9 @@ it('queries filtered periods and registers one or several commands on desktop an
         if(url.pathname==='/entry.js')return route.fulfill({contentType:'application/javascript',body:bundle.outputFiles[0].text});
         if(url.pathname==='/style.css')return route.fulfill({contentType:'text/css',body:css});
         if(url.pathname==='/api/bots')return route.fulfill({json:{bots:[{larkAppId:'cli_demo',botName:'示例机器人'},{larkAppId:'cli_other',botName:'其他示例机器人'}]}});
-        if(url.pathname==='/api/bytedcli-audit')return route.fulfill({json:{records:[]}});
+        if(url.pathname==='/api/bytedcli-audit'){
+          auditQueries.push(url);return route.fulfill({json:readDashboardBytedcliAudit(url,root,join(root,'missing-broker'))});
+        }
         if(url.pathname.startsWith('/api/bytedcli-failure-reports/')){
           const body=request.postDataJSON();expect(request.headers()['x-botmux-csrf']).toBe('fixture-csrf');
           if(url.pathname.endsWith('/register'))writes.push({bot:url.searchParams.get('bot'),body});else queries.push(body);
@@ -53,12 +62,47 @@ it('queries filtered periods and registers one or several commands on desktop an
         return route.fulfill({status:404});
       });
       const page=await context.newPage();page.on('pageerror',error=>errors.push(error.message));await page.goto('http://failure-report.test/#/bytedcli-audit');
-      await page.getByLabel('机器人 App ID',{exact:true}).selectOption('cli_demo');await page.getByText('失败报告查询',{exact:true}).click();
-      await page.getByLabel('调用结果',{exact:true}).selectOption('failure');await page.getByLabel('执行身份',{exact:true}).selectOption('user');
+      await page.getByLabel('机器人 App ID',{exact:true}).selectOption('cli_demo');await page.getByText('命令聚合报告',{exact:true}).click();
+      expect(await page.getByLabel('时区',{exact:true}).count()).toBe(0);
+      expect(await page.getByLabel('统计时间范围',{exact:true}).evaluate(element=>!!element.closest('.bytedcli-audit-filters'))).toBe(true);
+      const periodBox=await page.getByLabel('统计时间范围',{exact:true}).boundingBox(),identityBox=await page.getByRole('group',{name:'执行身份',exact:true}).boundingBox();
+      expect(periodBox!.y).toBeLessThan(identityBox!.y);
+      await page.getByRole('button',{name:'查询报告',exact:true}).click();await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(6);
+      expect(queries.at(-1)).toMatchObject({timezone:'Pacific/Honolulu',filters:{},ranges:[{start:'2026-12-19',end:'2026-12-19'}]});
+      await expect.poll(()=>page.locator('tbody tr').count()).toBe(6);
+      const identities=page.getByRole('group',{name:'执行身份',exact:true}),results=page.getByRole('group',{name:'调用结果',exact:true});
+      await identities.getByRole('checkbox',{name:'用户身份',exact:true}).check();await identities.getByRole('checkbox',{name:'未使用身份',exact:true}).check();
+      await results.getByRole('checkbox',{name:'失败',exact:true}).check();await results.getByRole('checkbox',{name:'结果未知',exact:true}).check();
+      await page.getByRole('button',{name:'查询报告',exact:true}).click();await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(4);
+      expect(queries.at(-1).filters).toEqual({identity:['user','none'],result:['failure','unknown']});
+      await expect.poll(()=>page.locator('tbody tr').count()).toBe(4);
+      expect(auditQueries.at(-1)!.searchParams.getAll('identity')).toEqual(['user','none']);
+      expect(auditQueries.at(-1)!.searchParams.getAll('result')).toEqual(['failure','unknown']);
+      await page.getByLabel('统计时间范围',{exact:true}).selectOption('days:3');
+      await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(0);
+      await expect.poll(()=>page.locator('tbody tr').count()).toBe(5);
+      await page.getByRole('button',{name:'查询报告',exact:true}).click();await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(4);
+      expect(queries.at(-1).ranges).toEqual([{start:'2026-12-17',end:'2026-12-19'}]);
+      expect(JSON.parse(auditQueries.at(-1)!.searchParams.get('ranges')!)).toEqual(queries.at(-1).ranges);
+      await page.getByLabel('统计时间范围',{exact:true}).selectOption('custom');
+      await page.getByLabel('统计时间范围: 开始日期 1',{exact:true}).fill('2026-12-17');
+      await page.getByLabel('统计时间范围: 结束日期 1',{exact:true}).fill('2026-12-17');
+      await page.getByRole('button',{name:'统计时间范围: 添加日期段',exact:true}).click();
+      await expect.poll(()=>page.locator('tbody tr').count()).toBe(5);
+      await page.getByRole('button',{name:'查询报告',exact:true}).click();await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(4);
+      expect(queries.at(-1).ranges).toEqual([{start:'2026-12-17',end:'2026-12-17'},{start:'2026-12-19',end:'2026-12-19'}]);
+      expect(JSON.parse(auditQueries.at(-1)!.searchParams.get('ranges')!)).toEqual(queries.at(-1).ranges);
+      await page.getByLabel('统计时间范围: 开始日期 1',{exact:true}).fill('');
+      await expect.poll(()=>page.getByRole('button',{name:'查询报告',exact:true}).isDisabled()).toBe(true);
+      await expect.poll(()=>page.locator('tbody tr').count()).toBe(0);
+      await page.getByLabel('统计时间范围',{exact:true}).selectOption('days:1');
+      await identities.getByRole('checkbox',{name:'全部身份',exact:true}).check();await results.getByRole('checkbox',{name:'全部结果',exact:true}).check();
+      await page.getByRole('group',{name:'调用结果',exact:true}).getByRole('checkbox',{name:'失败',exact:true}).check();await page.getByRole('group',{name:'执行身份',exact:true}).getByRole('checkbox',{name:'用户身份',exact:true}).check();
       await page.getByRole('button',{name:'查询报告',exact:true}).click();await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(2);
-      expect(queries.at(-1).filters).toEqual({identity:'user',result:'failure'});
-      await page.getByLabel('执行身份',{exact:true}).selectOption('');await page.getByRole('button',{name:'查询报告',exact:true}).click();
+      expect(queries.at(-1).filters).toEqual({identity:['user'],result:['failure']});
+      await page.getByRole('group',{name:'执行身份',exact:true}).getByRole('checkbox',{name:'全部身份',exact:true}).check();await page.getByRole('button',{name:'查询报告',exact:true}).click();
       await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(4);
+      await expect.poll(()=>page.locator('tbody tr').count()).toBe(4);
       const create=page.locator('[data-report-item]').filter({hasText:'codebase mr create'}),close=page.locator('[data-report-item]').filter({hasText:'codebase mr close'});
       await page.getByLabel('选择全部可注册命令',{exact:true}).check();
       await expect.poll(()=>page.getByRole('button',{name:/批量注册到机器身份/}).isEnabled()).toBe(true);
