@@ -1668,4 +1668,86 @@ describe('pre-header client disconnect reclamation', () => {
     expect(all.split('PRE101-FRAME-B').length - 1).toBe(1);
     expect(all.indexOf('PRE101-FRAME-A')).toBeLessThan(all.indexOf('PRE101-FRAME-B'));
   });
+
+  it('reclaims the upstream and rejects when pre-handshake data crosses the cap even after a clean FIN', async () => {
+    // Regression for the pause x half-close overlap: crossing the 64 KiB buffer
+    // cap used to call clientSocket.pause(). A paused upgrade socket does not
+    // surface a clean client FIN ('end'/'close'), so the disconnect watcher never
+    // ran and the pending upstream lingered until the 45s timeout. The client
+    // must use end() (half-close), not destroy(), to exercise the FIN path.
+    let upgradeSocket: Socket | undefined;
+    let markUpgraded!: () => void;
+    const upgraded = new Promise<void>(resolve => { markUpgraded = resolve; });
+    let markUpgradeClosed!: () => void;
+    const upgradeClosed = new Promise<void>(resolve => { markUpgradeClosed = resolve; });
+    const clientChunks: Buffer[] = [];
+
+    upstream = createServer();
+    upstream.on('upgrade', (_req, socket) => {
+      upgradeSocket = socket;
+      upstreamSockets.add(socket);
+      // Upgrade sockets are allowHalfOpen: a FIN surfaces as 'end' without
+      // auto-close. A real upstream destroys on EOF; mirror that so 'close' follows.
+      socket.on('end', () => socket.destroy());
+      socket.on('error', () => socket.destroy());
+      socket.on('close', () => markUpgradeClosed());
+      socket.resume();
+      markUpgraded();
+    });
+    upstream.on('connection', socket => { upstreamSockets.add(socket); });
+    await new Promise<void>(resolve => upstream!.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    const registry = new AuthSessionConnectionRegistry();
+    const manager = createSessionPreviewProxy({
+      authenticated: req => req.headers.cookie?.split(';').some(part => part.trim() === managementCookie()) === true,
+      resolve: () => okTarget(upstreamPort),
+      verifyContentCapability: (capability, sessionId) => capability === CAPABILITY && sessionId === 's1',
+      bindStream: (_req, ctx, close) => registry.register('cookie-auth-session', close, ctx.sessionId),
+    });
+    front = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://dashboard.test');
+      void manager.handleHttp(req, res, url);
+    });
+    front.on('upgrade', (req, socket, head) => {
+      if (!manager.handleUpgrade(req, socket, head)) socket.destroy();
+    });
+    await new Promise<void>(resolve => front!.listen(0, '127.0.0.1', resolve));
+    const frontPort = (front.address() as { port: number }).port;
+
+    const client = connect(frontPort, '127.0.0.1');
+    rawClients.add(client);
+    client.on('error', () => {});
+    client.on('data', chunk => clientChunks.push(Buffer.from(chunk)));
+    client.write(
+      `GET ${contentBase('s1')}/socket HTTP/1.1\r\nHost: dashboard.test\r\nOrigin: null\r\n`
+      + 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+      + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+    );
+    await upgraded;
+
+    // Far above the 64 KiB pre-handshake cap, sent before any 101.
+    client.write(Buffer.alloc(128 * 1024, 0x61));
+    await new Promise(resolve => setTimeout(resolve, 300).unref());
+    // Clean half-close (FIN), the shape that the old pause() masked.
+    client.end();
+
+    await Promise.race([
+      upgradeClosed,
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error('upstream upgrade socket was not reclaimed after over-cap data + FIN')), 2_000).unref();
+      }),
+    ]);
+    expect(upgradeSocket?.destroyed).toBe(true);
+
+    // The over-cap handshake is rejected with 413 rather than silently dropped.
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      if (Buffer.concat(clientChunks).toString('latin1').includes('413')) break;
+      await new Promise(resolve => setTimeout(resolve, 20).unref());
+    }
+    expect(Buffer.concat(clientChunks).toString('latin1')).toContain('413');
+    expect(registry.countSessionStreams('s1')).toBe(0);
+    expect(registry.count('cookie-auth-session')).toBe(0);
+  });
 });

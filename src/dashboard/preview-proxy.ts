@@ -24,6 +24,14 @@ import type { SessionPreviewResolution } from './preview-contract.js';
 export const PREVIEW_UPSTREAM_RESPONSE_TIMEOUT_MS = 45_000;
 const MAX_WEBSOCKET_REJECTION_BYTES = 64 * 1024;
 /**
+ * Bound on client bytes buffered between the upgrade event and the upstream 101.
+ * A conforming WebSocket client sends no application frames before 101, so crossing
+ * this is an anomalous flood. We reject instead of pausing: a paused upgrade socket
+ * does not surface a clean FIN ('end'/'close'), which would hide a half-close and
+ * leave the upstream pending until the 45s pre-header timeout.
+ */
+const MAX_WEBSOCKET_PRE_HANDSHAKE_BUFFER_BYTES = 64 * 1024;
+/**
  * P1-2：一个 upgrade 请求收到非 101 回应时，那是一次**拒绝**，不是长连接。
  *
  * 代理把这段 body 攒完才写回浏览器（只有 `end` 才落笔），所以一个永不结束的
@@ -337,6 +345,7 @@ function socketError(socket: Duplex, status: number, error: string): void {
     : status === 403 ? 'Forbidden'
     : status === 404 ? 'Not Found'
     : status === 409 ? 'Conflict'
+    : status === 413 ? 'Payload Too Large'
     : status === 501 ? 'Not Implemented'
     : status === 503 ? 'Service Unavailable'
     : 'Bad Gateway';
@@ -533,8 +542,8 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       preHandshakeBytes += buf.byteLength;
       preHandshakeChunks.push(buf);
-      if (preHandshakeBytes >= MAX_WEBSOCKET_REJECTION_BYTES) {
-        clientSocket.pause();
+      if (preHandshakeBytes >= MAX_WEBSOCKET_PRE_HANDSHAKE_BUFFER_BYTES) {
+        rejectPreHandshakeOversize();
       }
     };
     const onPreHandshakeDisconnect = () => {
@@ -543,6 +552,16 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
       detachPreHandshakeListeners();
       upstream.destroy();
       if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+    const rejectPreHandshakeOversize = () => {
+      if (clientClosedBeforeHandshake) return;
+      clientClosedBeforeHandshake = true;
+      detachPreHandshakeListeners();
+      upstream.destroy();
+      // Gracefully reject so the client sees 413; socketError ends the socket.
+      if (!clientSocket.destroyed) {
+        socketError(clientSocket, 413, 'preview_pre_handshake_payload_too_large');
+      }
     };
     const detachPreHandshakeListeners = () => {
       clientSocket.off('data', onPreHandshakeData);
@@ -690,7 +709,9 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
       detachPreHandshakeListeners();
       if (!responded && !clientClosedBeforeHandshake && !clientSocket.destroyed) {
         socketError(clientSocket, 502, 'preview_unreachable');
-      } else if (!clientSocket.destroyed) {
+      } else if (!clientSocket.destroyed && !clientSocket.writableEnded) {
+        // A graceful error response (e.g. 413) has already called end(); let it
+        // flush instead of force-destroying and truncating the response.
         clientSocket.destroy();
       }
     });
