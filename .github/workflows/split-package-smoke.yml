@@ -1,0 +1,50 @@
+name: Split Linux package smoke
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/split-package-smoke.yml
+      - scripts/build-linux-glibc-baseline.sh
+      - scripts/build-bun-binary.mjs
+      - scripts/bun-native-embed-plugin.mjs
+      - scripts/smoke-bun-binary.mjs
+      - scripts/smoke-npm-binary-package.sh
+      - packages/binary-linux-x64/package.json
+      - packages/binary-linux-arm64/package.json
+      - package.json
+      - bun.lock
+
+permissions:
+  contents: read
+
+jobs:
+  split-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux-x64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: 0.0.0-split-smoke.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Build and smoke the split binary on glibc 2.28
+        run: |
+          scripts/build-linux-glibc-baseline.sh "bun-$PLATFORM" \
+            "dist-bin/split/botmux-$PLATFORM" "$VERSION" --experimental-code-splitting
+      - name: Pack and smoke the platform package
+        run: |
+          sh scripts/smoke-npm-binary-package.sh "packages/binary-$PLATFORM/package.json" \
+            "dist-bin/split/botmux-$PLATFORM" "$VERSION"
