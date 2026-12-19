@@ -422,6 +422,9 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
       res.end();
       return true;
     }
+    if (res.destroyed || res.writableEnded) return true;
+    let clientClosed = false;
+    let unbindStream: (() => void) | undefined;
     const upstream = requestLiteralLoopback(target, {
       method: req.method,
       path: parsed.upstreamPath,
@@ -430,6 +433,11 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
       // The timeout bounds the connect/header phase, not long-running preview
       // responses such as SSE. Once headers arrive, ordinary HTTP semantics win.
       upstream.setTimeout(0);
+      if (clientClosed || res.destroyed || res.writableEnded) {
+        up.destroy();
+        upstream.destroy();
+        return;
+      }
       // P1-8：上游 headers 到了才登记——此刻才确定这是一条真的在流的响应（预览页
       // 常见的 SSE / 长轮询都在这条路上）。短响应会立刻 close 并自行注销。
       // P1-4：登记在**我们自己写 headers 之前**，于是「重查存活 → 登记」是一个同步
@@ -440,38 +448,46 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
         () => { upstream.destroy(); res.destroy(); },
       );
       if (bound === false) {
+        up.destroy();
         upstream.destroy();
         jsonError(res, 403, 'authentication_revoked');
         return;
       }
+      unbindStream = bound ?? undefined;
       res.writeHead(
         up.statusCode ?? 502,
         previewResponseHeaders(up.headers, target, parsed.basePath, opaqueRequest),
       );
-      // P1-2：浏览器断开时除了注销，还要把上游一起收掉。`bound` 只是索引里的注销
-      // 闭包（一次 `Set.delete`），而 `up.pipe(res)` 在 dest 关闭时走的是 unpipe，
-      // **不会 destroy source**——两者都不关 socket。于是标签页一关，这条上游就永远
-      // 挂着：注销之后再没有任何撤销扫描能碰到它，也没有任何超时会回收它（headers
-      // 一到就把 45s 的前置超时拆掉了）。预览页常见的 SSE / 长轮询于是每关一次页面
-      // 漏一个 FD，且没有任何并发配额兜底。
-      res.on('close', () => {
-        bound?.();
-        // 正常收尾（响应已写完）时上游本就该自己结束，不必多此一举；只有客户端提前
-        // 断开才需要主动销毁。`ClientRequest.destroy()` 可重入，重复调用无副作用。
-        if (!res.writableEnded) upstream.destroy();
-      });
       up.pipe(res);
+    });
+    // P1-2：浏览器断开时除了注销，还要把上游一起收掉——包括上游还没回 headers 的
+    // 拨号/编译窗口。对 GET 请求，req 在进入处理器时往往已经完成，不会再发 'aborted'；
+    // 把 res.on('close') 提前挂在拨号时，才能在 headers 到达前就回收上游，也避免
+    // 客户端已断开后迟到的 headers 把连接漏登记进 bindStream。
+    res.on('close', () => {
+      unbindStream?.();
+      unbindStream = undefined;
+      if (!res.writableEnded) {
+        clientClosed = true;
+        upstream.destroy();
+      }
     });
     let failed = false;
     const fail = () => {
       if (failed) return;
       failed = true;
-      if (!res.headersSent) jsonError(res, 502, 'preview_unreachable');
-      else res.end();
+      if (!res.headersSent && !clientClosed && !res.destroyed && !res.writableEnded) {
+        jsonError(res, 502, 'preview_unreachable');
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
     };
     upstream.setTimeout(PREVIEW_UPSTREAM_RESPONSE_TIMEOUT_MS, () => upstream.destroy());
     upstream.on('error', fail);
-    req.on('aborted', () => upstream.destroy());
+    req.on('aborted', () => {
+      clientClosed = true;
+      upstream.destroy();
+    });
     req.pipe(upstream);
     return true;
   };
@@ -501,17 +517,50 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
       socketError(clientSocket, resolved.status, resolved.error);
       return true;
     }
+    if (clientSocket.destroyed) return true;
     const target = resolved.target;
     let responded = false;
+    let clientClosedBeforeHandshake = false;
+    const preHandshakeChunks: Buffer[] = [];
+    let preHandshakeBytes = 0;
     const upstream = requestLiteralLoopback(target, {
       method: req.method,
       path: parsed.upstreamPath,
       headers: previewRequestHeaders(req.headers, target, { upgrade: true }),
     });
     upstreamRequest = upstream;
+    const onPreHandshakeData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      preHandshakeBytes += buf.byteLength;
+      preHandshakeChunks.push(buf);
+      if (preHandshakeBytes >= MAX_WEBSOCKET_REJECTION_BYTES) {
+        clientSocket.pause();
+      }
+    };
+    const onPreHandshakeDisconnect = () => {
+      if (responded || clientClosedBeforeHandshake) return;
+      clientClosedBeforeHandshake = true;
+      detachPreHandshakeListeners();
+      upstream.destroy();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+    const detachPreHandshakeListeners = () => {
+      clientSocket.off('data', onPreHandshakeData);
+      clientSocket.off('close', onPreHandshakeDisconnect);
+      clientSocket.off('end', onPreHandshakeDisconnect);
+    };
+    clientSocket.on('data', onPreHandshakeData);
+    clientSocket.on('close', onPreHandshakeDisconnect);
+    clientSocket.on('end', onPreHandshakeDisconnect);
     upstream.setTimeout(PREVIEW_UPSTREAM_RESPONSE_TIMEOUT_MS, () => upstream.destroy());
     upstream.on('upgrade', (upRes, upstreamSocket, upstreamHead) => {
       responded = true;
+      detachPreHandshakeListeners();
+      if (clientClosedBeforeHandshake || clientSocket.destroyed) {
+        upstreamSocket.destroy();
+        upstream.destroy();
+        return;
+      }
       bridgedSocket = upstreamSocket;
       upstream.setTimeout(0);
       upstreamSocket.setTimeout(0);
@@ -542,6 +591,10 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
       clientSocket.write(lines.join('\r\n'));
       if (upstreamHead.length) clientSocket.write(upstreamHead);
       if (head.length) upstreamSocket.write(head);
+      for (const chunk of preHandshakeChunks) {
+        if (chunk.length) upstreamSocket.write(chunk);
+      }
+      preHandshakeChunks.length = 0;
       upstreamSocket.pipe(clientSocket);
       clientSocket.pipe(upstreamSocket);
       const cleanup = () => {
@@ -555,6 +608,13 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
     });
     upstream.on('response', (upRes) => {
       responded = true;
+      detachPreHandshakeListeners();
+      preHandshakeChunks.length = 0;
+      if (clientClosedBeforeHandshake || clientSocket.destroyed) {
+        upRes.destroy();
+        upstream.destroy();
+        return;
+      }
       // P1-2：不要无条件 `setTimeout(0)`。这不是一条长响应，而是一段等着被读完的
       // 拒绝说明；清掉唯一那道计时器后，一个不结束 body 的上游就能把两条 socket
       // 一起挂死（浏览器还收不到任何字节，因为 body 只在 'end' 时才写回）。
@@ -627,8 +687,12 @@ export function createSessionPreviewProxy(options: SessionPreviewProxyOptions): 
       upRes.on('error', () => { disarm(); clientSocket.destroy(); });
     });
     upstream.on('error', () => {
-      if (!responded) socketError(clientSocket, 502, 'preview_unreachable');
-      else clientSocket.destroy();
+      detachPreHandshakeListeners();
+      if (!responded && !clientClosedBeforeHandshake && !clientSocket.destroyed) {
+        socketError(clientSocket, 502, 'preview_unreachable');
+      } else if (!clientSocket.destroyed) {
+        clientSocket.destroy();
+      }
     });
     upstream.end();
     return true;

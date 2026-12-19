@@ -1451,3 +1451,146 @@ describe('P1-1 preview 流在握手完成前复核 target 指纹', () => {
     await closed;
   });
 });
+
+describe('pre-header client disconnect reclamation', () => {
+  const rawClients = new Set<Socket>();
+  const upstreamSockets = new Set<Socket>();
+
+  afterEach(() => {
+    for (const socket of rawClients) socket.destroy();
+    rawClients.clear();
+    for (const socket of upstreamSockets) socket.destroy();
+    upstreamSockets.clear();
+  });
+
+  async function startSlowHandshakeProxy(): Promise<{
+    port: number;
+    registry: AuthSessionConnectionRegistry;
+    dialed: Promise<void>;
+    upstreamClosed: Promise<void>;
+    liveUpstream: () => number;
+    sendLateHttpHeaders: () => void;
+    sendLateUpgrade101: () => void;
+  }> {
+    let markDialed!: () => void;
+    const dialed = new Promise<void>(resolve => { markDialed = resolve; });
+    let markUpstreamClosed!: () => void;
+    const upstreamClosed = new Promise<void>(resolve => { markUpstreamClosed = resolve; });
+    let pendingRes: ServerResponse | undefined;
+    let pendingUpgradeSocket: Duplex | undefined;
+
+    upstream = createServer((_req, res) => {
+      pendingRes = res;
+      markDialed();
+    });
+    upstream.on('upgrade', (_req, socket) => {
+      socket.on('end', () => socket.destroy());
+      socket.on('error', () => socket.destroy());
+      socket.resume();
+      pendingUpgradeSocket = socket;
+      markDialed();
+    });
+    upstream.on('connection', socket => {
+      upstreamSockets.add(socket);
+      socket.on('close', () => {
+        upstreamSockets.delete(socket);
+        markUpstreamClosed();
+      });
+    });
+    await new Promise<void>(resolve => upstream!.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    const registry = new AuthSessionConnectionRegistry();
+    const manager = createSessionPreviewProxy({
+      authenticated: req => req.headers.cookie?.split(';').some(part => part.trim() === managementCookie()) === true,
+      resolve: () => okTarget(upstreamPort),
+      verifyContentCapability: (capability, sessionId) => capability === CAPABILITY && sessionId === 's1',
+      bindStream: (_req, ctx, close) => registry.register('cookie-auth-session', close, ctx.sessionId),
+    });
+    front = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://dashboard.test');
+      void manager.handleHttp(req, res, url).then(handled => {
+        if (!handled && !res.headersSent) { res.writeHead(404); res.end(); }
+      });
+    });
+    front.on('upgrade', (req, socket, head) => {
+      if (!manager.handleUpgrade(req, socket, head)) socket.destroy();
+    });
+    await new Promise<void>(resolve => front!.listen(0, '127.0.0.1', resolve));
+
+    return {
+      port: (front.address() as { port: number }).port,
+      registry,
+      dialed,
+      upstreamClosed,
+      liveUpstream: () => upstreamSockets.size,
+      sendLateHttpHeaders: () => {
+        if (pendingRes && !pendingRes.destroyed && !pendingRes.writableEnded) {
+          pendingRes.writeHead(200, { 'content-type': 'text/event-stream' });
+          pendingRes.write('event: late\ndata: payload\n\n');
+        }
+      },
+      sendLateUpgrade101: () => {
+        if (pendingUpgradeSocket && !pendingUpgradeSocket.destroyed) {
+          pendingUpgradeSocket.write(
+            'HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n',
+          );
+        }
+      },
+    };
+  }
+
+  it('destroys the upstream HTTP request and does not leak bindStream when a GET client disconnects before headers arrive', async () => {
+    const ctx = await startSlowHandshakeProxy();
+    const client = connect(ctx.port, '127.0.0.1');
+    rawClients.add(client);
+    client.on('error', () => {});
+    client.write(`GET /preview/s1/slow HTTP/1.1\r\nHost: dashboard.test\r\nCookie: ${managementCookie()}\r\n\r\n`);
+
+    await ctx.dialed;
+    expect(ctx.liveUpstream()).toBe(1);
+
+    // Client disconnects before upstream writes any response headers.
+    client.destroy();
+
+    await Promise.race([
+      ctx.upstreamClosed,
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error('upstream HTTP request was not destroyed after pre-header client disconnect')), 2_000).unref();
+      }),
+    ]);
+    ctx.sendLateHttpHeaders();
+    expect(ctx.liveUpstream()).toBe(0);
+    expect(ctx.registry.countSessionStreams('s1')).toBe(0);
+    expect(ctx.registry.count('cookie-auth-session')).toBe(0);
+  });
+
+  it('destroys the upstream upgrade request and does not leak bindStream when a WebSocket client disconnects before 101 arrives', async () => {
+    const ctx = await startSlowHandshakeProxy();
+    const client = connect(ctx.port, '127.0.0.1');
+    rawClients.add(client);
+    client.on('error', () => {});
+    client.write(
+      `GET ${contentBase('s1')}/socket HTTP/1.1\r\nHost: dashboard.test\r\nOrigin: null\r\n`
+      + 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+      + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+    );
+
+    await ctx.dialed;
+    expect(ctx.liveUpstream()).toBe(1);
+
+    // Client disconnects before upstream sends 101 Switching Protocols.
+    client.destroy();
+
+    await Promise.race([
+      ctx.upstreamClosed,
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error('upstream WS request was not destroyed after pre-handshake client disconnect')), 2_000).unref();
+      }),
+    ]);
+    ctx.sendLateUpgrade101();
+    expect(ctx.liveUpstream()).toBe(0);
+    expect(ctx.registry.countSessionStreams('s1')).toBe(0);
+    expect(ctx.registry.count('cookie-auth-session')).toBe(0);
+  });
+});
