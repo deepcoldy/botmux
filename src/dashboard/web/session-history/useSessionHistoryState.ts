@@ -80,6 +80,10 @@ function sanitizeProtectedMessage(message: HistoryMessageItem): HistoryMessageIt
     ...message,
     content: mask,
     card: undefined,
+    // Merge-forward children and reactions carry their own content/operator
+    // identity and must not survive the collapse.
+    children: undefined,
+    reactions: [],
     parentId: undefined,
     rootId: undefined,
     threadId: undefined,
@@ -356,7 +360,8 @@ export function useSessionHistoryState() {
     // batch worth hydrating first.
     const visible = messages.slice(-REACTIONS_PER_VISIBLE_BATCH);
     const ids = [...new Set(visible
-      .filter(message => !message.deleted && message.reactions === undefined
+      .filter(message => !message.deleted && message.protectedRedacted !== true
+        && message.reactions === undefined
         && typeof message.messageId === 'string' && message.messageId.startsWith('om_'))
       .map(message => message.messageId!))];
     if (ids.length === 0) return;
@@ -379,7 +384,10 @@ export function useSessionHistoryState() {
             return {
               ...prev,
               messages: prev.messages.map(message => (
-                message.messageId && Array.isArray(byId[message.messageId])
+                // Never attach hydrated reactions to a protected row (an in-flight
+                // reaction batch may predate the redaction marker).
+                message.messageId && message.protectedRedacted !== true
+                  && Array.isArray(byId[message.messageId])
                   ? { ...message, reactions: byId[message.messageId] }
                   : message
               )),

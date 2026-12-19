@@ -1,5 +1,15 @@
-import { describe, expect, it } from 'vitest';
-import { SessionHistoryCardCache } from '../src/dashboard/session-history-card-cache.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  SessionHistoryCardCache,
+  sessionHistoryCardCache,
+  bindCardKitSnapshotId,
+  deleteCardSnapshotElement,
+  recordCardSnapshot,
+} from '../src/dashboard/session-history-card-cache.js';
+import {
+  setSessionHistoryLiveObserver,
+  type SessionHistoryLiveObservation,
+} from '../src/dashboard/session-history-live-bridge.js';
 
 const v2 = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'v2' }] } });
 const v1 = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'v1' }] } });
@@ -117,5 +127,36 @@ describe('SessionHistoryCardCache version CAS', () => {
     const oversized = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'x'.repeat(1024) }] } });
     expect(cache.recordResolved('om_1', oversized, { messageUpdateTime: 2000 }, revision)).toBe(false);
     expect(cache.getEntry('om_1')?.card).toMatchObject({ body: { elements: [{ content: 'v1' }] } });
+  });
+});
+
+describe('CardKit mutation invalidation with omitted messageId', () => {
+  afterEach(() => {
+    setSessionHistoryLiveObserver(undefined);
+    sessionHistoryCardCache.clear();
+  });
+
+  it('still emits card-invalidate after a miss deletes the cardId mapping', () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(o => observations.push(o));
+    sessionHistoryCardCache.clear();
+
+    const messageId = 'om_cardkit_optional_id';
+    const cardId = 'card_kit_optional_id';
+    const cardJson = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', element_id: 'el_present', content: 'keep' }] },
+    });
+    expect(recordCardSnapshot(messageId, cardJson, { larkAppId: 'cli', chatId: 'oc' })).toBe(true);
+    bindCardKitSnapshotId(cardId, messageId);
+
+    // Caller omits messageId; the element id does not exist -> mutation misses
+    // and invalidate() removes the cardId->messageId mapping.
+    const accepted = deleteCardSnapshotElement(cardId, 'el_absent');
+    expect(accepted).toBe(false);
+
+    const invalidations = observations.filter(o => o.kind === 'card-invalidate');
+    expect(invalidations).toHaveLength(1);
+    expect(invalidations[0]).toMatchObject({ kind: 'card-invalidate', messageId });
   });
 });

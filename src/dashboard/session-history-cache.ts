@@ -236,6 +236,11 @@ function toProtectedProjection(message: StructuredHistoryMessage): StructuredHis
     ...(typeof message.updateTime === 'number' ? { updateTime: message.updateTime } : {}),
     ...(message.deleted ? { deleted: true } : {}),
     protectedRedacted: true,
+    // liveTail is a non-content ordering/floor marker; dropping it lets a stale
+    // older remote page delete the whole protected placeholder as an out-of-window
+    // tail. Keep it so reconcileRemotePage's floor retains the protected row.
+    ...(message.liveTail ? { liveTail: true } : {}),
+    ...(typeof message.cardFence === 'number' ? { cardFence: message.cardFence } : {}),
     parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
   };
 }
@@ -290,6 +295,24 @@ function mergeLiveMessageLists(
       nextMessage = keepPreviousLiveMessage(previous, message)
         ? mergeMessagePresentation(message, previous)
         : mergeMessagePresentation(previous, message);
+      // A strictly newer authoritative revision that carries no FULL card
+      // supersedes an older full card (the message was edited and the list page
+      // only returns an unresolved/simplified projection). The old card is stale;
+      // drop it so the row stays unresolved and remains deferred for hydration
+      // instead of being mistaken for resolved. Equal-version downgrades are
+      // preserved separately by exactCardWouldDowngrade.
+      const prevVersion = typeof previous.updateTime === 'number' ? previous.updateTime : undefined;
+      const inVersion = typeof message.updateTime === 'number' ? message.updateTime : undefined;
+      const incomingStrictlyNewer = prevVersion !== undefined && inVersion !== undefined && inVersion > prevVersion;
+      const incomingHasFullCard = Boolean(message.card && message.card.schema !== 'simplified');
+      const previousHasFullCard = Boolean(previous.card && previous.card.schema !== 'simplified');
+      if (incomingStrictlyNewer && previousHasFullCard && !incomingHasFullCard) {
+        nextMessage = {
+          ...nextMessage,
+          card: undefined,
+          parts: (nextMessage.parts ?? []).filter(part => part.type !== 'card'),
+        };
+      }
     } else {
       nextMessage = message;
     }
@@ -703,6 +726,41 @@ export class DaemonSessionHistoryCache {
         if (!updated || updated.messageId !== messageId) return false;
         const nextMessages = [...messages];
         nextMessages[index] = updated;
+        return this.store(session, larkAppId, { ...current, messages: nextMessages });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /**
+   * Fail-closed collapse of one cached row to the protected projection. Used
+   * when the live message redactor throws (protection index unavailable) but an
+   * older RAW row for the same id may already be cached and still served. No-op
+   * when the id is absent or already protected.
+   */
+  collapseToProtected(
+    session: SessionHistorySessionRecord,
+    larkAppId: string,
+    messageId: string,
+  ): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        const current = await this.read(session, larkAppId);
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        if (!current || !Array.isArray(current.messages)) return false;
+        const messages = current.messages as StructuredHistoryMessage[];
+        const index = messages.findIndex(message => message.messageId === messageId);
+        if (index < 0) return false;
+        const target = messages[index]!;
+        if (target.protectedRedacted === true) return true;
+        const nextMessages = [...messages];
+        nextMessages[index] = toProtectedProjection(target);
         return this.store(session, larkAppId, { ...current, messages: nextMessages });
       }
       return false;

@@ -540,6 +540,76 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(snapshot?.deferredCardIds ?? []).not.toContain('om_pd');
   });
 
+  it('drops a stale full card when a strictly newer remote revision lacks a full card and stays deferred', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-card-edit-newer');
+    // v1: full card at updateTime 100, resolved (not deferred).
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_card_edit', msgType: 'interactive', content: 'v1', createTime: 100, updateTime: 100,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'V1_FULL_CARD' }] },
+        parts: [{ type: 'card', card: { schema: '2.0' }, fallbackText: 'v1' }],
+      }],
+    });
+    // v2: strictly newer (200), unresolved and no card; route lists it deferred.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_card_edit', msgType: 'interactive', content: 'v2', createTime: 100, updateTime: 200,
+      }],
+      deferredCardIds: ['om_card_edit'],
+    });
+    const snap = await cache.read(current, 'cli_history');
+    const row = (snap?.messages as StructuredHistoryMessage[]).find(m => m.messageId === 'om_card_edit')!;
+    expect(row.card).toBeUndefined();
+    expect(JSON.stringify(row)).not.toContain('V1_FULL_CARD');
+    expect(snap?.deferredCardIds ?? []).toContain('om_card_edit');
+  });
+
+  it('preserves a full card for an equal-version remote simplified projection (positive control)', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-card-samever');
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_card_same', msgType: 'interactive', content: 'v1', createTime: 100, updateTime: 100, updated: true,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'FULL_KEEP' }] },
+      }],
+    });
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_card_same', msgType: 'interactive', content: 'v1', createTime: 100, updateTime: 100, updated: true,
+        card: { schema: 'simplified' },
+      }],
+    });
+    const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_card_same')!;
+    expect(row.card?.schema).toBe('2.0');
+    expect(JSON.stringify(row.card)).toContain('FULL_KEEP');
+  });
+
+  it('keeps a protected liveTail row when a stale older remote page arrives', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-protected-tail');
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_prot_tail', senderId: 'ou_a', msgType: 'text', senderType: 'user',
+        content: PROTECTED_RESULT_PLACEHOLDER, createTime: 2000, updateTime: 2000,
+        protectedRedacted: true, parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+      }],
+    });
+    // A stale latest page whose floor (1000) is below the protected tail (2000).
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ messageId: 'om_old_base', msgType: 'text', content: 'base', createTime: 1000 }],
+    });
+    const rows = (await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[];
+    const prot = rows.find(m => m.messageId === 'om_prot_tail');
+    expect(prot).toBeTruthy();
+    expect(prot?.protectedRedacted).toBe(true);
+    expect(prot?.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+  });
+
   it('keeps a protected row sticky against a higher-version unflagged live merge', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });

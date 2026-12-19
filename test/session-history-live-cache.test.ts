@@ -319,6 +319,35 @@ describe('daemon live session-history write-through', () => {
     expect(row.parts).toEqual([{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }]);
   });
 
+  it('collapses an existing raw row when the message redactor throws (fail closed)', async () => {
+    const current = session('s-msg-redact-throw');
+    const { cache } = harness([current]);
+    const secret = 'MESSAGE_REDACT_THROW_SECRET_5623';
+    // A raw secret row is already cached (e.g. observed before protection index failed).
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_msg_throw', msgType: 'text', content: secret, createTime: 1000,
+        parts: [{ type: 'text', text: secret }],
+      }],
+    });
+    const writer = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: () => { throw new Error('protection index unavailable'); },
+    });
+    await writer.observe({
+      kind: 'message', source: 'outbound', larkAppId: 'cli_live', sessionId: current.sessionId,
+      chatId: current.chatId,
+      message: {
+        message_id: 'om_msg_throw', chat_id: current.chatId, msg_type: 'text',
+        body: { content: JSON.stringify({ text: secret }) },
+      },
+    });
+    const row = (await messages(cache, current)).find(m => m.messageId === 'om_msg_throw')!;
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+    expect(JSON.stringify(row)).not.toContain(secret);
+  });
+
   it('bumps revision for cold recall and cold card observations even when nothing is patched', async () => {
     const current = session('s-cold-rev');
     const { cache, writer } = harness([current]);

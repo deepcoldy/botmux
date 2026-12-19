@@ -447,14 +447,14 @@ function sameOutboundBinding(
   entry: OutboundBodyMemoEntry,
   current: { chatId?: string; rootMessageId?: string; sessionId?: string; msgType: string },
 ): boolean {
-  // Every locator that identifies the delivery binding must agree. A missing
-  // current locator against a known stored one means the binding is no longer
-  // recoverable → fail closed (caller suppresses the observation).
-  if (entry.msgType !== current.msgType) return false;
-  if (entry.chatId !== undefined && entry.chatId !== current.chatId) return false;
-  if (entry.rootMessageId !== undefined && entry.rootMessageId !== current.rootMessageId) return false;
-  if (entry.sessionId !== undefined && entry.sessionId !== current.sessionId) return false;
-  return true;
+  // Every locator must match EXACTLY, including present-vs-missing. A memo field
+  // that was absent on the original delivery but present on the retry is a
+  // different binding (e.g. a non-thread reply retried inside a thread with a
+  // new root) and must not inherit the original body.
+  return entry.msgType === current.msgType
+    && entry.chatId === current.chatId
+    && entry.rootMessageId === current.rootMessageId
+    && entry.sessionId === current.sessionId;
 }
 
 function observeOutboundHistoryMessage(
@@ -492,17 +492,29 @@ function observeOutboundHistoryMessage(
 
     let deliveredContent: string;
     if (providerContent !== undefined) {
+      // The provider echo is the authoritative actually-delivered body (it may
+      // differ from the request body after local preparation/normalization).
       deliveredContent = providerContent;
     } else if (memoEntry) {
-      // No echoed body on an idempotent replay: recover the original body.
+      // No echoed body on an idempotent replay: recover the delivered body.
       deliveredContent = memoEntry.body;
     } else {
-      // First send for this app/op/UUID: the request body is authoritative.
+      // First send for this app/op/UUID with no echo: the request body is the
+      // best available record of what was sent.
       deliveredContent = body;
     }
 
-    if (memoKey && !memoEntry) {
-      outboundBodyByWireUuid.set(memoKey, { body, ...currentBinding });
+    if (memoKey) {
+      if (!memoEntry) {
+        // Remember the DELIVERED body (not the raw request body) so a later
+        // no-content replay recovers what the provider actually stored.
+        outboundBodyByWireUuid.set(memoKey, { body: deliveredContent, ...currentBinding });
+      } else if (providerContent !== undefined && memoEntry.body !== providerContent) {
+        // A later receipt carries the authoritative body: refresh the memo and
+        // move the entry to the newest LRU position.
+        outboundBodyByWireUuid.delete(memoKey);
+        outboundBodyByWireUuid.set(memoKey, { ...memoEntry, body: providerContent });
+      }
       while (outboundBodyByWireUuid.size > OUTBOUND_BODY_MEMO_MAX) {
         const oldest = outboundBodyByWireUuid.keys().next().value;
         if (oldest === undefined) break;

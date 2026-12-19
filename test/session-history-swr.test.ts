@@ -847,6 +847,33 @@ describe('session history SWR controller', () => {
     // first messages reached while scrolling up from the junction.
     expect(ids).toEqual(Array.from({ length: 12 }, (_, i) => `om_${18 + i}`));
   });
+
+  it('never requests reaction hydration for a protected message id', async () => {
+    const reactionUrls: string[] = [];
+    const historyCalls: Array<{ url: string; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes('/history/reactions')) {
+        reactionUrls.push(u);
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, reactionsByMessageId: {} }), { status: 200 }));
+      }
+      return new Promise<Response>(resolve => historyCalls.push({ url: u, resolve }));
+    }));
+
+    await act(async () => api.openHistoryById('s-protected-reactions'));
+    await act(async () => {
+      historyCalls[0]!.resolve(response([
+        { messageId: 'om_protected', msgType: 'text', content: 'masked', createTime: 1, protectedRedacted: true },
+        { messageId: 'om_normal', msgType: 'text', content: 'normal', createTime: 2 },
+      ], { hasMore: false }));
+    });
+    await flush();
+
+    expect(reactionUrls.length).toBeGreaterThan(0);
+    const ids = new URL(reactionUrls[0]!, 'http://x').searchParams.get('messageIds')?.split(',') ?? [];
+    expect(ids).toContain('om_normal');
+    expect(ids).not.toContain('om_protected');
+  });
 });
 
 describe('preserveConcurrentHistoryUpdates protected stickiness', () => {
@@ -866,6 +893,8 @@ describe('preserveConcurrentHistoryUpdates protected stickiness', () => {
       threadId: 'om_thread_leak',
       mentions: [{ id: 'ou_mention_leak', name: 'leak' } as any],
       card: { schema: '2.0', elements: [{ tag: 'markdown', content: SECRET }] } as any,
+      children: [{ messageId: 'om_child_leak', content: SECRET, msgType: 'text' }] as any,
+      reactions: [{ emojiType: 'THUMBSUP', operators: [{ id: 'ou_reaction_operator', name: 'Reaction Secret' }] }] as any,
       parts: [
         { type: 'text', text: MASK },
         { type: 'paragraph', children: [
@@ -898,7 +927,11 @@ describe('preserveConcurrentHistoryUpdates protected stickiness', () => {
     expect(serialized).not.toContain('om_root_leak');
     expect(serialized).not.toContain('om_quote_leak');
     expect(serialized).not.toContain('om_merge_leak');
+    expect(serialized).not.toContain('om_child_leak');
+    expect(serialized).not.toContain('ou_reaction_operator');
     expect(merged.card).toBeUndefined();
+    expect(merged.children).toBeUndefined();
+    expect(merged.reactions).toEqual([]);
     expect(merged.parentId).toBeUndefined();
     expect(merged.rootId).toBeUndefined();
     expect(merged.threadId).toBeUndefined();

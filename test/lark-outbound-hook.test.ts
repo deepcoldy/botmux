@@ -182,6 +182,38 @@ describe('Lark outbound hook provider replay suppression', () => {
     expect(replyObs.message.body.content).not.toContain('SEND_BODY_5623');
   });
 
+  it('suppresses a reply replay whose retry adds a root the original delivery lacked', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `reply-root-asym-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    // First delivery: non-thread reply, no root_id in the receipt.
+    mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_reply_asym' } });
+    await replyMessage('app', 'om_target', 'non-thread body', 'text', false, uuid, { chatId: 'oc_chat' });
+    // Retry: now in a thread and the receipt carries a new root B.
+    mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_reply_asym', root_id: 'om_root_B' } });
+    await replyMessage('app', 'om_target', 'thread body', 'text', true, uuid, { chatId: 'oc_chat' });
+    expect(observations).toHaveLength(1);
+    expect((observations[0] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>).rootMessageId).toBeUndefined();
+  });
+
+  it('memoizes the provider-delivered body so a later no-content replay recovers it, not the request body', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `delivered-body-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const providerA = JSON.stringify({ text: 'PROVIDER_DELIVERED_A_5623' });
+    // First request sends B but the provider echoes the actually-stored A.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_da', body: { content: providerA } } });
+    await sendMessage('app', 'oc_chat', 'REQUEST_B_NOT_SENT', 'text', uuid);
+    // Replay with a changed request C and a receipt that omits the body.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_da' } });
+    await sendMessage('app', 'oc_chat', 'REQUEST_C_NOT_SENT', 'text', uuid);
+    expect(observations).toHaveLength(2);
+    const replay = observations[1] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
+    expect(replay.message.body.content).toBe(providerA);
+    expect(replay.message.body.content).not.toContain('REQUEST_B');
+    expect(replay.message.body.content).not.toContain('REQUEST_C');
+  });
+
   it('emits a recall tombstone when an already-withdrawn delete is accepted', async () => {
     const observations: SessionHistoryLiveObservation[] = [];
     setSessionHistoryLiveObserver(observation => observations.push(observation));

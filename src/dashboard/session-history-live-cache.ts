@@ -325,6 +325,14 @@ export class SessionHistoryLiveWriter {
           protectedRedacted = true;
         }
       } catch {
+        // Redactor unavailable: fail closed. An older RAW row for this id may
+        // already be cached (cache-only would otherwise keep serving its secret),
+        // so collapse whatever is present to the protected projection. If the id
+        // is cold there is nothing raw to remove and this is a no-op.
+        const messageId = typeof message?.message_id === 'string' ? message.message_id : undefined;
+        if (messageId) {
+          await this.cache.collapseToProtected(session, observation.larkAppId, messageId);
+        }
         return;
       }
     }
