@@ -1859,8 +1859,14 @@ export async function handleCallbackUrlDetailed(
   const stateMatch = url.match(/[?&]state=([^&]+)/);
   if (!match || !stateMatch) return null;
 
-  const code = decodeURIComponent(match[1]);
-  const state = decodeURIComponent(stateMatch[1]);
+  let code: string;
+  let state: string;
+  try {
+    code = decodeURIComponent(match[1]);
+    state = decodeURIComponent(stateMatch[1]);
+  } catch {
+    return { message: '❌ 授权失败：回调链接格式无效，请重新复制完整链接后重试' };
+  }
 
   let pending = readValidPendingLogin(state);
   if (!pending) {
