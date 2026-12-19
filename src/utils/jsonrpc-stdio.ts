@@ -151,11 +151,13 @@ export class JsonRpcStdioCore {
       try {
         this.handleLine(line);
       } finally {
-        if (this.buffer.includes('\n')) {
-          queueMicrotask(step);
-        } else {
-          this.draining = false;
-        }
+        // Always yield one microtask before the next step, even when this was
+        // the last complete line: the trailing step is what clears `draining`.
+        // Resetting it synchronously here would let a second `push()` made in
+        // the same synchronous stack drain before this line's response
+        // continuation runs, reversing the ordering this mode exists for.
+        // The finally also guarantees the loop survives a throwing handler.
+        queueMicrotask(step);
       }
     };
     step();

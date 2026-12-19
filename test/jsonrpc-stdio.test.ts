@@ -195,6 +195,24 @@ describe('JsonRpcStdioCore dispatch modes', () => {
     expect(order).toEqual(['continuation', 'notify:turn/completed']);
   });
 
+  it("'microtask' keeps a response continuation ahead of a notification from a separate push in the same stack", async () => {
+    const order: string[] = [];
+    const core = new JsonRpcStdioCore({
+      dispatch: 'microtask',
+      mapRpcError: (m, e) => new RpcErr(m, e),
+      onMessage: msg => order.push(`notify:${msg.method}`),
+    });
+    const id = core.nextId();
+    void core.track(id, 'turn/start').then(() => order.push('continuation'));
+    // Two independent pushes in one synchronous stack. The response is the
+    // only complete line in the first push; the drain must stay deferred so
+    // the response continuation runs before the second push's notification.
+    core.push(line({ id, result: {} }));
+    core.push(line({ method: 'turn/completed' }));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(order).toEqual(['continuation', 'notify:turn/completed']);
+  });
+
   it("'microtask' keeps one drain loop when pushed re-entrantly mid-drain", async () => {
     const seen: string[] = [];
     const core = new JsonRpcStdioCore({
