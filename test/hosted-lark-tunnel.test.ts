@@ -29,7 +29,19 @@ vi.mock('ws', () => {
   return { WebSocket: FakeWebSocket };
 });
 
-vi.mock('node:net', () => ({ default: { connect: vi.fn() } }));
+vi.mock('node:net', () => ({
+  default: {
+    connect: vi.fn(() => ({
+      on: vi.fn(),
+      once: vi.fn(),
+      setNoDelay: vi.fn(),
+      pause: vi.fn(),
+      resume: vi.fn(),
+      destroy: vi.fn(),
+      write: vi.fn(() => true),
+    })),
+  },
+}));
 vi.mock('../src/platform/binding.js', () => ({
   setPlatformTeams: vi.fn(),
   removePlatformBinding: vi.fn(),
@@ -134,5 +146,33 @@ describe('hosted Lark tunnel capability and key lifecycle', () => {
 
     expect(net.connect).not.toHaveBeenCalled();
     expect(dials[0]!.terminate).toHaveBeenCalled();
+  });
+
+  it('does not schedule or start another dial wave after stop when the current wave fails', () => {
+    const handle = startPlatformTunnelClient({
+      binding: { platformUrl: 'https://platform.example.com', machineId: 'machine_stop_wave', machineToken: 'token' },
+      getDashboardPort: () => 7891,
+      getDashboardToken: () => 'dashboard-token',
+      getVersion: () => 'test-version',
+      log: vi.fn(),
+    });
+    const control = socketAt(0);
+    control.readyState = WebSocket.OPEN;
+    control.emit('open');
+    control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'wave-stream' }));
+    const instances = (WebSocket as unknown as { instances: Array<FakeSocket & { url: string }> }).instances;
+    const dataDialCount = () => instances.filter((w) => w.url.includes('/tunnel/data')).length;
+    expect(dataDialCount()).toBe(3);
+
+    // 本波 3 条全部失败：onFail 计数归零后安排 150ms 后的下一波（最多 2 波）。
+    for (const d of instances.filter((w) => w.url.includes('/tunnel/data'))) d.emit('error');
+    expect(dataDialCount()).toBe(3);
+
+    handle.stop();
+    // 越过下一波的退避窗口（常量 150ms），留足余量但不触碰 3s 拨号超时/30s 心跳。
+    vi.advanceTimersByTime(1_000);
+
+    // stop 之后退避定时器即使触发，也不得再发起新一波拨号。
+    expect(dataDialCount()).toBe(3);
   });
 });
