@@ -881,7 +881,16 @@ import {
   hostedCardResponse,
   parseHostedLarkEnvelope,
 } from '../im/lark/hosted/hosted-delivery.js';
-import { deliverHostedLarkEnvelope } from '../im/lark/transport/hosted-connection.js';
+import {
+  HOSTED_LARK_TUNNEL_STATE_IPC_PATH,
+  HOSTED_LARK_TUNNEL_STATE_MAX_BODY_BYTES,
+  parseHostedTunnelStateSnapshot,
+} from '../im/lark/hosted/tunnel-state.js';
+import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
+import {
+  deliverHostedLarkEnvelope,
+  updateHostedLarkTunnelState,
+} from '../im/lark/transport/hosted-connection.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, checkUserTokenScopes, HostedDeviceFlowUnsupportedError, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { consumeBoundBotOAuthCallback } from './bound-oauth-callback.js';
 import { HOSTED_DEVICE_FLOW_UNSUPPORTED_MESSAGE } from '../utils/hosted-oauth-transport.js';
@@ -3271,6 +3280,32 @@ ipcRoute('POST', HOSTED_LARK_DELIVERY_IPC_PATH, async (req, res) => {
   }
   return jsonRes(res, 200, { status: result.status });
 });
+
+ipcRoute('POST', HOSTED_LARK_TUNNEL_STATE_IPC_PATH, requireBoundBot(async (req, res) => {
+  // Dashboard-only host authority: a bare loopback peer cannot manufacture
+  // reconnect recovery or alter the health exported by `botmux status`.
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
+  const body = await readJsonBodyOrBadJson<unknown>(req, res, HOSTED_LARK_TUNNEL_STATE_MAX_BODY_BYTES);
+  if (body === BAD_JSON) return;
+  const snapshot = parseHostedTunnelStateSnapshot(body);
+  if (!snapshot) return jsonRes(res, 400, { ok: false, error: 'invalid_hosted_tunnel_state' });
+  let hosted = false;
+  try {
+    const transport = getBot(cachedLarkAppId).config.larkTransport;
+    // Normalize on both sides: the snapshot is already a canonical origin, and a
+    // config row that bypassed the parse-time normalizer must still compare equal
+    // for a trailing slash / default port / host casing.
+    const configuredOrigin = transport?.mode === 'hosted'
+      ? normalizeOpenApiBaseUrl(transport.platformUrl)
+      : undefined;
+    hosted = configuredOrigin === snapshot.platformUrl;
+  } catch { /* unknown/changed target is a binding conflict */ }
+  if (!hosted) return jsonRes(res, 409, { ok: false, error: 'hosted_binding_changed' });
+  const result = updateHostedLarkTunnelState(cachedLarkAppId, snapshot);
+  if (result === 'not_found') return jsonRes(res, 503, { ok: false, error: 'hosted_ingress_not_ready' });
+  if (result === 'wrong_platform') return jsonRes(res, 409, { ok: false, error: 'hosted_binding_changed' });
+  return jsonRes(res, 200, { ok: true, ignored: result === 'stale' ? 'stale' : undefined });
+}));
 
 export type CardClickTurnPostResult =
   | { ok: true; messageId: string; exp: number }
