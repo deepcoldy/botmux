@@ -135,13 +135,20 @@ async function startWorker(opts: {
     created_at: '2026-10-24T14:10:00Z', content: second, model: 'gemini-4-carbon-low',
   };
   const secondCompact = { ...secondFull, content: cutLikeCompactLog(second), truncated_fields: ['content'] };
-  // A short, never-truncated reply used by the post-handshake boundary turn.
-  // Compact and full are identical, so its final cannot lose the sentinel to
-  // the compact/full gap.
-  const boundaryReply = 'BOUNDARY-ONLY 握手释放 full 之后的下一轮边界回复。';
-  const boundaryRecord = {
+  // Boundary-turn replies stay short (never truncated) but differ between the
+  // two logs. The full-only `BOUNDARY-ONLY` sentinel proves the boundary final
+  // was harvested from the rebound full path; a bind that never moved off
+  // compact can only serve `BOUNDARY-COMPACT-ONLY`, which does not contain the
+  // `BOUNDARY-ONLY` substring.
+  const boundaryFullRecord = {
     step_index: 28, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
-    created_at: '2026-10-24T14:11:00Z', content: boundaryReply, model: 'gemini-4-carbon-low',
+    created_at: '2026-10-24T14:11:00Z',
+    content: 'BOUNDARY-ONLY 握手释放 full 之后的下一轮边界回复。',
+    model: 'gemini-4-carbon-low',
+  };
+  const boundaryCompactRecord = {
+    ...boundaryFullRecord,
+    content: 'BOUNDARY-COMPACT-ONLY 这条短回复只能来自 compact。',
   };
   const prep = join(root, 'prep');
   mkdirSync(prep);
@@ -149,8 +156,8 @@ async function startWorker(opts: {
   writeFileSync(join(prep, 'turn1.full.jsonl'), jsonl(logs.fullRecords.slice(1)));
   writeFileSync(join(prep, 'turn2.compact.jsonl'), jsonl([secondCompact]));
   writeFileSync(join(prep, 'turn2.full.jsonl'), jsonl([secondFull]));
-  writeFileSync(join(prep, 'turn-boundary.compact.jsonl'), jsonl([boundaryRecord]));
-  writeFileSync(join(prep, 'turn-boundary.full.jsonl'), jsonl([boundaryRecord]));
+  writeFileSync(join(prep, 'turn-boundary.compact.jsonl'), jsonl([boundaryCompactRecord]));
+  writeFileSync(join(prep, 'turn-boundary.full.jsonl'), jsonl([boundaryFullRecord]));
 
   const ready = '? for shortcuts';
   const fakeCli = join(root, 'fake-cli');
@@ -473,11 +480,13 @@ describe('worker harvests Antigravity replies from transcript_full.jsonl', () =>
     );
     // The upgrade log is emitted just before the rebind and the post-rebind
     // ingest in the same tick, so it is not itself a post-ingest boundary.
-    // Drive a real NEXT turn (short, non-truncatable reply) and wait for its
-    // final: that can only be produced after the rebound full path has ingested
-    // the released full record and advanced past the degraded turn. This is a
-    // deterministic next-turn boundary, not a wall-clock settle or a
-    // deduped ready IPC.
+    // Drive a real NEXT turn and wait for its FULL-only sentinel
+    // `BOUNDARY-ONLY` (the compact boundary reply carries a distinct
+    // `BOUNDARY-COMPACT-ONLY`). That final can only be produced after the
+    // rebound full path has ingested the released full record and advanced past
+    // the degraded turn; a log-only/no-rebind upgrade would keep serving the
+    // compact sentinel and time out. This is a deterministic next-turn
+    // boundary, not a wall-clock settle or a deduped ready IPC.
     worker.child.send({
       type: 'message', content: `${BOUNDARY_MARKER} 下一轮边界`, turnId: 'om_boundary',
     } satisfies DaemonToWorker);
