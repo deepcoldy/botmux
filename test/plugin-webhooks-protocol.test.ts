@@ -9,6 +9,7 @@ import { readPluginRegistry } from '../src/services/plugin-registry-store.js';
 import { pluginMaterializedPath, pluginRegistryPath } from '../src/core/plugins/paths.js';
 import {
   assertWebhookRoutesAvoidReservedEndpoints,
+  canonicalizePluginCallbackPath,
   collectReservedPluginCallbackEndpoints,
   detectPluginProxyRawTargetKind,
   isLegacyPluginConnectorWebhookTarget,
@@ -191,6 +192,35 @@ describe('plugin webhooks contribution scanning, matching, and raw URL protocol 
       parsePluginWebhooksContribution({ schemaVersion: 1, routes: [{ path: '/events' }] }),
       reserved,
     )).not.toThrow();
+  });
+
+  it('fails closed on dot segments and query or fragment delimiters in callback path canonicalization', () => {
+    const reserved = collectReservedPluginCallbackEndpoints({
+      commands: { endpoint: '/custom/cmd' },
+      cardActions: { endpoint: '/custom/card' },
+    });
+
+    for (const bypassPath of [
+      '/./botmux/inputs/v1',
+      '/%2e/botmux/inputs/v1',
+      '/botmux/./inputs/v1',
+      '/custom/./cmd',
+      '/botmux?x=1',
+      '/botmux#frag',
+      '/custom/cmd?foo=bar',
+      '/custom/cmd%3Ffoo=bar',
+      '/custom/cmd%23frag',
+    ]) {
+      expect(canonicalizePluginCallbackPath(bypassPath), bypassPath).toBeNull();
+      expect(
+        reserved.some(ep => upstreamPathMatchesReservedEndpoint(bypassPath, ep)),
+        `Expected ${bypassPath} to fail closed against reserved endpoints`,
+      ).toBe(true);
+    }
+
+    // Tampered reserved endpoint containing a dot segment or query delimiter also fails closed
+    expect(upstreamPathMatchesReservedEndpoint('/webhooks/events', '/./custom/cmd')).toBe(true);
+    expect(upstreamPathMatchesReservedEndpoint('/webhooks/events', '/custom/cmd?x=1')).toBe(true);
   });
 
   it.each([

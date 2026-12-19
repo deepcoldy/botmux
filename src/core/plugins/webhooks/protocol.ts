@@ -133,19 +133,27 @@ function readWebhookRouteEntry(raw: unknown): PluginWebhookRouteEntry {
 /**
  * Canonicalize a plugin callback path for case-insensitive, percent-decoded
  * prefix overlap comparison. Returns `null` on malformed encoding, backslash,
- * or `..` segments so callers fail closed.
+ * query/fragment delimiters, or `.` / `..` segments so callers fail closed.
  */
 export function canonicalizePluginCallbackPath(rawPath: string): string | null {
   if (typeof rawPath !== 'string' || !rawPath.startsWith('/')) return null;
+  if (rawPath.includes('?') || rawPath.includes('#')) return null;
   let decoded: string;
   try {
     decoded = decodeURIComponent(rawPath);
   } catch {
     return null;
   }
-  if (decoded.includes('\\') || CONTROL_CHAR_RE.test(decoded)) return null;
+  if (
+    decoded.includes('\\')
+    || decoded.includes('?')
+    || decoded.includes('#')
+    || CONTROL_CHAR_RE.test(decoded)
+  ) {
+    return null;
+  }
   const parts = decoded.split('/');
-  if (parts.some(part => part === '..')) return null;
+  if (parts.some(part => part === '.' || part === '..')) return null;
   const collapsed = decoded.replace(/\/+/g, '/').toLowerCase();
   if (collapsed === '/') return '/';
   return collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed;
