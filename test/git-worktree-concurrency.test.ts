@@ -62,6 +62,10 @@ function useGitShim(env: Record<string, string>): void {
     '#!/bin/sh',
     'if [ "$1" = fetch ]; then',
     '  if [ -n "$WT_TEST_FETCH_LOG" ]; then echo "$3" >> "$WT_TEST_FETCH_LOG"; fi',
+    '  if [ -n "$WT_TEST_FETCH_HOLD_READY" ] && [ ! -e "$WT_TEST_FETCH_HOLD_READY" ]; then',
+    '    touch "$WT_TEST_FETCH_HOLD_READY"',
+    '    i=0; while [ ! -e "$WT_TEST_FETCH_HOLD_GO" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
+    '  fi',
     '  if [ -n "$WT_TEST_BRANCH_ON_FETCH" ] && [ "$3" = "$WT_TEST_BRANCH_ON_FETCH" ]; then',
     `    "${real}" branch "$3" "$WT_TEST_BRANCH_AT"`,
     '  fi',
@@ -268,12 +272,23 @@ describe('createRepoWorktree concurrency', () => {
   it('lets a burst of queued creations share one base fetch, while a later creation fetches again', async () => {
     const { repo } = makeUpstreamAndClone();
     const fetchLog = join(tempRoot, 'fetches.log');
-    useGitShim({ WT_TEST_FETCH_LOG: fetchLog });
+    const holdReady = join(tempRoot, 'fetch-hold.ready');
+    const holdGo = join(tempRoot, 'fetch-hold.go');
+    useGitShim({
+      WT_TEST_FETCH_LOG: fetchLog,
+      WT_TEST_FETCH_HOLD_READY: holdReady,
+      WT_TEST_FETCH_HOLD_GO: holdGo,
+    });
     const fetches = () => (existsSync(fetchLog) ? readFileSync(fetchLog, 'utf-8').trim().split('\n') : []);
 
-    await Promise.all(Array.from({ length: 6 }, () => createRepoWorktree(repo, { slug: 'burst' })));
+    const first = createRepoWorktree(repo, { slug: 'burst' });
+    await vi.waitFor(() => expect(existsSync(holdReady)).toBe(true), { timeout: 5_000, interval: 10 });
+    const rest = Array.from({ length: 5 }, () => createRepoWorktree(repo, { slug: 'burst' }));
+    await new Promise(resolve => setTimeout(resolve, 15));
+    writeFileSync(holdGo, '');
+    await Promise.all([first, ...rest]);
     // The first holder's fetch started before the others asked; the second
-    // started after all of them, so it serves every remaining one.
+    // started after all of them queued, so it serves every remaining one.
     const burst = fetches().length;
     expect(burst).toBeGreaterThanOrEqual(1);
     expect(burst).toBeLessThanOrEqual(2);
