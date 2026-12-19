@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Botmux Cognition Console</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='system-ui,sans-serif' font-size='14' font-weight='700' fill='%23ffffff'%3EBC%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <div class="sidebar-brand">
+        <div class="brand-mark" aria-hidden="true">BC</div>
+        <div class="brand-text">
+          <div class="brand-title">Cognition Console</div>
+          <div class="brand-subtitle">Compiled Wiki · RSI</div>
+        </div>
+      </div>
+
+      <nav id="sidebar-nav" class="sidebar-nav" aria-label="视图导航"></nav>
+
+      <div class="sidebar-footer">
+        <div id="sidebar-status" class="sidebar-status">
+          <span class="status-dot status-dot--neutral" id="sidebar-health-dot"></span>
+          <span id="sidebar-health-text">正在连接本地服务…</span>
+        </div>
+        <div class="sidebar-meta">Loopback · 127.0.0.1</div>
+      </div>
+    </aside>
+
+    <div class="workspace-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-mobile-brand" aria-hidden="true">BC</div>
+          <div class="topbar-heading">
+            <h1 id="topbar-title" class="topbar-title">总览</h1>
+            <span id="topbar-subtitle" class="topbar-subtitle">系统健康度、信任档位与最新编译状态</span>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button type="button" id="btn-refresh" class="btn btn--ghost btn--sm" title="刷新当前视图">
+            <span class="btn-icon" id="icon-refresh"></span>
+            <span class="hide-xs">刷新</span>
+          </button>
+
+          <button type="button" id="btn-theme" class="btn btn--ghost btn--sm" title="切换浅色/深色主题" aria-label="切换主题">
+            <span class="btn-icon" id="icon-theme"></span>
+            <span id="label-theme" class="hide-xs">深色</span>
+          </button>
+
+          <button type="button" id="btn-auth" class="auth-pill auth-pill--locked" title="点击解锁写操作或管理 Console Token">
+            <span class="btn-icon" id="icon-auth"></span>
+            <span id="label-auth">只读模式 · 解锁操作</span>
+          </button>
+        </div>
+      </header>
+
+      <main id="main-content" class="main-content" tabindex="-1"></main>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-nav" aria-label="移动端视图导航"></nav>
+  </div>
+
+  <div id="drawer-root" class="overlay-root" aria-hidden="true"></div>
+  <div id="modal-root" class="overlay-root" aria-hidden="true"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

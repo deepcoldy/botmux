@@ -1,0 +1,32 @@
+{
+  "name": "botmux-plugin-cognition-compiler",
+  "version": "0.1.0",
+  "description": "Standard Botmux plugin for proactive cognition, OpenLoop tracking, attention budgeting, and single-writer Compiled Wiki curation.",
+  "type": "module",
+  "keywords": [
+    "botmux-plugin"
+  ],
+  "botmux": {
+    "schemaVersion": 1,
+    "id": "cognition-compiler",
+    "displayName": "Cognition Compiler",
+    "service": {
+      "mode": "manual",
+      "maxBodyBytes": 16777216
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "node ../../scripts/tsc.mjs -p tsconfig.json --noEmit",
+    "test": "bun test --preload ../../test/bun-test-fence.ts --preload ../../test/bun-test-shim.ts test/ eval-test/"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "config.example.json",
+    "cognition-telemetry.example.json"
+  ]
+}
