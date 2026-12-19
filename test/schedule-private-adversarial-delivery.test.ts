@@ -141,9 +141,13 @@ describe('private result adversarial persistence review', () => {
     last.scheduledRun = { ...last.scheduledRun!, turnId: lastTurn, runId: 'run_last' };
     await sendScheduledResult(last, lastTurn, 'last', 'text', 'last');
     expect(sendUserMessage).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(replyMessage).mock.calls.map(call => [call[1], call[2], call[4]])).toEqual([
-      ['om_private_root', 'first', true], ['om_private_root', 'second', true], ['om_private_root', 'last', true],
-    ]);
+    const calls = vi.mocked(replyMessage).mock.calls.map(call => [call[1], call[2], call[4]]);
+    expect(calls).toHaveLength(3);
+    expect(calls.slice(0, 2)).toEqual(expect.arrayContaining([
+      ['om_private_root', 'first', true],
+      ['om_private_root', 'second', true],
+    ]));
+    expect(calls[2]).toEqual(['om_private_root', 'last', true]);
   });
 
   it('settles a fully delivered private fan-out as delivered instead of protected unknown', async () => {

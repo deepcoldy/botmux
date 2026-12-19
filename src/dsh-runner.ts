@@ -44,6 +44,7 @@ import { appendPendingNotification } from './dsh-runner-pending.js';
 import { resolveDshModel } from './dsh-runner-config.js';
 import { cotEntriesFromAssistantMessage, cotEntryFromToolCall, cotEntryFromToolResult } from './services/dsh-cot.js';
 import { createDshProcessAttestationFd } from './services/dsh-process-attestation.js';
+import { DSH_TEST_READY_FLUSH_BARRIER_ENV, parseDshTestReadyFlushBarrierContent } from './services/dsh-test-barrier.js';
 
 const DSH_MARKER = '::botmux-dsh:';
 const EMPTY_TURN_REPLY = 'DeepSeek Harness 已结束本轮处理，但没有生成最终回复；无法确认任务是否成功，请查看会话执行记录。';
@@ -527,9 +528,38 @@ function recordNativeSessionMayExist(): void {
   unstartedMarker = undefined;
 }
 
-const queue: string[] = [];
+type DshTestRpcOperation = () => Promise<unknown>;
+type DshQueuedInput = {
+  content: string;
+  startPromptAck?: (operation: DshTestRpcOperation) => Promise<unknown>;
+};
+
+const queue: DshQueuedInput[] = [];
 let inputBuffer = '';
 let processing = false;
+let dshTestRpcChain: Promise<void> = Promise.resolve();
+
+/** Reserve the prompt's JSON-RPC position when its input frame arrives, before
+ * runTurn gets any opportunity to await. A later checkpoint therefore cannot
+ * overtake even a delayed pre-write stage. Production needs no reservation. */
+function reserveDshTestPromptAck(): DshQueuedInput['startPromptAck'] {
+  if (process.env[DSH_TEST_READY_FLUSH_BARRIER_ENV] !== '1') return undefined;
+  let provide!: (operation: DshTestRpcOperation) => void;
+  const pendingOperation = new Promise<DshTestRpcOperation>(resolve => { provide = resolve; });
+  const result = dshTestRpcChain.then(() => pendingOperation).then(operation => operation());
+  dshTestRpcChain = result.then(() => undefined, () => undefined);
+  return operation => {
+    provide(operation);
+    return result;
+  };
+}
+
+function enqueueDshTestRpcOperation(operation: DshTestRpcOperation): Promise<unknown> {
+  if (process.env[DSH_TEST_READY_FLUSH_BARRIER_ENV] !== '1') return operation();
+  const result = dshTestRpcChain.then(operation, operation);
+  dshTestRpcChain = result.then(() => undefined, () => undefined);
+  return result;
+}
 
 function buildPreamble(): string {
   if (args.nativeGateway) return buildNativeGatewayPreamble();
@@ -733,7 +763,7 @@ function refreshTurnIdleWatchdog(turn: PendingTurn): void {
   turn.timer = timer;
 }
 
-async function runTurn(content: string): Promise<void> {
+async function runTurn(content: string, startPromptAck?: DshQueuedInput['startPromptAck']): Promise<void> {
   // Persist before sending: the SDK can create history before returning the
   // prompt ACK that lets the daemon save its native session ID.
   recordNativeSessionMayExist();
@@ -772,13 +802,14 @@ async function runTurn(content: string): Promise<void> {
     // and would keep a timed-out turn waiting for an ACK that may never come.
     // Racing the turn is safe: it cannot resolve before the ACK, because its
     // notifications stay buffered until the ACK's messageId claims the receipt.
-    const ack = await Promise.race([
+    const requestPrompt = () => Promise.race([
       client.request<unknown>('session/prompt', {
         sessionId: dshSessionId,
         contentBlocks: [{ type: 'text', text: promptContent }],
       }, PROMPT_ACK_TIMEOUT_MS),
       turnPromise,
     ]);
+    const ack = startPromptAck ? await startPromptAck(requestPrompt) : await requestPrompt();
     const messageId = parsePromptMessageId(ack);
     emitMarker('thread', { threadId: dshSessionId });
     // The ACK's messageId correlates this turn's events: notifications may
@@ -831,7 +862,7 @@ async function drainQueue(): Promise<void> {
     while (queue.length > 0 && !shuttingDown) {
       const next = queue.shift()!;
       try {
-        await runTurn(next);
+        await runTurn(next.content, next.startPromptAck);
       } catch (err) {
         if (shuttingDown) return;
         const now = Date.now();
@@ -869,7 +900,19 @@ function enqueueLine(line: string): void {
       replyTurnId?: unknown;
     };
     if (decoded?.type === 'message' && typeof decoded.content === 'string') {
-      queue.push(decoded.content);
+      const testBarrier = process.env[DSH_TEST_READY_FLUSH_BARRIER_ENV] === '1'
+        ? parseDshTestReadyFlushBarrierContent(decoded.content)
+        : undefined;
+      if (testBarrier) {
+        // This frame shares the runner's stdin order with ordinary prompts. Chain
+        // its RPC after their ACK operations so the fake server observes all
+        // earlier prompt writes before logging this exact nonce.
+        void enqueueDshTestRpcOperation(() =>
+          client.request('botmux/test-barrier', { nonce: testBarrier }, HANDSHAKE_TIMEOUT_MS),
+        ).catch(err => writeLine(`[dsh] test barrier error: ${errorMessage(err)}`));
+        return;
+      }
+      queue.push({ content: decoded.content, startPromptAck: reserveDshTestPromptAck() });
       void drainQueue();
     }
   } catch (err) {

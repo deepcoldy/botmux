@@ -193,7 +193,8 @@ it('lets a bot without Oncall configure trace recording directly and restore the
   const { root, saved, fetcher, input, change, click, submitted } = await mountGeneralTraces();
   expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
   expect(input('traceEnabled').props.checked).toBe(false);
-  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
+  await act(async () => root.findByProps({ 'data-trace-tab': 'records' }).props.onClick());
+  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(true);
   await act(async () => root.findByProps({ className: 'oc-blank' }).findByType('button').props.onClick());
   expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
   await change('traceEnabled', true);

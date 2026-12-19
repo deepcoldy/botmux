@@ -195,6 +195,8 @@ vi.mock('../src/global-config.js', () => {
 // ─── Imports (after mocks) ────────────────────────────────────────────────
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { codexAppDetailsButton, deferCodexAppDetails, finalizeCotMessage } from '../src/im/lark/cot-message.js';
+import { getBotClient } from '../src/bot-registry.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
 import { persistStreamCardState } from '../src/core/session-manager.js';
@@ -1443,6 +1445,38 @@ describe('Advisor picker settings (bots.json claudeAdvisorButton / claudeAdvisor
   });
 });
 
+describe('Codex App details card action', () => {
+  it('requires a current authorized click and sends only one native bubble after completion', async () => {
+    expect(sensitiveCardActionMeta('open_execution_details')).toBeDefined();
+    const ds = makeDs({ sessionOverrides: { cliId: 'codex-app' }, currentTurnId: 'om_task', streamCardNonce: 'abc' });
+    const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'cot1', message_id: 'om_native' } }));
+    vi.mocked(getBotClient).mockReturnValue({ request } as any);
+    deferCodexAppDetails(ds, { type: 'thinking_update', turnId: 'om_task', entries: [
+      { kind: 'tool_call', id: 't', name: 'shell', args: '{"command":"bun test"}' },
+    ] });
+    finalizeCotMessage(ds, 'om_task', 'completed');
+    ds.currentTurnId = undefined;
+    const token = codexAppDetailsButton(ds)!.token;
+    const data = actionData('open_execution_details');
+    Object.assign(data.action.value, { detail_token: token, card_nonce: 'abc' });
+    Object.assign(data.context, { open_chat_id: ds.chatId, open_message_id: ds.streamCardId });
+    const click = (payload = data) => handleCardAction(payload, depsWith(ds), LARK_APP_ID);
+    vi.mocked(canOperate).mockReturnValue(false);
+    await click();
+    vi.mocked(canOperate).mockReturnValue(true);
+    for (const changes of [{ session_id: 'other' }, { card_nonce: 'other' }, { detail_token: 'other' }]) {
+      await click({ ...data, action: { value: { ...data.action.value, ...changes } } });
+    }
+    for (const changes of [{ open_chat_id: 'other' }, { open_message_id: 'other' }]) {
+      await click({ ...data, context: { ...data.context, ...changes } });
+    }
+    expect(request).not.toHaveBeenCalled();
+    await Promise.all([click(), click()]);
+    await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('RUN_FINISHED'));
+    expect(request.mock.calls.filter((args: any[]) => args[0].method === 'POST')).toHaveLength(1);
+  });
+});
+
 describe('run_card_command card action', () => {
   beforeEach(() => {
     vi.mocked(pool.streamingCardCommandButtonsFor).mockReset()
@@ -2041,6 +2075,17 @@ describe('live card rendering of command buttons and the apply-now effort note',
     context: null, tokens: null,
     commandButtons: [{ label: ADVISOR.label, digest: streamingCardCommandDigest(ADVISOR) }],
     ...extra,
+  });
+
+  it('shows an opaque execution details button on the idle Codex App card only', () => {
+    const details = { token: 'opaque', count: 3 };
+    const offered = (cli: string, adopt = false) => buttons(build({ cli, adopt, usage: usage({ executionDetails: details }) }))
+      .filter(b => b.value?.action === 'open_execution_details');
+    for (const cli of ['codex', 'traex', 'claude-code']) expect(offered(cli)).toHaveLength(0);
+    expect(offered('codex-app', true)).toHaveLength(0);
+    expect(offered('codex-app')).toHaveLength(1);
+    expect(offered('codex-app')[0].value).toMatchObject({ detail_token: 'opaque', card_nonce: 'nonce', session_id: SID });
+    expect(offered('codex-app')[0].text.content).toContain(String(details.count));
   });
   const HIDDEN = ['output', 'compact', 'stop', 'substitute'];
 
