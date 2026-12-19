@@ -1222,6 +1222,28 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.codexCapacityRecovery).toBeUndefined();
   });
 
+  it('exposes listener-only transient recovery to botconfig and configuration snapshots', async () => {
+    const { registry, store } = await loaded({ cliId: 'codex' });
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).toBeUndefined();
+    const spec = store.findConfigField('codexListenerTransientRecovery')!;
+    expect(spec).toMatchObject({ kind: 'boolean', effect: 'immediate', clearable: true });
+    expect(store.getConfigSnapshot('app_default')).toMatchObject({ ok: true,
+      rows: expect.arrayContaining([{ key: spec.key, value: 'off', effect: 'immediate' }]) });
+    expect(store.coerceConfigValue(spec, 'on')).toEqual({ ok: true, value: true });
+    expect(store.coerceConfigValue(spec, 'off')).toEqual({ ok: true, value: false });
+    expect(store.coerceConfigValue(spec, 'sometimes').ok).toBe(false);
+    expect((await store.applyConfigField('app_default', spec, true)).ok).toBe(true);
+    expect(readConfig().codexListenerTransientRecovery).toBe(true);
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).toBe(true);
+    expect(store.getConfigSnapshot('app_default')).toMatchObject({ ok: true,
+      rows: expect.arrayContaining([{ key: spec.key, value: 'on', effect: 'immediate' }]) });
+    expect((await store.applyConfigField('app_default', spec, false)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).not.toBe(true);
+    expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
+    expect(readConfig().codexListenerTransientRecovery).toBeUndefined();
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).toBeUndefined();
+  });
+
   it('defaults the delivered-final failure-notice opt-in off and round-trips only an explicit true', async () => {
     const { registry, store } = await loaded({ cliId: 'codex' });
     expect(registry.getBot('app_default').config.suppressDeliveredFinalFailureNotice).toBeUndefined();

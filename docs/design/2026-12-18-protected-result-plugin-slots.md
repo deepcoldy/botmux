@@ -116,12 +116,13 @@
 - 成功时必须包含全部 `successFields`，额外上游字段（例如 rows）被整体忽略；字符串按完整正则匹配，整数必须是 safe integer，布尔值必须严格为 boolean；
 - 失败时 `issue_codes` 必须非空、最多 32 个且全部在 `issueSummaries` 中，去重并排序；单码使用对应宿主文案，多码使用 `multipleIssuesSummary` 或通用固定文案；
 - 失败输入拒绝未声明字段。`masked_message` 即使存在也只用于兼容性校验，绝不会复制其内容；`diagnosticFields` 是唯一可透传的下游诊断标量或有界字符串数组集合；
-- `string[]` 诊断必须声明 `maxItems`（1–32）、单项全匹配 `pattern` 和 `boundToRequestArgument`。宿主从本次实际转发的该字符串参数提取通用字母/数字/下划线词元（参数最多 64K，不解释查询语言的注释、字符串或标识符规则），数组项按 `.` 分段逐一核对，单项最长 128；不匹配项直接丢弃，去重后最多保留 `maxItems`，空数组不输出。`issueCodes` 可限制全部错误码必须落入指定集合，`when` 可要求另一个已声明标量诊断精确等于给定值之一，两个条件都满足才可输出；
-- `requestArguments` 是可选的模型请求参数白名单，输出位于 `request_arguments`。宿主从本次实际转发参数取值，而不是相信下游回显；未声明参数不会输出。字符串有长度上限，整数和布尔值严格校验；
+- `string[]` 诊断必须声明 `maxItems`（1–32）、单项全匹配 `pattern` 和 `boundToRequestArgument`。数组项按 `.` 分段逐一核对原始模型参数和实际转发参数中的词元（每份字符串参数最多 64K）。单项缺省最长 128，可明确声明 `maxItemLength`（1–512）以承接更长的限定名。无效项丢弃，去重后最多保留 `maxItems`，空数组不输出。保留 `issueCodes` 全部错误码白名单与 `when` 已校验标量的精确值条件；
+- 可选的 `tokenRules` 由宿主管理员声明一组通用字面量分隔符。未声明时沿用原有字母/数字/下划线词元规则；声明后只提取完整 ASCII 名称，排除字面量和注释。支持 `quotedNames`、`literalQuotes`（单字符引号）、`lineComments`（行注释前缀）和 `blockComments`（`start`、`end`、可选 `nested`）。分隔符为有界 ASCII 标点，互为前缀的开启分隔符拒绝配置；引用名称必须完整闭合且无转义。领域插件可声明自己的具体分隔符和诊断阶段条件；
+- `requestArguments` 是可选的模型请求参数白名单，输出位于 `request_arguments`。宿主从本次模型提交参数取值，而不是相信下游回显；未声明参数不会输出。字符串有长度上限，整数和布尔值严格校验；
 - `pattern` 只接受线性安全子集：配置期拒绝「重复次数大于 1 的组内再含量词或交替」，覆盖无界 `(a+)+`、`(a|a)*` 与有界 `(a+){2}`、`(a|a){16}` 等组合爆炸形态；有界并不等于安全。`?`、`{0,1}`、`{1}` 等至多重复一次的组仍可携带内层量词，因此现有标识符 pattern 不受影响。需要更强表达力时应改用 RE2 等线性引擎。`projected-status` 不能用裸字符串简写，必须带 `projection`（宿主兼容投影器除外）；
 - 任一结构、枚举、字段或请求白名单校验失败都 fail closed，由 Gateway 返回既有 `protected_result_unavailable`，不会退回原始下游结果。
 
-该协议刻意不包含 SQL 词法器、引擎错误名列表或表/列标识符推断。需要暴露领域标识符时，插件应先归约为宿主声明的诊断码；确实需要回显模型自己已经提交的参数时，使用最小化的 `requestArguments`，不要把整段查询文本作为默认诊断出口。`boundToRequestArgument` 只证明下游数组项中的词元来自模型本次请求，不证明它们是某种查询语言的合法标识符，也不会把绑定参数全文额外返回。
+该协议不含查询语言专用词法器、引擎错误名列表或表/列标识符推断。领域标识符需通过管理员声明的词元排除规则、长度及诊断阶段限制；确实需要回显模型自己已经提交的参数时，使用最小化的 `requestArguments`，不要把整段查询文本作为默认诊断出口。`boundToRequestArgument` 只证明下游数组项中的词元来自模型本次请求，不证明它们是某种查询语言的合法标识符，也不会把绑定参数全文额外返回。
 
 ### 调用级协议能力标记
 
@@ -130,6 +131,8 @@ Gateway 在每次本地 stdio 工具调用的 `_meta.botmuxTrustedCaller.hostCap
 - 对象式 `projection` 调用注入 `protected_status_projection_v1`；
 - 宿主兼容 `project` 投影器只能由其 host-only `projectCapability` 声明标记，现有 data-mcp 的 `validation_sql_identifiers_v1` 因而保留在兼容层；
 - 两类投影标记互斥，delivery、metadata 和其它非投影工具不携带任何投影标记；既有 `result_delivery_v1` / `result_delivery_receipt_only_v1` 能力保持不变。
+
+兼容变化：旧标识符能力标记原先可能对所有工具下发，现仅对实际运行兼容投影回调的工具下发。内置兼容默认优先于旧数组声明，原校验工具保留旧标记；其他旧数组中的非投影工具只保留投递能力，依赖旧标记的可选诊断可能减少。
 
 插件只读取宿主注入的可信标记来选择本次响应字段集，不能从模型参数或下游 `_meta` 推断协议。由此旧话题的冻结兼容配置与新话题的通用声明可以在同一插件版本下并存，不需要停机或按机器整批切换。
 

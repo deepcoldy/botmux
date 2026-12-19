@@ -316,8 +316,17 @@ describe('structured bridge terminal delivery', () => {
         gatewayMergedTurnsEnabled: () => gatewayMergedTurnsEnabled(env),
       });
       expect(terminals.map(args => args[0])).toEqual(['trg_4']);
-      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'trg_4', content: 'one answer' }));
-      expect(send.mock.calls[0][0].gatewayMergedTurnIds).toBeUndefined();
+      const messages = send.mock.calls.map(([msg]) => msg);
+      const finals = messages.filter(msg => msg.type === 'final_output');
+      expect(finals).toEqual([expect.objectContaining({ turnId: 'trg_4', content: 'one answer' })]);
+      expect(finals[0].gatewayMergedTurnIds).toBeUndefined();
+      expect(messages.filter(msg => msg.type === 'turn_input_superseded')).toEqual(
+        ['trg_1', 'trg_2', 'trg_3'].map(turnId => ({
+          type: 'turn_input_superseded',
+          turnId,
+          reason: 'bridge_head_of_line_dropped',
+        })),
+      );
     }
   });
 

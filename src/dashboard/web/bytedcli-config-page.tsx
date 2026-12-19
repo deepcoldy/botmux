@@ -281,9 +281,10 @@ export function BytedcliConfigPage() {
           const isActive = entry.revision === activeStoreRevision;
           return (
             <div className="bytedcli-config-history-row" key={entry.revision}>
-              <code>{entry.revision}</code><time dateTime={entry.createdAt}>{entry.createdAt}</time>
+              <code>{entry.revision}</code>{entry.createdAt ? <time dateTime={entry.createdAt}>{entry.createdAt}</time> : null}
+              {entry.valid === false ? <span>{tr('bytedcliConfig.invalidHistory')}</span> : null}
               {isActive ? <span>{tr('bytedcliConfig.current')}</span>
-                : <button type="button" disabled={busy} aria-label={`${tr('bytedcliConfig.rollback')}: ${entry.revision}`}
+                : <button type="button" disabled={busy || entry.valid === false} aria-label={`${tr('bytedcliConfig.rollback')}: ${entry.revision}`}
                   onClick={() => setRollback(entry.revision)}>{tr('bytedcliConfig.rollback')}</button>}
             </div>
           );

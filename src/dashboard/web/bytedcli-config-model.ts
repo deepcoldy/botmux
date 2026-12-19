@@ -1,4 +1,5 @@
 import type { BytedcliCommandRegistry } from '../../core/bytedcli-config-types.js';
+import type { BytedcliRegistryHistoryEntry } from '../../core/bytedcli-registry-store.js';
 
 export type BytedcliConfigSource = 'grammar' | 'business' | 'apis' | 'custom';
 export type BytedcliConfigCommand = {
@@ -18,7 +19,7 @@ export interface BytedcliConfigSnapshot {
   /** Raw registry content revision that history rows are keyed by; absent on older fixtures. */
   storeRevision?: string;
   migration: { state: string };
-  history: Array<{ revision: string; createdAt: string }>;
+  history: Array<Omit<BytedcliRegistryHistoryEntry, 'valid'> & { valid?: boolean }>;
 }
 
 /** The browser presents declarations; the host remains the schema authority. */

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,
@@ -9,9 +9,11 @@ import {
   ordinaryTurnRecoverySilentTurnIds,
   requireOrdinaryTurnRecoveryAttention,
   ORDINARY_TURN_RECOVERY_PROMPT,
+  RECOVERY_PREPARE_TIMEOUT,
   OrdinaryTurnRecoveryCoordinator,
   type OrdinaryTurnRecoveryState,
 } from '../src/services/ordinary-turn-recovery.js';
+import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../src/platform/credential-grant-budget.js';
 
 function state(overrides: Partial<OrdinaryTurnRecoveryState> = {}): OrdinaryTurnRecoveryState {
   return {
@@ -1008,6 +1010,19 @@ describe('Codex cancellation fences', () => {
     return { session, timers, enqueue };
   }
 
+  it('fences an old preparation after disposal without erasing the durable dispatch', async () => {
+    let release!: () => void;
+    const { session, timers, enqueue } = fixture({ prepare: () => new Promise<void>(r => { release = r; }) });
+    timers.at(-1)!.run();
+    const snapshot = structuredClone(session.ordinaryTurnRecovery);
+    expect(snapshot.status).toBe('dispatching');
+    disposeOrdinaryTurnRecovery(session);
+    release();
+    await Promise.resolve();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(session.ordinaryTurnRecovery).toEqual(snapshot);
+  });
+
   it('stops dispatching before asynchronous preparation can enqueue', async () => {
     let release!: () => void;
     const { session, timers, enqueue } = fixture({ prepare: () => new Promise<void>(r => { release = r; }) });
@@ -1053,6 +1068,149 @@ describe('Codex cancellation fences', () => {
     for (const timer of timers) if (!timer.cancelled) timer.run();
     expect(enqueue).not.toHaveBeenCalled();
     disposeOrdinaryTurnRecovery(session);
+  });
+});
+
+describe('asynchronous preparation deadline', () => {
+  const sessions: any[] = [];
+  afterEach(() => {
+    for (const session of sessions.splice(0)) disposeOrdinaryTurnRecovery(session);
+    vi.useRealTimers();
+  });
+
+  function fixture(prepare: () => Promise<void>, options: { supersede?: boolean } = {}) {
+    vi.useFakeTimers();
+    const session = { sessionId: `prepare-deadline-${Math.random()}` } as any;
+    sessions.push(session);
+    const enqueue = vi.fn(() => true);
+    const warn = vi.fn();
+    const persist = vi.fn();
+    attachOrdinaryTurnRecovery(session, {
+      schedule: (_ms, run) => setTimeout(run, _ms), cancel: timer => clearTimeout(timer),
+      persist, prepare, enqueue, warn,
+      recoverableErrorCodes: ['codex_upstream_error'], supersedeOnUserInput: options.supersede ?? true,
+      backoffMs: [0],
+    });
+    beginOrdinaryTurnRecovery(session, 'om_original');
+    handleOrdinaryTurnRecoveryTerminal(session, {
+      turnId: 'om_original', status: 'failed', errorCode: 'codex_upstream_error',
+    });
+    return { session, enqueue, warn, persist };
+  }
+
+  async function enterPreparation(session: any): Promise<void> {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.ordinaryTurnRecovery.status).toBe('dispatching');
+  }
+
+  it.each(['resolve', 'reject'] as const)('settles once at the shared grant budget and fences a late %s', async outcome => {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const f = fixture(() => new Promise<void>((res, rej) => { resolve = res; reject = rej; }));
+    await enterPreparation(f.session);
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS - 1);
+    expect(f.session.ordinaryTurnRecovery.status).toBe('dispatching');
+    expect(f.warn).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'attention_required', lastErrorCode: RECOVERY_PREPARE_TIMEOUT, warningDispatched: true,
+    });
+    expect(f.persist).toHaveBeenLastCalledWith(expect.objectContaining({
+      status: 'attention_required', lastErrorCode: RECOVERY_PREPARE_TIMEOUT,
+    }));
+    expect(f.warn).toHaveBeenCalledOnce();
+    expect(f.enqueue).not.toHaveBeenCalled();
+    const snapshot = structuredClone(f.session.ordinaryTurnRecovery);
+    if (outcome === 'resolve') resolve();
+    else reject(new Error('late preparation failure'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.session.ordinaryTurnRecovery).toEqual(snapshot);
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.warn).toHaveBeenCalledOnce();
+  });
+
+  it.each(['cancel', 'dispose'] as const)('cancels the preparation timer on %s before its deadline', async action => {
+    let release!: () => void;
+    const f = fixture(() => new Promise<void>(resolve => { release = resolve; }));
+    await enterPreparation(f.session);
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS - 1);
+    const snapshot = structuredClone(f.session.ordinaryTurnRecovery);
+    if (action === 'cancel') cancelOrdinaryTurnRecoveryForUserInput(f.session, 'om_stop');
+    else disposeOrdinaryTurnRecovery(f.session);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.warn).not.toHaveBeenCalled();
+    if (action === 'cancel') expect(f.session.ordinaryTurnRecovery.status).toBe('cancelled');
+    else expect(f.session.ordinaryTurnRecovery).toEqual(snapshot);
+  });
+
+  it('does not let an old preparation cancel or settle the next logical turn', async () => {
+    const releases: Array<() => void> = [];
+    const prepare = vi.fn(() => new Promise<void>(resolve => { releases.push(resolve); }));
+    const f = fixture(prepare);
+    await enterPreparation(f.session);
+    const oldTurnId = f.session.ordinaryTurnRecovery.currentTurnId;
+    beginOrdinaryTurnRecovery(f.session, 'om_new');
+    expect(vi.getTimerCount()).toBe(0);
+    handleOrdinaryTurnRecoveryTerminal(f.session, {
+      turnId: 'om_new', status: 'failed', errorCode: 'codex_upstream_error',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    const newTurnId = f.session.ordinaryTurnRecovery.currentTurnId;
+    expect(newTurnId).not.toBe(oldTurnId);
+    expect(vi.getTimerCount()).toBe(1);
+    releases[0]!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.session.ordinaryTurnRecovery).toMatchObject({ status: 'dispatching', currentTurnId: newTurnId });
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.warn).not.toHaveBeenCalled();
+    // The old resolve must not clear the new timer: the new turn still times out.
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS);
+    expect(f.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'attention_required', currentTurnId: newTurnId, lastErrorCode: RECOVERY_PREPARE_TIMEOUT,
+    });
+    expect(f.warn).toHaveBeenCalledOnce();
+    releases[1]!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.warn).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the owner preparation alive when the Claude path queues newer input', async () => {
+    let release!: () => void;
+    const f = fixture(() => new Promise<void>(resolve => { release = resolve; }), { supersede: false });
+    await enterPreparation(f.session);
+    const ownerTurnId = f.session.ordinaryTurnRecovery.currentTurnId;
+    const queued = beginOrdinaryTurnRecovery(f.session, 'om_queued');
+    expect(queued).toMatchObject({
+      status: 'dispatching', currentTurnId: ownerTurnId, queuedLogicalTurnIds: ['om_queued'],
+    });
+    expect(vi.getTimerCount()).toBe(1);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.enqueue).toHaveBeenCalledOnce();
+    expect(f.enqueue).toHaveBeenCalledWith(expect.objectContaining({ turnId: ownerTurnId }));
+    expect(f.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'running', currentTurnId: ownerTurnId, queuedLogicalTurnIds: ['om_queued'],
+    });
+    expect(f.warn).not.toHaveBeenCalled();
+  });
+
+  it('clears the deadline when asynchronous preparation completes normally', async () => {
+    let release!: () => void;
+    const f = fixture(() => new Promise<void>(resolve => { release = resolve; }));
+    await enterPreparation(f.session);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.enqueue).toHaveBeenCalledOnce();
+    expect(f.session.ordinaryTurnRecovery.status).toBe('running');
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS);
+    expect(f.warn).not.toHaveBeenCalled();
   });
 });
 

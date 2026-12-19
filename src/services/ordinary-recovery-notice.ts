@@ -250,8 +250,8 @@ export function recoveryNoticeExpired(record: Pick<OrdinaryRecoveryNoticeRecord,
  *  message, stack or internal address can reach the card through this. */
 export function recoveryCauseI18nKey(code: string | undefined): string {
   if (!code) return 'card.recovery_failed.cause.unknown';
-  if (code === 'provider_server_error') return 'card.recovery_failed.cause.provider_unreachable';
-  if (code === 'provider_unexpected_eof') return 'card.recovery_failed.cause.provider_disconnected';
+  if (code === 'provider_server_error' || code === 'codex_upstream_error') return 'card.recovery_failed.cause.provider_unreachable';
+  if (code === 'provider_unexpected_eof' || code === 'codex_connection_failed') return 'card.recovery_failed.cause.provider_disconnected';
   if (code === 'provider_no_model_reply') return 'card.recovery_failed.cause.provider_no_reply';
   if (code === 'provider_rate_limited' || code.endsWith('_limited')) return 'card.recovery_failed.cause.quota';
   if (code === 'provider_authentication_failed' || code === 'provider_permission_denied') {
@@ -264,7 +264,7 @@ export function recoveryCauseI18nKey(code: string | undefined): string {
   if (code === 'recovery_restart_unverified' || code === 'recovery_dispatch_interrupted') {
     return 'card.recovery_failed.cause.restart_interrupted';
   }
-  if (code === 'recovery_enqueue_failed' || code === 'recovery_delivery_failed') {
+  if (code === 'recovery_enqueue_failed' || code === 'recovery_delivery_failed' || code === 'recovery_prepare_timeout') {
     return 'card.recovery_failed.cause.enqueue_failed';
   }
   if (code === 'recovery_persist_failed') return 'card.recovery_failed.cause.persist_failed';
@@ -281,7 +281,8 @@ export function recoveryOutcomeI18nKey(record: Pick<OrdinaryRecoveryNoticeRecord
   if (record.errorCode === 'recovery_restart_unverified' || record.errorCode === 'recovery_dispatch_interrupted') {
     return 'card.recovery_failed.outcome.interrupted';
   }
-  if (record.errorCode === 'recovery_enqueue_failed' || record.errorCode === 'recovery_delivery_failed') {
+  if (record.errorCode === 'recovery_enqueue_failed' || record.errorCode === 'recovery_delivery_failed'
+    || record.errorCode === 'recovery_prepare_timeout') {
     return 'card.recovery_failed.outcome.not_submitted';
   }
   if (record.recoveryStatus === 'exhausted' && record.stopReason) {

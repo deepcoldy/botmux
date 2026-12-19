@@ -68,7 +68,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
     }
   });
 
-  it('keeps the config tablist to five categories and places Oncall as the last action entry outside it', async () => {
+  it('keeps the config tablist to six categories and places Oncall as the last action entry outside it', async () => {
     const page = await openPage(1280, 800);
     try {
       const structure = await page.evaluate(() => {
@@ -91,7 +91,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
         };
       });
       expect(structure.tabs).toEqual([
-        'bd-tab-common', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
+        'bd-tab-common', 'bd-tab-memory', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
       ]);
       expect(structure.oncallInTablist).toBe(false);
       expect(structure.oncallRole).toBeNull();
@@ -107,7 +107,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
     }
   });
 
-  it('cycles arrow keys only inside the five config tabs, never onto the Oncall entry', async () => {
+  it('cycles arrow keys only inside the six config tabs, never onto the Oncall entry', async () => {
     const page = await openPage(1280, 800);
     try {
       const common = page.locator('#bd-tab-common');
@@ -153,7 +153,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
       expect(await panel.getAttribute('role')).toBe('region');
       expect(await panel.getAttribute('aria-label')).toContain('Oncall');
       expect(await page.locator('[role="tabpanel"][aria-labelledby="bd-tab-oncall"]').count()).toBe(0);
-      for (const id of ['common', 'sessions', 'security', 'cards', 'advanced']) {
+      for (const id of ['common', 'memory', 'sessions', 'security', 'cards', 'advanced']) {
         expect(await page.locator(`#bd-panel-${id}`).getAttribute('role')).toBe('tabpanel');
         expect(await page.locator(`#bd-panel-${id}`).getAttribute('aria-labelledby')).toBe(`bd-tab-${id}`);
       }
