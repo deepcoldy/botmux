@@ -38,9 +38,10 @@ const overview = {
   enabled: true,
   source: 'bot',
   traceSupported: true,
+  traceIncludePrivate: false,
   root: '/records',
   entries: [page('Alpha'), page('Beta')],
-  stats: { pageCount: 2, inboxCount: 1, pendingTraceCount: 2 },
+  stats: { pageCount: 2, inboxCount: 1, pendingTraceCount: 2, lastCompiledAt: null as string | null },
   autoCompile: { enabled: false, intervalMinutes: 60 },
 };
 const off = { ...overview, enabled: false, source: 'none', entries: [] };
@@ -486,20 +487,13 @@ it.each(['metaKey', 'ctrlKey'])('guards dirty edits and retains the draft after 
   expect(confirm).toHaveBeenCalledTimes(2);
   expect(all('textarea')).toHaveLength(0);
 });
-it('organizes, schedules, checks integrity, confirms restore and unlink', async () => {
+it('organizes, checks integrity, confirms restore and unlink', async () => {
   await mount();
   expect(button('history')).toBeUndefined();
   requests.mockReturnValueOnce(json({ ok: true, overview, changed: true, processedInbox: 1, processedTraces: 2 }));
   await press('compile');
   expect(write('POST', '/compile')).toEqual({});
   await press('advanced');
-  await change(
-    all('input').find((n) => n.props.role === 'switch')!,
-    true,
-  );
-  await change(all('select')[0], '360');
-  await press('save');
-  expect(write('PUT', '/settings')).toEqual({ autoCompile: { enabled: true, intervalMinutes: 360 } });
   requests.mockReturnValueOnce(json({ ok: true, passed: true, errors: [], warnings: [] }));
   await press('lint');
   expect(write('POST', '/lint')).toEqual({});
@@ -560,19 +554,152 @@ it('retries a failed overview and keeps inherited memory bound', async () => {
   expect(text(renderer.root)).toContain(label('global'));
 });
 
-it('patches the bot with the saved custom folder and limits', async () => {
+it('saves the schedule switch immediately and uses the returned setting', async () => {
   await mount();
   await press('advanced');
-  const form = all('form')[0];
+  const settings = all('fieldset')[0];
+  const toggle = settings.findAllByType('input').find(n => n.props.role === 'switch')!;
+  expect(toggle.props.checked).toBe(false);
+  expect(toggle.parent!.parent!.findAllByType('button')).toHaveLength(0);
+  const autoCompile = { enabled: true, intervalMinutes: 60 };
+  let finish!: (response: Response) => void;
+  requests.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await act(async () => {
+    void toggle.props.onChange({ target: { checked: true } });
+  });
+  expect(write('PUT', '/settings')).toEqual({ autoCompile });
+  expect(settings.props.disabled).toBe(true);
+  expect(toggle.props.checked).toBe(false);
+  expect(toast).not.toHaveBeenCalled();
+  await act(async () => finish(json({ ...overview, autoCompile })));
+  expect(settings.props.disabled).toBe(false);
+  expect(toggle.props.checked).toBe(true);
+  expect(toast).toHaveBeenCalledExactlyOnceWith('已更新', { kind: 'success' });
+});
+
+it('keeps server values and lets the user retry when an immediate setting fails', async () => {
+  await mount();
+  await press('advanced');
+  const settings = all('fieldset')[0];
+  const toggle = settings.findAllByType('input').find(n => n.props.role === 'switch')!;
+  const select = settings.findByType('select');
+  const draft = settings.findByType('form').findAllByType('input')[0];
+  await change(draft, '/draft');
+  const denied = () => json({ ok: false, error: 'owner_required' }, 403);
+  requests.mockReturnValueOnce(denied()).mockReturnValueOnce(denied());
+  await change(toggle, true);
+  await change(select, '360');
+  expect(toggle.props.checked).toBe(false);
+  expect(select.props.value).toBe(60);
+  expect(settings.props.disabled).toBe(false);
+  expect(toast).toHaveBeenCalledTimes(2);
+  expect(toast).toHaveBeenLastCalledWith(label('error.owner_required'), { kind: 'error' });
+  const autoCompile = { enabled: false, intervalMinutes: 360 };
+  requests.mockClear().mockReturnValueOnce(json({ ...overview, autoCompile }));
+  await change(select, '360');
+  expect(write('PUT', '/settings')).toEqual({ autoCompile });
+  expect(select.props.value).toBe(360);
+  expect(draft.props.value).toBe('/draft');
+  expect(toast).toHaveBeenLastCalledWith('已更新', { kind: 'success' });
+});
+
+it.each([
+  ['zh', '除群聊话题外，同时从私聊提炼记忆', '提炼结果会写入该机器人的共享记忆库，对后续所有新会话生效。'],
+  ['en', 'Also distill from direct messages (in addition to group chats)', "Distilled memories are saved to this bot's shared memory and apply to all future sessions."],
+] as const)('shows the shared-memory boundary next to both private controls in %s', async (locale, caption, hint) => {
+  const translate = vi.spyOn(ui, 't').mockImplementation(createDashboardTranslator(locale));
+  try {
+    await mount(off);
+    function expectPrivateField(input: ReactTestInstance) {
+      const label = input.parent!;
+      expect(text(label)).toBe(caption);
+      const [labelNode, description] = label.parent!.children;
+      expect(labelNode).toBe(label);
+      expect(description).toMatchObject({ type: 'small', props: { id: input.props['aria-describedby'] } });
+      expect(text(description as ReactTestInstance)).toBe(hint);
+    }
+    expectPrivateField(all('input')[0]);
+    await change(all('input')[0], true);
+    requests.mockReturnValueOnce(json({ ...overview, traceIncludePrivate: true }));
+    await press('enable');
+    expect(write('POST', '/enable')).toEqual({ includePrivate: true });
+    await press('advanced');
+    const toggle = all('input').find(n => n.props.role === 'switch' && n.props['aria-describedby'])!;
+    expectPrivateField(toggle);
+    expect(toggle.props.checked).toBe(true);
+    requests.mockReturnValueOnce(json({ ...overview, traceIncludePrivate: false }));
+    await change(toggle, false);
+    expect(write('PUT', '/settings')).toEqual({ traceIncludePrivate: false });
+    expect(toggle.props.checked).toBe(false);
+    expect(toast).toHaveBeenCalledExactlyOnceWith(locale === 'zh' ? '已更新' : 'Updated', { kind: 'success' });
+  } finally {
+    translate.mockRestore();
+  }
+});
+
+it.each([
+  ['zh', '2 条记忆', '3 条待提炼', '自动整理：暂未运行', '上次整理：刚刚'],
+  ['en', '2 memories', '3 pending distillation', 'Auto-distill: not run yet', 'Last organized: Just now'],
+] as const)('shows the counts and separate last-run states in %s', async (locale, count, pending, never, last) => {
+  const translate = vi.spyOn(ui, 't').mockImplementation(createDashboardTranslator(locale));
+  try {
+    vi.useFakeTimers();
+    const now = new Date('2026-12-19T06:00:00.000Z');
+    vi.setSystemTime(now);
+    await mount();
+    const header = all('header')[0];
+    expect(text(header)).toContain(`${count}·${pending}·${never}`);
+    expect(text(header)).not.toMatch(/上次整理|Last organized/);
+    requests.mockReturnValueOnce(json({
+      ok: true, started: false, overview: { ...overview, stats: { ...overview.stats, lastCompiledAt: now.toISOString() } },
+    }));
+    await press('compile');
+    expect(text(header)).toContain(`${count}·${pending}·${last}`);
+    expect(text(header)).not.toContain(never);
+  } finally {
+    translate.mockRestore();
+  }
+});
+
+it('keeps the labeled current folder and copy action inside the storage disclosure and saves only changes', async () => {
+  await mount();
+  await press('advanced');
+  const settings = all('fieldset')[0];
+  const details = settings.findByType('details');
+  expect(details.props.open).toBeUndefined();
+  expect(text(details.findByType('summary'))).toBe('存储目录与索引上限');
+  const folder = details.findByProps({ className: 'bm-mem-root-row' });
+  expect(details.children[1]).toBe(folder);
+  expect(text(folder)).toBe('当前存储目录' + overview.root + label('copy'));
+  expect(settings.findAllByType('code')).toEqual([folder.findByType('code')]);
+  expect(button('copy')).toBe(folder.findByType('button'));
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await click(folder.findByType('button'));
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(overview.root);
+  expect(toast).toHaveBeenCalledWith(label('copied'));
+  const form = details.findByType('form');
+  const submit = () => act(async () => form.props.onSubmit({ preventDefault() {} }));
+  const save = form.findByType('button');
+  expect(settings.findAllByType('button').filter(n => text(n) === label('save'))).toEqual([save]);
+  expect(save.props.disabled).toBe(true);
+  await submit();
   const fields = form.findAllByType('input');
-  await change(fields[0], '/custom');
+  await change(fields[0], '   ');
   await change(fields[1], '120');
+  expect(save.props.disabled).toBe(true);
+  await submit();
+  expect(requests.mock.calls.some(([, init]) => init.method === 'PUT')).toBe(false);
+  await change(fields[0], ' /custom ');
   await change(fields[2], '4096');
+  expect(save.props.disabled).toBe(false);
   const compiledWiki = { root: '/custom', maxIndexLines: 120, maxIndexBytes: 4096 };
   requests.mockReturnValueOnce(json({ ...overview, ...compiledWiki, compiledWiki }));
-  await act(async () => form.props.onSubmit({ preventDefault() {} }));
+  await submit();
   expect(write('PUT', '/settings')).toEqual({ compiledWiki });
   expect(patchBot).toHaveBeenCalledWith('a', { compiledWiki });
+  expect(text(all('details')[0].findByType('code'))).toBe('/custom');
+  expect(all('form')[0].findByType('button').props.disabled).toBe(true);
 });
 
 const scheduled = { ...overview, autoCompile: { enabled: true, intervalMinutes: 60 } };
@@ -809,12 +936,13 @@ it.each(['zh', 'en'] as const)('offers the seven schedule presets and retains a 
     expect(select.findAllByType('option').map(option => [option.props.value, text(option)])).toEqual(expectedOptions);
     expectBilingual('botMemory.daily');
 
+    requests.mockReturnValueOnce(json({ ...scheduled, autoCompile: { enabled: true, intervalMinutes: 720 } }));
     await change(select, '720');
     expect(select.props.value).toBe(720);
-    expect(select.findAllByType('option').map(option => [option.props.value, text(option)])).toEqual(expectedOptions);
-    requests.mockReturnValueOnce(json({ ...scheduled, autoCompile: { enabled: true, intervalMinutes: 720 } }));
-    await press('save');
+    expect(select.findAllByType('option').map(option => [option.props.value, text(option)]))
+      .toEqual(expectedOptions.filter(([value]) => value !== 45));
     expect(write('PUT', '/settings')).toEqual({ autoCompile: { enabled: true, intervalMinutes: 720 } });
+    expect(toast).toHaveBeenCalledExactlyOnceWith(locale === 'zh' ? '已更新' : 'Updated', { kind: 'success' });
   } finally {
     translate.mockRestore();
   }
