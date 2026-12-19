@@ -2272,7 +2272,7 @@ async function codexLaunchReasoningEffort(
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';
     log(`Codex reasoning effort ${decision.dropped.effort} is not supported by model=${model}`
-      + ` per the ${decision.dropped.catalog ? 'live catalog' : 'static table'}`
+      + ` per the ${decision.dropped.unconfirmed ? 'unconfirmed catalog' : decision.dropped.catalog ? 'live catalog' : 'static table'}`
       + ` (supported: ${decision.dropped.supported.join('/') || 'none'}); launching without it`);
     opts.onDrop?.(decision.dropped);
     // The saved setting is kept, so say why this launch does not honour it.
