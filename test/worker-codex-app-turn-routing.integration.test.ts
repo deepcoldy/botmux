@@ -1086,9 +1086,10 @@ describe('Codex App worker queued-turn attribution', () => {
       await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId: 'auto-compact:no-capability-1', content: '/compact' });
-      await waitFor(child, logs, () => messages.some(
-        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:no-capability-1',
-      ));
+      await waitFor(child, logs, () =>
+        messages.some(m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:no-capability-1')
+        && messages.some(m => m.type === 'user_notify' && m.turnId === 'auto-compact:no-capability-1'),
+      );
       expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:no-capability-1')).toHaveLength(1);
 
       messages.length = 0;
