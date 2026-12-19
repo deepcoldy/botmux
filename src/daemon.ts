@@ -5867,10 +5867,13 @@ function identityPublicationConflicted(ds: DaemonSession): boolean {
 /** Model an actual identity publication used. Records it on the session so the
  *  worker-decision flip detector compares against what was really published
  *  (after a daemon restart the accept publish lands single before any worker
- *  report exists — that baseline must not be lost). */
+ *  report exists — that baseline must not be lost). The monotonic token marks
+ *  which invocation owns the baseline, so a stale preparation that finishes
+ *  after a newer turn published cannot clear the newer baseline. */
 function identityModelForPublication(ds: DaemonSession): IdentityStorageModel {
   const model = identityStorageModelForDaemonSession(ds);
   ds.lastPublishedIdentityModel = model;
+  ds.lastPublishedIdentityToken = (ds.lastPublishedIdentityToken ?? 0) + 1;
   return model;
 }
 
@@ -6472,6 +6475,10 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     return true;
   } : undefined;
   const storageModel = identityModelForPublication(ds);
+  // Ownership token for the baseline this invocation just wrote. A newer turn
+  // publishing before this stale fence settles bumps the token, so the clears
+  // below must not erase that newer baseline.
+  const publicationToken = ds.lastPublishedIdentityToken ?? 0;
   if (delegatedIdentity?.taskAuthorized && storageModel !== 'proven') {
     delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
   }
@@ -6516,12 +6523,17 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   if (validateBeforeWrite && !validateBeforeWrite()) {
     // The write fence already removed any partial publication. Clear its
     // baseline too so a later live origin may retry instead of reusing absence.
-    if (ownerPersonalAllowedAtStart || botActorOwnerForTurn) ds.lastPublishedIdentityModel = undefined;
+    // Only clear when this invocation still owns the baseline: a newer turn
+    // may have published in the meantime and bumped the ownership token.
+    if ((ownerPersonalAllowedAtStart || botActorOwnerForTurn)
+      && ds.lastPublishedIdentityToken === publicationToken) {
+      ds.lastPublishedIdentityModel = undefined;
+    }
     if (botActorOwnerWriteOrigin?.preparing) throw new Error('listener_recovery_preparation_superseded');
     return;
   }
   if (listenerPreparationValidation && !listenerPreparationValidation()) {
-    ds.lastPublishedIdentityModel = undefined;
+    if (ds.lastPublishedIdentityToken === publicationToken) ds.lastPublishedIdentityModel = undefined;
     throw new Error('listener_recovery_preparation_superseded');
   }
   // An external or workflow turn is unattended too: credentials in force end its lapse.

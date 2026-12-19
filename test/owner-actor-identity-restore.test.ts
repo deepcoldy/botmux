@@ -9,6 +9,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
+import * as botRegistry from '../src/bot-registry.js';
+import { recordWorkerIdentityDecision } from '../src/core/worker-pool.js';
 
 vi.mock('../src/utils/user-token.js', () => ({
   // im/lark/client.ts imports this (attachment download); bun rejects a mock
@@ -18,6 +20,9 @@ vi.mock('../src/utils/user-token.js', () => ({
   lookupAuthorizedUserName: vi.fn(() => undefined),
   isUsableOpenId: (openId: unknown) => typeof openId === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(openId),
   userTokenAuthState: vi.fn(() => ({ state: 'unknown' })),
+  // The real worker-pool graph (imported for recordWorkerIdentityDecision)
+  // reaches verify-permissions, which reads this scope table at module load.
+  DOC_COMMENT_OAUTH_SCOPES: [],
 }));
 vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
@@ -90,7 +95,7 @@ function world(opts: {
   allowOwnerActor?: boolean;
   currentOwner?: string;
   allowedOwners?: string[];
-  dispatchUserForTurn?: () => Promise<undefined>;
+  dispatchUserForTurn?: (ds: any, turnId: string) => Promise<unknown>;
   /** A runAs turn: the person its reply target records and the live admission. */
   runAs?: { person: string; unionId: string | null; operable: () => boolean };
   /** An earlier turn already published in this session; `turn` overrides the turn id. */
@@ -222,6 +227,7 @@ function world(opts: {
     botConfig,
     restore: () => restoreTurnCliIdentity(ds, TURN),
     prepare: () => prepareTurnCliIdentity(ds, TURN),
+    prepareTurn: (turnId: string) => prepareTurnCliIdentity(ds, turnId),
     material: () => recallProvenIdentityContent(dataDir, SESSION, TURN, 'lark-cli'),
     singleMaterial: () => {
       try { return readFileSync(sessionIdentityPath(dataDir, SESSION, 'lark-cli'), 'utf8'); }
@@ -764,5 +770,50 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
     expect(w.material()).toBeUndefined();
     // The stale abort must not erase the newer turn's single->proven flip baseline.
     expect(w.ds.lastPublishedIdentityModel).toBe('single');
+  });
+
+  it('keeps a newer turn baseline when a stale listener fence fails after publication started', async () => {
+    const T1 = 'bmx-cross-turn-postpublish-t1';
+    const T2 = 'trg_crossturn_postpublish_t2';
+    const homeEntered = deferred<void>();
+    const homeGate = deferred<string>();
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => {
+      if (openId === 'ou_globalowner') { homeEntered.resolve(); return homeGate.promise; }
+      return `/home/${openId}`;
+    });
+    const ownerlessCaller = { ...botCaller, botOwner: undefined };
+    const w = world({
+      turn: T1, storageModel: 'single', allowBotActorOwner: true, botReplyParticipant: true,
+      preparingRecovery: { originalTurnId: 'om_original_postpp', trustedCaller: ownerlessCaller, principalOpenId: 'ou_globalowner' },
+      dispatchUserForTurn: async () => undefined,
+    });
+    w.ds.session.replyTargets[T2] = { senderOpenId: OWNER, participants: [{ openId: OWNER, isBot: false }] };
+
+    const staleT1 = w.prepareTurn(T1);
+    await homeEntered.promise;
+    // Cancel only once T1 has passed the early gate and is inside publication.
+    w.ds.preparingInteractiveTurn = undefined;
+    w.ds.session.ordinaryTurnRecovery.status = 'cancelled';
+
+    await w.prepareTurn(T2);
+    expect(w.ds.lastPublishedIdentityModel).toBe('single');
+    homeGate.resolve('/home/ou_globalowner');
+    await expect(staleT1).rejects.toThrow('listener_recovery_preparation_superseded');
+
+    // The post-publication fence clear must not erase T2's newer baseline.
+    expect(w.ds.lastPublishedIdentityModel).toBe('single');
+    const getBotSpy = vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { larkAppId: 'cli_owner_probe', apiOnly: false, backendType: 'pty' },
+    } as any);
+    try {
+      const decision = recordWorkerIdentityDecision(
+        w.ds, { pid: 7789 } as any, w.ds.workerGeneration,
+        { model: 'proven', sandboxEngaged: false, loopbackShared: true },
+      );
+      expect(decision.model).toBe('proven');
+      expect(decision.flipped).toBe(true);
+    } finally {
+      getBotSpy.mockRestore();
+    }
   });
 });
