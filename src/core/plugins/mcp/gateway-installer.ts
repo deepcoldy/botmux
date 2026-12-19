@@ -19,7 +19,8 @@ import type { CliAdapter, McpGatewayInstallSpec } from '../../../adapters/cli/ty
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../../../utils/atomic-write.js';
 import { withFileLockSync } from '../../../utils/file-lock.js';
 import { expandHomePath } from '../../../utils/working-dir.js';
-import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import { isPluginRegistryCompleteForCleanup, readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import { pluginRegistryPath } from '../paths.js';
 import {
   QODER_DEFAULT_DIR_NAME,
   canonicalizeParentPreservingLeaf,
@@ -287,6 +288,17 @@ function ensureCodexEntry(path: string, entry: GatewayEntry): boolean {
   return true;
 }
 
+function removeCodexEntry(path: string): boolean {
+  if (!existsSync(path)) return false;
+  const current = readFileSync(path, 'utf-8');
+  const withoutOwned = dropMarkerLines(stripLegacyPluginBlocks(current), GATEWAY_START, GATEWAY_END);
+  const cleaned = stripCodexBotmuxSections(withoutOwned);
+  const next = cleaned ? `${cleaned}\n` : '';
+  if (next === current || sameCodexToml(next, current)) return false;
+  atomicWriteFileSync(path, next, { mode: 0o600 });
+  return true;
+}
+
 interface JsonConfigSnapshot {
   data: Record<string, unknown>;
   /** Undefined means the file did not exist when this snapshot was read. */
@@ -450,6 +462,23 @@ function ensureClaudeEntry(path: string, entry: GatewayEntry): boolean {
   return true;
 }
 
+function removeClaudeEntry(path: string): boolean {
+  const snap = readJsonConfigSnapshot(path);
+  if (snap.raw === undefined) return false;
+  const servers = snap.data.mcpServers;
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return false;
+  const record = servers as Record<string, unknown>;
+  if (!isOwnedJsonEntry(record.botmux)) return false;
+  const { botmux: _removed, ...rest } = record;
+  const next = { ...snap.data, mcpServers: rest };
+  assertSafeJsonWriteTarget(path);
+  atomicWriteFileSync(path, `${JSON.stringify(next, null, 2)}\n`, {
+    mode: 0o600,
+    followTargetSymlink: false,
+  });
+  return true;
+}
+
 function managedJsonServers(data: Record<string, unknown>): Record<string, unknown> {
   if (data.mcpServers !== undefined && (!data.mcpServers || typeof data.mcpServers !== 'object' || Array.isArray(data.mcpServers))) {
     throw new Error('invalid_cli_mcp_json_config');
@@ -515,6 +544,122 @@ function ensureManagedJsonServerEntry(
 
 function ensureAntigravityEntry(path: string, entry: GatewayEntry): boolean {
   return ensureManagedJsonServerEntry(path, antigravityGatewayJsonValue(entry));
+}
+
+function removeManagedJsonServerEntry(
+  path: string,
+  target?: ManagedJsonFileTarget,
+): boolean {
+  const ioPath = target?.ioPath ?? path;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    target?.verifyCurrentDirectory();
+    const before = readJsonConfigSnapshot(ioPath, true);
+    if (before.raw === undefined) return false;
+    const servers = managedJsonServers(before.data);
+    if (!isOwnedJsonEntry(servers.botmux)) return false;
+    const { botmux: _removed, ...rest } = servers;
+    const next = {
+      ...before.data,
+      mcpServers: rest,
+    };
+    const beforeWrite = readJsonConfigSnapshot(ioPath, true);
+    managedJsonServers(beforeWrite.data);
+    if (beforeWrite.raw !== before.raw) continue;
+    target?.verifyCurrentDirectory();
+    assertSafeJsonWriteTarget(ioPath);
+    const body = `${JSON.stringify(next, null, 2)}\n`;
+    if (target) {
+      target.write(body);
+      target.verifyCurrentDirectory();
+    } else {
+      atomicWriteFileSync(path, body, {
+        mode: 0o600,
+        followTargetSymlink: false,
+      });
+    }
+    return true;
+  }
+  throw new Error('cli_mcp_json_config_changed');
+}
+
+function removeAntigravityEntry(path: string): boolean {
+  return removeManagedJsonServerEntry(path);
+}
+
+function removeAtomcodeEntry(path: string): boolean {
+  const normalized = resolve(path);
+  const dir = dirname(normalized);
+  const leafName = basename(normalized);
+  const dirExists = assertNotSymlinkAtomcodeConfigDir(dir);
+  if (!dirExists) return false;
+  assertSafeJsonWriteTarget(normalized);
+
+  const pinned = openAtomcodeConfigDirectory(dir, leafName);
+  try {
+    const ioPath = join(pinned.ioDir, leafName);
+    const precheck = readJsonConfigSnapshot(ioPath, true);
+    if (precheck.raw === undefined) {
+      pinned.verifyCurrentDirectory();
+      return false;
+    }
+    const servers = managedJsonServers(precheck.data);
+    if (!isOwnedJsonEntry(servers.botmux)) {
+      pinned.verifyCurrentDirectory();
+      return false;
+    }
+    if (!pinned.canCommitSafely) throw new Error('cli_mcp_json_unsafe_file');
+    const lockTarget = join(pinned.ioDir, leafName);
+    return withFileLockSync(lockTarget, () => removeManagedJsonServerEntry(normalized, {
+      ioPath,
+      verifyCurrentDirectory: pinned.verifyCurrentDirectory,
+      write: body => pinned.write(body),
+    }));
+  } finally {
+    pinned.release();
+  }
+}
+
+function removeOnlyLoopsEntry(path: string): boolean {
+  const precheck = readJsonConfigSnapshot(path, true);
+  if (precheck.raw === undefined) return false;
+  const servers = managedJsonServers(precheck.data);
+  if (!isOwnedJsonEntry(servers.botmux)) return false;
+  const lockTarget = join(canonicalOrResolved(dirname(path)), basename(path));
+  return withFileLockSync(lockTarget, () => removeManagedJsonServerEntry(path));
+}
+
+function removeQoderEntry(path: string): boolean {
+  const normalized = resolve(path);
+  const dir = dirname(normalized);
+  if (!assertNotSymlinkConfig(normalized)) return false;
+  const precheck = readQoderJsonConfigSnapshot(normalized);
+  if (precheck.raw === undefined) return false;
+  const servers = qoderServers(precheck.data);
+  if (!isOwnedJsonEntry(servers.botmux)) return false;
+  const lockTarget = join(canonicalizeParentPreservingLeaf(dir), basename(normalized));
+  return withFileLockSync(lockTarget, () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = readQoderJsonConfigSnapshot(normalized);
+      if (before.raw === undefined) return false;
+      const beforeServers = qoderServers(before.data);
+      if (!isOwnedJsonEntry(beforeServers.botmux)) return false;
+      const { botmux: _removed, ...rest } = beforeServers;
+      const next = {
+        ...before.data,
+        mcpServers: rest,
+      };
+      const beforeWrite = readQoderJsonConfigSnapshot(normalized);
+      qoderServers(beforeWrite.data);
+      if (beforeWrite.raw !== before.raw) continue;
+      assertNotSymlinkConfig(normalized);
+      atomicWriteFileSync(normalized, `${JSON.stringify(next, null, 2)}\n`, {
+        mode: 0o600,
+        followTargetSymlink: false,
+      });
+      return true;
+    }
+    throw new Error('cli_mcp_json_config_changed');
+  });
 }
 
 function assertNotSymlinkAtomcodeConfigDir(dirPath: string): boolean {
@@ -849,6 +994,79 @@ function isOwnedQoderEntry(value: unknown): boolean {
 
 function configPath(spec: McpGatewayInstallSpec): string {
   return expandHomePath(spec.configPath);
+}
+
+export function hasRegisteredPluginMcpServers(): boolean {
+  try {
+    const registryFile = pluginRegistryPath();
+    if (!existsSync(registryFile)) return false;
+    if (!isPluginRegistryCompleteForCleanup()) return true;
+    const registry = readPluginRegistry();
+    return Object.values(registry.plugins).some(record => Boolean(record.contributions?.mcp));
+  } catch {
+    // Fail-open on unreadable/corrupt registry so we never strip a needed gateway.
+    return true;
+  }
+}
+
+export function removeGatewayEntry(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+): GatewayEntryReport {
+  const spec = adapter.mcpGateway;
+  if (!spec) return { cliId: adapter.id, state: 'adapter-required' };
+  if (spec.delivery === 'session-flag') return { cliId: adapter.id, state: 'configured' };
+  const path = configPath(spec);
+  try {
+    let removed: boolean;
+    switch (spec.format) {
+      case 'codex-toml':
+        removed = removeCodexEntry(path);
+        break;
+      case 'claude-json':
+        removed = removeClaudeEntry(path);
+        break;
+      case 'antigravity-json':
+        removed = removeAntigravityEntry(path);
+        break;
+      case 'atomcode-json':
+        removed = removeAtomcodeEntry(path);
+        break;
+      case 'qoder-json':
+        removed = removeQoderEntry(path);
+        break;
+      case 'onlyloops-json':
+        removed = removeOnlyLoopsEntry(path);
+        break;
+      default: {
+        const _exhaustive: never = spec.format;
+        throw new Error(`unsupported_mcp_gateway_format:${String(_exhaustive)}`);
+      }
+    }
+    return { cliId: adapter.id, state: removed ? 'removed' : 'absent', configPath: path };
+  } catch (err) {
+    return {
+      cliId: adapter.id,
+      state: 'adapter-required',
+      configPath: path,
+      warning: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Reconcile the stable Botmux MCP Gateway entry for a CLI adapter: install or
+ * update it only when at least one installed plugin declares an MCP server (or
+ * `opts.required` is explicitly true); otherwise remove any stale Botmux-owned
+ * entry so CLIs do not spawn idle `botmux mcp serve` relay processes.
+ */
+export function syncGatewayEntry(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  opts?: { entry?: GatewayEntry; required?: boolean },
+): GatewayEntryReport {
+  const shouldInstall = opts?.required ?? hasRegisteredPluginMcpServers();
+  return shouldInstall
+    ? ensureGatewayEntry(adapter, opts?.entry)
+    : removeGatewayEntry(adapter);
 }
 
 export function ensureGatewayEntry(
