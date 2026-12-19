@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildFsPolicy, compileToBwrap } from '../src/adapters/cli/fs-policy.js';
-import { getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, ATTACHMENTS_ROOT_ENV } from '../src/core/attachment-path.js';
+import { getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName, ATTACHMENTS_ROOT_ENV } from '../src/core/attachment-path.js';
 
 const previous = process.env[ATTACHMENTS_ROOT_ENV];
 const roots: string[] = [];
@@ -54,5 +54,24 @@ describe('host-only attachment storage roots', () => {
     expect(index).toBeGreaterThan(0);
     expect(args[index - 1]).toBe('--ro-bind');
     expect(args[index + 1]).toBe(bucket);
+  });
+
+  it('rejects path traversal and separator characters in messageId', () => {
+    process.env[ATTACHMENTS_ROOT_ENV] = '/tmp/relay-attachments';
+    const owner = 'ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    for (const badId of ['', '..', '../other', 'a/b', 'a\\b', '..\\other', 'om_1\0x']) {
+      expect(() => getHostAttachmentsDir('app', badId)).toThrow('attachments: invalid messageId');
+      expect(() => getAttachmentsDir('app', badId)).toThrow('attachments: invalid messageId');
+      expect(() => getHostAttachmentsDir('app', badId, owner)).toThrow('attachments: invalid messageId');
+      expect(() => getAttachmentsDir('app', badId, owner)).toThrow('attachments: invalid messageId');
+    }
+    expect(getHostAttachmentsDir('app', '.')).toBe('/tmp/relay-attachments/app');
+  });
+
+  it('sanitizes backslash-separated traversal paths in safeAttachmentFileName', () => {
+    expect(safeAttachmentFileName('..\\..\\evil.txt', 'fallback.bin')).toBe('evil.txt');
+    expect(safeAttachmentFileName('..\\..', 'fallback.bin')).toBe('fallback.bin');
+    expect(safeAttachmentFileName('dir\\sub\\report.pdf', 'fallback.bin')).toBe('report.pdf');
+    expect(safeAttachmentFileName('normal.txt', 'fallback.bin')).toBe('normal.txt');
   });
 });
