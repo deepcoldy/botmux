@@ -406,13 +406,19 @@ async function runAntigravityAcpProcess(opts: AntigravityAcpOptions, signal: Abo
   child.stdin.on('error', () => fail(new Error('Antigravity ACP input closed')));
   child.once('error', () => fail(new Error('Antigravity ACP spawn failed')));
   child.once('close', () => { if (!closing) fail(new Error('Antigravity ACP process exited')); });
+  let cancelWritten: Promise<void> | undefined;
   /** Cancellation is never retried as a new prompt. */
   const abort = (): void => {
     acceptingSteers = false;
     setupDone = true;
     rejectBufferedSteers();
     if (sessionId && prompting && !closing) {
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })}\n`);
+      cancelWritten = new Promise<void>(resolve => {
+        child.stdin.write(
+          `${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })}\n`,
+          () => resolve(),
+        );
+      });
     }
     fail(new Error('Antigravity ACP cancelled'));
   };
@@ -500,6 +506,15 @@ async function runAntigravityAcpProcess(opts: AntigravityAcpOptions, signal: Abo
     rejectBufferedSteers();
     signal.removeEventListener('abort', abort);
     fail(new Error('Antigravity ACP closed'));
+    if (cancelWritten) {
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        cancelWritten,
+        closed,
+        new Promise<void>(resolve => { drainTimer = setTimeout(resolve, 150); }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
+    }
     child.stdin.end();
     /** Reap only the process group created by spawnOwnedModelProcess. */
     const kill = (kind: NodeJS.Signals): void => { if (child.pid) { try { process.kill(-child.pid, kind); } catch { /* Already exited. */ } } };
