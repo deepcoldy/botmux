@@ -417,6 +417,8 @@ export function stripCompanionStartupEnv(env: NodeJS.ProcessEnv): void {
 }
 
 export const REDACTED_CHILD_ENV_KEYS = [
+  // Host-only API routing may contain private CONNECT proxy credentials.
+  'BOTMUX_BYTEDCLI_API_PROXY_ROUTES',
   // Dedicated core configuration belongs to the host/worker boundary. It can
   // contain per-bot env values, including names removed at the CLI boundary.
   'BOTMUX_CORE_BOT_CONFIG',

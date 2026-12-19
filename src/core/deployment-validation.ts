@@ -5,6 +5,7 @@ import { delimiter, isAbsolute, join } from 'node:path';
 import { applySessionOwnerEnv, scrubSessionTurnMarkerEnv } from '../utils/child-env.js';
 import { parseDeploymentValidationConfig, type DeploymentValidationConfig, type DeploymentValidationProvider } from './deployment-validation-config.js';
 import { DeploymentValidationClaim } from './deployment-validation-claim.js';
+import { snapshotDeploymentBotConfig, assertDeploymentBotConfigCurrent, type DeploymentBotConfigInput } from './deployment-bot-config.js';
 export { parseDeploymentValidationConfig } from './deployment-validation-config.js';
 export type { DeploymentValidationConfig, DeploymentValidationProvider } from './deployment-validation-config.js';
 
@@ -190,12 +191,17 @@ export async function verifyDeploymentValidation(options: {
   let environmentStamp: string | undefined;
   let reusedWindow: { completedAt: number; expiresAt: number; generation: string; generationIdentity: string } | undefined;
   const remember = (path: string, content = false): void => { snapshots.set(path, { stamp: fingerprint(path, content), content }); };
+  const botConfigSnapshots: Array<{input: DeploymentBotConfigInput; actualPath: string; snapshot: unknown}> = [];
   const assertCurrent = (): void => {
     if(cancelled)fail('deployment_validation_cancelled');
     if (reusedWindow && (Date.now() < reusedWindow.completedAt || Date.now() >= reusedWindow.expiresAt)) fail('deployment_validation_claim_expired');
     try {
       if (JSON.stringify(readConfig(options.configFile)) !== configStamp) fail('deployment_validation_changed');
       for (const [path,snapshot] of snapshots) if (fingerprint(path,snapshot.content) !== snapshot.stamp) fail('deployment_validation_changed');
+      for (const {input,actualPath,snapshot} of botConfigSnapshots) {
+        if (realpathSync(input.path) !== actualPath) fail('deployment_validation_changed');
+        assertDeploymentBotConfigCurrent(snapshot, JSON.parse(readFileSync(input.path,'utf8')), input);
+      }
       for (const [path,stamp] of directorySnapshots) if (directoryStamp(path) !== stamp) fail('deployment_validation_changed');
       if (resolutions.some(current => !current())) fail('deployment_validation_changed');
       if (reusedWindow && !claim?.isCurrent(reusedWindow.generation, reusedWindow.generationIdentity)) fail('deployment_validation_changed');
@@ -241,6 +247,21 @@ export async function verifyDeploymentValidation(options: {
   environmentStamp = envStamp(env);
   const report: DeploymentValidationReport = { schemaVersion: 1, runId, candidateBuildId: candidate.buildId, status: 'passed', providers: [] };
   const providers: DeploymentValidationProvider[] = [];
+  // Bot-config semantic anchors are a host security boundary, not best-effort
+  // provider inputs. Snapshot every declared input before provider resolution so
+  // a blocked/optional carrier cannot silently drop the anchor and leave drift
+  // unmonitored. An unreadable or semantically invalid baseline fails closed.
+  for (const configuredProvider of initialConfig.providers) {
+    for (const input of configuredProvider.botConfigInputs ?? []) {
+      try {
+        const actualPath = realpathSync(input.path);
+        if (!statSync(actualPath).isFile()) fail('deployment_validation_file_invalid');
+        botConfigSnapshots.push({ input, actualPath, snapshot: snapshotDeploymentBotConfig(JSON.parse(readFileSync(actualPath, 'utf8')), input) });
+      } catch {
+        fail(`deployment_validation_file_unavailable:${configuredProvider.id}`);
+      }
+    }
+  }
   for (const configuredProvider of initialConfig.providers) {
     let provider: DeploymentValidationProvider;
     try {
@@ -266,7 +287,9 @@ export async function verifyDeploymentValidation(options: {
   const key = createHash('sha256').update(JSON.stringify({ candidate: {
     ...candidate, command: candidate.command.map(path => isAbsolute(path) ? realpathSync(path) : path),
     ...(candidate.root ? { root: realpathSync(candidate.root) } : {}),
-  }, providers, snapshots: [...snapshots].sort(([a], [b]) => a.localeCompare(b)),
+  }, providers, botConfigs: botConfigSnapshots.map(({input,actualPath,snapshot}) => ({input,actualPath,
+    hash:createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')})),
+    snapshots: [...snapshots].sort(([a], [b]) => a.localeCompare(b)),
     directories: [...directorySnapshots].sort(([a], [b]) => a.localeCompare(b)), inventoryStamp, environmentStamp })).digest('hex');
   if (claim && reuseClaimForMs && (options.phase === 'start' || options.phase === 'restart')) {
     const reused = claim.take(key, reuseClaimForMs, initialConfig.providers.map(p => p.id));

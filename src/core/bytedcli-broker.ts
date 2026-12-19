@@ -317,7 +317,7 @@ export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-brok
   const getExecutor=()=>pending??=(async()=>{
     const leases=await getLeases();
     const httpApi = (() => {
-      try { return createBytedcliHostApiRunner(layout.networkEnv,layout.runtimeStillCurrent); }
+      try { return createBytedcliHostApiRunner(layout.networkEnv,layout.runtimeStillCurrent,undefined,layout.apiProxyRoutes); }
       catch { return async () => { throw new BytedcliBrokerError('executor_unavailable'); }; }
     })();
     const mcpApi = createSkillMcpRunner(layout.mcpRuntime,layout.networkEnv);
