@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type WebSocket from 'ws';
 import { WecomTransport } from '../src/im/wecom/protocol/transport.js';
+import { WecomDeliveryUncertainError } from '../src/im/wecom/protocol/types.js';
 import { normalizeWecomMessage } from '../src/im/wecom/protocol/messages.js';
 class Socket extends EventEmitter {
   sent: any[] = [];
@@ -102,6 +103,32 @@ describe('WeCom native transport', () => {
     expect(sockets[0].sent.filter(frame => frame.cmd === 'aibot_respond_msg')).toHaveLength(1);
     expect(await late).toBeInstanceOf(Error);
     sockets[0].ack();
+  });
+  it('ignores malformed ACKs without shifting a callback queue or extending its deadline', async () => {
+    vi.useFakeTimers();
+    const { transport, sockets: [socket] } = await setup();
+    const first = transport.replyStream('r', { id: 's', content: 'one', finish: false }).catch(e => e);
+    const second = transport.replyStream('r', { id: 's', content: 'two', finish: true }).catch(e => e);
+    const { headers } = socket.sent[1];
+    for (const errcode of [undefined, null, '0', '42', false, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      socket.receive({ headers, errcode });
+    }
+    expect(socket.sent).toHaveLength(2);
+    socket.ack(1);
+    expect(await first).toBeUndefined();
+    expect(socket.sent).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(40);
+    socket.receive({ headers, errcode: null });
+    await vi.advanceTimersByTimeAsync(11);
+    expect(await second).toBeInstanceOf(WecomDeliveryUncertainError);
+  });
+  it('settles an explicit refusal even when its optional reason is malformed', async () => {
+    const { transport, sockets: [socket] } = await setup();
+    const pending = transport.send('group', 'update').catch(error => error);
+    socket.receive({ headers: socket.sent[1].headers, errcode: -1, errmsg: { toString: null } });
+    const refusal = await pending;
+    expect(refusal).toBeInstanceOf(Error);
+    expect(refusal).not.toBeInstanceOf(WecomDeliveryUncertainError);
   });
   it('reconnects on network closure but stays stopped after replacement', async () => {
     vi.useFakeTimers(); const {sockets,onTerminalDisconnect}=await setup(); sockets[0].close();

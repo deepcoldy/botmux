@@ -28,6 +28,7 @@ import type { ProviderCopy } from '../src/dashboard/web/providers/types.js';
 import {
   BOT_DEFAULTS_SECTIONS,
   BOT_DEFAULTS_TABS,
+  BOT_DEFAULTS_CONFIG_TABS,
   BOT_DEFAULTS_TAB_LABEL_KEYS,
   botDefaultsHref,
   botDefaultsSectionDomId,
@@ -36,6 +37,7 @@ import {
   type BotDefaultsTab,
 } from '../src/dashboard/web/bot-defaults.js';
 import { AutoStartControls, BotAgentSection, BotDefaultsTabs, OncallImprovementSection, OwnerGroupFollowControls, readBotDefaultsDeepLink, resolveBotDefaultsTarget } from '../src/dashboard/web/bot-defaults-page.js';
+import { TraceSettings } from '../src/dashboard/web/oncall-traces.js';
 import { botProfileCapabilities, botProfileTabs } from '../src/dashboard/web/providers/profile.js';
 import { dashboardRoutes, findDashboardRoute } from '../src/dashboard/web/dashboard-routes.js';
 import { INSIGHT_TABS } from '../src/dashboard/web/insight-tabs.js';
@@ -303,6 +305,10 @@ function renderedOncallLabels(): Set<string> {
   act(() => {
     const bot = { larkAppId: 'cli_palette', ownerGroupFollow: { includeRules: [{ field: 'name', op: 'contains', pattern: 'sample' } as const] } };
     renderer = TestRenderer.create(createElement('div', null,
+      createElement(TraceSettings, {
+        bot: { ...bot, defaultOncall: { enabled: false, traceDir: '/traces', traceGroupNameRegexEnabled: true, traceGroupNameRegex: 'incident' } },
+        saved: vi.fn(),
+      }),
       createElement(OwnerGroupFollowControls, { bot, patchBot: () => {}, flat: true }),
       createElement(AutoStartControls, { bot, putCardPref: async () => ({ ok: true, status: 200, body: {} }), flat: true }),
       createElement(OncallImprovementSection, {
@@ -425,13 +431,24 @@ describe('⌘K index coverage', () => {
     expect(items.map(item => item.primary.href)).toEqual(BOT_DEFAULTS_TABS.map(tab => botDefaultsHref({ tab })));
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => { renderer = TestRenderer.create(createElement(BotDefaultsTabs, { active: 'common', onChange: () => {} })); });
-    const rendered = renderer.root.findAll(node => node.type === 'button' && node.props.role === 'tab')
-      .map(node => node.children.join(''));
+    const tabNodes = renderer.root.findAll(node => node.type === 'button' && node.props.role === 'tab');
+    // tablist 只承载五个纯页内配置分类，顺序与登记表一致；Oncall 不再是 role="tab"。
+    expect(tabNodes.map(node => node.props.id)).toEqual(BOT_DEFAULTS_CONFIG_TABS.map(tab => `bd-tab-${tab}`));
+    const rendered = tabNodes.map(node => node.children.join(''));
+    const configItems = items.filter(item => !item.primary.href.includes('tab=oncall'));
+    expect(configItems.map(item => item.title)).toEqual(rendered.map(label => expect.stringContaining(label)));
+    // Oncall 仍在 ⌘K 索引里（沿用 tabOncall 文案键），导航入口则用独立的「Oncall 值班」文案。
+    const oncallItem = items.find(item => item.primary.href.includes('tab=oncall'));
+    expect(oncallItem).toBeDefined();
+    expect(oncallItem!.title).toContain(t(BOT_DEFAULTS_TAB_LABEL_KEYS.oncall));
+    const entryLabel = renderer.root.findByProps({ className: 'bd-oncall-entry-label' });
+    expect(entryLabel.children.join('')).toBe(t('botDefaults.oncallEntry'));
+    expect(renderer.root.findByProps({ id: 'bd-tab-oncall' }).props.role).toBeUndefined();
     act(() => renderer.unmount());
-    expect(items.map(item => item.title)).toEqual(rendered.map(label => expect.stringContaining(label)));
     for (const tab of BOT_DEFAULTS_TABS) {
       expect(en(BOT_DEFAULTS_TAB_LABEL_KEYS[tab])).not.toBe(BOT_DEFAULTS_TAB_LABEL_KEYS[tab]);
     }
+    expect(en('botDefaults.oncallEntryOpen')).not.toBe('botDefaults.oncallEntryOpen');
   });
 
   // 源码结构护栏(K4)：设置页的区块是 SettingsBody 内部的 JSX（组件不导出、依赖整套设置数据），

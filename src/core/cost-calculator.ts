@@ -25,7 +25,8 @@ import {
   isMeaningfulUserEvent,
   type TranscriptEvent,
 } from '../services/claude-transcript.js';
-import { __resetCodexCompactionCountForTest, readCodexCompactionCount } from '../services/codex-compaction-count.js';
+import { __resetCodexCompactionCountForTest, readCodexCompactionCount, readCodexCompactionObservation } from '../services/codex-compaction-count.js';
+import { hashFilePrefix } from '../services/file-prefix-hash.js';
 import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { persistedScratchMappings, scratchViewPath } from '../services/scratch-host-view.js';
@@ -149,6 +150,9 @@ export interface SessionTokenUsageQuery {
   /** Bypass the reparse throttle (stat short-circuit and incremental folding
    *  still apply). Use at low-frequency exact points like ledger/card snapshots. */
   fresh?: boolean;
+  /** Verify rewrite identity for compaction-boundary decisions. Unlike fresh,
+   * this also rejects same-size rewrites when reusing an incremental cursor. */
+  verifyContent?: boolean;
   /** Optional pricing for CNY cost estimation. When supplied (and the session
    *  model is priced), getSessionUsageSnapshot fills `costCny` on the
    *  cumulative token totals — distinct from the ledger's per-delta cost. */
@@ -332,6 +336,9 @@ interface TokenUsageAggregate {
   /** `system/compact_boundary` entries seen (Claude Code). Codex compactions are
    *  counted separately — see services/codex-compaction-count.ts. */
   compactions: number;
+  /** Native uuid/id/timestamp for each compact boundary; undefined means that
+   * this record cannot prove transcript continuity across a reset. */
+  compactionBoundaries: Array<string | undefined>;
   /** Monotonic fold ordinal of every Claude entry line (order within one read). */
   lineOrdinal: number;
   /** Fold ordinal of the latest `system/compact_boundary` marker (0 = none). */
@@ -422,6 +429,7 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     latestContextModelId: '',
     latestContextProvider: '',
     compactions: 0,
+    compactionBoundaries: [],
     lineOrdinal: 0,
     lastCompactBoundaryOrdinal: 0,
     lastContextUsageOrdinal: 0,
@@ -446,6 +454,12 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
   // session identity, but the last usage is pre-compact) from a live session.
   if (entry?.type === 'system' && entry?.subtype === 'compact_boundary') {
     agg.compactions++;
+    let boundary: string | undefined;
+    for (const key of ['uuid', 'id', 'timestamp'] as const) {
+      const value = entry[key];
+      if (typeof value === 'string' && value.trim()) { boundary = value; break; }
+    }
+    agg.compactionBoundaries.push(boundary);
     agg.lastCompactBoundaryOrdinal = agg.lineOrdinal;
     return;
   }
@@ -973,6 +987,9 @@ interface UsageFileCacheEntry {
   /** Durable parse frontier: byte offset just past the last complete line.
    *  <= 0 ⇒ the next change forces a full reparse. */
   offset: number;
+  /** SHA-256 of the exact consumed prefix, present only after a boundary-
+   * identity read. Other usage readers need not pay the verification I/O. */
+  contentPrefixHash?: string;
   state: TokenUsageAggregate;
   seenMessageIds: Set<string>;
   previewAgg: TokenUsageAggregate;
@@ -1023,7 +1040,7 @@ export function __resetSessionUsageCachesForTest(): void {
 }
 
 function cloneAggregate(agg: TokenUsageAggregate): TokenUsageAggregate {
-  return { ...agg, modelTotals: new Map(agg.modelTotals) };
+  return { ...agg, modelTotals: new Map(agg.modelTotals), compactionBoundaries: [...agg.compactionBoundaries] };
 }
 
 function foldUsageText(kind: UsageKind, agg: TokenUsageAggregate, seenMessageIds: Set<string>, text: string): void {
@@ -1090,6 +1107,8 @@ function aggregateHasAllCodexMetrics(agg: TokenUsageAggregate): boolean {
 
 interface UsageReadResult {
   agg: TokenUsageAggregate;
+  /** A skipped scan is not evidence that the thread had zero compactions. */
+  compactionCountUnavailable?: true;
   result: SessionTokenUsage | null;
   /** Resolved transcript the numbers came from (file-backed CLIs only). */
   transcriptPath?: string;
@@ -1438,7 +1457,7 @@ function sameFileGrew(before: Stats, after: Stats | null): boolean {
 }
 
 function readSessionTokenAggregateCached(
-  path: string, kind: CachedUsageKind, opts?: { fresh?: boolean }, retryAfter?: Stats,
+  path: string, kind: CachedUsageKind, opts?: { fresh?: boolean; verifyContent?: boolean }, retryAfter?: Stats,
 ): UsageReadResult | null {
   const key = `${kind}:${path}`;
   let st: Stats | null = null;
@@ -1467,8 +1486,10 @@ function readSessionTokenAggregateCached(
   const cached = usageFileCache.get(key);
   if (cached && cached.dev === st.dev && cached.ino === st.ino) {
     const unchanged = cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size;
+    // Boundary-identity callers must not accept a same-size rewrite hidden by
+    // coarse timestamps. Ordinary fresh usage reads keep the stat short-circuit.
     const throttled = !opts?.fresh && now - cached.parsedAtMs < USAGE_REPARSE_MIN_INTERVAL_MS;
-    if (unchanged || throttled) {
+    if ((unchanged && !opts?.verifyContent) || throttled) {
       const recoveryPending = cached.modelRecoveryIncomplete === true;
       // A degraded model-recovery entry retries immediately for fresh callers
       // (turn-boundary ledger writes) and after the bounded reparse interval.
@@ -1485,7 +1506,14 @@ function readSessionTokenAggregateCached(
     return readCodexTokenAggregateCached(key, path, st, cached, now);
   }
 
-  const incremental = cached && cached.offset > 0 && canReuseUsageCache(cached, st) ? cached : undefined;
+  const cachedPrefixVerified = !opts?.verifyContent || !cached || cached.offset <= 0 || !canReuseUsageCache(cached, st)
+    ? true
+    : hashFilePrefix(path, cached.offset, cached) === cached.contentPrefixHash;
+  const incremental = cached && cachedPrefixVerified && cached.offset > 0 && canReuseUsageCache(cached, st)
+    && (!opts?.verifyContent || st.size > cached.offset
+      || (cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size))
+    ? cached
+    : undefined;
   const oversizedClaude = kind === 'claude' && st.size > MAX_USAGE_TRANSCRIPT_BYTES;
   const scanBytes = st.size - (oversizedClaude ? incremental?.offset ?? 0 : 0);
   if (scanBytes > MAX_USAGE_TRANSCRIPT_BYTES) {
@@ -1498,9 +1526,11 @@ function readSessionTokenAggregateCached(
         `(${scanBytes} bytes > ${MAX_USAGE_TRANSCRIPT_BYTES} bytes)`,
       );
     }
-    if (cached && (!oversizedClaude || incremental)) return { agg: cached.previewAgg, result: cached.result };
+    if (cached && (!oversizedClaude || incremental)) {
+      return { agg: cached.previewAgg, result: cached.result, compactionCountUnavailable: true };
+    }
     if (oversizedClaude) usageFileCache.delete(key);
-    return { agg: newTokenUsageAggregate(), result: null };
+    return { agg: newTokenUsageAggregate(), result: null, compactionCountUnavailable: true };
   }
 
   if (kind === 'aiden') {
@@ -1546,7 +1576,9 @@ function readSessionTokenAggregateCached(
     if (oversizedClaude && !scanError && incremental) {
       if (!retryAfter) return readSessionTokenAggregateCached(path, kind, { fresh: true }, st);
       try {
-        if (sameFileGrew(st, statSync(path))) return { agg: incremental.previewAgg, result: incremental.result };
+        if (sameFileGrew(st, statSync(path))) {
+          return { agg: incremental.previewAgg, result: incremental.result, compactionCountUnavailable: true };
+        }
       } catch { return null; }
     }
     return null;
@@ -1565,8 +1597,14 @@ function readSessionTokenAggregateCached(
   }
 
   const result = finalizeTokenUsage(previewAgg);
+  const contentPrefixHash = opts?.verifyContent ? hashFilePrefix(path, baseOffset + completeBytes, st) : undefined;
+  if (opts?.verifyContent && contentPrefixHash === null) {
+    usageFileCache.delete(key);
+    return null;
+  }
   cacheUsageRead(key, st, {
     offset: baseOffset + completeBytes,
+    ...(contentPrefixHash ? { contentPrefixHash } : {}),
     state,
     seenMessageIds,
     previewAgg,
@@ -1722,7 +1760,7 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
   }
   const resolved = resolveSessionTranscriptPath(q);
   if (!resolved || !existsSync(resolved.path)) return null;
-  const cached = readSessionTokenAggregateCached(resolved.path, usageKindForCli(q.cliId), { fresh: q.fresh });
+  const cached = readSessionTokenAggregateCached(resolved.path, usageKindForCli(q.cliId), { fresh: q.fresh, verifyContent: q.verifyContent });
   const read = cached ? { ...cached, transcriptPath: resolved.path } : cached;
   if (q.cliId === 'pi' && read) {
     const profile = piCodingAgentDir(sessionCliEnv(q.sessionId, q.larkAppId), q.cwd);
@@ -2118,7 +2156,7 @@ function observeContext(q: SessionTokenUsageQuery, read: UsageReadResult): Sessi
   if (measuredAtMs === null || !Number.isFinite(measuredAtMs) || measuredAtMs <= 0) return undefined;
   const roundedMeasuredAtMs = Math.round(measuredAtMs);
   if (q.cliId === 'claude-code') {
-    return { measuredAtMs: roundedMeasuredAtMs, compactions: agg.compactions, source: 'claude-transcript' };
+    return { measuredAtMs: roundedMeasuredAtMs, compactions: read.compactionCountUnavailable ? null : agg.compactions, source: 'claude-transcript' };
   }
   if (q.cliId === 'codex') {
     const compactions = read.transcriptPath
@@ -2248,6 +2286,35 @@ export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsage
   if (q.cliId === 'atomcode') return readAtomcodeSessionUsage(q).snapshot;
   if (q.cliId === 'qodercli') return readQoderSessionUsage(q).snapshot;
   return usageSnapshotFromRead(q, readSessionUsage(q));
+}
+
+export interface SessionCompactionObservation {
+  count: number;
+  boundaries: Array<string | undefined>;
+}
+
+/** A boundary can precede the first usage sample after a compact. Do not
+ * require a token count, or infer compaction from a shrinking token gauge. */
+export function getSessionCompactionObservation(q: SessionTokenUsageQuery): SessionCompactionObservation | null {
+  if (q.cliId === 'codex') {
+    const transcript = resolveSessionTranscriptPath(q);
+    return transcript
+      ? readCodexCompactionObservation(transcript.path, { maxColdScanBytes: MAX_USAGE_TRANSCRIPT_BYTES, fresh: true })
+      : null;
+  }
+  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay') {
+    const read = readSessionUsage({ ...q, verifyContent: true });
+    return read?.compactionCountUnavailable
+      ? null
+      : read
+        ? { count: read.agg.compactions, boundaries: [...read.agg.compactionBoundaries] }
+        : null;
+  }
+  return null;
+}
+
+export function getSessionCompactionCount(q: SessionTokenUsageQuery): number | null {
+  return getSessionCompactionObservation(q)?.count ?? null;
 }
 
 /** One native read feeding BOTH the cumulative token totals and the context

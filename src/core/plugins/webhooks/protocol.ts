@@ -162,6 +162,7 @@ export function collectReservedPluginCallbackEndpoints(contributions?: {
   imUserBridge?: { endpoints?: { status?: string; send?: string; react?: string } };
   substituteIntent?: { endpoint: string };
   observations?: { endpoint?: string };
+  cognitionTelemetry?: { endpoint?: string } | null;
 }): string[] {
   const endpoints: string[] = [...PLUGIN_RESERVED_HOST_CALLBACK_PREFIXES];
   if (contributions?.cardActions) endpoints.push(contributions.cardActions.endpoint);
@@ -184,6 +185,34 @@ export function collectReservedPluginCallbackEndpoints(contributions?: {
       endpoints.push('/');
     } else {
       endpoints.push(obsEndpoint);
+    }
+  }
+  if (
+    contributions
+    && Object.hasOwn(contributions, 'cognitionTelemetry')
+    && contributions.cognitionTelemetry !== undefined
+  ) {
+    const rawTelemetry = contributions.cognitionTelemetry as unknown;
+    const telemetryEndpoint = isPlainObject(rawTelemetry) && Object.hasOwn(rawTelemetry, 'endpoint')
+      ? rawTelemetry.endpoint
+      : undefined;
+    let validEndpoint: string | undefined;
+    if (typeof telemetryEndpoint === 'string' && !telemetryEndpoint.includes('%')) {
+      try {
+        validEndpoint = validateStrictPluginHttpPath(telemetryEndpoint, {
+          allowRoot: false,
+          allowTrailingSlash: false,
+          errorCode: 'invalid_plugin_cognition_telemetry_endpoint',
+        });
+      } catch {
+        validEndpoint = undefined;
+      }
+    }
+    if (!validEndpoint) {
+      // Fail closed if a tampered registry nulls, drops, or corrupts the endpoint.
+      endpoints.push('/');
+    } else {
+      endpoints.push(validEndpoint);
     }
   }
   return endpoints;

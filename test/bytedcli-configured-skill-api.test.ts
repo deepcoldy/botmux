@@ -45,6 +45,12 @@ export const apiExamples: Readonly<Record<string, unknown>> = {
 const args = (id: string, input: unknown) => ['skill-api', id.slice(10), '--request', JSON.stringify(input)];
 const get = (...path: (string | number)[]) => ({ $get: path });
 const op = (name: string, ...values: unknown[]) => ({ $op: name, args: values });
+const routeInvocation = (path: string[], extra: Record<string, unknown> = {}): BytedcliConfiguredApiCommand['invocations'][number] =>
+  ({ path, aliases: [], flags: {}, required: [], input: {}, argv: ['route', ...path], ...extra });
+const routeDefinition = (invocations: BytedcliConfiguredApiCommand['invocations']): BytedcliConfiguredApiCommand => ({
+  id: 'custom.route', effect: 'read', realm: 'gdpr', input: true,
+  request: { effect: 'read', realm: 'gdpr', url: 'https://custom.example.test/route', method: 'GET', headers: {} }, invocations,
+});
 
 describe('configured Skill API contracts', () => {
   it('compiles every migration contract and preserves closed input admission', () => {
@@ -154,6 +160,65 @@ describe('configured Skill API contracts', () => {
       expect(matchSkillApi(args(old.id, { ticketId: '123' }))).toBeUndefined();
       expect(() => describeSkillApi(old.id, { ticketId: '123' })).toThrow();
     });
+  });
+
+  it('routes independent same-ID gates and prefix aliases by unique complete parse', () => {
+    const short = routeInvocation(['foo'], {
+      flags: { '--mode': { type: 'string', enum: ['short'] } }, required: ['--mode'],
+      match: op('eq', get('flags', '--mode'), 'short'), argv: ['short'],
+    });
+    const long = routeInvocation(['foo', 'bar'], {
+      flags: { '--mode': { type: 'string', enum: ['long'] } }, required: ['--mode'],
+      match: op('eq', get('flags', '--mode'), 'long'), argv: ['long'],
+    });
+    for (const invocations of [[short, long], [long, short]]) {
+      const definition = routeDefinition(invocations);
+      expect(() => assertConfiguredSkillApiDefinitions([definition])).not.toThrow();
+      expect(matchSkillApi(['foo', '--mode', 'short'], {}, [definition])?.argv).toEqual(['short']);
+      expect(matchSkillApi(['foo', 'bar', '--mode', 'long'], {}, [definition])?.argv).toEqual(['long']);
+      expect(matchSkillApi(['foo', '--mode', 'other'], {}, [definition])).toBeUndefined();
+    }
+    // Aliases within one invocation need the same exact-path treatment: the
+    // shorter path must not hide the longer alias by failing its word count first.
+    const aliases = routeDefinition([routeInvocation(['foo'], { aliases: [['foo', 'bar']] })]);
+    expect(matchSkillApi(['foo'], {}, [aliases])?.argv).toEqual(['route', 'foo']);
+    expect(matchSkillApi(['foo', 'bar'], {}, [aliases])?.argv).toEqual(['route', 'foo']);
+    // Repeating one alias on the SAME invocation is redundant, not two matches.
+    const repeated = routeDefinition([routeInvocation(['foo'], { aliases: [['foo']] })]);
+    expect(matchSkillApi(['foo'], {}, [repeated])?.argv).toEqual(['route', 'foo']);
+  });
+
+  it('uses full-parse uniqueness for exact same-path alternatives without weakening failure cases', () => {
+    const a = routeInvocation(['foo'], {
+      flags: { '--a': { type: 'string', enum: ['x'] } }, required: ['--a'], argv: ['a'],
+    });
+    const b = routeInvocation(['foo'], {
+      flags: { '--b': { type: 'string', enum: ['x'] } }, required: ['--b'], argv: ['b'],
+    });
+    for (const invocations of [[a, b], [b, a]]) {
+      const definition = routeDefinition(invocations);
+      expect(matchSkillApi(['foo', '--b', 'x'], {}, [definition])?.argv).toEqual(['b']);
+      // Structural matches with no complete parse remain fail-closed.
+      expect(() => matchSkillApi(['foo'], {}, [definition])).toThrow();
+      expect(matchSkillApi(['other'], {}, [definition])).toBeUndefined();
+    }
+    // Two complete candidates are ambiguous rather than declaration-order wins.
+    const duplicate = routeDefinition([routeInvocation(['foo']), routeInvocation(['foo'])]);
+    expect(() => matchSkillApi(['foo'], {}, [duplicate])).toThrow();
+  });
+
+  it('rejects overlapping definition IDs even when only one candidate fully parses', () => {
+    const read = routeDefinition([routeInvocation(['zzgate'], {
+      flags: { '--a': { type: 'string', enum: ['x'] } }, required: ['--a'], match: { $literal: true }, argv: ['read-a'],
+    })]);
+    const writeBase = routeDefinition([routeInvocation(['zzgate'], {
+      flags: { '--b': { type: 'string', enum: ['x'] } }, required: ['--b'], match: { $literal: true }, argv: ['write-b'],
+    })]);
+    const write = { ...writeBase, id: 'custom.write', effect: 'write' as const,
+      request: { ...writeBase.request, effect: 'write' as const } };
+    // Both conditional IDs apply. The read candidate's missing --a must not be
+    // used as evidence that the overlapping write route is uniquely selected.
+    expect(() => matchSkillApi(['zzgate', '--b', 'x'], {}, [read, write])).toThrow();
   });
 
   it('rejects executable templates, malformed static requests and credential headers before activation', () => {

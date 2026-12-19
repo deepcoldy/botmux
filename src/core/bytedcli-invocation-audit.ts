@@ -58,25 +58,46 @@ function hasValidScalarFields(record: Record<string, unknown>): boolean {
   if (record.dispatched !== undefined && typeof record.dispatched !== 'boolean') return false;
   return true;
 }
-/** Drop (never render) any optional scalar that has the wrong type, so a
- * tampered/corrupt record cannot cross the query boundary into the UI. */
-function sanitizeInvocationRow<T extends Record<string, unknown>>(row: T): T {
-  if (hasValidScalarFields(row)) return row;
+const criticalStringKeys = ['requestId', 'botAppId', 'sessionId', 'timestamp', 'phase'] as const;
+const executionModes = new Set(['mixed', 'user', 'native']);
+const executionIdentities = new Set(['machine', 'actor', 'none']);
+/** Normalize a folded/legacy row into a render-safe shape. Returns null when a
+ * critical field has the wrong type so the corrupt row is dropped rather than
+ * reaching React (which throws on object children) or `.join`. Always runs —
+ * an early return on valid optional scalars previously skipped command checks. */
+function sanitizeInvocationRow<T extends Record<string, unknown>>(row: T): (T & Record<string, unknown>) | null {
   const clean: Record<string, unknown> = { ...row };
-  for (const key of [...optionalStringKeys, ...optionalNumberKeys]) {
+  for (const key of criticalStringKeys) {
     const value = clean[key];
-    const expectedString = (optionalStringKeys as readonly string[]).includes(key);
-    const bad = expectedString
-      ? value !== undefined && value !== null && typeof value !== 'string'
-      : value !== undefined && value !== null && (typeof value !== 'number' || !Number.isFinite(value));
-    if (bad) delete clean[key];
+    if (value !== undefined && value !== null && typeof value !== 'string') return null;
+  }
+  // timestamp drives Date rendering and the sort comparator; a missing one is
+  // not render-safe, so drop the row rather than throw during sorting.
+  if (typeof clean.timestamp !== 'string') return null;
+  const mode = clean.executionMode;
+  if (mode !== undefined && mode !== null) {
+    if (typeof mode !== 'string') return null;
+    if (!executionModes.has(mode)) clean.executionMode = 'native';
+  }
+  const identity = clean.executionIdentity;
+  if (identity !== undefined && identity !== null) {
+    if (typeof identity !== 'string') return null;
+    if (!executionIdentities.has(identity)) clean.executionIdentity = 'none';
+  }
+  for (const key of optionalStringKeys) {
+    const value = clean[key];
+    if (value !== undefined && value !== null && typeof value !== 'string') delete clean[key];
+  }
+  for (const key of optionalNumberKeys) {
+    const value = clean[key];
+    if (value !== undefined && value !== null && (typeof value !== 'number' || !Number.isFinite(value))) delete clean[key];
   }
   if (clean.success !== undefined && clean.success !== null && typeof clean.success !== 'boolean') delete clean.success;
   if (clean.dispatched !== undefined && typeof clean.dispatched !== 'boolean') delete clean.dispatched;
   // The audit page calls row.command.join(' '); a malformed non-string[] from a
-  // hand-edited legacy journal must not reach React as an object.
+  // hand-edited legacy journal must become an empty list, never an object.
   if (!Array.isArray(clean.command) || !clean.command.every(value => typeof value === 'string')) clean.command = [];
-  return clean as T;
+  return clean as T & Record<string, unknown>;
 }
 function validInvocation(record: BytedcliInvocationRecord): boolean {
   return !!record && record.schema === 'botmux.bytedcli-invocation.v1'
@@ -195,13 +216,18 @@ export function queryBytedcliInvocations(roots: readonly string[], query: Bytedc
           executionIdentity: actual.row.executionIdentity, accountFingerprint: actual.row.accountFingerprint } : {}) } });
     }
   }
-  return [...folded.values()].map(({ row }) => sanitizeInvocationRow(
-    (row.phase === 'intent' ? { ...row, outcome: 'unknown', success: null } : row) as unknown as Record<string, unknown>,
-  ) as unknown as BytedcliInvocationRecord)
+  const sanitized: BytedcliInvocationRecord[] = [];
+  for (const { row } of folded.values()) {
+    const candidate = row.phase === 'intent' ? { ...row, outcome: 'unknown', success: null } : row;
+    const clean = sanitizeInvocationRow(candidate as unknown as Record<string, unknown>);
+    if (clean) sanitized.push(clean as unknown as BytedcliInvocationRecord);
+  }
+  return sanitized
     .filter(row => (query.sessionId === undefined || row.sessionId === query.sessionId)
       && (query.botAppId === undefined || row.botAppId === query.botAppId)
       && (query.identity === undefined || row.executionIdentity === query.identity)
       && (query.success === undefined || (query.success === null ? row.success == null : row.success === query.success)))
-    .sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.requestId.localeCompare(b.requestId))
+    .sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? '')
+      || String(a.requestId ?? '').localeCompare(String(b.requestId ?? '')))
     .slice(0, query.limit ?? 100);
 }

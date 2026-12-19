@@ -191,7 +191,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
       }
       return { dir: target };
     },
-    localeForBot: () => 'en', runDetachedBotTurnAdmission: async (_app: string, fn: () => any) => fn(),
+    localeForBot: () => 'en', t: (key: string) => key, runDetachedBotTurnAdmission: async (_app: string, fn: () => any) => fn(),
     join, existsSync: () => !options.missingSubdir, pathBasename: basename,
     sessionStore: { updateSession: noop }, AutoWorktreeFailClosedError: class extends Error {},
     activeSessionKey: () => 'test-key', withBotTurnMutation: async (_app: string, fn: () => any) => fn(),

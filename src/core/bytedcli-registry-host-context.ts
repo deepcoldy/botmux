@@ -21,8 +21,11 @@ export function initializeBytedcliConfiguration():BytedcliCommandRegistry|undefi
  * or the store directly. */
 export function useExistingBytedcliConfiguration():void {
   if(process.env.BOTMUX_CORE_ONLY==='1')return;
-  const store=defaultBytedcliRegistryStore();if(!existsSync(store.directory))return;
+  // Construction itself can throw when HOME is missing/deleted (realpathSync),
+  // so the whole best-effort setup — including store construction and the
+  // existence check — stays inside the isolation boundary.
   try {
+    const store=defaultBytedcliRegistryStore();if(!existsSync(store.directory))return;
     store.read();defaultReader=()=>store.read().registry;
   } catch(error) {
     defaultReader=undefined;

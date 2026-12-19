@@ -27,6 +27,7 @@ import {
   canonicalPathNearest,
   prepareTriggerUserCliEnv,
   publishActiveTurn,
+  resolveBytedcliAuditRunnerRuntime,
   sessionIdentityBinDir,
   sessionVisiblePath,
   writeSessionIdentity,
@@ -252,13 +253,20 @@ describe('managed lark-cli wrapper on a symlinked home', () => {
 
 describe.skipIf(!canRunBwrap)('identity helper inside a bwrap root that only mounts canonical paths', () => {
   function policyFor(env: NodeJS.ProcessEnv, execFiles: readonly string[] = []): FsPolicy {
-    // Mirrors what the worker grants: this session's identity dir and the real
-    // tool's directory, by canonical path. Nothing under the home root.
+    // Mirrors what the worker grants: this session's identity dir, the real
+    // tool's directory, and the audit runner's interpreter/source/dependency
+    // surfaces (canonical node_modules target included for symlinked worktrees),
+    // by canonical path. Nothing under the home root.
     const execDirs = execFiles.map(file => dirname(realpathSync(file)));
+    const readOnlyPaths = [...new Set([
+      '/usr', '/etc', realpathSync(env.BOTMUX_IDENTITY_BIN!), layout.stubBin,
+      dirname(realpathSync(process.execPath)), process.cwd(),
+      ...resolveBytedcliAuditRunnerRuntime().readOnlyPaths,
+      ...execDirs,
+    ])];
     return {
       rules: [
-        ...['/usr', '/etc', realpathSync(env.BOTMUX_IDENTITY_BIN!), layout.stubBin, dirname(realpathSync(process.execPath)), process.cwd(), ...execDirs]
-          .map(path => ({ path, access: 'readOnly' as const, source: 'internal' as const })),
+        ...readOnlyPaths.map(path => ({ path, access: 'readOnly' as const, source: 'internal' as const })),
         { path: join(layout.root, 'work'), access: 'readWrite' as const, source: 'internal' as const },
       ],
       net: true,

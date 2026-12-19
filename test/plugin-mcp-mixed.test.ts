@@ -204,7 +204,7 @@ describe('restricted mixed MCP connections', () => {
     await loadWorkerFunction<any>('startAndRecordSessionMcpGatewayHost', {
       lastInitConfig: { larkAppId: 'cli_fixture', bytedcliContainment: { hostReadOnlyMcpTools: tools }, protectedMcpPolicy }, config: { session: { dataDir } },
       workerSessionEventScope: scope, isCurrentReadOnlyMcpExecution, readSessionMcpRuntimeManifest, assertHostRestrictedMcpRuntime,
-      approvedReadOnlyTools, loadBotConfigs, resolveEffectivePluginIds, readGlobalConfig, currentGatewayTrustedTurnIdentity: () => identity, refreshGatewayInternalTaskIdentity: async () => identity,
+      approvedReadOnlyTools, readOnlyMcpToolsForInit: (cfg: any, global: any) => global.bytedcliBroker?.hostReadOnlyMcpTools ?? cfg.bytedcliContainment?.hostReadOnlyMcpTools, loadBotConfigs, resolveEffectivePluginIds, readGlobalConfig, currentGatewayTrustedTurnIdentity: () => identity, refreshGatewayInternalTaskIdentity: async () => identity,
       deliverPluginResultThroughHost: () => {}, log: () => {}, writeMcpGatewayLaunchRecord: () => {},
       startSessionMcpGatewayHost: async (opts: any) => { captured = opts; return { socketPath: 'fixture' }; },
     })('mixed');

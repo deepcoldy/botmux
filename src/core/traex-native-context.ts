@@ -6,6 +6,7 @@ export const TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES = 4 * 1024;
 export interface TraexNativeContextReceipt {
   nativeThreadId: string;
   roleDigest: string;
+  projectGroupDigest?: string;
   skillCatalogDigest: string;
   /** Digest of the operator-configured `<botmux_response_style>` block.
    *  Optional on receipts persisted before response-style dedup existed;
@@ -13,6 +14,10 @@ export interface TraexNativeContextReceipt {
   responseStyleDigest?: string;
   turnId: string;
   status: 'accepted' | 'unknown';
+  /** Only native compaction invalidations set this. Ambiguous writes do not. */
+  compacted?: true;
+  /** Per-thread native compaction generation; missing on old receipts means 0. */
+  compactionEpoch?: number;
 }
 
 /** The write-edge form of one TraeX RPC turn. `content` may omit fixed blocks
@@ -22,6 +27,8 @@ export interface TraexNativeContextReceipt {
  * prepares it again against the receipt that is current at that moment. */
 export interface PreparedTraexNativeContext {
   content: string;
+  /** Local identity only. An older in-flight write cannot clear a later compaction. */
+  compactionReceipt?: TraexNativeContextReceipt;
   nativeThreadId: string;
   roleDigest: string;
   skillCatalogDigest: string;
@@ -34,6 +41,9 @@ export interface PreparedTraexNativeContext {
   contextVersion?: {
     nativeThreadId: string;
     roleDigest: string;
+    projectGroupDigest?: string;
+    compacted?: true;
+    compactionEpoch?: number;
     skillCatalogDigest: string;
     responseStyleDigest: string;
   };
@@ -96,6 +106,47 @@ function withoutExactBlock(content: string, block: string | undefined): string {
   return content.slice(0, start) + content.slice(end);
 }
 
+const COMPACT_EPOCH_ATTRIBUTE = /\scompact_epoch="(\d+)"/;
+
+function payloadCompactionEpoch(role: string): number {
+  const raw = role.match(COMPACT_EPOCH_ATTRIBUTE)?.[1];
+  // Missing metadata is always the old generation. Legacy journal payloads
+  // must not borrow the receipt's current epoch after a worker upgrade.
+  return raw === undefined ? 0 : Number(raw);
+}
+
+function withoutCompactionEpoch(role: string): string {
+  return role.replace(COMPACT_EPOCH_ATTRIBUTE, '');
+}
+
+function withoutRoleMetadata(role: string): string {
+  return withoutCompactionEpoch(role).replace('<role inject="compact" ', '<role ');
+}
+
+/** A parked RPC follow-up can end up on the paste transport. Rewrite only the
+ * fixed envelope, keeping the original queued input intact for retries. */
+export function prepareTraexPasteContext(
+  content: string, threadId?: string, receipt?: TraexNativeContextReceipt,
+): { content: string; consumed?: TraexNativeContextReceipt } {
+  const role = findFixedContextBlock(content, ROLE_BLOCK);
+  if (!role) return { content };
+  const compactRole = role.startsWith('<role inject="compact" ');
+  const compacted = receipt?.compacted && receipt.nativeThreadId === threadId;
+  const currentEpoch = compacted ? receipt.compactionEpoch ?? 0 : 0;
+  const payloadEpoch = payloadCompactionEpoch(role);
+  if (compacted) {
+    if (payloadEpoch === currentEpoch) {
+      return { content: content.replace(role, () => withoutRoleMetadata(role)), consumed: receipt };
+    }
+    // Any pre-compaction role (compact, every, once or opening) may be stale or
+    // deleted. Deliver only user text and keep the boundary for a current payload.
+    return { content: withoutExactBlock(content, role) };
+  }
+  if (compactRole) return { content: withoutExactBlock(content, role) };
+  const cleaned = withoutCompactionEpoch(role);
+  return cleaned === role ? { content } : { content: content.replace(role, () => cleaned) };
+}
+
 function fixedContextBytes(content: string): number {
   if (content.match(VARIABLE_BLOCK_START)?.index === undefined) return 0;
   const fixed = VARIABLE_BLOCKS.reduce(
@@ -124,7 +175,21 @@ export function prepareTraexNativeContext(
 ): PreparedTraexNativeContext {
   const roleBlock = findFixedContextBlock(content, ROLE_BLOCK);
   const projectGroupBlock = findFixedContextBlock(content, PROJECT_GROUP_BLOCK);
-  const roleContext = [roleBlock, projectGroupBlock].filter(Boolean).join('\n\n');
+  // In compact mode edits wait for the next native compaction. Project
+  // protocol changes must still reach the thread immediately and independently.
+  const compactRole = roleBlock?.startsWith('<role inject="compact" ');
+  const compacted = receipt?.nativeThreadId === nativeThreadId && receipt.compacted;
+  const threadCompactionEpoch = receipt?.nativeThreadId === nativeThreadId
+    ? receipt.compactionEpoch ?? 0
+    : 0;
+  const currentCompactionEpoch = compacted ? threadCompactionEpoch : 0;
+  const payloadEpoch = roleBlock ? payloadCompactionEpoch(roleBlock) : 0;
+  const currentEpochPayload = !!roleBlock && payloadEpoch === currentCompactionEpoch;
+  const projectGroupDigest = projectGroupBlock ? digest(projectGroupBlock) : undefined;
+  const roleContext = [
+    compactRole ? '<role inject="compact">' : roleBlock ? withoutCompactionEpoch(roleBlock) : undefined,
+    projectGroupBlock,
+  ].filter(Boolean).join('\n\n');
   const skillCatalogBlock = findFixedContextBlock(content, SKILL_REFRESH_BLOCK)
     ?? findFixedContextBlock(content, SKILL_BLOCK);
   const roleDigest = digest(roleContext);
@@ -141,19 +206,29 @@ export function prepareTraexNativeContext(
     : undefined;
 
   let preparedContent = content;
-  const omitRole = !!roleContext && sameThreadReceipt?.roleDigest === roleDigest;
+  const sameRoleContext = !!roleContext && sameThreadReceipt?.roleDigest === roleDigest;
+  const omitRole = compactRole
+    ? !(compacted && currentEpochPayload)
+    : sameRoleContext || !!(compacted && !currentEpochPayload);
+  const tracksCompaction = !!compacted && (!roleBlock || currentEpochPayload);
+  const consumesCompaction = !!compacted && !!roleBlock && currentEpochPayload && !omitRole;
+  // A once-only role disappears on follow-up. Older receipts only have the combined digest.
+  const omitProject = sameThreadReceipt?.projectGroupDigest
+    ? sameThreadReceipt.projectGroupDigest === projectGroupDigest
+    : sameRoleContext;
   const omitSkillCatalog = !!skillCatalogBlock
     && sameThreadReceipt?.skillCatalogDigest === skillCatalogDigest;
-  if (omitRole) {
-    preparedContent = withoutExactBlock(preparedContent, roleBlock);
-    preparedContent = withoutExactBlock(preparedContent, projectGroupBlock);
+  if (omitRole) preparedContent = withoutExactBlock(preparedContent, roleBlock);
+  else if (roleBlock) {
+    preparedContent = preparedContent.replace(roleBlock, () => withoutRoleMetadata(roleBlock));
   }
+  if (omitProject) preparedContent = withoutExactBlock(preparedContent, projectGroupBlock);
   if (omitSkillCatalog) preparedContent = withoutExactBlock(preparedContent, skillCatalogBlock);
   const omitResponseStyle = !!responseStyleBlock
     && sameThreadReceipt?.responseStyleDigest === responseStyleDigest;
   if (omitResponseStyle) preparedContent = withoutExactBlock(preparedContent, responseStyleBlock);
 
-  const includedRole = !!roleContext && !omitRole;
+  const includedRole = (!!roleBlock && !omitRole) || (!!projectGroupBlock && !omitProject);
   const includedSkillCatalog = !!skillCatalogBlock && !omitSkillCatalog;
   const includedResponseStyle = !!responseStyleBlock && !omitResponseStyle;
   const contextChanged = includedRole || includedSkillCatalog || includedResponseStyle;
@@ -173,6 +248,7 @@ export function prepareTraexNativeContext(
 
   return {
     content: preparedContent,
+    ...(tracksCompaction && receipt ? { compactionReceipt: receipt } : {}),
     nativeThreadId,
     roleDigest: effectiveRoleDigest,
     skillCatalogDigest: effectiveSkillCatalogDigest,
@@ -187,6 +263,9 @@ export function prepareTraexNativeContext(
           contextVersion: {
             nativeThreadId,
             roleDigest: effectiveRoleDigest,
+            ...(projectGroupDigest ? { projectGroupDigest } : {}),
+            ...(compacted && !consumesCompaction ? { compacted: true as const } : {}),
+            ...(threadCompactionEpoch > 0 ? { compactionEpoch: threadCompactionEpoch } : {}),
             skillCatalogDigest: effectiveSkillCatalogDigest,
             responseStyleDigest: effectiveResponseStyleDigest,
           },
@@ -213,6 +292,7 @@ export function appendTraexSkillCatalog(
   const includedRole = prepared.includedRole;
   const includedSkillCatalog = includeSkillCatalog;
   const includedResponseStyle = prepared.includedResponseStyle;
+  const previous = prepared.contextVersion ?? (sameAccepted ? receipt : undefined);
   const contextChanged = includedRole || includedSkillCatalog || includedResponseStyle;
   const budgetBytes = sameAccepted && !contextChanged
     ? TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES
@@ -226,6 +306,7 @@ export function appendTraexSkillCatalog(
   );
   return {
     content,
+    ...(prepared.compactionReceipt ? { compactionReceipt: prepared.compactionReceipt } : {}),
     nativeThreadId: prepared.nativeThreadId,
     roleDigest: prepared.roleDigest,
     skillCatalogDigest,
@@ -240,6 +321,9 @@ export function appendTraexSkillCatalog(
           contextVersion: {
             nativeThreadId: prepared.nativeThreadId,
             roleDigest: prepared.roleDigest,
+            ...(previous?.projectGroupDigest ? { projectGroupDigest: previous.projectGroupDigest } : {}),
+            ...(previous?.compacted ? { compacted: true as const } : {}),
+            ...(previous?.compactionEpoch ? { compactionEpoch: previous.compactionEpoch } : {}),
             skillCatalogDigest,
             responseStyleDigest: prepared.responseStyleDigest,
           },
@@ -254,5 +338,8 @@ export function settleTraexNativeContextReceipt(
   status: TraexNativeContextReceipt['status'],
 ): TraexNativeContextReceipt | undefined {
   if (!prepared.contextVersion) return undefined;
-  return { ...prepared.contextVersion, turnId: acceptedTurnId, status };
+  return {
+    ...prepared.contextVersion, turnId: acceptedTurnId, status,
+    ...(status === 'unknown' && prepared.compactionReceipt ? { compacted: true as const } : {}),
+  };
 }

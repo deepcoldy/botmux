@@ -532,6 +532,7 @@ import {
   handleClusterObservabilityApi,
   handleReplicaReadinessProbe,
 } from './dashboard/cluster-observability-api.js';
+import { handleCognitionObservabilityApi } from './dashboard/cognition-observability-api.js';
 import { createReplicaReadinessProbe } from './services/durable-cluster-observability.js';
 import {
   createDurableReplicaPoolRegistry,
@@ -558,6 +559,11 @@ import {
   resolveDurableSessionRetentionConfig,
   startDurableSessionRetentionRuntime,
 } from './services/durable-session-retention.js';
+import {
+  createDurableQueueRetentionOwnerId,
+  resolveDurableQueueRetentionConfig,
+  startDurableQueueRetentionRuntime,
+} from './services/durable-queue-retention.js';
 import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
 import {
   createDurableApiTokenStore,
@@ -572,7 +578,7 @@ import { materializePlugin } from './core/plugins/materializer.js';
 import { resolveEffectivePluginIds, updateBotPluginOverride } from './core/plugins/effective.js';
 import { assertPluginBindingTransition, describePluginDependencyError } from './core/plugins/dependencies.js';
 import { inspectGatewayEntry } from './core/plugins/mcp/gateway-installer.js';
-import { readPluginWebhookToken } from './core/plugins/card-actions/auth.js';
+import { readPluginCognitionTelemetryToken, readPluginWebhookToken } from './core/plugins/card-actions/auth.js';
 import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/service-target.js';
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
 import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
@@ -1377,6 +1383,20 @@ const sessionRetentionRuntime = dashboardCoordinationRuntime?.mode === 'primary'
       criticalRatio: sessionRetentionConfig.criticalRatio,
       intervalMs: sessionRetentionConfig.intervalMs,
       onWarn: message => logger.warn(`[session-retention] ${message}`),
+    })
+  : undefined;
+const queueRetentionConfig = resolveDurableQueueRetentionConfig(process.env);
+for (const warning of queueRetentionConfig.warnings) {
+  logger.warn(`[queue-retention] ${warning}`);
+}
+const queueRetentionRuntime = dashboardCoordinationRuntime?.mode === 'primary' && queueRetentionConfig.enabled
+  ? startDurableQueueRetentionRuntime({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: createDurableQueueRetentionOwnerId(replicaPoolConfig.replicaId),
+      inboxRetentionMs: queueRetentionConfig.inboxRetentionMs,
+      intervalMs: queueRetentionConfig.intervalMs,
+      batchLimit: queueRetentionConfig.batchLimit,
+      onWarn: message => logger.warn(`[queue-retention] ${message}`),
     })
   : undefined;
 const durableWebhookIdempotency = dashboardCoordinationRuntime?.mode === 'primary'
@@ -5753,7 +5773,9 @@ const server = createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
       if (hostAdmin && req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity!)) return;
-      await wecom.handleConnectionsApi(req, res, url, { hostAdmin, csrfValid: hostAdmin, readBody: async () => await readJsonBody(req) as Record<string, unknown> });
+      await wecom.handleConnectionsApi(req, res, url, {
+        hostAdmin, csrfValid: hostAdmin, readBody: async maxBytes => await readJsonBody(req, maxBytes) as Record<string, unknown>,
+      });
       return;
     }
     if (url.pathname.startsWith('/api/feedback/storage')) {
@@ -6055,6 +6077,18 @@ const server = createServer(async (req, res) => {
       isAuthorized: () => authed,
       jsonRes,
       onWarn: message => logger.warn(`[cluster-observability] ${message}`),
+    })) {
+      return;
+    }
+
+    if (await handleCognitionObservabilityApi(req, res, url, {
+      isAuthorized: () => authed,
+      resolveTarget: pluginId => resolveRunningPluginServiceTarget(pluginId, {
+        readToken: readPluginCognitionTelemetryToken,
+        forbiddenPorts: pluginProxyForbiddenPorts,
+      }),
+      jsonRes,
+      onWarn: message => logger.warn(`[cognition-observability] ${message}`),
     })) {
       return;
     }
@@ -9808,7 +9842,11 @@ const server = createServer(async (req, res) => {
       daemons: () => registry.list(),
       proxyToDaemon,
       readJsonBody: body => readJsonBody(body),
-      applyGlobalOps: ops => applyGlobalSessionEnvOps(ops),
+      applyGlobalOps: ops => applyGlobalSessionEnvOps(ops, {
+        botsPath: resolveBotsConfigFile(),
+        loadBots: () => existsSync(resolveBotsConfigFile()) ? loadBotConfigs() : [],
+        daemonBackendType: config.daemon.backendType,
+      }),
       jsonRes,
     })) return;
 
@@ -10710,6 +10748,7 @@ async function shutdown(): Promise<void> {
   durableApiTokenStore?.stop();
   await auxiliaryGcRuntime?.stop();
   await sessionRetentionRuntime?.stop();
+  await queueRetentionRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();

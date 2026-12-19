@@ -41,6 +41,7 @@ import {
   getRuntimeTask,
   getScheduleAuthorityRecord,
   getRuntimeTaskRootAwaitingSession,
+  releaseUnsentDeferredTarget,
   scheduledWorkingDirSwapReason,
 } from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
@@ -151,10 +152,12 @@ import { sameUsageLimit } from '../utils/cli-usage-limit.js';
 import { t, localeForBot, getDefaultLocale, type Locale } from '../i18n/index.js';
 import { parseWorkingDirList } from '../utils/working-dir.js';
 import { resolveRoleInjection } from './role-resolver.js';
+import { getSessionCompactionObservation } from './cost-calculator.js';
 import { ensureDefaultWhiteboard, getWhiteboard, whiteboardEnabled } from '../services/whiteboard-store.js';
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
 import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './silent-schedule-turns.js';
+import { currentNextStepTurnId, nextStepReplyStartedAt } from './reply-card-turn-ownership.js';
 import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName } from './attachment-path.js';
 import { resolveRegularGroupMode } from '../services/chat-reply-mode-store.js';
 import { beginReplyTargetTurn, pickTurnReplyTarget } from './reply-target.js';
@@ -1100,26 +1103,97 @@ export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: L
   return `<attachments hint="${xmlEscape(t('ai.attach.hint', undefined, locale))}">\n${items.join('\n')}${videoHint}\n</attachments>`;
 }
 
+interface RoleRenderOptions {
+  sessionId: string;
+  cliId?: CliId;
+  sessionBackendType?: BackendType;
+  followUp?: boolean;
+  isAdoptMode?: boolean;
+  traexRpcContext?: boolean;
+  /** Shared only by the inline, hook and RPC views of this one input. */
+  compactDecision?: { value?: { include: boolean; observed?: CliTurnPayload['compactRole'] } };
+}
+
+export function compactRoleDecision(larkAppId: string, opts: RoleRenderOptions): {
+  include: boolean; observed?: CliTurnPayload['compactRole'];
+  /** Full native boundary sequence for start-time continuity checks only. */
+  boundaries?: Array<string | undefined>;
+} {
+  const session = sessionStore.getSession(opts.sessionId);
+  const nativeId = session?.cliSessionId;
+  const cliId = session?.cliLaunchSnapshot?.cliId ?? opts.cliId ?? session?.cliId;
+  const backend = opts.sessionBackendType ?? session?.backendType;
+  const opening = !opts.followUp;
+  // Both dsh runtimes, Codex App and other CLIs without a local counter
+  // deliberately get only the opening. Never guess an unbound Codex rollout.
+  if ((cliId !== 'codex' && cliId !== 'claude-code' && cliId !== 'seed' && cliId !== 'relay')
+    || (backend && !PROMPT_HOOK_LOCAL_BACKENDS.has(backend)) || opts.isAdoptMode || session?.adoptedFrom
+    || (session?.larkAppId && session.larkAppId !== larkAppId)) return { include: opening };
+  let observation: ReturnType<typeof getSessionCompactionObservation> = null;
+  if (cliId !== 'codex' || nativeId) {
+    try {
+      observation = getSessionCompactionObservation({
+        cliId, sessionId: opts.sessionId, cliSessionId: nativeId, cwd: session?.workingDir, larkAppId, fresh: true,
+      });
+    } catch { /* A missing transcript is not a compaction. */ }
+  }
+  if (observation === null && !opening) return { include: false };
+  const rawCount = observation?.count ?? 0;
+  const boundaries = observation?.boundaries ?? [];
+  const saved = session?.compactRoleReceipt;
+  const sameThread = saved?.cliId === cliId && (!saved.nativeId || saved.nativeId === nativeId);
+  const savedAnchor = sameThread ? saved?.boundary : undefined;
+  let epoch = 0;
+  let include = opening;
+  if (saved && sameThread) {
+    // A trusted anchor proves append-only continuity. If it disappeared, the
+    // transcript was reset even when the new count grew back past the old one.
+    // Receipts without an anchor migrate once with fail-open delivery.
+    const reset = saved.count > 0 && (rawCount < saved.count
+      || (!!savedAnchor && !boundaries.includes(savedAnchor)));
+    const continuityUnknown = saved.count > 0 && !savedAnchor && !reset;
+    const newEpoch = reset || continuityUnknown;
+    epoch = (saved.epoch ?? 0) + (newEpoch ? 1 : 0);
+    include ||= newEpoch ? rawCount > 0 : rawCount > saved.count;
+  }
+  const anchor = savedAnchor && boundaries.includes(savedAnchor)
+    ? savedAnchor
+    : [...boundaries].reverse().find((value): value is string => typeof value === 'string' && value.length > 0);
+  const observed = {
+    cliId, nativeId, count: rawCount,
+    ...(epoch > 0 ? { epoch } : {}),
+    ...(anchor ? { boundary: anchor } : {}),
+  };
+  return { include, observed, boundaries };
+}
+
 function renderRoleContextBlock(
   larkAppId: string | undefined,
   chatId: string | undefined,
-  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean },
+  opts: RoleRenderOptions,
 ): string {
   if (!larkAppId || !chatId) return '';
+  const { content, source, injectMode } = resolveRoleInjection(larkAppId, chatId);
+  if (!content || (opts.followUp && injectMode === 'once')) return '';
+  const nativeCompact = injectMode === 'compact' && opts.traexRpcContext;
+  if (injectMode === 'compact' && !nativeCompact) {
+    // Rendering never reserves a boundary. Concurrent prompts may both include
+    // the role until a real start confirms the observed count.
+    const memo = opts.compactDecision ?? {};
+    memo.value ??= compactRoleDecision(larkAppId, opts);
+    if (!memo.value.include) return '';
+  }
 
-  const { content: roleContent, source: roleSource, injectMode } = resolveRoleInjection(larkAppId, chatId);
-  if (!roleContent) return '';
-
-  // "inject once" mode: emit the role only on the opening/refork turn (which
-  // rebuilds the CLI's full context) and skip it on follow-up messages, so a
-  // large persona isn't re-sent every round. Default 'every' keeps re-injecting.
-  if (opts?.followUp && injectMode === 'once') return '';
-
-  const ctx = roleSource === 'team' ? 'team' : 'group';
-  const renderedRoleContent = opts?.escapeTagLikeContent
-    ? escapeXmlTagLikeTokens(roleContent)
-    : roleContent;
-  return `<role context="${ctx}" chat_id="${xmlEscape(chatId)}">\n${renderedRoleContent}\n</role>`;
+  const ctx = source === 'team' ? 'team' : 'group';
+  const renderedRoleContent = opts.traexRpcContext ? escapeXmlTagLikeTokens(content) : content;
+  let compactEpochAttribute = '';
+  if (opts.traexRpcContext) {
+    const session = sessionStore.getSession(opts.sessionId);
+    const receipt = session?.traexNativeContextReceipt;
+    const epoch = receipt && receipt.nativeThreadId === session?.cliSessionId ? receipt.compactionEpoch ?? 0 : 0;
+    compactEpochAttribute = ` compact_epoch="${epoch}"`;
+  }
+  return `<role${nativeCompact && opts.followUp ? ' inject="compact"' : ''}${compactEpochAttribute} context="${ctx}" chat_id="${xmlEscape(chatId)}">\n${renderedRoleContent}\n</role>`;
 }
 
 export function renderProjectGroupModeBlock(
@@ -1240,7 +1314,7 @@ export function renderSuperAgentContextBlock(
 function renderApplicationRoleBlock(
   larkAppId: string | undefined,
   chatId: string | undefined,
-  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean; sessionId?: string; senderOpenId?: string; suppressPersistedSenderFallback?: boolean; omitSteward?: boolean },
+  opts: RoleRenderOptions & { senderOpenId?: string; suppressPersistedSenderFallback?: boolean; omitSteward?: boolean },
 ): string {
   return [
     renderRoleContextBlock(larkAppId, chatId, opts),
@@ -1647,8 +1721,10 @@ function replyDeliveryFor(
   promptInjection?: PromptInjection,
   sessionSandbox?: Session['sandbox'],
   sessionEnv?: { env?: Record<string, string>; envUnset?: readonly string[] },
+  forceTranscript = false,
 ): ReplyDelivery {
   if (!larkAppId || !cliId) return 'send';
+  if (forceTranscript) return 'transcript';
   try {
     return effectiveReplyDelivery(larkAppId, cliId, promptInjection, { sessionSandbox, sessionEnv });
   } catch { return 'send'; }
@@ -1698,6 +1774,10 @@ function frozenSessionEnv(sessionId: string): { env?: Record<string, string>; en
     const ds = registry ? [...registry.values()].find(candidate => candidate.session.sessionId === sessionId) : undefined;
     return ds?.initConfig ? { env: ds.initConfig.env, envUnset: ds.initConfig.envUnset } : undefined;
   } catch { return undefined; }
+}
+
+function frozenSessionSubstituteTranscriptDelivery(sessionId: string): boolean {
+  try { return sessionStore.getSession(sessionId)?.substituteTranscriptDelivery === true; } catch { return false; }
 }
 
 /** All public builders share the durable session policy, including callers
@@ -1808,6 +1888,7 @@ function mergeBackgroundAttachments(current: LarkAttachment[] | undefined, backg
  *  turnId（= 发给 worker 的 turnId，最终成为 managedTurnOrigin.turnId），用于
  *  sidecar 绑定；sessionBackendType 取会话冻结的后端类型（远端后端无本地 hook 进程）。 */
 type NewTopicOpts = {
+  compactDecision?: RoleRenderOptions['compactDecision'];
   /** A workflow node session (design 2026-11-03 §4.2): no workflow discovery
    *  hint and no workflow skill family in the opening input. */
   workflowNodeSession?: boolean;
@@ -1878,7 +1959,7 @@ function buildCompactTraexRoutingHints(
         "For multiline text or any body containing backticks/`$` (even single-line), use quoted heredoc (`<<'EOF'`)/stdin or UTF-8 `--content-file` (never put backticks/`$` inside double quotes, never pass literal \\n or JSON-escaped text). Attach with `--images`, `--files`, or `--videos` plus `--video-covers`.",
         "Example:\n```bash\nbotmux send <<'EOF'\nline 1\nline 2\nEOF\n```",
         'Helpers: `botmux history`; `botmux quoted <message_id>` only when the prompt says a message was quoted; `botmux bots list`.',
-        'Every `botmux send` must choose exactly one: `--mention <open_id:name>`, `--mention-back`, or `--no-mention`; collaboration with another bot requires `--mention`.',
+        'Ordinary text/card finals in the original group location default to the verified human requester when there are no other recipients. Otherwise choose one: `--mention <open_id:name>`, `--mention-back`, or `--no-mention`; collaboration with another bot requires `--mention`.',
         'Respond to addressed messages at least once via `botmux send`; only unrelated messages use final `BOTMUX_NOTHING_TO_SEND`.',
       ]
     : [
@@ -1886,7 +1967,7 @@ function buildCompactTraexRoutingHints(
         "多行或含反引号/`$` 的正文（哪怕只有一行）用单引号 heredoc（`<<'EOF'`）/stdin 或 UTF-8 `--content-file`，禁止把反引号/`$` 放进双引号参数，不得传字面量 `\\n` 或 JSON 转义文本；附件用 `--images`/`--files`/`--videos` 及 `--video-covers`。",
         "示例：\n```bash\nbotmux send <<'EOF'\n第一行\n第二行\nEOF\n```",
         '辅助：`botmux history`；仅在 prompt 提示引用时用 `botmux quoted <message_id>`；查群内 bot 用 `botmux bots list`。',
-        '每次 `botmux send` 必须三选一：`--mention <open_id:名字>` / `--mention-back` / `--no-mention`；与其他 bot 协作必须 `--mention`。',
+        '原群原位置普通文本或卡片 final 可默认提醒已确认的本轮真人发起人（无其他收件人时）。其他情况显式三选一：`--mention <open_id:名字>` / `--mention-back` / `--no-mention`；与其他 bot 协作必须 `--mention`。',
         '发给你的消息至少用 `botmux send` 回应一次；只有完全无关的消息才在 final 输出 `BOTMUX_NOTHING_TO_SEND`。',
       ];
   return [...compact.map(escapeXmlTagLikeTokens), ...preservedConditionalHints];
@@ -1977,7 +2058,7 @@ function buildNewTopicBlocks(
   const noTransport = noTransportOpening;
   const session = sessionStore.getSession(sessionId);
   const tmates = isTMatesPrompt(session, cliId, opts?.larkAppId);
-  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
+  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || session?.substituteTranscriptDelivery === true);
   const attentionSupported = attentionSendSupported({
     noTransport,
     coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
@@ -2106,8 +2187,9 @@ function buildNewTopicBlocks(
   }
 
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
-    escapeTagLikeContent: compactTraexRpcContext,
-    sessionId,
+    traexRpcContext: compactTraexRpcContext,
+    compactDecision: opts?.compactDecision,
+    sessionId, cliId, sessionBackendType: opts?.sessionBackendType,
     senderOpenId: sender?.openId,
     omitSteward: hookMode,
   });
@@ -2303,6 +2385,7 @@ export function buildNewTopicCliInput(
     solo?: boolean;
     selfMention?: { name?: string | null; openId?: string | null };
     traexRpcContextEnabled?: boolean;
+    compactDecision?: RoleRenderOptions['compactDecision'];
     /** opening 轮的权威 turnId（= 发给 worker 的 turnId，最终成为
      *  managedTurnOrigin.turnId）。hook 模式下用于 sidecar 绑定；缺失回退 inline。 */
     turnId?: string;
@@ -2318,6 +2401,7 @@ export function buildNewTopicCliInput(
 ): CliTurnPayload {
   opts = {
     ...opts,
+    compactDecision: {},
     relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, cliId),
     workflowNodeSession: opts?.workflowNodeSession ?? isWorkflowNodeSessionRow(sessionId),
@@ -2336,7 +2420,7 @@ export function buildNewTopicCliInput(
   // 等稳定上下文），不再包 `<user_message>` 外壳。无须注入的 envelope（空）时不落盘
   // sidecar、仍去 `<user_message>`；缺失 turnId、正文/PTY 文本清洗后以 `!`/`/` 开头
   // （防止触发 Claude 交互式 Bash 或原生斜杠命令）或条件不满足/超限时 fail-closed 回退 inline。
-  const hookTurnId = opts?.turnId;
+  const hookTurnId = opts.turnId;
   const codexRpcStructured = codexRpcStructuredInputEnabled({
     cliId, cliPathOverride, sessionBackendType: opts?.sessionBackendType,
     promptInjection: opts?.promptInjection, larkAppId: opts?.larkAppId,
@@ -2410,13 +2494,13 @@ export function buildNewTopicCliInput(
   const roleBlock = zeroInjection
     ? renderStewardContextBlock(opts?.larkAppId, opts?.chatId)
     : renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
-      sessionId,
+      sessionId, cliId, sessionBackendType: opts.sessionBackendType, compactDecision: opts.compactDecision,
       senderOpenId: sender?.openId,
     });
   const whiteboardBlock = zeroInjection ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
-    replyDelivery: replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection),
+    replyDelivery: replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || frozenSessionSubstituteTranscriptDelivery(sessionId)),
     locale,
   });
   const summaryMemoryBlock = zeroInjection ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale);
@@ -2496,6 +2580,7 @@ type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | '
 /** follow-up 构建选项。sessionBackendType 取会话冻结的后端类型（非当前 bot 配置，
  *  那些是 next-session 生效），用于判断该会话是否有本地 Claude hook 进程。 */
 type FollowUpOpts = {
+  compactDecision?: RoleRenderOptions['compactDecision'];
   messageLocation?: InboundMessageLocation;
   promptInjection?: PromptInjection;
   attachments?: LarkAttachment[];
@@ -2550,7 +2635,7 @@ type FollowUpOpts = {
    *  否则提醒与「无事不发」直接矛盾。 */
   omitReminder?: boolean;
   /** The session's frozen launch config writes through TraeX RPC: render the
-   *  self-contained compact envelope (role on every turn). Omitting blocks the
+   *  self-contained envelope for eligible roles. Omitting blocks the
    *  native thread already accepted happens only at the worker's RPC write
    *  edge, never in a payload that is queued, persisted or re-forked. */
   traexRpcContext?: true;
@@ -2559,6 +2644,8 @@ type FollowUpOpts = {
    *  and `<session_id>` once on the respawned turn instead of repeating them
    *  on every ordinary live follow-up. */
   isRefork?: boolean;
+  /** A fresh recovery has no role in its new native thread. */
+  freshConversation?: boolean;
 };
 
 function followUpFormattingBlock(
@@ -2650,13 +2737,18 @@ function buildFollowUpBlocks(
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
   const transcript = tmates
-    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)) === 'transcript');
-  const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
+    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId), session?.substituteTranscriptDelivery === true || opts?.substituteTrigger?.replyAsOwner === true) === 'transcript');
+  const roleCliId = session?.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? session?.cliId;
+  const traexRpcContext = opts?.traexRpcContext ?? (roleCliId === 'traex' && !opts?.isAdoptMode
+    ? traexRpcContextForInput(sessionId, session) : undefined);
+  const bare = transcript && opts?.solo === true && !traexRpcContext;
   const attentionSupported = resolveFollowUpAttentionSupport(sessionId, opts, noTransport, session);
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
-    followUp: !opts?.traexRpcContext,
-    escapeTagLikeContent: !!opts?.traexRpcContext,
-    sessionId,
+    followUp: !opts?.freshConversation,
+    isAdoptMode: opts?.isAdoptMode,
+    traexRpcContext,
+    compactDecision: opts?.compactDecision,
+    sessionId, cliId: opts?.cliId, sessionBackendType: opts?.sessionBackendType,
     senderOpenId: opts?.sender?.openId,
     suppressPersistedSenderFallback: opts?.suppressPersistedSenderFallback,
     omitSteward: hookMode,
@@ -3330,6 +3422,7 @@ function finalizeCliTurnInput(
   userText: string,
   opts: {
     acceptedInput?: AcceptedCommandInput;
+    compactDecision?: RoleRenderOptions['compactDecision'];
     displayText?: string;
     cliId?: string;
     linkRefMode?: LinkRefMode;
@@ -3339,6 +3432,8 @@ function finalizeCliTurnInput(
     attachments?: LarkAttachment[];
   } | undefined,
 ): CliTurnPayload {
+  const observed = opts?.compactDecision?.value?.observed;
+  if (observed && !opts?.acceptedInput) payload = { ...payload, compactRole: observed };
   // Only opt in when ingress retained the original question. A model prompt
   // can include report context, document excerpts, or generated instructions.
   if (opts?.cliId === 'onlyloops' && opts.displayText?.trim()) {
@@ -3358,7 +3453,7 @@ function finalizeCliTurnInput(
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
   }
-  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops') && opts.attachments?.length) {
+  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops' || opts?.cliId === 'linbo') && opts.attachments?.length) {
     const localImages = extractLocalImagePaths(opts.attachments);
     if (localImages?.length) {
       payload = { ...payload, localImages };
@@ -3393,6 +3488,7 @@ function buildFollowUpCliInputUnmarked(
   opts?: FollowUpOpts,
 ): CliTurnPayload {
   opts = { ...opts,
+    compactDecision: {},
     relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, opts?.cliId) };
   const background = backgroundForInput(sessionId, opts.cliId, opts);
@@ -3479,8 +3575,9 @@ function buildFollowUpCliInputUnmarked(
   const roleBlock = zeroInjection
     ? renderStewardContextBlock(opts.larkAppId, opts.chatId)
     : renderApplicationRoleBlock(opts.larkAppId, opts.chatId, {
-      followUp: true,
-      sessionId,
+      followUp: !opts.freshConversation,
+      compactDecision: opts.compactDecision,
+      sessionId, cliId: opts.cliId, sessionBackendType: opts.sessionBackendType,
       senderOpenId: opts.sender?.openId,
       suppressPersistedSenderFallback: opts.suppressPersistedSenderFallback,
     });
@@ -3499,7 +3596,7 @@ function buildFollowUpCliInputUnmarked(
     whiteboardId: opts.whiteboardId,
     noTransport,
     // 续轮：按本会话冻结沙箱判（与 buildFollowUpBlocks 同一口径）。
-    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)),
+    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId), opts.substituteTrigger?.replyAsOwner === true || opts.substituteTrigger?.readOnly !== undefined || frozenSessionSubstituteTranscriptDelivery(sessionId)),
     locale: opts.locale,
   });
   const summaryMemoryBlock = zeroInjection ? '' : renderSummaryMemoryBlock(opts.larkAppId, opts.locale);
@@ -3657,18 +3754,29 @@ export function buildBridgeInputContent(
 /** Sentinel value (CARD_POSTING_SENTINEL from worker-pool) we must skip — it marks an in-flight POST, not a real message_id. */
 const STREAM_CARD_SENTINEL = '__posting__';
 
-/** Structured refork variant. Adopted external CLIs intentionally remain on
- * their existing raw bridge path and never receive a Codex App sidecar.
- *  The compact RPC envelope only applies to a session whose frozen launch config
- *  actually engages RPC: paste/sandbox/isolation/wrapper/startup-command sessions
- *  have no turn/start transport and keep the legacy envelope. */
+function hasTraexCompaction(session: Session | null | undefined): boolean {
+  const receipt = session?.traexNativeContextReceipt;
+  return !!receipt?.compacted && !!session?.cliSessionId && receipt.nativeThreadId === session.cliSessionId;
+}
+
+// Most continuation producers only have a session id. Resolve the frozen
+// transport here so document comments, schedules and card clicks agree.
+function traexRpcContextForInput(sessionId: string, session: Session | null | undefined): true | undefined {
+  if (session?.adoptedFrom) return;
+  const ds = findActiveBySessionId(sessionId);
+  if (ds) return traexRpcContextForSession(ds, 'traex');
+  return hasTraexCompaction(session) ? true : undefined;
+}
+
 export function traexRpcContextForSession(
   ds: DaemonSession,
   cliId: string | undefined,
 ): FollowUpOpts['traexRpcContext'] {
-  if (cliId !== 'traex' || ds.adoptedFrom || !ds.initConfig || !ds.session.cliSessionId) return undefined;
-  if (!codexRpcEligible(ds.initConfig, { sandboxForced: sandboxEnabled() })) return undefined;
-  return true;
+  if (cliId !== 'traex' || ds.adoptedFrom || ds.session.adoptedFrom || !ds.session.cliSessionId) return;
+  // A cold refork has no init yet. Carry the conditional role to the write
+  // edge; both RPC and paste check the actual native thread there.
+  if (hasTraexCompaction(ds.session)) return true;
+  return ds.initConfig && codexRpcEligible(ds.initConfig, { sandboxForced: sandboxEnabled() }) ? true : undefined;
 }
 
 export function buildReforkCliInput(
@@ -3734,7 +3842,7 @@ export function buildReforkCliInput(
     codexAppMessageContext: opts?.codexAppMessageContext,
     solo: ds.soloSession,
     selfMention: opts?.selfMention,
-    traexRpcContext: traexRpcContextForSession(ds, opts?.cliId),
+    traexRpcContext: traexRpcContextForSession(ds, ds.session.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? ds.session.cliId),
     isRefork: true,
   });
 }
@@ -6294,6 +6402,26 @@ function disarmRefusedSilentScheduledTurn(ds: DaemonSession, turnId: string): vo
   sessionStore.updateSession(ds.session);
 }
 
+// beginReplyTargetTurn and rememberLastCliInput replace these fields before
+// persisting. A failed write must also unwind the live worker's replay cursor.
+function snapshotScheduledInput(ds: DaemonSession): () => void {
+  const shared = ['lastUserPrompt', 'lastCliInput', 'lastCliInputIsFollowUp', 'lastHookEnvelope',
+    'lastCliInputTurnId', 'lastCodexAppInput', 'replyThreadAliases', 'currentReplyTarget'] as const;
+  function capture<T extends object>(target: T, keys: (keyof T)[]) {
+    const prior = keys.map(key => [key, target[key]] as const);
+    return () => {
+      for (const [key, value] of prior) {
+        if (value === undefined) delete target[key];
+        else target[key] = value;
+      }
+    };
+  }
+  const restoreLive = capture(ds, [...shared, 'suppressRecoveryCard']);
+  const restoreRow = capture(ds.session, [...shared, 'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough',
+    'lastMessageAt', 'silentScheduleNextStep', 'lastAttachments', 'lastLocalImages']);
+  return () => { restoreLive(); restoreRow(); };
+}
+
 async function releaseStartRefusedForMissingDir(ds: DaemonSession, err: unknown): Promise<void> {
   const { MissingWorkingDirError } = await import('./working-dir-recovery.js');
   if (!(err instanceof MissingWorkingDirError)) return;
@@ -6894,7 +7022,6 @@ export async function executeScheduledTask(
     // the exact scheduledTurnCallers/managed-origin lifetime, not a durable
     // reply-target fallback after that schedule authority has been retired.
     beginReplyTargetTurn(selected, sharedTopicRootId, scheduledTurnId);
-    sessionStore.updateSession(selected.session);
   };
   const settleFollowActiveSession = (): void => {
     if (!followActiveSessionPending) return;
@@ -7002,7 +7129,6 @@ export async function executeScheduledTask(
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
-        markSessionActivity(existing);
         if (runtime?.runId) {
           const authority = getScheduleAuthorityRecord(task.id, larkAppId);
           recordScheduledSessionRun(existing.session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
@@ -7022,7 +7148,6 @@ export async function executeScheduledTask(
           else delete existing.session.deferredScheduleRun.runId;
           sessionStore.updateSession(existing.session);
         }
-        freezeScheduledReplyTarget(existing);
         const input = buildFollowUpCliInput(firePrompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
@@ -7036,7 +7161,40 @@ export async function executeScheduledTask(
           turnId: scheduledTurnId,
           trustedCaller: scheduledTrustedCaller,
         });
-        rememberLastCliInput(existing, task.prompt, input, scheduledTurnId);
+        // A refused fire must not displace the previous input or the button
+        // it owns. Live dispatch and its cold fallback share this admission.
+        if (!(await persistDispatch(existing))) {
+          if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
+          return 'deferred';
+        }
+        if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
+          throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
+        }
+        // Check before replacing activity, route and replay input. Carry only a
+        // still-current reply across consecutive silent fires, never a stale one.
+        const replyTurnId = silent ? currentNextStepTurnId(existing) : undefined;
+        const activityAt = Date.now();
+        const restoreInput = snapshotScheduledInput(existing);
+        try {
+          if (replyTurnId) {
+            // A missed final receipt can leave a marker between two quiet fires.
+            const prior = existing.session.silentScheduleNextStep;
+            const since = prior?.replyTurnId === replyTurnId ? prior.since : activityAt;
+            const replyStartedAt = nextStepReplyStartedAt(existing, replyTurnId);
+            existing.session.silentScheduleNextStep = { replyTurnId, replyStartedAt, scheduledTurnId, at: activityAt, since };
+          } else delete existing.session.silentScheduleNextStep;
+          existing.session.lastMessageAt = new Date(activityAt).toISOString();
+          freezeScheduledReplyTarget(existing);
+          rememberLastCliInput(existing, task.prompt, input, scheduledTurnId);
+        } catch (error) {
+          restoreInput();
+          // Never extend this catch across send/fork: a worker may then own the input.
+          if (!runtime?.runId || !runtime.onBeforeDispatch
+            || !releaseUnsentDeferredTarget(task.id, runtime.runId, task.chatId, scheduledTurnId, larkAppId)) throw error;
+          logger.warn(`[scheduler] Deferred unsent continuation ${task.id} after replay write failed: ${error}`);
+          return 'deferred';
+        }
+        markSessionActivity(existing, activityAt);
         if (silent) armSilentScheduledTurn(existing, scheduledTurnId);
         if (existing.worker && !existing.worker.killed) {
           try {
@@ -7046,11 +7204,6 @@ export async function executeScheduledTask(
             // this is the steady-state path for a recurring task (first fire
             // creates the session, every later fire injects into it), so the
             // failure shape would be "worked once, silently identity-less after".
-            // A refused durable admission must stop before the IPC send.
-            if (!(await persistDispatch(existing))) {
-              if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
-              return 'deferred';
-            }
             if (sendWorkerInput(
               existing,
               input,
@@ -7071,10 +7224,6 @@ export async function executeScheduledTask(
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
         try {
-          if (!(await persistDispatch(existing))) {
-            if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
-            return 'deferred';
-          }
           if (forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId })) {
             noteTurnDispatched(existing, scheduledTurnId);
           }
@@ -7179,6 +7328,7 @@ export async function executeScheduledTask(
     };
     noteTurnStarted(ds, scheduledTurnId);
     freezeScheduledReplyTarget(ds);
+    sessionStore.updateSession(ds.session);
     ensureSessionWhiteboard(ds);
     // Keep the candidate out of the live registry until authorization succeeds.
     // On rejection there is no worker or activation journal to recover: close

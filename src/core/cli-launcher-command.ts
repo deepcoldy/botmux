@@ -44,7 +44,12 @@ export function normalizeLauncherCommand(raw: unknown): string | undefined {
 }
 
 /** These adapters connect to an API/App rather than launch a compatible CLI. */
-export function supportsLocalLauncher(cliId: string, antigravityTransport: 'terminal' | 'acp' = 'terminal'): boolean {
+export function supportsLocalLauncher(
+  cliId: string,
+  antigravityTransport: 'terminal' | 'acp' = 'terminal',
+  doubaoTransport: 'terminal' | 'acp' = 'terminal',
+): boolean {
   return !['mira', 'riff', 'codex-app'].includes(cliId)
-    && !(cliId === 'antigravity' && antigravityTransport === 'acp');
+    && !(cliId === 'antigravity' && antigravityTransport === 'acp')
+    && !(cliId === 'doubao' && doubaoTransport === 'acp');
 }

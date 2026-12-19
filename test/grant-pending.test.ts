@@ -70,6 +70,16 @@ describe('grant-pending', () => {
     expect(isThrottled('a1', 'oc_1', 'ou_g')).toBe(false);
   });
 
+  it('nonce-scoped send-failure cleanup cannot clear a newer pending or denied state', () => {
+    const older = openPending('a1', 'oc_1', 'ou_g');
+    const newer = openPending('a1', 'oc_1', 'ou_g');
+    expect(clearPending('a1', 'oc_1', 'ou_g', older)).toBe(true);
+    expect(checkNonce('a1', 'oc_1', 'ou_g', newer)).toBe(true);
+    markDenied('a1', 'oc_1', 'ou_g');
+    expect(clearPending('a1', 'oc_1', 'ou_g', newer)).toBe(true);
+    expect(throttleReason('a1', 'oc_1', 'ou_g')).toBe('denied');
+  });
+
   it('markDenied invalidates nonce and keeps 10min cooldown', () => {
     const n = openPending('a1', 'oc_1', 'ou_g');
     markDenied('a1', 'oc_1', 'ou_g');
@@ -460,11 +470,11 @@ describe('grant-pending — messages held while a request card is pending', () =
     expect(held).toEqual(Array.from({ length: MAX_HELD_GRANT_MESSAGES }, (_, i) => `om_${i + 1}`));
   });
 
-  it('a carried message that is also the new card\'s trigger is replayed only once', () => {
+  it('a carried message that is also the new card\'s trigger keeps its original arrival position and replays only once', () => {
     deliveredCard();
     hold('om_2');
     const nonce = openPending('a1', 'oc_1', 'ou_bot', 3, ev('om_2'), HOUR);
-    expect(claimIds(nonce)).toEqual({ trigger: 'om_2', held: ['om_1'] });
+    expect(claimIds(nonce)).toEqual({ trigger: 'om_1', held: ['om_2'] });
   });
 
   it('a card replacing a denied entry carries nothing over', () => {

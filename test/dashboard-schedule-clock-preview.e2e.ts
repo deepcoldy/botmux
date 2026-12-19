@@ -15,7 +15,7 @@ const HOST_CLOCK_HELP = zhTr('schedules.form.hostClockHelp');
 const SCHEDULE_HELP_PLACEHOLDER = zhTr('schedules.form.scheduleHelp');
 const SAVE_BUTTON_LABEL = zhTr('schedules.form.save');
 
-describe('one-shot schedule clock preview in Chromium', () => {
+describe('schedule clock preview in Chromium', () => {
   let browser: Browser;
   let page: Page;
   let bundle: string;
@@ -30,7 +30,7 @@ describe('one-shot schedule clock preview in Chromium', () => {
           id: 'clock', name: 'Release review', prompt: 'Review the release plans.',
           schedule: '0 9 * * *', parsed: { kind: 'cron', display: '0 9 * * *' }, enabled: true,
           larkAppId: 'cli_release', executionPosition: 'top-level', chatIds: ['oc_release'],
-        }], 'Asia/Shanghai');
+        }], new URLSearchParams(location.search).get('zone') || 'Asia/Shanghai');
         renderSchedulesPage(document.querySelector('#root'));
       ` },
       bundle: true, write: false, format: 'esm', target: 'es2022', platform: 'browser', loader: { '.css': 'empty' },
@@ -64,11 +64,26 @@ describe('one-shot schedule clock preview in Chromium', () => {
         { chatId: 'oc_release', name: 'Release', memberBots: [{ ...bot, inChat: true }] },
       ], calendars: [], logs: [] } });
     });
-    await page.goto(`${origin}/#/schedules`);
-    await page.locator('.schedule-edit-button').click({ timeout: 3500 });
   });
   afterEach(async () => { await page?.close(); });
   afterAll(async () => { await browser?.close(); });
+
+  async function openEditor(zone = 'Asia/Shanghai') {
+    await page.goto(`${origin}/?zone=${encodeURIComponent(zone)}#/schedules`);
+    await page.locator('.schedule-edit-button').click({ timeout: 3500 });
+    return page.locator('.schedule-form-dialog[open]');
+  }
+
+  it('shows only future runs in both previews during the repeated hour in New York', async () => {
+    // 01:05 EST. The scheduled 01:30 EDT already passed at 05:30 UTC.
+    await page.clock.setFixedTime(new Date('2027-11-07T06:05:00Z'));
+    const dialog = await openEditor('America/New_York');
+    await dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER).fill('30 1 * * *');
+    const dates = [8, 9, 10, 11, 12].map(day => `11/${day}/2027, 1:30:00 AM`);
+    expect(await dialog.locator('.schedule-form-preview').textContent()).toContain(dates[0]);
+    expect(await dialog.locator('.schedule-preview-runs li').allTextContents())
+      .toEqual(dates.map(date => expect.stringContaining(date)));
+  });
 
   it.each([
     untimed,
@@ -85,7 +100,7 @@ describe('one-shot schedule clock preview in Chromium', () => {
   ])(
     'leaves unqualified %s to the host instead of showing an instant computed by the browser',
     async input => {
-      const dialog = page.locator('.schedule-form-dialog[open]');
+      const dialog = await openEditor();
       const field = dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER);
       await field.fill(input);
       await dialog.getByText(HOST_CLOCK_HELP).waitFor({ timeout: 3500 });
@@ -127,7 +142,7 @@ describe('one-shot schedule clock preview in Chromium', () => {
     ['2028-05-15 10:00+08:00 PM', '5/15/2028, 10:00:00 PM'],
     ['2028-05-15 10:00 GMT+0800 (comment) PM', '5/15/2028, 10:00:00 PM'],
   ])('keeps showing a precise preview and original value for %s', async (input, shown) => {
-    const dialog = page.locator('.schedule-form-dialog[open]');
+    const dialog = await openEditor();
     await dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER).fill(input);
     const preview = dialog.locator('.schedule-form-preview');
     await preview.waitFor({ timeout: 3500 });

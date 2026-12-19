@@ -32,4 +32,13 @@ describe('best-effort existing registry context', () => {
     process.env.HOME = home;
     expect(() => useExistingBytedcliConfiguration()).not.toThrow();
   });
+
+  it('isolates a missing/deleted HOME where store construction itself fails', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'host-context-missing-'));
+    homes.push(parent);
+    const missing = join(parent, 'never-existed-home');
+    process.env.HOME = missing;
+    expect(() => useExistingBytedcliConfiguration()).not.toThrow();
+    expect(currentBytedcliRegistry()).toBeUndefined();
+  });
 });

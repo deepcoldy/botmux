@@ -21,6 +21,12 @@ If the person mentioning the bot is not the bot owner, the bot still **replies r
 
 > This zero-command path relies on Feishu pushing the comment event to the bot. If the first mention gets no response, check "One-time setup" below, or register explicitly with `/watch-comment`.
 
+## Let the bot edit the document
+
+Share the document with the bot with edit permission, and install lark-cli in the bot's environment. When the bot owner mentions this bot in a comment and explicitly requests an edit, the bot edits the document directly and replies with a summary. It only answers ordinary questions and other people's comments; an owner comment without a mention of this bot does not authorize edits.
+
+The bot makes local changes only in the requested part of this document, without deleting or resolving comments. Mention it again in the same comment thread to retain context, or bind the document to a topic with `/watch-comment` to share one session across the whole document.
+
 ## Bind to a topic: /watch-comment
 
 To have comments share one AI session with a Feishu topic (for example, a topic already discussing this project), send this in that topic:

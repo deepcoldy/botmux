@@ -15,7 +15,8 @@ import { botDefaultsHref } from './bot-defaults.js';
 import { sessionDetailHref } from './command-palette-sources.js';
 import { loadGroups } from './roles.js';
 import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
-import type { HistoryMessageItem, HistoryReaction } from './session-history/types.js';
+import { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
+import type { HistoryReaction } from './session-history/types.js';
 import {
   SUPERAGENT_SUBSCRIPTION_KINDS,
   isTicketActiveStatus,
@@ -36,196 +37,53 @@ import {
 
 type StatusFilter = 'active' | 'all' | 'closed';
 
-interface TicketHistoryState {
-  sessionId: string;
-  loading: boolean;
-  loadingMore: boolean;
-  messages: HistoryMessageItem[];
-  ownerOpenId?: string;
-  scope: 'chat' | 'thread';
-  hasMore: boolean;
-  pageToken?: string;
-  error?: string;
-}
-
 function TicketConversationPane(props: {
   sessionId?: string;
   ticketId: string;
 }): React.JSX.Element {
   const tr = useT();
   const { sessionId } = props;
-  const [state, setState] = useState<TicketHistoryState | null>(null);
-  const requestGenRef = useRef(0);
+  const {
+    historyState: state,
+    openHistoryById,
+    closeHistoryModal,
+    loadMoreSessionHistory,
+    updateHistoryReactions,
+    refreshHistoryModal,
+  } = useSessionHistoryState();
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const shouldScrollBottomRef = useRef(false);
-
-  const hydrateReactions = useCallback((sid: string, msgs: readonly HistoryMessageItem[], seq: number) => {
-    const ids = msgs
-      .map(m => m.messageId)
-      .filter((id): id is string => typeof id === 'string' && id.length > 0)
-      .slice(-40);
-    if (ids.length === 0) return;
-    void (async () => {
-      try {
-        const r = await fetch(
-          `/api/sessions/${encodeURIComponent(sid)}/history/reactions?messageIds=${encodeURIComponent(ids.join(','))}`,
-          { cache: 'no-store' },
-        );
-        if (requestGenRef.current !== seq || !r.ok) return;
-        const body = await r.json().catch(() => null) as {
-          ok?: boolean;
-          reactions?: Record<string, HistoryReaction[]>;
-        } | null;
-        if (requestGenRef.current !== seq || !body?.reactions) return;
-        const map = body.reactions;
-        setState(prev => {
-          if (!prev || prev.sessionId !== sid || requestGenRef.current !== seq) return prev;
-          return {
-            ...prev,
-            messages: prev.messages.map(m => (
-              m.messageId && Array.isArray(map[m.messageId])
-                ? { ...m, reactions: map[m.messageId] }
-                : m
-            )),
-          };
-        });
-      } catch {
-        // Reactions are best-effort; never fail the main message list.
-      }
-    })();
-  }, []);
-
-  const fetchLatest = useCallback(async (sid: string, opts?: { scrollToBottom?: boolean }) => {
-    const seq = ++requestGenRef.current;
-    shouldScrollBottomRef.current = opts?.scrollToBottom === true;
-    setState(prev => (
-      prev && prev.sessionId === sid
-        ? { ...prev, loading: prev.messages.length === 0, loadingMore: false, error: undefined }
-        : {
-          sessionId: sid,
-          loading: true,
-          loadingMore: false,
-          messages: [],
-          scope: 'thread',
-          hasMore: false,
-        }
-    ));
-    try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/history?limit=80`, { cache: 'no-store' });
-      if (requestGenRef.current !== seq) return;
-      const body = await r.json().catch(() => ({})) as {
-        ok?: boolean;
-        error?: string;
-        message?: string;
-        messages?: HistoryMessageItem[];
-        ownerOpenId?: string;
-        scope?: string;
-        hasMore?: boolean;
-        pageToken?: string;
-      };
-      if (requestGenRef.current !== seq) return;
-      if (!r.ok || body.ok === false || !Array.isArray(body.messages)) {
-        const errText = body.message || body.error || `HTTP ${r.status}`;
-        setState(prev => (
-          prev && prev.sessionId === sid
-            ? { ...prev, loading: false, error: errText }
-            : prev
-        ));
-        return;
-      }
-      const messages = body.messages;
-      setState({
-        sessionId: sid,
-        loading: false,
-        loadingMore: false,
-        messages,
-        ownerOpenId: typeof body.ownerOpenId === 'string' ? body.ownerOpenId : undefined,
-        scope: body.scope === 'chat' ? 'chat' : 'thread',
-        hasMore: Boolean(body.hasMore && body.pageToken),
-        pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
-      });
-      hydrateReactions(sid, messages, seq);
-    } catch (err) {
-      if (requestGenRef.current !== seq) return;
-      setState(prev => (
-        prev && prev.sessionId === sid
-          ? { ...prev, loading: false, error: err instanceof Error ? err.message : String(err) }
-          : prev
-      ));
-    }
-  }, [hydrateReactions]);
+  const pinnedSessionRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!sessionId) {
-      requestGenRef.current += 1;
-      setState(null);
-      return;
+    if (sessionId) openHistoryById(sessionId);
+    else {
+      pinnedSessionRef.current = null;
+      closeHistoryModal();
     }
-    void fetchLatest(sessionId, { scrollToBottom: true });
-  }, [sessionId, fetchLatest]);
+  }, [sessionId, openHistoryById, closeHistoryModal]);
 
+  useEffect(() => () => closeHistoryModal(), [closeHistoryModal]);
+
+  // Pin only the first visible page for a newly selected ticket. Cache hits get
+  // the same bottom anchor, while later SWR/reaction updates preserve reading.
   useEffect(() => {
-    if (!shouldScrollBottomRef.current || !state || state.loading || state.messages.length === 0) return;
-    shouldScrollBottomRef.current = false;
+    if (!state || state.loading || state.messages.length === 0
+      || pinnedSessionRef.current === state.sessionId) return undefined;
+    pinnedSessionRef.current = state.sessionId;
     const frame = window.requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      const element = scrollRef.current;
+      if (element) element.scrollTop = element.scrollHeight;
     });
     return () => window.cancelAnimationFrame(frame);
   }, [state]);
 
-  const handleLoadMore = useCallback(() => {
-    if (!state || state.loading || state.loadingMore || !state.hasMore || !state.pageToken) return;
-    const { sessionId: sid, pageToken } = state;
-    const seq = requestGenRef.current;
-    setState(prev => (prev && prev.sessionId === sid ? { ...prev, loadingMore: true } : prev));
-    void (async () => {
-      try {
-        const r = await fetch(
-          `/api/sessions/${encodeURIComponent(sid)}/history?limit=50&pageToken=${encodeURIComponent(pageToken)}`,
-          { cache: 'no-store' },
-        );
-        if (requestGenRef.current !== seq) return;
-        const body = await r.json().catch(() => ({})) as {
-          ok?: boolean;
-          messages?: HistoryMessageItem[];
-          hasMore?: boolean;
-          pageToken?: string;
-        };
-        if (requestGenRef.current !== seq || !r.ok || body.ok === false || !Array.isArray(body.messages)) {
-          setState(prev => (prev && prev.sessionId === sid ? { ...prev, loadingMore: false } : prev));
-          return;
-        }
-        const older = body.messages;
-        setState(prev => {
-          if (!prev || prev.sessionId !== sid || requestGenRef.current !== seq) return prev;
-          const seen = new Set(prev.messages.map(m => m.messageId).filter(Boolean));
-          const uniqueOlder = older.filter(m => !m.messageId || !seen.has(m.messageId));
-          return {
-            ...prev,
-            loadingMore: false,
-            messages: [...uniqueOlder, ...prev.messages],
-            hasMore: Boolean(body.hasMore && body.pageToken),
-            pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
-          };
-        });
-        hydrateReactions(sid, older, seq);
-      } catch {
-        if (requestGenRef.current !== seq) return;
-        setState(prev => (prev && prev.sessionId === sid ? { ...prev, loadingMore: false } : prev));
-      }
-    })();
-  }, [state, hydrateReactions]);
+  const refresh = useCallback((): Promise<void> => (
+    sessionId ? refreshHistoryModal(sessionId) : Promise.resolve()
+  ), [sessionId, refreshHistoryModal]);
 
   const handleReactionsChange = useCallback((messageId: string, reactions: HistoryReaction[]) => {
-    setState(prev => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        messages: prev.messages.map(m => (m.messageId === messageId ? { ...m, reactions } : m)),
-      };
-    });
-  }, []);
+    if (state?.sessionId) updateHistoryReactions(state.sessionId, messageId, reactions);
+  }, [state?.sessionId, updateHistoryReactions]);
 
   return (
     <div className="sa-history-section">
@@ -241,7 +99,7 @@ function TicketConversationPane(props: {
             type="button"
             className="sa-mini-btn"
             disabled={state?.loading}
-            onClick={() => { void fetchLatest(sessionId); }}
+            onClick={() => { void refresh(); }}
           >
             {tr('superAgent.conversationRefresh')}
           </button>
@@ -256,11 +114,7 @@ function TicketConversationPane(props: {
         ) : state.error ? (
           <div className="sa-history-state is-error">
             <span>{tr('superAgent.conversationLoadFailed')}：{state.error}</span>
-            <button
-              type="button"
-              className="sa-mini-btn"
-              onClick={() => { void fetchLatest(sessionId, { scrollToBottom: true }); }}
-            >
+            <button type="button" className="sa-mini-btn" onClick={() => { void refresh(); }}>
               {tr('superAgent.conversationRetry')}
             </button>
           </div>
@@ -274,10 +128,11 @@ function TicketConversationPane(props: {
             scope={state.scope}
             hasMore={state.hasMore}
             loadingMore={state.loadingMore}
-            onLoadMore={state.hasMore ? handleLoadMore : undefined}
+            loadMoreFailed={state.loadMoreFailed}
+            onLoadMore={state.hasMore ? loadMoreSessionHistory : undefined}
             scrollContainerRef={scrollRef}
             onReactionsChange={handleReactionsChange}
-            onRefreshHistory={() => fetchLatest(sessionId)}
+            onRefreshHistory={refresh}
           />
         )}
       </div>

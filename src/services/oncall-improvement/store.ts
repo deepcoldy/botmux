@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
 import type { RoleInjectMode } from '../../core/role-resolver.js';
+import type { WikiInboxKind } from '../../core/wiki/types.js';
 
 import { publicationPending, type SkillPublication } from './skill-source.js';
 
@@ -48,6 +49,65 @@ export interface FileSnapshot {
   expectedNewSha256: string | null;
 }
 
+export interface ImprovementWikiNote {
+  entity: string;
+  title: string;
+  kind: WikiInboxKind;
+  body: string;
+  confidence: 'low' | 'medium' | 'high';
+  evidenceIds: string[];
+}
+
+export interface AppliedWikiInboxNote {
+  digest: string;
+  /** Normalized content-only fact digest (excludes `proposalId`) for cross-review deduplication. */
+  factDigest?: string;
+  /** Full SHA-256 hex digest of the deterministically rendered UTF-8 Markdown file. */
+  contentSha256?: string;
+  filename: string;
+  entity: string;
+  title: string;
+  truncated?: boolean;
+}
+
+export interface SkippedDuplicateWikiInboxNote {
+  digest: string;
+  factDigest: string;
+  entity: string;
+  title: string;
+  reason: 'duplicate_fact';
+  existingFilename?: string;
+  evidenceIds: string[];
+}
+
+export interface WikiInboxApplyResult {
+  status: 'pending' | 'applied' | 'partial' | 'skipped' | 'failed';
+  notes: AppliedWikiInboxNote[];
+  /** Notes skipped because an identical fact was already applied or staged in this wiki. */
+  duplicates?: SkippedDuplicateWikiInboxNote[];
+  /** Canonical wiki root pinned when this proposal began applying wiki inbox notes. */
+  root?: string;
+  error?: string;
+}
+
+/**
+ * Deterministic fact-level digest over normalized `(kind, entity, title, body)`,
+ * intentionally omitting `proposalId` so identical facts across separate reviews
+ * collapse cleanly while proposal-scoped execution digests stay distinct.
+ */
+export function wikiNoteFactDigest(
+  note: Pick<ImprovementWikiNote, 'kind' | 'entity' | 'title' | 'body'>,
+): string {
+  const normSingle = (value: string) => value.replace(/\r\n?/g, '\n').trim().replace(/\s+/g, ' ').toLowerCase();
+  const normBody = (value: string) => value.replace(/\r\n?/g, '\n').split('\n').map(line => line.trimEnd()).join('\n').trim();
+  return sha256(JSON.stringify([
+    normSingle(note.kind),
+    normSingle(note.entity),
+    normSingle(note.title),
+    normBody(note.body),
+  ]));
+}
+
 export interface ImprovementProposal {
   id: string;
   version: string;
@@ -57,6 +117,14 @@ export interface ImprovementProposal {
   createdAt: number;
   state: 'pending' | 'approved' | 'applying' | 'applied' | 'rejected' | 'superseded' | 'conflict' | 'rolling_back' | 'rolled_back';
   edits: ImprovementEdit[];
+  wikiNotes?: ImprovementWikiNote[];
+  /** Explicit caller confirmation that `wikiNotes` were reviewed and approved for writing to `inbox/`. */
+  includeWikiNotes?: boolean;
+  /** Canonical wiki root pinned at proposal creation so approval cannot be retargeted. */
+  wikiRoot?: string;
+  wikiInbox?: WikiInboxApplyResult;
+  /** A terminal Wiki result still needs a successful Feishu card refresh. */
+  wikiCardRefreshPending?: true;
   selected?: string[];
   coverage: ImprovementCoverage;
   evidence: EvidenceRef[];
@@ -104,8 +172,8 @@ export type ImprovementResultNotice = {
 
 type ImprovementRunOutcome = { error: string } | { coverage: ImprovementCoverage } | { proposal: true };
 
-type ProposalDetails = Pick<ImprovementProposal, 'edits' | 'evidence' | 'coverage' | 'snapshots'>;
-type ProposalIndex = Omit<ImprovementProposal, keyof ProposalDetails> & { targetIds: string[]; hasSnapshot: boolean; terminalSeq?: number };
+type ProposalDetails = Pick<ImprovementProposal, 'edits' | 'wikiNotes' | 'evidence' | 'coverage' | 'snapshots'>;
+type ProposalIndex = Omit<ImprovementProposal, keyof ProposalDetails> & { targetIds: string[]; hasSnapshot: boolean; hasWikiNotes?: boolean; terminalSeq?: number };
 type ManualClaim = { key: string; id: string; at: number };
 
 export interface ImprovementState {
@@ -254,7 +322,7 @@ export class ImprovementStore {
   loadProposal(index: ProposalIndex): ImprovementProposal | undefined {
     try {
       const details = JSON.parse(readFileSync(join(this.detailsDir, this.detailName(index.id)), 'utf8')) as ProposalDetails;
-      const { hasSnapshot, targetIds: _targetIds, terminalSeq: _terminalSeq, ...metadata } = index;
+      const { hasSnapshot, hasWikiNotes: _hasWikiNotes, targetIds: _targetIds, terminalSeq: _terminalSeq, ...metadata } = index;
       return { ...details, ...metadata, snapshots: hasSnapshot ? details.snapshots : undefined };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
@@ -283,16 +351,21 @@ export class ImprovementStore {
   // Called inside transaction, so a detail file is durable before its index is published.
   addProposal(state: ImprovementState, proposal: ImprovementProposal): void {
     if (state.proposals.some(p => p.id === proposal.id)) throw new Error('duplicate_proposal');
-    const { edits, evidence, coverage, snapshots, ...metadata } = proposal;
-    this.writeDetails(proposal.id, { edits, evidence, coverage, snapshots });
-    state.proposals.push({ ...metadata, targetIds: edits.map(edit => edit.targetId), hasSnapshot: !!snapshots?.length });
+    const { edits, wikiNotes, evidence, coverage, snapshots, ...metadata } = proposal;
+    this.writeDetails(proposal.id, { edits, ...(wikiNotes?.length ? { wikiNotes } : {}), evidence, coverage, snapshots });
+    state.proposals.push({
+      ...metadata,
+      targetIds: edits.map(edit => edit.targetId),
+      hasSnapshot: !!snapshots?.length,
+      ...(wikiNotes?.length ? { hasWikiNotes: true } : {}),
+    });
   }
 
   saveSnapshots(index: ProposalIndex, snapshots: FileSnapshot[]): void {
     const proposal = this.loadProposal(index);
     if (!proposal) throw new Error('proposal_details_unavailable');
-    const { edits, evidence, coverage } = proposal;
-    this.writeDetails(index.id, { edits, evidence, coverage, snapshots });
+    const { edits, wikiNotes, evidence, coverage } = proposal;
+    this.writeDetails(index.id, { edits, ...(wikiNotes?.length ? { wikiNotes } : {}), evidence, coverage, snapshots });
     index.hasSnapshot = !!snapshots.length;
   }
 
@@ -308,7 +381,8 @@ export class ImprovementStore {
   }
 
   private stampTerminalTransitions(state: ImprovementState,
-    priorStates: Map<string, ImprovementProposal['state']>, publishing = new Set<string>()): void {
+    priorStates: Map<string, ImprovementProposal['state']>, publishing = new Set<string>(),
+    pendingWiki = new Set<string>()): void {
     // Backfill pre-existing terminal records lacking terminalSeq first so newly transitioned items strictly outrank them.
     for (const item of state.proposals) {
       const prev = priorStates.get(item.id);
@@ -323,7 +397,9 @@ export class ImprovementStore {
       }
       const prev = priorStates.get(item.id);
       const settledPublication = publishing.has(item.id) && !item.publications?.some(publicationPending);
-      if (prev === undefined || prev !== item.state || typeof item.terminalSeq !== 'number' || settledPublication) {
+      const settledWiki = pendingWiki.has(item.id) && item.wikiInbox?.status !== 'pending';
+      if (settledWiki) item.wikiCardRefreshPending = true;
+      if (prev === undefined || prev !== item.state || typeof item.terminalSeq !== 'number' || settledPublication || settledWiki) {
         item.terminalSeq = this.nextTerminalSeq(state);
       }
     }
@@ -344,7 +420,7 @@ export class ImprovementStore {
     const undelivered = new Set(state.resultNotices?.filter(notice => notice.proposal).map(notice => notice.runId));
     const terminal = state.proposals
       .map((proposal, index) => ({ proposal, index }))
-      .filter(({ proposal }) => isTerminal(proposal) && !undelivered.has(proposal.id) && !proposal.publications?.some(publicationPending))
+      .filter(({ proposal }) => isTerminal(proposal) && !undelivered.has(proposal.id) && !proposal.publications?.some(publicationPending) && proposal.wikiInbox?.status !== 'pending')
       .sort((a, b) => ((a.proposal.terminalSeq ?? 0) - (b.proposal.terminalSeq ?? 0)) || (a.index - b.index));
     const expired = new Set(terminal.slice(0, Math.max(0, terminal.length - terminalLimit)).map(({ proposal }) => proposal.id));
     state.proposals = state.proposals.filter(p => !expired.has(p.id));
@@ -387,9 +463,10 @@ export class ImprovementStore {
       const state = this.loadLocked();
       const priorStates = new Map(state.proposals.map(p => [p.id, p.state] as const));
       const publishing = new Set(state.proposals.filter(p => p.publications?.some(publicationPending)).map(p => p.id));
+      const pendingWiki = new Set(state.proposals.filter(p => p.wikiInbox?.status === 'pending').map(p => p.id));
       const { value, changed = true } = fn(state);
       if (changed) {
-        this.stampTerminalTransitions(state, priorStates, publishing);
+        this.stampTerminalTransitions(state, priorStates, publishing, pendingWiki);
         this.prune(state);
         this.write(this.path, state);
         this.sweep(state);

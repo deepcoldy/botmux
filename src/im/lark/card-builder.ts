@@ -46,7 +46,7 @@ import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
-import { buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { buildTaskProgressElements, codexProgressSummary, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
@@ -57,6 +57,12 @@ import {
 } from '../../adapters/backend/remote-runner-protocol.js';
 import { remoteReopenHint, type RemoteReopenPlace } from '../../core/remote-runner-reopen.js';
 import { isLocalAddressUrl, redactLocalEndpointSpans, sanitizeLocalAddressText } from './local-address-policy.js';
+import {
+  normalizeGrantTargetIdentity,
+  normalizeGrantTargetName,
+  shortGrantOpenId,
+  type GrantTarget,
+} from './grant-target.js';
 
 function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -505,6 +511,28 @@ export function buildConfigTextCard(data: ConfigCardData, locale?: Locale): stri
 
 export function getCliDisplayName(cliId: CliId): string {
   return CLI_DISPLAY_NAMES[cliId] ?? cliId;
+}
+
+export function buildGroupJoinStatusCard(
+  botName: string,
+  status: 'working' | 'completed' | 'incomplete',
+  locale?: Locale,
+  customBody?: string,
+): string {
+  const body = customBody || t(status === 'working' ? 'card.group_join.body_working' : 'card.group_join.body',
+    undefined, locale);
+  return JSON.stringify(wideCard({
+    header: cardHeader(t(`card.group_join.${status}`, undefined, locale),
+      status === 'working' ? 'blue' : status === 'completed' ? 'green' : 'grey'),
+    elements: [{
+      tag: 'div',
+      text: {
+        tag: 'plain_text',
+        content: body.replaceAll('{botName}', () => botName),
+      },
+    }],
+    extraConfig: { update_multi: true },
+  }));
 }
 
 /** Escape Lark markdown special characters in user-controlled strings.
@@ -1131,6 +1159,7 @@ export interface ActivityCardLabel {
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
+  queuedMessages?: number;
   workerAlive?: true;
   /** Cross-cutting Remote Runner TODO snapshot may ride the same rebuild label. */
   todos?: RemoteRunnerTurnTodos;
@@ -1383,14 +1412,16 @@ function pushStreamBody(
   if (hasActivity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
-    const hint = (cliId === 'codex-app' || cliId === 'antigravity')
+    const hint = (cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity')
       && (activity.progressAgeSeconds ?? activity.elapsedSeconds) >= 90
       ? ' · ' + t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale)
       : '';
     const progress = activity.progressAgeSeconds === undefined ? ''
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
+    const queue = activity.queuedMessages === undefined || activity.queuedMessages <= 0 ? ''
+      : ` · ${t('card.status.queued_messages', { count: activity.queuedMessages }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
-      content: `<font color='grey'>${elapsed}${worker}${progress}${hint}</font>` });
+      content: `<font color='grey'>${elapsed}${worker}${progress}${queue}${hint}</font>` });
   }
   const todos = remoteTurnTodos(activity);
   if (todos) {
@@ -1431,16 +1462,21 @@ function pushStreamBody(
     const note = (content: string) => ({
       tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
     });
-    elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+    const summary = (cliId === 'codex' || cliId === 'codex-app') && !usage?.taskProgress?.todos && notes.length > 1
+      ? codexProgressSummary(null, notes, locale === 'en') : undefined;
+    const showSummary = summary && summary.split('\n').length > 2;
+    if (showSummary) elements.push({ ...note(summary), element_id: `${TASK_PROGRESS_STREAM_ELEMENT_ID}_summary` });
+    else elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
       note(notes[notes.length - 1]));
     if (notes.length > 1) elements.push({
       tag: 'collapsible_panel', expanded: false,
       header: {
-        title: { tag: 'plain_text', content: locale === 'en' ? 'Earlier progress' : '此前进展' },
+        title: { tag: 'plain_text', content: showSummary ? (locale === 'en' ? 'All updates' : '完整进展')
+          : locale === 'en' ? 'Earlier progress' : '此前进展' },
         icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
         icon_position: 'right', icon_expanded_angle: -180,
       },
-      elements: notes.slice(0, -1).reverse().map(note),
+      elements: (showSummary ? notes.slice() : notes.slice(0, -1)).reverse().map(note),
     });
   }
   if (usage?.taskProgress) {
@@ -1448,6 +1484,7 @@ function pushStreamBody(
     const planElements = buildTaskProgressElements(usage.taskProgress, {
       elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
       collapsed: settledIdle,
+      codexSummary: (cliId === 'codex' || cliId === 'codex-app') && status !== 'idle',
       locale: locale === 'en' ? 'en' : 'zh',
       schemaVersion: '1.0',
     });
@@ -1560,6 +1597,7 @@ export function buildStreamingCard(
     ...(cardNonce ? { card_nonce: cardNonce } : {}),
   };
   const displayStatus = status === 'limited' && usageLimit?.retryReady ? 'retry_ready' : status;
+  const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
   const backgroundWait = backgroundWaitCount(status, silentIdle) !== undefined;
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
 
@@ -2033,10 +2071,10 @@ export function buildStreamingCard(
     // are group-visible mutable UI, so this is part of their wire contract.
     extraConfig: { update_multi: true },
     header: cardHeader(
-      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
+      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${quietApp ? t('card.status.waiting_progress', undefined, locale) : streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
       backgroundWait ? BACKGROUND_WAIT_TEMPLATE
         : recoveryWait ? RECOVERY_WAIT_TEMPLATE
-          : STREAM_STATUS_TEMPLATE_MAP[displayStatus],
+          : STREAM_STATUS_TEMPLATE_MAP[quietApp ? 'working' : displayStatus],
     ),
     elements,
   });
@@ -2534,7 +2572,7 @@ export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: strin
 export interface GrantCardOpts {
   ownerOpenId: string;
   /** 待授权目标，支持一次 /grant @a @b 多目标；owner 点一次范围对全部生效。 */
-  targets: Array<{ openId: string; name: string }>;
+  targets: GrantTarget[];
   chatId: string;
   nonce: string;
   /** 'request' = 无权限者自助申请；'owner' = owner 主动 /grant。仅文案不同。 */
@@ -2551,27 +2589,41 @@ export interface GrantCardOpts {
 
 export type GrantCardDelivery = 'dm_p2p' | 'dm_group';
 
+/** 申请卡优先展示真实姓名且不 @ 申请人；只有确知真人且名字全无着落时才用原生 <at>。
+ *  unknown/bot 没有名字时保留纯文本缩略身份，避免为了一个占位名唤醒未知 bot。 */
+function renderGrantRequestTarget(target: GrantTarget): string {
+  const name = normalizeGrantTargetName(target.name, target.openId);
+  if (name) return `**${escapeMd(name)}**`;
+  if (target.identity === 'human') return `<at id=${target.openId}></at>`;
+  return `**${escapeMd(shortGrantOpenId(target.openId))}**`;
+}
+
 /** 授权卡片：有效期与消息额度并列展示，owner 一次提交两项限制。 */
 export function buildGrantCard(o: GrantCardOpts, locale?: Locale): string {
-  const names = o.targets.map(t => `**${escapeMd(t.name)}**`).join('、');
+  const names = o.targets.map(renderGrantRequestTarget).join('、');
   const single = o.targets[0];
+  const singleName = single ? renderGrantRequestTarget(single) : '';
   const body = o.mode === 'request' && o.delivery === 'dm_p2p'
-    ? t('card.grant.body_request_p2p', { name: escapeMd(single?.name ?? '') }, locale)
+    ? t('card.grant.body_request_p2p', { name: singleName }, locale)
     : o.mode === 'request' && o.delivery === 'dm_group'
-    ? t('card.grant.body_request_remote', { name: escapeMd(single?.name ?? ''), chat: escapeMd(o.chatName ?? '') }, locale)
+    ? t('card.grant.body_request_remote', { name: singleName, chat: escapeMd(o.chatName ?? '') }, locale)
     : o.mode === 'request'
-    ? t('card.grant.body_request', { name: escapeMd(single?.name ?? ''), owner: o.ownerOpenId }, locale)
+    ? t('card.grant.body_request', { name: singleName, owner: o.ownerOpenId }, locale)
     : o.targets.length > 1
       ? t('card.grant.body_owner_multi', { names, owner: o.ownerOpenId }, locale)
-      : t('card.grant.body_owner', { name: escapeMd(single?.name ?? ''), owner: o.ownerOpenId }, locale);
+      : t('card.grant.body_owner', { name: singleName, owner: o.ownerOpenId }, locale);
   const durationMs = o.durationMs ?? DEFAULT_GRANT_DURATION_MS;
   // 夹取到卡片可提交区间：历史 messageQuota.defaultLimit（parser 无上限）若 >MAX，
   // 直接透传会让初值超过 normalize 上限 → owner 一点授权就报「参数无效」发不出。
   const quota = clampGrantQuotaForCard(o.quota ?? DEFAULT_GRANT_QUOTA);
-  // target_names 与 target_open_ids 同序：授权成功后据此把目标登记进 observed 花名册。
+  // target_names 与 target_open_ids 同序；未解析的名字留空，绝不把 masked open_id 当姓名持久化。
+  // target_identities 把入站 sender_type / 群成员等已确认事实带过审批回调；旧卡没有该字段时回调查询兼容。
+  const identities = o.targets.map(t => normalizeGrantTargetIdentity(t.identity));
+  const hasIdentityFacts = o.targets.some(t => t.identity !== undefined);
   const v = {
     target_open_ids: o.targets.map(t => t.openId),
-    target_names: o.targets.map(t => t.name),
+    target_names: o.targets.map(t => normalizeGrantTargetName(t.name, t.openId) ?? ''),
+    ...(hasIdentityFacts ? { target_identities: identities } : {}),
     chat_id: o.chatId,
     nonce: o.nonce,
     mode: o.mode,
@@ -3143,16 +3195,21 @@ function formatGrantExpiry(expiresAt: number, locale?: Locale): string {
   return new Date(expiresAt).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN', { hour12: false });
 }
 
-/** 被授权目标的 @ 渲染：bot 有名字用纯文本(不 <at> 免唤醒对方)，真人/无名字 bot 用 <at> 点名。 */
-type GrantTargetEntry = { openId: string; name?: string; isBot?: boolean };
+/** 被授权目标渲染：真人始终由飞书原生 <at> 显示真实姓名；确认的 bot 只用纯文本，绝不唤醒。
+ *  unknown 有真实名字时用纯文本（避免误 @ 潜在 bot）；连名字也没有时保留旧卡的 <at> 可读性兜底。
+ *  isBot 仅兼容既有调用方，新链路使用 identity 三态，不能把一次查询失败折叠成 bot。 */
+export type GrantTargetEntry = GrantTarget & { isBot?: boolean };
 function renderGrantAtMentions(target: string | string[] | GrantTargetEntry[]): string {
-  const entries = (Array.isArray(target) ? target : [target]).map(tt =>
-    typeof tt === 'string' ? { openId: tt, name: undefined as string | undefined, isBot: false } : tt);
-  return entries.map(e =>
-    e.isBot && e.name && e.name.length > 0
-      ? e.name
-      : `<at id=${e.openId}></at>`,
-  ).join(' ');
+  const entries: GrantTargetEntry[] = (Array.isArray(target) ? target : [target]).map(tt =>
+    typeof tt === 'string' ? { openId: tt } : tt);
+  return entries.map(e => {
+    // 未带任何身份字段的历史调用方沿用旧的真人/@ 默认；只有新回调明确给出 unknown 才是三态未知。
+    const identity = e.identity ?? (e.isBot === true ? 'bot' : 'human');
+    if (identity === 'human') return `<at id=${e.openId}></at>`;
+    const name = normalizeGrantTargetName(e.name, e.openId);
+    if (identity === 'bot') return name ?? shortGrantOpenId(e.openId);
+    return name ?? `<at id=${e.openId}></at>`;
+  }).join(' ');
 }
 
 /** 授权处置后的终态卡（无按钮，防重复点击）。授权成功(chat/global)时**就地 patch 原卡**即为

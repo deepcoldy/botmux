@@ -11,10 +11,13 @@ import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.
 import { botHomePath } from '../src/adapters/cli/read-isolation.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import type { DaemonSession } from '../src/core/types.js';
-import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot, type BotConfig } from '../src/bot-registry.js';
+import { __testOnly_resetBotRegistry, getBotClient, loadBotConfigs, registerBot, type BotConfig } from '../src/bot-registry.js';
+import { getCachedChatName, getChatNameAndMode } from '../src/im/lark/client.js';
+import { oncallReportHint } from '../src/im/lark/oncall-trace-origin.js';
+import { DEFAULT_TRACE_GROUP_NAME_REGEX } from '../src/utils/trace-group-regex.js';
 import {
-  captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceClosedBestEffort, recordOncallTraceTurn, recordOncallTraceTurnBestEffort,
-  suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
+  captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallPromptEligible, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceClosedBestEffort, recordOncallTraceTurn, recordOncallTraceTurnBestEffort,
+  shouldResolveGroupChatNameForTrace, suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
 } from '../src/services/oncall-trace.js';
 import { readOncallTraces, expireOncallTraces } from '../src/services/oncall-trace-view.js';
 import * as traceRepos from '../src/services/oncall-trace-repo.js';
@@ -240,6 +243,211 @@ describe('Oncall trace selection and path validation', () => {
     expect(isOncallTraceEligible({ ...bot, defaultOncall: { ...defaultOncall, enabled: false } }, session)).toBe(false);
     expect(isOncallTraceEligible({ ...bot, defaultOncall: { ...defaultOncall, traceDir: ' ' } }, session)).toBe(false);
     expect(ensureSessionOncallTraceDir({ bot, session: { ...session, chatType: 'p2p' }, protection })).toBeUndefined();
+  });
+});
+
+describe('ordinary group trace recording', () => {
+  beforeEach(() => {
+    bot.defaultOncall = { enabled: false, since: 1, workingDir: '', traceDir: join(dir, 'trace'),
+      traceGroupNameRegexEnabled: true, traceGroupNameRegex: DEFAULT_TRACE_GROUP_NAME_REGEX };
+    session.chatId = 'oc_unbound';
+    session.chatDisplayName = '服务告警';
+  });
+
+  it('keeps simultaneous alerts in separate thread archives, then lists, reads and expires them', async () => {
+    const other = { ...session, sessionId: 'second01-alert', rootMessageId: 'om_second' };
+    const paths = [prepare(session), prepare(other)];
+    expect(paths[0]).not.toEqual(paths[1]);
+    await Promise.all([record('om_first'), record('om_second', 1, other)]);
+    const rows = [session, other];
+    for (const [index, row] of rows.entries()) {
+      expect(readMeta(paths[index])).toMatchObject({ sessionId: row.sessionId, rootMessageId: row.rootMessageId,
+        chatName: '服务告警', turnCount: 1 });
+      expect(readEvents(paths[index])).toMatchObject([{ turnId: row.rootMessageId }]);
+      expect(await readOncallTraces(bot, rows, protection, row.sessionId)).toMatchObject({ row: { sessionId: row.sessionId } });
+    }
+    expect(await readOncallTraces(bot, rows, protection)).toMatchObject({ rows: expect.arrayContaining(
+      rows.map(row => expect.objectContaining({ sessionId: row.sessionId }))) });
+    await recordOncallTraceClosed({ bot, session, reason: 'closed', now: later });
+    const closed = { ...session, status: 'closed' as const, closedAt: later.toISOString() };
+    bot.defaultOncall!.traceRetentionDays = 7;
+    await expireOncallTraces(bot, [closed, other], () => closed, later.getTime() + 8 * 86400000);
+    expect(existsSync(join(paths[0], 'events.jsonl'))).toBe(false);
+    expect(readMeta(paths[0]).expired).toBe(true);
+    expect(readEvents(paths[1])).toHaveLength(1);
+  });
+
+  it.each([['服务值班', DEFAULT_TRACE_GROUP_NAME_REGEX], ['Core P0', DEFAULT_TRACE_GROUP_NAME_REGEX],
+    ['Ops-42', '^ops-\\d+$']])('records %s without an Oncall binding', (name, pattern) => {
+    bot.defaultOncall!.traceGroupNameRegex = pattern;
+    session.chatDisplayName = name;
+    expect(readMeta(prepare()).chatName).toBe(name);
+  });
+
+  it('never uses a message title, private display name or unsafe pattern to allocate a directory', () => {
+    session.title = 'P0 告警';
+    for (const patch of [{ chatDisplayName: '日常讨论' }, { chatDisplayName: undefined }, { chatType: 'p2p' }] as const) {
+      expect(ensureSessionOncallTraceDir({ bot, session: { ...session, ...patch }, protection })).toBeUndefined();
+    }
+    for (const pattern of ['[', '(告警+)+', undefined]) {
+      bot.defaultOncall!.traceGroupNameRegex = pattern;
+      expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBeUndefined();
+    }
+    expect(readdirSync(join(dir, 'trace'))).toEqual([]);
+  });
+
+  it('keeps a retained rule inactive while its switch is off: no admission, directory or hint', () => {
+    bot.defaultOncall!.traceGroupNameRegexEnabled = false;
+    // The pattern is still stored (stop-recording keeps it), but the switch is
+    // the admission gate; dropping it would record a group the user turned off.
+    expect(isOncallTraceEligible(bot, session)).toBe(false);
+    expect(oncallReportHint(bot, session.chatId, 'group', false, session.chatDisplayName)).toBe('');
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBeUndefined();
+    expect(readdirSync(join(dir, 'trace'))).toEqual([]);
+  });
+
+  it('leaves legacy unbound groups excluded and keeps bound groups eligible despite a broken filter', () => {
+    bot.defaultOncall = { enabled: true, workingDir: join(dir, 'project'), since: 1, traceDir: join(dir, 'trace') };
+    expect(isOncallTraceEligible(bot, session)).toBe(false);
+    bot.defaultOncall.traceGroupNameRegexEnabled = true;
+    bot.defaultOncall.traceGroupNameRegex = '[';
+    expect(isOncallTraceEligible(bot, { ...session, chatId: 'oc_traced' })).toBe(true);
+    expect(isOncallTraceEligible(bot, session)).toBe(false);
+    bot.defaultOncall.traceGroupNameRegex = '告警';
+    expect(isOncallTraceEligible(bot, session)).toBe(true);
+  });
+
+  it('shares cold lookups by app and chat, prefers the durable name and ignores stale cache entries', async () => {
+    const app = bot.larkAppId;
+    const chatId = 'oc_cold';
+    const target = { chatId, chatType: 'group' as const };
+    const request = vi.spyOn(getBotClient(app), 'request').mockResolvedValue({
+      code: 0, data: { name: '  服务告警  ', group_message_type: 'thread' },
+    });
+    expect(isOncallTraceEligible(bot, target)).toBe(false);
+    const lookups = await Promise.all([getChatNameAndMode(app, chatId), getChatNameAndMode(app, chatId)]);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(lookups).toEqual(Array(2).fill({ name: '服务告警', mode: 'topic' }));
+    expect(getCachedChatName('another_app', chatId)).toBeUndefined();
+    expect(isOncallTraceEligible(bot, target)).toBe(true);
+    expect(isOncallTraceEligible(bot, { ...target, chatDisplayName: '日常' })).toBe(false);
+    expect(oncallReportHint(bot, chatId, 'group')).toBeTruthy();
+    session.chatId = chatId;
+    session.chatDisplayName = undefined;
+    expect(readMeta(prepare()).chatName).toBe('服务告警');
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
+    expect(isOncallTraceEligible(bot, target)).toBe(false);
+    expect(isOncallTraceEligible(bot, session)).toBe(true);
+    expect(oncallReportHint(bot, chatId, 'group', true, '服务告警')).toBeTruthy();
+    await getChatNameAndMode(app, chatId);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('supports traceScope all_chats, traceIncludePrivate opt-in, traceMode tagging and p2p followup exclusion', async () => {
+    const p2p = { ...session, sessionId: 'p2p-session-1', chatId: 'oc_dm_user1', chatType: 'p2p' as const, scope: 'chat' as const, chatDisplayName: 'Alice Wang', title: 'Private secret question' };
+    const casual = { ...session, sessionId: 'group-casual-1', chatId: 'oc_casual', chatType: 'group' as const, chatDisplayName: 'Lunch' };
+
+    // oncall_only ignores traceIncludePrivate and unbound groups.
+    bot.defaultOncall = { enabled: true, workingDir: join(dir, 'project'), since: 1, traceDir: join(dir, 'trace'), traceScope: 'oncall_only', traceIncludePrivate: true };
+    expect(isOncallTraceEligible(bot, casual)).toBe(false);
+    expect(isOncallTraceEligible(bot, p2p)).toBe(false);
+    expect(isOncallTraceEligible(bot, { ...casual, chatId: 'oc_traced' })).toBe(true);
+    const oncallPath = prepare({ ...casual, sessionId: 'oncall-1', chatId: 'oc_traced' });
+    expect(readMeta(oncallPath)).toMatchObject({ traceMode: 'oncall', chatType: 'group' });
+
+    // group_regex + traceIncludePrivate allows p2p and matching groups only.
+    bot.defaultOncall = { enabled: false, workingDir: '', since: 1, traceDir: join(dir, 'trace'), traceScope: 'group_regex', traceGroupNameRegex: '^ops', traceIncludePrivate: true, traceChatFollowup: { enabled: true, delayHours: 1, maxMessages: 10, maxBytes: 4096 } };
+    expect(isOncallTraceEligible(bot, casual)).toBe(false);
+    expect(isOncallTraceEligible(bot, p2p)).toBe(true);
+    expect(isOncallTraceEligible(bot, { ...p2p, chatType: 'p2p' })).toBe(true);
+    const p2pPath = prepare(p2p);
+    // p2p folder name must not embed real user name or private prompt title.
+    expect(basename(p2pPath)).not.toContain('Alice');
+    expect(basename(p2pPath)).not.toContain('Private');
+    expect(readMeta(p2pPath)).toMatchObject({ traceMode: 'general', chatType: 'p2p' });
+    const later = new Date(start.getTime() + 60_000);
+    await recordOncallTraceClosed({
+      bot, session: { ...p2p, oncallTraceDir: p2pPath, status: 'closed', closedAt: later.toISOString(), lastTurn: { outcome: 'delivered', at: later.getTime(), deliveredAt: later.getTime() } as any },
+      reason: 'closed', now: later,
+    });
+    expect(readMeta(p2pPath)).toMatchObject({ status: 'closed' });
+    expect(readMeta(p2pPath).chatFollowup).toBeUndefined();
+
+    // all_chats admits all groups and p2p only when traceIncludePrivate is true.
+    bot.defaultOncall = { enabled: false, workingDir: '', since: 1, traceDir: join(dir, 'trace'), traceScope: 'all_chats', traceIncludePrivate: false };
+    expect(isOncallTraceEligible(bot, casual)).toBe(true);
+    expect(isOncallTraceEligible(bot, p2p)).toBe(false);
+    const casualPath = prepare(casual);
+    expect(readMeta(casualPath)).toMatchObject({ traceMode: 'general', chatType: 'group' });
+    // Protected results stay fail-closed.
+    writeFileSync(join(casualPath, 'meta.json'), JSON.stringify({
+      ...readMeta(casualPath), loadedSkills: [{ name: 'triage', path: '/secret/triage/SKILL.md', sha256: 'a'.repeat(64) }],
+    }));
+    const listed = await readOncallTraces(bot, [
+      { ...p2p, oncallTraceDir: p2pPath, oncallTraceRoot: join(dir, 'trace'), status: 'closed', closedAt: later.toISOString() },
+      { ...casual, oncallTraceDir: casualPath, oncallTraceRoot: join(dir, 'trace') },
+      { ...casual, sessionId: 'oncall-1', chatId: 'oc_traced', oncallTraceDir: oncallPath, oncallTraceRoot: join(dir, 'trace') },
+    ], protection);
+    expect(listed && 'rows' in listed).toBe(true);
+    if (listed && 'rows' in listed) {
+      expect(listed.rows.find(r => r.sessionId === p2p.sessionId)).toMatchObject({ traceMode: 'general', chatType: 'p2p', status: 'closed' });
+      expect(listed.rows.find(r => r.sessionId === casual.sessionId)).toMatchObject({ traceMode: 'general', chatType: 'group', status: 'active', skills: ['triage'] });
+      expect(listed.rows.find(r => r.sessionId === 'oncall-1')).toMatchObject({ traceMode: 'oncall', chatType: 'group', status: 'active' });
+    }
+    const restricted = await readOncallTraces(bot, [{ ...casual, oncallTraceDir: casualPath, oncallTraceRoot: join(dir, 'trace') }], { sessionHasProtection: () => true });
+    expect(restricted && 'rows' in restricted && restricted.rows[0]?.skills).toBeUndefined();
+
+    // Retention expires closed p2p traces as well.
+    bot.defaultOncall.traceRetentionDays = 7;
+    const closedP2p = { ...p2p, oncallTraceDir: p2pPath, oncallTraceRoot: join(dir, 'trace'), status: 'closed' as const, closedAt: later.toISOString() };
+    await expireOncallTraces(bot, [closedP2p], () => closedP2p, later.getTime() + 8 * 86400000);
+    expect(readMeta(p2pPath).expired).toBe(true);
+  });
+
+  it('keeps prompt hints scoped to bound Oncall and matching group_regex, fails closed on missing regex or invalid scope, and tags legacy unbound groups unknown', async () => {
+    const traceDir = join(dir, 'trace');
+    // group_regex without regex rejects p2p even when traceIncludePrivate=true.
+    bot.defaultOncall = { enabled: false, workingDir: '', since: 1, traceDir, traceScope: 'group_regex', traceIncludePrivate: true };
+    expect(isOncallTraceEligible(bot, { chatId: 'oc_dm', chatType: 'p2p' })).toBe(false);
+    expect(shouldResolveGroupChatNameForTrace(bot, 'oc_any', 'group')).toBe(false);
+
+    // Invalid traceScope mixed with legacy regex flag fails closed for ordinary groups and p2p.
+    bot.defaultOncall = {
+      enabled: true, workingDir: join(dir, 'project'), since: 1, traceDir,
+      traceScope: 'invalid' as any, traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops', traceIncludePrivate: true,
+    };
+    expect(isOncallTraceEligible(bot, { chatId: 'oc_ops', chatType: 'group', chatDisplayName: 'ops-1' })).toBe(false);
+    expect(isOncallTraceEligible(bot, { chatId: 'oc_dm', chatType: 'p2p' })).toBe(false);
+    expect(isOncallTraceEligible(bot, { chatId: 'oc_traced', chatType: 'group' })).toBe(true);
+
+    // all_chats records unbound groups silently without Oncall prompt injection.
+    bot.defaultOncall = {
+      enabled: true, workingDir: join(dir, 'project'), since: 1, traceDir,
+      traceScope: 'all_chats', traceGroupNameRegex: '^ops', traceIncludePrivate: true,
+    };
+    expect(isOncallTraceEligible(bot, { chatId: 'oc_casual', chatType: 'group', chatDisplayName: 'ops-chat' })).toBe(true);
+    expect(isOncallPromptEligible(bot, { chatId: 'oc_casual', chatType: 'group', chatDisplayName: 'ops-chat' })).toBe(false);
+    expect(isOncallPromptEligible(bot, { chatId: 'oc_dm', chatType: 'p2p' })).toBe(false);
+    expect(isOncallPromptEligible(bot, { chatId: 'oc_traced', chatType: 'group' })).toBe(true);
+
+    // group_regex without legacy boolean still requests cold group-name lookup and injects hint on match.
+    bot.defaultOncall = { enabled: false, workingDir: '', since: 1, traceDir, traceScope: 'group_regex', traceGroupNameRegex: '^ops' };
+    expect(shouldResolveGroupChatNameForTrace(bot, 'oc_cold_ops', 'group')).toBe(true);
+    expect(isOncallPromptEligible(bot, { chatId: 'oc_cold_ops', chatType: 'group', chatDisplayName: 'ops-prod' })).toBe(true);
+    expect(isOncallPromptEligible(bot, { chatId: 'oc_cold_other', chatType: 'group', chatDisplayName: 'lunch' })).toBe(false);
+
+    // Legacy trace without traceMode: unbound group -> unknown, bound group -> oncall, p2p -> general.
+    bot.defaultOncall = { enabled: true, workingDir: join(dir, 'project'), since: 1, traceDir, traceScope: 'all_chats', traceIncludePrivate: true };
+    const legacyGroup = { ...session, sessionId: 'legacy-grp', chatId: 'oc_unbound_legacy', chatType: 'group' as const };
+    const legacyGroupPath = prepare(legacyGroup);
+    const legacyMeta = readMeta(legacyGroupPath);
+    delete (legacyMeta as any).traceMode;
+    delete (legacyMeta as any).chatType;
+    writeFileSync(join(legacyGroupPath, 'meta.json'), JSON.stringify(legacyMeta));
+    const listed = await readOncallTraces(bot, [
+      { ...legacyGroup, oncallTraceDir: legacyGroupPath, oncallTraceRoot: traceDir },
+    ], protection);
+    expect(listed && 'rows' in listed && listed.rows[0]?.traceMode).toBe('unknown');
   });
 });
 

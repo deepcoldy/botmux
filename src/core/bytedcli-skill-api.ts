@@ -171,30 +171,41 @@ function decodeInvocationInput(invocation: BytedcliConfiguredApiInvocation, flag
 
 export function matchSkillApi(rawArgv: readonly string[], inputs: BytedcliExecInputs = {}, definitions: readonly BytedcliConfiguredApiCommand[] = definitionsNow()): SkillApiMatch | undefined {
   const argv = rawArgv.flatMap(arg => arg.startsWith('--') && arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg]);
-  const applicable=definitions.flatMap(definition=>definition.invocations.filter(invocation=>{
+  // Evaluate every matching invocation/path pair. A shorter path or an alternate
+  // signature that cannot fully parse is not a successful candidate, but it also
+  // must not hide a later candidate that can parse. Only a unique complete match
+  // is executable; zero or multiple complete matches remain fail-closed.
+  const candidates=definitions.flatMap(definition=>definition.invocations.flatMap(invocation=>{
     const loose=looseInvocation(argv,invocation);
-    return [invocation.path,...invocation.aliases??[]].some(path=>path.every((word,i)=>word===loose.words[i]))
-      &&(invocation.match===undefined||evaluateBytedcliConfigExpression(invocation.match,loose)===true);
-  }).map(invocation=>({definition,invocation})));
-  if(new Set(applicable.map(item=>item.definition.id)).size>1)rejectSkillApi();
-  for (const definition of definitions) for (const invocation of definition.invocations) {
-    const loose = looseInvocation(argv, invocation);
-    const paths = [invocation.path, ...(invocation.aliases ?? [])];
-    const path = paths.find(path => path.every((word, i) => loose.words[i] === word));
-    if (!path) continue;
+    const applicable=invocation.match===undefined||evaluateBytedcliConfigExpression(invocation.match,loose)===true;
+    const paths=[invocation.path,...invocation.aliases??[]];
+    // Repeating the same alias on ONE invocation is redundant, not an ambiguity
+    // between independent candidates. Separate invocations stay distinct below.
+    const uniquePaths=[...new Map(paths.map(path=>[path.join(' '),path])).values()];
+    return uniquePaths.filter(path=>path.every((word,i)=>word===loose.words[i]))
+      .map(path=>({definition,invocation,path,loose,applicable}));
+  }));
+  // Preserve the original cross-definition fail-closed boundary: overlapping
+  // applicable IDs are ambiguous even if only one of them can fully parse.
+  const applicableIds=new Set(candidates.filter(candidate=>candidate.applicable).map(candidate=>candidate.definition.id));
+  if(applicableIds.size>1)rejectSkillApi();
+  const matches: SkillApiMatch[] = [];
+  for (const { definition, invocation, path, applicable } of candidates) {
     if (invocation.passthroughFlags?.some(flag => argv.includes(flag))) return undefined;
+    if (!applicable) continue;
     try {
-      if (invocation.match !== undefined && evaluateBytedcliConfigExpression(invocation.match, loose) !== true) continue;
       const parsed = parseInvocation(argv, invocation);
-      if (parsed.words.length !== path.length || !path.every((word, i) => parsed.words[i] === word)) rejectSkillApi();
+      if (parsed.words.length !== path.length || !path.every((word, i) => parsed.words[i] === word)) continue;
       const decoded = decodeInvocationInput(invocation, parsed.flags, inputs);
       const value = evaluateBytedcliConfigExpression(invocation.input, { flags: parsed.flags, value: decoded.value });
       const descriptor = describeConfiguredSkillApi(definition.id, value, definitions);
       const canonical = evaluateBytedcliConfigExpression(invocation.argv, { input: value, flags: parsed.flags,
         canonicalJson: canonicalJson(value), stagedRequest: decoded.stagedRequest, definition });
-      if (!Array.isArray(canonical) || !canonical.every(arg => typeof arg === 'string' && !arg.includes('\0'))) rejectSkillApi();
-      return { descriptor, argv: canonical as string[], ...(decoded.stagedRequest ? { stagedRequest: decoded.stagedRequest } : {}) };
-    } catch { rejectSkillApi(); }
+      if (!Array.isArray(canonical) || !canonical.every(arg => typeof arg === 'string' && !arg.includes('\0'))) continue;
+      matches.push({ descriptor, argv: canonical as string[], ...(decoded.stagedRequest ? { stagedRequest: decoded.stagedRequest } : {}) });
+    } catch { /* An unsuccessful candidate never hides another complete match. */ }
   }
-  return undefined;
+  if (applicableIds.size === 0) return undefined;
+  if (matches.length === 1) return matches[0];
+  return rejectSkillApi();
 }

@@ -34,6 +34,12 @@ export interface OncallSelfImprovementConfig {
   playbookSkillName?: string;
   skillRegistries?: Record<string, SkillRegistry>;
   expansion?: { kind: 'all' } | { kind: 'follow' } | { kind: 'rules'; rules: OwnerGroupFollowConfig };
+  /**
+   * Opt-in dual-track routing (default off): when enabled and the bot has a
+   * validated `compiledWiki.root`, factual findings are separated into
+   * `wikiNotes` and written atomically to `inbox/` only after approval.
+   */
+  wikiInboxEnabled?: boolean;
 }
 
 /** Bot-owned history reads need the existing tenant scope, never owner OAuth. */
@@ -75,12 +81,14 @@ function normalizeWeekdays(raw: unknown): number[] | undefined {
 
 export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfImprovementConfig | undefined {
   if (raw == null) return undefined;
-  const value = record(raw, ['enabled', 'time', 'timezone', 'weekdays', 'reviewPrompt', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion', 'skillRegistries']);
+  const value = record(raw, ['enabled', 'time', 'timezone', 'weekdays', 'reviewPrompt', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion', 'skillRegistries', 'wikiInboxEnabled']);
   const skillRegistries = normalizeSkillRegistries(value.skillRegistries);
   const weekdays = normalizeWeekdays(value.weekdays);
   const reviewPrompt = normalizeReviewPrompt(value.reviewPrompt);
   const { enabled, time, timezone, teamRole, skillPaths, playbookSkillName } = value;
+  const wikiInboxEnabled = Object.hasOwn(value, 'wikiInboxEnabled') ? value.wikiInboxEnabled : undefined;
   if (typeof enabled !== 'boolean' || typeof teamRole !== 'boolean'
+    || (wikiInboxEnabled !== undefined && typeof wikiInboxEnabled !== 'boolean')
     || typeof time !== 'string' || !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(time)
     || typeof timezone !== 'string' || !/^[A-Za-z][A-Za-z0-9_+\-/]{0,79}$/.test(timezone)
     || !isValidTimeZone(timezone) || !Array.isArray(skillPaths) || skillPaths.length > 12) {
@@ -135,7 +143,7 @@ export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfIm
       expansion = { kind: 'rules', rules };
     } else throw new Error('invalid_expansion');
   }
-  return { enabled, time, timezone, ...(weekdays ? { weekdays } : {}), ...(reviewPrompt ? { reviewPrompt } : {}), analyzer, teamRole, skillPaths: paths, ...(skillRegistries ? { skillRegistries } : {}), ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}) };
+  return { enabled, time, timezone, ...(weekdays ? { weekdays } : {}), ...(reviewPrompt ? { reviewPrompt } : {}), analyzer, teamRole, skillPaths: paths, ...(skillRegistries ? { skillRegistries } : {}), ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}), ...(wikiInboxEnabled === true ? { wikiInboxEnabled: true } : {}) };
 }
 
 const minute = 60_000;

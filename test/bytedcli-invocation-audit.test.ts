@@ -65,17 +65,38 @@ describe('actual session bytedcli invocation records', () => {
     const path = root();
     const bad: any = { ...row, phase: 'result', actorOpenId: { unexpected: true } };
     expect(() => appendBytedcliInvocation(path, bad)).toThrow('unsafe_audit_record');
-    // A crafted legacy broker jsonl with an object scalar must not reach query output.
+
+    // Counterexample 1: only command is an object, every scalar valid — the
+    // early-return path must still normalize command to a string[].
+    const commandOnly = root();
+    writeFileSync(join(commandOnly, 'audit.jsonl'), JSON.stringify({
+      phase: 'result', requestId: 'legacy-cmd', botAppId: 'app', sessionId: 'session-A', timestamp: row.timestamp,
+      outcome: 'completed', command: { bad: true },
+    }) + '\n');
+    const cmdRows = queryBytedcliInvocations([commandOnly]);
+    expect(cmdRows).toHaveLength(1);
+    expect(cmdRows[0]?.command).toEqual([]);
+
+    // Counterexample 2: a required rendered field (botAppId) is an object — the
+    // row must be dropped, never reach React as an object child.
+    const botAppObject = root();
+    writeFileSync(join(botAppObject, 'audit.jsonl'), JSON.stringify({
+      phase: 'result', requestId: 'legacy-bot', sessionId: 'session-A', timestamp: row.timestamp,
+      outcome: 'completed', botAppId: { unexpected: true },
+    }) + '\n');
+    expect(queryBytedcliInvocations([botAppObject])).toHaveLength(0);
+
+    // Optional scalar + numeric malformed values are stripped but the row survives.
     const legacy = root();
     writeFileSync(join(legacy, 'audit.jsonl'), JSON.stringify({
-      phase: 'result', requestId: 'legacy-bad', sessionId: 'session-A', timestamp: row.timestamp,
-      outcome: 'completed', actorOpenId: { unexpected: true }, exitCode: 'not-a-number', command: { bad: true },
+      phase: 'result', requestId: 'legacy-bad', botAppId: 'app', sessionId: 'session-A', timestamp: row.timestamp,
+      outcome: 'completed', actorOpenId: { unexpected: true }, exitCode: 'not-a-number', command: ['x'],
     }) + '\n');
     const rows = queryBytedcliInvocations([legacy]);
     expect(rows).toHaveLength(1);
     expect((rows[0] as any).actorOpenId).toBeUndefined();
     expect((rows[0] as any).exitCode).toBeUndefined();
-    expect(rows[0].command).toEqual([]);
+    expect(rows[0].command).toEqual(['x']);
     expect(JSON.stringify(rows)).not.toContain('unexpected');
   });
   it('refuses unsafe audit storage before executing a command', async () => {

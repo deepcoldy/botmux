@@ -45,7 +45,7 @@ import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
-import { resolveEntrySpawn } from './self-spawn.js';
+import { resolveEntrySpawn, isStandaloneBinary } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
@@ -1950,6 +1950,12 @@ export function renderIdentityWrapper(
       ''].join('\n');
   }
   const exportKeys = IDENTITY_ENV_KEYS[tool].join(' ');
+  // The exp-check keep suffix is generated for bytedcli only: the
+  // __botmux_expcheck_keep shell variable is reset by the bytedcli block below.
+  // Codebase/bits wrappers share this run_clean line but must never read an
+  // ambient variable of the same name, which would extend the clean-env
+  // allowlist with an attacker-chosen name.
+  const expcheckKeepSuffix = tool === 'bytedcli' ? '"${__botmux_expcheck_keep:-}"' : '';
   const governsByteCloud = !(tool === 'bytedcli' && nativeCapabilities.bytecloud);
   const governsMeego = tool === 'bytedcli' && !nativeCapabilities.meego;
   const isBytecloudFamily = tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL || tool === BITSCLI_COMPANION_TOOL;
@@ -2262,8 +2268,6 @@ export function renderIdentityWrapper(
       '        *) printf \'%s\n\' "$BYTEDCLI_USER_CODE_JWT" ;;',
       '      esac',
       '      exit 0 ;;',
-      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
-      '      printf \'%s\n\' "botmux: 本轮 Webhook JWT 仅由受管工具使用。" >&2; exit 77 ;;',
       '  esac',
       ...bytedcliRegionalSelection().map(line => `  ${line}`),
     ] : []),
@@ -2311,6 +2315,22 @@ export function renderIdentityWrapper(
     // every other tool keep the machine HOME. Created here, on first use: the
     // daemon publishes only the path. An unset value means the identity
     // carries no HOME and the machine HOME is kept.
+    ...(tool === 'bytedcli' ? [
+      // Native bytedcli skips an injected env JWT whose exp is within its 60s
+      // skew (ENV_JWT_EXPIRY_SKEW_MS) and falls back to SSO, which cannot
+      // complete in an unattended webhook turn. The daemon only publishes a
+      // still-valid, turn-bound caller JWT, so for the export command disable
+      // that client-side skew check and let the real binary own the whole argv
+      // contract (help, --json/--jq, unknown flags, --force-refresh). CLIs
+      // without the knob ignore it. The missing-credential invariant stays
+      // fail-closed with the wrapper's 77.
+      '__botmux_expcheck_keep=',
+      `case "$${TURN_VAR}:$__botmux_sc_w1:$__botmux_sc_w2" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
+      '  [ -n "$BYTEDCLI_USER_CLOUD_JWT" ] || exit 77',
+      '  export BYTEDCLI_ENV_JWT_EXP_CHECK=off',
+      "  __botmux_expcheck_keep=' BYTEDCLI_ENV_JWT_EXP_CHECK' ;;",
+      'esac',
+    ] : []),
     `if [ -n "$${HOME_VAR}" ]; then`,
     `  __botmux_home=$${HOME_VAR}`,
     // `mkdir -p -m 700` modes the LAST level only; every intermediate level is
@@ -2348,7 +2368,7 @@ export function renderIdentityWrapper(
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
     ...(tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL ? [
       `  case "$${TURN_VAR}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
-      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
+      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))}${expcheckKeepSuffix} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
       '  esac',
     ] : []),
     `  unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
@@ -2962,22 +2982,41 @@ export function installIdentityWrapper(
   return path;
 }
 
+export interface BytedcliAuditRunnerRuntime {
+  readonly spawn: { command: string; args: string[] };
+  /** Interpreter + source/compiled module surfaces needed by a fresh-root sandbox. */
+  readonly readOnlyPaths: readonly string[];
+}
+
+/** Resolve the audit runner and its sandbox mount contract in one place. */
+export function resolveBytedcliAuditRunnerRuntime(moduleDir = dirname(fileURLToPath(import.meta.url))): BytedcliAuditRunnerRuntime {
+  const runner = moduleDir.endsWith('/src/core')
+    ? { command: process.execPath, args: [...(typeof (globalThis as { Bun?: unknown }).Bun === 'undefined'
+      ? ['--import', createRequire(import.meta.url).resolve('tsx')] : []), resolve(moduleDir, '../bytedcli-audit-runner.ts')] }
+    : resolveEntrySpawn('bytedcli-audit-runner', resolve(moduleDir, '..'));
+  const readOnlyPaths = [canonicalPathNearest(dirname(process.execPath))];
+  if (!isStandaloneBinary()) {
+    // `moduleDir` is <root>/src/core or <root>/dist/core. Mount the real module
+    // root and the real dependency target separately: node_modules may itself be
+    // a symlink outside the source checkout (notably shared worktrees).
+    const installRoot = canonicalPathNearest(resolve(moduleDir, '../..'));
+    readOnlyPaths.push(installRoot, canonicalPathNearest(join(installRoot, 'node_modules')));
+  }
+  return { spawn: runner, readOnlyPaths: [...new Set(readOnlyPaths)] };
+}
+
 /** The helper still execs the real CLI; its supervisor observes exit and identity. */
 function installBytedcliAuditWrapper(binDir: string, dataDir: string, sessionId: string, appId: string,
   real: string, governed: boolean, canonicalPaths: boolean): void {
   const root = canonicalPathNearest(bytedcliInvocationRoot(dataDir, sessionId));
   ensureBytedcliPrivateDirectory(root);
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
-  const runner = moduleDir.endsWith('/src/core')
-    ? { command: process.execPath, args: [...(typeof (globalThis as { Bun?: unknown }).Bun === 'undefined'
-      ? ['--import', createRequire(import.meta.url).resolve('tsx')] : []), resolve(moduleDir, '../bytedcli-audit-runner.ts')] }
-    : resolveEntrySpawn('bytedcli-audit-runner', resolve(moduleDir, '..'));
+  const runtime = resolveBytedcliAuditRunnerRuntime();
   let executable = real;
   if (governed) {
     executable = join(binDir, '.bytedcli-identity');
     atomicWriteFileSync(executable, readFileSync(join(binDir, 'bytedcli'), 'utf8'), { mode: 0o755 });
   }
-  const command = [runner.command, ...runner.args, root, sessionId, appId, governed ? 'user' : 'native', executable]
+  const command = [runtime.spawn.command, ...runtime.spawn.args, root, sessionId, appId, governed ? 'user' : 'native', executable]
     .map(value => sessionVisiblePath(value, canonicalPaths)).map(shellSingleQuote).join(' ');
   atomicWriteFileSync(join(binDir, 'bytedcli'), ['#!/bin/sh', governed ? IDENTITY_WRAPPER_MARKER : '# botmux bytedcli invocation audit wrapper',
     `exec ${command} "$@"`, ''].join('\n'), { mode: 0o755 });
@@ -3498,20 +3537,13 @@ export function prepareTriggerUserCliEnv(
   // Lark binding owns lark-cli). Git attribution is an independent opt-in and
   // must still be installed; otherwise an explicit request silently falls back
   // to the host's author/committer.
-  if (!policy?.enabled || (!policy.tools.length && !gitCommitIdentity) || !sessionDataDir) {
-    if (sessionDataDir) {
-      const binDir = sessionIdentityBinDir(sessionDataDir, sessionId);
-      const real = findRealToolBinary('bytedcli', options?.effectivePath ?? childEnv.PATH, [binDir]);
-      if (real) {
-        mkdirSync(binDir, { recursive: true });
-        installBytedcliAuditWrapper(binDir, sessionDataDir, sessionId, execution?.appId ?? '', real, false, options?.canonicalPaths === true);
-        childEnv.PATH = [binDir, ...(childEnv.PATH ?? '').split(delimiter).filter(p => p !== binDir)].join(delimiter);
-        applyLoginShellPathShim(childEnv, binDir, { pathValue: options?.effectivePath ?? childEnv.PATH,
-          effectiveShell: options?.effectiveShell, canonicalPaths: options?.canonicalPaths });
-      }
-    }
-    return [];
-  }
+  //
+  // Contract: when identity policy is off / no governed tools, this path must
+  // leave the real binary and any operator-provided shim untouched. Invocation
+  // auditing for governed bytedcli sessions is attached in the wrapping loop
+  // below; installing an observation wrapper here would change the off-policy
+  // execution PATH and break the native/operator-shim contract.
+  if (!policy?.enabled || (!policy.tools.length && !gitCommitIdentity) || !sessionDataDir) return [];
   const canonicalPaths = options?.canonicalPaths === true;
   sessionDataDir = sessionVisiblePath(sessionDataDir, canonicalPaths);
   childEnv.SESSION_DATA_DIR = sessionDataDir;
@@ -3626,14 +3658,10 @@ export function prepareTriggerUserCliEnv(
       log(`[trigger-user-auth] WARN could not wrap ${tool}: ${(e as Error).message}`);
     }
   }
-  if (!identityTools.includes('bytedcli') && !strictBroker) {
-    const real = findRealToolBinary('bytedcli', toolSearchPath, [wrapperDir]);
-    if (real) {
-      installBytedcliAuditWrapper(wrapperDir, sessionDataDir, sessionId, execution?.appId ?? '',
-        sessionVisiblePath(real, canonicalPaths), false, canonicalPaths);
-      installedAny = true;
-    }
-  }
+  // Do not install an observation-only bytedcli wrapper when bytedcli is not a
+  // governed identity tool: that would alter the native/operator-shim PATH
+  // contract (e.g. lark-cli-only or capability-off sessions). Governed bytedcli
+  // auditing is attached inside the wrapping loop above.
   if (missingTools.length) {
     log(`[trigger-user-auth] WARN governed tool(s) missing from host daemon PATH (${missingTools.join(', ')}); `
       + `calls will exit ${IDENTITY_DENIED_EXIT_CODE} instead of falling back to host credentials — `
