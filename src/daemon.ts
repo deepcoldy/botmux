@@ -6239,6 +6239,17 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   if (!botConfig.triggerUserAuth?.enabled) return;
   if (identityPublicationConflicted(ds)) return;
 
+  // Capture the exact listener-recovery preparation BEFORE any await. The
+  // delegation lookup below can await Contact/membership; stop, new input,
+  // close or the prepare timeout may retire (clear/replace) this object while
+  // it is in flight. Re-validate that same object immediately after the await
+  // so a cancelled preparation cannot be re-derived as absent and fall through
+  // to the session-principal fallback, which would persist the wrong identity.
+  const preparingListenerAtEntry = ds.preparingInteractiveTurn?.turnId === turnId
+    && ds.preparingInteractiveTurn.caller.observedByListener === true
+    && ds.preparingInteractiveTurn.caller.senderType === 'bot'
+    ? ds.preparingInteractiveTurn : undefined;
+
   const reply = pickTurnReplyTarget(ds.session, turnId);
   let delegatedIdentity: import('./core/turn-cli-identity.js').DelegatedCliIdentity | undefined;
   let delegationBlocked = false;
@@ -6316,6 +6327,22 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
       + `result=${delegatedIdentity.denialReason ?? 'delegated'}`,
     );
   }
+  if (preparingListenerAtEntry) {
+    // The first await has settled. Require the exact same preparation object
+    // and a live dispatching recovery before deriving any owner/principal.
+    // Cleared/replaced preparation, cancelled recovery, closed session or a
+    // generation change all abort before publication; never fall back to the
+    // session principal for a preparation that was retired while awaiting.
+    const preparationStillExact = ds.preparingInteractiveTurn === preparingListenerAtEntry
+      && ds.session.status === 'active'
+      && ds.workerGeneration === principalWorkerGeneration
+      && ds.session.ordinaryTurnRecovery?.status === 'dispatching'
+      && ds.session.ordinaryTurnRecovery.currentTurnId === turnId;
+    if (!preparationStillExact) {
+      ds.lastPublishedIdentityModel = undefined;
+      throw new Error('listener_recovery_preparation_superseded');
+    }
+  }
   // A cross-chat reply has a human sender in the followed chat, but that person
   // did not speak into this session and must not become its CLI principal. Keep
   // this narrower than registryTurnMayAuthenticateHuman: asynchronous answers
@@ -6328,10 +6355,10 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     || reply?.participants?.some(p => p.openId === reply.senderOpenId && p.isBot === true)
     || (ds.session.quoteTargetId === turnId && ds.session.quoteTargetSenderIsBot === true)
     ? undefined : reply?.senderOpenId;
-  const preparingListener = ds.preparingInteractiveTurn?.turnId === turnId
-    && ds.preparingInteractiveTurn.caller.observedByListener === true
-    && ds.preparingInteractiveTurn.caller.senderType === 'bot'
-    ? ds.preparingInteractiveTurn : undefined;
+  // Use the entry capture: the early re-validation above already proved the
+  // current preparation is this exact object, so owner/fallback/fence all
+  // derive from one stable value rather than a fresh post-await read.
+  const preparingListener = preparingListenerAtEntry;
   const botActorOwnerEvidence = (policy: BotConfig['triggerUserAuth']) => {
     const origin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
       ? ds.managedTurnOrigin : undefined;

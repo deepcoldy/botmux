@@ -702,4 +702,43 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
     await expect(preparing).rejects.toThrow('listener_recovery_preparation_superseded');
     expect(w.material()).toBeUndefined();
   });
+
+  it('revokes a required-owner listener publication when cancellation lands during the first delegation await', async () => {
+    const entered = deferred<void>();
+    const gate = deferred<undefined>();
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'bmx-recovery-early-cancel-owner', allowBotActorOwner: true, botReplyParticipant: true,
+      preparingRecovery: { originalTurnId: 'om_original', trustedCaller: botCaller, principalOpenId: 'ou_globalowner' },
+      dispatchUserForTurn: async () => { entered.resolve(); return gate.promise; },
+    });
+    const preparing = w.prepare();
+    await entered.promise;
+    // stop/new-input/close during the first await clears the exact preparation
+    // and retires the dispatching recovery without bumping worker generation.
+    w.ds.preparingInteractiveTurn = undefined;
+    w.ds.session.ordinaryTurnRecovery.status = 'cancelled';
+    gate.resolve(undefined);
+    await expect(preparing).rejects.toThrow('listener_recovery_preparation_superseded');
+    expect(w.material()).toBeUndefined();
+  });
+
+  it('revokes an ownerless principal publication when cancellation lands during the first delegation await', async () => {
+    const entered = deferred<void>();
+    const gate = deferred<undefined>();
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const ownerlessCaller = { ...botCaller, botOwner: undefined };
+    const w = world({
+      turn: 'bmx-recovery-early-cancel-ownerless', allowBotActorOwner: true, botReplyParticipant: true,
+      preparingRecovery: { originalTurnId: 'om_original', trustedCaller: ownerlessCaller, principalOpenId: 'ou_globalowner' },
+      dispatchUserForTurn: async () => { entered.resolve(); return gate.promise; },
+    });
+    const preparing = w.prepare();
+    await entered.promise;
+    w.ds.preparingInteractiveTurn = undefined;
+    w.ds.session.ordinaryTurnRecovery.status = 'cancelled';
+    gate.resolve(undefined);
+    await expect(preparing).rejects.toThrow('listener_recovery_preparation_superseded');
+    expect(w.material()).toBeUndefined();
+  });
 });
