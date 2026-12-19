@@ -41,7 +41,13 @@ export function prepareSkillDelivery(
   requested: 'auto' | 'prompt' | 'native',
 ): PreparedSkillDelivery {
   if (!manifest || manifest.prioritySkills.length === 0) {
-    return { prompt: false, readonlyRoots: [], diagnostics: [] };
+    return {
+      // Empty prompt catalogs still need to revoke an older in-conversation
+      // catalog on resume. Claude's native auto/native channel is the exception:
+      // removing the per-session plugin dir already removes those skills.
+      prompt: adapter.skillDelivery?.nativeKind !== 'claude-plugin' || requested === 'prompt',
+      readonlyRoots: [], diagnostics: [],
+    };
   }
   const snapshotRoots = skillSnapshotRoots(manifest);
   if (requested === 'prompt') return { prompt: true, readonlyRoots: snapshotRoots, diagnostics: [] };
@@ -52,7 +58,9 @@ export function prepareSkillDelivery(
       try { rmSync(prepared.pluginDir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
     return {
-      prompt: hasDelivered,
+      // Claude reads the per-session plugin natively on every fresh/resumed
+      // spawn. Do not also spend a user-visible PTY turn on the same catalog.
+      prompt: false,
       ...(hasDelivered ? { pluginDir: prepared.pluginDir } : {}),
       readonlyRoots: hasDelivered ? [prepared.pluginDir, ...snapshotRoots] : snapshotRoots,
       diagnostics: prepared.diagnostics,

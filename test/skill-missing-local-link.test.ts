@@ -88,9 +88,10 @@ describe('missing local-link skill resilience (#3966)', () => {
     expect(readFileSync(join(result.skillPluginDir!, 'skills', 'deploy', 'SKILL.md'), 'utf-8')).toContain('# Deploy');
     expect(existsSync(join(result.skillPluginDir!, 'skills', 'writing-skills'))).toBe(false);
 
-    // Prompt catalog and persisted manifest advertise only the intact skill.
-    expect(result.prompt).toContain('botmux skill show deploy');
-    expect(result.prompt).not.toContain('writing-skills');
+    // The native plugin and persisted manifest advertise only the intact skill;
+    // Claude's visible user prompt stays free of a duplicate XML catalog.
+    expect(result.prompt).toBe('hello');
+    expect(result.skillCatalog).toBeUndefined();
     const manifest = readSessionSkillManifest('claude-single-missing');
     expect(manifest?.prioritySkills.map(s => s.name)).toEqual(['deploy']);
     expect(manifest?.diagnostics).toEqual(expect.arrayContaining([
@@ -488,8 +489,8 @@ describe('missing local-link skill resilience (#3966)', () => {
     expect(cold.unavailableSkills?.map(item => [item.name, item.reason])).toEqual([
       ['delivery-broken', 'unreadable_source'],
     ]);
-    expect(cold.prompt).toContain('botmux skill show delivery-good');
-    expect(cold.prompt).not.toContain('delivery-broken');
+    expect(cold.prompt).toBe('cold task');
+    expect(cold.skillCatalog).toBeUndefined();
     expect(cold.skillPluginDir).toBeDefined();
     expect(existsSync(join(cold.skillPluginDir!, 'skills', 'delivery-good', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(cold.skillPluginDir!, 'skills', 'delivery-broken'))).toBe(false);
@@ -507,9 +508,10 @@ describe('missing local-link skill resilience (#3966)', () => {
       replacesPriorGeneration: true,
       previousSkillCatalogFingerprint: 'stale-fingerprint',
     });
-    expect(resumed.prompt).toContain('<botmux_skills_refresh>');
-    expect(resumed.prompt).toContain('botmux skill show delivery-good');
-    expect(resumed.prompt).not.toContain('delivery-broken');
+    expect(resumed.prompt).toBe('resume task');
+    expect(resumed.skillCatalog).toBeUndefined();
+    expect(resumed.deferredSkillCatalog).toBeUndefined();
+    expect(readFileSync(join(resumed.skillPluginDir!, 'skills', 'delivery-good', 'SKILL.md'), 'utf8')).toContain('# Good');
     expect(readSessionSkillManifest('delivery-eacces-resume')?.prioritySkills.map(skill => skill.name)).toEqual(['delivery-good']);
 
     const onlyBroken = prepareCliPluginGeneration({

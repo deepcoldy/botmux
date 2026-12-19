@@ -204,6 +204,7 @@ function applyFreshCliLaunch(ds: DaemonSession, snapshot: SessionCliLaunchSnapsh
   const s = ds.session;
   s.cliLaunchSnapshot = snapshot;
   s.cliSessionId = undefined;
+  s.deliveredPromptCatalog = undefined;
   s.pendingForkSession = undefined;
   s.pendingSharedResumeImport = undefined;
   s.pendingSharedResumeImportGeneration = undefined;
@@ -258,7 +259,7 @@ type SwitchOutcome = 'switched' | 'declined' | 'gone' | 'failed';
 /** Launch decisions and native ids the switch rewrites; restored if the new CLI never starts. */
 const SWITCHED_SESSION_FIELDS = [
   'cliId', 'cliRuntime', 'cliPathOverride', 'cliConfigDir', 'wrapperCli', 'cliLaunchMode', 'agentFrozen',
-  'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'quotaFallback', 'cliSessionId',
+  'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'quotaFallback', 'cliSessionId', 'deliveredPromptCatalog',
   'pendingForkSession', 'pendingSharedResumeImport', 'pendingSharedResumeImportGeneration', 'pendingSharedResumeImportPrevious', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt', 'compactRoleReceipt',
   'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn',
 ] as const satisfies readonly (keyof Session)[];

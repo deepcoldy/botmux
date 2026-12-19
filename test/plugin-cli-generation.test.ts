@@ -42,7 +42,8 @@ describe('CLI plugin generation', () => {
       const result = prepareCliPluginGeneration({ sessionId: 'zero', bot: { larkAppId: 'sub' },
         cliId: 'claude-code', adapter: { id: 'claude-code' } as CliAdapter,
         workingDir: home, dataDir, global: { plugins: [] }, prompt,
-        replacesPriorGeneration: true, promptInjection: 'none' });
+        replacesPriorGeneration: true, promptInjection: 'none',
+        previousSkillCatalogFingerprint: 'persisted-skill', previousWikiIndexFingerprint: 'persisted-wiki' });
       expect(result.prompt).toBe(prompt);
       expect(result.skillCatalog).toBeUndefined();
       expect(result.skillPluginDir).toBeUndefined();
@@ -94,6 +95,126 @@ describe('CLI plugin generation', () => {
     expect(removed.skillCatalogFingerprint).not.toBe(first.skillCatalogFingerprint);
     const ordinary = prepareCliPluginGeneration({ ...opts, prompt: '', replacesPriorGeneration: true });
     expect(ordinary.deferredSkillCatalog).toContain('<botmux_skills_refresh>');
+  });
+
+  it('deduplicates a Claude cold resume and re-fingerprints changed and fully cleared Skill catalogs', () => {
+    const source = join(home, 'skill-src', 'demo');
+    const skillFile = join(source, 'SKILL.md');
+    write(skillFile, '---\nname: demo\ndescription: Original catalog\n---\n# Demo');
+    installLocalSkill(source, { link: true });
+    const opts = {
+      sessionId: 'claude-cold-catalog',
+      bot: { larkAppId: 'app', skills: { include: ['skill:demo'] } },
+      dataDir,
+      cliId: 'claude-code' as const,
+      adapter: { id: 'claude-code' } as CliAdapter,
+      workingDir: join(home, 'proj'),
+    };
+    const first = prepareCliPluginGeneration({ ...opts, prompt: 'first', replacesPriorGeneration: false });
+    expect(first.skillCatalogFingerprint).toBeTruthy();
+
+    const unchanged = prepareCliPluginGeneration({
+      ...opts,
+      prompt: '[BOTMUX_CONTINUE]\n继续原任务',
+      replacesPriorGeneration: true,
+      previousSkillCatalogFingerprint: first.skillCatalogFingerprint,
+    });
+    expect(unchanged.prompt).toBe('[BOTMUX_CONTINUE]\n继续原任务');
+    expect(unchanged.skillCatalog).toBeUndefined();
+
+    write(skillFile, '---\nname: demo\ndescription: Changed while cold\n---\n# Demo');
+    installLocalSkill(source, { link: true });
+    const changed = prepareCliPluginGeneration({
+      ...opts,
+      prompt: '[BOTMUX_CONTINUE]\n继续原任务',
+      replacesPriorGeneration: true,
+      previousSkillCatalogFingerprint: first.skillCatalogFingerprint,
+    });
+    expect(changed.skillCatalogFingerprint).not.toBe(first.skillCatalogFingerprint);
+    expect(changed.prompt).toContain('<botmux_skills_refresh>');
+    expect(changed.prompt).toContain('Changed while cold');
+
+    const cleared = prepareCliPluginGeneration({
+      ...opts,
+      bot: { larkAppId: 'app' },
+      prompt: '[BOTMUX_CONTINUE]\n继续原任务',
+      replacesPriorGeneration: true,
+      previousSkillCatalogFingerprint: changed.skillCatalogFingerprint,
+    });
+    expect(cleared.skillCatalogFingerprint).not.toBe(changed.skillCatalogFingerprint);
+    expect(cleared.skillCatalog).toContain('Skills not listed here are no longer available');
+    expect(cleared.prompt).toContain('<botmux_skills_refresh>');
+
+    const unchangedAfterClear = prepareCliPluginGeneration({
+      ...opts,
+      bot: { larkAppId: 'app' },
+      prompt: '[BOTMUX_CONTINUE]\n继续原任务',
+      replacesPriorGeneration: true,
+      previousSkillCatalogFingerprint: cleared.skillCatalogFingerprint,
+    });
+    expect(unchangedAfterClear.prompt).toBe('[BOTMUX_CONTINUE]\n继续原任务');
+    expect(unchangedAfterClear.skillCatalog).toBeUndefined();
+  });
+
+  it('uses Claude native plugin delivery with zero prompt XML on fresh, resume, and content update', () => {
+    const source = join(home, 'skill-src', 'demo');
+    const skillFile = join(source, 'SKILL.md');
+    write(skillFile, '---\nname: demo\ndescription: Native catalog\n---\n# Native');
+    installLocalSkill(source, { link: true });
+    const opts = {
+      sessionId: 'claude-native-no-prompt',
+      bot: { larkAppId: 'app', skills: { include: ['skill:demo'] } },
+      dataDir,
+      cliId: 'claude-code' as const,
+      adapter: { id: 'claude-code', skillDelivery: { nativeKind: 'claude-plugin' } } as CliAdapter,
+      workingDir: join(home, 'proj'),
+    };
+    const first = prepareCliPluginGeneration({ ...opts, prompt: 'first', replacesPriorGeneration: false });
+    expect(first.prompt).toBe('first');
+    expect(first.skillCatalog).toBeUndefined();
+    expect(first.skillCatalogFingerprint).toBeUndefined();
+    expect(first.deferredSkillCatalog).toBeUndefined();
+    expect(first.skillPluginDir).toBeTruthy();
+
+    const resumed = prepareCliPluginGeneration({
+      ...opts, prompt: '[BOTMUX_CONTINUE]\n继续原任务', replacesPriorGeneration: true,
+      previousSkillCatalogFingerprint: first.skillCatalogFingerprint,
+    });
+    expect(resumed.prompt).toBe('[BOTMUX_CONTINUE]\n继续原任务');
+    expect(resumed.skillCatalog).toBeUndefined();
+    expect(resumed.deferredSkillCatalog).toBeUndefined();
+
+    write(skillFile, '---\nname: demo\ndescription: Native changed\n---\n# Changed natively');
+    installLocalSkill(source, { link: true });
+    const changed = prepareCliPluginGeneration({
+      ...opts, prompt: '[BOTMUX_CONTINUE]\n继续原任务', replacesPriorGeneration: true,
+    });
+    expect(changed.prompt).toBe('[BOTMUX_CONTINUE]\n继续原任务');
+    expect(readFileSync(join(changed.skillPluginDir!, 'skills', 'demo', 'SKILL.md'), 'utf8'))
+      .toContain('# Changed natively');
+  });
+
+  it('keeps explicit prompt delivery as a visible Claude catalog even with native plugin capability', () => {
+    write(join(home, '.botmux', 'config.json'), JSON.stringify({ skills: { delivery: 'prompt' } }));
+    const source = join(home, 'skill-src', 'demo');
+    write(join(source, 'SKILL.md'), '---\nname: demo\ndescription: Explicit prompt\n---\n# Prompt');
+    installLocalSkill(source, { link: true });
+    const opts = {
+      sessionId: 'claude-explicit-prompt',
+      bot: { larkAppId: 'app', skills: { include: ['skill:demo'] } },
+      dataDir,
+      cliId: 'claude-code' as const,
+      adapter: { id: 'claude-code', skillDelivery: { nativeKind: 'claude-plugin' } } as CliAdapter,
+      workingDir: join(home, 'proj'),
+    };
+    const first = prepareCliPluginGeneration({ ...opts, prompt: 'first', replacesPriorGeneration: false });
+    expect(first.prompt).toContain('<botmux_skills');
+    expect(first.skillCatalogFingerprint).toBeTruthy();
+    expect(first.skillPluginDir).toBeUndefined();
+
+    const resumed = prepareCliPluginGeneration({ ...opts, prompt: 'resume', replacesPriorGeneration: true });
+    expect(resumed.prompt).toContain('<botmux_skills_refresh>');
+    expect(resumed.prompt).toContain('Explicit prompt');
   });
 
   it('replaces Skills and MCP plugin bindings when the same session starts a new CLI process', () => {

@@ -156,6 +156,9 @@ describe('quota fallback chain switch', () => {
   it('moves a Claude session to a fresh TraeX conversation with a handoff of the interrupted request', async () => {
     const ds = makeDs({}, {
       compactRoleReceipt: { cliId: 'claude-code', nativeId: 'claude-native-1', count: 4 },
+      deliveredPromptCatalog: {
+        cliId: 'claude-code', cliSessionId: 'claude-native-1', skillCatalogFingerprint: 'skill-old',
+      },
       pendingSharedResumeImport: 'claude-native-1',
       pendingSharedResumeImportGeneration: 7,
       pendingSharedResumeImportPrevious: {
@@ -186,6 +189,7 @@ describe('quota fallback chain switch', () => {
     expect(ds.session.compactRoleReceipt).toBeUndefined();
     expect(ds.session.cliLaunchSnapshot).toMatchObject({ state: 'pending', cliId: 'traex', model: 'GPT-6.1-Sol' });
     expect(ds.session.cliSessionId).toBeUndefined();
+    expect(ds.session.deliveredPromptCatalog).toBeUndefined();
     expect(ds.session.pendingSharedResumeImport).toBeUndefined();
     expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
     // The pre-import lineage snapshot belongs to the abandoned CLI conversation;

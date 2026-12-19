@@ -30,6 +30,7 @@ import {
 } from '../src/core/startup-commands.js';
 import { spawnHasStartupWork } from '../src/core/initial-native-rename.js';
 import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
+import { resumeFallbackNotice } from '../src/services/resume-fallback-notice.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
 import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../src/utils/child-env.js';
 import type { CodexAppTurnInput } from '../src/types.js';
@@ -181,6 +182,10 @@ async function runRealSpawnBody(opts: {
   promptCodexAppInput?: CodexAppTurnInput;
   turnId?: string;
   willReattachPersistent?: boolean;
+  resume?: boolean;
+  cliSessionId?: string;
+  resumeTargetExists?: boolean;
+  deliveredPromptCatalog?: { cliId: 'traex'; cliSessionId: string; skillCatalogFingerprint?: string };
   traceBytedcli?: 'ordinary' | 'trigger';
 }) {
   const createdOverrides: Array<string | undefined> = [];
@@ -192,6 +197,7 @@ async function runRealSpawnBody(opts: {
     id: 'traex',
     resolvedBin: override ?? '/opt/traex/current/traex',
     passesInitialPromptViaArgs: false,
+    checkResumeTargetExists: () => opts.resumeTargetExists ?? true,
     buildArgs: (ctx: { initialPrompt?: string; env?: NodeJS.ProcessEnv; shellSubprocessEnv?: Record<string, string> }) => {
       buildArgsCalls.push({ initialPrompt: ctx.initialPrompt, path: ctx.env?.PATH, shellSubprocessEnv: ctx.shellSubprocessEnv });
       throw new Error(STOP_AFTER_BUILD_ARGS);
@@ -210,7 +216,9 @@ async function runRealSpawnBody(opts: {
     prompt: opts.initialPrompt,
     ...(opts.cliPathOverride !== undefined ? { cliPathOverride: opts.cliPathOverride } : {}),
     ...(opts.promptCodexAppInput ? { promptCodexAppInput: opts.promptCodexAppInput } : {}),
-    resume: false,
+    resume: opts.resume ?? false,
+    ...(opts.cliSessionId ? { cliSessionId: opts.cliSessionId } : {}),
+    ...(opts.deliveredPromptCatalog ? { deliveredPromptCatalog: opts.deliveredPromptCatalog } : {}),
     larkAppId: 'app-traex',
     larkAppSecret: '',
     ...(opts.traceBytedcli ? {
@@ -371,6 +379,7 @@ async function runRealSpawnBody(opts: {
     inputDeliveryObservedSessionIdAtSpawn: () => undefined,
     applyTraexStartupLaunchMode: noop,
     preflightTraexAutoModelBeforeSpawn: async () => {},
+    resumeFallbackNotice,
     isTtadkWrapper: () => false,
     shouldPrepareInitialPromptArg: ({ hasPrompt }: { hasPrompt: boolean }) => hasPrompt,
     shouldDeferScheduledInitialPrompt,
@@ -402,15 +411,17 @@ async function runRealSpawnBody(opts: {
       return false;
     },
     withCodexAppContext,
-    prepareCliPluginGeneration: vi.fn((genOpts: { prompt: string }) => {
+    prepareCliPluginGeneration: vi.fn((genOpts: { prompt: string; replacesPriorGeneration?: boolean; previousSkillCatalogFingerprint?: string }) => {
       const hasPrompt = genOpts.prompt.trim().length > 0;
+      const unchanged = genOpts.replacesPriorGeneration === true
+        && genOpts.previousSkillCatalogFingerprint === 'fp-traex-1';
       return {
         pluginManifest: { pluginIds: ['demo-plugin'] },
-        prompt: hasPrompt ? `${genOpts.prompt}\n\n${SKILL_CATALOG}` : genOpts.prompt,
-        skillCatalog: SKILL_CATALOG,
+        prompt: hasPrompt && !unchanged ? `${genOpts.prompt}\n\n${SKILL_CATALOG}` : genOpts.prompt,
+        skillCatalog: unchanged ? undefined : SKILL_CATALOG,
         skillCatalogDigest: 'digest-1',
         skillCatalogFingerprint: 'fp-traex-1',
-        ...(hasPrompt ? {} : { deferredSkillCatalog: SKILL_CATALOG }),
+        ...(!hasPrompt && !unchanged ? { deferredSkillCatalog: SKILL_CATALOG } : {}),
         diagnostics: [],
       };
     }),
@@ -420,8 +431,15 @@ async function runRealSpawnBody(opts: {
   });
 
   h.scope.applySpawnOncallBytedcliTracePath = loadWorkerFunction('applySpawnOncallBytedcliTracePath', h.scope);
+  h.scope.preRefreshPluginPrompts = new WeakMap();
+  h.scope.deliveredPromptCatalog = undefined;
+  h.scope.deliveredPromptCatalogDirty = false;
   const sharedSpawnBody = loadWorkerFunction<(cfg: any, spawnOpts?: any) => Promise<any>>('spawnCliBody', h.scope);
   const sharedRefresh = loadWorkerFunction<(cfg: any, adapter: any, preserve?: boolean) => void>('refreshCliPluginGeneration', h.scope);
+  h.scope.refreshCliPluginGeneration = sharedRefresh;
+  h.scope.refreshCliPluginGenerationAfterFreshFallback = loadWorkerFunction(
+    'refreshCliPluginGenerationAfterFreshFallback', h.scope,
+  );
   h.scope.prepareCliPluginGenerationAndGateway = async (cfg: any, adapter: any, preserve?: boolean) => {
     sharedRefresh(cfg, adapter, preserve);
     return null;
@@ -604,6 +622,28 @@ ${SKILL_CATALOG}`);
     expect(result.scope.deferredPluginSkillCatalogFingerprint).toBe('fp-traex-1');
     expect(result.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
     expect(result.buildArgsCalls).toMatchObject([{ initialPrompt: undefined }]);
+  });
+
+  it('restores fresh catalog injection when a matching persisted fingerprint targets a missing resume transcript', async () => {
+    const result = await runRealSpawnBody({
+      initialPrompt: '[BOTMUX_CONTINUE]\n继续原任务',
+      resume: true,
+      cliSessionId: 'native-missing',
+      resumeTargetExists: false,
+      deliveredPromptCatalog: {
+        cliId: 'traex', cliSessionId: 'native-missing', skillCatalogFingerprint: 'fp-traex-1',
+      },
+    });
+
+    expect(result.scope.lastSpawnEffectiveResume).toBe(false);
+    expect(result.scope.prepareCliPluginGeneration).toHaveBeenCalledTimes(2);
+    expect(result.scope.prepareCliPluginGeneration).toHaveBeenLastCalledWith(expect.objectContaining({
+      prompt: '[BOTMUX_CONTINUE]\n继续原任务',
+      replacesPriorGeneration: false,
+      previousSkillCatalogFingerprint: undefined,
+    }));
+    expect(result.pendingMessages).toHaveLength(1);
+    expect(result.pendingMessages[0].content).toBe(`[BOTMUX_CONTINUE]\n继续原任务\n\n${SKILL_CATALOG}`);
   });
 
   it('keeps persistent reattach skipping plugin generation and preserving original opening prompt', async () => {
@@ -1029,7 +1069,7 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
     // Case B: submit succeeds -> fingerprint recorded and auto-model runtime published with delivered fingerprint
     const okFingerprintsAtPublish: Array<string | undefined> = [];
     const okHarness = workerSubmitHarness();
-    okHarness.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true, cliSessionId: 'native-ok-1' }));
+    okHarness.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true, cliSessionId: 'native-ok-1', ownershipProven: true }));
     okHarness.scope.deliveredPluginSkillCatalogFingerprint = undefined;
     okHarness.scope.traexAutoModelRuntimeEligible = () => true;
     okHarness.scope.admitTraexAutoModelPendingInput = () => true;
@@ -1521,7 +1561,7 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
     okHarness.scope.deferredPluginSkillCatalog = '<botmux_skills_refresh>v2</botmux_skills_refresh>';
     okHarness.scope.deferredPluginSkillCatalogDigest = 'digest-v2';
     okHarness.scope.deferredPluginSkillCatalogFingerprint = 'fp-v2';
-    okHarness.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true }));
+    okHarness.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true, ownershipProven: true }));
     okHarness.scope.pendingMessages.splice(0, okHarness.scope.pendingMessages.length, {
       content: `hello\n\n${SKILL_CATALOG}`,
       turnId: 'om_v1_then_v2',

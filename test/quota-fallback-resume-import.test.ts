@@ -328,7 +328,11 @@ describe('quota-fallback shared resume import rollback and cleanup', () => {
 
   it('restores pendingSharedResumeImportPrevious when fresh-CLI forkWorker throws', async () => {
     const expectedPrevious = makePreviousImportSnapshot();
-    const ds = makeDs();
+    const deliveredPromptCatalog: Session['deliveredPromptCatalog'] = {
+      cliId: 'claude-code', cliSessionId: 'claude-native-import',
+      skillCatalogFingerprint: 'skill-delivered', wikiIndexFingerprint: 'wiki-delivered',
+    };
+    const ds = makeDs({}, { deliveredPromptCatalog });
     activeDs = ds;
 
     forkWorkerMock.mockImplementationOnce(() => {
@@ -341,6 +345,8 @@ describe('quota-fallback shared resume import rollback and cleanup', () => {
 
     expect(forkWorkerMock).toHaveBeenCalledTimes(1);
     expectRestoredImportLineage(ds, expectedPrevious);
+    expect(ds.session.deliveredPromptCatalog).toEqual(deliveredPromptCatalog);
+    expect(persistedSnapshots.at(-1)?.deliveredPromptCatalog).toEqual(deliveredPromptCatalog);
     expect(fallThrough).not.toHaveBeenCalled();
     expect(reply).toHaveBeenCalledTimes(1);
     expect(reply.mock.calls[0]![0]).toMatch(new RegExp(`^<at id=${OWNER}></at> `));

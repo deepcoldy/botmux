@@ -664,6 +664,7 @@ function engageHarness(opts: {
     deferredPluginSkillCatalogDigest: 'catalog-version',
     deferredPluginSkillCatalogFingerprint: 'catalog-fingerprint',
     deliveredPluginSkillCatalogFingerprint: undefined,
+    noteDeliveredPromptCatalogDelivery: noop,
     pendingInitialSkillCatalogFingerprint: undefined,
     lastInitConfig: { cliId: 'traex', codexRpcInput: true },
     send: vi.fn(), log: vi.fn(),

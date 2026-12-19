@@ -207,4 +207,23 @@ describe('bulk mode update through the real worker pool', () => {
     expect(transport.spawn).toHaveBeenCalledTimes(1);
     expect(initMessages()[0]).toMatchObject({ adoptMode: true, promptInjection: 'none', cliSessionId: 'native-original' });
   });
+
+  it('returns the persisted delivered prompt catalog on a cold resume init', async () => {
+    const f = fixture('codex');
+    f.row.deliveredPromptCatalog = {
+      cliId: 'codex', cliSessionId: 'native-original',
+      skillCatalogFingerprint: 'skill-delivered', wikiIndexFingerprint: 'wiki-delivered',
+    };
+    store.updateSession(f.row);
+    await pool.updateExistingSessionPromptInjection(appId, 'none');
+    await tick();
+    expect(initMessages()[0]).toMatchObject({
+      resume: true,
+      cliSessionId: 'native-original',
+      deliveredPromptCatalog: {
+        cliId: 'codex', cliSessionId: 'native-original',
+        skillCatalogFingerprint: 'skill-delivered', wikiIndexFingerprint: 'wiki-delivered',
+      },
+    });
+  });
 });

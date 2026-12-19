@@ -37,6 +37,9 @@ export interface CliPluginGenerationResult {
    * Omitted when unchanged on resume or when Compiled Wiki is not configured. */
   wikiIndex?: string;
   wikiIndexFingerprint?: string;
+  /** Claude Code receives the current Wiki here on every spawn/resume instead of
+   * through the visible user prompt. Kept at the system-prefix tail for caching. */
+  wikiSystemPrompt?: string;
   /** Canonical Compiled Wiki root for read-only sandbox mount (kept even when prompt re-injection is skipped on unchanged resume). */
   wikiReadonlyRoots?: string[];
   wikiRoot?: string;
@@ -168,7 +171,7 @@ export function prepareCliPluginGeneration(opts: {
   const fingerprint = createHash('sha256').update(baseCatalog).digest('hex');
   const unchanged = opts.replacesPriorGeneration
     && opts.previousSkillCatalogFingerprint === fingerprint;
-  const catalog = unchanged ? '' : opts.replacesPriorGeneration
+  const catalog = !delivery.prompt ? '' : unchanged ? '' : opts.replacesPriorGeneration
     ? renderReplacementCatalog(baseCatalog)
     : baseCatalog;
   const promptCatalog = deliverySkippedChangedManifest
@@ -179,7 +182,7 @@ export function prepareCliPluginGeneration(opts: {
       ? opts.prompt
       : (promptCatalog ? `${opts.prompt}\n\n${promptCatalog}` : opts.prompt))
     : preparedSkills.prompt;
-  if (unchanged || opts.deferCatalogToContextManager) prompt = opts.prompt;
+  if (!delivery.prompt || unchanged || opts.deferCatalogToContextManager) prompt = opts.prompt;
   else if (opts.replacesPriorGeneration && opts.prompt.trim().length > 0) {
     prompt = `${opts.prompt}\n\n${catalog}`;
   }
@@ -204,14 +207,17 @@ export function prepareCliPluginGeneration(opts: {
   let wikiReadonlyRoots: string[] | undefined;
   let wikiRoot: string | undefined;
   let wikiIndexPath: string | undefined;
+  let wikiSystemPrompt: string | undefined;
+  const wikiUsesClaudeSystemPrompt = opts.cliId === 'claude-code';
   if (wikiPointer) {
-    wikiIndexFingerprint = wikiPointer.fingerprint;
+    wikiIndexFingerprint = wikiUsesClaudeSystemPrompt ? undefined : wikiPointer.fingerprint;
+    wikiSystemPrompt = wikiUsesClaudeSystemPrompt ? wikiPointer.promptBlock : undefined;
     wikiReadonlyRoots = [wikiPointer.readonlyRoot];
     wikiRoot = wikiPointer.canonicalRoot;
     wikiIndexPath = wikiPointer.canonicalIndexPath;
-    const wikiUnchanged = opts.replacesPriorGeneration
+    const wikiUnchanged = !wikiUsesClaudeSystemPrompt && opts.replacesPriorGeneration
       && opts.previousWikiIndexFingerprint === wikiPointer.fingerprint;
-    if (!wikiUnchanged && wikiPointer.promptBlock) {
+    if (!wikiUsesClaudeSystemPrompt && !wikiUnchanged && wikiPointer.promptBlock) {
       wikiIndex = wikiPointer.promptBlock;
       if (opts.deferCatalogToContextManager || prompt.trim().length === 0) {
         deferredWikiIndex = wikiPointer.promptBlock;
@@ -245,12 +251,13 @@ export function prepareCliPluginGeneration(opts: {
     skillCatalogDigest: catalog
       ? createHash('sha256').update(baseCatalog, 'utf8').digest('hex')
       : undefined,
-    skillCatalogFingerprint: fingerprint,
+    ...(delivery.prompt ? { skillCatalogFingerprint: fingerprint } : {}),
     skillPluginDir: delivery.pluginDir,
     skillReadonlyRoots: effectiveReadonlyRoots.length > 0 ? effectiveReadonlyRoots : undefined,
     deferredSkillCatalog,
     ...(wikiIndex ? { wikiIndex } : {}),
     ...(wikiIndexFingerprint ? { wikiIndexFingerprint } : {}),
+    ...(wikiSystemPrompt ? { wikiSystemPrompt } : {}),
     ...(wikiReadonlyRoots ? { wikiReadonlyRoots } : {}),
     ...(wikiRoot ? { wikiRoot } : {}),
     ...(wikiIndexPath ? { wikiIndexPath } : {}),
