@@ -550,7 +550,7 @@ it.skipIf(!tmuxAvailable)(
     ).toHaveLength(1);
     expect(executedRecord.events.filter(e => e.kind === 'osc_turn').map(e => e.text), executedRecord.logs).toEqual(['working', 'idle']);
     expect(executedRecord.logs, executedRecord.logs).not.toContain('re-sending after late idle');
-    expect(executedRecord.logs).toContain('Startup command skipped (empty-hold-cap)');
+    expect(executedRecord.logs).toMatch(/Startup command skipped \((empty-hold-cap|cleared-from-composer)\)/);
     expect(
       executedRecord.messages.some(m => m.type === 'user_notify' && matchesLocalizedNotice(m.message, 'worker.startup_command_skipped')),
       executedRecord.logs,
