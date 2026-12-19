@@ -244,6 +244,7 @@ describe('DingTalk overview and page integration', () => {
   });
 
   it('renders the custom config card for a pure DingTalk deployment without model or session probes', async () => {
+    window.location.hash = `#/bot-defaults?provider=dingtalk&bot=${row.id}`;
     const urls = stubFetch();
     publishProviderRosters({ lark: 0, wecom: 0, dingtalk: 1 });
     dingtalkStore.setAccess(true, 1);
