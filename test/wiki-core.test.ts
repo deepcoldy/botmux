@@ -1814,6 +1814,56 @@ describe('validateCompiledWikiHostRoot', () => {
       reason: 'wiki_root_invalid',
     });
   });
+
+  it('applies ".." after a preceding symlink physically, not lexically, in link payloads', () => {
+    const outer = createTempDir('wiki-validate-link-dotdot-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws', 'dir'), { recursive: true });
+    mkdirSync(join(fakeHome, '.ssh', 'dir'), { recursive: true });
+
+    // Absolute link target: jump -> ~/.aws/dir; the link payload carries a
+    // literal ".." that must pop the resolved target directory (~/.aws/dir ->
+    // ~/.aws), landing in the denied ~/.aws root rather than the lexical outer.
+    const jumpAws = join(outer, 'jump-aws');
+    symlinkSync(join(fakeHome, '.aws', 'dir'), jumpAws);
+    const dotDotAws = join(outer, 'dotdot-aws');
+    symlinkSync('jump-aws/../safe/future', dotDotAws);
+    expect(validateCompiledWikiHostRoot(dotDotAws, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    // Relative link target variant landing under ~/.ssh.
+    const jumpSsh = join(outer, 'jump-ssh');
+    symlinkSync(join('home-user', '.ssh', 'dir'), jumpSsh);
+    const dotDotSsh = join(outer, 'dotdot-ssh');
+    symlinkSync('jump-ssh/../k/future', dotDotSsh);
+    expect(validateCompiledWikiHostRoot(dotDotSsh, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    // Positive control: the literal ".." path really resolves into the denied
+    // root on the filesystem (proves the attack shape is physical, not a
+    // lexical artifact), and the lexical sibling is a different location.
+    // Use a raw string: path.join would collapse ".." lexically before syscall.
+    mkdirSync(`${jumpAws}/../safe/future`, { recursive: true });
+    expect(existsSync(join(fakeHome, '.aws', 'safe', 'future'))).toBe(true);
+    expect(existsSync(join(outer, 'safe', 'future'))).toBe(false);
+
+    // Safe control: ".." after a symlink into a non-sensitive home directory
+    // resolves to the physical parent and remains allowed.
+    mkdirSync(join(fakeHome, 'team-dir'), { recursive: true });
+    const safeJump = join(outer, 'safe-jump');
+    symlinkSync(join(fakeHome, 'team-dir'), safeJump);
+    const safeDotDot = join(outer, 'safe-dotdot');
+    symlinkSync('safe-jump/../sibling/future', safeDotDot);
+    const safeResult = validateCompiledWikiHostRoot(safeDotDot, { homeDir: fakeHome });
+    expect(safeResult.ok).toBe(true);
+    if (safeResult.ok) {
+      expect(safeResult.canonicalRoot).toBe(join(realpathSync(fakeHome), 'sibling', 'future'));
+    }
+  });
 });
 
 describe('renderWikiL1Index', () => {

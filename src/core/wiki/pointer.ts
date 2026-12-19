@@ -67,55 +67,114 @@ function isSameOrSubpath(candidateAbs: string, parentAbs: string): boolean {
 const MAX_SYMLINK_DEPTH = 40;
 
 /**
+ * Splits a path into its filesystem root and raw segments without collapsing
+ * `..`. Keeping `..` raw is essential: it must be applied only after the
+ * preceding segment has been followed as a symlink (kernel physical order).
+ */
+function splitPhysicalPath(path: string): { root: string; segments: string[] } {
+  const root = parse(path).root;
+  let rest = path;
+  if (root !== '' && rest.startsWith(root)) rest = rest.slice(root.length);
+  return { root, segments: rest.split(/[\\/]+/).filter((segment) => segment.length > 0) };
+}
+
+/**
  * Resolves symlinks on the deepest existing ancestor of `targetPath` (including
  * dangling symlinks via `lstatSync` + `readlinkSync`) and re-attaches any
- * non-existent trailing segments. Returns `null` when symlink resolution hits
- * a loop (`ELOOP` or exceeding {@link MAX_SYMLINK_DEPTH}).
+ * non-existent trailing segments.
+ *
+ * Resolution mirrors the kernel's physical ordering: a `..` segment pops the
+ * already-resolved directory stack, so `link/../x` where `link` is a symlink
+ * resolves to the parent of `link`'s target rather than the lexical parent.
+ * This closes the bypass where a symlink payload such as `jump/../safe` was
+ * lexically collapsed before `jump` was followed.
+ *
+ * Returns `null` when resolution cannot be completed safely: a symlink loop,
+ * exceeding {@link MAX_SYMLINK_DEPTH}, a `..` crossing a missing segment, or an
+ * unexpected filesystem error. Callers fail closed on `null`.
  */
-function canonicalizeMaybeMissing(targetPath: string, depth = 0): string | null {
-  if (depth > MAX_SYMLINK_DEPTH) return null;
-  const abs = resolve(targetPath);
+function canonicalizeMaybeMissing(targetPath: string): string | null {
+  // Fast path: the kernel resolves the whole path physically, including any
+  // `..` that follows a symlink.
   try {
-    return realpathSync(abs);
+    return realpathSync(targetPath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') return null;
-    // Walk up until we find an existing entry or dangling symlink.
   }
 
-  const trailing: string[] = [];
-  let cursor = abs;
-  while (true) {
-    try {
-      const st = lstatSync(cursor);
-      if (st.isSymbolicLink()) {
-        const linkTarget = readlinkSync(cursor);
-        let parentBase = dirname(cursor);
-        try {
-          parentBase = realpathSync(parentBase);
-        } catch {
-          // Fall back to lexical parent if realpath fails.
-        }
-        const resolvedTarget = resolve(parentBase, linkTarget);
-        const nextPath = trailing.length > 0 ? join(resolvedTarget, ...trailing) : resolvedTarget;
-        return canonicalizeMaybeMissing(nextPath, depth + 1);
-      }
-      try {
-        const realCursor = realpathSync(cursor);
-        return trailing.length > 0 ? join(realCursor, ...trailing) : realCursor;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') return null;
-        return abs;
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') return null;
+  const start = splitPhysicalPath(isAbsolute(targetPath) ? targetPath : resolve(targetPath));
+  let root = start.root;
+  const parts: string[] = [];
+  let queue: string[] = start.segments;
+  let symlinksFollowed = 0;
+
+  while (queue.length > 0) {
+    const segment = queue[0];
+    queue = queue.slice(1);
+
+    if (segment === '.') continue;
+    if (segment === '..') {
+      parts.pop();
+      continue;
     }
 
-    const parent = dirname(cursor);
-    if (parent === cursor) {
-      return abs;
+    const candidate = join(root, ...parts, segment);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP') return null;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        // This segment does not exist (or a prior segment is not a directory).
+        // It and the remaining segments are the not-yet-created suffix. A `..`
+        // after a missing segment has no physical parent, so do not guess.
+        const suffixSegments = [segment, ...queue].filter((s) => s !== '.');
+        if (suffixSegments.includes('..')) return null;
+        const existingPrefix = join(root, ...parts);
+        let canonicalPrefix = existingPrefix;
+        try {
+          canonicalPrefix = realpathSync(existingPrefix);
+        } catch {
+          // Keep the lexical prefix if it cannot be canonicalized.
+        }
+        return suffixSegments.length > 0
+          ? join(canonicalPrefix, ...suffixSegments)
+          : canonicalPrefix;
+      }
+      // EACCES and other unexpected errors: never guess the resolved target.
+      return null;
     }
-    trailing.unshift(cursor.slice(parent.length).replace(/^[\\/]+/, ''));
-    cursor = parent;
+
+    if (st.isSymbolicLink()) {
+      symlinksFollowed += 1;
+      if (symlinksFollowed > MAX_SYMLINK_DEPTH) return null;
+      let linkTarget: string;
+      try {
+        linkTarget = readlinkSync(candidate).toString();
+      } catch {
+        return null;
+      }
+      const target = splitPhysicalPath(linkTarget);
+      if (target.root !== '') {
+        // Absolute target restarts from its own root/drive.
+        root = target.root;
+        parts.length = 0;
+      }
+      queue = [...target.segments, ...queue];
+      continue;
+    }
+
+    parts.push(segment);
+  }
+
+  // Every segment was present and traversed (the fast path normally handles
+  // this); canonicalize the assembled prefix as a final guarantee.
+  const assembled = join(root, ...parts);
+  try {
+    return realpathSync(assembled);
+  } catch {
+    return assembled;
   }
 }
 
