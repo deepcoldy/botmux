@@ -239,6 +239,10 @@ describe('dsh worker final_output integration', () => {
         // The watchdog kill restarts the runner with --resume; the shared fake
         // server's session/resume handler needs a persistent store to answer.
         FAKE_DSH_STORE: join(root, 'native-store'),
+        // Emit a deterministic "ready-edge flush settled" marker from the worker
+        // so the no-replay assertion waits for the restart carry flush instead of
+        // a fixed wall-clock window.
+        BOTMUX_TEST_READY_FLUSH_BARRIER: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
@@ -277,11 +281,21 @@ describe('dsh worker final_output integration', () => {
       await waitFor(child, logs, () => messages.some(m => m.type === 'claude_exit'));
       child.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
       await waitFor(child, logs, () => runnerStarts() >= 2);
-      // Carried-over input is flushed on the replacement runner's ready edge;
-      // wait for that edge instead of a fixed settle delay, then give the write
-      // a moment to reach the fake server's log.
-      await waitFor(child, logs, () => messages.filter(m => m.type === 'prompt_ready').length >= 2);
-      await new Promise(resolvePromise => setTimeout(resolvePromise, 800));
+      // Carried-over input is flushed on the replacement runner's ready edge.
+      // The worker publishes prompt_ready BEFORE calling flushPending, and the
+      // pre-restart prompt already makes prompts() >= 1, so polling the count
+      // cannot prove the restart flush ran. Wait for the worker's test barrier
+      // for this exact ready generation (emitted only after that flush settles),
+      // then a short drain for the fake server's synchronous append to cross the
+      // process boundary.
+      const readyMessages = () => messages.filter(
+        (m): m is Extract<WorkerToDaemon, { type: 'prompt_ready' }> => m.type === 'prompt_ready',
+      );
+      await waitFor(child, logs, () => readyMessages().length >= 2);
+      const secondGeneration = readyMessages()[1]?.cliGeneration;
+      const barrierToken = `BOTMUX_TEST_READY_FLUSH_BARRIER gen=${secondGeneration} episode=`;
+      await waitFor(child, logs, () => logs.join('').includes(barrierToken), 10_000);
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 50));
 
       expect(prompts()).toBe(1);
     } finally {
