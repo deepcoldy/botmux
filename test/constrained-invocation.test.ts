@@ -31,6 +31,10 @@ describe('constrained invocation contract', () => {
     expect(() => parseInvocation({ ...request(), ownerOpenId: 'ou_other' })).toThrow();
     expect(() => parseInvocation({ ...request(), outputSchema: { ...schema, $ref: 'https://example.com/schema' } })).toThrow('unsupported_schema_keyword');
     expect(() => parseInvocation({ ...request(), outputSchema: { ...schema, required: [] } })).toThrow('schema_requires_all_properties');
+    expect(() => parseInvocation({ ...request(), outputSchema: { ...schema, required: ['content', 'content'] } })).toThrow('schema_requires_all_properties');
+    expect(() => parseInvocation({ ...request(), outputSchema: { type: null } })).toThrow('unsupported_schema_type');
+    expect(() => parseInvocation({ ...request(), outputSchema: { type: ['object'] } })).toThrow('unsupported_schema_type');
+    expect(() => parseInvocation({ ...request(), outputSchema: { type: ['string'] } })).toThrow('unsupported_schema_type');
     expect(matchesSchema({ content: 5 }, schema)).toBe(false);
     expect(matchesSchema({ content: 'ok', extra: true }, schema)).toBe(false);
   });
