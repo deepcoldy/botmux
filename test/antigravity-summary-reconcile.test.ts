@@ -1369,6 +1369,73 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(cleaned.releasedOrphanTaskIds?.[255]).toBe('t299');
   });
 
+  it('carries released IDs across an empty/non-text USER_INPUT reset', () => {
+    const { transcriptPath } = makeFixture('transcript_full.jsonl');
+    const taskA = `${CONV_ID}/task-A`;
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: `task id: ${taskA}\n` }),
+    ].join(''));
+    let offset = 0;
+    let drained = drainAntigravityTranscript(transcriptPath, offset, {}, {});
+    offset = drained.newOffset;
+    let state = clearOrphanedAntigravityPendingTasks(drained.state);
+
+    // Empty content explicit input (cancel/scheduled-start marker): the reset
+    // branch must still carry bounded released provenance.
+    appendFileSync(transcriptPath, line({
+      step_index: 10, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: '',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(state.releasedOrphanTaskIds).toContain(taskA);
+
+    appendFileSync(transcriptPath, line({
+      step_index: 11, type: 'GENERIC', status: 'RUNNING',
+      content: 'Tool is running as a background task\nTask Description: anon-B\n',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    appendFileSync(transcriptPath, line({
+      step_index: 12, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+      content: `[Message] sender=${taskA} content=Task id "${taskA}" finished code 0`,
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+  });
+
+  it('uses the authority turn identity for the footer latch when no queue owner exists', () => {
+    const authorityHolds = new Map();
+    const scope: Record<string, any> = {
+      codexBridgeQueue: { peek: () => [] },
+      antigravityQuietFooterTaskHolds: new Map(),
+      antigravityAuthorityFooterHolds: authorityHolds,
+      antigravityBridgeState: () => ({}),
+      activeTurnAuthority: { snapshot: () => ({ started: true, turnId: 'turn-9', dispatchAttempt: 2 }) },
+      cliSpawnGeneration: 3,
+    };
+    scope.resolveAntigravityFooterHoldOwner = loadWorkerFunction(
+      'resolveAntigravityFooterHoldOwner', scope,
+    );
+    scope.antigravityAuthorityTurnKey = loadWorkerFunction(
+      'antigravityAuthorityTurnKey', scope,
+    );
+    scope.maintainAntigravityFooterHoldFromEvidence = loadWorkerFunction(
+      'maintainAntigravityFooterHoldFromEvidence', scope,
+    );
+    const base = {
+      activeTurnStarted: true, footerTotalDefined: true, effectiveTasksOnly: 0,
+      parsedSubagents: 0, prevSubagents: 0, inconclusiveSubagents: 0,
+      effectiveInconclusiveTasks: 0, taskEvidenceForActiveTurn: true,
+    };
+    scope.maintainAntigravityFooterHoldFromEvidence({ ...base, effectiveTasksOnly: 1 });
+    expect(authorityHolds.has('3:turn-9:2')).toBe(true);
+    scope.maintainAntigravityFooterHoldFromEvidence(base);
+    expect(authorityHolds.has('3:turn-9:2')).toBe(false);
+  });
+
   it('includes released subagent ids in provenance and refuses anonymous-only DB release', () => {
     const cleared = clearOrphanedAntigravityPendingTasks({
       hasPendingTask: true,

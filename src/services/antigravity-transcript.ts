@@ -2555,7 +2555,10 @@ function foldRecord(
       });
       return { ...nextState, ...carriedDaemonIds, ...carriedReleasedIds };
     }
-    return carriedDaemonIds;
+    // Empty/non-text explicit input (cancel marker, scheduled turn start, etc.)
+    // still resets ordinary turn state; carry bounded released provenance too so
+    // a stale callback from the prior turn cannot settle the new wait.
+    return { ...carriedDaemonIds, ...carriedReleasedIds };
   }
 
   if (type === 'PLANNER_RESPONSE') {

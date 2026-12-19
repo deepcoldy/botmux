@@ -24723,19 +24723,28 @@ function maintainAntigravityFooterHoldFromEvidence(args: {
 }): void {
   if (!args.activeTurnStarted) return;
   const owner = resolveAntigravityFooterHoldOwner();
-  if (!owner) return;
+  const authorityKey = owner ? undefined : antigravityAuthorityTurnKey();
+  if (!owner && !authorityKey) return;
   const subagentWork = (args.parsedSubagents ?? args.prevSubagents) > 0
     || args.inconclusiveSubagents > 0;
   const taskWork = args.taskEvidenceForActiveTurn && (args.effectiveTasksOnly ?? 0) > 0;
   const inconclusiveWork = args.effectiveInconclusiveTasks > 0;
+  const settledUuid = antigravityBridgeState()?.backgroundWorkSettledUuid;
   if (taskWork || subagentWork || inconclusiveWork) {
-    antigravityQuietFooterTaskHolds.set(owner, {
-      settledUuid: antigravityBridgeState()?.backgroundWorkSettledUuid,
-    });
+    if (owner) antigravityQuietFooterTaskHolds.set(owner, { settledUuid });
+    else {
+      const key = authorityKey!;
+      if (antigravityAuthorityFooterHolds.size >= 256) {
+        const oldest = antigravityAuthorityFooterHolds.keys().next().value;
+        if (oldest !== undefined) antigravityAuthorityFooterHolds.delete(oldest);
+      }
+      antigravityAuthorityFooterHolds.set(key, { settledUuid });
+    }
     return;
   }
   if (args.footerTotalDefined && (args.parsedSubagents ?? 0) === 0) {
-    antigravityQuietFooterTaskHolds.delete(owner);
+    if (owner) antigravityQuietFooterTaskHolds.delete(owner);
+    else antigravityAuthorityFooterHolds.delete(authorityKey!);
   }
 }
 
@@ -24764,6 +24773,16 @@ function reconcileAntigravityBridgePendingWithSummaryDb(): boolean {
     const owner = queue?.peek?.().find?.((turn: any) => turn?.started && turn.finalText === undefined
       && (!state.sourceTurnId || state.sourceTurnId === turn.sourceTurnId));
     if (owner && typeof holds?.has === 'function' && holds.has(owner)) return false;
+    // Queue-less direct-send: match the stable authority-keyed latch.
+    const authHolds = typeof antigravityAuthorityFooterHolds !== 'undefined'
+      ? antigravityAuthorityFooterHolds : undefined;
+    const snap = typeof activeTurnAuthority !== 'undefined'
+      ? activeTurnAuthority?.snapshot?.() : undefined;
+    const gen = typeof cliSpawnGeneration !== 'undefined' ? cliSpawnGeneration : undefined;
+    if (authHolds && snap?.started && snap.turnId) {
+      const key = `${gen ?? ''}:${snap.turnId}:${snap.dispatchAttempt ?? ''}`;
+      if (authHolds.has(key)) return false;
+    }
   } catch {
     return false;
   }
@@ -25163,6 +25182,15 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
     const holdOwner = queue?.peek?.().find?.((turn: any) => turn?.started && turn.finalText === undefined
       && (!srcId || srcId === turn.sourceTurnId));
     if (holdOwner && typeof holds?.has === 'function' && holds.has(holdOwner)) return true;
+    const authHolds = typeof antigravityAuthorityFooterHolds !== 'undefined'
+      ? antigravityAuthorityFooterHolds : undefined;
+    const snap = typeof activeTurnAuthority !== 'undefined'
+      ? activeTurnAuthority?.snapshot?.() : undefined;
+    const gen = typeof cliSpawnGeneration !== 'undefined' ? cliSpawnGeneration : undefined;
+    if (authHolds && snap?.started && snap.turnId) {
+      const key = `${gen ?? ''}:${snap.turnId}:${snap.dispatchAttempt ?? ''}`;
+      if (authHolds.has(key)) return true;
+    }
   } catch { /* latch lookup is best-effort; disk scan remains authoritative */ }
   if (baseline && active?.started === true
     && baseline.cliSpawnGeneration === cliSpawnGeneration
@@ -28584,6 +28612,20 @@ const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview(
 );
 let antigravityQuietHeldCandidateKey: string | undefined;
 const antigravityQuietFooterTaskHolds = new WeakMap<CodexPendingTurn, { settledUuid?: string }>();
+// Direct-send workers have no queue turn object (`codexBridgeMarkPendingTurn`
+// returns undefined outside bridge fallback). Key the same per-turn latch by the
+// stable active-turn identity (cliSpawnGeneration:turnId:dispatchAttempt).
+const antigravityAuthorityFooterHolds = new Map<string, { settledUuid?: string }>();
+
+function antigravityAuthorityTurnKey(): string | undefined {
+  try {
+    const snap = activeTurnAuthority?.snapshot?.();
+    if (snap?.started && snap.turnId) {
+      return `${cliSpawnGeneration ?? ''}:${snap.turnId}:${snap.dispatchAttempt ?? ''}`;
+    }
+  } catch { /* authority unavailable */ }
+  return undefined;
+}
 
 /**
  * Confirm an Antigravity held (provisional) terminal only after one complete
