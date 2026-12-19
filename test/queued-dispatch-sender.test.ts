@@ -31,14 +31,23 @@ function fixture(options: { sender?: 'user' | 'bot' | 'unknown'; accept?: boolea
     noteTurnReceived: async () => { if (options.replace) ds.session.workerGeneration = 2; },
     trustedCallerForInboundTurn: async () => ({ senderType: message.senderType,
       requestLarkAppId: 'cli_source', requestUserOpenId: 'ou_alice' }),
-    sendWorkerInput: () => options.accept !== false,
+    sendWorkerInput: vi.fn((..._args: any[]) => options.accept !== false),
     beginNewTurn: () => {}, rememberLastCliInput: () => {}, markSessionActivity: () => {},
     sessionStore: { updateSession: vi.fn() },
   };
   const submit = new Function('scope', `with(scope) { ${code}; return submitQueuedMessage; }`)(scope);
-  return { ds, message, submit: () => submit(ds, message, 'queued task', { mode: 'thread', rootMessageId: 'om_topic' }) };
+  return { ds, message, send: scope.sendWorkerInput,
+    submit: () => submit(ds, message, 'queued task', { mode: 'thread', rootMessageId: 'om_topic' }) };
 }
 describe('/queue preserves the exact dispatch sender', () => {
+  it.each(['p2p', 'group'])('keeps /queue serial and limits display text to private chats (%s)', async chatType => {
+    const f = fixture();
+    f.ds.chatType = chatType;
+    expect(await f.submit()).toBe(true);
+    const opts = f.send.mock.calls[0][3];
+    expect(opts.codexAppSteerable).toBeUndefined();
+    expect(opts.deliveryPreview).toBe(chatType === 'p2p' ? 'queued task' : undefined);
+  });
   it('recovers the queued human after the active caller is gone and Contact is unavailable', async () => {
     const f = fixture();
     expect(await f.submit()).toBe(true);

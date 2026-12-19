@@ -79,6 +79,7 @@ import {
   promoteTypeAheadPromptTurn,
   reconcileTypeAheadPromptTurns,
 } from './type-ahead-prompt-queue.js';
+import { beginDelivery, deliveryRows, latestDeliveryMatches, observeDelivery, pendingCancellation } from './message-delivery.js';
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
@@ -3699,11 +3700,19 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     && sessionProviderRecoveryPolicy(ds).enabled) {
     return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= now ? { due: true } : {}) };
   }
-  const waiting = sessionWaiting(ds, now);
+  let waiting = sessionWaiting(ds, now);
+  const rows = deliveryRows(ds);
+  const deliveries = rows && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)
+    && !silentTurnReactions(ds) && !isSessionTransferring(ds) ? rows : undefined;
+  // The waiting hint describes transport capability. Prefer the exact follow-up's
+  // native result when both would occupy the same card.
+  if (deliveries && waiting?.reason === 'previous_turn' && ds.streamCardDisplayTarget?.mode === 'waiting-exact-turn'
+    && ds.streamCardDisplayTarget.turnId && latestDeliveryMatches(ds, ds.streamCardDisplayTarget.turnId)) waiting = undefined;
   const { cliId, observed } = visibleCardExecutionActivity(ds, now) ?? {};
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
   const execLabel = streamCardExecutionLabel(cliId, observed, notifyQueue);
+  if (execLabel && deliveries) execLabel.deliveries = deliveries;
   if (execLabel && isCodexAppCliId(cliId) && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)) {
     const queue = composeSessionQueueState(ds);
     if (queue?.status === 'known' && queue.pendingCount > 0) execLabel.queuedMessages = queue.pendingCount;
@@ -3720,11 +3729,13 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     }
     return {
       waiting,
+      ...(deliveries ? { deliveries } : {}),
       ...(todos ? { todos } : {}),
       ...(idle ? { idleLabel: idle } : {}),
     };
   }
   if (execLabel) return execLabel;
+  if (deliveries) return { deliveries };
   return todos ? { ...(idle ? { idleLabel: idle } : {}), todos } : idle;
 }
 
@@ -20852,6 +20863,10 @@ function failOrdinaryImDelivery(
     + `attempts=${record.attempt} reason=${reason}`,
   );
   reportOrdinaryTurnUndelivered(record.ds, record.turnId, reason, messageKey);
+  const definite = messageKey === 'worker.input_rejected_before_admission'
+    || messageKey === 'worker.input_retired_before_cli_accept';
+  if (record.ds.workerGeneration === record.workerGeneration && observeDelivery(record.ds,
+    { type: definite ? 'failed' : 'unknown', turnId: record.turnId })) publishWaitingStateChange(record.ds);
   // A suspend queued behind this input waits for nothing more from it: it
   // never reached the CLI, so no backlog report or screen edge follows to
   // re-check the claim. Only once the live worker has reported a screen
@@ -23171,6 +23186,7 @@ export function cancelQueuedWorkerTurn(
 ): Promise<QueuedWorkerTurnCancelStatus> {
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve('no_worker');
+  const markCancelled = pendingCancellation(ds, turnId);
   const requestId = randomUUID();
   return new Promise(resolve => {
     let settled = false;
@@ -23185,6 +23201,7 @@ export function cancelQueuedWorkerTurn(
     const onMessage = (msg: WorkerToDaemon): void => {
       if (msg.type !== 'queued_turn_cancel_result' || msg.requestId !== requestId || msg.turnId !== turnId) return;
       if (ds.worker !== worker) return finish('no_worker');
+      if (msg.status === 'queued_removed' && markCancelled?.()) publishWaitingStateChange(ds);
       finish(msg.status);
     };
     const onExit = (): void => finish('no_worker');
@@ -26176,6 +26193,8 @@ function sendWorkerInputUnmetered(
     durablePrimaryInbox?: true;
     /** A command handler may own its single rejection reply. */
     notifyRejection?: false;
+    /** Private card text only. Never include this in the worker payload. */
+    deliveryPreview?: string;
     /** Explicit positive steer authorization (ordinary human input or a correlated human answer).
      * Persisted on the accepted ledger entry and forwarded to the worker so the
      * serial runner may steer this turn into an active one. */
@@ -26627,6 +26646,11 @@ function sendWorkerInputUnmetered(
   if (typeof noteAdmittedTurnSilentScheduleState === 'function') {
     noteAdmittedTurnSilentScheduleState(ds, turnId);
   }
+  if (!transferGate && !opts.foreignBotSender && replyContext.requesterIsBot !== true
+    && !replyContext.crossChatOrigin && effectiveTurnId?.startsWith('om_')
+    && (effectiveCliId === 'codex-app' || effectiveCliId === 'codex' || effectiveCliId === 'traex')
+    && !silentTurnReactions(ds) && !streamingCardDisabled(ds, effectiveTurnId)
+    && beginDelivery(ds, message, replyTargetKey(replyContext.target), opts.deliveryPreview)) publishWaitingStateChange(ds);
   return true;
 }
 
@@ -34331,6 +34355,8 @@ function setupWorkerHandlers(
           // only its queue entry; its sidecar remains available for a delayed
           // current-turn hook claim. Rejected/out-of-order identities do neither.
           if (msg.turnId) promoteTypeAheadPromptTurn(ds, msg.turnId);
+          if (msg.turnId && observeDelivery(ds, { type: 'promoted', turnId: msg.turnId,
+            dispatchAttempt: msg.dispatchAttempt })) publishWaitingStateChange(ds);
           if (msg.turnId) activateStartingCardHealth(ds, msg.turnId);
           if (cardWasWaiting && !streamingCardTurnQueued(ds)) {
             publishWaitingPatch(ds);
@@ -34691,6 +34717,7 @@ function setupWorkerHandlers(
           }
         }
         noteNativeAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
+        if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
         observeCapacity(ds, ownerEpoch => observeExecutionCapacityInput(ds.larkAppId, ds.session.sessionId,
           msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch));
         // A native submission proof for a scheduled turn is the acceptance fact
@@ -34784,6 +34811,7 @@ function setupWorkerHandlers(
         else if (msg.type === 'type_ahead_delivered') noteTypeAheadDelivery(ds, msg.turnId, msg.writeId, msg.delivery);
         else if (msg.type === 'type_ahead_turn_dropped') dropTypeAheadPromptTurn(ds, msg.turnId);
         else reconcileTypeAheadPromptTurns(ds, msg.turnIds);
+        observeDelivery(ds, msg);
         // Presentation-only edge: the previous_turn projection moves
         // Pending → Steer/Queued (or changes on drop/reconcile) without any
         // screen status edge. Fan out the shared waiting patch and card
@@ -34847,6 +34875,7 @@ function setupWorkerHandlers(
           && msg.stage !== 'tool_started' && msg.stage !== 'tool_returned')) break;
         const execution = ds.replyExecutionStarts?.get(JSON.stringify([msg.turnId, msg.dispatchAttempt ?? null]));
         if (execution?.workerGeneration === workerGeneration) {
+          if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
           const changed = execution.stage !== msg.stage;
           execution.stage = msg.stage;
           execution.lastProgressAtMs = Date.now();
@@ -40577,6 +40606,11 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'steer_progress': {
+        if (ds.worker === worker && ds.workerGeneration === workerGeneration
+          && ds.session.workerGeneration === workerGeneration && observeDelivery(ds, msg)) publishWaitingStateChange(ds);
+        break;
+      }
       case 'steer_accepted': {
         if (
           ds.worker !== worker
@@ -40587,6 +40621,7 @@ function setupWorkerHandlers(
           break;
         }
         reconcileFoldedOrSteeredStartingCard(msg.turnId, undefined, { requireNotCapturing: false });
+        if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
         ds.pendingWaitPromises?.get(msg.turnId)?.start?.();
         logger.info(
           `[${t}] Codex App steer accepted `
