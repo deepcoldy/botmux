@@ -1,0 +1,1380 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  __testOnly_resetBotRegistry,
+  getBot,
+  loadBotConfigs,
+  registerBot,
+} from '../src/bot-registry.js';
+import { config } from '../src/config.js';
+import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
+import { setIpcAuthSecret, setLarkAppId, startIpcServer } from '../src/core/dashboard-ipc-server.js';
+import { initCompiledWiki, lintCompiledWiki } from '../src/core/wiki/index.js';
+import {
+  BOT_MEMORY_DEFAULT_MUTATION_MAX_BYTES,
+  BOT_MEMORY_NOTES_POST_MAX_BYTES,
+  BOT_MEMORY_PAGE_PUT_MAX_BYTES,
+  handleBotMemoryProxy,
+} from '../src/dashboard/bot-memory-proxy.js';
+import { ControlCsrfTokens } from '../src/dashboard/control-csrf.js';
+import {
+  addBotMemoryNote,
+  BOT_MEMORY_APP_HEADER,
+  BotMemoryError,
+  compileBotMemory,
+  deleteBotMemoryPage,
+  disableBotMemory,
+  enableBotMemory,
+  getBotMemoryHistory,
+  getBotMemoryOverview,
+  getBotMemoryPage,
+  lintBotMemory,
+  resolveBotMemoryStateDir,
+  rollbackBotMemory,
+  saveBotMemoryPage,
+  startBotMemoryScheduler,
+  toMemorySlug,
+  updateBotMemorySettings,
+  type BotMemoryOptions,
+} from '../src/services/bot-memory.js';
+import { readGlobalCompiledWikiStatus } from '../src/services/compiled-wiki-config-store.js';
+
+vi.mock('@larksuiteoapi/node-sdk', () => {
+  class FakeClient {
+    opts: Record<string, unknown>;
+    constructor(opts: Record<string, unknown>) {
+      this.opts = opts;
+    }
+  }
+  return { Client: FakeClient };
+});
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+async function expectMemoryError(
+  promise: Promise<unknown>,
+  expectedStatus: number,
+  expectedCode: string,
+): Promise<BotMemoryError> {
+  try {
+    await promise;
+  } catch (err) {
+    expect(err).toBeInstanceOf(BotMemoryError);
+    const memErr = err as BotMemoryError;
+    expect(memErr.status).toBe(expectedStatus);
+    expect(memErr.code).toBe(expectedCode);
+    return memErr;
+  }
+  throw new Error(`Expected BotMemoryError(${expectedStatus}, ${expectedCode}), but promise resolved`);
+}
+
+function writeTraceSession(opts: {
+  traceRoot: string;
+  day: string;
+  folder: string;
+  larkAppId: string;
+  sessionId: string;
+  chatId: string;
+  chatName?: string;
+  chatType?: 'group' | 'p2p';
+  summary?: { signal?: string; finding?: string; problem?: string; notes?: string };
+  events?: Array<Record<string, unknown>>;
+}): string {
+  const dir = join(opts.traceRoot, opts.day, opts.folder);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, 'meta.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      sessionId: opts.sessionId,
+      larkAppId: opts.larkAppId,
+      cliId: 'codex',
+      chatId: opts.chatId,
+      chatType: opts.chatType ?? 'group',
+      chatName: opts.chatName ?? '项目协作群',
+      createdAt: `${opts.day}T10:00:00.000Z`,
+      updatedAt: `${opts.day}T10:05:00.000Z`,
+      closedAt: `${opts.day}T10:05:00.000Z`,
+      status: 'closed',
+      turnCount: 1,
+      recordedTurnIds: [],
+      loadedSkills: [],
+    }),
+  );
+  if (opts.summary) {
+    writeFileSync(
+      join(dir, 'summary.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: 'summary.json',
+        larkAppId: opts.larkAppId,
+        sessionId: opts.sessionId,
+        chatId: opts.chatId,
+        at: `${opts.day}T10:05:00.000Z`,
+        value: opts.summary,
+      }),
+    );
+  }
+  if (opts.events) {
+    writeFileSync(
+      join(dir, 'events.jsonl'),
+      opts.events.map((e) => JSON.stringify(e)).join('\n') + '\n',
+    );
+  }
+  return dir;
+}
+
+class TestBodyTooLargeError extends Error {}
+
+async function readTestJsonBody(req: IncomingMessage, maxBytes?: number): Promise<unknown> {
+  const declared = req.headers['content-length'];
+  if (maxBytes !== undefined && typeof declared === 'string' && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
+    req.resume();
+    throw new TestBodyTooLargeError();
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const raw of req) {
+    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    total += buf.byteLength;
+    if (maxBytes !== undefined && total > maxBytes) {
+      req.resume();
+      throw new TestBodyTooLargeError();
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  return text ? JSON.parse(text) : {};
+}
+
+describe('Bot long-term memory service', () => {
+  const APP_ID = 'cli_mem_primary_1';
+  let sandbox: string;
+  let fakeHome: string;
+  let configDir: string;
+  let botsPath: string;
+  let dataDir: string;
+  let stateDir: string;
+  let prevDataDir: string;
+
+  function makeOpts(overrides?: Partial<BotMemoryOptions>): BotMemoryOptions {
+    return {
+      homeDir: fakeHome,
+      dataDir,
+      stateDir,
+      loadedBotsConfigPath: botsPath,
+      listSessions: () => [],
+      ...overrides,
+    };
+  }
+
+  function setupBots(entries: Array<Record<string, unknown>>): void {
+    writeFileSync(botsPath, JSON.stringify(entries, null, 2));
+    vi.stubEnv('BOTS_CONFIG', botsPath);
+    __testOnly_resetBotRegistry();
+    for (const bot of loadBotConfigs()) {
+      registerBot(bot);
+    }
+  }
+
+  beforeEach(() => {
+    prevDataDir = config.session.dataDir;
+    sandbox = mkdtempSync(join(tmpdir(), 'botmux-bot-memory-'));
+    fakeHome = join(sandbox, 'home');
+    configDir = join(sandbox, 'cfg');
+    botsPath = join(configDir, 'bots.json');
+    dataDir = join(fakeHome, '.botmux', 'data');
+    stateDir = join(sandbox, 'mem-state');
+    mkdirSync(join(fakeHome, '.botmux'), { recursive: true });
+    mkdirSync(join(fakeHome, '.ssh'), { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    config.session.dataDir = dataDir;
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(fakeHome, '.botmux', 'config.json'));
+    __testOnly_resetBotRegistry();
+  });
+
+  afterEach(() => {
+    config.session.dataDir = prevDataDir;
+    __testOnly_resetBotRegistry();
+    vi.unstubAllEnvs();
+    rmSync(sandbox, { recursive: true, force: true });
+  });
+
+  it('resolves default stateDir beside dataDir and falls back inside dataDir when parent is home or root', () => {
+    expect(resolveBotMemoryStateDir(join(fakeHome, '.botmux', 'data'), fakeHome)).toBe(
+      join(fakeHome, '.botmux', 'bot-memory'),
+    );
+    expect(resolveBotMemoryStateDir(join(fakeHome, 'data'), fakeHome)).toBe(
+      join(fakeHome, 'data', 'bot-memory'),
+    );
+    expect(resolveBotMemoryStateDir('/data', fakeHome)).toBe('/data/bot-memory');
+  });
+
+  it('reads global compiledWiki status with tri-state semantics (missing, ok, unreadable)', () => {
+    expect(readGlobalCompiledWikiStatus({ homeDir: fakeHome })).toEqual({ status: 'missing' });
+
+    const cfgFile = join(fakeHome, '.botmux', 'config.json');
+    writeFileSync(cfgFile, JSON.stringify({ compiledWiki: { root: join(fakeHome, 'shared-wiki') } }));
+    const ok = readGlobalCompiledWikiStatus({ homeDir: fakeHome });
+    expect(ok.status).toBe('ok');
+    expect(ok.compiledWiki).toEqual({ root: join(fakeHome, 'shared-wiki') });
+
+    writeFileSync(cfgFile, '{not valid json');
+    expect(readGlobalCompiledWikiStatus({ homeDir: fakeHome })).toEqual({ status: 'unreadable' });
+
+    // Oversized file -> unreadable
+    writeFileSync(cfgFile, JSON.stringify({ pad: 'x'.repeat(256) }));
+    expect(readGlobalCompiledWikiStatus({ homeDir: fakeHome, maxBytes: 64 })).toEqual({ status: 'unreadable' });
+
+    // Relative BOTMUX_GLOBAL_CONFIG_FILE -> unreadable
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', 'relative/config.json');
+    expect(readGlobalCompiledWikiStatus({ homeDir: fakeHome })).toEqual({ status: 'unreadable' });
+  });
+
+  it('enables memory in one click (new wiki + git + trace) and respects includePrivate only when no saved policy exists', async () => {
+    setupBots([
+      { larkAppId: APP_ID, larkAppSecret: 'sec', name: 'HelperBot', cliId: 'codex' },
+      { larkAppId: 'cli_mem_priv', larkAppSecret: 'sec', name: 'PrivBot', cliId: 'codex' },
+    ]);
+
+    const res = await enableBotMemory(APP_ID, {}, makeOpts());
+    expect(res.ok).toBe(true);
+    expect(res.enabled).toBe(true);
+    expect(res.needsRepair).toBe(false);
+    expect(res.source).toBe('bot');
+    expect(res.createdWiki).toBe(true);
+    expect(res.createdTrace).toBe(true);
+    expect(res.preservedTracePolicy).toBe(false);
+    expect(res.traceSupported).toBe(true);
+    expect(res.traceEnabled).toBe(true);
+    expect(res.traceIncludePrivate).toBe(false);
+    expect(res.root).toBeTruthy();
+    expect(res.compiledWiki?.root).toBeTruthy();
+    expect(lintCompiledWiki(res.root!).ok).toBe(true);
+
+    const botCfg = getBot(APP_ID).config;
+    expect(botCfg.defaultOncall?.traceScope).toBe('all_chats');
+    expect(botCfg.defaultOncall?.traceIncludePrivate).toBe(false);
+
+    const logOut = execFileSync('git', ['-C', res.root!, 'log', '--oneline'], { encoding: 'utf8' });
+    expect(logOut).toContain('init: bot memory');
+
+    const privRes = await enableBotMemory('cli_mem_priv', { includePrivate: true, template: 'team' }, makeOpts());
+    expect(privRes.traceIncludePrivate).toBe(true);
+    expect(getBot('cli_mem_priv').config.defaultOncall?.traceIncludePrivate).toBe(true);
+    expect(lintCompiledWiki(privRes.root!).ok).toBe(true);
+  });
+
+  it('reuses existing valid wiki, handles non-git hand-initialized wiki safely, and rejects non-empty non-wiki dir', async () => {
+    const existingWiki = join(sandbox, 'existing-wiki');
+    initCompiledWiki(existingWiki, { template: 'personal' });
+    execFileSync('git', ['-C', existingWiki, 'init', '-b', 'main']);
+    execFileSync('git', ['-C', existingWiki, 'add', '--', '.']);
+    execFileSync('git', [
+      '-c', 'user.name=Test', '-c', 'user.email=t@localhost',
+      '-C', existingWiki, 'commit', '--no-gpg-sign', '-m', 'existing commit',
+    ]);
+
+    const handWiki = join(sandbox, 'hand-wiki');
+    initCompiledWiki(handWiki, { template: 'personal' });
+    writeFileSync(join(handWiki, 'custom-user-file.txt'), 'do not auto-commit me');
+
+    const dirtyDir = join(sandbox, 'not-a-wiki');
+    mkdirSync(dirtyDir, { recursive: true });
+    writeFileSync(join(dirtyDir, 'README.md'), 'hello');
+
+    setupBots([
+      { larkAppId: 'cli_reuse', larkAppSecret: 'sec', cliId: 'codex', compiledWiki: { root: existingWiki } },
+      { larkAppId: 'cli_hand', larkAppSecret: 'sec', cliId: 'codex', compiledWiki: { root: handWiki } },
+      { larkAppId: 'cli_dirty', larkAppSecret: 'sec', cliId: 'codex', compiledWiki: { root: dirtyDir } },
+    ]);
+
+    const reused = await enableBotMemory('cli_reuse', {}, makeOpts());
+    expect(reused.createdWiki).toBe(false);
+    expect(reused.enabled).toBe(true);
+    const hist = await getBotMemoryHistory('cli_reuse', makeOpts());
+    expect(hist.commits[0]?.message).toBe('existing commit');
+
+    const hand = await enableBotMemory('cli_hand', {}, makeOpts());
+    expect(hand.createdWiki).toBe(false);
+    expect(hand.enabled).toBe(true);
+    expect(existsSync(join(handWiki, '.git'))).toBe(false);
+    expect(await getBotMemoryHistory('cli_hand', makeOpts())).toEqual({ ok: true, commits: [] });
+    await expectMemoryError(rollbackBotMemory('cli_hand', { sha: 'deadbeef' }, makeOpts()), 409, 'git_unavailable');
+
+    await expectMemoryError(enableBotMemory('cli_dirty', {}, makeOpts()), 409, 'wiki_dir_not_empty');
+  });
+
+  it('reuses inherited global wiki unless forceSeparate is true, and repairs missing bot wiki', async () => {
+    const globalWiki = join(sandbox, 'global-wiki');
+    initCompiledWiki(globalWiki, { template: 'research' });
+    writeFileSync(
+      join(fakeHome, '.botmux', 'config.json'),
+      JSON.stringify({ compiledWiki: { root: globalWiki } }),
+    );
+    const missingBotWiki = join(sandbox, 'missing-bot-wiki');
+    setupBots([
+      { larkAppId: 'cli_global', larkAppSecret: 'sec', name: 'GlobalBot', cliId: 'codex' },
+      { larkAppId: 'cli_repair', larkAppSecret: 'sec', name: 'RepairBot', cliId: 'codex', compiledWiki: { root: missingBotWiki } },
+    ]);
+
+    const inherited = await enableBotMemory('cli_global', {}, makeOpts());
+    expect(inherited.source).toBe('global');
+    expect(inherited.createdWiki).toBe(false);
+    expect(inherited.compiledWiki).toBeNull();
+
+    const separate = await enableBotMemory('cli_global', { forceSeparate: true }, makeOpts());
+    expect(separate.source).toBe('bot');
+    expect(separate.createdWiki).toBe(true);
+    expect(separate.root).not.toBe(inherited.root);
+
+    const beforeRepair = await getBotMemoryOverview('cli_repair', makeOpts());
+    expect(beforeRepair.enabled).toBe(false);
+    expect(beforeRepair.needsRepair).toBe(true);
+    expect(beforeRepair.issueCode).toBe('wiki_root_missing');
+
+    const repaired = await enableBotMemory('cli_repair', {}, makeOpts());
+    expect(repaired.enabled).toBe(true);
+    expect(repaired.needsRepair).toBe(false);
+    expect(repaired.createdWiki).toBe(true);
+  });
+
+  it('preserves saved group_regex trace policy after disable and skips trace write when traceEnabled is already true', async () => {
+    const existingTraceDir = join(sandbox, 'existing-trace');
+    mkdirSync(existingTraceDir, { recursive: true });
+    const missingTraceDir = join(sandbox, 'missing-trace');
+    setupBots([
+      {
+        larkAppId: 'cli_saved_policy',
+        larkAppSecret: 'sec',
+        name: 'SavedPolicyBot',
+        cliId: 'codex',
+        defaultOncall: {
+          enabled: false,
+          workingDir: '',
+          since: 0,
+          traceScope: 'group_regex',
+          traceGroupNameRegexEnabled: true,
+          traceGroupNameRegex: '^incident|p0',
+          traceIncludePrivate: true,
+        },
+      },
+      {
+        larkAppId: 'cli_missing_trace_dir',
+        larkAppSecret: 'sec',
+        name: 'MissingTraceBot',
+        cliId: 'codex',
+        defaultOncall: {
+          enabled: false,
+          workingDir: '',
+          since: 0,
+          traceDir: missingTraceDir,
+          traceScope: 'group_regex',
+          traceGroupNameRegexEnabled: true,
+          traceGroupNameRegex: '^sev1',
+          traceIncludePrivate: true,
+          traceRetentionDays: 30,
+        },
+      },
+      {
+        larkAppId: 'cli_active_trace',
+        larkAppSecret: 'sec',
+        name: 'ActiveTraceBot',
+        cliId: 'codex',
+        defaultOncall: {
+          enabled: false,
+          workingDir: '',
+          since: 0,
+          traceDir: existingTraceDir,
+          traceScope: 'group_regex',
+          traceGroupNameRegexEnabled: true,
+          traceGroupNameRegex: '^oncall',
+          traceIncludePrivate: false,
+          traceRetentionDays: 7,
+        },
+      },
+    ]);
+
+    const savedRes = await enableBotMemory('cli_saved_policy', { includePrivate: false }, makeOpts());
+    expect(savedRes.createdTrace).toBe(true);
+    expect(savedRes.preservedTracePolicy).toBe(true);
+    expect(savedRes.traceEnabled).toBe(true);
+    const savedOncall = getBot('cli_saved_policy').config.defaultOncall!;
+    expect(savedOncall.traceScope).toBe('group_regex');
+    expect(savedOncall.traceGroupNameRegexEnabled).toBe(true);
+    expect(savedOncall.traceGroupNameRegex).toBe('^incident|p0');
+    expect(savedOncall.traceIncludePrivate).toBe(true);
+
+    // When traceDir is configured (with retentionDays) but removed from disk, recreate it and keep all saved policy fields.
+    const recreatedRes = await enableBotMemory('cli_missing_trace_dir', { includePrivate: false }, makeOpts());
+    expect(recreatedRes.createdTrace).toBe(true);
+    expect(recreatedRes.preservedTracePolicy).toBe(true);
+    expect(recreatedRes.traceEnabled).toBe(true);
+    expect(existsSync(missingTraceDir)).toBe(true);
+    const recreatedOncall = getBot('cli_missing_trace_dir').config.defaultOncall!;
+    expect(recreatedOncall.traceScope).toBe('group_regex');
+    expect(recreatedOncall.traceGroupNameRegex).toBe('^sev1');
+    expect(recreatedOncall.traceIncludePrivate).toBe(true);
+    expect(recreatedOncall.traceRetentionDays).toBe(30);
+
+    // Toggling traceIncludePrivate via settings preserves group_regex & regex pattern
+    const toggled = await updateBotMemorySettings('cli_saved_policy', { traceIncludePrivate: false }, makeOpts());
+    expect(toggled.traceIncludePrivate).toBe(false);
+    expect(getBot('cli_saved_policy').config.defaultOncall?.traceScope).toBe('group_regex');
+    expect(getBot('cli_saved_policy').config.defaultOncall?.traceGroupNameRegex).toBe('^incident|p0');
+
+    const activeRes = await enableBotMemory('cli_active_trace', { includePrivate: true }, makeOpts());
+    expect(activeRes.createdTrace).toBe(false);
+    expect(activeRes.preservedTracePolicy).toBe(true);
+    const activeOncall = getBot('cli_active_trace').config.defaultOncall!;
+    expect(activeOncall.traceDir).toBe(existingTraceDir);
+    expect(activeOncall.traceScope).toBe('group_regex');
+    expect(activeOncall.traceGroupNameRegex).toBe('^oncall');
+    expect(activeOncall.traceIncludePrivate).toBe(false);
+    expect(activeOncall.traceRetentionDays).toBe(7);
+  });
+
+  it('degrades gracefully for non-feishu (lark) bots and rejects apiOnly bots', async () => {
+    setupBots([
+      { larkAppId: 'cli_lark', larkAppSecret: 'sec', brand: 'lark', name: 'LarkBot', cliId: 'codex' },
+      { larkAppId: 'cli_api', larkAppSecret: 'sec', apiOnly: true, name: 'ApiBot', cliId: 'codex' },
+    ]);
+
+    const res = await enableBotMemory('cli_lark', { includePrivate: true }, makeOpts());
+    expect(res.enabled).toBe(true);
+    expect(res.traceSupported).toBe(false);
+    expect(res.traceEnabled).toBe(false);
+    expect(res.createdTrace).toBe(false);
+    expect(getBot('cli_lark').config.defaultOncall?.traceDir).toBeUndefined();
+
+    await expectMemoryError(
+      updateBotMemorySettings('cli_lark', { traceIncludePrivate: true }, makeOpts()),
+      400,
+      'trace_not_supported',
+    );
+    await expectMemoryError(getBotMemoryOverview('cli_api', makeOpts()), 404, 'feature_unavailable');
+  });
+
+  it('increments default directory suffix on collision and avoids overlapping other bots', async () => {
+    // Occupy slot 1 with non-empty disk directory, slot 2 reserved by another bot.
+    const slot1Wiki = join(fakeHome, 'botmux-wiki-shared-name');
+    mkdirSync(slot1Wiki, { recursive: true });
+    writeFileSync(join(slot1Wiki, 'occupied.txt'), 'busy');
+
+    const slot2Wiki = join(fakeHome, 'botmux-wiki-shared-name-2');
+    const slot1Trace = join(fakeHome, 'botmux-trace-shared-name');
+
+    setupBots([
+      { larkAppId: APP_ID, larkAppSecret: 'sec', name: 'Shared Name', cliId: 'codex' },
+      {
+        larkAppId: 'cli_other',
+        larkAppSecret: 'sec',
+        name: 'Other',
+        cliId: 'codex',
+        compiledWiki: { root: slot2Wiki },
+        defaultOncall: { enabled: false, workingDir: '', since: 0, traceDir: slot1Trace },
+      },
+    ]);
+
+    const res = await enableBotMemory(APP_ID, {}, makeOpts());
+    expect(res.root).toContain('botmux-wiki-shared-name-3');
+    expect(res.traceDir).toContain('botmux-trace-shared-name-2');
+
+    // Also blocks explicitly configuring another bot's root via settings
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, { compiledWiki: { root: slot2Wiki } }, makeOpts()),
+      409,
+      'wiki_dir_conflict',
+    );
+  });
+
+  it('rejects sensitive, out-of-bounds, symlink, and .git roots, unreadable global config, and unanchored deny roots', async () => {
+    const symlinkToSsh = join(sandbox, 'link-ssh');
+    symlinkSync(join(fakeHome, '.ssh'), symlinkToSsh);
+    setupBots([
+      { larkAppId: APP_ID, larkAppSecret: 'sec', name: 'SecBot', cliId: 'codex' },
+    ]);
+
+    for (const badRoot of [
+      '/',
+      fakeHome,
+      join(fakeHome, '.ssh'),
+      join(fakeHome, '.botmux'),
+      '~/.ssh',
+      'relative/wiki',
+      `${sandbox}/../escape`,
+      join(sandbox, 'repo', '.git', 'wiki'),
+      join(sandbox, 'repo', '.GIT', 'wiki'),
+      join(sandbox, '.git'),
+      symlinkToSsh,
+    ]) {
+      await expect(
+        updateBotMemorySettings(APP_ID, { compiledWiki: { root: badRoot } }, makeOpts()),
+        badRoot,
+      ).rejects.toMatchObject({ status: 400 });
+    }
+
+    // Unreadable global config -> GET reports flag, enable returns 409 global_config_unreadable
+    // Also verify already-enabled bot fails closed when config.json turns unreadable (cannot drop MCP deny roots).
+    const preEnabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    expect(preEnabled.enabled).toBe(true);
+    writeFileSync(join(fakeHome, '.botmux', 'config.json'), '{corrupt');
+    const overview = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(overview.globalConfigUnreadable).toBe(true);
+    expect(overview.enabled).toBe(false);
+    expect(overview.needsRepair).toBe(true);
+    expect(overview.issueCode).toBe('global_config_unreadable');
+    await expectMemoryError(enableBotMemory(APP_ID, {}, makeOpts()), 409, 'global_config_unreadable');
+    await expectMemoryError(getBotMemoryPage(APP_ID, 'index.md', makeOpts()), 409, 'global_config_unreadable');
+    rmSync(join(fakeHome, '.botmux', 'config.json'), { force: true });
+
+    // Unanchored relative sandbox deny entry -> fail closed 409 deny_roots_unavailable
+    setupBots([
+      { larkAppId: 'cli_rel_deny', larkAppSecret: 'sec', cliId: 'codex', sandboxPaths: { deny: ['relative-secret'] } },
+    ]);
+    await expectMemoryError(enableBotMemory('cli_rel_deny', {}, makeOpts()), 409, 'deny_roots_unavailable');
+  });
+
+  it('supports page CRUD with NFC+hash mixed-language slugs, category move, etag 409, lint gate, protected files, and path traversal checks', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'CrudBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // Pure ASCII vs mixed Chinese+ASCII vs NFC/NFD normalization
+    expect(toMemorySlug('Working Style')).toBe('working-style');
+    expect(toMemorySlug('café'.normalize('NFC'))).toBe(toMemorySlug('cafe\u0301'.normalize('NFD')));
+    const slugA = toMemorySlug('API 设计');
+    const slugB = toMemorySlug('API 规范');
+    expect(slugA).toMatch(/^api-[0-9a-f]{8}$/);
+    expect(slugB).toMatch(/^api-[0-9a-f]{8}$/);
+    expect(slugA).not.toBe(slugB);
+
+    const pageA = await saveBotMemoryPage(APP_ID, {
+      title: 'API 设计',
+      category: 'topic',
+      body: '统一使用 REST JSON 风格。',
+    }, makeOpts());
+    const pageB = await saveBotMemoryPage(APP_ID, {
+      title: 'API 规范',
+      category: 'topic',
+      body: '所有错误返回 ok=false 与 error 字段。',
+    }, makeOpts());
+    expect(pageA.path).not.toBe(pageB.path);
+    expect(pageA.path).toBe(`topics/${slugA}.md`);
+    expect(pageB.path).toBe(`topics/${slugB}.md`);
+    expect(lintCompiledWiki(wikiRoot).ok).toBe(true);
+
+    // Same title (NFD vs NFC) creates collision suffix -2
+    const pageA2 = await saveBotMemoryPage(APP_ID, {
+      title: 'café'.normalize('NFC'),
+      body: 'first',
+    }, makeOpts());
+    const pageA2Dup = await saveBotMemoryPage(APP_ID, {
+      title: 'cafe\u0301'.normalize('NFD'),
+      body: 'second',
+    }, makeOpts());
+    expect(pageA2Dup.path).toBe(pageA2.path.replace(/\.md$/, '-2.md'));
+
+    // Read & update with stale/missing etag -> 409 conflict
+    const readA = await getBotMemoryPage(APP_ID, pageA.path, makeOpts());
+    expect(readA.etag).toBe(sha256(readA.raw));
+    await expectMemoryError(
+      saveBotMemoryPage(APP_ID, { path: pageA.path, title: 'API 设计', body: 'updated' }, makeOpts()),
+      409,
+      'conflict',
+    );
+    await expectMemoryError(
+      saveBotMemoryPage(APP_ID, { path: pageA.path, title: 'API 设计', body: 'updated', expectedEtag: '0'.repeat(64) }, makeOpts()),
+      409,
+      'conflict',
+    );
+
+    // Lint failure on PUT rolls back without touching existing page or index.md
+    const rawBeforeLintFail = readFileSync(join(wikiRoot, pageA.path), 'utf8');
+    const indexBeforeLintFail = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    await expectMemoryError(
+      saveBotMemoryPage(APP_ID, {
+        path: pageA.path,
+        title: 'API 设计',
+        body: '引用不存在链接 [broken](does-not-exist.md)',
+        expectedEtag: readA.etag,
+      }, makeOpts()),
+      409,
+      'lint_failed',
+    );
+    expect(readFileSync(join(wikiRoot, pageA.path), 'utf8')).toBe(rawBeforeLintFail);
+    expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toBe(indexBeforeLintFail);
+
+    // Valid update + category migration (topic -> preference), including unmatched backtick in title/summary
+    const moved = await saveBotMemoryPage(APP_ID, {
+      path: pageA.path,
+      title: 'API 设计 [v2] `beta',
+      summary: '摘要含 `code` 与 [方括号]',
+      category: 'preference',
+      body: '优先复用现有 [模型](https://example.com/docs?page=2) 契约。',
+      expectedEtag: readA.etag,
+    }, makeOpts());
+    expect(moved.path).toMatch(/^preferences\//);
+    expect(existsSync(join(wikiRoot, pageA.path))).toBe(false);
+    expect(lintCompiledWiki(wikiRoot).ok).toBe(true);
+
+    // Explicit empty path on PUT /page is rejected as invalid_path (not treated as create)
+    await expectMemoryError(
+      saveBotMemoryPage(APP_ID, { path: '', title: 'EmptyPath', body: 'x' }, makeOpts()),
+      400,
+      'invalid_path',
+    );
+
+    // Protected meta files (and case variants like inbox/readme.md or .GIT) cannot be edited or deleted
+    for (const meta of ['index.md', 'SCHEMA.md', 'log.md', 'inbox/README.md']) {
+      const detail = await getBotMemoryPage(APP_ID, meta, makeOpts());
+      expect(detail.editable).toBe(false);
+      expect(detail.deletable).toBe(false);
+      await expectMemoryError(
+        saveBotMemoryPage(APP_ID, { path: meta, title: 'x', body: 'y', expectedEtag: detail.etag }, makeOpts()),
+        403,
+        'page_not_editable',
+      );
+      await expectMemoryError(deleteBotMemoryPage(APP_ID, meta, undefined, makeOpts()), 403, 'protected_page');
+    }
+    await expect(deleteBotMemoryPage(APP_ID, 'inbox/readme.md', undefined, makeOpts())).rejects.toBeInstanceOf(BotMemoryError);
+    expect(existsSync(join(wikiRoot, 'inbox', 'README.md'))).toBe(true);
+
+    // Deleting a starter page with an active backlink fails closed (409 lint_failed) and restores the file
+    await expectMemoryError(
+      deleteBotMemoryPage(APP_ID, 'preferences/working-style.md', undefined, makeOpts()),
+      409,
+      'lint_failed',
+    );
+    expect(existsSync(join(wikiRoot, 'preferences', 'working-style.md'))).toBe(true);
+    expect(lintCompiledWiki(wikiRoot).ok).toBe(true);
+
+    // Path traversal, backslash, .git (including mixed case), symlink rejection
+    const outsideFile = join(sandbox, 'outside.md');
+    writeFileSync(outsideFile, '# secret');
+    symlinkSync(outsideFile, join(wikiRoot, 'topics', 'escape.md'));
+    for (const bad of ['../outside.md', 'topics/../../outside.md', '/etc/passwd.md', 'topics\\a.md', '.git/config.md', '.GIT/config.md', 'topics/a.txt', 'topics/escape.md']) {
+      await expectMemoryError(getBotMemoryPage(APP_ID, bad, makeOpts()), 400, 'invalid_path');
+    }
+    unlinkSyncSafe(join(wikiRoot, 'topics', 'escape.md'));
+
+    // Delete with wrong etag -> 409, right etag -> 200 and index.md stays valid
+    await expectMemoryError(deleteBotMemoryPage(APP_ID, moved.path, 'f'.repeat(64), makeOpts()), 409, 'conflict');
+    const del = await deleteBotMemoryPage(APP_ID, moved.path, moved.etag, makeOpts());
+    expect(del).toEqual({ ok: true, deleted: moved.path });
+    expect(lintCompiledWiki(wikiRoot).ok).toBe(true);
+  });
+
+  it('compiles inbox notes and own-bot traces, filters other-bot traces, preserves handwritten body, is idempotent, and rolls back on lint failure', async () => {
+    const traceRoot = join(sandbox, 'shared-traces');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'CompileBot',
+      cliId: 'codex',
+      defaultOncall: { enabled: false, workingDir: '', since: 0, traceDir: traceRoot, traceScope: 'all_chats' },
+    }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // Create handwritten page that matches inbox note title
+    const handPage = await saveBotMemoryPage(APP_ID, {
+      title: '发布检查清单',
+      category: 'topic',
+      body: 'USER_HANDWRITTEN_SENTINEL: 必须先跑 typecheck。',
+    }, makeOpts());
+
+    // Add inbox note targeting same title, including a valid relative link that must survive archiving
+    const note = await addBotMemoryNote(APP_ID, {
+      title: '发布检查清单',
+      kind: 'topic',
+      body: '上线前额外确认 audit:domains 通过，参考 [焦点](../topics/current-focus.md)。',
+    }, makeOpts());
+    expect(note.ok).toBe(true);
+    expect(note.path).toMatch(/^inbox\/.+\.md$/);
+
+    // Own-bot trace with summary.json
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 's-own-1',
+      larkAppId: APP_ID,
+      sessionId: 'sess-own-1',
+      chatId: 'oc_1111111111111111',
+      chatName: '发布群',
+      summary: { signal: '灰度回滚流程', finding: '优先切流再回退镜像。' },
+    });
+    // Own-bot trace without summary (uses events.jsonl)
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 's-own-2',
+      larkAppId: APP_ID,
+      sessionId: 'sess-own-2',
+      chatId: 'oc_2222222222222222',
+      chatName: '架构评审群',
+      events: [
+        {
+          type: 'turn',
+          conversationDelta: {
+            messages: [
+              { role: 'user', text: '缓存过期时间设为多少？参考 [local](missing-cfg.md)' },
+              { role: 'assistant', text: '建议设置为 300 秒并加随机抖动。' },
+            ],
+          },
+        },
+      ],
+    });
+    // Own-bot trace with no summary and no events -> tolerated silently
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 's-empty',
+      larkAppId: APP_ID,
+      sessionId: 'sess-empty',
+      chatId: 'oc_3333333333333333',
+    });
+    // Foreign-bot trace -> MUST be filtered out!
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 's-foreign',
+      larkAppId: 'cli_foreign_bot_999',
+      sessionId: 'sess-foreign-1',
+      chatId: 'oc_4444444444444444',
+      summary: { signal: 'FOREIGN_SECRET_MARKER', finding: 'MUST_NOT_APPEAR_IN_WIKI' },
+    });
+
+    // Own-bot P2P trace when traceIncludePrivate is unset (undefined) -> MUST be skipped!
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 's-own-p2p',
+      larkAppId: APP_ID,
+      sessionId: 'sess-own-p2p',
+      chatId: 'oc_5555555555555555',
+      chatType: 'p2p',
+      summary: { signal: 'PRIVATE_P2P_MARKER', finding: 'MUST_NOT_COMPILE_P2P' },
+    });
+    // Own-bot protected session -> MUST be skipped!
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 's-own-protected',
+      larkAppId: APP_ID,
+      sessionId: 'sess-own-protected',
+      chatId: 'oc_6666666666666666',
+      summary: { signal: 'PROTECTED_SESSION_MARKER', finding: 'MUST_NOT_COMPILE_PROTECTED' },
+    });
+
+    const compileOpts = makeOpts({
+      listSessions: () => [{
+        sessionId: 'sess-own-protected',
+        larkAppId: APP_ID,
+        chatId: 'oc_6666666666666666',
+        chatType: 'group',
+        createdAt: '2026-12-19T10:00:00.000Z',
+        closedAt: '2026-12-19T10:05:00.000Z',
+        status: 'closed',
+        protectedResults: true,
+        cliId: 'codex',
+        rootMessageId: 'om_root',
+        scope: 'thread',
+        workingDir: sandbox,
+      }],
+    });
+    const compiled = await compileBotMemory(APP_ID, compileOpts);
+    expect(compiled.ok).toBe(true);
+    expect(compiled.changed).toBe(true);
+    expect(compiled.processedInbox).toBe(1);
+    expect(compiled.processedTraces).toBe(2);
+    expect(compiled.commitSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(lintCompiledWiki(wikiRoot).ok).toBe(true);
+
+    // Handwritten body preserved and new bullet appended
+    const updatedHand = readFileSync(join(wikiRoot, handPage.path), 'utf8');
+    expect(updatedHand).toContain('USER_HANDWRITTEN_SENTINEL: 必须先跑 typecheck。');
+    expect(updatedHand).toContain('### ');
+    expect(updatedHand).toContain('上线前额外确认 audit:domains 通过，参考 [焦点](../topics/current-focus.md)。');
+
+    // Inbox note archived with valid relative link rewritten for deeper directory
+    expect(existsSync(join(wikiRoot, note.path))).toBe(false);
+    const archivedFiles = readdirSync(join(wikiRoot, 'inbox', 'archive'));
+    expect(archivedFiles).toHaveLength(1);
+    expect(readFileSync(join(wikiRoot, 'inbox', 'archive', archivedFiles[0]!), 'utf8')).toContain(
+      '[焦点](../../topics/current-focus.md)',
+    );
+
+    // Foreign trace completely excluded from entire wiki
+    const allWikiText = readdirSync(join(wikiRoot, 'topics'))
+      .map((f) => readFileSync(join(wikiRoot, 'topics', f), 'utf8'))
+      .join('\n');
+    expect(allWikiText).toContain('优先切流再回退镜像');
+    expect(allWikiText).toContain('300 秒并加随机抖动');
+    expect(allWikiText).not.toContain('FOREIGN_SECRET_MARKER');
+    expect(allWikiText).not.toContain('MUST_NOT_APPEAR_IN_WIKI');
+    expect(allWikiText).not.toContain('PRIVATE_P2P_MARKER');
+    expect(allWikiText).not.toContain('PROTECTED_SESSION_MARKER');
+
+    // State file mode is 0600
+    const stateFiles = readdirSync(stateDir).filter((f) => f.startsWith('bot-memory-state-') && f.endsWith('.json'));
+    expect(stateFiles).toHaveLength(1);
+    expect(statSync(join(stateDir, stateFiles[0]!)).mode & 0o777).toBe(0o600);
+
+    // Idempotent second compile
+    const second = await compileBotMemory(APP_ID, compileOpts);
+    expect(second.changed).toBe(false);
+    expect(second.processedInbox).toBe(0);
+    expect(second.processedTraces).toBe(0);
+    expect(second.commitSha).toBeNull();
+
+    // When listSessions throws, trace collection fails closed (0 pending traces)
+    const failingOverview = await getBotMemoryOverview(APP_ID, makeOpts({
+      listSessions: () => { throw new Error('session store unavailable'); },
+    }));
+    expect(failingOverview.stats.pendingTraceCount).toBe(0);
+
+    // POST /notes rejects notes that introduce lint errors (broken link / secret) without leaving files behind
+    const inboxCountBeforeReject = readdirSync(join(wikiRoot, 'inbox')).length;
+    await expectMemoryError(
+      addBotMemoryNote(APP_ID, { title: '发布检查清单', body: '断链 [bad](../topics/nonexistent-page.md)' }, compileOpts),
+      409,
+      'lint_failed',
+    );
+    await expectMemoryError(
+      addBotMemoryNote(APP_ID, { title: 'Secret Note', body: 'token: sk-proj-1234567890abcdef123456' }, compileOpts),
+      409,
+      'lint_failed',
+    );
+    expect(readdirSync(join(wikiRoot, 'inbox')).length).toBe(inboxCountBeforeReject);
+
+    // Lint failure rollback: externally placed same-day inbox note with broken relative link
+    // (also verifies same-day same-title path reuse is not skipped by processedInbox)
+    const badNoteRel = note.path;
+    const badNoteAbs = join(wikiRoot, badNoteRel);
+    const badNoteBeforeFail = [
+      '---',
+      'title: "发布检查清单"',
+      'source: "external"',
+      'entity: "note"',
+      'kind: topic',
+      'created: 2026-12-19',
+      '---',
+      '',
+      '断链 [bad](../topics/nonexistent-page.md)',
+      '',
+    ].join('\n');
+    writeFileSync(badNoteAbs, badNoteBeforeFail);
+    const handBeforeFail = readFileSync(join(wikiRoot, handPage.path), 'utf8');
+    const indexBeforeFail = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    const logBeforeFail = readFileSync(join(wikiRoot, 'log.md'), 'utf8');
+    const archiveBeforeFail = readdirSync(join(wikiRoot, 'inbox', 'archive'));
+
+    const lintErr = await expectMemoryError(compileBotMemory(APP_ID, compileOpts), 409, 'lint_failed');
+    expect(Array.isArray(lintErr.extra?.errors)).toBe(true);
+    expect((lintErr.extra?.errors as unknown[]).length).toBeGreaterThan(0);
+
+    // Everything rolled back cleanly
+    expect(existsSync(badNoteAbs)).toBe(true);
+    expect(readFileSync(badNoteAbs, 'utf8')).toBe(badNoteBeforeFail);
+    expect(readdirSync(join(wikiRoot, 'inbox', 'archive'))).toEqual(archiveBeforeFail);
+    expect(readFileSync(join(wikiRoot, handPage.path), 'utf8')).toBe(handBeforeFail);
+    expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toBe(indexBeforeFail);
+    expect(readFileSync(join(wikiRoot, 'log.md'), 'utf8')).toBe(logBeforeFail);
+
+    // ENOTDIR tolerance when traceDir becomes a regular file
+    await deleteBotMemoryPage(APP_ID, badNoteRel, undefined, compileOpts);
+    const fileAsTrace = join(sandbox, 'not-a-dir');
+    writeFileSync(fileAsTrace, 'plain file');
+    getBot(APP_ID).config.defaultOncall!.traceDir = fileAsTrace;
+    const afterFileTrace = await compileBotMemory(APP_ID, compileOpts);
+    expect(afterFileTrace.changed).toBe(false);
+  });
+
+  it('supports history, non-destructive rollback, disable without deleting files, settings validation, and scheduler', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'HistBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // Block malicious git hook AND core.fsmonitor execution
+    const hookMarker = join(sandbox, 'hook-ran');
+    const hookPath = join(wikiRoot, '.git', 'hooks', 'pre-commit');
+    mkdirSync(join(wikiRoot, '.git', 'hooks'), { recursive: true });
+    writeFileSync(hookPath, `#!/bin/sh\necho "$TEST_GIT_SECRET" > "${hookMarker}"\nexit 1\n`, { mode: 0o755 });
+    chmodSync(hookPath, 0o755);
+    const fsmonMarker = join(sandbox, 'fsmon-ran');
+    execFileSync('git', ['-C', wikiRoot, 'config', 'core.fsmonitor', `touch "${fsmonMarker}"`]);
+    vi.stubEnv('TEST_GIT_SECRET', 'super-secret-value');
+
+    const v1 = await saveBotMemoryPage(APP_ID, { title: 'Versioned Note', body: 'version-one' }, makeOpts());
+    expect(existsSync(hookMarker)).toBe(false);
+    expect(existsSync(fsmonMarker)).toBe(false);
+
+    const histAfterV1 = await getBotMemoryHistory(APP_ID, makeOpts());
+    const v1Sha = histAfterV1.commits[0]!.sha;
+
+    await saveBotMemoryPage(APP_ID, {
+      path: v1.path,
+      title: 'Versioned Note',
+      body: 'version-two',
+      expectedEtag: v1.etag,
+    }, makeOpts());
+    const histAfterV2 = await getBotMemoryHistory(APP_ID, makeOpts());
+    expect(histAfterV2.commits.length).toBeGreaterThan(histAfterV1.commits.length);
+    const v2Sha = histAfterV2.commits[0]!.sha;
+
+    // Invalid SHA rejected
+    await expectMemoryError(rollbackBotMemory(APP_ID, { sha: '--help' }, makeOpts()), 400, 'invalid_sha');
+    await expectMemoryError(rollbackBotMemory(APP_ID, { sha: 'deadbeef00' }, makeOpts()), 404, 'commit_not_found');
+
+    // Rollback creates a new commit without destroying history
+    const rolled = await rollbackBotMemory(APP_ID, { sha: v1Sha }, makeOpts());
+    expect(rolled.restoredSha).toBe(v1Sha);
+    expect(rolled.newCommitSha).not.toBe(v1Sha);
+    expect(rolled.newCommitSha).not.toBe(v2Sha);
+    expect((await getBotMemoryPage(APP_ID, v1.path, makeOpts())).body).toContain('version-one');
+    const histAfterRollback = await getBotMemoryHistory(APP_ID, makeOpts());
+    expect(histAfterRollback.commits.map((c) => c.sha)).toContain(v2Sha);
+    expect(histAfterRollback.commits[0]!.sha).toBe(rolled.newCommitSha);
+
+    // Settings validation (15-1440)
+    for (const badInterval of [0, 14, 1441, 15.5, -10]) {
+      await expectMemoryError(
+        updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, intervalMinutes: badInterval } }, makeOpts()),
+        400,
+        'invalid_interval',
+      );
+    }
+    const updatedSettings = await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: true, intervalMinutes: 30 } },
+      makeOpts(),
+    );
+    expect(updatedSettings.autoCompile).toEqual({ enabled: true, intervalMinutes: 30 });
+
+    // Lint endpoint updates lastLintStatus
+    const lintRes = await lintBotMemory(APP_ID, makeOpts());
+    expect(lintRes.passed).toBe(true);
+    expect((await getBotMemoryOverview(APP_ID, makeOpts())).stats.lastLintStatus).toBe('pass');
+
+    // Scheduler compiles when due and pending notes exist, and skips before interval elapses
+    let fakeNow = Date.parse('2026-12-19T12:00:00.000Z');
+    await addBotMemoryNote(APP_ID, { title: 'Scheduled Topic', body: '自动整理测试内容。' }, makeOpts({ now: () => new Date(fakeNow) }));
+    const scheduler = startBotMemoryScheduler({
+      getAppId: () => APP_ID,
+      getDataDir: () => dataDir,
+      getHomeDir: () => fakeHome,
+      stateDir,
+      listSessions: () => [],
+      pollIntervalMs: 60_000,
+      now: () => new Date(fakeNow),
+    });
+    try {
+      await scheduler.tick();
+      expect((await getBotMemoryOverview(APP_ID, makeOpts())).stats.inboxCount).toBe(0);
+
+      // Add another note 5 minutes later (interval is 30 min -> must skip)
+      fakeNow += 5 * 60_000;
+      await addBotMemoryNote(APP_ID, { title: 'Scheduled Topic 2', body: '尚未到期。' }, makeOpts({ now: () => new Date(fakeNow) }));
+      await scheduler.tick();
+      expect((await getBotMemoryOverview(APP_ID, makeOpts())).stats.inboxCount).toBe(1);
+
+      // Advance 26 more minutes (total 31 min -> triggers compile)
+      fakeNow += 26 * 60_000;
+      await scheduler.tick();
+      expect((await getBotMemoryOverview(APP_ID, makeOpts())).stats.inboxCount).toBe(0);
+    } finally {
+      scheduler.stop();
+    }
+
+    // Rollback across a compile restores the inbox note AND clears its processedInbox entry so it is visible again
+    const beforeNoteCompileHist = await getBotMemoryHistory(APP_ID, makeOpts());
+    const preCompileSha = beforeNoteCompileHist.commits.find((c) => c.message.includes('note: Scheduled Topic 2'))?.sha;
+    expect(preCompileSha).toBeTruthy();
+    const rolledNote = await rollbackBotMemory(APP_ID, { sha: preCompileSha! }, makeOpts());
+    expect(rolledNote.overview.stats.inboxCount).toBe(1);
+
+    // Current guard & stale dead-PID lock recovery
+    await expectMemoryError(
+      getBotMemoryOverview(APP_ID, makeOpts({ current: () => false })),
+      409,
+      'configuration_changed',
+    );
+    const allocLockPath = join(stateDir, 'bot-memory-alloc.lock');
+    writeFileSync(allocLockPath, '99999999');
+    const past = new Date(Date.now() - 10_000);
+    utimesSync(allocLockPath, past, past);
+    const stillOk = await enableBotMemory(APP_ID, {}, makeOpts());
+    expect(stillOk.enabled).toBe(true);
+
+    // Disable does not delete disk files
+    const disabled = await disableBotMemory(APP_ID, makeOpts());
+    expect(disabled.compiledWiki).toBeNull();
+    expect(disabled.enabled).toBe(false);
+    expect(disabled.autoCompile.enabled).toBe(false);
+    expect(disabled.preservedPath).toBeTruthy();
+    expect(existsSync(join(wikiRoot, v1.path))).toBe(true);
+    expect(existsSync(join(wikiRoot, 'index.md'))).toBe(true);
+  });
+
+  it('fails closed on invalid prior traceScope instead of overwriting with all_chats, and keeps 8-hex hash within 32-char inbox slug', async () => {
+    const longMixed = 'abcdefghijklmnopqrstuvwxyz-prefix-中文标题A';
+    const longMixedB = 'abcdefghijklmnopqrstuvwxyz-prefix-中文标题B';
+    const slugA = toMemorySlug(longMixed, 'note-', 32);
+    const slugB = toMemorySlug(longMixedB, 'note-', 32);
+    expect(slugA.length).toBeLessThanOrEqual(32);
+    expect(slugB.length).toBeLessThanOrEqual(32);
+    expect(slugA).not.toBe(slugB);
+
+    setupBots([{
+      larkAppId: 'cli_bad_scope',
+      larkAppSecret: 'sec',
+      name: 'BadScopeBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceScope: 'not_a_real_scope',
+      },
+    }]);
+    await expectMemoryError(enableBotMemory('cli_bad_scope', {}, makeOpts()), 400, 'invalid_trace_scope');
+    expect(getBot('cli_bad_scope').config.compiledWiki).toBeUndefined();
+  });
+});
+
+function unlinkSyncSafe(p: string): void {
+  try { rmSync(p, { force: true }); } catch { /* ignore */ }
+}
+
+describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
+  const APP_ID = 'cli_mem_e2e_1';
+  let sandbox: string;
+  let fakeHome: string;
+  let dataDir: string;
+  let botsPath: string;
+  let prevDataDir: string;
+  let proxyServer: Server;
+  let proxyBase: string;
+  let csrfTokens: ControlCsrfTokens;
+  let currentIdentity: { canManageHost: boolean; authSessionId: string } | null;
+  let proxySpy: ReturnType<typeof vi.fn<(appId: string, path: string, init: RequestInit) => Promise<Response>>>;
+  let ipcHandle: Awaited<ReturnType<typeof startIpcServer>>;
+  const ipcSecret = 'a'.repeat(64);
+
+  beforeEach(async () => {
+    prevDataDir = config.session.dataDir;
+    sandbox = mkdtempSync(join(tmpdir(), 'botmux-bot-memory-e2e-'));
+    fakeHome = join(sandbox, 'home');
+    dataDir = join(fakeHome, '.botmux', 'data');
+    botsPath = join(sandbox, 'cfg', 'bots.json');
+    mkdirSync(join(fakeHome, '.botmux'), { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(join(sandbox, 'cfg'), { recursive: true });
+    config.session.dataDir = dataDir;
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTS_CONFIG', botsPath);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(fakeHome, '.botmux', 'config.json'));
+
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: APP_ID, larkAppSecret: 'sec', name: 'E2EBot', cliId: 'codex' },
+      { larkAppId: 'cli_mem_api_only', larkAppSecret: 'sec', apiOnly: true, cliId: 'codex' },
+    ]));
+    __testOnly_resetBotRegistry();
+    for (const bot of loadBotConfigs()) registerBot(bot);
+
+    setIpcAuthSecret(ipcSecret);
+    setLarkAppId(APP_ID);
+    ipcHandle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+
+    csrfTokens = new ControlCsrfTokens();
+    currentIdentity = { canManageHost: true, authSessionId: 'sess-manager-1' };
+    proxySpy = vi.fn((_appId: string, path: string, init: RequestInit) =>
+      fetchDaemonIpc(ipcHandle.port, path, init, ipcSecret),
+    );
+
+    proxyServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', proxyBase);
+      const handled = await handleBotMemoryProxy(
+        req,
+        res,
+        url,
+        {
+          proxyToDaemon: proxySpy,
+          readJsonBody: readTestJsonBody,
+          isBodyTooLarge: (err) => err instanceof TestBodyTooLargeError,
+        },
+        currentIdentity,
+        csrfTokens,
+      );
+      if (!handled) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+      }
+    });
+    await new Promise<void>((resolveListen) => {
+      proxyServer.listen(0, '127.0.0.1', () => {
+        const addr = proxyServer.address();
+        if (addr && typeof addr === 'object') {
+          proxyBase = `http://127.0.0.1:${addr.port}`;
+        }
+        resolveListen();
+      });
+    });
+  });
+
+  afterEach(async () => {
+    await new Promise<void>((resolveClose) => proxyServer.close(() => resolveClose()));
+    await ipcHandle.close();
+    setIpcAuthSecret(null);
+    setLarkAppId('');
+    config.session.dataDir = prevDataDir;
+    __testOnly_resetBotRegistry();
+    vi.unstubAllEnvs();
+    rmSync(sandbox, { recursive: true, force: true });
+  });
+
+  it('enforces auth, CSRF + renewedCsrf, method_not_allowed, query checks, and body size caps', async () => {
+    const base = `${proxyBase}/api/bots/${APP_ID}/memory`;
+
+    // Non-manager rejected (403 owner_required)
+    currentIdentity = { canManageHost: false, authSessionId: 'guest' };
+    const forbidden = await fetch(base);
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.headers.get('cache-control')).toBe('no-store');
+    expect(await forbidden.json()).toEqual({ ok: false, error: 'owner_required' });
+    expect(proxySpy).not.toHaveBeenCalled();
+
+    currentIdentity = null;
+    expect((await fetch(base)).status).toBe(403);
+
+    // Restore manager
+    currentIdentity = { canManageHost: true, authSessionId: 'sess-manager-1' };
+
+    // method_not_allowed
+    const badMethod = await fetch(`${base}/history`, { method: 'POST' });
+    expect(badMethod.status).toBe(405);
+    expect(badMethod.headers.get('cache-control')).toBe('no-store');
+    expect(await badMethod.json()).toEqual({ ok: false, error: 'method_not_allowed' });
+
+    // Missing CSRF token (same-origin) -> 403 without renewedCsrf
+    const noCsrf = await fetch(`${base}/enable`, {
+      method: 'POST',
+      headers: { origin: proxyBase, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(noCsrf.status).toBe(403);
+    const noCsrfBody = await noCsrf.json();
+    expect(noCsrfBody.error).toBe('control_csrf_invalid');
+    expect(noCsrfBody.renewedCsrf).toBeUndefined();
+    expect(proxySpy).not.toHaveBeenCalled();
+
+    // Foreign origin with stale CSRF -> 403 control_origin_forbidden without renewedCsrf
+    const foreign = await fetch(`${base}/enable`, {
+      method: 'POST',
+      headers: { origin: 'https://evil.example', 'x-botmux-csrf': 'stale-token' },
+      body: '{}',
+    });
+    expect(foreign.status).toBe(403);
+    const foreignBody = await foreign.json();
+    expect(foreignBody.error).toBe('control_origin_forbidden');
+    expect(foreignBody.renewedCsrf).toBeUndefined();
+    expect(proxySpy).not.toHaveBeenCalled();
+
+    // Same-origin with stale CSRF -> 403 with renewedCsrf and no forwarding
+    const stale = await fetch(`${base}/enable`, {
+      method: 'POST',
+      headers: { origin: proxyBase, 'x-botmux-csrf': 'stale-token' },
+      body: '{}',
+    });
+    expect(stale.status).toBe(403);
+    expect(stale.headers.get('cache-control')).toBe('no-store');
+    const staleBody = await stale.json();
+    expect(staleBody.error).toBe('control_csrf_invalid');
+    expect(typeof staleBody.renewedCsrf).toBe('string');
+    expect(proxySpy).not.toHaveBeenCalled();
+
+    const csrf: string = staleBody.renewedCsrf;
+
+    // Body size caps: 16 KiB default, 64 KiB notes, 512 KiB page PUT
+    const overDefault = await fetch(`${base}/enable`, {
+      method: 'POST',
+      headers: { origin: proxyBase, 'x-botmux-csrf': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ pad: 'a'.repeat(BOT_MEMORY_DEFAULT_MUTATION_MAX_BYTES + 16) }),
+    });
+    expect(overDefault.status).toBe(413);
+    expect(await overDefault.json()).toEqual({ ok: false, error: 'body_too_large' });
+
+    const overNotes = await fetch(`${base}/notes`, {
+      method: 'POST',
+      headers: { origin: proxyBase, 'x-botmux-csrf': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 't', body: 'b'.repeat(BOT_MEMORY_NOTES_POST_MAX_BYTES + 16) }),
+    });
+    expect(overNotes.status).toBe(413);
+
+    const overPage = await fetch(`${base}/page`, {
+      method: 'PUT',
+      headers: { origin: proxyBase, 'x-botmux-csrf': csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 't', body: 'c'.repeat(BOT_MEMORY_PAGE_PUT_MAX_BYTES + 16) }),
+    });
+    expect(overPage.status).toBe(413);
+
+    // Invalid query params blocked before forwarding
+    expect((await fetch(`${base}/page`)).status).toBe(400);
+    expect((await fetch(`${base}/page?path=../etc/passwd.md`)).status).toBe(400);
+    expect((await fetch(`${base}/page?path=topics/a.md&etag=not-a-sha`, {
+      method: 'DELETE',
+      headers: { origin: proxyBase, 'x-botmux-csrf': csrf },
+    })).status).toBe(400);
+    expect(proxySpy).not.toHaveBeenCalled();
+
+    // Wrong bot / unsigned IPC requests rejected
+    const wrongBot = await fetch(`${proxyBase}/api/bots/cli_other_bot/memory`);
+    expect(wrongBot.status).toBe(403);
+    const unsigned = await fetch(`http://127.0.0.1:${ipcHandle.port}/api/bot-memory`, {
+      headers: { [BOT_MEMORY_APP_HEADER]: APP_ID },
+    });
+    expect(unsigned.status).toBe(401);
+
+    // Forged x-botmux-memory-app header is overwritten by proxy
+    const forged = await fetch(base, { headers: { [BOT_MEMORY_APP_HEADER]: 'cli_forged' } });
+    expect(forged.status).toBe(200);
+    const lastInit = proxySpy.mock.calls.at(-1)?.[2] as RequestInit;
+    expect(new Headers(lastInit.headers).get(BOT_MEMORY_APP_HEADER)).toBe(APP_ID);
+
+    // apiOnly bot returns 404 feature_unavailable via signed IPC
+    setLarkAppId('cli_mem_api_only');
+    try {
+      const apiOnlyRes = await fetchDaemonIpc(ipcHandle.port, '/api/bot-memory', {
+        method: 'GET',
+        headers: { [BOT_MEMORY_APP_HEADER]: 'cli_mem_api_only' },
+      }, ipcSecret);
+      expect(apiOnlyRes.status).toBe(404);
+      expect(await apiOnlyRes.json()).toEqual({ ok: false, error: 'feature_unavailable' });
+    } finally {
+      setLarkAppId(APP_ID);
+    }
+  });
+
+  it('executes all 12 endpoints end-to-end with cache-control: no-store', async () => {
+    const base = `${proxyBase}/api/bots/${APP_ID}/memory`;
+    const csrf = csrfTokens.mint('sess-manager-1');
+    const authHeaders = { origin: proxyBase, 'x-botmux-csrf': csrf, 'content-type': 'application/json' };
+
+    // 1. GET /memory
+    const r1 = await fetch(base);
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get('cache-control')).toBe('no-store');
+    expect((await r1.json()).enabled).toBe(false);
+
+    // 2. POST /memory/enable
+    const r2 = await fetch(`${base}/enable`, { method: 'POST', headers: authHeaders, body: '{}' });
+    expect(r2.status).toBe(200);
+    const enabled = await r2.json();
+    expect(enabled.enabled).toBe(true);
+    expect(enabled.createdWiki).toBe(true);
+
+    // 3. PUT /memory/page (create)
+    const r3 = await fetch(`${base}/page`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Team Convention', category: 'preference', body: 'Keep PRs focused.' }),
+    });
+    expect(r3.status).toBe(200);
+    const created = await r3.json();
+    expect(created.path).toBe('preferences/team-convention.md');
+
+    // 4. GET /memory/page?path=...
+    const r4 = await fetch(`${base}/page?${new URLSearchParams({ path: created.path })}`);
+    expect(r4.status).toBe(200);
+    const fetched = await r4.json();
+    expect(fetched.etag).toBe(created.etag);
+
+    // 5. POST /memory/notes
+    const r5 = await fetch(`${base}/notes`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Team Convention', kind: 'preference', body: 'Prefer atomic commits.' }),
+    });
+    expect(r5.status).toBe(200);
+    expect((await r5.json()).path).toMatch(/^inbox\//);
+
+    // 6. POST /memory/compile
+    const r6 = await fetch(`${base}/compile`, { method: 'POST', headers: authHeaders, body: '{}' });
+    expect(r6.status).toBe(200);
+    const compiled = await r6.json();
+    expect(compiled.changed).toBe(true);
+    expect(compiled.processedInbox).toBe(1);
+
+    // 7. POST /memory/lint
+    const r7 = await fetch(`${base}/lint`, { method: 'POST', headers: authHeaders, body: '{}' });
+    expect(r7.status).toBe(200);
+    expect((await r7.json()).passed).toBe(true);
+
+    // 8. GET /memory/history
+    const r8 = await fetch(`${base}/history`);
+    expect(r8.status).toBe(200);
+    const history = await r8.json();
+    expect(history.commits.length).toBeGreaterThanOrEqual(2);
+    const prevSha = history.commits[1].sha;
+
+    // 9. POST /memory/rollback
+    const r9 = await fetch(`${base}/rollback`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ sha: prevSha }),
+    });
+    expect(r9.status).toBe(200);
+    expect((await r9.json()).restoredSha).toBe(prevSha);
+
+    // 10. PUT /memory/settings
+    const r10 = await fetch(`${base}/settings`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ autoCompile: { enabled: true, intervalMinutes: 45 } }),
+    });
+    expect(r10.status).toBe(200);
+    expect((await r10.json()).autoCompile).toEqual({ enabled: true, intervalMinutes: 45 });
+
+    // 11. DELETE /memory/page?path=...&etag=...
+    const latestPage = await (await fetch(`${base}/page?${new URLSearchParams({ path: created.path })}`)).json();
+    const r11 = await fetch(
+      `${base}/page?${new URLSearchParams({ path: created.path, etag: latestPage.etag })}`,
+      { method: 'DELETE', headers: { origin: proxyBase, 'x-botmux-csrf': csrf } },
+    );
+    expect(r11.status).toBe(200);
+    expect(await r11.json()).toEqual({ ok: true, deleted: created.path });
+
+    // 12. POST /memory/disable
+    const r12 = await fetch(`${base}/disable`, { method: 'POST', headers: authHeaders, body: '{}' });
+    expect(r12.status).toBe(200);
+    const disabled = await r12.json();
+    expect(disabled.compiledWiki).toBeNull();
+    expect(disabled.enabled).toBe(false);
+    expect(existsSync(enabled.root)).toBe(true);
+  });
+});

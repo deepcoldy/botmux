@@ -578,6 +578,24 @@ import { updateLongTaskReminderConfig } from '../services/long-task-reminder-con
 import { updateSessionTagConfig } from '../services/session-tag-config-store.js';
 import { updateBotCompiledWikiConfig } from '../services/compiled-wiki-config-store.js';
 import {
+  addBotMemoryNote,
+  BOT_MEMORY_APP_HEADER,
+  BotMemoryError,
+  compileBotMemory,
+  deleteBotMemoryPage,
+  disableBotMemory,
+  enableBotMemory,
+  getBotMemoryHistory,
+  getBotMemoryOverview,
+  getBotMemoryPage,
+  lintBotMemory,
+  rollbackBotMemory,
+  saveBotMemoryPage,
+  startBotMemoryScheduler,
+  updateBotMemorySettings,
+  type BotMemoryOptions,
+} from '../services/bot-memory.js';
+import {
   selectIdleSuspendCandidates,
   suspendSelectedIdleCandidatesAfterTurnDrain,
   sweepIdleWorkersByAgeAfterTurnDrain,
@@ -19645,6 +19663,118 @@ ipcRoute('PUT', '/api/bot-compiled-wiki', requireBoundBot(async (req, res) => {
   return jsonRes(res, 200, { ok: true, compiledWiki: result.compiledWiki });
 }));
 
+const BOT_MEMORY_PAGE_PUT_MAX_BYTES = 512 * 1024;
+const BOT_MEMORY_NOTES_POST_MAX_BYTES = 64 * 1024;
+const BOT_MEMORY_DEFAULT_BODY_MAX_BYTES = 16 * 1024;
+
+async function botMemoryRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  action: '' | 'enable' | 'disable' | 'page' | 'notes' | 'compile' | 'settings' | 'lint' | 'history' | 'rollback',
+): Promise<void> {
+  res.setHeader('cache-control', 'no-store');
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  }
+  const appId = cachedLarkAppId;
+  if (!appId || req.headers[BOT_MEMORY_APP_HEADER] !== appId) {
+    return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+  }
+  let bot: ReturnType<typeof getBot>['config'];
+  try {
+    bot = getBot(appId).config;
+  } catch {
+    return jsonRes(res, 404, { ok: false, error: 'feature_unavailable' });
+  }
+  if (bot.apiOnly) {
+    return jsonRes(res, 404, { ok: false, error: 'feature_unavailable' });
+  }
+  const opts: BotMemoryOptions = {
+    dataDir: config.session.dataDir,
+    current: () => {
+      if (cachedLarkAppId !== appId) return false;
+      try { return getBot(appId).config === bot; } catch { return false; }
+    },
+    listSessions: () => sessionStore.listSessionsStrict(),
+  };
+  const method = (req.method ?? 'GET').toUpperCase();
+  try {
+    if (action === '' && method === 'GET') {
+      return jsonRes(res, 200, await getBotMemoryOverview(appId, opts));
+    }
+    if (action === 'history' && method === 'GET') {
+      return jsonRes(res, 200, await getBotMemoryHistory(appId, opts));
+    }
+    if (action === 'page' && method === 'GET') {
+      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      return jsonRes(res, 200, await getBotMemoryPage(appId, query.get('path'), opts));
+    }
+    if (action === 'page' && method === 'DELETE') {
+      const declared = req.headers['content-length'];
+      if (typeof declared === 'string' && /^\d+$/.test(declared) && Number(declared) > BOT_MEMORY_DEFAULT_BODY_MAX_BYTES) {
+        req.resume();
+        return jsonRes(res, 413, { ok: false, error: 'body_too_large' });
+      }
+      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const etag = query.has('etag') ? query.get('etag') : undefined;
+      return jsonRes(res, 200, await deleteBotMemoryPage(appId, query.get('path'), etag, opts));
+    }
+    const maxBytes =
+      action === 'page' && method === 'PUT'
+        ? BOT_MEMORY_PAGE_PUT_MAX_BYTES
+        : action === 'notes' && method === 'POST'
+          ? BOT_MEMORY_NOTES_POST_MAX_BYTES
+          : BOT_MEMORY_DEFAULT_BODY_MAX_BYTES;
+    const body = await readJsonBodyOrBadJson<unknown>(req, res, maxBytes);
+    if (body === BAD_JSON) return;
+
+    if (action === 'enable' && method === 'POST') {
+      return jsonRes(res, 200, await enableBotMemory(appId, body, opts));
+    }
+    if (action === 'disable' && method === 'POST') {
+      return jsonRes(res, 200, await disableBotMemory(appId, opts));
+    }
+    if (action === 'page' && method === 'PUT') {
+      return jsonRes(res, 200, await saveBotMemoryPage(appId, body, opts));
+    }
+    if (action === 'notes' && method === 'POST') {
+      return jsonRes(res, 200, await addBotMemoryNote(appId, body, opts));
+    }
+    if (action === 'compile' && method === 'POST') {
+      return jsonRes(res, 200, await compileBotMemory(appId, opts));
+    }
+    if (action === 'settings' && method === 'PUT') {
+      return jsonRes(res, 200, await updateBotMemorySettings(appId, body, opts));
+    }
+    if (action === 'lint' && method === 'POST') {
+      return jsonRes(res, 200, await lintBotMemory(appId, opts));
+    }
+    if (action === 'rollback' && method === 'POST') {
+      return jsonRes(res, 200, await rollbackBotMemory(appId, body, opts));
+    }
+    return jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
+  } catch (err) {
+    if (err instanceof BotMemoryError) {
+      return jsonRes(res, err.status, { ok: false, error: err.code, ...(err.extra ?? {}) });
+    }
+    logger.warn(`[bot-memory] IPC handler failed (${method} /api/bot-memory${action ? `/${action}` : ''}): ${err instanceof Error ? err.message : String(err)}`);
+    return jsonRes(res, 500, { ok: false, error: 'internal_error' });
+  }
+}
+
+ipcRoute('GET', '/api/bot-memory', (req, res) => botMemoryRequest(req, res, ''));
+ipcRoute('POST', '/api/bot-memory/enable', (req, res) => botMemoryRequest(req, res, 'enable'));
+ipcRoute('POST', '/api/bot-memory/disable', (req, res) => botMemoryRequest(req, res, 'disable'));
+ipcRoute('GET', '/api/bot-memory/page', (req, res) => botMemoryRequest(req, res, 'page'));
+ipcRoute('PUT', '/api/bot-memory/page', (req, res) => botMemoryRequest(req, res, 'page'));
+ipcRoute('DELETE', '/api/bot-memory/page', (req, res) => botMemoryRequest(req, res, 'page'));
+ipcRoute('POST', '/api/bot-memory/notes', (req, res) => botMemoryRequest(req, res, 'notes'));
+ipcRoute('POST', '/api/bot-memory/compile', (req, res) => botMemoryRequest(req, res, 'compile'));
+ipcRoute('PUT', '/api/bot-memory/settings', (req, res) => botMemoryRequest(req, res, 'settings'));
+ipcRoute('POST', '/api/bot-memory/lint', (req, res) => botMemoryRequest(req, res, 'lint'));
+ipcRoute('GET', '/api/bot-memory/history', (req, res) => botMemoryRequest(req, res, 'history'));
+ipcRoute('POST', '/api/bot-memory/rollback', (req, res) => botMemoryRequest(req, res, 'rollback'));
+
 // Per-bot skill policy. Dashboard uses this for attach/detach; JSON policy
 // still shares the same applyConfigField path as /botconfig.
 botConfigPutRoute('/api/bot-skills', 'skills', {
@@ -20582,9 +20712,20 @@ export function startIpcServer(opts: {
     // Restored current-session handoffs wait for the normal session restore
     // barrier. The controller never depends on the removed workspace/process.
     workspaceRecycleRuntime.start();
-    void (opts.ready ?? Promise.resolve()).then(() => workspaceRecycleRuntime.recoverDeferred())
-      .catch(error => logger.warn(`[workspace-recycle] deferred recovery failed: ${String(error)}`));
+    let botMemoryReady = !opts.ready;
+    const botMemoryScheduler = opts.coreOnlyPublicRoutes === true
+      ? undefined
+      : startBotMemoryScheduler({
+          getAppId: () => (botMemoryReady ? cachedLarkAppId : ''),
+          getDataDir: () => config.session.dataDir,
+          listSessions: () => sessionStore.listSessionsStrict(),
+        });
+    void (opts.ready ?? Promise.resolve()).then(() => {
+      botMemoryReady = true;
+      return workspaceRecycleRuntime.recoverDeferred();
+    }).catch(error => logger.warn(`[workspace-recycle] deferred recovery failed: ${String(error)}`));
     server.once('close', () => {
+      botMemoryScheduler?.stop();
       workspaceRecycleRuntime.stop();
       sessionAuthRequests.disposeAndClear();
       relayedTurnReplyInFlight = 0;
