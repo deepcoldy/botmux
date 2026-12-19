@@ -607,4 +607,151 @@ describe('single-writer compiler, wiki ops, lint rollback, and git revert', () =
     }));
     expect(() => loadConfig({ configPath: badCfgPath, env: {} })).toThrow(/traceMode/i);
   });
+
+  it('compiles distinct pages for mixed non-ASCII titles sharing an ASCII suffix without colliding or merging', async () => {
+    const wikiRoot = join(tmp, 'wiki-mixed-slug');
+    const stateDir = join(tmp, 'state-mixed-slug');
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(stateDir, 'L0');
+    const realLintRunner = (w: WikiConfig) => normalizeLintReport(lintCompiledWiki(w.root, { strictPrivacy: w.strictPrivacy }));
+    const existingEntities = new Set(
+      existsSync(join(wikiRoot, 'entities'))
+        ? readdirSync(join(wikiRoot, 'entities')).filter((f) => f.endsWith('.md'))
+        : [],
+    );
+    const existingTopics = new Set(
+      existsSync(join(wikiRoot, 'topics'))
+        ? readdirSync(join(wikiRoot, 'topics')).filter((f) => f.endsWith('.md'))
+        : [],
+    );
+
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'user',
+      entity: '支付系统 API',
+      title: '支付系统 API',
+      body: '支付回调接口要求幂等键必填。',
+      kind: 'entity',
+    }, storage.redactionSalt);
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'user',
+      entity: '订单系统 API',
+      title: '订单系统 API',
+      body: '订单状态机仅允许从待支付切到已支付。',
+      kind: 'entity',
+    }, storage.redactionSalt);
+
+    const run1 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T03:00:00.000Z'),
+    });
+
+    expect(run1.status).toBe('completed');
+    expect(run1.lintOk).toBe(true);
+    expect(run1.wikiPagesCreated).toBe(2);
+    expect(run1.wikiPagesUpdated).toBe(0);
+
+    const createdEntityFiles = readdirSync(join(wikiRoot, 'entities'))
+      .filter((f) => f.endsWith('.md') && !existingEntities.has(f))
+      .sort();
+    expect(createdEntityFiles.length).toBe(2);
+    expect(createdEntityFiles).not.toContain('api.md');
+    for (const file of createdEntityFiles) {
+      expect(file).toMatch(/^api-[0-9a-f]{8}\.md$/);
+    }
+
+    const pageContents = createdEntityFiles.map((f) => readFileSync(join(wikiRoot, 'entities', f), 'utf8'));
+    const payPage = pageContents.find((c) => c.includes('支付系统 API'));
+    const orderPage = pageContents.find((c) => c.includes('订单系统 API'));
+    expect(payPage).toBeDefined();
+    expect(orderPage).toBeDefined();
+    expect(payPage).toContain('支付回调接口要求幂等键必填');
+    expect(payPage).not.toContain('订单状态机');
+    expect(orderPage).toContain('订单状态机仅允许从待支付切到已支付');
+    expect(orderPage).not.toContain('支付回调接口');
+
+    // Re-compiling a follow-up note with extra whitespace/lowercase merges idempotently into the same page.
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'user',
+      entity: '支付系统   api',
+      title: '支付系统   api',
+      body: '补充：超时阈值默认 5 秒。',
+      kind: 'entity',
+    }, storage.redactionSalt);
+    const run2 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T04:00:00.000Z'),
+    });
+    expect(run2.status).toBe('completed');
+    expect(run2.lintOk).toBe(true);
+    expect(run2.wikiPagesCreated).toBe(0);
+    expect(run2.wikiPagesUpdated).toBe(1);
+    const entityFilesAfterMerge = readdirSync(join(wikiRoot, 'entities'))
+      .filter((f) => f.endsWith('.md') && !existingEntities.has(f))
+      .sort();
+    expect(entityFilesAfterMerge).toEqual(createdEntityFiles);
+
+    // Driver output omitting `path` also derives non-colliding topic paths for mixed titles.
+    const driverWithoutPaths = new MockCompilerDriver(() => ({
+      wikiUpdates: [
+        {
+          path: '',
+          title: '支付系统 API',
+          type: 'topic',
+          summary: '支付接口规范',
+          body: '## 规范\n\n- 支付接口使用签名校验',
+          sources: ['test:pay'],
+          mode: 'create',
+        },
+        {
+          path: '',
+          title: '订单系统 API',
+          type: 'topic',
+          summary: '订单接口规范',
+          body: '## 规范\n\n- 订单接口使用分页游标',
+          sources: ['test:order'],
+          mode: 'create',
+        },
+      ],
+      skillProposals: [],
+      openLoops: [],
+      summary: 'mixed topic updates',
+    }));
+
+    const run3 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: driverWithoutPaths,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T05:00:00.000Z'),
+    });
+    expect(run3.status).toBe('completed');
+    expect(run3.lintOk).toBe(true);
+    expect(run3.wikiPagesCreated).toBe(2);
+    const createdTopicFiles = readdirSync(join(wikiRoot, 'topics'))
+      .filter((f) => f.endsWith('.md') && !existingTopics.has(f))
+      .sort();
+    expect(createdTopicFiles.length).toBe(2);
+    expect(createdTopicFiles).not.toContain('api.md');
+    for (const file of createdTopicFiles) {
+      expect(file).toMatch(/^api-[0-9a-f]{8}\.md$/);
+    }
+  });
 });

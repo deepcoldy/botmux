@@ -14,6 +14,7 @@ import {
   safeJsonParse,
   scrubText,
   timingSafeTokenEqual,
+  toSlug,
   validateGitSha,
 } from '../src/security.js';
 import { createCognitionServer } from '../src/server.js';
@@ -213,6 +214,62 @@ describe('security primitives and HTTP auth boundaries', () => {
     expect(out1).toMatch(/u_[0-9a-f]{12}/);
     expect(out1).toMatch(/c_[0-9a-f]{12}/);
     expect(out1).toMatch(/app_[0-9a-f]{12}/);
+  });
+
+  it('disambiguates mixed non-ASCII slugs while preserving pure ASCII, pure non-ASCII, idempotency, and maxLen', () => {
+    // Pure ASCII stays unchanged.
+    expect(toSlug('Payment API')).toBe('payment-api');
+    expect(toSlug('api-1234abcd')).toBe('api-1234abcd');
+    expect(toSlug('API')).toBe('api');
+
+    // Pure non-ASCII fallback stays unchanged.
+    expect(toSlug('纯中文标题')).toMatch(/^topic-[0-9a-f]{12}$/);
+    expect(toSlug('纯中文偏好', 40, 'pref-')).toMatch(/^pref-[0-9a-f]{12}$/);
+    expect(toSlug('纯中文条目', 40, 'item-')).toMatch(/^item-[0-9a-f]{12}$/);
+
+    // Non-ASCII punctuation/whitespace without non-ASCII letters or digits does not add a hash suffix.
+    expect(toSlug('Payment—API')).toBe('payment-api');
+    expect(toSlug('“API”')).toBe('api');
+    expect(toSlug('API\u3000v2')).toBe('api-v2');
+
+    // Mixed non-ASCII + ASCII titles are disambiguated with deterministic 8-hex hash.
+    const paySlug = toSlug('支付系统 API');
+    const orderSlug = toSlug('订单系统 API');
+    const plainApiSlug = toSlug('API');
+    const jpSlug = toSlug('日本語 API');
+    const cafeSlug = toSlug('café API');
+
+    expect(paySlug).toMatch(/^api-[0-9a-f]{8}$/);
+    expect(orderSlug).toMatch(/^api-[0-9a-f]{8}$/);
+    expect(jpSlug).toMatch(/^api-[0-9a-f]{8}$/);
+    expect(cafeSlug).toMatch(/^caf-api-[0-9a-f]{8}$/);
+    expect(plainApiSlug).toBe('api');
+    expect(new Set([paySlug, orderSlug, plainApiSlug, jpSlug]).size).toBe(4);
+    expect(cafeSlug).not.toBe(toSlug('caf API'));
+
+    // Case and whitespace normalization converges to the same slug.
+    expect(toSlug('支付系统   api')).toBe(paySlug);
+    expect(toSlug('  支付系统\u3000API  ')).toBe(paySlug);
+
+    // Idempotency: re-slugging an already slugged value returns the exact same string.
+    expect(toSlug(paySlug)).toBe(paySlug);
+    expect(toSlug(orderSlug)).toBe(orderSlug);
+    expect(toSlug(toSlug('纯中文标题'))).toBe(toSlug('纯中文标题'));
+
+    // maxLen boundary handling: never exceeds maxLen, no leading/trailing hyphens, still distinct.
+    for (const maxLen of [16, 13, 10, 9, 8, 6]) {
+      const a = toSlug('支付系统 api-gateway-service', maxLen);
+      const b = toSlug('订单系统 api-gateway-service', maxLen);
+      expect(a.length).toBeLessThanOrEqual(maxLen);
+      expect(b.length).toBeLessThanOrEqual(maxLen);
+      expect(a).not.toMatch(/^-|-$/);
+      expect(b).not.toMatch(/^-|-$/);
+      expect(a).not.toContain('--');
+      expect(b).not.toContain('--');
+      expect(a).not.toBe(b);
+      expect(toSlug(a, maxLen)).toBe(a);
+      expect(toSlug(b, maxLen)).toBe(b);
+    }
   });
 
   it('writes files atomically and refuses symlink target', () => {
