@@ -647,6 +647,22 @@ describe('isBridgeNothingToSendFinal', () => {
     const manyOrphanCloses = `${trae}${'</trae-mem-citation>'.repeat(5_000)}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
     expect(isBridgeNothingToSendFinal(manyOrphanCloses)).toBe(true);
   });
+
+  it('classifies tens of thousands of repeated orphan closes in linear time without misclassifying', () => {
+    // One valid envelope followed by tens of thousands of orphan closes reuses
+    // the same earlier open; the monotonic bound rejects the repeated closes.
+    // Output-only assertions keep this non-flaky; the single forward token
+    // scan is what keeps the runtime linear (verified by probe benchmarks).
+    const hugeOai = memoryCitation('\n', '019c9001');
+    const hugeTrae = memoryCitation('\n', '019c9002', TRAE_MEMORY_CITATION);
+    const hugeOrphanRun = `${hugeTrae}${'</trae-mem-citation>'.repeat(20_000)}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
+    expect(isBridgeNothingToSendFinal(hugeOrphanRun)).toBe(true);
+    const hugeInterleaved = `${hugeOai}${'</oai-mem-citation>'.repeat(10_000)}${hugeTrae}${'</trae-mem-citation>'.repeat(10_000)}\n${BRIDGE_NO_REPLY_SENTINEL_LEGACY}`;
+    expect(isBridgeNothingToSendFinal(hugeInterleaved)).toBe(true);
+    // Real prose amid the run must still prevent silence.
+    const withProse = `${hugeTrae}${'</trae-mem-citation>'.repeat(20_000)}\n真实可见结论\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
+    expect(isBridgeNothingToSendFinal(withProse)).toBe(false);
+  });
 });
 
 describe('buildBridgeSendMarkerContent', () => {

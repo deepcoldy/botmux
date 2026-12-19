@@ -138,6 +138,17 @@ const MEMORY_CITATION_STANDALONE_TAG_GLOBAL_PATTERN = new RegExp(
   'gi',
 );
 
+/** Exact lowercase open/close envelope tokens, walked once in forward order by
+ *  the silence-only whole-envelope remover. A single linear scan keeps the
+ *  nearest-open lookup O(1) amortised even when thousands of orphan closes
+ *  follow one valid envelope (a per-close backward `lastIndexOf` rescans the
+ *  same long prefix and degenerates to O(n²)). Complete envelopes are only ever
+ *  recognised in the exact lowercase shape, so this deliberately has no `i`. */
+const MEMORY_CITATION_EXACT_TOKEN_GLOBAL_PATTERN = new RegExp(
+  `<(\\/?)(oai-mem-citation|trae-mem-citation)>`,
+  'g',
+);
+
 /** True when `text` contains any raw memory-citation envelope tag (open or
  *  close, case-insensitive) of either family — including orphan closing tags
  *  and blocks the conservative suffix stripper deliberately preserves
@@ -252,31 +263,35 @@ function stripAllCompleteMemoryCitationsForSilenceCheck(text: string): string {
 
   let out = '';
   let emittedUpTo = 0;
-  let searchFrom = 0;
-  const minOpenByTag = new Map<string, number>(
+  // Nearest preceding exact open token and previous close end per family,
+  // maintained by one forward token walk so each position is visited once.
+  const lastOpenByTag = new Map<string, number>(
+    MEMORY_CITATION_TAG_NAMES.map(tag => [tag, -1]),
+  );
+  const lastCloseEndByTag = new Map<string, number>(
     MEMORY_CITATION_TAG_NAMES.map(tag => [tag, 0]),
   );
 
-  while (searchFrom < text.length) {
-    let nextCloseIdx = -1;
-    let nextTag = '';
-    for (const tag of MEMORY_CITATION_TAG_NAMES) {
-      const idx = text.indexOf(`</${tag}>`, searchFrom);
-      if (idx >= 0 && (nextCloseIdx < 0 || idx < nextCloseIdx)) {
-        nextCloseIdx = idx;
-        nextTag = tag;
-      }
-    }
-    if (nextCloseIdx < 0) break;
+  MEMORY_CITATION_EXACT_TOKEN_GLOBAL_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MEMORY_CITATION_EXACT_TOKEN_GLOBAL_PATTERN.exec(text)) !== null) {
+    const isClose = match[1] === '/';
+    const tag = match[2]!;
+    const tokenStart = match.index;
+    const tokenEnd = tokenStart + match[0].length;
 
-    const closeEnd = nextCloseIdx + nextTag.length + 3;
-    const minOpen = Math.max(emittedUpTo, minOpenByTag.get(nextTag) ?? 0);
-    const openIdx = nextCloseIdx > 0 ? text.lastIndexOf(`<${nextTag}>`, nextCloseIdx - 1) : -1;
-    minOpenByTag.set(nextTag, closeEnd);
-    searchFrom = closeEnd;
+    if (!isClose) {
+      lastOpenByTag.set(tag, tokenStart);
+      continue;
+    }
+
+    const closeEnd = tokenEnd;
+    const openIdx = lastOpenByTag.get(tag) ?? -1;
+    const minOpen = Math.max(emittedUpTo, lastCloseEndByTag.get(tag) ?? 0);
+    lastCloseEndByTag.set(tag, closeEnd);
 
     if (openIdx < minOpen) continue;
-    const pattern = MEMORY_CITATION_BLOCK_PATTERNS.get(nextTag);
+    const pattern = MEMORY_CITATION_BLOCK_PATTERNS.get(tag);
     if (!pattern || !pattern.test(text.slice(openIdx, closeEnd))) continue;
 
     out += text.slice(emittedUpTo, openIdx);
