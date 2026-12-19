@@ -16,8 +16,12 @@ function bounded(value: unknown, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string {
-  const text = bounded(value, maxChars);
+function boundedRaw(value: unknown, max: number): string {
+  const text = typeof value === 'string' ? value : '';
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function capUtf8(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
   const ellipsis = '…';
   let result = '';
@@ -29,6 +33,14 @@ function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string
     bytes += characterBytes;
   }
   return `${result}${ellipsis}`;
+}
+
+function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string {
+  return capUtf8(bounded(value, maxChars), maxBytes);
+}
+
+function boundedUtf8Raw(value: unknown, maxChars: number, maxBytes: number): string {
+  return capUtf8(boundedRaw(value, maxChars), maxBytes);
 }
 
 function appendBounded(current: string, delta: string, max: number): string {
@@ -204,7 +216,7 @@ export class CodexAppCotCollector {
 
   private appendStream(key: string, delta: string): TextStreamState {
     const state = this.streams.get(key) ?? { full: '', emitted: 0 };
-    state.full = boundedUtf8(appendBounded(state.full, delta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    state.full = boundedUtf8Raw(appendBounded(state.full, delta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
     this.streams.set(key, state);
     return state;
   }
