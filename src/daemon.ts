@@ -5953,8 +5953,13 @@ async function restoreTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     if (ds.scheduledControlActors?.size === 0) ds.scheduledControlActors = undefined;
   }
   // A person-actor turn is never prepared before dispatch (its write fence needs the
-  // live turn), so an earlier publication in the session does not cover it.
-  if ((ds.lastPublishedIdentityModel !== undefined && !isPersonActorTurnId(turnId)) || !triggerUserAuthEnabledFor(ds)
+  // live turn), so an earlier publication in the session does not cover it. A bot
+  // turn's bound owner arrives with the worker origin, after the dispatch-time
+  // publication, so that origin prepares the turn again as well.
+  const origin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
+    ? ds.managedTurnOrigin : undefined;
+  if ((ds.lastPublishedIdentityModel !== undefined && !isPersonActorTurnId(turnId)
+    && !hasConfiguredBotOwnerAttestation(origin?.trustedCaller)) || !triggerUserAuthEnabledFor(ds)
     // runAs has no pre-dispatch publication on either model, so its live origin
     // must also prepare file-backed identity. Every other turn keeps the old
     // proven-only restore rule; owner-actor behavior is unchanged here.
