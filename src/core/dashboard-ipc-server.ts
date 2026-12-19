@@ -578,6 +578,27 @@ import { updateLongTaskReminderConfig } from '../services/long-task-reminder-con
 import { updateSessionTagConfig } from '../services/session-tag-config-store.js';
 import { updateBotCompiledWikiConfig } from '../services/compiled-wiki-config-store.js';
 import {
+  abortBotMemoryCompile,
+  addBotMemoryNote,
+  BOT_MEMORY_APP_HEADER,
+  BotMemoryError,
+  deleteBotMemoryPage,
+  disableBotMemory,
+  enableBotMemory,
+  getBotMemoryHistory,
+  getBotMemoryOverview,
+  getBotMemoryPage,
+  lintBotMemory,
+  rollbackBotMemory,
+  saveBotMemoryPage,
+  startBotMemoryScheduler,
+  triggerBotMemoryCompile,
+  updateBotMemorySettings,
+  waitForBotMemoryAbortOrCommitSettlement,
+  type BotMemoryAnalyzerFactory,
+  type BotMemoryOptions,
+} from '../services/bot-memory.js';
+import {
   selectIdleSuspendCandidates,
   suspendSelectedIdleCandidatesAfterTurnDrain,
   sweepIdleWorkersByAgeAfterTurnDrain,
@@ -14766,9 +14787,16 @@ ipcRoute('DELETE', '/api/oncall/:chatId', requireBoundBot(async (_req, res, p) =
   // Idempotent: always succeeds. unbindOncall writes a tombstone into
   // defaultOncallAutoboundChats so the auto-bind judge won't reinstate this
   // chat on the next observation, even if it had no prior binding.
-  const r = await oncallStore.unbindOncall(cachedLarkAppId, p.chatId);
-  if (!r.ok) return jsonRes(res, 400, r);
-  jsonRes(res, 200, { ok: true, wasBound: r.wasBound });
+  try {
+    const r = await oncallStore.unbindOncall(cachedLarkAppId, p.chatId);
+    if (!r.ok) return jsonRes(res, 400, r);
+    jsonRes(res, 200, { ok: true, wasBound: r.wasBound });
+  } catch (err) {
+    if (err instanceof BotMemoryError) {
+      return jsonRes(res, err.status, { ok: false, error: err.code, ...(err.extra ?? {}) });
+    }
+    throw err;
+  }
 }));
 
 // ─── Role management (dashboard) ───────────────────────────────────────────
@@ -18509,6 +18537,9 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
     );
     return jsonRes(res, 200, { ok: true, defaultOncall, traceBytedcli: defaultOncall.traceBytedcli === true });
   } catch (error) {
+    if (error instanceof BotMemoryError) {
+      return jsonRes(res, error.status, { ok: false, error: error.code });
+    }
     const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'oncall_improvement_unavailable';
     return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
   }
@@ -19640,10 +19671,154 @@ ipcRoute('PUT', '/api/bot-session-tag', requireBoundBot(async (req, res) => {
 ipcRoute('PUT', '/api/bot-compiled-wiki', requireBoundBot(async (req, res) => {
   const raw = await readJsonBodyOrBadJson<unknown>(req, res);
   if (raw === BAD_JSON) return;
-  const result = await updateBotCompiledWikiConfig(cachedLarkAppId, raw);
-  if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.reason });
-  return jsonRes(res, 200, { ok: true, compiledWiki: result.compiledWiki });
+  try {
+    const result = await updateBotCompiledWikiConfig(cachedLarkAppId, raw);
+    if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.reason });
+    return jsonRes(res, 200, { ok: true, compiledWiki: result.compiledWiki });
+  } catch (err) {
+    if (err instanceof BotMemoryError) {
+      return jsonRes(res, err.status, { ok: false, error: err.code, ...(err.extra ?? {}) });
+    }
+    throw err;
+  }
 }));
+
+const BOT_MEMORY_PAGE_PUT_MAX_BYTES = 512 * 1024;
+const BOT_MEMORY_NOTES_POST_MAX_BYTES = 64 * 1024;
+const BOT_MEMORY_DEFAULT_BODY_MAX_BYTES = 16 * 1024;
+const requestBotMemoryAnalyzerFactories = new WeakMap<IncomingMessage, BotMemoryAnalyzerFactory>();
+interface RequestBotMemoryLifecycle {
+  isStopping: () => boolean;
+  trackManualTrigger: <T>(work: () => Promise<T>) => Promise<T>;
+}
+const requestBotMemoryLifecycles = new WeakMap<IncomingMessage, RequestBotMemoryLifecycle>();
+
+async function botMemoryRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  action: '' | 'enable' | 'disable' | 'page' | 'notes' | 'compile' | 'settings' | 'lint' | 'history' | 'rollback',
+): Promise<void> {
+  res.setHeader('cache-control', 'no-store');
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  }
+  const appId = cachedLarkAppId;
+  if (!appId || req.headers[BOT_MEMORY_APP_HEADER] !== appId) {
+    return jsonRes(res, 403, { ok: false, error: 'owner_required' });
+  }
+  let bot: ReturnType<typeof getBot>['config'];
+  try {
+    bot = getBot(appId).config;
+  } catch {
+    return jsonRes(res, 404, { ok: false, error: 'feature_unavailable' });
+  }
+  if (bot.apiOnly) {
+    return jsonRes(res, 404, { ok: false, error: 'feature_unavailable' });
+  }
+  const opts: BotMemoryOptions = {
+    dataDir: config.session.dataDir,
+    current: () => {
+      if (cachedLarkAppId !== appId) return false;
+      try { return getBot(appId).config === bot; } catch { return false; }
+    },
+    listSessions: () => sessionStore.listSessionsStrict(),
+    analyzerFactory: requestBotMemoryAnalyzerFactories.get(req),
+  };
+  const method = (req.method ?? 'GET').toUpperCase();
+  try {
+    if (action === '' && method === 'GET') {
+      return jsonRes(res, 200, await getBotMemoryOverview(appId, opts));
+    }
+    if (action === 'history' && method === 'GET') {
+      return jsonRes(res, 200, await getBotMemoryHistory(appId, opts));
+    }
+    if (action === 'page' && method === 'GET') {
+      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      return jsonRes(res, 200, await getBotMemoryPage(appId, query.get('path'), opts));
+    }
+    if (action === 'page' && method === 'DELETE') {
+      const declared = req.headers['content-length'];
+      if (typeof declared === 'string' && /^\d+$/.test(declared) && Number(declared) > BOT_MEMORY_DEFAULT_BODY_MAX_BYTES) {
+        req.resume();
+        return jsonRes(res, 413, { ok: false, error: 'body_too_large' });
+      }
+      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const etag = query.has('etag') ? query.get('etag') : undefined;
+      return jsonRes(res, 200, await deleteBotMemoryPage(appId, query.get('path'), etag, opts));
+    }
+    const maxBytes =
+      action === 'page' && method === 'PUT'
+        ? BOT_MEMORY_PAGE_PUT_MAX_BYTES
+        : action === 'notes' && method === 'POST'
+          ? BOT_MEMORY_NOTES_POST_MAX_BYTES
+          : BOT_MEMORY_DEFAULT_BODY_MAX_BYTES;
+    const body = await readJsonBodyOrBadJson<unknown>(req, res, maxBytes);
+    if (body === BAD_JSON) return;
+
+    if (action === 'enable' && method === 'POST') {
+      return jsonRes(res, 200, await enableBotMemory(appId, body, opts));
+    }
+    if (action === 'disable' && method === 'POST') {
+      return jsonRes(res, 200, await disableBotMemory(appId, opts));
+    }
+    if (action === 'page' && method === 'PUT') {
+      return jsonRes(res, 200, await saveBotMemoryPage(appId, body, opts));
+    }
+    if (action === 'notes' && method === 'POST') {
+      return jsonRes(res, 200, await addBotMemoryNote(appId, body, opts));
+    }
+    if (action === 'compile' && method === 'POST') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+      }
+      const waitVal = (body as { wait?: unknown }).wait;
+      if (waitVal !== undefined && typeof waitVal !== 'boolean') {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_request' });
+      }
+      const lifecycle = requestBotMemoryLifecycles.get(req);
+      if (lifecycle?.isStopping()) {
+        return jsonRes(res, 409, { ok: false, error: 'compile_aborted' });
+      }
+      const runCompile = () =>
+        triggerBotMemoryCompile(appId, opts, {
+          wait: waitVal === true,
+          trigger: 'manual',
+          isStopping: lifecycle?.isStopping,
+        });
+      const result = lifecycle ? await lifecycle.trackManualTrigger(runCompile) : await runCompile();
+      return jsonRes(res, result.started ? 202 : 200, result);
+    }
+    if (action === 'settings' && method === 'PUT') {
+      return jsonRes(res, 200, await updateBotMemorySettings(appId, body, opts));
+    }
+    if (action === 'lint' && method === 'POST') {
+      return jsonRes(res, 200, await lintBotMemory(appId, opts));
+    }
+    if (action === 'rollback' && method === 'POST') {
+      return jsonRes(res, 200, await rollbackBotMemory(appId, body, opts));
+    }
+    return jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
+  } catch (err) {
+    if (err instanceof BotMemoryError) {
+      return jsonRes(res, err.status, { ok: false, error: err.code, ...(err.extra ?? {}) });
+    }
+    logger.warn(`[bot-memory] IPC handler failed (${method} /api/bot-memory${action ? `/${action}` : ''}): ${err instanceof Error ? err.message : String(err)}`);
+    return jsonRes(res, 500, { ok: false, error: 'internal_error' });
+  }
+}
+
+ipcRoute('GET', '/api/bot-memory', (req, res) => botMemoryRequest(req, res, ''));
+ipcRoute('POST', '/api/bot-memory/enable', (req, res) => botMemoryRequest(req, res, 'enable'));
+ipcRoute('POST', '/api/bot-memory/disable', (req, res) => botMemoryRequest(req, res, 'disable'));
+ipcRoute('GET', '/api/bot-memory/page', (req, res) => botMemoryRequest(req, res, 'page'));
+ipcRoute('PUT', '/api/bot-memory/page', (req, res) => botMemoryRequest(req, res, 'page'));
+ipcRoute('DELETE', '/api/bot-memory/page', (req, res) => botMemoryRequest(req, res, 'page'));
+ipcRoute('POST', '/api/bot-memory/notes', (req, res) => botMemoryRequest(req, res, 'notes'));
+ipcRoute('POST', '/api/bot-memory/compile', (req, res) => botMemoryRequest(req, res, 'compile'));
+ipcRoute('PUT', '/api/bot-memory/settings', (req, res) => botMemoryRequest(req, res, 'settings'));
+ipcRoute('POST', '/api/bot-memory/lint', (req, res) => botMemoryRequest(req, res, 'lint'));
+ipcRoute('GET', '/api/bot-memory/history', (req, res) => botMemoryRequest(req, res, 'history'));
+ipcRoute('POST', '/api/bot-memory/rollback', (req, res) => botMemoryRequest(req, res, 'rollback'));
 
 // Per-bot skill policy. Dashboard uses this for attach/detach; JSON policy
 // still shares the same applyConfigField path as /botconfig.
@@ -20091,10 +20266,18 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     if (!v.ok) return jsonRes(res, 400, { ok: false, error: v.error });
     resolvedTraceDir = v.resolvedPath;
   }
-  const r = await oncallStore.setWorkingDirMode(
-    cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli,
-    body.autoWorktreeFailClosed, body.traceScope as TraceScope | undefined, body.traceIncludePrivate,
-  );
+  let r;
+  try {
+    r = await oncallStore.setWorkingDirMode(
+      cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli,
+      body.autoWorktreeFailClosed, body.traceScope as TraceScope | undefined, body.traceIncludePrivate,
+    );
+  } catch (err) {
+    if (err instanceof BotMemoryError) {
+      return jsonRes(res, err.status, { ok: false, error: err.code, ...(err.extra ?? {}) });
+    }
+    throw err;
+  }
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
@@ -20437,6 +20620,8 @@ export function startIpcServer(opts: {
    *  disable auth wholesale (codex P1). Also what EXPECTED_CORE_BOOT_HEADER is
    *  matched against. */
   coreOnlyPublicRoutes?: boolean;
+  /** Optional dependency injection seam for bot-memory compiler tests. */
+  botMemoryAnalyzerFactory?: BotMemoryAnalyzerFactory;
 }): Promise<IpcServerHandle> {
   setProjectWorkstreamPool({ findActiveBySessionId });
   configureProjectImportCardHostHooks({
@@ -20477,8 +20662,24 @@ export function startIpcServer(opts: {
     schedule: (app, taskId) => scheduler.getScheduleAuthorityRecord(taskId, app),
     requestActorAuthorization:requestBrokerActorAuthorization,
   }, opts.bytedcliHostLayout ? freezeBytedcliHostLayout(opts.bytedcliHostLayout) : undefined);
+  let botMemoryServerStopping = false;
+  const manualBotMemoryTriggers = new Set<Promise<unknown>>();
+  const botMemoryLifecycle: RequestBotMemoryLifecycle = {
+    isStopping: () => botMemoryServerStopping,
+    trackManualTrigger: <T>(work: () => Promise<T>): Promise<T> => {
+      const p = work();
+      manualBotMemoryTriggers.add(p);
+      return p.finally(() => {
+        manualBotMemoryTriggers.delete(p);
+      });
+    },
+  };
   const server: Server = createServer(async (req, res) => {
     requestBytedcliBrokers.set(req, bytedcliBroker);
+    requestBotMemoryLifecycles.set(req, botMemoryLifecycle);
+    if (opts.botMemoryAnalyzerFactory) {
+      requestBotMemoryAnalyzerFactories.set(req, opts.botMemoryAnalyzerFactory);
+    }
     try {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
       const method = req.method ?? 'GET';
@@ -20582,9 +20783,45 @@ export function startIpcServer(opts: {
     // Restored current-session handoffs wait for the normal session restore
     // barrier. The controller never depends on the removed workspace/process.
     workspaceRecycleRuntime.start();
-    void (opts.ready ?? Promise.resolve()).then(() => workspaceRecycleRuntime.recoverDeferred())
-      .catch(error => logger.warn(`[workspace-recycle] deferred recovery failed: ${String(error)}`));
+    let botMemoryReady = !opts.ready;
+    const botMemoryScheduler = opts.coreOnlyPublicRoutes === true
+      ? undefined
+      : startBotMemoryScheduler({
+          getAppId: () => (botMemoryReady ? cachedLarkAppId : ''),
+          getDataDir: () => config.session.dataDir,
+          listSessions: () => sessionStore.listSessionsStrict(),
+          analyzerFactory: opts.botMemoryAnalyzerFactory,
+        });
+    void (opts.ready ?? Promise.resolve()).then(() => {
+      botMemoryReady = true;
+      return workspaceRecycleRuntime.recoverDeferred();
+    }).catch(error => logger.warn(`[workspace-recycle] deferred recovery failed: ${String(error)}`));
+    let botMemoryStopPromise: Promise<void> | undefined;
+    const stopBotMemorySafely = (): Promise<void> => {
+      if (!botMemoryStopPromise) {
+        botMemoryServerStopping = true;
+        botMemoryStopPromise = (async () => {
+          if (cachedLarkAppId) {
+            abortBotMemoryCompile(cachedLarkAppId);
+          }
+          if (botMemoryScheduler) {
+            await botMemoryScheduler.stop();
+          }
+          while (manualBotMemoryTriggers.size > 0) {
+            await Promise.allSettled([...manualBotMemoryTriggers]);
+          }
+          if (cachedLarkAppId) {
+            abortBotMemoryCompile(cachedLarkAppId);
+            await waitForBotMemoryAbortOrCommitSettlement(cachedLarkAppId);
+          }
+        })().catch((error) => {
+          logger.warn(`[dashboard-ipc] bot memory shutdown wait failed: ${String(error)}`);
+        });
+      }
+      return botMemoryStopPromise;
+    };
     server.once('close', () => {
+      void stopBotMemorySafely();
       workspaceRecycleRuntime.stop();
       sessionAuthRequests.disposeAndClear();
       relayedTurnReplyInFlight = 0;
@@ -20609,8 +20846,10 @@ export function startIpcServer(opts: {
     close: async () => {
       server.closeAllConnections?.();
       const stopped = new Promise<void>(resolve => server.close(() => resolve()));
+      const memoryStopped = stopBotMemorySafely();
       await bytedcliBroker.close();
       await stopped;
+      await memoryStopped;
     },
   };
   });

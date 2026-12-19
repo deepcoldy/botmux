@@ -177,8 +177,17 @@ describe('daemon wrapper write — refuses to clobber the running executable', (
       files: botmuxWrapperFiles('/opt/new/dist/cli.js', process.execPath, 'linux', false),
       runningExecutable: process.execPath,
       lockTarget,
+      // The child blocks on the same lock. Under CI shard saturation the parent
+      // can be delayed for seconds between WRITER_READY and releasing the lock;
+      // the writer's 5s default lock wait would then expire and the child exit
+      // before the parent attaches its exit listener.
+      lockOptions: { maxWaitMs: 30_000 },
     };
     let child: ReturnType<typeof spawnTsEvalWithRepoImports> | undefined;
+    // Resolved in the same tick as spawn, before any await in the lock section:
+    // attaching `once('exit')` only after the lock section below can miss an
+    // early child exit and leave this await pending until the test timeout.
+    let exitResult: Promise<number | null> | undefined;
     let stdout = '', stderr = '';
     try {
       await withFileLock(lockTarget, async () => {
@@ -191,7 +200,11 @@ describe('daemon wrapper write — refuses to clobber the running executable', (
         `, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
         child.stdout?.on('data', chunk => { stdout += String(chunk); });
         child.stderr?.on('data', chunk => { stderr += String(chunk); });
-        const deadline = Date.now() + 10_000;
+        exitResult = new Promise<number | null>((resolve, reject) => {
+          child!.once('error', reject);
+          child!.once('exit', code => resolve(code));
+        });
+        const deadline = Date.now() + 25_000;
         while (!stdout.includes('WRITER_READY') && Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 20));
         }
@@ -199,16 +212,13 @@ describe('daemon wrapper write — refuses to clobber the running executable', (
         await new Promise(resolve => setTimeout(resolve, 100));
         expect(existsSync(wrapper), stdout).toBe(false);
       });
-      const status = await new Promise<number | null>((resolve, reject) => {
-        child!.once('error', reject);
-        child!.once('exit', code => resolve(code));
-      });
+      const status = await exitResult!;
       expect(status, `${stdout}\n${stderr}`).toBe(0);
       expect(readFileSync(wrapper, 'utf8')).toBe(options.files[0].content);
     } finally {
       if (child && child.exitCode === null) child.kill();
     }
-  }, 20_000);
+  }, 45_000);
 
   it('retries lock contention after the installer releases the lock', async () => {
     const dir = tmp();

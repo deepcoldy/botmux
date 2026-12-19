@@ -75,6 +75,23 @@ function deliveryKey(context: ProtectedResultContext, deliveryId: string): strin
 /** Host-private provenance, shared across applications. Protection does not
  * expire with artifact retention: the provider message may still exist. A
  * pending/unknown write fences reads until reconciled; a timeout never opens it. */
+export type ProtectedResultBeginObserver = (context: ProtectedResultContext) => void;
+const protectedResultBeginObservers = new Set<ProtectedResultBeginObserver>();
+
+/**
+ * Registers a synchronous observer invoked whenever `ProtectedResultStore.begin()`
+ * creates or updates a protection record so subsystems like Bot Memory can immediately
+ * abort in-flight compilation for the affected bot.
+ */
+export function registerProtectedResultBeginObserver(
+  observer: ProtectedResultBeginObserver,
+): () => void {
+  protectedResultBeginObservers.add(observer);
+  return () => {
+    protectedResultBeginObservers.delete(observer);
+  };
+}
+
 export class ProtectedResultStore {
   private readonly root: string;
   constructor(dataDir: string, private readonly options: {
@@ -144,6 +161,17 @@ export class ProtectedResultStore {
     this.ensureRoot();
     return withFileLockSync(this.path(chatId), publish, { maxWaitMs: 0 });
   }
+  /** Serialize a synchronous multi-chat verification/publish section in sorted chat order. */
+  withTraceProtectionFences<T>(chatIds: readonly string[], fn: () => T, maxWaitMs = 2_000): T {
+    const sorted = [...new Set(chatIds.filter((id) => typeof id === 'string' && id.length > 0))].sort();
+    if (sorted.length === 0) return fn();
+    this.ensureRoot();
+    const acquire = (idx: number): T => {
+      if (idx >= sorted.length) return fn();
+      return withFileLockSync(this.path(sorted[idx]!), () => acquire(idx + 1), { maxWaitMs });
+    };
+    return acquire(0);
+  }
   private mutate<T>(chatId: string, work: (index: ChatIndex) => T): T {
     this.ensureRoot();
     const path = this.path(chatId);
@@ -160,7 +188,7 @@ export class ProtectedResultStore {
   begin(context: ProtectedResultContext, deliveryId: string, payloadDigest: string): { created: boolean; record: ProtectedResultRecord } {
     const key = deliveryKey(context, deliveryId);
     if (!/^[a-f0-9]{64}$/.test(payloadDigest)) throw new Error('protected_result_invalid_digest');
-    return this.mutate(context.chatId, index => {
+    const outcome = this.mutate(context.chatId, index => {
       const previous = index.deliveries[key];
       if (previous) {
         if (previous.payloadDigest !== payloadDigest
@@ -191,6 +219,10 @@ export class ProtectedResultStore {
       index.deliveries[key] = record;
       return { created: true, record: structuredClone(record) };
     });
+    for (const observer of protectedResultBeginObservers) {
+      try { observer(context); } catch { /* observer must never break protected delivery */ }
+    }
+    return outcome;
   }
   update(context: ProtectedResultContext, deliveryId: string, change: {
     message?: ProtectedResultRecord['messages'][number]; resource?: string; resourceRegistrationPending?: boolean; status?: ProtectedResultRecord['status'];

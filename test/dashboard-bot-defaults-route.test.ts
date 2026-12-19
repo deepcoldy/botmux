@@ -43,6 +43,7 @@ describe('bot-defaults hash route helpers', () => {
   });
 
   it('canonicalizes unknown tabs to common', () => {
+    expect(canonicalTab(parseBotDefaultsHash('#/bot-defaults?bot=A&tab=memory').tab)).toBe('memory');
     expect(canonicalTab('oncall')).toBe('oncall');
     expect(canonicalTab('cards')).toBe('cards');
     expect(canonicalTab('nonsense')).toBe('common');

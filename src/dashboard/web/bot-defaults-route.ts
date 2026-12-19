@@ -112,7 +112,7 @@ export function currentEntryIsOncallOwn(): boolean {
 
 /** 归一化分类：未知 / 空值回落到 common，保证写进 URL 的 tab 一定是登记表里的分类。 */
 export function canonicalTab(tab: BotDefaultsTab | string | null | undefined): BotDefaultsTab {
-  if (tab === 'oncall' || tab === 'sessions' || tab === 'security' || tab === 'cards' || tab === 'advanced' || tab === 'common') {
+  if (tab === 'memory' || tab === 'oncall' || tab === 'sessions' || tab === 'security' || tab === 'cards' || tab === 'advanced' || tab === 'common') {
     return tab;
   }
   return 'common';
