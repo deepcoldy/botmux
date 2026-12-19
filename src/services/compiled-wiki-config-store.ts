@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { getBot, getLoadedConfigPath, loadBotConfigs } from '../bot-registry.js';
@@ -6,6 +6,7 @@ import { createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/reg
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
+  normalizeProtectedMcpCapabilities,
   protectedMcpHomePaths,
   type ProtectedMcpCapabilityConfigMap,
 } from '../core/protected-mcp-capabilities.js';
@@ -16,7 +17,75 @@ import {
 } from '../core/wiki/index.js';
 import { collectCompiledWikiCliCredentialRoots } from '../core/wiki/cli-credential-roots.js';
 import { readGlobalConfig } from '../global-config.js';
+import { readBoundedFileSync } from '../utils/bounded-file.js';
 import { rmwBotEntry } from './config-store.js';
+
+const GLOBAL_COMPILED_WIKI_MAX_BYTES = 2 * 1024 * 1024;
+
+export type GlobalCompiledWikiStatus =
+  | {
+      status: 'ok';
+      compiledWiki?: CompiledWikiConfig;
+      protectedMcpCapabilities?: ProtectedMcpCapabilityConfigMap;
+    }
+  | { status: 'missing'; compiledWiki?: undefined; protectedMcpCapabilities?: undefined }
+  | { status: 'unreadable'; compiledWiki?: undefined; protectedMcpCapabilities?: undefined };
+
+/**
+ * Tri-state reader for the host global config (`BOTMUX_GLOBAL_CONFIG_FILE` or
+ * `<homeDir>/.botmux/config.json`) distinguishing `ok`, `missing` (`ENOENT` /
+ * `ENOTDIR`), and `unreadable` (invalid env path, permission error, oversized,
+ * non-regular file, or malformed JSON).
+ */
+export function readGlobalCompiledWikiStatus(opts?: {
+  homeDir?: string;
+  maxBytes?: number;
+}): GlobalCompiledWikiStatus {
+  const configured = process.env.BOTMUX_GLOBAL_CONFIG_FILE?.trim();
+  let configPath: string;
+  if (configured) {
+    if (!isAbsolute(configured)) return { status: 'unreadable' };
+    configPath = configured;
+  } else {
+    configPath = join(opts?.homeDir ?? homedir(), '.botmux', 'config.json');
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(configPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'unreadable' };
+  }
+
+  let buf: Buffer | undefined;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { status: 'unreadable' };
+    buf = readBoundedFileSync(fd, opts?.maxBytes ?? GLOBAL_COMPILED_WIKI_MAX_BYTES);
+  } catch {
+    return { status: 'unreadable' };
+  } finally {
+    closeSync(fd);
+  }
+  if (!buf) return { status: 'unreadable' };
+
+  try {
+    const parsed: unknown = JSON.parse(buf.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { status: 'unreadable' };
+    }
+    const record = parsed as Record<string, unknown>;
+    return {
+      status: 'ok',
+      compiledWiki: normalizeCompiledWikiConfig(record.compiledWiki),
+      protectedMcpCapabilities: normalizeProtectedMcpCapabilities(record.protectedMcpCapabilities),
+    };
+  } catch {
+    return { status: 'unreadable' };
+  }
+}
 
 function isHomeOrRootOrAncestor(candidate: string, homeDir: string): boolean {
   const norm = (p: string): string => {
