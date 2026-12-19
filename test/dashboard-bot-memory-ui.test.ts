@@ -1,6 +1,8 @@
 import React from 'react';
 import Renderer, { act, type ReactTestInstance } from 'react-test-renderer';
-import { it, expect, vi, afterEach } from 'vitest';
+import { it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
+import { memoryErrorKey } from '../src/dashboard/web/bot-memory-types.js';
 import { BotMemoryPanel } from '../src/dashboard/web/bot-memory-panel.js';
 import { toast } from '../src/dashboard/web/toast.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
@@ -12,7 +14,7 @@ vi.mock('../src/dashboard/web/toast.js', () => ({ toast: vi.fn() }));
 vi.mock('../src/dashboard/web/control-csrf.js', () => ({
   controlCsrfHeaders: () => ({ 'x-botmux-csrf': 'first' }),
 }));
-vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+beforeEach(() => vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true));
 const label = (key: string) => t('botMemory.' + key);
 const base = '/api/bots/a/memory';
 const page = (name: string) => ({
@@ -175,6 +177,91 @@ it.each([false, true])('saves only the intended draft fields (pending=%s)', asyn
   expect(all('dialog')).toHaveLength(0);
   expect(all('h2').map(text)).toContain('Beta');
 });
+it('keeps an overlong note open with its draft and allows saving it directly', async () => {
+  await mount();
+  await press('add');
+  const dialog = all('dialog')[0];
+  const [title, pending] = dialog.findAllByType('input');
+  const body = Array.from({ length: 60 }, (_, i) => `Line ${i + 1}`).join('\n');
+  await change(title, 'Long note');
+  await change(dialog.findByType('textarea'), body);
+  await press('decision');
+  await change(pending, true);
+  requests.mockReturnValueOnce(json({ ok: false, error: 'note_too_long', maxLines: 50 }, 400));
+  await press('saveNew');
+  expect(write('POST', '/notes')).toEqual({ title: 'Long note', body, kind: 'decision' });
+  expect(all('dialog')).toEqual([dialog]);
+  expect(title.props.value).toBe('Long note');
+  expect(dialog.findByType('textarea').props.value).toBe(body);
+  expect(pending.props.checked).toBe(true);
+  expect(button('decision').props['aria-pressed']).toBe(true);
+  expect(text(dialog.findByProps({ role: 'alert' }))).toBe(label('error.note_too_long'));
+
+  await change(pending, false);
+  requests.mockReturnValueOnce(json(page('Beta')));
+  await press('saveNew');
+  expect(write('PUT', '/page')).toEqual({ title: 'Long note', body, category: 'decision' });
+  expect(all('dialog')).toHaveLength(0);
+});
+
+it.each(['body', 'title', 'category'] as const)('only carries over the summary when title and body are unchanged (%s)', async (field) => {
+  await mount();
+  await press('edit');
+  const original = page('Alpha');
+  const controls = { body: all('textarea')[0], title: all('input')[1], category: all('select')[0] };
+  const value = field === 'category' ? 'decision' : 'Revised';
+  await change(controls[field], value);
+  requests.mockReturnValueOnce(json(page('Beta')));
+  await press('save');
+
+  const payload = write('PUT', '/page');
+  expect(payload).toMatchObject({ [field]: value, path: original.path, expectedEtag: original.etag });
+  if (field === 'category') expect(payload.summary).toBe(original.summary);
+  else expect(payload).not.toHaveProperty('summary');
+});
+
+it.each([false, true])('offers to use shared memory when a shared default exists (repair=%s)', async (needsRepair) => {
+  await mount({ ...overview, needsRepair, inheritedGlobalRoot: '/shared' });
+  if (!needsRepair) await press('advanced');
+  expect(button(needsRepair ? 'unbind' : 'disable')).toBeUndefined();
+  expect(text(button('useSharedMemory'))).toBe(label('useSharedMemory'));
+  requests.mockReturnValueOnce(json({ ...overview, source: 'global', root: '/shared', compiledWiki: null }));
+  await press('useSharedMemory');
+  expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: label('useSharedMemory'),
+    confirmLabel: label('useSharedMemory'),
+    message: label('useSharedMemoryHint'),
+  }));
+  expect(write('POST', '/disable')).toEqual({});
+  expect(createDashboardTranslator('zh')('botMemory.useSharedMemory')).toBe('恢复使用共享记忆');
+  expect(createDashboardTranslator('zh')('botMemory.useSharedMemoryHint'))
+    .toBe('移除本机器人的独立记忆后，将自动恢复使用共享默认记忆；原目录中的文件不会被删除。');
+  expect(createDashboardTranslator('en')('botMemory.useSharedMemory')).toBe('Use shared memory');
+});
+
+it.each([
+  ['page_not_found', '找不到这条记忆，可能已被删除。'],
+  ['note_too_long', '待整理便签内容过长，请精简后再保存，或取消勾选「先放进待整理」直接存为正式记忆。'],
+  ['lock_timeout', '记忆正在被其他操作使用，请稍后再试。'],
+  ['git_commit_failed', '保存历史版本失败，本次改动已撤销，请稍后重试。'],
+  ['git_staged_conflict', '记忆目录中有未提交的本地暂存修改，请先处理后再保存。'],
+  ['rollback_dirty_worktree', '记忆目录中有未提交的本地修改，为防覆盖已取消还原。'],
+  ['wiki_dir_conflict', '该记忆目录已被其他机器人使用，请换一个目录。'],
+  ['git_unavailable', '当前记忆目录不支持历史还原。'],
+  ['invalid_trace_scope', '原有对话记录规则无效，请先在设置中检查后再开启。'],
+  ['slug_exhausted', '同名记忆过多，请换一个标题。'],
+  ['index_capacity_exceeded', '记忆条目已达总览上限，请先合并或清理部分条目。'],
+  ['not_found', '找不到这条记忆，请刷新后重试'],
+])('maps %s to a specific explanation in both languages', (code, chinese) => {
+  const zh = createDashboardTranslator('zh');
+  const en = createDashboardTranslator('en');
+  const key = memoryErrorKey(code);
+  expect(zh(key)).toBe(chinese);
+  expect(en(key)).not.toBe(zh(key));
+  expect(en(key)).not.toBe(en('botMemory.error.unknown'));
+  expect(en(key)).not.toMatch(/\b(Git|Etag|Slug|Lint|Trace|Inbox|SHA|Index)\b/i);
+});
+
 it.each(['metaKey', 'ctrlKey'])('guards dirty edits and retains the draft after a stale %s+S', async (key) => {
   const target = new EventTarget();
   vi.stubGlobal('window', target);
@@ -292,13 +379,14 @@ it('patches the bot with the saved custom folder and limits', async () => {
 });
 
 const scheduled = { ...overview, autoCompile: { enabled: true, intervalMinutes: 60 } };
-const running = { ...scheduled, compiler: { available: true, status: 'running' } };
+const startedAt = '2026-12-19T06:00:00.000Z';
+const running = { ...scheduled, compiler: { available: true, status: 'running', startedAt, runSeq: 7 } };
 const started = () => json({ ok: true, started: true, alreadyRunning: false, overview: running }, 202);
-const result = { changed: true, processedInbox: 3, processedTraces: 4, skippedTraces: 0, touchedPages: ['one'] };
+const result = { compiledAt: startedAt, changed: true, processedInbox: 3, processedTraces: 4, skippedTraces: 0, touchedPages: ['one'] };
 const complete = {
   ...scheduled,
   entries: [...overview.entries, page('Gamma')],
-  compiler: { available: true, status: 'idle', lastResult: result },
+  compiler: { available: true, status: 'idle', runSeq: 8, lastResult: result },
 };
 async function advance(ms = 2500) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
@@ -332,6 +420,27 @@ it('starts asynchronously, allows navigation and refreshes the latest selection 
   requests.mockClear();
   await advance(5000);
   expect(requests).not.toHaveBeenCalled();
+});
+
+it.each([
+  { runSeq: 7, compiledAt: startedAt, success: false },
+  { runSeq: undefined, compiledAt: '2026-12-19T05:59:59.999Z', success: false },
+  { runSeq: undefined, compiledAt: startedAt, success: true },
+  { runSeq: 8, compiledAt: '2026-12-19T06:01:00.000Z', success: true },
+])('only announces an idle result from this run (%j)', async ({ runSeq, compiledAt, success }) => {
+  vi.useFakeTimers();
+  await mount({ ...running, compiler: { ...running.compiler, runSeq: runSeq === undefined ? undefined : 7 } });
+  requests.mockReturnValueOnce(json({
+    ...complete,
+    compiler: { ...complete.compiler, runSeq, lastResult: { ...result, compiledAt } },
+  }));
+  await advance();
+  expect(button('compile').props.disabled).toBe(false);
+  if (success) {
+    expect(toast).toHaveBeenCalledExactlyOnceWith(t('botMemory.compiled', { n: 3, m: 4, pages: 1 }), { kind: 'success' });
+  } else {
+    expect(toast).not.toHaveBeenCalled();
+  }
 });
 
 it('updates the list but preserves the draft and its original revision when a job ends', async () => {
@@ -377,7 +486,7 @@ it.each(['tab', 'bot', 'unmount'])('cancels polling and ignores late results on 
 it('reports a failed job and retries from the notice, including a no-work response', async () => {
   vi.useFakeTimers();
   await mount(running);
-  const failed = { ...scheduled, compiler: { available: true, status: 'idle', lastError: 'analyzer_timeout' } };
+  const failed = { ...scheduled, compiler: { available: true, status: 'idle', runSeq: 8, lastResult: result, lastError: 'analyzer_timeout' } };
   requests.mockReturnValueOnce(json(failed));
   await advance();
   expect(toast).toHaveBeenCalledWith(label('error.analyzer_timeout'), { kind: 'error' });
