@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openS
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { BytedcliAuditRecord } from './bytedcli-broker-audit.js';
+import { parseBytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
 
 export function bytedcliInvocationRoot(dataDir: string, sessionId: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId) || sessionId === '.' || sessionId === '..') throw new Error('invalid_audit_session');
@@ -170,12 +171,27 @@ function readRecords(root: string): unknown[] {
 
 export interface BytedcliAuditQuery {
   readonly sessionId?: string; readonly botAppId?: string; readonly identity?: 'machine' | 'actor' | 'none';
-  readonly success?: boolean | null; readonly limit?: number;
+  readonly success?: boolean | null; readonly limit?: number | null;
+  /** Host-only complete scans use null; public endpoints retain their limits. */
+  readonly from?: string; readonly to?: string;
+}
+
+export interface BytedcliInvocationView extends BytedcliInvocationRecord {
+  readonly invocationId?: string;
+  readonly startedAt?: string;
+  readonly operationId?: string;
+  readonly effect?: BytedcliAuditRecord['effect'];
+  readonly failureCode?: string;
+  readonly upstream?: BytedcliAuditRecord['upstream'];
+}
+function safeInvocationUpstream(raw: unknown): BytedcliAuditRecord['upstream'] {
+  if (raw === undefined) return undefined;
+  try { return parseBytedcliUpstreamDiagnostics(raw); } catch { return undefined; }
 }
 
 /** Fold intent/result and any later refusal into one row for each actual dispatch. */
-export function queryBytedcliInvocations(roots: readonly string[], query: BytedcliAuditQuery = {}): BytedcliInvocationRecord[] {
-  type Ranked = { row: BytedcliInvocationRecord; rank: number };
+export function queryBytedcliInvocations(roots: readonly string[], query: BytedcliAuditQuery = {}): BytedcliInvocationView[] {
+  type Ranked = { row: BytedcliInvocationView; rank: number };
   const folded = new Map<string, Ranked & { execution?: Ranked }>();
   for (const root of roots) for (const raw of readRecords(root)) {
     if (!raw || typeof raw !== 'object') continue;
@@ -184,7 +200,7 @@ export function queryBytedcliInvocations(roots: readonly string[], query: Bytedc
       || typeof record.sessionId !== 'string' || typeof record.timestamp !== 'string') continue;
     const native = record.schema === 'botmux.bytedcli-invocation.v1';
     if (native && !validInvocation(record as BytedcliInvocationRecord)) continue;
-    const row: BytedcliInvocationRecord = native ? record as BytedcliInvocationRecord : {
+    let row: BytedcliInvocationView = native ? record as BytedcliInvocationRecord : {
       schema: 'botmux.bytedcli-invocation.v1', phase: record.phase, requestId: record.requestId,
       botAppId: record.botAppId, sessionId: record.sessionId, turnId: record.turnId, timestamp: record.timestamp,
       command: record.command ?? [record.operationId], executionMode: 'mixed',
@@ -195,10 +211,15 @@ export function queryBytedcliInvocations(roots: readonly string[], query: Bytedc
       success: record.phase === 'intent' || record.outcome === 'write_outcome_unknown' ? null
         : record.success ?? record.outcome === 'completed',
       dispatched: record.dispatched, exitCode: record.exitCode, durationMs: record.durationMs, errorCode: record.errorCode,
+      operationId: typeof record.operationId === 'string' ? record.operationId : undefined,
+      effect: ['read', 'write', 'unknown', 'help', 'auth'].includes(record.effect) ? record.effect : undefined,
+      failureCode: typeof record.failureCode === 'string' ? record.failureCode : undefined,
+      upstream: safeInvocationUpstream(record.upstream),
     };
     const key = JSON.stringify(native ? ['session', record.botAppId, record.sessionId, record.requestId]
       : [record.daemonBootId, record.botAppId, record.sessionId, record.workerGeneration, record.dispatchAttempt,
         record.turnId, record.identityTurnId, record.requestId]);
+    row = { ...row, invocationId: key, startedAt: record.timestamp };
     const rank = record.phase === 'intent' ? 0 : record.resultRevision ?? 1;
     const previous = folded.get(key);
     const execution = !native && rank < 3 ? { row, rank } : undefined;
@@ -208,6 +229,11 @@ export function queryBytedcliInvocations(roots: readonly string[], query: Bytedc
       const other = winner === previous ? row : previous.row;
       const actual = execution && (!previous.execution || execution.rank >= previous.execution.rank) ? execution : previous.execution;
       folded.set(key, { ...winner, execution: actual, row: { ...winner.row,
+        startedAt: Date.parse(row.startedAt!) < Date.parse(previous.row.startedAt!) ? row.startedAt : previous.row.startedAt,
+        operationId: winner.row.operationId ?? other.operationId,
+        effect: winner.row.effect ?? other.effect,
+        failureCode: winner.row.failureCode ?? other.failureCode,
+        upstream: winner.row.upstream ?? other.upstream,
         accountUsername: winner.row.accountUsername ?? other.accountUsername,
         accountEmail: winner.row.accountEmail ?? other.accountEmail,
         configRevision: winner.row.configRevision ?? other.configRevision,
@@ -216,18 +242,20 @@ export function queryBytedcliInvocations(roots: readonly string[], query: Bytedc
           executionIdentity: actual.row.executionIdentity, accountFingerprint: actual.row.accountFingerprint } : {}) } });
     }
   }
-  const sanitized: BytedcliInvocationRecord[] = [];
+  const sanitized: BytedcliInvocationView[] = [];
   for (const { row } of folded.values()) {
     const candidate = row.phase === 'intent' ? { ...row, outcome: 'unknown', success: null } : row;
     const clean = sanitizeInvocationRow(candidate as unknown as Record<string, unknown>);
-    if (clean) sanitized.push(clean as unknown as BytedcliInvocationRecord);
+    if (clean) sanitized.push(clean as unknown as BytedcliInvocationView);
   }
   return sanitized
     .filter(row => (query.sessionId === undefined || row.sessionId === query.sessionId)
       && (query.botAppId === undefined || row.botAppId === query.botAppId)
       && (query.identity === undefined || row.executionIdentity === query.identity)
+      && (query.from === undefined || Date.parse(row.startedAt ?? row.timestamp) >= Date.parse(query.from))
+      && (query.to === undefined || Date.parse(row.startedAt ?? row.timestamp) < Date.parse(query.to))
       && (query.success === undefined || (query.success === null ? row.success == null : row.success === query.success)))
     .sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? '')
       || String(a.requestId ?? '').localeCompare(String(b.requestId ?? '')))
-    .slice(0, query.limit ?? 100);
+    .slice(0, query.limit === null ? undefined : query.limit ?? 100);
 }

@@ -8,6 +8,7 @@ import {
   parseSessionTurnsPage,
   projectLarkTurnInbound,
   readSessionTurns,
+  readSessionTurn,
   reconcileClosedSessionTurns,
   recordSessionTurnInput,
   recordSessionTurnReplies,
@@ -93,6 +94,15 @@ describe('structured session turns', () => {
       }],
     });
     expect(JSON.stringify(readSessionTurns(dataDir, sessionId, 0, 50))).not.toContain(dataDir);
+  });
+  it('reads the exact historical turn after a later input arrives and does not substitute another session', () => {
+    stage('message-old', undefined, '旧轮次：读取发布流水线');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'message-old', input: '读取发布流水线', cliId: 'codex' });
+    stage('message-new', undefined, '新轮次：修改配置');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'message-new', input: '修改配置', cliId: 'claude-code' });
+    expect(readSessionTurn(dataDir, sessionId, 'message-old')?.inbound.map(i => i.text)).toEqual(['旧轮次：读取发布流水线']);
+    expect(readSessionTurn(dataDir, 'another-session', 'message-old')).toBeUndefined();
+    expect(readSessionTurn(dataDir, sessionId, 'missing-turn')).toBeUndefined();
   });
 
   it('groups queued chat inputs and records a late final across database reopens', () => {
