@@ -1227,13 +1227,19 @@ function escapeInlineLinksInSegment(
   });
 }
 
+function abortErrorFromSignal(signal: AbortSignal): BotMemoryError {
+  return signal.reason instanceof BotMemoryError
+    ? signal.reason
+    : new BotMemoryError(409, 'compile_aborted');
+}
+
 function mapAnalyzerError(err: unknown, signal: AbortSignal): BotMemoryError {
   if (err instanceof BotMemoryError) return err;
   if (err instanceof Error && err.message === 'analyzer_timeout') {
     return new BotMemoryError(504, 'analyzer_timeout');
   }
   if (signal.aborted) {
-    return new BotMemoryError(409, 'compile_aborted');
+    return abortErrorFromSignal(signal);
   }
   if (err instanceof Error) {
     if (err.message === 'authority_changed') {
@@ -1522,7 +1528,7 @@ async function runSingleCompileBatch(
           bot,
           tracePolicy,
           discovery.restrictedSessions,
-          discovery.trustedSessionById,
+          discovery.trustedIndex,
           protection,
           traceState.resolvedTraceDir,
         );
@@ -1542,49 +1548,50 @@ async function runSingleCompileBatch(
     }
 
     if (batchInbox.length === 0 && batchTraces.length === 0) {
-      // R3-P1-08: If all discovered candidates turned out to be unloadable, advance
-      // `traceScanCursor` past the unloadable prefix so later valid trace dirs remain reachable.
+      // R3-P1-08 & R4-P1-11: If all discovered candidates turned out to be unloadable, advance
+      // `traceScanCursor` in traversal order (including wrap-around when `lastVisitedCursor`
+      // is earlier than the previous cursor `Z`) so unloadable prefixes never starve later traces.
       let cursorAdvanced = false;
       if (traceState.resolvedTraceDir && discovery.candidates.length > 0) {
-        let maxPos: { day: string; folder: string } | null = null;
-        for (const cand of discovery.candidates) {
-          if (
-            !maxPos
-            || bridge.compareCursorPos(cand.dayDir, cand.folderName, maxPos.day, maxPos.folder) > 0
-          ) {
-            maxPos = { day: cand.dayDir, folder: cand.folderName };
-          }
-        }
-        if (
-          discovery.lastVisitedCursor
-          && (
-            !maxPos
-            || bridge.compareCursorPos(
-              discovery.lastVisitedCursor.day,
-              discovery.lastVisitedCursor.folder,
-              maxPos.day,
-              maxPos.folder,
-            ) > 0
-          )
-        ) {
-          maxPos = { day: discovery.lastVisitedCursor.day, folder: discovery.lastVisitedCursor.folder };
-        }
-        if (maxPos) {
-          const advanceTarget = {
-            traceDir: traceState.resolvedTraceDir,
-            day: maxPos.day,
-            folder: maxPos.folder,
-          };
-          const prevCur = state.traceScanCursor;
-          const wouldAdvance =
-            !prevCur
-            || !sameCanonicalWikiPath(prevCur.traceDir, advanceTarget.traceDir)
-            || bridge.compareCursorPos(advanceTarget.day, advanceTarget.folder, prevCur.day, prevCur.folder) > 0;
-          if (wouldAdvance) {
+        const prevCur = state.traceScanCursor;
+        if (discovery.completedFullPass) {
+          if (prevCur !== null) {
             await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
-              fresh.traceScanCursor = advanceTarget;
+              fresh.traceScanCursor = null;
             });
-            cursorAdvanced = true;
+          }
+        } else {
+          let advanceTarget = discovery.lastVisitedCursor;
+          if (!advanceTarget) {
+            let maxPos: { day: string; folder: string } | null = null;
+            for (const cand of discovery.candidates) {
+              if (
+                !maxPos
+                || bridge.compareCursorPos(cand.dayDir, cand.folderName, maxPos.day, maxPos.folder) > 0
+              ) {
+                maxPos = { day: cand.dayDir, folder: cand.folderName };
+              }
+            }
+            if (maxPos) {
+              advanceTarget = {
+                traceDir: traceState.resolvedTraceDir,
+                day: maxPos.day,
+                folder: maxPos.folder,
+              };
+            }
+          }
+          if (advanceTarget) {
+            const changed =
+              !prevCur
+              || !sameCanonicalWikiPath(prevCur.traceDir, advanceTarget.traceDir)
+              || prevCur.day !== advanceTarget.day
+              || prevCur.folder !== advanceTarget.folder;
+            if (changed) {
+              await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+                fresh.traceScanCursor = advanceTarget;
+              });
+              cursorAdvanced = true;
+            }
           }
         }
       }
@@ -1670,7 +1677,7 @@ async function runSingleCompileBatch(
   }
 
   if (signal.aborted) {
-    throw new BotMemoryError(409, 'compile_aborted');
+    throw abortErrorFromSignal(signal);
   }
   const plan = parseAndValidateMemoryCompilePlan(rawOutput, snapshot);
 
@@ -1681,7 +1688,7 @@ async function runSingleCompileBatch(
   // pendingSettlement + recovery journal, commit with `Botmux-Memory-Batch: <batchId>`, settle state.
   return bridge.withPinnedWikiLock(appId, opts, async ({ bot, inspected }) => {
     if (signal.aborted) {
-      throw new BotMemoryError(409, 'compile_aborted');
+      throw abortErrorFromSignal(signal);
     }
     const canonicalRoot = inspected.canonicalRoot;
     if (!sameCanonicalWikiPath(canonicalRoot, snapshot.canonicalRoot)) {
@@ -1757,44 +1764,61 @@ async function runSingleCompileBatch(
         }
       }
 
-      // R2-P1-01, R2-P1-02 & R3-P1-01: Re-verify live bot config, ProtectedResultStore,
-      // latest trusted session store (tri-state conflict rejection), AND every snapshotted
-      // trace's directory identity + meta/summary/events content right before writes while
-      // holding trace locks.
-      if (snapshot.batchTraces.length > 0) {
+      // R2-P1-01, R2-P1-02, R3-P1-01, R4-P1-01 & R4-P1-02: Re-verify live bot config,
+      // ProtectedResultStore (serialized under sorted per-chat protection fences obeying
+      // wikiLock -> traceLock -> protectionChatLock -> stateLock), latest trusted session
+      // store (bidirectional id+dir conflict rejection), AND every snapshotted trace's
+      // directory identity + meta/summary/events content right before writes.
+      const reverifyBatchTracesUnderFence = (): void => {
+        if (snapshot.batchTraces.length === 0) return;
         const liveBot = bridge.getRegisteredBotOrThrow(appId);
         const livePolicy = bridge.captureTracePolicySnapshot(liveBot, resolved.homeDir);
         if (snapshot.tracePolicy && bridge.hasTracePolicyTightened(snapshot.tracePolicy, livePolicy)) {
           throw new BotMemoryError(409, 'configuration_changed');
         }
         const liveProtection = new bridge.ProtectedResultStore(resolved.dataDir);
-        const liveRestrictedSessions = new Set<string>();
-        const liveTrustedSessionById = new Map<string, NonNullable<ReturnType<NonNullable<BotMemoryOptions['listSessions']>>>[number]>();
+        let liveRestrictedSessions = new Set<string>();
+        let liveTrustedIndex: ReturnType<typeof bridge.buildTrustedSessionIndex>['trustedIndex'] = {
+          byId: new Map(),
+          byDir: new Map(),
+          conflictedDirs: new Set(),
+        };
         if (resolved.listSessions) {
           try {
-            for (const s of resolved.listSessions()) {
-              if (typeof s.sessionId !== 'string' || !s.sessionId) continue;
-              if (s.protectedResults === true) {
-                liveRestrictedSessions.add(s.sessionId);
-              }
-              liveTrustedSessionById.set(s.sessionId, s);
-            }
+            const built = bridge.buildTrustedSessionIndex(resolved.listSessions());
+            liveRestrictedSessions = built.restrictedSessions;
+            liveTrustedIndex = built.trustedIndex;
           } catch {
             throw new BotMemoryError(409, 'configuration_changed');
           }
         }
-        for (const trace of snapshot.batchTraces) {
-          bridge.verifyTraceSessionSnapshot(
-            trace,
-            appId,
-            liveBot,
-            livePolicy,
-            liveRestrictedSessions,
-            liveTrustedSessionById,
-            liveProtection,
-          );
+        const chatIds = snapshot.batchTraces
+          .map((t) => t.chatId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0);
+        const runChecks = (): void => {
+          for (const trace of snapshot.batchTraces) {
+            bridge.verifyTraceSessionSnapshot(
+              trace,
+              appId,
+              liveBot,
+              livePolicy,
+              liveRestrictedSessions,
+              liveTrustedIndex,
+              liveProtection,
+            );
+          }
+        };
+        try {
+          liveProtection.withTraceProtectionFences(chatIds, runChecks);
+        } catch (err) {
+          if (err instanceof FileLockTimeoutError) {
+            throw new BotMemoryError(409, 'lock_timeout');
+          }
+          throw err;
         }
-      }
+      };
+
+      reverifyBatchTracesUnderFence();
 
       if (signal.aborted) {
         throw new BotMemoryError(409, 'compile_aborted');
@@ -1832,8 +1856,58 @@ async function runSingleCompileBatch(
       try {
         let backup: InstanceType<typeof bridge.WikiBackupTracker> | undefined;
         let touchedGitPaths: string[] = [];
-        let journalDir: string | undefined;
+        let batchId: string | undefined;
+        let journalDirIdentity: { dev: number; ino: number } | undefined;
+        let activeJournalEntries: PendingCompileSettlement['journalEntries'] | undefined;
+        let pendingPersisted = false;
+
+        const clearPendingAndCleanupJournal = async (): Promise<void> => {
+          if (pendingPersisted && batchId) {
+            try {
+              await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+                if (
+                  fresh.pendingSettlement
+                  && !bridge.isUnverifiablePendingSettlement(fresh.pendingSettlement)
+                  && fresh.pendingSettlement.batchId === batchId
+                ) {
+                  fresh.pendingSettlement = null;
+                }
+              });
+              pendingPersisted = false;
+            } catch { /* best effort */ }
+          }
+          if (batchId) {
+            bridge.cleanupTrustedJournalDir(
+              resolved.stateDir,
+              batchId,
+              activeJournalEntries,
+              journalDirIdentity,
+            );
+          }
+        };
+
         if (hasWikiMutations) {
+          // R4-P1-04, R4-P1-05 & R4-P1-08: Probe Git state, lock repoMode, pre-plan ALL
+          // mutations, check pre-existing staged conflicts, capture pre-batch Git index entries,
+          // and persist the write-ahead recovery journal + `pendingSettlement (stage='applying')`
+          // BEFORE executing the very first disk write/rename/unlink.
+          const repoState = await bridge.inspectGitRepoState(canonicalRoot, resolved.homeDir);
+          if (repoState === 'git_error') {
+            throw new BotMemoryError(500, 'git_commit_failed');
+          }
+          const repoMode: 'git' | 'plain' = repoState === 'git_repo' ? 'git' : 'plain';
+          const hasGitRepo = repoMode === 'git';
+          let preCommitHead: string | null = null;
+          let preCommitHeadStatus: 'present' | 'unborn' | undefined;
+          if (hasGitRepo) {
+            const headProbe = await bridge.probeGitHead(canonicalRoot, resolved.homeDir);
+            if (headProbe.status === 'error') {
+              throw new BotMemoryError(500, 'git_commit_failed');
+            }
+            preCommitHeadStatus = headProbe.status;
+            if (headProbe.status === 'present') preCommitHead = headProbe.sha;
+          }
+
           const skippedInboxSet = new Set(snapshot.skippedInboxPaths ?? []);
           const preExistingSkippedErrorMessages = skippedInboxSet.size > 0
             ? new Set(
@@ -1845,179 +1919,308 @@ async function runSingleCompileBatch(
               )
             : new Set<string>();
 
-          backup = new bridge.WikiBackupTracker(canonicalRoot);
+          // 1. Pre-plan all target paths and rendered file contents purely in memory (zero disk writes).
+          const plannedCreatePaths = new Map<number, string>();
+          const allocatedInBatch = new Set<string>();
+          const plannedValidRelPaths = new Set<string>(snapshot.editablePages.keys());
+          const plannedDirs = new Set<string>();
           const touchedPageSet = new Set<string>();
           const touchedGitSet = new Set<string>();
 
-          try {
-            // Pre-allocate paths for create ops so cross-links within the same batch resolve cleanly.
-            const plannedCreatePaths = new Map<number, string>();
-            const allocatedInBatch = new Set<string>();
-            const plannedValidRelPaths = new Set<string>(snapshot.editablePages.keys());
+          for (let i = 0; i < plan.operations.length; i += 1) {
+            const op = plan.operations[i]!;
+            if (op.action !== 'create') continue;
+            const cleanTitle = bridge.sanitizeCompiledText(op.title) || '未命名记忆';
+            const dir = WIKI_PAGE_DIRS[op.category];
+            plannedDirs.add(dir);
+            const baseSlug = toMemorySlug(cleanTitle, 'note-');
+            let candidate: string | null = null;
+            for (let attempt = 1; attempt <= 32; attempt += 1) {
+              const suffix = attempt === 1 ? '' : `-${attempt}`;
+              const rel = `${dir}/${baseSlug}${suffix}.md`;
+              const abs = join(canonicalRoot, dir, `${baseSlug}${suffix}.md`);
+              if (!tryLstat(abs) && !allocatedInBatch.has(rel)) {
+                candidate = rel;
+                break;
+              }
+            }
+            if (!candidate) {
+              throw new BotMemoryError(409, 'slug_exhausted');
+            }
+            allocatedInBatch.add(candidate);
+            plannedCreatePaths.set(i, candidate);
+            plannedValidRelPaths.add(candidate);
+          }
 
-            for (let i = 0; i < plan.operations.length; i += 1) {
-              const op = plan.operations[i]!;
-              if (op.action !== 'create') continue;
+          const plannedPageWrites: Array<{ relPath: string; rendered: string }> = [];
+          for (let i = 0; i < plan.operations.length; i += 1) {
+            const op = plan.operations[i]!;
+            if (op.action === 'create') {
+              const relPath = plannedCreatePaths.get(i)!;
               const cleanTitle = bridge.sanitizeCompiledText(op.title) || '未命名记忆';
-              const dir = WIKI_PAGE_DIRS[op.category];
-              backup.ensureDir(dir);
-              const baseSlug = toMemorySlug(cleanTitle, 'note-');
-              let candidate: string | null = null;
-              for (let attempt = 1; attempt <= 32; attempt += 1) {
-                const suffix = attempt === 1 ? '' : `-${attempt}`;
-                const rel = `${dir}/${baseSlug}${suffix}.md`;
-                const abs = join(canonicalRoot, dir, `${baseSlug}${suffix}.md`);
-                if (!tryLstat(abs) && !allocatedInBatch.has(rel)) {
-                  candidate = rel;
-                  break;
-                }
+              const cleanBody = escapeBrokenRelativeMarkdownLinks(
+                canonicalRoot,
+                relPath,
+                bridge.sanitizeCompiledText(op.body),
+                plannedValidRelPaths,
+              ).trim();
+              if (!cleanBody) {
+                throw new BotMemoryError(502, 'invalid_compiler_output');
               }
-              if (!candidate) {
-                throw new BotMemoryError(409, 'slug_exhausted');
-              }
-              allocatedInBatch.add(candidate);
-              plannedCreatePaths.set(i, candidate);
-              plannedValidRelPaths.add(candidate);
-            }
-
-            for (let i = 0; i < plan.operations.length; i += 1) {
-              const op = plan.operations[i]!;
-              if (op.action === 'create') {
-                const relPath = plannedCreatePaths.get(i)!;
-                const cleanTitle = bridge.sanitizeCompiledText(op.title) || '未命名记忆';
-                const cleanBody = escapeBrokenRelativeMarkdownLinks(
-                  canonicalRoot,
-                  relPath,
-                  bridge.sanitizeCompiledText(op.body),
-                  plannedValidRelPaths,
-                ).trim();
-                if (!cleanBody) {
-                  throw new BotMemoryError(502, 'invalid_compiler_output');
-                }
-                const cleanSummary = bridge.sanitizeCompiledText(op.summary) || bridge.deriveSummary(cleanBody, cleanTitle);
-                const rendered = bridge.renderFormalPageMarkdown({
-                  title: cleanTitle,
-                  type: op.category,
-                  updated: dateStr,
-                  summary: cleanSummary,
-                  sources: op.sources,
-                  body: cleanBody,
-                });
-                if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
-                  throw new BotMemoryError(413, 'file_too_large');
-                }
-                backup.snapshot(relPath);
-                bridge.writeWikiFileSafe(canonicalRoot, relPath, rendered);
-                backup.recordWritten(relPath, rendered);
-                touchedPageSet.add(relPath);
-                touchedGitSet.add(relPath);
-              } else {
-                const relPath = op.targetPath;
-                const existing = snapshot.editablePages.get(relPath)!;
-                const sanitizedBody = escapeBrokenRelativeMarkdownLinks(
-                  canonicalRoot,
-                  relPath,
-                  bridge.sanitizeCompiledText(op.body),
-                  plannedValidRelPaths,
-                ).trim();
-                if (!sanitizedBody) {
-                  throw new BotMemoryError(502, 'invalid_compiler_output');
-                }
-
-                let finalTitle: string;
-                let finalSummary: string;
-                let finalBody: string;
-                const sanitizedModelSummary = op.summaryProvided
-                  ? bridge.sanitizeCompiledText(op.summary).trim()
-                  : '';
-
-                if (existing.fullBodyIncluded === true) {
-                  // R2-P1-10 & R2-P2-09: Full-page replacement only when sanitization was lossless
-                  // and full body fit in budget; when model omits summary, derive from new body (never stale summary).
-                  if (existing.bodyChars >= 200 && Array.from(sanitizedBody).length < 20) {
-                    throw new BotMemoryError(502, 'invalid_compiler_output');
-                  }
-                  finalTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
-                  finalBody = sanitizedBody;
-                  finalSummary = sanitizedModelSummary || bridge.deriveSummary(finalBody, finalTitle);
-                } else {
-                  // Non-destructive append mode preserves original disk body intact.
-                  // R2-P2-09: Merge model-supplied summary with existing summary when provided.
-                  const sectionTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
-                  const preservedOriginal = existing.body.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
-                  const appendBlock = `### ${dateStr} · ${sectionTitle}\n\n${sanitizedBody}`;
-                  finalTitle = existing.title;
-                  finalBody = preservedOriginal ? `${preservedOriginal}\n\n${appendBlock}` : appendBlock;
-                  finalSummary = sanitizedModelSummary
-                    ? mergeAppendSummary(existing.summary, sanitizedModelSummary)
-                    : (existing.summary || bridge.deriveSummary(finalBody, finalTitle));
-                }
-
-                const mergedSources = [...existing.sources, ...op.sources];
-                const rendered = bridge.renderFormalPageMarkdown({
-                  title: finalTitle,
-                  type: existing.category,
-                  updated: dateStr,
-                  summary: finalSummary,
-                  sources: mergedSources,
-                  body: finalBody,
-                });
-                if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
-                  throw new BotMemoryError(413, 'file_too_large');
-                }
-                backup.snapshot(relPath);
-                bridge.writeWikiFileSafe(canonicalRoot, relPath, rendered);
-                backup.recordWritten(relPath, rendered);
-                touchedPageSet.add(relPath);
-                touchedGitSet.add(relPath);
-              }
-            }
-
-            for (const item of verifiedInboxToArchive) {
-              backup.ensureDir('inbox/archive');
-              const archiveRel = bridge.allocateArchivePath(canonicalRoot, basename(item.relPath));
-              backup.snapshot(item.relPath);
-              backup.snapshot(archiveRel);
-              const archiveAbs = join(canonicalRoot, ...archiveRel.split('/'));
-              const archivedRaw = bridge.sanitizeCompiledText(
-                bridge.rewriteArchivedInboxRelativeLinks(canonicalRoot, item.relPath, item.raw),
-              );
-              if (archivedRaw === item.raw) {
-                renameSync(item.absPath, archiveAbs);
-              } else {
-                bridge.writeWikiFileSafe(canonicalRoot, archiveRel, archivedRaw);
-                unlinkSync(item.absPath);
-              }
-              backup.recordDeleted(item.relPath);
-              backup.recordWritten(archiveRel, archivedRaw);
-              archivedInboxPaths.push({
-                from: item.relPath,
-                to: archiveRel,
-                postSha256: sha256Hex(archivedRaw),
+              const cleanSummary = bridge.sanitizeCompiledText(op.summary) || bridge.deriveSummary(cleanBody, cleanTitle);
+              const rendered = bridge.renderFormalPageMarkdown({
+                title: cleanTitle,
+                type: op.category,
+                updated: dateStr,
+                summary: cleanSummary,
+                sources: op.sources,
+                body: cleanBody,
               });
-              touchedGitSet.add(item.relPath);
-              touchedGitSet.add(archiveRel);
+              if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
+                throw new BotMemoryError(413, 'file_too_large');
+              }
+              plannedPageWrites.push({ relPath, rendered });
+              touchedPageSet.add(relPath);
+              touchedGitSet.add(relPath);
+            } else {
+              const relPath = op.targetPath;
+              const existing = snapshot.editablePages.get(relPath)!;
+              const sanitizedBody = escapeBrokenRelativeMarkdownLinks(
+                canonicalRoot,
+                relPath,
+                bridge.sanitizeCompiledText(op.body),
+                plannedValidRelPaths,
+              ).trim();
+              if (!sanitizedBody) {
+                throw new BotMemoryError(502, 'invalid_compiler_output');
+              }
+
+              let finalTitle: string;
+              let finalSummary: string;
+              let finalBody: string;
+              const sanitizedModelSummary = op.summaryProvided
+                ? bridge.sanitizeCompiledText(op.summary).trim()
+                : '';
+
+              if (existing.fullBodyIncluded === true) {
+                if (existing.bodyChars >= 200 && Array.from(sanitizedBody).length < 20) {
+                  throw new BotMemoryError(502, 'invalid_compiler_output');
+                }
+                finalTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
+                finalBody = sanitizedBody;
+                finalSummary = sanitizedModelSummary || bridge.deriveSummary(finalBody, finalTitle);
+              } else {
+                const sectionTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
+                const preservedOriginal = existing.body.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+                const appendBlock = `### ${dateStr} · ${sectionTitle}\n\n${sanitizedBody}`;
+                finalTitle = existing.title;
+                finalBody = preservedOriginal ? `${preservedOriginal}\n\n${appendBlock}` : appendBlock;
+                finalSummary = sanitizedModelSummary
+                  ? mergeAppendSummary(existing.summary, sanitizedModelSummary)
+                  : (existing.summary || bridge.deriveSummary(finalBody, finalTitle));
+              }
+
+              const mergedSources = [...existing.sources, ...op.sources];
+              const rendered = bridge.renderFormalPageMarkdown({
+                title: finalTitle,
+                type: existing.category,
+                updated: dateStr,
+                summary: finalSummary,
+                sources: mergedSources,
+                body: finalBody,
+              });
+              if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
+                throw new BotMemoryError(413, 'file_too_large');
+              }
+              plannedPageWrites.push({ relPath, rendered });
+              touchedPageSet.add(relPath);
+              touchedGitSet.add(relPath);
             }
+          }
+
+          const plannedArchives: Array<{
+            item: PendingInboxMaterial;
+            archiveRel: string;
+            archivedRaw: string;
+          }> = [];
+          const allocatedArchivePaths = new Set<string>();
+          for (const item of verifiedInboxToArchive) {
+            plannedDirs.add('inbox/archive');
+            let archiveRel = bridge.allocateArchivePath(canonicalRoot, basename(item.relPath));
+            let suffixIdx = 2;
+            while (allocatedArchivePaths.has(archiveRel)) {
+              const stem = basename(item.relPath).replace(/\.md$/, '');
+              archiveRel = `inbox/archive/${stem}-${suffixIdx}.md`;
+              suffixIdx += 1;
+            }
+            allocatedArchivePaths.add(archiveRel);
+            const archivedRaw = bridge.sanitizeCompiledText(
+              bridge.rewriteArchivedInboxRelativeLinks(canonicalRoot, item.relPath, item.raw),
+            );
+            plannedArchives.push({ item, archiveRel, archivedRaw });
+            archivedInboxPaths.push({
+              from: item.relPath,
+              to: archiveRel,
+              postSha256: sha256Hex(archivedRaw),
+            });
+            touchedGitSet.add(item.relPath);
+            touchedGitSet.add(archiveRel);
+          }
+
+          const touchedPages = [...touchedPageSet].sort(compareAscii);
+          const pageRefs = touchedPages.map((p) => `\`${p}\``).join(', ');
+          const logSummary = [
+            `Compiled ${newlyProcessedInbox.length} inbox note(s) and ${consumedTraceKeys.length} trace(s)`,
+            skippedTraceKeys.length > 0 ? `(skipped ${skippedTraceKeys.length})` : '',
+            touchedPages.length > 0 ? `into ${pageRefs}` : '(no page updates)',
+          ].filter(Boolean).join(' ') + '.';
+          const nextLogContent = bridge.appendLogEntry(canonicalRoot, dateStr, logSummary);
+          touchedGitSet.add('index.md');
+          touchedGitSet.add('log.md');
+          touchedGitPaths = [...touchedGitSet].sort(compareAscii);
+
+          // 2. If Git repo, verify zero pre-existing staged conflicts and capture pre-batch
+          // Git index entries BEFORE touching a single file on disk (R4-P1-05).
+          let preIndexEntries: Record<string, { mode: string; blobSha: string } | null> | undefined;
+          if (hasGitRepo && preCommitHeadStatus) {
+            const conflictCheck = await bridge.checkGitStagedConflicts(
+              canonicalRoot,
+              resolved.homeDir,
+              touchedGitPaths,
+              preCommitHeadStatus,
+            );
+            if (!conflictCheck.ok) {
+              throw new BotMemoryError(conflictCheck.status, conflictCheck.error);
+            }
+            const preIdx = await bridge.readGitIndexEntries(canonicalRoot, resolved.homeDir, touchedGitPaths);
+            if (!preIdx.ok) {
+              throw new BotMemoryError(500, 'git_commit_failed');
+            }
+            preIndexEntries = preIdx.entries;
+          }
+
+          // 3. Snapshot EVERY planned path and record planned post-write hashes BEFORE first write.
+          backup = new bridge.WikiBackupTracker(canonicalRoot);
+          for (const w of plannedPageWrites) {
+            backup.snapshot(w.relPath);
+            backup.recordWritten(w.relPath, w.rendered);
+          }
+          for (const arch of plannedArchives) {
+            backup.snapshot(arch.item.relPath);
+            backup.snapshot(arch.archiveRel);
+            backup.recordDeleted(arch.item.relPath);
+            backup.recordWritten(arch.archiveRel, arch.archivedRaw);
+          }
+          backup.snapshot('index.md');
+          backup.snapshot('log.md');
+          backup.recordWritten('log.md', nextLogContent);
+
+          const batchChangedPreview = touchedPages.length > 0 || newlyProcessedInbox.length > 0;
+          const previewSummary: BotMemoryCompileSummary = {
+            compiledAt,
+            changed: accumulatedSummary.changed || batchChangedPreview,
+            processedInbox: accumulatedSummary.processedInbox + newlyProcessedInbox.length,
+            processedTraces: accumulatedSummary.processedTraces + consumedTraceKeys.length,
+            skippedTraces: accumulatedSummary.skippedTraces + skippedTraceKeys.length,
+            touchedPages: [...new Set([...accumulatedSummary.touchedPages, ...touchedPages])].sort(compareAscii),
+          };
+
+          // 4. Persist WAL journal + `pendingSettlement (stage='applying')` BEFORE first disk mutation!
+          batchId = `${runMeta.runId}-b${runMeta.batchIdx}-${randomBytes(6).toString('hex')}`;
+          let walMeta: ReturnType<InstanceType<typeof bridge.WikiBackupTracker>['writeRecoveryJournal']>;
+          try {
+            walMeta = backup.writeRecoveryJournal(resolved.stateDir, batchId, {
+              includeUnwrittenSnapshots: true,
+            });
+            journalDirIdentity = walMeta.journalDirIdentity;
+            activeJournalEntries = walMeta.entries;
+          } catch (journalErr) {
+            backup.dispose();
+            if (journalErr instanceof BotMemoryError) throw journalErr;
+            throw new BotMemoryError(500, 'state_write_failed');
+          }
+
+          const applyingRecord: PendingCompileSettlement = {
+            batchId,
+            stage: 'applying',
+            repoMode,
+            runId: runMeta.runId,
+            runGeneration: runMeta.runGeneration,
+            wikiRoot: canonicalRoot,
+            preCommitHead,
+            ...(preCommitHeadStatus ? { preCommitHeadStatus } : {}),
+            hasGitRepo,
+            compiledAt,
+            newlyProcessedInbox,
+            consumedTraceKeys,
+            skippedTraceKeys,
+            touchedPages,
+            expectedFiles: walMeta.expectedFiles,
+            stagedPaths: [],
+            ...(preIndexEntries ? { preIndexEntries } : {}),
+            archivedInboxPaths,
+            journalDirIdentity: walMeta.journalDirIdentity,
+            journalEntries: walMeta.entries,
+            createdDirs: [],
+            rootIdentity: walMeta.rootIdentity,
+            lintWarnings: 0,
+            hasWikiMutations,
+            summary: previewSummary,
+            isFinalBatch,
+          };
+          try {
+            await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+              if (fresh.pendingSettlement) {
+                throw new BotMemoryError(409, 'pending_settlement_unresolved');
+              }
+              fresh.pendingSettlement = applyingRecord;
+            });
+            pendingPersisted = true;
+          } catch (err) {
+            bridge.cleanupTrustedJournalDir(resolved.stateDir, batchId, activeJournalEntries, journalDirIdentity);
+            backup.dispose();
+            throw err;
+          }
+
+          // 5. Execute disk mutations (pages, inbox archive, log.md), then compute & WAL-record
+          // `index.md` before writing `index.md`, then lint.
+          try {
+            for (const dir of [...plannedDirs].sort(compareAscii)) {
+              backup.ensureDir(dir);
+            }
+            for (const w of plannedPageWrites) {
+              bridge.writeWikiFileSafe(canonicalRoot, w.relPath, w.rendered);
+            }
+            for (const arch of plannedArchives) {
+              const archiveAbs = join(canonicalRoot, ...arch.archiveRel.split('/'));
+              if (arch.archivedRaw === arch.item.raw) {
+                renameSync(arch.item.absPath, archiveAbs);
+              } else {
+                bridge.writeWikiFileSafe(canonicalRoot, arch.archiveRel, arch.archivedRaw);
+                unlinkSync(arch.item.absPath);
+              }
+            }
+            bridge.writeWikiFileSafe(canonicalRoot, 'log.md', nextLogContent);
 
             const rebuilt = bridge.rebuildIndexMarkdown(canonicalRoot);
-            backup.snapshot('index.md');
-            bridge.writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
             backup.recordWritten('index.md', rebuilt.content);
-            touchedGitSet.add('index.md');
-
-            const touchedPages = [...touchedPageSet].sort(compareAscii);
-            const pageRefs = touchedPages.map((p) => `\`${p}\``).join(', ');
-            const logSummary = [
-              `Compiled ${newlyProcessedInbox.length} inbox note(s) and ${consumedTraceKeys.length} trace(s)`,
-              skippedTraceKeys.length > 0 ? `(skipped ${skippedTraceKeys.length})` : '',
-              touchedPages.length > 0 ? `into ${pageRefs}` : '(no page updates)',
-            ].filter(Boolean).join(' ') + '.';
-
-            backup.snapshot('log.md');
-            const nextLogContent = bridge.appendLogEntry(canonicalRoot, dateStr, logSummary);
-            bridge.writeWikiFileSafe(canonicalRoot, 'log.md', nextLogContent);
-            backup.recordWritten('log.md', nextLogContent);
-            touchedGitSet.add('log.md');
+            const preIndexWriteMeta = backup.buildUpdatedJournalExpectations(walMeta.entries);
+            activeJournalEntries = preIndexWriteMeta.entries;
+            await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+              if (
+                fresh.pendingSettlement
+                && !bridge.isUnverifiablePendingSettlement(fresh.pendingSettlement)
+                && fresh.pendingSettlement.batchId === batchId
+              ) {
+                fresh.pendingSettlement = {
+                  ...fresh.pendingSettlement,
+                  expectedFiles: preIndexWriteMeta.expectedFiles,
+                  journalEntries: preIndexWriteMeta.entries,
+                  createdDirs: preIndexWriteMeta.createdDirs,
+                };
+              }
+            });
+            bridge.writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
 
             const lint = lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
             const lintIssues = bridge.lintReportIssues(lint);
@@ -2029,11 +2232,80 @@ async function runSingleCompileBatch(
             }
             lintWarnings = lint.warnings.length;
             finalTouchedPages = touchedPages;
-            touchedGitPaths = [...touchedGitSet].sort(compareAscii);
           } catch (err) {
+            // Non-destructive restore: if external edit causes `recovery_incomplete`, keep
+            // `pendingSettlement` and journal intact so no recovery evidence is lost.
             backup.restore();
+            await clearPendingAndCleanupJournal();
             throw err;
           }
+
+          // Re-verify traces & protection right before transitioning to `committing` and Git commit.
+          try {
+            reverifyBatchTracesUnderFence();
+          } catch (err) {
+            backup.restore();
+            await clearPendingAndCleanupJournal();
+            throw err;
+          }
+
+          const committingMeta = backup.buildUpdatedJournalExpectations(walMeta.entries);
+          activeJournalEntries = committingMeta.entries;
+          const committingRecord: PendingCompileSettlement = {
+            ...applyingRecord,
+            stage: 'committing',
+            expectedFiles: committingMeta.expectedFiles,
+            stagedPaths: hasGitRepo ? touchedGitPaths : [],
+            journalEntries: committingMeta.entries,
+            createdDirs: committingMeta.createdDirs,
+            lintWarnings,
+          };
+          try {
+            await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+              if (
+                !fresh.pendingSettlement
+                || bridge.isUnverifiablePendingSettlement(fresh.pendingSettlement)
+                || fresh.pendingSettlement.batchId !== batchId
+              ) {
+                throw new BotMemoryError(409, 'pending_settlement_unresolved');
+              }
+              fresh.pendingSettlement = committingRecord;
+            });
+          } catch (err) {
+            backup.restore();
+            await clearPendingAndCleanupJournal();
+            throw err;
+          }
+
+          if (hasGitRepo) {
+            const commitRes = await bridge.gitCommitExactPaths(
+              canonicalRoot,
+              resolved.homeDir,
+              touchedGitPaths,
+              `compile: ${newlyProcessedInbox.length} notes, ${consumedTraceKeys.length} traces`,
+              { trailer: `Botmux-Memory-Batch: ${batchId}`, requireGitRepo: true },
+            );
+            if (!commitRes.ok) {
+              if (commitRes.error === 'git_reset_failed') {
+                // R3-P2-02: Index cleanup failed — keep pendingSettlement & journal intact.
+                throw new BotMemoryError(commitRes.status, 'git_reset_failed', {
+                  paths: commitRes.failedPaths,
+                  indexDirty: true,
+                });
+              }
+              backup.restore();
+              await clearPendingAndCleanupJournal();
+              throw new BotMemoryError(commitRes.status, commitRes.error);
+            }
+            // R4-P1-08: Locked `repoMode === 'git'` MUST prove an actual Git commit landed.
+            if (!commitRes.committed) {
+              backup.restore();
+              await clearPendingAndCleanupJournal();
+              throw new BotMemoryError(500, 'git_commit_failed');
+            }
+            commitSha = commitRes.sha;
+          }
+          backup.dispose();
         }
 
         const batchChanged = finalTouchedPages.length > 0 || newlyProcessedInbox.length > 0;
@@ -2045,111 +2317,6 @@ async function runSingleCompileBatch(
           skippedTraces: accumulatedSummary.skippedTraces + skippedTraceKeys.length,
           touchedPages: [...new Set([...accumulatedSummary.touchedPages, ...finalTouchedPages])].sort(compareAscii),
         };
-
-        // R2-P1-04 & R3-P1-05: Persist verifiable `pendingSettlement` with unique `batchId`,
-        // post-write `expectedFiles`, `stagedPaths`, `archivedInboxPaths`, and crash-safe
-        // recovery journal right BEFORE `git commit`. NEVER downgrade `git_error` / `head_error`.
-        if (hasWikiMutations) {
-          const repoState = await bridge.inspectGitRepoState(canonicalRoot, resolved.homeDir);
-          if (repoState === 'git_error') {
-            backup?.restore();
-            throw new BotMemoryError(500, 'git_commit_failed');
-          }
-          const hasGitRepo = repoState === 'git_repo';
-          let preCommitHead: string | null = null;
-          let preCommitHeadStatus: 'present' | 'unborn' | undefined;
-          if (hasGitRepo) {
-            const headProbe = await bridge.probeGitHead(canonicalRoot, resolved.homeDir);
-            if (headProbe.status === 'error') {
-              backup?.restore();
-              throw new BotMemoryError(500, 'git_commit_failed');
-            }
-            preCommitHeadStatus = headProbe.status;
-            if (headProbe.status === 'present') preCommitHead = headProbe.sha;
-          }
-
-          const batchId = `${runMeta.runId}-b${runMeta.batchIdx}-${randomBytes(6).toString('hex')}`;
-          journalDir = join(resolved.stateDir, 'journals', batchId);
-          let journalMeta: ReturnType<InstanceType<typeof bridge.WikiBackupTracker>['writeRecoveryJournal']>;
-          try {
-            journalMeta = backup!.writeRecoveryJournal(journalDir);
-          } catch (journalErr) {
-            bridge.removeJournalDirBestEffort(journalDir);
-            backup?.restore();
-            if (journalErr instanceof BotMemoryError) throw journalErr;
-            throw new BotMemoryError(500, 'state_write_failed');
-          }
-
-          const pendingRecord: PendingCompileSettlement = {
-            batchId,
-            runId: runMeta.runId,
-            runGeneration: runMeta.runGeneration,
-            wikiRoot: canonicalRoot,
-            preCommitHead,
-            ...(preCommitHeadStatus ? { preCommitHeadStatus } : {}),
-            hasGitRepo,
-            compiledAt,
-            newlyProcessedInbox,
-            consumedTraceKeys,
-            skippedTraceKeys,
-            touchedPages: finalTouchedPages,
-            expectedFiles: journalMeta.expectedFiles,
-            stagedPaths: touchedGitPaths,
-            archivedInboxPaths,
-            journalDir,
-            journalEntries: journalMeta.entries,
-            createdDirs: journalMeta.createdDirs,
-            rootIdentity: journalMeta.rootIdentity,
-            lintWarnings,
-            hasWikiMutations,
-            summary: nextSummary,
-            isFinalBatch,
-          };
-          try {
-            await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
-              if (fresh.pendingSettlement) {
-                throw new BotMemoryError(409, 'pending_settlement_unresolved');
-              }
-              fresh.pendingSettlement = pendingRecord;
-            });
-          } catch (err) {
-            bridge.removeJournalDirBestEffort(journalDir);
-            backup?.restore();
-            throw err;
-          }
-
-          const commitRes = await bridge.gitCommitExactPaths(
-            canonicalRoot,
-            resolved.homeDir,
-            touchedGitPaths,
-            `compile: ${newlyProcessedInbox.length} notes, ${consumedTraceKeys.length} traces`,
-            { trailer: `Botmux-Memory-Batch: ${batchId}` },
-          );
-          if (!commitRes.ok) {
-            if (commitRes.error === 'git_reset_failed') {
-              // R3-P2-02: Index cleanup failed — keep pendingSettlement & journalDir intact
-              // as recovery evidence and surface explicit `git_reset_failed`.
-              throw new BotMemoryError(commitRes.status, 'git_reset_failed', {
-                paths: commitRes.failedPaths,
-                indexDirty: true,
-              });
-            }
-            // Normal commit failure (index was cleanly reset): perform non-destructive restore.
-            // If external edits occurred (`recovery_incomplete`), keep journalDir & pendingSettlement.
-            backup?.restore();
-            try {
-              await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
-                if (fresh.pendingSettlement?.batchId === batchId) {
-                  fresh.pendingSettlement = null;
-                }
-              });
-            } catch { /* best effort */ }
-            bridge.removeJournalDirBestEffort(journalDir);
-            throw new BotMemoryError(commitRes.status, commitRes.error);
-          }
-          backup?.dispose();
-          commitSha = commitRes.sha;
-        }
 
         accumulatedSummary.changed = nextSummary.changed;
         accumulatedSummary.processedInbox = nextSummary.processedInbox;
@@ -2189,8 +2356,16 @@ async function runSingleCompileBatch(
             }
           }
         });
+        pendingPersisted = false;
         inMemoryPersistFailures.delete(appId);
-        bridge.removeJournalDirBestEffort(journalDir);
+        if (batchId) {
+          bridge.cleanupTrustedJournalDir(
+            resolved.stateDir,
+            batchId,
+            activeJournalEntries,
+            journalDirIdentity,
+          );
+        }
 
         return {
           hasWork: true,
@@ -2366,19 +2541,19 @@ export async function waitForBotMemoryAbortOrCommitSettlement(appId: string): Pr
   }
 }
 
-export function abortBotMemoryCompile(appId?: string): void {
+export function abortBotMemoryCompile(appId?: string, reasonCode = 'compile_aborted'): void {
   if (appId !== undefined) {
     const job = activeCompileJobs.get(appId);
     if (!job) return;
     job.aborted = true;
     // Never delete activeCompileJobs here; the job's finally block removes it
     // only after rollback & final state settlement complete.
-    job.controller.abort(new BotMemoryError(409, 'compile_aborted'));
+    job.controller.abort(new BotMemoryError(409, reasonCode));
     return;
   }
   for (const job of activeCompileJobs.values()) {
     job.aborted = true;
-    job.controller.abort(new BotMemoryError(409, 'compile_aborted'));
+    job.controller.abort(new BotMemoryError(409, reasonCode));
   }
 }
 
@@ -2550,8 +2725,10 @@ export async function triggerBotMemoryCompile(
       }
 
       if (!settledFinalRunSeq) {
-        // R3-P2-03: Empty batches always produce an explicit current-run `lastResult`
-        // (`changed: false, ...`) instead of silently reusing a prior run's success result.
+        // R3-P2-03 & R4-P2-04: Empty batches always produce an explicit current-run `lastResult`
+        // (`changed: false, ...`). Check persistence return value so sync callers never get
+        // `ok: true` when state persistence failed, and set `settledFinalRunSeq = true` right
+        // after persistence succeeds so a later overview lock timeout cannot double-settle.
         const finalSummary: BotMemoryCompileSummary = committedBatches > 0
           ? {
               compiledAt: lastCompiledAt,
@@ -2569,7 +2746,17 @@ export async function triggerBotMemoryCompile(
               skippedTraces: 0,
               touchedPages: [],
             };
-        await persistCompileSuccessSettlementSafely(appId, opts, runId, job.runGeneration, finalSummary);
+        const persisted = await persistCompileSuccessSettlementSafely(
+          appId,
+          opts,
+          runId,
+          job.runGeneration,
+          finalSummary,
+        );
+        if (!persisted) {
+          throw new BotMemoryError(500, 'state_write_failed');
+        }
+        settledFinalRunSeq = true;
       }
 
       // Final run state (lastResult, lastError=null, lastRunId, runSeq) is now durably persisted;
@@ -2596,7 +2783,7 @@ export async function triggerBotMemoryCompile(
       const normalizedErr = err instanceof BotMemoryError
         ? err
         : controller.signal.aborted
-          ? new BotMemoryError(409, 'compile_aborted')
+          ? abortErrorFromSignal(controller.signal)
           : new BotMemoryError(502, 'compiler_failed');
 
       const latestGen = latestInMemoryRunGeneration.get(appId) ?? 0;

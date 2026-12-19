@@ -14787,9 +14787,16 @@ ipcRoute('DELETE', '/api/oncall/:chatId', requireBoundBot(async (_req, res, p) =
   // Idempotent: always succeeds. unbindOncall writes a tombstone into
   // defaultOncallAutoboundChats so the auto-bind judge won't reinstate this
   // chat on the next observation, even if it had no prior binding.
-  const r = await oncallStore.unbindOncall(cachedLarkAppId, p.chatId);
-  if (!r.ok) return jsonRes(res, 400, r);
-  jsonRes(res, 200, { ok: true, wasBound: r.wasBound });
+  try {
+    const r = await oncallStore.unbindOncall(cachedLarkAppId, p.chatId);
+    if (!r.ok) return jsonRes(res, 400, r);
+    jsonRes(res, 200, { ok: true, wasBound: r.wasBound });
+  } catch (err) {
+    if (err instanceof BotMemoryError) {
+      return jsonRes(res, err.status, { ok: false, error: err.code, ...(err.extra ?? {}) });
+    }
+    throw err;
+  }
 }));
 
 // ─── Role management (dashboard) ───────────────────────────────────────────
@@ -19664,15 +19671,27 @@ ipcRoute('PUT', '/api/bot-session-tag', requireBoundBot(async (req, res) => {
 ipcRoute('PUT', '/api/bot-compiled-wiki', requireBoundBot(async (req, res) => {
   const raw = await readJsonBodyOrBadJson<unknown>(req, res);
   if (raw === BAD_JSON) return;
-  const result = await updateBotCompiledWikiConfig(cachedLarkAppId, raw);
-  if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.reason });
-  return jsonRes(res, 200, { ok: true, compiledWiki: result.compiledWiki });
+  try {
+    const result = await updateBotCompiledWikiConfig(cachedLarkAppId, raw);
+    if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.reason });
+    return jsonRes(res, 200, { ok: true, compiledWiki: result.compiledWiki });
+  } catch (err) {
+    if (err instanceof BotMemoryError) {
+      return jsonRes(res, err.status, { ok: false, error: err.code, ...(err.extra ?? {}) });
+    }
+    throw err;
+  }
 }));
 
 const BOT_MEMORY_PAGE_PUT_MAX_BYTES = 512 * 1024;
 const BOT_MEMORY_NOTES_POST_MAX_BYTES = 64 * 1024;
 const BOT_MEMORY_DEFAULT_BODY_MAX_BYTES = 16 * 1024;
 const requestBotMemoryAnalyzerFactories = new WeakMap<IncomingMessage, BotMemoryAnalyzerFactory>();
+interface RequestBotMemoryLifecycle {
+  isStopping: () => boolean;
+  trackManualTrigger: <T>(work: () => Promise<T>) => Promise<T>;
+}
+const requestBotMemoryLifecycles = new WeakMap<IncomingMessage, RequestBotMemoryLifecycle>();
 
 async function botMemoryRequest(
   req: IncomingMessage,
@@ -19756,10 +19775,17 @@ async function botMemoryRequest(
       if (waitVal !== undefined && typeof waitVal !== 'boolean') {
         return jsonRes(res, 400, { ok: false, error: 'invalid_request' });
       }
-      const result = await triggerBotMemoryCompile(appId, opts, {
-        wait: waitVal === true,
-        trigger: 'manual',
-      });
+      const lifecycle = requestBotMemoryLifecycles.get(req);
+      if (lifecycle?.isStopping()) {
+        return jsonRes(res, 409, { ok: false, error: 'compile_aborted' });
+      }
+      const runCompile = () =>
+        triggerBotMemoryCompile(appId, opts, {
+          wait: waitVal === true,
+          trigger: 'manual',
+          isStopping: lifecycle?.isStopping,
+        });
+      const result = lifecycle ? await lifecycle.trackManualTrigger(runCompile) : await runCompile();
       return jsonRes(res, result.started ? 202 : 200, result);
     }
     if (action === 'settings' && method === 'PUT') {
@@ -20240,10 +20266,18 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     if (!v.ok) return jsonRes(res, 400, { ok: false, error: v.error });
     resolvedTraceDir = v.resolvedPath;
   }
-  const r = await oncallStore.setWorkingDirMode(
-    cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli,
-    body.autoWorktreeFailClosed, body.traceScope as TraceScope | undefined, body.traceIncludePrivate,
-  );
+  let r;
+  try {
+    r = await oncallStore.setWorkingDirMode(
+      cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli,
+      body.autoWorktreeFailClosed, body.traceScope as TraceScope | undefined, body.traceIncludePrivate,
+    );
+  } catch (err) {
+    if (err instanceof BotMemoryError) {
+      return jsonRes(res, err.status, { ok: false, error: err.code, ...(err.extra ?? {}) });
+    }
+    throw err;
+  }
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
@@ -20628,8 +20662,21 @@ export function startIpcServer(opts: {
     schedule: (app, taskId) => scheduler.getScheduleAuthorityRecord(taskId, app),
     requestActorAuthorization:requestBrokerActorAuthorization,
   }, opts.bytedcliHostLayout ? freezeBytedcliHostLayout(opts.bytedcliHostLayout) : undefined);
+  let botMemoryServerStopping = false;
+  const manualBotMemoryTriggers = new Set<Promise<unknown>>();
+  const botMemoryLifecycle: RequestBotMemoryLifecycle = {
+    isStopping: () => botMemoryServerStopping,
+    trackManualTrigger: <T>(work: () => Promise<T>): Promise<T> => {
+      const p = work();
+      manualBotMemoryTriggers.add(p);
+      return p.finally(() => {
+        manualBotMemoryTriggers.delete(p);
+      });
+    },
+  };
   const server: Server = createServer(async (req, res) => {
     requestBytedcliBrokers.set(req, bytedcliBroker);
+    requestBotMemoryLifecycles.set(req, botMemoryLifecycle);
     if (opts.botMemoryAnalyzerFactory) {
       requestBotMemoryAnalyzerFactories.set(req, opts.botMemoryAnalyzerFactory);
     }
@@ -20752,9 +20799,16 @@ export function startIpcServer(opts: {
     let botMemoryStopPromise: Promise<void> | undefined;
     const stopBotMemorySafely = (): Promise<void> => {
       if (!botMemoryStopPromise) {
+        botMemoryServerStopping = true;
         botMemoryStopPromise = (async () => {
+          if (cachedLarkAppId) {
+            abortBotMemoryCompile(cachedLarkAppId);
+          }
           if (botMemoryScheduler) {
             await botMemoryScheduler.stop();
+          }
+          while (manualBotMemoryTriggers.size > 0) {
+            await Promise.allSettled([...manualBotMemoryTriggers]);
           }
           if (cachedLarkAppId) {
             abortBotMemoryCompile(cachedLarkAppId);

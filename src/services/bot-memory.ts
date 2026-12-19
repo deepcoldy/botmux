@@ -95,7 +95,10 @@ import {
   type OncallTraceMeta,
 } from './oncall-trace.js';
 import { readOncallTraces, type TraceList } from './oncall-trace-view.js';
-import { ProtectedResultStore } from './protected-result-store.js';
+import {
+  ProtectedResultStore,
+  registerProtectedResultBeginObserver,
+} from './protected-result-store.js';
 import {
   abortBotMemoryCompile,
   getActiveBotMemoryCompileStateDir,
@@ -333,6 +336,9 @@ const MAX_STATE_HISTORY = 5000;
 const MAX_SKIPPED_TRACE_HISTORY = 10_000;
 const MAX_ROOT_LOCK_RETRIES = 3;
 const GIT_INIT_TXN_MARKER = '.botmux-init-txn';
+const JOURNAL_TXN_MARKER = '.botmux-journal-txn';
+const JOURNAL_BATCH_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const JOURNAL_BACKUP_NAME_RE = /^f-\d+\.bak$/;
 const MAX_TRACE_META_BYTES = 512 * 1024;
 const MAX_PENDING_TRACE_CANDIDATES = 200;
 const MAX_TRACE_DIR_VISITS = 20_000;
@@ -404,9 +410,15 @@ export interface TraceScanCursor {
   folder: string;
 }
 
+export interface PendingSettlementPreIndexEntry {
+  mode: string;
+  blobSha: string;
+}
+
 export interface PendingSettlementFileExpectation {
   relPath: string;
   postSha256: string | null;
+  postBlobSha?: string | null;
 }
 
 export interface PendingSettlementArchivedInbox {
@@ -422,10 +434,13 @@ export interface PendingSettlementJournalEntry {
   backupFileName?: string;
   preSha256: string | null;
   postSha256: string | null;
+  postBlobSha?: string | null;
 }
 
 export interface PendingCompileSettlement {
   batchId: string;
+  stage?: 'applying' | 'committing';
+  repoMode?: 'git' | 'plain';
   runId: string;
   runGeneration?: number;
   wikiRoot: string;
@@ -439,8 +454,10 @@ export interface PendingCompileSettlement {
   touchedPages: string[];
   expectedFiles: PendingSettlementFileExpectation[];
   stagedPaths: string[];
+  preIndexEntries?: Record<string, PendingSettlementPreIndexEntry | null>;
   archivedInboxPaths: PendingSettlementArchivedInbox[];
   journalDir?: string;
+  journalDirIdentity?: { dev: number; ino: number };
   journalEntries?: PendingSettlementJournalEntry[];
   createdDirs?: string[];
   rootIdentity?: { dev: number; ino: number };
@@ -448,6 +465,19 @@ export interface PendingCompileSettlement {
   hasWikiMutations: boolean;
   summary: BotMemoryCompileSummary;
   isFinalBatch: boolean;
+}
+
+export interface UnverifiablePendingSettlement {
+  unverifiable: true;
+  raw: unknown;
+}
+
+export type StoredPendingSettlement = PendingCompileSettlement | UnverifiablePendingSettlement;
+
+export function isUnverifiablePendingSettlement(
+  pending: StoredPendingSettlement | null | undefined,
+): pending is UnverifiablePendingSettlement {
+  return Boolean(pending && 'unverifiable' in pending && pending.unverifiable === true);
 }
 
 interface PersistedBotMemoryState {
@@ -467,7 +497,7 @@ interface PersistedBotMemoryState {
   latestRunGeneration: number;
   activeRunId: string | null;
   lastRunId: string | null;
-  pendingSettlement: PendingCompileSettlement | null;
+  pendingSettlement: StoredPendingSettlement | null;
   lastLint: {
     status: 'unknown' | 'pass' | 'fail';
     warnings: number;
@@ -640,7 +670,11 @@ function tryLstat(targetPath: string): Stats | undefined {
 }
 
 function ensureStateDir(stateDir: string): void {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  } catch {
+    throw new BotMemoryError(500, 'state_write_failed');
+  }
 }
 
 async function withQueuedLock<T>(
@@ -659,6 +693,13 @@ async function withQueuedLock<T>(
     } catch (err) {
       if (err instanceof FileLockTimeoutError) {
         throw new BotMemoryError(409, 'lock_timeout');
+      }
+      if (err instanceof BotMemoryError) {
+        throw err;
+      }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS' || code === 'ENOTDIR' || code === 'ENOENT') {
+        throw new BotMemoryError(500, 'state_write_failed');
       }
       throw err;
     }
@@ -684,10 +725,17 @@ function stateFilePath(stateDir: string, appId: string): string {
   return join(stateDir, `bot-memory-state-${sha256Hex(appId).slice(0, 16)}.json`);
 }
 
+function skippedLedgerPath(stateDir: string, appId: string): string {
+  return join(stateDir, `bot-memory-skipped-${sha256Hex(appId).slice(0, 16)}.txt`);
+}
+
 function defaultState(): PersistedBotMemoryState {
   return {
     version: 1,
-    autoCompile: { enabled: true, intervalMinutes: BOT_MEMORY_DEFAULT_INTERVAL_MINUTES },
+    // Maintainer R1 #2: Legacy compiledWiki bindings without an explicit Bot Memory
+    // opt-in MUST NOT be armed for hourly auto-compile by default. Calling `enableBotMemory()`
+    // or explicitly updating autoCompile settings opts in and arms `enabled: true`.
+    autoCompile: { enabled: false, intervalMinutes: BOT_MEMORY_DEFAULT_INTERVAL_MINUTES },
     autoCompileUserDisabled: false,
     processedInbox: [],
     processedTraces: [],
@@ -719,11 +767,17 @@ function parseTraceScanCursor(raw: unknown): TraceScanCursor | null {
   return null;
 }
 
-function parsePendingSettlement(raw: unknown): PendingCompileSettlement | null {
-  if (!isPlainObject(raw)) return null;
+function parsePendingSettlement(raw: unknown): StoredPendingSettlement | null {
+  if (raw === null || raw === undefined) return null;
+  if (isPlainObject(raw) && raw.unverifiable === true) {
+    return { unverifiable: true, raw: raw.raw };
+  }
+  if (!isPlainObject(raw)) {
+    return { unverifiable: true, raw };
+  }
   const rawSummary = isPlainObject(raw.summary) ? raw.summary : undefined;
   if (
-    typeof raw.batchId !== 'string' || !raw.batchId
+    typeof raw.batchId !== 'string' || !JOURNAL_BATCH_ID_RE.test(raw.batchId)
     || typeof raw.runId !== 'string' || !raw.runId
     || typeof raw.wikiRoot !== 'string' || !raw.wikiRoot
     || (raw.preCommitHead !== null && typeof raw.preCommitHead !== 'string')
@@ -743,24 +797,45 @@ function parsePendingSettlement(raw: unknown): PendingCompileSettlement | null {
     || typeof rawSummary.skippedTraces !== 'number'
     || !Array.isArray(rawSummary.touchedPages)
   ) {
-    return null;
+    // R4-P1-12: Preserve legacy (e.g. missing `batchId`) or malformed non-null pendingSettlement
+    // records instead of coercing to null so upgrades NEVER silently drop unresolved settlements.
+    return { unverifiable: true, raw };
   }
 
   const expectedFiles: PendingSettlementFileExpectation[] = Array.isArray(raw.expectedFiles)
     ? raw.expectedFiles
         .filter(
-          (item): item is { relPath: string; postSha256: string | null } =>
+          (item): item is { relPath: string; postSha256: string | null; postBlobSha?: string | null } =>
             isPlainObject(item)
             && typeof item.relPath === 'string'
             && item.relPath.length > 0
             && (item.postSha256 === null || typeof item.postSha256 === 'string'),
         )
-        .map((item) => ({ relPath: item.relPath, postSha256: item.postSha256 }))
+        .map((item) => ({
+          relPath: item.relPath,
+          postSha256: item.postSha256,
+          ...(item.postBlobSha === null || typeof item.postBlobSha === 'string'
+            ? { postBlobSha: item.postBlobSha }
+            : {}),
+        }))
     : [];
 
   const stagedPaths = Array.isArray(raw.stagedPaths)
     ? raw.stagedPaths.filter((v): v is string => typeof v === 'string' && v.length > 0)
     : [];
+
+  let preIndexEntries: Record<string, PendingSettlementPreIndexEntry | null> | undefined;
+  if (isPlainObject(raw.preIndexEntries)) {
+    preIndexEntries = {};
+    for (const [k, v] of Object.entries(raw.preIndexEntries)) {
+      if (!k) continue;
+      if (v === null) {
+        preIndexEntries[k] = null;
+      } else if (isPlainObject(v) && typeof v.mode === 'string' && typeof v.blobSha === 'string') {
+        preIndexEntries[k] = { mode: v.mode, blobSha: v.blobSha };
+      }
+    }
+  }
 
   const archivedInboxPaths: PendingSettlementArchivedInbox[] = Array.isArray(raw.archivedInboxPaths)
     ? raw.archivedInboxPaths
@@ -792,11 +867,14 @@ function parsePendingSettlement(raw: unknown): PendingCompileSettlement | null {
           relPath: item.relPath,
           existedBefore: item.existedBefore,
           ...(typeof item.mode === 'number' && Number.isFinite(item.mode) ? { mode: item.mode } : {}),
-          ...(typeof item.backupFileName === 'string' && item.backupFileName.length > 0
+          ...(typeof item.backupFileName === 'string' && JOURNAL_BACKUP_NAME_RE.test(item.backupFileName)
             ? { backupFileName: item.backupFileName }
             : {}),
           preSha256: item.preSha256,
           postSha256: item.postSha256,
+          ...(item.postBlobSha === null || typeof item.postBlobSha === 'string'
+            ? { postBlobSha: item.postBlobSha }
+            : {}),
         }))
     : undefined;
 
@@ -806,12 +884,20 @@ function parsePendingSettlement(raw: unknown): PendingCompileSettlement | null {
       ? { dev: rawRootId.dev, ino: rawRootId.ino }
       : undefined;
 
+  const rawJournalId = isPlainObject(raw.journalDirIdentity) ? raw.journalDirIdentity : undefined;
+  const journalDirIdentity =
+    rawJournalId && typeof rawJournalId.dev === 'number' && typeof rawJournalId.ino === 'number'
+      ? { dev: rawJournalId.dev, ino: rawJournalId.ino }
+      : undefined;
+
   const createdDirs = Array.isArray(raw.createdDirs)
     ? raw.createdDirs.filter((v): v is string => typeof v === 'string' && v.length > 0)
     : undefined;
 
   return {
     batchId: raw.batchId,
+    ...(raw.stage === 'applying' || raw.stage === 'committing' ? { stage: raw.stage } : {}),
+    ...(raw.repoMode === 'git' || raw.repoMode === 'plain' ? { repoMode: raw.repoMode } : {}),
     runId: raw.runId,
     ...(typeof raw.runGeneration === 'number' && Number.isSafeInteger(raw.runGeneration) && raw.runGeneration >= 0
       ? { runGeneration: raw.runGeneration }
@@ -829,8 +915,9 @@ function parsePendingSettlement(raw: unknown): PendingCompileSettlement | null {
     touchedPages: raw.touchedPages.filter((v): v is string => typeof v === 'string'),
     expectedFiles,
     stagedPaths,
+    ...(preIndexEntries ? { preIndexEntries } : {}),
     archivedInboxPaths,
-    ...(typeof raw.journalDir === 'string' && raw.journalDir.length > 0 ? { journalDir: raw.journalDir } : {}),
+    ...(journalDirIdentity ? { journalDirIdentity } : {}),
     ...(journalEntries ? { journalEntries } : {}),
     ...(createdDirs ? { createdDirs } : {}),
     ...(rootIdentity ? { rootIdentity } : {}),
@@ -883,6 +970,44 @@ function readBoundedRegularFile(absPath: string, maxBytes: number): { buf: Buffe
   }
 }
 
+function readSkippedLedger(stateDir: string, appId: string): string[] {
+  const path = skippedLedgerPath(stateDir, appId);
+  let fd: number;
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return [];
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new BotMemoryError(500, 'state_file_unreadable');
+    }
+    const maxLedgerBytes = 16 * 1024 * 1024;
+    if (stat.size > maxLedgerBytes) {
+      throw new BotMemoryError(500, 'state_file_unreadable');
+    }
+    const buf = readBoundedFileSync(fd, maxLedgerBytes);
+    if (!buf) {
+      throw new BotMemoryError(500, 'state_file_unreadable');
+    }
+    return buf
+      .toString('utf8')
+      .split('\n')
+      .filter((line) => line.length > 0);
+  } catch (err) {
+    if (err instanceof BotMemoryError) throw err;
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemoryState {
   const path = stateFilePath(stateDir, appId);
   let fd: number;
@@ -893,9 +1018,9 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     );
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
-    // R3-P2-05: ONLY ENOENT/ENOTDIR falls back to defaultState(). Any other read/permission/symlink
-    // error MUST fail closed so existing user settings, runSeq, and pendingSettlement are never clobbered.
-    if (code === 'ENOENT' || code === 'ENOTDIR') return defaultState();
+    // R3-P2-05 & R4: ONLY ENOENT falls back to defaultState(). ENOTDIR or any other
+    // read/permission/symlink error MUST fail closed so state is never clobbered.
+    if (code === 'ENOENT') return defaultState();
     logger.warn(`[bot-memory] state file unreadable (${code ?? 'unknown'}); failing closed`);
     throw new BotMemoryError(500, 'state_file_unreadable');
   }
@@ -939,9 +1064,13 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
   const processedTraces = Array.isArray(parsed.processedTraces)
     ? parsed.processedTraces.filter((v): v is string => typeof v === 'string').slice(-MAX_STATE_HISTORY)
     : [];
-  const skippedTraces = Array.isArray(parsed.skippedTraces)
-    ? parsed.skippedTraces.filter((v): v is string => typeof v === 'string').slice(-MAX_SKIPPED_TRACE_HISTORY)
+  const jsonSkippedTraces = Array.isArray(parsed.skippedTraces)
+    ? parsed.skippedTraces.filter((v): v is string => typeof v === 'string')
     : [];
+  const ledgerSkippedTraces = readSkippedLedger(stateDir, appId);
+  const skippedTraces = ledgerSkippedTraces.length > 0
+    ? [...new Set([...ledgerSkippedTraces, ...jsonSkippedTraces])]
+    : [...new Set(jsonSkippedTraces)];
   const skippedTraceWatermark = parseTraceScanCursor(parsed.skippedTraceWatermark);
   const traceScanCursor = parseTraceScanCursor(parsed.traceScanCursor);
   const activeRunId = typeof parsed.activeRunId === 'string' && parsed.activeRunId.length > 0 ? parsed.activeRunId : null;
@@ -986,7 +1115,7 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
   return {
     version: 1,
     autoCompile: {
-      enabled: typeof rawAuto?.enabled === 'boolean' ? rawAuto.enabled : true,
+      enabled: typeof rawAuto?.enabled === 'boolean' ? rawAuto.enabled : false,
       intervalMinutes,
     },
     autoCompileUserDisabled: parsed.autoCompileUserDisabled === true,
@@ -1019,6 +1148,8 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
 function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBotMemoryState): void {
   ensureStateDir(stateDir);
   const path = stateFilePath(stateDir, appId);
+  const ledgerPath = skippedLedgerPath(stateDir, appId);
+  const allSkippedTraces = [...new Set(state.skippedTraces.filter((k) => typeof k === 'string' && k.length > 0 && !k.includes('\n')))];
   const trimmed: PersistedBotMemoryState = {
     version: 1,
     autoCompile: {
@@ -1031,7 +1162,7 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
     autoCompileUserDisabled: state.autoCompileUserDisabled === true,
     processedInbox: [...new Set(state.processedInbox)].slice(-MAX_STATE_HISTORY),
     processedTraces: [...new Set(state.processedTraces)].slice(-MAX_STATE_HISTORY),
-    skippedTraces: [...new Set(state.skippedTraces)].slice(-MAX_SKIPPED_TRACE_HISTORY),
+    skippedTraces: allSkippedTraces.slice(-MAX_SKIPPED_TRACE_HISTORY),
     skippedTraceWatermark: state.skippedTraceWatermark,
     traceScanCursor: state.traceScanCursor,
     lastCompiledAt: state.lastCompiledAt,
@@ -1049,10 +1180,9 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
     lastLint: state.lastLint,
   };
 
-  // R3-P2-05: Enforce a strict <= 1.5 MiB UTF-8 serialized byte budget so the state file
-  // can NEVER grow past the 2 MiB read limit. Always preserve user config (`autoCompile`,
-  // `autoCompileUserDisabled`), `runSeq`, `latestRunGeneration`, `pendingSettlement`,
-  // `traceScanCursor`, and `skippedTraceWatermark`, trimming only oldest history keys.
+  // R3-P2-05 & R4-P2-1: Enforce a strict <= 1.5 MiB UTF-8 serialized byte budget on state.json
+  // while spilling any uncovered `skippedTraces` keys beyond state.json's budget into a companion
+  // ledger file so a blocked watermark NEVER drops uncovered skip keys and re-feeds old sessions.
   let serialized = JSON.stringify(trimmed, null, 2) + '\n';
   if (Buffer.byteLength(serialized, 'utf8') > MAX_STATE_WRITE_BYTES) {
     serialized = JSON.stringify(trimmed) + '\n';
@@ -1078,6 +1208,22 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
   }
   if (Buffer.byteLength(serialized, 'utf8') > MAX_STATE_WRITE_BYTES) {
     throw new BotMemoryError(500, 'state_write_failed');
+  }
+
+  const inJsonSkipped = new Set(trimmed.skippedTraces);
+  const spilledSkipped = allSkippedTraces.filter((k) => !inJsonSkipped.has(k));
+  if (spilledSkipped.length > 0) {
+    atomicWriteFileSync(ledgerPath, `${spilledSkipped.join('\n')}\n`, {
+      mode: 0o600,
+      followTargetSymlink: false,
+    });
+  } else {
+    try {
+      const ledgerSt = tryLstat(ledgerPath);
+      if (ledgerSt && ledgerSt.isFile() && !ledgerSt.isSymbolicLink()) {
+        unlinkSync(ledgerPath);
+      }
+    } catch { /* best effort */ }
   }
 
   atomicWriteFileSync(path, serialized, {
@@ -1899,6 +2045,89 @@ function hashRegularFileStreamBounded(absPath: string): { sha256: string; stat: 
   }
 }
 
+async function readGitIndexEntries(
+  canonicalRoot: string,
+  homeDir: string,
+  paths: readonly string[],
+): Promise<{ ok: true; entries: Record<string, PendingSettlementPreIndexEntry | null> } | { ok: false }> {
+  const unique = [...new Set(paths)].filter((p) => p.length > 0 && !hasDotGitSegment(p) && !p.startsWith('/'));
+  const entries: Record<string, PendingSettlementPreIndexEntry | null> = {};
+  for (const p of unique) entries[p] = null;
+  if (unique.length === 0) return { ok: true, entries };
+  const res = await execGitText(canonicalRoot, homeDir, ['ls-files', '--stage', '-z', '--', ...unique]);
+  if (!res.ok) return { ok: false };
+  for (const raw of res.stdout.split('\0')) {
+    if (!raw) continue;
+    const tabIdx = raw.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const metaParts = raw.slice(0, tabIdx).split(' ');
+    const relPath = raw.slice(tabIdx + 1);
+    const mode = metaParts[0] ?? '';
+    const blobSha = metaParts[1] ?? '';
+    if (mode && blobSha) {
+      entries[relPath] = { mode, blobSha };
+    }
+  }
+  return { ok: true, entries };
+}
+
+async function checkGitStagedConflicts(
+  canonicalRoot: string,
+  homeDir: string,
+  paths: readonly string[],
+  headStatus: 'present' | 'unborn',
+): Promise<{ ok: true } | { ok: false; error: string; status: number }> {
+  const unique = [...new Set(paths)].filter((p) => p.length > 0 && !hasDotGitSegment(p) && !p.startsWith('/'));
+  if (unique.length === 0) return { ok: true };
+  if (headStatus === 'present') {
+    const cachedDiff = await execGitText(canonicalRoot, homeDir, [
+      'diff',
+      '--cached',
+      '--name-only',
+      '-z',
+      '--',
+      ...unique,
+    ]);
+    if (!cachedDiff.ok) {
+      logger.warn(`[bot-memory] git diff --cached failed: ${cachedDiff.stderr.trim()}`);
+      return { ok: false, error: 'git_commit_failed', status: 500 };
+    }
+    if (cachedDiff.stdout.length > 0) {
+      return { ok: false, error: 'git_staged_conflict', status: 409 };
+    }
+  } else {
+    const stagedFiles = await execGitText(canonicalRoot, homeDir, [
+      'ls-files',
+      '--stage',
+      '-z',
+      '--',
+      ...unique,
+    ]);
+    if (!stagedFiles.ok) {
+      logger.warn(`[bot-memory] git ls-files --stage failed: ${stagedFiles.stderr.trim()}`);
+      return { ok: false, error: 'git_commit_failed', status: 500 };
+    }
+    if (stagedFiles.stdout.length > 0) {
+      return { ok: false, error: 'git_staged_conflict', status: 409 };
+    }
+  }
+  const unmerged = await execGitText(canonicalRoot, homeDir, [
+    'ls-files',
+    '--unmerged',
+    '-z',
+    '--',
+    ...unique,
+  ]);
+  if (!unmerged.ok) {
+    logger.warn(`[bot-memory] git ls-files --unmerged failed: ${unmerged.stderr.trim()}`);
+    return { ok: false, error: 'git_commit_failed', status: 500 };
+  }
+  if (unmerged.stdout.length > 0) {
+    return { ok: false, error: 'git_staged_conflict', status: 409 };
+  }
+  return { ok: true };
+}
+
 async function gitInitAndCommitInitial(
   canonicalRoot: string,
   homeDir: string,
@@ -1919,6 +2148,11 @@ async function gitInitAndCommitInitial(
       return headState.sha;
     }
   } else {
+    // R4-P1-09: Refuse `git init` if `.git` already exists in any form before claiming ownership.
+    const gitAbs = join(canonicalRoot, '.git');
+    if (tryLstat(gitAbs)) {
+      throw new BotMemoryError(409, 'wiki_dir_not_empty');
+    }
     createdGitHere = true;
     const init = await execGitText(canonicalRoot, homeDir, ['init', '-b', 'main']);
     if (!init.ok) {
@@ -1931,7 +2165,6 @@ async function gitInitAndCommitInitial(
     // R3-P1-06: Record `.git` (dev, ino) AND write a unique ownership marker file
     // `.git/.botmux-init-txn` immediately after `git init` succeeds so cleanup can
     // prove exclusive ownership and never delete a user-replaced `.git` directory.
-    const gitAbs = join(canonicalRoot, '.git');
     const gitSt = tryLstat(gitAbs);
     if (!gitSt || gitSt.isSymbolicLink() || !gitSt.isDirectory() || !isPathInsideRoot(canonicalWikiRealpath(gitAbs), canonicalRoot)) {
       throw new BotMemoryError(500, 'git_commit_failed');
@@ -1954,6 +2187,11 @@ async function gitInitAndCommitInitial(
     throw new BotMemoryError(500, 'git_commit_failed');
   }
   if (stage.stdout.length > 0) {
+    if (tx) tx.gitHasExternalIndexOrObjects = true;
+    throw new BotMemoryError(409, 'git_index_not_empty');
+  }
+  if (createdGitHere && hasAnyGitIndexOrObjects(join(canonicalRoot, '.git'))) {
+    if (tx) tx.gitHasExternalIndexOrObjects = true;
     throw new BotMemoryError(409, 'git_index_not_empty');
   }
 
@@ -1962,10 +2200,35 @@ async function gitInitAndCommitInitial(
     throw new BotMemoryError(500, 'git_commit_failed');
   }
 
+  const safeFileSet = new Set(safeFiles);
+  if (createdGitHere && tx) {
+    tx.stagedByInitFiles = [...safeFiles];
+  }
+
+  const verifyOnlyInitFilesStaged = async (): Promise<void> => {
+    if (!createdGitHere || !tx) return;
+    const postStage = await execGitText(canonicalRoot, homeDir, ['ls-files', '--stage', '-z']);
+    if (!postStage.ok) {
+      tx.gitHasExternalIndexOrObjects = true;
+      return;
+    }
+    for (const raw of postStage.stdout.split('\0')) {
+      if (!raw) continue;
+      const tabIdx = raw.indexOf('\t');
+      const relPath = tabIdx > 0 ? raw.slice(tabIdx + 1) : '';
+      if (!safeFileSet.has(relPath)) {
+        tx.gitHasExternalIndexOrObjects = true;
+        return;
+      }
+    }
+  };
+
   const add = await execGitText(canonicalRoot, homeDir, ['add', '--', ...safeFiles]);
   if (!add.ok) {
     logger.warn(`[bot-memory] git add failed during init: ${add.stderr.trim()}`);
-    if (!createdGitHere) {
+    if (createdGitHere) {
+      await verifyOnlyInitFilesStaged();
+    } else {
       const resetOk = await gitResetExactPaths(canonicalRoot, homeDir, safeFiles, 'unborn');
       if (!resetOk) {
         throw new BotMemoryError(500, 'git_reset_failed', { paths: safeFiles, indexDirty: true });
@@ -1985,7 +2248,9 @@ async function gitInitAndCommitInitial(
   ]);
   if (!commit.ok) {
     logger.warn(`[bot-memory] git commit failed during init: ${commit.stderr.trim()}`);
-    if (!createdGitHere) {
+    if (createdGitHere) {
+      await verifyOnlyInitFilesStaged();
+    } else {
       const resetOk = await gitResetExactPaths(canonicalRoot, homeDir, safeFiles, 'unborn');
       if (!resetOk) {
         throw new BotMemoryError(500, 'git_reset_failed', { paths: safeFiles, indexDirty: true });
@@ -2032,10 +2297,17 @@ async function gitCommitExactPaths(
   homeDir: string,
   paths: readonly string[],
   message: string,
-  opts?: { trailer?: string },
+  opts?: { trailer?: string; requireGitRepo?: boolean },
 ): Promise<GitCommitResult> {
   const repoState = await inspectGitRepoState(canonicalRoot, homeDir);
-  if (repoState === 'no_git') return { ok: true, sha: null, committed: false };
+  if (repoState === 'no_git') {
+    // R4-P1-08: When a batch locked `repoMode='git'`, disappearing `.git` MUST fail closed.
+    if (opts?.requireGitRepo) {
+      logger.warn(`[bot-memory] git repo disappeared before commit for ${canonicalRoot}`);
+      return { ok: false, error: 'git_commit_failed', status: 500 };
+    }
+    return { ok: true, sha: null, committed: false };
+  }
   if (repoState === 'git_error') {
     logger.warn(`[bot-memory] git repo state error for ${canonicalRoot}`);
     return { ok: false, error: 'git_commit_failed', status: 500 };
@@ -2049,51 +2321,9 @@ async function gitCommitExactPaths(
     logger.warn(`[bot-memory] git HEAD probe failed (${headState.detail}); refusing to mutate index`);
     return { ok: false, error: 'git_commit_failed', status: 500 };
   }
-  if (headState.status === 'present') {
-    const cachedDiff = await execGitText(canonicalRoot, homeDir, [
-      'diff',
-      '--cached',
-      '--name-only',
-      '-z',
-      '--',
-      ...unique,
-    ]);
-    if (!cachedDiff.ok) {
-      logger.warn(`[bot-memory] git diff --cached failed: ${cachedDiff.stderr.trim()}`);
-      return { ok: false, error: 'git_commit_failed', status: 500 };
-    }
-    if (cachedDiff.stdout.length > 0) {
-      return { ok: false, error: 'git_staged_conflict', status: 409 };
-    }
-  } else {
-    const stagedFiles = await execGitText(canonicalRoot, homeDir, [
-      'ls-files',
-      '--stage',
-      '-z',
-      '--',
-      ...unique,
-    ]);
-    if (!stagedFiles.ok) {
-      logger.warn(`[bot-memory] git ls-files --stage failed: ${stagedFiles.stderr.trim()}`);
-      return { ok: false, error: 'git_commit_failed', status: 500 };
-    }
-    if (stagedFiles.stdout.length > 0) {
-      return { ok: false, error: 'git_staged_conflict', status: 409 };
-    }
-  }
-  const unmerged = await execGitText(canonicalRoot, homeDir, [
-    'ls-files',
-    '--unmerged',
-    '-z',
-    '--',
-    ...unique,
-  ]);
-  if (!unmerged.ok) {
-    logger.warn(`[bot-memory] git ls-files --unmerged failed: ${unmerged.stderr.trim()}`);
-    return { ok: false, error: 'git_commit_failed', status: 500 };
-  }
-  if (unmerged.stdout.length > 0) {
-    return { ok: false, error: 'git_staged_conflict', status: 409 };
+  const conflictCheck = await checkGitStagedConflicts(canonicalRoot, homeDir, unique, headState.status);
+  if (!conflictCheck.ok) {
+    return conflictCheck;
   }
 
   const existing: string[] = [];
@@ -2187,8 +2417,8 @@ type BackupEntry =
   | { existed: false; sha256?: undefined };
 
 type PostWriteExpectation =
-  | { existed: true; sha256: string }
-  | { existed: false; sha256?: undefined };
+  | { existed: true; sha256: string; blobSha: string }
+  | { existed: false; sha256?: undefined; blobSha?: undefined };
 
 class WikiBackupTracker {
   private readonly files = new Map<string, BackupEntry>();
@@ -2210,9 +2440,11 @@ class WikiBackupTracker {
   }
 
   recordWritten(relPath: string, content: string | Buffer): void {
+    const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
     this.postWrite.set(relPath, {
       existed: true,
-      sha256: sha256Hex(content),
+      sha256: sha256Hex(buf),
+      blobSha: computeGitBlobObjectId(buf, 40),
     });
   }
 
@@ -2268,22 +2500,47 @@ class WikiBackupTracker {
   }
 
   /**
-   * R3-P1-05: Materializes a crash-safe recovery journal under `journalDir` (outside wiki)
-   * capturing every snapshotted pre-transaction file and its post-write expected SHA-256.
+   * R3-P1-05 & R4-P1-04 & R4-P1-07: Materializes a crash-safe write-ahead recovery journal
+   * under trusted `stateDir/journals/<batchId>` BEFORE (or updated after) disk mutations.
+   * Writes `.botmux-journal-txn` ownership marker and verifies every copied backup SHA-256.
    */
-  writeRecoveryJournal(journalDir: string): {
+  writeRecoveryJournal(
+    stateDir: string,
+    batchId: string,
+    opts?: { includeUnwrittenSnapshots?: boolean },
+  ): {
+    journalDir: string;
+    journalDirIdentity: DirIdentity;
     entries: PendingSettlementJournalEntry[];
     expectedFiles: PendingSettlementFileExpectation[];
     createdDirs: string[];
     rootIdentity: DirIdentity;
   } {
+    const journalDir = resolveTrustedJournalDir(stateDir, batchId);
+    if (!journalDir) {
+      throw new BotMemoryError(500, 'state_write_failed');
+    }
+    const journalsRoot = join(stateDir, 'journals');
+    mkdirSync(journalsRoot, { recursive: true, mode: 0o700 });
+    const rootSt = tryLstat(journalsRoot);
+    if (!rootSt || rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+      throw new BotMemoryError(500, 'state_write_failed');
+    }
     mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+    const jSt = tryLstat(journalDir);
+    if (!jSt || jSt.isSymbolicLink() || !jSt.isDirectory()) {
+      throw new BotMemoryError(500, 'state_write_failed');
+    }
+    atomicWriteFileSync(join(journalDir, JOURNAL_TXN_MARKER), `${batchId}\n`, {
+      mode: 0o600,
+      followTargetSymlink: false,
+    });
     const entries: PendingSettlementJournalEntry[] = [];
     const expectedFiles: PendingSettlementFileExpectation[] = [];
     let fileIdx = 0;
     for (const [relPath, pre] of this.files.entries()) {
       const post = this.postWrite.get(relPath);
-      if (!post) continue;
+      if (!post && !opts?.includeUnwrittenSnapshots) continue;
       let backupFileName: string | undefined;
       if (pre.existed) {
         backupFileName = `f-${fileIdx}.bak`;
@@ -2294,8 +2551,13 @@ class WikiBackupTracker {
         } else {
           atomicWriteFileSync(dst, pre.content!, { mode: 0o600, followTargetSymlink: false });
         }
+        const verified = hashRegularFileStreamBounded(dst);
+        if (!verified || verified.sha256 !== pre.sha256) {
+          throw new BotMemoryError(500, 'state_write_failed');
+        }
       }
-      const postSha256 = post.existed ? post.sha256 : null;
+      const postSha256 = post ? (post.existed ? post.sha256 : null) : null;
+      const postBlobSha = post ? (post.existed ? post.blobSha : null) : null;
       entries.push({
         relPath,
         existedBefore: pre.existed,
@@ -2303,14 +2565,61 @@ class WikiBackupTracker {
         ...(backupFileName ? { backupFileName } : {}),
         preSha256: pre.existed ? pre.sha256 : null,
         postSha256,
+        postBlobSha,
       });
-      expectedFiles.push({ relPath, postSha256 });
+      if (post) {
+        expectedFiles.push({ relPath, postSha256, postBlobSha });
+      }
+    }
+    return {
+      journalDir,
+      journalDirIdentity: { dev: jSt.dev, ino: jSt.ino },
+      entries,
+      expectedFiles,
+      createdDirs: this.createdDirs.map((d) => d.relDir),
+      rootIdentity: this.dirIdentities.get('')!,
+    };
+  }
+
+  /**
+   * Builds updated post-write journal entries/expectations reusing previously written
+   * pre-write backup filenames so Phase 3 can write WAL before disk mutations and then
+   * advance pendingSettlement to `stage: 'committing'` once writes finish.
+   */
+  buildUpdatedJournalExpectations(
+    priorEntries: readonly PendingSettlementJournalEntry[],
+  ): {
+    entries: PendingSettlementJournalEntry[];
+    expectedFiles: PendingSettlementFileExpectation[];
+    createdDirs: string[];
+  } {
+    const backupNameByPath = new Map<string, string>();
+    for (const e of priorEntries) {
+      if (e.backupFileName) backupNameByPath.set(e.relPath, e.backupFileName);
+    }
+    const entries: PendingSettlementJournalEntry[] = [];
+    const expectedFiles: PendingSettlementFileExpectation[] = [];
+    for (const [relPath, pre] of this.files.entries()) {
+      const post = this.postWrite.get(relPath);
+      if (!post) continue;
+      const postSha256 = post.existed ? post.sha256 : null;
+      const postBlobSha = post.existed ? post.blobSha : null;
+      const backupFileName = backupNameByPath.get(relPath);
+      entries.push({
+        relPath,
+        existedBefore: pre.existed,
+        ...(pre.existed ? { mode: pre.mode } : {}),
+        ...(backupFileName ? { backupFileName } : {}),
+        preSha256: pre.existed ? pre.sha256 : null,
+        postSha256,
+        postBlobSha,
+      });
+      expectedFiles.push({ relPath, postSha256, postBlobSha });
     }
     return {
       entries,
       expectedFiles,
       createdDirs: this.createdDirs.map((d) => d.relDir),
-      rootIdentity: this.dirIdentities.get('')!,
     };
   }
 
@@ -2417,6 +2726,19 @@ class WikiBackupTracker {
         const abs = verified.absPath;
         const post = this.postWrite.get(relPath);
         const cur = tryLstat(abs);
+
+        // If the file is already at its exact pre-transaction state (e.g. an error
+        // occurred before this planned file was mutated), leave it untouched.
+        if (state.existed) {
+          if (cur && !cur.isSymbolicLink() && cur.isFile()) {
+            const preCheck = hashRegularFileStreamBounded(abs);
+            if (preCheck && preCheck.sha256 === state.sha256) {
+              continue;
+            }
+          }
+        } else if (!cur) {
+          continue;
+        }
 
         if (post) {
           if (post.existed) {
@@ -3202,6 +3524,12 @@ function hasLoadableTraceContent(
   sessionDir: string,
   meta: Pick<OncallTraceMeta, 'sessionId' | 'chatId' | 'larkAppId'>,
 ): boolean {
+  // R4-P1-11: Unify discovery & loading predicates! If summary.json is oversized (> 512 KiB)
+  // or a symlink/non-regular file, `loadPendingTraceMaterial()` rejects it — so discovery MUST
+  // also reject it to prevent wrap-around starvation on 200 unloadable prefix directories.
+  const summaryFp = fingerprintRegularFileOptional(join(sessionDir, 'summary.json'), MAX_TRACE_META_BYTES);
+  if (!summaryFp) return false;
+
   let hasAnyFile = false;
   for (const name of ['summary.json', 'events.jsonl']) {
     const st = tryLstat(join(sessionDir, name));
@@ -3213,12 +3541,12 @@ function hasLoadableTraceContent(
   if (!hasAnyFile) return false;
   // R3-P1-08: Exclude directories that only contain `session_closed` or empty/unusable
   // metadata so unloadable prefixes cannot fill the 200-candidate cap and starve later traces.
-  const { fullText } = readFullTraceSessionTextWithFingerprint(
+  const { fullText, eventsFingerprint } = readFullTraceSessionTextWithFingerprint(
     sessionDir,
     meta,
     sanitizeCompiledText,
   );
-  return fullText.trim().length > 0;
+  return Boolean(eventsFingerprint) && fullText.trim().length > 0;
 }
 
 interface ReadableInboxFile {
@@ -3415,19 +3743,80 @@ export type TrustedSessionMatch =
   | { status: 'absent' }
   | { status: 'conflict'; reason: string };
 
+export interface TrustedSessionIndex {
+  byId: Map<string, StoredSessionItem>;
+  byDir: Map<string, StoredSessionItem>;
+  conflictedDirs: Set<string>;
+}
+
+function normalizeTraceDirKey(dirPath: string): string {
+  const canon = canonicalizeMaybeMissing(dirPath.trim());
+  return process.platform === 'darwin' || process.platform === 'win32'
+    ? canon.toLowerCase()
+    : canon;
+}
+
+function buildTrustedSessionIndex(sessions: StoredSessionList): {
+  restrictedSessions: Set<string>;
+  trustedIndex: TrustedSessionIndex;
+} {
+  const restrictedSessions = new Set<string>();
+  const byId = new Map<string, StoredSessionItem>();
+  const byDir = new Map<string, StoredSessionItem>();
+  const conflictedDirs = new Set<string>();
+  for (const s of sessions) {
+    if (typeof s.sessionId !== 'string' || !s.sessionId) continue;
+    if (s.protectedResults === true) {
+      restrictedSessions.add(s.sessionId);
+    }
+    // R3-P1-01 & R4-P1-01: Index ALL stored sessions by BOTH sessionId AND canonical
+    // `oncallTraceDir` (including other apps) so renaming sessionId inside a known
+    // directory or cross-app/cross-chat collisions ALWAYS yield `conflict`.
+    byId.set(s.sessionId, s);
+    if (typeof s.oncallTraceDir === 'string' && s.oncallTraceDir.trim().length > 0) {
+      const dirKey = normalizeTraceDirKey(s.oncallTraceDir);
+      const existing = byDir.get(dirKey);
+      if (existing && existing.sessionId !== s.sessionId) {
+        conflictedDirs.add(dirKey);
+      } else {
+        byDir.set(dirKey, s);
+      }
+    }
+  }
+  return {
+    restrictedSessions,
+    trustedIndex: { byId, byDir, conflictedDirs },
+  };
+}
+
 /**
- * R3-P1-01: Tri-state trusted-session identity verifier.
- * Distinguishes `matched`, `absent`, and `conflict`. Any conflict on `larkAppId`,
- * `sessionId`, `chatId`, `chatType`, or registered `oncallTraceDir` MUST be rejected
- * outright — callers must NEVER fall back to trusting disk `meta.json` declarations.
+ * R3-P1-01 & R4-P1-01: Bidirectional tri-state trusted-session identity verifier.
+ * Checks BOTH `sessionId` -> session AND canonical `realSessionDir` -> session.
+ * Any conflict on `larkAppId`, `sessionId`, `chatId`, `chatType`, or `oncallTraceDir`
+ * (including a trusted directory whose `meta.json` was altered to claim an unregistered
+ * sessionId) MUST be rejected outright — callers never fall back to trusting disk meta.
  */
 function recoverTrustedSessionForTrace(
   appId: string,
   meta: OncallTraceMeta,
   realSessionDir: string,
-  trustedSessionById: ReadonlyMap<string, StoredSessionItem>,
+  trustedIndex: TrustedSessionIndex,
 ): TrustedSessionMatch {
-  const s = trustedSessionById.get(meta.sessionId);
+  const dirKey = normalizeTraceDirKey(realSessionDir);
+  if (trustedIndex.conflictedDirs.has(dirKey)) {
+    return { status: 'conflict', reason: 'trace_dir_ambiguous' };
+  }
+  const byDir = trustedIndex.byDir.get(dirKey);
+  const byId = trustedIndex.byId.get(meta.sessionId);
+  if (byDir) {
+    if (byDir.sessionId !== meta.sessionId) {
+      return { status: 'conflict', reason: 'trace_dir_owner_mismatch' };
+    }
+    if (byDir.larkAppId && byDir.larkAppId !== appId) {
+      return { status: 'conflict', reason: 'lark_app_mismatch' };
+    }
+  }
+  const s = byId ?? byDir;
   if (!s) return { status: 'absent' };
   if (s.sessionId !== meta.sessionId) {
     return { status: 'conflict', reason: 'session_id_mismatch' };
@@ -3486,19 +3875,20 @@ interface TraceDiscoveryResult {
   safeSkippedWatermark: TraceScanCursor | null;
   coveredSkippedKeys: Set<string>;
   restrictedSessions: Set<string>;
-  trustedSessionById: Map<string, StoredSessionItem>;
+  trustedIndex: TrustedSessionIndex;
 }
 
 /**
- * R2-P1-02 / R2-P1-08 / R2-P2-02 / R3-P1-01 / R3-P1-08 / R3-P2-01:
+ * R2-P1-02 / R2-P1-08 / R2-P2-02 / R3-P1-01 / R3-P1-08 / R3-P2-01 / R4-P1-01 / R4-P2-02:
  * Lightweight candidate discovery strictly separated from content loading:
  * - `readOncallTraces()` is used ONLY for restricted-session discovery and topic/dir clues;
  *   every candidate MUST pass disk `meta.json` validation (`!expired`, `!protectedGap`,
- *   no `pendingAppend`, `larkAppId === appId`, tri-state trusted-session match with zero
- *   conflict, policy eligibility, loadable non-empty content).
+ *   no `pendingAppend`, `larkAppId === appId`, bidirectional trusted-session match with zero
+ *   conflict, policy eligibility, unified loadable content check).
  * - Persisted `traceScanCursor` resumes across 20,000-dir / 5s budgets and wraps cleanly.
- * - Computes a strictly safe contiguous prefix `safeSkippedWatermark` before any active or
- *   unprocessed session so `skippedTraces` compaction never drops history prematurely.
+ * - Computes a strictly safe contiguous prefix `safeSkippedWatermark` before ANY active,
+ *   unadmitted, protected, unreadable, or unprocessed session so `skippedTraces` compaction
+ *   never skips future-eligible traces or drops uncovered keys prematurely.
  */
 async function discoverPendingTraceCandidates(
   appId: string,
@@ -3510,6 +3900,11 @@ async function discoverPendingTraceCandidates(
   skippedWatermark: TraceScanCursor | null,
   initialCursor: TraceScanCursor | null,
 ): Promise<TraceDiscoveryResult> {
+  const emptyTrustedIndex: TrustedSessionIndex = {
+    byId: new Map(),
+    byDir: new Map(),
+    conflictedDirs: new Set(),
+  };
   const empty: TraceDiscoveryResult = {
     candidates: [],
     nextCursor: initialCursor,
@@ -3519,7 +3914,7 @@ async function discoverPendingTraceCandidates(
     safeSkippedWatermark: null,
     coveredSkippedKeys: new Set(),
     restrictedSessions: new Set(),
-    trustedSessionById: new Map(),
+    trustedIndex: emptyTrustedIndex,
   };
   if (!traceState.traceSupported || !traceState.traceEnabled || !traceState.resolvedTraceDir) {
     return empty;
@@ -3537,8 +3932,8 @@ async function discoverPendingTraceCandidates(
     }
   };
 
-  const restrictedSessions = new Set<string>();
-  const trustedSessionById = new Map<string, StoredSessionItem>();
+  let restrictedSessions = new Set<string>();
+  let trustedIndex: TrustedSessionIndex = emptyTrustedIndex;
   const topicHintBySessionId = new Map<string, string>();
   const hintedTraceDirs: Array<{ day: string; folder: string; sessionAbs: string }> = [];
 
@@ -3549,15 +3944,9 @@ async function discoverPendingTraceCandidates(
     } catch {
       return empty;
     }
-    for (const s of sessions) {
-      if (typeof s.sessionId !== 'string' || !s.sessionId) continue;
-      if (s.protectedResults === true) {
-        restrictedSessions.add(s.sessionId);
-      }
-      // R3-P1-01: Index ALL stored sessions by sessionId (including other apps) so
-      // cross-app or cross-chat identity collisions yield `conflict` instead of `absent`.
-      trustedSessionById.set(s.sessionId, s);
-    }
+    const built = buildTrustedSessionIndex(sessions);
+    restrictedSessions = built.restrictedSessions;
+    trustedIndex = built.trustedIndex;
   }
 
   const rootAbs = traceState.resolvedTraceDir;
@@ -3576,7 +3965,7 @@ async function discoverPendingTraceCandidates(
           if (row.topic) {
             topicHintBySessionId.set(row.sessionId, row.topic);
           }
-          const sess = trustedSessionById.get(row.sessionId);
+          const sess = trustedIndex.byId.get(row.sessionId);
           if (sess?.oncallTraceDir && (!sess.larkAppId || sess.larkAppId === appId)) {
             const folder = basename(sess.oncallTraceDir);
             const day = basename(dirname(sess.oncallTraceDir));
@@ -3603,8 +3992,9 @@ async function discoverPendingTraceCandidates(
       ? initialCursor
       : null;
 
-  // R3-P2-01: Only advance `skippedTraceWatermark` when our ordered scan starts at or
-  // before `activeWatermark` (zero unvisited prefix gap).
+  // R3-P2-01 & R4-P2-02: Only advance `skippedTraceWatermark` when our ordered scan starts at or
+  // before `activeWatermark` (zero unvisited prefix gap), and stop strictly before ANY active,
+  // unadmitted, protected, unreadable, or pending session.
   const canAdvanceSkippedWatermark =
     startCursor === null
     || (activeWatermark !== null && compareCursorPos(startCursor.day, startCursor.folder, activeWatermark.day, activeWatermark.folder) <= 0);
@@ -3630,20 +4020,23 @@ async function discoverPendingTraceCandidates(
       realSessionDir = canonicalWikiRealpath(sessionAbs);
       if (!isPathInsideRoot(realSessionDir, rootAbs)) return;
     } catch {
+      markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
     const metaRead = safeReadTraceMetaWithFingerprint(realSessionDir);
-    if (!metaRead) return;
+    if (!metaRead) {
+      // Unreadable / temporarily corrupt meta.json could recover later; watermark must not cross it.
+      markEarliestUnresolved(day, folder, fromOrderedScan);
+      return;
+    }
     const { meta } = metaRead;
     if (meta.larkAppId !== appId) return;
+    if (meta.expired === true) return;
     if (
-      meta.expired === true
-      || (meta as { protectedGap?: boolean }).protectedGap === true
+      (meta as { protectedGap?: boolean }).protectedGap === true
       || (meta as { pendingAppend?: unknown }).pendingAppend !== undefined
     ) {
-      if ((meta as { pendingAppend?: unknown }).pendingAppend !== undefined) {
-        markEarliestUnresolved(day, folder, fromOrderedScan);
-      }
+      markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
 
@@ -3694,17 +4087,17 @@ async function discoverPendingTraceCandidates(
       }
     }
 
-    if (
-      restrictedSessions.has(meta.sessionId)
-      || isTraceKeyAlreadyConsumed(meta.sessionId, traceKey, processedTraces, skippedTraces)
-      || coveredByWatermark
-    ) {
+    if (isTraceKeyAlreadyConsumed(meta.sessionId, traceKey, processedTraces, skippedTraces) || coveredByWatermark) {
       return;
     }
-    if (isProtectedSession(meta.sessionId)) return;
+    if (restrictedSessions.has(meta.sessionId) || isProtectedSession(meta.sessionId)) {
+      markEarliestUnresolved(day, folder, fromOrderedScan);
+      return;
+    }
 
-    const trust = recoverTrustedSessionForTrace(appId, meta, realSessionDir, trustedSessionById);
+    const trust = recoverTrustedSessionForTrace(appId, meta, realSessionDir, trustedIndex);
     if (trust.status === 'conflict') {
+      markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
     const trustedSess = trust.status === 'matched' ? trust.session : undefined;
@@ -3715,14 +4108,20 @@ async function discoverPendingTraceCandidates(
           ? trustedSess.chatType
           : undefined;
     if (recoveredChatType !== 'group' && recoveredChatType !== 'p2p') {
+      markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
     const chatId = trustedSess?.chatId || meta.chatId;
     const chatName = meta.chatName || trustedSess?.chatDisplayName;
     if (!isTraceEligibleUnderPolicy(bot, policy, { chatId, chatType: recoveredChatType, chatName })) {
+      // R4-P2-02: A closed session currently excluded by policy (e.g. private chat while
+      // `traceIncludePrivate=false`) may become eligible if policy later relaxes — watermark
+      // MUST NOT cross it!
+      markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
     if (!hasLoadableTraceContent(realSessionDir, meta)) {
+      markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
 
@@ -3755,7 +4154,7 @@ async function discoverPendingTraceCandidates(
       safeSkippedWatermark: null,
       coveredSkippedKeys: new Set(),
       restrictedSessions,
-      trustedSessionById,
+      trustedIndex,
     };
   }
 
@@ -3892,7 +4291,7 @@ async function discoverPendingTraceCandidates(
     safeSkippedWatermark,
     coveredSkippedKeys,
     restrictedSessions,
-    trustedSessionById,
+    trustedIndex,
   };
 }
 
@@ -3906,7 +4305,7 @@ function loadPendingTraceMaterial(
   bot: BotConfig,
   policy: BotMemoryTracePolicySnapshot,
   restrictedSessions: ReadonlySet<string>,
-  trustedSessionById: ReadonlyMap<string, StoredSessionItem>,
+  trustedIndex: TrustedSessionIndex,
   protection: ProtectedResultStore,
   traceRoot: string,
 ): PendingTraceMaterial | undefined {
@@ -3938,7 +4337,7 @@ function loadPendingTraceMaterial(
     return undefined;
   }
 
-  const trust = recoverTrustedSessionForTrace(appId, meta, realSessionDir, trustedSessionById);
+  const trust = recoverTrustedSessionForTrace(appId, meta, realSessionDir, trustedIndex);
   if (trust.status === 'conflict') return undefined;
   const trustedSess = trust.status === 'matched' ? trust.session : undefined;
 
@@ -4019,7 +4418,7 @@ function verifyTraceSessionSnapshot(
   liveBot: BotConfig,
   livePolicy: BotMemoryTracePolicySnapshot,
   liveRestrictedSessions: ReadonlySet<string>,
-  liveTrustedSessionById: ReadonlyMap<string, StoredSessionItem>,
+  liveTrustedIndex: TrustedSessionIndex,
   liveProtection: ProtectedResultStore,
 ): void {
   if (!livePolicy.traceDir) {
@@ -4085,8 +4484,8 @@ function verifyTraceSessionSnapshot(
     throw new BotMemoryError(409, 'conflict');
   }
 
-  // R3-P1-01: Re-check latest trusted session store for any identity conflict.
-  const trust = recoverTrustedSessionForTrace(appId, meta, realSessionDir, liveTrustedSessionById);
+  // R3-P1-01 & R4-P1-01: Re-check latest trusted session store bidirectionally for any conflict.
+  const trust = recoverTrustedSessionForTrace(appId, meta, realSessionDir, liveTrustedIndex);
   if (trust.status === 'conflict') {
     throw new BotMemoryError(409, 'configuration_changed');
   }
@@ -4179,17 +4578,128 @@ async function persistTraceScanStateIfChanged(
   }
 }
 
-function removeJournalDirBestEffort(journalDir?: string): void {
-  if (!journalDir) return;
-  try {
-    rmSync(journalDir, { recursive: true, force: true });
-  } catch { /* best effort */ }
+function resolveTrustedJournalDir(stateDir: string, batchId: string): string | null {
+  if (typeof batchId !== 'string' || !JOURNAL_BATCH_ID_RE.test(batchId)) {
+    return null;
+  }
+  const resolvedState = resolve(stateDir);
+  const journalsRoot = join(resolvedState, 'journals');
+  const candidate = join(journalsRoot, batchId);
+  if (!isPathInsideRoot(candidate, journalsRoot) || candidate === journalsRoot) {
+    return null;
+  }
+  return candidate;
 }
 
-function restorePendingSettlementFromJournal(
+function verifyTrustedJournalDir(
+  stateDir: string,
+  batchId: string,
+  expectedIdentity?: { dev: number; ino: number },
+): string | null {
+  const dir = resolveTrustedJournalDir(stateDir, batchId);
+  if (!dir) return null;
+  const resolvedState = resolve(stateDir);
+  const journalsRoot = join(resolvedState, 'journals');
+  const stateSt = tryLstat(resolvedState);
+  const journalsSt = tryLstat(journalsRoot);
+  const dirSt = tryLstat(dir);
+  if (
+    !stateSt || stateSt.isSymbolicLink() || !stateSt.isDirectory()
+    || !journalsSt || journalsSt.isSymbolicLink() || !journalsSt.isDirectory()
+    || !dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()
+  ) {
+    return null;
+  }
+  if (expectedIdentity && (dirSt.dev !== expectedIdentity.dev || dirSt.ino !== expectedIdentity.ino)) {
+    return null;
+  }
+  let realJournals: string;
+  let realDir: string;
+  try {
+    realJournals = canonicalWikiRealpath(journalsRoot);
+    realDir = canonicalWikiRealpath(dir);
+  } catch {
+    return null;
+  }
+  if (!isPathInsideRoot(realDir, realJournals) || realDir === realJournals) {
+    return null;
+  }
+  const markerAbs = join(dir, JOURNAL_TXN_MARKER);
+  const markerSt = tryLstat(markerAbs);
+  if (!markerSt || markerSt.isSymbolicLink() || !markerSt.isFile() || markerSt.size > 256) {
+    return null;
+  }
+  try {
+    const token = readBoundedRegularFile(markerAbs, 256).buf.toString('utf8').trim();
+    if (token !== batchId) return null;
+  } catch {
+    return null;
+  }
+  return dir;
+}
+
+/**
+ * R4-P1-07: Safe, ownership-verified journal cleanup.
+ * Derives path strictly from trusted `stateDir` + validated `batchId`, verifies parent chain,
+ * directory identity, and `.botmux-journal-txn` marker, unlinks ONLY registered batch backup
+ * files + marker, and removes the directory ONLY if empty (unknown files are NEVER deleted).
+ */
+function cleanupTrustedJournalDir(
+  stateDir: string,
+  batchId: string,
+  entries?: readonly PendingSettlementJournalEntry[],
+  expectedIdentity?: { dev: number; ino: number },
+): void {
+  const dir = verifyTrustedJournalDir(stateDir, batchId, expectedIdentity);
+  if (!dir) return;
+  const registeredNames = new Set<string>([JOURNAL_TXN_MARKER]);
+  if (entries) {
+    for (const e of entries) {
+      if (e.backupFileName && JOURNAL_BACKUP_NAME_RE.test(e.backupFileName)) {
+        registeredNames.add(e.backupFileName);
+      }
+    }
+  }
+  for (const name of registeredNames) {
+    try {
+      const abs = join(dir, name);
+      const st = tryLstat(abs);
+      if (st && !st.isSymbolicLink() && st.isFile()) {
+        unlinkSync(abs);
+      }
+    } catch { /* best effort */ }
+  }
+  try {
+    if (isDirEmpty(dir)) {
+      rmdirSync(dir);
+    }
+  } catch { /* best effort: preserve any unknown files */ }
+}
+
+interface ValidatedJournalRestorePlan {
+  journalDir: string | null;
+  sourcesToRestore: Array<{
+    entry: PendingSettlementJournalEntry;
+    absPath: string;
+    backupAbsPath: string;
+  }>;
+  createdFilesToDelete: Array<{
+    entry: PendingSettlementJournalEntry;
+    absPath: string;
+  }>;
+}
+
+/**
+ * R4-P1-06: Phase A (zero-mutation pre-validation) for journal restoration.
+ * Verifies root identity, trusted journal ownership, EVERY target file's current disk state,
+ * AND every required backup file's existence and exact `preSha256` BEFORE modifying or deleting
+ * a single file (so an untracked inbox archive is NEVER deleted if source backup is missing/corrupt).
+ */
+function validatePendingSettlementJournalRestore(
   canonicalRoot: string,
   pending: PendingCompileSettlement,
-): boolean {
+  stateDir: string,
+): ValidatedJournalRestorePlan | null {
   if (pending.rootIdentity) {
     const rootNow = tryLstat(canonicalRoot);
     if (
@@ -4200,130 +4710,407 @@ function restorePendingSettlementFromJournal(
       || rootNow.ino !== pending.rootIdentity.ino
     ) {
       logger.warn('[bot-memory] pendingSettlement journal restore aborted: root directory identity changed');
-      return false;
+      return null;
     }
   }
 
   const entries = pending.journalEntries;
   if (!entries || entries.length === 0) {
-    // No journal entries recorded: verify none of the uncommitted expected post-write artifacts remain on disk.
     for (const exp of pending.expectedFiles) {
       let abs: string;
       try {
         abs = resolveAndVerifyRelativePath(canonicalRoot, exp.relPath, { mustExist: false }).absPath;
       } catch {
-        return false;
+        return null;
       }
       const cur = tryLstat(abs);
       if (exp.postSha256 !== null && cur && cur.isFile() && !cur.isSymbolicLink()) {
         const hashed = hashRegularFileStreamBounded(abs);
         if (hashed && hashed.sha256 === exp.postSha256) {
-          // Uncommitted artifact is still on disk with no recovery journal to undo it.
-          return false;
+          return null;
         }
       }
     }
-    return true;
+    return { journalDir: null, sourcesToRestore: [], createdFilesToDelete: [] };
   }
 
-  let incomplete = false;
+  const needsBackupDir = entries.some((e) => e.existedBefore);
+  let trustedJournalDir: string | null = null;
+  if (needsBackupDir) {
+    trustedJournalDir = verifyTrustedJournalDir(stateDir, pending.batchId, pending.journalDirIdentity);
+    if (!trustedJournalDir) {
+      logger.warn(`[bot-memory] pendingSettlement journal ownership check failed for batch=${pending.batchId}`);
+      return null;
+    }
+  }
+
+  const sourcesToRestore: ValidatedJournalRestorePlan['sourcesToRestore'] = [];
+  const createdFilesToDelete: ValidatedJournalRestorePlan['createdFilesToDelete'] = [];
+  const isApplyingStage = pending.stage === 'applying';
+
   for (const entry of entries) {
     let verified: ReturnType<typeof resolveAndVerifyRelativePath>;
     try {
       verified = resolveAndVerifyRelativePath(canonicalRoot, entry.relPath, { mustExist: false });
     } catch {
-      incomplete = true;
-      continue;
+      return null;
     }
     const abs = verified.absPath;
     const cur = tryLstat(abs);
     let curSha256: string | null = null;
     if (cur) {
       if (cur.isSymbolicLink() || !cur.isFile()) {
-        incomplete = true;
-        continue;
+        return null;
       }
       const hashed = hashRegularFileStreamBounded(abs);
       if (!hashed) {
-        incomplete = true;
-        continue;
+        return null;
       }
       curSha256 = hashed.sha256;
     }
 
-    // Already matches pre-transaction state -> nothing to restore for this file.
+    // Already at pre-transaction state -> nothing to mutate for this file.
     if (curSha256 === entry.preSha256) {
       continue;
     }
 
-    // Non-destructive guard: only revert if current disk content STILL matches this transaction's post-write version.
-    if (curSha256 !== entry.postSha256) {
-      logger.warn(`[bot-memory] pendingSettlement restore skipped ${entry.relPath}: external edit detected`);
-      incomplete = true;
-      continue;
+    // Non-destructive guard: in 'committing' stage, current disk content MUST match this
+    // batch's exact postSha256 (otherwise external edit occurred). In 'applying' stage
+    // (crash mid-write), if postSha256 is recorded it must match postSha256.
+    if (!isApplyingStage || entry.postSha256 !== null) {
+      if (curSha256 !== entry.postSha256) {
+        logger.warn(`[bot-memory] pendingSettlement restore aborted: external edit detected on ${entry.relPath}`);
+        return null;
+      }
+    } else if (curSha256 !== null && entry.existedBefore) {
+      // Applying stage crashed before postSha256 was recorded on an existing file that changed;
+      // fail closed rather than risking overwriting an external edit.
+      return null;
     }
 
     if (entry.existedBefore) {
-      if (!pending.journalDir || !entry.backupFileName) {
-        incomplete = true;
-        continue;
+      if (
+        !trustedJournalDir
+        || !entry.backupFileName
+        || !JOURNAL_BACKUP_NAME_RE.test(entry.backupFileName)
+        || entry.preSha256 === null
+      ) {
+        return null;
       }
-      const src = join(pending.journalDir, entry.backupFileName);
+      const src = join(trustedJournalDir, entry.backupFileName);
       const srcSt = tryLstat(src);
       if (!srcSt || srcSt.isSymbolicLink() || !srcSt.isFile()) {
-        incomplete = true;
-        continue;
+        return null;
       }
-      const parentAbs = dirname(abs);
-      try {
-        mkdirSync(parentAbs, { recursive: true, mode: 0o755 });
-        const tmpDest = `${abs}.jrestore-${process.pid}-${randomBytes(4).toString('hex')}`;
-        try {
-          copyFileSync(src, tmpDest);
-          if (entry.mode !== undefined) {
-            try { chmodSync(tmpDest, entry.mode); } catch { /* best effort */ }
-          }
-          renameSync(tmpDest, abs);
-        } catch (err) {
-          try { unlinkSync(tmpDest); } catch { /* ignore */ }
-          throw err;
-        }
-      } catch {
-        incomplete = true;
+      const bakHashed = hashRegularFileStreamBounded(src);
+      if (!bakHashed || bakHashed.sha256 !== entry.preSha256) {
+        logger.warn(`[bot-memory] pendingSettlement backup digest mismatch for ${entry.relPath}; aborting restore`);
+        return null;
       }
+      sourcesToRestore.push({ entry, absPath: abs, backupAbsPath: src });
     } else if (cur && cur.isFile() && !cur.isSymbolicLink()) {
-      try {
-        unlinkSync(abs);
-      } catch {
-        incomplete = true;
-      }
+      createdFilesToDelete.push({ entry, absPath: abs });
     }
   }
 
-  if (!incomplete && pending.createdDirs) {
+  return {
+    journalDir: trustedJournalDir,
+    sourcesToRestore,
+    createdFilesToDelete,
+  };
+}
+
+function executePendingSettlementJournalRestore(
+  canonicalRoot: string,
+  pending: PendingCompileSettlement,
+  plan: ValidatedJournalRestorePlan,
+): boolean {
+  // Phase B: Restore ALL pre-existing source files FIRST and verify each restored SHA-256.
+  // If ANY source restore fails, STOP immediately without deleting any created/archived copy!
+  for (const item of plan.sourcesToRestore) {
+    const parentAbs = dirname(item.absPath);
+    try {
+      mkdirSync(parentAbs, { recursive: true, mode: 0o755 });
+      const tmpDest = `${item.absPath}.jrestore-${process.pid}-${randomBytes(4).toString('hex')}`;
+      try {
+        copyFileSync(item.backupAbsPath, tmpDest);
+        if (item.entry.mode !== undefined) {
+          try { chmodSync(tmpDest, item.entry.mode); } catch { /* best effort */ }
+        }
+        renameSync(tmpDest, item.absPath);
+      } catch (err) {
+        try { unlinkSync(tmpDest); } catch { /* ignore */ }
+        throw err;
+      }
+      const postCheck = hashRegularFileStreamBounded(item.absPath);
+      if (!postCheck || postCheck.sha256 !== item.entry.preSha256) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  // Phase C: Only AFTER every source file is restored & verified, delete newly created/archived files.
+  for (const item of plan.createdFilesToDelete) {
+    try {
+      const cur = tryLstat(item.absPath);
+      if (cur && !cur.isSymbolicLink() && cur.isFile()) {
+        unlinkSync(item.absPath);
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  if (pending.createdDirs) {
     for (let i = pending.createdDirs.length - 1; i >= 0; i -= 1) {
       try {
         const dirAbs = join(canonicalRoot, ...pending.createdDirs[i]!.split('/'));
         const st = tryLstat(dirAbs);
-        if (st && !st.isSymbolicLink() && st.isDirectory() && isPathInsideRoot(canonicalWikiRealpath(dirAbs), canonicalRoot) && isDirEmpty(dirAbs)) {
+        if (
+          st
+          && !st.isSymbolicLink()
+          && st.isDirectory()
+          && isPathInsideRoot(canonicalWikiRealpath(dirAbs), canonicalRoot)
+          && isDirEmpty(dirAbs)
+        ) {
           rmdirSync(dirAbs);
         }
       } catch { /* best effort */ }
     }
   }
 
-  return !incomplete;
+  return true;
+}
+
+function samePreIndexEntry(
+  a: PendingSettlementPreIndexEntry | null | undefined,
+  b: PendingSettlementPreIndexEntry | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.mode === b.mode && a.blobSha === b.blobSha;
 }
 
 /**
- * R2-P1-04 & R3-P1-05 & R3-P2-04: Reconciles any `pendingSettlement` written right before
- * `git commit` if the previous process crashed or failed while persisting post-commit state.
- * - Git repos verify the exact batch commit via `git log -n 20 --fixed-strings --grep="Botmux-Memory-Batch: <batchId>"`.
- * - Uncommitted batches restore staged index (`gitResetExactPaths` verified) and non-destructively
- *   revert journaled files matching `postSha256`.
- * - No-git repos require non-empty `expectedFiles` and all `archivedInboxPaths` to match `postSha256`.
- * - Only `isFinalBatch === true` increments `runSeq` as a completed run.
- * - Unresolvable pending settlements stay in state so callers fail closed with `409 pending_settlement_unresolved`.
+ * R4-P1-08: Verifies a Git commit by parsing exact Git commit trailers (`Botmux-Memory-Batch`)
+ * — NEVER substring `--grep` — AND verifies that the matched commit's tree matches the batch's
+ * expected files/blobs.
+ */
+async function verifyGitCommitTrailerAndTree(
+  canonicalRoot: string,
+  homeDir: string,
+  pending: PendingCompileSettlement,
+): Promise<{ status: 'matched' | 'not_found' | 'error' }> {
+  const logRes = await execGitText(canonicalRoot, homeDir, [
+    'log',
+    '-n',
+    '20',
+    '--format=%H%x1e%(trailers:key=Botmux-Memory-Batch,valueonly=true,separator=%x1f)%x1d',
+  ]);
+  if (!logRes.ok) {
+    return { status: 'error' };
+  }
+  const matchingShas: string[] = [];
+  for (const rec of logRes.stdout.split('\x1d')) {
+    const trimmedRec = rec.trim();
+    if (!trimmedRec) continue;
+    const sepIdx = trimmedRec.indexOf('\x1e');
+    if (sepIdx <= 0) continue;
+    const sha = trimmedRec.slice(0, sepIdx).trim();
+    const trailerBlock = trimmedRec.slice(sepIdx + 1);
+    if (!GIT_SHA_RE.test(sha)) continue;
+    const values = trailerBlock.split('\x1f').map((v) => v.trim()).filter((v) => v.length > 0);
+    if (values.includes(pending.batchId)) {
+      matchingShas.push(sha);
+    }
+  }
+  if (matchingShas.length === 0) {
+    return { status: 'not_found' };
+  }
+
+  const expectedPaths = pending.expectedFiles.map((e) => e.relPath);
+  for (const sha of matchingShas) {
+    if (expectedPaths.length === 0) {
+      return { status: 'matched' };
+    }
+    const treeRes = await execGitText(canonicalRoot, homeDir, [
+      'ls-tree',
+      '-r',
+      '-z',
+      sha,
+      '--',
+      ...expectedPaths,
+    ]);
+    if (!treeRes.ok) {
+      return { status: 'error' };
+    }
+    const treeMap = new Map<string, string>();
+    for (const entry of treeRes.stdout.split('\0')) {
+      if (!entry) continue;
+      const tabIdx = entry.indexOf('\t');
+      if (tabIdx <= 0) continue;
+      const metaParts = entry.slice(0, tabIdx).split(' ');
+      const relPath = entry.slice(tabIdx + 1);
+      const blobSha = metaParts[2] ?? '';
+      if (blobSha) treeMap.set(relPath, blobSha);
+    }
+    let treeMatches = true;
+    for (const exp of pending.expectedFiles) {
+      const actualBlob = treeMap.get(exp.relPath);
+      if (exp.postSha256 === null) {
+        if (actualBlob !== undefined) {
+          treeMatches = false;
+          break;
+        }
+      } else {
+        if (!actualBlob) {
+          treeMatches = false;
+          break;
+        }
+        if (exp.postBlobSha && actualBlob !== exp.postBlobSha) {
+          treeMatches = false;
+          break;
+        }
+      }
+    }
+    if (treeMatches) {
+      return { status: 'matched' };
+    }
+  }
+  return { status: 'not_found' };
+}
+
+/**
+ * R4-P1-05 & R4-P2-03: Reverts ONLY Git index entries proven to belong to this uncommitted
+ * batch, preserving any pre-existing or post-crash user-staged index entry X.
+ * Throws `BotMemoryError(500, 'git_reset_failed', { paths, indexDirty: true })` on Git failure.
+ */
+async function restoreGitIndexForPendingBatch(
+  canonicalRoot: string,
+  homeDir: string,
+  pending: PendingCompileSettlement,
+  headStatus: 'present' | 'unborn',
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const paths = pending.stagedPaths;
+  if (paths.length === 0) return { ok: true };
+
+  const curRes = await readGitIndexEntries(canonicalRoot, homeDir, paths);
+  if (!curRes.ok) {
+    throw new BotMemoryError(500, 'git_reset_failed', { paths, indexDirty: true });
+  }
+
+  const headEntries = new Map<string, PendingSettlementPreIndexEntry>();
+  if (headStatus === 'present') {
+    const headTree = await execGitText(canonicalRoot, homeDir, ['ls-tree', '-r', '-z', 'HEAD', '--', ...paths]);
+    if (!headTree.ok) {
+      throw new BotMemoryError(500, 'git_reset_failed', { paths, indexDirty: true });
+    }
+    for (const raw of headTree.stdout.split('\0')) {
+      if (!raw) continue;
+      const tabIdx = raw.indexOf('\t');
+      if (tabIdx <= 0) continue;
+      const metaParts = raw.slice(0, tabIdx).split(' ');
+      const relPath = raw.slice(tabIdx + 1);
+      const mode = metaParts[0] ?? '';
+      const blobSha = metaParts[2] ?? '';
+      if (mode && blobSha) headEntries.set(relPath, { mode, blobSha });
+    }
+  }
+
+  const expectedPostBlobByPath = new Map<string, string | null>();
+  for (const exp of pending.expectedFiles) {
+    if (exp.postSha256 === null) {
+      expectedPostBlobByPath.set(exp.relPath, null);
+    } else if (exp.postBlobSha) {
+      expectedPostBlobByPath.set(exp.relPath, exp.postBlobSha);
+    }
+  }
+  if (pending.journalEntries) {
+    for (const je of pending.journalEntries) {
+      if (!expectedPostBlobByPath.has(je.relPath)) {
+        if (je.postSha256 === null) {
+          expectedPostBlobByPath.set(je.relPath, null);
+        } else if (je.postBlobSha) {
+          expectedPostBlobByPath.set(je.relPath, je.postBlobSha);
+        }
+      }
+    }
+  }
+
+  const resetToHeadPaths: string[] = [];
+  const restoreExactCacheInfo: Array<{ relPath: string; entry: PendingSettlementPreIndexEntry }> = [];
+
+  for (const relPath of paths) {
+    const cur = curRes.entries[relPath] ?? null;
+    const headEntry = headEntries.get(relPath) ?? null;
+    const pre = pending.preIndexEntries && Object.prototype.hasOwnProperty.call(pending.preIndexEntries, relPath)
+      ? pending.preIndexEntries[relPath] ?? null
+      : headEntry;
+
+    // Already at pre-batch index state — nothing to revert.
+    if (samePreIndexEntry(cur, pre)) {
+      continue;
+    }
+
+    // If crashed during 'applying' stage, this batch had NOT started staging yet -> any index diff is external.
+    if (pending.stage === 'applying') {
+      return { ok: false, reason: 'external_staged_edit' };
+    }
+
+    // Verify the current staged entry matches THIS batch's expected post-write blob (or deletion).
+    if (!expectedPostBlobByPath.has(relPath)) {
+      return { ok: false, reason: 'unverifiable_staged_entry' };
+    }
+    const expectedBlob = expectedPostBlobByPath.get(relPath);
+    if (expectedBlob === null) {
+      if (cur !== null) {
+        return { ok: false, reason: 'external_staged_edit' };
+      }
+    } else if (!cur || cur.blobSha !== expectedBlob) {
+      return { ok: false, reason: 'external_staged_edit' };
+    }
+
+    if (samePreIndexEntry(pre, headEntry)) {
+      resetToHeadPaths.push(relPath);
+    } else if (pre !== null) {
+      restoreExactCacheInfo.push({ relPath, entry: pre });
+    } else {
+      resetToHeadPaths.push(relPath);
+    }
+  }
+
+  if (resetToHeadPaths.length > 0) {
+    const resetOk = await gitResetExactPaths(canonicalRoot, homeDir, resetToHeadPaths, headStatus);
+    if (!resetOk) {
+      throw new BotMemoryError(500, 'git_reset_failed', { paths: resetToHeadPaths, indexDirty: true });
+    }
+  }
+  for (const item of restoreExactCacheInfo) {
+    const updateRes = await execGitText(canonicalRoot, homeDir, [
+      'update-index',
+      '--add',
+      '--cacheinfo',
+      `${item.entry.mode},${item.entry.blobSha},${item.relPath}`,
+    ]);
+    if (!updateRes.ok) {
+      throw new BotMemoryError(500, 'git_reset_failed', { paths: [item.relPath], indexDirty: true });
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * R2-P1-04 & R3-P1-05 & R3-P2-04 & R4-P1-04..08,12 & R4-P2-03:
+ * Reconciles any `pendingSettlement` written before/during Phase 3 mutations or `git commit`.
+ * - Preserves unverifiable/legacy pending records intact so upgrades never silently drop them.
+ * - Verifies root identity BEFORE touching Git index or files.
+ * - Git repos verify exact `Botmux-Memory-Batch` trailer AND commit tree; uncommitted batches
+ *   pre-validate ALL WAL backups & disk digests, revert ONLY batch-owned index entries (preserving
+ *   any user-staged index entry X and throwing `git_reset_failed` on Git reset failure), and
+ *   restore all source files before deleting any archive.
+ * - Cleans up ONLY registered files inside trusted `stateDir/journals/<batchId>`.
  * MUST be called inside `wikiLock(canonicalRoot)` (obeying `wikiLock -> stateLock`).
  */
 async function reconcilePendingSettlement(
@@ -4336,8 +5123,11 @@ async function reconcilePendingSettlement(
   if (!pending) {
     return state;
   }
+  if (isUnverifiablePendingSettlement(pending)) {
+    // R4-P1-12: Keep unverifiable/legacy pending record unresolved so callers fail closed.
+    return state;
+  }
   if (!sameCanonicalWikiPath(pending.wikiRoot, canonicalRoot)) {
-    // Pending settlement belongs to a different wiki root — keep unresolved!
     return state;
   }
   const activeJob = getBotMemoryCompileJobState(appId);
@@ -4348,7 +5138,9 @@ async function reconcilePendingSettlement(
   let committed = false;
   let recoveredUncommitted = false;
 
-  if (pending.hasGitRepo) {
+  const isGitMode = pending.repoMode === 'git' || (pending.repoMode === undefined && pending.hasGitRepo);
+
+  if (isGitMode) {
     const repoState = await inspectGitRepoState(canonicalRoot, resolved.homeDir);
     if (repoState !== 'git_repo') {
       return state;
@@ -4357,42 +5149,35 @@ async function reconcilePendingSettlement(
     if (head.status === 'error') {
       return state;
     }
-    if (head.status === 'present') {
-      const logRes = await execGitText(canonicalRoot, resolved.homeDir, [
-        'log',
-        '-n',
-        '20',
-        '--fixed-strings',
-        `--grep=Botmux-Memory-Batch: ${pending.batchId}`,
-        '--format=%H',
-      ]);
-      if (!logRes.ok) {
+    if (head.status === 'present' && pending.stage !== 'applying') {
+      const verifyRes = await verifyGitCommitTrailerAndTree(canonicalRoot, resolved.homeDir, pending);
+      if (verifyRes.status === 'error') {
         return state;
       }
-      const matchingShas = logRes.stdout
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => GIT_SHA_RE.test(line));
-      if (matchingShas.length > 0) {
+      if (verifyRes.status === 'matched') {
         committed = true;
       }
     }
 
     if (!committed) {
-      // Exact batch commit did NOT land. Reset any staged paths and non-destructively restore worktree.
-      if (pending.stagedPaths.length > 0) {
-        const resetOk = await gitResetExactPaths(
-          canonicalRoot,
-          resolved.homeDir,
-          pending.stagedPaths,
-          head.status,
-        );
-        if (!resetOk) {
-          logger.warn(`[bot-memory] pendingSettlement git reset failed for batch=${pending.batchId}; keeping pending`);
-          return state;
-        }
+      // R4-P1-05 & R4-P1-06: Validate root identity, WAL backups, and disk files FIRST
+      // before touching Git index or any file on disk.
+      const restorePlan = validatePendingSettlementJournalRestore(canonicalRoot, pending, resolved.stateDir);
+      if (!restorePlan) {
+        logger.warn(`[bot-memory] pendingSettlement journal validation failed for batch=${pending.batchId}; keeping pending`);
+        return state;
       }
-      const restoredOk = restorePendingSettlementFromJournal(canonicalRoot, pending);
+      const indexRes = await restoreGitIndexForPendingBatch(
+        canonicalRoot,
+        resolved.homeDir,
+        pending,
+        head.status,
+      );
+      if (!indexRes.ok) {
+        logger.warn(`[bot-memory] pendingSettlement index restore skipped (${indexRes.reason}) for batch=${pending.batchId}; keeping pending`);
+        return state;
+      }
+      const restoredOk = executePendingSettlementJournalRestore(canonicalRoot, pending, restorePlan);
       if (!restoredOk) {
         logger.warn(`[bot-memory] pendingSettlement journal restore incomplete for batch=${pending.batchId}; keeping pending`);
         return state;
@@ -4400,9 +5185,9 @@ async function reconcilePendingSettlement(
       recoveredUncommitted = true;
     }
   } else {
-    // No-git wiki: require non-empty `expectedFiles` and every expected file + archived inbox
-    // destination to match its exact post-write SHA-256 on disk.
-    let allMatched = pending.expectedFiles.length > 0;
+    // Plain (no-git) wiki: only settle as committed if stage !== 'applying' AND non-empty
+    // `expectedFiles` + all `archivedInboxPaths` match exact post-write SHA-256 on disk.
+    let allMatched = pending.stage !== 'applying' && pending.expectedFiles.length > 0;
     if (allMatched) {
       for (const exp of pending.expectedFiles) {
         let abs: string;
@@ -4461,7 +5246,11 @@ async function reconcilePendingSettlement(
     if (allMatched) {
       committed = true;
     } else {
-      const restoredOk = restorePendingSettlementFromJournal(canonicalRoot, pending);
+      const restorePlan = validatePendingSettlementJournalRestore(canonicalRoot, pending, resolved.stateDir);
+      if (!restorePlan) {
+        return state;
+      }
+      const restoredOk = executePendingSettlementJournalRestore(canonicalRoot, pending, restorePlan);
       if (!restoredOk) {
         return state;
       }
@@ -4474,7 +5263,11 @@ async function reconcilePendingSettlement(
   }
 
   const nextState = await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
-    if (!fresh.pendingSettlement || fresh.pendingSettlement.batchId !== pending.batchId) {
+    if (
+      !fresh.pendingSettlement
+      || isUnverifiablePendingSettlement(fresh.pendingSettlement)
+      || fresh.pendingSettlement.batchId !== pending.batchId
+    ) {
       return;
     }
     if (committed) {
@@ -4503,7 +5296,12 @@ async function reconcilePendingSettlement(
     fresh.pendingSettlement = null;
   });
 
-  removeJournalDirBestEffort(pending.journalDir);
+  cleanupTrustedJournalDir(
+    resolved.stateDir,
+    pending.batchId,
+    pending.journalEntries,
+    pending.journalDirIdentity,
+  );
   return nextState;
 }
 
@@ -4907,6 +5705,8 @@ interface InitWikiTransaction {
   createdGitDir: boolean;
   gitDirIdentity: DirIdentity | null;
   gitInitToken: string | null;
+  stagedByInitFiles: string[];
+  gitHasExternalIndexOrObjects?: boolean;
 }
 
 function beginInitWikiTransaction(
@@ -4927,6 +5727,7 @@ function beginInitWikiTransaction(
     createdGitDir: false,
     gitDirIdentity: null,
     gitInitToken: null,
+    stagedByInitFiles: [],
   };
   if (txRef) txRef.current = tx;
 
@@ -5003,12 +5804,44 @@ function hasAnyExternalGitRefs(gitAbs: string): boolean {
   return false;
 }
 
+function hasAnyGitIndexOrObjects(gitAbs: string): boolean {
+  // R4-P1-09: If `.git/index` exists or `.git/objects` holds any loose object/pack,
+  // a user has staged files or written Git objects into the repository — NEVER delete `.git`.
+  if (tryLstat(join(gitAbs, 'index'))) return true;
+  const objectsAbs = join(gitAbs, 'objects');
+  const objSt = tryLstat(objectsAbs);
+  if (!objSt) return false;
+  if (objSt.isSymbolicLink() || !objSt.isDirectory()) return true;
+  let entries;
+  try {
+    entries = readdirSync(objectsAbs, { withFileTypes: true });
+  } catch {
+    return true;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) return true;
+    const abs = join(objectsAbs, entry.name);
+    if (entry.name === 'info' || entry.name === 'pack') {
+      if (!entry.isDirectory()) return true;
+      try {
+        if (readdirSync(abs).length > 0) return true;
+      } catch {
+        return true;
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 /**
- * R2-P1-05 & R2-P2-01 & R3-P1-06: Non-destructive init cleanup.
+ * R2-P1-05 & R2-P2-01 & R3-P1-06 & R4-P1-09: Non-destructive init cleanup.
  * - Verifies root directory (dev, ino) before touching ANYTHING.
  * - For `.git`, refuses deletion unless root (dev, ino), `.git` (dev, ino), the unique
- *   `.git/.botmux-init-txn` token, AND absence of any commits/branches/tags are all verified;
- *   otherwise preserves `.git` intact and throws `BotMemoryError(500, 'recovery_incomplete')`.
+ *   `.git/.botmux-init-txn` token, absence of any refs/branches/tags, AND absence of any
+ *   user index or object data are all verified; otherwise preserves `.git` intact and throws
+ *   `BotMemoryError(500, 'recovery_incomplete')`.
  * - Only removes template files verified by (dev, ino, size, sha256) and empty created subdirs
  *   matching recorded (dev, ino).
  */
@@ -5058,7 +5891,14 @@ function cleanupInitWikiTransaction(tx: InitWikiTransaction | null): void {
           && markerSt.size <= 256
         ) {
           const markerRaw = readBoundedRegularFile(markerAbs, 256).buf.toString('utf8').trim();
-          if (markerRaw === tx.gitInitToken && !hasAnyExternalGitRefs(gitAbs)) {
+          const indexAndObjectsOwned =
+            !tx.gitHasExternalIndexOrObjects
+            && (tx.stagedByInitFiles.length > 0 || !hasAnyGitIndexOrObjects(gitAbs));
+          if (
+            markerRaw === tx.gitInitToken
+            && !hasAnyExternalGitRefs(gitAbs)
+            && indexAndObjectsOwned
+          ) {
             safeToRemoveGit = true;
           }
         }
@@ -5329,6 +6169,7 @@ export async function enableBotMemory(
                   createdGitDir: false,
                   gitDirIdentity: null,
                   gitInitToken: null,
+                  stagedByInitFiles: [],
                 };
                 await gitInitAndCommitInitial(
                   canonical,
@@ -6020,18 +6861,48 @@ export async function addBotMemoryNote(
       throw new BotMemoryError(400, 'invalid_note');
     }
 
+    const writtenRead = readBoundedRegularFile(noteRes.path, BOT_MEMORY_MAX_FILE_BYTES);
+    const writtenRaw = writtenRead.buf.toString('utf8');
+    const writtenSha256 = sha256Hex(writtenRead.buf);
+    const writtenDev = writtenRead.stat.dev;
+    const writtenIno = writtenRead.stat.ino;
+    const relPath = toPosix(relative(canonicalRoot, noteRes.path));
+
+    // R4-P1-10: Unified non-destructive cleanup guard shared by ALL failure exits
+    // (truncated note, lint failure, state lock/write failure, and Git failure).
+    const removeNoteIfUnmodified = (): boolean => {
+      const curSt = tryLstat(noteRes.path);
+      if (!curSt) return true;
+      if (curSt.isSymbolicLink() || !curSt.isFile() || curSt.dev !== writtenDev || curSt.ino !== writtenIno) {
+        return false;
+      }
+      const hashed = hashRegularFileStreamBounded(noteRes.path);
+      if (!hashed || hashed.sha256 !== writtenSha256) {
+        return false;
+      }
+      try {
+        unlinkSync(noteRes.path);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     if (noteRes.truncated) {
-      try { unlinkSync(noteRes.path); } catch { /* best effort */ }
+      if (!removeNoteIfUnmodified()) {
+        throw new BotMemoryError(409, 'recovery_incomplete', { restorationIncomplete: true, path: relPath });
+      }
       throw new BotMemoryError(400, 'note_too_long', { maxLines: WIKI_INBOX_MAX_LINES });
     }
 
-    const relPath = toPosix(relative(canonicalRoot, noteRes.path));
     const addedIssues = diffNewLintIssues(
       beforeLintIssues,
       lintReportIssues(lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES })),
     );
     if (addedIssues.length > 0) {
-      try { unlinkSync(noteRes.path); } catch { /* best effort */ }
+      if (!removeNoteIfUnmodified()) {
+        throw new BotMemoryError(409, 'recovery_incomplete', { restorationIncomplete: true, path: relPath });
+      }
       throw new BotMemoryError(409, 'lint_failed', {
         errors: addedIssues,
       });
@@ -6039,7 +6910,6 @@ export async function addBotMemoryNote(
 
     // R2-P2-06: Clear any matching historical processedInbox key inside the same save
     // transaction BEFORE committing to Git. Never swallow failure and return success.
-    const writtenRaw = readBoundedRegularFile(noteRes.path, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
     const newKey = inboxItemKey(relPath, writtenRaw);
     let removedPriorKey = false;
     const preState = readBotMemoryState(resolved.stateDir, appId);
@@ -6052,7 +6922,9 @@ export async function addBotMemoryNote(
           }
         });
       } catch (stateErr) {
-        try { unlinkSync(noteRes.path); } catch { /* best effort */ }
+        if (!removeNoteIfUnmodified()) {
+          throw new BotMemoryError(409, 'recovery_incomplete', { restorationIncomplete: true, path: relPath });
+        }
         if (stateErr instanceof BotMemoryError) throw stateErr;
         throw new BotMemoryError(500, 'state_write_failed');
       }
@@ -6061,12 +6933,7 @@ export async function addBotMemoryNote(
     const commitRes = await gitCommitExactPaths(canonicalRoot, resolved.homeDir, [relPath], `note: ${title}`);
     if (!commitRes.ok) {
       const isResetFailed = commitRes.error === 'git_reset_failed';
-      try {
-        const curRaw = readBoundedRegularFile(noteRes.path, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
-        if (sha256Hex(curRaw) === sha256Hex(writtenRaw)) {
-          unlinkSync(noteRes.path);
-        }
-      } catch { /* preserve external edit or ignore */ }
+      const cleaned = removeNoteIfUnmodified();
       if (removedPriorKey) {
         try {
           await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
@@ -6075,6 +6942,9 @@ export async function addBotMemoryNote(
             }
           });
         } catch { /* best effort */ }
+      }
+      if (!cleaned && !isResetFailed) {
+        throw new BotMemoryError(409, 'recovery_incomplete', { restorationIncomplete: true, path: relPath });
       }
       throw new BotMemoryError(
         commitRes.status,
@@ -7017,6 +7887,13 @@ registerOncallTraceSettingsCoordinator(async <T>(
   );
 });
 
+// R4-P1-02: Abort any in-flight Bot Memory compile immediately when a session registers protection.
+registerProtectedResultBeginObserver((ctx) => {
+  if (ctx.appId) {
+    abortBotMemoryCompile(ctx.appId, 'configuration_changed');
+  }
+});
+
 /**
  * Internal runtime bridge for `src/services/bot-memory-compiler.ts`.
  * Keeps lock/wiki/git/state primitives in one place while letting the compiler
@@ -7034,7 +7911,9 @@ export const __botMemoryCompilerBridge = {
   readBotMemoryState,
   updateBotMemoryStateLocked,
   reconcilePendingSettlement,
-  removeJournalDirBestEffort,
+  cleanupTrustedJournalDir,
+  isUnverifiablePendingSettlement,
+  buildTrustedSessionIndex,
   resolveTraceState,
   captureTracePolicySnapshot,
   isTraceEligibleUnderPolicy,
@@ -7064,6 +7943,8 @@ export const __botMemoryCompilerBridge = {
   lintReportIssues,
   inspectGitRepoState,
   probeGitHead,
+  readGitIndexEntries,
+  checkGitStagedConflicts,
   gitCommitExactPaths,
   ProtectedResultStore,
   resolveOncallTraceLockTarget,

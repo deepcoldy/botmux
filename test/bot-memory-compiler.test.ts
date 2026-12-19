@@ -38,6 +38,7 @@ import {
   getBotMemoryPage,
   inspectBotMemoryCompilerAvailability,
   resolveBotMemoryAnalyzer,
+  rollbackBotMemory,
   saveBotMemoryPage,
   startBotMemoryScheduler,
   triggerBotMemoryCompile,
@@ -46,7 +47,7 @@ import {
   type BotMemoryOptions,
 } from '../src/services/bot-memory.js';
 import { onBotCompiledWikiChanged, updateBotCompiledWikiConfig } from '../src/services/compiled-wiki-config-store.js';
-import { setOncallTraceSettings } from '../src/services/oncall-store.js';
+import { setOncallTraceSettings, setWorkingDirMode, unbindOncall } from '../src/services/oncall-store.js';
 import { withStoredOncallTrace } from '../src/services/oncall-trace.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { FileLockTimeoutError, withFileLock } from '../src/utils/file-lock.js';
@@ -969,11 +970,13 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       { larkAppId: 'cli_agy_sched', larkAppSecret: 'sec', name: 'AgySchedBot', cliId: 'antigravity' },
     ]);
 
-    // Default autoCompile is enabled: true, intervalMinutes: 60
+    // Maintainer R1 #2: Before explicit opt-in (`enableBotMemory`), autoCompile defaults to disabled;
+    // calling `enableBotMemory()` arms `autoCompile.enabled: true` (60m).
     const initialOverview = await getBotMemoryOverview(APP_ID, makeOpts());
-    expect(initialOverview.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
+    expect(initialOverview.autoCompile).toEqual({ enabled: false, intervalMinutes: 60 });
 
     const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    expect(enabled.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
     expect(enabled.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
 
     // System disable turns off autoCompile, but re-enable restores it because user never manually disabled it
@@ -3796,13 +3799,14 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     const stagedBefore = execFileSync('git', ['-C', wikiRoot, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim();
     expect(stagedBefore.length).toBeGreaterThan(0);
 
-    const journalDir = join(stateDir, 'journals', 'batch-crash-restore-1');
-    const journalMeta = tracker.writeRecoveryJournal(journalDir);
+    const journalMeta = tracker.writeRecoveryJournal(stateDir, 'batch-crash-restore-1');
     tracker.dispose();
 
     await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
       st.pendingSettlement = {
         batchId: 'batch-crash-restore-1',
+        stage: 'committing',
+        repoMode: 'git',
         runId: 'run-crash-restore-1',
         wikiRoot,
         preCommitHead: headBeforeCrash,
@@ -3816,7 +3820,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         expectedFiles: journalMeta.expectedFiles,
         stagedPaths: [newPageRel, note.path, archiveRel, 'index.md'],
         archivedInboxPaths: [{ from: note.path, to: archiveRel, postSha256: createHash('sha256').update(origNoteRaw).digest('hex') }],
-        journalDir,
+        journalDirIdentity: journalMeta.journalDirIdentity,
         journalEntries: journalMeta.entries,
         createdDirs: journalMeta.createdDirs,
         rootIdentity: journalMeta.rootIdentity,
@@ -3843,7 +3847,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toBe(origIndexRaw);
     const stagedAfter = execFileSync('git', ['-C', wikiRoot, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim();
     expect(stagedAfter).toBe('');
-    expect(existsSync(journalDir)).toBe(false);
+    expect(existsSync(journalMeta.journalDir)).toBe(false);
 
     // ---- Part C: Unresolvable pendingSettlement blocks compile, root change, and note creation with 409 ----
     await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
@@ -4246,5 +4250,668 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     expect(ov.entries.some((e) => e.path === afternoonNote.path)).toBe(true);
     const stNow = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
     expect(stNow.pendingSettlement).toBeNull();
+  });
+
+  it('Maintainer R1 #2: legacy compiledWiki without state file does NOT auto-compile on scheduler.tick(); enableBotMemory arms autoCompile', async () => {
+    const legacyWiki = join(sandbox, 'legacy-compiled-wiki');
+    mkdirSync(legacyWiki, { recursive: true });
+    initCompiledWiki(legacyWiki, { template: 'personal' });
+    execFileSync('git', ['-C', legacyWiki, 'init', '-b', 'main']);
+    execFileSync('git', ['-C', legacyWiki, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', legacyWiki, 'config', 'user.name', 'Test']);
+    execFileSync('git', ['-C', legacyWiki, 'add', '.']);
+    execFileSync('git', ['-C', legacyWiki, 'commit', '-m', 'init legacy wiki']);
+    const headBefore = execFileSync('git', ['-C', legacyWiki, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    // Add a pending inbox note directly to legacy wiki (never calling enableBotMemory)
+    writeFileSync(
+      join(legacyWiki, 'inbox', '2026-12-19-legacy-note.md'),
+      '---\ntitle: Legacy Note\n---\n\nDo not auto-distill without opt-in.\n',
+    );
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'LegacyWikiBot',
+      cliId: 'codex',
+      compiledWiki: { root: legacyWiki },
+    }]);
+
+    // 1. Overview before opt-in shows autoCompile.enabled=false
+    const preOv = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(preOv.enabled).toBe(true);
+    expect(preOv.autoCompile).toEqual({ enabled: false, intervalMinutes: 60 });
+    expect(preOv.stats.inboxCount).toBe(1);
+
+    // 2. scheduler.tick() MUST NOT invoke analyzer, write wiki, or create commits
+    let analyzerCalls = 0;
+    const countingFactory: BotMemoryAnalyzerFactory = () => ({
+      analyze: async (sys, input, sig) => {
+        analyzerCalls += 1;
+        return createMockAnalyzer()({} as never).analyze(sys, input, sig);
+      },
+    });
+    const scheduler = startBotMemoryScheduler({
+      getAppId: () => APP_ID,
+      getDataDir: () => dataDir,
+      getHomeDir: () => fakeHome,
+      stateDir,
+      analyzerFactory: countingFactory,
+      pollIntervalMs: 60_000,
+    });
+    try {
+      await scheduler.tick();
+      expect(analyzerCalls).toBe(0);
+      expect(execFileSync('git', ['-C', legacyWiki, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()).toBe(headBefore);
+      expect(existsSync(join(legacyWiki, 'inbox', '2026-12-19-legacy-note.md'))).toBe(true);
+
+      // 3. Explicit enableBotMemory arms autoCompile.enabled=true (60m), allowing scheduler.tick() to compile
+      const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+      expect(enabled.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
+      await scheduler.tick();
+      expect(analyzerCalls).toBe(1);
+    } finally {
+      await scheduler.stop();
+    }
+  });
+
+  it('Maintainer R1 #1 & R4-P1-05..08 & R4-P2-03: pre-commit crash recovery enables rollback & next compile, preserves user staged X & unknown journal files, rejects body-only trailer, and throws git_reset_failed', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'CrashRecoveryR4Bot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const basePage = await saveBotMemoryPage(APP_ID, {
+      title: 'Base Memory',
+      category: 'topic',
+      body: 'Committed baseline content.',
+    }, makeOpts());
+    const baselineHead = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const note = await addBotMemoryNote(APP_ID, {
+      title: 'Crash Rollback Note',
+      body: 'Note that gets staged before SIGKILL.',
+    }, makeOpts());
+    const headBeforeCrash = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    // 1. Simulate pre-commit crash with files applied + staged + WAL journal + an unknown user file inside journalDir
+    const batchId = 'batch-r4-crash-1';
+    const origNoteRaw = readFileSync(join(wikiRoot, note.path), 'utf8');
+    const origIndexRaw = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    const newPageRel = 'topics/r4-uncommitted.md';
+    const archiveRel = 'inbox/archive/r4-uncommitted-note.md';
+    const newPageRaw = '---\ntitle: R4 Uncommitted\ntype: topic\nupdated: 2026-12-19\nsummary: temp\nsources: []\n---\n\nUncommitted.\n';
+
+    const tracker = new __botMemoryCompilerBridge.WikiBackupTracker(wikiRoot);
+    tracker.snapshot(newPageRel);
+    tracker.snapshot(note.path);
+    tracker.snapshot(archiveRel);
+    tracker.snapshot('index.md');
+    writeFileSync(join(wikiRoot, newPageRel), newPageRaw);
+    tracker.recordWritten(newPageRel, newPageRaw);
+    mkdirSync(join(wikiRoot, 'inbox', 'archive'), { recursive: true });
+    writeFileSync(join(wikiRoot, archiveRel), origNoteRaw);
+    unlinkSync(join(wikiRoot, note.path));
+    tracker.recordDeleted(note.path);
+    tracker.recordWritten(archiveRel, origNoteRaw);
+    const mutatedIndex = `${origIndexRaw}\n- [R4](topics/r4-uncommitted.md)\n`;
+    writeFileSync(join(wikiRoot, 'index.md'), mutatedIndex);
+    tracker.recordWritten('index.md', mutatedIndex);
+
+    execFileSync('git', ['-C', wikiRoot, 'add', newPageRel, archiveRel, 'index.md']);
+    execFileSync('git', ['-C', wikiRoot, 'rm', '--cached', '--', note.path]);
+    const jMeta = tracker.writeRecoveryJournal(stateDir, batchId);
+    tracker.dispose();
+    const unknownJournalFile = join(jMeta.journalDir, 'user-unrelated-file.txt');
+    writeFileSync(unknownJournalFile, 'DO_NOT_DELETE');
+
+    // Add an unrelated commit whose body (NOT trailer) mentions `Botmux-Memory-Batch: <batchId>` (R4-P1-08)
+    writeFileSync(join(wikiRoot, 'unrelated-body-mention.txt'), 'hi');
+    execFileSync('git', ['-C', wikiRoot, 'add', 'unrelated-body-mention.txt']);
+    execFileSync('git', [
+      '-C', wikiRoot, 'commit', '--only', '-m', 'docs: mention batch in body',
+      '-m', `See note about Botmux-Memory-Batch: ${batchId} in prose.\n\nSigned-off-by: Test <t@example.com>`,
+      '--', 'unrelated-body-mention.txt',
+    ]);
+
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.pendingSettlement = {
+        batchId,
+        stage: 'committing',
+        repoMode: 'git',
+        runId: 'run-r4-crash-1',
+        wikiRoot,
+        preCommitHead: headBeforeCrash,
+        preCommitHeadStatus: 'present',
+        hasGitRepo: true,
+        compiledAt: '2026-12-19T12:00:00.000Z',
+        newlyProcessedInbox: ['inbox/crash@1'],
+        consumedTraceKeys: [],
+        skippedTraceKeys: [],
+        touchedPages: [newPageRel],
+        expectedFiles: jMeta.expectedFiles,
+        stagedPaths: [newPageRel, note.path, archiveRel, 'index.md'],
+        archivedInboxPaths: [{ from: note.path, to: archiveRel, postSha256: createHash('sha256').update(origNoteRaw).digest('hex') }],
+        journalDirIdentity: jMeta.journalDirIdentity,
+        journalEntries: jMeta.entries,
+        createdDirs: jMeta.createdDirs,
+        rootIdentity: jMeta.rootIdentity,
+        lintWarnings: 0,
+        hasWikiMutations: true,
+        isFinalBatch: true,
+        summary: {
+          compiledAt: '2026-12-19T12:00:00.000Z',
+          changed: true,
+          processedInbox: 1,
+          processedTraces: 0,
+          skippedTraces: 0,
+          touchedPages: [newPageRel],
+        },
+      };
+    });
+
+    // Overview reconciles: ignores body-only mention, cleanly rolls back uncommitted staged mutations,
+    // preserves unknown user file inside journalDir (R4-P1-07), and unblocks BOTH rollback & compile!
+    const recoveredOv = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(recoveredOv.stats.inboxCount).toBe(1);
+    expect(existsSync(join(wikiRoot, newPageRel))).toBe(false);
+    expect(existsSync(join(wikiRoot, archiveRel))).toBe(false);
+    expect(existsSync(join(wikiRoot, note.path))).toBe(true);
+    expect(existsSync(unknownJournalFile)).toBe(true);
+    expect(execFileSync('git', ['-C', wikiRoot, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim()).toBe('');
+
+    // Both subsequent compile AND rollbackBotMemory MUST succeed cleanly (Maintainer #1)
+    const afterCompile = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: createMockAnalyzer() }));
+    expect(afterCompile.processedInbox).toBe(1);
+    const rb = await rollbackBotMemory(APP_ID, { sha: baselineHead }, makeOpts());
+    expect(rb.ok).toBe(true);
+    expect(rb.restoredSha).toBe(baselineHead);
+
+    // 2. R4-P1-05: User pre-existing staged index entry X MUST NOT be reset during recovery
+    const userStagedPage = basePage.path;
+    const userStagedContent = `${readFileSync(join(wikiRoot, userStagedPage), 'utf8')}\nUSER_STAGED_X\n`;
+    writeFileSync(join(wikiRoot, userStagedPage), userStagedContent);
+    execFileSync('git', ['-C', wikiRoot, 'add', userStagedPage]);
+    const userStagedBlob = execFileSync('git', ['-C', wikiRoot, 'ls-files', '--stage', '--', userStagedPage], { encoding: 'utf8' }).trim();
+
+    const batchId2 = 'batch-r4-staged-x';
+    const tracker2 = new __botMemoryCompilerBridge.WikiBackupTracker(wikiRoot);
+    tracker2.snapshot(userStagedPage);
+    tracker2.recordWritten(userStagedPage, 'other-batch-content');
+    const jMeta2 = tracker2.writeRecoveryJournal(stateDir, batchId2);
+    tracker2.dispose();
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.pendingSettlement = {
+        batchId: batchId2,
+        stage: 'committing',
+        repoMode: 'git',
+        runId: 'run-r4-staged-x',
+        wikiRoot,
+        preCommitHead: baselineHead,
+        preCommitHeadStatus: 'present',
+        hasGitRepo: true,
+        compiledAt: '2026-12-19T12:10:00.000Z',
+        newlyProcessedInbox: [],
+        consumedTraceKeys: [],
+        skippedTraceKeys: [],
+        touchedPages: [userStagedPage],
+        expectedFiles: jMeta2.expectedFiles,
+        stagedPaths: [userStagedPage],
+        archivedInboxPaths: [],
+        journalDirIdentity: jMeta2.journalDirIdentity,
+        journalEntries: jMeta2.entries,
+        createdDirs: [],
+        rootIdentity: jMeta2.rootIdentity,
+        lintWarnings: 0,
+        hasWikiMutations: true,
+        isFinalBatch: true,
+        summary: {
+          compiledAt: '2026-12-19T12:10:00.000Z',
+          changed: true,
+          processedInbox: 0,
+          processedTraces: 0,
+          skippedTraces: 0,
+          touchedPages: [userStagedPage],
+        },
+      };
+    });
+    await getBotMemoryOverview(APP_ID, makeOpts());
+    // User's staged blob X MUST remain untouched in index, and pending stays unresolved!
+    expect(execFileSync('git', ['-C', wikiRoot, 'ls-files', '--stage', '--', userStagedPage], { encoding: 'utf8' }).trim()).toBe(userStagedBlob);
+    expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).pendingSettlement).toBeTruthy();
+
+    // 3. R4-P1-06: Truncated/missing source backup MUST NOT delete archived inbox copy
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.pendingSettlement = null;
+    });
+    execFileSync('git', ['-C', wikiRoot, 'reset', '--hard', 'HEAD']);
+    const note3 = await addBotMemoryNote(APP_ID, { title: 'Truncated Backup Guard', body: 'Last copy safety.' }, makeOpts());
+    const note3Raw = readFileSync(join(wikiRoot, note3.path), 'utf8');
+    const arch3Rel = 'inbox/archive/trunc-guard.md';
+    const tracker3 = new __botMemoryCompilerBridge.WikiBackupTracker(wikiRoot);
+    tracker3.snapshot(note3.path);
+    tracker3.snapshot(arch3Rel);
+    mkdirSync(join(wikiRoot, 'inbox', 'archive'), { recursive: true });
+    writeFileSync(join(wikiRoot, arch3Rel), note3Raw);
+    unlinkSync(join(wikiRoot, note3.path));
+    tracker3.recordDeleted(note3.path);
+    tracker3.recordWritten(arch3Rel, note3Raw);
+    const batchId3 = 'batch-r4-trunc-bak';
+    const jMeta3 = tracker3.writeRecoveryJournal(stateDir, batchId3);
+    tracker3.dispose();
+    // Corrupt/truncate the source backup file!
+    const srcBak = jMeta3.entries.find((e) => e.relPath === note3.path)?.backupFileName!;
+    writeFileSync(join(jMeta3.journalDir, srcBak), 'TRUNCATED');
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.pendingSettlement = {
+        batchId: batchId3,
+        stage: 'committing',
+        repoMode: 'plain',
+        runId: 'run-r4-trunc-bak',
+        wikiRoot,
+        preCommitHead: null,
+        hasGitRepo: false,
+        compiledAt: '2026-12-19T12:15:00.000Z',
+        newlyProcessedInbox: ['inbox/trunc@1'],
+        consumedTraceKeys: [],
+        skippedTraceKeys: [],
+        touchedPages: [],
+        expectedFiles: [{ relPath: 'topics/missing.md', postSha256: 'f'.repeat(64) }],
+        stagedPaths: [],
+        archivedInboxPaths: [],
+        journalDirIdentity: jMeta3.journalDirIdentity,
+        journalEntries: jMeta3.entries,
+        createdDirs: [],
+        rootIdentity: jMeta3.rootIdentity,
+        lintWarnings: 0,
+        hasWikiMutations: true,
+        isFinalBatch: true,
+        summary: {
+          compiledAt: '2026-12-19T12:15:00.000Z',
+          changed: true,
+          processedInbox: 1,
+          processedTraces: 0,
+          skippedTraces: 0,
+          touchedPages: [],
+        },
+      };
+    });
+    await getBotMemoryOverview(APP_ID, makeOpts());
+    // Archive copy MUST STILL EXIST (not deleted when source backup was corrupted)!
+    expect(existsSync(join(wikiRoot, arch3Rel))).toBe(true);
+    expect(readFileSync(join(wikiRoot, arch3Rel), 'utf8')).toBe(note3Raw);
+
+    // 4. R4-P2-03: Recovery git reset failure preserves pending AND throws 500 git_reset_failed with indexDirty
+    unlinkSync(join(wikiRoot, arch3Rel));
+    writeFileSync(join(wikiRoot, note3.path), note3Raw);
+    const batchId4 = 'batch-r4-reset-fail';
+    const newPage4 = 'topics/r4-reset-fail.md';
+    const newPage4Raw = '---\ntitle: Reset Fail\ntype: topic\nupdated: 2026-12-19\nsummary: tmp\nsources: []\n---\n\nReset fail.\n';
+    const tracker4 = new __botMemoryCompilerBridge.WikiBackupTracker(wikiRoot);
+    tracker4.snapshot(newPage4);
+    writeFileSync(join(wikiRoot, newPage4), newPage4Raw);
+    tracker4.recordWritten(newPage4, newPage4Raw);
+    execFileSync('git', ['-C', wikiRoot, 'add', newPage4]);
+    const jMeta4 = tracker4.writeRecoveryJournal(stateDir, batchId4);
+    tracker4.dispose();
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.pendingSettlement = {
+        batchId: batchId4,
+        stage: 'committing',
+        repoMode: 'git',
+        runId: 'run-r4-reset-fail',
+        wikiRoot,
+        preCommitHead: baselineHead,
+        preCommitHeadStatus: 'present',
+        hasGitRepo: true,
+        compiledAt: '2026-12-19T12:20:00.000Z',
+        newlyProcessedInbox: [],
+        consumedTraceKeys: [],
+        skippedTraceKeys: [],
+        touchedPages: [newPage4],
+        expectedFiles: jMeta4.expectedFiles,
+        stagedPaths: [newPage4],
+        archivedInboxPaths: [],
+        journalDirIdentity: jMeta4.journalDirIdentity,
+        journalEntries: jMeta4.entries,
+        createdDirs: [],
+        rootIdentity: jMeta4.rootIdentity,
+        lintWarnings: 0,
+        hasWikiMutations: true,
+        isFinalBatch: true,
+        summary: {
+          compiledAt: '2026-12-19T12:20:00.000Z',
+          changed: true,
+          processedInbox: 0,
+          processedTraces: 0,
+          skippedTraces: 0,
+          touchedPages: [newPage4],
+        },
+      };
+    });
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBinReset = join(sandbox, 'fake-git-reset-fail-recovery');
+    mkdirSync(fakeBinReset, { recursive: true });
+    const fakeGitReset = join(fakeBinReset, 'git');
+    writeFileSync(
+      fakeGitReset,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "reset" ]; then',
+        '    echo "simulated recovery reset failure" >&2',
+        '    exit 1',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitReset, 0o755);
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBinReset}:${prevPath}`);
+    try {
+      const err = await expectMemoryError(getBotMemoryOverview(APP_ID, makeOpts()), 500, 'git_reset_failed');
+      expect(err.extra?.indexDirty).toBe(true);
+      expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).pendingSettlement).toBeTruthy();
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+  });
+
+  it('R4-P1-01: bidirectional directory check rejects trusted private trace dir whose meta.json swapped to unregistered sessionId + bound group', async () => {
+    const traceRoot = join(sandbox, 'traces-r4-dir-swap');
+    const dirA = join(traceRoot, '2026-12-19', 'sess-private-real');
+    mkdirSync(dirA, { recursive: true });
+    // Disk meta.json claims unregistered sessionId B in bound oncall group, while trusted session store
+    // knows dirA actually belongs to private chat session A!
+    writeFileSync(join(dirA, 'meta.json'), JSON.stringify({
+      schemaVersion: 1,
+      sessionId: 'sess-forged-B',
+      larkAppId: APP_ID,
+      chatId: 'oc_bound_oncall_1111',
+      chatType: 'group',
+      status: 'closed',
+      createdAt: '2026-12-19T10:00:00.000Z',
+      turnCount: 1,
+    }));
+    writeFileSync(join(dirA, 'events.jsonl'), `${JSON.stringify({
+      type: 'turn',
+      conversationDelta: { messages: [{ role: 'user', text: 'Private secret message from A' }] },
+    })}\n`);
+
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'DirSwapBot',
+      cliId: 'codex',
+      oncallChats: [{ chatId: 'oc_bound_oncall_1111', workingDir: sandbox }],
+      defaultOncall: {
+        enabled: true,
+        workingDir: sandbox,
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'oncall_only',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    const listSessions = () => [{
+      sessionId: 'sess-private-real',
+      larkAppId: APP_ID,
+      chatId: 'oc_private_dm_9999',
+      chatType: 'p2p' as const,
+      oncallTraceDir: dirA,
+    }];
+    const ov = await getBotMemoryOverview(APP_ID, makeOpts({ listSessions }));
+    expect(ov.stats.pendingTraceCount).toBe(0);
+  });
+
+  it('R4-P1-02: setWorkingDirMode(traceIncludePrivate=false) and unbindOncall coordinate with in-flight compile', async () => {
+    const traceRoot = join(sandbox, 'traces-r4-revoke');
+    const dmDir = join(traceRoot, '2026-12-19', 'sess-dm-revoke');
+    mkdirSync(dmDir, { recursive: true });
+    writeFileSync(join(dmDir, 'meta.json'), JSON.stringify({
+      schemaVersion: 1,
+      sessionId: 'sess-dm-revoke',
+      larkAppId: APP_ID,
+      chatId: 'oc_dm_revoke_1111',
+      chatType: 'p2p',
+      status: 'closed',
+      createdAt: '2026-12-19T10:00:00.000Z',
+      turnCount: 1,
+    }));
+    writeFileSync(join(dmDir, 'events.jsonl'), `${JSON.stringify({
+      type: 'turn',
+      conversationDelta: { messages: [{ role: 'user', text: 'Private DM message' }] },
+    })}\n`);
+
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'RevokeCoordBot',
+      cliId: 'codex',
+      oncallChats: [{ chatId: 'oc_bound_unbind_1', workingDir: sandbox }],
+      defaultOncall: {
+        enabled: true,
+        workingDir: sandbox,
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: true,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const blockingAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      analyze: async (_sys, input, signal) => {
+        entered.resolve();
+        await release.promise;
+        if (signal.aborted) throw new Error('aborted');
+        const payload = JSON.parse(input) as { pendingTraces: Array<{ sessionId: string; sourceId: string }> };
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: 'Should Not Commit',
+            summary: 'no',
+            body: 'Must not commit revoked private trace.',
+            sources: [payload.pendingTraces[0]!.sourceId],
+          }],
+          consumedInbox: [],
+          consumedTraces: [payload.pendingTraces[0]!.sessionId],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const compilePromise = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: blockingAnalyzer }));
+    await entered.promise;
+    const modeRes = await setWorkingDirMode(
+      APP_ID, 'oncall', sandbox, false, undefined, traceRoot, undefined, undefined, 'all_chats', false,
+    );
+    expect(modeRes.ok).toBe(true);
+    release.resolve();
+    await expectMemoryError(compilePromise, 409, 'compile_aborted');
+
+    // Also verify unbindOncall coordinates cleanly without error
+    const unbindRes = await unbindOncall(APP_ID, 'oc_bound_unbind_1');
+    expect(unbindRes).toEqual({ ok: true, wasBound: true });
+  });
+
+  it('R4-P1-11: rejects >512 KiB summary.json during discovery so 200 oversized prefix traces before cursor Z do not starve 201st valid trace', async () => {
+    const traceRoot = join(sandbox, 'traces-r4-oversized-summary');
+    const dayDir = join(traceRoot, '2026-12-19');
+    mkdirSync(dayDir, { recursive: true });
+    const bigSummary = JSON.stringify({ signal: 'X'.repeat(530 * 1024) });
+    for (let i = 1; i <= 200; i += 1) {
+      const folder = `dir-${String(i).padStart(4, '0')}`;
+      const abs = join(dayDir, folder);
+      mkdirSync(abs, { recursive: true });
+      writeFileSync(join(abs, 'meta.json'), JSON.stringify({
+        schemaVersion: 1,
+        sessionId: `sess-big-${i}`,
+        larkAppId: APP_ID,
+        chatId: 'oc_grp_111111111111',
+        chatType: 'group',
+        status: 'closed',
+        createdAt: `2026-12-19T00:00:${String(i % 60).padStart(2, '0')}.000Z`,
+        turnCount: 1,
+      }));
+      writeFileSync(join(abs, 'summary.json'), bigSummary);
+      writeFileSync(join(abs, 'events.jsonl'), `${JSON.stringify({ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'hi' }] } })}\n`);
+    }
+    const validFolder = 'dir-0201';
+    const validAbs = join(dayDir, validFolder);
+    mkdirSync(validAbs, { recursive: true });
+    writeFileSync(join(validAbs, 'meta.json'), JSON.stringify({
+      schemaVersion: 1,
+      sessionId: 'sess-valid-201',
+      larkAppId: APP_ID,
+      chatId: 'oc_grp_111111111111',
+      chatType: 'group',
+      status: 'closed',
+      createdAt: '2026-12-19T01:00:00.000Z',
+      turnCount: 1,
+    }));
+    writeFileSync(join(validAbs, 'events.jsonl'), `${JSON.stringify({
+      type: 'turn',
+      conversationDelta: { messages: [{ role: 'user', text: 'Important deploy checklist item 201' }] },
+    })}\n`);
+
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'OversizedSummaryBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: true,
+        workingDir: sandbox,
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // Pre-set cursor Z AFTER validFolder so Pass 2 wrap-around hits the 200 oversized prefix dirs first
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.traceScanCursor = { traceDir: realpathSync(traceRoot), day: '2026-12-19', folder: 'dir-9999' };
+    });
+
+    const compiled = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: createMockAnalyzer() }));
+    expect(compiled.processedTraces).toBe(1);
+    expect(compiled.touchedPages.length).toBeGreaterThan(0);
+  });
+
+  it('R4-P2-01 & R4-P2-02: blocked watermark preserves >10,000 skipped keys in companion ledger without re-feed, and never crosses unadmitted private chat', async () => {
+    const traceRoot = join(sandbox, 'traces-r4-watermark');
+    const dayDir = join(traceRoot, '2026-12-19');
+    mkdirSync(dayDir, { recursive: true });
+
+    // A: closed private chat at the VERY FRONT while traceIncludePrivate=false
+    const privAbs = join(dayDir, '00000-private-head');
+    mkdirSync(privAbs, { recursive: true });
+    writeFileSync(join(privAbs, 'meta.json'), JSON.stringify({
+      schemaVersion: 1,
+      sessionId: 'sess-private-head',
+      larkAppId: APP_ID,
+      chatId: 'oc_dm_head_1111',
+      chatType: 'p2p',
+      status: 'closed',
+      createdAt: '2026-12-19T00:00:01.000Z',
+      turnCount: 1,
+    }));
+    writeFileSync(join(privAbs, 'events.jsonl'), `${JSON.stringify({
+      type: 'turn',
+      conversationDelta: { messages: [{ role: 'user', text: 'Closed private chat at head' }] },
+    })}\n`);
+
+    // B: an early closed skipped trace AFTER A
+    const skip1Abs = join(dayDir, '00001-skipped-early');
+    mkdirSync(skip1Abs, { recursive: true });
+    writeFileSync(join(skip1Abs, 'meta.json'), JSON.stringify({
+      schemaVersion: 1,
+      sessionId: 'sess-skip-0',
+      larkAppId: APP_ID,
+      chatId: 'oc_grp_111111111111',
+      chatType: 'group',
+      status: 'closed',
+      createdAt: '2026-12-19T00:00:02.000Z',
+      turnCount: 1,
+    }));
+    writeFileSync(join(skip1Abs, 'events.jsonl'), `${JSON.stringify({
+      type: 'turn',
+      conversationDelta: { messages: [{ role: 'user', text: 'Already skipped trace 0' }] },
+    })}\n`);
+
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'WatermarkGuardBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: true,
+        workingDir: sandbox,
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // Pre-populate 10,005 skipped trace keys (exceeding 10,000 JSON cap) with sess-skip-0 at index 0
+    const manySkipped = Array.from({ length: 10_005 }, (_, i) => `sess-skip-${i}`);
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.skippedTraces = manySkipped;
+    });
+
+    // Overview runs ordered scan: A (private head) MUST block watermark; sess-skip-0 MUST stay skipped via companion ledger!
+    const ov1 = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov1.stats.pendingTraceCount).toBe(0);
+    const st1 = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(st1.skippedTraceWatermark).toBeNull();
+    // state.json stays under 1.5 MiB while companion ledger preserves sess-skip-0
+    const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+    expect(readFileSync(stateFile).byteLength).toBeLessThanOrEqual(Math.floor(1.5 * 1024 * 1024));
+
+    // Now relax policy to include private chats -> A MUST be discovered (not filtered by watermark)!
+    await updateBotMemorySettings(APP_ID, { traceIncludePrivate: true }, makeOpts());
+    const ov2 = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov2.stats.pendingTraceCount).toBe(1);
+    const comp = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: createMockAnalyzer() }));
+    expect(comp.processedTraces).toBe(1);
+  });
+
+  it('R4-P2-04: empty-batch state persistence failure throws state_write_failed instead of returning ok:true', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'EmptyBatchPersistBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    const note = await addBotMemoryNote(APP_ID, { title: 'Vanishing Empty Note', body: 'Disappears before Phase 1.' }, makeOpts());
+
+    // Direct behavioral check: call 1 allocates generation and removes the note so Phase 1 sees
+    // an empty batch; call 2 (empty-batch settlement) fails -> MUST reject with 500 state_write_failed.
+    const spy = vi.spyOn(__botMemoryCompilerBridge, 'updateBotMemoryStateLocked');
+    let callCount = 0;
+    const origUpdate = __botMemoryCompilerBridge.updateBotMemoryStateLocked;
+    spy.mockImplementation(async (sd, id, waitMs, mutator) => {
+      callCount += 1;
+      if (callCount === 1) {
+        const res = await origUpdate(sd, id, waitMs, mutator);
+        unlinkSync(join(wikiRoot, note.path));
+        return res;
+      }
+      throw new BotMemoryError(500, 'state_write_failed');
+    });
+    try {
+      await expectMemoryError(
+        compileBotMemory(APP_ID, makeOpts({ analyzerFactory: createMockAnalyzer() })),
+        500,
+        'state_write_failed',
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

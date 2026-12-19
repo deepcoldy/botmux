@@ -2181,6 +2181,156 @@ describe('Bot long-term memory service', () => {
       'state_file_unreadable',
     );
     expect(readFileSync(stateFile, 'utf8')).toBe('{corrupted_state_json');
+
+    // 4. R4 ENOTDIR: when stateDir itself is a regular file (triggering ENOTDIR), readBotMemoryState
+    // fails closed with `state_file_unreadable` (never falls back to defaultState).
+    const fileAsStateDir = join(sandbox, 'state-dir-is-regular-file');
+    writeFileSync(fileAsStateDir, 'not-a-directory');
+    expect(() => __botMemoryCompilerBridge.readBotMemoryState(fileAsStateDir, APP_ID)).toThrow(BotMemoryError);
+    try {
+      __botMemoryCompilerBridge.readBotMemoryState(fileAsStateDir, APP_ID);
+    } catch (err) {
+      expect((err as BotMemoryError).code).toBe('state_file_unreadable');
+    }
+  });
+
+  it('R4-P1-09: failed init with user-staged file in unborn .git preserves .git and throws recovery_incomplete', async () => {
+    const emptyWiki = join(sandbox, 'init-user-staged-wiki');
+    mkdirSync(emptyWiki, { recursive: true });
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'InitUserStageBot', cliId: 'codex', compiledWiki: { root: emptyWiki } }]);
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-init-user-stage');
+    mkdirSync(fakeBin, { recursive: true });
+    const userStagedAbs = join(emptyWiki, 'user-staged-work.txt');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "ls-files" ]; then',
+        `    if [ -f "${emptyWiki}/.git/.botmux-init-txn" ] && [ ! -f "${userStagedAbs}" ]; then`,
+        `      printf "USER_STAGED_SECRET" > "${userStagedAbs}"`,
+        `      "${realGit}" -C "${emptyWiki}" add user-staged-work.txt`,
+        '    fi',
+        '    break',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      await expectMemoryError(enableBotMemory(APP_ID, {}, makeOpts()), 500, 'recovery_incomplete');
+      // `.git` AND user's staged entry MUST remain intact!
+      expect(existsSync(join(emptyWiki, '.git'))).toBe(true);
+      expect(existsSync(join(emptyWiki, '.git', 'index'))).toBe(true);
+      const staged = execFileSync(realGit, ['-C', emptyWiki, 'ls-files', '--stage'], { encoding: 'utf8' });
+      expect(staged).toContain('user-staged-work.txt');
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+  });
+
+  it('R4-P1-10: addBotMemoryNote lock timeout during processedInbox clearing preserves externally edited note with recovery_incomplete', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'NoteLockExternalEditBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const first = await addBotMemoryNote(APP_ID, {
+      title: '同日锁定保护',
+      body: '原始内容用于计算同日键。',
+    }, makeOpts());
+    const origRaw = readFileSync(join(wikiRoot, first.path), 'utf8');
+    const origKey = __botMemoryCompilerBridge.inboxItemKey(first.path, origRaw);
+
+    // Move first note to archive and record its key in processedInbox so re-adding enters stateLock
+    mkdirSync(join(wikiRoot, 'inbox', 'archive'), { recursive: true });
+    renameSync(join(wikiRoot, first.path), join(wikiRoot, 'inbox', 'archive', 'moved.md'));
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (st) => {
+      st.processedInbox.push(origKey);
+    });
+
+    const stateLockTarget = join(
+      stateDir,
+      `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}`,
+    );
+    await withFileLock(stateLockTarget, async () => {
+      const addPromise = addBotMemoryNote(APP_ID, {
+        title: '同日锁定保护',
+        body: '原始内容用于计算同日键。',
+      }, makeOpts({ lockWaitMs: 300 }));
+      // Wait for new note to be written, then externally edit it before lock times out
+      const deadline = Date.now() + 250;
+      while (!existsSync(join(wikiRoot, first.path)) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(existsSync(join(wikiRoot, first.path))).toBe(true);
+      writeFileSync(join(wikiRoot, first.path), `${origRaw}\nUSER_EXTERNAL_EDIT\n`);
+
+      await expectMemoryError(addPromise, 409, 'recovery_incomplete');
+    });
+
+    expect(existsSync(join(wikiRoot, first.path))).toBe(true);
+    expect(readFileSync(join(wikiRoot, first.path), 'utf8')).toContain('USER_EXTERNAL_EDIT');
+  });
+
+  it('R4-P1-12: legacy pendingSettlement without batchId is preserved as unverifiable and blocks mutations', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'LegacyPendingBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const stateFile = join(
+      stateDir,
+      `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`,
+    );
+    const rawState = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>;
+    rawState.pendingSettlement = {
+      runId: 'legacy-6ffd70b-run',
+      wikiRoot,
+      preCommitHead: 'a'.repeat(40),
+      hasGitRepo: true,
+      compiledAt: '2026-12-19T00:00:00.000Z',
+      newlyProcessedInbox: ['inbox/legacy@1234'],
+      consumedTraceKeys: [],
+      skippedTraceKeys: [],
+      touchedPages: ['topics/legacy.md'],
+      lintWarnings: 0,
+      hasWikiMutations: true,
+      summary: {
+        compiledAt: '2026-12-19T00:00:00.000Z',
+        changed: true,
+        processedInbox: 1,
+        processedTraces: 0,
+        skippedTraces: 0,
+        touchedPages: ['topics/legacy.md'],
+      },
+    };
+    writeFileSync(stateFile, JSON.stringify(rawState, null, 2));
+
+    // Overview does NOT coerce legacy pendingSettlement to null
+    await getBotMemoryOverview(APP_ID, makeOpts());
+    const stateAfterOverview = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(stateAfterOverview.pendingSettlement).toBeTruthy();
+    expect(__botMemoryCompilerBridge.isUnverifiablePendingSettlement(stateAfterOverview.pendingSettlement)).toBe(true);
+
+    // Subsequent addNote and settings root change are blocked with 409 pending_settlement_unresolved
+    await expectMemoryError(
+      addBotMemoryNote(APP_ID, { title: 'Blocked', body: 'Should not proceed' }, makeOpts()),
+      409,
+      'pending_settlement_unresolved',
+    );
+    const otherRoot = join(sandbox, 'other-wiki-root');
+    mkdirSync(otherRoot, { recursive: true });
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, { compiledWiki: { root: otherRoot } }, makeOpts()),
+      409,
+      'pending_settlement_unresolved',
+    );
   });
 });
 
@@ -2415,7 +2565,7 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     expect(r1.headers.get('cache-control')).toBe('no-store');
     const r1Body = await r1.json();
     expect(r1Body.enabled).toBe(false);
-    expect(r1Body.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
+    expect(r1Body.autoCompile).toEqual({ enabled: false, intervalMinutes: 60 });
     expect(r1Body.compiler).toMatchObject({ mode: 'bot-cli', available: true, status: 'idle' });
 
     // 2. POST /memory/enable
@@ -2672,5 +2822,120 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
         try { writeFileSync(releaseFlag, 'go'); } catch { /* ignore */ }
       }
     }
+  });
+
+  it('Maintainer R1 #3 & R4-P3-01: legacy PUT /api/bot-compiled-wiki maps BotMemoryError (409 lock_timeout / state dir failure) instead of raw 500', async () => {
+    const csrf = csrfTokens.mint('sess-manager-1');
+    const authHeaders = { origin: proxyBase, 'x-botmux-csrf': csrf, 'content-type': 'application/json' };
+    const base = `${proxyBase}/api/bots/${APP_ID}/memory`;
+
+    const enableRes = await fetch(`${base}/enable`, { method: 'POST', headers: authHeaders, body: '{}' });
+    expect(enableRes.status).toBe(200);
+    const oldRoot = getBot(APP_ID).config.compiledWiki?.root;
+    expect(oldRoot).toBeTruthy();
+
+    const nextRoot = join(sandbox, 'legacy-put-next-wiki');
+    mkdirSync(nextRoot, { recursive: true });
+    initCompiledWiki(nextRoot, { template: 'personal' });
+
+    // 1. Validation 400 still works on invalid payload
+    const badRes = await fetchDaemonIpc(ipcHandle.port, '/api/bot-compiled-wiki', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ root: '' }),
+    }, ipcSecret);
+    expect(badRes.status).toBe(400);
+
+    // 2. Holding the target bot memory state lock causes PUT /api/bot-compiled-wiki to return structured 409 lock_timeout
+    const stateDir = resolveBotMemoryStateDir(dataDir, fakeHome);
+    const stateLockTarget = join(
+      stateDir,
+      `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}`,
+    );
+    await withFileLock(stateLockTarget, async () => {
+      const lockRes = await fetchDaemonIpc(ipcHandle.port, '/api/bot-compiled-wiki', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ root: nextRoot }),
+      }, ipcSecret);
+      expect(lockRes.status).toBe(409);
+      const lockBody = await lockRes.json() as { ok: boolean; error: string };
+      expect(lockBody).toMatchObject({ ok: false, error: 'lock_timeout' });
+    });
+    expect(getBot(APP_ID).config.compiledWiki?.root).toBe(oldRoot);
+
+    // 3. Unwritable/file-blocking state dir returns structured 500 state_write_failed (never bare unhandled exception)
+    const savedStateDirBackup = join(sandbox, 'state-dir-backup');
+    renameSync(stateDir, savedStateDirBackup);
+    writeFileSync(stateDir, 'blocked-state-dir-file');
+    try {
+      const dirErrRes = await fetchDaemonIpc(ipcHandle.port, '/api/bot-compiled-wiki', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ root: nextRoot }),
+      }, ipcSecret);
+      expect(dirErrRes.status).toBe(500);
+      const dirErrBody = await dirErrRes.json() as { ok: boolean; error: string };
+      expect(dirErrBody).toMatchObject({ ok: false, error: 'state_write_failed' });
+    } finally {
+      rmSync(stateDir, { force: true });
+      renameSync(savedStateDirBackup, stateDir);
+    }
+  }, 15_000);
+
+  it('R4-P1-03: manual IPC POST /api/bot-memory/compile waiting in pre-check does not start after IPC close()', async () => {
+    const csrf = csrfTokens.mint('sess-manager-1');
+    const authHeaders = { origin: proxyBase, 'x-botmux-csrf': csrf, 'content-type': 'application/json' };
+    const base = `${proxyBase}/api/bots/${APP_ID}/memory`;
+
+    const enableRes = await fetch(`${base}/enable`, { method: 'POST', headers: authHeaders, body: '{}' });
+    expect(enableRes.status).toBe(200);
+    const enabled = await enableRes.json() as { root: string };
+    const wikiRoot = enabled.root;
+
+    await fetch(`${base}/notes`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Manual Shutdown Race', body: 'Must not compile after IPC close.' }),
+    });
+
+    const stateDir = resolveBotMemoryStateDir(dataDir, fakeHome);
+    const wikiLockKey = process.platform === 'darwin' || process.platform === 'win32'
+      ? wikiRoot.toLowerCase()
+      : wikiRoot;
+    const wikiLockTarget = join(
+      stateDir,
+      `bot-memory-wiki-${createHash('sha256').update(wikiLockKey).digest('hex').slice(0, 16)}`,
+    );
+
+    let closePromise!: Promise<void>;
+    let closeDone = false;
+    let manualReq!: Promise<Response | null>;
+    await withFileLock(wikiLockTarget, async () => {
+      // Call signed IPC directly so proxyServer keeps no dangling half-open socket when IPC closes
+      manualReq = fetchDaemonIpc(ipcHandle.port, '/api/bot-memory/compile', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [BOT_MEMORY_APP_HEADER]: APP_ID },
+        body: JSON.stringify({ wait: true }),
+      }, ipcSecret).catch(() => null);
+
+      await new Promise((r) => setTimeout(r, 120));
+      closePromise = ipcHandle.close().then(() => { closeDone = true; });
+      await new Promise((r) => setTimeout(r, 120));
+      expect(closeDone).toBe(false);
+    });
+
+    await closePromise;
+    await manualReq;
+    expect(closeDone).toBe(true);
+
+    // Note MUST remain uncompiled (manual trigger was aborted after pre-check and never started a job!)
+    const stateFile = join(
+      stateDir,
+      `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`,
+    );
+    const st = JSON.parse(readFileSync(stateFile, 'utf8')) as { runSeq: number; activeRunId: string | null };
+    expect(st.runSeq).toBe(0);
+    expect(st.activeRunId).toBeNull();
   });
 });
