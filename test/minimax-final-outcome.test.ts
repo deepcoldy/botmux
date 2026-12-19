@@ -75,8 +75,8 @@ describe('MiniMax final marker downstream settlement', () => {
     // A trusted final settles the turn: it must leave replay tracking (a later
     // CLI exit must not carry this input into a fresh session). The filter is
     // exact-turn, so a different in-flight input survives.
-    worker.inflightInputs.onWrite({ turnId: 'om_current' });
-    worker.inflightInputs.onWrite({ turnId: 'om_queued' });
+    worker.inflightInputs.onWrite({ content: 'ask', turnId: 'om_current' });
+    worker.inflightInputs.onWrite({ content: 'queued', turnId: 'om_queued' });
     await worker.final('final', { content: 'answer', turnId: 'om_current' });
     expect(worker.send.mock.calls[0][0]).toMatchObject({ content: 'answer', turnId: 'om_current' });
     expect(worker.send.mock.calls[0][0].turnFailed).toBeUndefined();
