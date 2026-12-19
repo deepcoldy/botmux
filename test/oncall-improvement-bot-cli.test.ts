@@ -19,6 +19,7 @@ vi.mock('../src/services/cli-credential-source.js', async importOriginal => ({
   CLAUDE_MANAGED_SETTINGS_PATHS: deps.managedSettings,
 }));
 vi.mock('../src/core/system-bwrap.js', () => ({
+  classifyBwrapNamespaceFailure: () => undefined,
   systemBwrapPath: () => '/test/bwrap', bwrapSupportsDisableUserns: deps.supports,
   bwrapUsernsSeal: () => ({
     setuid: deps.setuid,
@@ -151,7 +152,6 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
 
   it.each([
     [{ cliId: 'opencode' }, 'isolated_cli_adapter'],
-    [{ cliId: 'antigravity' }, 'isolated_cli_adapter'],
     [{ wrapperCli: '/test/wrapper' }, 'isolated_cli_native_required'],
     [{ credentialsSourceDir: '/test/separate' }, 'isolated_cli_custom_login'],
     [{ cliLaunchMode: 'forge-traex' }, 'isolated_cli_launch_config'],
@@ -388,13 +388,110 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
-  it('refuses a Claude profile with an API key helper before sending anything', async () => {
-    writeFileSync(join(profile, 'settings.json'), '{"apiKeyHelper":"/fixture/helper"}');
+  it('resolves a Claude helper once on the host only after inspection, before sandboxing evidence', async () => {
+    const helper = 'printf fixture-key';
+    writeFileSync(join(profile, 'settings.json'), JSON.stringify({ apiKeyHelper: helper }));
+    rmSync(join(profile, '.credentials.json'));
     const bot = fixture('claude-code');
-    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_custom_login');
-    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal))
-      .rejects.toThrow('isolated_cli_custom_login');
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
     expect(deps.spawn).not.toHaveBeenCalled();
+    const probe = childReturning(claudeHelp);
+    const key = childReturning('fixture-key\n');
+    const run = childReturning(claudeAnswer);
+    deps.spawn.mockImplementationOnce((_bin, argv) => {
+      const copy = argv[argv.indexOf(profile) - 1];
+      expect(readFileSync(join(copy, 'settings.json'), 'utf8')).not.toContain(helper);
+      return probe.child;
+    }).mockReturnValueOnce(key.child).mockImplementationOnce((_bin, argv) => {
+      const copy = argv[argv.indexOf(profile) - 1];
+      const settings = JSON.parse(readFileSync(join(copy, 'settings.json'), 'utf8'));
+      expect(settings.env.ANTHROPIC_API_KEY).toBe('fixture-key');
+      expect(settings).not.toHaveProperty('apiKeyHelper');
+      return run.child;
+    });
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal)).resolves.toBe(answer);
+    expect(deps.spawn).toHaveBeenCalledTimes(3);
+    expect(deps.spawn.mock.calls[1].slice(0, 2)).toEqual(['/bin/sh', ['-c', helper]]);
+    expect(key.chunks).toEqual([]);
+    expect(run.chunks.join('')).toBe('evidence');
+  });
+
+  it('rechecks the profile after a slow helper before sending any evidence', async () => {
+    const path = join(profile, 'settings.json');
+    writeFileSync(path, '{"apiKeyHelper":"printf old"}');
+    const helper = childReturning('old');
+    helper.child.stdin.on('finish', () => writeFileSync(path, '{"apiKeyHelper":"printf new"}'));
+    deps.spawn.mockReturnValueOnce(childReturning(claudeHelp).child).mockReturnValueOnce(helper.child);
+    await expect(analyzerFor(settings, fixture('claude-code'), reviewDataDir).analyze('Review', 'evidence', signal))
+      .rejects.toThrow('authority_changed');
+    expect(deps.spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['', 'secret\nsecond', 'secret\0', 'x'.repeat(65537), 'failure'])(
+    'fails closed on invalid helper output %# without reporting secrets', async output => {
+      writeFileSync(join(profile, 'settings.json'), JSON.stringify({ apiKeyHelper: '/fixture/helper' }));
+      const key = childReturning(output);
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      deps.spawn.mockReturnValueOnce(childReturning(claudeHelp).child).mockImplementationOnce(() => {
+        key.child.stdin.prependListener('finish', () => {
+          key.child.stderr.write('bwrap: Unknown option --secret\n');
+          if (output === 'failure') key.child.emit('close', 1);
+        });
+        return key.child;
+      });
+      try {
+        await expect(analyzerFor(settings, fixture('claude-code'), reviewDataDir).analyze('Review', 'input', signal))
+          .rejects.toThrow(/^isolated_cli_login_required$/);
+        expect(log).not.toHaveBeenCalled();
+        expect(deps.spawn).toHaveBeenCalledTimes(2);
+      } finally { log.mockRestore(); }
+    });
+
+  it.each(['settings.json', 'settings.local.json', 'managed-settings.json'])('never executes helpers from %s outside the profile', file => {
+    mkdirSync(join(root, '.claude'));
+    const path = join(root, '.claude', file);
+    writeFileSync(path, '{"apiKeyHelper":"printf forbidden"}');
+    if (file === 'managed-settings.json') deps.managedSettings.push(path);
+    expect(currentBotCliUnavailableReason(fixture('claude-code', { workingDir: root }), reviewDataDir))
+      .toBe('isolated_cli_custom_login');
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('isolates agy, streams one long turn and rejects even a denied tool event (unified=%s)', async unified => {
+    const bot = fixture('antigravity');
+    const gemini = join(root, '.gemini');
+    const dir = join(gemini, 'antigravity-cli');
+    mkdirSync(dir, { recursive: true });
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_login_required');
+    const token = 'antigravity-oauth-token' + (unified ? '-unified' : '');
+    if (unified) writeFileSync(join(dir, token + '-session'), '');
+    writeFileSync(join(dir, token), JSON.stringify({ token: { access_token: 'fixture' } }));
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    const help = '--input-format --no-server --disable-slash-commands --print --output-format --print-timeout --model';
+    const ok = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: answer } });
+    const input = '长'.repeat(50000) + '\n{"event":"user"}';
+    for (const tool of [false, true]) {
+      const probe = childReturning('');
+      probe.child.stderr.write(help);
+      const run = childReturning((tool ? '{"event":"step_update","step_update":{"step_type":"tool"}}\n' : '') + ok);
+      deps.spawn.mockReturnValueOnce(probe.child).mockImplementationOnce((_bin, argv) => {
+        const copy = argv[argv.indexOf(gemini) - 1];
+        const cfg = (name: string) => JSON.parse(readFileSync(join(copy, 'config', name), 'utf8'));
+        expect(cfg('mcp_config.json')).toEqual({ mcpServers: {} });
+        const rule = cfg('hooks.json').botmux.PreToolUse[0];
+        expect(rule.matcher).toBe('*');
+        expect(rule.hooks[0].command).toContain('"decision":"deny"');
+        expect(argv).toContain(join(gemini, 'config', 'hooks.json'));
+        expect(argv).not.toContain(input);
+        expect(argv).toContain('fixture-model');
+        return run.child;
+      });
+      const result = analyzerFor(settings, bot, reviewDataDir).analyze('Review', input, signal);
+      if (tool) await expect(result).rejects.toThrow('analyzer_tool_call');
+      else await expect(result).resolves.toBe(answer);
+      expect(JSON.parse(run.chunks.join('')).message.content).toBe('Review\n\n' + input);
+      expect(run.filter().length).toBeGreaterThan(0);
+    }
   });
 
   it.each(['NODE_EXTRA_CA_CERTS', 'NODE_OPTIONS', 'CLI_EXTRA_ARGS'])(

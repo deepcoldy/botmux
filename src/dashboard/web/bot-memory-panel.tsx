@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useId, useRef, useState } from 'react';
+import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { BotDefaultsRow } from './bot-defaults.js';
 import type { PatchBot } from './bot-defaults-page.js';
 import { providerBotKey } from './providers/registry.js';
@@ -65,14 +66,16 @@ function hasSettled(status: BotMemoryCompilerStatus | undefined, run: ObservedRu
 function reasonKey(reason?: string) {
   switch (reason) {
     case 'isolated_cli_adapter':
-    case 'isolated_cli_platform':
       return 'unsupported';
     case 'isolated_cli_login_required':
-    case 'isolated_cli_isolated_login_required':
       return 'login';
     case 'analyzer_network_policy_unsupported':
       return 'network';
     default:
+      if (reason && (isCurrentBotCliFailure(reason) || reason === 'isolated_cli_unsupported'
+        || reason === 'isolated_cli_unavailable' || reason === 'isolated_cli_no_tool_mode_unverified')) {
+        return `reason.${reason}`;
+      }
       return 'error.compiler_unavailable';
   }
 }
@@ -885,7 +888,7 @@ function Settings({
           />
           {t('auto')}
         </label>
-        {o.compiler?.available === false && <small>{t('unsupported')}</small>}
+        {o.compiler?.available === false && <small>{t(reasonKey(o.compiler.unavailableReason))}</small>}
         <span className="bm-mem-interval">
           <select
             aria-label={t('auto')}

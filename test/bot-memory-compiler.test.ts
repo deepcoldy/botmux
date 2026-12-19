@@ -238,22 +238,22 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     rmSync(sandbox, { recursive: true, force: true });
   });
 
-  it('reports unavailable for unsupported adapters (e.g. agy) and returns 409 compiler_unavailable without degrading to rule truncation', async () => {
-    setupBots([{ larkAppId: 'cli_agy_bot', larkAppSecret: 'sec', name: 'AgyBot', cliId: 'antigravity' }]);
-    const enabled = await enableBotMemory('cli_agy_bot', {}, makeOpts());
+  it('reports unavailable for unsupported adapters (e.g. opencode) and returns 409 compiler_unavailable without degrading to rule truncation', async () => {
+    setupBots([{ larkAppId: 'cli_opencode_bot', larkAppSecret: 'sec', name: 'OpenCodeBot', cliId: 'opencode' }]);
+    const enabled = await enableBotMemory('cli_opencode_bot', {}, makeOpts());
     expect(enabled.compiler.mode).toBe('bot-cli');
     expect(enabled.compiler.available).toBe(false);
     expect(enabled.compiler.unavailableReason).toBe('isolated_cli_adapter');
     expect(enabled.compiler.status).toBe('idle');
 
     // Add a pending note and attempt to compile without analyzerFactory
-    const note = await addBotMemoryNote('cli_agy_bot', {
+    const note = await addBotMemoryNote('cli_opencode_bot', {
       title: '不能降级截断',
       body: '这条便签必须原封不动留在待整理中。',
     }, makeOpts());
 
     const err = await expectMemoryError(
-      compileBotMemory('cli_agy_bot', makeOpts()),
+      compileBotMemory('cli_opencode_bot', makeOpts()),
       409,
       'compiler_unavailable',
     );
@@ -261,7 +261,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
 
     // Note must NOT be archived or converted via rule-based truncation
     expect(existsSync(join(enabled.root!, note.path))).toBe(true);
-    const after = await getBotMemoryOverview('cli_agy_bot', makeOpts());
+    const after = await getBotMemoryOverview('cli_opencode_bot', makeOpts());
     expect(after.stats.inboxCount).toBe(1);
 
     // With analyzerFactory injected, availability becomes true and resolveBotMemoryAnalyzer uses it
@@ -4366,7 +4366,8 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     writeFileSync(join(wikiRoot, 'unrelated-body-mention.txt'), 'hi');
     execFileSync('git', ['-C', wikiRoot, 'add', 'unrelated-body-mention.txt']);
     execFileSync('git', [
-      '-C', wikiRoot, 'commit', '--only', '-m', 'docs: mention batch in body',
+      '-C', wikiRoot, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '--only', '-m', 'docs: mention batch in body',
       '-m', `See note about Botmux-Memory-Batch: ${batchId} in prose.\n\nSigned-off-by: Test <t@example.com>`,
       '--', 'unrelated-body-mention.txt',
     ]);

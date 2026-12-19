@@ -2676,10 +2676,10 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
   });
 
   it('forwards 409 compiler_unavailable and 504 analyzer_timeout through proxy and IPC', async () => {
-    const agyAppId = 'cli_mem_e2e_agy';
+    const unsupportedAppId = 'cli_mem_e2e_opencode';
     writeFileSync(botsPath, JSON.stringify([
       { larkAppId: APP_ID, larkAppSecret: 'sec', name: 'E2EBot', cliId: 'codex' },
-      { larkAppId: agyAppId, larkAppSecret: 'sec', name: 'E2EAgy', cliId: 'antigravity' },
+      { larkAppId: unsupportedAppId, larkAppSecret: 'sec', name: 'E2EOpenCode', cliId: 'opencode' },
     ]));
     __testOnly_resetBotRegistry();
     for (const bot of loadBotConfigs()) registerBot(bot);
@@ -2696,12 +2696,12 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     const csrf = csrfTokens.mint('sess-manager-1');
     const authHeaders = { origin: proxyBase, 'x-botmux-csrf': csrf, 'content-type': 'application/json' };
     try {
-      // 409 compiler_unavailable on agy bot without analyzerFactory
-      setLarkAppId(agyAppId);
+      // 409 compiler_unavailable on unsupported opencode bot without analyzerFactory
+      setLarkAppId(unsupportedAppId);
       proxySpy.mockImplementation((_appId, path, init) => fetchDaemonIpc(noFactoryIpc.port, path, init, ipcSecret));
-      const agyBase = `${proxyBase}/api/bots/${agyAppId}/memory`;
-      expect((await fetch(`${agyBase}/enable`, { method: 'POST', headers: authHeaders, body: '{}' })).status).toBe(200);
-      const unavail = await fetch(`${agyBase}/compile`, { method: 'POST', headers: authHeaders, body: '{}' });
+      const unsupportedBase = `${proxyBase}/api/bots/${unsupportedAppId}/memory`;
+      expect((await fetch(`${unsupportedBase}/enable`, { method: 'POST', headers: authHeaders, body: '{}' })).status).toBe(200);
+      const unavail = await fetch(`${unsupportedBase}/compile`, { method: 'POST', headers: authHeaders, body: '{}' });
       expect(unavail.status).toBe(409);
       expect(unavail.headers.get('cache-control')).toBe('no-store');
       expect(await unavail.json()).toEqual({

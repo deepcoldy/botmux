@@ -2,6 +2,7 @@ import React from 'react';
 import Renderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
+import { currentBotCliFailureMessages } from '../src/services/oncall-improvement/cli-diagnostics.js';
 import { memoryErrorKey } from '../src/dashboard/web/bot-memory-types.js';
 import { BotMemoryPanel } from '../src/dashboard/web/bot-memory-panel.js';
 import { BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
@@ -253,6 +254,7 @@ it('keeps an overlong note until leaving the page is approved', async () => {
   await mount();
   const { expectDraft } = await submitOverlongNote();
   const beforeUnload = new Event('beforeunload', { cancelable: true });
+  Object.defineProperty(beforeUnload, 'returnValue', { value: '', writable: true, configurable: true });
   target.dispatchEvent(beforeUnload);
   expect(beforeUnload.defaultPrevented).toBe(true);
 
@@ -904,7 +906,7 @@ it.each([
   expect(button('compile').props).toMatchObject({ disabled: true, title: label(key) });
   expect(text(renderer.root)).not.toContain(label('hour'));
   await press('advanced');
-  expect(text(all('fieldset')[0])).toContain(label('unsupported'));
+  expect(text(all('fieldset')[0])).toContain(label(key));
   await press('advanced');
   await press('add');
   await change(all('dialog')[0].findAllByType('input')[0], 'New');
@@ -953,7 +955,7 @@ it('renders a short interval and maps a rejected start to a readable reason', as
   expect(text(renderer.root)).toContain(t('botMemory.schedule', { interval: t('botMemory.minutes', { n: 30 }) }));
   requests.mockReturnValueOnce(json({ ok: false, error: 'compiler_unavailable', reason: 'isolated_cli_isolated_login_required' }, 409));
   await press('compile');
-  expect(toast).toHaveBeenCalledWith(label('login'), { kind: 'error' });
+  expect(toast).toHaveBeenCalledWith(label('reason.isolated_cli_isolated_login_required'), { kind: 'error' });
 });
 
 it('ignores a late start response after leaving and reopening the tab', async () => {
@@ -997,4 +999,17 @@ it.each([
   expect(alert).toContain(label('error.' + lastError));
   expect(alert).not.toContain(lastError);
   expect(button('retry').props.disabled).toBe(false);
+});
+
+it.each([...Object.keys(currentBotCliFailureMessages), 'isolated_cli_unsupported', 'isolated_cli_unavailable',
+  'isolated_cli_no_tool_mode_unverified'])('explains %s in both memory locales', async unavailableReason => {
+  const key = unavailableReason === 'isolated_cli_adapter' ? 'unsupported' : 'reason.' + unavailableReason;
+  const fullKey = 'botMemory.' + key;
+  const zh = createDashboardTranslator('zh')(fullKey);
+  const en = createDashboardTranslator('en')(fullKey);
+  expect(zh).toMatch(/[一-龥]/);
+  expect(en).not.toBe(fullKey);
+  expect(en).not.toBe(zh);
+  await mount({ ...overview, compiler: { status: 'idle', available: false, unavailableReason } });
+  expect(button('compile').props.title).toBe(label(key));
 });
