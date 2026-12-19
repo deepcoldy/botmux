@@ -101,6 +101,40 @@ writeFileSync(file,JSON.stringify(bots));console.log(JSON.stringify({schemaVersi
       else expect((await result).report.status).toBe('passed');
     }
   });
+  it('keeps watching a Bot config anchor even when its optional carrier provider is blocked', async () => {
+    const f = fixture();
+    const botsFile = join(f.root, 'bots.json');
+    const bots = [
+      { larkAppId: 'cli_primary', defaultOncall: { enabled: true, workingDir: '~/work' }, oncallChats: [], defaultOncallAutoboundChats: [] },
+      { larkAppId: 'cli_test', allowedUsers: ['owner@example.test'] },
+    ];
+    writeFileSync(botsFile, JSON.stringify(bots));
+    // The carrier provider cannot resolve its suite, so it is recorded blocked
+    // because required is false. Its Bot config input is still a security anchor.
+    Object.assign(f.config.deploymentValidation.providers[0]!, {
+      required: false, suiteFile: join(f.root, 'missing-suite.mjs'),
+      botConfigInputs: [{ path: botsFile, primaryAppId: 'cli_primary', testAppId: 'cli_test' }],
+    });
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    const permit = await verifyDeploymentValidation({ ...f, phase: 'verify' });
+    expect(permit.report.providers[0]?.status).toBe('blocked');
+    bots[1]!.allowedUsers = ['other@example.test'];
+    writeFileSync(botsFile, JSON.stringify(bots));
+    expect(() => permit.assertCurrent()).toThrow('deployment_validation_changed');
+  });
+  it('fails closed when a declared Bot config baseline is invalid even for an optional provider', async () => {
+    const f = fixture();
+    const botsFile = join(f.root, 'bots.json');
+    // Parsable but missing the declared test Bot, so the semantic snapshot rejects it.
+    writeFileSync(botsFile, JSON.stringify([{ larkAppId: 'cli_primary' }]));
+    Object.assign(f.config.deploymentValidation.providers[0]!, {
+      required: false,
+      botConfigInputs: [{ path: botsFile, primaryAppId: 'cli_primary', testAppId: 'cli_test' }],
+    });
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    await expect(verifyDeploymentValidation({ ...f, phase: 'verify' }))
+      .rejects.toThrow('deployment_validation_file_unavailable');
+  });
   it('supports a bounded deployment-process window without changing the machine config', async () => {
     const f = handoffFixture(), previous = process.env.BOTMUX_DEPLOYMENT_REUSE_CLAIM_MS;
     delete (f.config.deploymentValidation as { reuseClaimForMs?: number }).reuseClaimForMs;
