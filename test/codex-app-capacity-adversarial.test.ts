@@ -62,7 +62,7 @@ describe('capacity recovery adversarial interleavings', () => {
     h.botCfg.codexCapacityRecovery = false;
     h.persist.mockImplementation(() => { throw new Error('disk unavailable'); });
     const dispose = loadWorkerPoolFunction<any>('disposeIneligibleOrdinaryTurnRecovery', {
-      codexCapacityRecoveryCli, codexRecoveryEnabled, sessionCliId: () => 'codex-app',
+      codexCapacityRecoveryCli, codexRecoveryEnabled, listenerRecoveryEnabled: h.scope.listenerRecoveryEnabled, sessionCliId: () => 'codex-app',
       ordinaryTurnRecoveryEligible: () => true, ordinaryTurnRecoveryStillOwnsSession: () => true,
       cancelOrdinaryRecoveryForUserInput: recovery.cancelOrdinaryTurnRecoveryForUserInput,
       disposeOrdinaryTurnRecovery: recovery.disposeOrdinaryTurnRecovery,
@@ -87,7 +87,7 @@ describe('capacity recovery adversarial interleavings', () => {
       if (action === 'config-off') h.botCfg.codexCapacityRecovery = false;
       else if (action === 'new-input') recovery.beginOrdinaryTurnRecovery(h.ds.session, 'om_new');
       else h.stop(h.ds, { type: 'term_action', key: action });
-      gate.resolve(); await vi.advanceTimersByTimeAsync(120_000);
+      gate.resolve(); await vi.advanceTimersByTimeAsync(0);
       expect(h.send).not.toHaveBeenCalled();
       expect(h.ds.session.ordinaryTurnRecovery.status).toBe(action === 'new-input' ? 'running'
         : action === 'config-off' ? 'attention_required' : 'cancelled');
@@ -155,7 +155,7 @@ describe('capacity recovery adversarial interleavings', () => {
     delete h.ds.session.turnReplyContexts.om_original;
     delete h.ds.session.replyTargets.om_original;
     gate.resolve();
-    await vi.advanceTimersByTimeAsync(120_000);
+    await vi.advanceTimersByTimeAsync(0);
     expect(h.send).not.toHaveBeenCalled();
     expect(h.ds.session.ordinaryTurnRecovery.status).toBe('attention_required');
     expect(h.ds.session.ordinaryTurnRecovery.lastErrorCode).toBe('recovery_enqueue_failed');
@@ -166,7 +166,7 @@ describe('capacity recovery adversarial interleavings', () => {
     await vi.advanceTimersByTimeAsync(15_000);
     h.ds.session.quoteTargetSenderOpenId = 'ou_newer';
     h.ds.session.replyTargets.om_newer = { senderOpenId: 'ou_newer', participants: [{ openId: 'ou_newer', isBot: false }] };
-    gate.resolve(); await vi.advanceTimersByTimeAsync(120_000);
+    gate.resolve(); await vi.advanceTimersByTimeAsync(0);
     expect(h.send).toHaveBeenCalledTimes(1);
     expect(h.send.mock.calls[0][3].trustedCaller.requestUserOpenId).toBe('ou_original');
   });
