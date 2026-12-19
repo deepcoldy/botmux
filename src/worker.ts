@@ -40459,8 +40459,11 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
     // scoped checkpoint frame through the SAME worker->runner channel as input;
     // the runner serializes it after the prompt ACK operation and the fake server
     // logs the ordered nonce. Gated to test runs + dsh, so production is unchanged.
-    const barrierEnabled = process.env.BOTMUX_TEST_READY_FLUSH_BARRIER === '1'
-      && lastInitConfig?.cliId === 'dsh';
+    // Harness-safe env read: worker-function-harness evaluates this function in a
+    // with(scope) sandbox whose `process` stub may lack `env`; short-circuit on the
+    // dsh cliId first and optional-chain so a non-dsh/harness call never throws.
+    const barrierEnabled = lastInitConfig?.cliId === 'dsh'
+      && process?.env?.BOTMUX_TEST_READY_FLUSH_BARRIER === '1';
     const barrierGeneration = cliSpawnGeneration;
     const barrierEpisode = activeRestartEpisode ?? 0;
     const barrierTarget = backend;
