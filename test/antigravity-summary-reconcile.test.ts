@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import {
+  isAntigravityIdleComposerScreen,
   isAntigravityInterruptedScreen,
   parseAntigravityFooterBackgroundTasks,
   parseAntigravityFooterCounts,
@@ -352,5 +353,92 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     // Ordinary send mode (codexBridgeFallbackActive=false) also releases via hasAntigravityTranscriptPendingTasks.
     bridgeActive = false;
     expect(hasLivePending(cleanIdleScreen)).toBe(false);
+  }, 30_000);
+
+  it('quiet trailing-final tick flushes only after summary DB confirms the orphan is fully idle', () => {
+    const { appDataDir, transcriptPath } = makeFixture('transcript.jsonl');
+    writeOrphanedRunningTurn(transcriptPath);
+    const drained = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    const provisionalFinal = {
+      kind: 'assistant_final' as const,
+      uuid: 'u-quiet-1',
+      text: '正在全量重跑 13 格负向变异表。',
+      timestampMs: 1,
+    };
+    const cleanIdleScreen = '› \n────────\n? for shortcuts';
+
+    const makeTickScope = (notFullyIdle: number) => {
+      createSummaryDb(appDataDir, {
+        stepCount: 1575,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        notFullyIdle,
+        lastUserInputStepIndex: 1560,
+      });
+      const codexBridgeIngest = vi.fn();
+      const scope: Record<string, any> = {
+        structuredBridgeIs: (id: string) => id === 'antigravity',
+        antigravityPendingRebind: false,
+        antigravityBridgeState: () => scope.structuredBridgeDriverState,
+        antigravityInterruptedFallbackWatchdog: { observe: () => false },
+        structuredBridgeDriverState: { ...drained.state, provisionalFinal },
+        hasAntigravityPendingTasks,
+        codexBridgeRolloutPath: transcriptPath,
+        codexBridgePendingTail: '',
+        codexBridgeOffset: 100,
+        codexBridgeQueue: { peek: () => [] },
+        codexBridgeIngest,
+        backend: {},
+        backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+        cliAdapter: { busyPattern: /esc to cancel/i, readyPattern: /\? for shortcuts/i },
+        captureAntigravityFooterScreen: () => cleanIdleScreen,
+        captureBackendScreen: () => cleanIdleScreen,
+        busyProbeRegion: (s: string) => s,
+        stripAnsiScreenText: (s: string) => s,
+        isAntigravityInterruptedScreen,
+        isAntigravityIdleComposerScreen,
+        parseAntigravityFooterEvidence,
+        parseAntigravityFooterCounts,
+        parseAntigravityFooterBackgroundTasks,
+        parseAntigravityFooterSubagents,
+        antigravityFooterSubagents: 0,
+        antigravityHeldForFooterSubagents: false,
+        // Seed the candidate as already stable so a single tick reaches the flush gate.
+        antigravityQuietCandidateKey: 'u-quiet-1',
+        antigravityQuietCandidateCompleteOffset: 100,
+        antigravityQuietCandidateFirstSeenAtMs: Date.now() - 1000,
+        idleDetector: undefined,
+        shouldDeferAntigravityQuietFinalForProgramStatus: () => false,
+        shouldFireIdleAfterAntigravityQuietFlush: () => false,
+        STALE_PROGRAM_STATUS_QUIET_MS: 1000,
+        lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+        emitReadyCodexTurns: vi.fn(),
+        log: vi.fn(),
+      };
+      scope.reconcileAntigravityBridgePendingWithSummaryDb = loadWorkerFunction<() => boolean>(
+        'reconcileAntigravityBridgePendingWithSummaryDb',
+        scope,
+      );
+      scope.maybeFlushAntigravityTrailingFinalOnQuietTick = loadWorkerFunction<() => void>(
+        'maybeFlushAntigravityTrailingFinalOnQuietTick',
+        scope,
+      );
+      return scope;
+    };
+
+    // Background work still flagged by Antigravity: the orphan hold must remain and no flush ingest runs.
+    const held = makeTickScope(1);
+    held.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(held.codexBridgeIngest).not.toHaveBeenCalled();
+    expect(hasAntigravityPendingTasks(held.structuredBridgeDriverState)).toBe(true);
+
+    // DB settles to fully idle at the exact boundary: the tick clears the orphan and flushes the held final.
+    const released = makeTickScope(0);
+    released.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(released.codexBridgeIngest).toHaveBeenCalledTimes(1);
+    expect(released.codexBridgeIngest.mock.calls[0][0]).toMatchObject({
+      flushAntigravityTrailingFinal: true,
+    });
+    expect(hasAntigravityPendingTasks(released.structuredBridgeDriverState)).toBe(false);
   }, 30_000);
 });
