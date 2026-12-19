@@ -35,6 +35,11 @@ describe('constrained invocation contract', () => {
     expect(() => parseInvocation({ ...request(), outputSchema: { type: null } })).toThrow('unsupported_schema_type');
     expect(() => parseInvocation({ ...request(), outputSchema: { type: ['object'] } })).toThrow('unsupported_schema_type');
     expect(() => parseInvocation({ ...request(), outputSchema: { type: ['string'] } })).toThrow('unsupported_schema_type');
+    expect(() => parseInvocation({ ...request(), outputSchema: { type: 'number', enum: [Number.NaN] } })).toThrow('invalid_schema_enum');
+    expect(() => parseInvocation({ ...request(), outputSchema: { type: 'number', enum: [Number.POSITIVE_INFINITY] } })).toThrow('invalid_schema_enum');
+    expect(() => parseInvocation({ ...request(), outputSchema: { type: 'number', enum: [Number.NEGATIVE_INFINITY] } })).toThrow('invalid_schema_enum');
+    expect(() => parseInvocation({ ...request(), outputSchema: { type: 'number', enum: [0, 1.5, -2] } })).not.toThrow();
+    expect(matchesSchema(1.5, { type: 'number', enum: [0, 1.5, -2] })).toBe(true);
     expect(matchesSchema({ content: 5 }, schema)).toBe(false);
     expect(matchesSchema({ content: 'ok', extra: true }, schema)).toBe(false);
   });
