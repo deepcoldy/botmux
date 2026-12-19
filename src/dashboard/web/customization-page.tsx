@@ -197,15 +197,23 @@ function FragmentRow(props: {
     }
   };
 
+  // Mirror every local edit into the parent's request-local draft so the live
+  // preview sees it and the draft survives the row unmounting (scenario/search
+  // filtering). Same convention as the textarea onChange.
+  const commitDraft = (next: string) => {
+    setDraft(next);
+    props.onDraftChange?.(frag.key, next === savedValue ? undefined : next);
+  };
+
   // Insert a {token} at the textarea caret (append when not focused).
   const insertToken = (token: string) => {
     const ta = taRef.current;
     const piece = `{${token}}`;
-    if (!ta) { setDraft(d => d + piece); return; }
+    if (!ta) { commitDraft(draft + piece); return; }
     const start = ta.selectionStart ?? draft.length;
     const end = ta.selectionEnd ?? draft.length;
     const next = draft.slice(0, start) + piece + draft.slice(end);
-    setDraft(next);
+    commitDraft(next);
     requestAnimationFrame(() => {
       ta.focus();
       const pos = start + piece.length;
@@ -281,9 +289,7 @@ function FragmentRow(props: {
               </div>
             ) : null}
             <textarea ref={taRef} className="cz-textarea" value={draft} rows={Math.max(2, Math.ceil(draft.length / 52))} onChange={e => {
-              const next = e.target.value;
-              setDraft(next);
-              props.onDraftChange?.(frag.key, next === savedValue ? undefined : next);
+              commitDraft(e.target.value);
             }} autoFocus />
             <div className="cz-edit-actions">
               <button className="cz-btn cz-btn-primary" disabled={busy} onClick={() => void save(draft)}>保存</button>
@@ -680,8 +686,10 @@ function ScopedCustomization(props: {
     dialogs.current = controller;
     return () => controller.abort();
   }, []);
+  // Parent drafts are authoritative for unsaved text and outlive row unmount.
+  const hasUnsavedDrafts = dirtyCount > 0 || Object.keys(draftOverrides).length > 0;
   useEffect(() => {
-    if (dirtyCount === 0) return;
+    if (!hasUnsavedDrafts) return;
     const cleanup = setLeaveGuard(() => ({
       title: tr('workspaceAgents.discardTitle'),
       message: tr('workspaceAgents.discard'),
@@ -697,7 +705,7 @@ function ScopedCustomization(props: {
       cleanup();
       if (hasWindowEvents) window.removeEventListener?.('beforeunload', onBeforeUnload);
     };
-  }, [dirtyCount, tr]);
+  }, [hasUnsavedDrafts, tr]);
   const ask = async (options: Parameters<typeof confirm>[0]): Promise<boolean> => {
     const signal = dialogs.current?.signal;
     return await confirm({ ...options, signal }) && !signal?.aborted;
@@ -723,7 +731,9 @@ function ScopedCustomization(props: {
     });
   }, []);
   const switchWithGuard = (apply: () => void) => {
-    if (dirtyKeysRef.current.size === 0) {
+    // Parent-held drafts survive a row unmount (scenario/search filtering), so
+    // the guard must also consider them rather than only mounted-row dirty ids.
+    if (dirtyKeysRef.current.size === 0 && Object.keys(draftOverrides).length === 0) {
       apply();
       return;
     }

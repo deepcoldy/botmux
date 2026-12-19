@@ -241,6 +241,14 @@ describe('customization preview API: request-local drafts', () => {
     expect(broken.body.error).toContain('{path}');
     expect(existsSync(join(tmp, 'customizations'))).toBe(false);
   });
+
+  it('returns 400 (not 500) for a JSON null or array request body', async () => {
+    const nul = await call(null);
+    expect(nul.status).toBe(400);
+    expect(nul.body).toEqual({ ok: false, error: 'bad_body' });
+    const arr = await call([]);
+    expect(arr.status).toBe(400);
+  });
 });
 
 describe('customization preview API: WeCom scope', () => {

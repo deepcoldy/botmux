@@ -292,6 +292,10 @@ export async function handleCustomizationApi(
     if (req.method === 'POST' && p === '/api/customization/preview') {
       try {
         const body = await readJsonBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          jsonRes(res, 400, { ok: false, error: 'bad_body' });
+          return true;
+        }
         if (!isLocale(body.locale) || !['new', 'followup', 'send'].includes(body.stage)) {
           jsonRes(res, 400, { ok: false, error: 'bad_stage_or_locale' });
           return true;

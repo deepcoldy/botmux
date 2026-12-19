@@ -7,6 +7,9 @@ import { createElement } from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { CustomizationPage } from '../src/dashboard/web/customization-page.js';
 import { scenarioPatchForFragment } from '../src/dashboard/web/customization-scenario.js';
+import { confirm } from '../src/dashboard/web/confirm-modal.js';
+
+vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: vi.fn(async () => false) }));
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -170,9 +173,18 @@ async function openSkillEditor() {
 describe('customization page scenario workbench', () => {
   it('combines every dimension needed by a conditional branch jump', () => {
     expect(scenarioPatchForFragment('ai.whiteboard.hint_transcript_shell', 'whiteboard_hints')).toEqual({
-      cliId: 'codex', envelopeMode: 'inline', replyDelivery: 'transcript', whiteboard: true,
+      cliId: 'codex', envelopeMode: 'inline', replyDelivery: 'transcript', whiteboard: true, promptInjection: 'default',
     });
     expect(scenarioPatchForFragment('xpi.replay.prompt', 'xpi_replay')).toBeNull();
+  });
+
+  it('resets zero-injection on every actionable jump so the target can activate', () => {
+    // Regression: a jump from promptInjection=none used to keep suppression and
+    // the target stayed inactive (Kimi P2-7).
+    const patch = scenarioPatchForFragment('ai.routing.intro', 'routing_system');
+    expect(patch?.promptInjection).toBe('default');
+    // Keys with no dimension rule still offer no jump.
+    expect(scenarioPatchForFragment('ai.sender.note', 'senderNote')).toBeNull();
   });
 
   it('has no legacy per-bot zero-injection picker outside the scenario model', async () => {
@@ -262,6 +274,60 @@ describe('customization page scenario workbench', () => {
     expect(previewRequests.at(-1)!.draftOverrides['ai.routing.intro']).toBe('UNSAVED-DRAFT');
     expect(renderer.root.findByProps({ className: 'cz-channel-text' }).props.children).toContain('UNSAVED-DRAFT');
     expect(fetch).not.toHaveBeenCalledWith('/api/customization/prompt', expect.anything());
+  });
+
+  it('mirrors placeholder-token insertion into the parent draft so the preview updates', async () => {
+    // Regression Kimi P2-8: insertToken only set row-local state, so the live
+    // preview kept the old text and the insertion was lost on row unmount.
+    vi.stubGlobal('requestAnimationFrame', () => 0);
+    const placeholderSnap = {
+      ...snapshot,
+      fragments: [...snapshot.fragments, {
+        key: 'ai.placeholder.demo', block: 'routing_system', stage: 'new', label: '占位片段',
+        kind: 'placeholder', placeholders: ['path'], ...zh('FACTORY-PLACEHOLDER {path}'),
+      }],
+    };
+    globalThis.fetch = vi.fn(async (url: any, init?: any) => {
+      const path = String(url);
+      if (path.includes('/api/customization/preview')) {
+        const body = JSON.parse(init.body);
+        previewRequests.push(body);
+        return new Response(JSON.stringify(previewFor(body)));
+      }
+      if (path.includes('/api/bots')) return new Response(JSON.stringify({ bots: [] }));
+      return new Response(JSON.stringify(path.endsWith('/api/customization') ? placeholderSnap : { ok: true, snapshot: placeholderSnap }));
+    }) as any;
+    await mount();
+    await settlePreview();
+    await openInactive();
+    const key = 'ai.placeholder.demo';
+    await act(async () => { row(key).findByProps({ className: 'cz-frag-text' }).props.onClick(); });
+    const tokenButton = row(key).findAllByType('button').find(button => collectText(button).trim() === '{path}')!;
+    expect(tokenButton).toBeTruthy();
+    await act(async () => { tokenButton.props.onClick(); });
+    await settlePreview();
+    const draft = previewRequests.at(-1)!.draftOverrides[key] as string;
+    expect(draft).toContain('{path}');
+    expect(text()).toContain('含未保存草稿预览');
+  });
+
+  it('keeps the switch guard after a draft row unmounts via scenario filtering', async () => {
+    // Regression Kimi P2-9: unmounting a row cleared its dirty id while the
+    // parent still held the draft, so tab switching skipped the discard prompt.
+    vi.mocked(confirm).mockClear().mockResolvedValue(false);
+    await mount();
+    await act(async () => { row('ai.routing.intro').findByProps({ className: 'cz-frag-text' }).props.onClick(); });
+    const textarea = row('ai.routing.intro').findByType('textarea');
+    await act(async () => { textarea.props.onChange({ target: { value: 'DRAFT-GUARD-X' } }); });
+    // Move intro out of the active set (send -> transcript); it leaves the
+    // active column and mounts inside the collapsed inactive drawer.
+    const delivery = renderer.root.findByProps({ 'aria-label': '回复模式' });
+    await act(async () => { delivery.props.onChange({ target: { value: 'transcript' } }); });
+    await settlePreview();
+    // The row unmounted its editor; the parent draft must still guard navigation.
+    await act(async () => { findTab('发送之后').props.onClick(); });
+    await flush();
+    expect(confirm).toHaveBeenCalled();
   });
 
   it('applies only the selected real Bot fields to the scenario', async () => {

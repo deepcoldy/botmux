@@ -108,7 +108,12 @@ export function scenarioPatchForFragment(key: string, block: string): Partial<Cu
   if (key.startsWith('ai.send.')) add({ replyDelivery: 'send', sendKind: key.endsWith('_hint') ? 'final' : key.endsWith('_auxiliary') ? 'auxiliary' : 'progress', unifiedReply: key.endsWith('_unified') });
   // These Shell transcript branches exist only without a native skill channel.
   if (key === 'ai.shell.send_without_skill_transcript' || key === 'ai.routing.human_blocker_transcript_finish') add({ cliId: 'hermes', envelopeMode: 'inline' });
-  return Object.keys(patch).length ? patch : null;
+  // A jump exists to make the fragment active; zero-injection suppresses every
+  // framework fragment, so reset it unless the fragment is an event-only row
+  // (those return null above). This keeps the applied scenario self-consistent.
+  if (!Object.keys(patch).length) return null;
+  patch.promptInjection = 'default';
+  return patch;
 }
 
 function scenarioCliLabel(id: string, label: string): string {
