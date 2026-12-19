@@ -3704,6 +3704,101 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     }
   });
 
+  it('adversarial P-1D enabled: reject serializes with approve before disk, store, ledger, and card settlement', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    const note = await addBotMemoryNote(APP_ID, { title: '启用态并发审批', body: '只允许一个终态生效。' }, makeOpts());
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'decision',
+              title: 'Enabled Approval Race',
+              body: '磁盘与审批终态必须一致。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            }],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal = compiled.overview.pendingProposal!;
+    const resolvedStatuses: string[] = [];
+    registerBotMemoryProposalHooks({
+      onResolved: async (_appId, prop) => {
+        resolvedStatuses.push(prop.status);
+      },
+    });
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-enabled-approval-race');
+    mkdirSync(fakeBin, { recursive: true });
+    const startedFlag = join(sandbox, 'enabled-approve-commit-started');
+    const releaseFlag = join(sandbox, 'enabled-approve-commit-release');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(fakeGitScript, [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "commit" ]; then',
+      `    touch "${startedFlag}"`,
+      `    while [ ! -f "${releaseFlag}" ]; do sleep 0.02; done`,
+      '    break',
+      '  fi',
+      'done',
+      `exec "${realGit}" "$@"`,
+      '',
+    ].join('\n'));
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    let approvePromise!: Promise<unknown>;
+    let rejectPromise!: Promise<unknown>;
+    try {
+      approvePromise = approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'lark:ou_owner' }));
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(startedFlag) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(existsSync(startedFlag)).toBe(true);
+
+      rejectPromise = rejectBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'dashboard' }));
+      const bothSettled = Promise.allSettled([approvePromise, rejectPromise]);
+      // In the unfixed interleaving reject only needs the state lock, so this barrier
+      // proves its CAS has run while approve is still blocked inside the Git commit.
+      await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, 1_000, () => undefined);
+      writeFileSync(releaseFlag, 'go');
+      const [approveResult, rejectResult] = await bothSettled;
+
+      expect(approveResult.status).toBe('fulfilled');
+      expect(rejectResult.status).toBe('rejected');
+      expect((rejectResult as PromiseRejectedResult).reason).toMatchObject({
+        status: 409,
+        code: 'proposal_not_pending',
+      });
+      expect(getBotMemoryProposal(APP_ID, proposal.id, makeOpts())?.status).toBe('applied');
+      expect(resolvedStatuses).toEqual(['applied']);
+      expect(existsSync(join(wikiRoot, proposal.changes[0]!.path))).toBe(true);
+      expect(existsSync(join(wikiRoot, note.path))).toBe(false);
+      expect(readdirSync(join(wikiRoot, 'inbox', 'archive')).some((name) => name.endsWith('.md'))).toBe(true);
+      expect(execFileSync(realGit, ['-C', wikiRoot, 'log', '--format=%s'], { encoding: 'utf8' }))
+        .toContain(`memory proposal ${proposal.id}`);
+
+      const state = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+      const inboxKey = proposal.processedInboxKeys![0]!;
+      expect(state.processedInbox).toContain(inboxKey);
+      expect(state.skippedInbox).not.toContain(inboxKey);
+    } finally {
+      if (!existsSync(releaseFlag)) writeFileSync(releaseFlag, 'go');
+      vi.stubEnv('PATH', prevPath);
+      await Promise.allSettled([approvePromise, rejectPromise].filter(Boolean));
+    }
+  });
+
   it('adversarial P-1E: approving skips archiving an inbox note edited while the proposal was pending', async () => {
     const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
     const wikiRoot = enabled.root!;

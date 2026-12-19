@@ -2207,7 +2207,7 @@ export async function rejectBotMemoryProposal(
   const resolvedBy = opts?.resolvedBy ?? 'dashboard';
   let rejectedProposal!: BotMemoryProposal;
 
-  await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+  const rejectUnderStateLock = () => updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
     const store = readBotMemoryProposalStore(resolved.stateDir, appId);
     const proposal = store.pending?.id === proposalId
       ? store.pending
@@ -2241,6 +2241,23 @@ export async function rejectBotMemoryProposal(
     store.lastResolved = rejectedProposal;
     writeBotMemoryProposalStore(resolved.stateDir, appId, store);
   });
+
+  // approve holds this wiki lock across page/inbox/Git mutations and its final state CAS.
+  // Use the proposal's original canonical root so rejection remains available after disable.
+  const snapshot = readBotMemoryProposalStore(resolved.stateDir, appId);
+  const proposal = snapshot.pending?.id === proposalId
+    ? snapshot.pending
+    : (snapshot.lastResolved?.id === proposalId ? snapshot.lastResolved : null);
+  if (proposal) {
+    await withQueuedLock(
+      resolved.stateDir,
+      wikiLockStem(proposal.wikiRoot),
+      resolved.lockWaitMs,
+      rejectUnderStateLock,
+    );
+  } else {
+    await rejectUnderStateLock();
+  }
 
   await notifyProposalResolvedBestEffort(appId, rejectedProposal);
   const overview = await getBotMemoryOverview(appId, opts);
