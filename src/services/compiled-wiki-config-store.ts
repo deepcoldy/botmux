@@ -404,14 +404,18 @@ export async function updateBotCompiledWikiConfig(
     }
   }
 
-  const previous = bot.config.compiledWiki ? { ...bot.config.compiledWiki } : null;
   const effectiveHomeDir = opts?.homeDir ?? homedir();
   const effectiveDataDir = opts?.dataDir ?? config.session.dataDir;
-  const rootChanged = (previous?.root ?? null) !== (normalized?.root ?? null);
 
-  const executeWrite = async (): Promise<
+  const executeWrite = async (wrappedByHooks: boolean): Promise<
     { ok: true; compiledWiki: CompiledWikiConfig | null } | { ok: false; reason: string }
   > => {
+    // R3-P1-03: Read live `previous` and evaluate `rootChanged` strictly INSIDE the lock.
+    const previous = bot.config.compiledWiki ? { ...bot.config.compiledWiki } : null;
+    const rootChanged = (previous?.root ?? null) !== (normalized?.root ?? null);
+    const effectiveWikiLockHeld = opts?.wikiLockHeld === true || wrappedByHooks;
+    const effectiveStateLockHeld = opts?.stateLockHeld === true || wrappedByHooks;
+
     if (rootChanged) {
       await notifyBotCompiledWikiChanged({
         larkAppId,
@@ -422,8 +426,8 @@ export async function updateBotCompiledWikiConfig(
         dataDir: effectiveDataDir,
         stateDir: opts?.stateDir,
         lockWaitMs: opts?.lockWaitMs,
-        wikiLockHeld: opts?.wikiLockHeld === true,
-        stateLockHeld: opts?.stateLockHeld === true,
+        wikiLockHeld: effectiveWikiLockHeld,
+        stateLockHeld: effectiveStateLockHeld,
       });
     }
 
@@ -453,18 +457,21 @@ export async function updateBotCompiledWikiConfig(
         dataDir: effectiveDataDir,
         stateDir: opts?.stateDir,
         lockWaitMs: opts?.lockWaitMs,
-        wikiLockHeld: opts?.wikiLockHeld === true,
-        stateLockHeld: opts?.stateLockHeld === true,
+        wikiLockHeld: effectiveWikiLockHeld,
+        stateLockHeld: effectiveStateLockHeld,
       });
     }
     return { ok: true, compiledWiki: normalized };
   };
 
-  if (rootChanged && (!opts?.wikiLockHeld || !opts?.stateLockHeld)) {
+  // R3-P1-03: Unconditionally invoke registered transition wrappers whenever locks are not
+  // already held, avoiding any stale pre-lock `previous` / `rootChanged` decision.
+  if ((!opts?.wikiLockHeld || !opts?.stateLockHeld) && botCompiledWikiTransitionWrappers.size > 0) {
+    const initialPrevious = bot.config.compiledWiki ? { ...bot.config.compiledWiki } : null;
     return runWithCompiledWikiTransitionWrappers(
       {
         larkAppId,
-        previous,
+        previous: initialPrevious,
         next: normalized ? { ...normalized } : null,
         homeDir: effectiveHomeDir,
         dataDir: effectiveDataDir,
@@ -473,8 +480,8 @@ export async function updateBotCompiledWikiConfig(
         wikiLockHeld: opts?.wikiLockHeld === true,
         stateLockHeld: opts?.stateLockHeld === true,
       },
-      executeWrite,
+      () => executeWrite(true),
     );
   }
-  return executeWrite();
+  return executeWrite(false);
 }

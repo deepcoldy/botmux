@@ -86,9 +86,12 @@ import {
   type GlobalCompiledWikiStatus,
 } from './compiled-wiki-config-store.js';
 import { rmwBotEntry } from './config-store.js';
+import { registerOncallTraceSettingsCoordinator } from './oncall-store.js';
 import {
+  resolveOncallTraceLockTarget,
   resolveOncallTraceMode,
   validateOncallTraceDir,
+  withOncallTraceLocks,
   type OncallTraceMeta,
 } from './oncall-trace.js';
 import { readOncallTraces, type TraceList } from './oncall-trace-view.js';
@@ -97,6 +100,7 @@ import {
   abortBotMemoryCompile,
   getActiveBotMemoryCompileStateDir,
   getBotMemoryCompileJobState,
+  getBotMemoryPersistFailure,
   inspectBotMemoryCompilerAvailability,
   readFullTraceSessionTextWithFingerprint,
   resolveBotMemoryAnalyzer,
@@ -124,6 +128,7 @@ export {
   inspectBotMemoryCompilerAvailability,
   resolveBotMemoryAnalyzer,
   triggerBotMemoryCompile,
+  waitForBotMemoryAbortOrCommitSettlement,
   type BotMemoryAnalyzerFactory,
   type BotMemoryCompileJobState,
   type BotMemoryCompilerAvailability,
@@ -323,8 +328,11 @@ const MAX_SLUG_LENGTH = 40;
 const MAX_COLLISION_ATTEMPTS = 32;
 const MAX_SUMMARY_CHARS = 140;
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
+const MAX_STATE_WRITE_BYTES = Math.floor(1.5 * 1024 * 1024);
 const MAX_STATE_HISTORY = 5000;
 const MAX_SKIPPED_TRACE_HISTORY = 10_000;
+const MAX_ROOT_LOCK_RETRIES = 3;
+const GIT_INIT_TXN_MARKER = '.botmux-init-txn';
 const MAX_TRACE_META_BYTES = 512 * 1024;
 const MAX_PENDING_TRACE_CANDIDATES = 200;
 const MAX_TRACE_DIR_VISITS = 20_000;
@@ -396,16 +404,46 @@ export interface TraceScanCursor {
   folder: string;
 }
 
+export interface PendingSettlementFileExpectation {
+  relPath: string;
+  postSha256: string | null;
+}
+
+export interface PendingSettlementArchivedInbox {
+  from: string;
+  to: string;
+  postSha256: string;
+}
+
+export interface PendingSettlementJournalEntry {
+  relPath: string;
+  existedBefore: boolean;
+  mode?: number;
+  backupFileName?: string;
+  preSha256: string | null;
+  postSha256: string | null;
+}
+
 export interface PendingCompileSettlement {
+  batchId: string;
   runId: string;
+  runGeneration?: number;
   wikiRoot: string;
   preCommitHead: string | null;
+  preCommitHeadStatus?: 'present' | 'unborn';
   hasGitRepo: boolean;
   compiledAt: string;
   newlyProcessedInbox: string[];
   consumedTraceKeys: string[];
   skippedTraceKeys: string[];
   touchedPages: string[];
+  expectedFiles: PendingSettlementFileExpectation[];
+  stagedPaths: string[];
+  archivedInboxPaths: PendingSettlementArchivedInbox[];
+  journalDir?: string;
+  journalEntries?: PendingSettlementJournalEntry[];
+  createdDirs?: string[];
+  rootIdentity?: { dev: number; ino: number };
   lintWarnings: number;
   hasWikiMutations: boolean;
   summary: BotMemoryCompileSummary;
@@ -426,6 +464,7 @@ interface PersistedBotMemoryState {
   lastErrorAt: string | null;
   lastResult: BotMemoryCompileSummary | null;
   runSeq: number;
+  latestRunGeneration: number;
   activeRunId: string | null;
   lastRunId: string | null;
   pendingSettlement: PendingCompileSettlement | null;
@@ -452,6 +491,19 @@ interface ResolvedOptions {
 }
 
 const inProcessLockQueues = new Map<string, Promise<unknown>>();
+const lastResolvedDirsByBot = new WeakMap<
+  BotConfig,
+  { homeDir: string; dataDir: string; stateDir: string; lockWaitMs?: number }
+>();
+
+function rememberBotMemoryDirs(bot: BotConfig, resolved: ResolvedOptions): void {
+  lastResolvedDirsByBot.set(bot, {
+    homeDir: resolved.homeDir,
+    dataDir: resolved.dataDir,
+    stateDir: resolved.stateDir,
+    lockWaitMs: resolved.lockWaitMs,
+  });
+}
 
 function sha256Hex(input: string | Buffer): string {
   return createHash('sha256').update(input).digest('hex');
@@ -647,6 +699,7 @@ function defaultState(): PersistedBotMemoryState {
     lastErrorAt: null,
     lastResult: null,
     runSeq: 0,
+    latestRunGeneration: 0,
     activeRunId: null,
     lastRunId: null,
     pendingSettlement: null,
@@ -670,7 +723,8 @@ function parsePendingSettlement(raw: unknown): PendingCompileSettlement | null {
   if (!isPlainObject(raw)) return null;
   const rawSummary = isPlainObject(raw.summary) ? raw.summary : undefined;
   if (
-    typeof raw.runId !== 'string' || !raw.runId
+    typeof raw.batchId !== 'string' || !raw.batchId
+    || typeof raw.runId !== 'string' || !raw.runId
     || typeof raw.wikiRoot !== 'string' || !raw.wikiRoot
     || (raw.preCommitHead !== null && typeof raw.preCommitHead !== 'string')
     || typeof raw.hasGitRepo !== 'boolean'
@@ -691,16 +745,95 @@ function parsePendingSettlement(raw: unknown): PendingCompileSettlement | null {
   ) {
     return null;
   }
+
+  const expectedFiles: PendingSettlementFileExpectation[] = Array.isArray(raw.expectedFiles)
+    ? raw.expectedFiles
+        .filter(
+          (item): item is { relPath: string; postSha256: string | null } =>
+            isPlainObject(item)
+            && typeof item.relPath === 'string'
+            && item.relPath.length > 0
+            && (item.postSha256 === null || typeof item.postSha256 === 'string'),
+        )
+        .map((item) => ({ relPath: item.relPath, postSha256: item.postSha256 }))
+    : [];
+
+  const stagedPaths = Array.isArray(raw.stagedPaths)
+    ? raw.stagedPaths.filter((v): v is string => typeof v === 'string' && v.length > 0)
+    : [];
+
+  const archivedInboxPaths: PendingSettlementArchivedInbox[] = Array.isArray(raw.archivedInboxPaths)
+    ? raw.archivedInboxPaths
+        .filter(
+          (item): item is PendingSettlementArchivedInbox =>
+            isPlainObject(item)
+            && typeof item.from === 'string'
+            && item.from.length > 0
+            && typeof item.to === 'string'
+            && item.to.length > 0
+            && typeof item.postSha256 === 'string'
+            && item.postSha256.length > 0,
+        )
+        .map((item) => ({ from: item.from, to: item.to, postSha256: item.postSha256 }))
+    : [];
+
+  const journalEntries: PendingSettlementJournalEntry[] | undefined = Array.isArray(raw.journalEntries)
+    ? raw.journalEntries
+        .filter(
+          (item): item is PendingSettlementJournalEntry =>
+            isPlainObject(item)
+            && typeof item.relPath === 'string'
+            && item.relPath.length > 0
+            && typeof item.existedBefore === 'boolean'
+            && (item.preSha256 === null || typeof item.preSha256 === 'string')
+            && (item.postSha256 === null || typeof item.postSha256 === 'string'),
+        )
+        .map((item) => ({
+          relPath: item.relPath,
+          existedBefore: item.existedBefore,
+          ...(typeof item.mode === 'number' && Number.isFinite(item.mode) ? { mode: item.mode } : {}),
+          ...(typeof item.backupFileName === 'string' && item.backupFileName.length > 0
+            ? { backupFileName: item.backupFileName }
+            : {}),
+          preSha256: item.preSha256,
+          postSha256: item.postSha256,
+        }))
+    : undefined;
+
+  const rawRootId = isPlainObject(raw.rootIdentity) ? raw.rootIdentity : undefined;
+  const rootIdentity =
+    rawRootId && typeof rawRootId.dev === 'number' && typeof rawRootId.ino === 'number'
+      ? { dev: rawRootId.dev, ino: rawRootId.ino }
+      : undefined;
+
+  const createdDirs = Array.isArray(raw.createdDirs)
+    ? raw.createdDirs.filter((v): v is string => typeof v === 'string' && v.length > 0)
+    : undefined;
+
   return {
+    batchId: raw.batchId,
     runId: raw.runId,
+    ...(typeof raw.runGeneration === 'number' && Number.isSafeInteger(raw.runGeneration) && raw.runGeneration >= 0
+      ? { runGeneration: raw.runGeneration }
+      : {}),
     wikiRoot: raw.wikiRoot,
     preCommitHead: raw.preCommitHead,
+    ...(raw.preCommitHeadStatus === 'present' || raw.preCommitHeadStatus === 'unborn'
+      ? { preCommitHeadStatus: raw.preCommitHeadStatus }
+      : {}),
     hasGitRepo: raw.hasGitRepo,
     compiledAt: raw.compiledAt,
     newlyProcessedInbox: raw.newlyProcessedInbox.filter((v): v is string => typeof v === 'string'),
     consumedTraceKeys: raw.consumedTraceKeys.filter((v): v is string => typeof v === 'string'),
     skippedTraceKeys: raw.skippedTraceKeys.filter((v): v is string => typeof v === 'string'),
     touchedPages: raw.touchedPages.filter((v): v is string => typeof v === 'string'),
+    expectedFiles,
+    stagedPaths,
+    archivedInboxPaths,
+    ...(typeof raw.journalDir === 'string' && raw.journalDir.length > 0 ? { journalDir: raw.journalDir } : {}),
+    ...(journalEntries ? { journalEntries } : {}),
+    ...(createdDirs ? { createdDirs } : {}),
+    ...(rootIdentity ? { rootIdentity } : {}),
     lintWarnings: Math.max(0, Math.floor(raw.lintWarnings)),
     hasWikiMutations: raw.hasWikiMutations,
     isFinalBatch: raw.isFinalBatch === true,
@@ -760,108 +893,127 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     );
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
+    // R3-P2-05: ONLY ENOENT/ENOTDIR falls back to defaultState(). Any other read/permission/symlink
+    // error MUST fail closed so existing user settings, runSeq, and pendingSettlement are never clobbered.
     if (code === 'ENOENT' || code === 'ENOTDIR') return defaultState();
-    logger.warn(`[bot-memory] state file unreadable (${code ?? 'unknown'}); using defaults`);
-    return defaultState();
+    logger.warn(`[bot-memory] state file unreadable (${code ?? 'unknown'}); failing closed`);
+    throw new BotMemoryError(500, 'state_file_unreadable');
   }
   let buf: Buffer | undefined;
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile()) return defaultState();
+    if (!stat.isFile() || stat.size > MAX_STATE_BYTES) {
+      throw new BotMemoryError(500, 'state_file_unreadable');
+    }
     buf = readBoundedFileSync(fd, MAX_STATE_BYTES);
-  } catch {
-    return defaultState();
+  } catch (err) {
+    if (err instanceof BotMemoryError) throw err;
+    throw new BotMemoryError(500, 'state_file_unreadable');
   } finally {
     closeSync(fd);
   }
-  if (!buf) return defaultState();
-
-  try {
-    const parsed: unknown = JSON.parse(buf.toString('utf8'));
-    if (!isPlainObject(parsed)) return defaultState();
-    const rawAuto = isPlainObject(parsed.autoCompile) ? parsed.autoCompile : undefined;
-    const rawInterval = rawAuto?.intervalMinutes;
-    const intervalMinutes =
-      typeof rawInterval === 'number' && Number.isInteger(rawInterval)
-        ? Math.min(BOT_MEMORY_MAX_INTERVAL_MINUTES, Math.max(BOT_MEMORY_MIN_INTERVAL_MINUTES, rawInterval))
-        : BOT_MEMORY_DEFAULT_INTERVAL_MINUTES;
-    const processedInbox = Array.isArray(parsed.processedInbox)
-      ? parsed.processedInbox.filter((v): v is string => typeof v === 'string').slice(-MAX_STATE_HISTORY)
-      : [];
-    const processedTraces = Array.isArray(parsed.processedTraces)
-      ? parsed.processedTraces.filter((v): v is string => typeof v === 'string').slice(-MAX_STATE_HISTORY)
-      : [];
-    const skippedTraces = Array.isArray(parsed.skippedTraces)
-      ? parsed.skippedTraces.filter((v): v is string => typeof v === 'string').slice(-MAX_SKIPPED_TRACE_HISTORY)
-      : [];
-    const skippedTraceWatermark = parseTraceScanCursor(parsed.skippedTraceWatermark);
-    const traceScanCursor = parseTraceScanCursor(parsed.traceScanCursor);
-    const activeRunId = typeof parsed.activeRunId === 'string' && parsed.activeRunId.length > 0 ? parsed.activeRunId : null;
-    const lastRunId = typeof parsed.lastRunId === 'string' && parsed.lastRunId.length > 0 ? parsed.lastRunId : null;
-    const pendingSettlement = parsePendingSettlement(parsed.pendingSettlement);
-    const lastCompiledAt = typeof parsed.lastCompiledAt === 'string' ? parsed.lastCompiledAt : null;
-    const rawLint = isPlainObject(parsed.lastLint) ? parsed.lastLint : undefined;
-    const lintStatus = rawLint?.status === 'pass' || rawLint?.status === 'fail' ? rawLint.status : 'unknown';
-    const lastError = typeof parsed.lastError === 'string' && /^[a-z0-9_]+$/i.test(parsed.lastError)
-      ? parsed.lastError
-      : null;
-    const lastErrorAt = typeof parsed.lastErrorAt === 'string' ? parsed.lastErrorAt : null;
-    const rawLastResult = isPlainObject(parsed.lastResult) ? parsed.lastResult : undefined;
-    const lastResult: BotMemoryCompileSummary | null =
-      rawLastResult
-      && typeof rawLastResult.compiledAt === 'string'
-      && typeof rawLastResult.changed === 'boolean'
-      && typeof rawLastResult.processedInbox === 'number'
-      && typeof rawLastResult.processedTraces === 'number'
-      && typeof rawLastResult.skippedTraces === 'number'
-      && Array.isArray(rawLastResult.touchedPages)
-      && rawLastResult.touchedPages.every((p): p is string => typeof p === 'string')
-        ? {
-            compiledAt: rawLastResult.compiledAt,
-            changed: rawLastResult.changed,
-            processedInbox: Math.max(0, Math.floor(rawLastResult.processedInbox)),
-            processedTraces: Math.max(0, Math.floor(rawLastResult.processedTraces)),
-            skippedTraces: Math.max(0, Math.floor(rawLastResult.skippedTraces)),
-            touchedPages: rawLastResult.touchedPages.slice(0, 100),
-          }
-        : null;
-    return {
-      version: 1,
-      autoCompile: {
-        enabled: typeof rawAuto?.enabled === 'boolean' ? rawAuto.enabled : true,
-        intervalMinutes,
-      },
-      autoCompileUserDisabled: parsed.autoCompileUserDisabled === true,
-      processedInbox,
-      processedTraces,
-      skippedTraces,
-      skippedTraceWatermark,
-      traceScanCursor,
-      lastCompiledAt,
-      lastError,
-      lastErrorAt,
-      lastResult,
-      runSeq:
-        typeof parsed.runSeq === 'number' && Number.isSafeInteger(parsed.runSeq) && parsed.runSeq >= 0
-          ? parsed.runSeq
-          : 0,
-      activeRunId,
-      lastRunId,
-      pendingSettlement,
-      lastLint: {
-        status: lintStatus,
-        warnings: typeof rawLint?.warnings === 'number' && Number.isFinite(rawLint.warnings) && rawLint.warnings >= 0
-          ? Math.floor(rawLint.warnings)
-          : 0,
-        errors: typeof rawLint?.errors === 'number' && Number.isFinite(rawLint.errors) && rawLint.errors >= 0
-          ? Math.floor(rawLint.errors)
-          : 0,
-      },
-    };
-  } catch {
-    logger.warn('[bot-memory] state file corrupted; using defaults');
-    return defaultState();
+  if (!buf) {
+    throw new BotMemoryError(500, 'state_file_unreadable');
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(buf.toString('utf8'));
+  } catch {
+    logger.warn('[bot-memory] state file JSON corrupted; failing closed');
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  }
+  if (!isPlainObject(parsed)) {
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  }
+
+  const rawAuto = isPlainObject(parsed.autoCompile) ? parsed.autoCompile : undefined;
+  const rawInterval = rawAuto?.intervalMinutes;
+  const intervalMinutes =
+    typeof rawInterval === 'number' && Number.isInteger(rawInterval)
+      ? Math.min(BOT_MEMORY_MAX_INTERVAL_MINUTES, Math.max(BOT_MEMORY_MIN_INTERVAL_MINUTES, rawInterval))
+      : BOT_MEMORY_DEFAULT_INTERVAL_MINUTES;
+  const processedInbox = Array.isArray(parsed.processedInbox)
+    ? parsed.processedInbox.filter((v): v is string => typeof v === 'string').slice(-MAX_STATE_HISTORY)
+    : [];
+  const processedTraces = Array.isArray(parsed.processedTraces)
+    ? parsed.processedTraces.filter((v): v is string => typeof v === 'string').slice(-MAX_STATE_HISTORY)
+    : [];
+  const skippedTraces = Array.isArray(parsed.skippedTraces)
+    ? parsed.skippedTraces.filter((v): v is string => typeof v === 'string').slice(-MAX_SKIPPED_TRACE_HISTORY)
+    : [];
+  const skippedTraceWatermark = parseTraceScanCursor(parsed.skippedTraceWatermark);
+  const traceScanCursor = parseTraceScanCursor(parsed.traceScanCursor);
+  const activeRunId = typeof parsed.activeRunId === 'string' && parsed.activeRunId.length > 0 ? parsed.activeRunId : null;
+  const lastRunId = typeof parsed.lastRunId === 'string' && parsed.lastRunId.length > 0 ? parsed.lastRunId : null;
+  const pendingSettlement = parsePendingSettlement(parsed.pendingSettlement);
+  const lastCompiledAt = typeof parsed.lastCompiledAt === 'string' ? parsed.lastCompiledAt : null;
+  const rawLint = isPlainObject(parsed.lastLint) ? parsed.lastLint : undefined;
+  const lintStatus = rawLint?.status === 'pass' || rawLint?.status === 'fail' ? rawLint.status : 'unknown';
+  const lastError = typeof parsed.lastError === 'string' && /^[a-z0-9_]+$/i.test(parsed.lastError)
+    ? parsed.lastError
+    : null;
+  const lastErrorAt = typeof parsed.lastErrorAt === 'string' ? parsed.lastErrorAt : null;
+  const rawLastResult = isPlainObject(parsed.lastResult) ? parsed.lastResult : undefined;
+  const lastResult: BotMemoryCompileSummary | null =
+    rawLastResult
+    && typeof rawLastResult.compiledAt === 'string'
+    && typeof rawLastResult.changed === 'boolean'
+    && typeof rawLastResult.processedInbox === 'number'
+    && typeof rawLastResult.processedTraces === 'number'
+    && typeof rawLastResult.skippedTraces === 'number'
+    && Array.isArray(rawLastResult.touchedPages)
+    && rawLastResult.touchedPages.every((p): p is string => typeof p === 'string')
+      ? {
+          compiledAt: rawLastResult.compiledAt,
+          changed: rawLastResult.changed,
+          processedInbox: Math.max(0, Math.floor(rawLastResult.processedInbox)),
+          processedTraces: Math.max(0, Math.floor(rawLastResult.processedTraces)),
+          skippedTraces: Math.max(0, Math.floor(rawLastResult.skippedTraces)),
+          touchedPages: rawLastResult.touchedPages.slice(0, 100),
+        }
+      : null;
+  const runSeq =
+    typeof parsed.runSeq === 'number' && Number.isSafeInteger(parsed.runSeq) && parsed.runSeq >= 0
+      ? parsed.runSeq
+      : 0;
+  const latestRunGeneration =
+    typeof parsed.latestRunGeneration === 'number'
+    && Number.isSafeInteger(parsed.latestRunGeneration)
+    && parsed.latestRunGeneration >= 0
+      ? parsed.latestRunGeneration
+      : runSeq;
+  return {
+    version: 1,
+    autoCompile: {
+      enabled: typeof rawAuto?.enabled === 'boolean' ? rawAuto.enabled : true,
+      intervalMinutes,
+    },
+    autoCompileUserDisabled: parsed.autoCompileUserDisabled === true,
+    processedInbox,
+    processedTraces,
+    skippedTraces,
+    skippedTraceWatermark,
+    traceScanCursor,
+    lastCompiledAt,
+    lastError,
+    lastErrorAt,
+    lastResult,
+    runSeq,
+    latestRunGeneration,
+    activeRunId,
+    lastRunId,
+    pendingSettlement,
+    lastLint: {
+      status: lintStatus,
+      warnings: typeof rawLint?.warnings === 'number' && Number.isFinite(rawLint.warnings) && rawLint.warnings >= 0
+        ? Math.floor(rawLint.warnings)
+        : 0,
+      errors: typeof rawLint?.errors === 'number' && Number.isFinite(rawLint.errors) && rawLint.errors >= 0
+        ? Math.floor(rawLint.errors)
+        : 0,
+    },
+  };
 }
 
 function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBotMemoryState): void {
@@ -877,8 +1029,8 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
       ),
     },
     autoCompileUserDisabled: state.autoCompileUserDisabled === true,
-    processedInbox: state.processedInbox.slice(-MAX_STATE_HISTORY),
-    processedTraces: state.processedTraces.slice(-MAX_STATE_HISTORY),
+    processedInbox: [...new Set(state.processedInbox)].slice(-MAX_STATE_HISTORY),
+    processedTraces: [...new Set(state.processedTraces)].slice(-MAX_STATE_HISTORY),
     skippedTraces: [...new Set(state.skippedTraces)].slice(-MAX_SKIPPED_TRACE_HISTORY),
     skippedTraceWatermark: state.skippedTraceWatermark,
     traceScanCursor: state.traceScanCursor,
@@ -887,12 +1039,48 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
     lastErrorAt: state.lastError ? state.lastErrorAt : null,
     lastResult: state.lastResult,
     runSeq: Number.isSafeInteger(state.runSeq) && state.runSeq >= 0 ? state.runSeq : 0,
+    latestRunGeneration:
+      Number.isSafeInteger(state.latestRunGeneration) && state.latestRunGeneration >= 0
+        ? state.latestRunGeneration
+        : (Number.isSafeInteger(state.runSeq) && state.runSeq >= 0 ? state.runSeq : 0),
     activeRunId: state.activeRunId ?? null,
     lastRunId: state.lastRunId ?? null,
     pendingSettlement: state.pendingSettlement ?? null,
     lastLint: state.lastLint,
   };
-  atomicWriteFileSync(path, JSON.stringify(trimmed, null, 2) + '\n', {
+
+  // R3-P2-05: Enforce a strict <= 1.5 MiB UTF-8 serialized byte budget so the state file
+  // can NEVER grow past the 2 MiB read limit. Always preserve user config (`autoCompile`,
+  // `autoCompileUserDisabled`), `runSeq`, `latestRunGeneration`, `pendingSettlement`,
+  // `traceScanCursor`, and `skippedTraceWatermark`, trimming only oldest history keys.
+  let serialized = JSON.stringify(trimmed, null, 2) + '\n';
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_STATE_WRITE_BYTES) {
+    serialized = JSON.stringify(trimmed) + '\n';
+  }
+  while (
+    Buffer.byteLength(serialized, 'utf8') > MAX_STATE_WRITE_BYTES
+    && (trimmed.processedInbox.length > 0 || trimmed.processedTraces.length > 0 || trimmed.skippedTraces.length > 0)
+  ) {
+    const inboxBytes = Buffer.byteLength(JSON.stringify(trimmed.processedInbox), 'utf8');
+    const traceBytes = Buffer.byteLength(JSON.stringify(trimmed.processedTraces), 'utf8');
+    const skippedBytes = Buffer.byteLength(JSON.stringify(trimmed.skippedTraces), 'utf8');
+    if (inboxBytes >= traceBytes && inboxBytes >= skippedBytes && trimmed.processedInbox.length > 0) {
+      const drop = Math.max(1, Math.ceil(trimmed.processedInbox.length * 0.25));
+      trimmed.processedInbox = trimmed.processedInbox.slice(drop);
+    } else if (traceBytes >= skippedBytes && trimmed.processedTraces.length > 0) {
+      const drop = Math.max(1, Math.ceil(trimmed.processedTraces.length * 0.25));
+      trimmed.processedTraces = trimmed.processedTraces.slice(drop);
+    } else if (trimmed.skippedTraces.length > 0) {
+      const drop = Math.max(1, Math.ceil(trimmed.skippedTraces.length * 0.25));
+      trimmed.skippedTraces = trimmed.skippedTraces.slice(drop);
+    }
+    serialized = JSON.stringify(trimmed) + '\n';
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_STATE_WRITE_BYTES) {
+    throw new BotMemoryError(500, 'state_write_failed');
+  }
+
+  atomicWriteFileSync(path, serialized, {
     mode: 0o600,
     followTargetSymlink: false,
   });
@@ -1683,11 +1871,39 @@ async function gitResetExactPaths(
   return true;
 }
 
+function hashRegularFileStreamBounded(absPath: string): { sha256: string; stat: Stats } | undefined {
+  let fd: number;
+  try {
+    fd = openSync(
+      absPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return undefined;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return undefined;
+    const hash = createHash('sha256');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const bytesRead = readSync(fd, chunk, 0, chunk.length, null);
+      if (bytesRead <= 0) break;
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+    return { sha256: hash.digest('hex'), stat };
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 async function gitInitAndCommitInitial(
   canonicalRoot: string,
   homeDir: string,
   createdFiles: readonly string[],
-  onCreatedGitDir?: () => void,
+  tx?: InitWikiTransaction | null,
 ): Promise<string> {
   const preState = await inspectGitRepoState(canonicalRoot, homeDir);
   if (preState === 'git_error') {
@@ -1704,7 +1920,6 @@ async function gitInitAndCommitInitial(
     }
   } else {
     createdGitHere = true;
-    onCreatedGitDir?.();
     const init = await execGitText(canonicalRoot, homeDir, ['init', '-b', 'main']);
     if (!init.ok) {
       const fallback = await execGitText(canonicalRoot, homeDir, ['init']);
@@ -1712,6 +1927,24 @@ async function gitInitAndCommitInitial(
         logger.warn(`[bot-memory] git init failed: ${fallback.stderr.trim()}`);
         throw new BotMemoryError(500, 'git_commit_failed');
       }
+    }
+    // R3-P1-06: Record `.git` (dev, ino) AND write a unique ownership marker file
+    // `.git/.botmux-init-txn` immediately after `git init` succeeds so cleanup can
+    // prove exclusive ownership and never delete a user-replaced `.git` directory.
+    const gitAbs = join(canonicalRoot, '.git');
+    const gitSt = tryLstat(gitAbs);
+    if (!gitSt || gitSt.isSymbolicLink() || !gitSt.isDirectory() || !isPathInsideRoot(canonicalWikiRealpath(gitAbs), canonicalRoot)) {
+      throw new BotMemoryError(500, 'git_commit_failed');
+    }
+    const token = randomBytes(16).toString('hex');
+    atomicWriteFileSync(join(gitAbs, GIT_INIT_TXN_MARKER), `${token}\n`, {
+      mode: 0o600,
+      followTargetSymlink: false,
+    });
+    if (tx) {
+      tx.createdGitDir = true;
+      tx.gitDirIdentity = { dev: gitSt.dev, ino: gitSt.ino };
+      tx.gitInitToken = token;
     }
   }
 
@@ -1733,7 +1966,10 @@ async function gitInitAndCommitInitial(
   if (!add.ok) {
     logger.warn(`[bot-memory] git add failed during init: ${add.stderr.trim()}`);
     if (!createdGitHere) {
-      await gitResetExactPaths(canonicalRoot, homeDir, safeFiles, 'unborn');
+      const resetOk = await gitResetExactPaths(canonicalRoot, homeDir, safeFiles, 'unborn');
+      if (!resetOk) {
+        throw new BotMemoryError(500, 'git_reset_failed', { paths: safeFiles, indexDirty: true });
+      }
     }
     throw new BotMemoryError(500, 'git_commit_failed');
   }
@@ -1750,7 +1986,10 @@ async function gitInitAndCommitInitial(
   if (!commit.ok) {
     logger.warn(`[bot-memory] git commit failed during init: ${commit.stderr.trim()}`);
     if (!createdGitHere) {
-      await gitResetExactPaths(canonicalRoot, homeDir, safeFiles, 'unborn');
+      const resetOk = await gitResetExactPaths(canonicalRoot, homeDir, safeFiles, 'unborn');
+      if (!resetOk) {
+        throw new BotMemoryError(500, 'git_reset_failed', { paths: safeFiles, indexDirty: true });
+      }
     }
     throw new BotMemoryError(500, 'git_commit_failed');
   }
@@ -1760,18 +1999,40 @@ async function gitInitAndCommitInitial(
     logger.warn(`[bot-memory] git rev-parse HEAD failed during init: ${head.status === 'error' ? head.detail : 'unborn'}`);
     throw new BotMemoryError(500, 'git_read_failed');
   }
+
+  // R3-P1-06: Initial commit succeeded — remove the temporary init ownership marker.
+  if (createdGitHere && tx?.gitDirIdentity) {
+    try {
+      const gitAbs = join(canonicalRoot, '.git');
+      const curGitSt = tryLstat(gitAbs);
+      if (
+        curGitSt
+        && !curGitSt.isSymbolicLink()
+        && curGitSt.isDirectory()
+        && curGitSt.dev === tx.gitDirIdentity.dev
+        && curGitSt.ino === tx.gitDirIdentity.ino
+      ) {
+        const markerAbs = join(gitAbs, GIT_INIT_TXN_MARKER);
+        const markerSt = tryLstat(markerAbs);
+        if (markerSt && markerSt.isFile() && !markerSt.isSymbolicLink()) {
+          unlinkSync(markerAbs);
+        }
+      }
+    } catch { /* best effort */ }
+  }
   return head.sha;
 }
 
 type GitCommitResult =
   | { ok: true; sha: string | null; committed: boolean; headLookupFailed?: boolean }
-  | { ok: false; error: string; status: number };
+  | { ok: false; error: string; status: number; failedPaths?: string[] };
 
 async function gitCommitExactPaths(
   canonicalRoot: string,
   homeDir: string,
   paths: readonly string[],
   message: string,
+  opts?: { trailer?: string },
 ): Promise<GitCommitResult> {
   const repoState = await inspectGitRepoState(canonicalRoot, homeDir);
   if (repoState === 'no_git') return { ok: true, sha: null, committed: false };
@@ -1860,7 +2121,10 @@ async function gitCommitExactPaths(
     const add = await execGitText(canonicalRoot, homeDir, ['add', '--', ...existing]);
     if (!add.ok) {
       logger.warn(`[bot-memory] git add failed: ${add.stderr.trim()}`);
-      await gitResetExactPaths(canonicalRoot, homeDir, existing, headState.status);
+      const resetOk = await gitResetExactPaths(canonicalRoot, homeDir, existing, headState.status);
+      if (!resetOk) {
+        return { ok: false, error: 'git_reset_failed', status: 500, failedPaths: existing };
+      }
       return { ok: false, error: 'git_commit_failed', status: 500 };
     }
   }
@@ -1868,7 +2132,10 @@ async function gitCommitExactPaths(
     const rm = await execGitText(canonicalRoot, homeDir, ['rm', '--cached', '--ignore-unmatch', '--', ...trackedMissing]);
     if (!rm.ok) {
       logger.warn(`[bot-memory] git rm --cached failed: ${rm.stderr.trim()}`);
-      await gitResetExactPaths(canonicalRoot, homeDir, commitTargets, headState.status);
+      const resetOk = await gitResetExactPaths(canonicalRoot, homeDir, commitTargets, headState.status);
+      if (!resetOk) {
+        return { ok: false, error: 'git_reset_failed', status: 500, failedPaths: commitTargets };
+      }
       return { ok: false, error: 'git_commit_failed', status: 500 };
     }
   }
@@ -1876,24 +2143,33 @@ async function gitCommitExactPaths(
   const status = await execGitText(canonicalRoot, homeDir, ['status', '--porcelain', '-z', '--', ...commitTargets]);
   if (!status.ok) {
     logger.warn(`[bot-memory] git status failed: ${status.stderr.trim()}`);
-    await gitResetExactPaths(canonicalRoot, homeDir, commitTargets, headState.status);
+    const resetOk = await gitResetExactPaths(canonicalRoot, homeDir, commitTargets, headState.status);
+    if (!resetOk) {
+      return { ok: false, error: 'git_reset_failed', status: 500, failedPaths: commitTargets };
+    }
     return { ok: false, error: 'git_commit_failed', status: 500 };
   }
   if (status.stdout.length === 0) return { ok: true, sha: null, committed: false };
 
   const cleanMsg = sanitizeWikiSingleLine(message) || 'update: bot memory';
-  const commit = await execGitText(canonicalRoot, homeDir, [
+  const cleanTrailer = opts?.trailer ? sanitizeWikiSingleLine(opts.trailer) : '';
+  const commitArgs = [
     'commit',
     '--no-gpg-sign',
     '--only',
     '-m',
     cleanMsg,
+    ...(cleanTrailer ? ['-m', cleanTrailer] : []),
     '--',
     ...commitTargets,
-  ]);
+  ];
+  const commit = await execGitText(canonicalRoot, homeDir, commitArgs);
   if (!commit.ok) {
     logger.warn(`[bot-memory] git commit failed: ${commit.stderr.trim()}`);
-    await gitResetExactPaths(canonicalRoot, homeDir, commitTargets, headState.status);
+    const resetOk = await gitResetExactPaths(canonicalRoot, homeDir, commitTargets, headState.status);
+    if (!resetOk) {
+      return { ok: false, error: 'git_reset_failed', status: 500, failedPaths: commitTargets };
+    }
     return { ok: false, error: 'git_commit_failed', status: 500 };
   }
 
@@ -1906,14 +2182,20 @@ async function gitCommitExactPaths(
 }
 
 type BackupEntry =
-  | { existed: true; content: Buffer; mode: number; tempBackupPath?: undefined; tempBackupDir?: undefined }
-  | { existed: true; content?: undefined; mode: number; tempBackupPath: string; tempBackupDir: string }
-  | { existed: false };
+  | { existed: true; content: Buffer; sha256: string; mode: number; tempBackupPath?: undefined; tempBackupDir?: undefined }
+  | { existed: true; content?: undefined; sha256: string; mode: number; tempBackupPath: string; tempBackupDir: string }
+  | { existed: false; sha256?: undefined };
+
+type PostWriteExpectation =
+  | { existed: true; sha256: string }
+  | { existed: false; sha256?: undefined };
 
 class WikiBackupTracker {
   private readonly files = new Map<string, BackupEntry>();
+  private readonly postWrite = new Map<string, PostWriteExpectation>();
   private readonly createdDirs: Array<{ relDir: string; identity: DirIdentity }> = [];
   private readonly dirIdentities = new Map<string, DirIdentity>();
+  private preservedTempDirs: string[] = [];
 
   constructor(private readonly canonicalRoot: string) {
     this.dirIdentities.set('', captureDirIdentity(canonicalRoot));
@@ -1921,6 +2203,21 @@ class WikiBackupTracker {
 
   getDirIdentities(): ReadonlyMap<string, DirIdentity> {
     return this.dirIdentities;
+  }
+
+  getPreservedBackupDirs(): readonly string[] {
+    return this.preservedTempDirs;
+  }
+
+  recordWritten(relPath: string, content: string | Buffer): void {
+    this.postWrite.set(relPath, {
+      existed: true,
+      sha256: sha256Hex(content),
+    });
+  }
+
+  recordDeleted(relPath: string): void {
+    this.postWrite.set(relPath, { existed: false });
   }
 
   snapshot(relPath: string, maxBytes = BOT_MEMORY_MAX_FILE_BYTES): void {
@@ -1952,8 +2249,14 @@ class WikiBackupTracker {
         try { rmSync(tempBackupDir, { recursive: true, force: true }); } catch { /* ignore */ }
         throw err;
       }
+      const hashed = hashRegularFileStreamBounded(tempBackupPath);
+      if (!hashed) {
+        try { rmSync(tempBackupDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        throw new BotMemoryError(500, 'file_unreadable');
+      }
       this.files.set(relPath, {
         existed: true,
+        sha256: hashed.sha256,
         mode: st.mode & 0o777,
         tempBackupPath,
         tempBackupDir,
@@ -1961,7 +2264,54 @@ class WikiBackupTracker {
       return;
     }
     const { buf } = readBoundedRegularFile(verified.absPath, maxBytes);
-    this.files.set(relPath, { existed: true, content: buf, mode: st.mode & 0o777 });
+    this.files.set(relPath, { existed: true, content: buf, sha256: sha256Hex(buf), mode: st.mode & 0o777 });
+  }
+
+  /**
+   * R3-P1-05: Materializes a crash-safe recovery journal under `journalDir` (outside wiki)
+   * capturing every snapshotted pre-transaction file and its post-write expected SHA-256.
+   */
+  writeRecoveryJournal(journalDir: string): {
+    entries: PendingSettlementJournalEntry[];
+    expectedFiles: PendingSettlementFileExpectation[];
+    createdDirs: string[];
+    rootIdentity: DirIdentity;
+  } {
+    mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+    const entries: PendingSettlementJournalEntry[] = [];
+    const expectedFiles: PendingSettlementFileExpectation[] = [];
+    let fileIdx = 0;
+    for (const [relPath, pre] of this.files.entries()) {
+      const post = this.postWrite.get(relPath);
+      if (!post) continue;
+      let backupFileName: string | undefined;
+      if (pre.existed) {
+        backupFileName = `f-${fileIdx}.bak`;
+        fileIdx += 1;
+        const dst = join(journalDir, backupFileName);
+        if (pre.tempBackupPath !== undefined) {
+          copyFileSync(pre.tempBackupPath, dst);
+        } else {
+          atomicWriteFileSync(dst, pre.content!, { mode: 0o600, followTargetSymlink: false });
+        }
+      }
+      const postSha256 = post.existed ? post.sha256 : null;
+      entries.push({
+        relPath,
+        existedBefore: pre.existed,
+        ...(pre.existed ? { mode: pre.mode } : {}),
+        ...(backupFileName ? { backupFileName } : {}),
+        preSha256: pre.existed ? pre.sha256 : null,
+        postSha256,
+      });
+      expectedFiles.push({ relPath, postSha256 });
+    }
+    return {
+      entries,
+      expectedFiles,
+      createdDirs: this.createdDirs.map((d) => d.relDir),
+      rootIdentity: this.dirIdentities.get('')!,
+    };
   }
 
   ensureDir(relDir: string): string {
@@ -2007,9 +2357,30 @@ class WikiBackupTracker {
     }
   }
 
-  restore(): void {
+  /**
+   * R3-P1-07: Non-destructive rollback restore.
+   * - Verifies root and pinned parent directory (dev, ino) before touching any path.
+   * - For every mutated file, verifies current disk content STILL matches this
+   *   transaction's post-write SHA-256 (or deleted state). Any external edit is
+   *   preserved untouched and marks `restorationIncomplete = true`.
+   * - On incomplete restoration (or `preserveTempBackups`), NEVER disposes temp backup
+   *   material in `finally` and throws `BotMemoryError(409, 'recovery_incomplete')`.
+   */
+  restore(opts?: { preserveTempBackups?: boolean }): void {
+    let restorationIncomplete = false;
+    const skippedPaths: string[] = [];
+    let fatalError: unknown = null;
+
+    const recordTempBackups = (): void => {
+      this.preservedTempDirs = [];
+      for (const state of this.files.values()) {
+        if (state.existed && state.tempBackupDir) {
+          this.preservedTempDirs.push(state.tempBackupDir);
+        }
+      }
+    };
+
     try {
-      // Section 7: Verify canonical root identity before restoring anything.
       const rootNow = tryLstat(this.canonicalRoot);
       const rootExpected = this.dirIdentities.get('')!;
       if (
@@ -2020,20 +2391,80 @@ class WikiBackupTracker {
         || rootNow.ino !== rootExpected.ino
       ) {
         logger.warn('[bot-memory] rollback restore aborted: wiki root directory identity changed');
-        throw new BotMemoryError(409, 'configuration_changed', { restoreIncomplete: true });
+        restorationIncomplete = true;
+        recordTempBackups();
+        throw new BotMemoryError(409, 'recovery_incomplete', {
+          restorationIncomplete: true,
+          reason: 'root_identity_changed',
+          preservedBackups: this.preservedTempDirs,
+        });
       }
 
       for (const [relPath, state] of this.files.entries()) {
-        // Re-verify full relative path AND pinned parent directory dev/ino chain before writing or unlinking.
-        const verified = resolveAndVerifyRelativePath(this.canonicalRoot, relPath, {
-          mustExist: false,
-          expectedDirIdentities: this.dirIdentities,
-        });
+        let verified: ReturnType<typeof resolveAndVerifyRelativePath>;
+        try {
+          verified = resolveAndVerifyRelativePath(this.canonicalRoot, relPath, {
+            mustExist: false,
+            expectedDirIdentities: this.dirIdentities,
+          });
+        } catch (err) {
+          logger.warn(`[bot-memory] rollback restore skipped ${relPath}: parent directory identity changed`);
+          restorationIncomplete = true;
+          skippedPaths.push(relPath);
+          if (fatalError === null) fatalError = err;
+          continue;
+        }
         const abs = verified.absPath;
+        const post = this.postWrite.get(relPath);
+        const cur = tryLstat(abs);
+
+        if (post) {
+          if (post.existed) {
+            if (!cur || cur.isSymbolicLink() || !cur.isFile()) {
+              logger.warn(`[bot-memory] rollback restore skipped ${relPath}: file missing or replaced externally`);
+              restorationIncomplete = true;
+              skippedPaths.push(relPath);
+              continue;
+            }
+            const hashed = hashRegularFileStreamBounded(abs);
+            if (!hashed || hashed.sha256 !== post.sha256) {
+              logger.warn(`[bot-memory] rollback restore skipped ${relPath}: external edit detected`);
+              restorationIncomplete = true;
+              skippedPaths.push(relPath);
+              continue;
+            }
+          } else if (cur) {
+            logger.warn(`[bot-memory] rollback restore skipped ${relPath}: file recreated externally after deletion`);
+            restorationIncomplete = true;
+            skippedPaths.push(relPath);
+            continue;
+          }
+        } else {
+          // Caller snapshotted this path but never recorded a write/delete for it.
+          // Confirm it wasn't externally modified, then leave untouched.
+          if (state.existed) {
+            if (!cur || cur.isSymbolicLink() || !cur.isFile()) {
+              restorationIncomplete = true;
+              skippedPaths.push(relPath);
+              continue;
+            }
+            const hashed = hashRegularFileStreamBounded(abs);
+            if (!hashed || hashed.sha256 !== state.sha256) {
+              restorationIncomplete = true;
+              skippedPaths.push(relPath);
+            }
+          } else if (cur) {
+            restorationIncomplete = true;
+            skippedPaths.push(relPath);
+          }
+          continue;
+        }
+
         if (state.existed) {
-          const cur = tryLstat(abs);
           if (cur && (cur.isSymbolicLink() || !cur.isFile())) {
-            throw new BotMemoryError(409, 'configuration_changed', { restoreIncomplete: true });
+            restorationIncomplete = true;
+            skippedPaths.push(relPath);
+            continue;
           }
           if (state.tempBackupPath !== undefined) {
             const tmpDest = `${abs}.restore-${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -2043,14 +2474,15 @@ class WikiBackupTracker {
               renameSync(tmpDest, abs);
             } catch (err) {
               try { unlinkSync(tmpDest); } catch { /* ignore */ }
-              throw err;
+              restorationIncomplete = true;
+              skippedPaths.push(relPath);
+              if (fatalError === null) fatalError = err;
             }
           } else {
             atomicWriteFileSync(abs, state.content!, { mode: state.mode, followTargetSymlink: false });
             try { chmodSync(abs, state.mode); } catch { /* best effort */ }
           }
         } else {
-          const cur = tryLstat(abs);
           if (cur && cur.isFile() && !cur.isSymbolicLink()) {
             unlinkSync(abs);
           }
@@ -2080,7 +2512,9 @@ class WikiBackupTracker {
         }
         if (!chainValid) {
           logger.warn(`[bot-memory] rollback dir cleanup aborted: directory identity changed (${relDir})`);
-          throw new BotMemoryError(409, 'configuration_changed', { restoreIncomplete: true });
+          restorationIncomplete = true;
+          skippedPaths.push(relDir);
+          continue;
         }
         try {
           const cur = tryLstat(cursor);
@@ -2098,8 +2532,23 @@ class WikiBackupTracker {
           // Best-effort cleanup of empty created dirs.
         }
       }
-    } finally {
-      this.dispose();
+
+      if (restorationIncomplete) {
+        recordTempBackups();
+        throw new BotMemoryError(409, 'recovery_incomplete', {
+          restorationIncomplete: true,
+          skippedPaths,
+          preservedBackups: this.preservedTempDirs,
+        });
+      }
+      if (!opts?.preserveTempBackups) {
+        this.dispose();
+      } else {
+        recordTempBackups();
+      }
+    } catch (err) {
+      recordTempBackups();
+      throw err;
     }
   }
 }
@@ -2749,14 +3198,27 @@ function fingerprintRegularFileOptional(absPath: string, maxBytes: number): Trac
   }
 }
 
-function hasNonEmptyTraceContent(sessionDir: string): boolean {
-  for (const name of ['events.jsonl', 'summary.json']) {
+function hasLoadableTraceContent(
+  sessionDir: string,
+  meta: Pick<OncallTraceMeta, 'sessionId' | 'chatId' | 'larkAppId'>,
+): boolean {
+  let hasAnyFile = false;
+  for (const name of ['summary.json', 'events.jsonl']) {
     const st = tryLstat(join(sessionDir, name));
     if (st && !st.isSymbolicLink() && st.isFile() && st.size > 0) {
-      return true;
+      hasAnyFile = true;
+      break;
     }
   }
-  return false;
+  if (!hasAnyFile) return false;
+  // R3-P1-08: Exclude directories that only contain `session_closed` or empty/unusable
+  // metadata so unloadable prefixes cannot fill the 200-candidate cap and starve later traces.
+  const { fullText } = readFullTraceSessionTextWithFingerprint(
+    sessionDir,
+    meta,
+    sanitizeCompiledText,
+  );
+  return fullText.trim().length > 0;
 }
 
 interface ReadableInboxFile {
@@ -2948,16 +3410,51 @@ function sameTraceScanCursor(a: TraceScanCursor | null, b: TraceScanCursor | nul
 type StoredSessionList = Parameters<typeof readOncallTraces>[1];
 type StoredSessionItem = StoredSessionList[number];
 
+export type TrustedSessionMatch =
+  | { status: 'matched'; session: StoredSessionItem }
+  | { status: 'absent' }
+  | { status: 'conflict'; reason: string };
+
+/**
+ * R3-P1-01: Tri-state trusted-session identity verifier.
+ * Distinguishes `matched`, `absent`, and `conflict`. Any conflict on `larkAppId`,
+ * `sessionId`, `chatId`, `chatType`, or registered `oncallTraceDir` MUST be rejected
+ * outright — callers must NEVER fall back to trusting disk `meta.json` declarations.
+ */
 function recoverTrustedSessionForTrace(
   appId: string,
   meta: OncallTraceMeta,
+  realSessionDir: string,
   trustedSessionById: ReadonlyMap<string, StoredSessionItem>,
-): StoredSessionItem | undefined {
+): TrustedSessionMatch {
   const s = trustedSessionById.get(meta.sessionId);
-  if (!s) return undefined;
-  if (s.larkAppId && s.larkAppId !== appId) return undefined;
-  if (meta.chatId && s.chatId && meta.chatId !== s.chatId) return undefined;
-  return s;
+  if (!s) return { status: 'absent' };
+  if (s.sessionId !== meta.sessionId) {
+    return { status: 'conflict', reason: 'session_id_mismatch' };
+  }
+  if (s.larkAppId && s.larkAppId !== appId) {
+    return { status: 'conflict', reason: 'lark_app_mismatch' };
+  }
+  if (meta.larkAppId !== appId) {
+    return { status: 'conflict', reason: 'lark_app_mismatch' };
+  }
+  if (meta.chatId && s.chatId && meta.chatId !== s.chatId) {
+    return { status: 'conflict', reason: 'chat_id_mismatch' };
+  }
+  if (
+    (meta.chatType === 'group' || meta.chatType === 'p2p')
+    && (s.chatType === 'group' || s.chatType === 'p2p')
+    && meta.chatType !== s.chatType
+  ) {
+    return { status: 'conflict', reason: 'chat_type_mismatch' };
+  }
+  if (typeof s.oncallTraceDir === 'string' && s.oncallTraceDir.trim().length > 0) {
+    const registeredDir = canonicalizeMaybeMissing(s.oncallTraceDir.trim());
+    if (!sameCanonicalWikiPath(registeredDir, realSessionDir)) {
+      return { status: 'conflict', reason: 'trace_dir_mismatch' };
+    }
+  }
+  return { status: 'matched', session: s };
 }
 
 function isTraceKeyAlreadyConsumed(
@@ -2983,19 +3480,25 @@ function isTraceKeyAlreadyConsumed(
 interface TraceDiscoveryResult {
   candidates: PendingTraceCandidate[];
   nextCursor: TraceScanCursor | null;
+  lastVisitedCursor: TraceScanCursor | null;
   completedFullPass: boolean;
   existingSkippedKeysOnDisk: Set<string>;
+  safeSkippedWatermark: TraceScanCursor | null;
+  coveredSkippedKeys: Set<string>;
   restrictedSessions: Set<string>;
   trustedSessionById: Map<string, StoredSessionItem>;
 }
 
 /**
- * R2-P1-02 / R2-P1-08 / R2-P2-02:
+ * R2-P1-02 / R2-P1-08 / R2-P2-02 / R3-P1-01 / R3-P1-08 / R3-P2-01:
  * Lightweight candidate discovery strictly separated from content loading:
  * - `readOncallTraces()` is used ONLY for restricted-session discovery and topic/dir clues;
  *   every candidate MUST pass disk `meta.json` validation (`!expired`, `!protectedGap`,
- *   no `pendingAppend`, `larkAppId === appId`, policy eligibility, non-empty content).
+ *   no `pendingAppend`, `larkAppId === appId`, tri-state trusted-session match with zero
+ *   conflict, policy eligibility, loadable non-empty content).
  * - Persisted `traceScanCursor` resumes across 20,000-dir / 5s budgets and wraps cleanly.
+ * - Computes a strictly safe contiguous prefix `safeSkippedWatermark` before any active or
+ *   unprocessed session so `skippedTraces` compaction never drops history prematurely.
  */
 async function discoverPendingTraceCandidates(
   appId: string,
@@ -3010,8 +3513,11 @@ async function discoverPendingTraceCandidates(
   const empty: TraceDiscoveryResult = {
     candidates: [],
     nextCursor: initialCursor,
+    lastVisitedCursor: null,
     completedFullPass: false,
     existingSkippedKeysOnDisk: new Set(),
+    safeSkippedWatermark: null,
+    coveredSkippedKeys: new Set(),
     restrictedSessions: new Set(),
     trustedSessionById: new Map(),
   };
@@ -3048,9 +3554,9 @@ async function discoverPendingTraceCandidates(
       if (s.protectedResults === true) {
         restrictedSessions.add(s.sessionId);
       }
-      if (!s.larkAppId || s.larkAppId === appId) {
-        trustedSessionById.set(s.sessionId, s);
-      }
+      // R3-P1-01: Index ALL stored sessions by sessionId (including other apps) so
+      // cross-app or cross-chat identity collisions yield `conflict` instead of `absent`.
+      trustedSessionById.set(s.sessionId, s);
     }
   }
 
@@ -3071,7 +3577,7 @@ async function discoverPendingTraceCandidates(
             topicHintBySessionId.set(row.sessionId, row.topic);
           }
           const sess = trustedSessionById.get(row.sessionId);
-          if (sess?.oncallTraceDir) {
+          if (sess?.oncallTraceDir && (!sess.larkAppId || sess.larkAppId === appId)) {
             const folder = basename(sess.oncallTraceDir);
             const day = basename(dirname(sess.oncallTraceDir));
             if (DAY_DIR_RE.test(day) && folder) {
@@ -3092,7 +3598,31 @@ async function discoverPendingTraceCandidates(
       ? skippedWatermark
       : null;
 
-  const inspectDir = (day: string, folder: string, sessionAbs: string): void => {
+  const startCursor =
+    initialCursor && sameCanonicalWikiPath(initialCursor.traceDir, rootAbs)
+      ? initialCursor
+      : null;
+
+  // R3-P2-01: Only advance `skippedTraceWatermark` when our ordered scan starts at or
+  // before `activeWatermark` (zero unvisited prefix gap).
+  const canAdvanceSkippedWatermark =
+    startCursor === null
+    || (activeWatermark !== null && compareCursorPos(startCursor.day, startCursor.folder, activeWatermark.day, activeWatermark.folder) <= 0);
+  let earliestUnresolvedPos: { day: string; folder: string } | null = null;
+  let maxSafeClosedSkippedPos: { day: string; folder: string } | null = null;
+  const closedSkippedPrefixEntries: Array<{ day: string; folder: string; keys: string[] }> = [];
+
+  const markEarliestUnresolved = (day: string, folder: string, fromOrderedScan: boolean): void => {
+    if (!fromOrderedScan || !canAdvanceSkippedWatermark) return;
+    if (
+      !earliestUnresolvedPos
+      || compareCursorPos(day, folder, earliestUnresolvedPos.day, earliestUnresolvedPos.folder) < 0
+    ) {
+      earliestUnresolvedPos = { day, folder };
+    }
+  };
+
+  const inspectDir = (day: string, folder: string, sessionAbs: string, fromOrderedScan: boolean): void => {
     const dirSt = tryLstat(sessionAbs);
     if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) return;
     let realSessionDir: string;
@@ -3111,40 +3641,73 @@ async function discoverPendingTraceCandidates(
       || (meta as { protectedGap?: boolean }).protectedGap === true
       || (meta as { pendingAppend?: unknown }).pendingAppend !== undefined
     ) {
+      if ((meta as { pendingAppend?: unknown }).pendingAppend !== undefined) {
+        markEarliestUnresolved(day, folder, fromOrderedScan);
+      }
       return;
     }
 
     const traceKey = meta.status === 'closed'
       ? meta.sessionId
       : `${meta.sessionId}@t${typeof meta.turnCount === 'number' ? meta.turnCount : 0}`;
-    if (
+    const isSkippedBySet =
       skippedTraces.has(meta.sessionId)
       || skippedTraces.has(traceKey)
       || skippedTraces.has(sanitizeSourceRef(traceKey))
-      || skippedTraces.has(sanitizeSourceRef(meta.sessionId))
-    ) {
+      || skippedTraces.has(sanitizeSourceRef(meta.sessionId));
+    if (isSkippedBySet) {
       existingSkippedKeysOnDisk.add(meta.sessionId);
       existingSkippedKeysOnDisk.add(traceKey);
       existingSkippedKeysOnDisk.add(sanitizeSourceRef(traceKey));
       existingSkippedKeysOnDisk.add(sanitizeSourceRef(meta.sessionId));
     }
 
+    // Active (non-closed) traces may receive future turns, so the skipped watermark must stay strictly before them.
+    if (meta.status !== 'closed') {
+      markEarliestUnresolved(day, folder, fromOrderedScan);
+    }
+
+    const coveredByWatermark =
+      activeWatermark !== null
+      && meta.status === 'closed'
+      && compareCursorPos(day, folder, activeWatermark.day, activeWatermark.folder) <= 0;
+
+    if (
+      meta.status === 'closed'
+      && (isSkippedBySet || coveredByWatermark)
+      && fromOrderedScan
+      && canAdvanceSkippedWatermark
+      && earliestUnresolvedPos === null
+    ) {
+      if (
+        !maxSafeClosedSkippedPos
+        || compareCursorPos(day, folder, maxSafeClosedSkippedPos.day, maxSafeClosedSkippedPos.folder) > 0
+      ) {
+        maxSafeClosedSkippedPos = { day, folder };
+      }
+      if (isSkippedBySet) {
+        closedSkippedPrefixEntries.push({
+          day,
+          folder,
+          keys: [meta.sessionId, traceKey, sanitizeSourceRef(traceKey), sanitizeSourceRef(meta.sessionId)],
+        });
+      }
+    }
+
     if (
       restrictedSessions.has(meta.sessionId)
       || isTraceKeyAlreadyConsumed(meta.sessionId, traceKey, processedTraces, skippedTraces)
-    ) {
-      return;
-    }
-    if (
-      activeWatermark
-      && meta.status === 'closed'
-      && compareCursorPos(day, folder, activeWatermark.day, activeWatermark.folder) <= 0
+      || coveredByWatermark
     ) {
       return;
     }
     if (isProtectedSession(meta.sessionId)) return;
 
-    const trustedSess = recoverTrustedSessionForTrace(appId, meta, trustedSessionById);
+    const trust = recoverTrustedSessionForTrace(appId, meta, realSessionDir, trustedSessionById);
+    if (trust.status === 'conflict') {
+      return;
+    }
+    const trustedSess = trust.status === 'matched' ? trust.session : undefined;
     const recoveredChatType =
       meta.chatType === 'p2p' || meta.chatType === 'group'
         ? meta.chatType
@@ -3154,15 +3717,16 @@ async function discoverPendingTraceCandidates(
     if (recoveredChatType !== 'group' && recoveredChatType !== 'p2p') {
       return;
     }
-    const chatId = meta.chatId || trustedSess?.chatId;
+    const chatId = trustedSess?.chatId || meta.chatId;
     const chatName = meta.chatName || trustedSess?.chatDisplayName;
     if (!isTraceEligibleUnderPolicy(bot, policy, { chatId, chatType: recoveredChatType, chatName })) {
       return;
     }
-    if (!hasNonEmptyTraceContent(realSessionDir)) {
+    if (!hasLoadableTraceContent(realSessionDir, meta)) {
       return;
     }
 
+    markEarliestUnresolved(day, folder, fromOrderedScan);
     candidatesBySession.set(meta.sessionId, {
       traceKey,
       sessionId: meta.sessionId,
@@ -3185,8 +3749,11 @@ async function discoverPendingTraceCandidates(
     return {
       candidates: [],
       nextCursor: null,
+      lastVisitedCursor: null,
       completedFullPass: false,
       existingSkippedKeysOnDisk,
+      safeSkippedWatermark: null,
+      coveredSkippedKeys: new Set(),
       restrictedSessions,
       trustedSessionById,
     };
@@ -3194,10 +3761,6 @@ async function discoverPendingTraceCandidates(
 
   const maxDirVisits = resolved.maxTraceDirVisits ?? MAX_TRACE_DIR_VISITS;
   const maxScanTimeMs = resolved.maxTraceScanTimeMs ?? MAX_TRACE_SCAN_TIME_MS;
-  const startCursor =
-    initialCursor && sameCanonicalWikiPath(initialCursor.traceDir, rootAbs)
-      ? initialCursor
-      : null;
 
   let dirVisits = 0;
   const scanStartedMs = resolved.now().getTime();
@@ -3215,6 +3778,7 @@ async function discoverPendingTraceCandidates(
   const scanRange = (
     afterCursor: { day: string; folder: string } | null,
     upToCursor: { day: string; folder: string } | null,
+    trackWatermark: boolean,
   ): void => {
     for (const dayEntry of dayEntries) {
       if (candidatesBySession.size >= MAX_PENDING_TRACE_CANDIDATES || scanBudgetExhausted) break;
@@ -3250,25 +3814,25 @@ async function discoverPendingTraceCandidates(
         if (sessionEntry.isSymbolicLink() || !sessionEntry.isDirectory()) continue;
         dirVisits += 1;
         scanProgress.lastVisited = { day: dayEntry.name, folder: sessionEntry.name };
-        inspectDir(dayEntry.name, sessionEntry.name, join(dayAbs, sessionEntry.name));
+        inspectDir(dayEntry.name, sessionEntry.name, join(dayAbs, sessionEntry.name), trackWatermark);
       }
     }
   };
 
   // Pass 1: strictly after saved cursor (or from beginning if null).
-  scanRange(startCursor, null);
+  scanRange(startCursor, null, canAdvanceSkippedWatermark);
 
   // Pass 2 (wrap-around): if we started mid-way and reached the end with budget & quota left,
   // scan the prefix up to `startCursor` so the scan completes a full cycle cleanly.
   if (startCursor && !scanBudgetExhausted && candidatesBySession.size < MAX_PENDING_TRACE_CANDIDATES) {
-    scanRange(null, startCursor);
+    scanRange(null, startCursor, false);
   }
 
   // Also verify any hinted trace directories from readOncallTraces if still under candidate cap.
   if (candidatesBySession.size < MAX_PENDING_TRACE_CANDIDATES) {
     for (const hint of hintedTraceDirs) {
       if (candidatesBySession.size >= MAX_PENDING_TRACE_CANDIDATES) break;
-      inspectDir(hint.day, hint.folder, hint.sessionAbs);
+      inspectDir(hint.day, hint.folder, hint.sessionAbs, false);
     }
   }
 
@@ -3277,16 +3841,44 @@ async function discoverPendingTraceCandidates(
     return cmp !== 0 ? cmp : compareAscii(a.sessionId, b.sessionId);
   });
 
+  let safeSkippedWatermark: TraceScanCursor | null = null;
+  const coveredSkippedKeys = new Set<string>();
+  if (canAdvanceSkippedWatermark && maxSafeClosedSkippedPos) {
+    const safePos = maxSafeClosedSkippedPos as { day: string; folder: string };
+    const strictlyBeforeUnresolved =
+      earliestUnresolvedPos === null
+      || compareCursorPos(
+        safePos.day,
+        safePos.folder,
+        (earliestUnresolvedPos as { day: string; folder: string }).day,
+        (earliestUnresolvedPos as { day: string; folder: string }).folder,
+      ) < 0;
+    const strictlyAdvancesWatermark =
+      activeWatermark === null
+      || compareCursorPos(safePos.day, safePos.folder, activeWatermark.day, activeWatermark.folder) > 0;
+    if (strictlyBeforeUnresolved && strictlyAdvancesWatermark) {
+      safeSkippedWatermark = {
+        traceDir: rootAbs,
+        day: safePos.day,
+        folder: safePos.folder,
+      };
+      for (const entry of closedSkippedPrefixEntries) {
+        if (compareCursorPos(entry.day, entry.folder, safePos.day, safePos.folder) <= 0) {
+          for (const k of entry.keys) coveredSkippedKeys.add(k);
+        }
+      }
+    }
+  }
+
   const completedFullPass = !scanBudgetExhausted && candidates.length < MAX_PENDING_TRACE_CANDIDATES;
+  const lastVisitedCursor: TraceScanCursor | null = scanProgress.lastVisited
+    ? { traceDir: rootAbs, day: scanProgress.lastVisited.day, folder: scanProgress.lastVisited.folder }
+    : null;
   let nextCursor: TraceScanCursor | null;
   if (completedFullPass) {
     nextCursor = null;
-  } else if (scanBudgetExhausted && candidates.length === 0 && scanProgress.lastVisited) {
-    nextCursor = {
-      traceDir: rootAbs,
-      day: scanProgress.lastVisited.day,
-      folder: scanProgress.lastVisited.folder,
-    };
+  } else if (scanBudgetExhausted && candidates.length === 0 && lastVisitedCursor) {
+    nextCursor = lastVisitedCursor;
   } else {
     nextCursor = startCursor;
   }
@@ -3294,8 +3886,11 @@ async function discoverPendingTraceCandidates(
   return {
     candidates,
     nextCursor,
+    lastVisitedCursor,
     completedFullPass,
     existingSkippedKeysOnDisk,
+    safeSkippedWatermark,
+    coveredSkippedKeys,
     restrictedSessions,
     trustedSessionById,
   };
@@ -3311,6 +3906,7 @@ function loadPendingTraceMaterial(
   bot: BotConfig,
   policy: BotMemoryTracePolicySnapshot,
   restrictedSessions: ReadonlySet<string>,
+  trustedSessionById: ReadonlyMap<string, StoredSessionItem>,
   protection: ProtectedResultStore,
   traceRoot: string,
 ): PendingTraceMaterial | undefined {
@@ -3342,10 +3938,18 @@ function loadPendingTraceMaterial(
     return undefined;
   }
 
+  const trust = recoverTrustedSessionForTrace(appId, meta, realSessionDir, trustedSessionById);
+  if (trust.status === 'conflict') return undefined;
+  const trustedSess = trust.status === 'matched' ? trust.session : undefined;
+
   const chatType =
-    meta.chatType === 'p2p' || meta.chatType === 'group' ? meta.chatType : candidate.chatType;
-  const chatId = meta.chatId || candidate.chatId;
-  const chatName = meta.chatName || candidate.chatName;
+    meta.chatType === 'p2p' || meta.chatType === 'group'
+      ? meta.chatType
+      : trustedSess?.chatType === 'p2p' || trustedSess?.chatType === 'group'
+        ? trustedSess.chatType
+        : candidate.chatType;
+  const chatId = trustedSess?.chatId || meta.chatId || candidate.chatId;
+  const chatName = meta.chatName || trustedSess?.chatDisplayName || candidate.chatName;
   if (!isTraceEligibleUnderPolicy(bot, policy, { chatId, chatType, chatName })) {
     return undefined;
   }
@@ -3405,8 +4009,9 @@ function sameFileFingerprint(a: TraceFileFingerprint, b: TraceFileFingerprint): 
 }
 
 /**
- * R2-P1-02: Re-verifies every snapshotted trace's directory identity, `meta.json`,
- * `summary.json`, `events.jsonl`, eligibility, and protection right before Phase 3 writes.
+ * R2-P1-02 & R3-P1-01: Re-verifies every snapshotted trace's directory identity, `meta.json`,
+ * `summary.json`, `events.jsonl`, latest trusted-session identity (tri-state conflict check),
+ * live policy eligibility, and protection right before Phase 3 writes.
  */
 function verifyTraceSessionSnapshot(
   trace: PendingTraceMaterial,
@@ -3414,6 +4019,7 @@ function verifyTraceSessionSnapshot(
   liveBot: BotConfig,
   livePolicy: BotMemoryTracePolicySnapshot,
   liveRestrictedSessions: ReadonlySet<string>,
+  liveTrustedSessionById: ReadonlyMap<string, StoredSessionItem>,
   liveProtection: ProtectedResultStore,
 ): void {
   if (!livePolicy.traceDir) {
@@ -3479,6 +4085,32 @@ function verifyTraceSessionSnapshot(
     throw new BotMemoryError(409, 'conflict');
   }
 
+  // R3-P1-01: Re-check latest trusted session store for any identity conflict.
+  const trust = recoverTrustedSessionForTrace(appId, meta, realSessionDir, liveTrustedSessionById);
+  if (trust.status === 'conflict') {
+    throw new BotMemoryError(409, 'configuration_changed');
+  }
+  const trustedSess = trust.status === 'matched' ? trust.session : undefined;
+  const effectiveChatType =
+    meta.chatType === 'p2p' || meta.chatType === 'group'
+      ? meta.chatType
+      : trustedSess?.chatType === 'p2p' || trustedSess?.chatType === 'group'
+        ? trustedSess.chatType
+        : undefined;
+  const effectiveChatId = trustedSess?.chatId || meta.chatId;
+  const effectiveChatName = meta.chatName || trustedSess?.chatDisplayName;
+  if (
+    effectiveChatType !== trace.chatType
+    || (effectiveChatId ?? '') !== (trace.chatId ?? '')
+    || !isTraceEligibleUnderPolicy(liveBot, livePolicy, {
+      chatId: effectiveChatId,
+      chatType: effectiveChatType,
+      chatName: effectiveChatName,
+    })
+  ) {
+    throw new BotMemoryError(409, 'configuration_changed');
+  }
+
   const liveSummaryFp = fingerprintRegularFileOptional(join(realSessionDir, 'summary.json'), MAX_TRACE_META_BYTES);
   if (!liveSummaryFp || !sameFileFingerprint(snap.summary, liveSummaryFp)) {
     throw new BotMemoryError(409, 'conflict');
@@ -3502,17 +4134,38 @@ async function persistTraceScanStateIfChanged(
   resolvedTraceDir: string | null,
 ): Promise<PersistedBotMemoryState> {
   const cursorChanged = !sameTraceScanCursor(prevState.traceScanCursor, discovery.nextCursor);
+  const shouldAdvanceSkippedWatermark =
+    discovery.safeSkippedWatermark !== null
+    && resolvedTraceDir !== null
+    && (
+      prevState.skippedTraces.length >= MAX_STATE_HISTORY
+      || discovery.coveredSkippedKeys.size >= MAX_STATE_HISTORY
+    );
   const needsSkippedCompaction =
     discovery.completedFullPass
     && resolvedTraceDir !== null
     && prevState.skippedTraces.length > MAX_STATE_HISTORY;
-  if (!cursorChanged && !needsSkippedCompaction) {
+  if (!cursorChanged && !shouldAdvanceSkippedWatermark && !needsSkippedCompaction) {
     return prevState;
   }
   try {
     return await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
       if (cursorChanged) {
         fresh.traceScanCursor = discovery.nextCursor;
+      }
+      if (shouldAdvanceSkippedWatermark && discovery.safeSkippedWatermark) {
+        const curWm = fresh.skippedTraceWatermark;
+        const nextWm = discovery.safeSkippedWatermark;
+        const advances =
+          !curWm
+          || !sameCanonicalWikiPath(curWm.traceDir, nextWm.traceDir)
+          || compareCursorPos(nextWm.day, nextWm.folder, curWm.day, curWm.folder) > 0;
+        if (advances) {
+          fresh.skippedTraceWatermark = nextWm;
+          if (discovery.coveredSkippedKeys.size > 0) {
+            fresh.skippedTraces = fresh.skippedTraces.filter((k) => !discovery.coveredSkippedKeys.has(k));
+          }
+        }
       }
       if (discovery.completedFullPass && resolvedTraceDir && fresh.skippedTraces.length > MAX_STATE_HISTORY) {
         // R2-P1-08: Prune skipped keys that no longer exist on disk first so active skipped traces never roll off.
@@ -3526,9 +4179,151 @@ async function persistTraceScanStateIfChanged(
   }
 }
 
+function removeJournalDirBestEffort(journalDir?: string): void {
+  if (!journalDir) return;
+  try {
+    rmSync(journalDir, { recursive: true, force: true });
+  } catch { /* best effort */ }
+}
+
+function restorePendingSettlementFromJournal(
+  canonicalRoot: string,
+  pending: PendingCompileSettlement,
+): boolean {
+  if (pending.rootIdentity) {
+    const rootNow = tryLstat(canonicalRoot);
+    if (
+      !rootNow
+      || rootNow.isSymbolicLink()
+      || !rootNow.isDirectory()
+      || rootNow.dev !== pending.rootIdentity.dev
+      || rootNow.ino !== pending.rootIdentity.ino
+    ) {
+      logger.warn('[bot-memory] pendingSettlement journal restore aborted: root directory identity changed');
+      return false;
+    }
+  }
+
+  const entries = pending.journalEntries;
+  if (!entries || entries.length === 0) {
+    // No journal entries recorded: verify none of the uncommitted expected post-write artifacts remain on disk.
+    for (const exp of pending.expectedFiles) {
+      let abs: string;
+      try {
+        abs = resolveAndVerifyRelativePath(canonicalRoot, exp.relPath, { mustExist: false }).absPath;
+      } catch {
+        return false;
+      }
+      const cur = tryLstat(abs);
+      if (exp.postSha256 !== null && cur && cur.isFile() && !cur.isSymbolicLink()) {
+        const hashed = hashRegularFileStreamBounded(abs);
+        if (hashed && hashed.sha256 === exp.postSha256) {
+          // Uncommitted artifact is still on disk with no recovery journal to undo it.
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  let incomplete = false;
+  for (const entry of entries) {
+    let verified: ReturnType<typeof resolveAndVerifyRelativePath>;
+    try {
+      verified = resolveAndVerifyRelativePath(canonicalRoot, entry.relPath, { mustExist: false });
+    } catch {
+      incomplete = true;
+      continue;
+    }
+    const abs = verified.absPath;
+    const cur = tryLstat(abs);
+    let curSha256: string | null = null;
+    if (cur) {
+      if (cur.isSymbolicLink() || !cur.isFile()) {
+        incomplete = true;
+        continue;
+      }
+      const hashed = hashRegularFileStreamBounded(abs);
+      if (!hashed) {
+        incomplete = true;
+        continue;
+      }
+      curSha256 = hashed.sha256;
+    }
+
+    // Already matches pre-transaction state -> nothing to restore for this file.
+    if (curSha256 === entry.preSha256) {
+      continue;
+    }
+
+    // Non-destructive guard: only revert if current disk content STILL matches this transaction's post-write version.
+    if (curSha256 !== entry.postSha256) {
+      logger.warn(`[bot-memory] pendingSettlement restore skipped ${entry.relPath}: external edit detected`);
+      incomplete = true;
+      continue;
+    }
+
+    if (entry.existedBefore) {
+      if (!pending.journalDir || !entry.backupFileName) {
+        incomplete = true;
+        continue;
+      }
+      const src = join(pending.journalDir, entry.backupFileName);
+      const srcSt = tryLstat(src);
+      if (!srcSt || srcSt.isSymbolicLink() || !srcSt.isFile()) {
+        incomplete = true;
+        continue;
+      }
+      const parentAbs = dirname(abs);
+      try {
+        mkdirSync(parentAbs, { recursive: true, mode: 0o755 });
+        const tmpDest = `${abs}.jrestore-${process.pid}-${randomBytes(4).toString('hex')}`;
+        try {
+          copyFileSync(src, tmpDest);
+          if (entry.mode !== undefined) {
+            try { chmodSync(tmpDest, entry.mode); } catch { /* best effort */ }
+          }
+          renameSync(tmpDest, abs);
+        } catch (err) {
+          try { unlinkSync(tmpDest); } catch { /* ignore */ }
+          throw err;
+        }
+      } catch {
+        incomplete = true;
+      }
+    } else if (cur && cur.isFile() && !cur.isSymbolicLink()) {
+      try {
+        unlinkSync(abs);
+      } catch {
+        incomplete = true;
+      }
+    }
+  }
+
+  if (!incomplete && pending.createdDirs) {
+    for (let i = pending.createdDirs.length - 1; i >= 0; i -= 1) {
+      try {
+        const dirAbs = join(canonicalRoot, ...pending.createdDirs[i]!.split('/'));
+        const st = tryLstat(dirAbs);
+        if (st && !st.isSymbolicLink() && st.isDirectory() && isPathInsideRoot(canonicalWikiRealpath(dirAbs), canonicalRoot) && isDirEmpty(dirAbs)) {
+          rmdirSync(dirAbs);
+        }
+      } catch { /* best effort */ }
+    }
+  }
+
+  return !incomplete;
+}
+
 /**
- * R2-P1-04: Reconciles any `pendingSettlement` written right before `git commit`
- * if the previous process crashed or failed while persisting post-commit state.
+ * R2-P1-04 & R3-P1-05 & R3-P2-04: Reconciles any `pendingSettlement` written right before
+ * `git commit` if the previous process crashed or failed while persisting post-commit state.
+ * - Git repos verify the exact batch commit via `git log -n 20 --fixed-strings --grep="Botmux-Memory-Batch: <batchId>"`.
+ * - Uncommitted batches restore staged index (`gitResetExactPaths` verified) and non-destructively
+ *   revert journaled files matching `postSha256`.
+ * - No-git repos require non-empty `expectedFiles` and all `archivedInboxPaths` to match `postSha256`.
+ * - Only `isFinalBatch === true` increments `runSeq` as a completed run.
+ * - Unresolvable pending settlements stay in state so callers fail closed with `409 pending_settlement_unresolved`.
  * MUST be called inside `wikiLock(canonicalRoot)` (obeying `wikiLock -> stateLock`).
  */
 async function reconcilePendingSettlement(
@@ -3538,7 +4333,11 @@ async function reconcilePendingSettlement(
 ): Promise<PersistedBotMemoryState> {
   const state = readBotMemoryState(resolved.stateDir, appId);
   const pending = state.pendingSettlement;
-  if (!pending || !sameCanonicalWikiPath(pending.wikiRoot, canonicalRoot)) {
+  if (!pending) {
+    return state;
+  }
+  if (!sameCanonicalWikiPath(pending.wikiRoot, canonicalRoot)) {
+    // Pending settlement belongs to a different wiki root — keep unresolved!
     return state;
   }
   const activeJob = getBotMemoryCompileJobState(appId);
@@ -3547,37 +4346,135 @@ async function reconcilePendingSettlement(
   }
 
   let committed = false;
-  let definitelyUncommitted = false;
+  let recoveredUncommitted = false;
+
   if (pending.hasGitRepo) {
-    const head = await probeGitHead(canonicalRoot, resolved.homeDir);
-    if (head.status === 'present') {
-      if (head.sha !== pending.preCommitHead) {
-        committed = true;
-      } else {
-        definitelyUncommitted = true;
-      }
-    } else if (head.status === 'unborn' && pending.preCommitHead === null) {
-      definitelyUncommitted = true;
-    } else {
-      // Git HEAD unreadable right now: keep pendingSettlement for next retry.
+    const repoState = await inspectGitRepoState(canonicalRoot, resolved.homeDir);
+    if (repoState !== 'git_repo') {
       return state;
     }
+    const head = await probeGitHead(canonicalRoot, resolved.homeDir);
+    if (head.status === 'error') {
+      return state;
+    }
+    if (head.status === 'present') {
+      const logRes = await execGitText(canonicalRoot, resolved.homeDir, [
+        'log',
+        '-n',
+        '20',
+        '--fixed-strings',
+        `--grep=Botmux-Memory-Batch: ${pending.batchId}`,
+        '--format=%H',
+      ]);
+      if (!logRes.ok) {
+        return state;
+      }
+      const matchingShas = logRes.stdout
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => GIT_SHA_RE.test(line));
+      if (matchingShas.length > 0) {
+        committed = true;
+      }
+    }
+
+    if (!committed) {
+      // Exact batch commit did NOT land. Reset any staged paths and non-destructively restore worktree.
+      if (pending.stagedPaths.length > 0) {
+        const resetOk = await gitResetExactPaths(
+          canonicalRoot,
+          resolved.homeDir,
+          pending.stagedPaths,
+          head.status,
+        );
+        if (!resetOk) {
+          logger.warn(`[bot-memory] pendingSettlement git reset failed for batch=${pending.batchId}; keeping pending`);
+          return state;
+        }
+      }
+      const restoredOk = restorePendingSettlementFromJournal(canonicalRoot, pending);
+      if (!restoredOk) {
+        logger.warn(`[bot-memory] pendingSettlement journal restore incomplete for batch=${pending.batchId}; keeping pending`);
+        return state;
+      }
+      recoveredUncommitted = true;
+    }
   } else {
-    // No-git wiki: if all touched pages exist on disk and archived inbox notes are gone, consider settled.
-    const allPagesPresent = pending.touchedPages.every((rel) => Boolean(tryLstat(join(canonicalRoot, ...rel.split('/')))));
-    if (allPagesPresent && (pending.touchedPages.length > 0 || pending.newlyProcessedInbox.length > 0)) {
+    // No-git wiki: require non-empty `expectedFiles` and every expected file + archived inbox
+    // destination to match its exact post-write SHA-256 on disk.
+    let allMatched = pending.expectedFiles.length > 0;
+    if (allMatched) {
+      for (const exp of pending.expectedFiles) {
+        let abs: string;
+        try {
+          abs = resolveAndVerifyRelativePath(canonicalRoot, exp.relPath, { mustExist: false }).absPath;
+        } catch {
+          allMatched = false;
+          break;
+        }
+        const cur = tryLstat(abs);
+        if (exp.postSha256 === null) {
+          if (cur) {
+            allMatched = false;
+            break;
+          }
+        } else {
+          if (!cur || cur.isSymbolicLink() || !cur.isFile()) {
+            allMatched = false;
+            break;
+          }
+          const hashed = hashRegularFileStreamBounded(abs);
+          if (!hashed || hashed.sha256 !== exp.postSha256) {
+            allMatched = false;
+            break;
+          }
+        }
+      }
+    }
+    if (allMatched) {
+      for (const arch of pending.archivedInboxPaths) {
+        let fromAbs: string;
+        let toAbs: string;
+        try {
+          fromAbs = resolveAndVerifyRelativePath(canonicalRoot, arch.from, { mustExist: false }).absPath;
+          toAbs = resolveAndVerifyRelativePath(canonicalRoot, arch.to, { mustExist: false }).absPath;
+        } catch {
+          allMatched = false;
+          break;
+        }
+        if (tryLstat(fromAbs)) {
+          allMatched = false;
+          break;
+        }
+        const toSt = tryLstat(toAbs);
+        if (!toSt || toSt.isSymbolicLink() || !toSt.isFile()) {
+          allMatched = false;
+          break;
+        }
+        const hashed = hashRegularFileStreamBounded(toAbs);
+        if (!hashed || hashed.sha256 !== arch.postSha256) {
+          allMatched = false;
+          break;
+        }
+      }
+    }
+    if (allMatched) {
       committed = true;
     } else {
-      definitelyUncommitted = true;
+      const restoredOk = restorePendingSettlementFromJournal(canonicalRoot, pending);
+      if (!restoredOk) {
+        return state;
+      }
+      recoveredUncommitted = true;
     }
   }
 
-  if (!committed && !definitelyUncommitted) {
+  if (!committed && !recoveredUncommitted) {
     return state;
   }
 
-  return updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
-    if (!fresh.pendingSettlement || fresh.pendingSettlement.runId !== pending.runId) {
+  const nextState = await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+    if (!fresh.pendingSettlement || fresh.pendingSettlement.batchId !== pending.batchId) {
       return;
     }
     if (committed) {
@@ -3591,16 +4488,23 @@ async function reconcilePendingSettlement(
       if (pending.hasWikiMutations) {
         fresh.lastLint = { status: 'pass', warnings: pending.lintWarnings, errors: 0 };
       }
-      if (fresh.lastRunId !== pending.runId) {
+      if (pending.isFinalBatch && fresh.lastRunId !== pending.runId) {
         fresh.runSeq = (fresh.runSeq ?? 0) + 1;
         fresh.lastRunId = pending.runId;
       }
       if (fresh.activeRunId === pending.runId) {
         fresh.activeRunId = null;
       }
+    } else if (recoveredUncommitted) {
+      if (fresh.activeRunId === pending.runId) {
+        fresh.activeRunId = null;
+      }
     }
     fresh.pendingSettlement = null;
   });
+
+  removeJournalDirBestEffort(pending.journalDir);
+  return nextState;
 }
 
 function buildCompilerStatus(
@@ -3611,7 +4515,17 @@ function buildCompilerStatus(
 ): BotMemoryCompilerStatus {
   const availability = inspectBotMemoryCompilerAvailability(bot, resolved.dataDir, resolved);
   const jobState = getBotMemoryCompileJobState(appId);
-  const runId = jobState.status === 'running' ? jobState.runId : (state.lastRunId ?? undefined);
+  const persistFailure = getBotMemoryPersistFailure(appId);
+  const usePersistFailure =
+    jobState.status === 'idle'
+    && persistFailure !== undefined
+    && persistFailure.runGeneration >= state.latestRunGeneration
+    && state.lastRunId !== persistFailure.runId;
+  const runId = jobState.status === 'running'
+    ? jobState.runId
+    : usePersistFailure
+      ? persistFailure.runId
+      : (state.lastRunId ?? undefined);
   return {
     mode: 'bot-cli',
     available: availability.available,
@@ -3619,8 +4533,8 @@ function buildCompilerStatus(
     status: jobState.status,
     startedAt: jobState.startedAt,
     ...(runId ? { runId } : {}),
-    lastError: state.lastError,
-    lastErrorAt: state.lastErrorAt,
+    lastError: usePersistFailure ? persistFailure.error : state.lastError,
+    lastErrorAt: usePersistFailure ? persistFailure.errorAt : state.lastErrorAt,
     lastResult: state.lastResult,
     runSeq: state.runSeq,
   };
@@ -3814,6 +4728,7 @@ async function withPinnedWikiLock<T>(
 ): Promise<T> {
   const resolved = resolveOptions(opts);
   const initialBot = getRegisteredBotOrThrow(appId);
+  rememberBotMemoryDirs(initialBot, resolved);
   assertBotCurrent(appId, initialBot, resolved);
   const initialGlobal = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
   const initialInspected = requireValidWikiForOperation(initialBot, resolved, initialGlobal);
@@ -3860,34 +4775,113 @@ function validateSavedTracePolicyBeforeEnable(bot: BotConfig): void {
   }
 }
 
-async function withOptionalPriorWikiLock<T>(
+interface CoordinatedWikiLockOptions {
+  abortBeforeLock: boolean;
+  includeStateLock: boolean;
+  rejectUnresolvedPending?: boolean;
+}
+
+/**
+ * R3-P1-03 & R3-P1-05: Unified lock coordinator enforcing global lock order:
+ *   [allocLock (if caller holds it)] -> wikiLock(liveOldRoot) -> [stateLock(appId)] -> bots.json
+ * Never trusts a pre-lock root decision: reads current `oldRoot`, aborts active jobs outside
+ * `wikiLock`, acquires `wikiLock(oldRoot)`, and re-verifies inside the lock that current root
+ * is STILL `oldRoot` (retrying up to `MAX_ROOT_LOCK_RETRIES` times before failing with
+ * `409 configuration_changed`).
+ */
+async function withCoordinatedCurrentWikiLock<T>(
   appId: string,
   bot: BotConfig,
   resolved: ResolvedOptions,
-  fn: () => Promise<T>,
+  lockOpts: CoordinatedWikiLockOptions,
+  fn: (ctx: { currentRoot: string | null }) => Promise<T>,
 ): Promise<T> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  rememberBotMemoryDirs(bot, resolved);
+  for (let attempt = 0; attempt <= MAX_ROOT_LOCK_RETRIES; attempt += 1) {
+    assertBotCurrent(appId, bot, resolved);
     const globalStatus = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
     const inspected = inspectEffectiveWiki(bot, resolved, globalStatus);
-    if (!inspected.valid) {
-      await waitForBotMemoryAbortOrCommitSettlement(appId);
-      return fn();
+    const observedRoot = inspected.valid ? inspected.canonicalRoot : null;
+
+    if (lockOpts.abortBeforeLock) {
+      abortBotMemoryCompile(appId);
     }
+
+    if (!observedRoot) {
+      await waitForBotMemoryAbortOrCommitSettlement(appId);
+      const runWithoutWikiLock = async (): Promise<{ retry: true } | { retry: false; value: T }> => {
+        assertBotCurrent(appId, bot, resolved);
+        const freshGlobal = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
+        const freshInspected = inspectEffectiveWiki(bot, resolved, freshGlobal);
+        if (freshInspected.valid) {
+          return { retry: true };
+        }
+        if (lockOpts.rejectUnresolvedPending) {
+          const st = readBotMemoryState(resolved.stateDir, appId);
+          if (st.pendingSettlement) {
+            throw new BotMemoryError(409, 'pending_settlement_unresolved');
+          }
+        }
+        return { retry: false, value: await fn({ currentRoot: null }) };
+      };
+      const outcome = lockOpts.includeStateLock
+        ? await withQueuedLock(resolved.stateDir, stateLockStem(appId), resolved.lockWaitMs, runWithoutWikiLock)
+        : await runWithoutWikiLock();
+      if (!outcome.retry) return outcome.value;
+      continue;
+    }
+
     const outcome = await withQueuedLock(
       resolved.stateDir,
-      wikiLockStem(inspected.canonicalRoot),
+      wikiLockStem(observedRoot),
       resolved.lockWaitMs,
-      async () => {
+      async (): Promise<{ retry: true } | { retry: false; value: T }> => {
+        assertBotCurrent(appId, bot, resolved);
         const freshGlobal = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
         const freshInspected = inspectEffectiveWiki(bot, resolved, freshGlobal);
         if (
-          freshInspected.valid
-          && !sameCanonicalWikiPath(freshInspected.canonicalRoot, inspected.canonicalRoot)
+          !freshInspected.valid
+          || !sameCanonicalWikiPath(freshInspected.canonicalRoot, observedRoot)
         ) {
-          return { retry: true as const };
+          return { retry: true };
+        }
+        if (lockOpts.abortBeforeLock) {
+          abortBotMemoryCompile(appId);
         }
         await waitForBotMemoryAbortOrCommitSettlement(appId);
-        return { retry: false as const, value: await fn() };
+        // Re-verify root once more after waiting on any commit barrier.
+        const postWaitGlobal = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
+        const postWaitInspected = inspectEffectiveWiki(bot, resolved, postWaitGlobal);
+        if (
+          !postWaitInspected.valid
+          || !sameCanonicalWikiPath(postWaitInspected.canonicalRoot, observedRoot)
+        ) {
+          return { retry: true };
+        }
+        if (lockOpts.rejectUnresolvedPending) {
+          const reconciled = await reconcilePendingSettlement(appId, observedRoot, resolved);
+          if (reconciled.pendingSettlement) {
+            throw new BotMemoryError(409, 'pending_settlement_unresolved');
+          }
+        }
+        if (lockOpts.includeStateLock) {
+          const value = await withQueuedLock(
+            resolved.stateDir,
+            stateLockStem(appId),
+            resolved.lockWaitMs,
+            async () => {
+              if (lockOpts.rejectUnresolvedPending) {
+                const freshState = readBotMemoryState(resolved.stateDir, appId);
+                if (freshState.pendingSettlement) {
+                  throw new BotMemoryError(409, 'pending_settlement_unresolved');
+                }
+              }
+              return fn({ currentRoot: observedRoot });
+            },
+          );
+          return { retry: false, value };
+        }
+        return { retry: false, value: await fn({ currentRoot: observedRoot }) };
       },
     );
     if (!outcome.retry) return outcome.value;
@@ -3906,72 +4900,185 @@ interface CreatedInitFileRecord {
 
 interface InitWikiTransaction {
   rootDir: string;
+  rootIdentity: DirIdentity | null;
   createdRootDir: boolean;
-  createdSubdirs: string[];
+  createdSubdirs: Array<{ relDir: string; identity: DirIdentity }>;
   createdFiles: CreatedInitFileRecord[];
   createdGitDir: boolean;
+  gitDirIdentity: DirIdentity | null;
+  gitInitToken: string | null;
 }
 
 function beginInitWikiTransaction(
   targetDir: string,
   template: WikiTemplateId,
   now: Date,
+  txRef?: { current: InitWikiTransaction | null },
 ): { initRes: ReturnType<typeof initCompiledWiki>; tx: InitWikiTransaction } {
-  const existedBefore = Boolean(tryLstat(targetDir));
-  const requiredSubdirs = ['inbox', ...Object.values(WIKI_PAGE_DIRS)];
-  const plannedSubdirs = existedBefore
-    ? requiredSubdirs.filter((d) => !tryLstat(join(targetDir, d)))
-    : requiredSubdirs;
-  const initRes = initCompiledWiki(targetDir, { template, now });
-  const createdFiles: CreatedInitFileRecord[] = [];
-  for (const relPath of initRes.createdFiles) {
-    const absPath = join(initRes.root, ...relPath.split('/'));
-    try {
-      const { buf, stat } = readBoundedRegularFile(absPath, BOT_MEMORY_MAX_FILE_BYTES);
-      createdFiles.push({
-        relPath,
-        absPath,
-        dev: stat.dev,
-        ino: stat.ino,
-        size: stat.size,
-        sha256: sha256Hex(buf),
-      });
-    } catch {
-      // If a template file disappeared immediately, do not attempt blind deletion later.
-    }
-  }
-  return {
-    initRes,
-    tx: {
-      rootDir: initRes.root,
-      createdRootDir: !existedBefore,
-      createdSubdirs: plannedSubdirs,
-      createdFiles,
-      createdGitDir: false,
-    },
+  // R3-P1-06: Create InitWikiTransaction BEFORE invoking `initCompiledWiki()` and
+  // record root identity, created subdirs, and created files incrementally so even
+  // a mid-template failure cleans up partial template artifacts safely.
+  const tx: InitWikiTransaction = {
+    rootDir: canonicalizeMaybeMissing(targetDir),
+    rootIdentity: null,
+    createdRootDir: false,
+    createdSubdirs: [],
+    createdFiles: [],
+    createdGitDir: false,
+    gitDirIdentity: null,
+    gitInitToken: null,
   };
+  if (txRef) txRef.current = tx;
+
+  const initRes = initCompiledWiki(targetDir, {
+    template,
+    now,
+    // R3-P3-01: Forward unified 256 KiB file budget to internal lintCompiledWiki().
+    maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES,
+    onRootReady: (canonicalRoot, createdRootDir) => {
+      tx.rootDir = canonicalRoot;
+      tx.createdRootDir = createdRootDir;
+      try {
+        tx.rootIdentity = captureDirIdentity(canonicalRoot);
+      } catch {
+        tx.rootIdentity = null;
+      }
+    },
+    onSubdirCreated: (relDir, absDir) => {
+      try {
+        const st = lstatSync(absDir);
+        if (!st.isSymbolicLink() && st.isDirectory()) {
+          tx.createdSubdirs.push({ relDir, identity: { dev: st.dev, ino: st.ino } });
+        }
+      } catch { /* ignore */ }
+    },
+    onFileWritten: (relPath, absPath) => {
+      try {
+        const { buf, stat } = readBoundedRegularFile(absPath, BOT_MEMORY_MAX_FILE_BYTES);
+        tx.createdFiles.push({
+          relPath,
+          absPath,
+          dev: stat.dev,
+          ino: stat.ino,
+          size: stat.size,
+          sha256: sha256Hex(buf),
+        });
+      } catch {
+        // If a template file disappeared immediately, do not attempt blind deletion later.
+      }
+    },
+  });
+  return { initRes, tx };
+}
+
+function hasAnyExternalGitRefs(gitAbs: string): boolean {
+  const hasFilesUnder = (dirAbs: string): boolean => {
+    const st = tryLstat(dirAbs);
+    if (!st) return false;
+    if (st.isSymbolicLink() || !st.isDirectory()) return true;
+    let entries;
+    try {
+      entries = readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) return true;
+      const abs = join(dirAbs, entry.name);
+      if (entry.isDirectory()) {
+        if (hasFilesUnder(abs)) return true;
+      } else {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (hasFilesUnder(join(gitAbs, 'refs', 'heads'))) return true;
+  if (hasFilesUnder(join(gitAbs, 'refs', 'tags'))) return true;
+  if (hasFilesUnder(join(gitAbs, 'refs', 'remotes'))) return true;
+  const packedRefs = tryLstat(join(gitAbs, 'packed-refs'));
+  if (packedRefs) {
+    if (packedRefs.isSymbolicLink() || !packedRefs.isFile() || packedRefs.size > 0) return true;
+  }
+  return false;
 }
 
 /**
- * R2-P1-05 & R2-P2-01: Non-destructive init cleanup.
- * NEVER enumerates directory contents or recursively deletes an existing directory;
- * only removes `.git` if created by this transaction, files verified by (dev, ino,
- * size, sha256) to be untouched template files we wrote, and empty subdirs we created.
+ * R2-P1-05 & R2-P2-01 & R3-P1-06: Non-destructive init cleanup.
+ * - Verifies root directory (dev, ino) before touching ANYTHING.
+ * - For `.git`, refuses deletion unless root (dev, ino), `.git` (dev, ino), the unique
+ *   `.git/.botmux-init-txn` token, AND absence of any commits/branches/tags are all verified;
+ *   otherwise preserves `.git` intact and throws `BotMemoryError(500, 'recovery_incomplete')`.
+ * - Only removes template files verified by (dev, ino, size, sha256) and empty created subdirs
+ *   matching recorded (dev, ino).
  */
 function cleanupInitWikiTransaction(tx: InitWikiTransaction | null): void {
   if (!tx) return;
-  if (tx.createdGitDir) {
-    try {
-      const gitAbs = join(tx.rootDir, '.git');
-      const gitSt = tryLstat(gitAbs);
-      if (gitSt && !gitSt.isSymbolicLink() && gitSt.isDirectory()) {
-        const realGit = canonicalWikiRealpath(gitAbs);
-        if (isPathInsideRoot(realGit, tx.rootDir)) {
-          rmSync(gitAbs, { recursive: true, force: true });
-        }
-      }
-    } catch { /* best effort */ }
+  let preservedTamperedRepo = false;
+
+  const rootSt = tryLstat(tx.rootDir);
+  if (
+    !rootSt
+    || rootSt.isSymbolicLink()
+    || !rootSt.isDirectory()
+    || (tx.rootIdentity && (rootSt.dev !== tx.rootIdentity.dev || rootSt.ino !== tx.rootIdentity.ino))
+  ) {
+    if (tx.rootIdentity && rootSt) {
+      logger.warn('[bot-memory] init cleanup aborted: wiki root directory identity changed; preserving contents');
+      throw new BotMemoryError(500, 'recovery_incomplete', {
+        restorationIncomplete: true,
+        reason: 'root_identity_changed',
+      });
+    }
+    return;
   }
+
+  if (tx.createdGitDir) {
+    const gitAbs = join(tx.rootDir, '.git');
+    const gitSt = tryLstat(gitAbs);
+    let safeToRemoveGit = false;
+    if (
+      gitSt
+      && !gitSt.isSymbolicLink()
+      && gitSt.isDirectory()
+      && tx.gitDirIdentity !== null
+      && tx.gitInitToken !== null
+      && gitSt.dev === tx.gitDirIdentity.dev
+      && gitSt.ino === tx.gitDirIdentity.ino
+    ) {
+      try {
+        const realGit = canonicalWikiRealpath(gitAbs);
+        const markerAbs = join(gitAbs, GIT_INIT_TXN_MARKER);
+        const markerSt = tryLstat(markerAbs);
+        if (
+          isPathInsideRoot(realGit, tx.rootDir)
+          && markerSt
+          && !markerSt.isSymbolicLink()
+          && markerSt.isFile()
+          && markerSt.size <= 256
+        ) {
+          const markerRaw = readBoundedRegularFile(markerAbs, 256).buf.toString('utf8').trim();
+          if (markerRaw === tx.gitInitToken && !hasAnyExternalGitRefs(gitAbs)) {
+            safeToRemoveGit = true;
+          }
+        }
+      } catch {
+        safeToRemoveGit = false;
+      }
+    }
+
+    if (safeToRemoveGit) {
+      try {
+        rmSync(gitAbs, { recursive: true, force: true });
+      } catch {
+        preservedTamperedRepo = true;
+      }
+    } else if (gitSt) {
+      logger.warn('[bot-memory] init cleanup preserved .git: ownership marker, dev/ino, or refs check failed');
+      preservedTamperedRepo = true;
+    }
+  }
+
   for (const rec of tx.createdFiles) {
     try {
       const curSt = tryLstat(rec.absPath);
@@ -3994,20 +5101,41 @@ function cleanupInitWikiTransaction(tx: InitWikiTransaction | null): void {
   }
   for (let i = tx.createdSubdirs.length - 1; i >= 0; i -= 1) {
     try {
-      const subAbs = join(tx.rootDir, ...tx.createdSubdirs[i]!.split('/'));
+      const { relDir, identity } = tx.createdSubdirs[i]!;
+      const subAbs = join(tx.rootDir, ...relDir.split('/'));
       const subSt = tryLstat(subAbs);
-      if (subSt && !subSt.isSymbolicLink() && subSt.isDirectory() && isDirEmpty(subAbs)) {
+      if (
+        subSt
+        && !subSt.isSymbolicLink()
+        && subSt.isDirectory()
+        && subSt.dev === identity.dev
+        && subSt.ino === identity.ino
+        && isDirEmpty(subAbs)
+      ) {
         rmdirSync(subAbs);
       }
     } catch { /* best effort */ }
   }
   if (tx.createdRootDir) {
     try {
-      const rootSt = tryLstat(tx.rootDir);
-      if (rootSt && !rootSt.isSymbolicLink() && rootSt.isDirectory() && isDirEmpty(tx.rootDir)) {
+      const curRootSt = tryLstat(tx.rootDir);
+      if (
+        curRootSt
+        && !curRootSt.isSymbolicLink()
+        && curRootSt.isDirectory()
+        && (!tx.rootIdentity || (curRootSt.dev === tx.rootIdentity.dev && curRootSt.ino === tx.rootIdentity.ino))
+        && isDirEmpty(tx.rootDir)
+      ) {
         rmdirSync(tx.rootDir);
       }
     } catch { /* best effort */ }
+  }
+
+  if (preservedTamperedRepo) {
+    throw new BotMemoryError(500, 'recovery_incomplete', {
+      restorationIncomplete: true,
+      preservedGit: true,
+    });
   }
 }
 
@@ -4134,8 +5262,14 @@ export async function enableBotMemory(
 
     let createdWiki = false;
     let chosenWikiCanonical: string | null = null;
-    let initTx: InitWikiTransaction | null = null;
+    const initTxRef: { current: InitWikiTransaction | null } = { current: null };
     let pendingWikiBind: CompiledWikiConfig | null = null;
+
+    // Pre-validate saved trace policy BEFORE creating any wiki directory or .git repository.
+    const preTraceState = resolveTraceState(initialBot, resolved.homeDir);
+    if (preTraceState.traceSupported && !preTraceState.traceEnabled && preTraceState.hasSavedTracePolicy) {
+      validateSavedTracePolicyBeforeEnable(initialBot);
+    }
 
     try {
       if (initialBot.compiledWiki) {
@@ -4154,15 +5288,14 @@ export async function enableBotMemory(
           assertBotCurrent(appId, initialBot, resolved);
           const curSt = tryLstat(check.expandedRoot);
           if (!curSt || isDirEmpty(check.expandedRoot)) {
-            const started = beginInitWikiTransaction(check.expandedRoot, template, resolved.now());
-            initTx = started.tx;
+            const started = beginInitWikiTransaction(check.expandedRoot, template, resolved.now(), initTxRef);
             chosenWikiCanonical = started.initRes.root;
             createdWiki = true;
             await gitInitAndCommitInitial(
               started.initRes.root,
               resolved.homeDir,
               started.initRes.createdFiles,
-              () => { if (initTx) initTx.createdGitDir = true; },
+              initTxRef.current,
             );
           } else {
             const canonical = canonicalWikiRealpath(check.expandedRoot);
@@ -4187,18 +5320,21 @@ export async function enableBotMemory(
               const starterFiles = isStarterOnlyWiki(canonical);
               const lint = lintCompiledWiki(canonical, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
               if (starterFiles && lint.ok) {
-                initTx = {
+                initTxRef.current = {
                   rootDir: canonical,
+                  rootIdentity: captureDirIdentity(canonical),
                   createdRootDir: false,
                   createdSubdirs: [],
                   createdFiles: [],
                   createdGitDir: false,
+                  gitDirIdentity: null,
+                  gitInitToken: null,
                 };
                 await gitInitAndCommitInitial(
                   canonical,
                   resolved.homeDir,
                   starterFiles,
-                  () => { if (initTx) initTx.createdGitDir = true; },
+                  initTxRef.current,
                 );
                 chosenWikiCanonical = canonical;
               } else if (lint.ok) {
@@ -4220,15 +5356,14 @@ export async function enableBotMemory(
             canonicalizeMaybeMissing(expandHome(globalStatus.compiledWiki.root, resolved.homeDir)),
           ];
           const allocated = allocateDefaultDir('botmux-wiki-', botSlug, resolved, denyRoots, extraReserved, 'wiki');
-          const started = beginInitWikiTransaction(allocated.expanded, template, resolved.now());
-          initTx = started.tx;
+          const started = beginInitWikiTransaction(allocated.expanded, template, resolved.now(), initTxRef);
           chosenWikiCanonical = started.initRes.root;
           createdWiki = true;
           await gitInitAndCommitInitial(
             started.initRes.root,
             resolved.homeDir,
             started.initRes.createdFiles,
-            () => { if (initTx) initTx.createdGitDir = true; },
+            initTxRef.current,
           );
           pendingWikiBind = { root: allocated.expanded };
         } else {
@@ -4239,20 +5374,19 @@ export async function enableBotMemory(
           ? [...reservedCanonical, canonicalizeMaybeMissing(expandHome(globalStatus.compiledWiki.root, resolved.homeDir))]
           : reservedCanonical;
         const allocated = allocateDefaultDir('botmux-wiki-', botSlug, resolved, denyRoots, extraReserved, 'wiki');
-        const started = beginInitWikiTransaction(allocated.expanded, template, resolved.now());
-        initTx = started.tx;
+        const started = beginInitWikiTransaction(allocated.expanded, template, resolved.now(), initTxRef);
         chosenWikiCanonical = started.initRes.root;
         createdWiki = true;
         await gitInitAndCommitInitial(
           started.initRes.root,
           resolved.homeDir,
           started.initRes.createdFiles,
-          () => { if (initTx) initTx.createdGitDir = true; },
+          initTxRef.current,
         );
         pendingWikiBind = { root: allocated.expanded };
       }
     } catch (err) {
-      cleanupInitWikiTransaction(initTx);
+      cleanupInitWikiTransaction(initTxRef.current);
       throw err;
     }
 
@@ -4301,7 +5435,7 @@ export async function enableBotMemory(
           if (!existed) newlyCreatedTraceDir = created.resolvedPath;
         }
       } catch (err) {
-        cleanupInitWikiTransaction(initTx);
+        cleanupInitWikiTransaction(initTxRef.current);
         throw err;
       }
     } else if (traceState.traceSupported && traceState.traceEnabled) {
@@ -4326,7 +5460,7 @@ export async function enableBotMemory(
       });
       if (!hostCheck.ok) {
         cleanupNewTrace();
-        cleanupInitWikiTransaction(initTx);
+        cleanupInitWikiTransaction(initTxRef.current);
         throw new BotMemoryError(
           400,
           hostCheck.reason === 'wiki_root_denied' ? 'compiled_wiki_denied_root' : 'invalid_compiled_wiki',
@@ -4335,11 +5469,6 @@ export async function enableBotMemory(
     }
 
     const expectedExistingWikiRoot = initialBot.compiledWiki?.root;
-    const willChangeRoot = Boolean(pendingWikiBind) && (expectedExistingWikiRoot ?? null) !== (pendingWikiBind?.root ?? null);
-    if (willChangeRoot) {
-      // R2-P1-03: Abort any in-flight compile BEFORE acquiring wikiLock(oldRoot) -> stateLock(appId).
-      abortBotMemoryCompile(appId);
-    }
 
     const persistUnderStateLock = async (): Promise<void> => {
       assertBotCurrent(appId, initialBot, resolved);
@@ -4347,6 +5476,7 @@ export async function enableBotMemory(
         throw new BotMemoryError(409, 'configuration_changed');
       }
 
+      const willChangeRoot = Boolean(pendingWikiBind) && (initialBot.compiledWiki?.root ?? null) !== (pendingWikiBind?.root ?? null);
       const needTraceWrite = Boolean(traceState.traceSupported && !traceState.traceEnabled && targetTraceDir);
       if (pendingWikiBind || needTraceWrite) {
         const previousWiki = initialBot.compiledWiki ? { ...initialBot.compiledWiki } : null;
@@ -4451,10 +5581,14 @@ export async function enableBotMemory(
     };
 
     try {
-      // Strict global lock order: [1] allocLock -> [2] wikiLock(oldRoot) -> [3] stateLock(appId) -> [4] rmwBotEntry
-      if (willChangeRoot) {
-        await withOptionalPriorWikiLock(appId, initialBot, resolved, () =>
-          withQueuedLock(resolved.stateDir, stateLockStem(appId), resolved.lockWaitMs, persistUnderStateLock),
+      // Strict global lock order: [1] allocLock -> [2] wikiLock(liveOldRoot) -> [3] stateLock(appId) -> [4] rmwBotEntry
+      if (pendingWikiBind) {
+        await withCoordinatedCurrentWikiLock(
+          appId,
+          initialBot,
+          resolved,
+          { abortBeforeLock: true, includeStateLock: true, rejectUnresolvedPending: true },
+          persistUnderStateLock,
         );
       } else {
         await withQueuedLock(resolved.stateDir, stateLockStem(appId), resolved.lockWaitMs, persistUnderStateLock);
@@ -4462,7 +5596,7 @@ export async function enableBotMemory(
     } catch (err) {
       cleanupNewTrace();
       if (pendingWikiBind && !initialBot.compiledWiki) {
-        cleanupInitWikiTransaction(initTx);
+        cleanupInitWikiTransaction(initTxRef.current);
       }
       throw mapOncallStoreError(err);
     }
@@ -4490,37 +5624,42 @@ export async function disableBotMemory(
   const resolved = resolveOptions(opts);
   const initialBot = getRegisteredBotOrThrow(appId);
   assertBotCurrent(appId, initialBot, resolved);
-  abortBotMemoryCompile(appId);
 
-  // Strict global lock order: [2] wikiLock(oldRoot) -> [3] stateLock(appId) -> [4] rmwBotEntry.
-  const preservedPath = await withOptionalPriorWikiLock(appId, initialBot, resolved, () =>
-    withQueuedLock(resolved.stateDir, stateLockStem(appId), resolved.lockWaitMs, async () => {
-      assertBotCurrent(appId, initialBot, resolved);
-      abortBotMemoryCompile(appId);
-      const preserved = initialBot.compiledWiki?.root ?? null;
-      if (initialBot.compiledWiki !== undefined) {
-        const writeRes = await updateBotCompiledWikiConfig(appId, null, {
-          homeDir: resolved.homeDir,
-          dataDir: resolved.dataDir,
-          stateDir: resolved.stateDir,
-          lockWaitMs: resolved.lockWaitMs,
-          loadedBotsConfigPath: resolved.loadedBotsConfigPath,
-          extraDenyRoots: resolved.extraDenyRoots,
-          wikiLockHeld: true,
-          stateLockHeld: true,
-        });
-        if (!writeRes.ok) {
-          throw new BotMemoryError(writeRes.reason === 'bot_not_registered' ? 404 : 400, writeRes.reason);
+  // Strict global lock order: [1] allocLock -> [2] wikiLock(liveOldRoot) -> [3] stateLock(appId) -> [4] rmwBotEntry.
+  const preservedPath = await withQueuedLock(resolved.stateDir, 'bot-memory-alloc', resolved.lockWaitMs, () =>
+    withCoordinatedCurrentWikiLock(
+      appId,
+      initialBot,
+      resolved,
+      { abortBeforeLock: true, includeStateLock: true, rejectUnresolvedPending: true },
+      async () => {
+        assertBotCurrent(appId, initialBot, resolved);
+        abortBotMemoryCompile(appId);
+        const preserved = initialBot.compiledWiki?.root ?? null;
+        if (initialBot.compiledWiki !== undefined) {
+          const writeRes = await updateBotCompiledWikiConfig(appId, null, {
+            homeDir: resolved.homeDir,
+            dataDir: resolved.dataDir,
+            stateDir: resolved.stateDir,
+            lockWaitMs: resolved.lockWaitMs,
+            loadedBotsConfigPath: resolved.loadedBotsConfigPath,
+            extraDenyRoots: resolved.extraDenyRoots,
+            wikiLockHeld: true,
+            stateLockHeld: true,
+          });
+          if (!writeRes.ok) {
+            throw new BotMemoryError(writeRes.reason === 'bot_not_registered' ? 404 : 400, writeRes.reason);
+          }
         }
-      }
-      const state = readBotMemoryState(resolved.stateDir, appId);
-      if (state.autoCompile.enabled) {
-        // System disable turns off autoCompile without setting autoCompileUserDisabled.
-        state.autoCompile.enabled = false;
-        writeBotMemoryState(resolved.stateDir, appId, state);
-      }
-      return preserved;
-    }),
+        const state = readBotMemoryState(resolved.stateDir, appId);
+        if (state.autoCompile.enabled) {
+          // System disable turns off autoCompile without setting autoCompileUserDisabled.
+          state.autoCompile.enabled = false;
+          writeBotMemoryState(resolved.stateDir, appId, state);
+        }
+        return preserved;
+      },
+    ),
   );
 
   // R2-P2-04: Build overview AFTER releasing stateLock and old wikiLock via locked getBotMemoryOverview().
@@ -4651,13 +5790,16 @@ export async function saveBotMemoryPage(
           backup.snapshot(targetRelPath);
           backup.snapshot('index.md');
           writeWikiFileSafe(canonicalRoot, targetRelPath, rendered);
+          backup.recordWritten(targetRelPath, rendered);
           deleteWikiFileSafe(canonicalRoot, relPath);
+          backup.recordDeleted(relPath);
           touchedGitPaths.push(relPath, targetRelPath, 'index.md');
         } else {
           targetRelPath = relPath;
           backup.snapshot(relPath);
           backup.snapshot('index.md');
           writeWikiFileSafe(canonicalRoot, relPath, rendered);
+          backup.recordWritten(relPath, rendered);
           touchedGitPaths.push(relPath, 'index.md');
         }
         commitMessage = `update: ${title}`;
@@ -4683,12 +5825,14 @@ export async function saveBotMemoryPage(
         backup.snapshot(targetRelPath);
         backup.snapshot('index.md');
         writeWikiFileSafe(canonicalRoot, targetRelPath, rendered);
+        backup.recordWritten(targetRelPath, rendered);
         touchedGitPaths.push(targetRelPath, 'index.md');
         commitMessage = `add: ${title}`;
       }
 
       const rebuilt = rebuildIndexMarkdown(canonicalRoot);
       writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
+      backup.recordWritten('index.md', rebuilt.content);
 
       const lint = lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
       if (!lint.ok) {
@@ -4703,8 +5847,13 @@ export async function saveBotMemoryPage(
 
     const commitRes = await gitCommitExactPaths(canonicalRoot, resolved.homeDir, touchedGitPaths, commitMessage);
     if (!commitRes.ok) {
-      backup.restore();
-      throw new BotMemoryError(commitRes.status, commitRes.error);
+      const isResetFailed = commitRes.error === 'git_reset_failed';
+      backup.restore({ preserveTempBackups: isResetFailed });
+      throw new BotMemoryError(
+        commitRes.status,
+        commitRes.error,
+        isResetFailed ? { paths: commitRes.failedPaths, indexDirty: true } : undefined,
+      );
     }
     backup.dispose();
     return readPageDetailFromDisk(canonicalRoot, targetRelPath);
@@ -4753,9 +5902,11 @@ export async function deleteBotMemoryPage(
         backup.snapshot('index.md');
       }
       deleteWikiFileSafe(canonicalRoot, relPath);
+      backup.recordDeleted(relPath);
       if (classified.kind === 'page') {
         const rebuilt = rebuildIndexMarkdown(canonicalRoot);
         writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
+        backup.recordWritten('index.md', rebuilt.content);
         touchedGitPaths.push('index.md');
         // Reject only newly introduced lint errors (e.g. broken backlinks) so users can still delete broken pages.
         const addedIssues = diffNewLintIssues(
@@ -4775,8 +5926,13 @@ export async function deleteBotMemoryPage(
 
     const commitRes = await gitCommitExactPaths(canonicalRoot, resolved.homeDir, touchedGitPaths, `delete: ${relPath}`);
     if (!commitRes.ok) {
-      backup.restore();
-      throw new BotMemoryError(commitRes.status, commitRes.error);
+      const isResetFailed = commitRes.error === 'git_reset_failed';
+      backup.restore({ preserveTempBackups: isResetFailed });
+      throw new BotMemoryError(
+        commitRes.status,
+        commitRes.error,
+        isResetFailed ? { paths: commitRes.failedPaths, indexDirty: true } : undefined,
+      );
     }
     backup.dispose();
     return { ok: true, deleted: relPath };
@@ -4807,6 +5963,14 @@ export async function addBotMemoryNote(
 
   return withPinnedWikiLock(appId, opts, async ({ bot, resolved, globalStatus, inspected }) => {
     const canonicalRoot = inspected.canonicalRoot;
+    // R3-P2-04 & R3-P1-05: Reconcile any pending settlement BEFORE publishing a new inbox note
+    // so an unsettled historical batch cannot later re-insert the same `processedInbox` key and
+    // hide a same-day identical note. Fail closed if pending settlement remains unresolved.
+    const reconciledState = await reconcilePendingSettlement(appId, canonicalRoot, resolved);
+    if (reconciledState.pendingSettlement) {
+      throw new BotMemoryError(409, 'pending_settlement_unresolved');
+    }
+
     const rootStat = statSync(canonicalRoot);
     const denyRoots = resolveDenyRoots(bot, resolved, globalStatus);
     if (!denyRoots) {
@@ -4896,7 +6060,13 @@ export async function addBotMemoryNote(
 
     const commitRes = await gitCommitExactPaths(canonicalRoot, resolved.homeDir, [relPath], `note: ${title}`);
     if (!commitRes.ok) {
-      try { unlinkSync(noteRes.path); } catch { /* best effort */ }
+      const isResetFailed = commitRes.error === 'git_reset_failed';
+      try {
+        const curRaw = readBoundedRegularFile(noteRes.path, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
+        if (sha256Hex(curRaw) === sha256Hex(writtenRaw)) {
+          unlinkSync(noteRes.path);
+        }
+      } catch { /* preserve external edit or ignore */ }
       if (removedPriorKey) {
         try {
           await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
@@ -4906,7 +6076,11 @@ export async function addBotMemoryNote(
           });
         } catch { /* best effort */ }
       }
-      throw new BotMemoryError(commitRes.status, commitRes.error);
+      throw new BotMemoryError(
+        commitRes.status,
+        commitRes.error,
+        isResetFailed ? { paths: commitRes.failedPaths, indexDirty: true } : undefined,
+      );
     }
 
     const entry = buildEntrySummary(relPath, noteRes.path);
@@ -4999,14 +6173,8 @@ export async function updateBotMemorySettings(
   }
 
   const willTightenPrivate = hasTraceIncludePrivate && req.traceIncludePrivate === false;
-  const willChangeWikiRoot =
-    hasCompiledWiki && (initialBot.compiledWiki?.root ?? null) !== (normalizedWiki?.root ?? null);
-  const needsPriorWikiLock = willChangeWikiRoot || willTightenPrivate;
-  if (needsPriorWikiLock) {
-    abortBotMemoryCompile(appId);
-  }
 
-  const runUpdate = async (): Promise<void> => {
+  const runUpdate = async (wikiLockHeld: boolean): Promise<void> => {
     assertBotCurrent(appId, initialBot, resolved);
     const globalStatus = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
 
@@ -5045,9 +6213,8 @@ export async function updateBotMemorySettings(
       }
     }
 
-    // R2-P1-09: Combined defaultOncall + compiledWiki changes execute in ONE atomic
-    // `rmwBotEntry` transaction so any failure leaves original `undefined/false/true`
-    // and prior compiledWiki 100% untouched on disk and in memory.
+    // R2-P1-09 & R3-P1-03: Combined defaultOncall + compiledWiki changes execute in ONE atomic
+    // `rmwBotEntry` transaction while holding live `wikiLock(currentRoot)` + `stateLock`.
     if (hasTraceIncludePrivate || hasCompiledWiki) {
       const priorWiki = initialBot.compiledWiki ? { ...initialBot.compiledWiki } : null;
       const nextWiki = hasCompiledWiki ? (normalizedWiki ? { ...normalizedWiki } : null) : priorWiki;
@@ -5065,7 +6232,7 @@ export async function updateBotMemorySettings(
           dataDir: resolved.dataDir,
           stateDir: resolved.stateDir,
           lockWaitMs: resolved.lockWaitMs,
-          wikiLockHeld: needsPriorWikiLock,
+          wikiLockHeld,
           stateLockHeld: true,
         });
       }
@@ -5135,7 +6302,7 @@ export async function updateBotMemorySettings(
           dataDir: resolved.dataDir,
           stateDir: resolved.stateDir,
           lockWaitMs: resolved.lockWaitMs,
-          wikiLockHeld: needsPriorWikiLock,
+          wikiLockHeld,
           stateLockHeld: true,
         });
       }
@@ -5155,18 +6322,28 @@ export async function updateBotMemorySettings(
     }
   };
 
-  // Strict global lock order: [1] allocLock (if custom root) -> [2] wikiLock(oldRoot) (if root change or policy tightening) -> [3] stateLock -> [4] rmwBotEntry
-  const runUnderStateAndPriorWiki = (): Promise<void> =>
-    needsPriorWikiLock
-      ? withOptionalPriorWikiLock(appId, initialBot, resolved, () =>
-          withQueuedLock(resolved.stateDir, stateLockStem(appId), resolved.lockWaitMs, runUpdate),
-        )
-      : withQueuedLock(resolved.stateDir, stateLockStem(appId), resolved.lockWaitMs, runUpdate);
-
-  if (normalizedWiki !== undefined && normalizedWiki !== null) {
-    await withQueuedLock(resolved.stateDir, 'bot-memory-alloc', resolved.lockWaitMs, runUnderStateAndPriorWiki);
+  // R3-P1-03: Never trust a pre-lock root comparison (`needsPriorWikiLock` / `rootChanged`).
+  // Strict global lock order: [1] allocLock (all `compiledWiki` writes) -> [2] wikiLock(liveOldRoot) -> [3] stateLock -> [4] rmwBotEntry.
+  if (hasCompiledWiki) {
+    await withQueuedLock(resolved.stateDir, 'bot-memory-alloc', resolved.lockWaitMs, () =>
+      withCoordinatedCurrentWikiLock(
+        appId,
+        initialBot,
+        resolved,
+        { abortBeforeLock: true, includeStateLock: true, rejectUnresolvedPending: true },
+        () => runUpdate(true),
+      ),
+    );
+  } else if (hasTraceIncludePrivate) {
+    await withCoordinatedCurrentWikiLock(
+      appId,
+      initialBot,
+      resolved,
+      { abortBeforeLock: willTightenPrivate, includeStateLock: true },
+      () => runUpdate(true),
+    );
   } else {
-    await runUnderStateAndPriorWiki();
+    await withQueuedLock(resolved.stateDir, stateLockStem(appId), resolved.lockWaitMs, () => runUpdate(false));
   }
 
   // R2-P2-04: Always build overview AFTER releasing stateLock & prior wikiLock via locked getBotMemoryOverview().
@@ -5285,7 +6462,10 @@ export async function rollbackBotMemory(
 
   return withPinnedWikiLock(appId, opts, async ({ bot, resolved, globalStatus, inspected }) => {
     const canonicalRoot = inspected.canonicalRoot;
-    await reconcilePendingSettlement(appId, canonicalRoot, resolved);
+    const reconciled = await reconcilePendingSettlement(appId, canonicalRoot, resolved);
+    if (reconciled.pendingSettlement) {
+      throw new BotMemoryError(409, 'pending_settlement_unresolved');
+    }
     const repoState = await inspectGitRepoState(canonicalRoot, resolved.homeDir);
     if (repoState !== 'git_repo') {
       throw new BotMemoryError(409, 'git_unavailable');
@@ -5458,6 +6638,7 @@ export async function rollbackBotMemory(
           followTargetSymlink: false,
         });
         try { chmodSync(reVerified.absPath, collected.mode); } catch { /* best effort */ }
+        backup.recordWritten(relPath, collected.buf);
         touchedPaths.push(relPath);
       }
 
@@ -5481,6 +6662,7 @@ export async function rollbackBotMemory(
         }
         backup.snapshot(relPath);
         unlinkSync(verifiedPath.absPath);
+        backup.recordDeleted(relPath);
         touchedPaths.push(relPath);
       }
 
@@ -5505,8 +6687,13 @@ export async function rollbackBotMemory(
       `rollback: restore ${shortSha}`,
     );
     if (!commitRes.ok) {
-      backup.restore();
-      throw new BotMemoryError(commitRes.status, commitRes.error);
+      const isResetFailed = commitRes.error === 'git_reset_failed';
+      backup.restore({ preserveTempBackups: isResetFailed });
+      throw new BotMemoryError(
+        commitRes.status,
+        commitRes.error,
+        isResetFailed ? { paths: commitRes.failedPaths, indexDirty: true } : undefined,
+      );
     }
     backup.dispose();
 
@@ -5578,10 +6765,12 @@ export interface BotMemorySchedulerHandle {
  */
 export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMemorySchedulerHandle {
   let stopping = false;
+  let stopGeneration = 0;
   let inFlight = false;
   let consecutiveFailures = 0;
   let nextAllowedAfterFailureMs = 0;
   let lastKnownAppId = '';
+  const inFlightTriggers = new Set<Promise<void>>();
   const nowFn = opts.now ?? (() => new Date());
 
   const tick = async (): Promise<void> => {
@@ -5603,7 +6792,13 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
     const homeDir = resolve(opts.getHomeDir?.() ?? homedir());
     const dataDir = resolve(opts.getDataDir());
     const stateDir = resolve(opts.stateDir ?? resolveBotMemoryStateDir(dataDir, homeDir));
-    const state = readBotMemoryState(stateDir, appId);
+    let state: PersistedBotMemoryState;
+    try {
+      state = readBotMemoryState(stateDir, appId);
+    } catch (err) {
+      opts.onCompileError?.(err);
+      return;
+    }
     if (!state.autoCompile.enabled) return;
 
     const availability = inspectBotMemoryCompilerAvailability(botCfg, dataDir, {
@@ -5624,6 +6819,9 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
         return;
       }
     }
+
+    const tickGen = stopGeneration;
+    const isStopping = (): boolean => stopping || stopGeneration !== tickGen;
 
     // R2-P1-04: `current()` checks bot identity ONLY — NOT `stopping` — so an in-flight
     // Phase 3 Git commit can still finish state settlement cleanly when `scheduler.stop()` runs.
@@ -5647,34 +6845,47 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
     };
 
     inFlight = true;
+    const runTask = (async (): Promise<void> => {
+      try {
+        const overview = await getBotMemoryOverview(appId, callOpts);
+        if (isStopping()) return;
+        if (!overview.enabled || !overview.compiler.available) {
+          consecutiveFailures = 0;
+          nextAllowedAfterFailureMs = 0;
+          return;
+        }
+        if (overview.stats.inboxCount === 0 && overview.stats.pendingTraceCount === 0) {
+          consecutiveFailures = 0;
+          nextAllowedAfterFailureMs = 0;
+          return;
+        }
+        if (isStopping() || !current()) return;
+        await triggerBotMemoryCompile(appId, callOpts, {
+          wait: true,
+          trigger: 'scheduled',
+          isStopping,
+        });
+        consecutiveFailures = 0;
+        nextAllowedAfterFailureMs = 0;
+      } catch (err) {
+        if (err instanceof BotMemoryError && err.code === 'compile_aborted') {
+          return;
+        }
+        consecutiveFailures += 1;
+        const backoffMinutes = Math.min(60, 2 ** (consecutiveFailures - 1));
+        nextAllowedAfterFailureMs = nowFn().getTime() + backoffMinutes * 60_000;
+        logger.warn(`[bot-memory] scheduled compile failed (${err instanceof BotMemoryError ? err.code : 'compiler_failed'})`);
+        opts.onCompileError?.(err);
+      } finally {
+        inFlight = false;
+      }
+    })();
+
+    inFlightTriggers.add(runTask);
     try {
-      const overview = await getBotMemoryOverview(appId, callOpts);
-      if (stopping) return;
-      if (!overview.enabled || !overview.compiler.available) {
-        consecutiveFailures = 0;
-        nextAllowedAfterFailureMs = 0;
-        return;
-      }
-      if (overview.stats.inboxCount === 0 && overview.stats.pendingTraceCount === 0) {
-        consecutiveFailures = 0;
-        nextAllowedAfterFailureMs = 0;
-        return;
-      }
-      if (stopping || !current()) return;
-      await triggerBotMemoryCompile(appId, callOpts, { wait: true, trigger: 'scheduled' });
-      consecutiveFailures = 0;
-      nextAllowedAfterFailureMs = 0;
-    } catch (err) {
-      if (err instanceof BotMemoryError && err.code === 'compile_aborted') {
-        return;
-      }
-      consecutiveFailures += 1;
-      const backoffMinutes = Math.min(60, 2 ** (consecutiveFailures - 1));
-      nextAllowedAfterFailureMs = nowFn().getTime() + backoffMinutes * 60_000;
-      logger.warn(`[bot-memory] scheduled compile failed (${err instanceof BotMemoryError ? err.code : 'compiler_failed'})`);
-      opts.onCompileError?.(err);
+      await runTask;
     } finally {
-      inFlight = false;
+      inFlightTriggers.delete(runTask);
     }
   };
 
@@ -5686,8 +6897,17 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
   return {
     stop: async () => {
       stopping = true;
+      stopGeneration += 1;
       clearInterval(timer);
       const currentAppId = opts.getAppId() || lastKnownAppId;
+      if (currentAppId) {
+        abortBotMemoryCompile(currentAppId);
+      }
+      // R3-P1-04: Wait for ALL in-flight trigger pre-checks and compile jobs, then ensure
+      // any active Phase 3 commit barrier has settled before returning.
+      while (inFlightTriggers.size > 0) {
+        await Promise.allSettled([...inFlightTriggers]);
+      }
       if (currentAppId) {
         abortBotMemoryCompile(currentAppId);
         await waitForBotMemoryAbortOrCommitSettlement(currentAppId);
@@ -5697,18 +6917,24 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
   };
 }
 
-// Centralized around-hook (R2-P1-03): for ANY entry point that changes `compiledWiki` root
+// Centralized around-hook (R2-P1-03 & R3-P1-03): for ANY entry point that writes `compiledWiki`
 // (including legacy `PUT /api/bot-compiled-wiki`), enforce strict global lock order:
-//   [2] wikiLock(oldRoot) -> waitForSettlement (not holding stateLock!) -> [3] stateLock(appId) -> [4] rmwBotEntry
-// Eliminates both deadlock and the race window between notification and config write.
+//   [1] allocLock -> [2] wikiLock(liveOldRoot, re-verified inside lock) -> waitForSettlement -> [3] stateLock(appId) -> [4] rmwBotEntry
 registerBotCompiledWikiTransitionWrapper(async <T>(
   ctx: Parameters<Parameters<typeof registerBotCompiledWikiTransitionWrapper>[0]>[0],
   proceed: () => Promise<T>,
 ): Promise<T> => {
-  abortBotMemoryCompile(ctx.larkAppId);
+  let botCfg: BotConfig | undefined;
+  try {
+    botCfg = getBot(ctx.larkAppId).config;
+  } catch {
+    botCfg = undefined;
+  }
+  const remembered = botCfg ? lastResolvedDirsByBot.get(botCfg) : undefined;
   const effectiveStateDir =
     ctx.stateDir
     ?? getActiveBotMemoryCompileStateDir(ctx.larkAppId)
+    ?? remembered?.stateDir
     ?? resolveBotMemoryStateDir(ctx.dataDir, ctx.homeDir);
 
   const runUnderStateLock = async (): Promise<T> => {
@@ -5719,26 +6945,76 @@ registerBotCompiledWikiTransitionWrapper(async <T>(
   };
 
   if (ctx.wikiLockHeld) {
+    abortBotMemoryCompile(ctx.larkAppId);
     return runUnderStateLock();
   }
 
-  let botCfg: BotConfig | undefined;
-  try {
-    botCfg = getBot(ctx.larkAppId).config;
-  } catch {
-    botCfg = undefined;
-  }
   if (!botCfg) {
+    abortBotMemoryCompile(ctx.larkAppId);
     await waitForBotMemoryAbortOrCommitSettlement(ctx.larkAppId);
     return runUnderStateLock();
   }
+
   const resolved = resolveOptions({
     homeDir: ctx.homeDir,
     dataDir: ctx.dataDir,
     stateDir: effectiveStateDir,
     lockWaitMs: ctx.lockWaitMs,
   });
-  return withOptionalPriorWikiLock(ctx.larkAppId, botCfg, resolved, runUnderStateLock);
+
+  const runCoordinated = (): Promise<T> =>
+    withCoordinatedCurrentWikiLock(
+      ctx.larkAppId,
+      botCfg!,
+      resolved,
+      {
+        abortBeforeLock: true,
+        includeStateLock: !ctx.stateLockHeld,
+        rejectUnresolvedPending: true,
+      },
+      proceed,
+    );
+
+  if (!ctx.stateLockHeld) {
+    return withQueuedLock(effectiveStateDir, 'bot-memory-alloc', ctx.lockWaitMs, runCoordinated);
+  }
+  return runCoordinated();
+});
+
+// Centralized around-coordinator (R3-P1-02): legacy `setOncallTraceSettings()` (e.g.
+// `PUT /api/oncall-self-improvement/traces`) MUST coordinate with in-flight Bot Memory
+// compilation by aborting active jobs and holding live `wikiLock(currentRoot)` across
+// the `rmwBotEntry` transaction so privacy tightening cannot race ahead of Phase 3 commits.
+registerOncallTraceSettingsCoordinator(async <T>(
+  appId: string,
+  proceed: () => Promise<T>,
+): Promise<T> => {
+  let botCfg: BotConfig | undefined;
+  try {
+    botCfg = getBot(appId).config;
+  } catch {
+    botCfg = undefined;
+  }
+  if (!botCfg) {
+    abortBotMemoryCompile(appId);
+    await waitForBotMemoryAbortOrCommitSettlement(appId);
+    return proceed();
+  }
+  const remembered = lastResolvedDirsByBot.get(botCfg);
+  const activeStateDir = getActiveBotMemoryCompileStateDir(appId);
+  const resolved = resolveOptions({
+    homeDir: remembered?.homeDir,
+    dataDir: remembered?.dataDir,
+    stateDir: activeStateDir ?? remembered?.stateDir,
+    lockWaitMs: remembered?.lockWaitMs,
+  });
+  return withCoordinatedCurrentWikiLock(
+    appId,
+    botCfg,
+    resolved,
+    { abortBeforeLock: true, includeStateLock: false },
+    proceed,
+  );
 });
 
 /**
@@ -5758,6 +7034,7 @@ export const __botMemoryCompilerBridge = {
   readBotMemoryState,
   updateBotMemoryStateLocked,
   reconcilePendingSettlement,
+  removeJournalDirBestEffort,
   resolveTraceState,
   captureTracePolicySnapshot,
   isTraceEligibleUnderPolicy,
@@ -5789,4 +7066,9 @@ export const __botMemoryCompilerBridge = {
   probeGitHead,
   gitCommitExactPaths,
   ProtectedResultStore,
+  resolveOncallTraceLockTarget,
+  withOncallTraceLocks,
+  compareCursorPos,
+  MAX_STATE_HISTORY,
+  MAX_SKIPPED_TRACE_HISTORY,
 };

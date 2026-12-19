@@ -146,14 +146,17 @@ function ensureSafeSubdir(
   canonicalRoot: string,
   relPosixDir: string,
   createIfMissing: boolean,
+  onCreated?: (relDir: string, absDir: string) => void,
 ): string {
   const segments = relPosixDir.split('/').filter((seg) => seg.length > 0 && seg !== '.');
   let current = canonicalRoot;
+  let relCursor = '';
   for (const segment of segments) {
     if (segment === '..') {
       throw new Error(`Refusing parent traversal inside wiki: ${relPosixDir}`);
     }
     current = join(current, segment);
+    relCursor = relCursor ? `${relCursor}/${segment}` : segment;
     const st = tryLstat(current);
     if (st) {
       if (st.isSymbolicLink()) {
@@ -164,6 +167,7 @@ function ensureSafeSubdir(
       }
     } else if (createIfMissing) {
       mkdirSync(current);
+      onCreated?.(relCursor, current);
     } else {
       continue;
     }
@@ -299,7 +303,15 @@ function toSlug(raw: string): string {
  */
 export function initCompiledWiki(
   wikiDir: string,
-  opts?: { template?: WikiTemplateId; overwrite?: boolean; now?: Date },
+  opts?: {
+    template?: WikiTemplateId;
+    overwrite?: boolean;
+    now?: Date;
+    maxFileBytes?: number;
+    onRootReady?: (canonicalRoot: string, createdRootDir: boolean) => void;
+    onSubdirCreated?: (relDir: string, absDir: string) => void;
+    onFileWritten?: (relPath: string, absPath: string) => void;
+  },
 ): WikiInitResult {
   const template: WikiTemplateId = opts?.template ?? 'personal';
   const overwrite = opts?.overwrite === true;
@@ -337,8 +349,9 @@ export function initCompiledWiki(
   }
 
   const canonicalRoot = ensureSafeWikiRootDir(wikiDir, true)!;
+  opts?.onRootReady?.(canonicalRoot, !existingCanonicalRoot);
   for (const dirName of requiredDirs) {
-    ensureSafeSubdir(canonicalRoot, dirName, true);
+    ensureSafeSubdir(canonicalRoot, dirName, true, opts?.onSubdirCreated);
   }
 
   for (const relPath of relPaths) {
@@ -348,9 +361,13 @@ export function initCompiledWiki(
       bundle.files[relPath] ?? '',
       overwrite,
     );
+    opts?.onFileWritten?.(relPath, join(canonicalRoot, ...relPath.split('/')));
   }
 
-  const lint = lintCompiledWiki(canonicalRoot);
+  const lint = lintCompiledWiki(
+    canonicalRoot,
+    opts?.maxFileBytes !== undefined ? { maxFileBytes: opts.maxFileBytes } : undefined,
+  );
   return {
     root: canonicalRoot,
     template,

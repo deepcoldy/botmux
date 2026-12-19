@@ -513,6 +513,27 @@ export function _readRawConfigSyncForTesting(path: string): any[] {
   return JSON.parse(readFileSync(path, 'utf-8'));
 }
 
+export type OncallTraceSettingsCoordinator = <T>(
+  appId: string,
+  proceed: () => Promise<T>,
+) => Promise<T>;
+
+const oncallTraceSettingsCoordinators = new Set<OncallTraceSettingsCoordinator>();
+
+/**
+ * Registers an optional around-coordinator for `setOncallTraceSettings()` so subsystems
+ * like Bot Memory can abort in-flight compiles and hold the bot's wiki lock while trace
+ * privacy/scope policies are updated through legacy Oncall endpoints.
+ */
+export function registerOncallTraceSettingsCoordinator(
+  coordinator: OncallTraceSettingsCoordinator,
+): () => void {
+  oncallTraceSettingsCoordinators.add(coordinator);
+  return () => {
+    oncallTraceSettingsCoordinators.delete(coordinator);
+  };
+}
+
 /** Saving trace preferences must never advance the auto-bind cutoff. */
 export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean,
   traceBytedcli?: boolean, traceThreadFollowup?: unknown, traceChatFollowup?: unknown,
@@ -529,43 +550,53 @@ export async function setOncallTraceSettings(appId: string, traceDir: string, da
   });
   if (typeError) throw new Error(typeError);
   const check = () => { if (!current()) throw new Error('owner_required'); };
-  let next: BotDefaultOncall;
-  const result = await rmwBotEntry(appId, entry => {
-    check();
-    const prior: BotDefaultOncall | undefined = entry.defaultOncall;
-    const workingDir = typeof prior?.workingDir === 'string' ? prior.workingDir : '';
-    next = {
-      ...prior, enabled: prior?.enabled === true && !!workingDir, workingDir,
-      since: prior ? prior.since ?? 0 : Date.now(),
-    };
-    const scopeResult = applyTraceScopePatch(next, prior, {
-      traceScope,
-      traceIncludePrivate,
-      traceGroupNameRegex,
-      traceGroupNameRegexEnabled,
-      requireRegexIfGroupScope: Boolean(traceDir),
-      rejectUnrepairedInvalidPrior: Boolean(traceDir),
-    });
-    if (!scopeResult.ok) throw new Error(scopeResult.error);
-    const followup = traceThreadFollowup === undefined
-      ? normalizeTraceFollowup(next.traceThreadFollowup) : parseTraceFollowup(traceThreadFollowup);
-    if (followup) next.traceThreadFollowup = followup;
-    else delete next.traceThreadFollowup;
-    const chatFollowup = traceChatFollowup === undefined
-      ? normalizeTraceFollowup(next.traceChatFollowup) : parseTraceFollowup(traceChatFollowup, 'chat');
-    if (chatFollowup) next.traceChatFollowup = chatFollowup;
-    else delete next.traceChatFollowup;
-    if (traceDir) next.traceDir = traceDir;
-    else delete next.traceDir;
-    if (traceBytedcli === true) next.traceBytedcli = true;
-    else if (traceBytedcli === false) delete next.traceBytedcli;
-    if (days) next.traceRetentionDays = days;
-    else delete next.traceRetentionDays;
-    entry.defaultOncall = next;
-    return next;
-  }, { beforeCommit: check, onCommitted: () => { bot.config.defaultOncall = next; } });
-  if (!result.ok) throw new Error('configuration_changed');
-  return result.result;
+
+  const executeWrite = async (): Promise<BotDefaultOncall> => {
+    let next: BotDefaultOncall;
+    const result = await rmwBotEntry(appId, entry => {
+      check();
+      const prior: BotDefaultOncall | undefined = entry.defaultOncall;
+      const workingDir = typeof prior?.workingDir === 'string' ? prior.workingDir : '';
+      next = {
+        ...prior, enabled: prior?.enabled === true && !!workingDir, workingDir,
+        since: prior ? prior.since ?? 0 : Date.now(),
+      };
+      const scopeResult = applyTraceScopePatch(next, prior, {
+        traceScope,
+        traceIncludePrivate,
+        traceGroupNameRegex,
+        traceGroupNameRegexEnabled,
+        requireRegexIfGroupScope: Boolean(traceDir),
+        rejectUnrepairedInvalidPrior: Boolean(traceDir),
+      });
+      if (!scopeResult.ok) throw new Error(scopeResult.error);
+      const followup = traceThreadFollowup === undefined
+        ? normalizeTraceFollowup(next.traceThreadFollowup) : parseTraceFollowup(traceThreadFollowup);
+      if (followup) next.traceThreadFollowup = followup;
+      else delete next.traceThreadFollowup;
+      const chatFollowup = traceChatFollowup === undefined
+        ? normalizeTraceFollowup(next.traceChatFollowup) : parseTraceFollowup(traceChatFollowup, 'chat');
+      if (chatFollowup) next.traceChatFollowup = chatFollowup;
+      else delete next.traceChatFollowup;
+      if (traceDir) next.traceDir = traceDir;
+      else delete next.traceDir;
+      if (traceBytedcli === true) next.traceBytedcli = true;
+      else if (traceBytedcli === false) delete next.traceBytedcli;
+      if (days) next.traceRetentionDays = days;
+      else delete next.traceRetentionDays;
+      entry.defaultOncall = next;
+      return next;
+    }, { beforeCommit: check, onCommitted: () => { bot.config.defaultOncall = next; } });
+    if (!result.ok) throw new Error('configuration_changed');
+    return result.result;
+  };
+
+  const coordinators = [...oncallTraceSettingsCoordinators];
+  const invoke = (idx: number): Promise<BotDefaultOncall> => {
+    if (idx >= coordinators.length) return executeWrite();
+    return coordinators[idx]!(appId, () => invoke(idx + 1));
+  };
+  return invoke(0);
 }
 
 function promptSnapshot(appId: string, overrides?: Partial<TracePrompts>) {

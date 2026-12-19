@@ -594,6 +594,7 @@ import {
   startBotMemoryScheduler,
   triggerBotMemoryCompile,
   updateBotMemorySettings,
+  waitForBotMemoryAbortOrCommitSettlement,
   type BotMemoryAnalyzerFactory,
   type BotMemoryOptions,
 } from '../services/bot-memory.js';
@@ -18529,6 +18530,9 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
     );
     return jsonRes(res, 200, { ok: true, defaultOncall, traceBytedcli: defaultOncall.traceBytedcli === true });
   } catch (error) {
+    if (error instanceof BotMemoryError) {
+      return jsonRes(res, error.status, { ok: false, error: error.code });
+    }
     const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'oncall_improvement_unavailable';
     return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
   }
@@ -20745,9 +20749,25 @@ export function startIpcServer(opts: {
       botMemoryReady = true;
       return workspaceRecycleRuntime.recoverDeferred();
     }).catch(error => logger.warn(`[workspace-recycle] deferred recovery failed: ${String(error)}`));
+    let botMemoryStopPromise: Promise<void> | undefined;
+    const stopBotMemorySafely = (): Promise<void> => {
+      if (!botMemoryStopPromise) {
+        botMemoryStopPromise = (async () => {
+          if (botMemoryScheduler) {
+            await botMemoryScheduler.stop();
+          }
+          if (cachedLarkAppId) {
+            abortBotMemoryCompile(cachedLarkAppId);
+            await waitForBotMemoryAbortOrCommitSettlement(cachedLarkAppId);
+          }
+        })().catch((error) => {
+          logger.warn(`[dashboard-ipc] bot memory shutdown wait failed: ${String(error)}`);
+        });
+      }
+      return botMemoryStopPromise;
+    };
     server.once('close', () => {
-      botMemoryScheduler?.stop();
-      abortBotMemoryCompile(cachedLarkAppId || undefined);
+      void stopBotMemorySafely();
       workspaceRecycleRuntime.stop();
       sessionAuthRequests.disposeAndClear();
       relayedTurnReplyInFlight = 0;
@@ -20772,8 +20792,10 @@ export function startIpcServer(opts: {
     close: async () => {
       server.closeAllConnections?.();
       const stopped = new Promise<void>(resolve => server.close(() => resolve()));
+      const memoryStopped = stopBotMemorySafely();
       await bytedcliBroker.close();
       await stopped;
+      await memoryStopped;
     },
   };
   });
