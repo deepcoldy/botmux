@@ -22,7 +22,7 @@ function fixture() {
     enabled: true, ownerUnionId: 'on_owner', allowWrite: true }, settingsRevision: 'settings', snapshot, now: Date.parse('2026-12-19T01:00Z'),
     rows: [{ schema: 'botmux.bytedcli-invocation.v1', phase: 'result', botAppId: 'cli_fixture', sessionId: 'session', requestId: 'request',
       timestamp: '2026-12-18T10:00Z', command: ['codebase', 'mr', 'create', '--repo', 'demo/service', '--title', 'release'],
-      operationId: 'codebase.mr.create', effect: 'write', executionMode: 'mixed', executionIdentity: 'actor', success: false }],
+      operationId: 'codebase.mr.create', effect: 'write', executionMode: 'mixed', executionIdentity: 'none', success: false }],
     scenario: () => ({ text: '版本发布' }) });
   return { root, home, botsPath, bots, policy, snapshot, target: dailyTargetPolicy(snapshot, report.items) };
 }

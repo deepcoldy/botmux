@@ -20,7 +20,7 @@ function fixture(overrides: Partial<BytedcliDailyRuntimeDeps> = {}) {
   const rows: BytedcliInvocationView[] = [{ schema: 'botmux.bytedcli-invocation.v1', phase: 'result', botAppId: 'cli_fixture',
     sessionId: 'session-A', requestId: 'request-A', invocationId: 'invocation-A', turnId: 'turn-A', timestamp: '2026-12-18T10:00:00Z',
     command: ['codebase', 'mr', 'create', '--repo', 'demo/service', '--title', 'fixture'], operationId: 'codebase.mr.create',
-    effect: 'write', executionIdentity: 'actor', executionMode: 'mixed', success: false, errorCode: 'actor_auth_required' }];
+    effect: 'write', executionIdentity: 'none', executionMode: 'mixed', success: false, errorCode: 'actor_auth_required' }];
   const apply = vi.fn(async (target, _expected, guard) => { guard(); snapshot = { ...snapshot, botPolicy: target, revision: 'config-B' }; });
   const send = vi.fn(async (_owner, _report, page, _uuid, guard) => { guard(); return `om_page_${page}`; });
   const deps: BytedcliDailyRuntimeDeps = { botAppId: 'cli_fixture', store, scan: () => rows, policy: () => snapshot, apply,

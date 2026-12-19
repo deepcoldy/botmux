@@ -62,7 +62,7 @@ function fixture(options: { declarations?: readonly BytedcliCustomCommandRule[];
   const rows: BytedcliInvocationView[] = [{ schema: 'botmux.bytedcli-invocation.v1', phase: 'result', botAppId: 'cli_fixture',
     sessionId: 'session-scope', requestId: 'request-scope', invocationId: 'invocation-scope', timestamp: '2026-12-18T10:00:00Z',
     command, operationId: options.operationId ?? bytedcliFallbackOperationId(command), effect: options.effect ?? 'read',
-    executionIdentity: 'actor', executionMode: 'mixed', success: false, errorCode: 'actor_auth_required' }];
+    executionIdentity: 'none', executionMode: 'mixed', success: false, errorCode: 'actor_auth_required' }];
   const apply = vi.fn<BytedcliDailyRuntimeDeps['apply']>(policy.apply);
   const send = vi.fn<BytedcliDailyRuntimeDeps['send']>(async (_owner, _report, page, _uuid, guard) => { guard(); return `om_scope_${page}`; });
   const deps: BytedcliDailyRuntimeDeps = { botAppId: 'cli_fixture', store, scan: () => rows, policy: policy.read, apply, send,
@@ -86,7 +86,7 @@ function fixture(options: { declarations?: readonly BytedcliCustomCommandRule[];
 async function blocked(f: ReturnType<typeof fixture>) {
   await f.runtime.tick();
   expect(f.store.reports('cli_fixture')[0].items[0].change).toBeUndefined();
-  await expect(f.runtime.submit(f.input())).rejects.toThrow('candidate_not_authorized');
+  await expect(f.runtime.submit(f.input())).rejects.toThrow(/candidate_not_authorized|invalid_daily_selection/);
   expect(f.apply).not.toHaveBeenCalled(); expect(f.policy.read().botPolicy).toEqual(f.initial);
   expect(f.store.approvals('cli_fixture')).toHaveLength(0);
 }

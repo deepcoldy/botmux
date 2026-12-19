@@ -16,6 +16,21 @@ async function request(f: ReturnType<typeof fixture>, method: string, body?: unk
   return { status, body: JSON.parse(output) };
 }
 describe('daily report host administration API', () => {
+  it('captures session, identity and result filters without accepting invalid selectors', async () => {
+    const f = fixture(), initial = await request(f, 'GET');
+    const saved = await request(f, 'PUT', { settings: { ...initial.body.settings, enabled: true, ownerUnionId: 'on_owner' }, expectedRevision: initial.body.revision });
+    const filters = { session: 'session-A', identity: 'none', result: 'failure' };
+    expect(await request(f, 'POST', { filters, date: '2026-12-18', expectedRevision: saved.body.revision }, undefined, '/generate'))
+      .toMatchObject({ status: 202, body: { filters } });
+    expect(f.store.requestedReport('cli_fixture')?.filters).toEqual(filters);
+    const pending = f.store.requested('cli_fixture');
+    for (const invalid of [{ identity: 'actor' }, { result: 'failed' }, { session: '../other' }, { bot: 'another' }, null]) {
+      expect(await request(f, 'POST', { filters: invalid, date: '2026-12-18', expectedRevision: saved.body.revision }, undefined, '/generate'))
+        .toMatchObject({ status: 400, body: { error: 'invalid_report_filters' } });
+      expect(f.store.requested('cli_fixture')).toBe(pending);
+    }
+  });
+
   it('exposes administrator choices and refuses an owner outside that roster', async () => {
     const f = fixture(), current = await request(f, 'GET');
     expect(current.body.admins.map((admin: { unionId: string }) => admin.unionId)).toEqual(['on_owner']);

@@ -30,7 +30,7 @@ it('configures daily approval, preserves a conflicted draft and reads full repor
         settingsRevision: snapshot.revision, snapshot: { registry: createBytedcliRegistrySeed(), revision: 'config-A', mixed: true }, now: Date.parse('2026-12-19T01:00Z'),
         rows: [{ schema: 'botmux.bytedcli-invocation.v1', phase: 'result', botAppId: 'cli_fixture', sessionId: 'session-fixture', requestId: 'request-fixture',
           turnId: 'turn-fixture', timestamp: '2026-12-18T10:00Z', command: ['codebase', 'mr', 'create', '--repo', 'demo/service'],
-          executionMode: 'mixed', executionIdentity: 'actor', operationId: 'codebase.mr.create', effect: 'write', success: false, errorCode: 'actor_auth_required' }],
+          executionMode: 'mixed', executionIdentity: 'none', operationId: 'codebase.mr.create', effect: 'write', success: false, errorCode: 'actor_auth_required' }],
         scenario: () => ({ text: '创建发布需求 MR', source: 'lark 消息 turn-fixture' }) });
       const report = store.saveReport(raw); store.delivery(report, { page: 0, state: 'sent', messageId: 'om_fixture' });
       const context = await browser.newContext({ viewport: { width, height: 1000 }, reducedMotion: 'reduce' });
@@ -99,7 +99,7 @@ it('configures daily approval, preserves a conflicted draft and reads full repor
       expect(await generation.getAttribute('aria-busy')).toBe('true');
       const queuedText = await generation.getByRole('status').textContent();
       const request = store.requestedReport('cli_fixture')!, current = store.settings('cli_fixture');
-      const generated = store.saveReport({ ...raw, id: dailyReportId('cli_fixture', request.ranges, current.settings.timezone),
+      const generated = store.saveReport({ ...raw, id: dailyReportId('cli_fixture', request.ranges, current.settings.timezone, request.filters), filters: request.filters,
         ranges: request.ranges, settingsRevision: current.revision, ownerUnionId: current.settings.ownerUnionId, generatedAt: Date.now(),
         items: Array.from({ length: 13 }, (_, i) => ({ ...raw.items[0], id: `fixture-command-${i}`, path: ['fixture', `command-${i}`] })) }, true);
       store.delivery(generated, { page: 0, state: 'sent', messageId: 'om_generated' });
@@ -109,7 +109,7 @@ it('configures daily approval, preserves a conflicted draft and reads full repor
       expect(await page.getByLabel('定时发送 cron').inputValue()).toBe('0 8 * * *');
       await page.getByRole('button', { name: '生成并投递', exact: true }).click();
       await expect.poll(() => generation.getAttribute('aria-busy')).toBe('true');
-      const rejected = store.saveReport({ ...raw, id: generated.id, ranges: request.ranges, settingsRevision: current.revision,
+      const rejected = store.saveReport({ ...raw, id: generated.id, filters: request.filters, ranges: request.ranges, settingsRevision: current.revision,
         ownerUnionId: current.settings.ownerUnionId, generatedAt: Date.now() }, true);
       store.delivery(rejected, { page: 0, state: 'unknown', error: 'card_content_rejected' });
       await generation.getByRole('alert').waitFor();

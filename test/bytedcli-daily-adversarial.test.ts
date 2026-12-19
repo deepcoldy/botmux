@@ -31,7 +31,7 @@ function fixture() {
   const rows: BytedcliInvocationView[] = [{ schema: 'botmux.bytedcli-invocation.v1', phase: 'result', botAppId: 'cli_fixture',
     sessionId: 'session-A', requestId: 'request-A', invocationId: 'invocation-A', timestamp: '2026-12-18T10:00:00Z',
     startedAt: '2026-12-18T10:00:00Z', command: ['codebase', 'mr', 'create', '--repo', 'demo/service', '--title', 'fixture'],
-    operationId: 'codebase.mr.create', effect: 'write', executionIdentity: 'actor', executionMode: 'mixed', success: false,
+    operationId: 'codebase.mr.create', effect: 'write', executionIdentity: 'none', executionMode: 'mixed', success: false,
     errorCode: 'actor_auth_required' }];
   const apply = vi.fn<BytedcliDailyRuntimeDeps['apply']>(async (target, expected, guard) => {
     guard(); if (snapshot.revision !== expected) throw new Error('config_changed');

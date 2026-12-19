@@ -7,6 +7,7 @@ import { readReportAdmins, type BytedcliReportAdminRoster } from '../services/by
 import { resolveReportRanges, type BytedcliReportPeriod } from '../core/bytedcli-report-period.js';
 import { normalizeBytedcliDailySettings } from '../core/bytedcli-daily-report.js';
 import { dailyReportPages, dailyReportNotificationCount } from '../im/lark/bytedcli-daily-card.js';
+import { normalizeBytedcliReportFilters } from '../core/bytedcli-report-filters.js';
 
 export async function handleBytedcliDailyApi(req: IncomingMessage, res: ServerResponse, url: URL, options: {
   hostAdmin: boolean; csrfValid: boolean; dataDir: string;
@@ -69,8 +70,9 @@ export async function handleBytedcliDailyApi(req: IncomingMessage, res: ServerRe
       const period: BytedcliReportPeriod = body.date !== undefined ? { kind: 'custom', ranges: [{ start: body.date as string, end: body.date as string }] }
         : body.ranges !== undefined ? { kind: 'custom', ranges: body.ranges as never } : body.period as BytedcliReportPeriod ?? current.settings.period;
       const ranges = resolveReportRanges(period, dailyLocalDate(now, current.settings.timezone));
-      store.enqueueReport(bot, ranges, current.revision, now, () => validateOwner(current.settings));
-      return answer(202, { ok: true, ranges, ...(body.date !== undefined ? { date: body.date } : {}) });
+      const filters = body.filters === undefined ? current.settings.filters : normalizeBytedcliReportFilters(body.filters);
+      store.enqueueReport(bot, ranges, current.revision, now, () => validateOwner(current.settings), filters);
+      return answer(202, { ok: true, ranges, ...(filters !== undefined ? { filters } : {}), ...(body.date !== undefined ? { date: body.date } : {}) });
     }
     answer(405, { error: 'method_not_allowed' });
   } catch (error) {

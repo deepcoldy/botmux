@@ -15,7 +15,7 @@ const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
 const settings = { ...DEFAULT_BYTEDCLI_DAILY_SETTINGS, enabled: true, ownerUnionId: 'on_fixture', allowWrite: true };
 const row: BytedcliInvocationView = { schema: 'botmux.bytedcli-invocation.v1', phase: 'result', botAppId: 'cli_fixture', sessionId: 'session-A',
-  requestId: 'request-A', turnId: 'turn-A', timestamp: '2026-12-18T23:10:00Z', executionMode: 'mixed', executionIdentity: 'actor',
+  requestId: 'request-A', turnId: 'turn-A', timestamp: '2026-12-18T23:10:00Z', executionMode: 'mixed', executionIdentity: 'none',
   command: ['codebase', 'mr', 'create', '--repo', 'demo/service', '--title', 'fixture'], operationId: 'codebase.mr.create', effect: 'write',
   success: false, errorCode: 'actor_auth_required' };
 function snapshot(): DailyPolicySnapshot { return { registry: createBytedcliRegistrySeed(), revision: 'revision-A', mixed: true }; }

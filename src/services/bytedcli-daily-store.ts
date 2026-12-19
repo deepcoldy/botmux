@@ -9,6 +9,7 @@ import type { BytedcliInvocationView } from '../core/bytedcli-invocation-audit.j
 import type { BytedcliOperationPolicy } from '../core/bytedcli-operation-policy-config.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
 import { normalizeReportRanges, validReportDate, type BytedcliReportRange } from '../core/bytedcli-report-period.js';
+import { normalizeBytedcliReportFilters, type BytedcliReportFilters } from '../core/bytedcli-report-filters.js';
 
 export function bytedcliDailyStoreRoot(home = homedir()): string { return join(realpathSync(home), '.botmux', 'host-authority', 'bytedcli-daily'); }
 export type DailyDeliveryState = 'pending' | 'sending' | 'sent' | 'unknown';
@@ -18,7 +19,7 @@ export interface DailyApproval {
   selected: string[]; action: 'apply' | 'ignore'; state: 'applying' | 'applied' | 'ignored' | 'conflicted' | 'failed';
   expectedRevision: string; settingsRevision: string; targetPolicy?: BytedcliOperationPolicy; error?: string; createdAt: number;
 }
-export interface DailyReportRequest { token: string; ranges: BytedcliReportRange[]; settingsRevision?: string; at?: number }
+export interface DailyReportRequest { token: string; ranges: BytedcliReportRange[]; settingsRevision?: string; at?: number; filters?: BytedcliReportFilters }
 export interface DailyScheduledSlot { at: number; wall: string }
 export class BytedcliDailyStore {
   private readonly db: DatabaseSyncLike;
@@ -208,12 +209,13 @@ export class BytedcliDailyStore {
     return (row?.until_at ?? 0) > now;
   }
   request(bot: string, day: string): void { this.db.prepare('INSERT OR REPLACE INTO requests(bot,day) VALUES(?,?)').run(bot, day); }
-  enqueueReport(bot: string, raw: readonly BytedcliReportRange[], settingsRevision: string, at: number, guard?: () => void): DailyReportRequest {
+  enqueueReport(bot: string, raw: readonly BytedcliReportRange[], settingsRevision: string, at: number, guard?: () => void, rawFilters?: BytedcliReportFilters): DailyReportRequest {
     const ranges = normalizeReportRanges(raw);
+    const filters = rawFilters === undefined ? undefined : normalizeBytedcliReportFilters(rawFilters);
     return this.transaction(() => {
       guard?.(); if (this.settings(bot).revision !== settingsRevision) throw new Error('settings_changed');
-      const token = JSON.stringify({ id: randomUUID(), ranges, settingsRevision, at });
-      this.request(bot, token); guard?.(); return { token, ranges, settingsRevision, at };
+      const token = JSON.stringify({ id: randomUUID(), ranges, settingsRevision, at, ...(filters !== undefined ? { filters } : {}) });
+      this.request(bot, token); guard?.(); return { token, ranges, settingsRevision, at, ...(filters !== undefined ? { filters } : {}) };
     });
   }
   requestedReport(bot: string): DailyReportRequest | undefined {
@@ -222,7 +224,8 @@ export class BytedcliDailyStore {
     try {
       const raw = JSON.parse(token);
       if (typeof raw.id !== 'string' || typeof raw.settingsRevision !== 'string' || !Number.isFinite(raw.at)) throw new Error();
-      return { token, ranges: normalizeReportRanges(raw.ranges), settingsRevision: raw.settingsRevision, at: raw.at };
+      return { token, ranges: normalizeReportRanges(raw.ranges), settingsRevision: raw.settingsRevision, at: raw.at,
+        ...(raw.filters !== undefined ? { filters: normalizeBytedcliReportFilters(raw.filters) } : {}) };
     } catch { throw new Error('invalid_report_request'); }
   }
   requested(bot: string): string | undefined {

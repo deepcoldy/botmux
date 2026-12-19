@@ -5,12 +5,13 @@ import { controlCsrfHeaders } from './control-csrf.js';
 import { BytedcliReportPeriodEditor } from './bytedcli-report-period-editor.js';
 import { reportCron, reportPeriodLabel, type BytedcliReportPeriod, type BytedcliReportRange } from '../../core/bytedcli-report-period.js';
 import type { BytedcliReportAdmin } from '../../services/bytedcli-report-admins.js';
+import type { BytedcliReportFilters } from '../../core/bytedcli-report-filters.js';
 
 interface DailySummary extends Omit<BytedcliDailyReport, 'items'> { commands: number; pages: number; notifications: number; deliveries: DailyDelivery[] }
 interface DailySnapshot { settings: BytedcliDailySettings; revision: string; suggestedOwner?: string; reports: DailySummary[]; admins: BytedcliReportAdmin[]; adminsComplete: boolean }
 interface DailyDetail { report: BytedcliDailyReport; deliveries: DailyDelivery[]; approvals: DailyApproval[] }
-interface Generation { bot: string; revision: string; ranges: BytedcliReportRange[]; previousNonce?: string }
-export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: string }) {
+interface Generation { bot: string; revision: string; ranges: BytedcliReportRange[]; filters?: BytedcliReportFilters; previousNonce?: string }
+export function BytedcliDailyPanel({ bot, locale, filters = {} }: { bot: string; locale: string; filters?: BytedcliReportFilters }) {
   const text = (zh: string, en: string) => locale === 'en' ? en : zh;
   const [snapshot, setSnapshot] = useState<DailySnapshot>(), [settings, setSettings] = useState<BytedcliDailySettings>();
   const [refresh, setRefresh] = useState(0), [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
@@ -52,6 +53,7 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
         // Refresh only persisted results; keep unsaved settings and date ranges.
         setSnapshot(body);
         const report = body.reports.find(report => report.settingsRevision === generation.revision && report.nonce !== generation.previousNonce
+          && JSON.stringify(report.filters) === JSON.stringify(generation.filters)
           && JSON.stringify(report.ranges ?? [{ start: report.date, end: report.date }]) === JSON.stringify(generation.ranges));
         if (report?.deliveries.some(delivery => delivery.state === 'unknown')) return finish(true,
           text('报告已生成，部分投递结果待核对，请查看下方投递状态。', 'Report generated. Some deliveries need verification; check the delivery status below.'));
@@ -80,21 +82,24 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
     finally { if (currentBot.current === target) setBusy(false); }
   };
   const save = () => run(async () => {
-    const target = bot, saved = await request(endpoint, 'PUT', { settings, expectedRevision: snapshot!.revision });
+    const target = bot, saved = await request(endpoint, 'PUT', { settings: { ...settings, filters }, expectedRevision: snapshot!.revision });
     if (currentBot.current === target) { setSnapshot({ ...snapshot!, ...saved }); setSettings(saved.settings); setPeriod(saved.settings.period); setNotice(text('报告设置已保存。', 'Report settings saved.')); }
   });
   const generate = () => run(async () => {
     const target = bot;
     setGenerationFeedback({ failed: false, message: text('正在提交生成请求…', 'Submitting generation request…') });
     try {
-      const result = await request(`/api/bytedcli-daily/generate?bot=${encodeURIComponent(bot.trim())}`, 'POST', { period, expectedRevision: snapshot!.revision });
+      const result = await request(`/api/bytedcli-daily/generate?bot=${encodeURIComponent(bot.trim())}`, 'POST', { period, filters, expectedRevision: snapshot!.revision });
       if (currentBot.current === target) {
-        const previous = snapshot!.reports.find(report => JSON.stringify(report.ranges ?? [{ start: report.date, end: report.date }]) === JSON.stringify(result.ranges));
-        setGeneration({ bot: target, revision: snapshot!.revision, ranges: result.ranges, previousNonce: previous?.nonce });
+        const previous = snapshot!.reports.find(report => JSON.stringify(report.filters) === JSON.stringify(result.filters)
+          && JSON.stringify(report.ranges ?? [{ start: report.date, end: report.date }]) === JSON.stringify(result.ranges));
+        setGeneration({ bot: target, revision: snapshot!.revision, ranges: result.ranges, filters: result.filters, previousNonce: previous?.nonce });
         setGenerationFeedback({ failed: false, message: text('生成请求已提交，正在等待后台处理…', 'Generation request submitted. Waiting for processing…') });
       }
     } catch (error) {
-      if (currentBot.current === target) setGenerationFeedback({ failed: true, message: text('生成请求失败，请核对报告设置和日期范围。', 'Generation request failed. Check report settings and date ranges.')
+      if (currentBot.current === target) setGenerationFeedback({ failed: true, message: error instanceof Error && error.message === 'control_csrf_invalid'
+        ? text('页面校验凭据已失效，请完整刷新浏览器页面后重试。', 'Page validation expired. Reload the browser page and retry.')
+        : text('生成请求失败，请核对报告设置、筛选条件和日期范围。', 'Generation request failed. Check report settings, filters and date ranges.')
         + ` ${error instanceof Error ? error.message : 'unavailable'}` });
     }
   });
@@ -111,12 +116,16 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
   const generationDisabledReason = snapshot && (!snapshot.settings.enabled ? text('请先启用并保存报告设置。', 'Enable and save report settings first.')
     : !snapshot.admins.some(admin => admin.unionId === snapshot.settings.ownerUnionId) ? text('请先选择有效的审批 owner 并保存设置。', 'Select a verified approval owner and save settings first.') : '');
   const ranges = (report: BytedcliDailyReport | DailySummary) => report.ranges ?? [{ start: report.date, end: report.date }];
+  const filterLabel = (value?: BytedcliReportFilters) => value === undefined ? text('全部身份 · 失败命令', 'All identities · Failed commands')
+    : `${value.session ? `${text('会话', 'Session')} ${value.session} · ` : ''}${value.identity === 'machine' ? text('机器身份', 'Machine') : value.identity === 'user' ? text('用户身份', 'User')
+      : value.identity === 'none' ? text('未使用身份', 'No identity') : text('全部身份', 'All identities')} · ${value.result === 'success' ? text('成功', 'Success') : value.result === 'failure' ? text('失败', 'Failure')
+        : value.result === 'unknown' ? text('结果未知', 'Unknown') : text('全部结果', 'All results')}`;
   let nextRuns: Date[] = [];
   try { if (settings) nextRuns = reportCron(settings.cron, settings.timezone).job.nextRuns(3, new Date()); } catch { /* Invalid draft is shown without losing edits. */ }
   return <details className="bytedcli-daily-panel">
     <summary>{text('定时失败报告与 owner 审批', 'Scheduled failure reports and owner approval')}</summary>
     {!bot.trim() ? <p>{text('选择上方机器人后，可配置该 Bot 的日报和身份审批范围。', 'Select a Bot above to configure daily reports and approval scope.')}</p> : <>
-      <p>{text('向指定 owner 私信一张报告汇总卡片；在同一消息内翻页查看失败命令、使用场景并审批。勾选只修改本 Bot 的机器身份规则。', 'DM one report summary card to the owner. Browse commands and scenarios and approve within that message. Approval changes this Bot’s machine identity rules.')}</p>
+      <p>{text('按筛选条件向指定 owner 私信一张报告汇总卡片；仅未使用身份的失败调用支持审批登记到机器身份。', 'DM one filtered report card to the owner. Only failed calls with no identity can be approved for machine identity.')}</p>
       <button type="button" disabled={busy} onClick={() => setRefresh(v => v + 1)}>{text('刷新报告', 'Refresh reports')}</button>
       {settings && snapshot ? <form onSubmit={event => { event.preventDefault(); void save(); }}>
         <div className="bytedcli-daily-fields">
@@ -137,6 +146,7 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
         <label className="bytedcli-daily-check"><input type="checkbox" checked={settings.allowUnknown} disabled={busy} onChange={event => setSettings({ ...settings, allowUnknown: event.target.checked })} />{text('允许 owner 审批效果未知的已声明命令', 'Allow approval of declared commands with unknown effects')}</label>
         <p>{text('仅混合身份模式支持命令登记；宿主明确限制仍然生效。统计期间按计划时点计算，结果未知单列。', 'Registration requires mixed identity mode and preserves host restrictions. Periods follow the planned time; unknown outcomes are separate.')}</p>
         <button type="submit" disabled={busy || settings.enabled && !ownerEligible}>{text('保存报告设置', 'Save report settings')}</button>
+        <p>{text('保存时同时保存上方筛选条件，定时报告使用已保存的条件。', 'Saving also stores the filters above for scheduled reports.')} {filterLabel(snapshot.settings.filters)}</p>
       </form> : null}
       {error ? <p role="alert">{error.includes('admin_required') ? text('请使用宿主管理员身份配置日报。', 'Host administrator access is required.')
         : error === 'settings_changed' ? text('设置已被修改，请刷新后重新核对。', 'Settings changed. Refresh and review again.')
@@ -145,12 +155,13 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
       {snapshot ? <>
         <div className="bytedcli-daily-generate" aria-busy={busy || !!generation}><BytedcliReportPeriodEditor value={period} timezone={snapshot.settings.timezone} disabled={busy || !!generation} locale={locale}
           label={text('本次报告期间', 'Manual report period')} onChange={setPeriod} />
+          <p className="bytedcli-report-filters">{text('本次生成筛选', 'Filters for this report')}: {filterLabel(filters)}</p>
           <div className="bytedcli-generation-actions"><button type="button" disabled={busy || !!generation || !!generationDisabledReason} onClick={() => void generate()}>{text('生成并投递', 'Generate and deliver')}</button>
             {generationDisabledReason ? <small>{generationDisabledReason}</small> : null}
           </div>
           {generationFeedback ? <p className="bytedcli-generation-feedback" role={generationFeedback.failed ? 'alert' : 'status'}>{generationFeedback.message}</p> : null}</div>
         <div className="bytedcli-audit-table-wrap"><table><thead><tr><th>{text('统计期间', 'Period')}</th><th>{text('失败 / 结果未知', 'Failed / unknown')}</th><th>{text('投递状态', 'Delivery')}</th><th>{text('操作', 'Actions')}</th></tr></thead><tbody>
-          {snapshot.reports.map(report => <tr key={report.id}><td>{reportPeriodLabel(ranges(report))}<small>{report.commands} {text('个命令组', 'command groups')}</small></td><td>{report.failures} / {report.unknown}</td>
+          {snapshot.reports.map(report => <tr key={report.id}><td>{reportPeriodLabel(ranges(report))}<small>{filterLabel(report.filters)}</small><small>{report.commands} {text('个命令组', 'command groups')}</small></td><td>{report.failures} / {report.unknown}<small>{text('成功', 'Success')}: {report.successes}</small></td>
             <td>{report.deliveries.length ? report.deliveries.map(d => <small key={d.page}>{d.page + 1}: {d.state === 'sent' ? text('已发送', 'Sent') : d.state === 'unknown' || d.state === 'sending' ? text('投递结果待核对', 'Delivery needs verification') : text('待发送', 'Pending')}{d.error ? ` · ${d.error}` : ''}</small>) : text('待发送', 'Pending')}
               {!report.deliveryMode && report.deliveries.length < report.pages && report.deliveries.some(d => d.state !== 'pending' || d.messageId)
                 ? <small>{text('旧版分页已停止补发，可重新生成汇总卡片。', 'Legacy page delivery stopped. Regenerate a summary card if needed.')}</small> : null}</td>
@@ -158,7 +169,7 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
         {detail ? <section className="bytedcli-daily-detail"><h2>{reportPeriodLabel(ranges(detail.report))} {text('报告明细', 'Report details')}</h2>
           <button type="button" onClick={exportDetail}>{text('导出完整报告 JSON', 'Export full report JSON')}</button>
           {detail.approvals.map(a => <p key={a.id}>{a.state} · {a.selected.length} {text('项', 'items')}{a.error ? ` · ${a.error}` : ''}</p>)}
-          {detail.report.items.map(item => <details key={item.id}><summary>{item.path.join(' ') || item.invocations[0]?.command.join(' ')} · {item.effect} · {item.count} {text('次失败', 'failures')}</summary>
+          {detail.report.items.map(item => <details key={item.id}><summary>{item.path.join(' ') || item.invocations[0]?.command.join(' ')} · {item.effect} · {item.count} {text('次调用', 'calls')}</summary>
             {item.blockedReason ? <p>{item.blockedReason}</p> : null}{item.invocations.map(v => <div key={v.id} className="bytedcli-daily-invocation"><code>{v.command.join(' ')}</code><p>{v.scenario}</p>
               <small>{v.errorCode ?? '—'} · {v.at} · {v.source}</small><a href={`#/sessions?session=${encodeURIComponent(v.sessionId)}`}>{v.sessionId}</a><small>{v.turnId} · {v.requestId}</small></div>)}</details>)}
         </section> : null}

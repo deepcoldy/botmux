@@ -4,10 +4,11 @@ import type { BytedcliInvocationView } from '../core/bytedcli-invocation-audit.j
 import type { BytedcliOperationPolicy } from '../core/bytedcli-operation-policy-config.js';
 import { resolveBytedcliOperationRule } from '../core/bytedcli-operation-policy-config.js';
 import { withBytedcliRegistrySync } from '../core/bytedcli-registry-context.js';
-import { buildBytedcliDailyCard, buildBytedcliDailyOverviewCard, dailyReportNotificationCount, dailyReportPages, dailyReportPageItems, parseDailySelections } from '../im/lark/bytedcli-daily-card.js';
+import { buildBytedcliDailyCard, buildBytedcliDailyOverviewCard, dailyItemApprovable, dailyReportNotificationCount, dailyReportPages, dailyReportPageItems, parseDailySelections } from '../im/lark/bytedcli-daily-card.js';
 import { BytedcliDailyStore, type DailyApproval } from './bytedcli-daily-store.js';
 import { dailyTargetPolicy } from './bytedcli-daily-policy.js';
 import { latestReportCronSlot, reportCronWallTime, reportRangeContains, resolveReportRanges, type BytedcliReportRange } from '../core/bytedcli-report-period.js';
+import type { BytedcliReportFilters } from '../core/bytedcli-report-filters.js';
 
 export interface BytedcliDailyRuntimeDeps {
   botAppId: string;
@@ -65,12 +66,13 @@ export class BytedcliDailyRuntime {
     const items = report.items.filter(item => selected.includes(item.id));
     if (!items.length || new Set(selected).size !== items.length) throw new Error('candidate_not_authorized');
     for (const item of items) {
-      if (!item.change || !item.invocations.length) throw new Error('candidate_not_authorized');
+      if (!dailyItemApprovable(item)) throw new Error('candidate_not_authorized');
       for (const invocation of item.invocations) {
         const candidate = dailyCommandCandidate({ schema: 'botmux.bytedcli-invocation.v1', phase: 'result', botAppId: this.bot,
           sessionId: invocation.sessionId, requestId: invocation.requestId, timestamp: invocation.at, command: invocation.command,
           executionIdentity: invocation.identity as never, executionMode: invocation.mode as never, operationId: item.operationId,
-          effect: item.effect }, this.bot, snapshot, settings);
+          effect: item.effect, success: invocation.result === 'unknown' ? null : invocation.result === 'success',
+          ...(invocation.result === 'unknown' ? { outcome: 'unknown' } : {}) }, this.bot, snapshot, settings);
         if (!candidate.change || dailyDigest(candidate.change) !== dailyDigest(item.change) || candidate.effect !== item.effect
           || dailyDigest(candidate.path) !== dailyDigest(item.path)) throw new Error('candidate_not_authorized');
       }
@@ -144,7 +146,8 @@ export class BytedcliDailyRuntime {
       let scheduled = !requested && slot !== undefined && (cursor ? slot > cursor.at && reportCronWallTime(slot, settings.timezone) !== cursor.wall : !!dailyDueDate(now, settings))
         ? { at: slot, wall: reportCronWallTime(slot, settings.timezone) } : undefined;
       const ranges = requested?.ranges ?? (scheduled ? resolveReportRanges(settings.period, dailyLocalDate(scheduled.at, settings.timezone)) : undefined);
-      let report = ranges && this.store.report(dailyReportId(this.bot, ranges, settings.timezone));
+      const filters = requested ? requested.filters ?? settings.filters : settings.filters;
+      let report = ranges && this.store.report(dailyReportId(this.bot, ranges, settings.timezone, filters));
       // A legacy single-day snapshot already represents today's planned run.
       if (!cursor && scheduled && !requested && report && report.scheduledAt === undefined && report.generatedAt >= scheduled.at
         && report.settingsRevision === revision && report.ownerUnionId === settings.ownerUnionId) {
@@ -155,7 +158,7 @@ export class BytedcliDailyRuntime {
         const dirty = this.store.ingest(this.bot, settings.timezone, rows);
         const snapshot = this.deps.policy();
         const rebuild = (periods: BytedcliReportRange[], previous?: BytedcliDailyReport, resend = false,
-          completion: Parameters<BytedcliDailyStore['saveReport']>[2] = {}, plannedAt?: number) => {
+          completion: Parameters<BytedcliDailyStore['saveReport']>[2] = {}, plannedAt?: number, reportFilters?: BytedcliReportFilters) => {
           // Previously captured scene text remains tied to the same invocation when session titles change.
           const scenes = new Map(previous?.items.flatMap(item => item.invocations.map(v => [v.id, { text: v.scenario, source: v.source }] as const)) ?? []);
           const legacy = previous && !previous.ranges && periods.length === 1 && periods[0].start === periods[0].end;
@@ -163,15 +166,16 @@ export class BytedcliDailyRuntime {
           const built = buildBytedcliDailyReport({ botAppId: this.bot, date: periods.at(-1)!.end, ...(!legacy ? { ranges: periods } : {}),
             ...(previous && !resend && previous.deliveryMode !== 'single-card' ? { deliveryMode: 'legacy-paged' as const } : {}),
             ...(plannedAt !== undefined ? { scheduledAt: plannedAt } : {}), settings, settingsRevision: revision, snapshot,
+            ...(reportFilters !== undefined ? { filters: reportFilters } : {}),
             rows: source, now: this.now(), scenario: row => scenes.get(row.invocationId ?? '') ?? this.deps.scenario(row) });
           for (const item of built.items) if (this.store.dismissed(this.bot, item.id, this.now())) { item.change = undefined; item.blockedReason = 'ignored'; }
           check(); return this.store.saveReport(built, resend, { ...completion, guard: check });
         };
         if (ranges && (requested || scheduled || report && [...dirty].some(day => reportRangeContains(ranges, day)))) report = rebuild(ranges, report, !!requested || !!scheduled,
-          { ...(scheduled ? { scheduled } : {}), ...(requested ? { request: requested.token } : {}) }, scheduled?.at ?? requested?.at ?? report?.scheduledAt);
+          { ...(scheduled ? { scheduled } : {}), ...(requested ? { request: requested.token } : {}) }, scheduled?.at ?? requested?.at ?? report?.scheduledAt, filters);
         for (const old of this.store.recentReports(this.bot, revision, this.now() - 7 * 86_400_000)) if (old.id !== report?.id && [...dirty].some(day => reportRangeContains(dailyReportRanges(old), day))
           && old.settingsRevision === revision && old.timezone === settings.timezone && this.now() - old.generatedAt <= 7 * 86_400_000)
-          rebuild(dailyReportRanges(old), old, false, {}, old.scheduledAt);
+          rebuild(dailyReportRanges(old), old, false, {}, old.scheduledAt, old.filters);
         check(); this.store.clearDirty(this.bot, dirty);
         this.lastScan = this.now();
       }
