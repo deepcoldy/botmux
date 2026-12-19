@@ -10,7 +10,6 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
-  renameSync,
   rmSync,
   rmdirSync,
   statSync,
@@ -74,10 +73,44 @@ import {
   type GlobalCompiledWikiStatus,
 } from './compiled-wiki-config-store.js';
 import { setOncallTraceSettings } from './oncall-store.js';
-import { readTraceSummary } from './oncall-trace-report.js';
 import { validateOncallTraceDir, type OncallTraceMeta } from './oncall-trace.js';
 import { readOncallTraces, type TraceList } from './oncall-trace-view.js';
 import { ProtectedResultStore } from './protected-result-store.js';
+import {
+  abortBotMemoryCompile,
+  getBotMemoryCompileJobState,
+  inspectBotMemoryCompilerAvailability,
+  readFullTraceSessionText,
+  resolveBotMemoryAnalyzer,
+  triggerBotMemoryCompile,
+  type BotMemoryAnalyzerFactory,
+  type BotMemoryCompileJobState,
+  type BotMemoryCompilerAvailability,
+  type BotMemoryCompilerStatus,
+  type BotMemoryCompileSummary,
+  type CompileBotMemoryAcceptedResult,
+  type CompileBotMemoryResult,
+  type CompileBotMemorySyncResult,
+  type PendingTraceMaterial,
+  type TriggerBotMemoryCompileOptions,
+} from './bot-memory-compiler.js';
+
+export {
+  abortBotMemoryCompile,
+  getBotMemoryCompileJobState,
+  inspectBotMemoryCompilerAvailability,
+  resolveBotMemoryAnalyzer,
+  triggerBotMemoryCompile,
+  type BotMemoryAnalyzerFactory,
+  type BotMemoryCompileJobState,
+  type BotMemoryCompilerAvailability,
+  type BotMemoryCompilerStatus,
+  type BotMemoryCompileSummary,
+  type CompileBotMemoryAcceptedResult,
+  type CompileBotMemoryResult,
+  type CompileBotMemorySyncResult,
+  type TriggerBotMemoryCompileOptions,
+};
 
 export type BotMemoryCategory = 'topic' | 'preference' | 'decision' | 'entity' | 'pattern';
 export type BotMemoryEntryKind = 'page' | 'inbox' | 'meta';
@@ -130,6 +163,7 @@ export interface BotMemoryOverview {
     lastLintErrors: number;
   };
   entries: BotMemoryEntrySummary[];
+  compiler: BotMemoryCompilerStatus;
   issueCode?: string;
 }
 
@@ -189,17 +223,6 @@ export interface AddBotMemoryNoteResult {
   entry: BotMemoryEntrySummary;
 }
 
-export interface CompileBotMemoryResult {
-  ok: true;
-  changed: boolean;
-  processedInbox: number;
-  processedTraces: number;
-  touchedPages: string[];
-  commitSha: string | null;
-  compiledAt: string;
-  overview: BotMemoryOverview;
-}
-
 export interface UpdateBotMemorySettingsRequest {
   autoCompile?: { enabled: boolean; intervalMinutes?: number };
   traceIncludePrivate?: boolean;
@@ -257,6 +280,7 @@ export interface BotMemoryOptions {
   extraDenyRoots?: readonly string[];
   current?: () => boolean;
   listSessions?: () => Parameters<typeof readOncallTraces>[1];
+  analyzerFactory?: BotMemoryAnalyzerFactory;
   now?: () => Date;
   lockWaitMs?: number;
 }
@@ -271,14 +295,10 @@ const MAX_REL_PATH_LENGTH = 512;
 const MAX_SLUG_LENGTH = 40;
 const MAX_COLLISION_ATTEMPTS = 32;
 const MAX_SUMMARY_CHARS = 140;
-const MAX_COMPILED_ITEM_LINES = 40;
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
 const MAX_STATE_HISTORY = 5000;
 const MAX_TRACE_META_BYTES = 512 * 1024;
-const MAX_TRACE_EVENTS_BYTES = 512 * 1024;
 const MAX_TRACE_SCAN = 500;
-const MAX_TRACE_EVENTS_LINES = 400;
-const MAX_TRACE_BULLETS = 12;
 const GIT_TIMEOUT_MS = 5000;
 const GIT_MAX_BUFFER = 4 * 1024 * 1024;
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
@@ -341,22 +361,18 @@ const STARTER_TEMPLATE_FILE_SETS: readonly ReadonlySet<string>[] = WIKI_TEMPLATE
 interface PersistedBotMemoryState {
   version: 1;
   autoCompile: BotMemoryAutoCompileConfig;
+  autoCompileUserDisabled: boolean;
   processedInbox: string[];
   processedTraces: string[];
   lastCompiledAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  lastResult: BotMemoryCompileSummary | null;
   lastLint: {
     status: 'unknown' | 'pass' | 'fail';
     warnings: number;
     errors: number;
   };
-}
-
-interface PendingTraceItem {
-  traceKey: string;
-  sessionId: string;
-  title: string;
-  createdAt: string;
-  lines: string[];
 }
 
 interface ResolvedOptions {
@@ -367,6 +383,7 @@ interface ResolvedOptions {
   extraDenyRoots?: readonly string[];
   current?: () => boolean;
   listSessions?: () => Parameters<typeof readOncallTraces>[1];
+  analyzerFactory?: BotMemoryAnalyzerFactory;
   now: () => Date;
   lockWaitMs?: number;
 }
@@ -489,6 +506,7 @@ function resolveOptions(opts?: BotMemoryOptions): ResolvedOptions {
     extraDenyRoots: opts?.extraDenyRoots,
     current: opts?.current,
     listSessions: opts?.listSessions,
+    analyzerFactory: opts?.analyzerFactory,
     now: opts?.now ?? (() => new Date()),
     lockWaitMs: opts?.lockWaitMs,
   };
@@ -552,10 +570,14 @@ function stateFilePath(stateDir: string, appId: string): string {
 function defaultState(): PersistedBotMemoryState {
   return {
     version: 1,
-    autoCompile: { enabled: false, intervalMinutes: BOT_MEMORY_DEFAULT_INTERVAL_MINUTES },
+    autoCompile: { enabled: true, intervalMinutes: BOT_MEMORY_DEFAULT_INTERVAL_MINUTES },
+    autoCompileUserDisabled: false,
     processedInbox: [],
     processedTraces: [],
     lastCompiledAt: null,
+    lastError: null,
+    lastErrorAt: null,
+    lastResult: null,
     lastLint: { status: 'unknown', warnings: 0, errors: 0 },
   };
 }
@@ -639,12 +661,42 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     const lastCompiledAt = typeof parsed.lastCompiledAt === 'string' ? parsed.lastCompiledAt : null;
     const rawLint = isPlainObject(parsed.lastLint) ? parsed.lastLint : undefined;
     const lintStatus = rawLint?.status === 'pass' || rawLint?.status === 'fail' ? rawLint.status : 'unknown';
+    const lastError = typeof parsed.lastError === 'string' && /^[a-z0-9_]+$/i.test(parsed.lastError)
+      ? parsed.lastError
+      : null;
+    const lastErrorAt = typeof parsed.lastErrorAt === 'string' ? parsed.lastErrorAt : null;
+    const rawLastResult = isPlainObject(parsed.lastResult) ? parsed.lastResult : undefined;
+    const lastResult: BotMemoryCompileSummary | null =
+      rawLastResult
+      && typeof rawLastResult.compiledAt === 'string'
+      && typeof rawLastResult.changed === 'boolean'
+      && typeof rawLastResult.processedInbox === 'number'
+      && typeof rawLastResult.processedTraces === 'number'
+      && typeof rawLastResult.skippedTraces === 'number'
+      && Array.isArray(rawLastResult.touchedPages)
+      && rawLastResult.touchedPages.every((p): p is string => typeof p === 'string')
+        ? {
+            compiledAt: rawLastResult.compiledAt,
+            changed: rawLastResult.changed,
+            processedInbox: Math.max(0, Math.floor(rawLastResult.processedInbox)),
+            processedTraces: Math.max(0, Math.floor(rawLastResult.processedTraces)),
+            skippedTraces: Math.max(0, Math.floor(rawLastResult.skippedTraces)),
+            touchedPages: rawLastResult.touchedPages.slice(0, 100),
+          }
+        : null;
     return {
       version: 1,
-      autoCompile: { enabled: rawAuto?.enabled === true, intervalMinutes },
+      autoCompile: {
+        enabled: typeof rawAuto?.enabled === 'boolean' ? rawAuto.enabled : true,
+        intervalMinutes,
+      },
+      autoCompileUserDisabled: parsed.autoCompileUserDisabled === true,
       processedInbox,
       processedTraces,
       lastCompiledAt,
+      lastError,
+      lastErrorAt,
+      lastResult,
       lastLint: {
         status: lintStatus,
         warnings: typeof rawLint?.warnings === 'number' && Number.isFinite(rawLint.warnings) && rawLint.warnings >= 0
@@ -673,9 +725,13 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
         Math.max(BOT_MEMORY_MIN_INTERVAL_MINUTES, Math.floor(state.autoCompile.intervalMinutes)),
       ),
     },
+    autoCompileUserDisabled: state.autoCompileUserDisabled === true,
     processedInbox: state.processedInbox.slice(-MAX_STATE_HISTORY),
     processedTraces: state.processedTraces.slice(-MAX_STATE_HISTORY),
     lastCompiledAt: state.lastCompiledAt,
+    lastError: state.lastError && /^[a-z0-9_]+$/i.test(state.lastError) ? state.lastError : null,
+    lastErrorAt: state.lastError ? state.lastErrorAt : null,
+    lastResult: state.lastResult,
     lastLint: state.lastLint,
   };
   atomicWriteFileSync(path, JSON.stringify(trimmed, null, 2) + '\n', {
@@ -1865,19 +1921,6 @@ function sanitizeCompiledText(raw: string): string {
 }
 
 /**
- * Escapes non-external Markdown inline links in auto-extracted trace prose so
- * casual chat snippets like `[cfg](foo.md)` do not trip Gate 3 broken-link lint.
- */
-function escapeNonExternalMarkdownLinks(text: string): string {
-  return text.replace(INLINE_MD_LINK_RE, (full, _bang: string, label: string, dest: string) => {
-    const trimmed = dest.trim().replace(/^<|>$/g, '');
-    if (EXTERNAL_OR_ANCHOR_LINK_RE.test(trimmed)) return full;
-    const cleanLabel = label.trim() || 'link';
-    return `${cleanLabel} (${trimmed})`;
-  });
-}
-
-/**
  * When moving `inbox/<file>.md` one directory deeper into `inbox/archive/`,
  * adjust only valid relative links that already resolved inside `canonicalRoot`
  * (prepending `../`). Pre-existing broken links stay untouched so Gate 3 rejects them.
@@ -1941,37 +1984,6 @@ function diffNewLintErrors(before: readonly string[], after: readonly string[]):
 function sanitizeSourceRef(raw: string): string {
   const safe = sanitizeCompiledText(sanitizeWikiSingleLine(raw));
   return safe.replace(/[^a-zA-Z0-9._:/-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 120) || 'source';
-}
-
-function compactLinesForCompile(rawBody: string, titleToStrip?: string): string[] {
-  const sanitized = sanitizeCompiledText(rawBody);
-  const rawLines = sanitized.split('\n');
-  const lines: string[] = [];
-  let prevBlank = true;
-  let strippedHeading = false;
-  const normalizedTitle = titleToStrip ? sanitizeWikiSingleLine(titleToStrip).toLowerCase() : '';
-
-  for (const rawLine of rawLines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) {
-      if (!prevBlank) {
-        lines.push('');
-        prevBlank = true;
-      }
-      continue;
-    }
-    if (!strippedHeading && normalizedTitle && /^#\s+/.test(trimmed)) {
-      const headingText = sanitizeWikiSingleLine(trimmed.slice(1)).toLowerCase();
-      strippedHeading = true;
-      if (headingText === normalizedTitle) continue;
-    }
-    strippedHeading = true;
-    lines.push(rawLine.trimEnd());
-    prevBlank = false;
-    if (lines.length >= MAX_COMPILED_ITEM_LINES) break;
-  }
-  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-  return lines;
 }
 
 function appendLogEntry(canonicalRoot: string, dateStr: string, entryText: string): string {
@@ -2089,45 +2101,6 @@ function readPageDetailFromDisk(canonicalRoot: string, relPath: string): BotMemo
   };
 }
 
-function extractTraceEventBullets(sessionDir: string): string[] {
-  const eventsAbs = join(sessionDir, 'events.jsonl');
-  const st = tryLstat(eventsAbs);
-  if (!st || st.isSymbolicLink() || !st.isFile()) return [];
-  let text: string;
-  try {
-    text = readBoundedRegularFile(eventsAbs, MAX_TRACE_EVENTS_BYTES).buf.toString('utf8');
-  } catch {
-    return [];
-  }
-  const bullets: string[] = [];
-  const rawLines = text.split('\n').slice(0, MAX_TRACE_EVENTS_LINES);
-  for (const line of rawLines) {
-    if (!line.trim()) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!isPlainObject(parsed)) continue;
-    if (parsed.type === 'turn_redacted') continue;
-    if (parsed.type !== 'turn') continue;
-    const delta = isPlainObject(parsed.conversationDelta) ? parsed.conversationDelta : undefined;
-    const messages = Array.isArray(delta?.messages) ? delta.messages : [];
-    for (const msg of messages) {
-      if (!isPlainObject(msg)) continue;
-      const role = typeof msg.role === 'string' ? msg.role : '';
-      if (role !== 'user' && role !== 'assistant') continue;
-      const msgText = typeof msg.text === 'string' ? sanitizeWikiSingleLine(sanitizeCompiledText(msg.text)) : '';
-      if (!msgText) continue;
-      const prefix = role === 'user' ? '用户' : '助手';
-      bullets.push(`- ${prefix}：${truncateChars(msgText, 200)}`);
-      if (bullets.length >= MAX_TRACE_BULLETS) return bullets;
-    }
-  }
-  return bullets;
-}
-
 function safeReadTraceMeta(sessionDir: string): OncallTraceMeta | undefined {
   const metaAbs = join(sessionDir, 'meta.json');
   const st = tryLstat(metaAbs);
@@ -2149,13 +2122,13 @@ function safeReadTraceMeta(sessionDir: string): OncallTraceMeta | undefined {
   }
 }
 
-async function collectPendingTraces(
+async function collectPendingTracesForCompiler(
   appId: string,
   bot: BotConfig,
   resolved: ResolvedOptions,
   traceState: ReturnType<typeof resolveTraceState>,
   processedTraces: ReadonlySet<string>,
-): Promise<PendingTraceItem[]> {
+): Promise<PendingTraceMaterial[]> {
   if (!traceState.traceSupported || !traceState.traceEnabled || !traceState.resolvedTraceDir) {
     return [];
   }
@@ -2171,7 +2144,7 @@ async function collectPendingTraces(
     }
   };
 
-  const itemsBySession = new Map<string, PendingTraceItem>();
+  const itemsBySession = new Map<string, PendingTraceMaterial>();
   const restrictedSessions = new Set<string>();
 
   // 1. Always collect protectedResults across ALL sessions before scanning traceDir.
@@ -2204,20 +2177,33 @@ async function collectPendingTraces(
           const traceKey = row.status === 'closed'
             ? row.sessionId
             : `${row.sessionId}@t${typeof row.turnCount === 'number' ? row.turnCount : 0}`;
-          if (processedTraces.has(row.sessionId) || processedTraces.has(traceKey)) continue;
+          const sanitizedKey = sanitizeSourceRef(traceKey);
+          const sanitizedSessionId = sanitizeSourceRef(row.sessionId);
+          if (
+            processedTraces.has(row.sessionId)
+            || processedTraces.has(traceKey)
+            || processedTraces.has(sanitizedKey)
+            || processedTraces.has(sanitizedSessionId)
+          ) {
+            continue;
+          }
           if (row.chatType === 'p2p' && bot.defaultOncall?.traceIncludePrivate !== true) continue;
-          const lines: string[] = [];
-          if (row.signal) lines.push(`- 信号：${escapeNonExternalMarkdownLinks(sanitizeCompiledText(sanitizeWikiSingleLine(row.signal)))}`);
-          if (row.problem) lines.push(`- 问题：${escapeNonExternalMarkdownLinks(sanitizeCompiledText(sanitizeWikiSingleLine(row.problem)))}`);
-          const rawTitle = row.topic || row.signal || (row.chatName !== row.chatId ? row.chatName : '') || '对话整理';
+          const summaryParts: string[] = [];
+          if (row.signal) summaryParts.push(`信号：${sanitizeCompiledText(sanitizeWikiSingleLine(row.signal))}`);
+          if (row.problem) summaryParts.push(`问题：${sanitizeCompiledText(sanitizeWikiSingleLine(row.problem))}`);
+          const chatLabel = row.chatName && row.chatName !== row.chatId
+            ? sanitizeCompiledText(sanitizeWikiSingleLine(row.chatName))
+            : '';
+          const rawTitle = row.topic || row.signal || chatLabel || '对话整理';
           const title = truncateChars(sanitizeCompiledText(sanitizeWikiSingleLine(rawTitle)) || '对话整理', 60);
-          if (lines.length > 0) {
+          if (summaryParts.length > 0) {
             itemsBySession.set(row.sessionId, {
               traceKey,
               sessionId: row.sessionId,
               title,
               createdAt: row.createdAt || '',
-              lines,
+              chatLabel,
+              promptText: `【摘要】\n${summaryParts.join('\n')}`,
             });
           }
         }
@@ -2228,7 +2214,7 @@ async function collectPendingTraces(
   }
 
   // 2. Safe directory scan under traceDir (<YYYY-MM-DD>/<sessionDir>/meta.json),
-  // strictly verifying meta.larkAppId === appId and tolerating ENOENT/ENOTDIR/missing summary.
+  // strictly verifying meta.larkAppId === appId and reading BOTH summary.json and full events.jsonl.
   const rootAbs = traceState.resolvedTraceDir;
   let dayEntries;
   try {
@@ -2292,46 +2278,8 @@ async function collectPendingTraces(
       if (isProtectedSession(meta.sessionId)) continue;
       if (meta.chatType === 'p2p' && bot.defaultOncall?.traceIncludePrivate !== true) continue;
 
-      const lines: string[] = [];
-      let titleHint = '';
-      try {
-        const report = readTraceSummary({ dir: sessionAbs }, {
-          sessionId: meta.sessionId,
-          chatId: meta.chatId ?? '',
-          larkAppId: meta.larkAppId,
-        });
-        if (report) {
-          if (report.signal) {
-            const clean = escapeNonExternalMarkdownLinks(sanitizeCompiledText(sanitizeWikiSingleLine(report.signal)));
-            if (clean) {
-              lines.push(`- 信号：${clean}`);
-              titleHint = titleHint || sanitizeCompiledText(sanitizeWikiSingleLine(report.signal));
-            }
-          }
-          if (report.finding) {
-            const clean = escapeNonExternalMarkdownLinks(sanitizeCompiledText(sanitizeWikiSingleLine(report.finding)));
-            if (clean) lines.push(`- 结论：${clean}`);
-          }
-          if (report.problem) {
-            const clean = escapeNonExternalMarkdownLinks(sanitizeCompiledText(sanitizeWikiSingleLine(report.problem)));
-            if (clean) {
-              lines.push(`- 问题：${clean}`);
-              titleHint = titleHint || sanitizeCompiledText(sanitizeWikiSingleLine(report.problem));
-            }
-          }
-          if (report.notes) {
-            const clean = escapeNonExternalMarkdownLinks(sanitizeCompiledText(sanitizeWikiSingleLine(report.notes)));
-            if (clean) lines.push(`- 备注：${clean}`);
-          }
-        }
-      } catch {
-        // Missing or unreadable summary.json is tolerated.
-      }
-
-      if (lines.length === 0) {
-        lines.push(...extractTraceEventBullets(sessionAbs).map(escapeNonExternalMarkdownLinks));
-      }
-      if (lines.length === 0) continue;
+      const { fullText, titleHint } = readFullTraceSessionText(sessionAbs, meta, sanitizeCompiledText);
+      if (!fullText.trim()) continue;
 
       const chatLabel = meta.chatName && meta.chatName !== meta.chatId
         ? sanitizeCompiledText(sanitizeWikiSingleLine(meta.chatName))
@@ -2343,7 +2291,8 @@ async function collectPendingTraces(
         sessionId: meta.sessionId,
         title,
         createdAt: meta.createdAt || dayEntry.name,
-        lines,
+        chatLabel,
+        promptText: fullText,
       });
     }
   }
@@ -2352,6 +2301,26 @@ async function collectPendingTraces(
     const cmp = compareAscii(a.createdAt, b.createdAt);
     return cmp !== 0 ? cmp : compareAscii(a.sessionId, b.sessionId);
   });
+}
+
+function buildCompilerStatus(
+  appId: string,
+  bot: BotConfig,
+  resolved: ResolvedOptions,
+  state: PersistedBotMemoryState,
+): BotMemoryCompilerStatus {
+  const availability = inspectBotMemoryCompilerAvailability(bot, resolved.dataDir, resolved);
+  const jobState = getBotMemoryCompileJobState(appId);
+  return {
+    mode: 'bot-cli',
+    available: availability.available,
+    ...(availability.available ? {} : { unavailableReason: availability.unavailableReason }),
+    status: jobState.status,
+    startedAt: jobState.startedAt,
+    lastError: state.lastError,
+    lastErrorAt: state.lastErrorAt,
+    lastResult: state.lastResult,
+  };
 }
 
 async function buildOverview(
@@ -2364,6 +2333,7 @@ async function buildOverview(
   const inspected = inspectEffectiveWiki(bot, resolved, globalStatus);
   const traceState = resolveTraceState(bot, resolved.homeDir);
   const currentState = state ?? readBotMemoryState(resolved.stateDir, appId);
+  const compiler = buildCompilerStatus(appId, bot, resolved, currentState);
   const processedInboxSet = new Set(currentState.processedInbox);
   const processedTraceSet = new Set(currentState.processedTraces);
   const inheritedGlobalRoot = globalStatus.status === 'ok' ? (globalStatus.compiledWiki?.root ?? null) : null;
@@ -2401,6 +2371,7 @@ async function buildOverview(
         lastLintErrors: currentState.lastLint.errors,
       },
       entries: [],
+      compiler,
       ...(inspected.issueCode ? { issueCode: inspected.issueCode } : {}),
     };
   }
@@ -2463,7 +2434,7 @@ async function buildOverview(
 
   const traceSources = collectFormalPageTraceSources(inspected.canonicalRoot);
   for (const s of traceSources) processedTraceSet.add(s);
-  const pendingTraces = await collectPendingTraces(appId, bot, resolved, traceState, processedTraceSet);
+  const pendingTraces = await collectPendingTracesForCompiler(appId, bot, resolved, traceState, processedTraceSet);
 
   return {
     ok: true,
@@ -2493,6 +2464,7 @@ async function buildOverview(
       lastLintErrors: currentState.lastLint.errors,
     },
     entries,
+    compiler,
   };
 }
 
@@ -2839,6 +2811,13 @@ export async function enableBotMemory(
           }
           createdTrace = true;
         }
+
+        // First enable or re-enable after system disable: restore default autoCompile unless user manually disabled it.
+        const currentState = readBotMemoryState(resolved.stateDir, appId);
+        if (!currentState.autoCompileUserDisabled && !currentState.autoCompile.enabled) {
+          currentState.autoCompile.enabled = true;
+          writeBotMemoryState(resolved.stateDir, appId, currentState);
+        }
       });
     } catch (err) {
       cleanupNewTrace();
@@ -2881,9 +2860,11 @@ export async function disableBotMemory(
   const resolved = resolveOptions(opts);
   const initialBot = getRegisteredBotOrThrow(appId);
   assertBotCurrent(appId, initialBot, resolved);
+  abortBotMemoryCompile(appId);
 
   return withQueuedLock(resolved.stateDir, stateLockStem(appId), resolved.lockWaitMs, async () => {
     assertBotCurrent(appId, initialBot, resolved);
+    abortBotMemoryCompile(appId);
     const preservedPath = initialBot.compiledWiki?.root ?? null;
     if (initialBot.compiledWiki !== undefined) {
       const writeRes = await updateBotCompiledWikiConfig(appId, null, {
@@ -2898,6 +2879,7 @@ export async function disableBotMemory(
     }
     const state = readBotMemoryState(resolved.stateDir, appId);
     if (state.autoCompile.enabled) {
+      // System disable turns off autoCompile without setting autoCompileUserDisabled.
       state.autoCompile.enabled = false;
       writeBotMemoryState(resolved.stateDir, appId, state);
     }
@@ -3243,12 +3225,6 @@ export async function addBotMemoryNote(
   });
 }
 
-function mapInboxKindToCategory(kind: unknown): BotMemoryCategory {
-  if (isCategory(kind)) return kind;
-  if (kind === 'human_feedback' || kind === 'corrected') return 'preference';
-  return 'topic';
-}
-
 function allocateArchivePath(canonicalRoot: string, filename: string): string {
   const stem = filename.endsWith('.md') ? filename.slice(0, -3) : filename;
   for (let i = 1; i <= MAX_COLLISION_ATTEMPTS; i += 1) {
@@ -3264,237 +3240,12 @@ function allocateArchivePath(canonicalRoot: string, filename: string): string {
 export async function compileBotMemory(
   appId: string,
   opts?: BotMemoryOptions,
-): Promise<CompileBotMemoryResult> {
-  return withPinnedWikiLock(appId, opts, async ({ bot, resolved, globalStatus, inspected }) => {
-    const canonicalRoot = inspected.canonicalRoot;
-    const now = resolved.now();
-    const compiledAt = now.toISOString();
-    const dateStr = formatUtcDate(now);
-    const state = readBotMemoryState(resolved.stateDir, appId);
-    const processedInboxSet = new Set(state.processedInbox);
-    const processedTraceSet = new Set(state.processedTraces);
-    const traceState = resolveTraceState(bot, resolved.homeDir);
-
-    const pendingInboxFiles: Array<{ relPath: string; absPath: string; raw: string; key: string }> = [];
-    for (const file of collectMarkdownFilesUnder(canonicalRoot, 'inbox', {
-      excludeInboxArchive: true,
-      excludeInboxReadme: true,
-    })) {
-      const raw = readBoundedRegularFile(file.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
-      const key = inboxItemKey(file.relPath, raw);
-      if (processedInboxSet.has(key)) continue;
-      pendingInboxFiles.push({ ...file, raw, key });
-    }
-
-    const traceSources = collectFormalPageTraceSources(inspected.canonicalRoot);
-  for (const s of traceSources) processedTraceSet.add(s);
-  const pendingTraces = await collectPendingTraces(appId, bot, resolved, traceState, processedTraceSet);
-
-    // Re-verify binding and canonical wiki root after async trace scan before mutating disk.
-    assertBotCurrent(appId, bot, resolved);
-    const postScanGlobal = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
-    const postScanInspected = requireValidWikiForOperation(bot, resolved, postScanGlobal);
-    if (!sameCanonicalWikiPath(postScanInspected.canonicalRoot, canonicalRoot)) {
-      throw new BotMemoryError(409, 'configuration_changed');
-    }
-
-    if (pendingInboxFiles.length === 0 && pendingTraces.length === 0) {
-      const overview = await buildOverview(appId, bot, resolved, globalStatus, state);
-      return {
-        ok: true,
-        changed: false,
-        processedInbox: 0,
-        processedTraces: 0,
-        touchedPages: [],
-        commitSha: null,
-        compiledAt,
-        overview,
-      };
-    }
-
-    const backup = new WikiBackupTracker(canonicalRoot);
-    const touchedPageSet = new Set<string>();
-    const touchedGitSet = new Set<string>();
-    const newlyProcessedInbox: string[] = [];
-    const newlyProcessedTraces: string[] = [];
-    let lastLintWarnings = 0;
-    let finalTouchedPages: string[] = [];
-
-    const mergeItemIntoPage = (item: {
-      title: string;
-      category: BotMemoryCategory;
-      lines: string[];
-      sourceRef: string;
-    }): void => {
-      if (item.lines.length === 0) return;
-      const cleanTitle = sanitizeCompiledText(sanitizeWikiSingleLine(item.title)) || '未命名记忆';
-      const dir = WIKI_PAGE_DIRS[item.category];
-      backup.ensureDir(dir);
-      const slug = toMemorySlug(cleanTitle, 'note-');
-      const relPath = `${dir}/${slug}.md`;
-      const absPath = join(canonicalRoot, dir, `${slug}.md`);
-      const excerpt = item.lines.join('\n').trim();
-      if (!excerpt) return;
-
-      backup.snapshot(relPath);
-      const existingStat = tryLstat(absPath);
-      if (existingStat && existingStat.isFile() && !existingStat.isSymbolicLink()) {
-        const existingRaw = readBoundedRegularFile(absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
-        const parsed = parseWikiFrontmatter(existingRaw);
-        const fm = parsed.ok ? parsed.data : undefined;
-        const keptTitle = sanitizeWikiSingleLine(fm?.title) || cleanTitle;
-        const keptSummary = sanitizeWikiSingleLine(fm?.summary) || deriveSummary(parsed.ok ? parsed.body : existingRaw, keptTitle);
-        const keptSources = extractValidSources(fm) ?? [];
-        const keptBody = (parsed.ok ? parsed.body : existingRaw).replace(/\r\n?/g, '\n').replace(/\s+$/, '');
-        const nextBody = `${keptBody}\n\n### ${dateStr} · ${cleanTitle}\n\n${excerpt}\n`;
-        const rendered = renderFormalPageMarkdown({
-          title: keptTitle,
-          type: item.category,
-          updated: dateStr,
-          summary: keptSummary,
-          sources: [...keptSources, item.sourceRef],
-          body: nextBody,
-        });
-        if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
-          throw new BotMemoryError(413, 'file_too_large');
-        }
-        writeWikiFileSafe(canonicalRoot, relPath, rendered);
-      } else {
-        const body = `# ${cleanTitle}\n\n${excerpt}\n`;
-        const summary = deriveSummary(excerpt, cleanTitle);
-        const rendered = renderFormalPageMarkdown({
-          title: cleanTitle,
-          type: item.category,
-          updated: dateStr,
-          summary,
-          sources: [item.sourceRef],
-          body,
-        });
-        if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
-          throw new BotMemoryError(413, 'file_too_large');
-        }
-        writeWikiFileSafe(canonicalRoot, relPath, rendered);
-      }
-      touchedPageSet.add(relPath);
-      touchedGitSet.add(relPath);
-    };
-
-    try {
-      for (const file of pendingInboxFiles) {
-        const raw = file.raw;
-        const parsed = parseWikiFrontmatter(raw);
-        const fm = parsed.ok ? parsed.data : undefined;
-        const stem = basename(file.relPath, '.md');
-        const title = sanitizeWikiSingleLine(fm?.title) || extractFirstHeading(parsed.ok ? parsed.body : raw) || stem;
-        const category = mapInboxKindToCategory(fm?.kind);
-        const bodySource = parsed.ok ? parsed.body : raw;
-        const lines = compactLinesForCompile(bodySource, title);
-        const sourceRef = sanitizeSourceRef(`inbox:${stem}`);
-
-        mergeItemIntoPage({ title, category, lines, sourceRef });
-
-        backup.ensureDir('inbox/archive');
-        const archiveRel = allocateArchivePath(canonicalRoot, basename(file.relPath));
-        backup.snapshot(file.relPath);
-        backup.snapshot(archiveRel);
-        const archiveAbs = join(canonicalRoot, ...archiveRel.split('/'));
-        const archivedRaw = sanitizeCompiledText(
-          rewriteArchivedInboxRelativeLinks(canonicalRoot, file.relPath, raw),
-        );
-        if (archivedRaw === raw) {
-          renameSync(file.absPath, archiveAbs);
-        } else {
-          writeWikiFileSafe(canonicalRoot, archiveRel, archivedRaw);
-          unlinkSync(file.absPath);
-        }
-        touchedGitSet.add(file.relPath);
-        touchedGitSet.add(archiveRel);
-        newlyProcessedInbox.push(file.key);
-      }
-
-      for (const trace of pendingTraces) {
-        const lines = compactLinesForCompile(trace.lines.join('\n'), trace.title);
-        const sourceRef = `trace:${sanitizeSourceRef(trace.traceKey)}`;
-        mergeItemIntoPage({
-          title: trace.title,
-          category: 'topic',
-          lines,
-          sourceRef,
-        });
-        newlyProcessedTraces.push(trace.traceKey);
-      }
-
-      const rebuilt = rebuildIndexMarkdown(canonicalRoot, {
-        maxLines: inspected.config.maxIndexLines,
-        maxBytes: inspected.config.maxIndexBytes,
-      });
-      backup.snapshot('index.md');
-      writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
-      touchedGitSet.add('index.md');
-
-      const touchedPages = [...touchedPageSet].sort(compareAscii);
-      const pageRefs = touchedPages.map((p) => `\`${p}\``).join(', ');
-      const logSummary = [
-        `Compiled ${newlyProcessedInbox.length} inbox note(s) and ${newlyProcessedTraces.length} trace(s)`,
-        touchedPages.length > 0 ? `into ${pageRefs}` : '(no page updates)',
-        rebuilt.truncated ? '(index truncated to budget)' : '',
-      ].filter(Boolean).join(' ') + '.';
-
-      backup.snapshot('log.md');
-      writeWikiFileSafe(canonicalRoot, 'log.md', appendLogEntry(canonicalRoot, dateStr, logSummary));
-      touchedGitSet.add('log.md');
-
-      const lint = lintCompiledWiki(canonicalRoot);
-      if (!lint.ok) {
-        throw new BotMemoryError(409, 'lint_failed', {
-          errors: lint.errors.map(parseLintIssue),
-        });
-      }
-      lastLintWarnings = lint.warnings.length;
-      finalTouchedPages = touchedPages;
-    } catch (err) {
-      backup.restore();
-      throw err;
-    }
-
-    const commitRes = await gitCommitExactPaths(
-      canonicalRoot,
-      resolved.homeDir,
-      [...touchedGitSet].sort(compareAscii),
-      `compile: ${newlyProcessedInbox.length} notes, ${newlyProcessedTraces.length} traces`,
-    );
-    if (!commitRes.ok) {
-      backup.restore();
-      throw new BotMemoryError(500, commitRes.error);
-    }
-    const commitSha = commitRes.sha;
-
-    const nextState = await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
-      // Do not pollute another wiki root's state if the bot switched roots while committing.
-      assertBotCurrent(appId, bot, resolved);
-      const stateGlobal = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
-      const stateInspected = inspectEffectiveWiki(bot, resolved, stateGlobal);
-      if (!stateInspected.valid || !sameCanonicalWikiPath(stateInspected.canonicalRoot, canonicalRoot)) {
-        throw new BotMemoryError(409, 'configuration_changed');
-      }
-      fresh.processedInbox.push(...newlyProcessedInbox);
-      fresh.processedTraces.push(...newlyProcessedTraces);
-      fresh.lastCompiledAt = compiledAt;
-      fresh.lastLint = { status: 'pass', warnings: lastLintWarnings, errors: 0 };
-    });
-
-    const overview = await buildOverview(appId, bot, resolved, globalStatus, nextState);
-    return {
-      ok: true,
-      changed: finalTouchedPages.length > 0 || newlyProcessedInbox.length > 0 || newlyProcessedTraces.length > 0,
-      processedInbox: newlyProcessedInbox.length,
-      processedTraces: newlyProcessedTraces.length,
-      touchedPages: finalTouchedPages,
-      commitSha,
-      compiledAt,
-      overview,
-    };
-  });
+): Promise<CompileBotMemorySyncResult> {
+  const result = await triggerBotMemoryCompile(appId, opts, { wait: true, trigger: 'manual' });
+  if (result.started) {
+    throw new BotMemoryError(500, 'compiler_failed');
+  }
+  return result;
 }
 
 export async function updateBotMemorySettings(
@@ -3622,6 +3373,11 @@ export async function updateBotMemorySettings(
     }
 
     if (hasCompiledWiki) {
+      const priorRoot = initialBot.compiledWiki?.root ?? null;
+      const nextRoot = normalizedWiki?.root ?? null;
+      if (priorRoot !== nextRoot) {
+        abortBotMemoryCompile(appId);
+      }
       const writeRes = await updateBotCompiledWikiConfig(appId, normalizedWiki ?? null, {
         homeDir: resolved.homeDir,
         dataDir: resolved.dataDir,
@@ -3658,6 +3414,7 @@ export async function updateBotMemorySettings(
           enabled: req.autoCompile.enabled,
           intervalMinutes: req.autoCompile.intervalMinutes ?? state.autoCompile.intervalMinutes,
         },
+        autoCompileUserDisabled: !req.autoCompile.enabled,
       };
       writeBotMemoryState(resolved.stateDir, appId, state);
     }
@@ -3915,6 +3672,7 @@ export interface BotMemorySchedulerOptions {
   getHomeDir?: () => string;
   stateDir?: string;
   listSessions?: () => Parameters<typeof readOncallTraces>[1];
+  analyzerFactory?: BotMemoryAnalyzerFactory;
   pollIntervalMs?: number;
   now?: () => Date;
   onCompileError?: (err: unknown) => void;
@@ -3927,14 +3685,16 @@ export interface BotMemorySchedulerHandle {
 
 /**
  * Periodic unref'd auto-compiler bound to a single daemon's `cachedLarkAppId`.
- * Polls every 60s by default; skips when disabled, interval has not elapsed,
- * no pending inbox/trace items exist, or another compile is already in flight.
+ * Polls every 60s by default; silently skips when disabled, compiler unavailable,
+ * interval has not elapsed, no pending inbox/trace items exist, or another
+ * compile job is already in flight.
  */
 export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMemorySchedulerHandle {
   let stopped = false;
   let inFlight = false;
   let consecutiveFailures = 0;
   let nextAllowedAfterFailureMs = 0;
+  let lastKnownAppId = '';
   const nowFn = opts.now ?? (() => new Date());
 
   const tick = async (): Promise<void> => {
@@ -3943,6 +3703,7 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
     if (nowMs < nextAllowedAfterFailureMs) return;
     const appId = opts.getAppId();
     if (!appId) return;
+    lastKnownAppId = appId;
 
     let botCfg: BotConfig;
     try {
@@ -3957,6 +3718,18 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
     const stateDir = resolve(opts.stateDir ?? resolveBotMemoryStateDir(dataDir, homeDir));
     const state = readBotMemoryState(stateDir, appId);
     if (!state.autoCompile.enabled) return;
+
+    const availability = inspectBotMemoryCompilerAvailability(botCfg, dataDir, {
+      analyzerFactory: opts.analyzerFactory,
+    });
+    if (!availability.available) {
+      // Silently skip when the bot's own no-tool sandbox model is unavailable.
+      return;
+    }
+
+    if (getBotMemoryCompileJobState(appId).status === 'running') {
+      return;
+    }
 
     if (state.lastCompiledAt) {
       const lastMs = Date.parse(state.lastCompiledAt);
@@ -3980,26 +3753,35 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
       stateDir,
       current,
       listSessions: opts.listSessions,
+      analyzerFactory: opts.analyzerFactory,
       now: nowFn,
     };
 
     inFlight = true;
     try {
       const overview = await getBotMemoryOverview(appId, callOpts);
-      if (!overview.enabled || (overview.stats.inboxCount === 0 && overview.stats.pendingTraceCount === 0)) {
+      if (!overview.enabled || !overview.compiler.available) {
+        consecutiveFailures = 0;
+        nextAllowedAfterFailureMs = 0;
+        return;
+      }
+      if (overview.stats.inboxCount === 0 && overview.stats.pendingTraceCount === 0) {
         consecutiveFailures = 0;
         nextAllowedAfterFailureMs = 0;
         return;
       }
       if (!current()) return;
-      await compileBotMemory(appId, callOpts);
+      await triggerBotMemoryCompile(appId, callOpts, { wait: true, trigger: 'scheduled' });
       consecutiveFailures = 0;
       nextAllowedAfterFailureMs = 0;
     } catch (err) {
+      if (err instanceof BotMemoryError && err.code === 'compile_aborted') {
+        return;
+      }
       consecutiveFailures += 1;
       const backoffMinutes = Math.min(60, 2 ** (consecutiveFailures - 1));
       nextAllowedAfterFailureMs = nowFn().getTime() + backoffMinutes * 60_000;
-      logger.warn(`[bot-memory] scheduled compile skipped/failed: ${err instanceof Error ? err.message : String(err)}`);
+      logger.warn(`[bot-memory] scheduled compile failed (${err instanceof BotMemoryError ? err.code : 'compiler_failed'})`);
       opts.onCompileError?.(err);
     } finally {
       inFlight = false;
@@ -4015,7 +3797,49 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
     stop: () => {
       stopped = true;
       clearInterval(timer);
+      const currentAppId = opts.getAppId() || lastKnownAppId;
+      if (currentAppId) {
+        abortBotMemoryCompile(currentAppId);
+      }
     },
     tick,
   };
 }
+
+/**
+ * Internal runtime bridge for `src/services/bot-memory-compiler.ts`.
+ * Keeps lock/wiki/git/state primitives in one place while letting the compiler
+ * module own model invocation, validation, batching, and single-flight job control.
+ */
+export const __botMemoryCompilerBridge = {
+  resolveOptions,
+  formatUtcDate,
+  getRegisteredBotOrThrow,
+  assertBotCurrent,
+  readGlobalCompiledWikiStatus,
+  inspectEffectiveWiki,
+  requireValidWikiForOperation,
+  withPinnedWikiLock,
+  readBotMemoryState,
+  updateBotMemoryStateLocked,
+  resolveTraceState,
+  collectMarkdownFilesUnder,
+  readBoundedRegularFile,
+  inboxItemKey,
+  extractFirstHeading,
+  deriveSummary,
+  extractValidSources,
+  sanitizeCompiledText,
+  sanitizeSourceRef,
+  collectFormalPageTraceSources,
+  collectPendingTracesForCompiler,
+  resolveAndVerifyRelativePath,
+  WikiBackupTracker,
+  renderFormalPageMarkdown,
+  writeWikiFileSafe,
+  allocateArchivePath,
+  rewriteArchivedInboxRelativeLinks,
+  rebuildIndexMarkdown,
+  appendLogEntry,
+  gitCommitExactPaths,
+};

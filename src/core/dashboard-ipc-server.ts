@@ -578,10 +578,10 @@ import { updateLongTaskReminderConfig } from '../services/long-task-reminder-con
 import { updateSessionTagConfig } from '../services/session-tag-config-store.js';
 import { updateBotCompiledWikiConfig } from '../services/compiled-wiki-config-store.js';
 import {
+  abortBotMemoryCompile,
   addBotMemoryNote,
   BOT_MEMORY_APP_HEADER,
   BotMemoryError,
-  compileBotMemory,
   deleteBotMemoryPage,
   disableBotMemory,
   enableBotMemory,
@@ -592,7 +592,9 @@ import {
   rollbackBotMemory,
   saveBotMemoryPage,
   startBotMemoryScheduler,
+  triggerBotMemoryCompile,
   updateBotMemorySettings,
+  type BotMemoryAnalyzerFactory,
   type BotMemoryOptions,
 } from '../services/bot-memory.js';
 import {
@@ -19666,6 +19668,7 @@ ipcRoute('PUT', '/api/bot-compiled-wiki', requireBoundBot(async (req, res) => {
 const BOT_MEMORY_PAGE_PUT_MAX_BYTES = 512 * 1024;
 const BOT_MEMORY_NOTES_POST_MAX_BYTES = 64 * 1024;
 const BOT_MEMORY_DEFAULT_BODY_MAX_BYTES = 16 * 1024;
+const requestBotMemoryAnalyzerFactories = new WeakMap<IncomingMessage, BotMemoryAnalyzerFactory>();
 
 async function botMemoryRequest(
   req: IncomingMessage,
@@ -19696,6 +19699,7 @@ async function botMemoryRequest(
       try { return getBot(appId).config === bot; } catch { return false; }
     },
     listSessions: () => sessionStore.listSessionsStrict(),
+    analyzerFactory: requestBotMemoryAnalyzerFactories.get(req),
   };
   const method = (req.method ?? 'GET').toUpperCase();
   try {
@@ -19741,7 +19745,18 @@ async function botMemoryRequest(
       return jsonRes(res, 200, await addBotMemoryNote(appId, body, opts));
     }
     if (action === 'compile' && method === 'POST') {
-      return jsonRes(res, 200, await compileBotMemory(appId, opts));
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+      }
+      const waitVal = (body as { wait?: unknown }).wait;
+      if (waitVal !== undefined && typeof waitVal !== 'boolean') {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_request' });
+      }
+      const result = await triggerBotMemoryCompile(appId, opts, {
+        wait: waitVal === true,
+        trigger: 'manual',
+      });
+      return jsonRes(res, result.started ? 202 : 200, result);
     }
     if (action === 'settings' && method === 'PUT') {
       return jsonRes(res, 200, await updateBotMemorySettings(appId, body, opts));
@@ -20567,6 +20582,8 @@ export function startIpcServer(opts: {
    *  disable auth wholesale (codex P1). Also what EXPECTED_CORE_BOOT_HEADER is
    *  matched against. */
   coreOnlyPublicRoutes?: boolean;
+  /** Optional dependency injection seam for bot-memory compiler tests. */
+  botMemoryAnalyzerFactory?: BotMemoryAnalyzerFactory;
 }): Promise<IpcServerHandle> {
   setProjectWorkstreamPool({ findActiveBySessionId });
   configureProjectImportCardHostHooks({
@@ -20609,6 +20626,9 @@ export function startIpcServer(opts: {
   }, opts.bytedcliHostLayout ? freezeBytedcliHostLayout(opts.bytedcliHostLayout) : undefined);
   const server: Server = createServer(async (req, res) => {
     requestBytedcliBrokers.set(req, bytedcliBroker);
+    if (opts.botMemoryAnalyzerFactory) {
+      requestBotMemoryAnalyzerFactories.set(req, opts.botMemoryAnalyzerFactory);
+    }
     try {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
       const method = req.method ?? 'GET';
@@ -20719,6 +20739,7 @@ export function startIpcServer(opts: {
           getAppId: () => (botMemoryReady ? cachedLarkAppId : ''),
           getDataDir: () => config.session.dataDir,
           listSessions: () => sessionStore.listSessionsStrict(),
+          analyzerFactory: opts.botMemoryAnalyzerFactory,
         });
     void (opts.ready ?? Promise.resolve()).then(() => {
       botMemoryReady = true;
@@ -20726,6 +20747,7 @@ export function startIpcServer(opts: {
     }).catch(error => logger.warn(`[workspace-recycle] deferred recovery failed: ${String(error)}`));
     server.once('close', () => {
       botMemoryScheduler?.stop();
+      abortBotMemoryCompile(cachedLarkAppId || undefined);
       workspaceRecycleRuntime.stop();
       sessionAuthRequests.disposeAndClear();
       relayedTurnReplyInFlight = 0;
