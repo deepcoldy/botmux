@@ -1,47 +1,136 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { constants, closeSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { snapshotBytedcliTrustedFiles } from './bytedcli-runtime-integrity.js';
-import { bytedcliSafeFingerprint, type BytedcliCredentialLease, type BytedcliLeaseResolver } from './bytedcli-broker-credentials.js';
-import { BytedcliBrokerError } from './bytedcli-broker-process.js';
-/** Host operator selects this protected platform-login cache. JWT claims only
- * bound freshness; they do not prove a ByteCloud subject or an actor account. */
-export function createBytedcliGdprLeaseResolver(machineFile?: string): NonNullable<BytedcliLeaseResolver['realm']> {
+import { bytedcliSafeFingerprint, type BytedcliCredentialLease, type BytedcliLeaseResolver, type BytedcliLeaseRequest } from './bytedcli-broker-credentials.js';
+import { BytedcliBrokerError, bytedcliMinimalEnv, runBoundedBytedcliChild, type BytedcliChildRunner } from './bytedcli-broker-process.js';
+import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { withFileLock, FileLockTimeoutError } from '../utils/file-lock.js';
+
+export interface BytedcliGdprDoas {
+  readonly executable: string; readonly identityDirectory: string; readonly home: string;
+  readonly temporaryDirectory: string; readonly cacheDirectory: string;
+  readonly networkEnv: Readonly<NodeJS.ProcessEnv>; readonly stillCurrent: () => boolean;
+}
+/** Discover fixed host locations or an explicit operator selection. Never use
+ * session PATH, install code, or take login options from the request. */
+export function discoverBytedcliGdprDoas(home: string, machineFile: string | undefined, networkEnv: Readonly<NodeJS.ProcessEnv>): BytedcliGdprDoas | undefined {
+  if (!machineFile) return undefined;
+  const configured = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_BIN;
+  const candidates = configured ? [configured] : [join(home, '.local', 'bin', 'doas'), '/usr/local/bin/doas', '/usr/bin/doas'];
+  // DoAs GDPR login state is rooted in TMPDIR/doas-<uid>, independently of
+  // --identity-dir (which also serves ZTI). Freeze and protect both locations.
+  const temporaryDirectory = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR || dirname(machineFile);
+  const cacheDirectory = join(temporaryDirectory, `doas-${process.getuid?.() ?? 'unknown'}`);
+  const identityDirectory = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR || cacheDirectory;
+  if ([temporaryDirectory, identityDirectory].some(path => !isAbsolute(path) || resolve(path) !== path)) throw new Error('invalid GDPR identity directory');
+  for (const candidate of candidates) {
+    try {
+      if (!isAbsolute(candidate) || resolve(candidate) !== candidate) continue;
+      const executable = realpathSync(candidate), stat = lstatSync(executable);
+      if (!stat.isFile() || !(stat.mode & 0o111)) continue;
+      const snapshot = snapshotBytedcliTrustedFiles([candidate, executable]);
+      return Object.freeze({ executable, identityDirectory, temporaryDirectory, cacheDirectory, home, networkEnv, stillCurrent: snapshot.stillCurrent });
+    } catch { /* unavailable host code cannot become refresh authority */ }
+  }
+  return undefined;
+}
+function readCredential(file: string) {
+  const before = lstatSync(file);
+  if (!before.isFile() || before.nlink !== 1 || before.mode & 0o077 || before.size > 16 * 1024
+    || process.getuid && before.uid !== process.getuid()) throw new Error('unsafe');
+  const snapshot = snapshotBytedcliTrustedFiles([file]);
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  let jwt: string;
+  try {
+    const opened = fstatSync(fd);
+    if (opened.dev !== before.dev || opened.ino !== before.ino) throw new Error('changed');
+    jwt = readFileSync(fd, 'utf8').trim();
+  } finally { closeSync(fd); }
+  if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(jwt) || !snapshot.stillCurrent()) throw new Error('unsafe');
+  const claims = JSON.parse(Buffer.from(jwt.split('.')[1]!, 'base64url').toString());
+  const expiration = claims.exp ?? claims.expireTime;
+  if (!Number.isSafeInteger(expiration) || !Number.isSafeInteger(expiration * 1000)) throw new Error('invalid expiry');
+  return { jwt, expiresAt: expiration * 1000, snapshot };
+}
+const fresh = (expiresAt: number) => expiresAt > Date.now() + 60_000;
+async function check(request: BytedcliLeaseRequest) {
+  if (request.signal.aborted) throw new BytedcliBrokerError('cancelled');
+  const stale = await request.recheck();
+  if (request.signal.aborted) throw new BytedcliBrokerError('cancelled');
+  if (stale) throw new BytedcliBrokerError(stale);
+}
+function exists(file: string) {
+  try { lstatSync(file); return true; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error;
+  }
+}
+/** JWT claims bound freshness, never prove a ByteCloud subject or an actor. */
+export function createBytedcliGdprLeaseResolver(machineFile?: string, options: { readonly doas?: BytedcliGdprDoas; readonly run?: BytedcliChildRunner } = {}): NonNullable<BytedcliLeaseResolver['realm']> {
   if (machineFile && (!isAbsolute(machineFile) || resolve(machineFile) !== machineFile)) throw new BytedcliBrokerError('invalid_request');
   return async (realm, kind, request): Promise<BytedcliCredentialLease> => {
     if (kind !== 'machine') throw new BytedcliBrokerError('actor_identity_unverified');
     if (realm !== 'gdpr' || !machineFile) throw new BytedcliBrokerError('region_auth_required');
-    if (request.signal.aborted) throw new BytedcliBrokerError('cancelled');
-    const stale = await request.recheck(); if (stale) throw new BytedcliBrokerError(stale);
+    await check(request);
     try {
-      const before = lstatSync(machineFile);
-      if (!before.isFile() || before.nlink !== 1 || before.mode & 0o077 || before.size > 16 * 1024
-        || process.getuid && before.uid !== process.getuid()) throw new Error('unsafe');
-      const snapshot = snapshotBytedcliTrustedFiles([machineFile]);
-      const fd = openSync(machineFile, constants.O_RDONLY | constants.O_NOFOLLOW);
-      let jwt: string;
-      try {
-        const opened = fstatSync(fd);
-        if (opened.dev !== before.dev || opened.ino !== before.ino) throw new Error('changed');
-        jwt = readFileSync(fd, 'utf8').trim();
-      } finally { closeSync(fd); }
-      if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(jwt) || !snapshot.stillCurrent()) throw new Error('unsafe');
-      const claims = JSON.parse(Buffer.from(jwt.split('.')[1]!, 'base64url').toString());
-      const expiration = claims.exp ?? claims.expireTime;
-      if (!Number.isSafeInteger(expiration)) throw new Error('invalid expiry');
-      const expiresAt = expiration * 1000;
-      if (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() + 60_000) throw new Error('expired');
+      let credential: ReturnType<typeof readCredential> | undefined;
+      try { credential = readCredential(machineFile); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      if (!credential || !fresh(credential.expiresAt)) {
+        const doas = options.doas;
+        if (!doas || !doas.stillCurrent()) throw new BytedcliBrokerError('region_auth_required');
+        ensureBytedcliPrivateDirectory(dirname(machineFile));
+        ensureBytedcliPrivateDirectory(doas.identityDirectory);
+        ensureBytedcliPrivateDirectory(doas.cacheDirectory);
+        // Each caller owns cancellation. A cancelled refresher releases the
+        // lock; another waiter retries rather than inheriting its signal.
+        credential = await withFileLock(machineFile + '.refresh', async () => {
+          await check(request);
+          let current: ReturnType<typeof readCredential> | undefined;
+          try { current = readCredential(machineFile); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+          if (current && fresh(current.expiresAt)) return current;
+          if (!doas.stillCurrent()) throw new BytedcliBrokerError('region_auth_required');
+          if (request.signal.aborted) throw new BytedcliBrokerError('cancelled');
+          const temporary = mkdtempSync(join(dirname(machineFile), '.gdpr-refresh-'));
+          try {
+            const output = join(temporary, 'gdpr.jwt');
+            const result = await (options.run ?? runBoundedBytedcliChild)({ executable: doas.executable,
+              argv: ['--login-type', 'deviceflow', '--type', 'gdpr', '--env', 'cn', '--no-interaction',
+                '--identity-dir', doas.identityDirectory, '--print-env', '--write', output],
+              cwd: temporary, env: { ...bytedcliMinimalEnv(doas.home, temporary, '/usr/local/bin:/usr/bin:/bin', doas.networkEnv),
+                TMPDIR: doas.temporaryDirectory, TMP: doas.temporaryDirectory, TEMP: doas.temporaryDirectory },
+              signal: request.signal, timeoutMs: 30_000, outputLimitBytes: 64 * 1024 });
+            await check(request);
+            if (!doas.stillCurrent()) throw new BytedcliBrokerError('region_auth_required');
+            if (result.exitCode !== 0) throw new BytedcliBrokerError('gdpr_login_required');
+            if (!exists(output)) throw new BytedcliBrokerError('gdpr_login_required');
+            const next = readCredential(output);
+            if (!fresh(next.expiresAt)) throw new BytedcliBrokerError('region_auth_required');
+            // Respect operator changes made while acquisition was in flight.
+            if (current ? !current.snapshot.stillCurrent() : exists(machineFile)) throw new BytedcliBrokerError('region_auth_required');
+            ensureBytedcliPrivateDirectory(dirname(machineFile));
+            if (request.signal.aborted) throw new BytedcliBrokerError('cancelled');
+            atomicWriteFileSync(machineFile, next.jwt, { mode: 0o600, durable: true, followTargetSymlink: false });
+            return readCredential(machineFile);
+          } finally { rmSync(temporary, { recursive: true, force: true }); }
+        }, { maxWaitMs: 35_000, signal: request.signal });
+      }
+      const { jwt, expiresAt, snapshot } = credential;
       const stillCurrent = async (signal = request.signal) => {
         if (signal.aborted) return 'cancelled' as const;
         const code = await request.recheck(); if (code) return code;
-        if (!snapshot.stillCurrent() || expiresAt <= Date.now() + 60_000) return 'region_auth_required' as const;
+        if (signal.aborted) return 'cancelled' as const;
+        if (!snapshot.stillCurrent() || !fresh(expiresAt)) return 'region_auth_required' as const;
         return undefined;
       };
       const code = await stillCurrent(); if (code) throw new BytedcliBrokerError(code);
       return Object.freeze({ realm: 'gdpr', jwt, kind, source: 'machine', region: 'cn', expiresAt,
-        // Credential-source fingerprint; deliberately not a claimed account subject.
         accountFingerprint: bytedcliSafeFingerprint(['gdpr', 'host-operator-machine-cache', machineFile, jwt]), stillCurrent });
     } catch (error) {
+      if (request.signal.aborted) throw new BytedcliBrokerError('cancelled');
       if (error instanceof BytedcliBrokerError) throw error;
+      if (error instanceof FileLockTimeoutError) throw new BytedcliBrokerError('timeout');
       throw new BytedcliBrokerError('region_auth_required');
     }
   };
