@@ -527,6 +527,7 @@ function writeMetaExclusive(files: TraceFiles, meta: DiskMeta): void {
   let closed = false;
   try {
     writeFileSync(fd, data, 'utf8');
+    fchmodSync(fd, 0o600);
     fsyncSync(fd);
   } catch (error) {
     try { closeSync(fd); closed = true; } catch {}
@@ -536,6 +537,10 @@ function writeMetaExclusive(files: TraceFiles, meta: DiskMeta): void {
     if (!closed) closeSync(fd);
   }
   if (files.fd !== undefined) fsyncSync(files.fd);
+  else if (process.platform !== 'win32') {
+    const directoryFd = openSync(files.dir, 'r');
+    try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+  }
 }
 
 /** An improvement can span multiple sessions. Store its receipt at the Oncall trace root. */
@@ -650,7 +655,7 @@ function sessionTracePath(root: string, session: TraceSession, title: string, no
   const pad = (part: number) => String(part).padStart(2, '0');
   const day = `${time.getFullYear()}-${pad(time.getMonth() + 1)}-${pad(time.getDate())}`;
   const clock = [time.getHours(), time.getMinutes(), time.getSeconds()].map(pad).join('');
-  const clean = (value: string) => scrubTraceText(value).replace(/[^\p{L}\p{N}_-]+/gu, '-')
+  const clean = (value: string) => scrubTraceText(value.normalize('NFC')).replace(/[^\p{L}\p{N}_-]+/gu, '-')
     .replace(/-+/g, '-').replace(/^-|-$/g, '');
   const slug = Array.from(clean(title)).slice(0, 32).join('') || `chat-${clean(session.chatId.slice(-6))}`;
   const id = session.sessionId.slice(0, 8).replace(/[^A-Za-z0-9_-]/g, '_');
@@ -923,7 +928,10 @@ function prepareSessionOncallTraceDir({
     };
 
     if (!existingPath) {
-      if (pendingTraceWrites.has(target)) throw new Error('session_trace_lock_busy');
+      // Do not reject on the in-process queued-write map alone: its entry can
+      // exist while the OS lock is free (between queued retries / before the
+      // first lock open). The file lock below is the real mutual-exclusion
+      // boundary, and Pass 1 claims an already-owned, identity-matching dir.
       return withFileLockSync(
         target,
         () => withAllocatedSessionTraceDir(root, basePath!, bot, session, (path, files, claimedMeta) =>

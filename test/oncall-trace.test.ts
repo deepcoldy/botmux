@@ -215,6 +215,17 @@ describe('Oncall trace selection and path validation', () => {
     expect(suggestOncallTraceDir('', 'Café')).toBe(suggestOncallTraceDir('', 'Cafe\u0301'));
   });
 
+  it('reuses the same session directory for NFC and NFD chat titles before persistence', () => {
+    const nfc = ensureSessionOncallTraceDir({
+      bot, session: { ...session, chatDisplayName: 'Café' }, protection, now: start,
+    });
+    const nfd = ensureSessionOncallTraceDir({
+      bot, session: { ...session, chatDisplayName: 'Cafe\u0301' }, protection, now: start,
+    });
+    expect(nfc).toContain('-Café-abcdefgh');
+    expect(nfd).toBe(nfc);
+  });
+
   it('falls back to -2..-32 on directory collision without overwriting occupied dirs or symlinks, and reuses own dir', () => {
     const root = bot.defaultOncall!.traceDir!;
     const day = join(root, '2026-12-07');
@@ -445,6 +456,48 @@ describe('Oncall trace selection and path validation', () => {
       expect(refreshed.model).toBe('refreshed-model');
       expect(refreshed.updatedAt).toBe(start.toISOString());
     } finally {
+      __testOnly_setBeforeOpenCreatedSessionTraceDir(undefined);
+    }
+  });
+
+  it('claims the owned directory when an in-process queued write exists but the OS lock is free', async () => {
+    // Reproduces the rollback / forked-session overlap: the live session already
+    // allocated its directory and wrote meta.json, then a session-store failure
+    // rolled oncallTraceDir back while a queued settlement is still in flight.
+    // A fresh session object with the same id but no directory must claim the
+    // owned dir instead of being rejected by the in-process queued-write map.
+    const root = bot.defaultOncall!.traceDir!;
+    const basePath = join(root, '2026-12-07', '20261207-080910-业务-Ops-abcdefgh');
+    const live = { ...session };
+    const first = ensureSessionOncallTraceDir({ bot, session: live, protection, model: 'm', now: start });
+    expect(first).toBe(basePath);
+    live.oncallTraceDir = first;
+
+    // Fire without awaiting: withQueuedTraceLock inserts the map entry on its
+    // synchronous prefix, before its async IIFE opens the OS lock file.
+    const queued = recordOncallTraceTurn({
+      bot, session: { ...live }, protection, now: start,
+      turn: { turnId: 'map-window-1', dispatchAttempt: 1, senderOpenId: 'ou_sender', status: 'completed' },
+    }).catch(() => {});
+
+    const stale = { ...session };
+    const inWindow = ensureSessionOncallTraceDir({ bot, session: stale, protection, model: 'm', now: start });
+    expect(inWindow).toBe(basePath);
+    expect(existsSync(`${basePath}-2`)).toBe(false);
+    expect(readMeta(basePath).sessionId).toBe(session.sessionId);
+
+    await queued;
+  });
+
+  it('restores owner-only permissions on the first meta write under a restrictive umask', () => {
+    const previousUmask = process.umask();
+    __testOnly_setBeforeOpenCreatedSessionTraceDir(() => { process.umask(0o777); });
+    try {
+      const allocated = ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, now: start });
+      expect(allocated).toBeDefined();
+      expect(statSync(join(allocated!, 'meta.json')).mode & 0o777).toBe(0o600);
+    } finally {
+      process.umask(previousUmask);
       __testOnly_setBeforeOpenCreatedSessionTraceDir(undefined);
     }
   });
