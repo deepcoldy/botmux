@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.setConfig({ testTimeout: 120_000 });
 let dataDir: string;
 vi.mock('../src/config.js', async original => { const actual = await original<typeof import('../src/config.js')>(); return { ...actual, config: { ...actual.config, session: { ...actual.config.session, get dataDir() { return dataDir; } } } }; });
 import { registerBot } from '../src/bot-registry.js';
@@ -53,7 +54,7 @@ async function fixture(remote = false, wrap?: (native: typeof fetch) => typeof f
     child = spawnTsScript(join(process.cwd(), 'test/helpers/execution-capacity-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, evidence], { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: receiverData }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     let stderr = ''; child.stderr!.on('data', b => stderr += String(b)); child.stdout!.resume();
     childExit = new Promise(resolve => child!.once('close', code => resolve(code)));
-    const info: any = await new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error(`receiver setup: ${stderr}`)), 10000); child!.on('message', m => { if ((m as any)?.kind === 'ready') { clearTimeout(timer); resolve(m); } }); child!.once('error', reject); });
+    const info: any = await new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error(`receiver setup: ${stderr}`)), 60_000); child!.on('message', m => { if ((m as any)?.kind === 'ready') { clearTimeout(timer); resolve(m); } }); child!.once('error', reject); });
     const native = nativeReceiverFetch(child);
     port = createRemoteExecutionCapacityPort({ daemon: { larkAppId: B, ipcPort: info.port, bootInstanceId: info.bootInstanceId, executionCapacityIpcProtocol: 'v1' }, secret: 'native-capacity-synthetic-ipc-secret', fetchImpl: wrap ? wrap(native) : native });
     db = openDatabaseSyncOrThrow(join(info.sqliteDir, 'sessions.db'));

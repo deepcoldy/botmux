@@ -226,6 +226,7 @@ import {
   isAuthoritativeSubmitSendMarker,
 } from '../../src/services/submit-confirmation.js';
 import { sanitizeClaudeInput } from '../../src/adapters/cli/claude-code.js';
+import { normaliseForFingerprint } from '../../src/services/claude-transcript.js';
 import { removePromptContextForTurn, rekeyPromptContextWithFallback, writePromptContext } from '../../src/services/prompt-context-store.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../../src/core/local-passthrough-turn.js';
 import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
@@ -1017,6 +1018,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // module function; the with(scope) slice cannot see worker.ts imports.
     if (key === 'prepareTraexPasteContext') return prepareTraexPasteContext;
     if (key === 'sanitizeClaudeInput') return sanitizeClaudeInput;
+    if (key === 'normaliseForFingerprint') return normaliseForFingerprint;
     if (key === 'rekeyPromptContextWithFallback') return rekeyPromptContextWithFallback;
     if (key === 'removePromptContextForTurn') return removePromptContextForTurn;
     if (key === 'writePromptContext') return writePromptContext;

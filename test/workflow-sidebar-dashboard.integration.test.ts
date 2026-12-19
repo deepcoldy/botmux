@@ -28,7 +28,7 @@ import { spawnTsScript } from './helpers/ts-runner.js';
 import { loadOrCreatePersistedToken } from '../src/dashboard/auth.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
 import { dashboardH5LoginAvailable, dashboardH5PresencePath } from '../src/core/dashboard-h5-presence.js';
-import { cleanupBotRuns } from './helpers/v3-external-harness.js';
+import { cleanupBotRuns, COMPOSITE_CLEANUP_HOOK_TIMEOUT_MS } from './helpers/v3-external-harness.js';
 import { copyRunInto, SIDEBAR_CHAT, SIDEBAR_MAIN, SECRET_REASON, sidebarRun } from './helpers/workflow-sidebar-fixture.js';
 
 const DASHBOARD_ENTRY = resolve('src/index-dashboard.ts');
@@ -78,7 +78,9 @@ describe('workflow sidebar inside the real dashboard', () => {
     if (rootDir) rmSync(rootDir, { recursive: true, force: true });
     rootDir = '';
     await cleanupBotRuns();
-  });
+    // stopChild 的 SIGKILL 宽限最长 10s，再加 22s 清理预算会越过全局 30s
+    // hookTimeout；显式放宽整个复合 hook，真实 ENOTEMPTY 才能浮出（#3245）。
+  }, COMPOSITE_CLEANUP_HOOK_TIMEOUT_MS);
 
   /** Isolated HOME, one bot-executed run, a fake main-bot daemon, the real dashboard. */
   async function boot(opts: {
