@@ -91,11 +91,15 @@ async function startWorker(opts: {
   fullLogExists?: boolean;
   holdReady?: boolean;
   // Write transcript_full.jsonl before transcript.jsonl for every turn. The
-  // bridge prefers the full log, so this removes the compact-only bind window
-  // that otherwise lets a truncated compact final win under scheduler load
-  // (see #5063). The compact-first ordering stays covered by the dedicated
-  // compact-bind test, which deliberately delays the full log.
+  // bridge prefers the full log at bind time, so this makes full-reply
+  // delivery deterministic. The real agy order is compact-first; that order is
+  // covered by the delayed-full compact-bind test and the adopted degradation
+  // test below.
   fullFirst?: boolean;
+  // Delay (ms) of the full-log write for turns n >= 2 after the compact write.
+  // Defaults to the fixture's usual 3 ms. Large values force the compact
+  // truncated candidate to be released as the degradation contract.
+  followupFullDelayMs?: number;
 }) {
   const sessionId = `agy-full-${randomUUID()}`;
   const root = mkdtempSync(join(tmpdir(), 'botmux-agy-full-'));
@@ -214,13 +218,13 @@ function submit(n, payload) {
       setTimeout(() => {
         fs.appendFileSync(compact, compactRecord);
         if (!${opts.holdReady === true}) setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), 300);
-      }, n === 1 ? fullDelayMs : 3);
+      }, n === 1 ? fullDelayMs : ${opts.followupFullDelayMs ?? 3});
     } else {
       fs.appendFileSync(compact, compactRecord);
       setTimeout(() => {
         fs.appendFileSync(full, fullRecord);
         if (!${opts.holdReady === true}) setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), 300);
-      }, n === 1 ? fullDelayMs : 3);
+      }, n === 1 ? fullDelayMs : ${opts.followupFullDelayMs ?? 3});
     }
   }, 300);
 }
@@ -330,9 +334,11 @@ describe('worker harvests Antigravity replies from transcript_full.jsonl', () =>
     { seedHistory: true, rotate: false },
     { seedHistory: false, rotate: false },
     { seedHistory: true, rotate: true },
-  ])('posts the adopted pane replies once (existing transcript: $seedHistory, switch: $rotate)', async ({ seedHistory, rotate }) => {
-    // Full-first writes make the bridge bind the untruncated log deterministically
-    // for both turns; the compact-first race is covered by the delayed-full test.
+  ])('delivers complete adopted replies once when the full log is bound first (existing transcript: $seedHistory, switch: $rotate)', async ({ seedHistory, rotate }) => {
+    // Deterministic full-delivery contract: the fixture writes the FULL record
+    // first, so the bridge binds the untruncated log instead of racing the
+    // compact->full gap. The real compact-first order is pinned separately by
+    // the adopted degradation test below.
     const worker = await startWorker({ fullDelayMs: 3, adopt: true, seedHistory, fullFirst: true });
     await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.output, 15_000);
     expect(worker.finals()).toHaveLength(0);
@@ -362,6 +368,48 @@ describe('worker harvests Antigravity replies from transcript_full.jsonl', () =>
     );
     expect(worker.adoptCliPid && processAlive(worker.adoptCliPid)).toBe(true);
   }, 45_000);
+
+  // Real agy writes compact first and the full record a few ms later. When the
+  // full log is delayed past the quiet release window (extreme scheduler load
+  // can stretch the gap), the compact truncated candidate is released as the
+  // degradation terminal. That final is terminal for the turn — the later full
+  // log does not produce a corrective second final — so pin both the degraded
+  // content and exactly-once delivery. The full-reply contract for a timely
+  // full log is covered by the full-first scenario above. A production
+  // wait/upgrade that promotes the compact candidate to the full text will make
+  // this test fail and should replace this pin with an upgrade assertion.
+  it.skipIf(!hasTmux)('pins adopted compact-first degradation and exactly-once after /new when the follow-up full log is late', async () => {
+    // After /new the fake CLI moves to a fresh conversation directory whose
+    // full log does not exist yet, so the bridge can bind compact first. This
+    // is the exact rebind window behind #5063. Without a /new rotation the
+    // seeded conversation is already bound to its full log.
+    const worker = await startWorker({
+      fullDelayMs: 3, adopt: true, seedHistory: true, followupFullDelayMs: 5_000,
+    });
+    await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.output, 15_000);
+    expect(worker.finals()).toHaveLength(0);
+    worker.child.send({ type: 'message', content: 'First message from Lark', turnId: 'om_adopted' } satisfies DaemonToWorker);
+    await waitFor(() => worker.finals().length > 0, worker.output, 20_000);
+    expect(worker.finals()[0]).toEqual(expect.objectContaining({
+      turnId: 'om_adopted', replyModel: 'gemini-4-carbon-high',
+    }));
+    await worker.switchConversation();
+    worker.child.send({
+      type: 'message', content: 'Second message from Lark', turnId: 'om_adopted_followup',
+    } satisfies DaemonToWorker);
+    await waitFor(() => worker.finals().length > 1, worker.output, 40_000);
+    const second = worker.finals()[1]!;
+    expect(second.turnId).toBe('om_adopted_followup');
+    expect(second.replyModel).toBe('gemini-4-carbon-low');
+    expect(second.content).toContain(ANTIGRAVITY_TRUNCATED_REPLY_NOTICE);
+    expect(second.content).not.toContain('SECOND-MIDDLE-ONLY');
+    // The full log has landed by the time the degraded terminal is released
+    // (the ready marker follows the full write); settle past a few poll ticks
+    // and prove no corrective final is appended for the same turn.
+    await new Promise(r => setTimeout(r, 3_000));
+    expect(worker.finals().slice(1)).toHaveLength(1);
+    expect(worker.finals().slice(1)[0]).toMatchObject({ turnId: 'om_adopted_followup' });
+  }, 75_000);
 
   it.skipIf(!hasTmux)('keeps a local terminal turn out of the active Lark thinking bubble', async () => {
     const worker = await startWorker({ fullDelayMs: 3, adopt: true, holdReady: true });
