@@ -2584,6 +2584,85 @@ describe('BridgeTurnQueue — Claude-stripped invisible input attribution', () =
   });
 });
 
+describe('BridgeTurnQueue — stripped fingerprint cannot steal across pending marks', () => {
+  const CARRIER = '\u2063';
+  // A short carrier-laden mark whose stripped fingerprint collapses to five
+  // visible characters. This is the journal-restore shape the U+2063 fix adds
+  // a sanitized exact variant for.
+  const shortCarrierRaw = '查卡片正文' + CARRIER.repeat(13);
+  const distinctLongRaw = '查卡片正文里第三段关于重试预算的说明请提炼成三点给我';
+  const cleaned = (raw: string) => raw.replace(/[\u2060-\u2064]/g, '');
+  const t0 = Date.parse('2026-12-20T01:00:00Z');
+
+  function ingestOne(q: BridgeTurnQueue, text: string) {
+    q.ingest([user('u-steal', text), assistant('a-steal', 'answer')]);
+  }
+
+  it('does not bind a distinct later mark event to the short carrier head', () => {
+    const starts: unknown[] = [];
+    const q = new BridgeTurnQueue(undefined, undefined, (turn, evidence) => starts.push([turn.turnId, evidence]));
+    q.mark('om_SHORT', makeFingerprint(shortCarrierRaw), t0, normaliseForFingerprint(shortCarrierRaw), undefined, {
+      restoredFromJournal: true,
+      extraExactContents: [normaliseForFingerprint(cleaned(shortCarrierRaw))],
+    });
+    q.mark('om_LONG', makeFingerprint(distinctLongRaw), t0 + 1, normaliseForFingerprint(distinctLongRaw));
+
+    ingestOne(q, cleaned(distinctLongRaw));
+
+    // The head mark must not steal the later mark's event/answer.
+    expect(starts).toEqual([]);
+    const ready = q.drainEmittable();
+    expect(ready.map(turn => turn.turnId)).toEqual(['local-u-steal']);
+    expect(ready[0]?.isLocal).toBe(true);
+    // Both durable marks stay pending for later authoritative resolution.
+    expect(q.peek().map(turn => turn.turnId)).toEqual(['om_SHORT', 'om_LONG']);
+  });
+
+  it('fails open when two unscoped marks share one stripped identity', () => {
+    // Raw spellings differ only by invisible characters; after stripping they
+    // are the same complete identity, so the JSONL cannot tell them apart.
+    const rawA = '相同正文' + CARRIER.repeat(13);
+    const rawB = '相同正文' + '\u2064'.repeat(13);
+    const starts: unknown[] = [];
+    const q = new BridgeTurnQueue(undefined, undefined, (turn, evidence) => starts.push([turn.turnId, evidence]));
+    for (const [id, raw] of [['om_A', rawA], ['om_B', rawB]] as const) {
+      q.mark(id, makeFingerprint(raw), t0, normaliseForFingerprint(raw), undefined, {
+        restoredFromJournal: true,
+        extraExactContents: [normaliseForFingerprint(cleaned(raw))],
+      });
+    }
+
+    ingestOne(q, cleaned(rawA));
+
+    // No FIFO head bind with an exact=true receipt; fall back to local.
+    expect(starts).toEqual([]);
+    const ready = q.drainEmittable();
+    expect(ready.map(turn => turn.turnId)).toEqual(['local-u-steal']);
+    expect(ready[0]?.isLocal).toBe(true);
+    expect(q.peek().map(turn => turn.turnId)).toEqual(['om_A', 'om_B']);
+  });
+
+  it('still binds the genuine short carrier owner via its exact variant', () => {
+    // Positive control: the weak stripped prefix is allowed when exact equality
+    // corroborates that this event is the mark's own cleaned spelling.
+    const starts: unknown[] = [];
+    const q = new BridgeTurnQueue(undefined, undefined, (turn, evidence) => starts.push([turn.turnId, evidence]));
+    q.mark('om_OWNER', makeFingerprint(shortCarrierRaw), t0, normaliseForFingerprint(shortCarrierRaw), undefined, {
+      restoredFromJournal: true,
+      extraExactContents: [normaliseForFingerprint(cleaned(shortCarrierRaw))],
+    });
+
+    ingestOne(q, cleaned(shortCarrierRaw));
+
+    expect(starts.map(([id, evidence]) => [id, (evidence as any).exactContentMatch]))
+      .toEqual([['om_OWNER', true]]);
+    const ready = q.drainEmittable();
+    expect(ready.map(turn => turn.turnId)).toEqual(['om_OWNER']);
+    expect(ready[0]?.isLocal).not.toBe(true);
+    expect(ready[0]).toMatchObject({ exactContentMatch: true, assistantUuids: ['a-steal'] });
+  });
+});
+
 /** Local helper: full normalised content (what the worker stores as
  *  contentNormalized), distinct from the 30-char makeFingerprint. */
 function makeFingerprintFull(message: string): string {

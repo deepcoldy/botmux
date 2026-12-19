@@ -652,7 +652,19 @@ interface TranscriptMarkMatch {
   residueOnlyMatch: boolean;
   /** A strong bind that exists only because the residue candidate was considered. */
   residueOnlyStrongMatch: boolean;
+  /** The untouched raw fingerprint itself matched the legacy candidate. */
+  legacyRawFingerprintMatch: boolean;
+  /** The legacy candidate matched ONLY through the invisible-stripped prefix. */
+  legacyStrippedOnlyFingerprintMatch: boolean;
+  /** Visible length of the stripped prefix (0 when stripping changes nothing). */
+  strippedFingerprintLength: number;
 }
+
+/** A stripped fingerprint shorter than this is not a specific enough substring
+ * on its own: stripping a trailing purpose carrier can collapse a short mark to
+ * a handful of visible characters that also occur in an unrelated local/terminal
+ * event. Such a bind still proceeds when exact/truncation proof corroborates it. */
+const STRIPPED_FINGERPRINT_MIN_BIND_CHARS = 10;
 
 /** Compare transcript text against a legacy mark without weakening mark identity.
  * Candidate zero remains the raw legacy value for full-content classification.
@@ -667,16 +679,27 @@ function matchTranscriptAgainstMark(
   const candidates = candidateSet.candidates;
   const legacy = candidates.slice(0, 1);
   const residue = candidates.slice(1);
+  const rawFingerprint = contentFingerprint;
+  const strippedFingerprint = contentFingerprint === undefined
+    ? undefined
+    : contentFingerprint.replace(CLAUDE_STRIPPED_INVISIBLE_RE, '');
+  const hasDistinctStrippedFingerprint = !!strippedFingerprint
+    && strippedFingerprint.length > 0
+    && strippedFingerprint !== rawFingerprint;
   // The persisted mark predates (or deliberately preserves) the logical input's
   // raw spelling, while Claude may already have stripped invisible characters
   // from the transcript. Compare both prefix forms without rewriting the raw
   // full-content identity used by exact-consumption evidence.
   const fingerprints = contentFingerprint === undefined ? [] : [...new Set([
     contentFingerprint,
-    contentFingerprint.replace(CLAUDE_STRIPPED_INVISIBLE_RE, ''),
+    ...(hasDistinctStrippedFingerprint ? [strippedFingerprint!] : []),
   ].filter(value => value.length > 0))];
   const fingerprint = (texts: readonly string[]) => fingerprints.length > 0
     && texts.some(text => fingerprints.some(value => text.includes(value)));
+  const rawFingerprintMatch = (texts: readonly string[]) => !!rawFingerprint
+    && texts.some(text => text.includes(rawFingerprint));
+  const strippedFingerprintMatch = (texts: readonly string[]) => !!hasDistinctStrippedFingerprint
+    && texts.some(text => text.includes(strippedFingerprint!));
   const full = (texts: readonly string[]) => !!contentNormalized
     && texts.some(text => text.includes(contentNormalized));
   const exact = (texts: readonly string[]) => (!!contentNormalized || (extraExactContents?.length ?? 0) > 0)
@@ -684,6 +707,8 @@ function matchTranscriptAgainstMark(
       || (extraExactContents?.includes(text) ?? false));
   const truncated = (texts: readonly string[]) => texts.some(text => isTruncatedMatch(text, contentNormalized));
   const legacyFingerprintMatch = fingerprint(legacy);
+  const legacyRawFingerprintMatch = rawFingerprintMatch(legacy);
+  const legacyStrippedFingerprintMatch = strippedFingerprintMatch(legacy);
   const legacyFull = full(legacy);
   const legacyExact = exact(candidateSet.exactCandidates);
   const legacyTruncationMatch = truncated(legacy);
@@ -700,6 +725,9 @@ function matchTranscriptAgainstMark(
     legacyExactContentMatch: legacyExact,
     residueOnlyMatch: !legacyMatch && (residueFingerprintMatch || residueTruncationMatch),
     residueOnlyStrongMatch: !legacyStrongMatch && (residueFull || residueTruncationMatch),
+    legacyRawFingerprintMatch,
+    legacyStrippedOnlyFingerprintMatch: legacyStrippedFingerprintMatch && !legacyRawFingerprintMatch,
+    strippedFingerprintLength: strippedFingerprint?.length ?? 0,
   };
 }
 
@@ -741,6 +769,31 @@ function residueAttributionConflictTurns(
     if (head.match.residueOnlyMatch || other.match.residueOnlyStrongMatch) conflict.push(other.turn);
   }
   return conflict.length > 0 ? [head.turn, ...conflict] : [];
+}
+
+/** Other pending marks whose WHOLE identity (raw normalised content or a
+ *  validated sanitized exact variant) equals this same transcript event. When
+ *  two marks are content-identical after invisible-character stripping, the
+ *  JSONL record carries no identity that distinguishes them; content must not
+ *  FIFO-bind the head. Callers fail open to a local turn. */
+function exactAttributionSiblings(
+  evaluations: readonly MarkMatchEvaluation[],
+  head: MarkMatchEvaluation,
+): BridgePendingTurn[] {
+  return evaluations
+    .filter(item => item.turn !== head.turn && item.match.legacyExactContentMatch)
+    .map(item => item.turn);
+}
+
+/** A stripped-prefix-only fingerprint is a safe bind proof only when it is
+ *  long enough to be specific or is corroborated by exact/truncation evidence.
+ *  The raw 30-char fingerprint and residue-tolerant matches keep their existing
+ *  behaviour; this gate applies solely to the new invisible-stripped prefix. */
+function strippedFingerprintBindAllowed(match: TranscriptMarkMatch): boolean {
+  if (!match.legacyStrippedOnlyFingerprintMatch) return true;
+  return match.legacyExactContentMatch
+    || match.truncationMatch
+    || match.strippedFingerprintLength >= STRIPPED_FINGERPRINT_MIN_BIND_CHARS;
 }
 
 /** How a transcript user/queued-command record bound a pending Lark turn.
@@ -3451,8 +3504,12 @@ export class BridgeTurnQueue {
     const eventTimeMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
     const conflict = residueAttributionConflictTurns(evaluations, evaluation);
     if (conflict.length > 0) this.noteResidueConflict(conflict, eventTimeMs);
+    const exactAmbiguous = exactAttributionSiblings(evaluations, evaluation).length > 0;
+    const weakStrippedBind = evaluation.match.fingerprintMatch
+      && !strippedFingerprintBindAllowed(evaluation.match);
     if (next.capacityObservation || next.nativeAttributionScope ? !evaluation.match.legacyExactContentMatch
-      : ((!evaluation.match.fingerprintMatch && !evaluation.match.truncationMatch) || conflict.length > 0)) return false;
+      : ((!evaluation.match.fingerprintMatch && !evaluation.match.truncationMatch)
+        || conflict.length > 0 || exactAmbiguous || weakStrippedBind)) return false;
     const fullContentMatch = next.capacityObservation || next.nativeAttributionScope ? true : evaluation.match.legacyFullContentMatch;
     const exactContentMatch = evaluation.match.legacyExactContentMatch;
     next.started = true;
@@ -3619,10 +3676,14 @@ export class BridgeTurnQueue {
         const match = evaluation.match;
         const conflict = residueAttributionConflictTurns(evaluations, evaluation);
         if (conflict.length > 0) this.noteResidueConflict(conflict, eventTimeMs);
-        const ambiguous = conflict.length > 0;
+        // Two pending marks that both equal this event's complete identity
+        // (e.g. raw spellings differing only by stripped invisible characters)
+        // are content-indistinguishable: never FIFO-bind the head.
+        const exactSiblings = exactAttributionSiblings(evaluations, evaluation);
+        const ambiguous = conflict.length > 0 || exactSiblings.length > 0;
         fullContentMatch = match.legacyFullContentMatch;
         exactContentMatch = match.legacyExactContentMatch;
-        if (!ambiguous && match.fingerprintMatch) {
+        if (!ambiguous && match.fingerprintMatch && strippedFingerprintBindAllowed(match)) {
           next.started = true;
           if (!next.sourceJsonlPath) next.sourceJsonlPath = sourceJsonlPath;
           next.markTimeMs = eventTimeMs;
