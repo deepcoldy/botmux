@@ -155,6 +155,9 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
     options.stderr(decodeBytedcliBase64(response.stderrBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
     if(response.errorCode){
       options.stderr(Buffer.from(`bytedcli: ${response.errorCode} (requestId=${requestId})\n`));
+      if (response.errorCode === 'gdpr_login_required') {
+        options.stderr(Buffer.from('bytedcli: 宿主 GDPR 登录已失效或尚未授权，请管理员在宿主配置的 DoAs identity directory 下重新登录后重试。\n'));
+      }
       const details = [ ...(response.failureCode ? [`failureCode=${response.failureCode}`] : []),
         ...(response.upstream?.httpStatus !== undefined ? [`httpStatus=${response.upstream.httpStatus}`] : []),
         ...(response.upstream?.businessCode !== undefined ? [`businessCode=${response.upstream.businessCode}`] : []),

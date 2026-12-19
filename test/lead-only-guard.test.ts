@@ -191,7 +191,11 @@ describe('guard + real bash with a dummy botmux (no side effects for bypasses)',
     chmodSync(join(bin, 'botmux'), 0o755);
     writeFileSync(join(dir, 'secret'), 'S3CRET');
     const allowed = isLeadOnlyToolCallAllowed({ tool_name: 'Bash', tool_input: { command: cmd } });
-    if (allowed) spawnSync('bash', ['-c', cmd], { cwd: dir, env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, input: '' });
+    if (allowed) {
+      const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+      delete env.BASH_ENV;
+      spawnSync('bash', ['-c', cmd], { cwd: dir, env, input: '' });
+    }
     const files = readdirSync(dir).filter(f => f !== '.calls' && f !== 'secret');
     expect(files).toEqual([]);
     expect(existsSync(join(dir, '.calls'))).toBe(allowed);

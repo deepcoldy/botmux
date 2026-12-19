@@ -27,6 +27,8 @@ import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
 import { sessionPrincipalOpenId } from '../src/core/session-principal.js';
 import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
+import { noteTurnReceived } from '../src/daemon.js';
+import * as sessionStore from '../src/services/session-store.js';
 
 const APP = 'cli_replay';
 const SID = 's-replay';
@@ -48,7 +50,7 @@ let previousDataDir: string;
 let ds: any;
 let botConfig: any;
 let grants: CredentialGrantRequest[];
-let platformGrants: (req: CredentialGrantRequest) => CredentialGrantResult;
+let platformGrants: (req: CredentialGrantRequest) => CredentialGrantResult | Promise<CredentialGrantResult>;
 
 function liveSession(): any {
   const procStart = readAttestedProcessStartIdentity(process.pid);
@@ -260,6 +262,68 @@ describe('bytedcli / codebase / git credentials outside the live turn', () => {
     const granted = await bytedcliIdentity();
     expect(granted.status).toBe(200);
     expect(granted.body.env).toContain(cloudJwt('on_alice'));
+  });
+
+  it('withholds a bot-owner principal whose promotion is revoked during publication', async () => {
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    const turnId = 'om_bot_owner_revoked';
+    let markGrantEntered!: () => void;
+    const grantEntered = new Promise<void>(resolve => { markGrantEntered = resolve; });
+    let releaseGrant!: () => void;
+    const grantGate = new Promise<void>(resolve => { releaseGrant = resolve; });
+    const immediateGrants = platformGrants;
+    platformGrants = req => {
+      if (req.tool === 'bytedcli' && req.unionId === 'on_owner') {
+        markGrantEntered();
+        return grantGate.then(() => immediateGrants(req));
+      }
+      return immediateGrants(req);
+    };
+    botConfig.triggerUserAuth.allowBotActorOwner = true;
+    // This probe is about identity, not Lark reaction delivery; keep the real
+    // noteTurnReceived entry without adding an unrelated network wait.
+    botConfig.silentTurnReactions = true;
+    ds.session.replyTargets = {
+      [turnId]: {
+        senderOpenId: SOURCE_BOT,
+        rootMessageId: 'om_root',
+        updatedAt: new Date().toISOString(),
+        participants: [{ openId: SOURCE_BOT, isBot: true }],
+      },
+    };
+    ds.managedTurnOrigin = {
+      ...ds.managedTurnOrigin,
+      turnId,
+      callerOpenId: SOURCE_BOT,
+      trustedCaller: {
+        requestUserOpenId: SOURCE_BOT,
+        requestUserUnionId: 'on_sourcebot',
+        requestLarkAppId: APP,
+        senderType: 'bot',
+        botOwner: {
+          openId: OWNER,
+          unionId: 'on_owner',
+          email: 'owner@example.com',
+          source: 'bot_config',
+        },
+      },
+    };
+
+    const preparing = noteTurnReceived(ds, turnId, undefined, undefined, turnId);
+    await grantEntered;
+    botConfig.triggerUserAuth.allowBotActorOwner = false;
+    releaseGrant();
+    await preparing;
+
+    // No live turn remains. Any principal left by the failed promotion would
+    // now be used by this detached request; the preparation grants are not part
+    // of the route assertion.
+    ds.managedTurnOrigin = undefined;
+    grants = [];
+    const response = await bytedcliIdentity();
+    expect(response.status).toBe(403);
+    expect(response.body).toMatchObject({ status: 'blocked' });
+    expect(grants).toEqual([]);
   });
 
   it('still refuses a session with no principal and no bot owner', async () => {

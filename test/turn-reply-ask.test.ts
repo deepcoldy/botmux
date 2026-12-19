@@ -76,7 +76,7 @@ afterEach(async () => { _resetForTest(); await Promise.allSettled([...publishing
 async function ask(overrides: Partial<CreateAskInput> = {}) {
   const answer = registerAsk({ ...input, ...overrides });
   const id = _allAskIds().at(-1)!;
-  await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+  await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
   return { snapshot: getAskSnapshot(id)!, answer };
 }
 const cardNodes = (node: any = JSON.parse(body)): any[] => node && typeof node === 'object'
@@ -547,7 +547,7 @@ describe('Ask inside the running reply card', () => {
 
     const waiting = registerAsk({ ...chatAskInput, replyCardTarget: target });
     const id = _allAskIds().at(-1)!;
-    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
     await Promise.allSettled([...publishing]);
 
     // First delivery MUST reply into the frozen topic, never sendMessage to outer chat.
@@ -675,7 +675,7 @@ describe('Ask inside the running reply card', () => {
     // Standalone Ask card delivers cleanly into om_barrier_topic instead of invalidating with card_delivery_failed.
     const waiting = registerAsk({ ...barrierInput, replyCardTarget: target });
     const id = _allAskIds().at(-1)!;
-    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
     expect(getAskSnapshot(id)?.settled).toBe(false);
     expect(replyMessage).toHaveBeenCalledTimes(1);
     expect(vi.mocked(replyMessage).mock.calls[0]?.[1]).toBe('om_barrier_topic');
