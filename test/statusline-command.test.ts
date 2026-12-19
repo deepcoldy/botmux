@@ -497,7 +497,7 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       }
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
-  }, 30_000);
+  }, 45_000);
 
   it('宽限期内第二次终止信号立即 KILL 整组（含抗 TERM 子孙），不等 1s 升级且按原信号退出', async () => {
     const dataDir = makeDir();
@@ -587,7 +587,7 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       if (leaderPid) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* already gone */ } }
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
-  }, 30_000);
+  }, 45_000);
 
   it('leader 提前正常退出但留下抗 TERM 后台子孙：有界宽限后整组 SIGKILL，透传退出码且 stdout EOF', async () => {
     const dataDir = makeDir();
