@@ -735,13 +735,36 @@ function transcriptCursorState(state: AntigravityTranscriptState | undefined): A
   };
 }
 
+/** Keep a bounded tail of released orphan IDs so stale notifications from old
+ *  tasks stay isolatable across flushes/turns without unbounded state growth. */
+const MAX_RELEASED_ORPHAN_IDS = 256;
+
+function boundedReleasedOrphanIds(ids: readonly string[] | undefined): string[] | undefined {
+  if (!ids?.length) return undefined;
+  const unique = [...new Set(ids)];
+  return unique.length > MAX_RELEASED_ORPHAN_IDS
+    ? unique.slice(unique.length - MAX_RELEASED_ORPHAN_IDS)
+    : unique;
+}
+
+function releasedOrphanState(state: AntigravityTranscriptState | undefined): Pick<AntigravityTranscriptState, 'releasedOrphanTaskIds'> {
+  const ids = boundedReleasedOrphanIds(state?.releasedOrphanTaskIds);
+  return ids?.length ? { releasedOrphanTaskIds: ids } : {};
+}
+
 /** Clear only turn-scoped state. Cursor identity/consumed records survive a
  *  quiet flush or an interrupted owner, otherwise the next shrink could replay
- *  the very history that the just-finished turn consumed. */
+ *  the very history that the just-finished turn consumed. Bounded released-task
+ *  provenance also survives so a stale late callback after the flush/new input
+ *  cannot settle the next turn's wait. */
 export function clearAntigravityTranscriptTurnState(
   state: AntigravityTranscriptState | undefined,
 ): AntigravityTranscriptState {
-  return { ...ignoredDaemonTaskState(state), ...transcriptCursorState(state) };
+  return {
+    ...ignoredDaemonTaskState(state),
+    ...transcriptCursorState(state),
+    ...releasedOrphanState(state),
+  };
 }
 
 const MAX_CURSOR_STEP_RANGES = 4096;
@@ -1188,7 +1211,7 @@ export function clearOrphanedAntigravityPendingTasks(
   for (const run of state.taskRuns ?? []) {
     if (run.taskId) released.add(run.taskId);
   }
-  if (released.size) next.releasedOrphanTaskIds = [...released];
+  if (released.size) next.releasedOrphanTaskIds = boundedReleasedOrphanIds([...released]);
   delete next.hasPendingTask;
   delete next.pendingTaskIds;
   delete next.hasPendingAnonymousTask;
@@ -2515,9 +2538,10 @@ function foldRecord(
     // input so a stale notification for a forcibly-released task is still
     // isolated and cannot clear the next turn's newer anonymous task.
     const carriedDaemonIds = ignoredDaemonTaskState(state);
-    const carriedReleasedIds = state.releasedOrphanTaskIds?.length
-      ? { releasedOrphanTaskIds: [...new Set(state.releasedOrphanTaskIds)] }
-      : {};
+    const carriedReleasedIds = (() => {
+      const ids = boundedReleasedOrphanIds(state.releasedOrphanTaskIds);
+      return ids?.length ? { releasedOrphanTaskIds: ids } : {};
+    })();
     if (text) {
       const nextEventTurn = adoptMode ? { sourceTurnId: uuid } : {};
       const nextState = {

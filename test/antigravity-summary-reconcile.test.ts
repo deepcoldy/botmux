@@ -13,6 +13,7 @@ import {
   parseAntigravityFooterSubagents,
 } from '../src/adapters/cli/antigravity.js';
 import {
+  clearAntigravityTranscriptTurnState,
   clearOrphanedAntigravityPendingTasks,
   confirmAntigravityOrphanScan,
   drainAntigravityTranscript,
@@ -1342,6 +1343,30 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
     expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
     expect(drained.state.hasPendingAnonymousTask).toBe(true);
+  });
+
+  it('keeps released IDs across a real final-flush cleanup and bounds them', () => {
+    const { transcriptPath } = makeFixture('transcript_full.jsonl');
+    writeFileSync(transcriptPath, '');
+    // State as if A was forcibly released and its provisional final is held.
+    const seeded: AntigravityTranscriptState = {
+      releasedOrphanTaskIds: [`${CONV_ID}/task-A`],
+      provisionalFinal: { kind: 'assistant_final', uuid: 'u1', text: 'done', timestampMs: 1 },
+      currentUserInputStep: 0,
+      hasOpenTurn: true,
+    };
+    const flushed = drainAntigravityTranscript(transcriptPath, 0, seeded, { flushTrailingFinal: true });
+    expect(flushed.events.map(e => e.kind)).toContain('assistant_final');
+    expect(flushed.state.provisionalFinal).toBeUndefined();
+    // The flush's clearAntigravityTranscriptTurnState must retain the provenance.
+    expect(flushed.state.releasedOrphanTaskIds).toContain(`${CONV_ID}/task-A`);
+
+    // Direct cleanup also keeps them, bounded to the most recent 256.
+    const many = Array.from({ length: 300 }, (_, i) => `t${i}`);
+    const cleaned = clearAntigravityTranscriptTurnState({ releasedOrphanTaskIds: many } as any);
+    expect(cleaned.releasedOrphanTaskIds).toHaveLength(256);
+    expect(cleaned.releasedOrphanTaskIds?.[0]).toBe('t44');
+    expect(cleaned.releasedOrphanTaskIds?.[255]).toBe('t299');
   });
 
   it('includes released subagent ids in provenance and refuses anonymous-only DB release', () => {
