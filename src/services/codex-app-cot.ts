@@ -52,15 +52,7 @@ function boundedUtf8Raw(value: unknown, maxChars: number, maxBytes: number): str
 function boundedAuthoritative(value: unknown, maxChars: number, maxBytes: number): string {
   const text = typeof value === 'string' ? value : '';
   if (text.trim().length === 0) return '';
-  const capped = capUtf8(boundedRaw(text, maxChars), maxBytes);
-  // A very long whitespace prefix can consume the head cap so the retained
-  // prefix is only whitespace plus the ellipsis. Leading whitespace is removed
-  // at output anyway, so re-cap after dropping it to keep the real content.
-  // This only changes the already-wrong lone-ellipsis result.
-  if (capped.trim() === '…') {
-    return capUtf8(boundedRaw(text.replace(/^\s+/, ''), maxChars), maxBytes);
-  }
-  return capped;
+  return capUtf8(boundedRaw(text, maxChars), maxBytes);
 }
 
 function appendBounded(current: string, delta: string, max: number): string {

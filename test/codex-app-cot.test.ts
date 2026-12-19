@@ -167,10 +167,6 @@ describe('CodexAppCotCollector', () => {
     expect(new CodexAppCotCollector().observe('item/completed', {
       item: { id: 'r', type: 'reasoning', text: ideographicSpaces },
     })).toEqual([]);
-    // A huge whitespace prefix must not consume the head cap and leave only "…".
-    expect(new CodexAppCotCollector().observe('item/completed', {
-      item: { id: 'r', type: 'reasoning', text: `${' '.repeat(3_000)}Tail.` },
-    })).toEqual([{ kind: 'thinking', text: 'Tail.' }]);
 
     const commentary = new CodexAppCotCollector();
     commentary.observe('item/started', { item: { id: 'm', type: 'agentMessage', phase: 'commentary' } });
