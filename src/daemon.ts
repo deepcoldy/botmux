@@ -5646,6 +5646,7 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
   const botActorOwnerOrigin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
     ? ds.managedTurnOrigin : undefined;
   const botActorOwnerCaller = botActorOwnerOrigin?.trustedCaller
+    ?? (ds.preparingInteractiveTurn?.turnId === turnId ? ds.preparingInteractiveTurn.caller : undefined)
     ?? (ds.activeInteractiveTurn?.turnId === turnId ? ds.activeInteractiveTurn.caller : undefined);
   if (isPersonActorTurnId(turnId) || hasConfiguredBotOwnerAttestation(botActorOwnerCaller)) {
     const prepareKey = JSON.stringify([ds.workerGeneration ?? null, ds.managedTurnOrigin?.dispatchAttempt ?? null]);
@@ -6327,32 +6328,45 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     || reply?.participants?.some(p => p.openId === reply.senderOpenId && p.isBot === true)
     || (ds.session.quoteTargetId === turnId && ds.session.quoteTargetSenderIsBot === true)
     ? undefined : reply?.senderOpenId;
+  const preparingListener = ds.preparingInteractiveTurn?.turnId === turnId
+    && ds.preparingInteractiveTurn.caller.observedByListener === true
+    && ds.preparingInteractiveTurn.caller.senderType === 'bot'
+    ? ds.preparingInteractiveTurn : undefined;
   const botActorOwnerEvidence = (policy: BotConfig['triggerUserAuth']) => {
     const origin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
       ? ds.managedTurnOrigin : undefined;
-    const caller = origin?.trustedCaller
+    const preparing = ds.preparingInteractiveTurn?.turnId === turnId
+      && ds.preparingInteractiveTurn.caller.observedByListener === true
+      && ds.preparingInteractiveTurn.caller.senderType === 'bot'
+      ? ds.preparingInteractiveTurn : undefined;
+    const caller = origin?.trustedCaller ?? preparing?.caller
       ?? (ds.activeInteractiveTurn?.turnId === turnId ? ds.activeInteractiveTurn.caller : undefined);
     let liveBot;
-    try { liveBot = getBot(ds.larkAppId); } catch { return { owner: undefined, origin, caller }; }
+    try { liveBot = getBot(ds.larkAppId); } catch { return { owner: undefined, origin, caller, preparing }; }
     return {
       owner: resolveConfiguredBotOwnerActor({
         policy,
         trustedCaller: caller,
-        callerOpenId: origin?.callerOpenId ?? reply?.senderOpenId,
+        callerOpenId: origin?.callerOpenId ?? preparing?.caller.requestUserOpenId ?? reply?.senderOpenId,
         speakers: origin?.speakers,
         provenanceIncomplete: origin?.provenanceIncomplete,
         blockedOpenIds: liveBot.resolvedBlockedUsers,
       }),
       origin,
       caller,
+      preparing,
     };
   };
   const botActorOwnerInitial = !delegatedIdentity && !delegationBlocked && !reply?.crossChatOrigin && !directTurnSenderOpenId
     ? botActorOwnerEvidence(botConfig.triggerUserAuth) : undefined;
   const botActorOwnerForTurn = botActorOwnerInitial?.owner;
+  if (preparingListener?.caller.botOwner && !botActorOwnerForTurn) {
+    throw new Error('listener_recovery_owner_unverified');
+  }
   const botActorOwnerWriteOrigin = botActorOwnerInitial?.owner ? {
     generation: ds.workerGeneration,
     hadManagedOrigin: !!botActorOwnerInitial.origin,
+    preparing: botActorOwnerInitial.preparing,
     turnId: botActorOwnerInitial.origin?.turnId,
     identityTurnId: botActorOwnerInitial.origin?.identityTurnId,
     dispatchAttempt: botActorOwnerInitial.origin?.dispatchAttempt,
@@ -6397,12 +6411,17 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
         return turnIsLive;
       }
       // Before the worker publishes its origin, only the exact interactive
-      // admission can keep this authority. If a live origin appears meanwhile,
-      // abandon this write; its replay republishes under the stronger fence.
+      // admission or an exact, recovery-owned preparation can keep authority.
+      const exactPreparation = botActorOwnerWriteOrigin.preparing
+        && live.preparing === botActorOwnerWriteOrigin.preparing
+        && live.preparing.caller === botActorOwnerWriteOrigin.caller
+        && ds.session.ordinaryTurnRecovery?.status === 'dispatching'
+        && ds.session.ordinaryTurnRecovery.currentTurnId === turnId;
+      const exactInteractive = ds.activeInteractiveTurn?.turnId === turnId
+        && ds.activeInteractiveTurn.caller === botActorOwnerWriteOrigin.caller;
       return !live.origin && ds.session.status === 'active'
         && !ds.terminalIdentityTurnIds?.has(turnId)
-        && ds.activeInteractiveTurn?.turnId === turnId
-        && ds.activeInteractiveTurn.caller === botActorOwnerWriteOrigin.caller;
+        && Boolean(exactPreparation || exactInteractive);
     }
     if (!personActor) return false;
     let currentBotConfig;
@@ -6433,13 +6452,22 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
   });
   const fallbackSenderOpenId = turnSenderOpenId === undefined && !delegatedIdentity && !delegationBlocked
+    && !preparingListener?.caller.botOwner
     ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) : undefined;
   const fallbackValidation = fallbackSenderOpenId ? () =>
     ds.workerGeneration === principalWorkerGeneration
     && sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) === fallbackSenderOpenId
     : undefined;
-  const publicationValidation = validateBeforeWrite || fallbackValidation
-    ? () => (validateBeforeWrite?.() ?? true) && (fallbackValidation?.() ?? true) : undefined;
+  const listenerPreparationValidation = preparingListener ? () =>
+    ds.preparingInteractiveTurn === preparingListener
+    && ds.session.status === 'active'
+    && ds.workerGeneration === principalWorkerGeneration
+    && ds.session.ordinaryTurnRecovery?.status === 'dispatching'
+    && ds.session.ordinaryTurnRecovery.currentTurnId === turnId
+    : undefined;
+  const publicationValidation = validateBeforeWrite || fallbackValidation || listenerPreparationValidation
+    ? () => (validateBeforeWrite?.() ?? true) && (fallbackValidation?.() ?? true)
+      && (listenerPreparationValidation?.() ?? true) : undefined;
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
@@ -6457,7 +6485,12 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     // The write fence already removed any partial publication. Clear its
     // baseline too so a later live origin may retry instead of reusing absence.
     if (ownerPersonalAllowedAtStart || botActorOwnerForTurn) ds.lastPublishedIdentityModel = undefined;
+    if (botActorOwnerWriteOrigin?.preparing) throw new Error('listener_recovery_preparation_superseded');
     return;
+  }
+  if (listenerPreparationValidation && !listenerPreparationValidation()) {
+    ds.lastPublishedIdentityModel = undefined;
+    throw new Error('listener_recovery_preparation_superseded');
   }
   // An external or workflow turn is unattended too: credentials in force end its lapse.
   if (turnSenderOpenId && !delegatedIdentity && isUnattendedIdentityTurnId(turnId)) {
@@ -41588,7 +41621,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         try { cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous), terminal.turnId); }
         catch (error) { logger.error(`[restart] Could not retire task checkpoint: ${error instanceof Error ? error.message : String(error)}`); }
       }
-      const originalFailedCaller = failedTurnCaller(ds, terminal.turnId);
+      const originalFailedCaller = failedTurnCaller(ds, terminal.turnId, context);
       const originalFailedSilent = isSilentScheduledTurn(ds, terminal.turnId);
       // Queue ACKs do not prove consumption. Only a matching completed native
       // turn confirms that this exact frozen input reached this conversation.
@@ -41674,7 +41707,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // turn-completion enqueue above). Exact input ownership skips type-ahead
       // scenarios where a newer turn already owns the captured prompt.
       try {
-        if (!internalParentDeliveryPending) recordFailedTurnTerminal(ds, terminal, { workerGeneration: context.workerGeneration,
+        if (!internalParentDeliveryPending) recordFailedTurnTerminal(ds, terminal, { ...context,
           caller: originalFailedCaller, silent: originalFailedSilent });
       } catch (err) {
         logger.error(`[retry] failed to record lastFailedTurn for ${terminal.turnId.slice(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);

@@ -38,6 +38,8 @@ export function appRecoveryHarness(config: Record<string, any> = {}, sessionOver
     // Live status-card label refresh on every recovery write; no card here.
     refreshOrdinaryRecoveryWaitCard: vi.fn(),
   };
+  scope.listenerRecoveryEnabled = loadWorkerPoolFunction('listenerRecoveryEnabled', scope);
+  scope.codexTurnSwitches = loadWorkerPoolFunction('codexTurnSwitches', scope);
   scope.ordinaryTurnRecoveryEligible = loadWorkerPoolFunction('ordinaryTurnRecoveryEligible', scope);
   scope.codexSessionOwnedErrorCodes = loadWorkerPoolFunction('codexSessionOwnedErrorCodes', scope);
   const attach = loadWorkerPoolFunction('ensureOrdinaryTurnRecoveryAttached', scope);

@@ -228,6 +228,9 @@ function currentCodexProfile(launch: ReviewLaunch, dataDir: string, source: stri
 // Keep the Bot's profile and provider, while configuring the app-server to
 // start an ephemeral thread with no execution environment or capability roots.
 const { cli_auth_credentials_store: _authStore, ...codexReviewConfig } = parseToml(CONSTRAINED_CODEX_CONFIG);
+// TRAE parses each agents entry as a named AgentRoleToml record, so Codex's
+// agents.enabled=false cannot be replayed. Keep the feature/tool restrictions.
+const { agents: _codexAgents, ...traexReviewConfig } = codexReviewConfig;
 const codexReviewOverrides = [
   '-c', 'features.hooks=false',
   '-c', 'features.plugins=false',
@@ -420,7 +423,8 @@ async function appServerReview(options: AppServerReviewInput): Promise<string> {
       runtimeWorkspaceRoots: [], selectedCapabilityRoots: [], environments: [],
       dynamicTools: null, baseInstructions: system, developerInstructions: '',
       ...(launch.model ? { model: launch.model } : {}),
-      config: { ...codexReviewConfig, mcp_servers, model_catalog_json: catalogPath },
+      config: { ...(launch.cliId === 'traex' ? traexReviewConfig : codexReviewConfig),
+        mcp_servers, model_catalog_json: catalogPath },
     });
     if (typeof started?.thread?.id !== 'string' || started.thread.ephemeral !== true
       || (launch.model !== undefined && started.model !== launch.model)

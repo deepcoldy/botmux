@@ -101,6 +101,12 @@ function world(opts: {
   allowBotActorOwner?: boolean;
   /** The reply target records a bot participant as its sender (peer-bot turn shape). */
   botReplyParticipant?: boolean;
+  /** Canonical-rebound listener continuation in its exact preparation window. */
+  preparingRecovery?: {
+    originalTurnId: string;
+    trustedCaller: any;
+    principalOpenId?: string;
+  };
   /** Host-attested bot caller carrying a minted botOwner for the bot-actor branch. */
   botActor?: {
     trustedCaller: unknown;
@@ -132,7 +138,8 @@ function world(opts: {
     chatType: 'p2p',
     workerGeneration: 2,
     managedTurnOrigin: {
-      turnId: TURN,
+      turnId: opts.preparingRecovery?.originalTurnId ?? TURN,
+      ...(opts.preparingRecovery ? { identityTurnId: opts.preparingRecovery.originalTurnId } : {}),
       ...(opts.botActor ? {
         callerOpenId: 'ou_sourcebot',
         trustedCaller: opts.botActor.trustedCaller,
@@ -140,10 +147,23 @@ function world(opts: {
         ...(opts.botActor.provenanceIncomplete ? { provenanceIncomplete: true } : {}),
       } : {}),
     },
+    ...(opts.preparingRecovery ? {
+      preparingInteractiveTurn: {
+        turnId: TURN,
+        caller: { ...opts.preparingRecovery.trustedCaller, observedByListener: true as const },
+        identityRebound: true as const,
+      },
+    } : {}),
     worker: { killed: false },
     session: {
       sessionId: SESSION,
       status: 'active',
+      ...(opts.preparingRecovery ? { ordinaryTurnRecovery: {
+        logicalTurnId: opts.preparingRecovery.originalTurnId,
+        currentTurnId: TURN,
+        continuationsStarted: 1,
+        status: 'dispatching',
+      } } : {}),
       replyTargets: {
         [TURN]: opts.botReplyParticipant
           ? { senderOpenId: 'ou_sourcebot', participants: [{ openId: 'ou_sourcebot', isBot: true }] }
@@ -193,7 +213,7 @@ function world(opts: {
     getLarkToolDelegation,
     // These direct-mode slices carry no hosted event source.
     bindHostedTurnSource: () => {},
-    noteSessionPrincipal: () => {}, sessionPrincipalOpenId: () => undefined,
+    noteSessionPrincipal: () => {}, sessionPrincipalOpenId: () => opts.preparingRecovery?.principalOpenId,
   };
   const { restoreTurnCliIdentity, prepareTurnCliIdentity } = new Function('deps',
     `with (deps) { ${livenessFunction}; ${daemonFunctions}; return { restoreTurnCliIdentity, prepareTurnCliIdentity }; }`)(deps);
@@ -613,5 +633,73 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
     await w.restore();
     expect(w.material()).not.toContain('/home/ou_boundowner');
     expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
+  });
+
+  it('publishes a rebound listener owner during exact recovery preparation, never the session principal', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'bmx-recovery-owner', allowBotActorOwner: true, botReplyParticipant: true,
+      preparingRecovery: { originalTurnId: 'om_original', trustedCaller: botCaller, principalOpenId: 'ou_globalowner' },
+    });
+    await w.prepare();
+    expect(w.material()).toContain('/home/ou_boundowner');
+    expect(w.material()).not.toContain('ou_globalowner');
+  });
+
+  it('rejects a listener preparation whose required owner does not resolve live', async () => {
+    const w = world({
+      turn: 'bmx-recovery-owner-denied', allowBotActorOwner: false, botReplyParticipant: true,
+      preparingRecovery: { originalTurnId: 'om_original', trustedCaller: botCaller, principalOpenId: 'ou_globalowner' },
+    });
+    await expect(w.prepare()).rejects.toThrow('listener_recovery_owner_unverified');
+    expect(w.material()).toBeUndefined();
+    expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
+  });
+
+  it('preserves the existing session-principal fallback for an ownerless listener continuation', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'bmx-recovery-ownerless', allowBotActorOwner: true, botReplyParticipant: true,
+      preparingRecovery: {
+        originalTurnId: 'om_original', trustedCaller: { ...botCaller, botOwner: undefined }, principalOpenId: 'ou_globalowner',
+      },
+    });
+    await w.prepare();
+    expect(w.material()).toContain('/home/ou_globalowner');
+    expect(w.material()).not.toContain('reason=no_sender');
+  });
+
+  it('revokes an ownerless principal publication when recovery is superseded during credential resolution', async () => {
+    const entered = deferred<void>();
+    const release = deferred<string>();
+    resolveLarkCliHomeForTurn.mockImplementation(async () => { entered.resolve(); return release.promise; });
+    const w = world({
+      turn: 'bmx-recovery-ownerless-superseded', allowBotActorOwner: true, botReplyParticipant: true,
+      preparingRecovery: {
+        originalTurnId: 'om_original', trustedCaller: { ...botCaller, botOwner: undefined }, principalOpenId: 'ou_globalowner',
+      },
+    });
+    const preparing = w.prepare();
+    await entered.promise;
+    w.ds.session.ordinaryTurnRecovery.status = 'attention_required';
+    release.resolve('/home/ou_globalowner');
+    await expect(preparing).rejects.toThrow('listener_recovery_preparation_superseded');
+    expect(w.material()).toBeUndefined();
+  });
+
+  it('revokes and rejects a listener publication when recovery is superseded during credential resolution', async () => {
+    const entered = deferred<void>();
+    const release = deferred<string>();
+    resolveLarkCliHomeForTurn.mockImplementation(async () => { entered.resolve(); return release.promise; });
+    const w = world({
+      turn: 'bmx-recovery-superseded', allowBotActorOwner: true, botReplyParticipant: true,
+      preparingRecovery: { originalTurnId: 'om_original', trustedCaller: botCaller },
+    });
+    const preparing = w.prepare();
+    await entered.promise;
+    w.ds.session.ordinaryTurnRecovery.status = 'attention_required';
+    release.resolve('/home/ou_boundowner');
+    await expect(preparing).rejects.toThrow('listener_recovery_preparation_superseded');
+    expect(w.material()).toBeUndefined();
   });
 });

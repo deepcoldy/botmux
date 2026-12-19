@@ -442,6 +442,12 @@ describe('maybeCreateDefaultWorktree', () => {
       stage: 'worktree_add', reasonCode: 'branch_conflict',
     },
     {
+      name: 'new branch already exists',
+      args: ['branch', 'wt/demo', 'origin/master'],
+      stderr: "fatal: a branch named 'wt/demo' already exists",
+      stage: 'worktree_add', reasonCode: 'branch_conflict',
+    },
+    {
       name: 'permission denied',
       args: ['worktree', 'add', '/tmp/wt-demo', 'wt/demo'],
       stderr: 'fatal: could not create leading directories: Permission denied',

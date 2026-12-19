@@ -1863,6 +1863,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * or a dropped connection. Missing/false is off. Each admitted task may
    * inject up to five recovery inputs into native history. */
   codexTransientRecovery?: boolean;
+  /** Opt in only bot-sent automatic message listeners on Codex CLI. */
+  codexListenerTransientRecovery?: boolean;
   /** Experimental, off by default. When true, a structured-bridge failure
    * notice is not posted if this exact turn/attempt already delivered an
    * acknowledged explicit final. It trusts that final and does not compare it
@@ -5640,6 +5642,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         }
       })(),
       codexCapacityRecovery: entry.codexCapacityRecovery === true || undefined,
+      codexListenerTransientRecovery: entry.codexListenerTransientRecovery === true || undefined,
       codexTransientRecovery: entry.codexTransientRecovery === true || undefined,
       suppressDeliveredFinalFailureNotice: entry.suppressDeliveredFinalFailureNotice === true || undefined,
       noProgressNotify: entry.noProgressNotify === undefined ? undefined : normalizeNoProgressNotifyPolicy(entry.noProgressNotify),

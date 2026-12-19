@@ -326,6 +326,29 @@ describe('host-required MCP result isolation', () => {
     } as any)).toThrow('invalid_protected_result_policy');
   });
 
+  it('keeps compatibility projection capabilities with additive arrays and omits them on unprojected array routes', async () => {
+    const { client, delivered } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true, {
+        'data-mcp': ['validate_sql_for_user'],
+        'array-plugin': ['sensitive'],
+      }),
+    }, ['data-mcp', 'array-plugin']);
+    const capabilities = (pluginId: string) => JSON.parse(
+      readFileSync(join(pluginHome(pluginId), 'caller.json'), 'utf8'),
+    ).hostCapabilities;
+    const args = { mode: 'capture-caller' };
+    await client.callTool({ name: 'data-mcp__validate_sql_for_user', arguments: args });
+    // Additive arrays cannot replace the locked compatibility projector.
+    expect(capabilities('data-mcp')).toEqual(['result_delivery_v1', 'result_delivery_receipt_only_v1',
+      'validation_sql_identifiers_v1']);
+    await client.callTool({ name: 'array-plugin__validate_sql_for_user', arguments: args });
+    // An unlisted tool in a legacy array has no projection contract.
+    expect(capabilities('array-plugin')).toEqual(['result_delivery_v1', 'result_delivery_receipt_only_v1']);
+    expect(await client.callTool({ name: 'array-plugin__sensitive', arguments: args })).toEqual(SUBMITTED);
+    expect(capabilities('array-plugin')).toEqual(['result_delivery_v1', 'result_delivery_receipt_only_v1']);
+    expect(delivered).toHaveBeenCalledTimes(1);
+  });
+
   it('projects validation success and opaque plan ID without requiring a delivery envelope', async () => {
     const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
     expect(await client.callTool({ name: 'validate_sql_for_user' })).toEqual({ content: [{ type: 'text', text: JSON.stringify({

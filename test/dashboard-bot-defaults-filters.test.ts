@@ -6,6 +6,7 @@ import {
 } from '../src/dashboard/web/bot-defaults.js';
 import { BdTabGrid, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
 import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
+import { DropdownField } from '../src/dashboard/web/field-controls.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
@@ -331,6 +332,12 @@ describe('BotDefaultsPage summary and filters', () => {
   });
 
   it('shows automation, feedback and traces only on their respective Oncall pages', async () => {
+    const oncallCedar: BotDefaultsRow = { ...cedar, defaultOncall: { enabled: true, workingDir: '/projects/demo' } };
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path === '/api/bots') return Response.json({ bots: [oncallCedar, maple] });
+      if (path === '/api/agents') return Response.json({ agents: [], links: {} });
+      return Response.json({ ok: true });
+    }));
     await mount();
     await click({ id: 'bd-tab-oncall' });
     const panel = renderer.root.findByProps({ id: 'bd-panel-oncall' });
@@ -358,6 +365,88 @@ describe('BotDefaultsPage summary and filters', () => {
     for (const field of ['autoJoinPrompt', 'autoJoinSeed', 'groupJoinCommand', 'autoStartExcludedChats']) {
       expect(autoStart.findByProps({ 'data-input': field })).toBeDefined();
     }
+  });
+
+  it('shows standalone trace header for an ordinary bot and returns to full Oncall workbench via open-oncall', async () => {
+    await mount();
+    await click({ id: 'bd-tab-oncall' });
+    const panel = renderer.root.findByProps({ id: 'bd-panel-oncall' });
+    await click({ 'data-oncall-page': 'traces' });
+    expect(panel.findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBe('true');
+    expect(panel.findAllByProps({ 'data-oncall-page': 'feedback' })).toHaveLength(0);
+    await click({ 'data-action': 'open-oncall' });
+    expect(panel.findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBeUndefined();
+    await click({ 'data-oncall-page': 'feedback' });
+    expect(tile('oncall-feedback').props.hidden).toBe(false);
+  });
+
+  it('preserves traces landing across real Oncall bot dropdown switches between ordinary and Oncall-enabled bots', async () => {
+    const oncallSpruce: BotDefaultsRow = {
+      larkAppId: 'demo-spruce', botName: 'Spruce', cliId: 'codex',
+      defaultOncall: { enabled: true, workingDir: '/projects/spruce' },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path === '/api/bots') return Response.json({ bots: [cedar, maple, oncallSpruce] });
+      if (path === '/api/agents') return Response.json({ agents: [], links: {} });
+      return Response.json({ ok: true });
+    }));
+    await mount();
+    await click({ 'data-action': 'open-traces' });
+    const board = () => renderer.root.findByProps({ className: 'oc-board' });
+    const switchOncallBot = (id: string) => act(async () => {
+      renderer.root.findAllByType(DropdownField).find(field => field.props.dataInput === 'oncallBot')!.props.onChange(id);
+    });
+
+    expect(board().props['data-oc-page']).toBe('traces');
+    expect(board().props['data-standalone-traces']).toBe('true');
+
+    // Ordinary Bot A -> Ordinary Bot B: stays on standalone traces.
+    await switchOncallBot(maple.larkAppId);
+    expect(board().props['data-oc-page']).toBe('traces');
+    expect(board().props['data-standalone-traces']).toBe('true');
+    expect(board().findAllByType('nav')).toHaveLength(0);
+
+    // Ordinary Bot B -> Oncall-enabled Bot C: stays on traces with full 6-tab nav.
+    await switchOncallBot(oncallSpruce.larkAppId);
+    expect(board().props['data-oc-page']).toBe('traces');
+    expect(board().props['data-standalone-traces']).toBeUndefined();
+    expect(board().findAll(node => typeof node.props['data-oncall-page'] === 'string')).toHaveLength(6);
+
+    // Oncall-enabled Bot C -> Ordinary Bot A: stays on standalone traces.
+    await switchOncallBot(cedar.larkAppId);
+    expect(board().props['data-oc-page']).toBe('traces');
+    expect(board().props['data-standalone-traces']).toBe('true');
+    expect(board().findAllByType('nav')).toHaveLength(0);
+
+    // Leaving traces via open-oncall and returning to Bot Config clears the traces landing target
+    // so switching back to Oncall is not pulled back to traces.
+    await click({ 'data-action': 'open-oncall' });
+    expect(board().props['data-oc-page']).toBe('home');
+    await act(async () => {
+      board().findByProps({ className: 'oc-crumb' }).findByProps({ className: 'oc-link' }).props.onClick();
+    });
+    expect(renderer.root.findByProps({ id: 'bd-panel-common' }).props.hidden).toBe(false);
+    await click({ id: 'bd-tab-oncall' });
+    expect(board().props['data-oc-page']).toBe('home');
+  });
+
+  it('resets and hides the Oncall search bar when entering standalone traces and returning home', async () => {
+    await mount();
+    await click({ id: 'bd-tab-oncall' });
+    await click({ 'data-action': 'oncall-search' });
+    const panel = () => renderer.root.findByProps({ id: 'bd-panel-oncall' });
+    expect(panel().findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(1);
+
+    // Re-enter standalone traces via Common -> open-traces (bypasses OncallWorkbench's open()).
+    await click({ id: 'bd-tab-common' });
+    await click({ 'data-action': 'open-traces' });
+    expect(panel().findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBe('true');
+    expect(panel().findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(0);
+
+    // Returning to Oncall home must not resurrect a stale open search bar.
+    await click({ 'data-action': 'open-oncall' });
+    expect(panel().findByProps({ className: 'oc-board' }).props['data-oc-page']).toBe('home');
+    expect(panel().findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(0);
   });
 
   it('selects an Oncall tab-only link without scrolling to the sticky tab button', async () => {

@@ -94,7 +94,8 @@ export function classifyAutoWorktreeFailure(error: unknown): Omit<AutoWorktreeFa
   let stage: AutoWorktreeFailureStage = 'unknown';
   if (args[0] === 'fetch') stage = 'fetch';
   else if (args[0] === 'push') stage = 'push';
-  else if (args[0] === 'worktree') stage = 'worktree_add';
+  // The new branch is created (`git branch`) just before its `worktree add`.
+  else if (args[0] === 'worktree' || args[0] === 'branch') stage = 'worktree_add';
   else if (args[0] === 'rev-parse' || args[0] === 'status' || args[0] === 'ls-files') stage = 'precheck';
 
   let reasonCode: AutoWorktreeFailureReasonCode = args.length ? 'git_failed' : 'execution_failed';

@@ -414,7 +414,7 @@ export function evaluateMessageListener(input: {
     name: listener.name,
     replyCardTitle: listener.replyCardTitle,
     prompt: listener.prompt,
-    execution: bindMessageListenerExecution(messageId, listener, input.bot.config.messageListenerGroupRevisions?.[input.chatId]),
+    execution: bindMessageListenerExecution(messageId, listener, input.bot.config.messageListenerGroupRevisions?.[input.chatId], input.chatId),
     workingDir: listener.workingDir,
     replyMode: normalizeMessageListenerReplyMode(listener.replyPolicy?.mode),
     sourceMessageId: messageId || undefined,

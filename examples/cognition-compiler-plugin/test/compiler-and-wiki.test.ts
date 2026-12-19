@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initCompiledWiki, lintCompiledWiki } from '../../../src/core/wiki/index.js';
 import { scanBusinessReposReadOnly } from '../src/business-repos.js';
@@ -11,7 +11,7 @@ import { HeuristicCompilerDriver, HttpLlmCompilerDriver, MockCompilerDriver } fr
 import { loadConfig } from '../src/config.js';
 import { PluginStorage } from '../src/storage.js';
 import { scanIncrementalTraces } from '../src/traces.js';
-import type { ExportedTraceRecord, WikiConfig } from '../src/types.js';
+import type { ExportedTraceRecord, WikiConfig, WikiPageType } from '../src/types.js';
 import {
   getWikiHistory,
   normalizeLintReport,
@@ -44,6 +44,58 @@ function createGitWiki(root: string): WikiConfig {
     strictPrivacy: true,
     indexMaxLines: 200,
   };
+}
+
+// Frozen tokens emitted by the affected compiler versions; fixtures must not drift with toSlug.
+const PERSISTED_PAYMENT_API_LOOP_ENTITY = 'api-a6829a18';
+const PERSISTED_PURE_CJK_TOPIC_LOOP_ENTITY = 'item-a9774f6b9c86';
+
+function seedLegacyWikiPage(wikiRoot: string, relPath: string, title: string, type: WikiPageType = 'entity'): void {
+  const absolutePath = join(wikiRoot, ...relPath.split('/'));
+  mkdirSync(dirname(absolutePath), { recursive: true });
+  writeFileSync(
+    absolutePath,
+    [
+      '---',
+      `title: "${title}"`,
+      `type: ${type}`,
+      'updated: 2026-12-18',
+      `summary: "旧版 ${title} 页面"`,
+      '---',
+      '',
+      `# ${title}`,
+      '',
+      '- 历史记录：旧版默认超时 3 秒。',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  const index = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+  writeFileSync(
+    join(wikiRoot, 'index.md'),
+    `${index}\n- [${title}](${relPath}) — 旧版 ${title} 页面\n`,
+    'utf8',
+  );
+  git(wikiRoot, ['add', '-A']);
+  git(wikiRoot, ['commit', '--no-gpg-sign', '-m', 'seed legacy wiki page']);
+}
+
+function seedLegacyApiEntityPage(wikiRoot: string, title: string): void {
+  seedLegacyWikiPage(wikiRoot, 'entities/api.md', title);
+}
+
+function compileWithHeuristicDriver(wiki: WikiConfig, storage: PluginStorage, now: Date) {
+  return runSingleWriterCompile({
+    wiki,
+    storage,
+    driver: new HeuristicCompilerDriver(),
+    botmuxBin: 'botmux',
+    botmuxArgs: [],
+    lintRunner: (w: WikiConfig) => normalizeLintReport(lintCompiledWiki(w.root, { strictPrivacy: w.strictPrivacy })),
+    newTraces: [],
+    businessRepoSummaries: [],
+    now,
+  });
 }
 
 describe('single-writer compiler, wiki ops, lint rollback, and git revert', () => {
@@ -606,5 +658,598 @@ describe('single-writer compiler, wiki ops, lint rollback, and git revert', () =
       wikis: [{ id: 'bad', root: join(tmp, 'w3'), traceModes: ['invalid_mode'] }],
     }));
     expect(() => loadConfig({ configPath: badCfgPath, env: {} })).toThrow(/traceMode/i);
+  });
+
+  it('compiles distinct pages for mixed non-ASCII titles sharing an ASCII suffix without colliding or merging', async () => {
+    const wikiRoot = join(tmp, 'wiki-mixed-slug');
+    const stateDir = join(tmp, 'state-mixed-slug');
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(stateDir, 'L0');
+    const realLintRunner = (w: WikiConfig) => normalizeLintReport(lintCompiledWiki(w.root, { strictPrivacy: w.strictPrivacy }));
+    const existingEntities = new Set(
+      existsSync(join(wikiRoot, 'entities'))
+        ? readdirSync(join(wikiRoot, 'entities')).filter((f) => f.endsWith('.md'))
+        : [],
+    );
+    const existingTopics = new Set(
+      existsSync(join(wikiRoot, 'topics'))
+        ? readdirSync(join(wikiRoot, 'topics')).filter((f) => f.endsWith('.md'))
+        : [],
+    );
+
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'user',
+      entity: '支付系统 API',
+      title: '支付系统 API',
+      body: '支付回调接口要求幂等键必填。',
+      kind: 'entity',
+    }, storage.redactionSalt);
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'user',
+      entity: '订单系统 API',
+      title: '订单系统 API',
+      body: '订单状态机仅允许从待支付切到已支付。',
+      kind: 'entity',
+    }, storage.redactionSalt);
+
+    const run1 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T03:00:00.000Z'),
+    });
+
+    expect(run1.status).toBe('completed');
+    expect(run1.lintOk).toBe(true);
+    expect(run1.wikiPagesCreated).toBe(2);
+    expect(run1.wikiPagesUpdated).toBe(0);
+
+    const createdEntityFiles = readdirSync(join(wikiRoot, 'entities'))
+      .filter((f) => f.endsWith('.md') && !existingEntities.has(f))
+      .sort();
+    expect(createdEntityFiles.length).toBe(2);
+    expect(createdEntityFiles).not.toContain('api.md');
+    for (const file of createdEntityFiles) {
+      expect(file).toMatch(/^api-[0-9a-f]{8}\.md$/);
+    }
+
+    const pageEntries = createdEntityFiles.map((file) => ({
+      file,
+      content: readFileSync(join(wikiRoot, 'entities', file), 'utf8'),
+    }));
+    const payEntry = pageEntries.find((e) => e.content.includes('支付系统 API'));
+    const orderEntry = pageEntries.find((e) => e.content.includes('订单系统 API'));
+    expect(payEntry).toBeDefined();
+    expect(orderEntry).toBeDefined();
+    expect(payEntry!.content).toContain('支付回调接口要求幂等键必填');
+    expect(payEntry!.content).not.toContain('订单状态机');
+    expect(orderEntry!.content).toContain('订单状态机仅允许从待支付切到已支付');
+    expect(orderEntry!.content).not.toContain('支付回调接口');
+
+    // Re-compiling a follow-up note with extra whitespace/lowercase merges idempotently into the same page.
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'user',
+      entity: '支付系统   api',
+      title: '支付系统   api',
+      body: '补充：超时阈值默认 5 秒。',
+      kind: 'entity',
+    }, storage.redactionSalt);
+    const run2 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T04:00:00.000Z'),
+    });
+    expect(run2.status).toBe('completed');
+    expect(run2.lintOk).toBe(true);
+    expect(run2.wikiPagesCreated).toBe(0);
+    expect(run2.wikiPagesUpdated).toBe(1);
+    const entityFilesAfterMerge = readdirSync(join(wikiRoot, 'entities'))
+      .filter((f) => f.endsWith('.md') && !existingEntities.has(f))
+      .sort();
+    expect(entityFilesAfterMerge).toEqual(createdEntityFiles);
+    const mergedPayPage = readFileSync(join(wikiRoot, 'entities', payEntry!.file), 'utf8');
+    expect(mergedPayPage).toContain('支付回调接口要求幂等键必填');
+    expect(mergedPayPage).toContain('补充：超时阈值默认 5 秒');
+    expect(readFileSync(join(wikiRoot, 'entities', orderEntry!.file), 'utf8')).not.toContain('超时阈值默认 5 秒');
+
+    // Driver output omitting `path` also derives non-colliding topic paths for mixed titles.
+    const driverWithoutPaths = new MockCompilerDriver(() => ({
+      wikiUpdates: [
+        {
+          path: '',
+          title: '支付系统 API',
+          type: 'topic',
+          summary: '支付接口规范',
+          body: '## 规范\n\n- 支付接口使用签名校验',
+          sources: ['test:pay'],
+          mode: 'create',
+        },
+        {
+          path: '',
+          title: '订单系统 API',
+          type: 'topic',
+          summary: '订单接口规范',
+          body: '## 规范\n\n- 订单接口使用分页游标',
+          sources: ['test:order'],
+          mode: 'create',
+        },
+      ],
+      skillProposals: [],
+      openLoops: [],
+      summary: 'mixed topic updates',
+    }));
+
+    const run3 = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: driverWithoutPaths,
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T05:00:00.000Z'),
+    });
+    expect(run3.status).toBe('completed');
+    expect(run3.lintOk).toBe(true);
+    expect(run3.wikiPagesCreated).toBe(2);
+    const createdTopicFiles = readdirSync(join(wikiRoot, 'topics'))
+      .filter((f) => f.endsWith('.md') && !existingTopics.has(f))
+      .sort();
+    expect(createdTopicFiles.length).toBe(2);
+    expect(createdTopicFiles).not.toContain('api.md');
+    for (const file of createdTopicFiles) {
+      expect(file).toMatch(/^api-[0-9a-f]{8}\.md$/);
+    }
+  });
+
+  it('reuses legacy ASCII-only mixed-title page when title and type match, and isolates distinct titles', async () => {
+    const realLintRunner = (w: WikiConfig) => normalizeLintReport(lintCompiledWiki(w.root, { strictPrivacy: w.strictPrivacy }));
+
+    // Case 1: Legacy entities/api.md with matching title "支付系统 API" is reused for both normal and corrected updates.
+    const wikiReuseRoot = join(tmp, 'wiki-legacy-reuse');
+    const stateReuseDir = join(tmp, 'state-legacy-reuse');
+    const wikiReuse = createGitWiki(wikiReuseRoot);
+    const storageReuse = new PluginStorage(stateReuseDir, 'L0');
+    const initialTopicsReuse = new Set(
+      existsSync(join(wikiReuseRoot, 'topics'))
+        ? readdirSync(join(wikiReuseRoot, 'topics')).filter((f) => f.endsWith('.md'))
+        : [],
+    );
+
+    mkdirSync(join(wikiReuseRoot, 'entities'), { recursive: true });
+    writeFileSync(
+      join(wikiReuseRoot, 'entities', 'api.md'),
+      [
+        '---',
+        'title: "支付系统 API"',
+        'type: entity',
+        'updated: 2026-12-18',
+        'summary: "旧版支付系统 API 页面"',
+        '---',
+        '',
+        '# 支付系统 API',
+        '',
+        '- 历史记录：旧版默认超时 3 秒。',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const reuseIdx = readFileSync(join(wikiReuseRoot, 'index.md'), 'utf8');
+    writeFileSync(
+      join(wikiReuseRoot, 'index.md'),
+      `${reuseIdx}\n- [支付系统 API](entities/api.md) — 旧版支付系统 API 页面\n`,
+      'utf8',
+    );
+    git(wikiReuseRoot, ['add', '-A']);
+    git(wikiReuseRoot, ['commit', '--no-gpg-sign', '-m', 'seed legacy payment api page']);
+
+    const baselineEntitiesReuse = new Set(
+      readdirSync(join(wikiReuseRoot, 'entities')).filter((f) => f.endsWith('.md')),
+    );
+
+    writeWikiInboxNoteSafe(wikiReuse, {
+      source: 'user',
+      entity: '支付系统 API',
+      title: '支付系统 API',
+      body: '普通更新：回调接口要求幂等键必填。',
+      kind: 'entity',
+    }, storageReuse.redactionSalt);
+    writeWikiInboxNoteSafe(wikiReuse, {
+      source: 'user',
+      entity: '支付系统 API',
+      title: '修正超时阈值',
+      body: '纠正：超时阈值应改为 5 秒。',
+      kind: 'corrected',
+    }, storageReuse.redactionSalt);
+
+    const reuseRun = await runSingleWriterCompile({
+      wiki: wikiReuse,
+      storage: storageReuse,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T06:00:00.000Z'),
+    });
+
+    expect(reuseRun.status).toBe('completed');
+    expect(reuseRun.lintOk).toBe(true);
+    expect(reuseRun.wikiPagesCreated).toBe(0);
+    expect(reuseRun.wikiPagesUpdated).toBe(1);
+
+    const entitiesAfterReuse = readdirSync(join(wikiReuseRoot, 'entities')).filter((f) => f.endsWith('.md')).sort();
+    expect(entitiesAfterReuse).toEqual([...baselineEntitiesReuse].sort());
+    expect(entitiesAfterReuse.filter((f) => /^api-[0-9a-f]{8}\.md$/.test(f))).toEqual([]);
+
+    const topicsAfterReuse = existsSync(join(wikiReuseRoot, 'topics'))
+      ? readdirSync(join(wikiReuseRoot, 'topics')).filter((f) => f.endsWith('.md') && !initialTopicsReuse.has(f))
+      : [];
+    expect(topicsAfterReuse).toEqual([]);
+
+    const reusedPage = readFileSync(join(wikiReuseRoot, 'entities', 'api.md'), 'utf8');
+    expect(reusedPage).toContain('历史记录：旧版默认超时 3 秒');
+    expect(reusedPage).toContain('普通更新：回调接口要求幂等键必填');
+    expect(reusedPage).toContain('纠正：超时阈值应改为 5 秒');
+
+    // Case 2: Legacy entities/api.md with different title "订单系统 API" is NOT polluted by "支付系统 API".
+    const wikiIsolateRoot = join(tmp, 'wiki-legacy-isolate');
+    const stateIsolateDir = join(tmp, 'state-legacy-isolate');
+    const wikiIsolate = createGitWiki(wikiIsolateRoot);
+    const storageIsolate = new PluginStorage(stateIsolateDir, 'L0');
+
+    mkdirSync(join(wikiIsolateRoot, 'entities'), { recursive: true });
+    writeFileSync(
+      join(wikiIsolateRoot, 'entities', 'api.md'),
+      [
+        '---',
+        'title: "订单系统 API"',
+        'type: entity',
+        'updated: 2026-12-18',
+        'summary: "旧版订单系统 API 页面"',
+        '---',
+        '',
+        '# 订单系统 API',
+        '',
+        '- 订单状态机仅允许从待支付切到已支付。',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const isolateIdx = readFileSync(join(wikiIsolateRoot, 'index.md'), 'utf8');
+    writeFileSync(
+      join(wikiIsolateRoot, 'index.md'),
+      `${isolateIdx}\n- [订单系统 API](entities/api.md) — 旧版订单系统 API 页面\n`,
+      'utf8',
+    );
+    git(wikiIsolateRoot, ['add', '-A']);
+    git(wikiIsolateRoot, ['commit', '--no-gpg-sign', '-m', 'seed legacy order api page']);
+
+    const baselineEntitiesIsolate = new Set(
+      readdirSync(join(wikiIsolateRoot, 'entities')).filter((f) => f.endsWith('.md')),
+    );
+
+    writeWikiInboxNoteSafe(wikiIsolate, {
+      source: 'user',
+      entity: '支付系统 API',
+      title: '支付系统 API',
+      body: '支付回调接口要求幂等键必填。',
+      kind: 'entity',
+    }, storageIsolate.redactionSalt);
+
+    const isolateRun = await runSingleWriterCompile({
+      wiki: wikiIsolate,
+      storage: storageIsolate,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T06:30:00.000Z'),
+    });
+
+    expect(isolateRun.status).toBe('completed');
+    expect(isolateRun.lintOk).toBe(true);
+    expect(isolateRun.wikiPagesCreated).toBe(1);
+    expect(isolateRun.wikiPagesUpdated).toBe(0);
+
+    const newlyCreatedEntities = readdirSync(join(wikiIsolateRoot, 'entities'))
+      .filter((f) => f.endsWith('.md') && !baselineEntitiesIsolate.has(f));
+    expect(newlyCreatedEntities.length).toBe(1);
+    expect(newlyCreatedEntities[0]).toMatch(/^api-[0-9a-f]{8}\.md$/);
+
+    const untouchedLegacyOrderPage = readFileSync(join(wikiIsolateRoot, 'entities', 'api.md'), 'utf8');
+    expect(untouchedLegacyOrderPage).toContain('订单状态机仅允许从待支付切到已支付');
+    expect(untouchedLegacyOrderPage).not.toContain('支付回调接口要求幂等键必填');
+
+    const newPaymentPage = readFileSync(join(wikiIsolateRoot, 'entities', newlyCreatedEntities[0]!), 'utf8');
+    expect(newPaymentPage).toContain('支付系统 API');
+    expect(newPaymentPage).toContain('支付回调接口要求幂等键必填');
+    expect(newPaymentPage).not.toContain('订单状态机');
+  });
+
+  it.each([
+    {
+      firstKind: 'corrected',
+      firstConfidence: 'high',
+      loopKind: 'contradiction',
+      firstBody: '纠正 A：支付超时阈值应改为 5 秒。',
+    },
+    {
+      firstKind: 'entity',
+      firstConfidence: 'low',
+      loopKind: 'question',
+      firstBody: '低置信记录：支付超时阈值可能仍为 3 秒。',
+    },
+  ] as const)('round-trips repeated card corrections through a reused legacy entity page ($loopKind loop)', async ({ firstKind, firstConfidence, loopKind, firstBody }) => {
+    const wikiRoot = join(tmp, 'wiki-legacy-loop-roundtrip');
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(join(tmp, 'state-legacy-loop-roundtrip'), 'L0');
+    seedLegacyApiEntityPage(wikiRoot, '支付系统 API');
+    const realLintRunner = (w: WikiConfig) => normalizeLintReport(lintCompiledWiki(w.root, { strictPrivacy: w.strictPrivacy }));
+
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'micro-feedback',
+      entity: '支付系统 API',
+      title: '首次记录支付系统 API',
+      body: firstBody,
+      kind: firstKind,
+      confidence: firstConfidence,
+    }, storage.redactionSalt);
+    const firstRun = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T07:00:00.000Z'),
+    });
+    expect(firstRun.wikiPagesCreated).toBe(0);
+    expect(firstRun.wikiPagesUpdated).toBe(1);
+
+    // The card feedback path writes loop.entities[0] back as the next corrected note's entity.
+    const openLoop = storage.loadOpenLoops().find((loop) => loop.kind === loopKind);
+    expect(openLoop?.entities[0]).toBe(PERSISTED_PAYMENT_API_LOOP_ENTITY);
+    const loopEntity = openLoop!.entities[0]!;
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'micro-feedback',
+      entity: loopEntity,
+      title: `Correction for ${openLoop!.title}`,
+      body: '纠正 B：支付超时阈值应改为 8 秒。',
+      kind: 'corrected',
+      confidence: 'high',
+      ref: openLoop!.loopId,
+    }, storage.redactionSalt);
+    const secondRun = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: realLintRunner,
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T07:01:00.000Z'),
+    });
+
+    expect(secondRun.wikiPagesCreated).toBe(0);
+    expect(secondRun.wikiPagesUpdated).toBe(1);
+    const reusedPage = readFileSync(join(wikiRoot, 'entities', 'api.md'), 'utf8');
+    expect(reusedPage).toContain(firstBody);
+    expect(reusedPage).toContain('纠正 B：支付超时阈值应改为 8 秒');
+  });
+
+  it('resolves a previously persisted mixed-title loop token to its legacy entity page', async () => {
+    const wikiRoot = join(tmp, 'wiki-persisted-loop-token');
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(join(tmp, 'state-persisted-loop-token'), 'L0');
+    seedLegacyApiEntityPage(wikiRoot, '支付系统 API');
+    const persistedLoopEntity = PERSISTED_PAYMENT_API_LOOP_ENTITY;
+    const correction = '历史 hash loop 纠正：支付超时阈值应改为 7 秒。';
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'micro-feedback',
+      entity: persistedLoopEntity,
+      title: 'Correction for persisted mixed-title loop',
+      body: correction,
+      kind: 'corrected',
+      confidence: 'high',
+    }, storage.redactionSalt);
+
+    const run = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: (w: WikiConfig) => normalizeLintReport(lintCompiledWiki(w.root, { strictPrivacy: w.strictPrivacy })),
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T07:01:30.000Z'),
+    });
+
+    expect(run.wikiPagesCreated).toBe(0);
+    expect(run.wikiPagesUpdated).toBe(1);
+    expect(readFileSync(join(wikiRoot, 'entities', 'api.md'), 'utf8')).toContain(correction);
+  });
+
+  it.each([
+    { caseName: 'CJK-Latin spacing', existingTitle: '支付系统API', incomingTitle: '支付系统 API' },
+    { caseName: 'full-width colon', existingTitle: '支付 API', incomingTitle: '支付：API' },
+  ])('reuses a legacy entity page across $caseName typography', async ({ caseName, existingTitle, incomingTitle }) => {
+    const wikiRoot = join(tmp, `wiki-legacy-typography-${caseName.replace(/[^a-z]+/gi, '-')}`);
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(join(tmp, 'state-legacy-typography'), 'L0');
+    seedLegacyApiEntityPage(wikiRoot, existingTitle);
+    const correction = `排版变体纠正：${incomingTitle} 的超时阈值为 6 秒。`;
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'micro-feedback',
+      entity: incomingTitle,
+      title: incomingTitle,
+      body: correction,
+      kind: 'corrected',
+      confidence: 'high',
+    }, storage.redactionSalt);
+
+    const run = await runSingleWriterCompile({
+      wiki,
+      storage,
+      driver: new HeuristicCompilerDriver(),
+      botmuxBin: 'botmux',
+      botmuxArgs: [],
+      lintRunner: (w: WikiConfig) => normalizeLintReport(lintCompiledWiki(w.root, { strictPrivacy: w.strictPrivacy })),
+      newTraces: [],
+      businessRepoSummaries: [],
+      now: new Date('2026-12-19T07:02:00.000Z'),
+    });
+
+    expect(run.wikiPagesCreated).toBe(0);
+    expect(run.wikiPagesUpdated).toBe(1);
+    const reusedPage = readFileSync(join(wikiRoot, 'entities', 'api.md'), 'utf8');
+    expect(reusedPage).toContain(correction);
+
+    const openLoop = storage.loadOpenLoops().find((loop) => loop.kind === 'contradiction');
+    expect(openLoop?.entities[0]).toBeTruthy();
+    const secondCorrection = `排版变体第二轮纠正：${incomingTitle} 的超时阈值为 9 秒。`;
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'micro-feedback',
+      entity: openLoop!.entities[0]!,
+      title: `Correction for ${openLoop!.title}`,
+      body: secondCorrection,
+      kind: 'corrected',
+      confidence: 'high',
+      ref: openLoop!.loopId,
+    }, storage.redactionSalt);
+    const secondRun = await compileWithHeuristicDriver(wiki, storage, new Date('2026-12-19T07:02:30.000Z'));
+
+    expect(secondRun.wikiPagesCreated).toBe(0);
+    expect(secondRun.wikiPagesUpdated).toBe(1);
+    const pageAfterSecondCorrection = readFileSync(join(wikiRoot, 'entities', 'api.md'), 'utf8');
+    expect(pageAfterSecondCorrection).toContain(correction);
+    expect(pageAfterSecondCorrection).toContain(secondCorrection);
+  });
+
+  it.each([
+    { caseName: 'symbol', existingPath: 'entities/cpp.md', existingTitle: 'C++', incomingTitle: 'C#' },
+    { caseName: 'slash', existingPath: 'entities/order_api.md', existingTitle: 'Order API', incomingTitle: 'Order/API' },
+    { caseName: 'hash-shaped-symbol', existingPath: 'entities/build-plus.md', existingTitle: 'Build+deadbeef', incomingTitle: 'Build#deadbeef' },
+    { caseName: 'hash-shaped-fullwidth-punctuation', existingPath: 'entities/build-plus.md', existingTitle: 'Build+deadbeef', incomingTitle: 'Build：deadbeef' },
+  ] as const)('does not reverse-alias the raw title $incomingTitle into another entity', async ({ caseName, existingPath, existingTitle, incomingTitle }) => {
+    const wikiRoot = join(tmp, `wiki-raw-title-${caseName}`);
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(join(tmp, `state-raw-title-${caseName}`), 'L0');
+    seedLegacyWikiPage(wikiRoot, existingPath, existingTitle);
+    const correction = `${caseName} correction must not enter the other entity`;
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'micro-feedback',
+      entity: incomingTitle,
+      title: `Correction for ${incomingTitle}`,
+      body: correction,
+      kind: 'corrected',
+      confidence: 'high',
+    }, storage.redactionSalt);
+
+    const run = await compileWithHeuristicDriver(wiki, storage, new Date('2026-12-19T07:03:00.000Z'));
+
+    expect(run.wikiPagesCreated).toBe(1);
+    expect(run.wikiPagesUpdated).toBe(0);
+    expect(readFileSync(join(wikiRoot, ...existingPath.split('/')), 'utf8')).not.toContain(correction);
+  });
+
+  it.each([
+    {
+      caseName: 'case-and-underscore',
+      pagePath: 'entities/Legacy_API.md',
+      unrelatedPath: undefined,
+      unrelatedTitle: undefined,
+    },
+    {
+      caseName: 'nested-same-basename',
+      pagePath: 'entities/nested/payment.md',
+      unrelatedPath: 'entities/payment.md',
+      unrelatedTitle: '订单系统 API',
+    },
+  ] as const)('round-trips a persisted hash loop through $caseName without using its basename', async ({ caseName, pagePath, unrelatedPath, unrelatedTitle }) => {
+    const wikiRoot = join(tmp, `wiki-persisted-path-${caseName}`);
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(join(tmp, `state-persisted-path-${caseName}`), 'L0');
+    seedLegacyWikiPage(wikiRoot, pagePath, '支付系统 API');
+    if (unrelatedPath && unrelatedTitle) {
+      seedLegacyWikiPage(wikiRoot, unrelatedPath, unrelatedTitle);
+    }
+    const firstCorrection = `${caseName} FIRST_CORRECTION`;
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'micro-feedback',
+      entity: '支付系统 API',
+      title: 'First correction for persisted path alias',
+      body: firstCorrection,
+      kind: 'corrected',
+      confidence: 'high',
+    }, storage.redactionSalt);
+    const firstRun = await compileWithHeuristicDriver(wiki, storage, new Date('2026-12-19T07:04:00.000Z'));
+    expect(firstRun.wikiPagesCreated).toBe(0);
+    expect(firstRun.wikiPagesUpdated).toBe(1);
+
+    const openLoop = storage.loadOpenLoops().find((loop) => loop.kind === 'contradiction');
+    expect(openLoop?.entities[0]).toBe(PERSISTED_PAYMENT_API_LOOP_ENTITY);
+    const secondCorrection = `${caseName} SECOND_CORRECTION`;
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'micro-feedback',
+      entity: openLoop!.entities[0]!,
+      title: `Correction for ${openLoop!.title}`,
+      body: secondCorrection,
+      kind: 'corrected',
+      confidence: 'high',
+      ref: openLoop!.loopId,
+    }, storage.redactionSalt);
+    const secondRun = await compileWithHeuristicDriver(wiki, storage, new Date('2026-12-19T07:05:00.000Z'));
+
+    expect(secondRun.wikiPagesCreated).toBe(0);
+    expect(secondRun.wikiPagesUpdated).toBe(1);
+    const aliasedPage = readFileSync(join(wikiRoot, ...pagePath.split('/')), 'utf8');
+    expect(aliasedPage).toContain(firstCorrection);
+    expect(aliasedPage).toContain(secondCorrection);
+    if (unrelatedPath) {
+      expect(readFileSync(join(wikiRoot, ...unrelatedPath.split('/')), 'utf8')).not.toContain(secondCorrection);
+    }
+  });
+
+  it('resolves a historical item-prefixed loop token to a pure non-ASCII topic', async () => {
+    const wikiRoot = join(tmp, 'wiki-persisted-topic-token');
+    const wiki = createGitWiki(wikiRoot);
+    const storage = new PluginStorage(join(tmp, 'state-persisted-topic-token'), 'L0');
+    const topicPath = 'topics/topic-a9774f6b9c86.md';
+    seedLegacyWikiPage(wikiRoot, topicPath, '支付系统', 'topic');
+    const correction = 'PURE_CJK_TOPIC_CORRECTION';
+    writeWikiInboxNoteSafe(wiki, {
+      source: 'micro-feedback',
+      entity: PERSISTED_PURE_CJK_TOPIC_LOOP_ENTITY,
+      title: 'Correction for pure non-ASCII topic',
+      body: correction,
+      kind: 'corrected',
+      confidence: 'high',
+    }, storage.redactionSalt);
+
+    const run = await compileWithHeuristicDriver(wiki, storage, new Date('2026-12-19T07:06:00.000Z'));
+
+    expect(run.wikiPagesCreated).toBe(0);
+    expect(run.wikiPagesUpdated).toBe(1);
+    expect(readFileSync(join(wikiRoot, ...topicPath.split('/')), 'utf8')).toContain(correction);
   });
 });

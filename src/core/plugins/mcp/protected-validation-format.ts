@@ -9,11 +9,23 @@ export interface ProtectedProjectionScalarField {
   pattern?: string;
 }
 
+/** Literal delimiters are supplied by the host's plugin declaration. */
+export interface ProtectedRequestTokenRules {
+  quotedNames?: readonly string[];
+  literalQuotes?: readonly string[];
+  lineComments?: readonly string[];
+  blockComments?: readonly Readonly<{ start: string; end: string; nested?: boolean }>[];
+}
+
 export interface ProtectedProjectionStringArrayField {
   type: 'string[]';
   /** Full-match JavaScript RegExp source applied independently to every item. */
   pattern: string;
   maxItems: number;
+  /** Defaults to the scalar diagnostic limit; opt in to longer qualified names. */
+  maxItemLength?: number;
+  /** Optional lexical exclusions for a structured request. Omitted uses raw words. */
+  tokenRules?: ProtectedRequestTokenRules;
   /** Only tokens from this actual forwarded request string can authorize an item. */
   boundToRequestArgument: string;
   /** If present, every projected issue code must be in this closed set. */
@@ -63,6 +75,10 @@ const MAX_DIAGNOSTIC_STRING = 128;
 const MAX_REQUEST_STRING = 4096;
 const MAX_BOUND_REQUEST_STRING = 64_000;
 const MAX_ARRAY_ITEMS = 32;
+const MAX_BOUND_ITEM_LENGTH = 512;
+const MAX_DELIMITERS = 16;
+const DELIMITER = /^[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]{1,8}$/;
+const REQUEST_WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const DEFAULT_SUCCESS_STATUS = 'success';
 const DEFAULT_FAILURE_STATUS = 'validation_error';
 const DEFAULT_MULTIPLE_SUMMARY = 'Request failed with multiple issue classes';
@@ -185,12 +201,58 @@ function assertPattern(value: unknown): asserts value is string {
   } catch { invalid(); }
 }
 
+function validDelimiter(value: unknown, maxLength = 8): value is string {
+  return typeof value === 'string' && value.length <= maxLength && DELIMITER.exec(value)?.[0] === value;
+}
+
+function snapshotDelimiters(value: unknown, maxLength = 8): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_DELIMITERS
+    || !value.every(item => validDelimiter(item, maxLength))
+    || new Set(value).size !== value.length) invalid();
+  return Object.freeze([...value]) as readonly string[];
+}
+
+function snapshotTokenRules(value: unknown): ProtectedRequestTokenRules | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || !exactKeys(value, ['quotedNames', 'literalQuotes', 'lineComments', 'blockComments'])) invalid();
+  const quotedNames = snapshotDelimiters(value.quotedNames, 1);
+  const literalQuotes = snapshotDelimiters(value.literalQuotes, 1);
+  const lineComments = snapshotDelimiters(value.lineComments);
+  let blockComments: ProtectedRequestTokenRules['blockComments'];
+  if (value.blockComments !== undefined) {
+    if (!Array.isArray(value.blockComments) || value.blockComments.length > MAX_DELIMITERS) invalid();
+    blockComments = Object.freeze(value.blockComments.map(item => {
+      if (!isRecord(item) || !exactKeys(item, ['start', 'end', 'nested'])
+        || !validDelimiter(item.start) || !validDelimiter(item.end)
+        || (item.nested !== undefined && typeof item.nested !== 'boolean')
+        || (item.nested === true && (item.start.startsWith(item.end) || item.end.startsWith(item.start)))) invalid();
+      return Object.freeze({ start: item.start, end: item.end,
+        ...(item.nested !== undefined ? { nested: item.nested as boolean } : {}) });
+    }));
+  }
+  const openings = [...quotedNames ?? [], ...literalQuotes ?? [], ...lineComments ?? [],
+    ...(blockComments ?? []).map(item => item.start)];
+  // Ambiguous openings could turn an ignored literal or comment into names.
+  if (openings.some((delimiter, i) => openings.some((other, j) => i !== j && other.startsWith(delimiter)))) invalid();
+  return Object.freeze({
+    ...(quotedNames ? { quotedNames } : {}),
+    ...(literalQuotes ? { literalQuotes } : {}),
+    ...(lineComments ? { lineComments } : {}),
+    ...(blockComments ? { blockComments } : {}),
+  });
+}
+
 function snapshotArrayField(value: Record<string, unknown>): ProtectedProjectionStringArrayField {
-  if (!exactKeys(value, ['type', 'pattern', 'maxItems', 'boundToRequestArgument', 'issueCodes', 'when'])) invalid();
+  if (!exactKeys(value, ['type', 'pattern', 'maxItems', 'maxItemLength', 'tokenRules', 'boundToRequestArgument', 'issueCodes', 'when'])) invalid();
   assertPattern(value.pattern);
   if (!Number.isInteger(value.maxItems) || (value.maxItems as number) < 1
     || (value.maxItems as number) > MAX_ARRAY_ITEMS
-    || typeof value.boundToRequestArgument !== 'string' || !FIELD_NAME.test(value.boundToRequestArgument)) invalid();
+    || typeof value.boundToRequestArgument !== 'string' || !FIELD_NAME.test(value.boundToRequestArgument)
+    || (value.maxItemLength !== undefined && (typeof value.maxItemLength !== 'number'
+      || !Number.isInteger(value.maxItemLength) || value.maxItemLength < 1
+      || value.maxItemLength > MAX_BOUND_ITEM_LENGTH))) invalid();
+  const tokenRules = snapshotTokenRules(value.tokenRules);
   if (value.issueCodes !== undefined && (!Array.isArray(value.issueCodes) || !value.issueCodes.length
     || value.issueCodes.length > MAX_ARRAY_ITEMS
     || value.issueCodes.some(code => typeof code !== 'string' || !ISSUE_CODE.test(code)))) invalid();
@@ -204,6 +266,8 @@ function snapshotArrayField(value: Record<string, unknown>): ProtectedProjection
     type: 'string[]' as const,
     pattern: value.pattern,
     maxItems: value.maxItems as number,
+    ...(value.maxItemLength !== undefined ? { maxItemLength: value.maxItemLength as number } : {}),
+    ...(tokenRules ? { tokenRules } : {}),
     boundToRequestArgument: value.boundToRequestArgument,
     ...(value.issueCodes !== undefined ? { issueCodes: Object.freeze([...value.issueCodes as string[]]) } : {}),
     ...(value.when !== undefined ? { when: Object.freeze({
@@ -257,6 +321,7 @@ export function snapshotProtectedStatusProjection(value: unknown): ProtectedStat
     if (field.when) {
       const condition = diagnosticFields?.[field.when.field];
       if (!condition || condition.type === 'string[]' || field.when.field === name) invalid();
+      for (const member of field.when.values) projectScalar(member, condition);
     }
   }
   if (value.requestArguments !== undefined && (!isRecord(value.requestArguments)
@@ -305,10 +370,66 @@ function projectedFields(value: Record<string, unknown>, fields: Readonly<Record
   return output;
 }
 
+/** Extract only whole ASCII name tokens. The host interprets literal
+ * delimiters generically; their language-specific meanings are declarative. */
+function submittedRequestWords(text: string, rules: ProtectedRequestTokenRules | undefined): Set<string> {
+  if (!rules) return new Set(text.match(/[A-Za-z0-9_]+/g) ?? []);
+  const words = new Set<string>();
+  let index = 0;
+  while (index < text.length) {
+    const lineComment = rules.lineComments?.find(prefix => text.startsWith(prefix, index));
+    const blockComment = rules.blockComments?.find(block => text.startsWith(block.start, index));
+    const char = text[index]!;
+    if (lineComment) {
+      const end = text.indexOf('\n', index + lineComment.length);
+      index = end < 0 ? text.length : end + 1;
+    } else if (blockComment) {
+      let depth = 1;
+      index += blockComment.start.length;
+      while (index < text.length && depth) {
+        if (text.startsWith(blockComment.end, index)) {
+          depth -= 1;
+          index += blockComment.end.length;
+        } else if (blockComment.nested && text.startsWith(blockComment.start, index)) {
+          depth += 1;
+          index += blockComment.start.length;
+        } else index += 1;
+      }
+    } else if (rules.quotedNames?.includes(char) || rules.literalQuotes?.includes(char)) {
+      const start = ++index;
+      let escaped = false;
+      while (index < text.length) {
+        if (text[index] === '\\') {
+          escaped = true;
+          index += 2;
+        } else if (text[index] === char) {
+          if (text[index + 1] === char) {
+            escaped = true;
+            index += 2;
+            continue;
+          }
+          const name = text.slice(start, index);
+          if (!escaped && rules.quotedNames?.includes(char) && REQUEST_WORD.test(name)) words.add(name);
+          index += 1;
+          break;
+        } else index += 1;
+      }
+    } else if (/[A-Za-z_]/.test(char)) {
+      const start = index++;
+      while (index < text.length && /[A-Za-z0-9_]/.test(text[index]!)) index += 1;
+      words.add(text.slice(start, index));
+    } else if (/[0-9]/.test(char)) {
+      while (index < text.length && /[A-Za-z0-9_.]/.test(text[index]!)) index += 1;
+    } else index += 1;
+  }
+  return words;
+}
+
 function projectStringArray(
   value: unknown,
   field: ProtectedProjectionStringArrayField,
   requestArguments: Record<string, unknown> | undefined,
+  forwardedArguments: Record<string, unknown> | undefined,
   issueCodes: readonly string[],
   diagnostics: Record<string, unknown>,
 ): string[] | undefined {
@@ -316,14 +437,21 @@ function projectStringArray(
     || (field.issueCodes && !issueCodes.every(code => field.issueCodes!.includes(code)))
     || (field.when && (!Object.hasOwn(diagnostics, field.when.field)
       || !field.when.values.some(item => Object.is(item, diagnostics[field.when!.field]))))) return undefined;
-  const source = requestArguments?.[field.boundToRequestArgument];
-  if (typeof source !== 'string' || source.length > MAX_BOUND_REQUEST_STRING) return undefined;
-  // Deliberately no query-language comments, strings or identifier semantics.
-  // These are only generic tokens written by the model in the actual request.
-  const tokens = new Set(source.match(/[A-Za-z0-9_]+/g) ?? []);
+  if (!Object.hasOwn(requestArguments ?? {}, field.boundToRequestArgument)
+    || !Object.hasOwn(forwardedArguments ?? {}, field.boundToRequestArgument)) return undefined;
+  const submitted = requestArguments![field.boundToRequestArgument];
+  const forwarded = forwardedArguments![field.boundToRequestArgument];
+  if (typeof submitted !== 'string' || typeof forwarded !== 'string'
+    || submitted.length > MAX_BOUND_REQUEST_STRING || forwarded.length > MAX_BOUND_REQUEST_STRING) return undefined;
+  const tokens = submittedRequestWords(forwarded, field.tokenRules);
+  if (submitted !== forwarded) {
+    // Middleware may add or remove words. Only names in both texts qualify.
+    const original = submittedRequestWords(submitted, field.tokenRules);
+    for (const name of tokens) if (!original.has(name)) tokens.delete(name);
+  }
   const kept: string[] = [];
   for (const item of value) {
-    if (typeof item !== 'string' || !item || item.length > MAX_DIAGNOSTIC_STRING
+    if (typeof item !== 'string' || !item || item.length > (field.maxItemLength ?? MAX_DIAGNOSTIC_STRING)
       || !/^[\x20-\x7e]+$/.test(item) || !fullMatch(field.pattern, item)
       || !item.split('.').every(part => tokens.has(part)) || kept.includes(item)) continue;
     kept.push(item);
@@ -336,17 +464,18 @@ function projectedDiagnosticFields(
   value: Record<string, unknown>,
   fields: Readonly<Record<string, ProtectedProjectionField>>,
   requestArguments: Record<string, unknown> | undefined,
+  forwardedArguments: Record<string, unknown> | undefined,
   issueCodes: readonly string[],
 ): Record<string, unknown> {
   const output: Record<string, unknown> = {};
-  for (const [name, field] of Object.entries(fields).sort(([a], [b]) => a.localeCompare(b))) {
-    if (!Object.hasOwn(value, name)) continue;
-    if (field.type === 'string[]') {
-      const items = projectStringArray(value[name], field, requestArguments, issueCodes, value);
-      if (items) output[name] = items;
-    } else {
-      output[name] = projectScalar(value[name], field);
-    }
+  const entries = Object.entries(fields).sort(([a], [b]) => a.localeCompare(b));
+  for (const [name, field] of entries) {
+    if (field.type !== 'string[]' && Object.hasOwn(value, name)) output[name] = projectScalar(value[name], field);
+  }
+  for (const [name, field] of entries) {
+    if (field.type !== 'string[]' || !Object.hasOwn(value, name)) continue;
+    const items = projectStringArray(value[name], field, requestArguments, forwardedArguments, issueCodes, output);
+    if (items) output[name] = items;
   }
   return output;
 }
@@ -369,6 +498,7 @@ export function projectProtectedStatus(
   result: unknown,
   declaration: ProtectedStatusProjection,
   requestArguments?: Record<string, unknown>,
+  forwardedArguments = requestArguments,
 ): ProtectedStatusContent {
   const record = result as { isError?: unknown; content?: Array<{ type?: string; text?: string }> };
   if (record?.isError || !Array.isArray(record?.content) || record.content.length !== 1
@@ -408,7 +538,7 @@ export function projectProtectedStatus(
   return { content: [{ type: 'text', text: JSON.stringify({
     status: failureStatus,
     issue_codes: codes,
-    ...projectedDiagnosticFields(value, diagnosticFields, requestArguments, codes),
+    ...projectedDiagnosticFields(value, diagnosticFields, requestArguments, forwardedArguments, codes),
     retryable: value.retryable,
     ...(request ? { request_arguments: request } : {}),
     masked_message: summary,

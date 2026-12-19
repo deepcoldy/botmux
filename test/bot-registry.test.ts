@@ -726,6 +726,14 @@ describe('parseBotConfigsFromText — brand', () => {
     expect(mod.effectiveBotDisplayName(state)).toBe('小助手');
   });
 
+  it.each([true, false, 'true', undefined])('requires a strict listener retry opt-in (%s)', value => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'listener-retry', larkAppSecret: 's', cliId: 'codex', codexListenerTransientRecovery: value,
+    }]));
+    expect(cfg.codexListenerTransientRecovery).toBe(value === true ? true : undefined);
+    expect(cfg.codexTransientRecovery).toBeUndefined();
+  });
+
   it('retains strict auto-close opt-in across listener config reloads', () => {
     const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([{
       larkAppId: 'listener-close', larkAppSecret: 's',
