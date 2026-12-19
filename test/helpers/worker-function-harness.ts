@@ -70,8 +70,10 @@ import {
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
+  clearOrphanedAntigravityPendingTasks,
   drainAntigravityTranscript,
   findCompletedAntigravityTurnIdsPaired,
+  isAntigravityConversationFullyIdleInSummaryDb,
 } from '../../src/services/antigravity-transcript.js';
 import { shouldAcceptAntigravityDiscoveredSessionId } from '../../src/services/antigravity-bridge-decision.js';
 import {
@@ -915,6 +917,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'antigravityTurnAnsweredInTranscript') return antigravityTurnAnsweredInTranscript;
     if (key === 'antigravityPendingCommandCount') return antigravityPendingCommandCount;
     if (key === 'clearAntigravityTranscriptTurnState') return clearAntigravityTranscriptTurnState;
+    if (key === 'clearOrphanedAntigravityPendingTasks') return clearOrphanedAntigravityPendingTasks;
+    if (key === 'isAntigravityConversationFullyIdleInSummaryDb') return isAntigravityConversationFullyIdleInSummaryDb;
     if (key === 'inspectAntigravityConversationIdByPid') return inspectAntigravityConversationIdByPid;
     if (key === 'findAttestedAntigravityConversationId') return findAttestedAntigravityConversationId;
     if (key === 'readProcessStartIdentity') return readProcessStartIdentity;

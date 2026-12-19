@@ -776,8 +776,10 @@ import {
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
+  clearOrphanedAntigravityPendingTasks,
   countAntigravityUserInputMatches,
   hashAntigravitySubmittedText,
+  isAntigravityConversationFullyIdleInSummaryDb,
   isSameAntigravityConversation,
   mapAntigravityCompactOffsetToFull,
   hasAntigravityPendingTasks,
@@ -24689,6 +24691,26 @@ function antigravityBridgeState(): AntigravityTranscriptState {
   return (structuredBridgeDriverState as AntigravityTranscriptState | undefined) ?? {};
 }
 
+/** Reconcile an orphaned `RUNNING` background wait in the Antigravity bridge
+ *  state against `conversation_summaries.db`. Returns `true` only when the
+ *  summary DB confirms `CASCADE_RUN_STATUS_IDLE` with `not_fully_idle=0` at
+ *  the exact observed step boundary and clears the orphaned wait in-place. */
+function reconcileAntigravityBridgePendingWithSummaryDb(): boolean {
+  if (!codexBridgeRolloutPath || codexBridgePendingTail) return false;
+  const state = antigravityBridgeState();
+  if (!hasAntigravityPendingTasks(state)) return false;
+  if (typeof isAntigravityConversationFullyIdleInSummaryDb !== 'function') return false;
+  if (!isAntigravityConversationFullyIdleInSummaryDb(codexBridgeRolloutPath, {
+    maxStepIndex: state.transcriptMaxStepIndex,
+    currentUserInputStep: state.currentUserInputStep,
+  })) {
+    return false;
+  }
+  structuredBridgeDriverState = clearOrphanedAntigravityPendingTasks(state);
+  log(`Antigravity summary DB confirmed fully idle at step_count=${(state.transcriptMaxStepIndex ?? -1) + 1} — released orphaned transcript pending wait`);
+  return true;
+}
+
 /** Resolve and admit one atomically observed native identity. Only weaker
  * process/fd discovery is fenced by a cold-resume target; an authoritative
  * native stream record may describe a later `/new`. UUIDs are canonicalized to
@@ -25007,11 +25029,13 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
       if (!bridgeIngested) {
         try { codexBridgeIngest({ signalIdle: false }); } catch (err: any) { log(`Codex bridge ingest error: ${err.message}`); }
       }
-      if (hasAntigravityPendingTasks(antigravityBridgeState())) return true;
+      if (hasAntigravityPendingTasks(antigravityBridgeState())
+        && !reconcileAntigravityBridgePendingWithSummaryDb()) return true;
       if (typeof emitReadyCodexTurns === 'function') emitReadyCodexTurns();
     } else {
       codexBridgeDrainAndMaybeEmit({ signalIdle: false });
-      if (hasAntigravityPendingTasks(antigravityBridgeState())) return true;
+      if (hasAntigravityPendingTasks(antigravityBridgeState())
+        && !reconcileAntigravityBridgePendingWithSummaryDb()) return true;
     }
     // When the bridge is attached and baselined, its drained state is
     // authoritative (including adopt/retired turn boundaries). Only fall back
@@ -28717,7 +28741,14 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   }
   const programStatusBlocked = !!idleDetector?.programStatusBlock();
   const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
-  const backgroundWorkHolds = transcriptWorkPending || blockedByFooterWorkEvidence || heldForFooterTasks
+  const reconciledOrphanedPending = transcriptWorkPending
+    && !blockedByFooterWorkEvidence
+    && !heldForFooterTasks
+    && !((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn)
+    && typeof reconcileAntigravityBridgePendingWithSummaryDb === 'function'
+    && reconcileAntigravityBridgePendingWithSummaryDb();
+  const backgroundWorkHolds = (transcriptWorkPending && !reconciledOrphanedPending)
+    || blockedByFooterWorkEvidence || heldForFooterTasks
     || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn);
   const awaitingPreviewReceipt = !!owner && antigravityBackgroundReplyPreview.hasUnacknowledgedText(
     owner, candidate.text, lastInitConfig?.adoptMode === true,

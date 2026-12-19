@@ -81,6 +81,7 @@ import { basename, dirname, join } from 'node:path';
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { AntigravityTranscriptWriteBoundary } from '../utils/cli-usage-limit.js';
 import { beginJsonlDrain, iterateJsonlLines, scanJsonlFromFd, scanJsonlFromOffset } from './jsonl-cursor.js';
+import { openDatabaseSyncNow } from './sqlite-compat.js';
 
 const CONVERSATION_ID_RE = /^[A-Za-z0-9._-]+$/;
 const COMPACT_TRANSCRIPT_NAME = 'transcript.jsonl';
@@ -1157,6 +1158,125 @@ function plannerContentBlockedByError(state: AntigravityTranscriptState, step: n
 export function hasAntigravityPendingTasks(state: AntigravityTranscriptState): boolean {
   return !!state.hasPendingTask || !!state.pendingTaskIds?.length || !!state.pendingSubagentIds?.length
     || hasUnresolvedRecoveredTask(state);
+}
+
+/** Clear orphaned turn-blocking background waits while preserving standing
+ *  daemon tracking, cursor provenance, and any held provisional final. Used
+ *  only after Antigravity's own `conversation_summaries.db` confirms the
+ *  conversation is fully idle (`CASCADE_RUN_STATUS_IDLE`, `not_fully_idle=0`)
+ *  at the exact observed step boundary (e.g. a background task terminated by
+ *  signal without emitting a `SYSTEM_MESSAGE` completion record). */
+export function clearOrphanedAntigravityPendingTasks(
+  state: AntigravityTranscriptState,
+): AntigravityTranscriptState {
+  if (!hasAntigravityPendingTasks(state)) return state;
+  const next: AntigravityTranscriptState = { ...state };
+  delete next.hasPendingTask;
+  delete next.pendingTaskIds;
+  delete next.hasPendingAnonymousTask;
+  delete next.pendingTaskRunningStep;
+  delete next.hasPendingTaskResult;
+  delete next.pendingTaskResultIds;
+  delete next.pendingSubagentIds;
+  delete next.taskRuns;
+  delete next.unmatchedDoneSteps;
+  delete next.pendingTimerHints;
+  delete next.pendingWakeupSignals;
+  return next;
+}
+
+export interface AntigravitySummaryIdleEvidence {
+  /** Highest observed 0-based `step_index` in the transcript. Must equal
+   *  `conversation_summaries.step_count - 1` so neither the summary DB nor
+   *  the transcript file can be lagging behind the other. */
+  maxStepIndex: number | undefined;
+  /** Logical `step_index` of the latest explicit `USER_INPUT` when known.
+   *  For follow-up turns (`> 0`), `last_user_input_step_index` must match
+   *  (Antigravity leaves it at `-1` for the initial turn `0`). */
+  currentUserInputStep?: number;
+}
+
+/** Resolve `<appDataDir>/conversation_summaries.db` and `conversationId` from
+ *  a canonical Antigravity transcript path
+ *  (`<appDataDir>/brain/<conversationId>/.system_generated/logs/transcript*.jsonl`). */
+export function resolveAntigravitySummaryDbLocation(
+  transcriptPath: string,
+): { dbPath: string; conversationId: string } | null {
+  if (!transcriptPath) return null;
+  const fileName = basename(transcriptPath);
+  if (fileName !== COMPACT_TRANSCRIPT_NAME && fileName !== FULL_TRANSCRIPT_NAME) return null;
+  const logsDir = dirname(transcriptPath);
+  if (basename(logsDir) !== 'logs') return null;
+  const sysGenDir = dirname(logsDir);
+  if (basename(sysGenDir) !== '.system_generated') return null;
+  const convDir = dirname(sysGenDir);
+  const conversationId = basename(convDir);
+  if (!conversationId || !CONVERSATION_ID_RE.test(conversationId)) return null;
+  const brainDir = dirname(convDir);
+  if (basename(brainDir) !== 'brain') return null;
+  const appDataDir = dirname(brainDir);
+  if (!appDataDir || appDataDir === brainDir) return null;
+  return { dbPath: join(appDataDir, 'conversation_summaries.db'), conversationId };
+}
+
+/** Read-only cross-check against Antigravity's native `conversation_summaries.db`
+ *  to detect an orphaned `RUNNING` entry whose background command/subagent
+ *  exited or was terminated by signal without writing a `SYSTEM_MESSAGE`
+ *  completion record to `transcript.jsonl`.
+ *
+ *  Strictly fail-closed: returns `true` ONLY when all of the following hold:
+ *  - `maxStepIndex` is a non-negative integer;
+ *  - the sibling `conversation_summaries.db` exists and opens read-only;
+ *  - the row for `conversationId` has `status === 'CASCADE_RUN_STATUS_IDLE'`
+ *    and `not_fully_idle === 0` (Antigravity keeps `not_fully_idle = 1` while
+ *    any background command or subagent is still running);
+ *  - `step_count === maxStepIndex + 1` (exact step boundary match: rejects both
+ *    a stale summary DB lagging behind `transcript.jsonl` AND a stale
+ *    transcript lagging behind newer completion steps in the summary DB);
+ *  - for follow-up turns (`currentUserInputStep > 0`),
+ *    `last_user_input_step_index === currentUserInputStep`. */
+export function isAntigravityConversationFullyIdleInSummaryDb(
+  transcriptPath: string,
+  evidence: AntigravitySummaryIdleEvidence,
+): boolean {
+  if (
+    typeof evidence.maxStepIndex !== 'number'
+    || !Number.isInteger(evidence.maxStepIndex)
+    || evidence.maxStepIndex < 0
+  ) {
+    return false;
+  }
+  const location = resolveAntigravitySummaryDbLocation(transcriptPath);
+  if (!location || !existsSync(location.dbPath)) return false;
+  const db = openDatabaseSyncNow(location.dbPath, { readOnly: true });
+  if (!db) return false;
+  try {
+    const row = db.prepare(
+      'SELECT step_count, status, not_fully_idle, last_user_input_step_index FROM conversation_summaries WHERE conversation_id = ?',
+    ).get(location.conversationId) as {
+      step_count?: unknown;
+      status?: unknown;
+      not_fully_idle?: unknown;
+      last_user_input_step_index?: unknown;
+    } | undefined;
+    if (!row) return false;
+    if (row.status !== 'CASCADE_RUN_STATUS_IDLE') return false;
+    if (row.not_fully_idle !== 0 && row.not_fully_idle !== false) return false;
+    if (row.step_count !== evidence.maxStepIndex + 1) return false;
+    if (
+      typeof evidence.currentUserInputStep === 'number'
+      && Number.isInteger(evidence.currentUserInputStep)
+      && evidence.currentUserInputStep > 0
+      && row.last_user_input_step_index !== evidence.currentUserInputStep
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
 }
 
 type AntigravityTaskRun = NonNullable<AntigravityTranscriptState['taskRuns']>[number];
@@ -3481,7 +3601,13 @@ function isTaskResultRecord(rec: any): boolean {
 function scanTranscriptTailForPendingTasks(
   transcriptPath: string,
   maxChunkBytes: number,
-): { bounded: boolean; pending: boolean } {
+): {
+  bounded: boolean;
+  pending: boolean;
+  maxStepIndex?: number;
+  currentUserInputStep?: number;
+  hasUnparseableTail?: boolean;
+} {
   if (!existsSync(transcriptPath)) return { bounded: true, pending: false };
   try {
     const fd = openSync(transcriptPath, 'r');
@@ -3491,6 +3617,7 @@ function scanTranscriptTailForPendingTasks(
 
       let chunkSize = Math.min(stats.size, PENDING_SCAN_INITIAL_CHUNK);
       let lastParsed: any[] = [];
+      let lastHasUnparseableTail = false;
       while (chunkSize <= stats.size) {
         const buf = Buffer.alloc(chunkSize);
         readSync(fd, buf, 0, chunkSize, stats.size - chunkSize);
@@ -3498,12 +3625,19 @@ function scanTranscriptTailForPendingTasks(
         const rawLines = text.split('\n');
         const candidateLines = stats.size > chunkSize ? rawLines.slice(1) : rawLines;
         const parsed: any[] = [];
+        let hasUnparseableTail = false;
         for (const raw of candidateLines) {
           const line = raw.trim();
           if (!line) continue;
-          try { parsed.push(JSON.parse(line)); } catch { /* ignore partial/corrupt lines */ }
+          try {
+            parsed.push(JSON.parse(line));
+            hasUnparseableTail = false;
+          } catch {
+            hasUnparseableTail = true;
+          }
         }
         lastParsed = parsed;
+        lastHasUnparseableTail = hasUnparseableTail;
 
         let turnStart = -1;
         for (let i = parsed.length - 1; i >= 0; i--) {
@@ -3516,14 +3650,25 @@ function scanTranscriptTailForPendingTasks(
         if (turnStart >= 0 && !needsEarlierProvenance) {
           let state: AntigravityTranscriptState = {};
           const events: CodexBridgeEvent[] = [];
+          let maxStepIndex: number | undefined;
           // Fold the whole retained window: each USER_INPUT resets turn waits,
           // while daemon IDs are deliberately carried forward. Starting at the
           // latest input would lose older daemon identity needed to reject its
           // late notification in a newer anonymous-task turn.
           for (let i = 0; i < parsed.length; i++) {
+            const step = recordStepIndex(parsed[i]);
+            if (step !== undefined && (maxStepIndex === undefined || step > maxStepIndex)) {
+              maxStepIndex = step;
+            }
             state = foldRecord(transcriptPath, i, parsed[i], 0, events, state, false);
           }
-          return { bounded: true, pending: hasAntigravityPendingTasks(state) };
+          return {
+            bounded: true,
+            pending: hasAntigravityPendingTasks(state),
+            maxStepIndex,
+            currentUserInputStep: state.currentUserInputStep,
+            hasUnparseableTail,
+          };
         }
         if (chunkSize >= stats.size) return { bounded: false, pending: false };
         if (chunkSize >= maxChunkBytes) break;
@@ -3532,16 +3677,45 @@ function scanTranscriptTailForPendingTasks(
 
       let state: AntigravityTranscriptState = {};
       const events: CodexBridgeEvent[] = [];
+      let maxStepIndex: number | undefined;
       for (let i = 0; i < lastParsed.length; i++) {
+        const step = recordStepIndex(lastParsed[i]);
+        if (step !== undefined && (maxStepIndex === undefined || step > maxStepIndex)) {
+          maxStepIndex = step;
+        }
         state = foldRecord(transcriptPath, i, lastParsed[i], 0, events, state, false);
       }
-      return { bounded: false, pending: hasAntigravityPendingTasks(state) };
+      return {
+        bounded: false,
+        pending: hasAntigravityPendingTasks(state),
+        maxStepIndex,
+        currentUserInputStep: state.currentUserInputStep,
+        hasUnparseableTail: lastHasUnparseableTail,
+      };
     } finally {
       closeSync(fd);
     }
   } catch {
     return { bounded: true, pending: false };
   }
+}
+
+function resolveBoundedPendingWithSummaryDb(
+  transcriptPath: string,
+  scan: {
+    bounded: boolean;
+    pending: boolean;
+    maxStepIndex?: number;
+    currentUserInputStep?: number;
+    hasUnparseableTail?: boolean;
+  },
+): boolean {
+  if (!scan.pending) return false;
+  if (scan.hasUnparseableTail) return true;
+  return !isAntigravityConversationFullyIdleInSummaryDb(transcriptPath, {
+    maxStepIndex: scan.maxStepIndex,
+    currentUserInputStep: scan.currentUserInputStep,
+  });
 }
 
 /**
@@ -3560,18 +3734,18 @@ export function hasAntigravityTranscriptPendingTasks(transcriptPath: string): bo
     ? PENDING_SCAN_FULL_MAX_CHUNK
     : PENDING_SCAN_COMPACT_MAX_CHUNK;
   const primary = scanTranscriptTailForPendingTasks(transcriptPath, fullLimit);
-  if (primary.bounded) return primary.pending;
+  if (primary.bounded) return resolveBoundedPendingWithSummaryDb(transcriptPath, primary);
   const compactSibling = antigravityCompactSiblingPath(transcriptPath);
   if (compactSibling && existsSync(compactSibling)) {
     const compact = scanTranscriptTailForPendingTasks(compactSibling, PENDING_SCAN_COMPACT_MAX_CHUNK);
-    if (compact.bounded) return compact.pending;
+    if (compact.bounded) return resolveBoundedPendingWithSummaryDb(compactSibling, compact);
   }
   // A capped window without an explicit USER_INPUT boundary is inconclusive,
   // not proof of either state. Widen once to the whole file so long completed
   // turns can release while a RUNNING beyond the cap still holds authority.
   // Only a file with no explicit turn boundary at all remains fail-closed.
   const exhaustive = scanTranscriptTailForPendingTasks(transcriptPath, Number.MAX_SAFE_INTEGER);
-  return exhaustive.bounded ? exhaustive.pending : true;
+  return exhaustive.bounded ? resolveBoundedPendingWithSummaryDb(transcriptPath, exhaustive) : true;
 }
 
 export interface AntigravityCompletedTurnCandidate {

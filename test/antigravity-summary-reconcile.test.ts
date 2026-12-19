@@ -1,0 +1,356 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import {
+  isAntigravityInterruptedScreen,
+  parseAntigravityFooterBackgroundTasks,
+  parseAntigravityFooterCounts,
+  parseAntigravityFooterEvidence,
+  parseAntigravityFooterSubagents,
+} from '../src/adapters/cli/antigravity.js';
+import {
+  clearOrphanedAntigravityPendingTasks,
+  drainAntigravityTranscript,
+  hasAntigravityPendingTasks,
+  hasAntigravityTranscriptPendingTasks,
+  isAntigravityConversationFullyIdleInSummaryDb,
+  resolveAntigravitySummaryDbLocation,
+  type AntigravityTranscriptState,
+} from '../src/services/antigravity-transcript.js';
+import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
+import { busyProbeRegion } from '../src/utils/busy-probe.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+
+const CONV_ID = 'c5a3ee52-23a4-433c-8190-3d859935135e';
+const roots: string[] = [];
+
+afterEach(() => {
+  while (roots.length > 0) {
+    rmSync(roots.pop()!, { recursive: true, force: true });
+  }
+});
+
+function createSummaryDb(
+  appDataDir: string,
+  row?: {
+    conversationId?: string;
+    stepCount: number;
+    status: string;
+    notFullyIdle: number | boolean | null;
+    lastUserInputStepIndex?: number;
+  },
+): string {
+  const dbPath = join(appDataDir, 'conversation_summaries.db');
+  const db = openDatabaseSyncNow(dbPath);
+  if (!db) throw new Error('SQLite engine unavailable in test environment');
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        step_count integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL DEFAULT '2026-12-18 16:14:06+00:00',
+        status text NOT NULL DEFAULT '',
+        not_fully_idle numeric,
+        killed numeric NOT NULL DEFAULT 0,
+        last_user_input_step_index integer NOT NULL DEFAULT -1
+      );
+    `);
+    if (row) {
+      db.prepare(
+        `INSERT OR REPLACE INTO conversation_summaries
+         (conversation_id, step_count, status, not_fully_idle, last_user_input_step_index)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run(
+        row.conversationId ?? CONV_ID,
+        row.stepCount,
+        row.status,
+        row.notFullyIdle,
+        row.lastUserInputStepIndex ?? -1,
+      );
+    }
+  } finally {
+    db.close();
+  }
+  return dbPath;
+}
+
+function makeFixture(fileName: 'transcript.jsonl' | 'transcript_full.jsonl' = 'transcript.jsonl') {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-agy-summary-reconcile-'));
+  roots.push(root);
+  const transcriptPath = join(root, 'brain', CONV_ID, '.system_generated', 'logs', fileName);
+  mkdirSync(dirname(transcriptPath), { recursive: true });
+  return { appDataDir: root, transcriptPath };
+}
+
+const line = (rec: unknown) => `${JSON.stringify(rec)}\n`;
+
+function writeOrphanedRunningTurn(
+  transcriptPath: string,
+  opts: { userStep?: number; plannerStep?: number; runningStep?: number; trailingStep?: number } = {},
+) {
+  const userStep = opts.userStep ?? 1560;
+  const plannerStep = opts.plannerStep ?? 1572;
+  const runningStep = opts.runningStep ?? 1573;
+  const trailingStep = opts.trailingStep ?? 1574;
+  const taskId = `${CONV_ID}/task-${runningStep}`;
+  writeFileSync(transcriptPath, [
+    line({
+      step_index: userStep,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      content: '<USER_REQUEST>\n跑 13 格负向变异测试\n</USER_REQUEST>',
+    }),
+    line({
+      step_index: plannerStep,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"bash run_mutations.sh"' } }],
+    }),
+    line({
+      step_index: runningStep,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'RUNNING',
+      content: `Created At: 2026-12-18T16:13:37Z\nTool is running as a background task with task id: ${taskId}\nTask Description: bash run_mutations.sh\n`,
+    }),
+    line({
+      step_index: trailingStep,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: '正在全量重跑 13 格负向变异表。',
+    }),
+  ].join(''));
+  return { taskId, userStep, trailingStep };
+}
+
+describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () => {
+  it('resolves canonical compact and full transcript paths to sibling conversation_summaries.db and rejects non-canonical paths', () => {
+    const compact = '/tmp/agy/app/brain/c5a3ee52-23a4-433c-8190-3d859935135e/.system_generated/logs/transcript.jsonl';
+    const full = '/tmp/agy/app/brain/c5a3ee52-23a4-433c-8190-3d859935135e/.system_generated/logs/transcript_full.jsonl';
+    expect(resolveAntigravitySummaryDbLocation(compact)).toEqual({
+      dbPath: '/tmp/agy/app/conversation_summaries.db',
+      conversationId: CONV_ID,
+    });
+    expect(resolveAntigravitySummaryDbLocation(full)).toEqual({
+      dbPath: '/tmp/agy/app/conversation_summaries.db',
+      conversationId: CONV_ID,
+    });
+    expect(resolveAntigravitySummaryDbLocation('/tmp/random/transcript.jsonl')).toBeNull();
+    expect(resolveAntigravitySummaryDbLocation('/tmp/agy/brain/conv/.system_generated/logs/other.jsonl')).toBeNull();
+  });
+
+  it.each(['transcript.jsonl', 'transcript_full.jsonl'] as const)(
+    'holds while not_fully_idle=1 and releases orphaned RUNNING once summary DB settles to CASCADE_RUN_STATUS_IDLE + not_fully_idle=0 (%s)',
+    fileName => {
+      const { appDataDir, transcriptPath } = makeFixture(fileName);
+      writeOrphanedRunningTurn(transcriptPath);
+
+      // Without summary DB: legacy fail-closed behavior stays pending.
+      expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+
+      // Real background task still running: Antigravity sets status=IDLE, not_fully_idle=1.
+      createSummaryDb(appDataDir, {
+        stepCount: 1575,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        notFullyIdle: 1,
+        lastUserInputStepIndex: 1560,
+      });
+      expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+
+      // Task terminated by signal without writing SYSTEM_MESSAGE: Antigravity flips not_fully_idle -> 0.
+      createSummaryDb(appDataDir, {
+        stepCount: 1575,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        notFullyIdle: 0,
+        lastUserInputStepIndex: 1560,
+      });
+      expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(false);
+    },
+  );
+
+  it('accepts Antigravity initial-turn last_user_input_step_index=-1 when USER_INPUT is at step 0', () => {
+    const { appDataDir, transcriptPath } = makeFixture();
+    writeOrphanedRunningTurn(transcriptPath, { userStep: 0, plannerStep: 1, runningStep: 2, trailingStep: 3 });
+    createSummaryDb(appDataDir, {
+      stepCount: 4,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: -1,
+    });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(false);
+  });
+
+  it('fails closed on every causal/freshness/corruption mismatch', () => {
+    const { appDataDir, transcriptPath } = makeFixture();
+    writeOrphanedRunningTurn(transcriptPath);
+
+    // 1. Active cascade run even if not_fully_idle=0
+    createSummaryDb(appDataDir, { stepCount: 1575, status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: 0, lastUserInputStepIndex: 1560 });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+
+    // 2. NULL not_fully_idle
+    createSummaryDb(appDataDir, { stepCount: 1575, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: null, lastUserInputStepIndex: 1560 });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+
+    // 3. Stale summary DB lagging behind transcript (step_count < maxStepIndex + 1)
+    createSummaryDb(appDataDir, { stepCount: 1574, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: 1560 });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+
+    // 4. Stale transcript lagging behind newer completion steps in summary DB (step_count > maxStepIndex + 1)
+    createSummaryDb(appDataDir, { stepCount: 1577, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: 1560 });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+
+    // 5. Mismatched follow-up turn index
+    createSummaryDb(appDataDir, { stepCount: 1575, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: 1550 });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+
+    // 6. Different conversation_id row
+    rmSync(join(appDataDir, 'conversation_summaries.db'));
+    createSummaryDb(appDataDir, {
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      stepCount: 1575,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: 1560,
+    });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+
+    // 7. Corrupt SQLite file does not throw and fails closed
+    writeFileSync(join(appDataDir, 'conversation_summaries.db'), 'not a sqlite db');
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+
+    // 8. Restore valid idle summary DB, then append an incomplete trailing JSONL line (active write)
+    rmSync(join(appDataDir, 'conversation_summaries.db'));
+    createSummaryDb(appDataDir, { stepCount: 1575, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: 1560 });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(false);
+    appendFileSync(transcriptPath, '{"step_index":1575,"type":"SYSTEM_MES');
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+  });
+
+  it('fails closed when transcript records omit step_index', () => {
+    const { appDataDir, transcriptPath } = makeFixture();
+    writeFileSync(transcriptPath, [
+      line({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${CONV_ID}/task-1\n` }),
+    ].join(''));
+    createSummaryDb(appDataDir, { stepCount: 2, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: -1 });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+    expect(isAntigravityConversationFullyIdleInSummaryDb(transcriptPath, { maxStepIndex: undefined })).toBe(false);
+  });
+
+  it('clearOrphanedAntigravityPendingTasks clears turn waits while preserving standing daemons, cursor, and provisionalFinal', () => {
+    const state: AntigravityTranscriptState = {
+      hasPendingTask: true,
+      pendingTaskIds: [`${CONV_ID}/task-1573`],
+      pendingSubagentIds: ['subagent-1'],
+      hasPendingAnonymousTask: true,
+      pendingTaskRunningStep: 1573,
+      taskRuns: [{ taskId: `${CONV_ID}/task-1573`, runningStep: 1573 }],
+      activeDaemonTaskIds: [`${CONV_ID}/task-10`],
+      scheduleDaemonTaskIds: [`${CONV_ID}/task-10`],
+      ignoredDaemonTaskIds: [`${CONV_ID}/task-10`],
+      currentTurnDaemonTaskIds: [`${CONV_ID}/task-10`],
+      transcriptMaxStepIndex: 1574,
+      currentUserInputStep: 1560,
+      hasOpenTurn: true,
+      provisionalFinal: {
+        kind: 'assistant_final',
+        uuid: 'u-1',
+        text: '正在全量重跑 13 格负向变异表。',
+        timestampMs: 1,
+      },
+    };
+    const cleared = clearOrphanedAntigravityPendingTasks(state);
+    expect(hasAntigravityPendingTasks(cleared)).toBe(false);
+    expect(cleared.activeDaemonTaskIds).toEqual([`${CONV_ID}/task-10`]);
+    expect(cleared.scheduleDaemonTaskIds).toEqual([`${CONV_ID}/task-10`]);
+    expect(cleared.ignoredDaemonTaskIds).toEqual([`${CONV_ID}/task-10`]);
+    expect(cleared.currentTurnDaemonTaskIds).toEqual([`${CONV_ID}/task-10`]);
+    expect(cleared.transcriptMaxStepIndex).toBe(1574);
+    expect(cleared.currentUserInputStep).toBe(1560);
+    expect(cleared.hasOpenTurn).toBe(true);
+    expect(cleared.provisionalFinal).toEqual(state.provisionalFinal);
+  });
+
+  it('reconciles orphaned RUNNING inside worker hasLiveAntigravityPendingTasks in both send and structured-bridge modes while still respecting live footer evidence', () => {
+    const { appDataDir, transcriptPath } = makeFixture('transcript_full.jsonl');
+    writeOrphanedRunningTurn(transcriptPath);
+    const drained = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    expect(drained.state.transcriptMaxStepIndex).toBe(1574);
+
+    const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+    const authority = new ActiveTurnAuthority();
+    authority.reserve({ turnId: 'turn-1', caller });
+    authority.markStarted({ turnId: 'turn-1', caller });
+
+    let bridgeActive = true;
+    const logs: string[] = [];
+    const scope: Record<string, any> = {
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      cliAdapter: { id: 'antigravity', runnerFramedInput: false },
+      activeTurnAuthority: authority,
+      codexBridgeFallbackActive: () => bridgeActive,
+      awaitingFirstPrompt: false,
+      backend: { fake: true },
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      isAntigravityInterruptedScreen,
+      parseAntigravityFooterEvidence,
+      parseAntigravityFooterCounts,
+      parseAntigravityFooterBackgroundTasks,
+      parseAntigravityFooterSubagents,
+      busyProbeRegion,
+      antigravityFooterBackgroundTasks: 0,
+      antigravityFooterSubagents: 0,
+      antigravityHeldForFooterSubagents: false,
+      codexBridgeRolloutPath: transcriptPath,
+      codexBridgeBaselineDone: true,
+      codexBridgePendingTail: '',
+      structuredBridgeDriverState: drained.state,
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      codexBridgeIngest: vi.fn(),
+      emitReadyCodexTurns: vi.fn(),
+      resolveLiveAntigravityTranscriptPath: () => transcriptPath,
+      antigravityFooterTurnBaseline: undefined,
+      cliSpawnGeneration: 1,
+      hasAntigravityPendingTasks,
+      hasAntigravityTranscriptPendingTasks,
+      log: (msg: string) => logs.push(msg),
+    };
+    scope.reconcileAntigravityBridgePendingWithSummaryDb = loadWorkerFunction<() => boolean>(
+      'reconcileAntigravityBridgePendingWithSummaryDb',
+      scope,
+    );
+    const hasLivePending = loadWorkerFunction<(screen?: string) => boolean>(
+      'hasLiveAntigravityPendingTasks',
+      scope,
+    );
+
+    const idleScreenWithActiveFooterTask = '› \n────────\n? for shortcuts · 1 task(s)';
+    const cleanIdleScreen = '› \n────────\n? for shortcuts';
+
+    // With not_fully_idle=1, structured bridge keeps holding even on clean idle screen.
+    createSummaryDb(appDataDir, { stepCount: 1575, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 1, lastUserInputStepIndex: 1560 });
+    expect(hasLivePending(cleanIdleScreen)).toBe(true);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(true);
+
+    // Flip summary DB to fully idle, but live TUI footer still shows 1 task(s) -> footer wins (fail-closed).
+    createSummaryDb(appDataDir, { stepCount: 1575, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: 1560 });
+    expect(hasLivePending(idleScreenWithActiveFooterTask)).toBe(true);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(true);
+
+    // Once footer is clean AND summary DB is fully idle -> structured bridge reconciles and releases!
+    expect(hasLivePending(cleanIdleScreen)).toBe(false);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(false);
+    expect(logs.some(l => l.includes('released orphaned transcript pending wait'))).toBe(true);
+
+    // Ordinary send mode (codexBridgeFallbackActive=false) also releases via hasAntigravityTranscriptPendingTasks.
+    bridgeActive = false;
+    expect(hasLivePending(cleanIdleScreen)).toBe(false);
+  }, 30_000);
+});
