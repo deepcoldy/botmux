@@ -290,9 +290,11 @@ export const VITEST_MAX_TARGETED_CHANGED_FILES = 20;
 
 /**
  * Maximum total targeted Vitest files allowed before automatically falling back
- * to `vitest_mode=full` (high fan-out guard).
+ * to `vitest_mode=full` (high fan-out guard). Bumped 120 -> 130 as the Bot
+ * defaults page crossed 120 real reverse-dep targets (the redesign added its
+ * own test file); keeps the targeted fast-path for this high-traffic module.
  */
-export const VITEST_MAX_TARGETED_TESTS = 120;
+export const VITEST_MAX_TARGETED_TESTS = 130;
 
 /**
  * Conservative full-suite trigger rules for Vitest (`test (1..2/2)`).
