@@ -755,7 +755,14 @@ describe('Background preview overlap probes', () => {
       h.scope.newTask = false;
       for (let n = 0; n < 3; n++) { vi.advanceTimersByTime(500); h.tick(); }
       h.scope.emitReadyCodexTurns();
-      expect(h.scope.send).not.toHaveBeenCalled();
+      // Both exact final receipts suppress every visible placeholder/final.
+      // The surviving follow-up separately settles the folded host's ordinary
+      // accepted-input obligation; that internal IPC must be exact and unique.
+      expect(h.scope.send).toHaveBeenCalledExactlyOnceWith({
+        type: 'turn_input_superseded',
+        turnId: 'om_superseded_host_sent',
+        reason: 'bridge_head_of_line_dropped',
+      });
       expect(terminals).toContainEqual({ turnId: 'om_superseded_host_sent', status: 'completed' });
       expect(terminals).toContainEqual({ turnId: 'om_superseded_followup_sent', status: 'completed' });
     } finally { h.close(); }

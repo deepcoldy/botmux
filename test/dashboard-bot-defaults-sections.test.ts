@@ -36,20 +36,46 @@ afterEach(async () => {
 describe('WorkingDirSection trace shortcut', () => {
   it.each([undefined, '/repo'])('opens recording settings without changing the ordinary directory mode (%s)', async defaultWorkingDir => {
     const onOpenTraces = vi.fn();
+    const onOpenMemory = vi.fn();
     const onOpenOncall = vi.fn();
     const patchBot = vi.fn();
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
-        bot: { larkAppId: 'app_trace', defaultWorkingDir }, onOpenTraces, onOpenOncall, patchBot, putCardPref: vi.fn(),
+        bot: { larkAppId: 'app_trace', defaultWorkingDir }, onOpenTraces, onOpenMemory, onOpenOncall, patchBot, putCardPref: vi.fn(),
       }));
     });
     activeRenderers.push(renderer);
     await act(async () => renderer.root.findByProps({ 'data-action': 'open-traces' }).props.onClick());
     expect(onOpenTraces).toHaveBeenCalledOnce();
+    await act(async () => renderer.root.findByProps({ 'data-action': 'open-memory' }).props.onClick());
+    expect(onOpenMemory).toHaveBeenCalledOnce();
     expect(onOpenOncall).not.toHaveBeenCalled();
     expect(patchBot).not.toHaveBeenCalled();
     expect(renderer.root.findAllByProps({ 'data-input': 'oncallTraceDir' })).toHaveLength(0);
+  });
+
+  it('keeps the long-term memory shortcut outside the inert workspace AgentManagedLock container', async () => {
+    const onOpenMemory = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_agent_locked', defaultWorkingDir: '/repo' },
+        lock: { id: 'agent-1', name: 'Ops Agent', sections: ['workspace'] },
+        onOpenTraces: vi.fn(),
+        onOpenMemory,
+        onOpenOncall: vi.fn(),
+        patchBot: vi.fn(),
+        putCardPref: vi.fn(),
+      }));
+    });
+    activeRenderers.push(renderer);
+    const lockBody = renderer.root.findByProps({ className: 'bd-agent-lock-body' });
+    expect(lockBody.props.inert).toBe(true);
+    expect(lockBody.findAllByProps({ 'data-action': 'open-memory' })).toHaveLength(0);
+    const memoryButton = renderer.root.findByProps({ 'data-action': 'open-memory' });
+    await act(async () => memoryButton.props.onClick());
+    expect(onOpenMemory).toHaveBeenCalledOnce();
   });
 });
 

@@ -2116,3 +2116,62 @@ it('renders full wikiNotes with truncation badge and rollback notice, supports d
   expect(collectText(eoRoot.findByProps({ className: 'oncall-v2-feishu' }).children).join(' '))
     .toContain(t('botDefaults.oncallV2FeishuHelp'));
 });
+
+it('renders a standalone trace header when Oncall is off on traces page, and restores full workbench on switch or view-oncall', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const ordinaryBot = { ...bot, larkAppId: 'cli_ordinary', botName: 'Codex', defaultOncall: { enabled: false } };
+  const oncallBot = { ...bot, larkAppId: 'cli_oncall', botName: 'OncallBot', defaultOncall: { enabled: true, workingDir: '/tmp' } };
+  const review: OncallReviewPanel = {
+    view: null, editor: null, history: null, run: vi.fn(), pendingCount: 0, notice: '', busy: false, running: false, runNotice: '',
+    accessNeeded: false, accessReason: '', loading: false, runReason: 'disabled', saved: null, schedule: '',
+    preview: vi.fn(), firstPage: vi.fn(), proposalLabel: vi.fn(),
+  };
+  const back = vi.fn();
+  const selectBot = vi.fn();
+  const onOpenMemory = vi.fn();
+  const target = { tab: 'oncall' as const, section: { id: 'oncall-traces' } as any, field: 'ocTrace.record' };
+  const render = (current: typeof bot, filtering = false) => createElement(OncallWorkbench, {
+    bot: current, bots: [ordinaryBot, oncallBot], selectBot, back, onOpenMemory, review, target,
+    active: true, filtering, onClear: vi.fn(), onAdjustDirectory: vi.fn(), children: () => null,
+  });
+
+  await act(async () => { mounted = TestRenderer.create(render(ordinaryBot)); });
+  const root = mounted!.root;
+  expect(root.findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBe('true');
+  expect(root.findByType('h2').children).toEqual([t('oncallBoard.traces')]);
+  expect(root.findAllByProps({ className: 'oc-status is-off' })).toHaveLength(0);
+  expect(root.findAllByType('nav')).toHaveLength(0);
+  expect(root.findAllByType(DropdownField).some(field => field.props.dataInput === 'oncallBot')).toBe(true);
+
+  await act(async () => root.findByProps({ 'data-action': 'open-memory' }).props.onClick());
+  expect(onOpenMemory).toHaveBeenCalledTimes(1);
+
+  // Switching to an Oncall-enabled bot seamlessly restores the 6-tab workbench.
+  await act(async () => mounted!.update(render(oncallBot)));
+  expect(root.findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBeUndefined();
+  expect(root.findAllByType('nav')).toHaveLength(1);
+  expect(root.findAll(node => typeof node.props['data-oncall-page'] === 'string')).toHaveLength(6);
+
+  // Switching back to ordinary bot restores standalone trace header; clicking view-oncall goes to home with full nav.
+  await act(async () => mounted!.update(render(ordinaryBot)));
+  expect(root.findAllByType('nav')).toHaveLength(0);
+  await act(async () => root.findByProps({ 'data-action': 'open-oncall' }).props.onClick());
+  expect(root.findByProps({ className: 'oc-board' }).props['data-oc-page']).toBe('home');
+  expect(root.findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBeUndefined();
+  expect(root.findAllByType('nav')).toHaveLength(1);
+});
+
+it('uses botName to suggest distinct default trace directories when no working directory is configured', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const ordinaryBot = { ...bot, larkAppId: 'cli_codex', botName: 'Codex Bot', defaultWorkingDir: undefined, defaultOncall: { enabled: false } };
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(TraceSettings, { bot: ordinaryBot, saved: vi.fn() }));
+  });
+  const root = mounted!.root;
+  await act(async () => root.findByProps({ 'data-input': 'traceEnabled' }).props.onChange({ target: { checked: true } }));
+  const input = () => root.findByProps({ 'data-input': 'oncallTraceDir' });
+  expect(input().props.value).toBe('~/botmux-trace-codex-bot');
+  await act(async () => input().props.onChange({ target: { value: '/custom' } }));
+  await act(async () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' }).props.onClick());
+  expect(input().props.value).toBe('~/botmux-trace-codex-bot');
+});
