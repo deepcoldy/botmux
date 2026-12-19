@@ -19,6 +19,9 @@ const cliPidFiles = new Set<string>();
 const roots = new Set<string>();
 const tmuxRoots = new Set<string>();
 
+// Payload marker that makes the fake CLI answer with the short boundary turn.
+const BOUNDARY_MARKER = 'BOUNDARY_HANDSHAKE_MARKER';
+
 function processAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
@@ -132,12 +135,22 @@ async function startWorker(opts: {
     created_at: '2026-10-24T14:10:00Z', content: second, model: 'gemini-4-carbon-low',
   };
   const secondCompact = { ...secondFull, content: cutLikeCompactLog(second), truncated_fields: ['content'] };
+  // A short, never-truncated reply used by the post-handshake boundary turn.
+  // Compact and full are identical, so its final cannot lose the sentinel to
+  // the compact/full gap.
+  const boundaryReply = 'BOUNDARY-ONLY 握手释放 full 之后的下一轮边界回复。';
+  const boundaryRecord = {
+    step_index: 28, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: '2026-10-24T14:11:00Z', content: boundaryReply, model: 'gemini-4-carbon-low',
+  };
   const prep = join(root, 'prep');
   mkdirSync(prep);
   writeFileSync(join(prep, 'turn1.compact.jsonl'), jsonl(logs.compactRecords.slice(1)));
   writeFileSync(join(prep, 'turn1.full.jsonl'), jsonl(logs.fullRecords.slice(1)));
   writeFileSync(join(prep, 'turn2.compact.jsonl'), jsonl([secondCompact]));
   writeFileSync(join(prep, 'turn2.full.jsonl'), jsonl([secondFull]));
+  writeFileSync(join(prep, 'turn-boundary.compact.jsonl'), jsonl([boundaryRecord]));
+  writeFileSync(join(prep, 'turn-boundary.full.jsonl'), jsonl([boundaryRecord]));
 
   const ready = '? for shortcuts';
   const fakeCli = join(root, 'fake-cli');
@@ -223,8 +236,9 @@ function submit(n, payload) {
     content: '<USER_REQUEST>\\n' + payload + '\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nsynthetic\\n</ADDITIONAL_METADATA>',
   }) + '\\n';
   setTimeout(() => {
-    const compactRecord = user + fs.readFileSync(prep + '/turn' + n + '.compact.jsonl', 'utf8');
-    const fullRecord = user + fs.readFileSync(prep + '/turn' + n + '.full.jsonl', 'utf8');
+    const turnKey = payload.includes(${JSON.stringify(BOUNDARY_MARKER)}) ? 'turn-boundary' : 'turn' + n;
+    const compactRecord = user + fs.readFileSync(prep + '/' + turnKey + '.compact.jsonl', 'utf8');
+    const fullRecord = user + fs.readFileSync(prep + '/' + turnKey + '.full.jsonl', 'utf8');
     const writeFullFirst = ${opts.fullFirst === true};
     const gateFull = ${opts.gateFullForTurn ?? 0} === n;
     if (gateFull && !writeFullFirst) {
@@ -457,12 +471,27 @@ describe('worker harvests Antigravity replies from transcript_full.jsonl', () =>
       worker.output,
       20_000,
     );
+    // The upgrade log is emitted just before the rebind and the post-rebind
+    // ingest in the same tick, so it is not itself a post-ingest boundary.
+    // Drive a real NEXT turn (short, non-truncatable reply) and wait for its
+    // final: that can only be produced after the rebound full path has ingested
+    // the released full record and advanced past the degraded turn. This is a
+    // deterministic next-turn boundary, not a wall-clock settle or a
+    // deduped ready IPC.
+    worker.child.send({
+      type: 'message', content: `${BOUNDARY_MARKER} 下一轮边界`, turnId: 'om_boundary',
+    } satisfies DaemonToWorker);
+    await waitFor(
+      () => worker.finals().some(f => f.turnId === 'om_boundary' && f.content.includes('BOUNDARY-ONLY')),
+      worker.output,
+      30_000,
+    );
 
-    // The post-full boundary has been observed; the degraded turn stays the
-    // only final for its turn and no extra final is appended.
+    // The post-full ingest boundary has been observed; the degraded turn stays
+    // the only final for its turn and no extra final is appended for it.
     expect(worker.finals().filter(f => f.turnId === mode.turnId)).toHaveLength(1);
-    expect(worker.finals()).toHaveLength(degradedIndex + 1);
-  }, 90_000);
+    expect(worker.finals()).toHaveLength(degradedIndex + 2);
+  }, 120_000);
 
   it.skipIf(!hasTmux)('keeps a local terminal turn out of the active Lark thinking bubble', async () => {
     const worker = await startWorker({ fullDelayMs: 3, adopt: true, holdReady: true });
