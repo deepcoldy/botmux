@@ -987,4 +987,57 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(output).not.toContain('RESTART_LEDGER_SECRET');
     expect(output).toContain('R19CHILD null');
   }, 30_000);
+
+  it('blocks a disk carrier message whose own id is unregistered but card embeds a protected resource', async () => {
+    const directory = tempDirectory();
+    const current = session('s-r20-carrier');
+    const resourceKey = 'file_r20_carrier_secret_key';
+    // Authoritative durable protection for the resource in the canonical ledger.
+    const store = new ProtectedResultStore(config.session.dataDir);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_history', pluginId: 'test', sessionId: current.sessionId,
+      turnId: 'om_r20_turn', ownerUnionId: 'on_owner', chatId: current.chatId,
+    };
+    store.begin(ctx, 'receipt_r20', 'b'.repeat(64));
+    store.update(ctx, 'receipt_r20', { message: { messageId: 'om_r20_primary', kind: 'primary' } });
+    store.update(ctx, 'receipt_r20', { resource: resourceKey });
+    store.update(ctx, 'receipt_r20', { status: 'delivered' });
+
+    // Carrier id is NOT registered; only its card carries the protected resource.
+    writeSnapshot(directory, current, [{
+      messageId: 'om_carrier', msgType: 'interactive', content: 'card', createTime: 1,
+      card: { schema: '2.0', elements: [{ tag: 'img', img_key: resourceKey }] },
+    }]);
+    const cache = new DaemonSessionHistoryCache({ directory });
+    const snap = await cache.read(current, 'cli_history');
+    expect(snap).toBeUndefined();
+  });
+
+  it('subtracts moved bytes from diskBytes on rename quarantine so recovery writes can persist', async () => {
+    const directory = tempDirectory();
+    const current = session('s-r20-bytes');
+    const budget = 900;
+    const cache = new DaemonSessionHistoryCache({
+      directory, writeDebounceMs: 0, diskMaxBytes: budget, sessionMaxBytes: budget,
+    });
+    const page = (tag: string) => [{
+      messageId: 'om_bytes', msgType: 'text', content: `${tag}${'x'.repeat(380)}`, createTime: 1,
+    }];
+    cache.store(current, 'cli_history', { messages: page('old-') });
+    expect(await cache.flushSessionNow(current.sessionId)).toBe(true);
+    const oldBytes = (cache as any).diskBytes as number;
+    expect(oldBytes).toBeGreaterThan(0);
+
+    // Rename quarantine moves the snapshot out of the cache index.
+    await cache.quarantineStaleDiskSnapshot(current.sessionId);
+    expect((cache as any).diskBytes as number).toBe(0);
+
+    // A same-size public recovery page must fit the budget and flush.
+    cache.store(current, 'cli_history', { messages: page('new-') });
+    expect(await cache.flushSessionNow(current.sessionId)).toBe(true);
+    const recovered = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    const snap = await recovered.read(current, 'cli_history');
+    const row = (snap?.messages as StructuredHistoryMessage[] | undefined)?.find(m => m.messageId === 'om_bytes');
+    expect(row?.content).toContain('new-');
+  });
 });

@@ -74,13 +74,13 @@ export interface DaemonHistoryCacheOptions {
   ttlMs?: number;
   writeDebounceMs?: number;
   /**
-   * Authoritative protection ledger consulted on disk-load so a stale raw
-   * snapshot cannot be served to a restart / second process even when every
-   * cache-dir mutation (write/unlink/marker) failed. Defaults to the durable
-   * ProtectedResultStore under config.session.dataDir. A thrown error is fail-closed.
+   * Authoritative protection redactor for disk-load verification. Defaults to
+   * the durable ProtectedResultStore under config.session.dataDir. It must apply
+   * the FULL redaction decision (message-id match, chat fence, and resource-key
+   * carrier detection), not merely the ID-only batch lookup, because a carrier
+   * message whose own id is unregistered can still embed a protected resource.
    */
-  protectedMessageIds?: (messageIds: readonly string[], chatId?: string) =>
-    Iterable<string> | Promise<Iterable<string>>;
+  redactDiskMessage?: (raw: any, chatId?: string) => unknown;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -541,7 +541,7 @@ export class DaemonSessionHistoryCache {
   private indexPromise: Promise<void> | undefined;
   private writeChain: Promise<void> = Promise.resolve();
   private mutationChain: Promise<void> = Promise.resolve();
-  private readonly protectedMessageIdsAuthority?: DaemonHistoryCacheOptions['protectedMessageIds'];
+  private readonly redactDiskMessageAuthority?: DaemonHistoryCacheOptions['redactDiskMessage'];
   private defaultProtectionStore?: ProtectedResultStore;
 
   constructor(options: DaemonHistoryCacheOptions) {
@@ -557,28 +557,46 @@ export class DaemonSessionHistoryCache {
     )));
     this.ttlMs = Math.max(1, Math.floor(options.ttlMs ?? DAEMON_HISTORY_TTL_MS));
     this.writeDebounceMs = Math.max(0, Math.floor(options.writeDebounceMs ?? DAEMON_HISTORY_WRITE_DEBOUNCE_MS));
-    this.protectedMessageIdsAuthority = options.protectedMessageIds;
+    this.redactDiskMessageAuthority = options.redactDiskMessage;
   }
 
   /**
-   * Cross-process fail-closed check for a disk snapshot: consult the independent
-   * authoritative protection ledger. Returns true when any message in the page is
-   * currently protected (durable delivery or active fence). Any checker error is
-   * treated as protected so a restart never serves unverified raw content.
+   * Cross-process fail-closed check for a disk snapshot: re-run the full
+   * authoritative redaction decision over each message's secret-bearing content.
+   * This covers registered message ids, chat-wide fences, and resource carriers
+   * (an unregistered carrier id whose card/parts embed a protected resource key).
+   * Any checker error is treated as protected so a restart never serves
+   * unverified raw content.
    */
   private async diskSnapshotIsProtected(snapshot: DaemonHistorySnapshot): Promise<boolean> {
-    const ids = snapshot.messages.map(message => message.messageId).filter(Boolean);
-    if (ids.length === 0) return false;
+    if (snapshot.messages.length === 0) return false;
     try {
-      let protectedIds: Iterable<string>;
-      if (this.protectedMessageIdsAuthority) {
-        protectedIds = await this.protectedMessageIdsAuthority(ids, snapshot.binding.chatId);
-      } else {
-        this.defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
-        protectedIds = this.defaultProtectionStore.protectedMessageIds(ids, snapshot.binding.chatId);
+      const redact = this.redactDiskMessageAuthority
+        ?? ((raw: any, chatId?: string) => {
+          this.defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
+          return this.defaultProtectionStore.redactMessage(raw, chatId);
+        });
+      for (const message of snapshot.messages) {
+        if (!message?.messageId) continue;
+        // Serialize every content-bearing field so resource keys nested in
+        // cards/parts/children are visible to the resource-carrier scan.
+        const probe = {
+          message_id: message.messageId,
+          chat_id: snapshot.binding.chatId,
+          msg_type: message.msgType ?? 'text',
+          body: {
+            content: JSON.stringify({
+              content: message.content,
+              card: message.card,
+              parts: message.parts,
+              children: (message as { children?: unknown }).children,
+            }),
+          },
+        };
+        const result = redact(probe, snapshot.binding.chatId);
+        if (result !== probe) return true; // redactor returned a masked projection
       }
-      const set = new Set(protectedIds);
-      return ids.some(id => set.has(id));
+      return false;
     } catch {
       return true;
     }
@@ -1373,35 +1391,36 @@ export class DaemonSessionHistoryCache {
     // 1) Atomically RENAME the stale snapshot onto the sidecar name. This is a
     //    metadata operation that needs no content write and the result is ignored
     //    by ensureIndex's CACHE_FILE_RE, so it survives injected persist/writeFile
-    //    failures that reject content writes.
+    //    failures that reject content writes. The bytes leave the cache index.
     try {
       await fs.rename(rawPath, markerPath);
       isolated = true;
-    } catch { /* rename blocked: try unlink */ }
-    // 2) Unlink the stale entry (also updates the in-memory disk index).
-    if (!isolated) {
+      if (meta) this.diskBytes = Math.max(0, this.diskBytes - meta.bytes);
+      this.disk.delete(sessionId);
+    } catch {
+      // 2) Unlink the stale entry (removeDisk handles byte/map accounting).
       try {
         await this.removeDisk(sessionId);
         isolated = true;
-      } catch { /* unlink failed: try a marker write */ }
-    }
-    // 3) Ensure a durable marker exists at the sidecar path.
-    if (!isolated) {
-      try {
-        await fs.access(markerPath);
-        isolated = true;
       } catch {
+        // 3) Rename/unlink both failed: plant a marker. The raw file and its
+        //    index bytes remain on disk (still real usage); the read path fails
+        //    closed via the marker / authoritative ledger.
         try {
-          await fs.writeFile(
-            markerPath,
-            JSON.stringify({ at: this.now(), reason: 'protection_flush_failed' }),
-            { mode: 0o600 },
-          );
+          await fs.access(markerPath);
           isolated = true;
-        } catch { /* every cache-dir mutation failed */ }
+        } catch {
+          try {
+            await fs.writeFile(
+              markerPath,
+              JSON.stringify({ at: this.now(), reason: 'protection_flush_failed' }),
+              { mode: 0o600 },
+            );
+            isolated = true;
+          } catch { /* every cache-dir mutation failed */ }
+        }
       }
     }
-    this.disk.delete(sessionId);
     return isolated;
   }
 
