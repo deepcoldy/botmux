@@ -71,6 +71,7 @@ import {
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
   clearOrphanedAntigravityPendingTasks,
+  confirmAntigravityOrphanRelease,
   drainAntigravityTranscript,
   findCompletedAntigravityTurnIdsPaired,
   isAntigravityConversationFullyIdleInSummaryDb,
@@ -918,6 +919,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'antigravityPendingCommandCount') return antigravityPendingCommandCount;
     if (key === 'clearAntigravityTranscriptTurnState') return clearAntigravityTranscriptTurnState;
     if (key === 'clearOrphanedAntigravityPendingTasks') return clearOrphanedAntigravityPendingTasks;
+    if (key === 'confirmAntigravityOrphanRelease') return confirmAntigravityOrphanRelease;
     if (key === 'isAntigravityConversationFullyIdleInSummaryDb') return isAntigravityConversationFullyIdleInSummaryDb;
     if (key === 'inspectAntigravityConversationIdByPid') return inspectAntigravityConversationIdByPid;
     if (key === 'findAttestedAntigravityConversationId') return findAttestedAntigravityConversationId;

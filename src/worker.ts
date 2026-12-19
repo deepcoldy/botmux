@@ -777,9 +777,9 @@ import {
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
   clearOrphanedAntigravityPendingTasks,
+  confirmAntigravityOrphanRelease,
   countAntigravityUserInputMatches,
   hashAntigravitySubmittedText,
-  isAntigravityConversationFullyIdleInSummaryDb,
   isSameAntigravityConversation,
   mapAntigravityCompactOffsetToFull,
   hasAntigravityPendingTasks,
@@ -24692,20 +24692,17 @@ function antigravityBridgeState(): AntigravityTranscriptState {
 }
 
 /** Reconcile an orphaned `RUNNING` background wait in the Antigravity bridge
- *  state against `conversation_summaries.db`. Returns `true` only when the
- *  summary DB confirms `CASCADE_RUN_STATUS_IDLE` with `not_fully_idle=0` at
- *  the exact observed step boundary and clears the orphaned wait in-place. */
+ *  state against the on-disk transcript + `conversation_summaries.db`. Returns
+ *  `true` only when the strict disk verification (complete current-turn step
+ *  coverage, exact step/turn boundary, `CASCADE_RUN_STATUS_IDLE` with
+ *  `not_fully_idle=0`, unchanged frontier) positively confirms the orphan and
+ *  clears the orphaned wait in-place. */
 function reconcileAntigravityBridgePendingWithSummaryDb(): boolean {
   if (!codexBridgeRolloutPath || codexBridgePendingTail) return false;
   const state = antigravityBridgeState();
   if (!hasAntigravityPendingTasks(state)) return false;
-  if (typeof isAntigravityConversationFullyIdleInSummaryDb !== 'function') return false;
-  if (!isAntigravityConversationFullyIdleInSummaryDb(codexBridgeRolloutPath, {
-    maxStepIndex: state.transcriptMaxStepIndex,
-    currentUserInputStep: state.currentUserInputStep,
-  })) {
-    return false;
-  }
+  if (typeof confirmAntigravityOrphanRelease !== 'function') return false;
+  if (!confirmAntigravityOrphanRelease(codexBridgeRolloutPath)) return false;
   structuredBridgeDriverState = clearOrphanedAntigravityPendingTasks(state);
   log(`Antigravity summary DB confirmed fully idle at step_count=${(state.transcriptMaxStepIndex ?? -1) + 1} — released orphaned transcript pending wait`);
   return true;
@@ -25030,12 +25027,14 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
         try { codexBridgeIngest({ signalIdle: false }); } catch (err: any) { log(`Codex bridge ingest error: ${err.message}`); }
       }
       if (hasAntigravityPendingTasks(antigravityBridgeState())
-        && !reconcileAntigravityBridgePendingWithSummaryDb()) return true;
+        && (typeof reconcileAntigravityBridgePendingWithSummaryDb !== 'function'
+          || !reconcileAntigravityBridgePendingWithSummaryDb())) return true;
       if (typeof emitReadyCodexTurns === 'function') emitReadyCodexTurns();
     } else {
       codexBridgeDrainAndMaybeEmit({ signalIdle: false });
       if (hasAntigravityPendingTasks(antigravityBridgeState())
-        && !reconcileAntigravityBridgePendingWithSummaryDb()) return true;
+        && (typeof reconcileAntigravityBridgePendingWithSummaryDb !== 'function'
+          || !reconcileAntigravityBridgePendingWithSummaryDb())) return true;
     }
     // When the bridge is attached and baselined, its drained state is
     // authoritative (including adopt/retired turn boundaries). Only fall back
@@ -28693,9 +28692,19 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   const transcriptWorkPending = hasAntigravityPendingTasks(state);
   if (owner) {
     const held = antigravityQuietFooterTaskHolds.get(owner);
-    // transcript 已接管任务状态时，完成回调本身足以结束等待，不遗留屏幕侧锁存。
-    if (transcriptWorkPending || !footerTasksBelongToTurn || footerTaskCount === 0
-      || (held && held.settledUuid !== state.backgroundWorkSettledUuid)) antigravityQuietFooterTaskHolds.delete(owner);
+    // A parsed zero task/subagent footer is the authoritative fresh-zero
+    // evidence that clears the latch. An occluded/inconclusive frame (counts
+    // unavailable) is not zero evidence: while the transcript still carries
+    // the orphan wait that the summary-DB reconcile may release this tick,
+    // keep the prior footer latch so reconciliation cannot bypass it.
+    const authoritativeFreshZeroFooter = footerTasksBelongToTurn
+      && footerTaskCount === 0
+      && !blockedByFooterWorkEvidence;
+    const holdSettledForDifferentState = !!held
+      && held.settledUuid !== state.backgroundWorkSettledUuid;
+    if (!footerTasksBelongToTurn || authoritativeFreshZeroFooter || holdSettledForDifferentState) {
+      antigravityQuietFooterTaskHolds.delete(owner);
+    }
     if (!transcriptWorkPending && footerTasksBelongToTurn
       && (footerTaskCount ?? effectiveInconclusiveTasks) > 0) {
       antigravityQuietFooterTaskHolds.set(owner, { settledUuid: state.backgroundWorkSettledUuid });

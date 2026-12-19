@@ -1263,12 +1263,19 @@ export function isAntigravityConversationFullyIdleInSummaryDb(
     if (row.status !== 'CASCADE_RUN_STATUS_IDLE') return false;
     if (row.not_fully_idle !== 0 && row.not_fully_idle !== false) return false;
     if (row.step_count !== evidence.maxStepIndex + 1) return false;
-    if (
-      typeof evidence.currentUserInputStep === 'number'
-      && Number.isInteger(evidence.currentUserInputStep)
-      && evidence.currentUserInputStep > 0
-      && row.last_user_input_step_index !== evidence.currentUserInputStep
-    ) {
+    // Turn identity is mandatory. A missing/stepless/non-negative-unknown user
+    // step cannot be aligned to the DB row and must fail closed (the DB proof
+    // could otherwise belong to a newer turn). Step 0 is Antigravity's first
+    // turn, whose DB sentinel is `last_user_input_step_index = -1`; every
+    // follow-up turn must match its exact step index.
+    const userStep = evidence.currentUserInputStep;
+    if (typeof userStep !== 'number' || !Number.isInteger(userStep) || userStep < 0) {
+      return false;
+    }
+    const dbUserStep = row.last_user_input_step_index;
+    if (userStep === 0) {
+      if (dbUserStep !== -1) return false;
+    } else if (dbUserStep !== userStep) {
       return false;
     }
     return true;
@@ -3598,16 +3605,31 @@ function isTaskResultRecord(rec: any): boolean {
   return LEGACY_TASK_RESULT_RE.test(payload);
 }
 
-function scanTranscriptTailForPendingTasks(
-  transcriptPath: string,
-  maxChunkBytes: number,
-): {
+export interface AntigravityTailScan {
   bounded: boolean;
   pending: boolean;
   maxStepIndex?: number;
   currentUserInputStep?: number;
   hasUnparseableTail?: boolean;
-} {
+  /** Sorted unique integer `step_index` values observed in the retained window. */
+  stepIndices?: number[];
+  /** Transcript byte size captured at scan time (frontier re-check). */
+  size?: number;
+}
+
+function sortedStepIndices(records: any[]): number[] {
+  const set = new Set<number>();
+  for (const record of records) {
+    const step = recordStepIndex(record);
+    if (step !== undefined) set.add(step);
+  }
+  return [...set].sort((a, b) => a - b);
+}
+
+function scanTranscriptTailForPendingTasks(
+  transcriptPath: string,
+  maxChunkBytes: number,
+): AntigravityTailScan {
   if (!existsSync(transcriptPath)) return { bounded: true, pending: false };
   try {
     const fd = openSync(transcriptPath, 'r');
@@ -3668,6 +3690,8 @@ function scanTranscriptTailForPendingTasks(
             maxStepIndex,
             currentUserInputStep: state.currentUserInputStep,
             hasUnparseableTail,
+            stepIndices: sortedStepIndices(parsed),
+            size: stats.size,
           };
         }
         if (chunkSize >= stats.size) return { bounded: false, pending: false };
@@ -3691,6 +3715,8 @@ function scanTranscriptTailForPendingTasks(
         maxStepIndex,
         currentUserInputStep: state.currentUserInputStep,
         hasUnparseableTail: lastHasUnparseableTail,
+        stepIndices: sortedStepIndices(lastParsed),
+        size: stats.size,
       };
     } finally {
       closeSync(fd);
@@ -3700,22 +3726,87 @@ function scanTranscriptTailForPendingTasks(
   }
 }
 
-function resolveBoundedPendingWithSummaryDb(
+/** A physical low-step record can be appended after a higher step (the state
+ *  machine explicitly handles out-of-order records). The max-step equality
+ *  alone cannot see such a hole, so require every logical step from the
+ *  current turn's USER_INPUT through the observed max to be present in the
+ *  retained window. Any hole is fail-closed: it may be a completion receipt
+ *  still in flight rather than an orphaned RUNNING. */
+function currentTurnStepsComplete(scan: AntigravityTailScan): boolean {
+  const userStep = scan.currentUserInputStep;
+  const maxStep = scan.maxStepIndex;
+  if (typeof userStep !== 'number' || !Number.isInteger(userStep) || userStep < 0) return false;
+  if (typeof maxStep !== 'number' || !Number.isInteger(maxStep) || maxStep < userStep) return false;
+  const present = new Set(scan.stepIndices ?? []);
+  for (let step = userStep; step <= maxStep; step += 1) {
+    if (!present.has(step)) return false;
+  }
+  return true;
+}
+
+/** Strict positive confirmation that a tail-detected orphan RUNNING is safe to
+ *  release: no half-written tail line, complete current-turn step coverage,
+ *  the sibling summary DB reports fully idle at the exact boundary AND turn
+ *  identity, and the transcript frontier is unchanged across the DB read.
+ *  Exported as a seam so the frontier re-check can be asserted directly. */
+export function confirmAntigravityOrphanScan(
   transcriptPath: string,
-  scan: {
-    bounded: boolean;
-    pending: boolean;
-    maxStepIndex?: number;
-    currentUserInputStep?: number;
-    hasUnparseableTail?: boolean;
-  },
+  scan: AntigravityTailScan,
 ): boolean {
   if (!scan.pending) return false;
-  if (scan.hasUnparseableTail) return true;
-  return !isAntigravityConversationFullyIdleInSummaryDb(transcriptPath, {
+  if (scan.hasUnparseableTail) return false;
+  if (!currentTurnStepsComplete(scan)) return false;
+  if (!isAntigravityConversationFullyIdleInSummaryDb(transcriptPath, {
     maxStepIndex: scan.maxStepIndex,
     currentUserInputStep: scan.currentUserInputStep,
-  });
+  })) {
+    return false;
+  }
+  // TOCTOU guard: an append landing during the synchronous DB read changes the
+  // frontier the DB proof was computed against. JSONL is append-only, so a
+  // byte-size change invalidates the confirmation; the next tick re-evaluates.
+  const after = statSync(transcriptPath, { throwIfNoEntry: false, bigint: true });
+  if (!after) return false;
+  if (scan.size !== undefined && Number(after.size) !== scan.size) return false;
+  return true;
+}
+
+interface AntigravityOrphanEvaluation {
+  /** false only when no bounded turn scan could be obtained (caller fails closed). */
+  decided: boolean;
+  /** Whether the orphan wait must still hold authority. */
+  pending: boolean;
+  /** Positive strict release confirmation (used to clear bridge state). */
+  confirmed: boolean;
+}
+
+function decideBoundedScan(transcriptPath: string, scan: AntigravityTailScan): AntigravityOrphanEvaluation {
+  if (!scan.pending) return { decided: true, pending: false, confirmed: false };
+  const confirmed = confirmAntigravityOrphanScan(transcriptPath, scan);
+  return { decided: true, pending: !confirmed, confirmed };
+}
+
+function evaluateAntigravityTranscriptOrphan(transcriptPath: string): AntigravityOrphanEvaluation {
+  if (!transcriptPath || !existsSync(transcriptPath)) {
+    return { decided: true, pending: false, confirmed: false };
+  }
+  const fullLimit = antigravityCompactSiblingPath(transcriptPath)
+    ? PENDING_SCAN_FULL_MAX_CHUNK
+    : PENDING_SCAN_COMPACT_MAX_CHUNK;
+  const primary = scanTranscriptTailForPendingTasks(transcriptPath, fullLimit);
+  if (primary.bounded) return decideBoundedScan(transcriptPath, primary);
+  const compactSibling = antigravityCompactSiblingPath(transcriptPath);
+  if (compactSibling && existsSync(compactSibling)) {
+    const compact = scanTranscriptTailForPendingTasks(compactSibling, PENDING_SCAN_COMPACT_MAX_CHUNK);
+    if (compact.bounded) return decideBoundedScan(compactSibling, compact);
+  }
+  // A capped window without an explicit USER_INPUT boundary is inconclusive,
+  // not proof of either state. Widen once to the whole file so long completed
+  // turns can release while a RUNNING beyond the cap still holds authority.
+  // Only a file with no explicit turn boundary at all remains fail-closed.
+  const exhaustive = scanTranscriptTailForPendingTasks(transcriptPath, Number.MAX_SAFE_INTEGER);
+  if (exhaustive.bounded) return decideBoundedScan(transcriptPath, exhaustive);
+  return { decided: false, pending: true, confirmed: false };
 }
 
 /**
@@ -3729,23 +3820,15 @@ function resolveBoundedPendingWithSummaryDb(
  * `drainAntigravityTranscript`.
  */
 export function hasAntigravityTranscriptPendingTasks(transcriptPath: string): boolean {
-  if (!transcriptPath || !existsSync(transcriptPath)) return false;
-  const fullLimit = antigravityCompactSiblingPath(transcriptPath)
-    ? PENDING_SCAN_FULL_MAX_CHUNK
-    : PENDING_SCAN_COMPACT_MAX_CHUNK;
-  const primary = scanTranscriptTailForPendingTasks(transcriptPath, fullLimit);
-  if (primary.bounded) return resolveBoundedPendingWithSummaryDb(transcriptPath, primary);
-  const compactSibling = antigravityCompactSiblingPath(transcriptPath);
-  if (compactSibling && existsSync(compactSibling)) {
-    const compact = scanTranscriptTailForPendingTasks(compactSibling, PENDING_SCAN_COMPACT_MAX_CHUNK);
-    if (compact.bounded) return resolveBoundedPendingWithSummaryDb(compactSibling, compact);
-  }
-  // A capped window without an explicit USER_INPUT boundary is inconclusive,
-  // not proof of either state. Widen once to the whole file so long completed
-  // turns can release while a RUNNING beyond the cap still holds authority.
-  // Only a file with no explicit turn boundary at all remains fail-closed.
-  const exhaustive = scanTranscriptTailForPendingTasks(transcriptPath, Number.MAX_SAFE_INTEGER);
-  return exhaustive.bounded ? resolveBoundedPendingWithSummaryDb(transcriptPath, exhaustive) : true;
+  const evaluation = evaluateAntigravityTranscriptOrphan(transcriptPath);
+  return evaluation.decided ? evaluation.pending : true;
+}
+
+/** Positive strict confirmation that the on-disk transcript orphan is safe to
+ *  release, for the structured-bridge path to clear its in-memory wait. */
+export function confirmAntigravityOrphanRelease(transcriptPath: string): boolean {
+  const evaluation = evaluateAntigravityTranscriptOrphan(transcriptPath);
+  return evaluation.decided && evaluation.confirmed;
 }
 
 export interface AntigravityCompletedTurnCandidate {
