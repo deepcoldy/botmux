@@ -38,6 +38,7 @@ import { forgetGroupJoinStatusReceipt, isGroupJoinStatusTurn, publishGroupJoinSt
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted, observeUnwrittenScheduledReplayRejection } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
+import { isToolActivity, supportsTaskSummary } from '../services/task-progress-activity.js';
 import { boundedPublicCommentary } from '../services/codex-app-cot.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
 import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, type AntigravityBackgroundDeliveryIdentity } from '../services/antigravity-background-delivery.js';
@@ -1360,10 +1361,11 @@ export function getDaemonStreamingCardUsageSnapshot(
   const taskProgressBotCfg = (() => { try { return getBot(ds.larkAppId).config; } catch { return undefined; } })();
   const resolvedCli = effectiveCliId
     ?? ds.session?.cliLaunchSnapshot?.cliId ?? ds.session?.cliId ?? taskProgressBotCfg?.cliId;
-  const commentary = isCodexAppCliId(resolvedCli)
-    || ((resolvedCli === 'codex' || resolvedCli === 'antigravity') && taskProgressBotCfg?.followUpReply)
-    ? commentaryExecution(ds)?.execution.commentary?.notes
-    : undefined;
+  const enabled = supportsTaskSummary(resolvedCli);
+  const current = enabled || (resolvedCli === 'antigravity' && taskProgressBotCfg?.followUpReply)
+    ? commentaryExecution(ds)?.execution : undefined;
+  const commentary = resolvedCli === 'codex' && !taskProgressBotCfg?.followUpReply ? undefined : current?.commentary?.notes;
+  const toolActivity = enabled ? current?.toolActivity : undefined;
   const taskProgress = readRenderableSessionTaskProgress({
     larkAppId: ds.larkAppId,
     sessionId: ds.session.sessionId,
@@ -1382,6 +1384,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(idleAutoCompact ? { idleAutoCompact } : {}),
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
+    ...(toolActivity ? { toolActivity } : {}),
     ...(taskProgress ? { taskProgress } : {}),
     ...(isCodexAppCliId(resolvedCli) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
     ...(commandButtons ? { commandButtons } : {}),
@@ -35069,7 +35072,7 @@ function setupWorkerHandlers(
         break;
       }
       case 'codex_commentary': {
-        if (!ownsLifecycleMutation() || !isCodexAppCliId(effectiveCliId)
+        if (!ownsLifecycleMutation() || (!isCodexAppCliId(effectiveCliId) && effectiveCliId !== 'traex')
           || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
         // A accepted note is a discrete state edge: request a stateChange
         // repaint even when the working-only usage timer gate is closed
@@ -35099,7 +35102,11 @@ function setupWorkerHandlers(
           && msg.stage !== 'tool_started' && msg.stage !== 'tool_returned')) break;
         const execution = ds.replyExecutionStarts?.get(JSON.stringify([msg.turnId, msg.dispatchAttempt ?? null]));
         if (execution?.workerGeneration === workerGeneration) {
-          const changed = execution.stage !== msg.stage;
+          const activity = msg.stage === 'tool_started' && supportsTaskSummary(effectiveCliId)
+            && isToolActivity(msg.toolActivity) ? msg.toolActivity : undefined;
+          const changed = execution.stage !== msg.stage || execution.toolActivity !== activity;
+          if (activity) execution.toolActivity = activity;
+          else if (execution.toolActivity) delete execution.toolActivity;
           execution.stage = msg.stage;
           execution.lastProgressAtMs = Date.now();
           const publishedAt = execution.lastDashboardPublishedAtMs ?? 0;

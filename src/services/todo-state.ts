@@ -553,7 +553,7 @@ export function readSessionOpenTodos(q: TodoTranscriptQuery, sinceMs?: number): 
   });
   // Apply the caller's turn boundary on *every* read, including cache hits.
   // The dashboard still needs the unscoped session plan.
-  if (todos && sinceMs !== undefined && resolved.kind === 'codex') {
+  if (todos && sinceMs !== undefined && resolved.dialect === 'codex') {
     const at = todoFileCache.get(resolved.path)?.fold.planAtMs;
     if (at === undefined || !Number.isFinite(at) || at < sinceMs) return null;
   }
