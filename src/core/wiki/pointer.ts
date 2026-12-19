@@ -96,7 +96,10 @@ function splitPhysicalPath(path: string): { root: string; segments: string[] } {
  */
 function decodeLinkTarget(target: Buffer): string | null {
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(target);
+    // ignoreBOM: true so a leading EF BB BF stays as U+FEFF. On POSIX U+FEFF
+    // is a legal filename byte/char, and stripping it would resolve a
+    // different (safe shadow) path than the kernel.
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(target);
   } catch {
     return null;
   }
@@ -140,8 +143,11 @@ function canonicalExistingPrefix(prefix: string): string {
 function canonicalizeMaybeMissing(targetPath: string): string | null {
   const start = splitPhysicalPath(isAbsolute(targetPath) ? targetPath : resolve(targetPath));
   let root = start.root;
-  // `parts` is the canonical stack of resolved non-symlink directories.
+  // `parts` is the canonical stack of resolved non-symlink components;
+  // `partIsDir` records whether each is a directory. A non-directory component
+  // cannot be traversed by any further segment (including `.` or `..`).
   const parts: string[] = [];
+  const partIsDir: boolean[] = [];
   // LIFO work stack; seeded in reverse so pop() yields left-to-right order.
   const stack: string[] = [];
   for (let i = start.segments.length - 1; i >= 0; i--) stack.push(start.segments[i]);
@@ -153,32 +159,43 @@ function canonicalizeMaybeMissing(targetPath: string): string | null {
     segmentsProcessed += 1;
     if (segmentsProcessed > MAX_CANON_SEGMENTS) return null;
 
+    // The resolved prefix must be a directory before another component is
+    // consumed. This rejects `file/..` (kernel ENOTDIR) instead of popping the
+    // file and wrongly resolving a sibling.
+    if (parts.length > 0 && partIsDir[partIsDir.length - 1] === false) return null;
+
     if (segment === '.') continue;
     if (segment === '..') {
       parts.pop();
+      partIsDir.pop();
       continue;
     }
 
-    const candidate = join(root, ...parts, segment);
+    // Build the candidate without spreading the whole parts array (a very long
+    // path could exceed the JS argument limit). Real existing prefixes are
+    // bounded by PATH_MAX; the adversarial long cases are `.`/missing tails.
+    const prefix = parts.length > 0 ? join(root, parts.join(sep)) : root;
+    const candidate = join(prefix, segment);
     let st;
     try {
       st = lstatSync(candidate);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ELOOP') return null;
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
-        // This segment does not exist (or a prior segment is not a directory).
-        // It and the remaining work are the not-yet-created suffix. A `..`
-        // after a missing segment has no physical parent, so do not guess.
-        const suffix = [segment];
+      if (code === 'ENOENT') {
+        // This segment does not exist. It and the remaining work are the
+        // not-yet-created suffix. A `..` after a missing segment has no
+        // physical parent, so do not guess. Bound and build without spread.
+        if (segmentsProcessed + stack.length > MAX_CANON_SEGMENTS) return null;
+        const suffix: string[] = [segment];
         while (stack.length > 0) suffix.push(stack.pop() as string);
         if (suffix.includes('..')) return null;
         const suffixSegments = suffix.filter((s) => s !== '.');
-        const canonicalPrefix = canonicalExistingPrefix(join(root, ...parts));
-        return suffixSegments.length > 0
-          ? join(canonicalPrefix, ...suffixSegments)
-          : canonicalPrefix;
+        const canonicalPrefix = canonicalExistingPrefix(prefix);
+        if (suffixSegments.length === 0) return canonicalPrefix;
+        return join(canonicalPrefix, suffixSegments.join(sep));
       }
+      if (code === 'ENOTDIR') return null;
       // EACCES and other unexpected errors: never guess the resolved target.
       return null;
     }
@@ -199,6 +216,7 @@ function canonicalizeMaybeMissing(targetPath: string): string | null {
         // Absolute target restarts from its own root/drive.
         root = target.root;
         parts.length = 0;
+        partIsDir.length = 0;
       }
       // Push target segments in reverse so they are processed before the
       // remaining original segments still on the stack.
@@ -207,11 +225,15 @@ function canonicalizeMaybeMissing(targetPath: string): string | null {
     }
 
     parts.push(segment);
+    partIsDir.push(st.isDirectory());
   }
 
   // Every segment was present and non-symlink after expansion; canonicalize the
-  // assembled prefix (no symlink components remain) as a final guarantee.
-  return canonicalExistingPrefix(join(root, ...parts));
+  // assembled prefix (no symlink components remain) as a final guarantee. Build
+  // without spreading parts to avoid an argument-count failure on very long
+  // paths.
+  const assembled = parts.length > 0 ? join(root, parts.join(sep)) : root;
+  return canonicalExistingPrefix(assembled);
 }
 
 interface DeniedRootPolicy {

@@ -1975,6 +1975,57 @@ describe('validateCompiledWikiHostRoot', () => {
     }
     expect(elapsed).toBeLessThan(5000);
   });
+
+  it('preserves a leading U+FEFF (BOM) inside a symlink payload instead of stripping it', () => {
+    const outer = createTempDir('wiki-validate-bom-payload-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws'), { recursive: true });
+    mkdirSync(join(outer, 'case', 'jump'), { recursive: true });
+    symlinkSync(join(fakeHome, '.aws'), `${outer}/case/\uFEFFjump`);
+    symlinkSync('\uFEFFjump', join(outer, 'case', 'alias'));
+    const rawRoot = join(outer, 'case', 'alias', 'future');
+
+    expect(validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    mkdirSync(join(fakeHome, '.aws', 'future'), { recursive: true });
+    const prepared = prepareSessionWikiPointer({ config: { root: rawRoot }, homeDir: fakeHome });
+    expect(prepared.pointer).toBeNull();
+    expect(prepared.diagnostics).toContain('wiki_root_denied');
+  });
+
+  it('rejects ".." traversal through a regular file (kernel ENOTDIR) instead of popping it', () => {
+    const outer = createTempDir('wiki-validate-file-dotdot-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(join(outer, 'case'), { recursive: true });
+    writeFileSync(join(outer, 'case', 'notdir'), 'not-a-directory');
+    mkdirSync(join(outer, 'case', 'other-wiki'), { recursive: true });
+    writeFileSync(join(outer, 'case', 'other-wiki', 'index.md'), '# unrelated wiki');
+    symlinkSync('notdir/../other-wiki', join(outer, 'case', 'alias'));
+    const rawRoot = join(outer, 'case', 'alias');
+
+    const result = validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome });
+    expect(result.ok).toBe(false);
+
+    const prepared = prepareSessionWikiPointer({ config: { root: rawRoot }, homeDir: fakeHome });
+    expect(prepared.pointer).toBeNull();
+  });
+
+  it('rejects an over-long missing tail instead of throwing or truncating', () => {
+    const outer = createTempDir('wiki-validate-huge-tail-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+    const rawRoot = `${fakeHome}${'/a'.repeat(200000)}/leaf`;
+
+    let result: ReturnType<typeof validateCompiledWikiHostRoot>;
+    expect(() => {
+      result = validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome });
+    }).not.toThrow();
+    expect(result!.ok).toBe(false);
+  });
 });
 
 describe('renderWikiL1Index', () => {
