@@ -212,6 +212,7 @@ import {
 } from '../../services/bot-loop-breaker.js';
 import { resolveBotLoopBreaker } from '../../core/bot-loop-breaker-config.js';
 import { readGlobalConfig } from '../../global-config.js';
+import { observeSessionHistoryLive } from '../../dashboard/session-history-live-bridge.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
   try {
@@ -10726,6 +10727,14 @@ export function createLarkEventDispatcherRuntime(
         logger.warn(`[message-updated:${larkAppId}] 回读无消息内容，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
         return;
       }
+      observeSessionHistoryLive({
+        kind: 'message',
+        source: 'inbound',
+        larkAppId,
+        message: current,
+        ...(typeof current.chat_id === 'string' ? { chatId: current.chat_id } : {}),
+        ...(typeof current.root_id === 'string' ? { rootMessageId: current.root_id } : {}),
+      });
 
       // REST 形态 → receive_v1 同构形态（polled message-listener 走的是同一个归一化）。
       const data = larkReceiveEventFromHistoryMessage(current, current.chat_id ?? eventMessage?.chat_id);
@@ -11305,6 +11314,7 @@ export function createLarkEventDispatcherRuntime(
       let data = privateReceiptSettled
         ? rawData
         : normalizeInboundTextEvent(redactProtectedLarkEvent(rawData, config.session.dataDir));
+      observeSessionHistoryLive({ kind: 'message', source: 'inbound', larkAppId, message: data });
       // The SDK acknowledges when this callback returns. Capture before the
       // ordinary ACK-safe async scheduler, or a crash could lose accepted input.
       // Durable primary is the exception: its callback must first persist the
@@ -11432,6 +11442,15 @@ export function createLarkEventDispatcherRuntime(
       const chatId = ev?.chat_id ?? ev?.message?.chat_id;
       const messageId = ev?.message_id ?? ev?.message?.message_id;
       const recallTime = ev?.recall_time;
+      if (typeof messageId === 'string' && messageId) {
+        observeSessionHistoryLive({
+          kind: 'recall',
+          larkAppId,
+          messageId,
+          ...(typeof chatId === 'string' && chatId ? { chatId } : {}),
+          recallTime,
+        });
+      }
       if (runtimeOptions.enqueuePrimary) {
         if (typeof chatId !== 'string' || !chatId || typeof messageId !== 'string' || !messageId) return;
         const eventKey = `im.message.recalled_v1:${larkAppId}:${eventIdForKey(data) ?? messageId}`;
