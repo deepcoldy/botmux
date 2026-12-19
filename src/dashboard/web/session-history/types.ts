@@ -204,6 +204,9 @@ export interface HistoryMessageItem {
   liveTail?: boolean;
   /** Content was masked by the protected-result boundary; never retain old card. */
   protectedRedacted?: boolean;
+  /** Mask came only from a temporary chat-wide pending fence; an authoritative
+   *  unflagged post-fence page may replace it. */
+  protectionFence?: boolean;
 }
 
 export interface HistoryState {

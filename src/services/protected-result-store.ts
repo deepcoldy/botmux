@@ -536,8 +536,28 @@ export class ProtectedResultStore {
         if (header?.tag === 'plain_text' && typeof header.content === 'string') title = header.content.slice(0, 4096);
       } catch { /* Missing/unreadable header: ask for the analysis scope. */ }
     }
+    // Idempotency for the inbound-event -> live-writer double redaction: the
+    // first pass already collapsed the interactive card to a title-prefixed text
+    // projection. Re-redacting that text (msg_type is now 'text', so the header
+    // extraction above no longer runs) must preserve the approved title instead
+    // of degrading it to "无可用标题". Only the registered title-only record can
+    // reach this branch, so a look-alike prefix in unrelated text is not trusted.
+    if (titleOnly && title === undefined && raw.msg_type !== 'interactive') {
+      try {
+        const priorText: unknown = JSON.parse(body)?.text;
+        if (typeof priorText === 'string' && priorText.startsWith(PROTECTED_TITLE_PREFIX)) {
+          title = priorText.slice(PROTECTED_TITLE_PREFIX.length).trim().slice(0, 4096) || undefined;
+        }
+      } catch { /* Not a JSON text projection: fall back to the generic title. */ }
+    }
     if (!titleOnly && !fenced && !originalDenied && !resourceDenied) return raw;
-    return {
+    // A mask caused ONLY by an unresolved chat-wide pending/unknown fence (this
+    // row is not itself a registered message/resource of the delivery) is
+    // transient: once the delivery aborts/resolves, an authoritative page may
+    // restore the ordinary body. Message/resource-specific protection stays
+    // durable and sticky.
+    const fenceOnly = fenced && !titleOnly && originals.length === 0 && !resourceDenied;
+    const redacted: any = {
       message_id: messageId, ...(chatId ? { chat_id: chatId } : {}),
       ...(raw.root_id ? { root_id: raw.root_id } : {}),
       ...(raw.parent_id ? { parent_id: raw.parent_id } : {}),
@@ -547,6 +567,8 @@ export class ProtectedResultStore {
       body: { content: JSON.stringify({ text: titleOnly
         ? `${PROTECTED_TITLE_PREFIX} ${title || '无可用标题，请确认分析对象与时间范围'}` : PROTECTED_RESULT_PLACEHOLDER }) },
     };
+    if (fenceOnly) redacted.__protectionFence = true;
+    return redacted;
   }
   status(context: ProtectedResultContext, deliveryId: string) {
     const key = deliveryKey(context, deliveryId);

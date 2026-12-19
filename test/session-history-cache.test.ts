@@ -677,6 +677,37 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(row.content).toContain('New Title');
   });
 
+  it('atomically flushes the protected fold to disk before collapseToProtected resolves (no-sleep restart)', async () => {
+    const directory = tempDirectory();
+    const current = session('s-collapse-durable');
+    const secret = 'COLLAPSE_DISK_SECRET_5623';
+    const file = cacheFile(directory, current.sessionId);
+    const rawMessage = {
+      messageId: 'om_collapse_raw', msgType: 'interactive', content: 'card', createTime: 100,
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: secret }] },
+    };
+    // 1) Durably persist the RAW snapshot first.
+    const seeder = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    seeder.store(current, 'cli_history', { messages: [rawMessage] });
+    await vi.waitFor(() => expect(readFileSync(file, 'utf8')).toContain(secret), { timeout: 5_000, interval: 5 });
+
+    // 2) Fold on a cache whose debounce is very long: the fold must NOT rely on
+    //    the timer; collapseToProtected itself must flush atomically.
+    const folder = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const folded = await folder.collapseToProtected(current, 'cli_history', 'om_collapse_raw');
+    expect(folded).toBe(true);
+
+    // 3) No sleep: the on-disk file and a brand-new cache must already be safe.
+    expect(readFileSync(file, 'utf8')).not.toContain(secret);
+    const restarted = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const snap = await restarted.read(current, 'cli_history');
+    const row = (snap?.messages as StructuredHistoryMessage[] | undefined)
+      ?.find(m => m.messageId === 'om_collapse_raw');
+    expect(row).toBeTruthy();
+    expect(JSON.stringify(row)).not.toContain(secret);
+    expect(row?.protectedRedacted).toBe(true);
+  });
+
   it('preserves a full card for an equal-version remote simplified projection (positive control)', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });

@@ -110,6 +110,12 @@ export function preserveConcurrentHistoryUpdates(
     let merged: HistoryMessageItem;
     if (!current) {
       merged = remote;
+    } else if (current.protectionFence === true && current.protectedRedacted !== true
+      && remote.protectedRedacted !== true && remote.protectionFence !== true) {
+      // The stored row is only a temporary chat-wide pending-fence placeholder
+      // and the fresh authoritative page is unflagged (fence cleared): restore
+      // the real projection instead of freezing the mask.
+      merged = remote;
     } else if (remote.protectedRedacted === true) {
       // A fresh authoritative protected projection wins over the local mask.
       // This lets a redactor-approved title-only projection replace an earlier

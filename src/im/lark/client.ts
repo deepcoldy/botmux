@@ -549,9 +549,14 @@ function resolveWireDelivery(input: WireDeliveryInput): WireVerdict {
       return { ...WIRE_REJECT, messageId };
     }
     // Same UUID but a different returned message id: never reuse the old body.
+    // An echoed provider body is authoritative for the new id; without one we
+    // cannot prove what the new message carries (the current request body may be
+    // a changed retry), so fail closed instead of attributing an unverified body.
     if (entry.messageId && messageId && entry.messageId !== messageId) {
-      const content = receipt.content ?? input.requestBody;
-      return upsert(content, messageId);
+      if (receipt.content !== undefined) {
+        return upsert(receipt.content, messageId);
+      }
+      return { ...WIRE_REJECT, messageId };
     }
     // Confirmed same-delivery replay. Provider echo is authoritative when given;
     // otherwise recover the original body. Do not overwrite a card snapshot with
@@ -595,13 +600,14 @@ function resolveWireDelivery(input: WireDeliveryInput): WireVerdict {
     return { ...WIRE_REJECT, messageId };
   }
 
-  // No provider content. A freshly generated random UUID cannot be a replay;
-  // the request body is the genuine delivery. A caller-stable UUID with a cold
-  // memo and an unconfirmed receipt is ambiguous -> fail closed.
+  // No provider content. A freshly generated random UUID is unique to this
+  // invocation (the body is constant across any in-call gate retry), so the
+  // request body is the genuine delivery. A caller-stable UUID with a cold memo
+  // is different: it may be a post-restart / lost-response retry carrying a
+  // CHANGED body, and matching chat/root only proves the destination, not that
+  // this body was delivered. Without an echoed body or a warm memo we cannot
+  // recover the original -> fail closed for the observation/card-write gate.
   if (!input.explicitUuid) {
-    return upsert(input.requestBody, messageId);
-  }
-  if (receiptConfirmsBinding) {
     return upsert(input.requestBody, messageId);
   }
   return { ...WIRE_REJECT, messageId };
@@ -4183,8 +4189,16 @@ export async function listSessionMessagesPage(
     const pageItems = (res.data?.items ?? []).map((item: unknown) => {
       const redacted = protection.redactMessage(item, containerType === 'chat' ? containerId : undefined);
       // Mark the masked projection so the structured/cache merge treats it as a
-      // security replacement and does not retain a pre-redaction card.
-      if (redacted !== item) (redacted as { __protectedRedacted?: boolean }).__protectedRedacted = true;
+      // security replacement and does not retain a pre-redaction card. A mask
+      // that is only a temporary chat-wide pending fence gets its own transient
+      // marker so a post-abort authoritative page can clear it.
+      if (redacted !== item) {
+        if ((redacted as { __protectionFence?: boolean }).__protectionFence === true) {
+          (redacted as { __protectionFence?: boolean }).__protectionFence = true;
+        } else {
+          (redacted as { __protectedRedacted?: boolean }).__protectedRedacted = true;
+        }
+      }
       return redacted;
     });
     if (filterByRootId) {

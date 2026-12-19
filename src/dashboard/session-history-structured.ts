@@ -162,6 +162,10 @@ export interface StructuredHistoryMessage extends HistoryMessage {
   /** The raw message was masked by the protected-result boundary. Card frames
    * must not upgrade it back to raw card content. */
   protectedRedacted?: boolean;
+  /** The mask came solely from a temporary chat-wide pending/unknown fence, not
+   *  a durable message/resource protection. An authoritative unflagged page
+   *  after the fence clears may replace the placeholder. */
+  protectionFence?: boolean;
   /** Monotonic per-message card-frame fence used to order sync card frames
    * against async invalidations. Bounded by the message/session lifetime. */
   cardFence?: number;
@@ -1344,6 +1348,9 @@ export function buildStructuredHistoryMessage(
     ...(card ? { card } : {}),
     ...((rawMsg as { __protectedRedacted?: boolean } | null | undefined)?.__protectedRedacted === true
       ? { protectedRedacted: true }
+      : {}),
+    ...((rawMsg as { __protectionFence?: boolean } | null | undefined)?.__protectionFence === true
+      ? { protectionFence: true }
       : {}),
   };
 }

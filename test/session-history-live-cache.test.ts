@@ -11,6 +11,7 @@ import {
 import { buildStructuredHistoryMessage, type SessionHistorySessionRecord, type StructuredHistoryMessage } from '../src/dashboard/session-history-structured.js';
 import { getSessionHistoryRevision, setSessionHistoryLiveObserver } from '../src/dashboard/session-history-live-bridge.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, PROTECTED_TITLE_PREFIX, type ProtectedResultContext } from '../src/services/protected-result-store.js';
+import { redactProtectedLarkEvent } from '../src/im/lark/protected-event.js';
 
 const directories: string[] = [];
 afterEach(() => {
@@ -283,6 +284,49 @@ describe('daemon live session-history write-through', () => {
     expect(row?.protectedRedacted).toBe(true);
   });
 
+  it('lets an authoritative post-abort ordinary message clear a temporary chat-wide fence mask', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-fence-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-fence',
+      turnId: 'om_fence_turn', ownerUnionId: 'on_owner', chatId: 'oc_fence',
+    };
+    protection.begin(ctx, 'receipt_fence', 'c'.repeat(64));
+    // A pending delivery with a resource puts a chat-wide fence on oc_fence; the
+    // ordinary row below is NOT itself a registered protected message.
+    protection.update(ctx, 'receipt_fence', { resource: 'file_fence_resource' });
+
+    const current = session('s-fence', 'om_root_fence', 'oc_fence');
+    const { cache, writer } = harness([current]);
+    const redact = (raw: any, chatId?: string) => protection.redactMessage(raw, chatId);
+    const fencedWriter = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current], redactMessage: redact,
+    });
+
+    const ordinary = inbound('om_ordinary_fence', current.rootMessageId!, current.chatId, 'ORDINARY_PUBLIC_BODY', 1000);
+    await fencedWriter.observe(ordinary);
+    let row = (await messages(cache, current)).find(m => m.messageId === 'om_ordinary_fence')!;
+    expect(row.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
+    expect(row.protectionFence).toBe(true);
+    expect(row.protectedRedacted).not.toBe(true);
+
+    // The pending delivery aborts -> the chat-wide fence lifts.
+    protection.update(ctx, 'receipt_fence', { status: 'aborted' });
+    const rawAgain = redact({
+      message_id: 'om_ordinary_fence', chat_id: 'oc_fence', msg_type: 'text',
+      body: { content: JSON.stringify({ text: 'ORDINARY_PUBLIC_BODY' }) },
+    }, 'oc_fence');
+    expect(rawAgain).not.toHaveProperty('__protectionFence');
+
+    await fencedWriter.observe(inbound('om_ordinary_fence', current.rootMessageId!, current.chatId, 'ORDINARY_PUBLIC_BODY', 1000));
+    row = (await messages(cache, current)).find(m => m.messageId === 'om_ordinary_fence')!;
+    expect(row.content).toContain('ORDINARY_PUBLIC_BODY');
+    expect(row.content).not.toContain(PROTECTED_RESULT_PLACEHOLDER);
+    expect(row.protectionFence).toBeUndefined();
+    expect(row.protectedRedacted).not.toBe(true);
+  });
+
   it('preserves a redactor-approved card title through the cache instead of the generic mask', async () => {
     const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-live-title-'));
     directories.push(protectRoot);
@@ -320,6 +364,49 @@ describe('daemon live session-history write-through', () => {
     const serialized = JSON.stringify(row);
     expect(serialized).not.toContain('TITLE_ONLY_INNER_SECRET');
     expect(row.card).toBeUndefined();
+  });
+
+  it('keeps the approved title when an inbound event is redacted then the writer redacts again', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-double-title-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-double-title',
+      turnId: 'om_double_turn', ownerUnionId: 'on_owner', chatId: 'oc_double',
+      readProtection: { resourceOpaque: false, cardTitleOnly: true },
+    };
+    protection.begin(ctx, 'receipt_double', 'd'.repeat(64));
+    protection.update(ctx, 'receipt_double', { message: { messageId: 'om_double_title', kind: 'primary' } });
+    protection.update(ctx, 'receipt_double', { status: 'delivered' });
+
+    const current = session('s-double-title', 'om_root_double', 'oc_double');
+    const { cache } = harness([current]);
+    const writer = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    const rawEvent = {
+      message_id: 'om_double_title', chat_id: 'oc_double', message_type: 'interactive',
+      create_time: '1700000000000', sender: { id: 'ou_bot', sender_type: 'app' },
+      content: JSON.stringify({
+        header: { title: { tag: 'plain_text', content: 'Permitted Daily Title' } },
+        elements: [{ tag: 'markdown', content: 'DOUBLE_TITLE_INNER_SECRET' }],
+      }),
+    };
+    // First boundary: inbound event redaction (the real event-dispatcher path).
+    const safeEvent = redactProtectedLarkEvent({ message: rawEvent }, protectRoot);
+    expect(safeEvent.message!.content).toContain('Permitted Daily Title');
+
+    // Second boundary: live writer re-redacts the already-text projection.
+    await writer.observe({
+      kind: 'message', source: 'inbound', larkAppId: 'cli_live', sessionId: current.sessionId,
+      chatId: 'oc_double', message: safeEvent.message,
+    });
+    const row = (await messages(cache, current)).find(m => m.messageId === 'om_double_title')!;
+    expect(row.content).toContain('Permitted Daily Title');
+    expect(row.content).not.toContain('无可用标题');
+    expect(row.content.startsWith(PROTECTED_TITLE_PREFIX)).toBe(true);
+    expect(JSON.stringify(row)).not.toContain('DOUBLE_TITLE_INNER_SECRET');
   });
 
   it('re-redaction replaces a pre-existing secret card instead of merging it back', async () => {

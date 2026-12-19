@@ -324,12 +324,19 @@ export class SessionHistoryLiveWriter {
     // the authoritative Feishu read + SWR still recovers the message.
     let safeMessage = message;
     let protectedRedacted = false;
+    let fenceOnly = false;
     if (this.redactMessage) {
       try {
         const redacted = this.redactMessage(message, message?.chat_id ?? observation.chatId);
         if (redacted && redacted !== message) {
           safeMessage = redacted;
-          protectedRedacted = true;
+          // A chat-wide pending-fence mask is transient: keep it out of the
+          // durable sticky protection flag so a post-abort page can clear it.
+          if ((redacted as { __protectionFence?: boolean })?.__protectionFence === true) {
+            fenceOnly = true;
+          } else {
+            protectedRedacted = true;
+          }
         }
       } catch {
         // Redactor unavailable: fail closed. An older RAW row for this id may
@@ -357,7 +364,9 @@ export class SessionHistoryLiveWriter {
     } : structured;
     const projected = protectedRedacted
       ? { ...projectedBase, protectedRedacted: true as const }
-      : projectedBase;
+      : fenceOnly
+        ? { ...projectedBase, protectionFence: true as const }
+        : projectedBase;
     // Defer whenever the final projection is missing or simplified. A stale
     // snapshot object may exist but was not used (newer update_time), so its
     // presence must not suppress hydration.

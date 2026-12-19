@@ -258,6 +258,15 @@ function isProtected(message: StructuredHistoryMessage | undefined): boolean {
   return message?.protectedRedacted === true;
 }
 
+/**
+ * A temporary chat-wide pending-fence mask. It carries no content authority and
+ * must not be promoted to durable sticky protection; an authoritative unflagged
+ * projection after the fence clears replaces it.
+ */
+function isFenceOnly(message: StructuredHistoryMessage | undefined): boolean {
+  return message?.protectionFence === true && message?.protectedRedacted !== true;
+}
+
 function mergeLiveMessageLists(
   existing: readonly StructuredHistoryMessage[],
   incoming: readonly StructuredHistoryMessage[],
@@ -290,11 +299,25 @@ function mergeLiveMessageLists(
     // Serialization orders writes; version comparison additionally prevents a
     // delayed older edit from rolling back an already-observed newer one.
     let nextMessage: StructuredHistoryMessage;
-    if (isProtected(previous) || message.protectedRedacted === true) {
-      // Protection is a sticky security boundary: collapse to the minimal safe
+    const previousFenceOnly = isFenceOnly(previous);
+    const incomingFenceOnly = isFenceOnly(message);
+    const incomingDurableProtected = message.protectedRedacted === true;
+    // A temporary chat-wide pending-fence placeholder carries no content
+    // authority. Once the fence clears (delivery aborted/resolved), an
+    // authoritative unflagged projection replaces it. The list path re-redacts
+    // while the fence is active, so an unflagged incoming reliably means cleared.
+    if (previousFenceOnly && !incomingDurableProtected && !incomingFenceOnly && previous) {
+      // Raw authoritative projection wins; drop the transient fence marker so
+      // the cleared row is ordinary again (spread would otherwise retain it).
+      const cleared = mergeMessagePresentation(previous, message);
+      delete cleared.protectionFence;
+      delete cleared.protectedRedacted;
+      nextMessage = cleared;
+    } else if (isProtected(previous) || incomingDurableProtected || previousFenceOnly || incomingFenceOnly) {
+      // Protection is a security boundary: collapse to the minimal safe
       // projection regardless of version preference or un-flagged later raw data.
-      const messageProtected = message.protectedRedacted === true;
-      let base = messageProtected ? message : previous!;
+      const messageProtected = incomingDurableProtected;
+      let base = messageProtected ? message : (previous ?? message);
       // When both sides are protected canonical projections, prefer the newer
       // safe content (e.g. a fresh title-only projection) without letting the
       // recall orientation pin the older generic mask. An unflagged `message`
@@ -304,7 +327,7 @@ function mergeLiveMessageLists(
         const msgV = typeof message.updateTime === 'number' ? message.updateTime : undefined;
         if (prevV !== undefined && (msgV === undefined || prevV > msgV)) base = previous;
       }
-      nextMessage = toProtectedProjection({
+      const collapsed = toProtectedProjection({
         ...base,
         senderName: message.senderName ?? previous?.senderName ?? base.senderName,
         senderAvatar: message.senderAvatar ?? previous?.senderAvatar ?? base.senderAvatar,
@@ -313,6 +336,13 @@ function mergeLiveMessageLists(
         // the flag must not un-delete an already recalled protected row.
         deleted: Boolean(previous?.deleted || message.deleted),
       });
+      // If every protection signal here is only a transient chat-wide fence,
+      // keep the mask transient (never promote it to durable sticky protection).
+      if (!isProtected(previous) && !incomingDurableProtected) {
+        delete collapsed.protectedRedacted;
+        collapsed.protectionFence = true;
+      }
+      nextMessage = collapsed;
     } else if (previous) {
       nextMessage = keepPreviousLiveMessage(previous, message)
         ? mergeMessagePresentation(message, previous)
@@ -841,10 +871,19 @@ export class DaemonSessionHistoryCache {
         const index = messages.findIndex(message => message.messageId === messageId);
         if (index < 0) return false;
         const target = messages[index]!;
-        if (target.protectedRedacted === true) return true;
+        if (target.protectedRedacted === true) {
+          // Already folded in the snapshot; still make sure any pending
+          // protected projection is durable before reporting success.
+          return this.flushSessionNow(session.sessionId);
+        }
         const nextMessages = [...messages];
         nextMessages[index] = toProtectedProjection(target);
-        return this.store(session, larkAppId, { ...current, messages: nextMessages });
+        const stored = this.store(session, larkAppId, { ...current, messages: nextMessages });
+        if (!stored) return false;
+        // The fold is a security boundary: resolve only once the protected
+        // projection is atomically on disk, so an immediate restart/new cache
+        // cannot recover the pre-fold raw row from the old disk entry.
+        return this.flushSessionNow(session.sessionId);
       }
       return false;
     };
@@ -1155,6 +1194,46 @@ export class DaemonSessionHistoryCache {
       if (this.unflushed.get(sessionId)?.json === json) this.unflushed.delete(sessionId);
     });
     this.writeChain = this.writeChain.then(persist, persist).catch(() => { /* best-effort disk */ });
+  }
+
+  /**
+   * Immediately atomically persist the latest unflushed snapshot for a session
+   * and await the disk write. Security folds must not resolve while the pre-fold
+   * raw JSON is still the only copy on disk: a crash or a fresh cache opened in
+   * the window would restore the secret. Cancels the debounce timer so the
+   * scheduled write cannot race this flush. Returns false when there is nothing
+   * valid to flush or the atomic write failed (caller treats it as not durable).
+   */
+  async flushSessionNow(sessionId: string): Promise<boolean> {
+    const timer = this.timers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(sessionId);
+    }
+    const entry = this.unflushed.get(sessionId);
+    if (!entry) {
+      // Nothing pending: any earlier write is already chained; order after it.
+      await this.writeChain.catch(() => undefined);
+      return true;
+    }
+    let snapshot: DaemonHistorySnapshot;
+    try {
+      const parsed: unknown = JSON.parse(entry.json);
+      if (!validSnapshot(parsed)) return false;
+      snapshot = parsed;
+    } catch {
+      return false;
+    }
+    const json = entry.json;
+    const write = this.writeChain.then(() => this.persist(snapshot, json));
+    this.writeChain = write.then(() => undefined, () => undefined);
+    try {
+      await write;
+    } catch {
+      return false;
+    }
+    if (this.unflushed.get(sessionId)?.json === json) this.unflushed.delete(sessionId);
+    return true;
   }
 
   private async persist(snapshot: DaemonHistorySnapshot, json: string): Promise<void> {
