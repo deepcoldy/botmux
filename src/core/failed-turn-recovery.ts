@@ -215,7 +215,7 @@ const capacityFailureCodes = new Set([
   'rate_limit_exceeded', 'insufficient_quota',
 ]);
 
-function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord): void {
+function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord, scheduledCaller?: TrustedCaller): void {
   if (record.status !== 'failed' || !capacityFailureCodes.has(record.errorCode ?? '')
     || ds.session.larkAppId !== ds.larkAppId || ds.session.chatId !== ds.chatId
     || record.crossChatOrigin || failedTurnCrossChatOrigin(ds.session, record.turnId)
@@ -224,7 +224,7 @@ function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord): voi
   const observedCallers = [
     ds.activeInteractiveTurn?.turnId === record.turnId ? ds.activeInteractiveTurn.caller : undefined,
     ds.managedTurnOrigin?.turnId === record.turnId ? ds.managedTurnOrigin.trustedCaller ?? undefined : undefined,
-    ds.scheduledTurnCallers?.get(record.turnId),
+    scheduledCaller ?? ds.scheduledTurnCallers?.get(record.turnId),
     ds.session.failedTurnRecovery?.turnId === record.turnId
       ? ds.session.failedTurnRecovery.caller : undefined,
   ].filter((caller): caller is TrustedCaller => !!caller);
@@ -421,7 +421,7 @@ export function clearLimitedFailedTurn(
 export function recordFailedTurnTerminal(
   ds: DaemonSession,
   terminal: { turnId: string; status: string; errorCode?: string; retryable?: boolean; directFailure?: true; recoveredRemoteTurn?: true; traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"] },
-  context: { workerGeneration: number; caller: TrustedCaller | undefined; silent: boolean },
+  context: { workerGeneration: number; caller: TrustedCaller | undefined; silent: boolean; scheduledCaller?: TrustedCaller },
 ): void {
   const pendingRecordRetry = limitedFailedTurnRecordRetries.get(ds);
   if (pendingRecordRetry?.turnId === terminal.turnId) {
@@ -457,6 +457,15 @@ export function recordFailedTurnTerminal(
   if (isAutoCompactSafeComposerRefusal(terminal)) return;
   if (ds.lastCliInputTurnId !== terminal.turnId
       || ds.session.lastFailedTurn?.turnId === terminal.turnId && ds.session.lastFailedTurn.recovery) return;
+  // A duplicate scheduled terminal arrives after live authority was retired.
+  // Preserve both the original identity decision and the watchdog's failure key.
+  // Reflush the same record in case the first store write threw.
+  const previous = ds.session.lastFailedTurn;
+  if (previous?.turnId === terminal.turnId && !previous.limitedSnapshot
+      && previous.status === terminal.status && parseScheduledTurnId(terminal.turnId)) {
+    store.updateSession(ds.session);
+    return;
+  }
   const originalTurnId = ds.session.failedTurnRecovery?.turnId === terminal.turnId
     ? ds.session.failedTurnRecovery.originalTurnId : terminal.turnId;
   const crossChatOrigin = failedTurnCrossChatOrigin(ds.session, terminal.turnId)
@@ -476,7 +485,7 @@ export function recordFailedTurnTerminal(
   if (record && terminal.recoveredRemoteTurn) record.recoveredRemoteTurn = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
   if (record) {
-    if (ds.session.workerGeneration === context.workerGeneration) captureCapacityReplay(ds, record);
+    if (ds.session.workerGeneration === context.workerGeneration) captureCapacityReplay(ds, record, context.scheduledCaller);
     const authentication = authenticationFailureMetadata(ds, record, context.workerGeneration);
     if (authentication) record.authentication = authentication;
     ds.session.lastFailedTurn = record; store.updateSession(ds.session);
@@ -624,7 +633,6 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       const previousDeferredScheduleRun = ds.session.deferredScheduleRun
         ? { ...ds.session.deferredScheduleRun } : undefined;
       const previousDeferredUnconfirmedTurnId = ds.deferredScheduleUnconfirmedTurnId;
-      let deferredScheduleRunTransferred = false;
       const abandonUndispatched = () => {
         disarmSilentScheduledTurn(target, turnId);
         if (target !== ds) {
@@ -639,7 +647,11 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           target.session.replyTargets = previousReplyTargets;
           target.session.turnReplyContexts = previousReplyContexts;
           target.session.replyTargetsPrunedThrough = previousReplyPruned;
-          if (deferredScheduleRunTransferred) {
+          // Identity preparation can transfer the unpublished topic before
+          // the final authority check throws. Only undo our own transfer.
+          if (scheduledReplay && previousDeferredScheduleRun
+            && previousDeferredScheduleRun.turnId !== turnId
+            && target.session.deferredScheduleRun?.turnId === turnId) {
             target.session.deferredScheduleRun = previousDeferredScheduleRun;
             target.deferredScheduleUnconfirmedTurnId = previousDeferredUnconfirmedTurnId;
           }
@@ -743,11 +755,6 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         await prepareFailedTurnRecoveryIdentity(target, turnId);
         if (scheduledReplay && taskId) {
           assertScheduledReplayAuthority(target.session, turnId, getScheduleAuthorityRecord(taskId, target.larkAppId));
-        }
-        if (scheduledReplay && previousDeferredScheduleRun
-            && previousDeferredScheduleRun.turnId !== turnId
-            && target.session.deferredScheduleRun?.turnId === turnId) {
-          deferredScheduleRunTransferred = true;
         }
         if (record.silent) armSilentScheduledTurn(target, turnId);
         // Synchronous final check + worker admission is the linearization edge.
