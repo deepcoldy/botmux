@@ -45,7 +45,13 @@ describe('decision-board origin-thread shared contract', () => {
   });
 
   it('recognizes generic placeholder labels while keeping meaningful topic labels', () => {
-    for (const generic of [undefined, '', '  ', '1', '管家群对话', '原话题', '来源话题', '来源对话', 'thread', 'Topic', 'Original Topic', 'source topic', 'Source Thread', 'steward chat']) {
+    for (const generic of [
+      undefined, '', '  ', '1',
+      '管家群对话', '管家主话题', '主话题', '主对话',
+      '原话题', '来源话题', '来源对话', 'thread', 'Topic',
+      'main topic', 'Main Topic', 'main thread', 'Main Thread',
+      'Original Topic', 'source topic', 'Source Thread', 'steward chat',
+    ]) {
       expect(isGenericOriginThreadLabel(generic), String(generic)).toBe(true);
     }
     for (const custom of ['原:cultivation-rpg', '游戏设计审查', 'PR #42 架构评审', 'GameRestart执行话题']) {
@@ -68,6 +74,19 @@ describe('decision-board origin-thread shared contract', () => {
     ], { stewardChatId: 'oc_cop' });
     expect(groups).toHaveLength(1);
     expect(groups[0]!.title).toBe('cultivation-rpg 战斗设计与动作演出深度调研及优化方案');
+
+    // Generic label "管家主话题" (e.g. #378) also falls back to the real task title.
+    const stewardMainGroups = groupItemsByOriginThread([
+      makeItem(378, {
+        title: 'cultivation-rpg: main @ 755d08c6 打包体量实测与二次缩减空间深度分析（Wave 8）',
+        links: [
+          { kind: 'thread', ref: 'oc_src/omt_378_main', label: '管家主话题' },
+          { kind: 'thread', ref: 'oc_exec/omt_378_codex', label: 'Codex热话题' },
+        ],
+      }),
+    ], { stewardChatId: 'oc_cop' });
+    expect(stewardMainGroups).toHaveLength(1);
+    expect(stewardMainGroups[0]!.title).toBe('cultivation-rpg: main @ 755d08c6 打包体量实测与二次缩减空间深度分析（Wave 8）');
   });
 
   it('prefers explicit originThread, then steward-chat thread link, then first valid thread link', () => {

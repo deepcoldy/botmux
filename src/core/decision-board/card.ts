@@ -33,14 +33,16 @@ import {
 import { decisionAskKey } from './ask-key.js';
 import { escapeNoticeMarkdown, noticeMarkdownLink } from './notice-card.js';
 import {
+  UNBOUND_ORIGIN_THREAD_KEY,
   filterNonOriginThreadLinks,
   groupItemsByOriginThread,
   parseBoardThreadRef,
   resolveOriginThreadMap,
   type OriginThreadGroup,
   type OriginThreadItemInput,
+  type ResolvedOriginThread,
 } from './origin-thread.js';
-import { effectiveParents, nestBoardList } from './overview.js';
+import { effectiveParents } from './overview.js';
 import { BOARD_CARD_COLUMNS, BOARD_CARD_TIP_MAX_LENGTH, TASK_BOARD_STATES, resolveBoardCardConfig, type BoardCardConfig } from './task-board-config.js';
 
 export { decisionAskKey };
@@ -449,17 +451,30 @@ function unfinishedDescendantCounts(entries: readonly TaskEntry[]): Map<number, 
   return counts;
 }
 
-function selectGroupDoneSeqs(nested: readonly { item: TaskOriginEntry; depth: number }[]): number[] {
-  const roots: number[] = [];
-  const rest: number[] = [];
+function collectGroupDoneSeqs(
+  roots: readonly TaskOriginEntry[],
+  unfinishedDescendantSeqsByRoot: ReadonlyMap<number, readonly number[]>,
+): { seqs: number[]; totalCount: number } {
+  const ordered: number[] = [];
   const seen = new Set<number>();
-  for (const { item, depth } of nested) {
-    if (seen.has(item.seq)) continue;
-    seen.add(item.seq);
-    if (depth === 0) roots.push(item.seq);
-    else rest.push(item.seq);
+  for (const root of roots) {
+    if (!seen.has(root.seq)) {
+      seen.add(root.seq);
+      ordered.push(root.seq);
+    }
   }
-  return [...roots, ...rest].slice(0, MAX_TASK_BOARD_GROUP_DONE_SEQS);
+  for (const root of roots) {
+    for (const descSeq of unfinishedDescendantSeqsByRoot.get(root.seq) ?? []) {
+      if (!seen.has(descSeq)) {
+        seen.add(descSeq);
+        ordered.push(descSeq);
+      }
+    }
+  }
+  return {
+    seqs: ordered.slice(0, MAX_TASK_BOARD_GROUP_DONE_SEQS),
+    totalCount: ordered.length,
+  };
 }
 
 function taskGroupDoneButton(
@@ -493,7 +508,7 @@ function taskGroupDoneButton(
 function wrapHeaderWithGroupDoneButton(
   headerCell: Record<string, unknown>,
   input: TaskBoardCardInput,
-  nested: readonly { item: TaskOriginEntry; depth: number }[],
+  seqs: readonly number[],
   totalCount: number,
 ): Record<string, unknown> {
   return {
@@ -501,7 +516,7 @@ function wrapHeaderWithGroupDoneButton(
     flex_mode: 'none',
     columns: [
       { tag: 'column', width: 'weighted', weight: 1, elements: [headerCell] },
-      { tag: 'column', width: 'auto', elements: [taskGroupDoneButton(input, selectGroupDoneSeqs(nested), totalCount)] },
+      { tag: 'column', width: 'auto', elements: [taskGroupDoneButton(input, seqs, totalCount)] },
     ],
   };
 }
@@ -798,66 +813,117 @@ function compactOriginGroupFallbackLine(
   return cell;
 }
 
-function buildCollapsedSubtasksBlock(
-  subtasks: readonly { item: TaskOriginEntry; depth: number }[],
-  groupKey: string,
-  parentFallbackUrl: string | undefined,
-  input: TaskBoardCardInput,
-  config: Required<BoardCardConfig>,
-  opts: { usePanel: boolean; dispatchCap: number; includeThreads: boolean },
-): Record<string, unknown> {
-  const en = input.locale === 'en';
-  const labels = BOARD_STATE_LABELS[en ? 'en' : 'zh'];
-  if (opts.usePanel) {
-    const title = en
-      ? `Show ${subtasks.length} ${subtasks.length === 1 ? 'subtask' : 'subtasks'}`
-      : `展开 ${subtasks.length} 个子任务`;
-    const latest = config.threadJumpMode === 'latest';
-    const trackedIds: string[] = [];
-    const lines = subtasks.map(({ item, depth }) => {
-      const indent = `${'  '.repeat(Math.min(Math.max(depth - 1, 0), 2))}└ `;
-      const seqLink = noticeMarkdownLink(`#${item.seq}`, taskUrl(item.entry.itemUrl));
-      const titleText = escapeNoticeMarkdown(clip(oneLine(item.title), 64));
-      const meta = `${labels[item.state]} · ${taskDuration(item.entry.item.createdAt, input.now, input.locale)}`;
-      let threadPart = '';
-      if (opts.includeThreads) {
-        const nonOrigin = filterNonOriginThreadLinks(item.entry.links, groupKey);
-        if (nonOrigin.length) {
-          const { inline, overflow } = splitDispatchTopics(nonOrigin, opts.dispatchCap);
-          const parts: string[] = [];
-          for (const [idx, link] of inline.entries()) {
-            const [chatId, threadId] = link.ref.trim().split('/');
-            const url = threadAppLink(chatId!, threadId!, input.brand, config.threadJumpMode, latest ? input.threadPosition?.(threadId!) : undefined);
-            if (latest) trackedIds.push(threadId!);
-            const fallbackLabel = en ? `Dispatch ${idx + 1}` : `派发话题${idx + 1}`;
-            parts.push(noticeMarkdownLink(clip(oneLine(link.label ?? fallbackLabel), 32), url));
-          }
-          if (overflow.length) {
-            parts.push(moreDispatchedLine(overflow.length, item.entry.itemUrl, input.locale, inline.length > 0));
-          }
-          if (parts.length) threadPart = ` · ${parts.join(' · ')}`;
-        }
-      }
-      return `${indent}${seqLink} ${titleText} · ${meta}${threadPart}`;
-    });
-    const cell = taskLine(lines.join('\n'));
-    if (latest && trackedIds.length) taskThreadRefs.set(cell, trackedIds);
-    return taskPanel(title, [cell]);
+interface OriginThreadMainTaskData {
+  /** 可见顶层主任务（每个原话题分组内的顶层未完成项，已把同原话题未完成子孙的派发话题去重合并到 links）。 */
+  roots: TaskEntry[];
+  /** 全体 input.items 的原话题归属映射。 */
+  originMap: Map<number, ResolvedOriginThread>;
+  /** 每个可见顶层主任务旗下全部未完成子孙的 seq 列表（不含自身，用于「整组完成」覆盖全组未完成事项）。 */
+  unfinishedDescendantSeqsByRoot: Map<number, number[]>;
+}
+
+/**
+ * 方案 A + 口径 1：在全体 `input.items`（含 done/closed 祖先）上下文中解析父子链与原话题归属，
+ * 识别每个原话题分组内的可见顶层主任务（自身无同原话题祖先的未完成项；若同原话题祖先已 done/closed，
+ * 残留派发子任务不再单独复活该原话题；若 parentSeq 指向的祖先不存在于 input.items，则按顶层主任务兜底）。
+ * 同时为每个可见顶层主任务去重合并自身及同原话题未完成子孙的非原话题派发链接（保持 stripEndedDescendantDispatchLinks 语义）。
+ */
+function prepareOriginThreadMainTasks(input: TaskBoardCardInput): OriginThreadMainTaskData {
+  const allEntries = toOriginThreadEntries(input.items, input.items);
+  const parentOf = effectiveParents(allEntries);
+  const originMap = resolveOriginThreadMap(allEntries, { stewardChatId: input.stewardChatId });
+  const originKeyOf = (seq: number): string => originMap.get(seq)?.ref ?? UNBOUND_ORIGIN_THREAD_KEY;
+
+  const childrenByParent = new Map<number, TaskEntry[]>();
+  for (const entry of input.items) {
+    const p = parentOf.get(entry.item.seq);
+    if (p !== undefined) {
+      const list = childrenByParent.get(p) ?? [];
+      list.push(entry);
+      childrenByParent.set(p, list);
+    }
   }
 
-  const previewLimit = 8;
-  const seqLinks = subtasks.slice(0, previewLimit).map(({ item }) => noticeMarkdownLink(`#${item.seq}`, taskUrl(item.entry.itemUrl)));
-  if (subtasks.length > previewLimit) {
-    seqLinks.push(en ? `+${subtasks.length - previewLimit} more` : `等共 ${subtasks.length} 项`);
+  const hasSameOriginAncestor = (seq: number): boolean => {
+    const key = originKeyOf(seq);
+    for (let p = parentOf.get(seq); p !== undefined; p = parentOf.get(p)) {
+      if (originKeyOf(p) === key) return true;
+    }
+    return false;
+  };
+
+  const roots: TaskEntry[] = [];
+  const unfinishedDescendantSeqsByRoot = new Map<number, number[]>();
+
+  for (const entry of input.items) {
+    const { item } = entry;
+    if (!TASK_BOARD_STATES.some(state => state === item.state)) continue;
+    if (hasSameOriginAncestor(item.seq)) continue;
+
+    const rootKey = originKeyOf(item.seq);
+    const directChildren = childrenByParent.get(item.seq);
+    if (!directChildren?.length) {
+      roots.push(entry);
+      continue;
+    }
+
+    const queue: TaskEntry[] = [...directChildren];
+    const seen = new Set<number>([item.seq, ...directChildren.map(c => c.item.seq)]);
+    const unfinishedDescendantSeqs: number[] = [];
+    const sameOriginActiveDescendants: TaskEntry[] = [];
+
+    for (let at = 0; at < queue.length; at++) {
+      const desc = queue[at]!;
+      const unfinished = TASK_BOARD_STATES.some(state => state === desc.item.state);
+      if (unfinished) {
+        unfinishedDescendantSeqs.push(desc.item.seq);
+        if (originKeyOf(desc.item.seq) === rootKey) {
+          sameOriginActiveDescendants.push(desc);
+        }
+      }
+      for (const grand of childrenByParent.get(desc.item.seq) ?? []) {
+        if (!seen.has(grand.item.seq)) {
+          seen.add(grand.item.seq);
+          queue.push(grand);
+        }
+      }
+    }
+
+    if (unfinishedDescendantSeqs.length) {
+      unfinishedDescendantSeqsByRoot.set(item.seq, unfinishedDescendantSeqs);
+    }
+
+    if (!sameOriginActiveDescendants.length) {
+      roots.push(entry);
+      continue;
+    }
+
+    // 按创建时间升序（旧在前、新在后），确保 splitDispatchTopics(slice(-3)) 与 compact 标题主链接优先指向最新派发话题。
+    sameOriginActiveDescendants.sort((a, b) => a.item.createdAt - b.item.createdAt || a.item.seq - b.item.seq);
+
+    const seenThreadRefs = new Set<string>();
+    if (rootKey !== UNBOUND_ORIGIN_THREAD_KEY) seenThreadRefs.add(rootKey);
+    for (const link of entry.links) {
+      if (link.kind !== 'thread') continue;
+      const parsed = parseBoardThreadRef(link.ref);
+      if (parsed) seenThreadRefs.add(parsed.ref);
+    }
+
+    const addedDispatchLinks: BoardLink[] = [];
+    for (const desc of sameOriginActiveDescendants) {
+      for (const link of desc.links) {
+        if (link.kind !== 'thread') continue;
+        const parsed = parseBoardThreadRef(link.ref);
+        if (!parsed || seenThreadRefs.has(parsed.ref)) continue;
+        seenThreadRefs.add(parsed.ref);
+        addedDispatchLinks.push(link);
+      }
+    }
+
+    roots.push(addedDispatchLinks.length ? { ...entry, links: [...entry.links, ...addedDispatchLinks] } : entry);
   }
-  const hasAnyItemUrl = subtasks.some(({ item }) => Boolean(taskUrl(item.entry.itemUrl)));
-  const prefixText = en
-    ? `Collapsed ${subtasks.length} ${subtasks.length === 1 ? 'subtask' : 'subtasks'}`
-    : `已折叠 ${subtasks.length} 个子任务`;
-  const prefix = !hasAnyItemUrl && taskUrl(parentFallbackUrl)
-    ? noticeMarkdownLink(prefixText, taskUrl(parentFallbackUrl))
-    : prefixText;
-  return taskLine(`${prefix}${en ? ': ' : '：'}${seqLinks.join(' · ')}`);
+
+  return { roots, originMap, unfinishedDescendantSeqsByRoot };
 }
 
 interface OriginBudgetGroupUnit {
@@ -866,13 +932,11 @@ interface OriginBudgetGroupUnit {
   nested: Array<{ item: TaskOriginEntry; depth: number }>;
   canUseDispatchPanel: boolean;
   canUseGroupDoneButton: boolean;
-  canUseSubtaskPanel: boolean;
 }
 
 interface OriginBudgetState {
   kept: Set<number>;
   compactGroups: Set<string>;
-  subtaskPanels: Set<string>;
   groupDoneButtons: Set<string>;
   dispatchPanels: Set<number>;
   topicLimits: Map<number, number>;
@@ -882,8 +946,8 @@ interface OriginBudgetState {
 /**
  * 三阶段原话题优先预算分配器（table / compact 及 stateAndOriginThread / originThread 共用）：
  *  1. 最高优先：保全部原话题组上屏（先尝试每组 1 条代表项 + 压缩派发话题 3→2→1→0；仍超限时剩余原话题降级为 1 组件紧凑行，尽量 0 省略原话题）；
- *  2. 第二优先：全部原话题保底上屏后，按组间轮询（round-robin）填充剩余子任务行（遇字节瓶颈优先缩减派发话题）；
- *  3. 第三优先：组内溢出子任务预览（0 额外组件），仅在全部原话题与任务行均有富余时启用子任务折叠面板、原话题「整组完成」按钮及 `> 3` 派发话题的单层折叠面板。
+ *  2. 第二优先：全部原话题保底上屏后，按组间轮询（round-robin）填充剩余并列主任务行（遇字节瓶颈优先缩减派发话题）；
+ *  3. 第三优先：组内溢出预览（0 额外组件），仅在全部原话题与任务行均有富余时启用原话题「整组完成」按钮及 `> 3` 派发话题的单层折叠面板。
  */
 function allocateOriginGroupBudget(
   units: readonly OriginBudgetGroupUnit[],
@@ -896,7 +960,6 @@ function allocateOriginGroupBudget(
     fallbackText: string;
   },
 ): Record<string, unknown> {
-  const subtaskPanelEligibleIds = units.filter(u => u.canUseSubtaskPanel).map(u => u.id);
   const groupDoneEligibleIds = units.filter(u => u.canUseGroupDoneButton).map(u => u.id);
   const expandedOverflowSeqs = units
     .filter(u => u.canUseDispatchPanel)
@@ -904,10 +967,9 @@ function allocateOriginGroupBudget(
       .filter(({ item }) => filterNonOriginThreadLinks(item.entry.links, u.group.key).length > TASK_BOARD_INLINE_DISPATCH_LIMIT)
       .map(({ item }) => item.seq));
 
-  // Fast path: everything fits (all items + subtask panels + group-done buttons + dispatch overflow panels; degrade optional chrome before dropping any item).
+  // Fast path: everything fits (all items + group-done buttons + dispatch overflow panels; degrade optional chrome before dropping any item).
   state.kept.clear();
   state.compactGroups.clear();
-  state.subtaskPanels.clear();
   state.groupDoneButtons.clear();
   state.dispatchPanels.clear();
   state.topicLimits.clear();
@@ -915,7 +977,6 @@ function allocateOriginGroupBudget(
   for (const u of units) {
     for (const { item } of u.nested) state.kept.add(item.seq);
   }
-  for (const id of subtaskPanelEligibleIds) state.subtaskPanels.add(id);
   for (const id of groupDoneEligibleIds) state.groupDoneButtons.add(id);
   for (const seq of expandedOverflowSeqs) state.dispatchPanels.add(seq);
   const full = render(0, false);
@@ -943,27 +1004,9 @@ function allocateOriginGroupBudget(
     return render(0, false);
   }
 
-  state.subtaskPanels.clear();
-  if (taskCardFits(render(0, false), input)) {
-    for (const id of subtaskPanelEligibleIds) {
-      state.subtaskPanels.add(id);
-      if (!taskCardFits(render(0, false), input)) state.subtaskPanels.delete(id);
-    }
-    for (const id of groupDoneEligibleIds) {
-      state.groupDoneButtons.add(id);
-      if (!taskCardFits(render(0, false), input)) state.groupDoneButtons.delete(id);
-    }
-    for (const seq of expandedOverflowSeqs) {
-      state.dispatchPanels.add(seq);
-      if (!taskCardFits(render(0, false), input)) state.dispatchPanels.delete(seq);
-    }
-    return render(0, false);
-  }
-
   // Phase 1: preserve ALL origin-thread groups first (compress dispatch topics 3 -> 2 -> 1 -> 0 before ever degrading a group).
   state.kept.clear();
   state.compactGroups.clear();
-  state.subtaskPanels.clear();
   state.groupDoneButtons.clear();
   state.dispatchPanels.clear();
   state.topicLimits.clear();
@@ -1034,7 +1077,7 @@ function allocateOriginGroupBudget(
     return taskShell([taskLine(opts.fallbackText)]);
   }
 
-  // Phase 2: all origin-thread groups already have a full representative row; round-robin fill remaining subtasks across groups.
+  // Phase 2: all origin-thread groups already have a full representative row; round-robin fill remaining parallel main rows across groups.
   const queues = units.map(u => ({
     unit: u,
     remaining: u.nested.filter(n => !state.kept.has(n.item.seq)).map(n => n.item),
@@ -1052,7 +1095,7 @@ function allocateOriginGroupBudget(
         progressed = true;
         continue;
       }
-      // If component budget is fine, compress dispatch links to free byte budget before giving up on this subtask.
+      // If component budget is fine, compress dispatch links to free byte budget before giving up on this row.
       if (countCardElements(render(0, true)) <= TASK_BOARD_MAX_COMPONENTS) {
         const prevItemLimit = state.topicLimits.get(next.seq);
         const prevGlobalCap = state.globalDispatchCap;
@@ -1099,13 +1142,7 @@ function allocateOriginGroupBudget(
     while (preview < maxOverflow && taskCardFits(render(preview + 1, true), input)) preview++;
   }
 
-  // Phase 3: enable optional subtask panels, group-done buttons, and single-level dispatch overflow panels ONLY when spare budget remains.
-  for (const u of units) {
-    if (!u.canUseSubtaskPanel || state.compactGroups.has(u.id)) continue;
-    if (!u.nested.some(n => state.kept.has(n.item.seq))) continue;
-    state.subtaskPanels.add(u.id);
-    if (!taskCardFits(render(preview, true), input)) state.subtaskPanels.delete(u.id);
-  }
+  // Phase 3: enable optional group-done buttons and single-level dispatch overflow panels ONLY when spare budget remains.
   for (const u of units) {
     if (!u.canUseGroupDoneButton || state.compactGroups.has(u.id)) continue;
     if (!u.nested.some(n => state.kept.has(n.item.seq))) continue;
@@ -1223,26 +1260,43 @@ function compactOriginRow(
   return overflowPanel ? [rowEl, overflowPanel] : [rowEl];
 }
 
+function toOriginThreadRootEntries(
+  roots: readonly TaskEntry[],
+  allItems: readonly TaskEntry[],
+  originMap: ReadonlyMap<number, ResolvedOriginThread>,
+  titleByOriginKey?: ReadonlyMap<string, string>,
+): TaskOriginEntry[] {
+  return toOriginThreadEntries(roots, allItems).map(entry => {
+    const resolved = originMap.get(entry.seq);
+    const canonicalTitle = resolved ? titleByOriginKey?.get(resolved.ref) : undefined;
+    return {
+      ...entry,
+      ...(resolved ? { originThread: resolved.ref } : {}),
+      ...(canonicalTitle ? { originThreadTitle: canonicalTitle } : {}),
+    };
+  });
+}
+
 function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCardConfig>): Record<string, unknown> {
   const en = input.locale === 'en';
-  const active = input.items.filter(({ item }) => item.state !== 'done' && item.state !== 'closed');
-  const customEmpty = !active.length && (config.headerTip || config.showStats || config.footerTip);
+  const { roots, originMap, unfinishedDescendantSeqsByRoot } = prepareOriginThreadMainTasks(input);
+  const customEmpty = !roots.length && (config.headerTip || config.showStats || config.footerTip);
   const moreItems = (count: number) => en ? `${count} more` : `还有 ${count} 项`;
   const moreTopics = (count: number) => en ? `${count} more topics` : `还有 ${count} 个原话题`;
 
   const topElements = (bounded: boolean): unknown[] => {
     const summaryUrl = bounded ? taskUrl(input.summaryUrl) : input.summaryUrl;
     const all = config.showAll && summaryUrl ? ` · ${noticeMarkdownLink(en ? 'All' : '全部', summaryUrl)}` : '';
-    const elements: unknown[] = [taskLine(active.length || customEmpty
-      ? `📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`
+    const elements: unknown[] = [taskLine(roots.length || customEmpty
+      ? `📋 ${en ? `Unfinished ${roots.length}` : `未完成 ${roots.length}`}${all}`
       : (en ? '📋 No unfinished tasks' : '📋 没有未完成的任务'))];
     if (config.headerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
-    if (config.showStats) elements.push(taskLine(taskStats(active, input.locale)));
+    if (config.showStats) elements.push(taskLine(taskStats(roots, input.locale)));
     if (customEmpty) elements.push(taskLine(en ? 'No unfinished tasks' : '没有未完成的任务'));
     return elements;
   };
 
-  if (!active.length) {
+  if (!roots.length) {
     const elements = topElements(false);
     if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
     const emptyCard = taskShell(elements);
@@ -1255,31 +1309,27 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Req
   }
 
   const descendantCounts = unfinishedDescendantCounts(input.items);
-  const ordered = orderTaskEntries(active, config.sort);
-  const groups = groupItemsByOriginThread(toOriginThreadEntries(ordered, input.items), {
+  const ordered = orderTaskEntries(roots, config.sort);
+  const groups = groupItemsByOriginThread(toOriginThreadRootEntries(ordered, input.items, originMap), {
     stewardChatId: input.stewardChatId,
     locale: input.locale,
   });
   const groupData = groups.map(group => {
-    const allNested = nestBoardList(group.items);
-    const mainRows = config.collapseSubtasks ? allNested.filter(n => n.depth === 0) : allNested;
-    const subtasks = config.collapseSubtasks ? allNested.filter(n => n.depth > 0) : [];
+    const nested = group.items.map(item => ({ item, depth: 0 }));
+    const groupDone = collectGroupDoneSeqs(group.items, unfinishedDescendantSeqsByRoot);
     return {
       id: group.key,
       group,
-      allNested,
-      nested: mainRows.length ? mainRows : allNested,
-      subtasks,
+      nested,
+      groupDone,
       canUseDispatchPanel: true,
       canUseGroupDoneButton: group.items.length >= 2,
-      canUseSubtaskPanel: subtasks.length > 0,
     };
   });
 
   const budget: OriginBudgetState = {
     kept: new Set<number>(),
     compactGroups: new Set<string>(),
-    subtaskPanels: new Set<string>(),
     groupDoneButtons: new Set<string>(),
     dispatchPanels: new Set<number>(),
     topicLimits: new Map<number, number>(),
@@ -1289,9 +1339,9 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Req
   const render = (_preview: number, bounded: boolean): Record<string, unknown> => {
     const elements = topElements(bounded);
     let hiddenTopics = 0;
-    for (const { id, group, allNested, nested, subtasks } of groupData) {
+    for (const { id, group, nested, groupDone } of groupData) {
       if (budget.compactGroups.has(id)) {
-        elements.push(compactOriginGroupFallbackLine(group, allNested, input, config, 'topLevel'));
+        elements.push(compactOriginGroupFallbackLine(group, nested, input, config, 'topLevel'));
         continue;
       }
       const shown = nested.filter(n => budget.kept.has(n.item.seq));
@@ -1301,7 +1351,7 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Req
       }
       const headerCell = originGroupExpandedHeader(group, input, config);
       elements.push(budget.groupDoneButtons.has(id)
-        ? wrapHeaderWithGroupDoneButton(headerCell, input, allNested, group.items.length)
+        ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount)
         : headerCell);
       for (const { item, depth } of shown) {
         const limit = Math.min(budget.topicLimits.get(item.seq) ?? budget.globalDispatchCap, budget.globalDispatchCap);
@@ -1318,13 +1368,6 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Req
       }
       const overflowCount = nested.length - shown.length;
       if (overflowCount > 0) elements.push(taskLine(moreItems(overflowCount)));
-      if (subtasks.length) {
-        elements.push(buildCollapsedSubtasksBlock(subtasks, group.key, shown[0]?.item.entry.itemUrl, input, config, {
-          usePanel: budget.subtaskPanels.has(id),
-          dispatchCap: budget.globalDispatchCap,
-          includeThreads: true,
-        }));
-      }
     }
     if (hiddenTopics > 0) elements.push(taskLine(moreTopics(hiddenTopics)));
     if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
@@ -1334,20 +1377,19 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Req
   return allocateOriginGroupBudget(groupData, budget, render, input, {
     supportsPreview: false,
     supportsTopicLimits: true,
-    fallbackText: en ? `Unfinished ${active.length}; open the Dashboard board.` : `未完成 ${active.length} 项；到 Dashboard 看板查看。`,
+    fallbackText: en ? `Unfinished ${roots.length}; open the Dashboard board.` : `未完成 ${roots.length} 项；到 Dashboard 看板查看。`,
   });
 }
 
 function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCardConfig>): Record<string, unknown> {
   const en = input.locale === 'en';
   const labels = BOARD_STATE_LABELS[en ? 'en' : 'zh'];
-  const active = input.items.filter(({ item }) => TASK_BOARD_STATES.some(state => state === item.state));
+  const { roots, originMap, unfinishedDescendantSeqsByRoot } = prepareOriginThreadMainTasks(input);
   const columns = BOARD_CARD_COLUMNS.filter(column => config.columns.includes(column));
   const descendantCounts = unfinishedDescendantCounts(input.items);
   const budget: OriginBudgetState = {
     kept: new Set<number>(),
     compactGroups: new Set<string>(),
-    subtaskPanels: new Set<string>(),
     groupDoneButtons: new Set<string>(),
     dispatchPanels: new Set<number>(),
     topicLimits: new Map<number, number>(),
@@ -1400,49 +1442,46 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Requi
   const moreTopics = (count: number) => en ? `${count} more topics` : `还有 ${count} 个原话题`;
 
   const chromeTop = (): unknown[] => {
-    const elements: unknown[] = [taskLine(`📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`)];
+    const elements: unknown[] = [taskLine(`📋 ${en ? `Unfinished ${roots.length}` : `未完成 ${roots.length}`}${all}`)];
     if (config.headerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
-    if (config.showStats) elements.push(taskLine(taskStats(active, input.locale)));
-    if (!active.length) elements.push(taskLine(en ? 'No unfinished tasks' : '没有未完成的任务'));
+    if (config.showStats) elements.push(taskLine(taskStats(roots, input.locale)));
+    if (!roots.length) elements.push(taskLine(en ? 'No unfinished tasks' : '没有未完成的任务'));
     else elements.push(columnSet(columns.map(column => taskLine(`**${columnLabels[column]}**`))));
     return elements;
   };
 
-  if (!active.length) {
+  if (!roots.length) {
     const elements = chromeTop();
     if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
     return taskShell(elements);
   }
 
-  const ordered = orderTaskEntries(active, config.sort);
-  const groups = groupItemsByOriginThread(toOriginThreadEntries(ordered, input.items), {
+  const ordered = orderTaskEntries(roots, config.sort);
+  const groups = groupItemsByOriginThread(toOriginThreadRootEntries(ordered, input.items, originMap), {
     stewardChatId: input.stewardChatId,
     locale: input.locale,
   });
   const nestedGroups = groups.map(group => {
     const collapsed = group.items.every(item => config.collapsedStates.includes(item.state as typeof TASK_BOARD_STATES[number]));
-    const allNested = nestBoardList(group.items);
-    const mainRows = config.collapseSubtasks ? allNested.filter(n => n.depth === 0) : allNested;
-    const subtasks = config.collapseSubtasks ? allNested.filter(n => n.depth > 0) : [];
+    const nested = group.items.map(item => ({ item, depth: 0 }));
+    const groupDone = collectGroupDoneSeqs(group.items, unfinishedDescendantSeqsByRoot);
     return {
       id: group.key,
       group,
-      allNested,
-      nested: mainRows.length ? mainRows : allNested,
-      subtasks,
+      nested,
+      groupDone,
       collapsed,
       canUseDispatchPanel: !collapsed,
       canUseGroupDoneButton: columns.includes('done') && group.items.length >= 2,
-      canUseSubtaskPanel: !collapsed && subtasks.length > 0,
     };
   });
 
   const render = (preview: number): Record<string, unknown> => {
     const elements = chromeTop();
     let hiddenTopics = 0;
-    for (const { id, group, allNested, nested, subtasks, collapsed } of nestedGroups) {
+    for (const { id, group, nested, groupDone, collapsed } of nestedGroups) {
       if (budget.compactGroups.has(id)) {
-        elements.push(compactOriginGroupFallbackLine(group, allNested, input, config, 'topLevel'));
+        elements.push(compactOriginGroupFallbackLine(group, nested, input, config, 'topLevel'));
         continue;
       }
       const shown = nested.filter(n => budget.kept.has(n.item.seq));
@@ -1456,7 +1495,7 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Requi
         const link = originGroupPanelLink(group, input, config);
         if (showGroupDone) {
           const leftCell = link ?? taskLine(escapeNoticeMarkdown(clip(oneLine(group.title), 60)));
-          children.push(wrapHeaderWithGroupDoneButton(leftCell, input, allNested, group.items.length));
+          children.push(wrapHeaderWithGroupDoneButton(leftCell, input, groupDone.seqs, groupDone.totalCount));
         } else if (link) {
           children.push(link);
         }
@@ -1473,18 +1512,11 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Requi
         if (overflow.length > lines.length) lines.push(moreItems(overflow.length - lines.length));
         children.push(taskLine(lines.join('\n')));
       }
-      if (subtasks.length) {
-        children.push(buildCollapsedSubtasksBlock(subtasks, group.key, shown[0]?.item.entry.itemUrl, input, config, {
-          usePanel: !collapsed && budget.subtaskPanels.has(id),
-          dispatchCap: budget.globalDispatchCap,
-          includeThreads: columns.includes('threads'),
-        }));
-      }
       if (collapsed) {
         elements.push(taskPanel(originGroupCollapsedTitle(group, input.locale), children));
       } else {
         const headerCell = originGroupExpandedHeader(group, input, config);
-        elements.push(showGroupDone ? wrapHeaderWithGroupDoneButton(headerCell, input, allNested, group.items.length) : headerCell, ...children);
+        elements.push(showGroupDone ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount) : headerCell, ...children);
       }
     }
     if (hiddenTopics > 0) elements.push(taskLine(moreTopics(hiddenTopics)));
@@ -1495,7 +1527,7 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Requi
   return allocateOriginGroupBudget(nestedGroups, budget, render, input, {
     supportsPreview: columns.includes('task'),
     supportsTopicLimits: true,
-    fallbackText: en ? `Unfinished ${active.length}; open the Dashboard board.` : `未完成 ${active.length} 项；到 Dashboard 看板查看。`,
+    fallbackText: en ? `Unfinished ${roots.length}; open the Dashboard board.` : `未完成 ${roots.length} 项；到 Dashboard 看板查看。`,
   });
 }
 
@@ -1598,36 +1630,31 @@ interface StateOriginSection {
 }
 
 /**
- * 在全体事项（含其他状态或已结束的上级）上下文中预解析每项的原话题归属与规范组标题，
- * 再按各未完成状态切片分组，确保跨状态父子任务继承一致的原话题与组标题。
+ * 在可见顶层主任务上下文中计算规范原话题组标题，再按顶层主任务自身状态切片分组：
+ * - 同一主话题下子任务处于不同状态时不再拆成多个状态块；
+ * - 若同一原话题下存在多个不同状态的并列顶层主任务，各状态区共享一致的规范原话题标题。
  */
 function buildStateOriginSections(
-  active: readonly TaskEntry[],
+  roots: readonly TaskEntry[],
   allItems: readonly TaskEntry[],
+  originMap: ReadonlyMap<number, ResolvedOriginThread>,
   input: TaskBoardCardInput,
   config: Required<BoardCardConfig>,
 ): StateOriginSection[] {
-  const allEntries = toOriginThreadEntries(allItems, allItems);
-  const originMap = resolveOriginThreadMap(allEntries, { stewardChatId: input.stewardChatId });
-  const allGroups = groupItemsByOriginThread(allEntries, {
+  const ordered = orderTaskEntries(roots, config.sort);
+  const rootEntries = toOriginThreadRootEntries(ordered, allItems, originMap);
+  const allRootGroups = groupItemsByOriginThread(rootEntries, {
     stewardChatId: input.stewardChatId,
     locale: input.locale,
   });
   const titleByOriginKey = new Map<string, string>();
-  for (const group of allGroups) {
+  for (const group of allRootGroups) {
     if (!group.unbound) titleByOriginKey.set(group.key, group.title);
   }
 
-  const ordered = orderTaskEntries(active, config.sort);
   const enrichedBySeq = new Map<number, TaskOriginEntry>();
-  for (const entry of toOriginThreadEntries(ordered, allItems)) {
-    const resolved = originMap.get(entry.seq);
-    const canonicalTitle = resolved ? titleByOriginKey.get(resolved.ref) : undefined;
-    enrichedBySeq.set(entry.seq, {
-      ...entry,
-      ...(resolved ? { originThread: resolved.ref } : {}),
-      ...(canonicalTitle ? { originThreadTitle: canonicalTitle } : {}),
-    });
+  for (const entry of toOriginThreadRootEntries(ordered, allItems, originMap, titleByOriginKey)) {
+    enrichedBySeq.set(entry.seq, entry);
   }
 
   const sections: StateOriginSection[] = [];
@@ -1641,7 +1668,7 @@ function buildStateOriginSections(
       locale: input.locale,
     }).map(group => ({
       group,
-      nested: nestBoardList(group.items),
+      nested: group.items.map(item => ({ item, depth: 0 })),
     }));
     sections.push({
       state,
@@ -1688,13 +1715,12 @@ function originSubgroupHeader(
 function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCardConfig>): Record<string, unknown> {
   const en = input.locale === 'en';
   const labels = BOARD_STATE_LABELS[en ? 'en' : 'zh'];
-  const active = input.items.filter(({ item }) => TASK_BOARD_STATES.some(state => state === item.state));
+  const { roots, originMap, unfinishedDescendantSeqsByRoot } = prepareOriginThreadMainTasks(input);
   const columns = BOARD_CARD_COLUMNS.filter(column => config.columns.includes(column));
   const descendantCounts = unfinishedDescendantCounts(input.items);
   const budget: OriginBudgetState = {
     kept: new Set<number>(),
     compactGroups: new Set<string>(),
-    subtaskPanels: new Set<string>(),
     groupDoneButtons: new Set<string>(),
     dispatchPanels: new Set<number>(),
     topicLimits: new Map<number, number>(),
@@ -1749,40 +1775,36 @@ function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, confi
     : `还有 ${topics} 个原话题（${items} 项）`;
 
   const chromeTop = (): unknown[] => {
-    const elements: unknown[] = [taskLine(`📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`)];
+    const elements: unknown[] = [taskLine(`📋 ${en ? `Unfinished ${roots.length}` : `未完成 ${roots.length}`}${all}`)];
     if (config.headerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
-    if (config.showStats) elements.push(taskLine(taskStats(active, input.locale)));
-    if (!active.length) elements.push(taskLine(en ? 'No unfinished tasks' : '没有未完成的任务'));
+    if (config.showStats) elements.push(taskLine(taskStats(roots, input.locale)));
+    if (!roots.length) elements.push(taskLine(en ? 'No unfinished tasks' : '没有未完成的任务'));
     else elements.push(columnSet(columns.map(column => taskLine(`**${columnLabels[column]}**`))));
     return elements;
   };
 
-  if (!active.length) {
+  if (!roots.length) {
     const elements = chromeTop();
     if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
     return taskShell(elements);
   }
 
-  const sections = buildStateOriginSections(active, input.items, input, config);
+  const sections = buildStateOriginSections(roots, input.items, originMap, input, config);
   const sectionByState = new Map(sections.map(s => [s.state, s]));
-  const unitDataById = new Map<string, { allNested: Array<{ item: TaskOriginEntry; depth: number }>; mainRows: Array<{ item: TaskOriginEntry; depth: number }>; subtasks: Array<{ item: TaskOriginEntry; depth: number }> }>();
+  const groupDoneById = new Map<string, { seqs: number[]; totalCount: number }>();
   const prioritizedUnits: OriginBudgetGroupUnit[] = [];
   for (const state of STATE_BUDGET_PRIORITY) {
     const section = sectionByState.get(state);
     if (!section) continue;
     for (const { group, nested } of section.groups) {
       const id = `${section.state}:${group.key}`;
-      const mainRows = config.collapseSubtasks ? nested.filter(n => n.depth === 0) : nested;
-      const subtasks = config.collapseSubtasks ? nested.filter(n => n.depth > 0) : [];
-      const effectiveMain = mainRows.length ? mainRows : nested;
-      unitDataById.set(id, { allNested: nested, mainRows: effectiveMain, subtasks });
+      groupDoneById.set(id, collectGroupDoneSeqs(group.items, unfinishedDescendantSeqsByRoot));
       prioritizedUnits.push({
         id,
         group,
-        nested: effectiveMain,
+        nested,
         canUseDispatchPanel: !section.collapsed,
         canUseGroupDoneButton: columns.includes('done') && group.items.length >= 2,
-        canUseSubtaskPanel: !section.collapsed && subtasks.length > 0,
       });
     }
   }
@@ -1796,25 +1818,25 @@ function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, confi
       let hiddenItems = 0;
       for (const { group, nested } of section.groups) {
         const unitId = `${section.state}:${group.key}`;
-        const { allNested, mainRows, subtasks } = unitDataById.get(unitId) ?? { allNested: nested, mainRows: nested, subtasks: [] };
         if (budget.compactGroups.has(unitId)) {
-          children.push(compactOriginGroupFallbackLine(group, allNested, input, config, 'subgroup'));
+          children.push(compactOriginGroupFallbackLine(group, nested, input, config, 'subgroup'));
           continue;
         }
-        const shown = mainRows.filter(n => budget.kept.has(n.item.seq));
+        const shown = nested.filter(n => budget.kept.has(n.item.seq));
         if (!shown.length) {
           hiddenTopics++;
-          hiddenItems += allNested.length;
+          hiddenItems += nested.length;
           continue;
         }
         const headerCell = originSubgroupHeader(group, input, config);
+        const groupDone = groupDoneById.get(unitId)!;
         children.push(budget.groupDoneButtons.has(unitId)
-          ? wrapHeaderWithGroupDoneButton(headerCell, input, allNested, group.items.length)
+          ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount)
           : headerCell);
         for (const { item, depth } of shown) {
           children.push(...row(item.entry, depth, group.key, !section.collapsed && budget.dispatchPanels.has(item.seq)));
         }
-        const overflow = mainRows.filter(n => !budget.kept.has(n.item.seq));
+        const overflow = nested.filter(n => !budget.kept.has(n.item.seq));
         if (overflow.length) {
           const lines = columns.includes('task')
             ? overflow.slice(0, preview).map(({ item, depth }) =>
@@ -1822,13 +1844,6 @@ function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, confi
             : [];
           if (overflow.length > lines.length) lines.push(moreItems(overflow.length - lines.length));
           children.push(taskLine(lines.join('\n')));
-        }
-        if (subtasks.length) {
-          children.push(buildCollapsedSubtasksBlock(subtasks, group.key, shown[0]?.item.entry.itemUrl, input, config, {
-            usePanel: !section.collapsed && budget.subtaskPanels.has(unitId),
-            dispatchCap: budget.globalDispatchCap,
-            includeThreads: columns.includes('threads'),
-          }));
         }
       }
       if (hiddenTopics > 0) {
@@ -1844,14 +1859,14 @@ function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, confi
   return allocateOriginGroupBudget(prioritizedUnits, budget, render, input, {
     supportsPreview: columns.includes('task'),
     supportsTopicLimits: true,
-    fallbackText: en ? `Unfinished ${active.length}; open the Dashboard board.` : `未完成 ${active.length} 项；到 Dashboard 看板查看。`,
+    fallbackText: en ? `Unfinished ${roots.length}; open the Dashboard board.` : `未完成 ${roots.length} 项；到 Dashboard 看板查看。`,
   });
 }
 
 function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCardConfig>): Record<string, unknown> {
   const en = input.locale === 'en';
-  const active = input.items.filter(({ item }) => TASK_BOARD_STATES.some(state => state === item.state));
-  const customEmpty = !active.length && (config.headerTip || config.showStats || config.footerTip);
+  const { roots, originMap, unfinishedDescendantSeqsByRoot } = prepareOriginThreadMainTasks(input);
+  const customEmpty = !roots.length && (config.headerTip || config.showStats || config.footerTip);
   const moreItems = (count: number) => en ? `${count} more` : `还有 ${count} 项`;
   const moreTopicsWithItems = (topics: number, items: number) => en
     ? `${topics} more ${topics === 1 ? 'topic' : 'topics'} (${items} ${items === 1 ? 'item' : 'items'})`
@@ -1860,16 +1875,16 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
   const topElements = (bounded: boolean): unknown[] => {
     const summaryUrl = bounded ? taskUrl(input.summaryUrl) : input.summaryUrl;
     const all = config.showAll && summaryUrl ? ` · ${noticeMarkdownLink(en ? 'All' : '全部', summaryUrl)}` : '';
-    const elements: unknown[] = [taskLine(active.length || customEmpty
-      ? `📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`
+    const elements: unknown[] = [taskLine(roots.length || customEmpty
+      ? `📋 ${en ? `Unfinished ${roots.length}` : `未完成 ${roots.length}`}${all}`
       : (en ? '📋 No unfinished tasks' : '📋 没有未完成的任务'))];
     if (config.headerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
-    if (config.showStats) elements.push(taskLine(taskStats(active, input.locale)));
+    if (config.showStats) elements.push(taskLine(taskStats(roots, input.locale)));
     if (customEmpty) elements.push(taskLine(en ? 'No unfinished tasks' : '没有未完成的任务'));
     return elements;
   };
 
-  if (!active.length) {
+  if (!roots.length) {
     const elements = topElements(false);
     if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
     const emptyCard = taskShell(elements);
@@ -1882,26 +1897,22 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
   }
 
   const descendantCounts = unfinishedDescendantCounts(input.items);
-  const sections = buildStateOriginSections(active, input.items, input, config);
+  const sections = buildStateOriginSections(roots, input.items, originMap, input, config);
   const sectionByState = new Map(sections.map(s => [s.state, s]));
-  const unitDataById = new Map<string, { allNested: Array<{ item: TaskOriginEntry; depth: number }>; mainRows: Array<{ item: TaskOriginEntry; depth: number }>; subtasks: Array<{ item: TaskOriginEntry; depth: number }> }>();
+  const groupDoneById = new Map<string, { seqs: number[]; totalCount: number }>();
   const prioritizedUnits: OriginBudgetGroupUnit[] = [];
   for (const state of STATE_BUDGET_PRIORITY) {
     const section = sectionByState.get(state);
     if (!section) continue;
     for (const { group, nested } of section.groups) {
       const id = `${section.state}:${group.key}`;
-      const mainRows = config.collapseSubtasks ? nested.filter(n => n.depth === 0) : nested;
-      const subtasks = config.collapseSubtasks ? nested.filter(n => n.depth > 0) : [];
-      const effectiveMain = mainRows.length ? mainRows : nested;
-      unitDataById.set(id, { allNested: nested, mainRows: effectiveMain, subtasks });
+      groupDoneById.set(id, collectGroupDoneSeqs(group.items, unfinishedDescendantSeqsByRoot));
       prioritizedUnits.push({
         id,
         group,
-        nested: effectiveMain,
+        nested,
         canUseDispatchPanel: !section.collapsed,
         canUseGroupDoneButton: group.items.length >= 2,
-        canUseSubtaskPanel: !section.collapsed && subtasks.length > 0,
       });
     }
   }
@@ -1909,7 +1920,6 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
   const budget: OriginBudgetState = {
     kept: new Set<number>(),
     compactGroups: new Set<string>(),
-    subtaskPanels: new Set<string>(),
     groupDoneButtons: new Set<string>(),
     dispatchPanels: new Set<number>(),
     topicLimits: new Map<number, number>(),
@@ -1925,20 +1935,20 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
       let hiddenItems = 0;
       for (const { group, nested } of section.groups) {
         const unitId = `${section.state}:${group.key}`;
-        const { allNested, mainRows, subtasks } = unitDataById.get(unitId) ?? { allNested: nested, mainRows: nested, subtasks: [] };
         if (budget.compactGroups.has(unitId)) {
-          children.push(compactOriginGroupFallbackLine(group, allNested, input, config, 'subgroup'));
+          children.push(compactOriginGroupFallbackLine(group, nested, input, config, 'subgroup'));
           continue;
         }
-        const shown = mainRows.filter(n => budget.kept.has(n.item.seq));
+        const shown = nested.filter(n => budget.kept.has(n.item.seq));
         if (!shown.length) {
           hiddenTopics++;
-          hiddenItems += allNested.length;
+          hiddenItems += nested.length;
           continue;
         }
         const headerCell = originSubgroupHeader(group, input, config);
+        const groupDone = groupDoneById.get(unitId)!;
         children.push(budget.groupDoneButtons.has(unitId)
-          ? wrapHeaderWithGroupDoneButton(headerCell, input, allNested, group.items.length)
+          ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount)
           : headerCell);
         for (const { item, depth } of shown) {
           const limit = Math.min(budget.topicLimits.get(item.seq) ?? budget.globalDispatchCap, budget.globalDispatchCap);
@@ -1953,15 +1963,8 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
             descendantCounts.get(item.seq) ?? 0,
           ));
         }
-        const overflowCount = mainRows.length - shown.length;
+        const overflowCount = nested.length - shown.length;
         if (overflowCount > 0) children.push(taskLine(moreItems(overflowCount)));
-        if (subtasks.length) {
-          children.push(buildCollapsedSubtasksBlock(subtasks, group.key, shown[0]?.item.entry.itemUrl, input, config, {
-            usePanel: !section.collapsed && budget.subtaskPanels.has(unitId),
-            dispatchCap: budget.globalDispatchCap,
-            includeThreads: true,
-          }));
-        }
       }
       if (hiddenTopics > 0) children.push(taskLine(moreTopicsWithItems(hiddenTopics, hiddenItems)));
       if (section.collapsed) elements.push(taskPanel(stateTitle, children));
@@ -1974,7 +1977,7 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
   return allocateOriginGroupBudget(prioritizedUnits, budget, render, input, {
     supportsPreview: false,
     supportsTopicLimits: true,
-    fallbackText: en ? `Unfinished ${active.length}; open the Dashboard board.` : `未完成 ${active.length} 项；到 Dashboard 看板查看。`,
+    fallbackText: en ? `Unfinished ${roots.length}; open the Dashboard board.` : `未完成 ${roots.length} 项；到 Dashboard 看板查看。`,
   });
 }
 
