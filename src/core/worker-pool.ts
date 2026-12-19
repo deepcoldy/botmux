@@ -36584,6 +36584,12 @@ function setupWorkerHandlers(
           msg.attemptId,
           effectiveStatus,
         );
+        // Coordinator observers run on the next microtask. Never confirm a
+        // switch from the session's cached (possibly pre-restart) model.
+        if (restartSettled && effectiveStatus === 'succeeded' && effectiveCliId === 'codex-app') {
+          ds.codexAppRestartRuntime = msg.codexAppRuntime
+            ? { ...msg.codexAppRuntime, attemptId: msg.attemptId } : undefined;
+        }
         // `settled=false` means the coordinator had no attempt under this id —
         // its status card keeps whatever it last showed (a 40s 重启超时) even
         // though the CLI reported success. Say which side lost the correlation:

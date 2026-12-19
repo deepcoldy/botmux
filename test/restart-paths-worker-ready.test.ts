@@ -381,6 +381,20 @@ describe('#1863 CLI crash auto-restart (reason cli_crash)', () => {
     expect(onAborted).not.toHaveBeenCalled();
   });
 
+  it('makes only the correlated Codex App runtime available to the restart observer', async () => {
+    const { ds, worker } = armSession({ configure: target => { target.session.cliId = 'codex-app'; } });
+    const observed: unknown[] = [];
+    const attempt = workerPool.requestSessionRestart(ds, { source: 'slash', notify(status) {
+      if (status === 'succeeded') observed.push(ds.codexAppRestartRuntime);
+    } })!;
+    const codexAppRuntime = { model: 'test-pin', reasoningEffort: 'medium' };
+    const receipt = { type: 'restart_result', status: 'succeeded', category: 'prompt_ready', codexAppRuntime };
+    worker.emit('message', { ...receipt, attemptId: 'stale' });
+    expect(ds.codexAppRestartRuntime).toBeUndefined();
+    worker.emit('message', { ...receipt, attemptId: attempt.attemptId });
+    await vi.waitFor(() => expect(observed).toEqual([{ ...codexAppRuntime, attemptId: attempt.attemptId }]));
+  });
+
   it('routes a correlated succeeded restart_result through onSessionRestartSucceeded (R22 P2-1)', () => {
     const onSucceeded = vi.fn();
     workerPool.initWorkerPool({
