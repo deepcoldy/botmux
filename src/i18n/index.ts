@@ -14,6 +14,10 @@
 import { messages as zhMessages } from './zh.js';
 import { messages as enMessages } from './en.js';
 import { type Locale, isLocale } from './types.js';
+import { currentPromptPreview } from './prompt-preview-context.js';
+
+export { runWithPromptPreview } from './prompt-preview-context.js';
+export type { PromptPreviewContext, PromptPreviewState } from './prompt-preview-context.js';
 
 export type { Locale } from './types.js';
 export { isLocale, SUPPORTED_LOCALES } from './types.js';
@@ -115,9 +119,14 @@ export function shippedText(key: string, locale?: Locale): string {
 export function t(key: string, params?: Record<string, string | number>, locale?: Locale): string {
   const loc = locale ?? defaultLocale;
   let tpl: string | undefined;
-  if (promptOverrideResolver) {
+  const preview = currentPromptPreview();
+  if (preview) {
+    tpl = preview.state.enabled ? preview.state.promptOverrides?.[loc]?.[key] : undefined;
+  } else if (promptOverrideResolver) {
     try { tpl = promptOverrideResolver(key, loc); } catch { tpl = undefined; }
   }
   if (tpl === undefined) tpl = dictionaries[loc]?.[key] ?? dictionaries.zh[key] ?? key;
-  return params ? interpolate(tpl, params) : tpl;
+  const rendered = params ? interpolate(tpl, params) : tpl;
+  preview?.onKey?.(key, rendered);
+  return rendered;
 }

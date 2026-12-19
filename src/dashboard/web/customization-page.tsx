@@ -8,6 +8,15 @@ import { copyText } from './clipboard.js';
 import { useProviderRoster } from './provider-roster.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { useT } from './react-hooks.js';
+import {
+  CustomizationScenarioSelector,
+  DEFAULT_CUSTOMIZATION_SCENARIO,
+  scenarioFromBot,
+  scenarioPatchForFragment,
+  type CustomizationBotOption,
+  type CustomizationScenario,
+} from './customization-scenario.js';
+import { CustomizationPreviewPanel, channelBadge, type CustomizationPreviewPayload } from './customization-preview-panel.js';
 
 // ─── Types (mirror src/dashboard/customization-api.ts payloads) ──────────────
 
@@ -60,7 +69,7 @@ interface CustomizationSnapshotPayload {
 
 const FALLBACK_STAGES: StageMeta[] = [
   { id: 'new', label: '会话开始', blurb: '新会话首轮注入的系统提示 / 开场 prompt，每个会话只发一次。两套路径（系统提示 / Shell）覆盖全部 CLI。' },
-  { id: 'followup', label: '每条新消息', blurb: '会话中每条后续消息都会注入的信封块：续轮提醒、附件/提及、白板、记忆等。' },
+  { id: 'followup', label: '每条新消息', blurb: '会话中每条后续消息附加的 Per-Turn 上下文（系统提醒、附件/提及、白板、记忆等）。' },
   { id: 'send', label: '发送之后', blurb: '模型执行 botmux send 之后，在终端回显里读到的反馈文案。' },
 ];
 
@@ -119,18 +128,30 @@ function FragmentRow(props: {
   onDirtyChange?: (id: string, dirty: boolean) => void;
   /** In search-results mode show which stage/block the row lives in. */
   stageTag?: string;
+  active?: boolean;
+  inactiveReason?: string;
+  previewDraft?: string;
+  onDraftChange?: (key: string, value: string | undefined) => void;
+  onConditionDraftChange?: (key: string, value: boolean | null | undefined) => void;
+  onScenarioPreview?: (frag: Fragment) => void;
+  onActivate?: (key: string) => void;
 }) {
   const { frag, scope, onDirtyChange } = props;
   const locale = rowLocale(frag, props.locale);
   const ls = frag.locales[locale] ?? { factory: '', override: null };
   const savedValue = ls.override ?? ls.factory;
   const modified = ls.override !== null;
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(savedValue);
+  const [editing, setEditing] = useState(props.previewDraft !== undefined);
+  const [draft, setDraft] = useState(props.previewDraft ?? savedValue);
+  const [conditionDraft, setConditionDraft] = useState<boolean | null | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
 
-  useEffect(() => { setDraft(ls.override ?? ls.factory); setEditing(false); }, [ls.override, ls.factory, locale]);
+  useEffect(() => {
+    setDraft(props.previewDraft ?? ls.override ?? ls.factory);
+    setEditing(props.previewDraft !== undefined);
+    setConditionDraft(undefined);
+  }, [ls.override, ls.factory, locale]);
 
   const dirtyId = `frag:${frag.key}`;
   const isDirty = editing && draft !== savedValue;
@@ -148,6 +169,7 @@ function FragmentRow(props: {
         body: JSON.stringify({ locale, key: frag.key, value }),
       });
       props.onSaved(res.snapshot);
+      props.onDraftChange?.(frag.key, undefined);
       setEditing(false);
     } catch (e: any) {
       props.onError(e?.message ?? '保存失败');
@@ -158,6 +180,8 @@ function FragmentRow(props: {
 
   const toggleCond = async (value: boolean | null) => {
     setBusy(true);
+    setConditionDraft(value);
+    props.onConditionDraftChange?.(frag.key, value);
     try {
       const res = await requestJson(czPath('/api/customization/condition', scope), {
         method: 'PUT',
@@ -166,18 +190,30 @@ function FragmentRow(props: {
       });
       props.onSaved(res.snapshot);
     } catch (e: any) { props.onError(e?.message ?? '保存失败'); }
-    finally { setBusy(false); }
+    finally {
+      props.onConditionDraftChange?.(frag.key, undefined);
+      setConditionDraft(undefined);
+      setBusy(false);
+    }
+  };
+
+  // Mirror every local edit into the parent's request-local draft so the live
+  // preview sees it and the draft survives the row unmounting (scenario/search
+  // filtering). Same convention as the textarea onChange.
+  const commitDraft = (next: string) => {
+    setDraft(next);
+    props.onDraftChange?.(frag.key, next === savedValue ? undefined : next);
   };
 
   // Insert a {token} at the textarea caret (append when not focused).
   const insertToken = (token: string) => {
     const ta = taRef.current;
     const piece = `{${token}}`;
-    if (!ta) { setDraft(d => d + piece); return; }
+    if (!ta) { commitDraft(draft + piece); return; }
     const start = ta.selectionStart ?? draft.length;
     const end = ta.selectionEnd ?? draft.length;
     const next = draft.slice(0, start) + piece + draft.slice(end);
-    setDraft(next);
+    commitDraft(next);
     requestAnimationFrame(() => {
       ta.focus();
       const pos = start + piece.length;
@@ -185,8 +221,18 @@ function FragmentRow(props: {
     });
   };
 
+  const conditionValue = conditionDraft === undefined
+    ? (frag.conditionForced === null || frag.conditionForced === undefined ? 'default' : frag.conditionForced ? 'on' : 'off')
+    : conditionDraft === null ? 'default' : conditionDraft ? 'on' : 'off';
+
   return (
-    <div className={`cz-frag cz-frag-${frag.kind}${modified ? ' cz-mod' : ''}`}>
+    <div
+      className={`cz-frag cz-frag-${frag.kind}${modified ? ' cz-mod' : ''}${props.active === false ? ' cz-frag-inactive' : ''}`}
+      data-fragment-key={frag.key}
+      data-scenario-active={props.active === undefined ? undefined : String(props.active)}
+      onMouseEnter={() => props.onActivate?.(frag.key)}
+      onFocus={() => props.onActivate?.(frag.key)}
+    >
       <div className="cz-frag-bar" />
       <div className="cz-frag-inner">
         <div className="cz-frag-top">
@@ -194,6 +240,7 @@ function FragmentRow(props: {
           <span className="cz-frag-label">{frag.label}</span>
           <code className="cz-frag-key">{frag.key}</code>
           <span className="cz-frag-badges">
+            {props.active !== undefined ? <span className={`cz-chip ${props.active ? 'cz-chip-active' : 'cz-chip-inactive'}`}>{props.active ? '当前场景生效' : '当前场景未生效'}</span> : null}
             {modified ? <span className="cz-chip cz-chip-mod">已修改</span> : null}
             {frag.fixedLocale ? <span className="cz-chip cz-chip-ph" title="这条只按这个语言渲染，切换语言不影响">仅 {frag.fixedLocale.toUpperCase()}</span> : null}
             {frag.kind === 'placeholder' ? <span className="cz-chip cz-chip-ph">占位符 {(frag.placeholders ?? []).map(p => `{${p}}`).join(' ')}</span> : null}
@@ -203,7 +250,7 @@ function FragmentRow(props: {
                 <select
                   className="cz-cond-select"
                   disabled={busy}
-                  value={frag.conditionForced === null || frag.conditionForced === undefined ? 'default' : frag.conditionForced ? 'on' : 'off'}
+                  value={conditionValue}
                   onChange={e => {
                     const v = e.target.value;
                     void toggleCond(v === 'default' ? null : v === 'on');
@@ -219,6 +266,9 @@ function FragmentRow(props: {
           </span>
         </div>
         {frag.gateLabel ? <div className="cz-gate">注入条件：{frag.gateLabel}</div> : null}
+        {props.active === false && props.inactiveReason ? <div className="cz-inactive-reason"><span>{props.inactiveReason}</span>
+          {props.onScenarioPreview && scenarioPatchForFragment(frag.key, frag.block) ? <button type="button" className="cz-link" onClick={() => props.onScenarioPreview?.(frag)}>切到此场景预览</button> : null}
+        </div> : null}
         {editing ? (
           <div className="cz-edit">
             {frag.kind === 'placeholder' && (frag.placeholders ?? []).length > 0 ? (
@@ -238,10 +288,12 @@ function FragmentRow(props: {
                 ))}
               </div>
             ) : null}
-            <textarea ref={taRef} className="cz-textarea" value={draft} rows={Math.max(2, Math.ceil(draft.length / 52))} onChange={e => setDraft(e.target.value)} autoFocus />
+            <textarea ref={taRef} className="cz-textarea" value={draft} rows={Math.max(2, Math.ceil(draft.length / 52))} onChange={e => {
+              commitDraft(e.target.value);
+            }} autoFocus />
             <div className="cz-edit-actions">
               <button className="cz-btn cz-btn-primary" disabled={busy} onClick={() => void save(draft)}>保存</button>
-              <button className="cz-btn cz-btn-ghost" disabled={busy} onClick={() => { setDraft(ls.override ?? ls.factory); setEditing(false); }}>取消</button>
+              <button className="cz-btn cz-btn-ghost" disabled={busy} onClick={() => { setDraft(ls.override ?? ls.factory); props.onDraftChange?.(frag.key, undefined); setEditing(false); }}>取消</button>
               {frag.kind === 'placeholder' ? <span className="cz-hint">保留 {(frag.placeholders ?? []).map(p => `{${p}}`).join('、')} 才能保存（右键变量可复制）</span> : null}
             </div>
           </div>
@@ -268,6 +320,12 @@ function BlockGroup(props: {
   onError: (msg: string) => void;
   onDirtyChange?: (id: string, dirty: boolean) => void;
   stageTagFor?: (f: Fragment) => string | undefined;
+  activityFor?: (f: Fragment) => { active?: boolean; reason?: string };
+  draftOverrides?: Record<string, string>;
+  onDraftChange?: (key: string, value: string | undefined) => void;
+  onConditionDraftChange?: (key: string, value: boolean | null | undefined) => void;
+  onScenarioPreview?: (frag: Fragment) => void;
+  onActivate?: (key: string) => void;
 }) {
   return (
     <div className="cz-block">
@@ -286,8 +344,71 @@ function BlockGroup(props: {
           onError={props.onError}
           onDirtyChange={props.onDirtyChange}
           stageTag={props.stageTagFor?.(f)}
+          active={props.activityFor?.(f).active}
+          inactiveReason={props.activityFor?.(f).reason}
+          previewDraft={props.draftOverrides?.[f.key]}
+          onDraftChange={props.onDraftChange}
+          onConditionDraftChange={props.onConditionDraftChange}
+          onScenarioPreview={props.onScenarioPreview}
+          onActivate={props.onActivate}
         />
       ))}
+    </div>
+  );
+}
+
+// ─── Shared fragment grouping + inactive drawer ─────────────────────────────
+
+interface FragmentListProps {
+  fragments: Fragment[];
+  blockMeta: Map<string, BlockMeta>;
+  locale: string;
+  scope: Scope;
+  onSaved: (snap: CustomizationSnapshotPayload) => void;
+  onError: (msg: string) => void;
+  onDirtyChange?: (id: string, dirty: boolean) => void;
+  stageTagFor?: (f: Fragment) => string | undefined;
+  activityFor?: (f: Fragment) => { active?: boolean; reason?: string };
+  draftOverrides?: Record<string, string>;
+  onDraftChange?: (key: string, value: string | undefined) => void;
+  onConditionDraftChange?: (key: string, value: boolean | null | undefined) => void;
+  onScenarioPreview?: (frag: Fragment) => void;
+  onActivate?: (key: string) => void;
+}
+
+function FragmentBlockList(props: FragmentListProps) {
+  const blockIds = Array.from(new Set(props.fragments.map(fragment => fragment.block)));
+  return <>{blockIds.map(blockId => <BlockGroup
+    key={blockId}
+    blockId={blockId}
+    meta={props.blockMeta.get(blockId)}
+    fragments={props.fragments.filter(fragment => fragment.block === blockId)}
+    locale={props.locale}
+    scope={props.scope}
+    onSaved={props.onSaved}
+    onError={props.onError}
+    onDirtyChange={props.onDirtyChange}
+    stageTagFor={props.stageTagFor}
+    activityFor={props.activityFor}
+    draftOverrides={props.draftOverrides}
+    onDraftChange={props.onDraftChange}
+    onConditionDraftChange={props.onConditionDraftChange}
+    onScenarioPreview={props.onScenarioPreview}
+    onActivate={props.onActivate}
+  />)}</>;
+}
+
+function InactiveFragmentDrawer(props: FragmentListProps & { scenarioKey: string }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => setOpen(false), [props.scenarioKey]);
+  return (
+    <div className="cz-inactive-drawer">
+      <button type="button" className="cz-inactive-toggle" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+        <span className={`cz-caret${open ? ' cz-caret-open' : ''}`}>▶</span>
+        当前场景未注入的其余分支 / 条件片段（{props.fragments.length} 条）
+        <span>默认折叠</span>
+      </button>
+      {open ? <div className="cz-inactive-body"><FragmentBlockList {...props} /></div> : null}
     </div>
   );
 }
@@ -535,6 +656,18 @@ function ScopedCustomization(props: {
   const [query, setQuery] = useState('');
   const [showImport, setShowImport] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [scenario, setScenario] = useState<CustomizationScenario>(DEFAULT_CUSTOMIZATION_SCENARIO);
+  const [previewByStage, setPreviewByStage] = useState<Partial<Record<StageId, CustomizationPreviewPayload>>>({});
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [draftOverrides, setDraftOverrides] = useState<Record<string, string>>({});
+  const [draftConditions, setDraftConditions] = useState<Record<string, boolean | null>>({});
+  const [bots, setBots] = useState<CustomizationBotOption[]>([]);
+  const [selectedBot, setSelectedBot] = useState('');
+  const [activeFragment, setActiveFragment] = useState<string | null>(null);
+  const [mobilePane, setMobilePane] = useState<'edit' | 'preview'>('edit');
+  const previewRevision = useRef(0);
+  const previewStarted = useRef(false);
   const dirtyKeysRef = useRef<Set<string>>(new Set());
   const [dirtyCount, setDirtyCount] = useState(0);
   const discardConfirmingRef = useRef(false);
@@ -553,8 +686,10 @@ function ScopedCustomization(props: {
     dialogs.current = controller;
     return () => controller.abort();
   }, []);
+  // Parent drafts are authoritative for unsaved text and outlive row unmount.
+  const hasUnsavedDrafts = dirtyCount > 0 || Object.keys(draftOverrides).length > 0;
   useEffect(() => {
-    if (dirtyCount === 0) return;
+    if (!hasUnsavedDrafts) return;
     const cleanup = setLeaveGuard(() => ({
       title: tr('workspaceAgents.discardTitle'),
       message: tr('workspaceAgents.discard'),
@@ -570,13 +705,35 @@ function ScopedCustomization(props: {
       cleanup();
       if (hasWindowEvents) window.removeEventListener?.('beforeunload', onBeforeUnload);
     };
-  }, [dirtyCount, tr]);
+  }, [hasUnsavedDrafts, tr]);
   const ask = async (options: Parameters<typeof confirm>[0]): Promise<boolean> => {
     const signal = dialogs.current?.signal;
     return await confirm({ ...options, signal }) && !signal?.aborted;
   };
+  const clearDrafts = useCallback(() => {
+    setDraftOverrides({});
+    setDraftConditions({});
+  }, []);
+  const changeDraft = useCallback((key: string, value: string | undefined) => {
+    setDraftOverrides(previous => {
+      const next = { ...previous };
+      if (value === undefined) delete next[key];
+      else next[key] = value;
+      return next;
+    });
+  }, []);
+  const changeConditionDraft = useCallback((key: string, value: boolean | null | undefined) => {
+    setDraftConditions(previous => {
+      const next = { ...previous };
+      if (value === undefined) delete next[key];
+      else next[key] = value;
+      return next;
+    });
+  }, []);
   const switchWithGuard = (apply: () => void) => {
-    if (dirtyKeysRef.current.size === 0) {
+    // Parent-held drafts survive a row unmount (scenario/search filtering), so
+    // the guard must also consider them rather than only mounted-row dirty ids.
+    if (dirtyKeysRef.current.size === 0 && Object.keys(draftOverrides).length === 0) {
       apply();
       return;
     }
@@ -589,7 +746,7 @@ function ScopedCustomization(props: {
       danger: true,
     }).then(ok => {
       discardConfirmingRef.current = false;
-      if (ok) apply();
+      if (ok) { clearDrafts(); apply(); }
     });
   };
 
@@ -648,8 +805,98 @@ function ScopedCustomization(props: {
     });
   }, [query, data, locale]);
 
+  const searching = query.trim().length > 0;
   const wecom = scope === 'wecom';
   const activeTab = resolveCustomizationTab(tab, scope, stages.map(st => st.id));
+
+  useEffect(() => {
+    if (wecom) return;
+    let alive = true;
+    void requestJson<{ bots?: any[] }>('/api/bots').then(result => {
+      if (!alive) return;
+      const rows = Array.isArray(result.bots) ? result.bots : [];
+      setBots(rows.map(bot => ({
+        larkAppId: String(bot.larkAppId), botName: String(bot.botName ?? bot.larkAppId),
+        displayName: typeof bot.displayName === 'string' ? bot.displayName : null,
+        cliId: typeof bot.cliId === 'string' ? bot.cliId : undefined,
+        replyDelivery: bot.replyDelivery === 'transcript' || bot.replyDelivery === 'send' ? bot.replyDelivery : null,
+        replyDeliveryDefault: bot.replyDeliveryDefault === 'transcript' || bot.replyDeliveryDefault === 'send' ? bot.replyDeliveryDefault : null,
+        promptInjection: bot.promptInjection === 'none' || bot.promptInjection === 'default' ? bot.promptInjection : undefined,
+        triggerUserAuth: bot.triggerUserAuth && typeof bot.triggerUserAuth === 'object'
+          ? { enabled: bot.triggerUserAuth.enabled === true, tools: Array.isArray(bot.triggerUserAuth.tools) ? bot.triggerUserAuth.tools.filter((tool: unknown) => typeof tool === 'string') : [] }
+          : null,
+        larkToolBinding: typeof bot.larkToolBinding === 'boolean' ? bot.larkToolBinding : undefined,
+        summaryMemory: bot.summaryMemory === true,
+        summaryMemoryPath: typeof bot.summaryMemoryPath === 'string' ? bot.summaryMemoryPath : undefined,
+      })));
+    }).catch(() => { /* The selector remains usable without the optional roster. */ });
+    return () => { alive = false; };
+  }, [wecom]);
+
+  const stageIdsKey = stages.map(stage => stage.id).join(',');
+  useEffect(() => {
+    if (!data || activeTab === 'skills') return;
+    const revision = ++previewRevision.current;
+    const controller = new AbortController();
+    const targetStages = (searching ? stages.map(stage => stage.id) : [activeTab]) as StageId[];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const run = async () => {
+      setPreviewLoading(true);
+      try {
+        const results = await Promise.all(targetStages.map(stage => requestJson<CustomizationPreviewPayload>(czPath('/api/customization/preview', scope), {
+          method: 'POST',
+          headers: czJsonHeaders(scope),
+          signal: controller.signal,
+          body: JSON.stringify({ stage, locale, scenario, draftOverrides, draftConditions }),
+        })));
+        if (revision !== previewRevision.current) return;
+        setPreviewByStage(previous => {
+          const next = { ...previous };
+          results.forEach(result => { next[result.stage] = result; });
+          return next;
+        });
+        setPreviewError(null);
+      } catch (error: any) {
+        if (revision !== previewRevision.current || controller.signal.aborted) return;
+        setPreviewError(error?.message ?? '预览失败');
+      } finally {
+        if (revision === previewRevision.current) setPreviewLoading(false);
+      }
+    };
+    if (previewStarted.current) timer = setTimeout(() => { void run(); }, 200);
+    else { previewStarted.current = true; void run(); }
+    return () => {
+      if (timer) clearTimeout(timer);
+      controller.abort();
+    };
+  }, [data, activeTab, scope, locale, scenario, draftOverrides, draftConditions, searching, stageIdsKey]);
+
+  const currentPreview = activeTab === 'skills' ? null : (previewByStage[activeTab] ?? null);
+  const activityFor = useCallback((fragment: Fragment): { active?: boolean; reason?: string } => {
+    const relevant = [fragment.stage, ...(fragment.stages ?? [])];
+    if (!searching && activeTab !== 'skills') {
+      const preview = previewByStage[activeTab];
+      if (!preview || !relevant.includes(activeTab)) return {};
+      return preview.activeKeys.includes(fragment.key)
+        ? { active: true }
+        : { active: false, reason: preview.inactiveReasons[fragment.key] };
+    }
+    const evaluations = relevant.map(stage => previewByStage[stage]);
+    if (evaluations.some(preview => preview?.activeKeys.includes(fragment.key))) return { active: true };
+    const current = activeTab !== 'skills' ? previewByStage[activeTab] : null;
+    const fallback = current && activeTab !== 'skills' && relevant.includes(activeTab) ? current : evaluations.find(Boolean);
+    if (!fallback) return {};
+    return { active: false, reason: fallback.inactiveReasons[fragment.key] };
+  }, [activeTab, previewByStage, searching]);
+
+  const onScenarioPreview = useCallback((fragment: Fragment) => {
+    const patch = scenarioPatchForFragment(fragment.key, fragment.block);
+    if (!patch) return;
+    setScenario(previous => ({ ...previous, ...patch }));
+    setSelectedBot('');
+    setTab(fragment.stage);
+  }, []);
+
   // Only with a WeCom connection: the switch (and its own style block, so the
   // Feishu-only page keeps exactly its markup).
   const scopeTabs = hasWecomBots ? (
@@ -679,21 +926,30 @@ function ScopedCustomization(props: {
       : <LoadingState label="加载自定义配置…" />;
   }
 
-  // Ordered blocks for a stage: native fragments first, then cross-listed.
-  const blocksForStage = (stage: StageId) => {
-    const all = data.fragments.filter(f => belongsToStage(f, stage));
-    const orderedIds = Array.from(new Set(all.map(f => f.block))); // catalog order
-    const native = new Set(data.fragments.filter(f => f.stage === stage).map(f => f.block));
-    orderedIds.sort((a, b) => Number(!native.has(a)) - Number(!native.has(b)) || 0);
-    return orderedIds.map(blockId => ({
-      blockId,
-      cross: !native.has(blockId),
-      fragments: all.filter(f => f.block === blockId),
-    }));
-  };
-
   const activeStage = stages.find(s => s.id === activeTab);
-  const searching = searchResults !== null;
+  const stageFragments = activeTab === 'skills' ? [] : data.fragments.filter(fragment => belongsToStage(fragment, activeTab));
+  const fragmentByKey = new Map(data.fragments.map(fragment => [fragment.key, fragment]));
+  const activeFragments = currentPreview
+    ? currentPreview.activeKeys.map(key => fragmentByKey.get(key)).filter((fragment): fragment is Fragment => !!fragment)
+    : stageFragments;
+  const activeKeySet = new Set(activeFragments.map(fragment => fragment.key));
+  const inactiveFragments = currentPreview ? stageFragments.filter(fragment => !activeKeySet.has(fragment.key)) : [];
+  const activeChannelGroups: Array<{ id: string; label: string; kind: 'system-prompt' | 'hook-additional-context' | 'pty-inline' | 'terminal-echo'; fragments: Fragment[] }> = currentPreview
+    ? currentPreview.channels.map(item => ({
+      id: item.id, label: item.label, kind: item.channelKind,
+      fragments: item.fragmentKeys.map(key => fragmentByKey.get(key)).filter((fragment): fragment is Fragment => !!fragment),
+    })).filter(group => group.fragments.length > 0)
+    : [{ id: 'all', label: '全部片段（等待场景判定）', kind: 'pty-inline', fragments: activeFragments }];
+  const groupedActiveKeys = new Set(activeChannelGroups.flatMap(group => group.fragments.map(fragment => fragment.key)));
+  const ungrouped = activeFragments.filter(fragment => !groupedActiveKeys.has(fragment.key));
+  if (ungrouped.length) activeChannelGroups.push({ id: 'other', label: '其他生效片段', kind: 'pty-inline', fragments: ungrouped });
+  const fragmentListShared: Omit<FragmentListProps, 'fragments' | 'stageTagFor'> = {
+    blockMeta, locale, scope, onSaved, onError, onDirtyChange: reportDirty,
+    activityFor, draftOverrides, onDraftChange: changeDraft, onConditionDraftChange: changeConditionDraft,
+    onScenarioPreview, onActivate: setActiveFragment,
+  };
+  const hasPreviewDrafts = Object.keys(draftOverrides).length + Object.keys(draftConditions).length > 0;
+  const scenarioKey = JSON.stringify(scenario);
 
   return (
     <section className="cz-page">
@@ -798,57 +1054,78 @@ function ScopedCustomization(props: {
 
         {activeTab !== 'skills' ? (
           <>
-            {!searching && activeStage ? <p className="cz-stage-blurb">{activeStage.blurb}</p> : null}
-
-            {searching ? (
-              <div className="cz-section">
-                <header><span className="cz-dot" /><h2>搜索结果</h2><span className="cz-sub">{searchResults!.length} 条匹配（跨全部阶段；当前语言 {locale.toUpperCase()}）</span></header>
-                <div className="cz-section-body">
-                  {searchResults!.length === 0 ? <div className="cz-hint">没有匹配的提示词。</div> : (
-                    Array.from(new Set(searchResults!.map(f => f.block))).map(bid => (
-                      <BlockGroup
-                        key={bid}
-                        blockId={bid}
-                        meta={blockMeta.get(bid)}
-                        fragments={searchResults!.filter(f => f.block === bid)}
-                        locale={locale}
-                        scope={scope}
-                        onSaved={onSaved}
-                        onError={onError}
-                        onDirtyChange={reportDirty}
-                        stageTagFor={f => stageLabel.get(f.stage) ?? f.stage}
-                      />
-                    ))
-                  )}
-                </div>
-              </div>
-            ) : (
-              (activeTab === 'new' || activeTab === 'followup' || activeTab === 'send') && blocksForStage(activeTab).map(group => (
-                <div key={group.blockId} className={group.cross ? 'cz-cross' : ''}>
-                  {group.cross ? <div className="cz-cross-head">同时在本阶段注入（与「{stageLabel.get(data.fragments.find(f => f.block === group.blockId)!.stage)}」阶段共用同一条文案）</div> : null}
-                  <BlockGroup
-                    blockId={group.blockId}
-                    meta={blockMeta.get(group.blockId)}
-                    fragments={group.fragments}
-                    locale={locale}
-                    scope={scope}
-                    onSaved={onSaved}
-                    onError={onError}
-                    onDirtyChange={reportDirty}
-                  />
-                </div>
-              ))
-            )}
-
-            <div className="cz-legend">
-              <span><i className="cz-sq cz-sq-editable" />可编辑：点击就地改</span>
-              <span><i className="cz-sq cz-sq-conditional" />条件行：下拉决定是否注入</span>
-              <span className="cz-chip cz-chip-ph" style={{ fontSize: 10 }}>{'{占位符}'}</span> 删不得，保存时校验
-              <span className="cz-hint">「注入条件」说明该文案何时出现；改文案不影响注入开关</span>
+            <CustomizationScenarioSelector
+              value={scenario}
+              onChange={next => { setSelectedBot(''); setScenario(next); }}
+              stage={activeTab}
+              scope={scope}
+              bots={bots}
+              selectedBot={selectedBot}
+              onBot={bot => { setScenario(current => scenarioFromBot(current, bot)); setSelectedBot(bot.larkAppId); }}
+              pathSummary={currentPreview?.pathSummary}
+              loading={previewLoading}
+            />
+            <div className="cz-mobile-workbench-tabs" role="tablist" aria-label="工作区">
+              <button type="button" role="tab" aria-selected={mobilePane === 'edit'} onClick={() => setMobilePane('edit')}>编辑片段</button>
+              <button type="button" role="tab" aria-selected={mobilePane === 'preview'} onClick={() => setMobilePane('preview')}>最终效果</button>
             </div>
-            {wecom
-              ? <div className="cz-callout">⚠ 逃生阀：可以删掉命脉指令（如回复发送方式那一行），但机器人可能因此无法把回复发回企业微信。拿不准就点「恢复出厂」。</div>
-              : <div className="cz-callout">⚠ 逃生阀：可以删掉命脉指令（如 <code>botmux send</code>），但机器人可能因此无法把回复发回飞书。拿不准就点「恢复出厂」。</div>}
+            <div className="cz-workbench">
+              <div className={`cz-editor-pane${mobilePane === 'preview' ? ' cz-narrow-hidden' : ''}`}>
+                {!searching && activeStage ? <p className="cz-stage-blurb">{activeStage.blurb}</p> : null}
+                {searching ? (
+                  <div className="cz-section">
+                    <header><span className="cz-dot" /><h2>搜索结果</h2><span className="cz-sub">{searchResults!.length} 条匹配（跨全部阶段；当前语言 {locale.toUpperCase()}）</span></header>
+                    <div className="cz-section-body">
+                      {searchResults!.length === 0 ? <div className="cz-hint">没有匹配的提示词。</div> : <FragmentBlockList
+                        {...fragmentListShared}
+                        fragments={searchResults!}
+                        stageTagFor={fragment => stageLabel.get(fragment.stage) ?? fragment.stage}
+                      />}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="cz-section cz-active-section">
+                      <header><span className="cz-dot" /><h2>当前场景实际注入的片段（{activeFragments.length} 条）</h2><span className="cz-sub">按真实通道与注入顺序</span></header>
+                      <div className="cz-section-body">
+                        {activeFragments.length === 0 ? <div className="cz-hint">当前场景没有框架片段注入。</div> : activeChannelGroups.map(group => (
+                          <div className="cz-active-channel" key={group.id} data-active-channel={group.id}>
+                            <div className="cz-active-channel-head">
+                              {group.id !== 'all' ? <span className={`cz-channel-badge cz-channel-${group.kind}`}>{channelBadge(group.kind)}</span> : null}
+                              <b>{group.label}</b><span>{group.fragments.length} 条</span>
+                            </div>
+                            <FragmentBlockList {...fragmentListShared} fragments={group.fragments} />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <InactiveFragmentDrawer
+                      key={`${activeTab}:${scenarioKey}`}
+                      {...fragmentListShared}
+                      fragments={inactiveFragments}
+                      scenarioKey={scenarioKey}
+                    />
+                  </>
+                )}
+                <div className="cz-legend">
+                  <span><i className="cz-sq cz-sq-editable" />可编辑：点击就地改</span>
+                  <span><i className="cz-sq cz-sq-conditional" />条件行：下拉决定是否注入</span>
+                  <span className="cz-chip cz-chip-ph" style={{ fontSize: 10 }}>{'{占位符}'}</span> 删不得，保存时校验
+                  <span className="cz-hint">「注入条件」说明该文案何时出现；改文案不影响注入开关</span>
+                </div>
+                {wecom
+                  ? <div className="cz-callout">⚠ 逃生阀：可以删掉命脉指令（如回复发送方式那一行），但机器人可能因此无法把回复发回企业微信。拿不准就点「恢复出厂」。</div>
+                  : <div className="cz-callout">⚠ 逃生阀：可以删掉命脉指令（如 <code>botmux send</code>），但机器人可能因此无法把回复发回飞书。拿不准就点「恢复出厂」。</div>}
+              </div>
+              <CustomizationPreviewPanel
+                preview={currentPreview}
+                loading={previewLoading}
+                error={previewError}
+                hasDrafts={hasPreviewDrafts}
+                activeFragment={activeFragment}
+                narrowHidden={mobilePane !== 'preview'}
+              />
+            </div>
           </>
         ) : (
           /* skills tab */
@@ -891,7 +1168,7 @@ const SCOPE_CSS = `
 `;
 
 const PAGE_CSS = `
-.cz-page{max-width:1080px;padding:20px 22px 80px;}
+.cz-page{max-width:1560px;padding:20px 22px 0;}
 .cz-head h1{font-size:22px;margin:0 0 4px;font-weight:680;}
 .cz-head p{margin:0;color:var(--muted);font-size:13.5px;max-width:72ch;}
 .cz-error{color:var(--danger);padding:20px;}
@@ -907,7 +1184,7 @@ const PAGE_CSS = `
 .cz-tabs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:12px;}
 .cz-stage-tab{border:1px solid var(--border-soft);background:var(--surface);color:var(--muted);border-radius:12px;padding:9px 18px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:8px;min-height:0;transition:all .15s;}
 .cz-stage-tab:hover{border-color:var(--accent);color:var(--accent-strong);}
-.cz-stage-tab-on{background:var(--accent-fill);border-color:var(--accent);color:var(--on-accent);box-shadow:var(--shadow);}
+.cz-stage-tab-on{background:var(--accent-fill,var(--accent));border-color:var(--accent);color:var(--on-accent);box-shadow:var(--shadow);}
 .cz-stage-tab-on:hover{color:var(--on-accent);}
 .cz-tab-badge{background:var(--warning-soft);color:var(--warning);border-radius:999px;font-size:11px;font-weight:700;min-width:18px;height:18px;line-height:18px;text-align:center;padding:0 5px;}
 .cz-stage-tab-on .cz-tab-badge{background:rgba(0,0,0,.18);color:inherit;}
@@ -922,7 +1199,7 @@ const PAGE_CSS = `
 .cz-search:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);}
 .cz-toolbar-spacer{flex:1;}
 .cz-btn{border:none;border-radius:10px;height:32px;padding:0 13px;font-size:12.5px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:6px;text-decoration:none;}
-.cz-btn-primary{background:var(--accent-fill);color:var(--on-accent);}
+.cz-btn-primary{background:var(--accent-fill,var(--accent));color:var(--on-accent);}
 .cz-btn-ghost{background:var(--surface);border:1px solid var(--border);color:var(--fg);}
 .cz-btn-ghost:hover{border-color:var(--accent);color:var(--accent-strong);}
 .cz-btn-danger{background:var(--danger-soft);color:var(--danger);}
@@ -1023,8 +1300,46 @@ const PAGE_CSS = `
 .cz-hist-label{flex:1;min-width:120px;}
 .cz-hist-sum{color:var(--faint);font-size:11px;font-family:var(--mono);}
 .cz-toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 18px;border-radius:10px;font-size:13px;z-index:50;box-shadow:var(--shadow);}
+
+/* scenario workbench */
+.cz-scenario{border:1px solid var(--border-soft);border-radius:var(--radius);background:linear-gradient(135deg,var(--accent-soft),var(--surface) 42%);padding:14px 16px;margin:0 0 12px;box-shadow:var(--shadow);}
+.cz-scenario-title{display:flex;align-items:flex-start;gap:10px;margin-bottom:10px;}.cz-scenario-title b{font-size:14px;flex:none;}.cz-scenario-title span{font-size:11.5px;color:var(--muted);line-height:1.55;}
+.cz-bot-primary{display:flex;align-items:center;gap:16px;padding:12px 14px;margin:0 0 12px;border:1px solid var(--accent);border-radius:12px;background:var(--surface);box-shadow:0 0 0 3px var(--accent-soft);}
+.cz-bot-primary>div{flex:1;min-width:0;}.cz-bot-primary b{display:block;font-size:13px;color:var(--accent-strong);}.cz-bot-primary span{display:block;color:var(--muted);font-size:11px;margin-top:2px;}.cz-bot-primary select{flex:0 1 360px;min-width:220px;border-color:var(--accent);font-weight:600;}
+.cz-scenario-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:9px;}
+.cz-scenario-grid>label,.cz-feature-selects>label{display:flex;flex-direction:column;gap:4px;color:var(--faint);font-size:10.5px;min-width:0;}
+.cz-scenario select{border:1px solid var(--border);background:var(--surface);color:var(--fg);border-radius:8px;padding:6px 8px;font:inherit;font-size:12px;min-width:0;width:100%;min-height:31px;}
+.cz-feature-details{margin-top:10px;border-top:1px solid var(--border-soft);padding-top:8px;}.cz-feature-details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600;}
+.cz-feature-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:7px 12px;padding:11px 0 4px;}
+.cz-feature-check{display:flex!important;flex-direction:row!important;align-items:center;gap:6px!important;color:var(--muted)!important;font-size:11.5px!important;cursor:pointer;}.cz-feature-check input{accent-color:var(--accent);margin:0;}
+.cz-feature-selects{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap;margin-top:10px;}.cz-feature-selects>label{min-width:150px;}.cz-feature-selects>.cz-feature-check{min-width:0;padding-bottom:7px;}
+.cz-path-summary{display:flex;align-items:flex-start;gap:8px;margin-top:11px;padding:8px 10px;background:var(--surface);border-radius:8px;color:var(--muted);font-size:11.5px;line-height:1.55;}.cz-path-summary b{color:var(--accent-strong);white-space:nowrap;}.cz-path-summary span{min-width:0;}.cz-path-summary i{margin-left:auto;color:var(--faint);white-space:nowrap;font-style:normal;}
+.cz-zero-banner{margin-top:8px;border-radius:8px;padding:7px 10px;background:var(--warning-soft);color:var(--warning);font-size:12px;font-weight:650;}.cz-scenario-note{color:var(--faint);font-size:10.5px;margin:6px 2px 0;}
+.cz-workbench{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(350px,.85fr);gap:18px;align-items:start;}.cz-editor-pane{min-width:0;}
+.cz-active-section{margin-bottom:10px;}.cz-active-channel{border-bottom:1px solid var(--border-soft);padding:6px 0 10px;}.cz-active-channel:last-child{border-bottom:none;}
+.cz-active-channel-head{display:flex;align-items:center;gap:8px;padding:4px 0;}.cz-active-channel-head b{font-size:12px;min-width:0;}.cz-active-channel-head>span:last-child{margin-left:auto;color:var(--faint);font-size:10.5px;white-space:nowrap;}
+.cz-channel-badge{display:inline-flex;align-items:center;border-radius:999px;padding:2px 8px;font-size:10px;font-weight:700;white-space:nowrap;background:var(--accent-soft);color:var(--accent-strong);}
+.cz-channel-hook-additional-context{background:var(--warning-soft);color:var(--warning);}.cz-channel-pty-inline{background:var(--surface-muted);color:var(--muted);border:1px solid var(--border-soft);}.cz-channel-terminal-echo{background:var(--danger-soft);color:var(--danger);}
+.cz-chip-active{background:var(--accent-soft);color:var(--accent-strong);}.cz-chip-inactive{background:var(--surface-muted);color:var(--faint);border:1px solid var(--border-soft);}
+.cz-frag-inactive{opacity:.84;}.cz-frag-inactive .cz-frag-bar{background:var(--border)!important;}.cz-frag-inactive .cz-frag-text{color:var(--muted);}
+.cz-inactive-reason{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 6px;}.cz-inactive-reason>span{display:inline-block;background:var(--surface-muted);color:var(--muted);border-radius:999px;padding:3px 9px;font-size:10.5px;line-height:1.45;}
+.cz-inactive-drawer{border:1px dashed var(--border);border-radius:var(--radius);margin:4px 0 12px;background:var(--surface-muted);}.cz-inactive-toggle{width:100%;border:0;background:none;color:var(--muted);display:flex;align-items:center;gap:8px;text-align:left;padding:12px 14px;font:inherit;font-size:12px;font-weight:600;cursor:pointer;}.cz-inactive-toggle>span:last-child{margin-left:auto;color:var(--faint);font-size:10px;font-weight:400;}.cz-inactive-body{padding:0 14px 12px;border-top:1px solid var(--border-soft);}
+.cz-preview{position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:auto;min-width:0;border:1px solid var(--border-soft);border-radius:var(--radius);background:var(--surface);box-shadow:var(--shadow);padding:14px;}
+.cz-preview-head{display:flex;align-items:flex-start;gap:8px;border-bottom:1px solid var(--border-soft);padding-bottom:10px;}.cz-preview-head h2{font-size:15px;margin:0 0 2px;}.cz-preview-head span{display:block;color:var(--faint);font-size:10.5px;}.cz-preview-updating{margin-left:auto;color:var(--accent)!important;white-space:nowrap;}
+.cz-draft-badge{display:inline-block;margin:9px 0 0;background:var(--warning-soft);color:var(--warning);border-radius:999px;padding:3px 9px;font-size:10.5px;font-weight:650;}.cz-preview-error{margin-top:8px;color:var(--danger);font-size:11px;line-height:1.5;}.cz-preview-total{color:var(--muted);font-size:11px;margin:10px 0;}.cz-preview-zero{padding:9px 10px;background:var(--warning-soft);color:var(--warning);font-size:12px;border-radius:8px;margin-bottom:10px;}.cz-preview-empty{color:var(--faint);font-size:12px;padding:22px 4px;text-align:center;}
+.cz-channel{border:1px solid var(--border-soft);border-radius:10px;padding:10px;margin:0 0 10px;min-width:0;transition:border-color .15s,box-shadow .15s;}.cz-channel-highlight{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);}
+.cz-channel-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}.cz-channel-head b{font-size:11.5px;line-height:1.5;min-width:0;}.cz-channel-meta{color:var(--faint);font-size:10px;margin:5px 0 8px;}
+.cz-channel-text{font:11px/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;background:var(--surface-muted);color:var(--fg);border-radius:8px;padding:9px;margin:0;max-height:520px;overflow:auto;}.cz-channel-text-closed{max-height:160px;overflow:hidden;mask-image:linear-gradient(to bottom,black 65%,transparent);}
+.cz-channel-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:7px;}.cz-channel-actions button{border:0;background:none;color:var(--accent);font:inherit;font-size:11px;cursor:pointer;padding:3px 5px;min-height:0;}.cz-channel-actions button:hover{background:var(--accent-soft);border-radius:5px;}
+.cz-mobile-workbench-tabs{display:none;}
+@media (max-width:1100px){
+  .cz-workbench{display:block;}.cz-preview{position:static;max-height:none;}.cz-mobile-workbench-tabs{display:flex;gap:4px;margin:0 0 10px;background:var(--surface-muted);padding:3px;border-radius:10px;}.cz-mobile-workbench-tabs button{flex:1;border:0;border-radius:8px;background:none;color:var(--muted);font:inherit;font-size:12px;font-weight:600;padding:7px;min-height:0;}.cz-mobile-workbench-tabs button[aria-selected=true]{background:var(--surface);color:var(--fg);box-shadow:var(--shadow);}.cz-narrow-hidden{display:none!important;}
+}
 @media (max-width:640px){
-  .cz-page{padding:16px 14px 60px;}
+  .cz-page{padding:16px 14px 0;}
+  .cz-scenario-title{flex-direction:column;gap:4px;}
+  .cz-bot-primary{flex-direction:column;align-items:stretch;gap:9px;}
+  .cz-bot-primary select{flex:auto;min-width:0;width:100%;}
   .cz-stage-tab{padding:8px 12px;font-size:13px;}
   .cz-search{flex:1 1 100%;order:3;}
   .cz-toolbar-spacer{display:none;}
