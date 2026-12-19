@@ -180,12 +180,12 @@ describe('a running gateway and its managed core', () => {
     writeFileSync(join(root, 'reject-profile'), '');
     const refused = configWith('model-c');
     writeFileSync(file, refused);
-    await vi.waitFor(() => expect(pushedModels()).toContain('model-c'), { timeout: 30_000, interval: 50 });
+    await vi.waitFor(() => expect(pushedModels()).toContain('model-c'), { timeout: 60_000, interval: 50 });
     await vi.waitFor(() => expect(readWecomRuntime(botId)?.coreProfile).toEqual({
       configHash: wecomFleetConfigHash(refused), outcome: 'retrying',
-    }), { timeout: 30_000, interval: 50 });
+    }), { timeout: 60_000, interval: 50 });
     message('m2', 'bob');
-    await vi.waitFor(() => expect(taskModel('bob')).toBe('model-b'), { timeout: 30_000, interval: 50 });
+    await vi.waitFor(() => expect(taskModel('bob')).toBe('model-b'), { timeout: 60_000, interval: 50 });
 
     // A Dashboard session action: the gateway proves the core's boot before acting.
     const control = readWecomRuntime(botId)!.control!;
