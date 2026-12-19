@@ -240,7 +240,8 @@ function coerceParamFromString(name: string, param: WorkflowParamDefinition, raw
     case 'string':
       return raw;
     case 'number': {
-      const n = Number(raw);
+      const trimmed = raw.trim();
+      const n = trimmed === '' ? Number.NaN : Number(trimmed);
       if (!Number.isFinite(n)) {
         throw new ParamCoerceFailure([
           {
