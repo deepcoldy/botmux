@@ -935,6 +935,21 @@ export function codexTaskFailureCode(error: unknown): string {
  *  (owner notice + quotaFallbackBot handoff). Kept out of codexTaskFailureCode
  *  so TRAE / pi keep their taxonomy (TraeX continuation would otherwise start
  *  retrying an exhausted quota as a transient rate limit). */
+/** Structured native `codex_error_info=internal_server_error` can arrive with
+ * no HTTP status and a generic `code` (the RPC engine sees e.g.
+ * `code:"stream_error"`). Rollout and RPC classification share this promotion
+ * so both Codex transports agree. It only promotes when the shared classifier
+ * did not already pin a specific rejection (auth/rate-limit/invalid request). */
+export function codexStructuredInternalServerErrorCode(error: unknown, classified: string): string | undefined {
+  if (classified !== CODEX_TASK_FAILED_ERROR_CODE) return undefined;
+  const leaf = codexFailureLeaf(error);
+  if (!leaf || typeof leaf !== 'object') return undefined;
+  const record = leaf as Record<string, unknown>;
+  const info = record.codex_error_info ?? record.codexErrorInfo;
+  return info === 'internal_server_error' || info === 'internalServerError'
+    ? CODEX_UPSTREAM_ERROR_CODE : undefined;
+}
+
 export function codexRolloutFailureCode(error: unknown): string {
   // Only an exact, structured provider code is evidence of model rejection.
   // Do not classify a transient 503, an arbitrary message, or a tool's output
@@ -948,7 +963,10 @@ export function codexRolloutFailureCode(error: unknown): string {
   }
   if (isCodexUsageLimitError(error)) return CODEX_RATE_LIMIT_ERROR_CODE;
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
-  return codexTaskFailureCode(error);
+  const classified = codexTaskFailureCode(error);
+  // A native terminal may omit the HTTP status. Do not infer overload from
+  // free text or let the generic internal code override a specific rejection.
+  return codexStructuredInternalServerErrorCode(error, classified) ?? classified;
 }
 
 function isCodexUsageLimitError(error: unknown): boolean {
