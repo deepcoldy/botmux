@@ -153,17 +153,20 @@ function toolResult(item: Record<string, unknown>): CotEntry | undefined {
 }
 
 function completedReasoningText(item: Record<string, unknown>): string {
+  // Keep the completed text raw (no edge trim) so it shares the exact
+  // whitespace coordinates of the streamed `state.full` prefix; trimming is
+  // applied only when an output slice is emitted. Blank blocks are dropped.
   const summary = Array.isArray(item.summary)
     ? item.summary
         .map(block => typeof block === 'string'
-          ? bounded(block, THINKING_MAX_CHARS)
+          ? boundedRaw(block, THINKING_MAX_CHARS)
           : block && typeof block === 'object'
-            ? bounded((block as Record<string, unknown>).text, THINKING_MAX_CHARS)
+            ? boundedRaw((block as Record<string, unknown>).text, THINKING_MAX_CHARS)
             : '')
-        .filter(Boolean)
+        .filter(block => block.trim().length > 0)
         .join('\n\n')
     : '';
-  return boundedUtf8(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+  return boundedUtf8Raw(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
 }
 
 interface TextStreamState {
@@ -223,10 +226,12 @@ export class CodexAppCotCollector {
 
   private completeStream(key: string, kind: 'thinking' | 'text', authoritativeText = ''): CotEntry[] {
     const state = this.streams.get(key) ?? { full: '', emitted: 0 };
+    // Raw capping keeps the `emitted` cursor aligned with the raw stream
+    // prefix; the final `.trim()` below is the only output-side normalization.
     if (authoritativeText && authoritativeText.startsWith(state.full)) {
-      state.full = boundedUtf8(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+      state.full = boundedUtf8Raw(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
     } else if (!state.full) {
-      state.full = boundedUtf8(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+      state.full = boundedUtf8Raw(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
     }
     this.streams.delete(key);
     const text = state.full.slice(state.emitted).trim();
@@ -282,7 +287,7 @@ export class CodexAppCotCollector {
         return this.completeStream(
           `message:${id}`,
           'text',
-          boundedUtf8(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
+          boundedUtf8Raw(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
         );
       }
       this.streams.delete(`message:${id}`);

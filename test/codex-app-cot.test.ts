@@ -124,10 +124,34 @@ describe('CodexAppCotCollector', () => {
     },
   );
 
+  it.each([
+    ['reasoning', 'item/reasoning/summaryTextDelta', false],
+    ['commentary', 'item/agentMessage/delta', true],
+  ] as const)(
+    'keeps the completion-only suffix when stream and authoritative share leading whitespace (%s)',
+    (_label, method, commentary) => {
+      const collector = new CodexAppCotCollector();
+      const id = 'r';
+      if (commentary) {
+        collector.observe('item/started', { item: { id, type: 'agentMessage', phase: 'commentary' } });
+      }
+      const entries = [...collector.observe(method, { itemId: id, delta: ' Step 1. Step 2.' })];
+      entries.push(...collector.observe('item/completed', commentary
+        ? { item: { type: 'agentMessage', phase: 'commentary', id, text: ' Step 1. Step 2. Step 3.' } }
+        : { item: { type: 'reasoning', id, summary: [' Step 1. Step 2. Step 3.'] } }));
+      const emitted = entries
+        .map(entry => (entry.kind === 'thinking' || entry.kind === 'text' ? entry.text : ''))
+        .join('');
+      expect(emitted.replace(/\s+/g, '')).toBe('Step1.Step2.Step3.');
+    },
+  );
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
       'Step 1. Step 2. Step 3.',
+      ' Step 1. Step 2. Step 3.',
+      '  Leading sentence one. Leading two! Three?  ',
       'Hello world foo bar baz qux.',
       'First sentence. Second sentence! Third? Fourth.',
       'line one\nline two\nline three\nline four',
