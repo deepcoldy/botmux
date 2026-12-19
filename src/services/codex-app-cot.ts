@@ -43,6 +43,26 @@ function boundedUtf8Raw(value: unknown, maxChars: number, maxBytes: number): str
   return capUtf8(boundedRaw(value, maxChars), maxBytes);
 }
 
+// Authoritative completed text shares the stream's raw whitespace coordinates
+// (no edge trim) so `startsWith` stays valid. Unlike the streaming accumulator,
+// a whitespace-only completion is rejected BEFORE capping: otherwise an
+// over-long run of spaces would cap into a visible "…" and shadow a valid
+// fallback such as `item.text`. The stream path must keep using boundedUtf8Raw
+// directly so short whitespace-only separator deltas are still preserved.
+function boundedAuthoritative(value: unknown, maxChars: number, maxBytes: number): string {
+  const text = typeof value === 'string' ? value : '';
+  if (text.trim().length === 0) return '';
+  const capped = capUtf8(boundedRaw(text, maxChars), maxBytes);
+  // A very long whitespace prefix can consume the head cap so the retained
+  // prefix is only whitespace plus the ellipsis. Leading whitespace is removed
+  // at output anyway, so re-cap after dropping it to keep the real content.
+  // This only changes the already-wrong lone-ellipsis result.
+  if (capped.trim() === '…') {
+    return capUtf8(boundedRaw(text.replace(/^\s+/, ''), maxChars), maxBytes);
+  }
+  return capped;
+}
+
 function appendBounded(current: string, delta: string, max: number): string {
   const text = `${current}${delta}`;
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -155,18 +175,20 @@ function toolResult(item: Record<string, unknown>): CotEntry | undefined {
 function completedReasoningText(item: Record<string, unknown>): string {
   // Keep the completed text raw (no edge trim) so it shares the exact
   // whitespace coordinates of the streamed `state.full` prefix; trimming is
-  // applied only when an output slice is emitted. Blank blocks are dropped.
-  const summary = Array.isArray(item.summary)
-    ? item.summary
-        .map(block => typeof block === 'string'
-          ? boundedRaw(block, THINKING_MAX_CHARS)
-          : block && typeof block === 'object'
-            ? boundedRaw((block as Record<string, unknown>).text, THINKING_MAX_CHARS)
-            : '')
-        .filter(block => block.trim().length > 0)
-        .join('\n\n')
-    : '';
-  return boundedUtf8Raw(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+  // applied only when an output slice is emitted. Blank blocks are dropped on
+  // the RAW text before capping, so an over-long whitespace-only block cannot
+  // cap into "…" and hide the `item.text` fallback.
+  const rawBlocks: unknown[] = Array.isArray(item.summary) ? item.summary : [];
+  const blocks = rawBlocks
+    .map(block => typeof block === 'string'
+      ? block
+      : block && typeof block === 'object'
+        ? (block as Record<string, unknown>).text
+        : '')
+    .filter((text): text is string => typeof text === 'string' && text.trim().length > 0)
+    .map(text => boundedRaw(text, THINKING_MAX_CHARS));
+  const summary = blocks.join('\n\n');
+  return boundedAuthoritative(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
 }
 
 interface TextStreamState {
@@ -287,7 +309,7 @@ export class CodexAppCotCollector {
         return this.completeStream(
           `message:${id}`,
           'text',
-          boundedUtf8Raw(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
+          boundedAuthoritative(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
         );
       }
       this.streams.delete(`message:${id}`);

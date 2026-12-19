@@ -146,6 +146,39 @@ describe('CodexAppCotCollector', () => {
     },
   );
 
+  it('treats an over-long whitespace-only completion as blank before capping', () => {
+    const longSpaces = ' '.repeat(2_001);
+    const ideographicSpaces = '　'.repeat(1_000); // U+3000, trimmed by String.prototype.trim
+
+    // A capped whitespace-only summary block must not become a visible ellipsis
+    // and must not shadow the valid `item.text` fallback.
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [longSpaces], text: 'Authoritative summary.' },
+    })).toEqual([{ kind: 'thinking', text: 'Authoritative summary.' }]);
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [{ type: 'summary_text', text: longSpaces }], text: 'Fallback.' },
+    })).toEqual([{ kind: 'thinking', text: 'Fallback.' }]);
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [longSpaces] },
+    })).toEqual([]);
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', text: longSpaces },
+    })).toEqual([]);
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', text: ideographicSpaces },
+    })).toEqual([]);
+    // A huge whitespace prefix must not consume the head cap and leave only "…".
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', text: `${' '.repeat(3_000)}Tail.` },
+    })).toEqual([{ kind: 'thinking', text: 'Tail.' }]);
+
+    const commentary = new CodexAppCotCollector();
+    commentary.observe('item/started', { item: { id: 'm', type: 'agentMessage', phase: 'commentary' } });
+    expect(commentary.observe('item/completed', {
+      item: { id: 'm', type: 'agentMessage', phase: 'commentary', text: longSpaces },
+    })).toEqual([]);
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
