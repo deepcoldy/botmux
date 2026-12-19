@@ -466,7 +466,9 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
     const env = baseEnv(dataDir, 'sess-sigterm-ignore');
     env.BOTMUX_CHAIN_PID_FILE = pidFile;
     // trap '' TERM 把 SIGTERM 置为忽略；exec 后忽略位跨 execve 保留，sleep 也不响应 TERM。
-    env.BOTMUX_STATUSLINE_CHAIN = 'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_PID_FILE"; trap "" TERM; exec sleep 30';
+    // 寿命必须明显长于「1s 宽限 + waitGroupReaped 的 30s 轮询」：否则漏掉升级 SIGKILL 时，
+    // sleep 会在轮询窗口内自然退出，把「没杀成」误判成「已回收」（变异曾因此假绿）。
+    env.BOTMUX_STATUSLINE_CHAIN = 'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_PID_FILE"; trap "" TERM; exec sleep 60';
     const child = spawn('/bin/sh', ['-c', statuslineHookCommand()], { env, stdio: ['pipe', 'ignore', 'ignore'] });
     let chainPid: number | undefined;
     try {
@@ -511,7 +513,8 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
     env.BOTMUX_STATUSLINE_CHAIN = [
       'trap "" TERM',
       'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_LEADER_PID_FILE"',
-      'sleep 30 &',
+      // 寿命长于 30s 回收轮询，避免漏掉二次信号 KILL 时 sleep 自然退出造成假绿。
+      'sleep 60 &',
       'printf "%s\\n" "$!" > "$BOTMUX_CHAIN_CHILD_PID_FILE"',
       'wait',
     ].join('\n');
