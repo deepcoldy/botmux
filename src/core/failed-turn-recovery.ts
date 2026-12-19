@@ -496,8 +496,20 @@ export function recordFailedTurnTerminal(
   if (previous?.turnId === terminal.turnId && !previous.limitedSnapshot
       && parseScheduledTurnId(terminal.turnId)
       && sameFormalTerminalEvidence(previous, terminal)) {
-    store.updateSession(ds.session);
-    return;
+    // An evidence-identical redelivery from the current worker generation can
+    // carry credential auth metadata the older-generation first record could
+    // not attach (an old generation must not borrow the new revision). Only
+    // fast-path when this context adds no new/different authentication;
+    // otherwise fall through to the rebuild, metadata and observer below.
+    const currentAuthentication = authenticationFailureMetadata(
+      ds, { errorCode: terminal.errorCode ?? '' } as FailedTurnRecord, context.workerGeneration);
+    const authenticationAlreadyRecorded = !currentAuthentication
+      || (previous.authentication?.domain === currentAuthentication.domain
+        && previous.authentication?.revision === currentAuthentication.revision);
+    if (authenticationAlreadyRecorded) {
+      store.updateSession(ds.session);
+      return;
+    }
   }
   const originalTurnId = ds.session.failedTurnRecovery?.turnId === terminal.turnId
     ? ds.session.failedTurnRecovery.originalTurnId : terminal.turnId;
@@ -525,8 +537,11 @@ export function recordFailedTurnTerminal(
     // rebuilt record that lost the live map entry inherits the prior decision
     // instead of downgrading to a caller-less service turn.
     record.failedAt = previous.failedAt;
-    if (!record.trustedCaller && previous.trustedCaller) {
-      record.trustedCaller = structuredClone(previous.trustedCaller);
+    if (!record.trustedCaller) {
+      // Reuse the daemon's recorded-caller resolution so the app/open_id and
+      // cross-chat checks still gate the inherited principal.
+      const inheritedCaller = failedTurnCaller(ds, terminal.turnId, { includeRecordedCaller: true });
+      if (inheritedCaller) record.trustedCaller = inheritedCaller;
     }
   }
   if (record) {
