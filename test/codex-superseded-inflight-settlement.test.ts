@@ -6,32 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
-
-let dataDir: string;
-vi.mock('../src/config.js', async importOriginal => {
-  const actual = await importOriginal<typeof import('../src/config.js')>();
-  return { ...actual, config: { ...actual.config, session: { get dataDir() { return dataDir; } } } };
-});
-vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
-
+import { config } from '../src/config.js';
+import { logger } from '../src/utils/logger.js';
 import { registerBot } from '../src/bot-registry.js';
-const { spawnWorkerMock } = vi.hoisted(() => ({ spawnWorkerMock: vi.fn() }));
-vi.mock('../src/core/self-spawn.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/core/self-spawn.js')>(),
-  spawnWorker: (...args: unknown[]) => spawnWorkerMock(...args),
-}));
-vi.mock('../src/core/worker-budget.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/core/worker-budget.js')>(),
-  checkWorkerAdmission: () => ({ allowed: true, reasons: [], pressure: { totalMemoryBytes: 32 * 1024 ** 3, warnings: [] }, policy: {} }),
-}));
-vi.mock('../src/core/persistent-backend.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/core/persistent-backend.js')>(),
-  probePersistentBackendTarget: () => 'missing' as const,
-}));
-vi.mock('../src/core/session-controller.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/core/session-controller.js')>(),
-  controllerForSession: () => undefined,
-}));
+import * as selfSpawn from '../src/core/self-spawn.js';
+import * as workerBudget from '../src/core/worker-budget.js';
+import * as persistentBackend from '../src/core/persistent-backend.js';
+import * as sessionController from '../src/core/session-controller.js';
 
 import {
   initWorkerPool, setActiveSessionsRegistry, forkWorker, sendWorkerInput,
@@ -49,11 +30,26 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 const APP = 'codex_superseded_settle_test';
 const sessions = new Map<string, DaemonSession>();
 
+let dataDir: string;
+let originalDataDir: string;
+
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'botmux-codex-superseded-'));
+  originalDataDir = config.session.dataDir;
+  config.session.dataDir = dataDir;
   sessions.clear();
-  spawnWorkerMock.mockReset();
   __testOnly_resetTurnTerminalReportingClis();
+  for (const level of ['info', 'warn', 'error', 'debug'] as const) {
+    vi.spyOn(logger, level).mockImplementation(() => undefined);
+  }
+  vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue({
+    allowed: true,
+    reasons: [],
+    pressure: { totalMemoryBytes: 32 * 1024 ** 3, warnings: [] },
+    policy: {},
+  } as never);
+  vi.spyOn(persistentBackend, 'probePersistentBackendTarget').mockReturnValue('missing' as const);
+  vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(undefined);
   registerBot({
     larkAppId: APP,
     larkAppSecret: '',
@@ -74,7 +70,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Close the SQLite handle against the temp directory before removing it.
+  config.session.dataDir = originalDataDir;
+  sessionStore.init(APP);
   rmSync(dataDir, { recursive: true, force: true });
+  vi.restoreAllMocks();
 });
 
 function makeCodexSession(): DaemonSession {
@@ -107,7 +107,7 @@ describe('Codex superseded/HOL-dropped turn settlement', () => {
       killed: false, connected: true, exitCode: null, signalCode: null, send: vi.fn(() => true), kill: vi.fn(() => true), pid: 43210,
       stdout: new EventEmitter(), stderr: new EventEmitter(),
     }) as unknown as ChildProcess;
-    spawnWorkerMock.mockReturnValue(workerChild);
+    vi.spyOn(selfSpawn, 'spawnWorker').mockReturnValue(workerChild);
 
     const ds = makeCodexSession();
     expect(forkWorker(ds, 'first prompt', { resume: false, turnId: 'om_turn_1' })).toBe(true);
