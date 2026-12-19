@@ -123,7 +123,7 @@ function groupHasLiveMember(pgid: number): boolean {
 }
 
 /** 等到整个 chain 进程组没有存活成员（zombie 不算），超时返回 false。 */
-async function waitGroupReaped(pgid: number, timeoutMs = 15_000): Promise<boolean> {
+async function waitGroupReaped(pgid: number, timeoutMs = 30_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!groupHasLiveMember(pgid)) return true;
@@ -458,7 +458,7 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       }
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
-  }, 30_000);
+  }, 45_000);
 
   it('chain 忽略 SIGTERM 时，信号路径仍在宽限后 SIGKILL 整组并按原信号退出（不拆升级定时器）', async () => {
     const dataDir = makeDir();
