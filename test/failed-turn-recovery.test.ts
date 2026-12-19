@@ -188,6 +188,24 @@ describe('controlled failed-turn recovery', () => {
         }
       });
 
+    it('inherits the verified caller when a semantic terminal rebuilds after live identity is retired', () => {
+      const { authority, originalTurnId } = recordDeferredCapacityFailure({
+        ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator',
+      });
+      const original = trustedCallerForScheduledTask(authority.task, ds.larkAppId)!;
+      const firstFailedAt = ds.session.lastFailedTurn.failedAt;
+      // The replacement producer's terminal reaches bookkeeping with no live
+      // map entry (worker generation changed / historical replay).
+      recordFailedTurnTerminal(ds, {
+        turnId: originalTurnId, status: 'failed', errorCode: 'codex_auth_failed', directFailure: true,
+      }, { workerGeneration: 1, caller: undefined, silent: true });
+      const updated = ds.session.lastFailedTurn;
+      expect(updated.errorCode).toBe('codex_auth_failed');
+      expect(updated.directFailure).toBe(true);
+      expect(updated.failedAt).toBe(firstFailedAt);
+      expect(updated.trustedCaller).toEqual(original);
+    });
+
     it.each(['om_bot_input', 'trg_connector_input', 'task-local-input'])(
       'replays the exact input without deriving a person from %s', async turnId => {
         const retry = recordUnbound(turnId);

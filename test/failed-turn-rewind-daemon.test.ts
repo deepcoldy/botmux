@@ -170,10 +170,46 @@ describe('scheduled failure identity at the worker boundary', () => {
       expect(failure?.capacityReplay).toBeUndefined();
     }
     const first = structuredClone(failure);
-    for (const errorCode of ['codex_rate_limited', 'rate_limit_exceeded']) {
-      await s.failed(turnId, { errorCode });
-      expect(s.ds.session.lastFailedTurn).toEqual(first);
-    }
+    // An exact redelivery of the same terminal reuses the first record.
+    await s.failed(turnId, { errorCode: 'codex_rate_limited' });
+    expect(s.ds.session.lastFailedTurn).toEqual(first);
+    // A same-status terminal with a different failure code is a semantic update,
+    // not a duplicate: the new evidence is recorded while the watchdog key and
+    // the verified principal stay bound to the first failure.
+    await s.failed(turnId, { errorCode: 'rate_limit_exceeded' });
+    expect(s.ds.session.lastFailedTurn?.errorCode).toBe('rate_limit_exceeded');
+    expect(s.ds.session.lastFailedTurn?.failedAt).toBe(first.failedAt);
+    expect(s.ds.session.lastFailedTurn?.trustedCaller).toEqual(first.trustedCaller);
+  });
+
+  it('keeps a later worker-generation auth terminal instead of dropping it as a duplicate', async () => {
+    cliId = 'traex';
+    const s = session();
+    s.ds.session.larkAppId = s.ds.larkAppId;
+    const turnId = 'schedule:direct01:22222222-2222-2222-2222-222222222222';
+    scheduledTask = {
+      id: 'direct01', name: 'check', schedule: 'every 30m', prompt: 'check',
+      workingDir: '/repo', larkAppId: s.ds.larkAppId, chatId: s.ds.chatId,
+      enabled: true, createdAt: '2026-10-15T00:00:00.000Z',
+      ownerOpenId: 'ou_original', ownerUnionId: 'on_original',
+    };
+    const original = trustedCallerForScheduledTask(scheduledTask, s.ds.larkAppId)!;
+    s.input(turnId, 'scheduled input', { trustedCaller: original });
+    await s.failed(turnId, { errorCode: 'codex_rate_limited' });
+    const firstFailedAt = s.ds.session.lastFailedTurn?.failedAt;
+    expect(firstFailedAt).toBeTruthy();
+    // Worker replacement resumes the same execution; the new producer reports a
+    // real authentication failure with direct proof and a prompt checkpoint.
+    await s.failed(turnId, {
+      errorCode: 'codex_auth_failed', directFailure: true,
+      traexPromptCheckpoint: { nativeTurnId: 'nt-2', promptHash: 'hash-2' } as any,
+    });
+    const updated = s.ds.session.lastFailedTurn;
+    expect(updated?.errorCode).toBe('codex_auth_failed');
+    expect(updated?.directFailure).toBe(true);
+    expect(updated?.traexPromptCheckpoint).toMatchObject({ nativeTurnId: 'nt-2', promptHash: 'hash-2' });
+    expect(updated?.failedAt).toBe(firstFailedAt);
+    expect(updated?.trustedCaller).toEqual(original);
   });
 });
 

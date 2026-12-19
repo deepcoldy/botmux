@@ -415,6 +415,35 @@ export function clearLimitedFailedTurn(
   }
 }
 
+/** Terminal evidence fields that distinguish a true redelivery from a later
+ * semantic update for the same scheduled execution. Compare the effective
+ * record values so omitted/undefined normalization matches buildFailedTurnRecord. */
+function sameFormalTerminalEvidence(
+  previous: FailedTurnRecord,
+  terminal: {
+    status: string;
+    errorCode?: string;
+    retryable?: boolean;
+    directFailure?: true;
+    recoveredRemoteTurn?: true;
+    traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"];
+  },
+): boolean {
+  if (previous.status !== terminal.status) return false;
+  if ((previous.errorCode ?? undefined) !== (terminal.errorCode ?? undefined)) return false;
+  if ((previous.retryable ?? undefined) !== (terminal.retryable ?? undefined)) return false;
+  const previousDirectFailure = terminal.status === 'failed' && previous.directFailure === true;
+  const nextDirectFailure = terminal.status === 'failed' && terminal.directFailure === true;
+  if (previousDirectFailure !== nextDirectFailure) return false;
+  if ((previous.recoveredRemoteTurn === true) !== (terminal.recoveredRemoteTurn === true)) return false;
+  // Checkpoint is produced by the same path and redelivered verbatim; a value
+  // change always changes the JSON. Key-only reordering can only miss a fast
+  // path (rebuild), never drop new evidence.
+  if (JSON.stringify(previous.traexPromptCheckpoint ?? null)
+      !== JSON.stringify(terminal.traexPromptCheckpoint ?? null)) return false;
+  return true;
+}
+
 /** Terminal bookkeeping shares the provisional snapshot's lifecycle owner.
  * The caller/silent facts are captured by the daemon before releasing the
  * active turn; a late terminal must not erase an already-claimed receipt. */
@@ -458,11 +487,15 @@ export function recordFailedTurnTerminal(
   if (ds.lastCliInputTurnId !== terminal.turnId
       || ds.session.lastFailedTurn?.turnId === terminal.turnId && ds.session.lastFailedTurn.recovery) return;
   // A duplicate scheduled terminal arrives after live authority was retired.
-  // Preserve both the original identity decision and the watchdog's failure key.
-  // Reflush the same record in case the first store write threw.
+  // Fast-return only for an exact redelivery of the same formal evidence;
+  // reflush the same record in case the first store write threw. A later
+  // producer can report a real semantic change for the same execution (e.g.
+  // rate limit -> auth failure after a worker replacement), so a same-status
+  // terminal with new error/evidence must flow through the rebuild below.
   const previous = ds.session.lastFailedTurn;
   if (previous?.turnId === terminal.turnId && !previous.limitedSnapshot
-      && previous.status === terminal.status && parseScheduledTurnId(terminal.turnId)) {
+      && parseScheduledTurnId(terminal.turnId)
+      && sameFormalTerminalEvidence(previous, terminal)) {
     store.updateSession(ds.session);
     return;
   }
@@ -484,6 +517,18 @@ export function recordFailedTurnTerminal(
   if (record && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
   if (record && terminal.recoveredRemoteTurn) record.recoveredRemoteTurn = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
+  if (record && previous?.turnId === terminal.turnId && !previous.limitedSnapshot
+      && parseScheduledTurnId(terminal.turnId)) {
+    // The watchdog keys its retry on the first failure timestamp; keep that
+    // key stable even when a later terminal refines the failure evidence. The
+    // turn's verified principal is immutable for a scheduled occurrence, so a
+    // rebuilt record that lost the live map entry inherits the prior decision
+    // instead of downgrading to a caller-less service turn.
+    record.failedAt = previous.failedAt;
+    if (!record.trustedCaller && previous.trustedCaller) {
+      record.trustedCaller = structuredClone(previous.trustedCaller);
+    }
+  }
   if (record) {
     if (ds.session.workerGeneration === context.workerGeneration) captureCapacityReplay(ds, record, context.scheduledCaller);
     const authentication = authenticationFailureMetadata(ds, record, context.workerGeneration);
