@@ -87,4 +87,14 @@ describe('pruneFilesByAge', () => {
     expect(existsSync(join(dir, 'new.json'))).toBe(true);
     expect(existsSync(join(dir, 'stale.json'))).toBe(false);
   });
+
+  it('does not delete files when now() returns a non-finite value', () => {
+    touch('a.json', 1_000);
+    touch('b.json', 500);
+    for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: 0, now: () => badNow })).toBe(0);
+    }
+    expect(existsSync(join(dir, 'a.json'))).toBe(true);
+    expect(existsSync(join(dir, 'b.json'))).toBe(true);
+  });
 });
