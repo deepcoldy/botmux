@@ -1356,6 +1356,47 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(ephemeral.mock.calls[0]![3]).toContain('https://platform.example.test/credentials?request=cr_1');
     expect(reply.mock.calls.map(c => String(c[2])).join('')).not.toContain('https://');
   });
+  it.each([
+    { route: 'lark-tool-identity', body: { mode: 'user' }, as: undefined, autoContinue: true, status: 403 },
+    { route: 'lark-tool-identity', body: { mode: 'user' }, as: 'ou_other', autoContinue: false, status: 403 },
+    { route: 'auth-request', body: { scopes: ['search:docs:read'] }, as: undefined, autoContinue: true, status: 409 },
+    { route: 'auth-request', body: { scopes: ['search:docs:read'] }, as: 'ou_other', autoContinue: false, status: 409 },
+  ])('$route with AS=$as arms auto-continuation=$autoContinue', async ({ route, body: input, as, autoContinue, status }) => {
+    session.chatType = 'group';
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_sender', turnId: 'om_turn' },
+      { openId: 'ou_other', turnId: 'om_steer_b' },
+    ];
+    const config = platformBot();
+    (config.triggerUserAuth as any).allowSpeakerSwitch = true;
+    vi.mocked(bots.getBot).mockReturnValue({ config } as any);
+    vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async (_app, openId) => ({ openId, type: 'user' }) as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM,
+      resolveUnionId: async (_app, openId) => openId === 'ou_other' ? 'on_other' : 'on_sender',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found', authorizeUrl: 'https://platform.example.test/credentials' }) as any,
+    });
+    const register = vi.spyOn(platformAuthorizationContinuation, 'register');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_ephemeral');
+
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/${route}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ ...input, ...(as ? { as } : {}) }),
+    });
+    expect(response.status).toBe(status);
+    const result = await response.json() as { error?: string; message?: string };
+    const selected = as ?? 'ou_sender';
+    expect(register).toHaveBeenCalledOnce();
+    expect(register.mock.calls[0][0].openId).toBe(selected);
+    expect(register.mock.calls[0][0].autoContinue).toBe(autoContinue);
+    expect(ephemeral).toHaveBeenCalledOnce();
+    expect(ephemeral.mock.calls[0].slice(0, 3)).toEqual(['cli_bound', 'oc_chat', selected]);
+    const expectedMessage = t(autoContinue ? 'provider_auth.platform_in_place' : 'provider_auth.platform_in_place_manual');
+    expect(result.message ?? result.error).toContain(expectedMessage);
+    expect(ephemeral.mock.calls[0][3]).toContain(t(autoContinue
+      ? 'card.platform_authorization.hint' : 'card.platform_authorization.manual_hint'));
+  });
   it('releases a pre-write cancelled legacy-platform delivery so a current retry can send it', async () => {
     __resetProviderAuthForTest();
     session.chatType = 'group';

@@ -75,6 +75,7 @@ describe('platform authorization continuation', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(status).toHaveBeenCalledOnce(); // ready is retained; no status re-poll
     expect(refresh).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledOnce();
     expect(continueAfter).toHaveBeenCalledTimes(2);
     expect(controller.size()).toBe(0);
   });

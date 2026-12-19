@@ -37,6 +37,7 @@ interface Wait {
   autoContinue: boolean;
   ready?: boolean;
   refreshed?: boolean;
+  cardRendered?: boolean;
   nextPollIndex?: number;
   timer?: NodeJS.Timeout;
 }
@@ -100,11 +101,15 @@ export function createPlatformAuthorizationContinuation(deps: {
       return;
     }
     if (!current(wait)) { drop(wait); return; }
-    // Completion rendering is best effort; a Lark display failure must not undo
-    // the platform grant or turn a still-valid continuation into a duplicate.
-    await wait.completeCard().catch(error => {
-      logger.warn(`[platform-auth] completion card not refreshed: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    // Completion rendering is best effort and at most once per Wait. In
+    // particular, retryable dispatch outcomes must not send another ephemeral
+    // completion card every five seconds for the rest of the wait window.
+    if (!wait.cardRendered) {
+      wait.cardRendered = true;
+      await wait.completeCard().catch(error => {
+        logger.warn(`[platform-auth] completion card not refreshed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
     if (!wait.autoContinue) {
       continued.set(keyOf(wait), now());
       drop(wait);

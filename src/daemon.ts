@@ -7,7 +7,6 @@ import { fingerprintInternalPlanAttachments } from './services/internal-task-pla
 import { internalTaskResultManifest } from './services/internal-task-result-manifest.js';
 import { recordInternalTaskScopeReceipt, internalTaskScopesReady } from './core/internal-task-scope-receipt.js';
 import { observePlatformAuthorizationReady, platformAuthorizationReplyAnchorFor } from './core/platform-authorization-request.js';
-import { directPlatformAuthorizationDelivery } from './core/direct-platform-authorization.js';
 import { platformAuthorizationContinuation } from './core/platform-authorization-continuation.js';
 import { continueInternalTaskAuthorization } from './core/internal-task-authorization-continuation.js';
 import { InternalTaskConfirmationStore, isCurrentInternalConfirmation } from './services/internal-task-confirmation.js';
@@ -45078,17 +45077,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       sessionId: creatingTurn.sessionId,
       turnId: identityTurnId,
       replyAnchor: platformAuthorizationReplyAnchorFor(ds, identityTurnId),
-      inPlaceDelivery: directPlatformAuthorizationDelivery({
-        ds, botConfig, openId: runnerOpenId, turnId: identityTurnId,
-        sessionDataDir: config.session.dataDir, schedule: true,
-      }),
     } : undefined;
-    void offerAuthorizationAtCreation({
-      botConfig, openId: runnerOpenId,
-      locale: localeForBot(appId), sendDirect: privateNoticeSender(appId, task), sendCard: privateCardSender(appId, task),
-      ...(sameTurn ? { published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool) } : {}),
-      ...(requestContext ? { requestContext } : {}),
-    });
+    void (async () => {
+      // Keep the Lark/card/identity module graph out of daemon's top-level
+      // evaluation. Only a same-turn direct-Bot schedule precheck needs it.
+      const inPlaceDelivery = requestContext && ds && identityTurnId
+        ? (await import('./core/direct-platform-authorization.js')).directPlatformAuthorizationDelivery({
+          ds, botConfig, openId: runnerOpenId, turnId: identityTurnId,
+          sessionDataDir: config.session.dataDir, schedule: true,
+        }) : undefined;
+      await offerAuthorizationAtCreation({
+        botConfig, openId: runnerOpenId,
+        locale: localeForBot(appId), sendDirect: privateNoticeSender(appId, task), sendCard: privateCardSender(appId, task),
+        ...(sameTurn ? { published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool) } : {}),
+        ...(requestContext ? { requestContext: { ...requestContext, inPlaceDelivery } } : {}),
+      });
+    })().catch(error => logger.warn(`[schedule-auth] creation precheck failed: ${error instanceof Error ? error.message : String(error)}`));
   });
 
   scheduler.setScheduleRemovedObserver(task => {

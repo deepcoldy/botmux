@@ -7559,7 +7559,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         replyAnchor: platformAuthorizationReplyAnchorFor(ds, senderTurnId),
         inPlaceDelivery: directPlatformAuthorizationDelivery({
           ds, botConfig: bot, openId: sender, turnId: senderTurnId,
-          ...(sender === turnPrincipal && !botActorOwner ? { continuationTurnId: turnId } : {}),
+          ...(sender === baseSender && !botActorOwner ? { continuationTurnId: turnId } : {}),
           sessionDataDir: config.session.dataDir, isCurrent: credentialRequestStillCurrent,
         }),
         isCurrent: credentialRequestStillCurrent });
@@ -8676,7 +8676,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
           replyAnchor: platformAuthorizationReplyAnchorFor(ds, callerTurnId),
           ...(unattendedTurn ? {} : { inPlaceDelivery: directPlatformAuthorizationDelivery({
             ds, botConfig: cfg, openId: callerOpenId, turnId: callerTurnId,
-            ...(actingAsOwner ? {} : { continuationTurnId: origin.turnId }),
+            ...(!actingAsOwner && callerOpenId === originCallerOpenId ? { continuationTurnId: origin.turnId } : {}),
             sessionDataDir: config.session.dataDir, isCurrent: authorizationOriginStillCurrent,
           }) }),
           isCurrent: authorizationOriginStillCurrent });
