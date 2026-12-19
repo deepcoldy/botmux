@@ -9,7 +9,7 @@ import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { toast } from '../src/dashboard/web/toast.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
 import { holdHashNavigation, pendingLeavePrompt } from '../src/dashboard/web/leave-guard.js';
-import { t } from '../src/dashboard/web/ui.js';
+import { t, ui } from '../src/dashboard/web/ui.js';
 
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: vi.fn(async () => true) }));
 vi.mock('../src/dashboard/web/toast.js', () => ({ toast: vi.fn() }));
@@ -279,7 +279,7 @@ it('keeps an overlong note until leaving the page is approved', async () => {
   expect(pendingLeavePrompt()).toBeNull();
 });
 
-it('asks before switching bots with an overlong note', async () => {
+async function mountDefaults() {
   requests.mockImplementation(async (url) => {
     if (url === '/api/bots') return json({ bots: [{ larkAppId: 'a' }, { larkAppId: 'b' }] });
     if (url.includes('/memory/page?')) return json(page('Alpha'));
@@ -289,6 +289,10 @@ it('asks before switching bots with an overlong note', async () => {
   vi.stubGlobal('fetch', requests);
   await act(async () => { renderer = Renderer.create(React.createElement(BotDefaultsPage)); });
   await click(renderer.root.findByProps({ id: 'bd-tab-memory' }));
+}
+
+it('asks before switching bots with an overlong note', async () => {
+  await mountDefaults();
   const { expectDraft } = await submitOverlongNote();
   const selector = () => renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
   const switchBot = () => act(async () => { await selector().props.onChange('lark:b'); });
@@ -302,6 +306,52 @@ it('asks before switching bots with an overlong note', async () => {
   expect(selector().props.value).toBe('lark:b');
   expect(all('dialog').some(dialog => dialog.props['aria-label'] === label('new'))).toBe(false);
   expect(pendingLeavePrompt()).toBeNull();
+});
+
+it.each([
+  { draft: 'edit', via: 'tab' },
+  { draft: 'add', via: 'tab' },
+  { draft: 'edit', via: 'summary' },
+  { draft: 'add', via: 'summary' },
+])('asks before leaving a memory $draft draft via the $via', async ({ draft, via }) => {
+  await mountDefaults();
+  await press(draft);
+  const memoryTab = () => renderer.root.findByProps({ id: 'bd-tab-memory' });
+  const memoryPanel = () => renderer.root.findByProps({ id: 'bd-panel-memory' });
+  const destination = () => renderer.root.findByProps({ id: 'bd-tab-common' });
+  const navigate = () => via === 'tab'
+    ? destination().props.onClick()
+    : renderer.root.findByProps({ 'data-bd-summary': 'agent' }).props.onClick();
+  const textarea = memoryPanel().findByType('textarea');
+  await change(textarea, 'Keep this draft until I decide');
+  const prompt = pendingLeavePrompt();
+  expect(prompt).not.toBeNull();
+
+  function expectDraft() {
+    expect(memoryTab().props['aria-selected']).toBe(true);
+    expect(destination().props['aria-selected']).toBe(false);
+    expect(textarea.props.value).toBe('Keep this draft until I decide');
+    expect(pendingLeavePrompt()).toEqual(prompt);
+  }
+
+  let answer!: (discard: boolean) => void;
+  vi.mocked(confirm).mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+  await act(async () => { void navigate(); });
+  expect(confirm).toHaveBeenCalledExactlyOnceWith({ ...prompt, danger: true, cancelLabel: label('cancel') });
+  expectDraft();
+  await act(async () => answer(false));
+  expectDraft();
+
+  await act(async () => { await navigate(); });
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(destination().props['aria-selected']).toBe(true);
+  expect(pendingLeavePrompt()).toBeNull();
+  await act(async () => { expect(memoryTab().props.onClick()).toBeUndefined(); });
+  expect(memoryTab().props['aria-selected']).toBe(true);
+  expect(memoryPanel().findAllByType('textarea')).toHaveLength(0);
+  await act(async () => { expect(navigate()).toBeUndefined(); });
+  expect(destination().props['aria-selected']).toBe(true);
+  expect(confirm).toHaveBeenCalledTimes(2);
 });
 
 it.each([
@@ -359,6 +409,7 @@ function expectBilingual(key: string) {
   expect(zh.trim()).not.toBe('');
   expect(zh).not.toBe(key);
   expect(en.trim()).not.toBe('');
+  expect(en).not.toBe(key);
   expect(en).not.toBe(zh);
 }
 
@@ -369,12 +420,32 @@ it.each([
   'compile_aborted', 'page_not_found', 'note_too_long', 'lock_timeout', 'git_commit_failed', 'git_staged_conflict',
   'rollback_dirty_worktree', 'wiki_dir_conflict', 'git_unavailable', 'invalid_trace_scope', 'slug_exhausted',
   'index_capacity_exceeded', 'invalid_trace_group_regex', 'wiki_root_denied', 'memory_not_enabled', 'git_read_failed',
-  'invalid_note',
-])('maps %s to a distinct, translated error key', (code) => {
+  'invalid_note', 'state_write_failed', 'state_file_unreadable', 'pending_settlement_unresolved',
+  'git_index_not_empty', 'git_reset_failed', 'recovery_incomplete', 'file_unreadable', 'commit_not_found',
+  'invalid_commit_tree',
+])('shows a distinct bilingual error for %s in direct responses and background results', async (code) => {
   const key = memoryErrorKey(code);
   expect(key).toBe(`botMemory.error.${code}`);
   expect(key).not.toBe(memoryErrorKey('unrecognized_error'));
   expectBilingual(key);
+
+  vi.useFakeTimers();
+  await mount(scheduled);
+  requests.mockReturnValueOnce(json({ ok: false, error: code }, 409));
+  await press('compile');
+  expect(text(renderer.root.findByProps({ role: 'alert' }))).toBe(t(key));
+  expect(toast).toHaveBeenCalledExactlyOnceWith(t(key), { kind: 'error' });
+
+  vi.mocked(toast).mockClear();
+  requests.mockReturnValueOnce(started());
+  await press('compile');
+  requests.mockReturnValueOnce(json({
+    ...complete,
+    compiler: { ...complete.compiler, lastErrorCode: code },
+  }));
+  await advance();
+  expect(text(renderer.root.findByProps({ role: 'alert' }))).toContain(t(key));
+  expect(toast).toHaveBeenCalledExactlyOnceWith(t(key), { kind: 'error' });
 });
 
 it.each([
@@ -722,7 +793,34 @@ it.each([
   expect(write('PUT', '/page')).toMatchObject({ body: 'revised', expectedEtag: 'revision-Alpha' });
 });
 
-it('renders a custom interval and maps a rejected start to a readable reason', async () => {
+it.each(['zh', 'en'] as const)('offers the seven schedule presets and retains a stored custom interval in %s', async locale => {
+  const tr = createDashboardTranslator(locale);
+  const translate = vi.spyOn(ui, 't').mockImplementation(tr);
+  try {
+    await mount({ ...scheduled, autoCompile: { enabled: true, intervalMinutes: 45 } });
+    await press('advanced');
+    const select = all('select')[0];
+    const options = [
+      [15, 'minutes', 15], [30, 'minutes', 30], [45, 'minutes', 45], [60, 'hour', 1],
+      [180, 'hours', 3], [360, 'hours', 6], [720, 'hours', 12], [1440, 'daily', 1],
+    ] as const;
+    const expectedOptions = options.map(([value, key, n]) => [value, tr('botMemory.' + key, { n })]);
+    expect(select.props.value).toBe(45);
+    expect(select.findAllByType('option').map(option => [option.props.value, text(option)])).toEqual(expectedOptions);
+    expectBilingual('botMemory.daily');
+
+    await change(select, '720');
+    expect(select.props.value).toBe(720);
+    expect(select.findAllByType('option').map(option => [option.props.value, text(option)])).toEqual(expectedOptions);
+    requests.mockReturnValueOnce(json({ ...scheduled, autoCompile: { enabled: true, intervalMinutes: 720 } }));
+    await press('save');
+    expect(write('PUT', '/settings')).toEqual({ autoCompile: { enabled: true, intervalMinutes: 720 } });
+  } finally {
+    translate.mockRestore();
+  }
+});
+
+it('renders a short interval and maps a rejected start to a readable reason', async () => {
   await mount({ ...scheduled, autoCompile: { enabled: true, intervalMinutes: 30 } });
   expect(text(renderer.root)).toContain(t('botMemory.schedule', { interval: t('botMemory.minutes', { n: 30 }) }));
   requests.mockReturnValueOnce(json({ ok: false, error: 'compiler_unavailable', reason: 'isolated_cli_isolated_login_required' }, 409));

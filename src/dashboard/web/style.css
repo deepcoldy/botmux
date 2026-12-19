@@ -40696,6 +40696,26 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .bm-mem-highlight, .bm-mem-root button.bm-mem-link, .bm-mem-body a { color: var(--accent); }
 .bm-mem-count { background: var(--accent-soft); color: var(--accent); margin-left: 6px; padding: 2px 6px; }
 .bm-mem-root .bm-mem-advanced { background: var(--surface-muted); border: 1px solid var(--border); border-radius: 12px; padding: 16px 20px; gap: 12px; }
+.bm-mem-interval { position: relative; display: inline-grid; max-width: 100%; }
+.bm-mem-root .bm-mem-advanced .bm-mem-interval select {
+  appearance: none;
+  padding-inline-end: 34px;
+}
+.bm-mem-root .bm-mem-advanced .bm-mem-interval select:enabled { cursor: pointer; }
+.bm-mem-root .bm-mem-advanced .bm-mem-interval select:enabled:hover { border-color: var(--accent); }
+.bm-mem-interval::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 14px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+}
+.bm-mem-interval:has(select:disabled)::after { opacity: .55; }
 .bm-mem-advanced summary { margin-top: 8px; color: var(--muted); cursor: pointer; }
 .bm-mem-advanced form { align-items: end; margin-top: 10px; }
 .bm-mem-advanced form label { flex: 1 1 130px; }

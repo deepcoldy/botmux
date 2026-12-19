@@ -1272,6 +1272,8 @@ export function BotDefaultsPage() {
   // 配置项并定位过去；显式指定的分类优先于「启动被拦的 Bot 自动切到高级」那条首次自动选择逻辑。
   // 消费一次后清掉参数。
   const memoryDirty = useRef(false);
+  const memoryTabConfirmationPending = useRef(false);
+  const [memoryDraftRevision, setMemoryDraftRevision] = useState(0);
   const confirmMemoryDiscard = () => confirm({
     title: tr('botMemory.discard'), message: tr('botMemory.discardHint'), danger: true,
     confirmLabel: tr('botMemory.discard'), cancelLabel: tr('botMemory.cancel'),
@@ -1306,11 +1308,25 @@ export function BotDefaultsPage() {
     const bot = currentQuery.bot ?? selectedAppId;
     replaceCurrentHash(withBotDefaultsQuery(currentHash, { tab, bot: bot ?? undefined }));
   };
-  const handleTabChange = (tab: BotDefaultsTab) => {
+  const leaveMemoryTab = (tab: BotDefaultsTab, proceed: () => void) => {
+    if (activeTab !== 'memory' || tab === 'memory' || !memoryDirty.current) {
+      proceed();
+      return;
+    }
+    if (memoryTabConfirmationPending.current) return;
+    memoryTabConfirmationPending.current = true;
+    return confirmMemoryDiscard().then(discard => {
+      if (!discard || !mountedRef.current) return;
+      memoryDirty.current = false;
+      setMemoryDraftRevision(revision => revision + 1);
+      proceed();
+    }).finally(() => { memoryTabConfirmationPending.current = false; });
+  };
+  const handleTabChange = (tab: BotDefaultsTab) => leaveMemoryTab(tab, () => {
     setSummaryTarget(null);
     setActiveTab(tab);
     persistTabToHash(tab);
-  };
+  });
   const handleOncallBack = () => {
     clearFilter();
     // 点击时再读一次当前条目 token：跨页导航会真实 remount 本组件，而恢复 Oncall 的那次
@@ -1328,10 +1344,12 @@ export function BotDefaultsPage() {
   const locateSummary = (id: string, field: string | null = null) => {
     const section = findBotDefaultsSection(id);
     if (!section) return;
-    clearFilter();
-    setActiveTab(section.tab);
-    persistTabToHash(section.tab);
-    setSummaryTarget({ tab: section.tab, section, field });
+    return leaveMemoryTab(section.tab, () => {
+      clearFilter();
+      setActiveTab(section.tab);
+      persistTabToHash(section.tab);
+      setSummaryTarget({ tab: section.tab, section, field });
+    });
   };
 
   useEffect(() => {
@@ -1919,6 +1937,7 @@ export function BotDefaultsPage() {
         key={`${selectedBot.larkAppId}:${profileRoleVersion}`}
         bot={selectedBot}
         memoryDirty={memoryDirty}
+        memoryDraftRevision={memoryDraftRevision}
         bots={bots}
         cliState={cliState}
         patchBot={patchBot}
@@ -2265,6 +2284,7 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsO
 
 export function BotDefaultsCard(props: {
   memoryDirty?: { current: boolean };
+  memoryDraftRevision?: number;
   oncallTarget?: BotDefaultsDeepLink | null;
   selectOncallBot?(appId: string): void;
   bot: BotDefaultsRow;
@@ -2419,7 +2439,7 @@ export function BotDefaultsCard(props: {
         <LazyTabPanel id="memory" active={activeTab === 'memory'}>
           <section className="bd-tile bm-mem-root" id={botDefaultsSectionDomId('bot-memory')}>
             <h3 className="bm-mem-sr">{tr('botMemory.title')}</h3>
-            <BotMemoryPanel dirtyRef={props.memoryDirty} key={bot.larkAppId} bot={bot} active={activeTab === 'memory'}
+            <BotMemoryPanel dirtyRef={props.memoryDirty} key={`${bot.larkAppId}:${props.memoryDraftRevision ?? 0}`} bot={bot} active={activeTab === 'memory'}
               patchBot={patchBot} refreshBot={props.refreshBot} />
           </section>
         </LazyTabPanel>
