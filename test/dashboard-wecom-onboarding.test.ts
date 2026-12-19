@@ -828,7 +828,7 @@ describe('the stop a cancel owes the connection it started', () => {
   });
 
   it('is taken back when the job is retried, even while it still waits for the start command', async () => {
-    const command = spawnTsEval('setTimeout(() => {}, 800);', { stdio: 'ignore' });
+    const command = spawnTsEval('setTimeout(() => {}, 2500);', { stdio: 'ignore' });
     commands.push(command);
     const stop = vi.fn(async (_id: string) => undefined);
     let starts = 0;
