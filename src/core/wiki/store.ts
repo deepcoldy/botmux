@@ -11,6 +11,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -775,9 +776,45 @@ function resolveFiniteLimit(
  * matching `relevantEntities` first while strictly respecting `maxLines` (default 200)
  * and UTF-8 `maxBytes` (default 1600).
  */
+function readStoreFileWithOptionalLimit(absPath: string, maxFileBytes: number | undefined): string | undefined {
+  if (maxFileBytes === undefined) {
+    return readFileSync(absPath, 'utf8');
+  }
+  let fd: number;
+  try {
+    fd = openSync(
+      absPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxFileBytes) return undefined;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, maxFileBytes + 1);
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    for (;;) {
+      const remaining = maxFileBytes + 1 - total;
+      const n = readSync(fd, scratch, 0, Math.min(chunkSize, remaining), null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxFileBytes) return undefined;
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function renderWikiL1Index(
   wikiDir: string,
-  opts?: { maxLines?: number; maxBytes?: number; relevantEntities?: readonly string[] },
+  opts?: { maxLines?: number; maxBytes?: number; relevantEntities?: readonly string[]; maxFileBytes?: number },
 ): string[] {
   const maxLines = resolveFiniteLimit(
     opts?.maxLines,
@@ -789,6 +826,10 @@ export function renderWikiL1Index(
     RENDER_L1_DEFAULT_MAX_BYTES,
     WIKI_L1_HARD_MAX_BYTES,
   );
+  const maxFileBytes =
+    typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+      ? Math.floor(opts.maxFileBytes)
+      : undefined;
   if (maxLines === 0 || maxBytes === 0) {
     return [];
   }
@@ -810,7 +851,8 @@ export function renderWikiL1Index(
     const expectedType = WIKI_DIR_TO_PAGE_TYPE[dirName]!;
     const dirAbs = join(canonicalRoot, dirName);
     for (const file of collectSafeMarkdownUnder(dirAbs, canonicalRoot)) {
-      const content = readFileSync(file.absPath, 'utf8');
+      const content = readStoreFileWithOptionalLimit(file.absPath, maxFileBytes);
+      if (content === undefined) continue;
       const parsed = parseWikiFrontmatter(content);
       const fm = parsed.ok ? parsed.data : undefined;
       const stem = basename(file.relPath, '.md');
@@ -840,7 +882,8 @@ export function renderWikiL1Index(
   const inboxDir = join(canonicalRoot, 'inbox');
   for (const file of collectSafeMarkdownUnder(inboxDir, canonicalRoot)) {
     if (file.relPath.toLowerCase() === 'inbox/readme.md') continue;
-    const content = readFileSync(file.absPath, 'utf8');
+    const content = readStoreFileWithOptionalLimit(file.absPath, maxFileBytes);
+    if (content === undefined) continue;
     const parsed = parseWikiFrontmatter(content);
     const fm = parsed.ok ? parsed.data : undefined;
     const stem = basename(file.relPath, '.md');

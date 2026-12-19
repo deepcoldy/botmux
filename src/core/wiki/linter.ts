@@ -1,8 +1,13 @@
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   statSync,
 } from 'node:fs';
@@ -1107,11 +1112,52 @@ function classifyLinkTarget(
  * - Gate 4: Zero secret leaks across ALL `.md` files (including `inbox/`)
  * - Gate 5: Zero raw private IM identifiers across ALL `.md` files (when `strictPrivacy !== false`)
  */
+function readWikiFileWithLimit(
+  absPath: string,
+  maxFileBytes: number,
+): { ok: true; content: string } | { ok: false; reason: 'too_large' | 'unreadable' } {
+  let fd: number;
+  try {
+    fd = openSync(
+      absPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return { ok: false, reason: 'unreadable' };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, reason: 'unreadable' };
+    if (st.size > maxFileBytes) return { ok: false, reason: 'too_large' };
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, maxFileBytes + 1);
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    for (;;) {
+      const remaining = maxFileBytes + 1 - total;
+      const n = readSync(fd, scratch, 0, Math.min(chunkSize, remaining), null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxFileBytes) return { ok: false, reason: 'too_large' };
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return { ok: true, content: Buffer.concat(chunks, total).toString('utf8') };
+  } catch {
+    return { ok: false, reason: 'unreadable' };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function lintCompiledWiki(
   wikiDir: string,
-  opts?: { strictPrivacy?: boolean },
+  opts?: { strictPrivacy?: boolean; maxFileBytes?: number },
 ): WikiLintReport {
   const strictPrivacy = opts?.strictPrivacy !== false;
+  const maxFileBytes =
+    typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+      ? Math.floor(opts.maxFileBytes)
+      : undefined;
   const errors: string[] = [];
   const warnings: string[] = [];
 
@@ -1151,9 +1197,24 @@ export function lintCompiledWiki(
 
   const contentByRel = new Map<string, string>();
   const absByRel = new Map<string, string>();
+  const unreadableRels = new Set<string>();
   for (const file of allMdFiles) {
-    contentByRel.set(file.relPath, readFileSync(file.absPath, 'utf8'));
     absByRel.set(file.relPath, file.absPath);
+    if (maxFileBytes !== undefined) {
+      const bounded = readWikiFileWithLimit(file.absPath, maxFileBytes);
+      if (!bounded.ok) {
+        unreadableRels.add(file.relPath);
+        if (bounded.reason === 'too_large') {
+          errors.push(`Gate 1: ${file.relPath} exceeds ${maxFileBytes}-byte file size limit`);
+        } else {
+          errors.push(`Gate 1: ${file.relPath}: unable to read regular file`);
+        }
+        continue;
+      }
+      contentByRel.set(file.relPath, bounded.content);
+    } else {
+      contentByRel.set(file.relPath, readFileSync(file.absPath, 'utf8'));
+    }
   }
 
   const formalPages: DiscoveredFile[] = [];
@@ -1173,7 +1234,9 @@ export function lintCompiledWiki(
   const indexContent = contentByRel.get('index.md');
   let indexLines = 0;
   if (indexContent === undefined) {
-    errors.push('Gate 1: missing required index.md');
+    if (!unreadableRels.has('index.md')) {
+      errors.push('Gate 1: missing required index.md');
+    }
   } else {
     indexLines = countWikiLines(indexContent);
     if (indexLines > WIKI_L1_HARD_MAX_LINES) {
@@ -1184,6 +1247,7 @@ export function lintCompiledWiki(
   }
 
   for (const page of formalPages) {
+    if (unreadableRels.has(page.relPath)) continue;
     const expectedType = getFormalPageExpectedType(page.relPath)!;
     const content = contentByRel.get(page.relPath) ?? '';
     const parsed = parseWikiFrontmatter(content);
@@ -1222,6 +1286,7 @@ export function lintCompiledWiki(
   }
 
   for (const note of inboxNotes) {
+    if (unreadableRels.has(note.relPath)) continue;
     const content = contentByRel.get(note.relPath) ?? '';
     const lineCount = countWikiLines(content);
     if (lineCount > WIKI_INBOX_MAX_LINES) {
@@ -1290,6 +1355,7 @@ export function lintCompiledWiki(
   const linkCheckFiles: string[] = allMdFiles.map((file) => file.relPath);
 
   for (const relPath of linkCheckFiles) {
+    if (unreadableRels.has(relPath)) continue;
     const content = contentByRel.get(relPath) ?? '';
     const absPath = absByRel.get(relPath)!;
     const baseDir = dirname(absPath);

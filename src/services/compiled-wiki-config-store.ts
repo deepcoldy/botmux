@@ -238,6 +238,40 @@ export function resolveDashboardCompiledWikiHostDenyRoots(
   return [...new Set(roots)];
 }
 
+export interface BotCompiledWikiChangedEvent {
+  larkAppId: string;
+  previous: CompiledWikiConfig | null;
+  next: CompiledWikiConfig | null;
+  phase: 'before' | 'after';
+  homeDir: string;
+  dataDir: string;
+  wikiLockHeld?: boolean;
+}
+
+export type BotCompiledWikiChangedListener = (
+  event: BotCompiledWikiChangedEvent,
+) => void | Promise<void>;
+
+const botCompiledWikiChangedListeners = new Set<BotCompiledWikiChangedListener>();
+
+/**
+ * Registers a listener invoked whenever a bot's `compiledWiki` binding changes
+ * via `updateBotCompiledWikiConfig` (covering both `/api/bot-memory/*` and the
+ * legacy `PUT /api/bot-compiled-wiki` route).
+ */
+export function onBotCompiledWikiChanged(listener: BotCompiledWikiChangedListener): () => void {
+  botCompiledWikiChangedListeners.add(listener);
+  return () => {
+    botCompiledWikiChangedListeners.delete(listener);
+  };
+}
+
+async function notifyBotCompiledWikiChanged(event: BotCompiledWikiChangedEvent): Promise<void> {
+  for (const listener of [...botCompiledWikiChangedListeners]) {
+    await listener(event);
+  }
+}
+
 /**
  * Dashboard-only per-bot `compiledWiki` writer. Deliberately excluded from
  * `bot-config-store.ts`'s `CONFIG_FIELDS`: remote chat `/config set` cannot
@@ -252,6 +286,7 @@ export async function updateBotCompiledWikiConfig(
     loadedBotsConfigPath?: string;
     protectedMcpCapabilities?: ProtectedMcpCapabilityConfigMap;
     extraDenyRoots?: readonly string[];
+    wikiLockHeld?: boolean;
   },
 ): Promise<{ ok: true; compiledWiki: CompiledWikiConfig | null } | { ok: false; reason: string }> {
   let candidate: unknown;
@@ -318,6 +353,23 @@ export async function updateBotCompiledWikiConfig(
     }
   }
 
+  const previous = bot.config.compiledWiki ? { ...bot.config.compiledWiki } : null;
+  const effectiveHomeDir = opts?.homeDir ?? homedir();
+  const effectiveDataDir = opts?.dataDir ?? config.session.dataDir;
+  const rootChanged = (previous?.root ?? null) !== (normalized?.root ?? null);
+
+  if (rootChanged) {
+    await notifyBotCompiledWikiChanged({
+      larkAppId,
+      previous,
+      next: normalized ? { ...normalized } : null,
+      phase: 'before',
+      homeDir: effectiveHomeDir,
+      dataDir: effectiveDataDir,
+      wikiLockHeld: opts?.wikiLockHeld === true,
+    });
+  }
+
   const result = await rmwBotEntry(larkAppId, entry => {
     if (normalized) {
       entry.compiledWiki = normalized;
@@ -332,6 +384,18 @@ export async function updateBotCompiledWikiConfig(
     bot.config.compiledWiki = normalized;
   } else {
     delete bot.config.compiledWiki;
+  }
+
+  if (rootChanged) {
+    await notifyBotCompiledWikiChanged({
+      larkAppId,
+      previous,
+      next: normalized ? { ...normalized } : null,
+      phase: 'after',
+      homeDir: effectiveHomeDir,
+      dataDir: effectiveDataDir,
+      wikiLockHeld: opts?.wikiLockHeld === true,
+    });
   }
   return { ok: true, compiledWiki: normalized };
 }

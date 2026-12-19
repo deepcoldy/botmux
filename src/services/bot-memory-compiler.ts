@@ -68,6 +68,8 @@ export interface BotMemoryCompilerStatus {
   lastErrorAt: string | null;
   /** 最近一次成功整理的结果摘要 */
   lastResult: BotMemoryCompileSummary | null;
+  /** 单调递增的整理运行结算序号（每次成功或失败结算 +1） */
+  runSeq?: number;
 }
 
 export interface BotMemoryCompileJobState {
@@ -128,7 +130,20 @@ export interface PendingTraceMaterial {
   title: string;
   createdAt: string;
   chatLabel: string;
+  chatType?: 'group' | 'p2p';
+  chatId?: string;
+  chatName?: string;
   promptText: string;
+}
+
+export interface BotMemoryTracePolicySnapshot {
+  traceDir: string | null;
+  traceScope: string | undefined;
+  traceScopeInvalid: boolean;
+  traceGroupNameRegexEnabled: boolean | undefined;
+  traceGroupNameRegex: string | undefined;
+  traceIncludePrivate: boolean;
+  protectedResults: boolean;
 }
 
 export interface BotMemoryCatalogEntry {
@@ -137,6 +152,7 @@ export interface BotMemoryCatalogEntry {
   title: string;
   summary: string;
   updatedAt: string;
+  fullBodyIncluded?: boolean;
 }
 
 export interface BotMemoryExistingPageSnapshot {
@@ -149,6 +165,8 @@ export interface BotMemoryExistingPageSnapshot {
   bodyChars: number;
   body: string;
   sources: string[];
+  /** True only when the model received the complete untruncated body of this page. */
+  fullBodyIncluded?: boolean;
 }
 
 export interface BotMemoryCompileBatchSnapshot {
@@ -162,8 +180,17 @@ export interface BotMemoryCompileBatchSnapshot {
   traceBySessionId: Map<string, PendingTraceMaterial>;
   traceBySourceId: Map<string, PendingTraceMaterial>;
   catalog: BotMemoryCatalogEntry[];
-  recentPages: Array<{ path: string; category: BotMemoryCategory; title: string; updatedAt: string; excerpt: string }>;
+  recentPages: Array<{
+    path: string;
+    category: BotMemoryCategory;
+    title: string;
+    updatedAt: string;
+    excerpt: string;
+    fullBodyIncluded?: boolean;
+  }>;
   editablePages: Map<string, BotMemoryExistingPageSnapshot>;
+  tracePolicy?: BotMemoryTracePolicySnapshot;
+  skippedInboxPaths?: string[];
 }
 
 export type BotMemoryCompileOperation =
@@ -226,6 +253,7 @@ interface ActiveCompileJob {
   controller: AbortController;
   promise: Promise<CompileBotMemorySyncResult>;
   aborted: boolean;
+  commitPhasePromise: Promise<void> | null;
 }
 
 const activeCompileJobs = new Map<string, ActiveCompileJob>();
@@ -322,7 +350,10 @@ export function resolveBotMemoryAnalyzer(
   return currentBotCliAnalyzer(bot, dataDir, currentBot);
 }
 
-function readHeadBoundedRegularFile(absPath: string, maxBytes: number): { text: string; truncated: boolean } | undefined {
+function readHeadTailRegularFile(
+  absPath: string,
+  maxTotalBytes: number,
+): { mode: 'full'; headText: string; tailText: '' } | { mode: 'head_tail'; headText: string; tailText: string } | undefined {
   let fd: number;
   try {
     fd = openSync(
@@ -335,24 +366,43 @@ function readHeadBoundedRegularFile(absPath: string, maxBytes: number): { text: 
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) return undefined;
-    const targetBytes = Math.min(stat.size, maxBytes);
-    const buf = Buffer.allocUnsafe(targetBytes);
-    let offset = 0;
-    while (offset < targetBytes) {
-      const n = readSync(fd, buf, offset, targetBytes - offset, null);
-      if (n <= 0) break;
-      offset += n;
-    }
-    const sliced = buf.subarray(0, offset);
-    const truncated = stat.size > maxBytes;
-    let text = sliced.toString('utf8');
-    if (truncated) {
-      const lastNewline = text.lastIndexOf('\n');
-      if (lastNewline > 0) {
-        text = text.slice(0, lastNewline);
+    if (stat.size <= maxTotalBytes) {
+      const buf = Buffer.allocUnsafe(stat.size);
+      let offset = 0;
+      while (offset < stat.size) {
+        const n = readSync(fd, buf, offset, stat.size - offset, offset);
+        if (n <= 0) break;
+        offset += n;
       }
+      return { mode: 'full', headText: buf.subarray(0, offset).toString('utf8'), tailText: '' };
     }
-    return { text, truncated };
+
+    const halfBytes = Math.floor(maxTotalBytes / 2);
+    const headBuf = Buffer.allocUnsafe(halfBytes);
+    let headOffset = 0;
+    while (headOffset < halfBytes) {
+      const n = readSync(fd, headBuf, headOffset, halfBytes - headOffset, headOffset);
+      if (n <= 0) break;
+      headOffset += n;
+    }
+    let headText = headBuf.subarray(0, headOffset).toString('utf8');
+    const lastHeadNl = headText.lastIndexOf('\n');
+    headText = lastHeadNl > 0 ? headText.slice(0, lastHeadNl) : '';
+
+    const tailStart = Math.max(0, stat.size - halfBytes);
+    const tailLen = stat.size - tailStart;
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    let tailOffset = 0;
+    while (tailOffset < tailLen) {
+      const n = readSync(fd, tailBuf, tailOffset, tailLen - tailOffset, tailStart + tailOffset);
+      if (n <= 0) break;
+      tailOffset += n;
+    }
+    let tailText = tailBuf.subarray(0, tailOffset).toString('utf8');
+    const firstTailNl = tailText.indexOf('\n');
+    tailText = firstTailNl >= 0 ? tailText.slice(firstTailNl + 1) : '';
+
+    return { mode: 'head_tail', headText, tailText };
   } catch {
     return undefined;
   } finally {
@@ -360,10 +410,46 @@ function readHeadBoundedRegularFile(absPath: string, maxBytes: number): { text: 
   }
 }
 
+function extractDialogueLinesFromJsonl(
+  jsonlText: string,
+  sanitizeText: (raw: string) => string,
+): string[] {
+  const dialogueLines: string[] = [];
+  if (!jsonlText) return dialogueLines;
+  for (const line of jsonlText.split('\n')) {
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isPlainObject(parsed)) continue;
+    if (parsed.type === 'turn_redacted') continue;
+    if (parsed.type !== 'turn') continue;
+    const delta = isPlainObject(parsed.conversationDelta) ? parsed.conversationDelta : undefined;
+    const messages = Array.isArray(delta?.messages) ? delta.messages : [];
+    for (const msg of messages) {
+      if (!isPlainObject(msg)) continue;
+      const role = typeof msg.role === 'string' ? msg.role : '';
+      if (role !== 'user' && role !== 'assistant') continue;
+      if (typeof msg.text !== 'string') continue;
+      const cleaned = sanitizeText(msg.text).trim();
+      if (!cleaned) continue;
+      const clippedMsg = truncateChars(cleaned, BOT_MEMORY_MAX_MESSAGE_CHARS);
+      const prefix = role === 'user' ? '用户' : '助手';
+      dialogueLines.push(`[${prefix}] ${clippedMsg}`);
+    }
+  }
+  return dialogueLines;
+}
+
 /**
- * Reads full trace content from `summary.json` (if present) AND `events.jsonl`
- * (up to 512 KiB, 400 lines, 1200 chars/message, 12000 chars/session keeping
- * head 60% + tail 40%).
+ * Reads full trace content from `summary.json` (if present) AND `events.jsonl`.
+ * - Files <= 512 KiB: reads the entire file and extracts ALL complete JSONL turns
+ *   before applying the head 60% / tail 40% session budget (preserving lines past 400).
+ * - Files > 512 KiB: reads the first 256 KiB and last 256 KiB of complete JSONL lines
+ *   and combines them with a 60% head / 40% tail budget so final conclusions are retained.
  */
 export function readFullTraceSessionText(
   sessionDir: string,
@@ -406,40 +492,47 @@ export function readFullTraceSessionText(
     // Missing or unreadable summary.json is tolerated.
   }
 
-  const dialogueLines: string[] = [];
+  const summaryText = summaryLines.join('\n');
+  let dialogueText = '';
   const eventsAbs = join(sessionDir, 'events.jsonl');
-  const eventsRead = readHeadBoundedRegularFile(eventsAbs, BOT_MEMORY_MAX_TRACE_FILE_BYTES);
+  const eventsRead = readHeadTailRegularFile(eventsAbs, BOT_MEMORY_MAX_TRACE_FILE_BYTES);
   if (eventsRead) {
-    const rawLines = eventsRead.text.split('\n').slice(0, BOT_MEMORY_MAX_TRACE_LINES);
-    for (const line of rawLines) {
-      if (!line.trim()) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
+    if (eventsRead.mode === 'full') {
+      const allLines = extractDialogueLinesFromJsonl(eventsRead.headText, sanitizeText);
+      if (allLines.length > BOT_MEMORY_MAX_TRACE_LINES) {
+        const headCount = Math.floor(BOT_MEMORY_MAX_TRACE_LINES * 0.6);
+        const tailCount = BOT_MEMORY_MAX_TRACE_LINES - headCount;
+        dialogueText = [
+          ...allLines.slice(0, headCount),
+          '[...中间对话已省略...]',
+          ...allLines.slice(allLines.length - tailCount),
+        ].join('\n');
+      } else {
+        dialogueText = allLines.join('\n');
       }
-      if (!isPlainObject(parsed)) continue;
-      if (parsed.type === 'turn_redacted') continue;
-      if (parsed.type !== 'turn') continue;
-      const delta = isPlainObject(parsed.conversationDelta) ? parsed.conversationDelta : undefined;
-      const messages = Array.isArray(delta?.messages) ? delta.messages : [];
-      for (const msg of messages) {
-        if (!isPlainObject(msg)) continue;
-        const role = typeof msg.role === 'string' ? msg.role : '';
-        if (role !== 'user' && role !== 'assistant') continue;
-        if (typeof msg.text !== 'string') continue;
-        const cleaned = sanitizeText(msg.text).trim();
-        if (!cleaned) continue;
-        const clippedMsg = truncateChars(cleaned, BOT_MEMORY_MAX_MESSAGE_CHARS);
-        const prefix = role === 'user' ? '用户' : '助手';
-        dialogueLines.push(`[${prefix}] ${clippedMsg}`);
+    } else {
+      const headLines = extractDialogueLinesFromJsonl(eventsRead.headText, sanitizeText);
+      const tailLines = extractDialogueLinesFromJsonl(eventsRead.tailText, sanitizeText);
+      const headStr = headLines.join('\n');
+      const tailStr = tailLines.join('\n');
+      if (headStr && tailStr) {
+        const summaryOverhead = summaryText ? Array.from(`【摘要】\n${summaryText}\n\n【对话】\n`).length : Array.from('【对话】\n').length;
+        const dialogueBudget = Math.max(200, BOT_MEMORY_MAX_SESSION_CHARS - summaryOverhead);
+        const markerLen = Array.from(MIDDLE_OMITTED_MARKER).length;
+        const avail = Math.max(0, dialogueBudget - markerLen);
+        const headBudget = Math.floor(avail * 0.6);
+        const tailBudget = avail - headBudget;
+        const headChars = Array.from(headStr);
+        const tailChars = Array.from(tailStr);
+        const keptHead = headChars.length <= headBudget ? headStr : headChars.slice(0, headBudget).join('');
+        const keptTail = tailChars.length <= tailBudget ? tailStr : tailChars.slice(tailChars.length - tailBudget).join('');
+        dialogueText = `${keptHead}${MIDDLE_OMITTED_MARKER}${keptTail}`;
+      } else {
+        dialogueText = headStr || tailStr;
       }
     }
   }
 
-  const summaryText = summaryLines.join('\n');
-  const dialogueText = dialogueLines.join('\n');
   const parts: string[] = [];
   if (summaryText) parts.push(`【摘要】\n${summaryText}`);
   if (dialogueText) parts.push(`【对话】\n${dialogueText}`);
@@ -510,7 +603,9 @@ export function buildMemoryCompilePrompt(snapshot: BotMemoryCompileBatchSnapshot
     '- pattern：踩坑总结、故障根因、可复用的排查或操作套路。',
     '',
     '合并、去重与取舍原则：',
-    '1. 优先复用已有记忆：若“现有记忆目录/正文”中已有页面覆盖相同主题或偏好，使用 action="update" 并填写准确的 targetPath，输出融合后的完整 Markdown 正文——必须保留原页中仍然有效的人工手写内容，只更新过时表述并补充新事实。',
+    '1. 优先复用已有记忆：若“现有记忆目录/正文”中已有页面覆盖相同主题或偏好，使用 action="update" 并填写准确的 targetPath。请注意每篇已有页面的 fullBodyIncluded 标记：',
+    '   - 若 fullBodyIncluded=true：输入中已提供完整未截断正文，可输出融合保留原有有效人工内容后的完整 Markdown 正文；',
+    '   - 若 fullBodyIncluded=false：输入中仅提供目录摘要或截断摘录，后端会完整保留磁盘原正文并将你的 body 作为新小节追加到文末，因此只需输出本次新增/补充的要点，绝不要试图重写原页内容。',
     '2. 若没有合适的已有页面，使用 action="create" 新建页面，填写 category、title、summary 和完整清晰的 Markdown body。',
     '3. 忽略无长期价值的寒暄、一次性查询、纯状态刷屏或重复对话，将对应对话的 sessionId 放入 skippedTraces，不要为它们新建页面。',
     '4. 用户主动写进 inbox 的便签默认应吸收进记忆；仅当内容空白或与现有记忆完全重复时，才可将其路径放入 consumedInbox 而不新增操作。',
@@ -760,8 +855,8 @@ export function parseAndValidateMemoryCompilePlan(
       }
       updatedTargets.add(rawOp.targetPath);
 
-      // Guard against accidentally wiping out a substantial existing page.
-      if (existing.bodyChars >= 200 && Array.from(bodyTrimmed).length < 20) {
+      // Guard against accidentally wiping out a substantial existing page when full-page replacement applies.
+      if (existing.fullBodyIncluded !== false && existing.bodyChars >= 200 && Array.from(bodyTrimmed).length < 20) {
         throw new BotMemoryError(502, 'invalid_compiler_output');
       }
 
@@ -824,6 +919,13 @@ export function parseAndValidateMemoryCompilePlan(
     }
   }
 
+  // P2-03: Whenever the batch contains real inputs, require at least one valid
+  // consumed/skipped input so invalid/untracked outputs cannot loop creating duplicates.
+  const hasBatchInputs = snapshot.batchInbox.length > 0 || snapshot.batchTraces.length > 0;
+  const totalProgressed = consumedInboxSet.size + consumedTraceSet.size + skippedTraceSet.size;
+  if (hasBatchInputs && totalProgressed === 0) {
+    throw new BotMemoryError(502, 'invalid_compiler_output');
+  }
   if (
     operations.length === 0
     && consumedInboxSet.size === 0
@@ -1054,6 +1156,7 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
         bodyChars: Array.from(body.trim()).length,
         body,
         sources,
+        fullBodyIncluded: false,
       });
     }
   }
@@ -1066,16 +1169,8 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
 
   const catalogPages = allPages.slice(0, BOT_MEMORY_MAX_CATALOG_ENTRIES);
   const editablePages = new Map<string, BotMemoryExistingPageSnapshot>();
-  const catalog: BotMemoryCatalogEntry[] = [];
   for (const page of catalogPages) {
     editablePages.set(page.path, page);
-    catalog.push({
-      path: page.path,
-      category: page.category,
-      title: page.title,
-      summary: page.summary,
-      updatedAt: page.updatedAt,
-    });
   }
 
   const recentPages: BotMemoryCompileBatchSnapshot['recentPages'] = [];
@@ -1085,7 +1180,10 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
     if (remaining < 100) break;
     const perPageLimit = Math.min(BOT_MEMORY_MAX_RECENT_PAGE_CHARS, remaining);
     const sanitizedBody = __botMemoryCompilerBridge.sanitizeCompiledText(page.body).trim();
-    const excerpt = clipHeadTail(sanitizedBody, perPageLimit);
+    const sanitizedChars = Array.from(sanitizedBody).length;
+    const isFullBody = sanitizedChars <= perPageLimit;
+    const excerpt = isFullBody ? sanitizedBody : clipHeadTail(sanitizedBody, perPageLimit);
+    page.fullBodyIncluded = isFullBody;
     recentTotalChars += Array.from(excerpt).length;
     recentPages.push({
       path: page.path,
@@ -1093,8 +1191,18 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
       title: page.title,
       updatedAt: page.updatedAt,
       excerpt,
+      fullBodyIncluded: isFullBody,
     });
   }
+
+  const catalog: BotMemoryCatalogEntry[] = catalogPages.map((page) => ({
+    path: page.path,
+    category: page.category,
+    title: page.title,
+    summary: page.summary,
+    updatedAt: page.updatedAt,
+    fullBodyIncluded: page.fullBodyIncluded === true,
+  }));
 
   return { catalog, recentPages, editablePages };
 }
@@ -1111,6 +1219,16 @@ interface SingleBatchOutcome {
   queueProgressed: boolean;
 }
 
+function isIgnorableSkippedInboxLintError(
+  rawError: string,
+  skippedInboxSet: ReadonlySet<string>,
+): boolean {
+  if (skippedInboxSet.size === 0) return false;
+  const issue = parseLintIssue(rawError);
+  if (!issue.file || !skippedInboxSet.has(issue.file)) return false;
+  return issue.code === 'gate_1' || issue.code === 'gate_3';
+}
+
 async function runSingleCompileBatch(
   appId: string,
   initialBot: BotConfig,
@@ -1123,6 +1241,7 @@ async function runSingleCompileBatch(
     skippedTraces: number;
     touchedPages: Set<string>;
   },
+  jobHandle?: ActiveCompileJob,
 ): Promise<SingleBatchOutcome> {
   const bridge = __botMemoryCompilerBridge;
   const resolved = bridge.resolveOptions(opts);
@@ -1134,7 +1253,7 @@ async function runSingleCompileBatch(
     throw new BotMemoryError(409, 'compile_aborted');
   }
 
-  // Phase 1 (inside per-wiki lock): snapshot pending materials, existing pages, and etags.
+  // Phase 1 (inside per-wiki lock): snapshot pending materials, existing pages, etags, and trace policy.
   const snapshot = await bridge.withPinnedWikiLock(appId, opts, async ({ bot, inspected }) => {
     if (signal.aborted) {
       throw new BotMemoryError(409, 'compile_aborted');
@@ -1144,15 +1263,16 @@ async function runSingleCompileBatch(
     const processedInboxSet = new Set(state.processedInbox);
     const processedTraceSet = new Set(state.processedTraces);
     const traceState = bridge.resolveTraceState(bot, resolved.homeDir);
+    const tracePolicy = bridge.captureTracePolicySnapshot(bot, resolved.homeDir);
+
+    // P2-02: Reuse unified readable inbox collector so oversized/symlink/non-regular inbox notes
+    // are skipped with a warning (left untouched) without blocking healthy notes and traces.
+    const { readable: readableInboxFiles, skippedPaths: skippedInboxPaths } =
+      bridge.collectReadablePendingInboxFiles(canonicalRoot, processedInboxSet);
 
     const pendingInbox: PendingInboxMaterial[] = [];
-    for (const file of bridge.collectMarkdownFilesUnder(canonicalRoot, 'inbox', {
-      excludeInboxArchive: true,
-      excludeInboxReadme: true,
-    })) {
-      const raw = bridge.readBoundedRegularFile(file.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
-      const key = bridge.inboxItemKey(file.relPath, raw);
-      if (processedInboxSet.has(key)) continue;
+    for (const file of readableInboxFiles) {
+      const raw = file.raw;
       const parsed = parseWikiFrontmatter(raw);
       const fm = parsed.ok ? parsed.data : undefined;
       const stem = basename(file.relPath, '.md');
@@ -1164,7 +1284,7 @@ async function runSingleCompileBatch(
         relPath: file.relPath,
         absPath: file.absPath,
         stem,
-        key,
+        key: file.key,
         contentHash: sha256Hex(raw),
         title,
         kind,
@@ -1226,6 +1346,8 @@ async function runSingleCompileBatch(
       catalog,
       recentPages,
       editablePages,
+      tracePolicy,
+      skippedInboxPaths,
     } satisfies BotMemoryCompileBatchSnapshot;
   });
 
@@ -1269,7 +1391,8 @@ async function runSingleCompileBatch(
   const plan = parseAndValidateMemoryCompilePlan(rawOutput, snapshot);
 
   // Phase 3 (inside per-wiki lock): re-verify binding, root, target etags, inbox hashes,
-  // apply mutations, lint (full rollback on failure), single git --only commit, persist state.
+  // live trace policy & protection store, apply mutations, lint (full rollback on failure),
+  // single git --only commit, persist state.
   return bridge.withPinnedWikiLock(appId, opts, async ({ bot, inspected }) => {
     if (signal.aborted) {
       throw new BotMemoryError(409, 'compile_aborted');
@@ -1298,26 +1421,76 @@ async function runSingleCompileBatch(
       }
     }
 
-    // Re-verify consumed inbox notes still exist with unchanged content hashes.
-    const verifiedInboxToArchive: PendingInboxMaterial[] = [];
-    for (const relPath of plan.consumedInbox) {
-      const snapInbox = snapshot.inboxByRelPath.get(relPath);
-      if (!snapInbox) continue;
+    // P1-02: Re-verify ALL inbox notes that entered this batch snapshot (covering every
+    // snapshotted, referenced, and consumed note). If any was deleted, replaced with a
+    // symlink/non-regular file, or modified, abort the entire batch with 409 conflict.
+    for (const snapInbox of snapshot.batchInbox) {
       const st = tryLstat(snapInbox.absPath);
       if (!st || st.isSymbolicLink() || !st.isFile()) {
-        continue;
+        throw new BotMemoryError(409, 'conflict');
       }
       let currentRaw: string;
       try {
-        currentRaw = bridge.readBoundedRegularFile(snapInbox.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
+        const verified = bridge.resolveAndVerifyRelativePath(canonicalRoot, snapInbox.relPath, { mustExist: true });
+        currentRaw = bridge.readBoundedRegularFile(verified.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
       } catch {
-        continue;
+        throw new BotMemoryError(409, 'conflict');
       }
       if (sha256Hex(currentRaw) !== snapInbox.contentHash) {
-        // Inbox note was edited while model ran; leave it untouched for next compile.
-        continue;
+        throw new BotMemoryError(409, 'conflict');
       }
-      verifiedInboxToArchive.push(snapInbox);
+    }
+
+    const verifiedInboxToArchive: PendingInboxMaterial[] = [];
+    for (const relPath of plan.consumedInbox) {
+      const snapInbox = snapshot.inboxByRelPath.get(relPath);
+      if (snapInbox) {
+        verifiedInboxToArchive.push(snapInbox);
+      }
+    }
+
+    // P1-03: Re-read live bot configuration and ProtectedResultStore inside the lock to
+    // verify that every trace in this batch is still eligible and policy has not tightened.
+    if (snapshot.batchTraces.length > 0) {
+      const liveBot = bridge.getRegisteredBotOrThrow(appId);
+      const livePolicy = bridge.captureTracePolicySnapshot(liveBot, resolved.homeDir);
+      if (snapshot.tracePolicy && bridge.hasTracePolicyTightened(snapshot.tracePolicy, livePolicy)) {
+        throw new BotMemoryError(409, 'configuration_changed');
+      }
+      const liveProtection = new bridge.ProtectedResultStore(resolved.dataDir);
+      const liveRestrictedSessions = new Set<string>();
+      if (resolved.listSessions) {
+        try {
+          for (const s of resolved.listSessions()) {
+            if (s.protectedResults === true && typeof s.sessionId === 'string') {
+              liveRestrictedSessions.add(s.sessionId);
+            }
+          }
+        } catch {
+          throw new BotMemoryError(409, 'configuration_changed');
+        }
+      }
+      for (const trace of snapshot.batchTraces) {
+        if (!bridge.isTraceEligibleUnderPolicy(livePolicy, trace)) {
+          throw new BotMemoryError(409, 'configuration_changed');
+        }
+        if (liveRestrictedSessions.has(trace.sessionId)) {
+          throw new BotMemoryError(409, 'configuration_changed');
+        }
+        let sessionProtected = true;
+        try {
+          sessionProtected = liveProtection.sessionHasProtection(appId, trace.sessionId);
+        } catch {
+          sessionProtected = true;
+        }
+        if (sessionProtected) {
+          throw new BotMemoryError(409, 'configuration_changed');
+        }
+      }
+    }
+
+    if (signal.aborted) {
+      throw new BotMemoryError(409, 'compile_aborted');
     }
 
     const newlyProcessedInbox = verifiedInboxToArchive.map((item) => item.key);
@@ -1333,213 +1506,266 @@ async function runSingleCompileBatch(
     let finalTouchedPages: string[] = [];
     let lintWarnings = 0;
 
-    if (hasWikiMutations) {
-      const backup = new bridge.WikiBackupTracker(canonicalRoot);
-      const touchedPageSet = new Set<string>();
-      const touchedGitSet = new Set<string>();
-
-      try {
-        // Pre-allocate paths for create ops so cross-links within the same batch resolve cleanly.
-        const plannedCreatePaths = new Map<number, string>();
-        const allocatedInBatch = new Set<string>();
-        const plannedValidRelPaths = new Set<string>(snapshot.editablePages.keys());
-
-        for (let i = 0; i < plan.operations.length; i += 1) {
-          const op = plan.operations[i]!;
-          if (op.action !== 'create') continue;
-          const cleanTitle = bridge.sanitizeCompiledText(op.title) || '未命名记忆';
-          const dir = WIKI_PAGE_DIRS[op.category];
-          backup.ensureDir(dir);
-          const baseSlug = toMemorySlug(cleanTitle, 'note-');
-          let candidate: string | null = null;
-          for (let attempt = 1; attempt <= 32; attempt += 1) {
-            const suffix = attempt === 1 ? '' : `-${attempt}`;
-            const rel = `${dir}/${baseSlug}${suffix}.md`;
-            const abs = join(canonicalRoot, dir, `${baseSlug}${suffix}.md`);
-            if (!tryLstat(abs) && !allocatedInBatch.has(rel)) {
-              candidate = rel;
-              break;
-            }
-          }
-          if (!candidate) {
-            throw new BotMemoryError(409, 'slug_exhausted');
-          }
-          allocatedInBatch.add(candidate);
-          plannedCreatePaths.set(i, candidate);
-          plannedValidRelPaths.add(candidate);
-        }
-
-        for (let i = 0; i < plan.operations.length; i += 1) {
-          const op = plan.operations[i]!;
-          if (op.action === 'create') {
-            const relPath = plannedCreatePaths.get(i)!;
-            const cleanTitle = bridge.sanitizeCompiledText(op.title) || '未命名记忆';
-            const cleanBody = escapeBrokenRelativeMarkdownLinks(
-              canonicalRoot,
-              relPath,
-              bridge.sanitizeCompiledText(op.body),
-              plannedValidRelPaths,
-            );
-            const cleanSummary = bridge.sanitizeCompiledText(op.summary) || bridge.deriveSummary(cleanBody, cleanTitle);
-            const rendered = bridge.renderFormalPageMarkdown({
-              title: cleanTitle,
-              type: op.category,
-              updated: dateStr,
-              summary: cleanSummary,
-              sources: op.sources,
-              body: cleanBody,
-            });
-            if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
-              throw new BotMemoryError(413, 'file_too_large');
-            }
-            backup.snapshot(relPath);
-            bridge.writeWikiFileSafe(canonicalRoot, relPath, rendered);
-            touchedPageSet.add(relPath);
-            touchedGitSet.add(relPath);
-          } else {
-            const relPath = op.targetPath;
-            const existing = snapshot.editablePages.get(relPath)!;
-            const cleanTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
-            const cleanBody = escapeBrokenRelativeMarkdownLinks(
-              canonicalRoot,
-              relPath,
-              bridge.sanitizeCompiledText(op.body),
-              plannedValidRelPaths,
-            );
-            const cleanSummary = bridge.sanitizeCompiledText(op.summary) || bridge.deriveSummary(cleanBody, cleanTitle);
-            const mergedSources = [...existing.sources, ...op.sources];
-            const rendered = bridge.renderFormalPageMarkdown({
-              title: cleanTitle,
-              type: existing.category,
-              updated: dateStr,
-              summary: cleanSummary,
-              sources: mergedSources,
-              body: cleanBody,
-            });
-            if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
-              throw new BotMemoryError(413, 'file_too_large');
-            }
-            backup.snapshot(relPath);
-            bridge.writeWikiFileSafe(canonicalRoot, relPath, rendered);
-            touchedPageSet.add(relPath);
-            touchedGitSet.add(relPath);
-          }
-        }
-
-        for (const item of verifiedInboxToArchive) {
-          backup.ensureDir('inbox/archive');
-          const archiveRel = bridge.allocateArchivePath(canonicalRoot, basename(item.relPath));
-          backup.snapshot(item.relPath);
-          backup.snapshot(archiveRel);
-          const archiveAbs = join(canonicalRoot, ...archiveRel.split('/'));
-          const archivedRaw = bridge.sanitizeCompiledText(
-            bridge.rewriteArchivedInboxRelativeLinks(canonicalRoot, item.relPath, item.raw),
-          );
-          if (archivedRaw === item.raw) {
-            renameSync(item.absPath, archiveAbs);
-          } else {
-            bridge.writeWikiFileSafe(canonicalRoot, archiveRel, archivedRaw);
-            unlinkSync(item.absPath);
-          }
-          touchedGitSet.add(item.relPath);
-          touchedGitSet.add(archiveRel);
-        }
-
-        const rebuilt = bridge.rebuildIndexMarkdown(canonicalRoot, {
-          maxLines: inspected.config.maxIndexLines,
-          maxBytes: inspected.config.maxIndexBytes,
-        });
-        backup.snapshot('index.md');
-        bridge.writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
-        touchedGitSet.add('index.md');
-
-        const touchedPages = [...touchedPageSet].sort(compareAscii);
-        const pageRefs = touchedPages.map((p) => `\`${p}\``).join(', ');
-        const logSummary = [
-          `Compiled ${newlyProcessedInbox.length} inbox note(s) and ${consumedTraceKeys.length} trace(s)`,
-          skippedTraceKeys.length > 0 ? `(skipped ${skippedTraceKeys.length})` : '',
-          touchedPages.length > 0 ? `into ${pageRefs}` : '(no page updates)',
-          rebuilt.truncated ? '(index truncated to budget)' : '',
-        ].filter(Boolean).join(' ') + '.';
-
-        backup.snapshot('log.md');
-        bridge.writeWikiFileSafe(canonicalRoot, 'log.md', bridge.appendLogEntry(canonicalRoot, dateStr, logSummary));
-        touchedGitSet.add('log.md');
-
-        const lint = lintCompiledWiki(canonicalRoot);
-        if (!lint.ok) {
-          throw new BotMemoryError(409, 'lint_failed', {
-            errors: lint.errors.map(parseLintIssue),
-          });
-        }
-        lintWarnings = lint.warnings.length;
-        finalTouchedPages = touchedPages;
-      } catch (err) {
-        backup.restore();
-        throw err;
-      }
-
-      const commitRes = await bridge.gitCommitExactPaths(
-        canonicalRoot,
-        resolved.homeDir,
-        [...touchedGitSet].sort(compareAscii),
-        `compile: ${newlyProcessedInbox.length} notes, ${consumedTraceKeys.length} traces`,
-      );
-      if (!commitRes.ok) {
-        backup.restore();
-        throw new BotMemoryError(500, commitRes.error);
-      }
-      commitSha = commitRes.sha;
+    // P1-07: Once we enter the atomic commit phase (disk writes -> lint -> git -> state),
+    // expose a settlement barrier on the active job so concurrent disable/re-root waits
+    // for the full sequence to finish cleanly before mutating bot wiki config.
+    let releaseCommitPhase: (() => void) | undefined;
+    if (jobHandle) {
+      jobHandle.commitPhasePromise = new Promise<void>((resolvePhase) => {
+        releaseCommitPhase = resolvePhase;
+      });
     }
 
-    const batchChanged = finalTouchedPages.length > 0 || newlyProcessedInbox.length > 0;
-    accumulatedSummary.changed = accumulatedSummary.changed || batchChanged;
-    accumulatedSummary.processedInbox += newlyProcessedInbox.length;
-    accumulatedSummary.processedTraces += consumedTraceKeys.length;
-    accumulatedSummary.skippedTraces += skippedTraceKeys.length;
-    for (const p of finalTouchedPages) accumulatedSummary.touchedPages.add(p);
-
-    const runSummary: BotMemoryCompileSummary = {
-      compiledAt,
-      changed: accumulatedSummary.changed,
-      processedInbox: accumulatedSummary.processedInbox,
-      processedTraces: accumulatedSummary.processedTraces,
-      skippedTraces: accumulatedSummary.skippedTraces,
-      touchedPages: [...accumulatedSummary.touchedPages].sort(compareAscii),
-    };
-
-    await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
-      bridge.assertBotCurrent(appId, bot, resolved);
-      const stateGlobal = bridge.readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
-      const stateInspected = bridge.inspectEffectiveWiki(bot, resolved, stateGlobal);
-      if (!stateInspected.valid || !sameCanonicalWikiPath(stateInspected.canonicalRoot, canonicalRoot)) {
-        throw new BotMemoryError(409, 'configuration_changed');
-      }
-      fresh.processedInbox.push(...newlyProcessedInbox);
-      fresh.processedTraces.push(...consumedTraceKeys, ...skippedTraceKeys);
-      fresh.lastCompiledAt = compiledAt;
-      fresh.lastError = null;
-      fresh.lastErrorAt = null;
-      fresh.lastResult = runSummary;
+    try {
       if (hasWikiMutations) {
-        fresh.lastLint = { status: 'pass', warnings: lintWarnings, errors: 0 };
+        const skippedInboxSet = new Set(snapshot.skippedInboxPaths ?? []);
+        const preExistingSkippedErrors = skippedInboxSet.size > 0
+          ? new Set(
+              lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES })
+                .errors.filter((e) => isIgnorableSkippedInboxLintError(e, skippedInboxSet)),
+            )
+          : new Set<string>();
+
+        const backup = new bridge.WikiBackupTracker(canonicalRoot);
+        const touchedPageSet = new Set<string>();
+        const touchedGitSet = new Set<string>();
+
+        try {
+          // Pre-allocate paths for create ops so cross-links within the same batch resolve cleanly.
+          const plannedCreatePaths = new Map<number, string>();
+          const allocatedInBatch = new Set<string>();
+          const plannedValidRelPaths = new Set<string>(snapshot.editablePages.keys());
+
+          for (let i = 0; i < plan.operations.length; i += 1) {
+            const op = plan.operations[i]!;
+            if (op.action !== 'create') continue;
+            const cleanTitle = bridge.sanitizeCompiledText(op.title) || '未命名记忆';
+            const dir = WIKI_PAGE_DIRS[op.category];
+            backup.ensureDir(dir);
+            const baseSlug = toMemorySlug(cleanTitle, 'note-');
+            let candidate: string | null = null;
+            for (let attempt = 1; attempt <= 32; attempt += 1) {
+              const suffix = attempt === 1 ? '' : `-${attempt}`;
+              const rel = `${dir}/${baseSlug}${suffix}.md`;
+              const abs = join(canonicalRoot, dir, `${baseSlug}${suffix}.md`);
+              if (!tryLstat(abs) && !allocatedInBatch.has(rel)) {
+                candidate = rel;
+                break;
+              }
+            }
+            if (!candidate) {
+              throw new BotMemoryError(409, 'slug_exhausted');
+            }
+            allocatedInBatch.add(candidate);
+            plannedCreatePaths.set(i, candidate);
+            plannedValidRelPaths.add(candidate);
+          }
+
+          for (let i = 0; i < plan.operations.length; i += 1) {
+            const op = plan.operations[i]!;
+            if (op.action === 'create') {
+              const relPath = plannedCreatePaths.get(i)!;
+              const cleanTitle = bridge.sanitizeCompiledText(op.title) || '未命名记忆';
+              const cleanBody = escapeBrokenRelativeMarkdownLinks(
+                canonicalRoot,
+                relPath,
+                bridge.sanitizeCompiledText(op.body),
+                plannedValidRelPaths,
+              ).trim();
+              if (!cleanBody) {
+                throw new BotMemoryError(502, 'invalid_compiler_output');
+              }
+              const cleanSummary = bridge.sanitizeCompiledText(op.summary) || bridge.deriveSummary(cleanBody, cleanTitle);
+              const rendered = bridge.renderFormalPageMarkdown({
+                title: cleanTitle,
+                type: op.category,
+                updated: dateStr,
+                summary: cleanSummary,
+                sources: op.sources,
+                body: cleanBody,
+              });
+              if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
+                throw new BotMemoryError(413, 'file_too_large');
+              }
+              backup.snapshot(relPath);
+              bridge.writeWikiFileSafe(canonicalRoot, relPath, rendered);
+              touchedPageSet.add(relPath);
+              touchedGitSet.add(relPath);
+            } else {
+              const relPath = op.targetPath;
+              const existing = snapshot.editablePages.get(relPath)!;
+              const sanitizedBody = escapeBrokenRelativeMarkdownLinks(
+                canonicalRoot,
+                relPath,
+                bridge.sanitizeCompiledText(op.body),
+                plannedValidRelPaths,
+              ).trim();
+              if (!sanitizedBody) {
+                throw new BotMemoryError(502, 'invalid_compiler_output');
+              }
+
+              let finalTitle: string;
+              let finalSummary: string;
+              let finalBody: string;
+
+              if (existing.fullBodyIncluded === true) {
+                // P1-01: Full-page replacement is only permitted when the model received the
+                // complete untruncated body, and the cleaned final body must also pass the
+                // non-wipe guard.
+                if (existing.bodyChars >= 200 && Array.from(sanitizedBody).length < 20) {
+                  throw new BotMemoryError(502, 'invalid_compiler_output');
+                }
+                finalTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
+                finalBody = sanitizedBody;
+                finalSummary = bridge.sanitizeCompiledText(op.summary) || bridge.deriveSummary(finalBody, finalTitle);
+              } else {
+                // P1-01: Non-destructive append mode for pages whose full body was NOT sent to
+                // the model (catalog-only or truncated excerpt). Never overwrite manual disk body.
+                const sectionTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
+                const preservedOriginal = existing.body.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+                const appendBlock = `### ${dateStr} · ${sectionTitle}\n\n${sanitizedBody}`;
+                finalTitle = existing.title;
+                finalBody = preservedOriginal ? `${preservedOriginal}\n\n${appendBlock}` : appendBlock;
+                finalSummary = existing.summary || bridge.deriveSummary(finalBody, finalTitle);
+              }
+
+              const mergedSources = [...existing.sources, ...op.sources];
+              const rendered = bridge.renderFormalPageMarkdown({
+                title: finalTitle,
+                type: existing.category,
+                updated: dateStr,
+                summary: finalSummary,
+                sources: mergedSources,
+                body: finalBody,
+              });
+              if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
+                throw new BotMemoryError(413, 'file_too_large');
+              }
+              backup.snapshot(relPath);
+              bridge.writeWikiFileSafe(canonicalRoot, relPath, rendered);
+              touchedPageSet.add(relPath);
+              touchedGitSet.add(relPath);
+            }
+          }
+
+          for (const item of verifiedInboxToArchive) {
+            backup.ensureDir('inbox/archive');
+            const archiveRel = bridge.allocateArchivePath(canonicalRoot, basename(item.relPath));
+            backup.snapshot(item.relPath);
+            backup.snapshot(archiveRel);
+            const archiveAbs = join(canonicalRoot, ...archiveRel.split('/'));
+            const archivedRaw = bridge.sanitizeCompiledText(
+              bridge.rewriteArchivedInboxRelativeLinks(canonicalRoot, item.relPath, item.raw),
+            );
+            if (archivedRaw === item.raw) {
+              renameSync(item.absPath, archiveAbs);
+            } else {
+              bridge.writeWikiFileSafe(canonicalRoot, archiveRel, archivedRaw);
+              unlinkSync(item.absPath);
+            }
+            touchedGitSet.add(item.relPath);
+            touchedGitSet.add(archiveRel);
+          }
+
+          const rebuilt = bridge.rebuildIndexMarkdown(canonicalRoot);
+          backup.snapshot('index.md');
+          bridge.writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
+          touchedGitSet.add('index.md');
+
+          const touchedPages = [...touchedPageSet].sort(compareAscii);
+          const pageRefs = touchedPages.map((p) => `\`${p}\``).join(', ');
+          const logSummary = [
+            `Compiled ${newlyProcessedInbox.length} inbox note(s) and ${consumedTraceKeys.length} trace(s)`,
+            skippedTraceKeys.length > 0 ? `(skipped ${skippedTraceKeys.length})` : '',
+            touchedPages.length > 0 ? `into ${pageRefs}` : '(no page updates)',
+          ].filter(Boolean).join(' ') + '.';
+
+          backup.snapshot('log.md');
+          bridge.writeWikiFileSafe(canonicalRoot, 'log.md', bridge.appendLogEntry(canonicalRoot, dateStr, logSummary));
+          touchedGitSet.add('log.md');
+
+          const lint = lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
+          const blockingLintErrors = lint.errors.filter((e) => !preExistingSkippedErrors.has(e));
+          if (blockingLintErrors.length > 0) {
+            throw new BotMemoryError(409, 'lint_failed', {
+              errors: blockingLintErrors.map(parseLintIssue),
+            });
+          }
+          lintWarnings = lint.warnings.length;
+          finalTouchedPages = touchedPages;
+        } catch (err) {
+          backup.restore();
+          throw err;
+        }
+
+        const commitRes = await bridge.gitCommitExactPaths(
+          canonicalRoot,
+          resolved.homeDir,
+          [...touchedGitSet].sort(compareAscii),
+          `compile: ${newlyProcessedInbox.length} notes, ${consumedTraceKeys.length} traces`,
+        );
+        if (!commitRes.ok) {
+          backup.restore();
+          throw new BotMemoryError(commitRes.status, commitRes.error);
+        }
+        commitSha = commitRes.sha;
       }
-    });
 
-    const queueProgressed =
-      newlyProcessedInbox.length > 0 || consumedTraceKeys.length > 0 || skippedTraceKeys.length > 0;
+      const batchChanged = finalTouchedPages.length > 0 || newlyProcessedInbox.length > 0;
+      accumulatedSummary.changed = accumulatedSummary.changed || batchChanged;
+      accumulatedSummary.processedInbox += newlyProcessedInbox.length;
+      accumulatedSummary.processedTraces += consumedTraceKeys.length;
+      accumulatedSummary.skippedTraces += skippedTraceKeys.length;
+      for (const p of finalTouchedPages) accumulatedSummary.touchedPages.add(p);
 
-    return {
-      hasWork: true,
-      changed: batchChanged,
-      processedInbox: newlyProcessedInbox.length,
-      processedTraces: consumedTraceKeys.length,
-      skippedTraces: skippedTraceKeys.length,
-      touchedPages: finalTouchedPages,
-      commitSha,
-      compiledAt,
-      queueProgressed,
-    };
+      const runSummary: BotMemoryCompileSummary = {
+        compiledAt,
+        changed: accumulatedSummary.changed,
+        processedInbox: accumulatedSummary.processedInbox,
+        processedTraces: accumulatedSummary.processedTraces,
+        skippedTraces: accumulatedSummary.skippedTraces,
+        touchedPages: [...accumulatedSummary.touchedPages].sort(compareAscii),
+      };
+
+      await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+        bridge.assertBotCurrent(appId, bot, resolved);
+        const stateGlobal = bridge.readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
+        const stateInspected = bridge.inspectEffectiveWiki(bot, resolved, stateGlobal);
+        if (!stateInspected.valid || !sameCanonicalWikiPath(stateInspected.canonicalRoot, canonicalRoot)) {
+          throw new BotMemoryError(409, 'configuration_changed');
+        }
+        fresh.processedInbox.push(...newlyProcessedInbox);
+        fresh.processedTraces.push(...consumedTraceKeys, ...skippedTraceKeys);
+        fresh.lastCompiledAt = compiledAt;
+        fresh.lastError = null;
+        fresh.lastErrorAt = null;
+        fresh.lastResult = runSummary;
+        fresh.runSeq = (fresh.runSeq ?? 0) + 1;
+        if (hasWikiMutations) {
+          fresh.lastLint = { status: 'pass', warnings: lintWarnings, errors: 0 };
+        }
+      });
+
+      const queueProgressed =
+        newlyProcessedInbox.length > 0 || consumedTraceKeys.length > 0 || skippedTraceKeys.length > 0;
+
+      return {
+        hasWork: true,
+        changed: batchChanged,
+        processedInbox: newlyProcessedInbox.length,
+        processedTraces: consumedTraceKeys.length,
+        skippedTraces: skippedTraceKeys.length,
+        touchedPages: finalTouchedPages,
+        commitSha,
+        compiledAt,
+        queueProgressed,
+      };
+    } finally {
+      if (jobHandle) {
+        jobHandle.commitPhasePromise = null;
+      }
+      releaseCommitPhase?.();
+    }
   });
 }
 
@@ -1563,6 +1789,7 @@ async function persistCompileFailureSafely(
     await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
       fresh.lastError = code;
       fresh.lastErrorAt = errorAt;
+      fresh.runSeq = (fresh.runSeq ?? 0) + 1;
     });
   } catch (persistErr) {
     logger.warn(`[bot-memory] failed to persist compile error state (${code}): ${persistErr instanceof Error ? persistErr.message : String(persistErr)}`);
@@ -1577,18 +1804,24 @@ export function getBotMemoryCompileJobState(appId: string): BotMemoryCompileJobS
   return { status: 'running', startedAt: job.startedAt };
 }
 
+export async function waitForBotMemoryCommitSettlement(appId: string): Promise<void> {
+  const job = activeCompileJobs.get(appId);
+  if (!job?.commitPhasePromise) return;
+  await job.commitPhasePromise.catch(() => undefined);
+}
+
 export function abortBotMemoryCompile(appId?: string): void {
   if (appId !== undefined) {
     const job = activeCompileJobs.get(appId);
     if (!job) return;
     job.aborted = true;
-    activeCompileJobs.delete(appId);
+    // P1-07: Never delete activeCompileJobs here; the job's finally block removes it
+    // only after rollback/state settlement completes.
     job.controller.abort(new BotMemoryError(409, 'compile_aborted'));
     return;
   }
-  for (const [key, job] of [...activeCompileJobs.entries()]) {
+  for (const job of activeCompileJobs.values()) {
     job.aborted = true;
-    activeCompileJobs.delete(key);
     job.controller.abort(new BotMemoryError(409, 'compile_aborted'));
   }
 }
@@ -1616,17 +1849,23 @@ export async function triggerBotMemoryCompile(
   const wait = triggerOpts?.wait === true;
 
   const existing = activeCompileJobs.get(appId);
-  if (existing && !existing.aborted) {
-    if (wait) {
-      return await existing.promise;
+  if (existing) {
+    if (!existing.aborted) {
+      if (wait) {
+        return await existing.promise;
+      }
+      const overview = await getBotMemoryOverview(appId, opts);
+      return {
+        ok: true,
+        started: true,
+        alreadyRunning: true,
+        overview,
+      };
     }
-    const overview = await getBotMemoryOverview(appId, opts);
-    return {
-      ok: true,
-      started: true,
-      alreadyRunning: true,
-      overview,
-    };
+    // Wait for any in-flight commit settlement of a previously aborted job before starting anew.
+    if (existing.commitPhasePromise) {
+      await existing.commitPhasePromise.catch(() => undefined);
+    }
   }
 
   // Quick check whether there is any pending work before starting a background job.
@@ -1675,6 +1914,7 @@ export async function triggerBotMemoryCompile(
     startedAt,
     controller,
     aborted: false,
+    commitPhasePromise: null,
     promise: undefined as unknown as Promise<CompileBotMemorySyncResult>,
   };
 
@@ -1689,10 +1929,16 @@ export async function triggerBotMemoryCompile(
     };
     let lastCommitSha: string | null = null;
     let lastCompiledAt = startedAt;
+    let committedBatches = 0;
 
     try {
       for (let batchIdx = 0; batchIdx < BOT_MEMORY_MAX_BATCHES_PER_RUN; batchIdx += 1) {
         if (controller.signal.aborted) {
+          if (committedBatches > 0) {
+            // An earlier batch already finished its atomic commit + state settlement;
+            // stop cleanly without starting another batch or overwriting lastError.
+            break;
+          }
           throw new BotMemoryError(409, 'compile_aborted');
         }
         const outcome = await runSingleCompileBatch(
@@ -1701,13 +1947,17 @@ export async function triggerBotMemoryCompile(
           opts,
           controller.signal,
           accumulated,
+          job,
         );
         if (!outcome.hasWork) break;
+        committedBatches += 1;
         if (outcome.commitSha) lastCommitSha = outcome.commitSha;
         lastCompiledAt = outcome.compiledAt;
         if (!outcome.queueProgressed) break;
       }
 
+      // All batch state (lastResult, lastError=null, runSeq) is already persisted;
+      // mark job idle before building the final sync overview.
       if (activeCompileJobs.get(appId) === job) {
         activeCompileJobs.delete(appId);
       }
@@ -1734,13 +1984,16 @@ export async function triggerBotMemoryCompile(
           : new BotMemoryError(502, 'compiler_failed');
 
       const replaced = activeCompileJobs.has(appId) && activeCompileJobs.get(appId) !== job;
-      if (activeCompileJobs.get(appId) === job) {
-        activeCompileJobs.delete(appId);
-      }
       if (!replaced) {
+        // P2-07: Persist failure state (lastError, lastErrorAt, runSeq) BEFORE removing
+        // the active job entry in finally so polls never observe idle + stale lastResult.
         await persistCompileFailureSafely(appId, opts, normalizedErr);
       }
       throw normalizedErr;
+    } finally {
+      if (activeCompileJobs.get(appId) === job) {
+        activeCompileJobs.delete(appId);
+      }
     }
   };
 
