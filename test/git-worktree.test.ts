@@ -468,10 +468,14 @@ describe('worktreeRoot setting', () => {
     await expect(createRepoWorktree(repo, lane())).rejects.toThrow(/not wt\/lane/);
   });
 
-  it('holds the lock of a worktree reused from an earlier root while committing', async () => {
+  it.each([true, false])('holds the lock of a worktree reused from an earlier root while committing (explicitTarget=%s)', async explicitTarget => {
     const upstream = makeUpstream('upstream');
     const repo = makeClone(upstream, 'proj');
-    const lane = () => ({ branch: 'wt/lane', worktreePath: worktreeTargetPath(repo, 'proj-wt-lane'), reuseExisting: true });
+    const lane = () => ({
+      branch: 'wt/lane',
+      ...(explicitTarget ? { worktreePath: worktreeTargetPath(repo, 'proj-wt-lane') } : {}),
+      reuseExisting: true,
+    });
     useRoot('root-a');
     const first = await createRepoWorktree(repo, lane());
     useRoot('root-b');

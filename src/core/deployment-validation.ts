@@ -247,6 +247,21 @@ export async function verifyDeploymentValidation(options: {
   environmentStamp = envStamp(env);
   const report: DeploymentValidationReport = { schemaVersion: 1, runId, candidateBuildId: candidate.buildId, status: 'passed', providers: [] };
   const providers: DeploymentValidationProvider[] = [];
+  // Bot-config semantic anchors are a host security boundary, not best-effort
+  // provider inputs. Snapshot every declared input before provider resolution so
+  // a blocked/optional carrier cannot silently drop the anchor and leave drift
+  // unmonitored. An unreadable or semantically invalid baseline fails closed.
+  for (const configuredProvider of initialConfig.providers) {
+    for (const input of configuredProvider.botConfigInputs ?? []) {
+      try {
+        const actualPath = realpathSync(input.path);
+        if (!statSync(actualPath).isFile()) fail('deployment_validation_file_invalid');
+        botConfigSnapshots.push({ input, actualPath, snapshot: snapshotDeploymentBotConfig(JSON.parse(readFileSync(actualPath, 'utf8')), input) });
+      } catch {
+        fail(`deployment_validation_file_unavailable:${configuredProvider.id}`);
+      }
+    }
+  }
   for (const configuredProvider of initialConfig.providers) {
     let provider: DeploymentValidationProvider;
     try {
@@ -257,11 +272,6 @@ export async function verifyDeploymentValidation(options: {
       resolutions.push(() => resolveRunner(configuredProvider.runner[0]!, validationEnv()) === runner[0]);
       remember(configuredProvider.suiteFile,true); remember(runner[0]!,true);
       for (const inputFile of configuredProvider.inputFiles) remember(inputFile, true);
-      for (const input of configuredProvider.botConfigInputs ?? []) {
-        const actualPath = realpathSync(input.path);
-        if (!statSync(actualPath).isFile()) fail('deployment_validation_file_invalid');
-        botConfigSnapshots.push({input,actualPath,snapshot:snapshotDeploymentBotConfig(JSON.parse(readFileSync(actualPath,'utf8')),input)});
-      }
       provider = { ...configuredProvider, suiteFile, cwd, runner };
     } catch {
       if (configuredProvider.required) fail(`deployment_validation_file_unavailable:${configuredProvider.id}`);

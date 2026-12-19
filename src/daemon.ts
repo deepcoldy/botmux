@@ -40027,7 +40027,6 @@ async function waitForManagedActivationCommit(index: number, appId: string): Pro
 export async function startDaemon(botIndex?: number): Promise<void> {
   // Fresh and strict even if an earlier module read warmed a valid TTL cache.
   readGlobalConfig({ strict: true });
-  if(!isCoreOnlyProcess())(await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   observeExecutionCapacityStartup(botIndex);
   setProjectWorkstreamPool({ findActiveBySessionId });
   if (feedbackMaintenanceActive(config.session.dataDir)) {
