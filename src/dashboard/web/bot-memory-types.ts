@@ -1,11 +1,59 @@
 export type BotMemoryCategory = 'topic' | 'preference' | 'decision' | 'entity' | 'pattern';
 export type BotMemoryEntryKind = 'page' | 'inbox' | 'meta';
 export type BotMemorySource = 'bot' | 'global' | 'none';
+export type BotMemoryScheduleMode = 'daily' | 'weekly' | 'interval';
+export type BotMemoryApprovalMode = 'manual' | 'auto';
+export type BotMemoryProposalStatus = 'pending' | 'applied' | 'rejected' | 'conflict';
 
 export interface BotMemoryAutoCompileConfig {
   enabled: boolean;
-  /** 允许范围：15–1440，默认 60 */
+  /** 调度模式：按天 / 按周 / 按间隔；缺省时旧状态兼容为 'interval' */
+  scheduleMode?: BotMemoryScheduleMode;
+  /** 'HH:MM'，daily/weekly 模式使用，默认 '22:00' */
+  time?: string;
+  /** 0=周日 .. 6=周六，weekly 模式使用（去重升序），默认 [1, 3, 5] */
+  weekdays?: number[];
+  /** IANA 时区，默认本机时区 */
+  timezone?: string;
+  /** 允许范围：15–1440，默认 60（interval 模式使用） */
   intervalMinutes: number;
+  /** 审批模式：默认 'manual'（需人工确认） */
+  approvalMode?: BotMemoryApprovalMode;
+}
+
+export interface BotMemoryProposalChange {
+  action: 'create' | 'update';
+  path: string;
+  category: BotMemoryCategory;
+  title: string;
+  summary: string;
+  sources: string[];
+  beforeBody: string;
+  afterBody: string;
+  beforeEtag: string | null;
+  diffPreview: string;
+  addedLines: number;
+  removedLines: number;
+}
+
+export interface BotMemoryProposal {
+  id: string;
+  nonce: string;
+  wikiRoot: string;
+  createdAt: string;
+  trigger: 'manual' | 'scheduled';
+  status: BotMemoryProposalStatus;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  commitSha?: string | null;
+  error?: string;
+  conflictPaths?: string[];
+  cardMessageId?: string;
+  ownerOpenId?: string;
+  processedInboxPaths: string[];
+  processedTraceSessionIds: string[];
+  skippedTraceSessionIds: string[];
+  changes: BotMemoryProposalChange[];
 }
 
 export interface BotMemoryEntrySummary {
@@ -71,6 +119,7 @@ export interface BotMemoryOverview {
   traceIncludePrivate: boolean;
   traceDir: string | null;
   autoCompile: BotMemoryAutoCompileConfig;
+  pendingProposal?: BotMemoryProposal | null;
   stats: {
     pageCount: number;             // 正式记忆数（不含 index/SCHEMA/log/inbox）
     inboxCount: number;            // 待整理便签数
@@ -159,9 +208,24 @@ export type CompileBotMemoryResponse =
 
 // PUT /settings 请求体
 export interface UpdateBotMemorySettingsRequest {
-  autoCompile?: { enabled: boolean; intervalMinutes?: number };
+  autoCompile?: {
+    enabled: boolean;
+    scheduleMode?: BotMemoryScheduleMode;
+    time?: string;
+    weekdays?: number[];
+    timezone?: string;
+    intervalMinutes?: number;
+    approvalMode?: BotMemoryApprovalMode;
+  };
   traceIncludePrivate?: boolean;
   compiledWiki?: { root: string; maxIndexLines?: number; maxIndexBytes?: number } | null;
+}
+
+// POST /proposals/:proposalId/approve|reject 响应
+export interface ResolveBotMemoryProposalResponse {
+  ok: true;
+  proposal: BotMemoryProposal;
+  overview: BotMemoryOverview;
 }
 // 响应：BotMemoryOverview & { compiledWiki?: CompiledWikiConfig | null }
 
@@ -191,6 +255,17 @@ const errors = new Set([
   'compiler_failed',
   'compile_aborted',
   'conflict',
+  'proposal_pending',
+  'proposal_conflict',
+  'proposal_not_found',
+  'proposal_not_pending',
+  'proposal_store_corrupted',
+  'invalid_proposal_id',
+  'invalid_schedule_mode',
+  'invalid_time',
+  'invalid_timezone',
+  'invalid_weekdays',
+  'invalid_approval_mode',
   'wiki_dir_not_empty',
   'global_config_unreadable',
   'deny_roots_unavailable',

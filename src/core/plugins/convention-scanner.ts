@@ -284,7 +284,16 @@ const readCardActionEndpoint = (raw: unknown): string => {
   } catch {
     throw new Error('invalid_plugin_card_actions_endpoint');
   }
-  if (decoded.includes('\\') || decoded.split('/').some(part => part === '..')) {
+  // Reject decoded `.` / `..` segments and decoded `?` / `#`. The runtime
+  // canonicalizer returns null for all of these and the reserved-endpoint matcher
+  // then fails closed; accepting them here would let one malformed endpoint
+  // collide with the whole reserved list (or be silently blocked at runtime).
+  if (
+    decoded.includes('\\')
+    || decoded.includes('?')
+    || decoded.includes('#')
+    || decoded.split('/').some(part => part === '.' || part === '..')
+  ) {
     throw new Error('plugin_card_actions_endpoint_escapes_root');
   }
   return raw;

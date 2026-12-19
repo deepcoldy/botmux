@@ -675,6 +675,17 @@ describe('drainTraexRollout', () => {
     expect(drainTraexRollout(path, 0).events).toEqual([]);
   });
 
+  it('bounds public commentary and excludes undated replays, private blocks and final candidates', () => {
+    const display = (phase: string, text: string, time?: string) => canonicalCompletion({
+      type: 'AgentMessage', phase, id: text,
+      content: [{ type: 'Reasoning', text: 'hidden' }, { type: 'Text', text }],
+    }, time);
+    writeFileSync(path, line(user('work')) + line(display('commentary', 'replayed', ''))
+      + line(display('commentary', 'x'.repeat(1200))) + line(display('final_answer', 'answer')));
+    const notes = drainTraexRollout(path, 0).events.flatMap(e => e.publicCommentary ?? []);
+    expect(notes).toEqual(['x'.repeat(399) + '…']);
+  });
+
   it('recovers a canonical final without treating commentary as completion', () => {
     const display = (text: string, phase: string) => canonicalCompletion({
       type: 'AgentMessage', id: `agent-${phase}`, phase,
@@ -682,6 +693,9 @@ describe('drainTraexRollout', () => {
     }, '2000-01-01T00:00:02.000Z');
     writeFileSync(path, line(user('work')) + line(display('still working', 'commentary')));
     const first = drainTraexRollout(path, 0);
+    expect(first.events.filter(e => e.publicCommentary)).toMatchObject([{
+      kind: 'cot', sourceTurnId: '00000000-0000-7000-8000-000000000010', publicCommentary: 'still working',
+    }]);
     expect(first.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
     appendFileSync(path, line(display('finished result', 'final_answer')) + line(taskComplete()));
     expect(drainTraexRollout(path, first.newOffset).events).toEqual([

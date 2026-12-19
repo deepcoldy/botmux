@@ -832,9 +832,11 @@ import type {
   VcMeetingImTurnOrigin,
 } from './types.js';
 import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexAppSideQuestionResult } from './services/codex-app-side-question.js';
+import { classifyToolActivity, supportsTaskSummary } from './services/task-progress-activity.js';
 import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
 import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
+import { dshTestReadyFlushBarrierContent } from './services/dsh-test-barrier.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
 import { normalizeQoderCotMarker } from './services/qoder-cot.js';
 import { OnlyLoopsRename } from './core/onlyloops-rename.js';
@@ -17985,7 +17987,10 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     || lastInitConfig?.cliId === 'codex'
     || (lastInitConfig?.cliId === 'onlyloops' && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
     const last = wellFormed[wellFormed.length - 1];
+    const toolActivity = last.kind === 'tool_call' && supportsTaskSummary(lastInitConfig?.cliId)
+      ? classifyToolActivity(last) : undefined;
     send({ type: 'turn_progress', turnId: turn.turnId,
+      ...(toolActivity ? { toolActivity } : {}),
       ...(turn.dispatchAttempt === undefined ? {} : { dispatchAttempt: turn.dispatchAttempt }),
       stage: last.kind === 'tool_call' ? 'tool_started'
       : last.kind === 'tool_result' ? 'tool_returned' : 'model_output' });
@@ -18730,6 +18735,13 @@ function publishAntigravityBackgroundReply(
 }
 
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
+  if (ev.publicCommentary && structuredBridgeIs('traex')) {
+    if (!turn.isLocal && !lastInitConfig?.adoptMode && ev.timestampMs >= WORKER_STARTED_AT_MS
+      && ev.sourceTurnId && ev.sourceTurnId === turn.sourceTurnId) {
+      send({ type: 'codex_commentary', turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, text: ev.publicCommentary });
+    }
+    return;
+  }
   if (structuredBridgeIs('antigravity')
     && (ev.antigravityBackgroundProgress || ev.antigravityProgress) && ev.assistantMessage) {
     // Ordinary tool-call narration and speculative quiet-tick background
@@ -20661,13 +20673,23 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
     const expiryAnchorMs = entry.markTimeMs > restoreNowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS
       ? restoreNowMs
       : undefined;
+    const restoredSanitized = entry.contentNormalized === undefined ? undefined
+      : normaliseForFingerprint(sanitizeClaudeInput(entry.contentNormalized));
+    const restoredExactContents = restoredSanitized && restoredSanitized !== entry.contentNormalized
+      ? [restoredSanitized]
+      : undefined;
     bridgeQueue.mark(
       entry.turnId,
       entry.fingerprint,
       entry.markTimeMs,
       entry.contentNormalized,
       entry.dispatchAttempt,
-      { restoredFromJournal: true, linkRefMode: entry.linkRefMode, ...(expiryAnchorMs !== undefined ? { expiryAnchorMs } : {}) },
+      { restoredFromJournal: true, linkRefMode: entry.linkRefMode,
+        // The journal intentionally stores the logical raw identity. Rebuild the
+        // exact transcript spelling on restore instead of adding a second durable
+        // source that could drift from contentNormalized.
+        ...(restoredExactContents ? { extraExactContents: restoredExactContents } : {}),
+        ...(expiryAnchorMs !== undefined ? { expiryAnchorMs } : {}) },
     );
   }
   bridgeOffset = drained.newOffset;
@@ -40666,7 +40688,35 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (shouldFlushInjectionsFirst(pendingInjections)) {
     void flushPendingInjections();
   } else {
-    flushPending();
+    // Test-only deterministic checkpoint for the dsh no-replay integration test.
+    // Chain after this ready edge's flush settles, then write a generation/episode
+    // scoped checkpoint frame through the SAME worker->runner channel as input;
+    // the runner serializes it after the prompt ACK operation and the fake server
+    // logs the ordered nonce. Gated to test runs + dsh, so production is unchanged.
+    // Harness-safe env read: worker-function-harness evaluates this function in a
+    // with(scope) sandbox whose `process` stub may lack `env`; short-circuit on the
+    // dsh cliId first and optional-chain so a non-dsh/harness call never throws.
+    const barrierEnabled = lastInitConfig?.cliId === 'dsh'
+      && process?.env?.BOTMUX_TEST_READY_FLUSH_BARRIER === '1';
+    const barrierGeneration = cliSpawnGeneration;
+    const barrierEpisode = activeRestartEpisode ?? 0;
+    const barrierTarget = backend;
+    const barrierAdapter = cliAdapter;
+    const readyFlushSettled = flushPending();
+    if (barrierEnabled) {
+      void Promise.resolve(readyFlushSettled).then(async () => {
+        // A guard can settle without writing (restart fence, flush re-entry, or an
+        // earlier admission hold). Never checkpoint that no-op ahead of a later
+        // replay: the eventual real flush installs the checkpoint instead.
+        if (!barrierTarget || !barrierAdapter || barrierTarget !== backend
+          || barrierGeneration !== cliSpawnGeneration || isFlushing
+          || cliRestartInProgress || hasPendingInputForFlush()) return;
+        await barrierAdapter.writeInput(
+          barrierTarget,
+          dshTestReadyFlushBarrierContent(barrierGeneration, barrierEpisode),
+        );
+      });
+    }
     if (pendingInjections.length > 0) void flushPendingInjections();
   }
 }

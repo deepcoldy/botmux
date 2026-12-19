@@ -198,6 +198,11 @@ export const messages: Record<string, string> = {
   'terminal.status.suspended.detail': 'This session is suspended, and a read-only link does not wake it. Send a message in its Lark topic, or sign in and reopen the Web Terminal, to resume it.',
 
   // ─── Card buttons ────────────────────────────────────────────────────────
+  'card.btn.execution_details': '📋 View execution details',
+  'card.btn.execution_tools': '📋 View execution details ({count} tool records)',
+  'card.action.details_unavailable': 'Execution details unavailable. Check the latest task card.',
+  'card.action.details_opening': 'Opening execution details in this conversation.',
+  'card.action.details_existing': 'Execution details are already in this conversation.',
   'card.btn.open_terminal': '🖥️ Open Web Terminal',
   'card.btn.open_writable_terminal': '🖥️ Open Writable Web Terminal',
   'card.group_join.title': 'Initial triage',
@@ -342,6 +347,9 @@ export const messages: Record<string, string> = {
   'card.status.activity_elapsed': 'Turn running for {seconds}s',
   'card.status.queued_messages': '{count} queued',
   'card.status.activity_progress_age': 'Last execution activity {seconds}s ago',
+  'card.status.codex_elapsed': 'Running for {duration}',
+  'card.status.codex_progress_now': 'Progress just now',
+  'card.status.codex_progress_age': 'Last progress {duration} ago',
   'card.status.idle': 'Awaiting input',
   'card.status.idle_silent': '✓ Turn ended (AI determined no reply was needed) · Awaiting input',
   'card.status.idle_failed': 'Failed',

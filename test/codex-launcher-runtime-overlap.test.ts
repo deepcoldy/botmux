@@ -20,6 +20,10 @@ import { codexTestLeaf, waitForCodexLauncherProcessReady, spawnSleepWorkerAfter 
 
 const supported = process.platform === 'linux' || process.platform === 'darwin';
 if (supported && !codexTestLeaf.path) console.warn(`[codex-launcher-overlap] SKIP: ${codexTestLeaf.reason}`);
+// CI must keep a foreign-name-capable sleep (see test/helpers/standalone-sleep.ts): fail loudly instead of skipping.
+if (process.env.CI && supported && !codexTestLeaf.path) {
+  throw new Error(`codex-launcher-overlap real-process cases must not be skipped in CI: ${codexTestLeaf.reason}`);
+}
 
 const children: ChildProcess[] = [];
 const roots: string[] = [];

@@ -201,6 +201,11 @@ export const messages: Record<string, string> = {
   'terminal.status.suspended.detail': '该会话当前已挂起，只读链接不会唤醒它。在飞书话题里发一条消息，或登录后重新打开 Web 终端，即可恢复会话。',
 
   // ─── Card buttons ────────────────────────────────────────────────────────
+  'card.btn.execution_details': '📋 查看执行明细',
+  'card.btn.execution_tools': '📋 查看执行明细（{count} 条工具记录）',
+  'card.action.details_unavailable': '本轮执行明细不可用，请查看最新的任务卡片。',
+  'card.action.details_opening': '正在当前会话中打开执行明细。',
+  'card.action.details_existing': '本轮执行明细已在当前会话中显示。',
   'card.btn.open_terminal': '🖥️ 打开 Web 终端',
   'card.btn.open_writable_terminal': '🖥️ 打开可操作 Web 终端',
   'card.group_join.title': '入群预排查',
@@ -345,6 +350,9 @@ export const messages: Record<string, string> = {
   'card.status.activity_elapsed': '本轮已运行 {seconds} 秒',
   'card.status.queued_messages': '排队 {count} 条',
   'card.status.activity_progress_age': '最近执行活动在 {seconds} 秒前',
+  'card.status.codex_elapsed': '已运行 {duration}',
+  'card.status.codex_progress_now': '刚刚有进展',
+  'card.status.codex_progress_age': '{duration}前有进展',
   'card.status.idle': '等待输入',
   'card.status.idle_silent': '✓ 本轮已结束（AI 判断无需回复） · 等待输入',
   'card.status.idle_failed': '执行失败',

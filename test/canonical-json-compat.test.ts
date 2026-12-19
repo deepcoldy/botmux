@@ -103,4 +103,16 @@ describe('canonical JSON persisted hash compatibility', () => {
       'sha256:82843b763b80b07b2d055fefd06c642bd680a87ab05ae5a4036d2816ac91f589',
     );
   });
+
+  it('preserves own __proto__ keys without prototype mutation or hash collisions', () => {
+    const withProto = JSON.parse('{"a":1,"__proto__":{"z":2,"a":1}}');
+    const withoutProto = { a: 1 };
+
+    expect(canonicalJsonStringify(withProto)).toBe(
+      '{"__proto__":{"a":1,"z":2},"a":1}',
+    );
+    expect(canonicalJsonStringify(withProto)).not.toBe(
+      canonicalJsonStringify(withoutProto),
+    );
+  });
 });

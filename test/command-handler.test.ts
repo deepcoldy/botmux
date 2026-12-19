@@ -801,6 +801,7 @@ vi.mock('../src/services/oncall-store.js', () => ({
   bindOncall: vi.fn(() => ({ ok: true, created: true })),
   unbindOncall: vi.fn(() => ({ ok: true })),
   getOncallStatus: vi.fn(() => undefined),
+  registerOncallTraceSettingsCoordinator: vi.fn(),
 }));
 
 // /card and /term gate on canOperate (the operator model). Default allow; tests

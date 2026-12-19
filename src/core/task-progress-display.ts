@@ -1,5 +1,6 @@
 // 运行时唯一汇聚点：按「单 Bot 覆盖 > 全局设置（默认 false，minSteps=3）」决定是否旁路读取并展示话题内任务进度。
 // 关闭时 O(1) 返回 undefined，不触发任何 transcript / SQLite I/O。
+import { supportsTaskSummary } from '../services/task-progress-activity.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
@@ -65,7 +66,7 @@ function lookupCrossProcessBotDisplayName(larkAppId: string, dataDir: string): s
  * no plan can be attributed yet. Other CLIs retain the session-wide view. */
 export function codexPlanStart(ds: DaemonSession, cliId: string | undefined,
   key?: { turnId: string; dispatchAttempt?: number }): number | null | undefined {
-  if (cliId !== 'codex' && cliId !== 'codex-app') return;
+  if (!supportsTaskSummary(cliId)) return;
   const turnId = executionDisplayTurnId(ds);
   if (!turnId) return null;
   const source = sessionExecutionSource(ds);

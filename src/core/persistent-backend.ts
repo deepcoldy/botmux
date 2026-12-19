@@ -16,7 +16,7 @@ import { getBot } from '../bot-registry.js';
 import { isRemoteBackendId, reconcilePairedBackendId } from './remote-cli-ids.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
 import { guardedRetiredTmuxPaneKillArgs, guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from '../adapters/backend/tmux-exact-pane-guard.js';
-import { HerdrBackend } from '../adapters/backend/herdr-backend.js';
+import { HerdrBackend, type HerdrAgentListing } from '../adapters/backend/herdr-backend.js';
 import { ZellijBackend } from '../adapters/backend/zellij-backend.js';
 import { ZmxBackend } from '../adapters/backend/zmx-backend.js';
 import {
@@ -308,6 +308,46 @@ export function probePersistentBackendTarget(target: PersistentBackendTarget): S
       : 'unknown';
   }
   return probePersistentSession(target.backendType, target.sessionName);
+}
+
+/**
+ * Restore-pass prober for agent-scoped Herdr targets.
+ *
+ * Probing each row on its own runs one `herdr agent list` subprocess per row,
+ * synchronously; with dozens of sessions on one shared host that blocked the
+ * daemon's main thread for tens of seconds after a restart. This lists each
+ * host once and answers every row of that host from the same snapshot, with
+ * the verdict probeAgent would derive from that listing.
+ *
+ * The caller must call `invalidate()` after anything that may hand control to
+ * other daemon work (an I/O callback could fork a worker or close a pane), so
+ * the next row lists its host again at its own decision point. Herdr state
+ * that changes after a row's snapshot is the same race the per-row probe had
+ * between its probe and the worker fork; the worker re-probes the agent before
+ * deciding to reattach. A failed listing is never cached: that row gets
+ * probeAgent's own missing-vs-unknown fallback, and the next row of the host
+ * tries to list again. Targets that are not agent-scoped go straight to
+ * probePersistentBackendTarget. Create one per restore pass; never keep it
+ * across passes.
+ */
+export function createHerdrAgentProbeBatch(): {
+  probe(target: PersistentBackendTarget): SessionProbe;
+  invalidate(): void;
+} {
+  const listings = new Map<string, HerdrAgentListing>();
+  return {
+    probe(target) {
+      if (target.backendType !== 'herdr' || !target.agentName?.trim()) {
+        return probePersistentBackendTarget(target);
+      }
+      const listing = listings.get(target.sessionName) ?? HerdrBackend.listAgents(target.sessionName);
+      if (listing.ok) listings.set(target.sessionName, listing);
+      return HerdrBackend.probeAgentInListing(target.sessionName, target.agentName, listing);
+    },
+    invalidate() {
+      listings.clear();
+    },
+  };
 }
 
 /**

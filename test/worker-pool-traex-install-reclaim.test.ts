@@ -2244,6 +2244,9 @@ describe('activation tail claim cancellation', () => {
 // Fake releases are a sleep renamed to `traex`; uutils' multicall /bin/sleep
 // (e.g. Ubuntu 26.04) refuses to run under that name.
 const sleepBin = standaloneSleep();
+if (process.platform === 'linux' && !sleepBin.path && process.env.CI) {
+  throw new Error(`traex-install-reclaim real-process cases must not be skipped in CI: ${sleepBin.reason}`);
+}
 if (process.platform === 'linux' && !sleepBin.path) {
   console.warn(`[traex-install-reclaim] real-process cases will SKIP: ${sleepBin.reason}`);
 }

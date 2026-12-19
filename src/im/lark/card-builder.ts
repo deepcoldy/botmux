@@ -46,7 +46,8 @@ import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
-import { buildTaskProgressElements, codexProgressSummary, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { supportsTaskSummary } from '../../services/task-progress-activity.js';
+import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
@@ -1221,6 +1222,17 @@ export interface WaitingCardLabel {
 
 const KNOWN_STARTUP_STAGES: ReadonlySet<string> = new Set(REMOTE_RUNNER_STARTUP_STAGES);
 
+function activityDuration(total: number, locale?: Locale): string {
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const seconds = total % 60;
+  const parts = [];
+  if (hours) parts.push(t('card.duration_hours', { hours }, locale));
+  if (minutes) parts.push(t('card.duration_minutes', { minutes }, locale));
+  if (seconds || !parts.length) parts.push(t('card.duration_seconds', { seconds }, locale));
+  return parts.join(' ');
+}
+
 function formatRemoteElapsed(ms: number | undefined, locale?: Locale): string | undefined {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 5_000) return undefined;
   const totalSec = Math.floor(ms / 1_000);
@@ -1410,18 +1422,25 @@ function pushStreamBody(
       content: elapsed ? `${elapsed} · ${hint}` : hint });
   }
   if (hasActivity) {
-    const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
-    const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
-    const hint = (cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity')
-      && (activity.progressAgeSeconds ?? activity.elapsedSeconds) >= 90
-      ? ' · ' + t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale)
-      : '';
-    const progress = activity.progressAgeSeconds === undefined ? ''
-      : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
-    const queue = activity.queuedMessages === undefined || activity.queuedMessages <= 0 ? ''
-      : ` · ${t('card.status.queued_messages', { count: activity.queuedMessages }, locale)}`;
+    const codex = supportsTaskSummary(cliId);
+    const { elapsedSeconds, progressAgeSeconds: age } = activity;
+    const parts = [codex
+      ? t('card.status.codex_elapsed', { duration: activityDuration(elapsedSeconds, locale) }, locale)
+      : t('card.status.activity_elapsed', { seconds: elapsedSeconds }, locale)];
+    if (activity.workerAlive && (!codex || age === undefined)) parts.push(t('card.status.worker_alive', undefined, locale));
+    if (age !== undefined) {
+      if (!codex) parts.push(t('card.status.activity_progress_age', { seconds: age }, locale));
+      else if (age === 0) parts.push(t('card.status.codex_progress_now', undefined, locale));
+      else parts.push(t('card.status.codex_progress_age', { duration: activityDuration(age, locale) }, locale));
+    }
+    if (activity.queuedMessages !== undefined && activity.queuedMessages > 0) {
+      parts.push(t('card.status.queued_messages', { count: activity.queuedMessages }, locale));
+    }
+    if ((cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity') && (age ?? elapsedSeconds) >= 90) {
+      parts.push(t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale));
+    }
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
-      content: `<font color='grey'>${elapsed}${worker}${progress}${queue}${hint}</font>` });
+      content: `<font color='grey'>${parts.join(' · ')}</font>` });
   }
   const todos = remoteTurnTodos(activity);
   if (todos) {
@@ -1456,27 +1475,31 @@ function pushStreamBody(
     }
     elements.push({ tag: 'hr' });
   }
-  const notes = usage?.commentary;
-  if (notes?.length && (status === 'working' || status === 'stalled' || status === 'analyzing')) {
+  const notes = usage?.commentary ?? [];
+  const supported = supportsTaskSummary(cliId);
+  const hasPlan = supported && !!usage?.taskProgress?.todos;
+  const paused = !!waiting && waiting.reason !== 'tool';
+  const tool = supported && !hasPlan && !paused && status === 'working' ? usage?.toolActivity : undefined;
+  if ((notes.length || tool) && (status === 'working' || status === 'stalled' || status === 'analyzing')) {
     // Render model prose as literal text. Never resolve mentions, images or actions.
     const note = (content: string) => ({
       tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
     });
-    const summary = (cliId === 'codex' || cliId === 'codex-app') && !usage?.taskProgress?.todos && notes.length > 1
-      ? codexProgressSummary(null, notes, locale === 'en') : undefined;
-    const showSummary = summary && summary.split('\n').length > 2;
-    if (showSummary) elements.push({ ...note(summary), element_id: `${TASK_PROGRESS_STREAM_ELEMENT_ID}_summary` });
-    else elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+    const summary = supported && !hasPlan && (notes.length > 1 || tool)
+      ? buildCodexSummaryElements(notes, locale === 'en', TASK_PROGRESS_STREAM_ELEMENT_ID, tool, paused) : [];
+    const foldAll = hasPlan || summary.length > 0 || (supported && paused);
+    if (summary.length) elements.push(...summary);
+    else if (!foldAll && notes.length) elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
       note(notes[notes.length - 1]));
-    if (notes.length > 1) elements.push({
+    if (notes.length > (foldAll ? 0 : 1)) elements.push({
       tag: 'collapsible_panel', expanded: false,
       header: {
-        title: { tag: 'plain_text', content: showSummary ? (locale === 'en' ? 'All updates' : '完整进展')
+        title: { tag: 'plain_text', content: foldAll ? (locale === 'en' ? 'All updates' : '完整进展')
           : locale === 'en' ? 'Earlier progress' : '此前进展' },
         icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
         icon_position: 'right', icon_expanded_angle: -180,
       },
-      elements: (showSummary ? notes.slice() : notes.slice(0, -1)).reverse().map(note),
+      elements: (foldAll ? notes.slice() : notes.slice(0, -1)).reverse().map(note),
     });
   }
   if (usage?.taskProgress) {
@@ -1484,7 +1507,7 @@ function pushStreamBody(
     const planElements = buildTaskProgressElements(usage.taskProgress, {
       elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
       collapsed: settledIdle,
-      codexSummary: (cliId === 'codex' || cliId === 'codex-app') && status !== 'idle',
+      codexSummary: supportsTaskSummary(cliId) && status !== 'idle',
       locale: locale === 'en' ? 'en' : 'zh',
       schemaVersion: '1.0',
     });
@@ -1625,6 +1648,13 @@ export function buildStreamingCard(
   const primaryActions: any[] = [];
   const hidden = new Set(hiddenButtons);
 
+  if (effectiveCliId === 'codex-app' && !adoptMode && cardNonce && usage?.executionDetails) {
+    const { token, count } = usage.executionDetails;
+    const label = count ? t('card.btn.execution_tools', { count }, locale) : t('card.btn.execution_details', undefined, locale);
+    primaryActions.push(callbackButton(label, 'default', {
+      action: 'open_execution_details', ...actionBase, detail_token: token,
+    }));
+  }
   if (terminalUrl && !hidden.has('terminal')) {
     primaryActions.push(urlButton(t('card.btn.open_terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
   }
@@ -1789,7 +1819,7 @@ export function buildStreamingCard(
     // Restore the pre-#3101 order without rebuilding callbacks: capability,
     // visibility, nonce and durable desired-state guards remain identical.
     const order = [
-      'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
+      'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
       'stop_turn', 'takeover', 'disconnect', 'restart', 'close',
