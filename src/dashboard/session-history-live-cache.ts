@@ -248,10 +248,17 @@ export class SessionHistoryLiveWriter {
         // a fresh cache read restores DISK_RAW_SECRET. collapseToProtected covers
         // memory/unflushed/disk and is a rare security-only disk path. A fence-only
         // frame folds to a transient fence projection so abort can restore the card.
-        if (!patched && redaction) {
+        if (redaction && !patched) {
           await this.cache.collapseToProtected(session, appId, observation.messageId, {
             transientFence: redaction.fenceOnly === true,
           });
+        } else if (redaction && patched) {
+          // Hot patch only updated memory and scheduled the long-debounced disk
+          // write. Flush the protected projection atomically before observe()
+          // resolves so an immediate restart / second cache cannot recover the old
+          // raw card from the on-disk entry. flushSessionNow retains the unflushed
+          // entry on write failure for a later retry.
+          await this.cache.flushSessionNow(session.sessionId);
         }
         // The revision invalidates the browser LRU even when the daemon snapshot
         // was cold and this frame patched nothing.
@@ -401,6 +408,12 @@ export class SessionHistoryLiveWriter {
       deferredCardIds,
       messages: [projected],
     });
+    // A protection-marked live projection must be durable before observe()
+    // resolves: mergeMessages only schedules a debounced disk write, so an
+    // immediate restart could otherwise restore the prior raw row.
+    if (protectedRedacted || fenceOnly) {
+      await this.cache.flushSessionNow(session.sessionId);
+    }
   }
 
   private isPotentialThreadSeed(message: any): boolean {

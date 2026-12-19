@@ -12,7 +12,7 @@ import {
 } from '../src/dashboard/session-history-card-cache.js';
 import { getDaemonSessionHistoryCache } from '../src/dashboard/session-history-cache.js';
 import { config } from '../src/config.js';
-import { ProtectedResultStore, type ProtectedResultContext } from '../src/services/protected-result-store.js';
+import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 import {
   MAX_MEDIA_PROXY_BYTES,
   SessionHistoryAccessRegistry,
@@ -1051,6 +1051,129 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       expect(JSON.stringify(row)).not.toContain('FIRST_PAINT_SECRET');
     } finally {
       deleteCardSnapshot('om_first_secret');
+    }
+  });
+
+  it('re-masks the fresh response when a fence begins during the slow first-paint resolve', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-late-fence', chatId: 'oc_late', scope: 'thread',
+      rootMessageId: 'om_root_late', larkAppId: 'cli_late',
+    };
+    const listSpy = vi.fn(async () => ({
+      messages: [
+        {
+          message_id: 'om_late_text', msg_type: 'text', create_time: '1732950000000',
+          root_id: 'om_root_late', sender: { id: 'ou_u', sender_type: 'user' },
+          body: { content: JSON.stringify({ text: 'LATE_PRE_FENCE_BODY' }) },
+        },
+        {
+          message_id: 'om_late_card', msg_type: 'interactive', create_time: '1732950010000',
+          root_id: 'om_root_late', sender: { id: 'cli_late', sender_type: 'app' },
+          body: { content: JSON.stringify({ elements: [[{ tag: 'text', text: '请升级至最新版本客户端' }]] }) },
+        },
+      ],
+      hasMore: false,
+    }));
+    // Gate the resolver so the fence can begin while the request is in flight.
+    let releaseResolve: () => void = () => undefined;
+    const resolveGate = new Promise<void>(resolve => { releaseResolve = resolve; });
+    const resolveSpy = vi.fn(async () => {
+      await resolveGate;
+      return { text: 'card', structuredContent: JSON.stringify({ schema: '2.0', body: { elements: [] } }) };
+    });
+    const reactionSpy = vi.fn(async () => [{ emojiType: 'OK', operatorId: 'LATE_OPERATOR_SECRET' }]);
+    let fenceActive = false;
+    const chatFenceActive = vi.fn(async () => fenceActive);
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-late-fence' ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => undefined,
+      errorText: e => String(e),
+      listSessionMessagesPage: listSpy as any,
+      resolveMergedCardContent: resolveSpy as any,
+      listMessageReactions: reactionSpy as any,
+      chatFenceActive,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      historyCache: { read: vi.fn(async () => undefined), storeRemote: vi.fn(async () => true) } as any,
+    };
+    const r = makeMockRes();
+    const request = handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-late-fence/history?includeReactions=1&cache=prefer'),
+      r.res, 'sess-late-fence', deps,
+    );
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalled(), { timeout: 5_000 });
+    // Fence starts while the resolver is blocked.
+    fenceActive = true;
+    releaseResolve();
+    await request;
+
+    expect(r.status).toBe(200);
+    // Reactions must not be fetched once the fence is observed active.
+    expect(reactionSpy).not.toHaveBeenCalledWith('cli_late', 'om_late_text', expect.anything());
+    const data = r.json();
+    expect(JSON.stringify(data)).not.toContain('LATE_PRE_FENCE_BODY');
+    expect(JSON.stringify(data)).not.toContain('LATE_OPERATOR_SECRET');
+    const textRow = data.messages.find((m: any) => m.messageId === 'om_late_text');
+    expect(textRow.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+    expect(textRow.reactions).toEqual([]);
+  });
+
+  it('covers the resolver A-side text with the redactor when B-side is an upgrade fallback', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-a-side', chatId: 'oc_aside', scope: 'thread',
+      rootMessageId: 'om_root_aside', larkAppId: 'cli_aside',
+    };
+    const upgradeFallback = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: '请升级至最新版本客户端' }] } });
+    const listSpy = vi.fn(async () => ({
+      messages: [{
+        message_id: 'om_a_side', msg_type: 'interactive', create_time: '1732950000000',
+        root_id: 'om_root_aside', sender: { id: 'cli_aside', sender_type: 'app' },
+        body: { content: upgradeFallback },
+      }],
+      hasMore: false,
+    }));
+    // Real A/B merged shape: A-side carries the secret text, B-side is fallback.
+    const resolveSpy = vi.fn(async () => ({
+      text: 'A_SIDE_FIRST_PAINT_SECRET',
+      structuredContent: upgradeFallback,
+    }));
+    const redactCardMessage = vi.fn((raw: { msg_type?: string; body?: { content?: string } }) => {
+      const content = raw?.body?.content ?? '';
+      if (content.includes('A_SIDE_FIRST_PAINT_SECRET')) {
+        return { msg_type: 'text', body: { content: 'masked-a-side' } };
+      }
+      return raw;
+    });
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-a-side' ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => undefined,
+      errorText: e => String(e),
+      listSessionMessagesPage: listSpy as any,
+      resolveMergedCardContent: resolveSpy as any,
+      redactCardMessage,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      historyCache: { read: vi.fn(async () => undefined), storeRemote: vi.fn(async () => true) } as any,
+    };
+    try {
+      const r = makeMockRes();
+      await handleSessionHistoryGet(
+        makeMockReq('/api/sessions/sess-a-side/history?cache=prefer'),
+        r.res, 'sess-a-side', deps,
+      );
+      expect(r.status).toBe(200);
+      // The boundary must be consulted for the A-side text probe.
+      expect(redactCardMessage).toHaveBeenCalled();
+      expect(JSON.stringify(r.json())).not.toContain('A_SIDE_FIRST_PAINT_SECRET');
+      expect(getCardSnapshotEntry('om_a_side')).toBeUndefined();
+    } finally {
+      deleteCardSnapshot('om_a_side');
     }
   });
 

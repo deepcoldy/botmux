@@ -51,7 +51,7 @@ import {
 } from './session-history-card-cache.js';
 import { getDaemonSessionHistoryCache, type DaemonSessionHistoryCache } from './session-history-cache.js';
 import { config } from '../config.js';
-import { ProtectedResultStore } from '../services/protected-result-store.js';
+import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
 
 // Lazily shared default protection boundary for direct reaction/card probes
 // that do not inject a checker. Reads the same durable index the daemon writer
@@ -2002,13 +2002,14 @@ export async function handleSessionHistoryGet(
           }).catch(() => null);
           let accepted = false;
           // Protected-result boundary for first-paint card resolution, mirroring
-          // /history/cards: a resolved full card may carry secret content that the
-          // list-path redaction never saw. Apply the redactor BEFORE writing the
-          // resolved snapshot or handing the card to buildStructured; fail closed
-          // (withhold + defer) when the redactor throws or masks the card.
+          // /history/cards. A real A/B resolver can return the secret in the A-side
+          // visible `text` while B-side structuredContent is only an upgrade
+          // placeholder, so probe BOTH sides before adopting any resolver output.
+          // A masked/redactor-throw result withholds the whole descriptor (never
+          // take the "preserve A-side text" fallback).
           let cardWithheld = false;
-          if (resolved?.structuredContent && !isUpgradeFallbackCardContent(resolved.structuredContent)) {
-            if (deps.redactCardMessage) {
+          if (resolved && deps.redactCardMessage) {
+            if (resolved.structuredContent) {
               try {
                 const cardProbe = deps.redactCardMessage({
                   message_id: mid,
@@ -2020,6 +2021,22 @@ export async function handleSessionHistoryGet(
                   && (cardProbe as { msg_type?: string }).msg_type === 'text') {
                   cardWithheld = true;
                 }
+              } catch {
+                cardWithheld = true;
+              }
+            }
+            // A-side plain-text summary: the general redactor returns the SAME
+            // raw reference when allowed and a fresh masked object when redacted.
+            if (!cardWithheld && typeof resolved.text === 'string' && resolved.text.length > 0) {
+              const textRaw = {
+                message_id: mid,
+                ...(session.chatId ? { chat_id: session.chatId } : {}),
+                msg_type: 'text',
+                body: { content: JSON.stringify({ text: resolved.text }) },
+              };
+              try {
+                const textProbe = deps.redactCardMessage(textRaw as never, session.chatId);
+                if (textProbe !== textRaw) cardWithheld = true;
               } catch {
                 cardWithheld = true;
               }
@@ -2069,21 +2086,38 @@ export async function handleSessionHistoryGet(
     });
     registerHistoryAccess(registry, session, structured, page.threadId);
 
+    // The slow first-paint card resolution / enrichment can span the moment a
+    // chat-wide pending fence begins. Re-query the live fence boundary AFTER the
+    // slow awaits and again immediately before sending, so a pre-fence page that
+    // crossed the fence start cannot leak its raw body or reaction operators.
+    const resolveFenceActive = async (): Promise<boolean> => {
+      if (!deps.chatFenceActive) return false;
+      try {
+        return Boolean(await deps.chatFenceActive(session.chatId));
+      } catch {
+        return true; // probe unavailable: fail closed
+      }
+    };
+    const fenceActiveBeforeReactions = await resolveFenceActive();
+
     // Protected rows must never trigger a reactions fetch: reaction operators
     // are identity-bearing content and the fresh page response bypasses the
     // browser SWR sanitizer. Exclude them up front and strip any reactions when
     // attaching below (defense in depth for a reaction map that may contain an
     // id fetched before the protection marker was known). A temporary chat-wide
     // pending fence withholds operators just like durable protection while active;
-    // the marker is cleared on a later post-fence authoritative page.
+    // the marker is cleared on a later post-fence authoritative page. When a fence
+    // started during the slow card phase, withhold EVERY row (chat-wide fence).
     const reactionWithheldIds = new Set(
       structured
-        .filter(m => m.protectedRedacted === true || m.protectionFence === true)
+        .filter(m => fenceActiveBeforeReactions || m.protectedRedacted === true || m.protectionFence === true)
         .map(m => m.messageId),
     );
-    const reactionIds = structured
-      .filter(m => !m.deleted && m.protectedRedacted !== true && m.protectionFence !== true)
-      .map(m => m.messageId);
+    const reactionIds = fenceActiveBeforeReactions
+      ? []
+      : structured
+        .filter(m => !m.deleted && m.protectedRedacted !== true && m.protectionFence !== true)
+        .map(m => m.messageId);
 
     const [enriched, reactionMap] = await Promise.all([
       enrichStructuredMessages(structured, {
@@ -2094,7 +2128,7 @@ export async function handleSessionHistoryGet(
         getUserProfile: deps.getUserProfile,
         listChatBotMembers: deps.listChatBotMembers,
       }),
-      includeReactions
+      includeReactions && reactionIds.length > 0 && !fenceActiveBeforeReactions
         ? fetchReactionsBatch(
           reactionIds,
           (mid, signal) => fetchReactions(appId, mid, signal ? { signal } : undefined),
@@ -2102,14 +2136,33 @@ export async function handleSessionHistoryGet(
         : Promise.resolve(null),
     ]);
 
-    const messages = reactionMap
-      ? enriched.map(m => reactionWithheldIds.has(m.messageId)
-        ? { ...m, reactions: [] }
-        : {
-          ...m,
-          reactions: reactionMap.get(m.messageId) ?? [],
-        })
-      : enriched.map(m => (reactionWithheldIds.has(m.messageId) ? { ...m, reactions: [] } : m));
+    // Final-mile check: a fence may have begun during the reaction/enrichment
+    // await. Collapse every outgoing row to the canonical safe projection and
+    // drop all operators rather than trust the pre-fence page.
+    const fenceActiveAtSend = fenceActiveBeforeReactions || await resolveFenceActive();
+    const collapseForActiveFence = (m: StructuredHistoryMessage): StructuredHistoryMessage => ({
+      ...m,
+      msgType: 'text',
+      content: PROTECTED_RESULT_PLACEHOLDER,
+      card: undefined,
+      children: undefined,
+      parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+      reactions: [],
+      // Preserve durable protection; only ordinary pre-fence rows become transient.
+      protectedRedacted: m.protectedRedacted === true,
+      protectionFence: true,
+    });
+
+    const messages = fenceActiveAtSend
+      ? enriched.map(collapseForActiveFence)
+      : reactionMap
+        ? enriched.map(m => reactionWithheldIds.has(m.messageId)
+          ? { ...m, reactions: [] }
+          : {
+            ...m,
+            reactions: reactionMap.get(m.messageId) ?? [],
+          })
+        : enriched.map(m => (reactionWithheldIds.has(m.messageId) ? { ...m, reactions: [] } : m));
 
     const responseBody = {
       ok: true,

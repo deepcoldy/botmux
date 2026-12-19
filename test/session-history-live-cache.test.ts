@@ -425,6 +425,86 @@ describe('daemon live session-history write-through', () => {
     expect(JSON.stringify(restored.card)).toContain('COLD_ORDINARY_CARD');
   });
 
+  it('flushes a hot durable card protection to disk before observe resolves (no-sleep restart)', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-hot-flush-d-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-hot-d',
+      turnId: 'om_hd_turn', ownerUnionId: 'on_owner', chatId: 'oc_hot_d',
+    };
+    protection.begin(ctx, 'receipt_hd', 'a'.repeat(64));
+    protection.update(ctx, 'receipt_hd', { message: { messageId: 'om_hot_card', kind: 'primary' } });
+    protection.update(ctx, 'receipt_hd', { status: 'delivered' });
+
+    const current = session('s-hot-d', 'om_root_hd', 'oc_hot_d');
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-hot-d-cache-'));
+    directories.push(directory);
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_hot_card', msgType: 'interactive', content: 'card', createTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'HOT_DISK_SECRET' }] },
+      }],
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    const writer = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    await writer.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: 'oc_hot_d', messageId: 'om_hot_card',
+      card: { schema: '2.0', elements: [] },
+    });
+    // No sleep: a brand-new cache must read the protected projection from disk.
+    const restarted = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    const snap = await restarted.read(current, 'cli_live');
+    const row = (snap?.messages as StructuredHistoryMessage[]).find(m => m.messageId === 'om_hot_card')!;
+    expect(JSON.stringify(row)).not.toContain('HOT_DISK_SECRET');
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.card).toBeUndefined();
+  });
+
+  it('flushes a hot transient fence card protection to disk before observe resolves', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-hot-flush-f-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-hot-f',
+      turnId: 'om_hf_turn', ownerUnionId: 'on_owner', chatId: 'oc_hot_f',
+    };
+    protection.begin(ctx, 'receipt_hf', 'b'.repeat(64));
+    protection.update(ctx, 'receipt_hf', { resource: 'file_hf_resource' });
+
+    const current = session('s-hot-f', 'om_root_hf', 'oc_hot_f');
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-hot-f-cache-'));
+    directories.push(directory);
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_hot_f_card', msgType: 'interactive', content: 'card', createTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'HOT_FENCE_DISK_SECRET' }] },
+      }],
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    const writer = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    await writer.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: 'oc_hot_f', messageId: 'om_hot_f_card',
+      card: { schema: '2.0', elements: [] },
+    });
+    const restarted = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    const snap = await restarted.read(current, 'cli_live');
+    const row = (snap?.messages as StructuredHistoryMessage[]).find(m => m.messageId === 'om_hot_f_card')!;
+    expect(JSON.stringify(row)).not.toContain('HOT_FENCE_DISK_SECRET');
+    expect(row.protectionFence).toBe(true);
+    expect(row.protectedRedacted).not.toBe(true);
+  });
+
   it('preserves a redactor-approved card title through the cache instead of the generic mask', async () => {
     const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-live-title-'));
     directories.push(protectRoot);
