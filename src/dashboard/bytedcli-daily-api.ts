@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { getBot } from '../bot-registry.js';
+import { loadBotConfigsCached } from '../bot-registry.js';
 import { BytedcliDailyStore } from '../services/bytedcli-daily-store.js';
 import { getBotOwner } from '../services/bot-owner-store.js';
 import { dailyLocalDate, dailyPreviousDate } from '../core/bytedcli-daily-report.js';
@@ -16,7 +16,10 @@ export async function handleBytedcliDailyApi(req: IncomingMessage, res: ServerRe
   try {
     const bot = url.searchParams.get('bot') ?? '';
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(bot)) throw new Error('invalid_daily_bot');
-    (options.validateBot ?? ((id: string) => { getBot(id); }))(bot);
+    const validateBot = options.validateBot ?? ((id: string) => {
+      if (!loadBotConfigsCached().some(config => config.larkAppId === id)) throw new Error('invalid_daily_bot');
+    });
+    validateBot(bot);
     store = options.store ?? new BytedcliDailyStore();
     if (req.method === 'GET') {
       const id = url.searchParams.get('report');
@@ -32,6 +35,9 @@ export async function handleBytedcliDailyApi(req: IncomingMessage, res: ServerRe
     const raw = await options.readBody(req, 16 * 1024);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid_daily_request');
     const body = raw as Record<string, unknown>;
+    // Body reads can wait while an administrator removes the bound Bot.
+    // Recheck immediately before the synchronous settings/request mutation.
+    validateBot(bot);
     if (req.method === 'PUT' && url.pathname === '/api/bytedcli-daily') {
       if (typeof body.expectedRevision !== 'string') throw new Error('settings_changed');
       return answer(200, store.saveSettings(bot, body.settings, body.expectedRevision));
