@@ -67,8 +67,9 @@ it('queries and exports invocation rows, opens archived session details, and rec
           ? { status: 503, json: { error: 'unavailable' } } : { json: { bots } });
         if (url.pathname === '/api/bytedcli-daily') {
           const bot = url.searchParams.get('bot') ?? ''; dailyReads.push(bot);
-          return route.fulfill({ json: { settings: { ...DEFAULT_BYTEDCLI_DAILY_SETTINGS,
-            ownerUnionId: bot === 'cli_demo' ? 'on_demo_owner' : 'on_offline_owner' }, revision: bot, reports: [] } });
+          const ownerUnionId = bot === 'cli_demo' ? 'on_demo_owner' : 'on_offline_owner';
+          return route.fulfill({ json: { settings: { ...DEFAULT_BYTEDCLI_DAILY_SETTINGS, ownerUnionId }, revision: bot, reports: [],
+            admins: [{ unionId: ownerUnionId, label: 'Fixture administrator' }], adminsComplete: true } });
         }
         if (url.pathname === '/api/bytedcli-audit') {
           auditReads.push(url.searchParams.get('bot'));
@@ -112,16 +113,16 @@ it('queries and exports invocation rows, opens archived session details, and rec
         mkdirSync(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, { recursive: true });
         await page.screenshot({ path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `bytedcli-audit-${width}.png`), fullPage: true });
       }
-      await page.getByText('每日失败报告与 owner 审批', { exact: true }).click();
+      await page.getByText('定时失败报告与 owner 审批', { exact: true }).click();
       await botPicker.selectOption('cli_offline');
       await page.getByText('没有匹配的调用记录。新调用完成后可刷新查看。', { exact: true }).waitFor();
       await expect.poll(() => auditReads.at(-1)).toBe('cli_offline');
       await expect.poll(() => dailyReads.at(-1)).toBe('cli_offline');
-      await expect.poll(() => page.getByLabel('审批 owner（union ID）').inputValue()).toBe('on_offline_owner');
+      await expect.poll(() => page.getByLabel('审批 owner（管理员）').inputValue()).toBe('on_offline_owner');
       await botPicker.selectOption('cli_demo');
       await expect.poll(() => page.locator('tbody tr').count()).toBe(3);
       await expect.poll(() => auditReads.at(-1)).toBe('cli_demo');
-      await expect.poll(() => page.getByLabel('审批 owner（union ID）').inputValue()).toBe('on_demo_owner');
+      await expect.poll(() => page.getByLabel('审批 owner（管理员）').inputValue()).toBe('on_demo_owner');
       if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) await page.locator('.bytedcli-audit-filters').screenshot({
         path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `bytedcli-audit-bot-picker-${width}.png`) });
       bots = [initialBots[1]];
@@ -129,7 +130,7 @@ it('queries and exports invocation rows, opens archived session details, and rec
       await expect.poll(() => botPicker.inputValue()).toBe('');
       await expect.poll(() => botPicker.locator('option').count()).toBe(2);
       await expect.poll(() => auditReads.at(-1)).toBe(null);
-      expect(await page.getByLabel('审批 owner（union ID）').count()).toBe(0);
+      expect(await page.getByLabel('审批 owner（管理员）').count()).toBe(0);
       bots = initialBots; botsFail = true;
       await page.getByRole('button', { name: '刷新', exact: true }).click();
       await page.getByRole('alert').waitFor();
@@ -139,7 +140,7 @@ it('queries and exports invocation rows, opens archived session details, and rec
       await page.getByRole('button', { name: '刷新', exact: true }).click();
       await expect.poll(() => botPicker.locator('option').count()).toBe(3);
       await expect.poll(() => page.getByRole('alert').count()).toBe(0);
-      await page.getByText('每日失败报告与 owner 审批', { exact: true }).click();
+      await page.getByText('定时失败报告与 owner 审批', { exact: true }).click();
       await page.getByLabel('执行身份', { exact: true }).selectOption('user');
       await expect.poll(() => page.locator('tbody tr').count()).toBe(2);
       await page.getByLabel('调用结果', { exact: true }).selectOption('failure');

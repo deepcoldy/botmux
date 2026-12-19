@@ -1,4 +1,5 @@
-import { safeDailyText, type BytedcliDailyReport, type DailyReportItem } from '../../core/bytedcli-daily-report.js';
+import { safeDailyText, dailyReportRanges, type BytedcliDailyReport, type DailyReportItem } from '../../core/bytedcli-daily-report.js';
+import { reportPeriodLabel } from '../../core/bytedcli-report-period.js';
 import type { DailyApproval } from '../../services/bytedcli-daily-store.js';
 
 export const BYTEDCLI_DAILY_ACTION_PREFIX = 'bytedcli_daily_';
@@ -21,7 +22,7 @@ function button(report: BytedcliDailyReport, page: number, action: string, text:
 }
 export function buildBytedcliDailyCard(report: BytedcliDailyReport, page: number, approvals: readonly DailyApproval[] = [], detail?: { item: string; offset: number }) {
   const selected = new Map(approvals.filter(a => a.state === 'applied' || a.state === 'ignored').flatMap(a => a.selected.map(id => [id, a.state] as const)));
-  const elements: Record<string, unknown>[] = [md(`${report.date} · ${escaped(report.timezone)}\n失败 **${report.failures}** 次，结果未知 **${report.unknown}** 次，成功 ${report.successes} 次。\nBot：${escaped(report.botAppId)} · 第 ${page + 1}/${dailyReportPages(report)} 页`),
+  const elements: Record<string, unknown>[] = [md(`${escaped(reportPeriodLabel(dailyReportRanges(report)), 800)} · ${escaped(report.timezone)}\n失败 **${report.failures}** 次，结果未知 **${report.unknown}** 次，成功 ${report.successes} 次。\nBot：${escaped(report.botAppId)} · 第 ${page + 1}/${dailyReportPages(report)} 页`),
     md('勾选并提交将修改本 Bot 的后续执行身份。机器账号的上游权限保持原状；历史调用不会自动重跑。')];
   if (detail) {
     const item = report.items.find(i => i.id === detail.item);
@@ -44,9 +45,9 @@ export function buildBytedcliDailyCard(report: BytedcliDailyReport, page: number
     }
     if (fields.length) elements.push({ tag: 'form', name: 'daily_commands', elements: [...fields,
       button(report, page, 'apply', '登记勾选项到机器身份', {}, true), button(report, page, 'ignore', '忽略勾选项 7 天', {}, true)] });
-    else elements.push(md('当天没有确定失败的调用。结果未知需要核对上游状态。'));
+    else elements.push(md('统计期间没有确定失败的调用。结果未知需要核对上游状态。'));
   }
-  return { schema: '2.0', config: { wide_screen_mode: true }, header: { title: plain('bytedcli 每日失败与身份审批'), template: 'blue' }, body: { elements } };
+  return { schema: '2.0', config: { wide_screen_mode: true }, header: { title: plain('bytedcli 失败报告与身份审批'), template: 'blue' }, body: { elements } };
 }
 /** Reject unknown fields and malformed checkbox shapes instead of treating them as approval. */
 export function parseDailySelections(raw: unknown, items: readonly DailyReportItem[]): string[] {

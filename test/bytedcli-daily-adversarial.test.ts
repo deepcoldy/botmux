@@ -39,7 +39,7 @@ function fixture() {
   });
   const send = vi.fn<BytedcliDailyRuntimeDeps['send']>(async (_owner, _report, page, _uuid, guard) => { guard(); return `om_${page}`; });
   const deps: BytedcliDailyRuntimeDeps = { botAppId: 'cli_fixture', store, scan: () => rows, policy: () => snapshot,
-    apply, send, scenario: () => ({ text: '历史输入' }), resolveOwner: async unionId => ({ unionId, openId: 'ou_owner' }) };
+    apply, send, scenario: () => ({ text: '历史输入' }), ownerStatus: () => 'valid', resolveOwner: async unionId => ({ unionId, openId: 'ou_owner' }) };
   const runtime = new BytedcliDailyRuntime(deps);
   const input = (): DailyCardSubmission => {
     const report = store.reports('cli_fixture')[0];

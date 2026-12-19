@@ -9,6 +9,7 @@ import { BytedcliDailyRuntime } from './bytedcli-daily-runtime.js';
 import { createBytedcliDailyPolicy } from './bytedcli-daily-policy.js';
 import { readSessionRowFromDisk } from './session-store.js';
 import { readSessionTurn } from './session-turns.js';
+import { reportOwnerStatus } from './bytedcli-report-admins.js';
 
 export function bytedcliDailyAuditRoots(dataDir: string, brokerRoot: string): string[] {
   const roots = [brokerRoot];
@@ -32,6 +33,7 @@ export function createBytedcliDailyHost(botAppId: string, dataDir: string) {
       return { text: `会话标题（非轮次摘要）：${session.title}`, source: `会话 ${session.scope ?? 'thread'} · ${session.chatId}` };
     },
     resolveOwner: unionId => resolveVerifiedUserIdentityByUnionId(botAppId, unionId),
+    ownerStatus: unionId => reportOwnerStatus(dataDir, botAppId, unionId),
     send: async (ownerOpenId, report, page, uuid, guard) => (await sendUserMessageReceipt(botAppId, ownerOpenId,
       JSON.stringify(buildBytedcliDailyCard(report, page, store.approvals(botAppId).filter(a => a.reportId === report.id))), 'interactive', uuid,
       { timeoutMs: 15_000 }, { beforeWrite: guard })).messageId,

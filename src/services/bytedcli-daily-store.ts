@@ -8,6 +8,7 @@ import { dailyDigest, dailyLocalDate, DEFAULT_BYTEDCLI_DAILY_SETTINGS, normalize
 import type { BytedcliInvocationView } from '../core/bytedcli-invocation-audit.js';
 import type { BytedcliOperationPolicy } from '../core/bytedcli-operation-policy-config.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
+import { normalizeReportRanges, validReportDate, type BytedcliReportRange } from '../core/bytedcli-report-period.js';
 
 export function bytedcliDailyStoreRoot(home = homedir()): string { return join(realpathSync(home), '.botmux', 'host-authority', 'bytedcli-daily'); }
 export type DailyDeliveryState = 'pending' | 'sending' | 'sent' | 'unknown';
@@ -17,6 +18,8 @@ export interface DailyApproval {
   selected: string[]; action: 'apply' | 'ignore'; state: 'applying' | 'applied' | 'ignored' | 'conflicted' | 'failed';
   expectedRevision: string; settingsRevision: string; targetPolicy?: BytedcliOperationPolicy; error?: string; createdAt: number;
 }
+export interface DailyReportRequest { token: string; ranges: BytedcliReportRange[]; settingsRevision?: string; at?: number }
+export interface DailyScheduledSlot { at: number; wall: string }
 export class BytedcliDailyStore {
   private readonly db: DatabaseSyncLike;
   constructor(readonly root = bytedcliDailyStoreRoot()) {
@@ -42,7 +45,8 @@ export class BytedcliDailyStore {
         CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,bot TEXT NOT NULL,body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS leases(bot TEXT PRIMARY KEY,token TEXT NOT NULL,until_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS requests(bot TEXT PRIMARY KEY,day TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS dismissals(bot TEXT NOT NULL,item TEXT NOT NULL,until_at INTEGER NOT NULL,PRIMARY KEY(bot,item));`);
+        CREATE TABLE IF NOT EXISTS dismissals(bot TEXT NOT NULL,item TEXT NOT NULL,until_at INTEGER NOT NULL,PRIMARY KEY(bot,item));
+        CREATE TABLE IF NOT EXISTS report_schedule(bot TEXT PRIMARY KEY,revision TEXT NOT NULL,at INTEGER NOT NULL,wall TEXT NOT NULL);`);
     } catch (error) { this.db.close(); throw error; }
   }
   close(): void { this.db.close(); }
@@ -53,16 +57,29 @@ export class BytedcliDailyStore {
   }
   settings(bot: string): { settings: BytedcliDailySettings; revision: string } {
     const row = this.db.prepare('SELECT generation,body FROM settings WHERE bot=?').get(bot) as { generation: number; body: string } | undefined;
-    const settings = row ? normalizeBytedcliDailySettings(JSON.parse(row.body)) : { ...DEFAULT_BYTEDCLI_DAILY_SETTINGS };
-    return { settings, revision: dailyDigest([row?.generation ?? 0, settings]) };
+    const raw = row ? JSON.parse(row.body) : undefined;
+    const settings = raw ? normalizeBytedcliDailySettings(raw) : normalizeBytedcliDailySettings(DEFAULT_BYTEDCLI_DAILY_SETTINGS);
+    // Project new fields without expiring already-issued legacy cards merely
+    // because this process upgraded. The next administrator save increments CAS.
+    const material = raw && !Object.hasOwn(raw, 'cron') && !Object.hasOwn(raw, 'period')
+      ? { enabled: settings.enabled, ownerUnionId: settings.ownerUnionId, time: raw.time, timezone: settings.timezone,
+        allowWrite: settings.allowWrite, allowUnknown: settings.allowUnknown } : settings;
+    return { settings, revision: dailyDigest([row?.generation ?? 0, material]) };
   }
-  saveSettings(bot: string, raw: unknown, expected: string): ReturnType<BytedcliDailyStore['settings']> {
+  saveSettings(bot: string, raw: unknown, expected: string, guard?: () => void): ReturnType<BytedcliDailyStore['settings']> {
     const settings = normalizeBytedcliDailySettings(raw);
     return this.transaction(() => {
+      guard?.();
       if (this.settings(bot).revision !== expected) throw new Error('settings_changed');
       this.db.prepare(`INSERT INTO settings(bot,generation,body) VALUES(?,1,?)
         ON CONFLICT(bot) DO UPDATE SET generation=generation+1,body=excluded.body`).run(bot, JSON.stringify(settings));
-      return this.settings(bot);
+      // Keep activation and settings atomic so a restart before the first
+      // occurrence retains its baseline and can recover a missed cron slot.
+      const saved = this.settings(bot);
+      if (settings.enabled) this.db.prepare('INSERT OR REPLACE INTO report_schedule(bot,revision,at,wall) VALUES(?,?,?,?)')
+        .run(bot, saved.revision, Date.now() - 1, '');
+      else this.db.prepare('DELETE FROM report_schedule WHERE bot=?').run(bot);
+      guard?.(); return saved;
     });
   }
   ingest(bot: string, timezone: string, rows: readonly BytedcliInvocationView[]): Set<string> {
@@ -84,23 +101,57 @@ export class BytedcliDailyStore {
     return this.db.prepare('SELECT body FROM invocations WHERE bot=? AND day=? ORDER BY id').all(bot, day)
       .map(row => JSON.parse((row as { body: string }).body));
   }
+  rangeRows(bot: string, raw: readonly BytedcliReportRange[]): BytedcliInvocationView[] {
+    const ranges = normalizeReportRanges(raw);
+    return this.db.prepare(`SELECT body FROM invocations WHERE bot=? AND (${ranges.map(() => '(day>=? AND day<=?)').join(' OR ')}) ORDER BY id`)
+      .all(bot, ...ranges.flatMap(range => [range.start, range.end])).map(row => JSON.parse((row as { body: string }).body));
+  }
+  clearDirty(bot: string, days: Iterable<string>): void {
+    this.transaction(() => { for (const day of days) this.db.prepare('DELETE FROM dirty_days WHERE bot=? AND day=?').run(bot, day); });
+  }
   report(id: string): BytedcliDailyReport | undefined {
     const row = this.db.prepare('SELECT body FROM reports WHERE id=?').get(id) as { body: string } | undefined;
     return row ? JSON.parse(row.body) : undefined;
   }
   reports(bot: string): BytedcliDailyReport[] {
-    return this.db.prepare('SELECT body FROM reports WHERE bot=? ORDER BY day DESC LIMIT 30').all(bot)
+    return this.db.prepare("SELECT body FROM reports WHERE bot=? ORDER BY json_extract(body,'$.generatedAt') DESC,day DESC LIMIT 30").all(bot)
       .map(row => JSON.parse((row as { body: string }).body));
   }
-  saveReport(raw: Omit<BytedcliDailyReport, 'nonce' | 'revision'>, resend = false): BytedcliDailyReport {
+  recentReports(bot: string, revision: string, since: number): BytedcliDailyReport[] {
+    return this.db.prepare("SELECT body FROM reports WHERE bot=? AND json_extract(body,'$.settingsRevision')=? AND json_extract(body,'$.generatedAt')>=? ORDER BY json_extract(body,'$.generatedAt') DESC")
+      .all(bot, revision, since).map(row => JSON.parse((row as { body: string }).body));
+  }
+  schedule(bot: string, revision: string): DailyScheduledSlot | undefined {
+    return (this.db.prepare('SELECT at,wall FROM report_schedule WHERE bot=? AND revision=?').get(bot, revision) as DailyScheduledSlot | null | undefined) ?? undefined;
+  }
+  adoptLegacySchedule(bot: string, revision: string, reportId: string, scheduled: DailyScheduledSlot): void {
+    this.transaction(() => {
+      const report = this.report(reportId);
+      if (this.settings(bot).revision !== revision || report?.settingsRevision !== revision) throw new Error('settings_changed');
+      this.db.prepare('INSERT OR REPLACE INTO report_schedule(bot,revision,at,wall) VALUES(?,?,?,?)').run(bot, revision, scheduled.at, scheduled.wall);
+    });
+  }
+  saveReport(raw: Omit<BytedcliDailyReport, 'nonce' | 'revision'>, resend = false,
+    completion: { scheduled?: DailyScheduledSlot; request?: string; guard?: () => void } = {}): BytedcliDailyReport {
     return this.transaction(() => {
+      completion.guard?.();
+      if ((completion.scheduled || completion.request) && this.settings(raw.botAppId).revision !== raw.settingsRevision) throw new Error('settings_changed');
       const old = this.report(raw.id);
+      const prior = completion.scheduled && this.schedule(raw.botAppId, raw.settingsRevision);
+      if (prior && (prior.at >= completion.scheduled!.at || prior.wall === completion.scheduled!.wall)) {
+        if (old) return old;
+        throw new Error('schedule_changed');
+      }
       const revision = dailyDigest({ ...raw, generatedAt: 0 });
-      this.db.prepare('DELETE FROM dirty_days WHERE bot=? AND day=?').run(raw.botAppId, raw.date);
-      if (!resend && old?.revision === revision) return old;
-      const report = { ...raw, revision, nonce: randomUUID() };
-      this.db.prepare('INSERT OR REPLACE INTO reports(id,bot,day,body) VALUES(?,?,?,?)').run(report.id, report.botAppId, report.date, JSON.stringify(report));
-      this.db.prepare('DELETE FROM deliveries WHERE report=?').run(report.id);
+      const report = !resend && old?.revision === revision ? old : { ...raw, revision, nonce: randomUUID() };
+      if (report !== old) {
+        this.db.prepare('INSERT OR REPLACE INTO reports(id,bot,day,body) VALUES(?,?,?,?)').run(report.id, report.botAppId, report.date, JSON.stringify(report));
+        this.db.prepare('DELETE FROM deliveries WHERE report=?').run(report.id);
+      }
+      if (completion.scheduled) this.db.prepare('INSERT OR REPLACE INTO report_schedule(bot,revision,at,wall) VALUES(?,?,?,?)')
+        .run(raw.botAppId, raw.settingsRevision, completion.scheduled.at, completion.scheduled.wall);
+      if (completion.request) this.completeRequest(raw.botAppId, completion.request);
+      completion.guard?.();
       return report;
     });
   }
@@ -138,6 +189,23 @@ export class BytedcliDailyStore {
     return (row?.until_at ?? 0) > now;
   }
   request(bot: string, day: string): void { this.db.prepare('INSERT OR REPLACE INTO requests(bot,day) VALUES(?,?)').run(bot, day); }
+  enqueueReport(bot: string, raw: readonly BytedcliReportRange[], settingsRevision: string, at: number, guard?: () => void): DailyReportRequest {
+    const ranges = normalizeReportRanges(raw);
+    return this.transaction(() => {
+      guard?.(); if (this.settings(bot).revision !== settingsRevision) throw new Error('settings_changed');
+      const token = JSON.stringify({ id: randomUUID(), ranges, settingsRevision, at });
+      this.request(bot, token); guard?.(); return { token, ranges, settingsRevision, at };
+    });
+  }
+  requestedReport(bot: string): DailyReportRequest | undefined {
+    const token = this.requested(bot); if (!token) return undefined;
+    if (validReportDate(token)) return { token, ranges: [{ start: token, end: token }] };
+    try {
+      const raw = JSON.parse(token);
+      if (typeof raw.id !== 'string' || typeof raw.settingsRevision !== 'string' || !Number.isFinite(raw.at)) throw new Error();
+      return { token, ranges: normalizeReportRanges(raw.ranges), settingsRevision: raw.settingsRevision, at: raw.at };
+    } catch { throw new Error('invalid_report_request'); }
+  }
   requested(bot: string): string | undefined {
     return (this.db.prepare('SELECT day FROM requests WHERE bot=?').get(bot) as { day: string } | undefined)?.day;
   }

@@ -1,4 +1,4 @@
-import { dailyDigest, dailyDueDate, dailyCommandCandidate, buildBytedcliDailyReport,
+import { dailyDigest, dailyDueDate, dailyLocalDate, dailyReportId, dailyReportRanges, dailyCommandCandidate, buildBytedcliDailyReport,
   type DailyPolicySnapshot, type BytedcliDailyReport, type BytedcliDailySettings } from '../core/bytedcli-daily-report.js';
 import type { BytedcliInvocationView } from '../core/bytedcli-invocation-audit.js';
 import type { BytedcliOperationPolicy } from '../core/bytedcli-operation-policy-config.js';
@@ -7,6 +7,7 @@ import { withBytedcliRegistrySync } from '../core/bytedcli-registry-context.js';
 import { buildBytedcliDailyCard, dailyReportPages, dailyReportPageItems, parseDailySelections } from '../im/lark/bytedcli-daily-card.js';
 import { BytedcliDailyStore, type DailyApproval } from './bytedcli-daily-store.js';
 import { dailyTargetPolicy } from './bytedcli-daily-policy.js';
+import { latestReportCronSlot, reportCronWallTime, reportRangeContains, resolveReportRanges, type BytedcliReportRange } from '../core/bytedcli-report-period.js';
 
 export interface BytedcliDailyRuntimeDeps {
   botAppId: string;
@@ -17,6 +18,7 @@ export interface BytedcliDailyRuntimeDeps {
   apply: (target: BytedcliOperationPolicy, expected: string, guard: () => void) => Promise<void>;
   scenario: (row: BytedcliInvocationView) => { text: string; source?: string };
   resolveOwner: (unionId: string) => Promise<{ openId: string; unionId: string } | undefined>;
+  ownerStatus: (unionId: string) => 'valid' | 'invalid' | 'unverified';
   send: (ownerOpenId: string, report: BytedcliDailyReport, page: number, uuid: string, guard: () => void) => Promise<string>;
 }
 export interface DailyCardSubmission {
@@ -51,7 +53,12 @@ export class BytedcliDailyRuntime {
     if (!current.settings.enabled || current.revision !== report.settingsRevision || current.settings.ownerUnionId !== report.ownerUnionId
       || !saved || saved.nonce !== report.nonce || saved.revision !== report.revision) throw new Error('daily_card_expired');
     if (this.now() - report.generatedAt > 7 * 86_400_000) throw new Error('daily_card_expired');
+    this.checkOwner(report.ownerUnionId);
     if (checkPolicy && this.deps.policy().revision !== report.configRevision) throw new Error('config_changed');
+  }
+  private checkOwner(unionId: string): void {
+    const status = this.deps.ownerStatus(unionId);
+    if (status !== 'valid') throw new Error(status === 'invalid' ? 'daily_owner_not_admin' : 'daily_admin_unverified');
   }
   private revalidatedPolicy(report: BytedcliDailyReport, selected: readonly string[], snapshot: DailyPolicySnapshot,
     settings: BytedcliDailySettings): BytedcliOperationPolicy {
@@ -105,8 +112,9 @@ export class BytedcliDailyRuntime {
       }
     } catch { return settle('conflicted', 'candidate_not_authorized'); }
     try {
+      this.checkOwner(approval.ownerUnionId);
       await this.deps.apply(approval.targetPolicy, approval.expectedRevision, () => {
-        guard(); const latest = this.store.settings(this.bot);
+        guard(); this.checkOwner(approval.ownerUnionId); const latest = this.store.settings(this.bot);
         if (!latest.settings.enabled || latest.revision !== approval.settingsRevision || latest.settings.ownerUnionId !== approval.ownerUnionId) throw new Error('daily_card_expired');
       });
       guard();
@@ -123,33 +131,48 @@ export class BytedcliDailyRuntime {
       for (const approval of this.store.approvals(this.bot)) if (approval.state === 'applying') await this.finishApproval(approval, guard);
       const { settings, revision } = this.store.settings(this.bot);
       if (!settings.enabled) return;
-      const requested = this.store.requested(this.bot), date = requested ?? dailyDueDate(this.now(), settings);
-      if (!date) return;
-      const id = dailyDigest([this.bot, date, settings.timezone]);
-      let report = this.store.report(id);
-      if (requested || !report || this.now() - this.lastScan >= 15 * 60_000) {
+      this.checkOwner(settings.ownerUnionId);
+      const check = () => { guard(); if (this.store.settings(this.bot).revision !== revision) throw new Error('settings_changed'); this.checkOwner(settings.ownerUnionId); };
+      let requested = this.store.requestedReport(this.bot);
+      if (requested?.settingsRevision && requested.settingsRevision !== revision) { this.store.completeRequest(this.bot, requested.token); requested = undefined; }
+      const now = this.now(), slot = latestReportCronSlot(settings.cron, settings.timezone, now), cursor = this.store.schedule(this.bot, revision);
+      let scheduled = !requested && slot !== undefined && (cursor ? slot > cursor.at && reportCronWallTime(slot, settings.timezone) !== cursor.wall : !!dailyDueDate(now, settings))
+        ? { at: slot, wall: reportCronWallTime(slot, settings.timezone) } : undefined;
+      const ranges = requested?.ranges ?? (scheduled ? resolveReportRanges(settings.period, dailyLocalDate(scheduled.at, settings.timezone)) : undefined);
+      let report = ranges && this.store.report(dailyReportId(this.bot, ranges, settings.timezone));
+      // A legacy single-day snapshot already represents today's planned run.
+      if (!cursor && scheduled && !requested && report && report.scheduledAt === undefined && report.generatedAt >= scheduled.at
+        && report.settingsRevision === revision && report.ownerUnionId === settings.ownerUnionId) {
+        check(); this.store.adoptLegacySchedule(this.bot, revision, report.id, scheduled); scheduled = undefined;
+      }
+      if (requested || scheduled || this.now() - this.lastScan >= 15 * 60_000 && this.store.recentReports(this.bot, revision, this.now() - 7 * 86_400_000).length) {
         const rows = this.deps.scan(); guard();
         const dirty = this.store.ingest(this.bot, settings.timezone, rows);
         const snapshot = this.deps.policy();
-        const rebuild = (day: string, previous?: BytedcliDailyReport, resend = false) => {
+        const rebuild = (periods: BytedcliReportRange[], previous?: BytedcliDailyReport, resend = false,
+          completion: Parameters<BytedcliDailyStore['saveReport']>[2] = {}, plannedAt?: number) => {
           // Previously captured scene text remains tied to the same invocation when session titles change.
           const scenes = new Map(previous?.items.flatMap(item => item.invocations.map(v => [v.id, { text: v.scenario, source: v.source }] as const)) ?? []);
-          const built = buildBytedcliDailyReport({ botAppId: this.bot, date: day, settings, settingsRevision: revision, snapshot,
-            rows: this.store.rows(this.bot, day), now: this.now(), scenario: row => scenes.get(row.invocationId ?? '') ?? this.deps.scenario(row) });
+          const legacy = previous && !previous.ranges && periods.length === 1 && periods[0].start === periods[0].end;
+          const source = periods.length === 1 && periods[0].start === periods[0].end ? this.store.rows(this.bot, periods[0].end) : this.store.rangeRows(this.bot, periods);
+          const built = buildBytedcliDailyReport({ botAppId: this.bot, date: periods.at(-1)!.end, ...(!legacy ? { ranges: periods } : {}),
+            ...(plannedAt !== undefined ? { scheduledAt: plannedAt } : {}), settings, settingsRevision: revision, snapshot,
+            rows: source, now: this.now(), scenario: row => scenes.get(row.invocationId ?? '') ?? this.deps.scenario(row) });
           for (const item of built.items) if (this.store.dismissed(this.bot, item.id, this.now())) { item.change = undefined; item.blockedReason = 'ignored'; }
-          guard(); if (this.store.settings(this.bot).revision !== revision) throw new Error('settings_changed');
-          return this.store.saveReport(built, resend);
+          check(); return this.store.saveReport(built, resend, { ...completion, guard: check });
         };
-        report = rebuild(date, report, !!requested);
-        for (const old of this.store.reports(this.bot)) if (old.date !== date && dirty.has(old.date) && old.settingsRevision === revision
-          && old.timezone === settings.timezone && this.now() - old.generatedAt <= 7 * 86_400_000) rebuild(old.date, old);
+        if (ranges && (requested || scheduled || report && [...dirty].some(day => reportRangeContains(ranges, day)))) report = rebuild(ranges, report, !!requested || !!scheduled,
+          { ...(scheduled ? { scheduled } : {}), ...(requested ? { request: requested.token } : {}) }, scheduled?.at ?? requested?.at ?? report?.scheduledAt);
+        for (const old of this.store.recentReports(this.bot, revision, this.now() - 7 * 86_400_000)) if (old.id !== report?.id && [...dirty].some(day => reportRangeContains(dailyReportRanges(old), day))
+          && old.settingsRevision === revision && old.timezone === settings.timezone && this.now() - old.generatedAt <= 7 * 86_400_000)
+          rebuild(dailyReportRanges(old), old, false, {}, old.scheduledAt);
+        check(); this.store.clearDirty(this.bot, dirty);
         this.lastScan = this.now();
-        if (requested) this.store.completeRequest(this.bot, requested);
       }
       // Pending historical corrections survive a failed send or process restart.
-      const pending = this.store.reports(this.bot).filter(old => old.id !== report!.id && old.settingsRevision === revision
+      const pending = this.store.recentReports(this.bot, revision, this.now() - 7 * 86_400_000).filter(old => old.id !== report?.id && old.settingsRevision === revision
         && this.now() - old.generatedAt <= 7 * 86_400_000);
-      for (const current of [report, ...pending]) await this.deliverReport(current, guard);
+      for (const current of [...(report ? [report] : []), ...pending]) await this.deliverReport(current, guard);
     });
   }
   private async deliverReport(report: BytedcliDailyReport, guard: () => void): Promise<void> {

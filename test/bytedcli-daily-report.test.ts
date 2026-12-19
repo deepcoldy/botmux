@@ -24,6 +24,23 @@ function report(rows: BytedcliInvocationView[], policy = snapshot()) {
     rows, now: Date.parse('2026-12-20T01:00Z'), scenario: () => ({ text: '创建发布需求的 MR', source: '消息 turn-A' }) });
 }
 describe('daily bytedcli report behavior', () => {
+  it('aggregates overlapping multi-day ranges once and gives the period a stable identity', () => {
+    const ranges = [{ start: '2026-12-17', end: '2026-12-18' }, { start: '2026-12-18', end: '2026-12-19' }];
+    const first = { ...row, timestamp: '2026-12-17T10:00:00Z', invocationId: 'first' };
+    const last = { ...row, timestamp: '2026-12-19T10:00:00Z', requestId: 'last', invocationId: 'last' };
+    const result = buildBytedcliDailyReport({ botAppId: 'cli_fixture', date: '2026-12-19', ranges, settings, settingsRevision: 'settings-A',
+      snapshot: snapshot(), rows: [first, last, last], now: Date.parse('2026-12-20T01:00Z'), scenario: () => ({ text: 'Fixture' }) });
+    expect(result.failures).toBe(2);
+    expect(result.items[0].invocations).toHaveLength(2);
+    expect(result.ranges).toEqual([{ start: '2026-12-17', end: '2026-12-19' }]);
+    expect(buildBytedcliDailyReport({ botAppId: 'cli_fixture', date: '2026-12-19', ranges: result.ranges, settings, settingsRevision: 'settings-A',
+      snapshot: snapshot(), rows: [], now: 0, scenario: () => ({ text: '' }) }).id).toBe(result.id);
+  });
+  it('migrates legacy wall time to cron without changing enabled state or approval scope', () => {
+    const migrated = normalizeBytedcliDailySettings({ enabled: true, ownerUnionId: 'on_fixture', time: '14:35', timezone: 'Asia/Shanghai', allowWrite: false, allowUnknown: true });
+    expect(migrated).toEqual({ enabled: true, ownerUnionId: 'on_fixture', cron: '35 14 * * *', period: { kind: 'recent-days', days: 1 },
+      timezone: 'Asia/Shanghai', allowWrite: false, allowUnknown: true });
+  });
   it('requires write approval for the full conditional declaration even when the observed invocation was read-only', () => {
     const p = snapshot(), argv = ['--site', 'cn', 'service', 'inspect', '--dry-run'];
     p.botPolicy = withBytedcliRegistrySync(p.registry, () => parseBytedcliOperationPolicy({ schema: 'botmux.bytedcli-operation-policy.v2',

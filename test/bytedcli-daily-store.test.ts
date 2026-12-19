@@ -4,10 +4,40 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BytedcliDailyStore, bytedcliDailyStoreRoot } from '../src/services/bytedcli-daily-store.js';
 import { DEFAULT_BYTEDCLI_DAILY_SETTINGS } from '../src/core/bytedcli-daily-report.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { createHash } from 'node:crypto';
 const roots: string[] = [], stores: BytedcliDailyStore[] = [];
 function fixture() { const root = mkdtempSync(join(tmpdir(), 'daily-store-')); roots.push(root); const store = new BytedcliDailyStore(root); stores.push(store); return { root, store }; }
 afterEach(() => { stores.splice(0).forEach(s => s.close()); roots.splice(0).forEach(r => rmSync(r, { recursive: true, force: true })); });
 describe('durable bytedcli daily store', () => {
+  it('preserves a stored legacy settings revision while projecting cron and periods', () => {
+    const { root, store } = fixture(), db = openDatabaseSyncOrThrow(join(root, 'daily.sqlite'));
+    const old = { enabled: true, ownerUnionId: 'on_owner', time: '10:15', timezone: 'Asia/Shanghai', allowWrite: false, allowUnknown: false };
+    db.prepare('INSERT INTO settings(bot,generation,body) VALUES(?,?,?)').run('cli_fixture', 2, JSON.stringify(old)); db.close();
+    expect(store.settings('cli_fixture').settings.cron).toBe('15 10 * * *');
+    expect(store.settings('cli_fixture').revision).toBe(createHash('sha256').update(JSON.stringify([2, old])).digest('hex'));
+  });
+  it('commits reports and schedule cursors together and does not rotate a duplicate slot', () => {
+    const { store } = fixture(), settings = store.settings('cli_fixture');
+    const raw = { id: 'fixture-report', botAppId: 'cli_fixture', date: '2026-12-18', timezone: 'Asia/Shanghai', ownerUnionId: 'on_owner',
+      settingsRevision: settings.revision, configRevision: 'config', generatedAt: 1000, failures: 0, successes: 0, unknown: 0, items: [] };
+    const scheduled = { at: 1000, wall: '2026-12-19T09:00' };
+    expect(() => store.saveReport(raw, true, { scheduled, guard: () => { if (store.report(raw.id)) throw Error('settings_changed'); } })).toThrow('settings_changed');
+    expect(store.report(raw.id)).toBeUndefined(); expect(store.schedule('cli_fixture', settings.revision)).toBeUndefined();
+    const saved = store.saveReport(raw, true, { scheduled });
+    expect(store.schedule('cli_fixture', settings.revision)).toEqual(scheduled);
+    expect(store.saveReport(raw, true, { scheduled }).nonce).toBe(saved.nonce);
+  });
+  it('does not erase a later manual range request while completing an earlier report', () => {
+    const { store } = fixture(), settings = store.settings('cli_fixture');
+    const first = store.enqueueReport('cli_fixture', [{ start: '2026-12-01', end: '2026-12-03' }], settings.revision, 1000);
+    store.enqueueReport('cli_fixture', [{ start: '2026-12-10', end: '2026-12-12' }], settings.revision, 2000);
+    const newer = store.requestedReport('cli_fixture')!;
+    const raw = { id: 'fixture-report', botAppId: 'cli_fixture', date: '2026-12-03', timezone: 'Asia/Shanghai', ownerUnionId: 'on_owner',
+      settingsRevision: settings.revision, configRevision: 'config', generatedAt: 1000, failures: 0, successes: 0, unknown: 0, items: [], ranges: first.ranges };
+    store.saveReport(raw, true, { request: first.token });
+    expect(store.requestedReport('cli_fixture')).toEqual(newer);
+  });
   it('uses the physical HOME for a host selected through a symlink', () => {
     const { root } = fixture(), alias = join(root, 'home-alias'); symlinkSync(root, alias);
     const selected = bytedcliDailyStoreRoot(alias), actual = new BytedcliDailyStore(selected); stores.push(actual);
@@ -17,7 +47,7 @@ describe('durable bytedcli daily store', () => {
   it('serializes settings writers and rejects stale A-B-A forms', () => {
     const { root, store } = fixture(), peer = new BytedcliDailyStore(root); stores.push(peer);
     const first = store.settings('cli_fixture');
-    const second = store.saveSettings('cli_fixture', { ...first.settings, time: '10:00' }, first.revision);
+    const second = store.saveSettings('cli_fixture', { ...first.settings, cron: '0 10 * * *' }, first.revision);
     peer.saveSettings('cli_fixture', first.settings, second.revision);
     expect(store.settings('cli_fixture').settings).toEqual(first.settings);
     expect(() => store.saveSettings('cli_fixture', first.settings, first.revision)).toThrow('settings_changed');

@@ -31,6 +31,7 @@ async function request(f: ReturnType<typeof fixture>, method: string, body?: unk
     writeHead: (code: number) => { status = code; }, end: (data: string) => { output = data; },
   } as never, new URL(`http://local/api/bytedcli-daily${path}?bot=cli_fixture`), {
     hostAdmin: true, csrfValid: true, dataDir: f.root, store: f.store,
+    readAdmins: () => ({ complete: true, admins: ['on_owner', 'on_old', 'on_new'].map(unionId => ({ unionId, label: unionId })) }),
     now: () => Date.now(), readBody: readBody ?? (async () => body),
   });
   return { status, body: JSON.parse(output) };
@@ -109,16 +110,16 @@ describe('daily administration bound configuration interleavings', () => {
   });
 
   it('retains one durable generate request when queue persistence succeeds but acknowledgement fails', async () => {
-    const f = fixture(), saved = await enable(f), queue = f.store.request.bind(f.store);
-    vi.spyOn(f.store, 'request').mockImplementation((bot, date) => {
-      queue(bot, date); throw new Error('request_ack_lost');
+    const f = fixture(), saved = await enable(f), queue = f.store.enqueueReport.bind(f.store);
+    vi.spyOn(f.store, 'enqueueReport').mockImplementation((...args) => {
+      queue(...args); throw new Error('request_ack_lost');
     });
     expect((await request(f, 'POST', { date: '2026-12-18', expectedRevision: saved.body.revision }, '/generate')).status).toBe(503);
     const peer = new BytedcliDailyStore(f.root); stores.push(peer);
-    expect(peer.requested('cli_fixture')).toBe('2026-12-18');
+    expect(peer.requestedReport('cli_fixture')?.ranges).toEqual([{ start: '2026-12-18', end: '2026-12-18' }]);
     vi.restoreAllMocks();
     expect((await request(f, 'POST', { date: '2026-12-18', expectedRevision: saved.body.revision }, '/generate')).status).toBe(202);
-    expect(peer.requested('cli_fixture')).toBe('2026-12-18');
-    peer.completeRequest('cli_fixture', '2026-12-18'); expect(f.store.requested('cli_fixture')).toBeUndefined();
+    expect(peer.requestedReport('cli_fixture')?.ranges).toEqual([{ start: '2026-12-18', end: '2026-12-18' }]);
+    peer.completeRequest('cli_fixture', peer.requested('cli_fixture')!); expect(f.store.requested('cli_fixture')).toBeUndefined();
   });
 });

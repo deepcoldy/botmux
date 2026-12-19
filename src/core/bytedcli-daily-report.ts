@@ -9,43 +9,47 @@ import { bytedcliCommandFlagArity, type BytedcliCustomCommandRule } from './byte
 import { bytedcliAuditCommand } from './bytedcli-audit-command.js';
 import { maskCredentialShapes } from './stuck-page-catalog.js';
 import { redactJwtRuns } from './credential-shapes.js';
+import { latestReportCronSlot, normalizeReportPeriod, normalizeReportRanges, reportCron, reportRangeContains, reportLocalDate,
+  type BytedcliReportPeriod, type BytedcliReportRange } from './bytedcli-report-period.js';
 
 export const dailyDigest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex');
 export interface BytedcliDailySettings {
   enabled: boolean;
   ownerUnionId: string;
-  time: string;
+  cron: string;
+  period: BytedcliReportPeriod;
   timezone: string;
   allowWrite: boolean;
   allowUnknown: boolean;
 }
 export const DEFAULT_BYTEDCLI_DAILY_SETTINGS: BytedcliDailySettings = {
-  enabled: false, ownerUnionId: '', time: '09:00', timezone: 'Asia/Shanghai', allowWrite: false, allowUnknown: false,
+  enabled: false, ownerUnionId: '', cron: '0 9 * * *', period: { kind: 'recent-days', days: 1 }, timezone: 'Asia/Shanghai', allowWrite: false, allowUnknown: false,
 };
 export function normalizeBytedcliDailySettings(raw: unknown): BytedcliDailySettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid_daily_settings');
   const v = raw as Record<string, unknown>;
-  if (Object.keys(v).some(key => !Object.hasOwn(DEFAULT_BYTEDCLI_DAILY_SETTINGS, key))
+  const legacy = !Object.hasOwn(v, 'cron') && !Object.hasOwn(v, 'period');
+  if (Object.keys(v).some(key => !Object.hasOwn(DEFAULT_BYTEDCLI_DAILY_SETTINGS, key) && !(legacy && key === 'time'))
     || ['enabled', 'allowWrite', 'allowUnknown'].some(key => typeof v[key] !== 'boolean')
     || typeof v.ownerUnionId !== 'string' || v.ownerUnionId !== '' && !/^on_[A-Za-z0-9_-]{1,128}$/.test(v.ownerUnionId)
-    || v.enabled && !v.ownerUnionId || typeof v.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v.time)
+    || v.enabled && !v.ownerUnionId || legacy && (typeof v.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v.time))
     || typeof v.timezone !== 'string' || v.timezone.length > 64) throw new Error('invalid_daily_settings');
   try { new Intl.DateTimeFormat('en', { timeZone: v.timezone }).format(); } catch { throw new Error('invalid_daily_settings'); }
-  return { enabled: v.enabled as boolean, ownerUnionId: v.ownerUnionId, time: v.time, timezone: v.timezone,
+  const cron = legacy ? `${Number((v.time as string).slice(3))} ${Number((v.time as string).slice(0, 2))} * * *` : v.cron;
+  const period = legacy ? { kind: 'recent-days' as const, days: 1 } : normalizeReportPeriod(v.period);
+  return { enabled: v.enabled as boolean, ownerUnionId: v.ownerUnionId, cron: reportCron(cron, v.timezone).expression, period, timezone: v.timezone,
     allowWrite: v.allowWrite as boolean, allowUnknown: v.allowUnknown as boolean };
 }
 export function dailyLocalDate(at: number | string, timezone: string): string {
-  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(at));
-  const get = (type: string) => parts.find(p => p.type === type)?.value;
-  return `${get('year')}-${get('month')}-${get('day')}`;
+  return reportLocalDate(at, timezone);
 }
 export function dailyPreviousDate(date: string): string {
   return new Date(Date.parse(date + 'T12:00:00Z') - 86_400_000).toISOString().slice(0, 10);
 }
 export function dailyDueDate(now: number, settings: BytedcliDailySettings): string | undefined {
-  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: settings.timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now);
-  const time = `${parts.find(p => p.type === 'hour')?.value}:${parts.find(p => p.type === 'minute')?.value}`;
-  return time >= settings.time ? dailyPreviousDate(dailyLocalDate(now, settings.timezone)) : undefined;
+  const slot = latestReportCronSlot(settings.cron, settings.timezone, now);
+  return slot !== undefined && dailyLocalDate(slot, settings.timezone) === dailyLocalDate(now, settings.timezone)
+    ? dailyPreviousDate(dailyLocalDate(slot, settings.timezone)) : undefined;
 }
 export function safeDailyText(text: string, max = 300): string {
   return maskCredentialShapes(redactJwtRuns(text)).replace(/\bBearer\s+\S+/gi, '[REDACTED]')
@@ -91,6 +95,15 @@ export interface BytedcliDailyReport {
   settingsRevision: string; configRevision: string; nonce: string; revision: string;
   generatedAt: number; failures: number; unknown: number; successes: number;
   items: DailyReportItem[];
+  ranges?: BytedcliReportRange[];
+  scheduledAt?: number;
+}
+export function dailyReportRanges(report: Pick<BytedcliDailyReport, 'date' | 'ranges'>): BytedcliReportRange[] {
+  return report.ranges ?? [{ start: report.date, end: report.date }];
+}
+export function dailyReportId(bot: string, ranges: readonly BytedcliReportRange[], timezone: string): string {
+  return dailyDigest(ranges.length === 1 && ranges[0].start === ranges[0].end
+    ? [bot, ranges[0].end, timezone] : [bot, ranges, timezone]);
 }
 export function dailyCommandCandidate(row: BytedcliInvocationView, botAppId: string,
   snapshot: DailyPolicySnapshot, settings: BytedcliDailySettings): Pick<DailyReportItem, 'path' | 'operationId' | 'effect' | 'change' | 'blockedReason'> {
@@ -146,12 +159,17 @@ export function dailyCommandCandidate(row: BytedcliInvocationView, botAppId: str
 export function buildBytedcliDailyReport(input: {
   botAppId: string; date: string; settings: BytedcliDailySettings; settingsRevision: string;
   snapshot: DailyPolicySnapshot; rows: readonly BytedcliInvocationView[]; now: number;
+  ranges?: BytedcliReportRange[]; scheduledAt?: number;
   scenario: (row: BytedcliInvocationView) => { text: string; source?: string };
 }): Omit<BytedcliDailyReport, 'nonce' | 'revision'> {
-  const groups = new Map<string, DailyReportItem>(); let failures = 0, unknown = 0, successes = 0;
+  const ranges = normalizeReportRanges(input.ranges ?? [{ start: input.date, end: input.date }]);
+  const groups = new Map<string, DailyReportItem>(), seen = new Set<string>(); let failures = 0, unknown = 0, successes = 0;
   for (const row of input.rows) {
     if (row.botAppId !== input.botAppId || !Number.isFinite(Date.parse(row.startedAt ?? row.timestamp))
-      || dailyLocalDate(row.startedAt ?? row.timestamp, input.settings.timezone) !== input.date) continue;
+      || !reportRangeContains(ranges, dailyLocalDate(row.startedAt ?? row.timestamp, input.settings.timezone))) continue;
+    const invocationId = row.invocationId ?? dailyDigest([row.botAppId, row.sessionId, row.requestId]);
+    if (seen.has(invocationId)) continue;
+    seen.add(invocationId);
     if (row.success === true) { successes++; continue; }
     if (row.success !== false || row.outcome === 'write_outcome_unknown') { unknown++; continue; }
     failures++;
@@ -167,8 +185,9 @@ export function buildBytedcliDailyReport(input: {
     group.count++; group.sessions = new Set(group.invocations.map(v => v.sessionId)).size;
     if (!candidate.change) { group.change = undefined; group.blockedReason = candidate.blockedReason; }
   }
-  return { id: dailyDigest([input.botAppId, input.date, input.settings.timezone]), botAppId: input.botAppId,
-    date: input.date, timezone: input.settings.timezone, ownerUnionId: input.settings.ownerUnionId,
+  return { id: dailyReportId(input.botAppId, ranges, input.settings.timezone), botAppId: input.botAppId,
+    date: ranges.at(-1)!.end, ...(input.ranges ? { ranges } : {}), ...(input.scheduledAt !== undefined ? { scheduledAt: input.scheduledAt } : {}),
+    timezone: input.settings.timezone, ownerUnionId: input.settings.ownerUnionId,
     settingsRevision: input.settingsRevision, configRevision: input.snapshot.revision, generatedAt: input.now,
     failures, unknown, successes, items: [...groups.values()].sort((a, b) => b.count - a.count || a.id.localeCompare(b.id)) };
 }

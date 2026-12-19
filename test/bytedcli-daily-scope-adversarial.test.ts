@@ -66,7 +66,7 @@ function fixture(options: { declarations?: readonly BytedcliCustomCommandRule[];
   const apply = vi.fn<BytedcliDailyRuntimeDeps['apply']>(policy.apply);
   const send = vi.fn<BytedcliDailyRuntimeDeps['send']>(async (_owner, _report, page, _uuid, guard) => { guard(); return `om_scope_${page}`; });
   const deps: BytedcliDailyRuntimeDeps = { botAppId: 'cli_fixture', store, scan: () => rows, policy: policy.read, apply, send,
-    scenario: () => ({ text: '审查服务状态' }), resolveOwner: async unionId => ({ unionId, openId: 'ou_owner' }) };
+    scenario: () => ({ text: '审查服务状态' }), ownerStatus: () => 'valid', resolveOwner: async unionId => ({ unionId, openId: 'ou_owner' }) };
   const runtime = new Runtime(deps);
   const input = (): DailyCardSubmission => {
     const report = store.reports('cli_fixture')[0];

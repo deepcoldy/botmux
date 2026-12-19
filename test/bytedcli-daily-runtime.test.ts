@@ -24,7 +24,7 @@ function fixture(overrides: Partial<BytedcliDailyRuntimeDeps> = {}) {
   const apply = vi.fn(async (target, _expected, guard) => { guard(); snapshot = { ...snapshot, botPolicy: target, revision: 'config-B' }; });
   const send = vi.fn(async (_owner, _report, page, _uuid, guard) => { guard(); return `om_page_${page}`; });
   const deps: BytedcliDailyRuntimeDeps = { botAppId: 'cli_fixture', store, scan: () => rows, policy: () => snapshot, apply,
-    scenario: () => ({ text: '创建版本发布 MR', source: 'lark 消息 turn-A' }), resolveOwner: async unionId => ({ unionId, openId: 'ou_owner' }), send, ...overrides };
+    scenario: () => ({ text: '创建版本发布 MR', source: 'lark 消息 turn-A' }), ownerStatus: () => 'valid', resolveOwner: async unionId => ({ unionId, openId: 'ou_owner' }), send, ...overrides };
   const runtime = new BytedcliDailyRuntime(deps);
   const input = (): DailyCardSubmission => {
     const report = store.reports('cli_fixture')[0];
@@ -34,6 +34,33 @@ function fixture(overrides: Partial<BytedcliDailyRuntimeDeps> = {}) {
   return { root, store, runtime, input, rows, apply, send, deps, get snapshot() { return snapshot; }, setSnapshot: (next: DailyPolicySnapshot) => { snapshot = next; } };
 }
 describe('daily report delivery and owner registration', () => {
+  it('does not consume the scheduled slot when a manual request uses another period', async () => {
+    const f = fixture(), current = f.store.settings('cli_fixture');
+    f.store.enqueueReport('cli_fixture', [{ start: '2026-12-01', end: '2026-12-03' }], current.revision, Date.now());
+    await f.runtime.tick(); await f.runtime.tick(); await f.runtime.tick();
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.store.reports('cli_fixture')).toHaveLength(2);
+  });
+  it('schedules the configured multi-day period once per cron slot and coalesces missed slots', async () => {
+    const f = fixture();
+    vi.setSystemTime(new Date('2026-12-19T02:00:00Z'));
+    const old = f.store.settings('cli_fixture'); f.store.saveSettings('cli_fixture', { ...old.settings, cron: '0 */2 * * *',
+      period: { kind: 'recent-days', days: 3 } }, old.revision);
+    await f.runtime.tick(); const first = f.store.reports('cli_fixture')[0];
+    expect(first.ranges).toEqual([{ start: '2026-12-16', end: '2026-12-18' }]);
+    await new BytedcliDailyRuntime(f.deps).tick(); expect(f.send).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5 * 3_600_000); await f.runtime.tick();
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.store.reports('cli_fixture')[0].scheduledAt).toBe(Date.parse('2026-12-19T06:00:00Z'));
+    expect(f.store.reports('cli_fixture')[0].nonce).not.toBe(first.nonce);
+  });
+  it('refuses an administrator removed while contact verification is waiting', async () => {
+    const f = fixture(); let status: 'valid' | 'invalid' = 'valid'; let release!: () => void;
+    const runtime = new BytedcliDailyRuntime({ ...f.deps, ownerStatus: () => status,
+      resolveOwner: async unionId => { await new Promise<void>(resolve => { release = resolve; }); return { unionId, openId: 'ou_owner' }; } });
+    const work = runtime.tick(); await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    status = 'invalid'; release(); await expect(work).rejects.toThrow('daily_owner_not_admin'); expect(f.send).not.toHaveBeenCalled();
+  });
   it('sends once, registers the selected command once and returns the same result after reconstruction', async () => {
     const f = fixture(); await f.runtime.tick(); await f.runtime.tick(); expect(f.send).toHaveBeenCalledTimes(1);
     const input = f.input(), result = await f.runtime.submit(input);

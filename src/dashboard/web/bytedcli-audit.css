@@ -23,6 +23,14 @@
 .bytedcli-daily-panel p { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .bytedcli-daily-fields { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 12px; margin: 16px 0; }
 .bytedcli-daily-fields label, .bytedcli-daily-generate label { display: flex; flex-direction: column; gap: 8px; min-width: 0; font-size: 13px; }
+.bytedcli-daily-panel select { width: 100%; min-width: 0; box-sizing: border-box; padding: 9px 30px 9px 12px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; background-color: var(--surface, #fff); color: inherit; }
+.bytedcli-period-editor { min-width: 0; padding: 12px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; margin: 12px 0; }
+.bytedcli-period-editor legend { font-size: 13px; font-weight: 600; padding: 0 6px; }
+.bytedcli-period-editor > label { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.bytedcli-period-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end; gap: 10px; margin: 12px 0; }
+.bytedcli-period-range label { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.bytedcli-daily-generate > fieldset { flex: 1; }
+@media (max-width: 700px) { .bytedcli-period-range { grid-template-columns: 1fr; } .bytedcli-period-range > button { justify-self: start; } }
 .bytedcli-daily-panel input:not([type=checkbox]) { width: 100%; box-sizing: border-box; padding: 9px 12px; border: 1px solid var(--border, #d8dee8); border-radius: 8px; background: var(--surface, #fff); color: inherit; }
 .bytedcli-daily-check { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; font-size: 13px; }
 .bytedcli-daily-check input { flex: 0 0 auto; }
