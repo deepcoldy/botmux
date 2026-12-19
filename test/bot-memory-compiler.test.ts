@@ -1,11 +1,15 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +17,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   __testOnly_resetBotRegistry,
+  getBot,
   loadBotConfigs,
   registerBot,
 } from '../src/bot-registry.js';
@@ -21,6 +26,7 @@ import { lintCompiledWiki } from '../src/core/wiki/index.js';
 import {
   abortBotMemoryCompile,
   addBotMemoryNote,
+  BOT_MEMORY_MAX_FILE_BYTES,
   BotMemoryError,
   compileBotMemory,
   disableBotMemory,
@@ -37,6 +43,9 @@ import {
   type BotMemoryAnalyzerFactory,
   type BotMemoryOptions,
 } from '../src/services/bot-memory.js';
+import { updateBotCompiledWikiConfig } from '../src/services/compiled-wiki-config-store.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
+import { withFileLock } from '../src/utils/file-lock.js';
 import {
   BOT_MEMORY_MAX_MESSAGE_CHARS,
   BOT_MEMORY_MAX_SESSION_CHARS,
@@ -137,8 +146,15 @@ function writeTraceSession(opts: {
 }
 
 function extractPromptPayload(input: string): {
-  existingPagesCatalog: Array<{ path: string; category: string; title: string; summary: string; updatedAt: string }>;
-  recentPagesContent: Array<{ path: string; title: string; excerpt: string }>;
+  existingPagesCatalog: Array<{
+    path: string;
+    category: string;
+    title: string;
+    summary: string;
+    updatedAt: string;
+    fullBodyIncluded?: boolean;
+  }>;
+  recentPagesContent: Array<{ path: string; title: string; excerpt: string; fullBodyIncluded?: boolean }>;
   pendingInboxNotes: Array<{ path: string; sourceId: string; title: string; kind: string; content: string }>;
   pendingTraces: Array<{ sessionId: string; sourceId: string; title: string; content: string }>;
 } {
@@ -996,5 +1012,879 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     } finally {
       scheduler.stop();
     }
+  });
+
+  // ---- R1 Review Regressions (P1-01, P1-02, P1-03, P1-07, P1-08, P2-01, P2-02, P2-03, P2-06, P2-07, P2-08, P2-10) ----
+
+  it('P1-01: preserves manual middle body on long truncated pages & non-recent catalog pages, and rejects full-body wipe after sanitization', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'LongPageBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // 1. Long page (> 2400 chars, truncated excerpt -> fullBodyIncluded=false)
+    const middleRedline = 'CRITICAL_MANUAL_REDLINE_DO_NOT_DROP_9981';
+    const longBody = `${'头部背景说明。'.repeat(260)}\n\n## 核心操作红线\n${middleRedline}\n\n${'尾部补充说明。'.repeat(260)}`;
+    const longPage = await saveBotMemoryPage(APP_ID, {
+      title: '长篇人工规范',
+      category: 'preference',
+      body: longBody,
+    }, makeOpts());
+
+    // 2. Create 11 additional pages so an older catalog page falls outside the 10 recentPagesContent window
+    const oldCatalogPage = await saveBotMemoryPage(APP_ID, {
+      title: '早期目录页',
+      category: 'topic',
+      body: 'EARLY_CATALOG_MANUAL_CONTENT_7742\n\n这是最早创建的项目背景。',
+    }, makeOpts());
+    // Set old mtime so it definitely ranks past index 10
+    const oldTime = new Date('2024-01-01T00:00:00.000Z');
+    utimesSync(join(wikiRoot, oldCatalogPage.path), oldTime, oldTime);
+
+    for (let i = 1; i <= 11; i += 1) {
+      await saveBotMemoryPage(APP_ID, {
+        title: `近期页面-${i}`,
+        category: 'topic',
+        body: `近期页面 ${i} 的正文内容。`,
+      }, makeOpts());
+    }
+    // Touch longPage to ensure it IS in recentPagesContent (but truncated -> fullBodyIncluded=false)
+    const newestTime = new Date(Date.now() + 5000);
+    utimesSync(join(wikiRoot, longPage.path), newestTime, newestTime);
+
+    // 3. Also create a short fullBodyIncluded=true page (>= 200 chars, <= 2400 chars)
+    const shortFullPage = await saveBotMemoryPage(APP_ID, {
+      title: '完整正文短页',
+      category: 'decision',
+      body: '这是一段超过两百字符但小于截断阈值的完整正文，模型可以看到全文。'.repeat(8),
+    }, makeOpts());
+    utimesSync(join(wikiRoot, shortFullPage.path), new Date(Date.now() + 6000), new Date(Date.now() + 6000));
+
+    await addBotMemoryNote(APP_ID, { title: '补充红线与目录页', body: '新增一条发布前必须跑 typecheck 的要求。' }, makeOpts());
+
+    let observedLongFullIncluded: boolean | undefined;
+    let observedOldFullIncluded: boolean | undefined;
+    let observedShortFullIncluded: boolean | undefined;
+
+    const appendAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(system, input) {
+        expect(system).toContain('fullBodyIncluded');
+        const payload = extractPromptPayload(input);
+        observedLongFullIncluded = payload.existingPagesCatalog.find((p) => p.path === longPage.path)?.fullBodyIncluded;
+        observedOldFullIncluded = payload.existingPagesCatalog.find((p) => p.path === oldCatalogPage.path)?.fullBodyIncluded;
+        observedShortFullIncluded = payload.existingPagesCatalog.find((p) => p.path === shortFullPage.path)?.fullBodyIncluded;
+        const note = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [
+            {
+              action: 'update',
+              targetPath: longPage.path,
+              title: '发布前检查补充',
+              summary: '被忽略的覆盖摘要',
+              body: '- 发布前必须运行 typecheck（长页新增要点）',
+              sources: [note.sourceId],
+            },
+            {
+              action: 'update',
+              targetPath: oldCatalogPage.path,
+              title: '目录页增量补充',
+              summary: '目录页新摘要',
+              body: '- 目录页新增跟进事项（不应覆盖早期内容）',
+              sources: [note.sourceId],
+            },
+          ],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const res = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: appendAnalyzer }));
+    expect(res.changed).toBe(true);
+    expect(observedLongFullIncluded).toBe(false);
+    expect(observedOldFullIncluded).toBe(false);
+    expect(observedShortFullIncluded).toBe(true);
+
+    // Long page MUST preserve the entire manual body including middle redline, and append new section
+    const updatedLong = await getBotMemoryPage(APP_ID, longPage.path, makeOpts());
+    expect(updatedLong.body).toContain(middleRedline);
+    expect(updatedLong.body).toContain('头部背景说明');
+    expect(updatedLong.body).toContain('尾部补充说明');
+    expect(updatedLong.body).toMatch(/### \d{4}-\d{2}-\d{2} · 发布前检查补充/);
+    expect(updatedLong.body).toContain('发布前必须运行 typecheck（长页新增要点）');
+
+    // Catalog-only page MUST preserve original body and append new section
+    const updatedOld = await getBotMemoryPage(APP_ID, oldCatalogPage.path, makeOpts());
+    expect(updatedOld.body).toContain('EARLY_CATALOG_MANUAL_CONTENT_7742');
+    expect(updatedOld.body).toMatch(/### \d{4}-\d{2}-\d{2} · 目录页增量补充/);
+    expect(updatedOld.body).toContain('目录页新增跟进事项');
+
+    // Full-body page where sanitized body shrinks below 20 chars MUST be rejected with 502 invalid_compiler_output
+    await addBotMemoryNote(APP_ID, { title: '触发清洗缩水', body: '测试清洗后正文长度校验。' }, makeOpts());
+    const shrinkAfterSanitizeAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const note = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [
+            {
+              action: 'update',
+              targetPath: shortFullPage.path,
+              title: shortFullPage.title,
+              summary: '清洗后过短',
+              // Raw length > 20 chars, but after secret redaction becomes "<redacted>" (10 chars < 20)
+              body: 'sk-proj-1234567890abcdefghijklmnop',
+              sources: [note.sourceId],
+            },
+          ],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+    await expectMemoryError(
+      compileBotMemory(APP_ID, makeOpts({ analyzerFactory: shrinkAfterSanitizeAnalyzer })),
+      502,
+      'invalid_compiler_output',
+    );
+    const untouchedShort = await getBotMemoryPage(APP_ID, shortFullPage.path, makeOpts());
+    expect(untouchedShort.body).toBe(shortFullPage.body);
+  });
+
+  it('P1-02: aborts entire batch with 409 conflict if any snapshotted inbox note is deleted or modified during Phase 2', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'InboxConflictBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // Case 1: inbox note deleted while model runs
+    const note1 = await addBotMemoryNote(APP_ID, { title: '方案A', body: '以后统一使用方案 A。' }, makeOpts());
+    const enteredDel = deferred<void>();
+    const releaseDel = deferred<void>();
+    const delAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        enteredDel.resolve();
+        await releaseDel.promise;
+        return JSON.stringify({
+          operations: [
+            {
+              action: 'create',
+              category: 'decision',
+              title: '已撤销的方案A结论',
+              summary: '方案 A',
+              body: '以后统一使用方案 A。',
+              sources: [payload.pendingInboxNotes[0]!.sourceId],
+            },
+          ],
+          consumedInbox: [payload.pendingInboxNotes[0]!.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const pagesBefore = (await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount;
+    const pDel = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: delAnalyzer }));
+    await enteredDel.promise;
+    unlinkSync(join(wikiRoot, note1.path));
+    releaseDel.resolve();
+    await expectMemoryError(pDel, 409, 'conflict');
+    const afterDelOverview = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(afterDelOverview.stats.pageCount).toBe(pagesBefore);
+
+    // Case 2: inbox note modified while model runs
+    const note2 = await addBotMemoryNote(APP_ID, { title: '方案B', body: '初步拟定使用方案 B。' }, makeOpts());
+    const enteredMod = deferred<void>();
+    const releaseMod = deferred<void>();
+    const modAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        enteredMod.resolve();
+        await releaseMod.promise;
+        return JSON.stringify({
+          operations: [
+            {
+              action: 'create',
+              category: 'decision',
+              title: '旧版方案B结论',
+              summary: '旧结论',
+              body: '使用方案 B。',
+              sources: [payload.pendingInboxNotes[0]!.sourceId],
+            },
+          ],
+          consumedInbox: [payload.pendingInboxNotes[0]!.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const pMod = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: modAnalyzer }));
+    await enteredMod.promise;
+    const note2Abs = join(wikiRoot, note2.path);
+    const modifiedText = readFileSync(note2Abs, 'utf8').replace('初步拟定使用方案 B。', '方案 B 已废弃！');
+    writeFileSync(note2Abs, modifiedText);
+    releaseMod.resolve();
+    await expectMemoryError(pMod, 409, 'conflict');
+
+    const afterModOverview = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(afterModOverview.stats.pageCount).toBe(pagesBefore);
+    expect(existsSync(note2Abs)).toBe(true);
+    expect(readFileSync(note2Abs, 'utf8')).toContain('方案 B 已废弃！');
+  });
+
+  it('P1-03: prevents private or newly protected traces from being compiled when policy tightens mid-compile', async () => {
+    const traceRoot = join(sandbox, 'traces-p1-03');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'PrivateGuardBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: true,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'p2p-secret-1',
+      larkAppId: APP_ID,
+      sessionId: 'sess-p2p-1',
+      chatId: 'oc_p2p_111111111111',
+      chatType: 'p2p',
+      chatName: '私聊',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '私聊敏感讨论内容' }] } }],
+    });
+
+    // Case A: updateBotMemorySettings({ traceIncludePrivate: false }) aborts in-flight Phase 2 immediately
+    const enteredA = deferred<void>();
+    let observedAbortA = false;
+    const analyzerA: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, _input, signal) {
+        enteredA.resolve();
+        await new Promise<void>((_res, rej) => {
+          signal?.addEventListener('abort', () => {
+            observedAbortA = true;
+            rej(new Error('aborted'));
+          }, { once: true });
+        });
+        return '{}';
+      },
+    });
+    const pA = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: analyzerA }));
+    await enteredA.promise;
+    await updateBotMemorySettings(APP_ID, { traceIncludePrivate: false }, makeOpts());
+    await expectMemoryError(pA, 409, 'compile_aborted');
+    expect(observedAbortA).toBe(true);
+
+    // Re-enable private to test Case B: Phase 3 lock re-verification catches silent config mutation even if model ignores AbortSignal
+    await updateBotMemorySettings(APP_ID, { traceIncludePrivate: true }, makeOpts());
+    const enteredB = deferred<void>();
+    const releaseB = deferred<void>();
+    const analyzerB: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        enteredB.resolve();
+        await releaseB.promise;
+        return JSON.stringify({
+          operations: [
+            {
+              action: 'create',
+              category: 'topic',
+              title: '不该落盘的私聊记忆',
+              summary: '私聊',
+              body: '私聊敏感讨论内容',
+              sources: [payload.pendingTraces[0]!.sourceId],
+            },
+          ],
+          consumedInbox: [],
+          consumedTraces: [payload.pendingTraces[0]!.sessionId],
+          skippedTraces: [],
+        });
+      },
+    });
+    const pagesBeforeB = (await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount;
+    const pB = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: analyzerB }));
+    await enteredB.promise;
+    // Simulate another code path mutating traceIncludePrivate directly without aborting the model
+    getBot(APP_ID).config.defaultOncall!.traceIncludePrivate = false;
+    releaseB.resolve();
+    await expectMemoryError(pB, 409, 'configuration_changed');
+    expect((await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount).toBe(pagesBeforeB);
+
+    // Case C: session becomes protected in ProtectedResultStore during Phase 2
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'group-prot-1',
+      larkAppId: APP_ID,
+      sessionId: 'sess-prot-1',
+      chatId: 'oc_grp_222222222222',
+      chatType: 'group',
+      chatName: '研发群',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '普通群消息后被标保护' }] } }],
+    });
+    const enteredC = deferred<void>();
+    const releaseC = deferred<void>();
+    const analyzerC: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        enteredC.resolve();
+        await releaseC.promise;
+        return JSON.stringify({
+          operations: [
+            {
+              action: 'create',
+              category: 'topic',
+              title: '受保护会话记忆',
+              summary: '受保护',
+              body: '不应写入',
+              sources: [payload.pendingTraces[0]!.sourceId],
+            },
+          ],
+          consumedInbox: [],
+          consumedTraces: [payload.pendingTraces[0]!.sessionId],
+          skippedTraces: [],
+        });
+      },
+    });
+    const pC = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: analyzerC }));
+    await enteredC.promise;
+    const store = new ProtectedResultStore(dataDir);
+    store.begin(
+      {
+        appId: APP_ID,
+        pluginId: 'data-mcp',
+        sessionId: 'sess-prot-1',
+        turnId: 'om_turn_111111111111',
+        ownerUnionId: 'on_owner_111111111111',
+        chatId: 'oc_grp_222222222222',
+      },
+      'deliv-1',
+      'a'.repeat(64),
+    );
+    releaseC.resolve();
+    await expectMemoryError(pC, 409, 'configuration_changed');
+    expect((await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount).toBe(pagesBeforeB);
+  });
+
+  it('P1-08: discovers and compiles the 501st unprocessed trace without summary.json past 500 processed directories', async () => {
+    const traceRoot = join(sandbox, 'traces-501');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'Scan501Bot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // Pre-populate 500 already-processed traces (in state) + 501st fresh trace with ONLY events.jsonl (no summary.json)
+    const processedIds: string[] = [];
+    for (let i = 1; i <= 500; i += 1) {
+      const sid = `sess-old-${String(i).padStart(4, '0')}`;
+      processedIds.push(sid);
+      writeTraceSession({
+        traceRoot,
+        day: '2026-12-18',
+        folder: `dir-${String(i).padStart(4, '0')}`,
+        larkAppId: APP_ID,
+        sessionId: sid,
+        events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: `old ${i}` }] } }],
+      });
+    }
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'dir-0501',
+      larkAppId: APP_ID,
+      sessionId: 'sess-new-0501',
+      events: [{
+        type: 'turn',
+        conversationDelta: {
+          messages: [{ role: 'assistant', text: '第501段对话的核心结论：统一使用 bun@1.4.4 构建。' }],
+        },
+      }],
+    });
+
+    // Persist the 500 processed trace IDs in bot memory state
+    mkdirSync(stateDir, { recursive: true });
+    const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+    writeFileSync(stateFile, JSON.stringify({
+      version: 1,
+      autoCompile: { enabled: true, intervalMinutes: 60 },
+      autoCompileUserDisabled: false,
+      processedInbox: [],
+      processedTraces: processedIds,
+      lastCompiledAt: null,
+      lastError: null,
+      lastErrorAt: null,
+      lastResult: null,
+      runSeq: 0,
+      lastLint: { status: 'unknown', warnings: 0, errors: 0 },
+    }));
+
+    const pre = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(pre.stats.pendingTraceCount).toBe(1);
+
+    let seenSessionIds: string[] = [];
+    const analyzer501: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        seenSessionIds = payload.pendingTraces.map((t) => t.sessionId);
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'decision',
+            title: '第501段对话结论',
+            summary: '统一使用 bun@1.4.4',
+            body: payload.pendingTraces[0]!.content,
+            sources: [payload.pendingTraces[0]!.sourceId],
+          }],
+          consumedInbox: [],
+          consumedTraces: [payload.pendingTraces[0]!.sessionId],
+          skippedTraces: [],
+        });
+      },
+    });
+    const res = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: analyzer501 }));
+    expect(seenSessionIds).toEqual(['sess-new-0501']);
+    expect(res.processedTraces).toBe(1);
+    expect(res.overview.stats.pendingTraceCount).toBe(0);
+  });
+
+  it('P2-01: preserves the true end-of-file conclusion past line 400 and past 512 KiB in events.jsonl', () => {
+    const traceRoot = join(sandbox, 'traces-long-jsonl');
+
+    // Case 1: 450 lines (<= 512 KiB) with final conclusion on line 450
+    const events450: Array<Record<string, unknown>> = [];
+    for (let i = 1; i <= 449; i += 1) {
+      events450.push({
+        type: 'turn',
+        conversationDelta: { messages: [{ role: 'user', text: `第 ${i} 轮常规讨论` }] },
+      });
+    }
+    events450.push({
+      type: 'turn',
+      conversationDelta: { messages: [{ role: 'assistant', text: 'LINE_450_FINAL_DECISION_MARKER' }] },
+    });
+    const dir450 = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-450',
+      larkAppId: APP_ID,
+      sessionId: 'sess-450',
+      events: events450,
+    });
+    const res450 = readFullTraceSessionText(dir450, {
+      sessionId: 'sess-450',
+      chatId: 'oc_1111111111111111',
+      larkAppId: APP_ID,
+    });
+    expect(res450.fullText).toContain('第 1 轮常规讨论');
+    expect(res450.fullText).toContain('LINE_450_FINAL_DECISION_MARKER');
+
+    // Case 2: > 512 KiB file (~620 KiB) with opening context and true final conclusion at EOF
+    const linesLarge: string[] = [
+      JSON.stringify({ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'OPENING_620K_CONTEXT_MARKER' }] } }),
+    ];
+    const filler = 'x'.repeat(1000);
+    for (let i = 0; i < 600; i += 1) {
+      linesLarge.push(JSON.stringify({
+        type: 'turn',
+        conversationDelta: { messages: [{ role: 'user', text: `mid-${i}-${filler}` }] },
+      }));
+    }
+    linesLarge.push(JSON.stringify({
+      type: 'turn',
+      conversationDelta: { messages: [{ role: 'assistant', text: 'EOF_620K_FINAL_CONCLUSION_MARKER' }] },
+    }));
+    const rawLarge = linesLarge.join('\n') + '\n';
+    expect(Buffer.byteLength(rawLarge, 'utf8')).toBeGreaterThan(512 * 1024);
+    const dirLarge = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-620k',
+      larkAppId: APP_ID,
+      sessionId: 'sess-620k',
+      rawEventsText: rawLarge,
+    });
+    const resLarge = readFullTraceSessionText(dirLarge, {
+      sessionId: 'sess-620k',
+      chatId: 'oc_1111111111111111',
+      larkAppId: APP_ID,
+    });
+    expect(resLarge.fullText).toContain('OPENING_620K_CONTEXT_MARKER');
+    expect(resLarge.fullText).toContain('EOF_620K_FINAL_CONCLUSION_MARKER');
+  });
+
+  it('P2-02 & P2-03: skips oversized inbox notes without blocking valid notes, and rejects zero-progress plans with 502', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'QueueHealthBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // Place a 257 KiB external inbox note alongside a valid normal note
+    const oversizedAbs = join(wikiRoot, 'inbox', '2026-12-19-oversized.md');
+    writeFileSync(oversizedAbs, `# Oversized\n\n${'A'.repeat(BOT_MEMORY_MAX_FILE_BYTES + 2048)}\n`);
+    const normalNote = await addBotMemoryNote(APP_ID, { title: '正常便签', body: '正常便签应能顺利整理入库。' }, makeOpts());
+
+    const overview = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(overview.stats.inboxCount).toBe(1);
+
+    // P2-03: Model returns a valid create op but ZERO valid consumed/skipped items -> MUST reject with 502 and create 0 pages
+    const zeroProgressAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze() {
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '幽灵重复页面',
+            summary: '没有消费任何素材',
+            body: '这不应该被写入磁盘。',
+            sources: ['inbox:nonexistent-source-id'],
+          }],
+          consumedInbox: ['inbox/nonexistent.md'],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+    const pagesBefore = overview.stats.pageCount;
+    await expectMemoryError(
+      compileBotMemory(APP_ID, makeOpts({ analyzerFactory: zeroProgressAnalyzer })),
+      502,
+      'invalid_compiler_output',
+    );
+    expect((await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount).toBe(pagesBefore);
+
+    // Now compile with valid plan: normal note succeeds while oversized file remains untouched on disk
+    const validAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        expect(payload.pendingInboxNotes.map((n) => n.path)).toEqual([normalNote.path]);
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '正常便签沉淀页',
+            summary: '已整理',
+            body: '正常便签应能顺利整理入库。',
+            sources: [payload.pendingInboxNotes[0]!.sourceId],
+          }],
+          consumedInbox: [normalNote.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+    const compiled = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: validAnalyzer }));
+    expect(compiled.processedInbox).toBe(1);
+    expect(compiled.overview.stats.inboxCount).toBe(0);
+    expect(existsSync(oversizedAbs)).toBe(true);
+    expect(existsSync(join(wikiRoot, normalNote.path))).toBe(false);
+  });
+
+  it('P1-07, P2-06, P2-08: coordinates Phase 3 commit with concurrent disable/re-root/legacy config change and blocks inconsistent reads', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'CommitCoordBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-coord');
+    mkdirSync(fakeBin, { recursive: true });
+    const enteredCommitFile = join(sandbox, 'git-commit-entered');
+    const releaseCommitFile = join(sandbox, 'git-commit-release');
+    const failCommitFile = join(sandbox, 'git-commit-fail');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'is_commit=0',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then is_commit=1; break; fi',
+        'done',
+        'if [ "$is_commit" = "1" ]; then',
+        `  touch "${enteredCommitFile}"`,
+        '  i=0',
+        `  while [ ! -f "${releaseCommitFile}" ] && [ "$i" -lt 250 ]; do`,
+        '    sleep 0.02',
+        '    i=$((i + 1))',
+        '  done',
+        `  if [ -f "${failCommitFile}" ]; then`,
+        '    echo "simulated git commit failure" >&2',
+        '    exit 1',
+        '  fi',
+        'fi',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const waitForFile = async (p: string): Promise<void> => {
+      for (let i = 0; i < 200; i += 1) {
+        if (existsSync(p)) return;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`Timed out waiting for ${p}`);
+    };
+
+    const simpleAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const note = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: `沉淀-${note.title}`,
+            summary: note.title,
+            body: note.content,
+            sources: [note.sourceId],
+          }],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    // --- Part A (P2-06): While Phase 3 is inside git commit (about to fail & roll back),
+    // getBotMemoryOverview MUST block on the Wiki lock and never see uncommitted/rolled-back state.
+    const noteFail = await addBotMemoryNote(APP_ID, { title: '待回滚便签', body: '这次提交会失败并回滚。' }, makeOpts());
+    const pagesBeforeFail = (await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount;
+
+    vi.stubEnv('PATH', `${fakeBin}:${process.env.PATH ?? ''}`);
+    writeFileSync(failCommitFile, '1');
+    const compileFailPromise = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: simpleAnalyzer }));
+    await waitForFile(enteredCommitFile);
+
+    let readResolvedBeforeRelease = false;
+    const overviewDuringCommit = getBotMemoryOverview(APP_ID, makeOpts()).then((ov) => {
+      readResolvedBeforeRelease = !existsSync(releaseCommitFile);
+      return ov;
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(readResolvedBeforeRelease).toBe(false);
+
+    writeFileSync(releaseCommitFile, '1');
+    await expectMemoryError(compileFailPromise, 500, 'git_commit_failed');
+    const ovAfterFail = await overviewDuringCommit;
+    expect(ovAfterFail.stats.pageCount).toBe(pagesBeforeFail);
+    expect(ovAfterFail.stats.inboxCount).toBe(1);
+    expect(existsSync(join(wikiRoot, noteFail.path))).toBe(true);
+
+    // --- Part B (P1-07): During Phase 3 git commit (succeeding), concurrent disableBotMemory
+    // waits for the old Wiki lock so disk, git commit, and persisted state settle consistently BEFORE unbinding.
+    unlinkSync(enteredCommitFile);
+    unlinkSync(releaseCommitFile);
+    unlinkSync(failCommitFile);
+
+    const compileOkPromise = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: simpleAnalyzer }));
+    await waitForFile(enteredCommitFile);
+
+    let disableFinishedBeforeRelease = false;
+    const disablePromise = disableBotMemory(APP_ID, makeOpts()).then((res) => {
+      disableFinishedBeforeRelease = !existsSync(releaseCommitFile);
+      return res;
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(disableFinishedBeforeRelease).toBe(false);
+
+    writeFileSync(releaseCommitFile, '1');
+    const [compiledOk, disabledRes] = await Promise.all([compileOkPromise, disablePromise]);
+    expect(compiledOk.changed).toBe(true);
+    expect(compiledOk.processedInbox).toBe(1);
+    expect(compiledOk.commitSha).toBeTruthy();
+    expect(disabledRes.enabled).toBe(false);
+    expect(disabledRes.compiler.lastError).toBeNull();
+    expect(disabledRes.compiler.lastResult?.processedInbox).toBe(1);
+    expect((disabledRes.compiler.runSeq ?? 0)).toBeGreaterThanOrEqual(2);
+    expect(existsSync(join(wikiRoot, noteFail.path))).toBe(false);
+
+    // --- Part C (P2-08): Legacy updateBotCompiledWikiConfig (PUT /api/bot-compiled-wiki) aborts in-flight Phase 2 compile
+    vi.unstubAllEnvs();
+    vi.stubEnv('BOTS_CONFIG', botsPath);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(fakeHome, '.botmux', 'config.json'));
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    await addBotMemoryNote(APP_ID, { title: '旧入口改根测试', body: '通过 updateBotCompiledWikiConfig 改根应中止整理。' }, makeOpts());
+
+    const enteredLegacy = deferred<void>();
+    let legacyAborted = false;
+    const legacyAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, _input, signal) {
+        enteredLegacy.resolve();
+        await new Promise<void>((_res, rej) => {
+          signal?.addEventListener('abort', () => {
+            legacyAborted = true;
+            rej(new Error('aborted'));
+          }, { once: true });
+        });
+        return '{}';
+      },
+    });
+    const startedLegacy = await triggerBotMemoryCompile(APP_ID, makeOpts({ analyzerFactory: legacyAnalyzer }), { wait: false });
+    expect(startedLegacy.started).toBe(true);
+    await enteredLegacy.promise;
+
+    const legacyAltRoot = join(sandbox, 'legacy-alt-wiki');
+    mkdirSync(legacyAltRoot, { recursive: true });
+    const legacyRes = await updateBotCompiledWikiConfig(APP_ID, { root: legacyAltRoot }, {
+      homeDir: fakeHome,
+      dataDir,
+      loadedBotsConfigPath: botsPath,
+    });
+    expect(legacyRes.ok).toBe(true);
+    expect(legacyAborted).toBe(true);
+    expect(getBotMemoryCompileJobState(APP_ID).status).toBe('idle');
+    await new Promise((r) => setTimeout(r, 30));
+  });
+
+  it('P2-07: persists failure lastError & incremented runSeq BEFORE clearing active running job when state lock is contended', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'RunSeqBot', cliId: 'codex' }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // 1. First run succeeds -> runSeq = 1, lastResult populated
+    await addBotMemoryNote(APP_ID, { title: '首次成功', body: '第一轮成功内容。' }, makeOpts());
+    const okAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const note = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '首次成功页',
+            summary: '成功',
+            body: note.content,
+            sources: [note.sourceId],
+          }],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+    const first = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: okAnalyzer }));
+    expect(first.overview.compiler.runSeq).toBe(1);
+    expect(first.overview.compiler.lastResult?.processedInbox).toBe(1);
+    expect(first.overview.compiler.lastError).toBeNull();
+
+    // 2. Second run fails while stateLock is temporarily held by another request
+    await addBotMemoryNote(APP_ID, { title: '二次失败', body: '第二轮返回非法 JSON。' }, makeOpts());
+    const enteredFail = deferred<void>();
+    const releaseFail = deferred<void>();
+    const badAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze() {
+        enteredFail.resolve();
+        await releaseFail.promise;
+        return 'not-valid-json';
+      },
+    });
+
+    const accepted = await triggerBotMemoryCompile(APP_ID, makeOpts({ analyzerFactory: badAnalyzer }), { wait: false });
+    expect(accepted.started).toBe(true);
+    await enteredFail.promise;
+
+    // Hold the state lock file before letting the analyzer return invalid JSON
+    const stateLockTarget = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}`);
+    const stateLockAcquired = deferred<void>();
+    const releaseStateLock = deferred<void>();
+    const holdLock = withFileLock(stateLockTarget, async () => {
+      stateLockAcquired.resolve();
+      await releaseStateLock.promise;
+    });
+    await stateLockAcquired.promise;
+
+    // Analyzer fails now, so persistCompileFailureSafely blocks waiting for stateLock
+    releaseFail.resolve();
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Poll while stateLock is still held: MUST still report running (NEVER idle + stale lastError: null!)
+    const duringContention = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(duringContention.compiler.status).toBe('running');
+
+    // Release stateLock -> failure state persists first, then job transitions to idle with runSeq=2 & lastError set
+    releaseStateLock.resolve();
+    await holdLock;
+
+    let settled: Awaited<ReturnType<typeof getBotMemoryOverview>> | undefined;
+    for (let i = 0; i < 50; i += 1) {
+      const ov = await getBotMemoryOverview(APP_ID, makeOpts());
+      if (ov.compiler.status === 'idle') {
+        settled = ov;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(settled).toBeDefined();
+    expect(settled!.compiler.status).toBe('idle');
+    expect(settled!.compiler.lastError).toBe('invalid_compiler_output');
+    expect(settled!.compiler.runSeq).toBe(2);
+  });
+
+  it('P2-10: rotates oversized log.md keeping header + recent tail lines instead of silently wiping history', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'LogRotateBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const logAbs = join(wikiRoot, 'log.md');
+    const oldLines: string[] = ['# Wiki Change Log', '', '## 2026-12-01', ''];
+    for (let i = 1; i <= 3200; i += 1) {
+      oldLines.push(`- Historical log entry #${String(i).padStart(4, '0')} ${'detail '.repeat(12)}`);
+    }
+    oldLines.push('', '## 2026-12-18', '', '- RECENT_TAIL_LOG_ENTRY_MUST_SURVIVE_8821');
+    const oversizedLog = `${oldLines.join('\n')}\n`;
+    expect(Buffer.byteLength(oversizedLog, 'utf8')).toBeGreaterThan(BOT_MEMORY_MAX_FILE_BYTES);
+    writeFileSync(logAbs, oversizedLog);
+    execFileSync('git', ['-C', wikiRoot, 'add', 'log.md']);
+    execFileSync('git', ['-C', wikiRoot, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'seed large log']);
+
+    await addBotMemoryNote(APP_ID, { title: '日志轮转测试', body: '确认超限日志保留近期尾部记录。' }, makeOpts());
+    const okAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const note = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '日志轮转测试页',
+            summary: '轮转测试',
+            body: note.content,
+            sources: [note.sourceId],
+          }],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const res = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: okAnalyzer }));
+    expect(res.changed).toBe(true);
+
+    const rotatedLog = readFileSync(logAbs, 'utf8');
+    expect(rotatedLog.startsWith('# Wiki Change Log\n')).toBe(true);
+    expect(rotatedLog).toContain('RECENT_TAIL_LOG_ENTRY_MUST_SURVIVE_8821');
+    expect(rotatedLog).toContain('Compiled 1 inbox note(s)');
+    expect(Buffer.byteLength(rotatedLog, 'utf8')).toBeLessThanOrEqual(BOT_MEMORY_MAX_FILE_BYTES);
+    expect(lintCompiledWiki(wikiRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES }).ok).toBe(true);
   });
 });

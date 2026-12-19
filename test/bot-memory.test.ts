@@ -26,7 +26,7 @@ import {
 import { config } from '../src/config.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
 import { setIpcAuthSecret, setLarkAppId, startIpcServer } from '../src/core/dashboard-ipc-server.js';
-import { initCompiledWiki, lintCompiledWiki } from '../src/core/wiki/index.js';
+import { initCompiledWiki, lintCompiledWiki, renderWikiL1Index } from '../src/core/wiki/index.js';
 import {
   BOT_MEMORY_DEFAULT_MUTATION_MAX_BYTES,
   BOT_MEMORY_NOTES_POST_MAX_BYTES,
@@ -38,6 +38,7 @@ import {
   abortBotMemoryCompile,
   addBotMemoryNote,
   BOT_MEMORY_APP_HEADER,
+  BOT_MEMORY_MAX_FILE_BYTES,
   BotMemoryError,
   compileBotMemory,
   deleteBotMemoryPage,
@@ -46,6 +47,7 @@ import {
   getBotMemoryHistory,
   getBotMemoryOverview,
   getBotMemoryPage,
+  inspectGitRepoState,
   lintBotMemory,
   resolveBotMemoryStateDir,
   rollbackBotMemory,
@@ -1138,6 +1140,334 @@ describe('Bot long-term memory service', () => {
     }]);
     await expectMemoryError(enableBotMemory('cli_bad_scope', {}, makeOpts()), 400, 'invalid_trace_scope');
     expect(getBot('cli_bad_scope').config.compiledWiki).toBeUndefined();
+  });
+
+  // ---- R1 Review Regressions (P1-04, P1-05, P1-06, P1-09, P2-05, P2-09, P2-12) ----
+
+  it('P1-04: distinguishes git_repo / no_git / git_error, fails & rolls back on git probe error, and cleans up failed new-wiki git init', async () => {
+    setupBots([
+      { larkAppId: APP_ID, larkAppSecret: 'sec', name: 'GitTriBot', cliId: 'codex' },
+      { larkAppId: 'cli_git_init_fail', larkAppSecret: 'sec', name: 'GitInitFailBot', cliId: 'codex' },
+    ]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // Tri-state sanity: valid repo -> git_repo; dir without .git -> no_git
+    expect(await inspectGitRepoState(wikiRoot, fakeHome)).toBe('git_repo');
+    const noGitDir = join(sandbox, 'no-git-dir');
+    mkdirSync(noGitDir, { recursive: true });
+    expect(await inspectGitRepoState(noGitDir, fakeHome)).toBe('no_git');
+
+    const note = await addBotMemoryNote(APP_ID, { title: '待整理便签', body: '用于测试 Git 探测失败回滚。' }, makeOpts());
+    const noteAbs = join(wikiRoot, note.path);
+    const indexBefore = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    const pageCountBefore = (await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount;
+
+    // Install a fake git binary where `rev-parse --show-toplevel` and `init` fail
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-fail');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeGit = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGit,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "--show-toplevel" ] || [ "$arg" = "init" ]; then',
+        '    echo "simulated git error" >&2',
+        '    exit 128',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGit, 0o755);
+    vi.stubEnv('PATH', `${fakeBin}:${process.env.PATH ?? ''}`);
+
+    expect(await inspectGitRepoState(wikiRoot, fakeHome)).toBe('git_error');
+
+    // Write & compile MUST fail with 500 git_commit_failed and roll back completely (never silently degrade to no_git)
+    await expectMemoryError(
+      saveBotMemoryPage(APP_ID, { title: '不应落盘的页', category: 'topic', body: '正文' }, makeOpts()),
+      500,
+      'git_commit_failed',
+    );
+    await expectMemoryError(
+      compileBotMemory(APP_ID, makeOpts({ analyzerFactory: createMockMemoryAnalyzer() })),
+      500,
+      'git_commit_failed',
+    );
+    expect(existsSync(noteAbs)).toBe(true);
+    expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toBe(indexBefore);
+    expect((await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount).toBe(pageCountBefore);
+
+    // History & rollback MUST fail with 409 git_unavailable on git_error
+    await expectMemoryError(getBotMemoryHistory(APP_ID, makeOpts()), 409, 'git_unavailable');
+    await expectMemoryError(rollbackBotMemory(APP_ID, { sha: 'deadbeef' }, makeOpts()), 409, 'git_unavailable');
+
+    // New wiki creation where git init fails MUST fail with 500 git_commit_failed and clean up newly created dir
+    const homeEntriesBefore = readdirSync(fakeHome).sort();
+    await expectMemoryError(enableBotMemory('cli_git_init_fail', {}, makeOpts()), 500, 'git_commit_failed');
+    expect(readdirSync(fakeHome).sort()).toEqual(homeEntriesBefore);
+    expect(getBot('cli_git_init_fail').config.compiledWiki).toBeUndefined();
+  });
+
+  it('P1-05: rejects with 409 git_staged_conflict and preserves both user staged index A and working tree A+B', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'StagedGuardBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const page = await saveBotMemoryPage(APP_ID, {
+      title: '暂存保护页',
+      category: 'topic',
+      body: '初始内容',
+    }, makeOpts());
+    const pageAbs = join(wikiRoot, page.path);
+    const originalRaw = readFileSync(pageAbs, 'utf8');
+
+    // User stages change A into Git index, then edits working tree further to A+B
+    const stagedContentA = originalRaw.replace('初始内容', '用户已暂存内容 A');
+    writeFileSync(pageAbs, stagedContentA);
+    execFileSync('git', ['-C', wikiRoot, 'add', page.path]);
+
+    const worktreeContentAB = originalRaw.replace('初始内容', '用户已暂存内容 A\n用户工作区新增 B');
+    writeFileSync(pageAbs, worktreeContentAB);
+
+    const currentDetail = await getBotMemoryPage(APP_ID, page.path, makeOpts());
+    await expectMemoryError(
+      saveBotMemoryPage(APP_ID, {
+        path: page.path,
+        title: page.title,
+        category: 'topic',
+        body: '覆盖尝试',
+        expectedEtag: currentDetail.etag,
+      }, makeOpts()),
+      409,
+      'git_staged_conflict',
+    );
+
+    // Working tree MUST remain A+B AND Git index MUST still contain exact A
+    expect(readFileSync(pageAbs, 'utf8')).toBe(worktreeContentAB);
+    const indexBlobAfter = execFileSync('git', ['-C', wikiRoot, 'show', `:${page.path}`], { encoding: 'utf8' });
+    expect(indexBlobAfter).toBe(stagedContentA);
+  });
+
+  it('P1-06: rollback only touches managed memory paths, refuses dirty managed worktree with 409 rollback_dirty_worktree, and enforces lint', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'RollbackSafeBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // Commit a personal non-managed file README.md into the repo
+    const readmeAbs = join(wikiRoot, 'README.md');
+    writeFileSync(readmeAbs, '# Personal README v1\n');
+    execFileSync('git', ['-C', wikiRoot, 'add', 'README.md']);
+    execFileSync('git', ['-C', wikiRoot, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'add personal readme']);
+
+    const histV1 = await getBotMemoryHistory(APP_ID, makeOpts());
+    const v1Sha = histV1.commits[0]!.sha;
+
+    // Add a formal memory page (v2)
+    const p2 = await saveBotMemoryPage(APP_ID, {
+      title: '第二版页面',
+      category: 'topic',
+      body: '第二版正文内容。',
+    }, makeOpts());
+
+    // Edit README.md locally WITHOUT committing -> personal file MUST NOT block rollback AND MUST NOT be overwritten!
+    writeFileSync(readmeAbs, '# Personal README uncommitted edits\n');
+
+    // Case 1: Dirty managed page blocks rollback with 409 rollback_dirty_worktree without overwriting user's edit
+    const p2Abs = join(wikiRoot, p2.path);
+    const p2Original = readFileSync(p2Abs, 'utf8');
+    const p2Dirty = `${p2Original}\n未提交的本地修改\n`;
+    writeFileSync(p2Abs, p2Dirty);
+    await expectMemoryError(
+      rollbackBotMemory(APP_ID, { sha: v1Sha }, makeOpts()),
+      409,
+      'rollback_dirty_worktree',
+    );
+    expect(readFileSync(p2Abs, 'utf8')).toBe(p2Dirty);
+
+    // Clean the managed page back to HEAD
+    writeFileSync(p2Abs, p2Original);
+
+    // Case 2: Valid rollback to v1 succeeds while preserving uncommitted personal README.md untouched
+    const rolled = await rollbackBotMemory(APP_ID, { sha: v1Sha }, makeOpts());
+    expect(rolled.restoredSha).toBe(v1Sha);
+    expect(existsSync(p2Abs)).toBe(false);
+    expect(readFileSync(readmeAbs, 'utf8')).toBe('# Personal README uncommitted edits\n');
+
+    // Case 3: Untracked file at a managed path that exists in target commit blocks rollback with 409 rollback_dirty_worktree
+    const histAfterV2 = (await getBotMemoryHistory(APP_ID, makeOpts())).commits;
+    const v2Sha = histAfterV2.find((c) => c.message.includes('add: 第二版页面'))!.sha;
+    writeFileSync(p2Abs, '# Untracked local draft\n');
+    await expectMemoryError(
+      rollbackBotMemory(APP_ID, { sha: v2Sha }, makeOpts()),
+      409,
+      'rollback_dirty_worktree',
+    );
+    expect(readFileSync(p2Abs, 'utf8')).toBe('# Untracked local draft\n');
+    rmSync(p2Abs);
+
+    // Case 4: Rolling back to a commit whose managed page violates lint fails with 409 lint_failed and restores clean state
+    const badPageAbs = join(wikiRoot, 'topics', 'bad-lint-commit.md');
+    writeFileSync(badPageAbs, [
+      '---',
+      'title: "Bad Page"',
+      'type: topic',
+      'updated: 2026-12-19',
+      'summary: "Bad"',
+      '---',
+      '',
+      'Leaked key: sk-proj-1234567890abcdefghijklmnop',
+      '',
+    ].join('\n'));
+    const idxBeforeBad = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    writeFileSync(join(wikiRoot, 'index.md'), `${idxBeforeBad}\n- [Bad Page](topics/bad-lint-commit.md) — Bad\n`);
+    execFileSync('git', ['-C', wikiRoot, 'add', 'topics/bad-lint-commit.md', 'index.md']);
+    execFileSync('git', ['-C', wikiRoot, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'bad lint commit']);
+    const badSha = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    // Restore clean commit on HEAD
+    rmSync(badPageAbs);
+    writeFileSync(join(wikiRoot, 'index.md'), idxBeforeBad);
+    execFileSync('git', ['-C', wikiRoot, 'add', '-A', 'topics/bad-lint-commit.md', 'index.md']);
+    execFileSync('git', ['-C', wikiRoot, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'clean again']);
+
+    await expectMemoryError(
+      rollbackBotMemory(APP_ID, { sha: badSha }, makeOpts()),
+      409,
+      'lint_failed',
+    );
+    expect(existsSync(badPageAbs)).toBe(false);
+    expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toBe(idxBeforeBad);
+  });
+
+  it('P1-09: rejects inbox notes exceeding 50 lines with 400 note_too_long instead of silently truncating', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'LongNoteBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const inboxBefore = readdirSync(join(wikiRoot, 'inbox')).sort();
+    const sixtyLines = Array.from({ length: 60 }, (_, idx) => `第 ${idx + 1} 行重要内容`).join('\n');
+    const err = await expectMemoryError(
+      addBotMemoryNote(APP_ID, { title: '超长便签测试', body: sixtyLines }, makeOpts()),
+      400,
+      'note_too_long',
+    );
+    expect(err.extra?.maxLines).toBe(50);
+    expect(readdirSync(join(wikiRoot, 'inbox')).sort()).toEqual(inboxBefore);
+  });
+
+  it('P2-05: decouples on-disk index.md from maxIndexLines=1 and rejects >200 formal pages with 409 index_capacity_exceeded', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'IndexBudgetBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // Set maxIndexLines: 1 (session injection budget) -> saving pages MUST still keep full Gate 2 bijection on disk!
+    await updateBotMemorySettings(APP_ID, {
+      compiledWiki: { root: wikiRoot, maxIndexLines: 1, maxIndexBytes: 1024 },
+    }, makeOpts());
+
+    const saved = await saveBotMemoryPage(APP_ID, {
+      title: '预算独立验证页',
+      category: 'topic',
+      body: '设置 maxIndexLines=1 后仍应正常保存。',
+    }, makeOpts());
+    expect(saved.path).toContain('topics/');
+    expect(lintCompiledWiki(wikiRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES }).ok).toBe(true);
+    const diskIndex = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    expect(diskIndex).toContain(saved.path);
+
+    // Seed 200 formal pages directly on disk so adding the 201st hits the 200-line hard disk limit
+    const topicsDir = join(wikiRoot, 'topics');
+    mkdirSync(topicsDir, { recursive: true });
+    for (let i = 1; i <= 200; i += 1) {
+      writeFileSync(
+        join(topicsDir, `cap-${String(i).padStart(3, '0')}.md`),
+        [
+          '---',
+          `title: "Cap ${i}"`,
+          'type: topic',
+          'updated: 2026-12-19',
+          `summary: "Cap ${i}"`,
+          '---',
+          '',
+          `Page ${i}`,
+          '',
+        ].join('\n'),
+      );
+    }
+    await expectMemoryError(
+      saveBotMemoryPage(APP_ID, { title: '第201页', category: 'topic', body: '超容量测试' }, makeOpts()),
+      409,
+      'index_capacity_exceeded',
+    );
+  });
+
+  it('P2-09: keeps same-day re-submitted identical inbox note visible and compilable', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'SameDayNoteBot', cliId: 'codex' }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    const fixedNow = () => new Date('2026-12-19T08:00:00.000Z');
+    const opts = makeOpts({ now: fixedNow, analyzerFactory: createMockMemoryAnalyzer() });
+
+    const firstNote = await addBotMemoryNote(APP_ID, {
+      title: '每日构建提醒',
+      kind: 'preference',
+      body: '发版前统一使用 bun run build。',
+    }, opts);
+    const compiled1 = await compileBotMemory(APP_ID, opts);
+    expect(compiled1.processedInbox).toBe(1);
+    expect((await getBotMemoryOverview(APP_ID, opts)).stats.inboxCount).toBe(0);
+
+    // Re-submit the exact same note on the same day -> reuses same filename & hash, MUST NOT disappear!
+    const secondNote = await addBotMemoryNote(APP_ID, {
+      title: '每日构建提醒',
+      kind: 'preference',
+      body: '发版前统一使用 bun run build。',
+    }, opts);
+    expect(secondNote.path).toBe(firstNote.path);
+
+    const ovAfterResubmit = await getBotMemoryOverview(APP_ID, opts);
+    expect(ovAfterResubmit.stats.inboxCount).toBe(1);
+    expect(ovAfterResubmit.entries.some((e) => e.path === secondNote.path && e.kind === 'inbox')).toBe(true);
+
+    const compiled2 = await compileBotMemory(APP_ID, opts);
+    expect(compiled2.processedInbox).toBe(1);
+  });
+
+  it('P2-12: enforces 256 KiB maxFileBytes across lintCompiledWiki, lintBotMemory, and renderWikiL1Index', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'FileLimitBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const bigPageAbs = join(wikiRoot, 'topics', 'huge-file.md');
+    writeFileSync(
+      bigPageAbs,
+      [
+        '---',
+        'title: "Huge File"',
+        'type: topic',
+        'updated: 2026-12-19',
+        'summary: "Oversized page"',
+        '---',
+        '',
+        'X'.repeat(BOT_MEMORY_MAX_FILE_BYTES + 4096),
+        '',
+      ].join('\n'),
+    );
+
+    const lintReport = lintCompiledWiki(wikiRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
+    expect(lintReport.ok).toBe(false);
+    expect(lintReport.errors.some((e) => e.includes('topics/huge-file.md') && e.includes(`${BOT_MEMORY_MAX_FILE_BYTES}-byte`))).toBe(true);
+
+    const serviceLint = await lintBotMemory(APP_ID, makeOpts());
+    expect(serviceLint.passed).toBe(false);
+    expect(serviceLint.errors.some((e) => e.file === 'topics/huge-file.md' && e.code === 'gate_1')).toBe(true);
+
+    const l1Lines = renderWikiL1Index(wikiRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
+    expect(l1Lines.some((line) => line.includes('topics/huge-file.md'))).toBe(false);
   });
 });
 
