@@ -239,22 +239,38 @@ function canonicalizeMaybeMissing(targetPath: string): string | null {
 interface DeniedRootPolicy {
   readonly homeRoots: readonly string[];
   readonly deniedRoots: readonly string[];
+  /**
+   * True when a home root or an applicable deny root could not be safely
+   * canonicalized (symlink loop, invalid UTF-8 payload, segment bound, …).
+   * The deny boundary is then incomplete, so callers must fail closed rather
+   * than match only the lexical paths.
+   */
+  readonly unsafe: boolean;
 }
 
 function buildDeniedRoots(
   homeDir: string,
   extraDenyRoots?: readonly string[],
 ): DeniedRootPolicy {
+  let unsafe = false;
   const resolvedHome = resolve(homeDir);
-  const canonicalHome = canonicalizeMaybeMissing(resolvedHome) ?? resolvedHome;
-  const homeRoots = [...new Set([resolvedHome, canonicalHome])];
+  const canonicalHome = canonicalizeMaybeMissing(resolvedHome);
+  if (canonicalHome === null) unsafe = true;
+  const homeRoots = [...new Set([resolvedHome, canonicalHome ?? resolvedHome])];
 
   const deniedSet = new Set<string>();
   const addDeniedPath = (rawPath: string): void => {
     const abs = resolve(rawPath);
     deniedSet.add(abs);
     const canonical = canonicalizeMaybeMissing(abs);
-    if (canonical) deniedSet.add(canonical);
+    if (canonical === null) {
+      // A live alias we cannot represent safely (e.g. a non-UTF-8 target) must
+      // not be silently dropped: its physical target would otherwise be missing
+      // from the deny set. Force the whole check to fail closed.
+      unsafe = true;
+      return;
+    }
+    deniedSet.add(canonical);
   };
 
   // Defense-in-depth: pull baseline host credential denies from fs-policy for both
@@ -314,10 +330,15 @@ function buildDeniedRoots(
   return {
     homeRoots,
     deniedRoots: [...deniedSet],
+    unsafe,
   };
 }
 
 function isCandidateDenied(candidateAbs: string, policy: DeniedRootPolicy): boolean {
+  // The deny boundary could not be fully established (an applicable home or
+  // deny root is an unresolvable alias). Fail closed for every candidate.
+  if (policy.unsafe) return true;
+
   // Reject filesystem root itself (POSIX `/` or Windows drive root `C:\`).
   const parsedRoot = parse(candidateAbs);
   if (

@@ -2026,6 +2026,40 @@ describe('validateCompiledWikiHostRoot', () => {
     }).not.toThrow();
     expect(result!.ok).toBe(false);
   });
+
+  it('fail-closes when a deny root is a live alias with a non-UTF8 target', () => {
+    if (process.platform === 'win32') return;
+    const outer = createTempDir('wiki-deny-root-badutf8-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(join(outer, 'private', 'wiki'), { recursive: true });
+
+    const badDir = Buffer.concat([
+      Buffer.from(`${outer}/bad-`, 'utf8'),
+      Buffer.from([0xff]),
+      Buffer.from('-dir', 'utf8'),
+    ]);
+    mkdirSync(badDir, { recursive: true });
+    const jump = Buffer.concat([badDir, Buffer.from('/jump', 'utf8')]);
+    symlinkSync(Buffer.from(join(outer, 'private'), 'utf8'), jump);
+
+    const awsLink = join(fakeHome, '.aws');
+    symlinkSync(Buffer.concat([badDir, Buffer.from('/jump', 'utf8')]), awsLink);
+
+    expect(realpathSync.native(awsLink)).toBe(
+      join(realpathSync.native(outer), 'private'),
+    );
+
+    const rawRoot = join(outer, 'private', 'wiki');
+    expect(validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    const prepared = prepareSessionWikiPointer({ config: { root: rawRoot }, homeDir: fakeHome });
+    expect(prepared.pointer).toBeNull();
+    expect(prepared.diagnostics).toContain('wiki_root_denied');
+  });
 });
 
 describe('renderWikiL1Index', () => {
