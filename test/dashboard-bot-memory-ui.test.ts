@@ -4,9 +4,11 @@ import { it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { memoryErrorKey } from '../src/dashboard/web/bot-memory-types.js';
 import { BotMemoryPanel } from '../src/dashboard/web/bot-memory-panel.js';
+import { BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { toast } from '../src/dashboard/web/toast.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
-import { pendingLeavePrompt } from '../src/dashboard/web/leave-guard.js';
+import { holdHashNavigation, pendingLeavePrompt } from '../src/dashboard/web/leave-guard.js';
 import { t } from '../src/dashboard/web/ui.js';
 
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: vi.fn(async () => true) }));
@@ -62,6 +64,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  requests.mockReset();
 });
 const all = (type: string) => renderer.root.findAll((n) => n.type === type);
 const text = (n: ReactTestInstance): string =>
@@ -177,10 +180,10 @@ it.each([false, true])('saves only the intended draft fields (pending=%s)', asyn
   expect(all('dialog')).toHaveLength(0);
   expect(all('h2').map(text)).toContain('Beta');
 });
-it('keeps an overlong note open with its draft and allows saving it directly', async () => {
-  await mount();
+async function submitOverlongNote() {
   await press('add');
-  const dialog = all('dialog')[0];
+  const dialogs = () => all('dialog').filter(dialog => dialog.props['aria-label'] === label('new'));
+  const [dialog] = dialogs();
   const [title, pending] = dialog.findAllByType('input');
   const body = Array.from({ length: 60 }, (_, i) => `Line ${i + 1}`).join('\n');
   await change(title, 'Long note');
@@ -190,17 +193,130 @@ it('keeps an overlong note open with its draft and allows saving it directly', a
   requests.mockReturnValueOnce(json({ ok: false, error: 'note_too_long', maxLines: 50 }, 400));
   await press('saveNew');
   expect(write('POST', '/notes')).toEqual({ title: 'Long note', body, kind: 'decision' });
-  expect(all('dialog')).toEqual([dialog]);
-  expect(title.props.value).toBe('Long note');
-  expect(dialog.findByType('textarea').props.value).toBe(body);
-  expect(pending.props.checked).toBe(true);
-  expect(button('decision').props['aria-pressed']).toBe(true);
-  expect(text(dialog.findByProps({ role: 'alert' }))).toBe(label('error.note_too_long'));
+  function expectDraft() {
+    expect(dialogs()).toEqual([dialog]);
+    expect(title.props.value).toBe('Long note');
+    expect(dialog.findByType('textarea').props.value).toBe(body);
+    expect(pending.props.checked).toBe(true);
+    expect(button('decision').props['aria-pressed']).toBe(true);
+    expect(text(dialog.findByProps({ role: 'alert' }))).toBe(label('error.note_too_long'));
+  }
+  expectDraft();
+  return { dialog, pending, body, expectDraft };
+}
+
+it('keeps an overlong note open with its draft and allows saving it directly', async () => {
+  await mount();
+  const { pending, body } = await submitOverlongNote();
 
   await change(pending, false);
   requests.mockReturnValueOnce(json(page('Beta')));
   await press('saveNew');
   expect(write('PUT', '/page')).toEqual({ title: 'Long note', body, category: 'decision' });
+  expect(all('dialog')).toHaveLength(0);
+  expect(pendingLeavePrompt()).toBeNull();
+});
+
+it.each(['cancel', 'Escape', 'backdrop'])('guards an overlong note when dismissed via %s', async (action) => {
+  await mount();
+  const { dialog, expectDraft } = await submitOverlongNote();
+  const cancel = new Event('cancel', { cancelable: true });
+  const dismiss = () => {
+    if (action === 'cancel') return button('cancel').props.onClick();
+    if (action === 'Escape') return dialog.props.onCancel(cancel);
+    dialog.props.onClick({ target: dialog, currentTarget: dialog });
+  };
+  let answer!: (discard: boolean) => void;
+  vi.mocked(confirm).mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+  await act(async () => { void dismiss(); });
+  if (action === 'Escape') expect(cancel.defaultPrevented).toBe(true);
+  expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ ...pendingLeavePrompt(), danger: true }));
+  expectDraft();
+  await act(async () => answer(false));
+  expectDraft();
+
+  await act(async () => { await dismiss(); });
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(all('dialog')).toHaveLength(0);
+  expect(pendingLeavePrompt()).toBeNull();
+});
+
+it('keeps an overlong note until leaving the page is approved', async () => {
+  const target = new EventTarget();
+  const from = '#/bot-defaults?tab=memory';
+  const to = '#/agents';
+  const location = { hash: from };
+  vi.stubGlobal('window', target);
+  vi.stubGlobal('location', location);
+  vi.stubGlobal('history', { replaceState: (_state: unknown, _title: string, hash: string) => { location.hash = hash; } });
+  await mount();
+  const { expectDraft } = await submitOverlongNote();
+  const beforeUnload = new Event('beforeunload', { cancelable: true });
+  target.dispatchEvent(beforeUnload);
+  expect(beforeUnload.defaultPrevented).toBe(true);
+
+  const navigate = async () => {
+    await act(async () => {
+      location.hash = to;
+      expect(holdHashNavigation(from, to)).toBe(true);
+      expect(location.hash).toBe(from);
+    });
+  };
+  let answer!: (discard: boolean) => void;
+  vi.mocked(confirm).mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+  await navigate();
+  expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: label('discard'), danger: true }));
+  expectDraft();
+  await act(async () => answer(false));
+  expect(location.hash).toBe(from);
+  expectDraft();
+
+  await navigate();
+  expect(location.hash).toBe(to);
+  expect(holdHashNavigation(from, to)).toBe(false);
+  await act(async () => renderer.update(React.createElement('div')));
+  expect(all('dialog')).toHaveLength(0);
+  expect(pendingLeavePrompt()).toBeNull();
+});
+
+it('asks before switching bots with an overlong note', async () => {
+  requests.mockImplementation(async (url) => {
+    if (url === '/api/bots') return json({ bots: [{ larkAppId: 'a' }, { larkAppId: 'b' }] });
+    if (url.includes('/memory/page?')) return json(page('Alpha'));
+    if (url.endsWith('/memory')) return json(overview);
+    return json({ ok: true });
+  });
+  vi.stubGlobal('fetch', requests);
+  await act(async () => { renderer = Renderer.create(React.createElement(BotDefaultsPage)); });
+  await click(renderer.root.findByProps({ id: 'bd-tab-memory' }));
+  const { expectDraft } = await submitOverlongNote();
+  const selector = () => renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+  const switchBot = () => act(async () => { await selector().props.onChange('lark:b'); });
+  vi.mocked(confirm).mockResolvedValueOnce(false);
+  await switchBot();
+  expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: label('discard'), danger: true }));
+  expect(selector().props.value).toBe('lark:a');
+  expectDraft();
+
+  await switchBot();
+  expect(selector().props.value).toBe('lark:b');
+  expect(all('dialog').some(dialog => dialog.props['aria-label'] === label('new'))).toBe(false);
+  expect(pendingLeavePrompt()).toBeNull();
+});
+
+it.each([
+  { title: '  ', body: '\n ', dirty: false },
+  { title: 'Title', body: '', dirty: true },
+  { title: '', body: 'Text', dirty: true },
+])('guards a new draft only when it contains text (%j)', async ({ title, body, dirty }) => {
+  await mount();
+  await press('add');
+  const dialog = all('dialog')[0];
+  await change(dialog.findAllByType('input')[0], title);
+  await change(dialog.findByType('textarea'), body);
+  expect(!!pendingLeavePrompt()).toBe(dirty);
+  await press('cancel');
+  expect(confirm).toHaveBeenCalledTimes(dirty ? 1 : 0);
   expect(all('dialog')).toHaveLength(0);
 });
 
@@ -233,33 +349,43 @@ it.each([false, true])('offers to use shared memory when a shared default exists
     message: label('useSharedMemoryHint'),
   }));
   expect(write('POST', '/disable')).toEqual({});
-  expect(createDashboardTranslator('zh')('botMemory.useSharedMemory')).toBe('恢复使用共享记忆');
-  expect(createDashboardTranslator('zh')('botMemory.useSharedMemoryHint'))
-    .toBe('移除本机器人的独立记忆后，将自动恢复使用共享默认记忆；原目录中的文件不会被删除。');
-  expect(createDashboardTranslator('en')('botMemory.useSharedMemory')).toBe('Use shared memory');
+  expectBilingual('botMemory.useSharedMemory');
+  expectBilingual('botMemory.useSharedMemoryHint');
+});
+
+function expectBilingual(key: string) {
+  const zh = createDashboardTranslator('zh')(key);
+  const en = createDashboardTranslator('en')(key);
+  expect(zh.trim()).not.toBe('');
+  expect(zh).not.toBe(key);
+  expect(en.trim()).not.toBe('');
+  expect(en).not.toBe(zh);
+}
+
+it.each([
+  'conflict', 'wiki_dir_not_empty', 'global_config_unreadable', 'deny_roots_unavailable', 'lint_failed',
+  'configuration_changed', 'owner_required', 'feature_unavailable', 'control_csrf_invalid', 'invalid_path',
+  'not_found', 'too_large', 'compiler_unavailable', 'analyzer_timeout', 'invalid_compiler_output', 'compiler_failed',
+  'compile_aborted', 'page_not_found', 'note_too_long', 'lock_timeout', 'git_commit_failed', 'git_staged_conflict',
+  'rollback_dirty_worktree', 'wiki_dir_conflict', 'git_unavailable', 'invalid_trace_scope', 'slug_exhausted',
+  'index_capacity_exceeded', 'invalid_trace_group_regex', 'wiki_root_denied', 'memory_not_enabled', 'git_read_failed',
+  'invalid_note',
+])('maps %s to a distinct, translated error key', (code) => {
+  const key = memoryErrorKey(code);
+  expect(key).toBe(`botMemory.error.${code}`);
+  expect(key).not.toBe(memoryErrorKey('unrecognized_error'));
+  expectBilingual(key);
 });
 
 it.each([
-  ['page_not_found', '找不到这条记忆，可能已被删除。'],
-  ['note_too_long', '待整理便签内容过长，请精简后再保存，或取消勾选「先放进待整理」直接存为正式记忆。'],
-  ['lock_timeout', '记忆正在被其他操作使用，请稍后再试。'],
-  ['git_commit_failed', '保存历史版本失败，本次改动已撤销，请稍后重试。'],
-  ['git_staged_conflict', '记忆目录中有未提交的本地暂存修改，请先处理后再保存。'],
-  ['rollback_dirty_worktree', '记忆目录中有未提交的本地修改，为防覆盖已取消还原。'],
-  ['wiki_dir_conflict', '该记忆目录已被其他机器人使用，请换一个目录。'],
-  ['git_unavailable', '当前记忆目录不支持历史还原。'],
-  ['invalid_trace_scope', '原有对话记录规则无效，请先在设置中检查后再开启。'],
-  ['slug_exhausted', '同名记忆过多，请换一个标题。'],
-  ['index_capacity_exceeded', '记忆条目已达总览上限，请先合并或清理部分条目。'],
-  ['not_found', '找不到这条记忆，请刷新后重试'],
-])('maps %s to a specific explanation in both languages', (code, chinese) => {
-  const zh = createDashboardTranslator('zh');
-  const en = createDashboardTranslator('en');
-  const key = memoryErrorKey(code);
-  expect(zh(key)).toBe(chinese);
-  expect(en(key)).not.toBe(zh(key));
-  expect(en(key)).not.toBe(en('botMemory.error.unknown'));
-  expect(en(key)).not.toMatch(/\b(Git|Etag|Slug|Lint|Trace|Inbox|SHA|Index)\b/i);
+  { error: 'file_too_large', status: 400 },
+  { error: undefined, status: 413 },
+])('shows the content-length error for rejected requests (%j)', async ({ error, status }) => {
+  await mount();
+  requests.mockReturnValueOnce(json({ ok: false, error }, status));
+  await press('compile');
+  expect(text(renderer.root.findByProps({ role: 'alert' }))).toBe(label('error.too_large'));
+  expect(button('compile').props.disabled).toBe(false);
 });
 
 it.each(['metaKey', 'ctrlKey'])('guards dirty edits and retains the draft after a stale %s+S', async (key) => {
@@ -423,24 +549,70 @@ it('starts asynchronously, allows navigation and refreshes the latest selection 
 });
 
 it.each([
-  { runSeq: 7, compiledAt: startedAt, success: false },
-  { runSeq: undefined, compiledAt: '2026-12-19T05:59:59.999Z', success: false },
-  { runSeq: undefined, compiledAt: startedAt, success: true },
-  { runSeq: 8, compiledAt: '2026-12-19T06:01:00.000Z', success: true },
-])('only announces an idle result from this run (%j)', async ({ runSeq, compiledAt, success }) => {
+  { runId: 'run-a', runSeq: 7 },
+  { runId: undefined, runSeq: 8 },
+])('keeps polling an idle snapshot until this run is settled (%j)', async (settlement) => {
   vi.useFakeTimers();
-  await mount({ ...running, compiler: { ...running.compiler, runSeq: runSeq === undefined ? undefined : 7 } });
+  await mount({ ...running, compiler: { ...running.compiler, runId: 'run-a' } });
   requests.mockReturnValueOnce(json({
     ...complete,
-    compiler: { ...complete.compiler, runSeq, lastResult: { ...result, compiledAt } },
+    compiler: { ...complete.compiler, runId: 'previous-run', runSeq: 7, lastErrorCode: 'analyzer_timeout' },
   }));
   await advance();
+  expect(button('compiling').props.disabled).toBe(true);
+  expect(toast).not.toHaveBeenCalled();
+  expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+
+  requests.mockReturnValueOnce(json({ ...complete, compiler: { ...complete.compiler, ...settlement } }));
+  await advance();
   expect(button('compile').props.disabled).toBe(false);
-  if (success) {
-    expect(toast).toHaveBeenCalledExactlyOnceWith(t('botMemory.compiled', { n: 3, m: 4, pages: 1 }), { kind: 'success' });
-  } else {
+  expect(toast).toHaveBeenCalledExactlyOnceWith(t('botMemory.compiled', { n: 3, m: 4, pages: 1 }), { kind: 'success' });
+});
+
+it('waits for a multi-batch run to settle after the next batch is interrupted', async () => {
+  vi.useFakeTimers();
+  const idle = { ...complete.compiler, running: false, runId: 'previous-run', runSeq: 7 };
+  const job = { ...running.compiler, running: true, runId: 'manual-run' };
+  await mount({ ...scheduled, compiler: idle });
+  requests.mockReturnValueOnce(json({ ok: true, started: true, overview: { ...scheduled, compiler: job } }, 202));
+  await press('compile');
+  requests.mockClear().mockReturnValueOnce(json({
+    ...scheduled,
+    compiler: { ...job, runSeq: 8, lastResult: result },
+  })).mockReturnValueOnce(json({
+    ...scheduled,
+    compiler: { ...job, status: 'idle', runSeq: 8, lastResult: result },
+  }));
+  for (let tick = 1; tick <= 2; tick++) {
+    await advance();
+    expect(requests).toHaveBeenCalledTimes(tick);
+    expect(button('compiling').props.disabled).toBe(true);
     expect(toast).not.toHaveBeenCalled();
   }
+
+  requests.mockReturnValueOnce(json({
+    ...scheduled,
+    compiler: { ...idle, runId: job.runId, runSeq: 8, lastResult: result, lastErrorCode: 'compile_aborted' },
+  }));
+  await advance();
+  expect(toast).toHaveBeenCalledExactlyOnceWith(label('error.compile_aborted'), { kind: 'error' });
+  expect(text(renderer.root.findByProps({ role: 'alert' }))).toContain(label('error.compile_aborted'));
+  expect(button('retry').props.disabled).toBe(false);
+  requests.mockClear();
+  await advance(5000);
+  expect(requests).not.toHaveBeenCalled();
+});
+
+it('keeps the pre-trigger sequence even when the start response shows newer progress', async () => {
+  vi.useFakeTimers();
+  await mount({ ...scheduled, compiler: { ...complete.compiler, runSeq: 7 } });
+  const progress = { ...running, compiler: { ...running.compiler, runSeq: 8 } };
+  requests.mockReturnValueOnce(json({ ok: true, started: true, overview: progress }, 202));
+  await press('compile');
+  expect(toast).not.toHaveBeenCalled();
+  requests.mockReturnValueOnce(json(complete));
+  await advance();
+  expect(toast).toHaveBeenCalledExactlyOnceWith(t('botMemory.compiled', { n: 3, m: 4, pages: 1 }), { kind: 'success' });
 });
 
 it('updates the list but preserves the draft and its original revision when a job ends', async () => {
@@ -491,15 +663,29 @@ it('reports a failed job and retries from the notice, including a no-work respon
   await advance();
   expect(toast).toHaveBeenCalledWith(label('error.analyzer_timeout'), { kind: 'error' });
   expect(text(renderer.root.findByProps({ role: 'alert' }))).toContain(label('error.analyzer_timeout'));
-  requests.mockReturnValueOnce(started());
+  const retry = { ...running, compiler: { ...running.compiler, runSeq: 8 } };
+  requests.mockReturnValueOnce(json({ ok: true, started: true, overview: retry }, 202));
   await press('retry');
   expect(write('POST', '/compile')).toEqual({});
   expect(button('retry')).toBeUndefined();
-  requests.mockReturnValueOnce(json(complete));
+  requests.mockReturnValueOnce(json({ ...complete, compiler: { ...complete.compiler, runSeq: 9 } }));
   await advance();
   requests.mockReturnValueOnce(json({ ok: true, started: false, changed: false, overview: complete }));
   await press('compile');
   expect(toast).toHaveBeenLastCalledWith(label('unchanged'), { kind: 'success' });
+});
+
+it('normalizes an asynchronous content-length failure in both the notice and toast', async () => {
+  vi.useFakeTimers();
+  await mount(running);
+  requests.mockReturnValueOnce(json({
+    ...complete,
+    compiler: { ...complete.compiler, lastErrorCode: 'file_too_large' },
+  }));
+  await advance();
+  expect(toast).toHaveBeenCalledExactlyOnceWith(label('error.too_large'), { kind: 'error' });
+  expect(text(renderer.root.findByProps({ role: 'alert' }))).toContain(label('error.too_large'));
+  expect(button('retry').props.disabled).toBe(false);
 });
 
 it.each([

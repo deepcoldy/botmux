@@ -38,11 +38,16 @@ export interface BotMemoryCompilerStatus {
   unavailableReason?: string;
   /** 后台整理作业实时状态 */
   status: 'idle' | 'running';
-  /** 每次整理结算后递增 */
+  running?: boolean;
+  /** 当前作业或最近结算作业的标识 */
+  runId?: string;
+  /** 每轮整理最终结算后递增 */
   runSeq?: number;
   /** status === 'running' 时的开始时间 ISO-8601 */
   startedAt: string | null;
-  /** 最近一次整理失败的稳定错误码（成功整理后清空为 null） */
+  /** 最近一次整理失败的稳定错误码 */
+  lastErrorCode?: string | null;
+  /** 兼容旧响应中的错误码 */
   lastError: string | null;
   lastErrorAt: string | null;
   /** 最近一次成功整理的结果摘要 */
@@ -205,12 +210,22 @@ const errors = new Set([
   'wiki_dir_conflict',
   'git_unavailable',
   'invalid_trace_scope',
+  'invalid_trace_group_regex',
+  'wiki_root_denied',
+  'memory_not_enabled',
+  'git_read_failed',
+  'invalid_note',
   'slug_exhausted',
   'index_capacity_exceeded',
   'too_large',
   'unknown',
 ]);
 
-export function memoryErrorKey(code: unknown): string {
-  return typeof code === 'string' && errors.has(code) ? 'botMemory.error.' + code : 'botMemory.error.unknown';
+export function normalizeMemoryErrorCode(code: unknown, httpStatus?: number): string {
+  if (code === 'file_too_large' || httpStatus === 413) return 'too_large';
+  return typeof code === 'string' && errors.has(code) ? code : 'unknown';
+}
+
+export function memoryErrorKey(code: unknown, httpStatus?: number): string {
+  return 'botMemory.error.' + normalizeMemoryErrorCode(code, httpStatus);
 }
