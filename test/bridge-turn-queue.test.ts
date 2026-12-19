@@ -2661,6 +2661,72 @@ describe('BridgeTurnQueue — stripped fingerprint cannot steal across pending m
     expect(ready[0]?.isLocal).not.toBe(true);
     expect(ready[0]).toMatchObject({ exactContentMatch: true, assistantUuids: ['a-steal'] });
   });
+
+  it('does not let a lone short carrier mark bind an unrelated event with the same visible head', () => {
+    // Single weak-stripped mark, no sibling: the length/exact gate is the only
+    // thing preventing the steal, so this pins strippedFingerprintBindAllowed.
+    const starts: unknown[] = [];
+    const q = new BridgeTurnQueue(undefined, undefined, (turn, evidence) => starts.push([turn.turnId, evidence]));
+    q.mark('om_SHORT', makeFingerprint(shortCarrierRaw), t0, normaliseForFingerprint(shortCarrierRaw), undefined, {
+      restoredFromJournal: true,
+      extraExactContents: [normaliseForFingerprint(cleaned(shortCarrierRaw))],
+    });
+    const unrelated = '我在终端里查卡片正文相关的另一个完全不同的本地任务内容，足够长';
+
+    ingestOne(q, unrelated);
+
+    expect(starts).toEqual([]);
+    const ready = q.drainEmittable();
+    expect(ready.map(turn => turn.turnId)).toEqual(['local-u-steal']);
+    expect(ready[0]?.isLocal).toBe(true);
+    expect(q.peek().map(turn => turn.turnId)).toEqual(['om_SHORT']);
+  });
+
+  it('keeps FIFO binding for two raw-identical repeated inputs across two events', () => {
+    // P2-1: identical raw content is ordinary repeated input, not a stripped
+    // collision; the exact-sibling ambiguity gate must not suppress FIFO.
+    const raw = '请重复执行同一个检查并回答';
+    const starts: string[] = [];
+    const q = new BridgeTurnQueue(undefined, undefined, turn => starts.push(turn.turnId));
+    q.mark('om_A', makeFingerprint(raw), t0, normaliseForFingerprint(raw));
+    q.mark('om_B', makeFingerprint(raw), t0 + 1, normaliseForFingerprint(raw));
+
+    q.ingest([user('u1', raw), assistant('a1', 'ans-one')]);
+    q.ingest([user('u2', raw), assistant('a2', 'ans-two')]);
+    const ready = q.drainEmittable();
+
+    expect(starts).toEqual(['om_A', 'om_B']);
+    expect(ready.map(turn => turn.turnId)).toEqual(['om_A', 'om_B']);
+    expect(ready.map(turn => turn.assistantUuids)).toEqual([['a1'], ['a2']]);
+    expect(q.peek()).toHaveLength(0);
+  });
+
+  it('previewFingerprintlessHeadTurnStart returns head for a weak stripped successor', () => {
+    // P2-2: the expiry preview must not promise a successor the authoritative
+    // bind gate would reject (short stripped prefix, no exact corroboration).
+    const q = new BridgeTurnQueue();
+    q.mark('legacy-head', undefined, t0, undefined);
+    const successorRaw = '本地测试' + CARRIER.repeat(13);
+    q.mark('short-successor', makeFingerprint(successorRaw), t0 + 1, normaliseForFingerprint(successorRaw), undefined, {
+      extraExactContents: [normaliseForFingerprint(cleaned(successorRaw))],
+    });
+    const head = q.peek()[0]!;
+    const events = [user('u-preview', 'OK 请运行本地测试相关的另一条足够长的终端命令')];
+
+    expect(q.previewFingerprintlessHeadTurnStart(head, events)).toBe('head');
+
+    // Positive control: a successor whose stripped prefix is long enough is
+    // still a valid preview.
+    const q2 = new BridgeTurnQueue();
+    q2.mark('legacy-head-2', undefined, t0, undefined);
+    const longRaw = '这是一个足够长的唯一可见前缀用于预览判定' + CARRIER.repeat(13);
+    q2.mark('long-successor', makeFingerprint(longRaw), t0 + 1, normaliseForFingerprint(longRaw), undefined, {
+      extraExactContents: [normaliseForFingerprint(cleaned(longRaw))],
+    });
+    const head2 = q2.peek()[0]!;
+    const longEvent = cleaned(longRaw);
+    expect(q2.previewFingerprintlessHeadTurnStart(head2, [user('u-preview-2', longEvent)])).toBe('successor');
+  });
 });
 
 /** Local helper: full normalised content (what the worker stores as

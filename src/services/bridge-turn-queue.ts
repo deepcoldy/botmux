@@ -772,16 +772,20 @@ function residueAttributionConflictTurns(
 }
 
 /** Other pending marks whose WHOLE identity (raw normalised content or a
- *  validated sanitized exact variant) equals this same transcript event. When
- *  two marks are content-identical after invisible-character stripping, the
- *  JSONL record carries no identity that distinguishes them; content must not
- *  FIFO-bind the head. Callers fail open to a local turn. */
+ *  validated sanitized exact variant) equals this same transcript event and
+ *  whose RAW identity differs from the head's. When two marks differ only by
+ *  invisible characters that stripping removes, the JSONL record carries no
+ *  identity that distinguishes them; content must not FIFO-bind the head. Marks
+ *  with identical raw content are ordinary repeated inputs and keep the
+ *  existing FIFO sequence across successive events (A then B). */
 function exactAttributionSiblings(
   evaluations: readonly MarkMatchEvaluation[],
   head: MarkMatchEvaluation,
 ): BridgePendingTurn[] {
   return evaluations
-    .filter(item => item.turn !== head.turn && item.match.legacyExactContentMatch)
+    .filter(item => item.turn !== head.turn
+      && item.match.legacyExactContentMatch
+      && item.turn.contentNormalized !== head.turn.contentNormalized)
     .map(item => item.turn);
 }
 
@@ -1853,9 +1857,15 @@ export class BridgeTurnQueue {
       );
       const evaluation = evaluations.find(item => item.turn === nextSuccessor)!;
       const conflict = residueAttributionConflictTurns(evaluations, evaluation);
-      return conflict.length === 0 && (evaluation.match.fingerprintMatch || evaluation.match.truncationMatch)
-        ? 'successor'
-        : 'head';
+      // The preview must promise exactly the bind the authoritative gate would
+      // make: a weak stripped-only prefix or a stripped-twin ambiguity must not
+      // justify expiring the fingerprintless head (the drain would reject the
+      // successor and the head would then be pruned).
+      const successorSafe = conflict.length === 0
+        && exactAttributionSiblings(evaluations, evaluation).length === 0
+        && (evaluation.match.fingerprintMatch || evaluation.match.truncationMatch)
+        && strippedFingerprintBindAllowed(evaluation.match);
+      return successorSafe ? 'successor' : 'head';
     }
     return 'none';
   }
