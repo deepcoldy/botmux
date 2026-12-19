@@ -69,7 +69,7 @@ async function fixture(senderType: 'bot' | 'user' = 'bot', replyMode: 'thread' |
   expect(saved.ok).toBe(true);
   const listener = () => resolveEffectiveMessageListener(getBot(appId), chatId)!;
   const session = sessionStore.createSession(chatId, 'om_root', 'listener', 'group', replyMode === 'chat' ? 'chat' : 'thread', {
-    messageListenerExecution: bindMessageListenerExecution('om_A', listener(), getBot(appId).config.messageListenerGroupRevisions?.[chatId]),
+    messageListenerExecution: bindMessageListenerExecution('om_A', listener(), getBot(appId).config.messageListenerGroupRevisions?.[chatId], chatId),
   });
   session.larkAppId = appId; sessionStore.updateSession(session);
   // Match the broker's attested process identity, including Darwin's subsecond start time.
@@ -131,7 +131,7 @@ describe('listener actor adversarial sequences', () => {
     const matchB = evaluateMessageListener({ bot: getBot(appId), chatId,
       message: { message_id: 'om_B', message_type: 'text', content: JSON.stringify({ text: 'second alert' }) },
       senderOpenId: 'ou_other', senderTypeRaw: 'user', explicitlyMentionedThisBot: false })!;
-    expect(matchB.execution).toBeDefined();
+    expect(matchB.execution).toMatchObject({ chatId });
     daemonActiveSessions.set(activeSessionKey(f.ds), f.ds);
     let arriveB!: Promise<void>;
     setTimeout(() => { arriveB = handleThreadReply({
@@ -143,11 +143,11 @@ describe('listener actor adversarial sequences', () => {
     await vi.advanceTimersByTimeAsync(500);
     await arriveB;
     expect(f.ds.session.messageListenerExecutions).toMatchObject({
-      om_A: { turnId: 'om_A' }, om_B: { turnId: 'om_B' },
+      om_A: { turnId: 'om_A', chatId }, om_B: { turnId: 'om_B', chatId },
     });
     sessionStore.init(appId); f.ds.session = sessionStore.getSession(f.ds.session.sessionId)!;
     expect(f.ds.session.messageListenerExecutions).toMatchObject({
-      om_A: { turnId: 'om_A' }, om_B: { turnId: 'om_B' },
+      om_A: { turnId: 'om_A', chatId }, om_B: { turnId: 'om_B', chatId },
     });
     // IdentityTurn still names A: B is an arrival, rather than its execution.
     expect(f.ds.managedTurnOrigin?.identityTurnId).toBe('om_A');
