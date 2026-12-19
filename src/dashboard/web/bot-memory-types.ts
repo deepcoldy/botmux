@@ -1,0 +1,161 @@
+export type BotMemoryCategory = 'topic' | 'preference' | 'decision' | 'entity' | 'pattern';
+export type BotMemoryEntryKind = 'page' | 'inbox' | 'meta';
+export type BotMemorySource = 'bot' | 'global' | 'none';
+
+export interface BotMemoryAutoCompileConfig {
+  enabled: boolean;
+  /** 允许范围：15–1440，默认 60 */
+  intervalMinutes: number;
+}
+
+export interface BotMemoryEntrySummary {
+  path: string;            // 相对路径，如 "preferences/working-style.md" 或 "inbox/2026-12-19-xxx.md"
+  title: string;           // frontmatter.title || 首行 # 标题 || 去扩展名文件名
+  kind: BotMemoryEntryKind;
+  category?: BotMemoryCategory;
+  summary: string;         // 截断至 ≤140 字符的单行摘要
+  updatedAt: string;       // ISO-8601
+  lineCount: number;
+  bytes: number;
+  editable: boolean;       // formal page 为 true，meta (index/SCHEMA/log) 为 false
+  deletable: boolean;      // formal page 与 inbox 为 true，meta 为 false
+}
+
+export interface BotMemoryOverview {
+  ok: true;
+  enabled: boolean;                // source !== 'none' && wikiValid
+  needsRepair: boolean;            // source !== 'none' && !wikiValid（如目录被删）
+  source: BotMemorySource;
+  root: string | null;             // 当前生效路径（仅展示在高级设置）
+  inheritedGlobalRoot: string | null;
+  globalConfigUnreadable: boolean; // 若全局 config.json 非 ENOENT 读取失败为 true
+  maxIndexLines: number | null;
+  maxIndexBytes: number | null;
+  traceSupported: boolean;         // feishu 且非 apiOnly 为 true
+  traceEnabled: boolean;           // 已配置有效且存在的 traceDir
+  hasSavedTracePolicy: boolean;    // 停用后仍保留了 traceScope/regex 等策略
+  traceIncludePrivate: boolean;
+  traceDir: string | null;
+  autoCompile: BotMemoryAutoCompileConfig;
+  stats: {
+    pageCount: number;             // 正式记忆数（不含 index/SCHEMA/log/inbox）
+    inboxCount: number;            // 待整理便签数
+    pendingTraceCount: number;     // 尚未整理的新对话数
+    indexLines: number;
+    indexMaxLines: number;
+    lastCompiledAt: string | null;
+    lastLintStatus: 'unknown' | 'pass' | 'fail';
+    lastLintWarnings: number;
+    lastLintErrors: number;
+  };
+  entries: BotMemoryEntrySummary[];
+  /** 已保存但目录失效/被拒绝时的错误码 */
+  issueCode?: string;
+}
+
+export interface BotMemoryPageDetail {
+  ok: true;
+  path: string;
+  title: string;
+  kind: BotMemoryEntryKind;
+  category?: BotMemoryCategory;
+  summary: string;
+  body: string;            // 去掉 YAML frontmatter 后的正文（meta/inbox 若无 frontmatter 则为全文）
+  raw: string;             // 完整原始内容
+  updatedAt: string;
+  lineCount: number;
+  bytes: number;
+  editable: boolean;
+  deletable: boolean;
+  etag: string;            // raw 的 SHA-256 hex，用于并发冲突检测
+}
+
+// POST /enable 请求体
+export interface EnableBotMemoryRequest {
+  includePrivate?: boolean;    // 仅在新建且无已有 trace 策略时生效，默认 false
+  template?: 'personal' | 'team' | 'research'; // 默认 'personal'
+  forceSeparate?: boolean;     // 若当前继承全局 Wiki，显式为 true 时才新建本 Bot 独立目录
+}
+// 响应：BotMemoryOverview & { compiledWiki: CompiledWikiConfig | null; createdWiki: boolean; createdTrace: boolean; preservedTracePolicy: boolean }
+
+// POST /disable 请求体：{}
+// 响应：BotMemoryOverview & { compiledWiki: null; preservedPath: string | null }
+
+// PUT /page 请求体
+export interface SaveBotMemoryPageRequest {
+  /** 新建时省略 path，由后端根据 category + title 自动生成防重名路径 */
+  path?: string;
+  title: string;
+  category?: BotMemoryCategory; // 新建默认 'topic'
+  summary?: string;
+  body: string;
+  expectedEtag?: string;        // 更新已有页时必传，不匹配返回 409 { ok: false, error: 'conflict' }
+}
+// 响应：BotMemoryPageDetail
+
+// POST /notes 请求体
+export interface AddBotMemoryNoteRequest {
+  title: string;
+  body: string;
+  kind?: BotMemoryCategory | 'human_feedback' | 'corrected'; // 默认 'topic'
+}
+// 响应：{ ok: true; path: string; entry: BotMemoryEntrySummary }
+
+// POST /compile 响应
+export interface CompileBotMemoryResult {
+  ok: true;
+  changed: boolean;
+  processedInbox: number;
+  processedTraces: number;
+  touchedPages: string[];
+  commitSha: string | null;
+  compiledAt: string;
+  overview: BotMemoryOverview;
+}
+
+// PUT /settings 请求体
+export interface UpdateBotMemorySettingsRequest {
+  autoCompile?: { enabled: boolean; intervalMinutes?: number };
+  traceIncludePrivate?: boolean;
+  compiledWiki?: { root: string; maxIndexLines?: number; maxIndexBytes?: number } | null;
+}
+// 响应：BotMemoryOverview & { compiledWiki?: CompiledWikiConfig | null }
+
+// POST /lint 响应
+export interface LintBotMemoryResult {
+  ok: true;
+  passed: boolean;
+  errors: Array<{ file?: string; code?: string; message: string }>;
+  warnings: Array<{ file?: string; code?: string; message: string }>;
+  indexLines: number;
+  indexMaxLines: number;
+}
+
+// GET /history 响应
+export interface BotMemoryHistoryResult {
+  ok: true;
+  commits: Array<{ sha: string; shortSha: string; message: string; date: string }>;
+}
+
+// POST /rollback 请求体：{ sha: string }
+// 响应：{ ok: true; restoredSha: string; newCommitSha: string; overview: BotMemoryOverview }
+
+const errors = new Set([
+  'conflict',
+  'wiki_dir_not_empty',
+  'global_config_unreadable',
+  'deny_roots_unavailable',
+  'lint_failed',
+  'configuration_changed',
+  'owner_required',
+  'feature_unavailable',
+  'control_csrf_invalid',
+  'invalid_path',
+  'not_found',
+  'too_large',
+  'unknown',
+]);
+
+export function memoryErrorKey(code: unknown): string {
+  return typeof code === 'string' && errors.has(code) ? 'botMemory.error.' + code : 'botMemory.error.unknown';
+}
