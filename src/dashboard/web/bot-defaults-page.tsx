@@ -240,7 +240,7 @@ import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import {
   BOT_DEFAULTS_HASH_PATH,
   botDefaultsConfigHash,
-  canonicalTab,
+  botDefaultsRouteTab,
   currentEntryIsOncallOwn,
   parseBotDefaultsHash,
   pushCurrentHash,
@@ -483,9 +483,13 @@ export function BotDefaultsTabs(props: {
   const showOncallEntry = allTabs.includes('oncall');
   const oncallActive = props.active === 'oncall';
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const labels = Object.fromEntries(
-    tabs.map(tab => [tab, tr(BOT_DEFAULTS_TAB_LABEL_KEYS[tab])]),
-  ) as Record<BotDefaultsTab, string>;
+  const legacyLabels = {
+    common: 'botDefaults.legacyTabCommon', sessions: 'botDefaults.legacyTabSessions', security: 'botDefaults.legacyTabSecurity',
+  } as const;
+  const hasOverview = allTabs.includes('overview');
+  const labels = Object.fromEntries(tabs.map(tab => [
+    tab, tr((!hasOverview && legacyLabels[tab as keyof typeof legacyLabels]) || BOT_DEFAULTS_TAB_LABEL_KEYS[tab]),
+  ]));
 
   function selectAt(index: number): void {
     if(!tabs.length)return;
@@ -532,7 +536,7 @@ export function BotDefaultsTabs(props: {
         ))}
       </div>
       <div className="bd-tab-bar-end">
-        <small className="bd-tab-hint">{tr('botDefaults.tabHint')}</small>
+        {!hasOverview && <small className="bd-tab-hint">{tr('botDefaults.tabHint')}</small>}
         {props.filter}
         {showOncallEntry ? <>
           <span className="bd-oncall-divider" aria-hidden="true" />
@@ -620,7 +624,7 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
     const grid = ref.current;
     if (!hasQuery || !grid) return;
     const read = () => {
-      const text = new Map([...grid.querySelectorAll<HTMLElement>(':scope > .bd-tile[id]')]
+      const text = new Map([...grid.querySelectorAll<HTMLElement>(':scope > .bd-tile[id], :scope > .bd-common-col > .bd-tile[id]')]
         .map(tile => [tile.id, tileSearchText(tile)]));
       setSearchText(previous => previous?.size === text.size
         && [...text].every(([id, value]) => previous.get(id) === value) ? previous : text);
@@ -633,7 +637,11 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
 
   let visibleCount = 0;
   const modifiedIds = props.filter?.modifiedIds;
-  const children = props.filter ? Children.map(flattenGridChildren(props.children), child => {
+  const filterTile = (child: ReactNode): ReactNode => {
+    if (props.layout === 'common' && isValidElement<{ className?: string; children?: ReactNode }>(child)
+      && child.props.className?.split(' ').includes('bd-common-col')) {
+      return cloneElement(child, {}, Children.map(flattenGridChildren(child.props.children), filterTile));
+    }
     if (!hasQuery && !modifiedIds) return child;
     if (!isValidElement<{ id?: string; hidden?: boolean }>(child) || !child.props.id) return child;
     const tileId = child.props.id;
@@ -644,7 +652,8 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
       || (hasQuery && !(searchText?.get(tileId) ?? translated()).includes(query)));
     if (!hidden) visibleCount += 1;
     return cloneElement(child, { hidden });
-  }) : props.children;
+  };
+  const children = props.filter ? Children.map(flattenGridChildren(props.children), filterTile) : props.children;
   const empty = Boolean((hasQuery || modifiedIds) && !visibleCount);
 
   useEffect(() => {
@@ -1029,7 +1038,10 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
       .map(id => findBotDefaultsSection(id))
       .find(section => section?.fieldKeys?.includes(field) || section?.aliasKeys?.includes(field))
     : undefined;
-  const named = moved || findBotDefaultsSection(sectionId);
+  const fieldSections = !sectionId && field ? BOT_DEFAULTS_SECTIONS.filter(section =>
+    (!section.provider || section.provider === urlProvider) && section.fieldKeys?.includes(field),
+  ) : [];
+  const named = moved || findBotDefaultsSection(sectionId) || (fieldSections.length === 1 ? fieldSections[0] : null);
   // 平台专属区块只在带 provider=<那个平台> 的链接上生效（⌘K 的专属条目都带）；没带，或者部署里已确认
   // 没有那个平台的机器人，就按未知区块处理（忽略），和这些区块登记之前一样。
   const platformLinked = named?.provider !== undefined
@@ -1037,7 +1049,8 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
     && !deploymentLacksProvider(named.provider);
   const section = named?.provider && !platformLinked ? null : named;
   // 区块决定分类：手写链接里 tab 与 section 对不上时，以区块所在的分类为准。
-  const tab = section?.tab ?? parseBotDefaultsTab(hashQueryParam('tab'));
+  const requestedTab = parseBotDefaultsTab(hashQueryParam('tab'));
+  const tab = section?.tab ?? (requestedTab === 'overview' && !oncallWorkspaceInUrl ? 'common' : requestedTab);
   // 不在该区块登记表里的配置项（手写 / 过期链接）当没给：落到区块本身，不误报「当前 Bot 不显示」。
   // 例外：迁移到 Oncall 区块的自动跟群 / 接待字段在不支持 Oncall 工作台的形态回退到 working-dir
   // 渲染，字段键仍要保留给行内落点查找。
@@ -1113,6 +1126,14 @@ export function resolveBotDefaultsTarget(
   // 整个区块从顶部露出（高的区块居中会把标题滚出屏幕）；分类栏和某一行居中。
   const sectionEl = section.tile ? findLabeledElement(tile, label(section.titleKey))?.closest<HTMLElement>('.bd-section') ?? tile : tile;
   if (!link.field) return { target: sectionEl, block: 'start', missing: null };
+  if (section.id === 'agent' && link.field === 'entryAgent.feishu') {
+    const group = sectionEl.querySelector<HTMLElement>('.bd-mention-group');
+    return { target: group ?? sectionEl, block: 'start', missing: null };
+  }
+  if (section.id === 'agent' && link.field === 'botDefaults.advancedDisclosureTitle') {
+    const body = sectionEl.querySelector<HTMLElement>('[data-bd-advanced-disclosure] .bd-disclosure-body');
+    return { target: body ?? sectionEl, block: 'start', missing: null };
+  }
   // 迁移字段在不支持 Oncall 工作台的形态下回退到 working-dir 时，仍按自动跟群 / 接待控件的
   // 形状（按钮 / 输入框 / aria-label、无规则时的新增按钮）查找落点。
   const automation = (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id)
@@ -1155,6 +1176,10 @@ export function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType
   if (target) {
     for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
       if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+    }
+    if (link.field === 'entryAgent.feishu' && target.classList.contains('bd-mention-group')) {
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
     }
     const block = align ?? resolvedBlock;
     // 分类与筛选栏在宽屏下吸顶：定位区块时要让开它，资料概览随正文滚走。
@@ -1375,7 +1400,7 @@ export function BotDefaultsPage() {
     pushCurrentHash(BOT_DEFAULTS_HASH_PATH);
   };
   const deepLinkRef = useRef<BotDefaultsDeepLink | null>(readBotDefaultsDeepLink());
-  const [activeTab, setActiveTab] = useState<BotDefaultsTab>(() => deepLinkRef.current?.tab ?? 'common');
+  const [activeTab, setActiveTab] = useState<BotDefaultsTab>(() => deepLinkRef.current?.tab ?? botDefaultsRouteTab(parseBotDefaultsHash(typeof location === 'undefined' ? '' : location.hash)));
   const [filterQuery, setFilterQuery] = useState('');
   const [modifiedOnly, setModifiedOnly] = useState(false);
   const [summaryTarget, setSummaryTarget] = useState<BotDefaultsDeepLink | null>(null);
@@ -1436,7 +1461,7 @@ export function BotDefaultsPage() {
       return;
     }
     // 深链直入 / 刷新 / 外部导航带来的 Oncall 条目：没有可信任的同页前驱，显式打开当前 Bot 配置页。
-    setActiveTab('common');
+    setActiveTab('overview');
     pushCurrentHash(botDefaultsConfigHash({ bot: selectedAppId }));
   };
   const locateSummary = (id: string, field: string | null = null) => {
@@ -1557,11 +1582,10 @@ export function BotDefaultsPage() {
       setSelectedAppId(null);
       setActiveTab('common');
     };
-    // Back/Forward 在同一路由内只改 query：tab 以 hash 为唯一事实源同步，缺省回到 common。
+    // Back/Forward 在同一路由内只改 query，由路由规则恢复当前 Bot 的分类。
     // 该监听与壳层的 hashchange 处理器并存；壳层对 bot-defaults 只做原地同步、不重挂页面。
     const syncTabFromHash = () => {
-      const tab = parseBotDefaultsTab(hashQueryParam('tab'));
-      setActiveTab(canonicalTab(tab));
+      setActiveTab(botDefaultsRouteTab(parseBotDefaultsHash(location.hash)));
     };
     const selectHash = () => {
       const list = isBotListHash(location.hash);
@@ -1955,7 +1979,7 @@ export function BotDefaultsPage() {
     }
   };
 
-  const botChoices = [
+  const botChoices: (BotDirectoryChoice & { detail: string; hint: string; leading: ReactNode })[] = [
     ...dingtalkConnections.map(bot => {
       const name = dingtalkConnectionLabel(bot, tr);
       const avatar = botAvatarHtml({ name, size: 'sm' });
@@ -2037,15 +2061,86 @@ export function BotDefaultsPage() {
         },
       };
     }),
-  ] satisfies (BotDirectoryChoice & { detail: string; hint: string; leading: ReactNode })[];
+  ];
   const enterBot = (item: BotDirectoryChoice) => {
     item.select(true);
-    setActiveTab('common');
+    setActiveTab(item.route?.provider ? 'common' : 'overview');
     setShowBotList(false);
     pushCurrentHash(botDefaultsConfigHash(item.route));
   };
   const selectedChoice = botChoices.find(choice => choice.value === (selectedDingtalkId
     ? `dingtalk:${selectedDingtalkId}` : selectedWecomId ? `wecom:${selectedWecomId}` : `lark:${selectedAppId}`));
+
+  const fusedHeading = !showBotList && !selectedDingtalk && !choosingDingtalk
+    && !selectedWecom && !choosingWecom && !loadError && !!selectedBot && !selectedBot.error
+    && (!loading || activeTab === 'memory' || memoryDirty.current);
+  const refreshButton = <RefreshIconButton id="bd-refresh" label={tr('botDefaults.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void reload()} />;
+  const cloneMenu = ui.authed && bots.length > 0 ? (
+    <DropdownMenu<string>
+      className="clone-bot-menu"
+      ariaLabel={tr('botOnboarding.clone')}
+      disabled={onboardingBusy}
+      label={tr('botOnboarding.clone')}
+      value=""
+      options={bots.map(bot => ({
+        value: bot.larkAppId,
+        label: `${bot.botName ?? bot.larkAppId} · ${displayCliId(bot, cliIdOf(bot.larkAppId))}`,
+      }))}
+      onChange={sourceAppId => {
+        setOnboardingBusy(true);
+        // 把源 Bot 的 CLI / 目录 / model 一并带进弹窗预填：克隆时后端会用
+        // 源 Bot 覆盖这几项，表单必须显示真正会生效的值，否则用户白填。
+        // 映射规则（含目录两种互斥形态）见 cloneSourceDefaultsFrom。
+        const sourceDefaults = cloneSourceDefaultsFrom(
+          bots.find(bot => bot.larkAppId === sourceAppId),
+        );
+        void openBotOnboarding(sourceAppId, sourceDefaults).finally(() => setOnboardingBusy(false));
+      }}
+    />
+  ) : null;
+  const headingActions = <>{refreshButton}{cloneMenu}
+    {showBotList && ui.authed ? (
+      <CreateActionButton
+        className="page-primary-action add-bot-btn"
+        disabled={onboardingBusy}
+        onClick={() => {
+          setOnboardingBusy(true);
+          void openBotOnboarding().finally(() => setOnboardingBusy(false));
+        }}
+      >
+        {tr('botOnboarding.add')}
+      </CreateActionButton>
+    ) : null}
+  </>;
+
+  const backButton = <button type="button" className="bd-back-btn" data-action="back-to-bot-list"
+    onClick={() => void backToBotList()}>
+    <span aria-hidden="true">←</span>
+    <span>{tr('botDefaults.backToList')}</span>
+  </button>;
+  const botSelector = <DropdownMenu<string>
+    id="bd-bot-selector" className="bd-bot-selector"
+    ariaLabel={tr('botDefaults.selectBot')}
+    value={selectedChoice?.value ?? ''}
+    label={fusedHeading ? tr('botDefaults.switchBot') : selectedChoice ? <span className="bd-bot-choice">
+      <Html html={selectedChoice.avatar} />
+      <strong>{selectedChoice.label}</strong><small>{selectedChoice.detail}</small>
+    </span> : tr(loading || choosingWecom || choosingDingtalk ? 'common.loading' : 'botDefaults.selectBot')}
+    disabled={botChoices.length === 0}
+    options={botChoices}
+    searchable searchPlaceholder={tr('botDefaults.search')}
+    searchEmptyLabel={tr('botDefaults.empty')}
+    onChange={async value => {
+      if (value === selectedChoice?.value) return;
+      if (memoryDirty.current && !await confirmMemoryDiscard()) return;
+      if (!mountedRef.current) return;
+      memoryDirty.current = false;
+      const choice = botChoices.find(item => item.value === value);
+      if (!choice) return;
+      choice.select();
+      if (choice.route?.provider && activeTab === 'overview') setActiveTab('common');
+    }}
+  />;
 
   let detail: ReactNode;
   if (selectedDingtalk) {
@@ -2096,6 +2191,7 @@ export function BotDefaultsPage() {
         }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
+        pageTop={fusedHeading ? { backButton, botSelector, actions: <>{cloneMenu}{refreshButton}</> } : undefined}
         onTabChange={handleTabChange}
         onBackFromOncall={handleOncallBack}
         onLocate={locateSummary}
@@ -2113,45 +2209,6 @@ export function BotDefaultsPage() {
     detail = null;
   }
 
-  const headingActions = <>
-    <RefreshIconButton id="bd-refresh" label={tr('botDefaults.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void reload()} />
-    {ui.authed && bots.length > 0 ? (
-      <DropdownMenu<string>
-        className="clone-bot-menu"
-        ariaLabel={tr('botOnboarding.clone')}
-        disabled={onboardingBusy}
-        label={tr('botOnboarding.clone')}
-        value=""
-        options={bots.map(bot => ({
-          value: bot.larkAppId,
-          label: `${bot.botName ?? bot.larkAppId} · ${displayCliId(bot, cliIdOf(bot.larkAppId))}`,
-        }))}
-        onChange={sourceAppId => {
-          setOnboardingBusy(true);
-          // 把源 Bot 的 CLI / 目录 / model 一并带进弹窗预填：克隆时后端会用
-          // 源 Bot 覆盖这几项，表单必须显示真正会生效的值，否则用户白填。
-          // 映射规则（含目录两种互斥形态）见 cloneSourceDefaultsFrom。
-          const sourceDefaults = cloneSourceDefaultsFrom(
-            bots.find(bot => bot.larkAppId === sourceAppId),
-          );
-          void openBotOnboarding(sourceAppId, sourceDefaults).finally(() => setOnboardingBusy(false));
-        }}
-      />
-    ) : null}
-    {showBotList && ui.authed ? (
-      <CreateActionButton
-        className="page-primary-action add-bot-btn"
-        disabled={onboardingBusy}
-        onClick={() => {
-          setOnboardingBusy(true);
-          void openBotOnboarding().finally(() => setOnboardingBusy(false));
-        }}
-      >
-        {tr('botOnboarding.add')}
-      </CreateActionButton>
-    ) : null}
-  </>;
-
   if (showBotList) {
     const errors = [
       ...(loadError ? [tr('botDefaults.listLoadError')] : []),
@@ -2166,33 +2223,12 @@ export function BotDefaultsPage() {
 
   return (
     <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
-      <div className="page-heading">
+      {!fusedHeading && <div className="page-heading">
         <div className="bd-heading-title">
-          <button type="button" className="bd-back-btn" data-action="back-to-bot-list"
-            onClick={() => void backToBotList()}>
-            <span aria-hidden="true">←</span>
-            <span>{tr('botDefaults.backToList')}</span>
-          </button>
-          <DropdownMenu<string>
-            id="bd-bot-selector" className="bd-bot-selector"
-            ariaLabel={tr('botDefaults.selectBot')}
-            value={selectedChoice?.value ?? ''}
-            label={selectedChoice ? <span className="bd-bot-choice">
-              <Html html={selectedChoice.avatar} />
-              <strong>{selectedChoice.label}</strong><small>{selectedChoice.detail}</small>
-            </span> : tr(loading || choosingWecom || choosingDingtalk ? 'common.loading' : 'botDefaults.selectBot')}
-            disabled={botChoices.length === 0}
-            options={botChoices}
-            searchable searchPlaceholder={tr('botDefaults.search')}
-            searchEmptyLabel={tr('botDefaults.empty')}
-            onChange={async value => {
-              if (value !== selectedChoice?.value && memoryDirty.current && !await confirmMemoryDiscard()) return;
-              botChoices.find(choice => choice.value === value)?.select();
-            }}
-          />
+          {backButton}{botSelector}
         </div>
         <div className="page-heading-actions">{headingActions}</div>
-      </div>
+      </div>}
       {dingtalk.error ? <div className="bd-page-utilities">
         <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p>
       </div> : null}
@@ -2407,13 +2443,16 @@ export function BotRuntimeStatus(props: {
 
 type OncallSummaryState = { tone: 'ready' | 'warn'; value: string };
 
-function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsOncall: boolean; oncallStatus?: OncallSummaryState; onLocate(id: string, field?: string): void }) {
+function BotDefaultsSummary(props: { compact?: boolean; bot: BotDefaultsRow; cli: string; cliLabel?: string; supportsOncall: boolean; oncallStatus?: OncallSummaryState; onLocate(id: string, field?: string): void }) {
   const tr = useT();
   const summary = botEffectiveSummary(props.bot, props.cli);
   const model = summary.autoModel ? tr('botDefaults.summaryAutoModel') : summary.model;
   const entries = [
     { id: 'agent', section: 'agent', label: tr('botDefaults.summaryAgent'),
-      value: [summary.cli, model ?? tr('botDefaults.summaryDefault')].filter(Boolean).join(' · '), active: Boolean(model) },
+      value: props.compact && props.cliLabel && !model
+        ? tr('botDefaults.overviewDefaultEngineModel', { cli: props.cliLabel })
+        : [props.cliLabel ?? summary.cli, model ?? tr('botDefaults.summaryDefault')].filter(Boolean).join(' · '),
+      active: Boolean(model) },
     { id: 'directory', section: 'working-dir', label: tr('botDefaults.summaryWorkingDir'),
       value: tr(`botDefaults.summaryDirectory.${summary.workingDirMode}`), active: summary.workingDirMode !== 'manual' },
     { id: 'sandbox', section: 'sandbox', label: tr('botDefaults.sectionSandbox'),
@@ -2436,68 +2475,197 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsO
   ];
   return <div className="bd-summary-strip bd-summary-inline" data-bd-summary-strip role="group" aria-label={tr('botDefaults.summaryLabel')}>
     {entries.map((entry, index) => <button type="button" key={entry.id} data-bd-summary={entry.id}
-      className={entry.warning ? 'oncall-v2-summary-warn' : entry.active ? 'is-active' : undefined} title={entry.value} disabled={entry.disabled}
+      className={entry.warning ? 'oncall-v2-summary-warn' : entry.active ? 'is-active' : undefined} title={entry.value} aria-label={props.compact ? `${entry.label} · ${entry.value}` : undefined} disabled={entry.disabled}
       onClick={() => props.onLocate(entry.section, entry.field)}>
       {index > 0 && <span className="bd-oncall-divider" aria-hidden="true" />}
-      <span className="bd-summary-label">{entry.label}</span>
+      {(!props.compact || (entry.id !== 'agent' && entry.id !== 'directory')) && <span className="bd-summary-label">{entry.label}</span>}
       <span className="bd-summary-value"><i aria-hidden="true" /><span>{entry.value}</span></span>
     </button>)}
   </div>;
 }
 
-export function BotCapabilityList(props: {
+const OVERVIEW_ICONS = {
+  memory: <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z" />,
+  traces: <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />,
+  sandbox: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />,
+  cards: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 9h10M7 13h6" /></>,
+  oncall: <><circle cx="12" cy="12" r="9" /><path d="M12 8v4l3 2" /></>,
+  mention: <><circle cx="12" cy="12" r="4" /><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94" /></>,
+};
+
+export function BotOverviewPanel(props: {
   bot: BotDefaultsRow;
+  cliLabel: string;
+  active: boolean;
   supportsOncall: boolean;
+  locked?: boolean;
+  patchBot: PatchBot;
+  putCardPref: (patch: CardPrefPatch) => Promise<JsonResponse>;
   onTabChange(tab: BotDefaultsTab): void;
   onLocate(id: string, field?: string): void;
 }) {
   const tr = useT();
+  const writeOncall = useOncallWrite();
   const { bot, supportsOncall, onTabChange, onLocate } = props;
-  const memory = Boolean(bot.compiledWiki?.root);
+  const base = '/api/bots/' + encodeURIComponent(bot.larkAppId);
+  const [role, setRole] = useState<{ text: string; mode: RoleInjectMode }>();
+  const [mention, setMention] = useState<{ configured: boolean; aliases: number }>();
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const saving = useRef(false);
+  useEffect(() => {
+    if (!props.active) return;
+    let current = true;
+    void sendJson('GET', `/api/team/local-bots/${encodeURIComponent(bot.larkAppId)}/role`).then(({ ok, body }) => {
+      if (current && ok && body?.ok) setRole({
+        text: typeof body.role === 'string' ? body.role : '',
+        mode: isRoleInjectMode(body.injectMode) ? body.injectMode : 'every',
+      });
+    }).catch(() => {});
+    if (!bot.apiOnly) {
+      void sendJson('GET', base + '/feishu-mention-agent').then(({ ok, body }) => {
+        if (current && ok && body?.agent !== undefined) {
+          const aliases = Array.isArray(body.aliases) ? body.aliases.length : 0;
+          setMention({ configured: Boolean(body.agent) || aliases > 0, aliases });
+        }
+      }).catch(() => {});
+    }
+    return () => { current = false; };
+  }, [props.active, base, bot.apiOnly, bot.larkAppId]);
+
+  const summary = botEffectiveSummary(bot);
   const traces = recordingConfigured(bot.defaultOncall);
-  const sandbox = botEffectiveSummary(bot).sandbox !== 'off';
-  const unified = bot.replyCardMode === 'unified';
-  const oncall = Boolean(bot.defaultOncall?.enabled);
-  const topic = bot.p2pMode === 'topic';
-  const rows = [
-    { id: 'memory', label: 'Memory', active: memory, status: memory ? 'On' : 'Off', onClick: () => onTabChange('memory') },
-    ...(supportsOncall ? [
-      { id: 'traces', label: 'Traces', active: traces, status: traces ? 'Recording' : 'Off', onClick: () => onLocate('oncall-traces', 'ocTrace.record') },
-    ] : []),
-    ...(bot.cliId !== 'riff' ? [
-      { id: 'sandbox', label: 'Sandbox', active: sandbox, status: sandbox ? 'On' : 'Off', onClick: () => onLocate('sandbox') },
-    ] : []),
-    { id: 'cards', label: 'Cards', active: unified, status: unified ? 'CardsUnified' : 'CardsStandard', onClick: () => onTabChange('cards') },
-    ...(supportsOncall ? [
-      { id: 'oncall', label: 'Oncall', active: oncall, status: oncall ? 'On' : 'Off', onClick: () => onTabChange('oncall') },
-    ] : []),
-    { id: 'sessions', label: 'Sessions', active: topic, status: topic ? 'SessionsTopic' : 'SessionsStandard', onClick: () => onTabChange('sessions') },
+  const sandbox = summary.sandbox !== 'off';
+  const cards = bot.disableStreamingCard !== true;
+  const openTraces = () => supportsOncall ? onLocate('oncall-traces', 'ocTrace.record') : onTabChange('sessions');
+  const openSandbox = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('sandbox');
+  const openOncall = () => supportsOncall ? onTabChange('oncall') : onLocate('working-dir');
+  const openMention = () => onLocate('agent', 'entryAgent.feishu');
+  const advancedCount = agentAdvancedModifiedCount(bot);
+
+  async function save(id: string, request: () => Promise<JsonResponse>, onSaved?: (body: any) => void) {
+    if (saving.current) return;
+    saving.current = true;
+    try {
+      await saveBotField({
+        request, strict: id !== 'cards', onSaved, setStatus, setBusy,
+        saved: tr('roles.saved'), errorText: res => configErrorText(res, tr),
+      });
+    } finally {
+      saving.current = false;
+    }
+  }
+
+  function toggleTraces() {
+    // Stopping recording follows the trace editor's existing write contract.
+    // Starting it requires a directory and a valid scope, chosen in that editor.
+    if (!supportsOncall || !traces) return openTraces();
+    return save('traces', () => writeOncall('PUT', base + '/oncall-self-improvement/traces', {
+      traceDir: '', days: 0, confirmExpiry: false,
+    }), body => {
+      if (!body.defaultOncall) throw new Error(tr('ocTrace.saveError'));
+      props.patchBot(bot.larkAppId, { defaultOncall: body.defaultOncall });
+    });
+  }
+
+  function toggleSandbox() {
+    if (props.locked || bot.cliId === 'riff' || bot.localSandboxApplies === false
+      || bot.sandboxCapable === false || bot.sandboxEnvForce || bot.readIsolation) return openSandbox();
+    const mode = sandbox ? 'off' : 'oncall';
+    return save('sandbox', () => sendJson('PUT', base + '/sandbox', { mode }), body => {
+      props.patchBot(bot.larkAppId, {
+        sandbox: body.sandbox === true, sandboxMode: body.mode ?? mode, effectiveSandboxMode: null,
+      });
+    });
+  }
+
+  const quick = [
+    {
+      id: 'agent', label: tr('botDefaults.overviewEngine'),
+      value: [props.cliLabel, summary.autoModel ? tr('botDefaults.summaryAutoModel') : summary.model ?? tr('botDefaults.overviewFollowsDefault')].filter(Boolean).join(' · '),
+      detail: tr('botDefaults.overviewModelHint'), action: tr('botDefaults.overviewAdjust'),
+    },
+    {
+      id: 'working-dir', label: tr('botDefaults.overviewDirectory'), action: tr('botDefaults.overviewModify'),
+      value: tr(summary.workingDirMode === 'oncall' ? 'botDefaults.overviewDirOncall'
+        : summary.workingDirMode === 'default' ? 'botDefaults.overviewDirFixed' : 'botDefaults.overviewDirManual'),
+      detail: (summary.workingDirMode === 'oncall' ? bot.defaultOncall?.workingDir : bot.defaultWorkingDir)?.trim()
+        || tr(summary.workingDirMode === 'oncall' ? 'botDefaults.overviewDirOncallHint' : 'botDefaults.overviewDirManualHint'),
+    },
+    {
+      id: 'role', label: tr('botDefaults.overviewRole'), action: tr('botDefaults.overviewEdit'),
+      value: tr((role?.text ?? bot.teamRole)?.trim() ? 'botDefaults.overviewRoleSet'
+        : role || typeof bot.teamRole === 'string' ? 'botDefaults.overviewRoleUnset' : 'botDefaults.overviewRoleUnknown'),
+      detail: tr(role?.mode === 'once' ? 'roles.injectModeOnce' : role?.mode === 'compact' ? 'roles.injectModeCompact'
+        : role ? 'roles.injectModeEvery' : 'roles.injectModeLabel'),
+    },
   ];
 
-  return <section className="bd-cap-section" aria-label={tr('botDefaults.capGroupTitle')}>
-    <h3 className="bd-group-label">{tr('botDefaults.capGroupTitle')}</h3>
-    <div className="bd-inset-list" data-bd-cap-list>
-      {rows.map(row => <button
-        key={row.id}
-        type="button"
-        className={`bd-inset-row${row.active ? ' is-on' : ''}`}
-        data-bd-cap={row.id}
-        onClick={row.onClick}
-      >
-        <span className="bd-inset-row-main">
-          <span className="bd-inset-row-title">{tr(`botDefaults.cap${row.label}`)}</span>
-          <span className="bd-inset-row-desc">{tr(`botDefaults.cap${row.label}Desc`)}</span>
-        </span>
-        <span className="bd-inset-row-end">
-          <span className={`bd-inset-row-status${row.active ? ' is-on' : ''}`}>
-            <i className="bd-status-dot" aria-hidden="true" />
-            {tr(`botDefaults.cap${row.status}`)}
-          </span>
-          <span className="bd-inset-row-chevron" aria-hidden="true">›</span>
-        </span>
-      </button>)}
+  const rows = [
+    { id: 'memory', label: tr('botDefaults.capMemory'), description: tr('botDefaults.capMemoryDesc'),
+      on: Boolean(bot.compiledWiki?.root), link: tr('botDefaults.overviewOpenMemory'), open: () => onTabChange('memory') },
+    { id: 'traces', label: tr('botDefaults.capTraces'), description: tr('botDefaults.capTracesDesc'),
+      on: traces, status: traces ? tr('botDefaults.capRecording') : undefined,
+      link: tr('botDefaults.overviewTraceSettings'), open: openTraces, toggle: toggleTraces },
+    { id: 'sandbox', label: tr('botDefaults.capSandbox'), description: tr('botDefaults.capSandboxDesc'),
+      on: sandbox, status: tr(summary.sandbox === 'scratch' ? 'botDefaults.sandboxModeScratch'
+        : sandbox ? 'botDefaults.sandboxModeOncall' : 'botDefaults.sandboxModeOff'),
+      link: tr('botDefaults.overviewPermissionSettings'), open: openSandbox, toggle: toggleSandbox },
+    { id: 'cards', label: tr('botDefaults.capCards'), description: tr('botDefaults.capCardsDesc'),
+      on: cards, status: cards ? tr(bot.replyCardMode === 'unified' ? 'botDefaults.capCardsUnified' : 'botDefaults.capCardsStandard') : undefined,
+      link: tr('botDefaults.overviewCardStyle'), open: () => onTabChange('cards'),
+      toggle: () => save('cards', () => props.putCardPref({ disableStreamingCard: cards })) },
+    { id: 'oncall', label: tr('botDefaults.capOncall'), description: tr('botDefaults.capOncallDesc'),
+      on: Boolean(bot.defaultOncall?.enabled), link: tr('botDefaults.overviewOpenOncall'), open: openOncall },
+    { id: 'mention', label: tr('botDefaults.overviewMention'), description: tr('botDefaults.overviewMentionDesc'),
+      on: mention?.configured || bot.p2pMode === 'topic',
+      status: mention ? tr(mention.configured ? 'botDefaults.overviewMentionConfigured' : 'botDefaults.overviewMentionInherited', { count: mention.aliases }) : undefined,
+      link: tr('botDefaults.overviewConfigureMention'), open: openMention },
+  ] satisfies Array<{
+    id: keyof typeof OVERVIEW_ICONS; label: string; description: string; on: boolean; status?: string;
+    link: string; open(): void; toggle?(): void;
+  }>;
+
+  return <div className="bd-overview-panel" data-bd-overview>
+    <div className="bd-sec-label"><span>{tr('botDefaults.overviewBasics')}</span><span className="bd-sec-hint">{tr('botDefaults.overviewBasicsHint')}</span></div>
+    <div className="bd-quick-strip" data-bd-quick-strip>
+      {quick.map(item => <div className="bd-qs-cell" key={item.id}>
+        <div>
+          <div className="bd-qs-k">{item.label}</div>
+          <div className="bd-qs-v">{item.value}</div>
+          <div className="bd-qs-sub">{item.detail}</div>
+        </div>
+        <button type="button" className="bd-link-act" data-action={`overview-jump-${item.id}`} onClick={() => onLocate(item.id)}>{item.action} ›</button>
+      </div>)}
     </div>
-  </section>;
+    <div className="bd-sec-label"><span>{tr('botDefaults.capGroupTitle')}</span><span className="bd-sec-hint">{tr('botDefaults.overviewCapabilitiesHint')}</span></div>
+    <div className="bd-cap-surface" data-bd-cap-surface>
+      {rows.map(row => <div key={row.id} className="bd-cap-cell" data-bd-cap={row.id}>
+        <div className="bd-cap-head">
+          <div className="bd-cap-title-group">
+            <span className="bd-mono-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">{OVERVIEW_ICONS[row.id]}</svg></span>
+            <div><div className="bd-cap-name">{row.label}</div><div className="bd-cap-desc">{row.description}</div></div>
+          </div>
+          <button type="button" role="switch" aria-label={row.label} aria-checked={row.on}
+            className={row.on ? 'bd-ios-switch is-on' : 'bd-ios-switch'}
+            disabled={busy && !!row.toggle} onClick={row.toggle ?? row.open}><span className="bd-ios-knob" /></button>
+        </div>
+        <div className="bd-cap-foot">
+          <span className="bd-cap-meta"><i className={row.on ? 'bd-meta-dot' : 'bd-meta-dot is-off'} aria-hidden="true" />{row.status ?? tr(row.on ? 'botDefaults.capOn' : 'botDefaults.capOff')}</span>
+          <button type="button" className="bd-link-act" onClick={row.open}>{row.link} ›</button>
+        </div>
+      </div>)}
+    </div>
+    {status && <StatusSpan status={status} />}
+    <button type="button" className="bd-disclosure-bar" data-action="overview-open-advanced"
+      onClick={() => advancedCount ? onLocate('agent', 'botDefaults.advancedDisclosureTitle') : onTabChange('advanced')}>
+      <span className="bd-disclosure-left">
+        <span>› {tr('botDefaults.advancedDisclosureTitle')}</span>
+        <span className="bd-pill-muted">{advancedCount ? tr('botDefaults.overviewCustomized', { count: advancedCount }) : tr('botDefaults.overviewCollapsed')}</span>
+      </span>
+      <span className="bd-link-act">{tr('botDefaults.overviewExpand')}</span>
+    </button>
+  </div>;
 }
 
 export function BotDefaultsCard(props: {
@@ -2516,6 +2684,7 @@ export function BotDefaultsCard(props: {
   refreshBot?(): void;
   brandEnabled: boolean;
   activeTab: BotDefaultsTab;
+  pageTop?: { backButton: ReactNode; botSelector: ReactNode; actions: ReactNode };
   onTabChange(tab: BotDefaultsTab): void;
   /** Oncall 工作台左上角「← Bot 配置」：与浏览器 Back 同语义，深链直入时回配置路由。 */
   onBackFromOncall?(): void;
@@ -2546,7 +2715,7 @@ export function BotDefaultsCard(props: {
     bot, patchBot, savePending: feedbackSaving, setSavePending: setFeedbackSaving,
     reviewerWarnings: feedbackReviewerWarnings, onReviewerWarnings: setFeedbackReviewerWarnings,
   };
-  const activeTab = tabs.includes(props.activeTab) ? props.activeTab : tabs[0];
+  const activeTab = tabs.includes(props.activeTab) ? props.activeTab : 'common';
   // Oncall 工作台是整幅工作台视图（自带面包屑/吸顶栏与 Agent 锁定提示），
   // Bot 档案级横幅不能露在它顶栏上方；切回配置页签时照常渲染。
   const showProfileBanners = activeTab !== 'oncall';
@@ -2560,6 +2729,7 @@ export function BotDefaultsCard(props: {
   }, [activeTab, bot.larkAppId]);
   const name = bot.botName ?? bot.larkAppId;
   const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
+  const cliLabel = selectedCliOption(cliState.options, cli)?.label ?? cli;
   const modifiedIds = useMemo(() => props.modifiedOnly ? botModifiedSectionIds(bot) : null, [props.modifiedOnly, bot]);
   const filterForTab = (tab: BotDefaultsTab): BotDefaultsFilter => ({
     query: tab === props.activeTab ? props.filterQuery : '',
@@ -2602,18 +2772,31 @@ export function BotDefaultsCard(props: {
       <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.2" /><path d="m10 10 3.2 3.2" /></svg>
       <input type="search" id="bot-defaults-filter" data-input="botDefaultsFilter" aria-label={tr('botDefaults.filterPlaceholder')}
         placeholder={tr('botDefaults.filterPlaceholder')} value={props.filterQuery}
-        onChange={event => props.onFilterQuery(event.currentTarget.value)} />
+        onChange={event => {
+          const query = event.currentTarget.value;
+          props.onFilterQuery(query);
+          if (activeTab === 'overview' && query.trim()) props.onTabChange('common');
+        }} />
     </label>
     <button type="button" data-action="bot-defaults-modified-only" aria-pressed={props.modifiedOnly}
-      onClick={() => props.onModifiedOnly(!props.modifiedOnly)}>{tr('botDefaults.filterModifiedOnly')}</button>
+      onClick={() => {
+        props.onModifiedOnly(!props.modifiedOnly);
+        if (activeTab === 'overview') props.onTabChange('common');
+      }}>{tr('botDefaults.filterModifiedOnly')}</button>
   </div>;
 
   return (
-    <BotProfileLayout compact id={bot.larkAppId} avatar={caps.avatar?<BotAvatarControl bot={bot} name={name} patchBot={patchBot}/>:<Html html={botAvatarHtml({name})}/>} identity={<BotProfileIdentity
+    <BotProfileLayout compact pageTop={props.pageTop && {
+      backButton: props.pageTop.backButton,
+      topActions: <>{caps.console && <BotConsoleLink bot={bot} />}
+        {caps.description && <BotDescriptionControl bot={bot} compact />}
+        {props.pageTop.actions}</>,
+    }} id={bot.larkAppId} avatar={caps.avatar?<BotAvatarControl bot={bot} name={name} patchBot={patchBot}/>:<Html html={botAvatarHtml({name})}/>} identity={<BotProfileIdentity
               bot={bot}
               compact
               canRename={caps.rename}
               consoleLink={caps.console}
+              botSelector={props.pageTop?.botSelector}
               cli={cli}
               patchBot={patchBot}
               meta={(
@@ -2627,7 +2810,7 @@ export function BotDefaultsCard(props: {
                 </>
               )}
             />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined}
-            summary={<BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
+            summary={<BotDefaultsSummary bot={bot} cli={cli} cliLabel={cliLabel} compact={!!props.pageTop} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
             tabs={<BotDefaultsTabs active={activeTab ?? 'common'} tabs={tabs} oncallStatus={oncallStatus}
               filter={activeTab !== 'oncall' && activeTab !== 'memory' ? filterBar : undefined} onChange={props.onTabChange}
             />}>
@@ -2639,35 +2822,41 @@ export function BotDefaultsCard(props: {
         </div>
       ) : null}
       <div className="bd-body bd-tab-panels">
+        <LazyTabPanel id="overview" active={activeTab === 'overview'}>
+          <BotOverviewPanel bot={bot} active={activeTab === 'overview'} supportsOncall={supportsOncall} locked={!!props.linkedAgent}
+            cliLabel={cliLabel}
+            patchBot={patchBot} putCardPref={putCardPref} onTabChange={props.onTabChange} onLocate={props.onLocate} />
+        </LazyTabPanel>
         {caps.agent||caps.workingDirectory||caps.role?<>
         <LazyTabPanel id="common" active={activeTab === 'common'}>
           <div className="bd-common-flow">
             <BdTabGrid layout="common" className="bd-common-grid" filter={commonFilter}>
-              {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
-                <BotAgentSection {...sectionProps.agent} filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
-                {(!bot.provider || bot.provider === 'lark') && (
-                  <div className="bd-mention-group">
-                    <h4 className="bd-group-label">{tr(!bot.apiOnly ? 'entryAgent.feishu' : 'entryStats.title')}</h4>
-                    <div className="bd-group-card bd-mention-card">
-                      {!bot.apiOnly && <div className="bd-mention-agent-setting">
-                        <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} agentsSnapshot={props.agentsSnapshot} />
-                      </div>}
-                      <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />
+              <div className="bd-common-col bd-common-col-left">
+                {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
+                  <BotAgentSection {...sectionProps.agent} filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
+                  {(!bot.provider || bot.provider === 'lark') && (
+                    <div className="bd-mention-group">
+                      <h4 className="bd-group-label">{tr(!bot.apiOnly ? 'entryAgent.feishu' : 'entryStats.title')}</h4>
+                      <div className="bd-group-card bd-mention-card">
+                        {!bot.apiOnly && <div className="bd-mention-agent-setting">
+                          <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} agentsSnapshot={props.agentsSnapshot} />
+                        </div>}
+                        <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />
+                      </div>
                     </div>
-                  </div>
-                )}
-              </section>:null}
-              {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
-                <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
-                  onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
-                  onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined}
-                  onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined} />
-              </section>:null}
-              {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
+                  )}
+                </section>:null}
+              </div>
+              <div className="bd-common-col bd-common-col-right">
+                {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
+                  <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
+                    onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
+                    onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined}
+                    onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined} />
+                </section>:null}
+                {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
+              </div>
             </BdTabGrid>
-            {!commonFilter.query.trim() && !commonFilter.modifiedIds && <BotCapabilityList
-              bot={bot} supportsOncall={supportsOncall} onTabChange={props.onTabChange} onLocate={props.onLocate}
-            />}
           </div>
         </LazyTabPanel>
         </>:null}
@@ -5017,7 +5206,15 @@ function BotAvatarControl(props: { bot: BotDefaultsRow; name: string; patchBot: 
   );
 }
 
-function BotProfileIdentity(props: { compact?: boolean; consoleLink?:boolean;canRename?:boolean;bot: BotDefaultsRow; cli: string; patchBot: PatchBot; meta?: ReactNode }) {
+function BotConsoleLink({ bot }: { bot: BotDefaultsRow }) {
+  const tr = useT();
+  const url = larkConsoleUrl(bot.larkAppId, bot.brand);
+  return url && <a className="bd-console-link bd-ghost-btn" href={url} target="_blank" rel="noopener noreferrer">
+    {tr('botDefaults.openConsole')} <span aria-hidden="true">↗</span>
+  </a>;
+}
+
+function BotProfileIdentity(props: { botSelector?: ReactNode; compact?: boolean; consoleLink?:boolean;canRename?:boolean;bot: BotDefaultsRow; cli: string; patchBot: PatchBot; meta?: ReactNode }) {
   const tr = useT();
   const { bot, cli, patchBot } = props;
   const name = bot.botName ?? bot.larkAppId;
@@ -5100,10 +5297,10 @@ function BotProfileIdentity(props: { compact?: boolean; consoleLink?:boolean;can
     </svg>
   </a>;
   return <BotProfileIdentityFields name={name} cli={props.compact ? '' : cli}
-    canRename={props.canRename} meta={props.meta} editing={editing} draft={draft} busy={busy}
+    canRename={props.canRename} botSelector={props.botSelector} meta={props.meta} editing={editing} draft={draft} busy={busy}
     onEdit={setEditMode} onDraft={setDraft} onSave={() => void submitRename()} status={status}
     inlineIdentity={props.compact}
-    identity={props.compact ? <>{consoleLink}<code>{bot.larkAppId}</code></> : <><code>{bot.larkAppId}</code>{consoleLink}</>}>
+    identity={props.botSelector ? undefined : props.compact ? <>{consoleLink}<code>{bot.larkAppId}</code></> : <><code>{bot.larkAppId}</code>{consoleLink}</>}>
       <button type="button" className="bd-feishu-login" data-action="feishu-login" hidden={!loginVisible} onClick={() => setLoginOpen(true)}>{tr('feishuLogin.entry')}</button>
       {loginOpen ? (
         <FeishuLoginModal
@@ -5154,7 +5351,7 @@ function botDescriptionErrorText(
   return responseErrorText(res);
 }
 
-export function BotDescriptionControl(props: { bot: BotDefaultsRow }) {
+export function BotDescriptionControl(props: { bot: BotDefaultsRow; compact?: boolean }) {
   const tr = useT();
   const { bot } = props;
   const [snapshot, setSnapshot] = useState<BotDescriptionSnapshot | null>(null);
@@ -5260,15 +5457,15 @@ export function BotDescriptionControl(props: { bot: BotDefaultsRow }) {
 
   const rows = snapshot ? orderedDescriptionDrafts(snapshot) : [];
   const preview = descriptionPreview(snapshot);
-  const editLabel = tr(preview ? 'botDefaults.descriptionEditAction' : 'botDefaults.descriptionAddAction');
+  const editLabel = tr(props.compact ? 'botDefaults.editProfile' : preview ? 'botDefaults.descriptionEditAction' : 'botDefaults.descriptionAddAction');
 
   return (
     <div className="bd-description-control">
       <div className="bd-description-preview-row">
-        {preview && <span className="bd-description-preview" data-description-preview title={preview}>{preview}</span>}
+        {!props.compact && preview && <span className="bd-description-preview" data-description-preview title={preview}>{preview}</span>}
         <button
           type="button"
-          className="bd-description-edit"
+          className={props.compact ? "bd-description-edit bd-ghost-btn" : "bd-description-edit"}
           data-action="edit-bot-description"
           disabled={busy}
           onClick={openEditor}
@@ -5415,6 +5612,23 @@ export function AgentManagedLock(props: {
   );
 }
 
+function agentAdvancedModifiedCount(bot: BotDefaultsRow): number {
+  return [
+    bot.cliRuntime || bot.cliPathOverride,
+    bot.wrapperCli || bot.cliLaunchMode,
+    bot.cliConfigDir,
+    bot.modelBackendVariant != null,
+    bot.dshRuntime === 'tui',
+    bot.qoderPermissionMode != null,
+    bot.codexProfile,
+    bot.dshProfile,
+    bot.turnTimeoutMs != null,
+    bot.turnInactivityTimeoutMs != null,
+    bot.nativeSubagentRuntime && Object.keys(bot.nativeSubagentRuntime).length > 0,
+    bot.skillInjection != null && bot.skillInjection !== (bot.skillInjectionDefault ?? 'prompt'),
+  ].filter(Boolean).length;
+}
+
 export function BotAgentSection(props: {
   commonOnly?:boolean;
   filterQuery?: string;
@@ -5430,20 +5644,7 @@ export function BotAgentSection(props: {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
   const { bot, cliState, patchBot } = props;
-  const advancedModifiedCount = [
-    bot.cliRuntime || bot.cliPathOverride,
-    bot.wrapperCli || bot.cliLaunchMode,
-    bot.cliConfigDir,
-    bot.modelBackendVariant != null,
-    bot.dshRuntime === 'tui',
-    bot.qoderPermissionMode != null,
-    bot.codexProfile,
-    bot.dshProfile,
-    bot.turnTimeoutMs != null,
-    bot.turnInactivityTimeoutMs != null,
-    bot.nativeSubagentRuntime && Object.keys(bot.nativeSubagentRuntime).length > 0,
-    bot.skillInjection != null && bot.skillInjection !== (bot.skillInjectionDefault ?? 'prompt'),
-  ].filter(Boolean).length;
+  const advancedModifiedCount = agentAdvancedModifiedCount(bot);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const advancedBody = useRef<HTMLDivElement>(null);
   const advancedSearch = normalizeSettingsSearch(props.filterQuery ?? '');

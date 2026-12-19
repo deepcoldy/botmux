@@ -52,21 +52,21 @@ function stubAgentAuxiliaryReads(): void {
 }
 
 describe('bot defaults task tabs', () => {
-  it('renders six in-page config categories plus a separate Oncall workbench entry', () => {
+  it('renders seven in-page config categories plus a separate Oncall workbench entry', () => {
     const onChange = vi.fn();
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(BotDefaultsTabs, {
-        active: 'common' satisfies BotDefaultsTab,
+        active: 'overview' satisfies BotDefaultsTab,
         onChange,
       }));
     });
 
     const tablist = renderer.root.findByProps({ role: 'tablist' });
     const tabs = tablist.findAllByProps({ role: 'tab' });
-    expect(tabs).toHaveLength(6);
+    expect(tabs).toHaveLength(7);
     expect(tabs.map(tab => tab.props.id)).toEqual([
-      'bd-tab-common', 'bd-tab-memory', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
+      'bd-tab-overview', 'bd-tab-common', 'bd-tab-memory', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
     ]);
     expect(tabs[0]!.props['aria-selected']).toBe(true);
     expect(tabs[1]!.props.tabIndex).toBe(-1);
@@ -79,7 +79,7 @@ describe('bot defaults task tabs', () => {
     act(() => oncallEntry.props.onClick());
     expect(onChange).toHaveBeenCalledWith('oncall');
 
-    act(() => tabs[3]!.props.onClick());
+    act(() => tabs[4]!.props.onClick());
     expect(onChange).toHaveBeenLastCalledWith('security');
   });
 
@@ -114,9 +114,9 @@ describe('bot defaults task tabs', () => {
     act(() => tabs[0]!.props.onKeyDown(event('ArrowLeft')));
     expect(onChange).toHaveBeenLastCalledWith('advanced');
     act(() => tabs.at(-1)!.props.onKeyDown(event('ArrowRight')));
-    expect(onChange).toHaveBeenLastCalledWith('common');
+    expect(onChange).toHaveBeenLastCalledWith('overview');
     act(() => tabs[2]!.props.onKeyDown(event('Home')));
-    expect(onChange).toHaveBeenLastCalledWith('common');
+    expect(onChange).toHaveBeenLastCalledWith('overview');
     act(() => tabs[2]!.props.onKeyDown(event('End')));
     expect(onChange).toHaveBeenLastCalledWith('advanced');
   });

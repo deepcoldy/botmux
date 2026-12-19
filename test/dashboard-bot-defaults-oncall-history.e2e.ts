@@ -63,7 +63,7 @@ describe('Oncall workbench browser history', () => {
     const page = await newPage();
     try {
       await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       expect(new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
 
       await page.locator('#bd-tab-oncall').click();
@@ -76,7 +76,7 @@ describe('Oncall workbench browser history', () => {
       await page.goBack();
       await expect.poll(() => page.locator('#bd-panel-oncall').evaluate(node => node.hidden)).toBe(true);
       await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
-      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => page.locator('#bd-tab-overview').getAttribute('aria-selected')).toBe('true');
       expect(await shellRouteCalls(page)).toBe(0);
 
       await page.goForward();
@@ -103,9 +103,9 @@ describe('Oncall workbench browser history', () => {
 
       // 左上角「← Bot 配置」面包屑按钮（不是右侧搜索按钮）。
       await page.locator('.oc-crumb > button.oc-link').first().click();
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
-      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => page.locator('#bd-tab-overview').getAttribute('aria-selected')).toBe('true');
       await expect.poll(() => page.locator('#bd-panel-oncall').isHidden()).toBe(true);
     } finally {
       await page.close();
@@ -116,7 +116,7 @@ describe('Oncall workbench browser history', () => {
     const page = await newPage();
     try {
       await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       await page.locator('#bd-tab-oncall').click();
       await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
       await expect.poll(() => new URL(page.url()).hash)
@@ -144,7 +144,7 @@ describe('Oncall workbench browser history', () => {
     const page = await newPage();
     try {
       await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       const lengthAtConfig = await page.evaluate(() => history.length);
 
       await page.locator('#bd-tab-oncall').click();
@@ -155,7 +155,7 @@ describe('Oncall workbench browser history', () => {
 
       // First crumb: history.back to config.
       await page.locator('.oc-crumb > button.oc-link').first().click();
-      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => page.locator('#bd-tab-overview').getAttribute('aria-selected')).toBe('true');
 
       // Forward restores the SAME owned Oncall entry.
       await page.goForward();
@@ -164,7 +164,7 @@ describe('Oncall workbench browser history', () => {
       // Second crumb must still be history.back(), not a fallback push.
       await page.locator('.oc-crumb > button.oc-link').first().click();
       await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
-      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => page.locator('#bd-tab-overview').getAttribute('aria-selected')).toBe('true');
       const lengthAfterSecondBack = await page.evaluate(() => history.length);
       expect(lengthAfterSecondBack).toBe(lengthAtOncall);
     } finally {
@@ -179,7 +179,7 @@ describe('Oncall workbench browser history', () => {
     const page = await newPage();
     try {
       await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       await page.locator('#bd-tab-oncall').click();
       await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
 
@@ -194,7 +194,7 @@ describe('Oncall workbench browser history', () => {
       // Crumb must use history.back(), preserving the forward entry.
       await page.locator('.oc-crumb > button.oc-link').first().click();
       await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
-      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => page.locator('#bd-tab-overview').getAttribute('aria-selected')).toBe('true');
 
       // Forward must still restore Oncall (a fallback push would have truncated the stack).
       await page.goForward();
@@ -209,7 +209,7 @@ describe('Oncall workbench browser history', () => {
     const page = await newPage();
     try {
       await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       const before = await shellRouteCalls(page);
       // 模拟在本页内用 ⌘K 跳到带 section 的深链：必须走完整 route 才能重新消费落点。
       await page.evaluate(() => { location.hash = '#/bot-defaults?bot=cli_project&section=agent'; });
@@ -239,7 +239,7 @@ describe('Oncall workbench browser history', () => {
     const page = await newPage();
     try {
       await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
 
       // 模拟本页 ⌘K 分类项 / 侧栏裸 #/bot-defaults：同路径跳转但不带 bot。
       await page.evaluate(() => { location.hash = '#/bot-defaults?tab=security'; });
@@ -271,7 +271,7 @@ describe('Oncall workbench browser history', () => {
     const page = await newPage([secondBot]);
     try {
       await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       await page.locator('#bd-tab-oncall').click();
       await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
       // 回到 A 配置，再经外部 hash 导航直接进入 B 的 Oncall（同挂载、非本页 push）。
@@ -282,7 +282,7 @@ describe('Oncall workbench browser history', () => {
       await expect.poll(() => new URL(page.url()).hash).toContain('bot=cli_project_b');
 
       await page.locator('.oc-crumb > button.oc-link').first().click();
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       // 必须回到当前 B Bot 的配置页，而不是历史里的 A。
       await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project_b');
     } finally {
@@ -340,7 +340,7 @@ describe('Oncall workbench browser history', () => {
 
       // 同挂载内打开一个飞书 Bot（压入一条历史），再 Back 回不带 bot 的企微条目。
       await page.evaluate(() => { location.hash = '#/bot-defaults?bot=cli_project'; });
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       await page.goBack();
       await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?provider=wecom');
       await expect.poll(() => page.locator('#bd-bot-selector').innerText()).toContain('WeCom w1');
@@ -361,7 +361,7 @@ describe('Oncall workbench browser history', () => {
     const page = await newPage([secondBot]);
     try {
       await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       await page.locator('#bd-bot-selector').click();
       await page.getByRole('option', { name: /项目助理 B/ }).first().click();
       await expect.poll(() => new URL(page.url()).hash).toContain('bot=cli_project_b');
@@ -370,7 +370,7 @@ describe('Oncall workbench browser history', () => {
       await page.evaluate(() => { location.hash = '#/bot-defaults?bot=cli_project'; });
       await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
       await expect.poll(async () => shellRouteCalls(page)).toBe(before);
-      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => page.locator('#bd-tab-overview').getAttribute('aria-selected')).toBe('true');
     } finally {
       await page.close();
     }
@@ -385,8 +385,8 @@ describe('Oncall workbench browser history', () => {
     };
     const page = await newPage([quotaBot]);
     try {
-      await page.goto(`${origin}/#/bot-defaults`);
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       await page.locator('#bd-bot-selector').click();
       await page.getByRole('option', { name: /配额受限机器人/ }).first().click();
       // 手动选中受限 Bot 后 Advanced 必须落到当前历史条目。
@@ -406,16 +406,15 @@ describe('Oncall workbench browser history', () => {
   it('keeps the selected bot in the current entry via replaceState without growing history', async () => {
     const page = await newPage();
     try {
-      await page.goto(`${origin}/#/bot-defaults`);
-      // 裸路由自动选中名单里的第一个 Bot（local_assistant），并用 replaceState 落到 ?bot=。
-      await expect.poll(() => new URL(page.url()).hash).toMatch(/^#\/bot-defaults\?bot=local_assistant$/);
-      const lengthAfterAutoSelect = await page.evaluate(() => history.length);
+      await page.goto(`${origin}/#/bot-defaults?bot=local_assistant`);
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
+      const lengthBeforeSwitch = await page.evaluate(() => history.length);
       // 切换到另一个 Bot：只 replace 当前条目，history.length 不增加。
       await page.locator('#bd-bot-selector').click();
       await page.getByRole('option', { name: /项目助理/ }).first().click();
       await expect.poll(() => new URL(page.url()).hash).toMatch(/bot=cli_project/);
       const lengthAfterSwitch = await page.evaluate(() => history.length);
-      expect(lengthAfterSwitch).toBe(lengthAfterAutoSelect);
+      expect(lengthAfterSwitch).toBe(lengthBeforeSwitch);
     } finally {
       await page.close();
     }

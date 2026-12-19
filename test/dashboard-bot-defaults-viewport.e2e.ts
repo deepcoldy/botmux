@@ -30,7 +30,7 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function openPage(width = 1280, height = 720, provider = 'lark') {
+async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false) {
   const page = await browser.newPage({viewport: {width, height}, reducedMotion: 'reduce'});
   const errors: string[] = [];
   const writes: string[] = [];
@@ -43,13 +43,46 @@ async function openPage(width = 1280, height = 720, provider = 'lark') {
     await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify(body)}).catch(() => {});
   });
   page.setDefaultTimeout(8000);
-  const target = provider === 'wecom' ? `provider=wecom&bot=${WECOM_FIXTURE_ID}` : 'bot=local_assistant';
+  const target = provider === 'wecom' ? `provider=wecom&bot=${WECOM_FIXTURE_ID}` : startOnOverview ? 'bot=cli_project' : 'bot=local_assistant&tab=common';
   await page.goto(`${origin}/#/bot-defaults?${target}`);
-  await page.locator('#bd-panel-common .bd-tile').first().waitFor({state: 'visible'});
+  await page.locator(startOnOverview ? '[data-bd-overview]' : '#bd-panel-common .bd-tile').first().waitFor({state: 'visible'});
   return {page, errors, writes};
 }
 
 describe('Bot configuration viewport', () => {
+  it('renders the fused header and the overview grids in both themes at 1600×960', async () => {
+    const {page, errors} = await openPage(1600, 960, 'lark', true);
+    try {
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        const measure = await page.evaluate(() => {
+          const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+          const cells = (selector: string) => [...document.querySelectorAll(selector)].map(node => node.getBoundingClientRect());
+          const cap = cells('.bd-cap-cell');
+          const quick = cells('.bd-qs-cell');
+          const avatar = rect('.bd-avatar-slot');
+          const toggle = rect('.bd-ios-switch');
+          return {
+            avatar: [avatar.width, avatar.height], toggle: [toggle.width, toggle.height],
+            legacyHeading: !!document.querySelector('.page-heading'),
+            quickSameRow: quick.length === 3 && quick.every(box => box.top === quick[0].top),
+            capabilityRows: new Set(cap.map(box => box.top)).size,
+            capabilityColumns: new Set(cap.map(box => box.left)).size,
+            disclosureBelowGrid: rect('.bd-disclosure-bar').top >= rect('.bd-cap-surface').bottom,
+          };
+        });
+        expect(measure).toEqual({
+          avatar: [34, 34], toggle: [36, 20], legacyHeading: false,
+          quickSameRow: true, capabilityRows: 3, capabilityColumns: 2, disclosureBelowGrid: true,
+        });
+      }
+      await page.locator('[data-action="overview-jump-working-dir"]').click();
+      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      await page.locator('.bd-common-col-right > #bd-section-working-dir').waitFor({state: 'visible'});
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it('leaves room to edit on a short desktop viewport, then sticks only the navigation', async () => {
     const {page, errors} = await openPage(1280, 640);
     try {
@@ -76,6 +109,9 @@ describe('Bot configuration viewport', () => {
   it('preserves an unsaved role draft and places deep-linked fields below the sticky navigation', async () => {
     const {page, errors} = await openPage();
     try {
+      expect(await page.locator('.bd-common-col-left > #bd-section-agent .bd-mention-group').count()).toBe(1);
+      expect(await page.locator('.bd-common-col-right > #bd-section-working-dir').count()).toBe(1);
+      expect(await page.locator('.bd-common-col-right > #bd-section-role').count()).toBe(1);
       const role = page.locator('[data-input="teamRole"]');
       await expect.poll(() => role.isEnabled()).toBe(true);
       await role.fill('An unsaved personal assistant role');
@@ -155,8 +191,8 @@ describe('Bot configuration viewport', () => {
   it('searches bots by ID without losing a draft and switches only after a choice', async () => {
     const {page, writes} = await openPage();
     try {
-      const nameFits = await page.locator('.bd-bot-choice strong').evaluate(element => element.clientWidth >= element.scrollWidth);
-      expect(nameFits).toBe(true);
+      expect(await page.locator('.bd-page-top #bd-bot-selector .sect-sort-trigger').textContent()).toContain('切换');
+      expect(await page.locator('.bd-page-top [data-bot-name]').textContent()).toBe('个人助理');
       const role = page.locator('[data-input="teamRole"]');
       await expect.poll(() => role.isEnabled()).toBe(true);
       await role.fill('Draft kept while choosing a bot');

@@ -1,7 +1,7 @@
 import { createElement, Fragment } from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BotAgentSection, BotCapabilityList, BotDescriptionControl, BotDefaultsPage, focusBotDefaultsTarget, isBotListHash } from '../src/dashboard/web/bot-defaults-page.js';
+import { BotAgentSection, BotOverviewPanel, BotDescriptionControl, BotDefaultsPage, focusBotDefaultsTarget, isBotListHash } from '../src/dashboard/web/bot-defaults-page.js';
 import { findBotDefaultsSection, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { BotProfileIdentityFields } from '../src/dashboard/web/bot-profile-ui.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
@@ -29,57 +29,83 @@ afterEach(async () => {
 });
 
 describe('Bot configuration grouped settings', () => {
-  it('derives the six capability statuses from the bot and preserves their destinations', async () => {
-    const onTabChange = vi.fn();
-    const onLocate = vi.fn();
+  const overviewProps = () => ({
+    bot, active: true, cliLabel: 'Codex', supportsOncall: true,
+    onTabChange: vi.fn(), onLocate: vi.fn(), patchBot: vi.fn(), putCardPref: vi.fn(),
+  });
+  const capability = (id: string) => renderer!.root.findByProps({ 'data-bd-cap': id });
+  const switchFor = (id: string) => capability(id).findByProps({ role: 'switch' });
+
+  it('renders the three shortcuts, six real capability states and detailed destinations', async () => {
+    const props = overviewProps();
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url.endsWith('/feishu-mention-agent')
+      ? { agent: { cli: 'codex' }, aliases: [] } : { ok: true, role: 'Review code', injectMode: 'once' })));
     await act(async () => {
-      renderer = TestRenderer.create(createElement(BotCapabilityList, {
-        bot: {
-          ...bot, compiledWiki: { root: '/wiki' }, defaultOncall: { enabled: true, traceDir: '/traces' },
-          effectiveSandboxMode: 'scratch', replyCardMode: 'unified', p2pMode: 'topic',
-        },
-        supportsOncall: true, onTabChange, onLocate,
+      renderer = TestRenderer.create(createElement(BotOverviewPanel, {
+        ...props,
+        bot: { ...bot, compiledWiki: { root: '/wiki' }, defaultOncall: { enabled: true, traceDir: '/traces' },
+          effectiveSandboxMode: 'scratch', disableStreamingCard: true, cliPathOverride: '/legacy/codex' },
       }));
     });
-    const list = renderer!.root.findByProps({ 'data-bd-cap-list': true });
-    const rows = list.findAllByType('button');
-    expect(rows.map(row => row.props['data-bd-cap'])).toEqual(['memory', 'traces', 'sandbox', 'cards', 'oncall', 'sessions']);
-    expect(rows.map(row => row.findByProps({ className: 'bd-inset-row-status is-on' }).children[1])).toEqual(
-      ['On', 'Recording', 'On', 'CardsUnified', 'On', 'SessionsTopic'].map(key => t(`botDefaults.cap${key}`)),
-    );
-    act(() => rows.forEach(row => row.props.onClick()));
-    expect(onTabChange.mock.calls).toEqual([['memory'], ['cards'], ['oncall'], ['sessions']]);
-    expect(onLocate.mock.calls).toEqual([['oncall-traces', 'ocTrace.record'], ['sandbox']]);
+    const surface = renderer!.root.findByProps({ 'data-bd-cap-surface': true });
+    const ids = ['memory', 'traces', 'sandbox', 'cards', 'oncall', 'mention'];
+    expect(surface.findAllByProps({ className: 'bd-cap-cell' }).map(row => row.props['data-bd-cap'])).toEqual(ids);
+    expect(ids.map(id => switchFor(id).props['aria-checked'])).toEqual([true, true, true, false, true, true]);
+    expect(surface.findAllByType('svg').every(icon => icon.props.stroke === 'currentColor')).toBe(true);
+    const quick = renderer!.root.findByProps({ 'data-bd-quick-strip': true });
+    expect(quick.findAllByProps({ className: 'bd-qs-v' })[0].children.join('')).toContain('Codex · gpt-5');
+    expect(quick.findAllByProps({ className: 'bd-qs-sub' })[2].children).toEqual([t('roles.injectModeOnce')]);
+    act(() => quick.findAllByType('button').forEach(button => button.props.onClick()));
+    expect(props.onLocate.mock.calls).toEqual([['agent'], ['working-dir'], ['role']]);
+    props.onLocate.mockClear();
+    act(() => ids.forEach(id => capability(id).findByProps({ className: 'bd-link-act' }).props.onClick()));
+    expect(props.onTabChange.mock.calls).toEqual([['memory'], ['cards'], ['oncall']]);
+    expect(props.onLocate.mock.calls).toEqual([['oncall-traces', 'ocTrace.record'], ['sandbox'], ['agent', 'entryAgent.feishu']]);
+    act(() => renderer!.root.findByProps({ 'data-action': 'overview-open-advanced' }).props.onClick());
+    expect(props.onLocate).toHaveBeenLastCalledWith('agent', 'botDefaults.advancedDisclosureTitle');
+  });
 
-    await act(async () => renderer!.update(createElement(BotCapabilityList, {
-      bot: { ...bot, cliId: 'riff', apiOnly: true },
-      supportsOncall: false, onTabChange, onLocate,
-    })));
-    expect(renderer!.root.findAllByType('button').map(row => row.props['data-bd-cap'])).toEqual(['memory', 'cards', 'sessions']);
-    expect(renderer!.root.findAllByProps({ className: 'bd-inset-row-status is-on' })).toHaveLength(0);
-
-    // Retained traceDir with Oncall disabled and oncall_only scope (or whitespace traceDir) must not report Recording.
+  it('saves trace, sandbox and card switches through their existing APIs and routes unconfigured traces to setup', async () => {
+    const props = overviewProps();
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method !== 'PUT') return Response.json({});
+      if (url.endsWith('/traces')) return Response.json({ ok: true, defaultOncall: { enabled: false, traceScope: 'all_chats' } });
+      return Response.json({ ok: true, sandbox: true, mode: 'oncall' });
+    });
+    vi.stubGlobal('fetch', fetch);
+    props.putCardPref.mockResolvedValue({ ok: true, body: { ok: true } });
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BotOverviewPanel, {
+        ...props, bot: { ...bot, defaultOncall: { enabled: false, traceDir: '/traces', traceScope: 'all_chats' } },
+      }));
+    });
+    expect(switchFor('traces').props['aria-checked']).toBe(true);
+    await act(async () => switchFor('traces').props.onClick());
+    await act(async () => switchFor('sandbox').props.onClick());
+    await act(async () => switchFor('cards').props.onClick());
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+      ['/api/bots/test-bot/oncall-self-improvement/traces', { traceDir: '', days: 0, confirmExpiry: false }],
+      ['/api/bots/test-bot/sandbox', { mode: 'oncall' }],
+    ]);
+    expect(props.patchBot.mock.calls).toEqual([
+      ['test-bot', { defaultOncall: { enabled: false, traceScope: 'all_chats' } }],
+      ['test-bot', { sandbox: true, sandboxMode: 'oncall', effectiveSandboxMode: null }],
+    ]);
+    expect(props.putCardPref).toHaveBeenCalledWith({ disableStreamingCard: true });
     for (const defaultOncall of [
       { enabled: false, traceDir: '/retained', traceScope: 'oncall_only' as const },
       { enabled: true, traceDir: '   ' },
     ]) {
-      await act(async () => renderer!.update(createElement(BotCapabilityList, {
-        bot: { ...bot, defaultOncall },
-        supportsOncall: true, onTabChange, onLocate,
-      })));
-      const tracesRow = renderer!.root.findByProps({ 'data-bd-cap': 'traces' });
-      expect(tracesRow.props.className).not.toContain('is-on');
-      expect(tracesRow.findByProps({ className: 'bd-inset-row-status' }).children[1]).toBe(t('botDefaults.capOff'));
+      await act(async () => renderer!.update(createElement(BotOverviewPanel, { ...props, locked: true, bot: { ...bot, defaultOncall } })));
+      expect(switchFor('traces').props['aria-checked']).toBe(false);
+      await act(async () => switchFor('traces').props.onClick());
+      expect(props.onLocate).toHaveBeenLastCalledWith('oncall-traces', 'ocTrace.record');
     }
-
-    // all_chats scope with a configured traceDir reports Recording even when Oncall is disabled.
-    await act(async () => renderer!.update(createElement(BotCapabilityList, {
-      bot: { ...bot, defaultOncall: { enabled: false, traceDir: '/all-chats', traceScope: 'all_chats' } },
-      supportsOncall: true, onTabChange, onLocate,
-    })));
-    const allChatsTraces = renderer!.root.findByProps({ 'data-bd-cap': 'traces' });
-    expect(allChatsTraces.props.className).toContain('is-on');
-    expect(allChatsTraces.findByProps({ className: 'bd-inset-row-status is-on' }).children[1]).toBe(t('botDefaults.capRecording'));
+    await act(async () => switchFor('sandbox').props.onClick());
+    expect(props.onLocate).toHaveBeenLastCalledWith('sandbox');
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(2);
+    act(() => renderer!.root.findByProps({ 'data-action': 'overview-open-advanced' }).props.onClick());
+    expect(props.onTabChange).toHaveBeenLastCalledWith('advanced');
   });
 
   it('uses text actions for renaming and editing the bio without an empty preview', async () => {
@@ -327,17 +353,25 @@ describe('Bot directory navigation', () => {
   it('keeps detail actions and summary together with their respective headers', async () => {
     await mountDirectory(`${listHash}?bot=test-bot`);
     const root = renderer!.root;
-    const heading = root.findByProps({ className: 'page-heading' });
-    const navigation = heading.findByProps({ className: 'bd-heading-title' });
-    const actions = heading.findByProps({ className: 'page-heading-actions' });
-    expect(navigation.findByType('button').props['data-action']).toBe('back-to-bot-list');
-    expect(navigation.findByType(DropdownMenu).props.id).toBe('bd-bot-selector');
+    expect(root.findAllByProps({ className: 'page-heading' })).toHaveLength(0);
+    const heading = root.findByProps({ className: 'bd-profile-head bd-page-top' });
+    const navigation = heading.findByProps({ className: 'bd-page-top-left' });
+    const actions = heading.findByProps({ className: 'bd-page-top-actions' });
+    expect(navigation.findByProps({ 'data-action': 'back-to-bot-list' })).toBeDefined();
+    const selector = navigation.findByType(DropdownMenu);
+    expect(selector.props).toMatchObject({ id: 'bd-bot-selector', label: t('botDefaults.switchBot'), searchable: true });
+    expect(navigation.findByProps({ className: 'bd-avatar-slot' })).toBeDefined();
+    expect(navigation.findByProps({ 'data-bot-name': true })).toBeDefined();
+    expect(navigation.findByProps({ className: 'bd-meta-ok' })).toBeDefined();
     expect(actions.findAll(node => node.type === 'button' && node.props.id === 'bd-refresh')).toHaveLength(1);
     expect(actions.findByType(DropdownMenu).props.ariaLabel).toBe(t('botOnboarding.clone'));
-    expect(heading.findAllByType('h1')).toHaveLength(0);
+    expect(actions.findByProps({ 'data-action': 'edit-bot-description' }).children).toEqual([t('botDefaults.editProfile')]);
     expect(root.findAllByType('button').some(button => button.props.className?.includes('add-bot-btn'))).toBe(false);
+    expect(root.findByProps({ id: 'bd-tab-overview' }).props['aria-selected']).toBe(true);
+    expect(root.findByProps({ id: 'bd-panel-overview' }).props.hidden).toBe(false);
+    expect(root.findByProps({ className: 'bd-tab-bar-end' }).findByProps({ className: 'bd-filter-bar' })).toBeDefined();
 
-    const identity = root.findByProps({ className: 'bd-profile-head' }).findByProps({ className: 'bd-profile-main' });
+    const identity = heading.findByProps({ className: 'bd-page-sub' });
     const summary = identity.findByProps({ 'data-bd-summary-strip': true });
     expect(summary.props.className).toContain('bd-summary-inline');
     expect(summary.findAllByType('button').map(button => button.props['data-bd-summary']))
@@ -346,8 +380,12 @@ describe('Bot directory navigation', () => {
   });
 
   it('renders each common settings heading immediately above its card', async () => {
-    await mountDirectory(`${listHash}?bot=test-bot`);
+    await mountDirectory(`${listHash}?bot=test-bot&tab=common`);
     const root = renderer!.root;
+    expect(root.findByProps({ className: 'bd-common-col bd-common-col-left' }).findByProps({ id: 'bd-section-agent' })).toBeDefined();
+    const right = root.findByProps({ className: 'bd-common-col bd-common-col-right' });
+    expect(right.findAllByType('section').filter(node => node.props.className === 'bd-tile').map(node => node.props.id))
+      .toEqual(['bd-section-working-dir', 'bd-section-role']);
     for (const section of ['agent', 'working-dir', 'role']) {
       const tile = root.findByProps({ id: `bd-section-${section}` });
       const group = tile.findByProps({ className: 'bd-section' });

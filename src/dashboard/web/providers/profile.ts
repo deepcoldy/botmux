@@ -22,6 +22,7 @@ export function botProfileCapabilities(kind: ProviderKind, context: ProfileConte
 
 export function botProfileTabs(caps: BotProfileCapabilities): BotProfileTab[] {
   return [
+    ...(caps.provider === 'lark' ? ['overview' as const] : []),
     ...(caps.agent || caps.workingDirectory || caps.role ? ['common' as const] : []),
     ...(caps.provider === 'lark' ? ['memory' as const] : []),
     ...(caps.provider === 'lark' && caps.workingDirectory ? ['oncall' as const] : []),

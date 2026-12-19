@@ -7,7 +7,7 @@ it('exposes the new workspace only for Feishu and keeps the existing handoff sec
   const section = findBotDefaultsSection('oncall-self-improve')!;
   expect(parseBotDefaultsTab('oncall')).toBe('oncall');
   const lark = botProfileCapabilities('lark');
-  expect(botProfileTabs(lark).slice(0, 4)).toEqual(['common', 'memory', 'oncall', 'sessions']);
+  expect(botProfileTabs(lark).slice(0, 5)).toEqual(['overview', 'common', 'memory', 'oncall', 'sessions']);
   expect(botProfileSectionSupported(lark, section)).toBe(true);
   for (const kind of ['wecom', 'dingtalk'] as const) {
     const caps = botProfileCapabilities(kind);

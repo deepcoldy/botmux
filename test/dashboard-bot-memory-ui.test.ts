@@ -318,9 +318,9 @@ it.each([
   { draft: 'add', via: 'summary' },
 ])('asks before leaving a memory $draft draft via the $via', async ({ draft, via }) => {
   await mountDefaults();
-  await press(draft);
   const memoryTab = () => renderer.root.findByProps({ id: 'bd-tab-memory' });
   const memoryPanel = () => renderer.root.findByProps({ id: 'bd-panel-memory' });
+  await click(memoryPanel().findAllByType('button').find(node => text(node).startsWith(label(draft)))!);
   const destination = () => renderer.root.findByProps({ id: 'bd-tab-common' });
   const navigate = () => via === 'tab'
     ? destination().props.onClick()

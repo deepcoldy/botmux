@@ -10,6 +10,7 @@ export function BotProfileLayout(props: {
   compact?: boolean;
   avatar: ReactNode;
   identity: ReactNode;
+  pageTop?: { backButton: ReactNode; topActions: ReactNode };
   description?: ReactNode;
   summary?: ReactNode;
   tabs?: ReactNode;
@@ -18,15 +19,25 @@ export function BotProfileLayout(props: {
   const hasTabs = props.tabs != null;
   return <article className={`bd-card bd-profile${hasTabs ? '' : ' bd-profile-no-nav'}`} data-appid={props.id}>
     <div className="bd-profile-overview">
-      <header className="bd-profile-head">
+      {props.pageTop ? <header className="bd-profile-head bd-page-top">
+        <div className="bd-page-top-left">
+          {props.pageTop.backButton}
+          <div className="bd-avatar-slot">{props.avatar}</div>
+          <div className="bd-profile-main">
+            {props.identity}
+            <div className="bd-page-sub">{props.summary}</div>
+          </div>
+        </div>
+        <div className="bd-page-top-actions">{props.pageTop.topActions}</div>
+      </header> : <header className="bd-profile-head">
         {props.avatar}
         <div className="bd-profile-main">
           {props.identity}
           {!props.compact && props.description}
           {props.summary}
         </div>
-      </header>
-      {props.compact && props.description}
+      </header>}
+      {!props.pageTop && props.compact && props.description}
     </div>
     {hasTabs && <div className="bd-profile-chrome">{props.tabs}</div>}
     {props.children}
@@ -50,6 +61,7 @@ export function BotProfileIdentityFields(props: {
   name: string;
   cli: string;
   meta?: ReactNode;
+  botSelector?: ReactNode;
   canRename?: boolean;
   editing: boolean;
   draft: string;
@@ -67,6 +79,7 @@ export function BotProfileIdentityFields(props: {
     {!props.editing ? <div className="bd-profile-title-row" data-name-row>
       <div className="bd-profile-title-content">
         <strong data-bot-name>{props.name}</strong>
+        {props.botSelector}
         {props.cli && <span className="mate-role bd-profile-cli-tag">{props.cli}</span>}
         {props.meta && <span className="bd-profile-meta bd-meta">{props.meta}</span>}
         {props.inlineIdentity && props.identity && <span className="bd-profile-appid-row">{props.identity}</span>}
@@ -91,6 +104,7 @@ export function BotProfileIdentityFields(props: {
         {tr('botDefaults.renameCancel')}
       </button>
     </span>}
+    {props.editing && props.botSelector}
     {(!props.inlineIdentity || props.editing) && props.identity && <div className="bd-profile-appid-row">{props.identity}</div>}
     <small className={`oncall-status bd-name-status${props.status ? props.status.ok ? ' hint-ok' : ' hint-warn-inline' : ''}`}
       data-name-status>{props.status?.text ?? ''}</small>
@@ -108,7 +122,7 @@ export function BotCliField(props: {
   const tr = useT();
   return <div className="bd-row bd-setting-row">
     <div className="bd-setting-meta">
-      <span>{tr('botDefaults.agentCli')}</span>
+      <BotFieldTitle>{tr('botDefaults.agentCli')}</BotFieldTitle>
       {props.hint}
     </div>
     <div className="bd-setting-ctrl">
