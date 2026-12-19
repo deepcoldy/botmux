@@ -35,6 +35,7 @@ import {
 } from '../src/dashboard/bot-memory-proxy.js';
 import { ControlCsrfTokens } from '../src/dashboard/control-csrf.js';
 import {
+  abortBotMemoryCompile,
   addBotMemoryNote,
   BOT_MEMORY_APP_HEADER,
   BotMemoryError,
@@ -52,6 +53,7 @@ import {
   startBotMemoryScheduler,
   toMemorySlug,
   updateBotMemorySettings,
+  type BotMemoryAnalyzerFactory,
   type BotMemoryOptions,
 } from '../src/services/bot-memory.js';
 import { readGlobalCompiledWikiStatus } from '../src/services/compiled-wiki-config-store.js';
@@ -68,6 +70,73 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 
 function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function createMockMemoryAnalyzer(): BotMemoryAnalyzerFactory {
+  return () => ({
+    async analyze(_system, input) {
+      const match = /<untrusted_materials>\n([\s\S]*?)\n<\/untrusted_materials>/.exec(input);
+      const payload = match?.[1]
+        ? JSON.parse(match[1]) as {
+            existingPagesCatalog: Array<{ path: string; category: string; title: string }>;
+            recentPagesContent: Array<{ path: string; excerpt: string }>;
+            pendingInboxNotes: Array<{ path: string; sourceId: string; title: string; kind: string; content: string }>;
+            pendingTraces: Array<{ sessionId: string; sourceId: string; title: string; content: string }>;
+          }
+        : { existingPagesCatalog: [], recentPagesContent: [], pendingInboxNotes: [], pendingTraces: [] };
+
+      const recentByPath = new Map(payload.recentPagesContent.map((p) => [p.path, p.excerpt]));
+      const catalogByTitle = new Map(payload.existingPagesCatalog.map((p) => [p.title, p]));
+      const updatedTargets = new Set<string>();
+      const operations: Array<Record<string, unknown>> = [];
+
+      for (const note of payload.pendingInboxNotes) {
+        const existing = catalogByTitle.get(note.title);
+        if (existing && !updatedTargets.has(existing.path)) {
+          updatedTargets.add(existing.path);
+          const prevBody = recentByPath.get(existing.path) ?? '';
+          operations.push({
+            action: 'update',
+            targetPath: existing.path,
+            title: existing.title,
+            summary: `${existing.title}（已合并最新便签）`,
+            body: `${prevBody}\n\n### 最新补充\n\n${note.content}`.trim(),
+            sources: [note.sourceId],
+          });
+        } else {
+          const category = ['topic', 'preference', 'decision', 'entity', 'pattern'].includes(note.kind)
+            ? note.kind
+            : 'topic';
+          operations.push({
+            action: 'create',
+            category,
+            title: note.title,
+            summary: note.title,
+            body: note.content,
+            sources: [note.sourceId],
+          });
+        }
+      }
+
+      for (const trace of payload.pendingTraces) {
+        operations.push({
+          action: 'create',
+          category: 'topic',
+          title: trace.title,
+          summary: trace.title,
+          body: trace.content,
+          sources: [trace.sourceId],
+        });
+      }
+
+      return JSON.stringify({
+        operations,
+        consumedInbox: payload.pendingInboxNotes.map((n) => n.path),
+        consumedTraces: payload.pendingTraces.map((t) => t.sessionId),
+        skippedTraces: [],
+      });
+    },
+  });
 }
 
 async function expectMemoryError(
@@ -216,6 +285,7 @@ describe('Bot long-term memory service', () => {
   });
 
   afterEach(() => {
+    abortBotMemoryCompile();
     config.session.dataDir = prevDataDir;
     __testOnly_resetBotRegistry();
     vi.unstubAllEnvs();
@@ -791,6 +861,7 @@ describe('Bot long-term memory service', () => {
     });
 
     const compileOpts = makeOpts({
+      analyzerFactory: createMockMemoryAnalyzer(),
       listSessions: () => [{
         sessionId: 'sess-own-protected',
         larkAppId: APP_ID,
@@ -960,6 +1031,9 @@ describe('Bot long-term memory service', () => {
     expect(histAfterRollback.commits.map((c) => c.sha)).toContain(v2Sha);
     expect(histAfterRollback.commits[0]!.sha).toBe(rolled.newCommitSha);
 
+    // Default autoCompile is enabled: true, intervalMinutes: 60
+    expect(enabled.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
+
     // Settings validation (15-1440)
     for (const badInterval of [0, 14, 1441, 15.5, -10]) {
       await expectMemoryError(
@@ -989,6 +1063,7 @@ describe('Bot long-term memory service', () => {
       getHomeDir: () => fakeHome,
       stateDir,
       listSessions: () => [],
+      analyzerFactory: createMockMemoryAnalyzer(),
       pollIntervalMs: 60_000,
       now: () => new Date(fakeNow),
     });
@@ -1109,7 +1184,12 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
 
     setIpcAuthSecret(ipcSecret);
     setLarkAppId(APP_ID);
-    ipcHandle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    ipcHandle = await startIpcServer({
+      port: 0,
+      host: '127.0.0.1',
+      authRequired: true,
+      botMemoryAnalyzerFactory: createMockMemoryAnalyzer(),
+    });
 
     csrfTokens = new ControlCsrfTokens();
     currentIdentity = { canManageHost: true, authSessionId: 'sess-manager-1' };
@@ -1148,6 +1228,7 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
   });
 
   afterEach(async () => {
+    abortBotMemoryCompile();
     await new Promise<void>((resolveClose) => proxyServer.close(() => resolveClose()));
     await ipcHandle.close();
     setIpcAuthSecret(null);
@@ -1289,7 +1370,10 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     const r1 = await fetch(base);
     expect(r1.status).toBe(200);
     expect(r1.headers.get('cache-control')).toBe('no-store');
-    expect((await r1.json()).enabled).toBe(false);
+    const r1Body = await r1.json();
+    expect(r1Body.enabled).toBe(false);
+    expect(r1Body.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
+    expect(r1Body.compiler).toMatchObject({ mode: 'bot-cli', available: true, status: 'idle' });
 
     // 2. POST /memory/enable
     const r2 = await fetch(`${base}/enable`, { method: 'POST', headers: authHeaders, body: '{}' });
@@ -1323,12 +1407,32 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     expect(r5.status).toBe(200);
     expect((await r5.json()).path).toMatch(/^inbox\//);
 
-    // 6. POST /memory/compile
-    const r6 = await fetch(`${base}/compile`, { method: 'POST', headers: authHeaders, body: '{}' });
-    expect(r6.status).toBe(200);
-    const compiled = await r6.json();
+    // 6a. POST /memory/compile (default non-blocking -> 202 Accepted)
+    const r6Async = await fetch(`${base}/compile`, { method: 'POST', headers: authHeaders, body: '{}' });
+    expect(r6Async.status).toBe(202);
+    const accepted = await r6Async.json();
+    expect(accepted.ok).toBe(true);
+    expect(accepted.started).toBe(true);
+    expect(accepted.alreadyRunning).toBe(false);
+    expect(accepted.overview.compiler.status).toBe('running');
+
+    // 6b. POST /memory/compile with { wait: true } joins/completes -> 200 OK
+    const r6Wait = await fetch(`${base}/compile`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ wait: true }),
+    });
+    expect(r6Wait.status).toBe(200);
+    const compiled = await r6Wait.json();
     expect(compiled.changed).toBe(true);
     expect(compiled.processedInbox).toBe(1);
+
+    // 6c. POST /memory/compile when nothing is pending -> 200 OK (no background job)
+    const r6Idle = await fetch(`${base}/compile`, { method: 'POST', headers: authHeaders, body: '{}' });
+    expect(r6Idle.status).toBe(200);
+    const idleCompiled = await r6Idle.json();
+    expect(idleCompiled.started).toBe(false);
+    expect(idleCompiled.changed).toBe(false);
 
     // 7. POST /memory/lint
     const r7 = await fetch(`${base}/lint`, { method: 'POST', headers: authHeaders, body: '{}' });
@@ -1376,5 +1480,64 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     expect(disabled.compiledWiki).toBeNull();
     expect(disabled.enabled).toBe(false);
     expect(existsSync(enabled.root)).toBe(true);
+  });
+
+  it('forwards 409 compiler_unavailable and 504 analyzer_timeout through proxy and IPC', async () => {
+    const agyAppId = 'cli_mem_e2e_agy';
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: APP_ID, larkAppSecret: 'sec', name: 'E2EBot', cliId: 'codex' },
+      { larkAppId: agyAppId, larkAppSecret: 'sec', name: 'E2EAgy', cliId: 'antigravity' },
+    ]));
+    __testOnly_resetBotRegistry();
+    for (const bot of loadBotConfigs()) registerBot(bot);
+
+    const noFactoryIpc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const timeoutIpc = await startIpcServer({
+      port: 0,
+      host: '127.0.0.1',
+      authRequired: true,
+      botMemoryAnalyzerFactory: () => ({
+        async analyze() { throw new Error('analyzer_timeout'); },
+      }),
+    });
+    const csrf = csrfTokens.mint('sess-manager-1');
+    const authHeaders = { origin: proxyBase, 'x-botmux-csrf': csrf, 'content-type': 'application/json' };
+    try {
+      // 409 compiler_unavailable on agy bot without analyzerFactory
+      setLarkAppId(agyAppId);
+      proxySpy.mockImplementation((_appId, path, init) => fetchDaemonIpc(noFactoryIpc.port, path, init, ipcSecret));
+      const agyBase = `${proxyBase}/api/bots/${agyAppId}/memory`;
+      expect((await fetch(`${agyBase}/enable`, { method: 'POST', headers: authHeaders, body: '{}' })).status).toBe(200);
+      const unavail = await fetch(`${agyBase}/compile`, { method: 'POST', headers: authHeaders, body: '{}' });
+      expect(unavail.status).toBe(409);
+      expect(unavail.headers.get('cache-control')).toBe('no-store');
+      expect(await unavail.json()).toEqual({
+        ok: false,
+        error: 'compiler_unavailable',
+        reason: 'isolated_cli_adapter',
+      });
+
+      // 504 analyzer_timeout on wait: true
+      setLarkAppId(APP_ID);
+      proxySpy.mockImplementation((_appId, path, init) => fetchDaemonIpc(timeoutIpc.port, path, init, ipcSecret));
+      const base = `${proxyBase}/api/bots/${APP_ID}/memory`;
+      expect((await fetch(`${base}/enable`, { method: 'POST', headers: authHeaders, body: '{}' })).status).toBe(200);
+      expect((await fetch(`${base}/notes`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ title: 'Timeout Note', body: 'trigger timeout' }),
+      })).status).toBe(200);
+      const timedOut = await fetch(`${base}/compile`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ wait: true }),
+      });
+      expect(timedOut.status).toBe(504);
+      expect(await timedOut.json()).toEqual({ ok: false, error: 'analyzer_timeout' });
+    } finally {
+      await noFactoryIpc.close();
+      await timeoutIpc.close();
+      setLarkAppId(APP_ID);
+    }
   });
 });
