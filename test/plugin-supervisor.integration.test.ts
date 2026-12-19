@@ -34,7 +34,7 @@ const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function until(
   check: () => boolean,
   label: string,
-  timeout = 12_000,
+  timeout = 30_000,
   diagnostics?: () => string,
 ): Promise<void> {
   const deadline = Date.now() + timeout;
@@ -186,10 +186,12 @@ describe('plugin services on the built-in supervisor', () => {
     try { return JSON.parse(readFileSync(marker, 'utf8')).pid as number; }
     catch { return undefined; }
   };
+  // ready() passes diagnostics as the 4th arg, so the 3rd-arg deadline is
+  // explicit: raising the until() default alone does not extend this wait (#5005).
   const ready = (id: string) => until(() => {
     const markerPid = readyPid(id);
     return markerPid !== undefined && markerPid === proc(id)?.pid;
-  }, `${id} ready`, 12_000, () => supervisorDiagnostics(id));
+  }, `${id} ready`, 30_000, () => supervisorDiagnostics(id));
   const startSuccessfully = async (ids: string[]) => {
     const reports = await startPluginServices(ids);
     expect(
@@ -597,7 +599,12 @@ describe('plugin services on the built-in supervisor', () => {
 
     await startPluginServices(['stale-empty-owner']);
     await ready('stale-empty-owner');
-  }, 45_000);
+    // The outer budget must cover the WHOLE body, not just the ready() wait.
+    // In the #5005 CI failure the pre-ready recovery had already used ~31.7s of
+    // the old 45s case budget before the 12s ready deadline fired at 43.66s; with
+    // ready() now allowed 30s, a 45s outer cap would still preempt it. 90s fits
+    // the observed ~32s pre-ready + 30s ready worst case with headroom.
+  }, 90_000);
 
   it('atomically stops every desired member during stale recovery without starting any entry', async () => {
     mkdirSync(pluginSupervisorDir(), { recursive: true });
