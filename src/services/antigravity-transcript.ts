@@ -3915,11 +3915,10 @@ function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): Anti
     : PENDING_SCAN_COMPACT_MAX_CHUNK;
   const primary = scanTranscriptTailForPendingTasks(transcriptPath, fullLimit);
   if (primary.bounded) return decideBoundedScan(transcriptPath, primary);
-  const compactSibling = antigravityCompactSiblingPath(transcriptPath);
-  if (compactSibling && existsSync(compactSibling)) {
-    const compact = scanTranscriptTailForPendingTasks(compactSibling, PENDING_SCAN_COMPACT_MAX_CHUNK);
-    if (compact.bounded) return decideBoundedScan(compactSibling, compact);
-  }
+  // Do NOT fall back to a bounded compact sibling for a positive release here:
+  // the compact log can lag the authoritative full log (a newer task may
+  // exist only in full), so confirming through stale compact would release new
+  // work. Widen the authoritative scan to the whole file instead.
   // A capped window without an explicit USER_INPUT boundary is inconclusive,
   // not proof of either state. Widen once to the whole file so long completed
   // turns can release while a RUNNING beyond the cap still holds authority.

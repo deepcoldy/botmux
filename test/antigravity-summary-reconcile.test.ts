@@ -947,4 +947,39 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(scope.reconcile()).toBe(true);
     expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(false);
   }, 30_000);
+
+  it('never confirms a large full transcript through a bounded stale compact fallback', () => {
+    // The latest USER_INPUT sits outside the capped tail window (file > the
+    // 1MB full scan cap). The capped full scan is unbounded; the old code then
+    // positively decided via the small stale compact (step 3 / DB sc=4) even
+    // though full already has a newer step-4 task. The exhaustive whole-file
+    // full scan must instead find the out-of-window USER_INPUT and hold.
+    const { appDataDir, transcriptPath: compactPath } = makeFixture('transcript.jsonl');
+    const fullPath = compactPath.replace('transcript.jsonl', 'transcript_full.jsonl');
+    const head = [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE' }),
+      line({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-2` }),
+      line({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'wait3' }),
+    ].join('');
+    writeFileSync(compactPath, head);
+
+    // >1MB of stepless benign DONE padding pushes the USER_INPUT out of the
+    // capped tail window without adding integer steps (so contiguity stays).
+    const padRecord = line({ type: 'GENERIC', status: 'DONE', content: 'padding-padding-padding-padding' });
+    const pad = padRecord.repeat(Math.ceil(1_050_000 / Buffer.byteLength(padRecord)));
+    const tail = line({ step_index: 4, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-4` });
+    writeFileSync(fullPath, head + pad + tail);
+
+    // DB matches only the stale compact boundary (compact max 3 + 1 = 4).
+    createSummaryDb(appDataDir, {
+      stepCount: 4,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: -1,
+    });
+
+    expect(hasAntigravityTranscriptPendingTasks(fullPath)).toBe(true);
+    expect(hasAntigravityTranscriptPendingTasks(compactPath)).toBe(true);
+  }, 60_000);
 });
