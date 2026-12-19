@@ -153,7 +153,7 @@ describe('same-turn platform Lark identity renewal', () => {
         originCapability: ds.managedTurnOrigin!.capability, originDispatchAttempt: ds.managedTurnOrigin!.dispatchAttempt }),
     });
     expect(await response.json()).toMatchObject({ ok: true, provider: 'lark-cli', status: 'ready' });
-    expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId, appId: botAppId, tools: ['lark-cli'], sessionId, turnId,
+    expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId, appId: botAppId, tools: ['lark-cli'], sessionId, turnId, skipDm: true,
       replyAnchor: { replyToMessageId: turnId } });
     expect(requestGrant).toHaveBeenCalledTimes(3);
     expect((await askIdentity()).body.env).toContain(replacement);

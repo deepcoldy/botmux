@@ -6,7 +6,9 @@ import { probeInternalParentTerminal, probeInternalParentWake, notifyInternalPar
 import { fingerprintInternalPlanAttachments } from './services/internal-task-plan-input.js';
 import { internalTaskResultManifest } from './services/internal-task-result-manifest.js';
 import { recordInternalTaskScopeReceipt, internalTaskScopesReady } from './core/internal-task-scope-receipt.js';
-import { observePlatformAuthorizationReady } from './core/platform-authorization-request.js';
+import { observePlatformAuthorizationReady, platformAuthorizationReplyAnchorFor } from './core/platform-authorization-request.js';
+import { directPlatformAuthorizationDelivery } from './core/direct-platform-authorization.js';
+import { platformAuthorizationContinuation } from './core/platform-authorization-continuation.js';
 import { continueInternalTaskAuthorization } from './core/internal-task-authorization-continuation.js';
 import { InternalTaskConfirmationStore, isCurrentInternalConfirmation } from './services/internal-task-confirmation.js';
 import { InternalTaskBlockedRuntime, internalBlockSettlementDefers, setInternalTaskBlockHandler } from './services/internal-task-blocked-runtime.js';
@@ -45070,10 +45072,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       && ds.managedTurnOrigin.turnId === creatingTurn!.turnId
       && identityStorageModelForDaemonSession(ds) === 'proven';
     const identityTurnId = ds?.managedTurnOrigin?.identityTurnId ?? creatingTurn?.turnId;
+    const botConfig = getBot(appId).config;
+    const requestContext = sameTurn && ds && creatingTurn && identityTurnId
+      && botConfig.larkTransport?.mode !== 'hosted' ? {
+      sessionId: creatingTurn.sessionId,
+      turnId: identityTurnId,
+      replyAnchor: platformAuthorizationReplyAnchorFor(ds, identityTurnId),
+      inPlaceDelivery: directPlatformAuthorizationDelivery({
+        ds, botConfig, openId: runnerOpenId, turnId: identityTurnId,
+        sessionDataDir: config.session.dataDir, schedule: true,
+      }),
+    } : undefined;
     void offerAuthorizationAtCreation({
-      botConfig: getBot(appId).config, openId: runnerOpenId,
+      botConfig, openId: runnerOpenId,
       locale: localeForBot(appId), sendDirect: privateNoticeSender(appId, task), sendCard: privateCardSender(appId, task),
       ...(sameTurn ? { published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool) } : {}),
+      ...(requestContext ? { requestContext } : {}),
     });
   });
 
@@ -46243,6 +46257,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     daemonShuttingDown = true;
+    // No authorization-ready poll may admit new work during remote drain or
+    // worker teardown. Disposal is synchronous and precedes every await.
+    platformAuthorizationContinuation.close();
     for (const stop of stopInternalTaskConsumers) stop();
     syncPrimaryInboxClaims();
     // Stop the CPU guard before the worker fleet is drained: a tick that
