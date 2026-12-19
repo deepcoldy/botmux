@@ -314,6 +314,7 @@ import {
   resolveQuarantinedForkPlan,
   restartCounts,
   sendWorkerInput,
+  sendWorkerSessionInput,
   admitQueuedActivationTail,
   setActiveSessionsRegistry,
   getCurrentCliVersion,
@@ -331,7 +332,8 @@ import {
 } from '../src/core/worker-pool.js';
 import { formatClockTime } from '../src/utils/clock-time.js';
 import { buildRecoveryFailedCard, buildTurnFailedCard } from '../src/im/lark/card-builder.js';
-import { disposeOrdinaryTurnRecovery } from '../src/services/ordinary-turn-recovery.js';
+import { disposeOrdinaryTurnRecovery, RECOVERY_PREPARE_TIMEOUT } from '../src/services/ordinary-turn-recovery.js';
+import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../src/platform/credential-grant-budget.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
 import {
   awaitReadonlyTaskContinuationUser,
@@ -12998,7 +13000,7 @@ describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', 
 describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () => {
   const SCHEDULED_TURN = 'schedule:abcdef12:11111111-2222-3333-4444-555555555555';
 
-  async function bootClaudeSession() {
+  async function bootClaudeSession(prepareRawInputTurn?: () => Promise<void>) {
     vi.useFakeTimers();
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', providerRecovery: { enabled: true } }));
     const sessionReply = vi.fn(async () => 'om_card');
@@ -13008,6 +13010,7 @@ describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () =>
       getActiveCount: () => 1,
       closeSession: vi.fn(),
       loadScheduledTaskForIdentity,
+      prepareRawInputTurn,
     });
     const ds = makeDs();
     forkWorker(ds, 'warm up', 'om_original');
@@ -13142,6 +13145,80 @@ describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () =>
     await vi.advanceTimersByTimeAsync(0);
     expect(ds.session.ordinaryTurnRecovery?.logicalTurnId).toBe(SCHEDULED_TURN);
     expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('keeps Claude owner preparation alive when a newer input queues behind it', async () => {
+    let release!: () => void;
+    const { ds, worker, sessionReply } = await bootClaudeSession(
+      () => new Promise<void>(resolve => { release = resolve; }));
+    expect(sendWorkerInput(ds, 'hourly task prompt', SCHEDULED_TURN)).toBe(true);
+    ackInput(worker, SCHEDULED_TURN);
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: SCHEDULED_TURN,
+      status: 'failed', errorCode: 'provider_server_error', retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('dispatching');
+    const owner = ds.session.ordinaryTurnRecovery!.currentTurnId;
+    expect(sendWorkerInput(ds, 'queued follow-up', 'om_queued_prepare')).toBe(true);
+    ackInput(worker, 'om_queued_prepare');
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'dispatching', currentTurnId: owner, queuedLogicalTurnIds: ['om_queued_prepare'],
+    });
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentMessages(worker).filter(message => message.turnId === owner)).toHaveLength(1);
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'running', currentTurnId: owner, queuedLogicalTurnIds: ['om_queued_prepare'],
+    });
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('retains a failed Claude stop during preparation so later input owns its own recovery', async () => {
+    let release!: () => void;
+    const { ds, worker, sessionReply } = await bootClaudeSession(
+      () => new Promise<void>(resolve => { release = resolve; }));
+    expect(sendWorkerInput(ds, 'hourly task prompt', SCHEDULED_TURN)).toBe(true);
+    ackInput(worker, SCHEDULED_TURN);
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: SCHEDULED_TURN,
+      status: 'failed', errorCode: 'provider_server_error', retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('dispatching');
+    const abandonedOwner = ds.session.ordinaryTurnRecovery!.currentTurnId;
+    let failedOnce = false;
+    vi.mocked(sessionStore.updateSession).mockImplementation((session: any) => {
+      if (session.ordinaryTurnRecovery?.status === 'cancelled' && !failedOnce) {
+        failedOnce = true;
+        throw new Error('injected one-shot stop write failure');
+      }
+    });
+    expect(sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' } as any)).toBe(true);
+    expect(failedOnce).toBe(true);
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'cancelled', cancelledByTurnId: 'stop', lastErrorCode: 'recovery_persist_failed',
+    });
+    release();
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS);
+    expect(sentMessages(worker).filter(message => message.turnId === abandonedOwner)).toHaveLength(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+
+    expect(sendWorkerInput(ds, 'next real task', 'om_after_failed_stop')).toBe(true);
+    ackInput(worker, 'om_after_failed_stop');
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({
+      logicalTurnId: 'om_after_failed_stop', currentTurnId: 'om_after_failed_stop', status: 'running',
+    });
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_after_failed_stop',
+      status: 'failed', errorCode: 'provider_server_error', retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({
+      logicalTurnId: 'om_after_failed_stop', status: 'backoff',
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sentMessages(worker).filter(message => message.turnId?.startsWith('bmx-recovery-'))).toHaveLength(1);
   });
 
   it('continues a turn that failed without any output by re-sending its input after cutting it, not by asking to continue', async () => {
@@ -14332,6 +14409,32 @@ describe('Codex transient (gateway 5xx / connection) recovery', () => {
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('dispatching');
     if (key === 'listener-replaced') bot.config.globalMessageListener.prompt = 'replaced';
     else bot.config[key] = false;
+    release();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+
+  it('times out stuck listener identity preparation once and fences late completion', async () => {
+    let release!: () => void;
+    const { ds, worker, sessionReply } = await boot(listenerOnly, true,
+      () => new Promise<void>(resolve => { release = resolve; }));
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('dispatching');
+    expect(continuations(worker)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(GRANT_ROUTE_CLIENT_TIMEOUT_MS);
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'attention_required', lastErrorCode: RECOVERY_PREPARE_TIMEOUT, warningDispatched: true,
+    });
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.agentAttention?.reason).toBe(tr('worker.ordinary_recovery_enqueue_failed', { cliName: 'Codex' },
+      botLocale(getBot(ds.larkAppId).config)));
+    expect(vi.mocked(buildRecoveryFailedCard).mock.calls.at(-1)?.[0]).toMatchObject({
+      causeKey: 'card.recovery_failed.cause.provider_unreachable',
+      outcomeKey: 'card.recovery_failed.outcome.not_submitted',
+      errorCodes: ['codex_upstream_error', RECOVERY_PREPARE_TIMEOUT],
+    });
     release();
     await vi.advanceTimersByTimeAsync(600_000);
     expect(continuations(worker)).toHaveLength(0);

@@ -1629,6 +1629,7 @@ import {
   noteOrdinaryTurnRecoveryCliIdle,
   ordinaryTurnRecoveryArmed,
   ordinaryTurnRecoveryHandlesTerminal,
+  RECOVERY_PREPARE_TIMEOUT,
   RECOVERY_SUPERSEDED_BY_SCHEDULE,
   requireOrdinaryTurnRecoveryAttention,
   type OrdinaryTurnRecoveryDispatch,
@@ -4809,7 +4810,7 @@ function ordinaryTurnRecoveryWarning(
         : '',
     }, locale);
   }
-  if (state.lastErrorCode === 'recovery_enqueue_failed') {
+  if (state.lastErrorCode === 'recovery_enqueue_failed' || state.lastErrorCode === RECOVERY_PREPARE_TIMEOUT) {
     return tr('worker.ordinary_recovery_enqueue_failed', { cliName }, locale);
   }
   if (state.lastErrorCode === 'recovery_delivery_failed') {
