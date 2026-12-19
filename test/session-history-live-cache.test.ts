@@ -1,0 +1,209 @@
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DaemonSessionHistoryCache, type DaemonHistoryCacheOptions } from '../src/dashboard/session-history-cache.js';
+import { recordCardSnapshot, sessionHistoryCardCache } from '../src/dashboard/session-history-card-cache.js';
+import {
+  SessionHistoryLiveWriter,
+  type SessionHistoryLiveWriterOptions,
+} from '../src/dashboard/session-history-live-cache.js';
+import type {
+  SessionHistorySessionRecord,
+  StructuredHistoryMessage,
+} from '../src/dashboard/session-history-structured.js';
+import { getSessionHistoryRevision } from '../src/dashboard/session-history-live-bridge.js';
+
+const directories: string[] = [];
+afterEach(() => {
+  sessionHistoryCardCache.clear();
+  while (directories.length) rmSync(directories.pop()!, { recursive: true, force: true });
+});
+
+function session(id: string, root = `om_root_${id}`, chatId = `oc_${id}`): SessionHistorySessionRecord {
+  return { sessionId: id, larkAppId: 'cli_live', chatId, rootMessageId: root, scope: 'thread', ownerOpenId: 'ou_owner' };
+}
+
+function inbound(id: string, root: string, chatId: string, content: string, createTime = 1000) {
+  return {
+    kind: 'message' as const,
+    source: 'inbound' as const,
+    larkAppId: 'cli_live',
+    message: {
+      message: {
+        message_id: id,
+        root_id: root,
+        chat_id: chatId,
+        message_type: 'text',
+        content: JSON.stringify({ text: content }),
+        create_time: String(createTime),
+      },
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_human' }, sender_name: 'Cached User' },
+    },
+  };
+}
+
+function outbound(
+  target: SessionHistorySessionRecord,
+  id: string,
+  content: string,
+  createTime = 2000,
+  msgType = 'text',
+) {
+  return {
+    kind: 'message' as const,
+    source: 'outbound' as const,
+    larkAppId: target.larkAppId!,
+    sessionId: target.sessionId,
+    chatId: target.chatId,
+    rootMessageId: target.rootMessageId,
+    message: {
+      message_id: id,
+      root_id: target.rootMessageId,
+      chat_id: target.chatId,
+      msg_type: msgType,
+      body: { content: msgType === 'text' ? JSON.stringify({ text: content }) : content },
+      create_time: String(createTime),
+      sender: { id: 'ou_bot', sender_type: 'app', sender_name: 'History Bot' },
+    },
+  };
+}
+
+function harness(sessions: SessionHistorySessionRecord[], cacheOptions: Partial<DaemonHistoryCacheOptions> = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'botmux-live-history-'));
+  directories.push(directory);
+  const cache = new DaemonSessionHistoryCache({ writeDebounceMs: 60_000, ...cacheOptions, directory });
+  const options: SessionHistoryLiveWriterOptions = { cache, listSessions: () => sessions };
+  return { cache, writer: new SessionHistoryLiveWriter(options), directory };
+}
+
+async function messages(cache: DaemonSessionHistoryCache, current: SessionHistorySessionRecord) {
+  return ((await cache.read(current, current.larkAppId!))?.messages ?? []) as StructuredHistoryMessage[];
+}
+
+describe('daemon live session-history write-through', () => {
+  it('warms inbound and outbound messages before any Dashboard read and reuses exact card snapshots', async () => {
+    const current = session('s-hot');
+    const sessions = [current];
+    const { cache, writer } = harness(sessions);
+    expect(getSessionHistoryRevision(current.sessionId)).toBeUndefined();
+    await writer.observe(inbound('om_human', current.rootMessageId!, current.chatId, 'hello'));
+    const inboundRevision = getSessionHistoryRevision(current.sessionId);
+    expect(inboundRevision).toBeGreaterThan(0);
+    expect((await messages(cache, current)).map(message => message.content)).toEqual(['hello']);
+
+    const card = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'full local card' }] } };
+    recordCardSnapshot('om_card', JSON.stringify(card), { larkAppId: 'cli_live', chatId: current.chatId });
+    await writer.observe(outbound(current, 'om_card', JSON.stringify(card), 2000, 'interactive'));
+    expect(getSessionHistoryRevision(current.sessionId)).toBeGreaterThan(inboundRevision!);
+    const hot = await messages(cache, current);
+    expect(hot.map(message => message.messageId)).toEqual(['om_human', 'om_card']);
+    expect(hot[1]?.card?.schema).toBe('2.0');
+    expect(hot[1]?.senderName).toBe('History Bot');
+
+    await writer.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: current.chatId, messageId: 'om_card',
+      card: { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'updated local card' }] } },
+    });
+    expect((await messages(cache, current))[1]?.card?.elements[0]).toMatchObject({ content: 'updated local card' });
+
+    const next = inbound('om_human_next', current.rootMessageId!, current.chatId, 'next question', 3000);
+    delete next.message.sender.sender_name;
+    await writer.observe(next);
+    expect((await messages(cache, current)).at(-1)).toMatchObject({ content: 'next question', senderName: 'Cached User' });
+  });
+
+  it('drains a bounded pending seed only after its new session binding exists', async () => {
+    const current = session('s-new');
+    const sessions: SessionHistorySessionRecord[] = [];
+    const { cache, writer } = harness(sessions);
+    await writer.observe(inbound('om_root_s-new', current.rootMessageId!, current.chatId, 'first question', 1000));
+    expect(await messages(cache, current)).toEqual([]);
+
+    sessions.push(current);
+    await writer.observe(outbound(current, 'om_answer', 'first answer', 2000));
+    expect((await messages(cache, current)).map(message => [message.messageId, message.content])).toEqual([
+      ['om_root_s-new', 'first question'],
+      ['om_answer', 'first answer'],
+    ]);
+  });
+
+  it('applies edits and recalls only to the exact app/chat/root binding', async () => {
+    const a = session('s-a', 'om_root_a', 'oc_shared');
+    const b = session('s-b', 'om_root_b', 'oc_shared');
+    const { cache, writer } = harness([a, b]);
+    await writer.observe(inbound('om_a', a.rootMessageId!, a.chatId, 'original a', 1000));
+    await writer.observe(inbound('om_b', b.rootMessageId!, b.chatId, 'original b', 1001));
+
+    await writer.observe(inbound('om_a', a.rootMessageId!, a.chatId, 'edited a', 1000));
+    await writer.observe({
+      kind: 'recall', larkAppId: 'cli_live', chatId: a.chatId, messageId: 'om_a', recallTime: '3000',
+    });
+    expect((await messages(cache, a))[0]).toMatchObject({ content: 'edited a', deleted: true, updateTime: 3000 });
+    expect((await messages(cache, b))[0]).toMatchObject({ content: 'original b' });
+    expect((await messages(cache, b))[0]?.deleted).toBeUndefined();
+  });
+
+  it.each(['recall-before-binding', 'recall-before-message'] as const)('keeps a pending seed recalled with %s', async order => {
+    const current = session(`s-recall-${order}`);
+    const sessions: SessionHistorySessionRecord[] = [];
+    const { cache, writer } = harness(sessions);
+    const event = inbound(current.rootMessageId!, current.rootMessageId!, current.chatId, 'recalled seed', 1000);
+    const recall = {
+      kind: 'recall' as const, larkAppId: 'cli_live', chatId: current.chatId,
+      messageId: current.rootMessageId!, recallTime: '3000',
+    };
+    if (order === 'recall-before-message') await writer.observe(recall);
+    await writer.observe(event);
+    if (order === 'recall-before-binding') await writer.observe(recall);
+
+    sessions.push(current);
+    await writer.observe(outbound(current, 'om_answer', 'answer', 4000));
+    const recovered = await messages(cache, current);
+    expect(recovered[0]).toMatchObject({ messageId: current.rootMessageId, deleted: true, updateTime: 3000 });
+    expect(recovered[0]?.parts).toEqual([{ type: 'system', text: '此消息已撤回' }]);
+    expect(recovered[1]?.messageId).toBe('om_answer');
+  });
+
+  it('retains a pending top-level group message when a chat-scope session binds later', async () => {
+    const current = { ...session('s-group-pending', 'om_existing_root', 'oc_group'), scope: 'chat' as const, chatType: 'group' as const };
+    const sessions: SessionHistorySessionRecord[] = [];
+    const { cache, writer } = harness(sessions);
+    const event = inbound('om_group_seed', '', current.chatId, 'group question', 1000);
+    delete event.message.root_id;
+    await writer.observe(event);
+
+    sessions.push(current);
+    await writer.observe(outbound(current, 'om_group_answer', 'group answer', 2000));
+    expect((await messages(cache, current)).map(message => [message.messageId, message.content])).toEqual([
+      ['om_group_seed', 'group question'],
+      ['om_group_answer', 'group answer'],
+    ]);
+  });
+
+  it('does not let an older live edit overwrite a newer version', async () => {
+    const current = session('s-out-of-order-edit');
+    const { cache, writer } = harness([current]);
+    const newer: any = inbound('om_edit', current.rootMessageId!, current.chatId, 'new edit', 1000);
+    newer.message.message.updated = true;
+    newer.message.message.update_time = '5000';
+    const older: any = inbound('om_edit', current.rootMessageId!, current.chatId, 'old edit', 1000);
+    older.message.message.updated = true;
+    older.message.message.update_time = '3000';
+    await writer.observe(newer);
+    await writer.observe(older);
+    expect((await messages(cache, current))[0]).toMatchObject({ content: 'new edit', updateTime: 5000 });
+  });
+
+  it('applies an outbound recall without chat metadata to a disk-only snapshot', async () => {
+    const current = session('s-disk-recall');
+    const { cache, writer, directory } = harness([current], { memoryMaxBytes: 1, writeDebounceMs: 0 });
+    await writer.observe(inbound('om_gone', current.rootMessageId!, current.chatId, 'should be recalled'));
+    await vi.waitFor(() => expect(readdirSync(directory).some(name => name.endsWith('.json'))).toBe(true));
+
+    await writer.observe({ kind: 'recall', larkAppId: 'cli_live', messageId: 'om_gone', recallTime: '5000' });
+    await vi.waitFor(async () => {
+      expect((await messages(cache, current))[0]).toMatchObject({ deleted: true, updateTime: 5000 });
+    });
+  });
+});

@@ -255,6 +255,71 @@ describe('daemon session-history memory and persistent cache', () => {
     }
   });
 
+  it('serializes live incremental writes and preserves a concurrent newer tail across remote replacement', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-live-merge');
+    cache.store(current, 'cli_history', { messages: [{ ...text('om_base'), createTime: 1 }] });
+
+    const merged = await Promise.all([
+      cache.mergeMessages(current, 'cli_history', { messages: [{ ...text('om_second'), createTime: 2 }] }),
+      cache.mergeMessages(current, 'cli_history', { messages: [{ ...text('om_third'), createTime: 3 }] }),
+    ]);
+    expect(merged).toEqual([true, true]);
+    expect(((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .map(message => message.messageId))
+      .toEqual(['om_base', 'om_second', 'om_third']);
+
+    // A slower Feishu page contains only its original baseline. The two messages
+    // observed while it was in flight are newer and must survive that write.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ ...text('om_base', 'remote-base'), createTime: 1 }],
+    });
+    const afterRemote = await cache.read(current, 'cli_history');
+    expect((afterRemote?.messages as StructuredHistoryMessage[]).map(message => message.messageId))
+      .toEqual(['om_base', 'om_second', 'om_third']);
+    expect((afterRemote?.messages as StructuredHistoryMessage[])[0]?.content).toBe('remote-base');
+
+    await cache.patchMessage(current, 'cli_history', 'om_second', message => ({ ...message, deleted: true }));
+    expect(((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])[1]?.deleted).toBe(true);
+
+    await cache.patchMessage(current, 'cli_history', 'om_second', message => ({
+      ...message, content: 'local-edit', updated: true, updateTime: 5000,
+    }));
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [
+        { ...text('om_base', 'remote-base'), createTime: 1, updateTime: 1000 },
+        { ...text('om_second', 'stale-remote-edit'), createTime: 2, updated: true, updateTime: 3000 },
+      ],
+    });
+    const afterStaleEdit = (await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[];
+    expect(afterStaleEdit[1]).toMatchObject({ content: 'local-edit', deleted: true, updateTime: 5000 });
+    expect(afterStaleEdit.map(message => message.messageId)).toEqual(['om_base', 'om_second', 'om_third']);
+
+    expect(await cache.patchMessage(current, 'cli_other_app', 'om_second', message => ({ ...message, deleted: false }))).toBe(false);
+  });
+
+  it('reconciles remote replacement against disk-only live entries, including equal-timestamp tails', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, memoryMaxBytes: 1, writeDebounceMs: 0 });
+    const current = session('s-disk-remote');
+    cache.store(current, 'cli_history', { messages: [{ ...text('om_base'), createTime: 1000 }] });
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{ ...text('om_live_same_ms'), createTime: 1000 }],
+    });
+    await vi.waitFor(() => {
+      expect(readFileSync(cacheFile(directory, current.sessionId), 'utf8')).toContain('om_live_same_ms');
+    });
+
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ ...text('om_base', 'stale-remote'), createTime: 1000 }],
+    });
+    await vi.waitFor(async () => {
+      const recovered = (await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[];
+      expect(recovered.map(message => message.messageId)).toEqual(['om_base', 'om_live_same_ms']);
+    });
+  });
+
   it('holds real disk usage at 16 MiB and daemon memory at 8 MiB under sustained writes', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });

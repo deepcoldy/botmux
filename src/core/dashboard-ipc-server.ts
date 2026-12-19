@@ -648,6 +648,9 @@ import {
   handleSessionHistoryReactionsGet,
   type SessionHistoryRouteDeps,
 } from '../dashboard/session-history-structured.js';
+import { getDaemonSessionHistoryCache } from '../dashboard/session-history-cache.js';
+import { SessionHistoryLiveWriter } from '../dashboard/session-history-live-cache.js';
+import { setSessionHistoryLiveObserver } from '../dashboard/session-history-live-bridge.js';
 import {
   handleImUserBridgeStatusRequest,
   handleImUserBridgeMembersRequest,
@@ -11270,6 +11273,20 @@ ipcRoute('POST', '/api/chat-reply-mode', requireBoundBot(async (req, res) => {
 
 // 会话历史（结构化飞书消息、游标分页、表情回应、合并转发展开、鉴权媒体代理）。
 // 全部实现集中在 src/dashboard/session-history-structured.ts，这里只做薄路由挂载。
+// Live Lark traffic warms the same bounded cache used by the read route. The
+// observer is installed once per daemon process; standalone Lark client users
+// keep the dependency-free bridge's no-op default.
+let sessionHistoryLiveWriter: SessionHistoryLiveWriter | undefined;
+setSessionHistoryLiveObserver(observation => {
+  try {
+    sessionHistoryLiveWriter ??= new SessionHistoryLiveWriter({
+      cache: getDaemonSessionHistoryCache(),
+      listSessions: () => listActiveSessions().map(ds => ds.session),
+    });
+    void sessionHistoryLiveWriter.observe(observation).catch(() => { /* best-effort warm cache */ });
+  } catch { /* configuration/cache initialization is non-fatal to delivery */ }
+});
+
 const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
   findSessionRecord: sessionId => findSessionRecord(sessionId),
   resolveAppId: session => session.larkAppId || cachedLarkAppId || undefined,

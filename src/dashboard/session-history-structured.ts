@@ -1832,7 +1832,8 @@ export async function handleSessionHistoryGet(
   const includeReactions = url.searchParams.get('includeReactions') === '1'
     || url.searchParams.get('includeReactions') === 'true';
   const preferCache = !pageToken && url.searchParams.get('cache') === 'prefer';
-  const forceRefresh = !pageToken && url.searchParams.get('refresh') === '1';
+  const cacheOnly = !pageToken && url.searchParams.get('cache') === 'only';
+  const forceRefresh = !pageToken && !cacheOnly && url.searchParams.get('refresh') === '1';
   const preload = url.searchParams.get('preload') === '1';
   const resolveAllCards = !preload && url.searchParams.get('cardResolve') === 'all';
   const historyCache = deps.historyCache ?? getDaemonSessionHistoryCache();
@@ -1842,7 +1843,7 @@ export async function handleSessionHistoryGet(
   const fetchReactions = deps.listMessageReactions ?? listMessageReactions;
   const registry = deps.accessRegistry ?? sessionHistoryAccessRegistry;
 
-  if (preferCache) {
+  if (preferCache || cacheOnly) {
     let cachedPage: Record<string, unknown> | undefined;
     try {
       const cached = await historyCache.read(session, appId);
@@ -1858,6 +1859,19 @@ export async function handleSessionHistoryGet(
     }
     if (cachedPage) {
       sendJson(res, 200, cachedPage);
+      return;
+    }
+    if (cacheOnly) {
+      // A deliberate local miss is not an empty conversation. The browser leaves
+      // it uncached; only a later hover/foreground read may fall back to Feishu.
+      sendJson(res, 200, {
+        ok: true,
+        scope: session.scope ?? 'thread',
+        ownerOpenId: session.ownerOpenId,
+        messages: [],
+        hasMore: false,
+        cacheMiss: true,
+      });
       return;
     }
   }
@@ -1999,7 +2013,8 @@ export async function handleSessionHistoryGet(
       // Projection and disk I/O happen after the response. The bounded memory
       // copy is immediately visible to the next cache-preferred open.
       try {
-        historyCache.store(session, appId, responseBody);
+        void historyCache.storeRemote(session, appId, responseBody)
+          .catch(() => { /* cache projection must never change the history response */ });
       } catch { /* cache projection must never change the history response */ }
     }
   } catch (err: unknown) {

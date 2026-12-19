@@ -32,6 +32,7 @@ interface DaemonHistorySnapshot {
   binding: CacheBinding;
   ownerOpenId?: string;
   deferredCardCount?: number;
+  deferredCardIds?: string[];
   messages: StructuredHistoryMessage[];
 }
 
@@ -157,6 +158,8 @@ function validCachedParts(parts: unknown): boolean {
 function validSnapshot(value: unknown): value is DaemonHistorySnapshot {
   if (!isRecord(value) || value.version !== 1 || !Number.isFinite(value.savedAt)
     || !isRecord(value.binding) || !Array.isArray(value.messages)
+    || (value.deferredCardIds !== undefined && (!Array.isArray(value.deferredCardIds)
+      || !value.deferredCardIds.every(id => typeof id === 'string')))
     || !value.messages.every(message => isRecord(message)
       && typeof message.messageId === 'string' && message.messageId
       && validCachedParts(message.parts)
@@ -164,6 +167,127 @@ function validSnapshot(value: unknown): value is DaemonHistorySnapshot {
   const binding = value.binding;
   return ['sessionId', 'larkAppId', 'chatId'].every(key => typeof binding[key] === 'string' && binding[key])
     && (binding.scope === 'chat' || binding.scope === 'thread');
+}
+
+function mergeMessagePresentation(
+  previous: StructuredHistoryMessage,
+  incoming: StructuredHistoryMessage,
+): StructuredHistoryMessage {
+  return {
+    ...previous,
+    ...incoming,
+    ...(incoming.senderName ?? previous.senderName ? { senderName: incoming.senderName ?? previous.senderName } : {}),
+    ...(incoming.senderAvatar ?? previous.senderAvatar ? { senderAvatar: incoming.senderAvatar ?? previous.senderAvatar } : {}),
+    ...(incoming.avatarUrl ?? previous.avatarUrl ? { avatarUrl: incoming.avatarUrl ?? previous.avatarUrl } : {}),
+  };
+}
+
+function keepPreviousLiveMessage(
+  previous: StructuredHistoryMessage,
+  incoming: StructuredHistoryMessage,
+): boolean {
+  const previousVersion = typeof previous.updateTime === 'number' ? previous.updateTime : undefined;
+  const incomingVersion = typeof incoming.updateTime === 'number' ? incoming.updateTime : undefined;
+  return (previousVersion !== undefined && incomingVersion !== undefined && previousVersion > incomingVersion)
+    || (previous.deleted === true && incoming.deleted !== true)
+    || (previous.updated === true && incomingVersion === undefined);
+}
+
+function mergeLiveMessageLists(
+  existing: readonly StructuredHistoryMessage[],
+  incoming: readonly StructuredHistoryMessage[],
+): StructuredHistoryMessage[] {
+  const merged = new Map<string, { message: StructuredHistoryMessage; order: number }>();
+  const senderPresentation = new Map<string, Pick<StructuredHistoryMessage, 'senderName' | 'senderAvatar' | 'avatarUrl'>>();
+  let order = 0;
+  for (const message of existing) {
+    if (message.senderId && (message.senderName || message.senderAvatar || message.avatarUrl)) {
+      senderPresentation.set(message.senderId, {
+        ...(message.senderName ? { senderName: message.senderName } : {}),
+        ...(message.senderAvatar ? { senderAvatar: message.senderAvatar } : {}),
+        ...(message.avatarUrl ? { avatarUrl: message.avatarUrl } : {}),
+      });
+    }
+    if (!message.messageId) continue;
+    merged.set(message.messageId, { message, order: order++ });
+  }
+  for (const rawMessage of incoming) {
+    const knownSender = rawMessage.senderId ? senderPresentation.get(rawMessage.senderId) : undefined;
+    const message = knownSender ? {
+      ...(knownSender.senderName ? { senderName: knownSender.senderName } : {}),
+      ...(knownSender.senderAvatar ? { senderAvatar: knownSender.senderAvatar } : {}),
+      ...(knownSender.avatarUrl ? { avatarUrl: knownSender.avatarUrl } : {}),
+      ...rawMessage,
+    } : rawMessage;
+    if (!message.messageId) continue;
+    const previous = merged.get(message.messageId)?.message;
+    // Serialization orders writes; version comparison additionally prevents a
+    // delayed older edit from rolling back an already-observed newer one.
+    const nextMessage = previous
+      ? keepPreviousLiveMessage(previous, message)
+        ? mergeMessagePresentation(message, previous)
+        : mergeMessagePresentation(previous, message)
+      : message;
+    merged.set(message.messageId, {
+      message: nextMessage,
+      order: merged.get(message.messageId)?.order ?? order++,
+    });
+  }
+  return [...merged.values()]
+    .sort((a, b) => {
+      const aTime = typeof a.message.createTime === 'number' ? a.message.createTime : Number.POSITIVE_INFINITY;
+      const bTime = typeof b.message.createTime === 'number' ? b.message.createTime : Number.POSITIVE_INFINITY;
+      return aTime - bTime || a.order - b.order;
+    })
+    .map(item => item.message);
+}
+
+function reconcileRemoteMessageWithMemory(
+  current: StructuredHistoryMessage,
+  remote: StructuredHistoryMessage,
+): StructuredHistoryMessage {
+  const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
+  const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
+  const currentIsNewer = currentVersion !== undefined && remoteVersion !== undefined && currentVersion > remoteVersion;
+  const remoteIsNewer = currentVersion !== undefined && remoteVersion !== undefined && remoteVersion > currentVersion;
+  const recallIsNewer = current.deleted === true && remote.deleted !== true;
+  const editMissingRemotely = !remoteIsNewer && current.updated === true && remote.updated !== true;
+  const exactCardWouldDowngrade = !remoteIsNewer && current.updated === true && current.card
+    && (!remote.card || remote.card.schema === 'simplified');
+  // A response already in flight when an edit/recall arrives is a stale snapshot,
+  // not authority to roll it back. Equal/newer remote versions still enrich.
+  if (currentIsNewer || recallIsNewer || editMissingRemotely || exactCardWouldDowngrade) {
+    return mergeLiveMessageLists([remote], [current])[0]!;
+  }
+  return mergeLiveMessageLists([current], [remote])[0]!;
+}
+
+function reconcileRemotePage(
+  current: readonly StructuredHistoryMessage[],
+  remote: readonly StructuredHistoryMessage[],
+): StructuredHistoryMessage[] {
+  const currentById = new Map(current.map(message => [message.messageId, message]));
+  const reconciled = remote.map(remoteMessage => {
+    const existing = remoteMessage?.messageId ? currentById.get(remoteMessage.messageId) : undefined;
+    return existing ? reconcileRemoteMessageWithMemory(existing, remoteMessage) : remoteMessage;
+  });
+  const remoteIds = new Set(reconciled.map(message => message?.messageId).filter(Boolean));
+  const newestRemoteTime = reconciled.reduce((latest, message) => (
+    typeof message?.createTime === 'number' && Number.isFinite(message.createTime)
+      ? Math.max(latest, message.createTime)
+      : latest
+  ), 0);
+  // Equal timestamps are common on the wire and are not evidence of staleness.
+  const liveTail = current.filter(message => !remoteIds.has(message.messageId)
+    && typeof message.createTime === 'number'
+    && (newestRemoteTime === 0 || message.createTime >= newestRemoteTime));
+  return mergeLiveMessageLists(reconciled, liveTail);
+}
+
+function cachedDeferredIds(value: unknown): string[] {
+  return Array.isArray(value)
+    ? [...new Set(value.filter((id): id is string => typeof id === 'string' && /^om_[A-Za-z0-9_-]{1,128}$/.test(id)))].slice(0, 80)
+    : [];
 }
 
 /**
@@ -188,6 +312,7 @@ export class DaemonSessionHistoryCache {
   private diskBytes = 0;
   private indexPromise: Promise<void> | undefined;
   private writeChain: Promise<void> = Promise.resolve();
+  private mutationChain: Promise<void> = Promise.resolve();
 
   constructor(options: DaemonHistoryCacheOptions) {
     this.directory = options.directory;
@@ -256,23 +381,33 @@ export class DaemonSessionHistoryCache {
   store(session: SessionHistorySessionRecord, larkAppId: string, body: {
     ownerOpenId?: unknown;
     deferredCardCount?: unknown;
+    deferredCardIds?: unknown;
     messages?: unknown;
   }): boolean {
     if (!Array.isArray(body.messages)) return false;
     const binding = bindingFor(session, larkAppId);
-    let messages = body.messages.slice(-this.maxMessages)
+    const sourceMessages = body.messages as StructuredHistoryMessage[];
+    let messages = sourceMessages.slice(-this.maxMessages)
       .map(message => persistableMessage(message as StructuredHistoryMessage))
       .filter((message): message is StructuredHistoryMessage => Boolean(message));
     let snapshot: DaemonHistorySnapshot | undefined;
     let json = '';
     for (;;) {
+      const deferredCardIds = cachedDeferredIds(body.deferredCardIds).filter(id => (
+        messages.some(message => message.messageId === id
+          && (!message.card || message.card.schema === 'simplified'))
+      ));
       snapshot = {
         version: 1,
         savedAt: this.now(),
         binding,
         ...(typeof body.ownerOpenId === 'string' ? { ownerOpenId: body.ownerOpenId } : {}),
-        ...(typeof body.deferredCardCount === 'number' && body.deferredCardCount > 0
-          ? { deferredCardCount: body.deferredCardCount } : {}),
+        ...(Array.isArray(body.deferredCardIds)
+          ? deferredCardIds.length > 0 ? { deferredCardCount: deferredCardIds.length } : {}
+          : typeof body.deferredCardCount === 'number' && body.deferredCardCount > 0
+            ? { deferredCardCount: body.deferredCardCount }
+            : {}),
+        ...(deferredCardIds.length > 0 ? { deferredCardIds } : {}),
         messages,
       };
       json = JSON.stringify(snapshot);
@@ -307,6 +442,132 @@ export class DaemonSessionHistoryCache {
     return true;
   }
 
+  /** A remote latest-page write reconciles memory AND disk under the live-write lock. */
+  storeRemote(session: SessionHistorySessionRecord, larkAppId: string, body: {
+    ownerOpenId?: unknown;
+    deferredCardCount?: unknown;
+    deferredCardIds?: unknown;
+    messages?: unknown;
+  }): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      if (!Array.isArray(body.messages)) return false;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        const existing = await this.read(session, larkAppId);
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        const previous = Array.isArray(existing?.messages)
+          ? existing.messages as StructuredHistoryMessage[]
+          : [];
+        const messages = reconcileRemotePage(previous, body.messages as StructuredHistoryMessage[]);
+        const visibleIds = new Set(messages.map(message => message.messageId));
+        const deferredCardIds = [...new Set([
+          ...cachedDeferredIds(existing?.deferredCardIds),
+          ...cachedDeferredIds(body.deferredCardIds),
+        ])].filter(id => visibleIds.has(id));
+        return this.store(session, larkAppId, {
+          ...body,
+          ownerOpenId: typeof body.ownerOpenId === 'string' ? body.ownerOpenId : existing?.ownerOpenId,
+          deferredCardCount: deferredCardIds.length,
+          deferredCardIds,
+          messages,
+        });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /** Serialize incremental reads/merges so two live events cannot lose each other. */
+  mergeMessages(session: SessionHistorySessionRecord, larkAppId: string, body: {
+    ownerOpenId?: unknown;
+    deferredCardIds?: unknown;
+    messages: StructuredHistoryMessage[];
+  }): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      if (body.messages.length === 0) return false;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        const existing = await this.read(session, larkAppId);
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        const previous = Array.isArray(existing?.messages)
+          ? existing.messages as StructuredHistoryMessage[]
+          : [];
+        const messages = mergeLiveMessageLists(previous, body.messages);
+        const visibleIds = new Set(messages.map(message => message.messageId));
+        const resolvedIds = new Set(messages.filter(message => message.card && message.card.schema !== 'simplified').map(message => message.messageId));
+        const deferredCardIds = [...new Set([
+          ...cachedDeferredIds(existing?.deferredCardIds),
+          ...cachedDeferredIds(body.deferredCardIds),
+        ])].filter(id => visibleIds.has(id) && !resolvedIds.has(id));
+        return this.store(session, larkAppId, {
+          ownerOpenId: typeof body.ownerOpenId === 'string' ? body.ownerOpenId : existing?.ownerOpenId,
+          deferredCardCount: deferredCardIds.length,
+          deferredCardIds,
+          messages,
+        });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /** High-frequency card updates touch an already-hot in-memory message only. */
+  patchCachedMessage(
+    session: SessionHistorySessionRecord,
+    larkAppId: string,
+    messageId: string,
+    update: (message: StructuredHistoryMessage) => StructuredHistoryMessage,
+  ): boolean {
+    const current = this.readMemory(bindingFor(session, larkAppId));
+    if (!current) return false;
+    const index = current.messages.findIndex(message => message.messageId === messageId);
+    if (index < 0) return false;
+    const updated = update(current.messages[index]!);
+    if (!updated || updated.messageId !== messageId) return false;
+    const messages = [...current.messages];
+    messages[index] = updated;
+    return this.store(session, larkAppId, { ...current, messages });
+  }
+
+  /** Low-frequency edit/recall paths may recover an existing snapshot from disk. */
+  patchMessage(
+    session: SessionHistorySessionRecord,
+    larkAppId: string,
+    messageId: string,
+    update: (message: StructuredHistoryMessage) => StructuredHistoryMessage,
+  ): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        const current = await this.read(session, larkAppId);
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        if (!current || !Array.isArray(current.messages)) return false;
+        const messages = current.messages as StructuredHistoryMessage[];
+        const index = messages.findIndex(message => message.messageId === messageId);
+        if (index < 0) return false;
+        const updated = update(messages[index]!);
+        if (!updated || updated.messageId !== messageId) return false;
+        const nextMessages = [...messages];
+        nextMessages[index] = updated;
+        return this.store(session, larkAppId, { ...current, messages: nextMessages });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   private toResponse(snapshot: DaemonHistorySnapshot): Record<string, unknown> {
     return {
       ok: true,
@@ -318,6 +579,7 @@ export class DaemonSessionHistoryCache {
       hasMore: false,
       cacheHit: true,
       ...(snapshot.deferredCardCount ? { deferredCardCount: snapshot.deferredCardCount } : {}),
+      ...(snapshot.deferredCardIds?.length ? { deferredCardIds: snapshot.deferredCardIds } : {}),
     };
   }
 

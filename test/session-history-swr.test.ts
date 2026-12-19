@@ -84,6 +84,72 @@ describe('session history SWR controller', () => {
     vi.useRealTimers();
   });
 
+  it('skips revalidation for an unchanged remotely validated row but refreshes on newer activity', async () => {
+    const fetchSpy = vi.fn(() => Promise.resolve(response([{ messageId: 'm_new', msgType: 'text', content: 'new' }])));
+    vi.stubGlobal('fetch', fetchSpy);
+    sessionHistoryLruCache.put('s-activity', {
+      ...cachedState('s-activity', 'validated'),
+      activityAt: 100,
+      needsRevalidate: false,
+    }, false);
+
+    await act(async () => api.openHistoryModal({ sessionId: 's-activity', provider: 'lark', lastMessageAt: 100 }));
+    expect(api.historyState?.messages[0]?.content).toBe('validated');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    await act(async () => api.closeHistoryModal());
+
+    await act(async () => api.openHistoryModal({ sessionId: 's-activity', provider: 'lark', lastMessageAt: 101 }));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    await flush();
+    expect(api.historyState?.activityAt).toBe(101);
+    expect(api.historyState?.needsRevalidate).toBe(false);
+  });
+
+  it('invalidates an unchanged-timestamp cache when the daemon history revision advances', async () => {
+    const fetchSpy = vi.fn(() => Promise.resolve(response([{ messageId: 'm_edited', msgType: 'text', content: 'edited remotely' }])));
+    vi.stubGlobal('fetch', fetchSpy);
+    sessionHistoryLruCache.put('s-revision', {
+      ...cachedState('s-revision', 'before edit'),
+      activityAt: 100,
+      historyRevision: 1,
+      needsRevalidate: false,
+    }, false);
+    await act(async () => api.openHistoryModal({
+      sessionId: 's-revision', provider: 'lark', lastMessageAt: 100, historyRevision: 1,
+    }));
+    expect(fetchSpy).not.toHaveBeenCalled();
+    await act(async () => api.closeHistoryModal());
+
+    await act(async () => api.openHistoryModal({
+      sessionId: 's-revision', provider: 'lark', lastMessageAt: 100, historyRevision: 2,
+    }));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    await flush();
+    expect(api.historyState?.historyRevision).toBe(2);
+    expect(api.historyState?.messages[0]?.content).toBe('edited remotely');
+  });
+
+  it('does not let an in-flight revalidation delete a newer warm tail or roll back a newer edit', async () => {
+    sessionHistoryLruCache.put('s-concurrent', {
+      sessionId: 's-concurrent', loading: false, hasMore: false, needsRevalidate: true,
+      messages: [
+        { messageId: 'm_old', msgType: 'text', content: 'local-edit', createTime: 1000, updated: true, updateTime: 5000 },
+        { messageId: 'm_warm_tail', msgType: 'text', content: 'warm-new-message', createTime: 2000 },
+      ],
+    }, false);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
+      { messageId: 'm_old', msgType: 'text', content: 'stale-remote', createTime: 1000, updated: true, updateTime: 3000 },
+    ]))));
+
+    await act(async () => api.openHistoryById('s-concurrent'));
+    expect(api.historyState?.messages.map(message => message.messageId)).toEqual(['m_old', 'm_warm_tail']);
+    await flush();
+    expect(api.historyState?.messages.map(message => [message.messageId, message.content])).toEqual([
+      ['m_old', 'local-edit'],
+      ['m_warm_tail', 'warm-new-message'],
+    ]);
+  });
+
   it('shows a cache hit immediately, revalidates in the background, and drops a late prior-session response', async () => {
     sessionHistoryLruCache.put('s-a', cachedState('s-a', 'old-a'), false);
     sessionHistoryLruCache.put('s-b', cachedState('s-b', 'old-b'), false);

@@ -1,3 +1,5 @@
+import { observeSessionHistoryLive } from './session-history-live-bridge.js';
+
 /**
  * Bounded in-memory LRU cache for interactive card JSON snapshots sent or
  * updated by Botmux (Schema 1.0 & 2.0, including CardKit element updates).
@@ -525,13 +527,37 @@ export class SessionHistoryCardCache {
 
 export const sessionHistoryCardCache = new SessionHistoryCardCache();
 
+function observeCurrentCardSnapshot(
+  messageId: string | undefined,
+  accepted: boolean,
+  meta?: { larkAppId?: string; chatId?: string },
+): void {
+  if (!accepted || !messageId) return;
+  const entry = sessionHistoryCardCache.getEntry(messageId);
+  const larkAppId = meta?.larkAppId ?? entry?.larkAppId;
+  if (!entry || !larkAppId) return;
+  observeSessionHistoryLive({
+    kind: 'card',
+    larkAppId,
+    ...(meta?.chatId ?? entry.chatId ? { chatId: meta?.chatId ?? entry.chatId } : {}),
+    messageId,
+    card: entry.card,
+  });
+}
+
+function observeCardKitMutation(cardId: string, messageId: string | undefined, accepted: boolean): void {
+  observeCurrentCardSnapshot(sessionHistoryCardCache.resolveMessageId(cardId, messageId), accepted);
+}
+
 export function recordCardSnapshot(
   messageId: string,
   cardJson: string,
   meta?: CardSnapshotRecordMeta,
 ): boolean {
   try {
-    return sessionHistoryCardCache.record(messageId, cardJson, meta);
+    const accepted = sessionHistoryCardCache.record(messageId, cardJson, meta);
+    observeCurrentCardSnapshot(messageId, accepted, meta);
+    return accepted;
   } catch {
     return false;
   }
@@ -552,7 +578,9 @@ export function recordResolvedCardSnapshot(
   expectedRevision: number,
 ): boolean {
   try {
-    return sessionHistoryCardCache.recordResolved(messageId, cardJson, meta, expectedRevision);
+    const accepted = sessionHistoryCardCache.recordResolved(messageId, cardJson, meta, expectedRevision);
+    observeCurrentCardSnapshot(messageId, accepted, meta);
+    return accepted;
   } catch {
     return false;
   }
@@ -566,7 +594,9 @@ export function bindCardKitSnapshotId(cardId: string, messageId: string): void {
 
 export function updateCardSnapshotByCardId(cardId: string, cardJson: string, messageId?: string): boolean {
   try {
-    return sessionHistoryCardCache.updateByCardId(cardId, cardJson, messageId);
+    const accepted = sessionHistoryCardCache.updateByCardId(cardId, cardJson, messageId);
+    observeCardKitMutation(cardId, messageId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -579,7 +609,9 @@ export function updateCardSnapshotElementContent(
   messageId?: string,
 ): boolean {
   try {
-    return sessionHistoryCardCache.updateElementContent(cardId, elementId, content, messageId);
+    const accepted = sessionHistoryCardCache.updateElementContent(cardId, elementId, content, messageId);
+    observeCardKitMutation(cardId, messageId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -592,7 +624,9 @@ export function patchCardSnapshotElement(
   messageId?: string,
 ): boolean {
   try {
-    return sessionHistoryCardCache.patchElement(cardId, elementId, partialElement, messageId);
+    const accepted = sessionHistoryCardCache.patchElement(cardId, elementId, partialElement, messageId);
+    observeCardKitMutation(cardId, messageId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -605,7 +639,9 @@ export function insertCardSnapshotElements(
   messageId?: string,
 ): boolean {
   try {
-    return sessionHistoryCardCache.insertElements(cardId, placement, elements, messageId);
+    const accepted = sessionHistoryCardCache.insertElements(cardId, placement, elements, messageId);
+    observeCardKitMutation(cardId, messageId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -618,7 +654,9 @@ export function replaceCardSnapshotElement(
   messageId?: string,
 ): boolean {
   try {
-    return sessionHistoryCardCache.replaceElement(cardId, elementId, element, messageId);
+    const accepted = sessionHistoryCardCache.replaceElement(cardId, elementId, element, messageId);
+    observeCardKitMutation(cardId, messageId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -626,7 +664,9 @@ export function replaceCardSnapshotElement(
 
 export function deleteCardSnapshotElement(cardId: string, elementId: string, messageId?: string): boolean {
   try {
-    return sessionHistoryCardCache.deleteElement(cardId, elementId, messageId);
+    const accepted = sessionHistoryCardCache.deleteElement(cardId, elementId, messageId);
+    observeCardKitMutation(cardId, messageId, accepted);
+    return accepted;
   } catch {
     return false;
   }

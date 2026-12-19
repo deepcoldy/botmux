@@ -28,8 +28,51 @@ const CARD_HYDRATION_MAX_IDS = 80;
 const CARD_HYDRATION_MAX_ATTEMPTS = 3;
 const CARD_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 
+function historyActivityAt(row: any): number | undefined {
+  const value = Number(row?.lastMessageAt);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function historyRevisionAt(row: any): number | undefined {
+  const value = row?.historyRevision;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function preserveConcurrentHistoryUpdates(
+  latest: readonly HistoryMessageItem[],
+  previous: readonly HistoryMessageItem[],
+): HistoryMessageItem[] {
+  const previousById = new Map(previous.map(message => [message.messageId, message]));
+  const reconciled = latest.map(remote => {
+    const current = remote.messageId ? previousById.get(remote.messageId) : undefined;
+    if (!current) return remote;
+    const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
+    const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
+    const currentIsNewer = currentVersion !== undefined && remoteVersion !== undefined && currentVersion > remoteVersion;
+    const remoteIsNewer = currentVersion !== undefined && remoteVersion !== undefined && remoteVersion > currentVersion;
+    if (currentIsNewer
+      || (current.deleted && !remote.deleted)
+      || (!remoteIsNewer && current.updated && !remote.updated)) {
+      return { ...remote, ...current };
+    }
+    return remote;
+  });
+  const newestRemoteTime = latest.reduce((latestTime, message) => (
+    typeof message.createTime === 'number' ? Math.max(latestTime, message.createTime) : latestTime
+  ), 0);
+  if (newestRemoteTime === 0) return reconciled;
+  const latestIds = new Set(latest.map(message => message.messageId).filter(Boolean));
+  // A live write shown from the warm cache can be newer than a list response that
+  // was already in flight. Keep that tail instead of visibly deleting it on SWR.
+  const concurrentTail = previous.filter(message => (
+    !(message as HistoryMessageItem & { _optimistic?: boolean })._optimistic
+    && message.messageId && !latestIds.has(message.messageId)
+    && typeof message.createTime === 'number' && message.createTime > newestRemoteTime
+  ));
+  return [...reconciled, ...concurrentTail];
+}
+
 /**
- * Shared by the sessions modal and Super-Agent conversation pane. A monotonic
  * generation guards every read/hydration path; cached entries are shown first
  * and revalidated without replacing the visible list with a loading spinner.
  */
@@ -38,7 +81,11 @@ export function useSessionHistoryState() {
   const historyStateRef = useRef<HistoryState | null>(null);
   historyStateRef.current = historyState;
   const requestGenRef = useRef(0);
+  const openGenerationCounterRef = useRef(0);
+  const activeOpenGenerationRef = useRef(0);
   const activeSessionRef = useRef<string | null>(null);
+  const activeActivityAtRef = useRef<number | undefined>(undefined);
+  const activeHistoryRevisionRef = useRef<number | undefined>(undefined);
   const latestCommittedRef = useRef(0);
   const paginationOperationRef = useRef(0);
   const loadedOlderRef = useRef(false);
@@ -287,7 +334,10 @@ export function useSessionHistoryState() {
               return true;
             })
             : [];
-          const mergedLatest = mergeOptimisticHistoryMessages(latest, prev.messages);
+          const mergedLatest = mergeOptimisticHistoryMessages(
+            preserveConcurrentHistoryUpdates(latest, prev.messages),
+            prev.messages,
+          );
           const messages = preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest;
           // Reconcile rather than union forever: older ids survive only with their
           // preserved messages; latest ids are owned by this fresh page. A latest
@@ -307,6 +357,9 @@ export function useSessionHistoryState() {
             error: undefined,
             staleHint: undefined,
             ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
+            activityAt: activeActivityAtRef.current,
+            historyRevision: activeHistoryRevisionRef.current,
+            needsRevalidate: false,
             scope: body.scope === 'chat' ? 'chat' : body.scope === 'thread' ? 'thread' : prev.scope,
             deferredCardCount: deferredCardIds.length,
             deferredCardIds,
@@ -334,24 +387,31 @@ export function useSessionHistoryState() {
 
   const openSession = useCallback((sessionId: string, row?: any): void => {
     const seq = ++requestGenRef.current;
+    const openGeneration = ++openGenerationCounterRef.current;
+    activeOpenGenerationRef.current = openGeneration;
     cancelCardHydration();
     cardAttemptsRef.current.clear();
     abortReactionHydration();
     activeSessionRef.current = sessionId;
+    activeActivityAtRef.current = historyActivityAt(row);
+    activeHistoryRevisionRef.current = historyRevisionAt(row);
     loadedOlderRef.current = false;
     sessionHistoryRequests.activate(sessionId);
 
     const cached = sessionHistoryLruCache.get(sessionId);
     if (cached) {
       loadedOlderRef.current = cached.loadedOlder;
-      setHistoryState({ ...cached.state, loading: false, loadingMore: false });
+      setHistoryState({ ...cached.state, openGeneration, loading: false, loadingMore: false });
       // Re-hydrate unresolved/deferred cards across every restored segment.
       scheduleCardHydration(sessionId, cached.state.messages, { deferredIds: cached.state.deferredCardIds });
-      void revalidate(sessionId);
+      const activityChanged = activeActivityAtRef.current === undefined
+        || cached.state.activityAt !== activeActivityAtRef.current;
+      const revisionChanged = cached.state.historyRevision !== activeHistoryRevisionRef.current;
+      if (cached.state.needsRevalidate || activityChanged || revisionChanged) void revalidate(sessionId);
       return;
     }
 
-    setHistoryState({ sessionId, loading: true, messages: [] });
+    setHistoryState({ sessionId, openGeneration, loading: true, messages: [] });
     void (async () => {
       try {
         const { response, body } = await sessionHistoryRequests.initial(sessionId);
@@ -389,7 +449,12 @@ export function useSessionHistoryState() {
           } : prev);
           return;
         }
-        const pageState = historyStateFromPage(sessionId, body);
+        const pageState: HistoryState = {
+          ...historyStateFromPage(sessionId, body),
+          openGeneration: activeOpenGenerationRef.current,
+          activityAt: activeActivityAtRef.current,
+          historyRevision: activeHistoryRevisionRef.current,
+        };
         latestCommittedRef.current += 1;
         const deferredIds: string[] = Array.isArray(body.deferredCardIds) ? body.deferredCardIds : [];
         setHistoryState(prev => prev && prev.sessionId === sessionId ? {
@@ -428,6 +493,8 @@ export function useSessionHistoryState() {
   const closeHistoryModal = useCallback((): void => {
     const sessionId = activeSessionRef.current;
     activeSessionRef.current = null;
+    activeActivityAtRef.current = undefined;
+    activeHistoryRevisionRef.current = undefined;
     requestGenRef.current += 1;
     loadedOlderRef.current = false;
     cancelCardHydration();
@@ -532,8 +599,15 @@ export function useSessionHistoryState() {
     });
   }, []);
 
-  const preloadHistory = useCallback((row: any): void => {
-    if (sessionSupports(row, 'history')) sessionHistoryRequests.preload(String(row.sessionId));
+  const preloadHistory = useCallback((row: any, options: { cache?: 'only' | 'prefer' } = {}): void => {
+    if (!sessionSupports(row, 'history')) return;
+    const activityAt = historyActivityAt(row);
+    const historyRevision = historyRevisionAt(row);
+    sessionHistoryRequests.preload(String(row.sessionId), {
+      ...options,
+      ...(activityAt !== undefined ? { activityAt } : {}),
+      ...(historyRevision !== undefined ? { historyRevision } : {}),
+    });
   }, []);
 
   const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {

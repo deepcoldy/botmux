@@ -189,6 +189,71 @@ describe('dashboard history pagination in Chromium', () => {
     }
   });
 
+  it('pins an instant cached dialog through SWR growth, releases on upward intent, and reopens without a redundant refresh', async () => {
+    const routePath = '**/api/sessions/s-0001/history?*';
+    const calls: string[] = [];
+    let releaseRefresh!: () => void;
+    let refreshGate = new Promise<void>(resolve => { releaseRefresh = resolve; });
+    const message = (id: string, value: string, index: number) => ({
+      messageId: id, msgType: 'text', senderType: 'user', senderId: 'ou_fixture',
+      senderName: 'Fixture user', content: `${value} — ${'history layout '.repeat(4)}`,
+      createTime: 1700000000000 + index * 1000,
+      parts: [{ type: 'text', text: `${value} — ${'history layout '.repeat(4)}` }],
+    });
+    await page.route(routePath, async route => {
+      const url = new URL(route.request().url());
+      calls.push(url.search);
+      if (url.searchParams.get('cache') === 'only') {
+        return route.fulfill({ json: { ok: true, messages: [], hasMore: false, cacheMiss: true } });
+      }
+      if (url.searchParams.get('refresh') === '1') {
+        await refreshGate;
+        return route.fulfill({ json: {
+          ok: true, hasMore: false,
+          messages: Array.from({ length: 26 }, (_, index) => message(`om_live_${index}`, `live-${index}`, index)),
+        } });
+      }
+      return route.fulfill({ json: {
+        ok: true, cacheHit: true, hasMore: false,
+        messages: Array.from({ length: 25 }, (_, index) => message(`om_cached_${index}`, `cached-${index}`, index)),
+      } });
+    });
+    try {
+      await page.goto('http://pagination.test/#/sessions?session=s-0001');
+      await page.locator('.drawer-more summary').click();
+      await page.locator('#history-drawer-btn').click();
+      const modal = page.locator('#history-modal');
+      const body = modal.locator('.history-body');
+      await modal.getByText(/cached-24/).waitFor();
+      await expect.poll(() => body.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThanOrEqual(2);
+      expect(calls.filter(value => value.includes('refresh=1'))).toHaveLength(1);
+
+      const screenshot = process.env.BOTMUX_HISTORY_STICKY_SCREENSHOT;
+      if (screenshot) {
+        mkdirSync(dirname(screenshot), { recursive: true });
+        await modal.screenshot({ path: screenshot, animations: 'disabled' });
+      }
+
+      await body.evaluate(element => {
+        element.dispatchEvent(new WheelEvent('wheel', { deltaY: -240, bubbles: true }));
+        element.scrollTop = 0;
+        element.dispatchEvent(new Event('scroll'));
+      });
+      releaseRefresh();
+      await modal.getByText(/live-25/).waitFor();
+      expect(await body.evaluate(element => element.scrollTop)).toBe(0);
+
+      await page.locator('#history-close').click();
+      await page.locator('#history-drawer-btn').click();
+      await expect.poll(() => body.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThanOrEqual(2);
+      expect(calls.filter(value => value.includes('refresh=1'))).toHaveLength(1);
+    } finally {
+      releaseRefresh();
+      refreshGate = Promise.resolve();
+      await page.unroute(routePath);
+    }
+  });
+
   afterAll(async () => { await browser?.close(); });
 
   it('keeps the session list usable and lets users dismiss an unavailable link', async () => {

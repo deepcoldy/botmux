@@ -67,6 +67,7 @@ import {
   updateCardSnapshotByCardId,
   updateCardSnapshotElementContent,
 } from '../../dashboard/session-history-card-cache.js';
+import { observeSessionHistoryLive } from '../../dashboard/session-history-live-bridge.js';
 
 // larkGet lives in a dependency-free module so setup/owner-identity.ts (shared
 // by every onboarding / allowedUsers write path) can use the same no-body GET
@@ -415,6 +416,41 @@ function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, u
   return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
 
+function observeOutboundHistoryMessage(
+  larkAppId: string,
+  chatId: string | undefined,
+  messageId: string,
+  body: string,
+  msgType: string,
+  data: any,
+  hookContext?: Record<string, unknown>,
+  rootMessageId?: string,
+): void {
+  try {
+    const bot = getBot(larkAppId);
+    observeSessionHistoryLive({
+      kind: 'message',
+      source: 'outbound',
+      larkAppId,
+      ...(chatId ? { chatId } : {}),
+      ...(rootMessageId ? { rootMessageId } : {}),
+      ...(typeof hookContext?.sessionId === 'string' ? { sessionId: hookContext.sessionId } : {}),
+      message: {
+        ...data,
+        message_id: messageId,
+        ...(chatId ? { chat_id: chatId } : {}),
+        msg_type: msgType,
+        body: { content: body },
+        sender: data?.sender ?? {
+          id: bot?.botOpenId ?? larkAppId,
+          sender_type: 'app',
+          ...(bot?.botName ? { sender_name: bot.botName } : {}),
+        },
+      },
+    });
+  } catch { /* cache observation is strictly non-fatal */ }
+}
+
 export async function sendMessage(
   larkAppId: string,
   chatId: string,
@@ -468,6 +504,10 @@ export async function sendMessage(
     threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
     threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
     if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
+    observeOutboundHistoryMessage(
+      larkAppId, chatId, messageId, body, msgType, res.data, hookContext,
+      typeof res.data?.root_id === 'string' ? res.data.root_id : undefined,
+    );
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -631,6 +671,18 @@ export async function replyMessage(
         ...(typeof hookContext?.chatId === 'string' ? { chatId: hookContext.chatId } : {}),
       });
     }
+    observeOutboundHistoryMessage(
+      larkAppId,
+      typeof hookContext?.chatId === 'string' ? hookContext.chatId : res.data?.chat_id,
+      replyId,
+      body,
+      msgType,
+      { ...res.data, parent_id: effectiveTargetId },
+      hookContext,
+      typeof res.data?.root_id === 'string' && res.data.root_id
+        ? res.data.root_id
+        : replyInThread ? messageId : undefined,
+    );
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -1877,6 +1929,7 @@ export async function deleteMessage(
         return outcomeFor(res.code);
       }
       deleteCardSnapshot(messageId);
+      observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId });
       return true;
     } catch (err) {
       logger.debug(`Failed to delete message ${messageId}: ${err}`);

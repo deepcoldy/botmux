@@ -37,6 +37,10 @@ vi.mock('../src/services/hook-runner.js', () => ({
 }));
 
 import { forwardMessage, replyMessage, sendMessage, sendUserMessage, urgentMessage } from '../src/im/lark/client.js';
+import {
+  setSessionHistoryLiveObserver,
+  type SessionHistoryLiveObservation,
+} from '../src/dashboard/session-history-live-bridge.js';
 
 describe('Lark outbound hook provider replay suppression', () => {
   it.each(['create', 'reply'] as const)('preserves the provider rejection code from %s for report recovery', async method => {
@@ -47,6 +51,7 @@ describe('Lark outbound hook provider replay suppression', () => {
   });
 
   beforeEach(() => {
+    setSessionHistoryLiveObserver(undefined);
     mocks.create.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_send' } });
     mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_reply' } });
     mocks.request.mockReset().mockResolvedValue({ code: 0 });
@@ -65,6 +70,17 @@ describe('Lark outbound hook provider replay suppression', () => {
       uuid: 'stable-uuid',
       sessionId: 'sid',
     }));
+  });
+
+  it('publishes acknowledged outbound content and session binding to the warm-cache bridge', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => { observations.push(observation); });
+    await sendMessage('app', 'oc_chat', 'answer', 'text', 'stable-uuid', { sessionId: 'sid' });
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({
+      kind: 'message', source: 'outbound', larkAppId: 'app', chatId: 'oc_chat', sessionId: 'sid',
+      message: { message_id: 'om_send', msg_type: 'text', body: { content: '{"text":"answer"}' } },
+    });
   });
 
   it('records published content without relying on self-message echo only when opted in', async () => {
