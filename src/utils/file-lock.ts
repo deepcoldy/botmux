@@ -39,6 +39,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   isLinuxZombie,
@@ -866,6 +867,8 @@ export class FileLockTimeoutError extends Error {
 }
 
 export interface FileLockOptions {
+  /** Cancel asynchronous acquisition, leaving unrelated holders intact. */
+  signal?: AbortSignal;
   /** Max time to wait for the lock before throwing (default MAX_WAIT_MS). */
   maxWaitMs?: number;
   /** Min lock age before a dead-PID lock is stale-breakable (default MIN_STALE_AGE_MS). */
@@ -886,6 +889,7 @@ export async function withFileLock<T>(
   // tiny synchronous step rather than a seconds-long stale-break window.
   const holderPayload = currentLockHolderPayload();
   while (true) {
+    opts.signal?.throwIfAborted();
     let fh: import('node:fs/promises').FileHandle | undefined;
     try {
       fh = await fsp.open(lockPath, 'wx');
@@ -907,6 +911,7 @@ export async function withFileLock<T>(
         throw writeErr;
       }
       try {
+        opts.signal?.throwIfAborted();
         return await fn({ lendToChild: pid => writeChildLockHolder(fh.fd, pid) });
       } finally {
         try { if (owned) await releaseOwnedLock(lockPath, owned); } catch { /* tolerate */ }
@@ -947,6 +952,7 @@ export async function withFileLock<T>(
     const breakable = lockAgeMs >= staleAge &&
       (!holder || !(await isHolderAlive(holder)));
     if (breakable) {
+      opts.signal?.throwIfAborted();
       const stalePath = staleClaimPathFor(lockPath, observed);
       let claimWasCreated = false;
       try {
@@ -970,7 +976,7 @@ export async function withFileLock<T>(
     if (Date.now() - start > maxWaitMs) {
       throw new FileLockTimeoutError(lockPath, holder?.pid, lockAgeMs);
     }
-    await new Promise(r => setTimeout(r, RETRY_BASE_MS + Math.random() * RETRY_BASE_MS));
+    await delay(RETRY_BASE_MS + Math.random() * RETRY_BASE_MS, undefined, { signal: opts.signal });
   }
 }
 

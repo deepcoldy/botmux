@@ -16,6 +16,13 @@ async function hostResponse(reply:(request:any)=>unknown){return host((req:any,r
   let body='';req.on('data',(chunk:Buffer)=>body+=chunk);req.on('end',()=>res.end(JSON.stringify(reply(JSON.parse(body)))));
 });}
 describe('sandbox broker client',()=>{
+  it('reports host GDPR login failure through its exit code and protocol diagnostic',async()=>{
+    const port=await hostResponse(request=>({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
+      operationId:'custom.read',operationEffect:'read',effectiveIdentity:{kind:'none'},outcome:'rejected',
+      stdoutBase64:'',stderrBase64:'',exitCode:77,errorCode:'gdpr_login_required'}));
+    let stderr='';expect(await runBytedcliExecClient({sessionId:'s',port,argv:['custom','read'],stdout:()=>{},stderr:b=>stderr+=b})).toBe(77);
+    expect(stderr).toContain('bytedcli: gdpr_login_required (requestId=');
+  });
   it.each([true,false])('accepts host-owned configured API classification with optional declaration proof: %s',async proof=>{
     const argv=['skill-api','selfdo.auth.me','--request','{"view":"draft"}'];
     const declarations=[{path:['skill-api','selfdo.auth.me'],rule:'machine',parameters:{flags:[{name:'--request',type:'string',required:true}],positionals:[]},effect:'write'}];

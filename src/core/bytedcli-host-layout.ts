@@ -1,3 +1,4 @@
+import { discoverBytedcliGdprDoas } from './bytedcli-gdpr-lease.js';
 import { discoverSkillMcpRuntime } from './bytedcli-skill-mcp.js';
 import { readGlobalConfig, parseBytedcliBrokerConfig, type BytedcliBrokerConfig } from '../global-config.js';
 import { existsSync, realpathSync } from 'node:fs';
@@ -58,7 +59,8 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   const auditRoot=join(privateRoot,'audit');
   const gdprMachineFile = process.env.BOTMUX_BYTEDCLI_GDPR_MACHINE_FILE || undefined;
   if (gdprMachineFile && !isAbsolute(gdprMachineFile)) throw new Error('invalid GDPR machine file');
-  const credentialRoots=[pluginsHome(),pluginRegistryPath(),...(gdprMachineFile ? [gdprMachineFile] : []),join(machineHome,'.local','share','bytedcli'),join(machineHome,'.botmux','data','bytedcli-home'),
+  const gdprDoas = discoverBytedcliGdprDoas(machineHome, gdprMachineFile, networkEnv);
+  const credentialRoots=[pluginsHome(),pluginRegistryPath(),...(gdprMachineFile ? [gdprMachineFile, dirname(gdprMachineFile)] : []),...(gdprDoas ? [gdprDoas.identityDirectory, gdprDoas.cacheDirectory] : []),join(machineHome,'.local','share','bytedcli'),join(machineHome,'.botmux','data','bytedcli-home'),
     join(machineHome,'.botmux','data','cli-auth-epoch'),join(machineHome,'.botmux','host-authority'),
     join(machineHome,'.botmux','device-auth'),join(machineHome,'.botmux','platform.json'),join(machineHome,'.git-credentials'),join(machineHome,'.gitconfig'),join(machineHome,'.netrc'),join(machineHome,'.ssh'),
     join(machineHome,'.botmux','data','meego-home'),join(machineHome,'.meegle'),
@@ -70,7 +72,7 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
     ...['BYTEDCLI_CONFIG_DIR','BYTEDCLI_HOME','BOTS_CONFIG','SSH_AUTH_SOCK','GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM'].flatMap(key=>process.env[key]&&isAbsolute(process.env[key]!)?[process.env[key]!]:[]),
     ...['AIME_WORKSPACE_PATH','AILY_WORKSPACE_PATH','AILY_WORKSPACE_DIR'].flatMap(key=>process.env[key]&&isAbsolute(process.env[key]!)?[process.env[key]!]:[]),
     ...(settings.protectedRoots??[])];
-  const executableReadOnlyRoots=[...(pythonRuntime?.protectedPaths ?? []),...(mcpRuntime?.protectedPaths ?? []),...installationRoots,...runtimeTrees.flatMap(tree=>tree.protectedPaths),...certificates.protectedPaths,...(dbRuntime?.protectedPaths ?? (isAbsolute(dbBinary) ? [dbBinary] : [])),
+  const executableReadOnlyRoots=[...(gdprDoas ? [gdprDoas.executable] : []),...(pythonRuntime?.protectedPaths ?? []),...(mcpRuntime?.protectedPaths ?? []),...installationRoots,...runtimeTrees.flatMap(tree=>tree.protectedPaths),...certificates.protectedPaths,...(dbRuntime?.protectedPaths ?? (isAbsolute(dbBinary) ? [dbBinary] : [])),
     ...directories.flatMap(dir=>{try{const canonical=realpathSync(dir);return BYTEDCLI_TRUSTED_HELPER_DIRECTORIES.includes(canonical)?[canonical]:[];}catch{return [];}}),
     ...directories.filter(dir=>existsSync(join(dir,'bytedcli'))),...directories.map(dir=>join(dir,'bytedcli')).filter(existsSync),
     runtimeExecutable,dirname(runtimeExecutable)];
@@ -87,7 +89,7 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   const credentialRootAliases=canonicalAliases(credentialRoots);
   const executableRootAliases=canonicalAliases(executableReadOnlyRoots).filter(path=>existsSync(path));
   const aliases=canonicalAliases([...credentialRootAliases,...executableRootAliases]);
-  return Object.freeze({machineHome,path,gdprMachineFile,candidates:Object.freeze(candidates),runtimeExecutable,dbRuntime,pythonRuntime,mcpRuntime,gitRuntime,
+  return Object.freeze({machineHome,path,gdprMachineFile,gdprDoas,candidates:Object.freeze(candidates),runtimeExecutable,dbRuntime,pythonRuntime,mcpRuntime,gitRuntime,
     installationRoots:Object.freeze(installationRoots),privateRoot,auditRoot,machineProfile:parseBytedcliMachineProfile(settings.machineProfile),credentialRoots:credentialRootAliases,
     executableReadOnlyRoots:executableRootAliases,protectedRoots:aliases,networkEnv:Object.freeze(networkEnv),apiProxyRoutes,
     unavailableReason,
