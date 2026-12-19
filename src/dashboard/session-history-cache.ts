@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { config } from '../config.js';
 import { atomicWriteFile, isAtomicWriteTempName } from '../utils/atomic-write.js';
+import { PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
 import type {
   SessionHistorySessionRecord,
   StructuredHistoryMessage,
@@ -16,7 +17,21 @@ export const DAEMON_HISTORY_TTL_MS = 24 * 60 * 60 * 1000;
 const DAEMON_HISTORY_MAX_SESSIONS = 64;
 const DAEMON_HISTORY_MESSAGE_MAX_BYTES = 32 * 1024;
 const DAEMON_HISTORY_WRITE_DEBOUNCE_MS = 400;
+// Unflushed tracking is a best-effort durability mirror. When disk writes keep
+// failing it must not grow without bound; cap entries/bytes/age independently.
+const UNFLUSHED_MAX_ENTRIES = DAEMON_HISTORY_MAX_SESSIONS;
+const UNFLUSHED_MAX_BYTES = DAEMON_HISTORY_MEMORY_MAX_BYTES;
+const UNFLUSHED_MAX_AGE_MS = 5 * 60 * 1000;
+// Recall tombstones must outlive an in-flight remote page that may resolve after
+// the recall; bounded like the live writer's pending/recall maps.
+const RECALL_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
+const RECALL_TOMBSTONE_MAX = 256;
 const CACHE_FILE_RE = /^[a-f0-9]{64}\.json$/;
+
+interface UnflushedEntry {
+  json: string;
+  at: number;
+}
 
 interface CacheBinding {
   sessionId: string;
@@ -32,6 +47,7 @@ interface DaemonHistorySnapshot {
   binding: CacheBinding;
   ownerOpenId?: string;
   deferredCardCount?: number;
+  deferredCardIds?: string[];
   messages: StructuredHistoryMessage[];
 }
 
@@ -107,6 +123,12 @@ function messageSummary(message: StructuredHistoryMessage): StructuredHistoryMes
     ...(message.deleted ? { deleted: true } : {}),
     ...(message.updated ? { updated: true } : {}),
     ...(message.updateTime ? { updateTime: message.updateTime } : {}),
+    // Summary projection must not drop the identity/security markers, otherwise
+    // a large live tail loses liveTail and is deleted by the next remote page,
+    // or a redacted message loses its protection flag.
+    ...(message.liveTail ? { liveTail: true } : {}),
+    ...(message.protectedRedacted ? { protectedRedacted: true } : {}),
+    ...(typeof message.cardFence === 'number' ? { cardFence: message.cardFence } : {}),
   };
 }
 
@@ -157,6 +179,8 @@ function validCachedParts(parts: unknown): boolean {
 function validSnapshot(value: unknown): value is DaemonHistorySnapshot {
   if (!isRecord(value) || value.version !== 1 || !Number.isFinite(value.savedAt)
     || !isRecord(value.binding) || !Array.isArray(value.messages)
+    || (value.deferredCardIds !== undefined && (!Array.isArray(value.deferredCardIds)
+      || !value.deferredCardIds.every(id => typeof id === 'string')))
     || !value.messages.every(message => isRecord(message)
       && typeof message.messageId === 'string' && message.messageId
       && validCachedParts(message.parts)
@@ -164,6 +188,209 @@ function validSnapshot(value: unknown): value is DaemonHistorySnapshot {
   const binding = value.binding;
   return ['sessionId', 'larkAppId', 'chatId'].every(key => typeof binding[key] === 'string' && binding[key])
     && (binding.scope === 'chat' || binding.scope === 'thread');
+}
+
+function mergeMessagePresentation(
+  previous: StructuredHistoryMessage,
+  incoming: StructuredHistoryMessage,
+): StructuredHistoryMessage {
+  return {
+    ...previous,
+    ...incoming,
+    ...(incoming.senderName ?? previous.senderName ? { senderName: incoming.senderName ?? previous.senderName } : {}),
+    ...(incoming.senderAvatar ?? previous.senderAvatar ? { senderAvatar: incoming.senderAvatar ?? previous.senderAvatar } : {}),
+    ...(incoming.avatarUrl ?? previous.avatarUrl ? { avatarUrl: incoming.avatarUrl ?? previous.avatarUrl } : {}),
+  };
+}
+
+function keepPreviousLiveMessage(
+  previous: StructuredHistoryMessage,
+  incoming: StructuredHistoryMessage,
+): boolean {
+  const previousVersion = typeof previous.updateTime === 'number' ? previous.updateTime : undefined;
+  const incomingVersion = typeof incoming.updateTime === 'number' ? incoming.updateTime : undefined;
+  return (previousVersion !== undefined && incomingVersion !== undefined && previousVersion > incomingVersion)
+    || (previous.deleted === true && incoming.deleted !== true)
+    || (previous.updated === true && incomingVersion === undefined);
+}
+
+/**
+ * Security boundary: once a message is protected it must reduce to a minimal
+ * safe projection. Every content-bearing or reference field (content, parts,
+ * card, children, reactions, mentions, parent/root/thread ids, merge_forward
+ * message ids, resource keys) is dropped, so a secret cannot hide in a nested
+ * subtree. Only identity, sender presentation and timestamps survive. The flag
+ * is sticky across merges and writes.
+ */
+function toProtectedProjection(message: StructuredHistoryMessage): StructuredHistoryMessage {
+  return {
+    messageId: message.messageId,
+    senderId: message.senderId ?? '',
+    senderType: message.senderType ?? '',
+    ...(message.senderName ? { senderName: message.senderName } : {}),
+    ...(message.senderAvatar ? { senderAvatar: message.senderAvatar } : {}),
+    ...(message.avatarUrl ? { avatarUrl: message.avatarUrl } : {}),
+    msgType: 'text',
+    content: PROTECTED_RESULT_PLACEHOLDER,
+    ...(typeof message.createTime === 'number' ? { createTime: message.createTime } : {}),
+    ...(typeof message.updateTime === 'number' ? { updateTime: message.updateTime } : {}),
+    ...(message.deleted ? { deleted: true } : {}),
+    protectedRedacted: true,
+    // liveTail is a non-content ordering/floor marker; dropping it lets a stale
+    // older remote page delete the whole protected placeholder as an out-of-window
+    // tail. Keep it so reconcileRemotePage's floor retains the protected row.
+    ...(message.liveTail ? { liveTail: true } : {}),
+    ...(typeof message.cardFence === 'number' ? { cardFence: message.cardFence } : {}),
+    parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+  };
+}
+
+/** Sticky protection: any merge involving a protected message stays collapsed. */
+function isProtected(message: StructuredHistoryMessage | undefined): boolean {
+  return message?.protectedRedacted === true;
+}
+
+function mergeLiveMessageLists(
+  existing: readonly StructuredHistoryMessage[],
+  incoming: readonly StructuredHistoryMessage[],
+): StructuredHistoryMessage[] {
+  const merged = new Map<string, { message: StructuredHistoryMessage; order: number }>();
+  const senderPresentation = new Map<string, Pick<StructuredHistoryMessage, 'senderName' | 'senderAvatar' | 'avatarUrl'>>();
+  let order = 0;
+  for (const message of existing) {
+    if (message.senderId && (message.senderName || message.senderAvatar || message.avatarUrl)) {
+      senderPresentation.set(message.senderId, {
+        ...(message.senderName ? { senderName: message.senderName } : {}),
+        ...(message.senderAvatar ? { senderAvatar: message.senderAvatar } : {}),
+        ...(message.avatarUrl ? { avatarUrl: message.avatarUrl } : {}),
+      });
+    }
+    if (!message.messageId) continue;
+    merged.set(message.messageId, { message, order: order++ });
+  }
+  for (const rawMessage of incoming) {
+    const knownSender = rawMessage.senderId ? senderPresentation.get(rawMessage.senderId) : undefined;
+    const message = knownSender ? {
+      ...(knownSender.senderName ? { senderName: knownSender.senderName } : {}),
+      ...(knownSender.senderAvatar ? { senderAvatar: knownSender.senderAvatar } : {}),
+      ...(knownSender.avatarUrl ? { avatarUrl: knownSender.avatarUrl } : {}),
+      ...rawMessage,
+    } : rawMessage;
+    if (!message.messageId) continue;
+    const previous = merged.get(message.messageId)?.message;
+    // Serialization orders writes; version comparison additionally prevents a
+    // delayed older edit from rolling back an already-observed newer one.
+    let nextMessage: StructuredHistoryMessage;
+    if (isProtected(previous) || message.protectedRedacted === true) {
+      // Protection is a sticky security boundary: collapse to the minimal safe
+      // projection regardless of version preference or un-flagged later raw data.
+      const base = message.protectedRedacted === true ? message : previous!;
+      nextMessage = toProtectedProjection({
+        ...base,
+        senderName: message.senderName ?? previous?.senderName ?? base.senderName,
+        senderAvatar: message.senderAvatar ?? previous?.senderAvatar ?? base.senderAvatar,
+        avatarUrl: message.avatarUrl ?? previous?.avatarUrl ?? base.avatarUrl,
+      });
+    } else if (previous) {
+      nextMessage = keepPreviousLiveMessage(previous, message)
+        ? mergeMessagePresentation(message, previous)
+        : mergeMessagePresentation(previous, message);
+      // A strictly newer authoritative revision that carries no FULL card
+      // supersedes an older full card (the message was edited and the list page
+      // only returns an unresolved/simplified projection). The old card is stale;
+      // drop it so the row stays unresolved and remains deferred for hydration
+      // instead of being mistaken for resolved. Equal-version downgrades are
+      // preserved separately by exactCardWouldDowngrade.
+      const prevVersion = typeof previous.updateTime === 'number' ? previous.updateTime : undefined;
+      const inVersion = typeof message.updateTime === 'number' ? message.updateTime : undefined;
+      const incomingStrictlyNewer = prevVersion !== undefined && inVersion !== undefined && inVersion > prevVersion;
+      const incomingHasFullCard = Boolean(message.card && message.card.schema !== 'simplified');
+      const previousHasFullCard = Boolean(previous.card && previous.card.schema !== 'simplified');
+      if (incomingStrictlyNewer && previousHasFullCard && !incomingHasFullCard) {
+        nextMessage = {
+          ...nextMessage,
+          card: undefined,
+          parts: (nextMessage.parts ?? []).filter(part => part.type !== 'card'),
+        };
+      }
+    } else {
+      nextMessage = message;
+    }
+    merged.set(message.messageId, {
+      message: nextMessage,
+      order: merged.get(message.messageId)?.order ?? order++,
+    });
+  }
+  return [...merged.values()]
+    .sort((a, b) => {
+      const aTime = typeof a.message.createTime === 'number' ? a.message.createTime : Number.POSITIVE_INFINITY;
+      const bTime = typeof b.message.createTime === 'number' ? b.message.createTime : Number.POSITIVE_INFINITY;
+      return aTime - bTime || a.order - b.order;
+    })
+    .map(item => item.message);
+}
+
+function reconcileRemoteMessageWithMemory(
+  current: StructuredHistoryMessage,
+  remote: StructuredHistoryMessage,
+): StructuredHistoryMessage {
+  const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
+  const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
+  const currentIsNewer = currentVersion !== undefined && remoteVersion !== undefined && currentVersion > remoteVersion;
+  const remoteIsNewer = currentVersion !== undefined && remoteVersion !== undefined && remoteVersion > currentVersion;
+  const recallIsNewer = current.deleted === true && remote.deleted !== true;
+  const editMissingRemotely = !remoteIsNewer && current.updated === true && remote.updated !== true;
+  const exactCardWouldDowngrade = !remoteIsNewer && current.updated === true && current.card
+    && (!remote.card || remote.card.schema === 'simplified');
+  // A response already in flight when an edit/recall arrives is a stale snapshot,
+  // not authority to roll it back. Equal/newer remote versions still enrich.
+  if (currentIsNewer || recallIsNewer || editMissingRemotely || exactCardWouldDowngrade) {
+    return mergeLiveMessageLists([remote], [current])[0]!;
+  }
+  return mergeLiveMessageLists([current], [remote])[0]!;
+}
+
+function stripLiveTail(message: StructuredHistoryMessage): StructuredHistoryMessage {
+  if (message.liveTail === undefined) return message;
+  const { liveTail: _liveTail, ...confirmed } = message;
+  return confirmed;
+}
+
+function reconcileRemotePage(
+  current: readonly StructuredHistoryMessage[],
+  remote: readonly StructuredHistoryMessage[],
+): StructuredHistoryMessage[] {
+  const currentById = new Map(current.map(message => [message.messageId, message]));
+  const reconciled = remote.map(remoteMessage => {
+    const existing = remoteMessage?.messageId ? currentById.get(remoteMessage.messageId) : undefined;
+    // A remote page that contains this id confirms it; it is no longer an
+    // unconfirmed live tail, even when the local version wins on content.
+    return stripLiveTail(existing ? reconcileRemoteMessageWithMemory(existing, remoteMessage) : remoteMessage);
+  });
+  const remoteIds = new Set(reconciled.map(message => message?.messageId).filter(Boolean));
+  // The authoritative latest page spans [minTime, maxTime]. A live tail is only
+  // retained when it could plausibly belong to that window (at/above the page
+  // floor). Ancient edits/replays far below the floor belong to older pages and
+  // must not be resurrected on every repeated latest-page write. When the page
+  // has no usable timestamps, fall back to marker-only retention.
+  const remoteTimes = reconciled
+    .map(message => message?.createTime)
+    .filter((time): time is number => typeof time === 'number' && Number.isFinite(time));
+  const minRemoteTime = remoteTimes.length > 0 ? Math.min(...remoteTimes) : undefined;
+  const liveTail = current.filter(message => !remoteIds.has(message.messageId)
+    && message.liveTail === true
+    // Only exclude a tail whose known timestamp is strictly below the floor; a
+    // live message without createTime must not be treated as ancient.
+    && (minRemoteTime === undefined
+      || typeof message.createTime !== 'number'
+      || message.createTime >= minRemoteTime));
+  return mergeLiveMessageLists(reconciled, liveTail);
+}
+
+function cachedDeferredIds(value: unknown): string[] {
+  return Array.isArray(value)
+    ? [...new Set(value.filter((id): id is string => typeof id === 'string' && /^om_[A-Za-z0-9_-]{1,128}$/.test(id)))].slice(0, 80)
+    : [];
 }
 
 /**
@@ -184,10 +411,23 @@ export class DaemonSessionHistoryCache {
   private readonly writeVersions = new Map<string, { value: number }>();
   private readonly disk = new Map<string, DiskEntry>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * Latest serialized snapshot per session that has not yet been confirmed
+   * persisted. Survives memory eviction so a merge that follows eviction can
+   * still read the unflushed tail instead of losing it when the debounce timer
+   * is cancelled by the next store.
+   */
+  private readonly unflushed = new Map<string, UnflushedEntry>();
+  /**
+   * Shared recall tombstones so a cold recall (message absent from cache) still
+   * suppresses a later stale remote page that resurrects the message.
+   */
+  private readonly recallTombstones = new Map<string, { at: number; recallTime?: number }>();
   private memoryBytes = 0;
   private diskBytes = 0;
   private indexPromise: Promise<void> | undefined;
   private writeChain: Promise<void> = Promise.resolve();
+  private mutationChain: Promise<void> = Promise.resolve();
 
   constructor(options: DaemonHistoryCacheOptions) {
     this.directory = options.directory;
@@ -218,6 +458,19 @@ export class DaemonSessionHistoryCache {
     if (memory) {
       this.promoteDisk(session.sessionId);
       return this.toResponse(memory);
+    }
+    const pending = this.unflushed.get(session.sessionId);
+    if (pending) {
+      try {
+        const pendingSnapshot: unknown = JSON.parse(pending.json);
+        if (validSnapshot(pendingSnapshot) && bindingMatches(pendingSnapshot.binding, binding)
+          && !this.isExpired(pendingSnapshot.savedAt)) {
+          // Promote the not-yet-durable tail back into memory so subsequent
+          // merges build on it instead of re-reading a stale/empty disk page.
+          this.remember(pendingSnapshot, pending.json);
+          return this.toResponse(pendingSnapshot);
+        }
+      } catch { /* fall through to disk */ }
     }
     const versionRecord = this.writeVersionFor(session.sessionId);
     const versionAtStart = versionRecord.value;
@@ -256,23 +509,39 @@ export class DaemonSessionHistoryCache {
   store(session: SessionHistorySessionRecord, larkAppId: string, body: {
     ownerOpenId?: unknown;
     deferredCardCount?: unknown;
+    deferredCardIds?: unknown;
     messages?: unknown;
   }): boolean {
     if (!Array.isArray(body.messages)) return false;
     const binding = bindingFor(session, larkAppId);
-    let messages = body.messages.slice(-this.maxMessages)
+    const sourceMessages = body.messages as StructuredHistoryMessage[];
+    let messages = sourceMessages.slice(-this.maxMessages)
+      // Collapse protected messages BEFORE size projection so a large pre-redaction
+      // payload cannot survive truncation/summary with secret content.
+      .map(message => (message.protectedRedacted === true ? toProtectedProjection(message) : message))
       .map(message => persistableMessage(message as StructuredHistoryMessage))
-      .filter((message): message is StructuredHistoryMessage => Boolean(message));
+      .filter((message): message is StructuredHistoryMessage => Boolean(message))
+      .map(message => this.applyRecallTombstone(message));
     let snapshot: DaemonHistorySnapshot | undefined;
     let json = '';
     for (;;) {
+      const deferredCardIds = cachedDeferredIds(body.deferredCardIds).filter(id => (
+        messages.some(message => message.messageId === id
+          // A protected row must never be re-hydrated with its raw card.
+          && message.protectedRedacted !== true
+          && (!message.card || message.card.schema === 'simplified'))
+      ));
       snapshot = {
         version: 1,
         savedAt: this.now(),
         binding,
         ...(typeof body.ownerOpenId === 'string' ? { ownerOpenId: body.ownerOpenId } : {}),
-        ...(typeof body.deferredCardCount === 'number' && body.deferredCardCount > 0
-          ? { deferredCardCount: body.deferredCardCount } : {}),
+        ...(Array.isArray(body.deferredCardIds)
+          ? deferredCardIds.length > 0 ? { deferredCardCount: deferredCardIds.length } : {}
+          : typeof body.deferredCardCount === 'number' && body.deferredCardCount > 0
+            ? { deferredCardCount: body.deferredCardCount }
+            : {}),
+        ...(deferredCardIds.length > 0 ? { deferredCardIds } : {}),
         messages,
       };
       json = JSON.stringify(snapshot);
@@ -286,6 +555,7 @@ export class DaemonSessionHistoryCache {
 
     this.writeVersionFor(session.sessionId).value += 1;
     this.remember(snapshot, json);
+    this.rememberUnflushed(session.sessionId, json);
     const previousTimer = this.timers.get(session.sessionId);
     if (previousTimer) {
       clearTimeout(previousTimer);
@@ -293,7 +563,12 @@ export class DaemonSessionHistoryCache {
     }
     const timer = setTimeout(() => {
       this.timers.delete(session.sessionId);
-      const persist = () => this.persist(snapshot!, json);
+      const persist = () => this.persist(snapshot!, json).then(() => {
+        // Only clear when no newer store has replaced this snapshot.
+        if (this.unflushed.get(session.sessionId)?.json === json) {
+          this.unflushed.delete(session.sessionId);
+        }
+      });
       this.writeChain = this.writeChain.then(persist, persist).catch(() => { /* best-effort disk */ });
     }, this.writeDebounceMs);
     (timer as { unref?: () => void }).unref?.();
@@ -303,8 +578,310 @@ export class DaemonSessionHistoryCache {
       if (oldest === undefined) break;
       clearTimeout(this.timers.get(oldest));
       this.timers.delete(oldest);
+      // Do not drop an unflushed snapshot merely because its timer was evicted.
+      this.flushUnflushed(oldest);
     }
     return true;
+  }
+
+  /** A remote latest-page write reconciles memory AND disk under the live-write lock. */
+  storeRemote(session: SessionHistorySessionRecord, larkAppId: string, body: {
+    ownerOpenId?: unknown;
+    deferredCardCount?: unknown;
+    deferredCardIds?: unknown;
+    messages?: unknown;
+  }): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      if (!Array.isArray(body.messages)) return false;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        const existing = await this.read(session, larkAppId);
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        const previous = Array.isArray(existing?.messages)
+          ? existing.messages as StructuredHistoryMessage[]
+          : [];
+        const messages = reconcileRemotePage(previous, body.messages as StructuredHistoryMessage[]);
+        const visibleIds = new Set(messages.map(message => message.messageId));
+        const deferredCardIds = [...new Set([
+          ...cachedDeferredIds(existing?.deferredCardIds),
+          ...cachedDeferredIds(body.deferredCardIds),
+        ])].filter(id => visibleIds.has(id));
+        return this.store(session, larkAppId, {
+          ...body,
+          ownerOpenId: typeof body.ownerOpenId === 'string' ? body.ownerOpenId : existing?.ownerOpenId,
+          deferredCardCount: deferredCardIds.length,
+          deferredCardIds,
+          messages,
+        });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /** Serialize incremental reads/merges so two live events cannot lose each other. */
+  mergeMessages(session: SessionHistorySessionRecord, larkAppId: string, body: {
+    ownerOpenId?: unknown;
+    deferredCardIds?: unknown;
+    messages: StructuredHistoryMessage[];
+  }): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      if (body.messages.length === 0) return false;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        const existing = await this.read(session, larkAppId);
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        const previous = Array.isArray(existing?.messages)
+          ? existing.messages as StructuredHistoryMessage[]
+          : [];
+        // Every incremental write-through observation is a live tail until a
+        // remote latest-page response confirms its id.
+        const liveIncoming = body.messages.map(message => ({ ...message, liveTail: true as const }));
+        const messages = mergeLiveMessageLists(previous, liveIncoming);
+        const visibleIds = new Set(messages.map(message => message.messageId));
+        const resolvedIds = new Set(messages.filter(message => message.card && message.card.schema !== 'simplified').map(message => message.messageId));
+        const deferredCardIds = [...new Set([
+          ...cachedDeferredIds(existing?.deferredCardIds),
+          ...cachedDeferredIds(body.deferredCardIds),
+        ])].filter(id => visibleIds.has(id) && !resolvedIds.has(id));
+        return this.store(session, larkAppId, {
+          ownerOpenId: typeof body.ownerOpenId === 'string' ? body.ownerOpenId : existing?.ownerOpenId,
+          deferredCardCount: deferredCardIds.length,
+          deferredCardIds,
+          messages,
+        });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /** Read the current per-message card fence from hot memory (0 if absent). */
+  private readCardFence(session: SessionHistorySessionRecord, larkAppId: string, messageId: string): number {
+    let snapshot: DaemonHistorySnapshot | undefined;
+    if (larkAppId) {
+      snapshot = this.readMemory(bindingFor(session, larkAppId));
+    } else {
+      const entry = this.memory.get(session.sessionId);
+      if (entry) {
+        try { snapshot = JSON.parse(entry.json) as DaemonHistorySnapshot; } catch { /* ignore */ }
+      }
+    }
+    const message = snapshot?.messages.find(item => item.messageId === messageId);
+    return typeof message?.cardFence === 'number' ? message.cardFence : 0;
+  }
+
+  /** High-frequency card updates touch an already-hot in-memory message only. */
+  patchCachedMessage(
+    session: SessionHistorySessionRecord,
+    larkAppId: string,
+    messageId: string,
+    update: (message: StructuredHistoryMessage) => StructuredHistoryMessage,
+  ): boolean {
+    const current = this.readMemory(bindingFor(session, larkAppId));
+    if (!current) return false;
+    const index = current.messages.findIndex(message => message.messageId === messageId);
+    if (index < 0) return false;
+    const previous = current.messages[index]!;
+    const updated = update(previous);
+    if (!updated || updated.messageId !== messageId) return false;
+    // Stamp a per-message fence that lives with the snapshot (bounded by
+    // message/session eviction) so an async invalidation can detect a newer
+    // synchronous card frame without an unbounded external version map.
+    const fenced: StructuredHistoryMessage = updated.card
+      ? { ...updated, cardFence: (previous.cardFence ?? 0) + 1 }
+      : updated;
+    const messages = [...current.messages];
+    messages[index] = fenced;
+    return this.store(session, larkAppId, { ...current, messages });
+  }
+
+  /** Low-frequency edit/recall paths may recover an existing snapshot from disk. */
+  patchMessage(
+    session: SessionHistorySessionRecord,
+    larkAppId: string,
+    messageId: string,
+    update: (message: StructuredHistoryMessage) => StructuredHistoryMessage,
+  ): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        const current = await this.read(session, larkAppId);
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        if (!current || !Array.isArray(current.messages)) return false;
+        const messages = current.messages as StructuredHistoryMessage[];
+        const index = messages.findIndex(message => message.messageId === messageId);
+        if (index < 0) return false;
+        const updated = update(messages[index]!);
+        if (!updated || updated.messageId !== messageId) return false;
+        const nextMessages = [...messages];
+        nextMessages[index] = updated;
+        return this.store(session, larkAppId, { ...current, messages: nextMessages });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /**
+   * Fail-closed collapse of one cached row to the protected projection. Used
+   * when the live message redactor throws (protection index unavailable) but an
+   * older RAW row for the same id may already be cached and still served. No-op
+   * when the id is absent or already protected.
+   */
+  collapseToProtected(
+    session: SessionHistorySessionRecord,
+    larkAppId: string,
+    messageId: string,
+  ): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        const current = await this.read(session, larkAppId);
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        if (!current || !Array.isArray(current.messages)) return false;
+        const messages = current.messages as StructuredHistoryMessage[];
+        const index = messages.findIndex(message => message.messageId === messageId);
+        if (index < 0) return false;
+        const target = messages[index]!;
+        if (target.protectedRedacted === true) return true;
+        const nextMessages = [...messages];
+        nextMessages[index] = toProtectedProjection(target);
+        return this.store(session, larkAppId, { ...current, messages: nextMessages });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /**
+   * Drop a stale full card after the local CardKit tree mutation diverged and
+   * invalidated the snapshot. Registers the id for deferred full-card hydration
+   * so the next /history/cards fetch repairs it.
+   */
+  invalidateCard(
+    session: SessionHistorySessionRecord,
+    larkAppId: string,
+    messageId: string,
+  ): Promise<boolean> {
+    // Capture the per-message card fence at ENQUEUE time (synchronously). A newer
+    // synchronous card frame increments the fence on the stored message; the run
+    // aborts if it observes a higher fence. The fence is bounded by the message.
+    const enqueueFence = this.readCardFence(session, larkAppId, messageId);
+    const run = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const versionRecord = this.writeVersionFor(session.sessionId);
+        const versionAtStart = versionRecord.value;
+        let current: Record<string, unknown> | undefined;
+        let effectiveApp = larkAppId;
+        if (larkAppId) {
+          current = await this.read(session, larkAppId);
+        } else {
+          // Metadata-less invalidation for a legacy session missing larkAppId:
+          // the memory map is keyed by sessionId, so recover the snapshot and
+          // its real app binding. CRITICAL: verify the caller's current binding
+          // (chat/root/scope) matches the stored snapshot before writing back;
+          // a session that migrated to another chat must not cross-write.
+          const entry = this.memory.get(session.sessionId);
+          if (entry) {
+            try {
+              const parsed = JSON.parse(entry.json) as DaemonHistorySnapshot;
+              const recoveredApp = parsed.binding.larkAppId || '';
+              if (validSnapshot(parsed)
+                && bindingMatches(parsed.binding, bindingFor(session, recoveredApp))) {
+                current = this.toResponse(parsed);
+                effectiveApp = recoveredApp;
+              }
+            } catch { /* fail closed: leave current undefined */ }
+          }
+        }
+        if (this.writeVersions.get(session.sessionId) !== versionRecord
+          || versionRecord.value !== versionAtStart) continue;
+        // A newer valid card frame landed after this invalidation was enqueued:
+        // keep it and discard the stale clear. Read the fence from the freshest
+        // in-memory snapshot (the awaited `current` may predate the sync frame).
+        const freshFence = this.readCardFence(session, effectiveApp, messageId);
+        if (freshFence > enqueueFence) return false;
+        if (!current || !Array.isArray(current.messages)) return false;
+        const messages = current.messages as StructuredHistoryMessage[];
+        const index = messages.findIndex(message => message.messageId === messageId);
+        if (index < 0) return false;
+        const target = messages[index]!;
+        const nextMessage: StructuredHistoryMessage = {
+          ...target,
+          card: undefined,
+          parts: (target.parts ?? []).map(part => (
+            part.type === 'card' ? { type: 'card' as const, fallbackText: part.fallbackText ?? target.content } : part
+          )),
+        };
+        const nextMessages = [...messages];
+        nextMessages[index] = nextMessage;
+        const deferredCardIds = [...new Set([
+          ...cachedDeferredIds(current.deferredCardIds),
+          messageId,
+        ])];
+        return this.store(session, effectiveApp, {
+          ...current,
+          messages: nextMessages,
+          deferredCardIds,
+        });
+      }
+      return false;
+    };
+    const result = this.mutationChain.then(run, run);
+    this.mutationChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /** Record a recall so a later stale remote page cannot resurrect the message. */
+  rememberRecall(messageId: string, recallTime?: number): void {
+    const now = this.now();
+    for (const [id, tomb] of this.recallTombstones) {
+      if (now - tomb.at > RECALL_TOMBSTONE_TTL_MS) this.recallTombstones.delete(id);
+    }
+    this.recallTombstones.set(messageId, {
+      at: now,
+      ...(Number.isFinite(recallTime) ? { recallTime } : {}),
+    });
+    while (this.recallTombstones.size > RECALL_TOMBSTONE_MAX) {
+      const oldest = this.recallTombstones.keys().next().value;
+      if (oldest === undefined) break;
+      this.recallTombstones.delete(oldest);
+    }
+  }
+
+  private applyRecallTombstone(message: StructuredHistoryMessage): StructuredHistoryMessage {
+    const tomb = this.recallTombstones.get(message.messageId);
+    if (!tomb || this.now() - tomb.at > RECALL_TOMBSTONE_TTL_MS) return message;
+    // Already a recall projection (deleted flag set by the live path) keeps the
+    // established content contract. Only a stale remote/live message that is
+    // NOT yet marked deleted is a resurrection: force deletion and drop the
+    // recalled content/card/resources so it cannot become visible again.
+    if (message.deleted === true) return message;
+    return {
+      ...message,
+      deleted: true,
+      content: '',
+      card: undefined,
+      parts: [{ type: 'system', text: '此消息已撤回' }],
+      ...(tomb.recallTime !== undefined ? { updateTime: tomb.recallTime } : {}),
+    };
   }
 
   private toResponse(snapshot: DaemonHistorySnapshot): Record<string, unknown> {
@@ -318,6 +895,7 @@ export class DaemonSessionHistoryCache {
       hasMore: false,
       cacheHit: true,
       ...(snapshot.deferredCardCount ? { deferredCardCount: snapshot.deferredCardCount } : {}),
+      ...(snapshot.deferredCardIds?.length ? { deferredCardIds: snapshot.deferredCardIds } : {}),
     };
   }
 
@@ -452,6 +1030,48 @@ export class DaemonSessionHistoryCache {
       this.indexPromise = undefined;
       throw error;
     }
+  }
+
+  private rememberUnflushed(sessionId: string, json: string): void {
+    const now = this.now();
+    // Expire stale mirrors first (disk has been failing / timer never drained).
+    for (const [id, entry] of this.unflushed) {
+      if (now - entry.at > UNFLUSHED_MAX_AGE_MS) this.unflushed.delete(id);
+    }
+    // Delete-before-set refreshes Map insertion (recency) order; updating an
+    // existing key in place would leave a recently merged session as the oldest
+    // eviction candidate.
+    this.unflushed.delete(sessionId);
+    this.unflushed.set(sessionId, { json, at: now });
+    let bytes = 0;
+    for (const entry of this.unflushed.values()) bytes += Buffer.byteLength(entry.json, 'utf8');
+    // Evict oldest insertion order until both budgets hold. These mirrors are
+    // best-effort; the hot memory copy may still survive, and disk is failing.
+    while (this.unflushed.size > UNFLUSHED_MAX_ENTRIES || bytes > UNFLUSHED_MAX_BYTES) {
+      const oldest = this.unflushed.keys().next().value;
+      if (oldest === undefined) break;
+      const entry = this.unflushed.get(oldest);
+      if (entry) bytes -= Buffer.byteLength(entry.json, 'utf8');
+      this.unflushed.delete(oldest);
+    }
+  }
+
+  private flushUnflushed(sessionId: string): void {
+    const entry = this.unflushed.get(sessionId);
+    if (!entry) return;
+    let snapshot: DaemonHistorySnapshot;
+    try {
+      const parsed: unknown = JSON.parse(entry.json);
+      if (!validSnapshot(parsed)) return;
+      snapshot = parsed;
+    } catch {
+      return;
+    }
+    const json = entry.json;
+    const persist = () => this.persist(snapshot, json).then(() => {
+      if (this.unflushed.get(sessionId)?.json === json) this.unflushed.delete(sessionId);
+    });
+    this.writeChain = this.writeChain.then(persist, persist).catch(() => { /* best-effort disk */ });
   }
 
   private async persist(snapshot: DaemonHistorySnapshot, json: string): Promise<void> {

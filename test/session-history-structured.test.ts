@@ -1094,7 +1094,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
         structuredContent: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: mid }] } }),
       };
     });
-    const historyCache = { read: vi.fn(async () => undefined), store: vi.fn() };
+    const historyCache = { read: vi.fn(async () => undefined), storeRemote: vi.fn(async () => true) };
     const deps: SessionHistoryRouteDeps = {
       findSessionRecord: () => session,
       resolveAppId: () => session.larkAppId,
@@ -1117,7 +1117,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       expect(resolvedIds).toEqual(['om_first_cold_6', 'om_first_cold_7', 'om_first_cold_8', 'om_first_cold_9']);
       expect(budgets.every(budget => budget > 0 && budget <= 800)).toBe(true);
       expect(first.json().deferredCardCount).toBe(6);
-      expect(historyCache.store).toHaveBeenCalledTimes(1);
+      expect(historyCache.storeRemote).toHaveBeenCalledTimes(1);
 
       resolvedIds.length = 0;
       for (let index = 0; index < 10; index += 1) deleteCardSnapshot(`om_first_cold_${index}`);
@@ -1167,6 +1167,49 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(resolveSpy).toHaveBeenCalledTimes(1);
     expect(getCardSnapshotEntry('om_card_ok')).toBeDefined();
     deleteCardSnapshot('om_card_ok');
+  });
+
+  it('omits a protected card from background hydration and fails closed when the redactor throws', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-cards-protect', chatId: 'oc_cards_p', scope: 'thread',
+      rootMessageId: 'om_root_cards_p', larkAppId: 'cli_cards_p',
+    };
+    const registry = new SessionHistoryAccessRegistry();
+    registry.recordMessages(session.sessionId, session.chatId, ['om_card_secret', 'om_card_allowed', 'om_card_throw']);
+    const secretJson = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'SECRET_CARD_5623' }] } });
+    const allowedJson = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'ALLOWED_CARD_OK' }] } });
+    const resolveSpy = vi.fn(async (_appId: string, mid: string) => ({
+      text: 'resolved', structuredContent: mid === 'om_card_allowed' ? allowedJson : secretJson,
+    }));
+    const redactCardMessage = vi.fn((raw: { message_id: string }) => {
+      if (raw.message_id === 'om_card_secret') return { msg_type: 'text', body: { content: 'masked' } };
+      if (raw.message_id === 'om_card_throw') throw new Error('index down');
+      return raw; // allowed: unchanged interactive raw
+    });
+    const deps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => session.larkAppId,
+      isTransportEnabled: () => true,
+      resolveMergedCardContent: resolveSpy as any,
+      accessRegistry: registry,
+      redactCardMessage,
+    } as any;
+
+    const res = makeMockRes();
+    await handleSessionHistoryCardsGet(
+      makeMockReq('/api/sessions/sess-cards-protect/history/cards?messageIds=om_card_secret,om_card_allowed,om_card_throw'),
+      res.res, session.sessionId, deps,
+    );
+    expect(res.status).toBe(200);
+    const map = res.json().cardsByMessageId as Record<string, unknown>;
+    expect(map.om_card_secret).toBeUndefined();
+    expect(map.om_card_throw).toBeUndefined();
+    // Positive control: an allowed card still hydrates.
+    expect((map.om_card_allowed as { card?: { schema?: string } })?.card?.schema).toBe('2.0');
+    expect(JSON.stringify(map)).not.toContain('SECRET_CARD_5623');
+    expect(getCardSnapshotEntry('om_card_secret')).toBeUndefined();
+    expect(getCardSnapshotEntry('om_card_throw')).toBeUndefined();
+    deleteCardSnapshot('om_card_allowed');
   });
 
   it('does not return or positively cache an upgrade-fallback card via the cards endpoint', async () => {
@@ -1252,7 +1295,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       listSessionMessagesPage: vi.fn(async () => ({ messages: [raw], hasMore: false })) as any,
       resolveMergedCardContent: vi.fn(async () => ({ text: 'useful A text', structuredContent: fallback })) as any,
       getUserProfile: vi.fn(async () => null) as any, listChatBotMembers: vi.fn(async () => []) as any,
-      accessRegistry: new SessionHistoryAccessRegistry(), historyCache: { read: vi.fn(), store: vi.fn() } as any,
+      accessRegistry: new SessionHistoryAccessRegistry(), historyCache: { read: vi.fn(), storeRemote: vi.fn(async () => true) } as any,
     };
     try {
       const res = makeMockRes();
@@ -1321,7 +1364,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       listSessionMessagesPage: vi.fn(async () => ({ messages: [raw], hasMore: false })) as any,
       resolveMergedCardContent: resolver as any,
       getUserProfile: vi.fn(async () => null) as any, listChatBotMembers: vi.fn(async () => []) as any,
-      accessRegistry: new SessionHistoryAccessRegistry(), historyCache: { read: vi.fn(), store: vi.fn() } as any,
+      accessRegistry: new SessionHistoryAccessRegistry(), historyCache: { read: vi.fn(), storeRemote: vi.fn(async () => true) } as any,
     };
     try {
       const first = makeMockRes();
@@ -1410,6 +1453,38 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     deleteCardSnapshot('om_ok');
   });
 
+  it('returns a local-only miss without calling Feishu or caching an empty conversation', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-cache-only-miss', chatId: 'oc_cache_only_miss', rootMessageId: 'om_root_cache_only_miss',
+      scope: 'thread', ownerOpenId: 'ou_owner', larkAppId: 'cli_cache_only_miss',
+    };
+    const listPage = vi.fn();
+    const getUserProfile = vi.fn();
+    const listChatBotMembers = vi.fn();
+    const store = vi.fn();
+    const res = makeMockRes();
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-cache-only-miss/history?limit=25&cache=only&preload=1'),
+      res.res, session.sessionId,
+      {
+        findSessionRecord: () => session,
+        resolveAppId: () => session.larkAppId,
+        isTransportEnabled: () => true,
+        readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: String,
+        listSessionMessagesPage: listPage as any,
+        getUserProfile: getUserProfile as any,
+        listChatBotMembers: listChatBotMembers as any,
+        historyCache: { read: vi.fn(async () => undefined), store } as any,
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.json()).toMatchObject({ ok: true, cacheMiss: true, messages: [], hasMore: false });
+    expect(listPage).not.toHaveBeenCalled();
+    expect(getUserProfile).not.toHaveBeenCalled();
+    expect(listChatBotMembers).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalled();
+  });
+
   it('serves a bound cached page without Feishu reads and keeps reaction authorization', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-cache-hit', chatId: 'oc_cache_hit', rootMessageId: 'om_root_cache_hit',
@@ -1481,7 +1556,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
             ok: true, scope: 'chat', cacheHit: true, hasMore: false,
             messages: [{ messageId: 'om_bad_part', msgType: 'text', content: 'bad', parts: [null] }],
           })),
-          store,
+          storeRemote: store,
         } as any,
       },
     );
@@ -1508,7 +1583,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
         getUserProfile: vi.fn(async () => null) as any,
         listChatBotMembers: vi.fn(async () => []) as any,
         accessRegistry: new SessionHistoryAccessRegistry(),
-        historyCache: { read: vi.fn(async () => undefined), store: vi.fn(() => { throw new Error('disk_full'); }) } as any,
+        historyCache: { read: vi.fn(async () => undefined), storeRemote: vi.fn(async () => { throw new Error('disk_full'); }) } as any,
       },
     );
     expect(res.status).toBe(200);

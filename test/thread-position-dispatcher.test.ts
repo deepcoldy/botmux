@@ -27,6 +27,10 @@ import { createLarkEventDispatcherRuntime } from '../src/im/lark/event-dispatche
 import { threadPositionCache } from '../src/im/lark/thread-position-cache.js';
 import { setGroupContextSettingsResolver, _resetGroupContextIngestForTest } from '../src/services/group-context-ingest.js';
 import { _resetCacheForTest as resetTriggeredMessages } from '../src/services/triggered-message-store.js';
+import {
+  setSessionHistoryLiveObserver,
+  type SessionHistoryLiveObservation,
+} from '../src/dashboard/session-history-live-bridge.js';
 
 const APP = 'cli_board_positions';
 const USER = 'ou_board_owner';
@@ -50,6 +54,7 @@ afterEach(() => {
   runtime.close();
   _resetGroupContextIngestForTest();
   resetTriggeredMessages();
+  setSessionHistoryLiveObserver(undefined);
   __testOnly_resetBotRegistry();
 });
 
@@ -108,5 +113,20 @@ describe('board position dispatcher observations', () => {
     await consume('lark.im.message.receive_v1', data, messageId);
     expect(threadPositionCache.refresh(APP, [thread], load)).toBeUndefined();
     expect(load).toHaveBeenCalledTimes(2);
+  });
+  it('publishes normalized receive and recall observations to the daemon warm-cache bridge', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => { observations.push(observation); });
+    const receivedEvent = received('omt_history_bridge', 'om_history_bridge');
+    await capturedLarkHandlers.get('latest')!['im.message.receive_v1']!(receivedEvent);
+    await capturedLarkHandlers.get('latest')!['im.message.recalled_v1']!({
+      event: { chat_id: 'oc_board', message_id: 'om_history_bridge', recall_time: '1234' },
+    });
+    expect(observations[0]).toMatchObject({
+      kind: 'message', source: 'inbound', larkAppId: APP, message: receivedEvent,
+    });
+    expect(observations[1]).toMatchObject({
+      kind: 'recall', larkAppId: APP, chatId: 'oc_board', messageId: 'om_history_bridge', recallTime: '1234',
+    });
   });
 });

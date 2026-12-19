@@ -2,7 +2,7 @@ import React from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionHistoryLruCache } from '../src/dashboard/web/session-history/history-cache.js';
-import { useSessionHistoryState } from '../src/dashboard/web/session-history/useSessionHistoryState.js';
+import { preserveConcurrentHistoryUpdates, useSessionHistoryState } from '../src/dashboard/web/session-history/useSessionHistoryState.js';
 import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
 
 function response(messages: HistoryMessageItem[], extra: Record<string, unknown> = {}): Response {
@@ -82,6 +82,165 @@ describe('session history SWR controller', () => {
     sessionHistoryLruCache.clear();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it('always silently revalidates a cached page on open even when row activity/revision match', async () => {
+    // Regression for review #2: the daemon historyRevision is process-local and
+    // is not pushed onto already-composed browser rows on every bump, so a
+    // revision-equality skip could keep pre-edit/pre-recall content forever.
+    const fetchSpy = vi.fn(() => Promise.resolve(response([{ messageId: 'm_new', msgType: 'text', content: 'new' }])));
+    vi.stubGlobal('fetch', fetchSpy);
+    sessionHistoryLruCache.put('s-activity', {
+      ...cachedState('s-activity', 'validated'),
+      activityAt: 100,
+      historyRevision: 1,
+      needsRevalidate: false,
+    }, false);
+
+    await act(async () => api.openHistoryModal({ sessionId: 's-activity', provider: 'lark', lastMessageAt: 100, historyRevision: 1 }));
+    // The cached page is painted immediately and a silent refresh is always issued.
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toContain('refresh=1');
+    await flush();
+    expect(api.historyState?.messages[0]?.content).toBe('new');
+    expect(api.historyState?.needsRevalidate).toBe(false);
+  });
+
+  it('records the row activity/revision onto the revalidated state', async () => {
+    const fetchSpy = vi.fn(() => Promise.resolve(response([{ messageId: 'm_edited', msgType: 'text', content: 'edited remotely' }])));
+    vi.stubGlobal('fetch', fetchSpy);
+    sessionHistoryLruCache.put('s-revision', {
+      ...cachedState('s-revision', 'before edit'),
+      activityAt: 100,
+      historyRevision: 1,
+      needsRevalidate: false,
+    }, false);
+    await act(async () => api.openHistoryModal({
+      sessionId: 's-revision', provider: 'lark', lastMessageAt: 100, historyRevision: 2,
+    }));
+    await flush();
+    expect(api.historyState?.activityAt).toBe(100);
+    expect(api.historyState?.historyRevision).toBe(2);
+    expect(api.historyState?.messages[0]?.content).toBe('edited remotely');
+  });
+
+  it('does not let an in-flight revalidation delete a newer warm tail or roll back a newer edit', async () => {
+    sessionHistoryLruCache.put('s-concurrent', {
+      sessionId: 's-concurrent', loading: false, hasMore: false, needsRevalidate: true,
+      messages: [
+        { messageId: 'm_old', msgType: 'text', content: 'local-edit', createTime: 1000, updated: true, updateTime: 5000 },
+        { messageId: 'm_warm_tail', msgType: 'text', content: 'warm-new-message', createTime: 2000, liveTail: true },
+      ],
+    }, false);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
+      { messageId: 'm_old', msgType: 'text', content: 'stale-remote', createTime: 1000, updated: true, updateTime: 3000 },
+    ]))));
+
+    await act(async () => api.openHistoryById('s-concurrent'));
+    expect(api.historyState?.messages.map(message => message.messageId)).toEqual(['m_old', 'm_warm_tail']);
+    await flush();
+    expect(api.historyState?.messages.map(message => [message.messageId, message.content])).toEqual([
+      ['m_old', 'local-edit'],
+      ['m_warm_tail', 'warm-new-message'],
+    ]);
+  });
+
+  it('keeps a liveTail message whose createTime is older than the remote newest item', async () => {
+    // Review #5: createTime must not decide concurrency. A delayed live event can
+    // carry an older timestamp than the stale in-flight remote page's newest.
+    sessionHistoryLruCache.put('s-delayed', {
+      sessionId: 's-delayed', loading: false, hasMore: false, needsRevalidate: true,
+      messages: [
+        { messageId: 'm_base', msgType: 'text', content: 'base', createTime: 500 },
+        { messageId: 'm_delayed', msgType: 'text', content: 'delayed', createTime: 1000, liveTail: true },
+      ],
+    }, false);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
+      { messageId: 'm_base', msgType: 'text', content: 'base', createTime: 500 },
+      { messageId: 'm_remote_new', msgType: 'text', content: 'remote-new', createTime: 2000 },
+    ]))));
+
+    await act(async () => api.openHistoryById('s-delayed'));
+    await flush();
+    // Identity decides retention; createTime still decides order, so the older
+    // delayed question sorts before the newer remote answer.
+    expect(api.historyState?.messages.map(message => message.messageId)).toEqual([
+      'm_base', 'm_delayed', 'm_remote_new',
+    ]);
+  });
+
+  it('does not duplicate a liveTail that also qualifies as preservedOlder', async () => {
+    sessionHistoryLruCache.put('s-dup', {
+      sessionId: 's-dup', loading: false, hasMore: true, pageToken: 'tok',
+      messages: [
+        { messageId: 'm_oldpage', msgType: 'text', content: 'old-page', createTime: 1 },
+        { messageId: 'm_live', msgType: 'text', content: 'live-boundary', createTime: 1000, liveTail: true },
+      ],
+    } as any, true);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
+      { messageId: 'm_remote_a', msgType: 'text', content: 'remote-a', createTime: 1000 },
+    ]))));
+
+    await act(async () => api.openHistoryById('s-dup'));
+    await flush();
+    const ids = api.historyState?.messages.map(message => message.messageId) ?? [];
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain('m_live');
+  });
+
+  it('strips liveTail once a remote page confirms the id, so a later window cannot resurrect it', async () => {
+    sessionHistoryLruCache.put('s-confirm', {
+      sessionId: 's-confirm', loading: false, hasMore: false,
+      messages: [{
+        messageId: 'm_a', msgType: 'text', content: 'newer-local', createTime: 1000,
+        updated: true, updateTime: 5000, liveTail: true,
+      }],
+    } as any, false);
+    let page = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/history/reactions')) {
+        return new Response(JSON.stringify({ ok: true, reactionsByMessageId: {} }), { status: 200 });
+      }
+      if (url.includes('/history/cards')) {
+        return new Response(JSON.stringify({ ok: true, cardsByMessageId: {} }), { status: 200 });
+      }
+      const pages = [
+        [{ messageId: 'm_a', msgType: 'text', content: 'older-remote', createTime: 1000, updated: true, updateTime: 3000 }],
+        [{ messageId: 'm_b', msgType: 'text', content: 'b', createTime: 2000 }],
+      ];
+      const messages = pages[Math.min(page, pages.length - 1)];
+      page += 1;
+      return response(messages);
+    }));
+
+    await act(async () => api.openHistoryById('s-confirm'));
+    await flush();
+    expect(api.historyState?.messages[0]?.content).toBe('newer-local');
+    await act(async () => api.refreshHistoryModal('s-confirm'));
+    await flush();
+    const ids = api.historyState?.messages.map(message => message.messageId) ?? [];
+    expect(ids).not.toContain('m_a');
+  });
+
+  it('keeps an exact full card when the remote returns a same-version simplified card', async () => {
+    sessionHistoryLruCache.put('s-card-version', {
+      sessionId: 's-card-version', loading: false, hasMore: false, needsRevalidate: true,
+      messages: [{
+        messageId: 'm_card', msgType: 'interactive', content: 'full', createTime: 1000, updateTime: 5000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'exact' }] },
+      }],
+    } as any, false);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
+      {
+        messageId: 'm_card', msgType: 'interactive', content: 'simplified', createTime: 1000, updateTime: 5000,
+        card: { schema: 'simplified' },
+      },
+    ]))));
+    await act(async () => api.openHistoryById('s-card-version'));
+    await flush();
+    const card = api.historyState?.messages.find(m => m.messageId === 'm_card')?.card;
+    expect(card?.schema).toBe('2.0');
   });
 
   it('shows a cache hit immediately, revalidates in the background, and drops a late prior-session response', async () => {
@@ -687,5 +846,125 @@ describe('session history SWR controller', () => {
     // Anchor-preserving prepend makes the newest end of the older segment the
     // first messages reached while scrolling up from the junction.
     expect(ids).toEqual(Array.from({ length: 12 }, (_, i) => `om_${18 + i}`));
+  });
+
+  it('never requests reaction hydration for a protected message id', async () => {
+    const reactionUrls: string[] = [];
+    const historyCalls: Array<{ url: string; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes('/history/reactions')) {
+        reactionUrls.push(u);
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, reactionsByMessageId: {} }), { status: 200 }));
+      }
+      return new Promise<Response>(resolve => historyCalls.push({ url: u, resolve }));
+    }));
+
+    await act(async () => api.openHistoryById('s-protected-reactions'));
+    await act(async () => {
+      historyCalls[0]!.resolve(response([
+        { messageId: 'om_protected', msgType: 'text', content: 'masked', createTime: 1, protectedRedacted: true },
+        { messageId: 'om_normal', msgType: 'text', content: 'normal', createTime: 2 },
+      ], { hasMore: false }));
+    });
+    await flush();
+
+    expect(reactionUrls.length).toBeGreaterThan(0);
+    const ids = new URL(reactionUrls[0]!, 'http://x').searchParams.get('messageIds')?.split(',') ?? [];
+    expect(ids).toContain('om_normal');
+    expect(ids).not.toContain('om_protected');
+  });
+});
+
+describe('preserveConcurrentHistoryUpdates protected stickiness', () => {
+  const MASK = '[受保护的查询结果：仅可查询脱敏投递状态]';
+  const SECRET = 'BROWSER_RESURRECT_SECRET_5623';
+
+  it('keeps an already-protected row collapsed even when a higher-version unflagged remote arrives', () => {
+    const current: HistoryMessageItem = {
+      messageId: 'om_protected',
+      msgType: 'interactive',
+      content: MASK,
+      createTime: 100,
+      updateTime: 1000,
+      protectedRedacted: true,
+      parentId: 'om_parent_leak',
+      rootId: 'om_root_leak',
+      threadId: 'om_thread_leak',
+      mentions: [{ id: 'ou_mention_leak', name: 'leak' } as any],
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: SECRET }] } as any,
+      children: [{ messageId: 'om_child_leak', content: SECRET, msgType: 'text' }] as any,
+      reactions: [{ emojiType: 'THUMBSUP', operators: [{ id: 'ou_reaction_operator', name: 'Reaction Secret' }] }] as any,
+      parts: [
+        { type: 'text', text: MASK },
+        { type: 'paragraph', children: [
+          { type: 'text', text: SECRET },
+          { type: 'image', imageKey: 'img_secret_key' },
+        ] },
+        { type: 'file', fileKey: 'file_secret_key', fileName: 'secret.bin' },
+        { type: 'quote', parentId: 'om_quote_leak' },
+        { type: 'merge_forward', messageId: 'om_merge_leak', title: SECRET },
+      ],
+    };
+    // A later remote page / re-fetch carries an unflagged, higher updateTime body.
+    const remote: HistoryMessageItem = {
+      messageId: 'om_protected',
+      msgType: 'text',
+      content: SECRET,
+      createTime: 100,
+      updateTime: 9999,
+      parts: [{ type: 'text', text: SECRET }],
+    };
+
+    const [merged] = preserveConcurrentHistoryUpdates([remote], [current]);
+    expect(merged.protectedRedacted).toBe(true);
+    expect(merged.content).toBe(MASK);
+    const serialized = JSON.stringify(merged);
+    expect(serialized).not.toContain(SECRET);
+    expect(serialized).not.toContain('img_secret_key');
+    expect(serialized).not.toContain('file_secret_key');
+    expect(serialized).not.toContain('om_parent_leak');
+    expect(serialized).not.toContain('om_root_leak');
+    expect(serialized).not.toContain('om_quote_leak');
+    expect(serialized).not.toContain('om_merge_leak');
+    expect(serialized).not.toContain('om_child_leak');
+    expect(serialized).not.toContain('ou_reaction_operator');
+    expect(merged.card).toBeUndefined();
+    expect(merged.children).toBeUndefined();
+    expect(merged.reactions).toEqual([]);
+    expect(merged.parentId).toBeUndefined();
+    expect(merged.rootId).toBeUndefined();
+    expect(merged.threadId).toBeUndefined();
+    expect(merged.parts).toEqual([{ type: 'text', text: MASK }]);
+  });
+
+  it('still lets a newer unprotected remote win for ordinary rows (positive control)', () => {
+    const current: HistoryMessageItem = {
+      messageId: 'om_plain', msgType: 'text', content: 'old', createTime: 1, updateTime: 100,
+    };
+    const remote: HistoryMessageItem = {
+      messageId: 'om_plain', msgType: 'text', content: 'newer', createTime: 1, updateTime: 200,
+    };
+    const [merged] = preserveConcurrentHistoryUpdates([remote], [current]);
+    expect(merged.content).toBe('newer');
+    expect(merged.protectedRedacted).toBeUndefined();
+  });
+
+  it('adopts a freshly flagged protected remote over an older raw current', () => {
+    const current: HistoryMessageItem = {
+      messageId: 'om_flag', msgType: 'interactive', content: SECRET, createTime: 1, updateTime: 500,
+      card: { schema: '2.0' } as any,
+      parts: [{ type: 'text', text: SECRET }],
+    };
+    const remote: HistoryMessageItem = {
+      messageId: 'om_flag', msgType: 'text', content: MASK, createTime: 1, updateTime: 600,
+      protectedRedacted: true,
+      parts: [{ type: 'text', text: MASK }],
+    };
+    const [merged] = preserveConcurrentHistoryUpdates([remote], [current]);
+    expect(merged.protectedRedacted).toBe(true);
+    expect(merged.content).toBe(MASK);
+    expect(JSON.stringify(merged)).not.toContain(SECRET);
+    expect(merged.card).toBeUndefined();
   });
 });

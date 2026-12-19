@@ -141,6 +141,18 @@ export interface StructuredHistoryMessage extends HistoryMessage {
   reactions?: HistoryReaction[];
   card?: HistoryCardData;
   children?: StructuredHistoryMessage[];
+  /**
+   * Observed through the live write-through path and not yet confirmed by a
+   * remote latest-page response. Used to retain concurrent tails that a stale
+   * remote page may omit; never derived from createTime ordering.
+   */
+  liveTail?: boolean;
+  /** The raw message was masked by the protected-result boundary. Card frames
+   * must not upgrade it back to raw card content. */
+  protectedRedacted?: boolean;
+  /** Monotonic per-message card-frame fence used to order sync card frames
+   * against async invalidations. Bounded by the message/session lifetime. */
+  cardFence?: number;
 }
 
 export interface SessionHistorySessionRecord {
@@ -1318,6 +1330,9 @@ export function buildStructuredHistoryMessage(
     ...(updated ? { updated: true } : {}),
     ...(updateTime ? { updateTime } : {}),
     ...(card ? { card } : {}),
+    ...((rawMsg as { __protectedRedacted?: boolean } | null | undefined)?.__protectedRedacted === true
+      ? { protectedRedacted: true }
+      : {}),
   };
 }
 
@@ -1738,6 +1753,18 @@ export interface SessionHistoryRouteDeps {
   listChatBotMembers?: typeof listChatBotMembers;
   accessRegistry?: SessionHistoryAccessRegistry;
   historyCache?: DaemonSessionHistoryCache;
+  /**
+   * Protected-result boundary for background card hydration. Receives the
+   * resolved interactive raw message; returns a redacted placeholder (whose
+   * `msg_type` is `'text'`) when the card is protected. The cards route then
+   * omits the raw card so hydration cannot restore a secret the list path masked.
+   */
+  redactCardMessage?: (raw: {
+    message_id: string;
+    chat_id?: string;
+    msg_type: string;
+    body: { content: string };
+  }, chatId?: string) => unknown;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -1832,7 +1859,8 @@ export async function handleSessionHistoryGet(
   const includeReactions = url.searchParams.get('includeReactions') === '1'
     || url.searchParams.get('includeReactions') === 'true';
   const preferCache = !pageToken && url.searchParams.get('cache') === 'prefer';
-  const forceRefresh = !pageToken && url.searchParams.get('refresh') === '1';
+  const cacheOnly = !pageToken && url.searchParams.get('cache') === 'only';
+  const forceRefresh = !pageToken && !cacheOnly && url.searchParams.get('refresh') === '1';
   const preload = url.searchParams.get('preload') === '1';
   const resolveAllCards = !preload && url.searchParams.get('cardResolve') === 'all';
   const historyCache = deps.historyCache ?? getDaemonSessionHistoryCache();
@@ -1842,7 +1870,7 @@ export async function handleSessionHistoryGet(
   const fetchReactions = deps.listMessageReactions ?? listMessageReactions;
   const registry = deps.accessRegistry ?? sessionHistoryAccessRegistry;
 
-  if (preferCache) {
+  if (preferCache || cacheOnly) {
     let cachedPage: Record<string, unknown> | undefined;
     try {
       const cached = await historyCache.read(session, appId);
@@ -1858,6 +1886,19 @@ export async function handleSessionHistoryGet(
     }
     if (cachedPage) {
       sendJson(res, 200, cachedPage);
+      return;
+    }
+    if (cacheOnly) {
+      // A deliberate local miss is not an empty conversation. The browser leaves
+      // it uncached; only a later hover/foreground read may fall back to Feishu.
+      sendJson(res, 200, {
+        ok: true,
+        scope: session.scope ?? 'thread',
+        ownerOpenId: session.ownerOpenId,
+        messages: [],
+        hasMore: false,
+        cacheMiss: true,
+      });
       return;
     }
   }
@@ -1999,7 +2040,8 @@ export async function handleSessionHistoryGet(
       // Projection and disk I/O happen after the response. The bounded memory
       // copy is immediately visible to the next cache-preferred open.
       try {
-        historyCache.store(session, appId, responseBody);
+        void historyCache.storeRemote(session, appId, responseBody)
+          .catch(() => { /* cache projection must never change the history response */ });
       } catch { /* cache projection must never change the history response */ }
     }
   } catch (err: unknown) {
@@ -2145,6 +2187,24 @@ export async function handleSessionHistoryCardsGet(
         signal,
       }).catch(() => null);
       if (!resolved?.structuredContent) continue;
+      // Protected-result boundary: a masked card must never be returned by the
+      // hydration endpoint (which otherwise bypasses the list-path redaction).
+      // Fail closed when the redactor throws.
+      if (deps.redactCardMessage) {
+        try {
+          const probe = deps.redactCardMessage({
+            message_id: mid,
+            ...(session.chatId ? { chat_id: session.chatId } : {}),
+            msg_type: 'interactive',
+            body: { content: resolved.structuredContent },
+          }, session.chatId);
+          if (probe && typeof probe === 'object' && (probe as { msg_type?: string }).msg_type === 'text') {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
       // Skip the upgrade placeholder (JSON B-face included) but keep real cards
       // that only mention the notice in passing (structural distinction).
       if (isUpgradeFallbackCardContent(resolved.structuredContent)) continue;

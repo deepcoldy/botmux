@@ -67,6 +67,7 @@ import {
   updateCardSnapshotByCardId,
   updateCardSnapshotElementContent,
 } from '../../dashboard/session-history-card-cache.js';
+import { observeSessionHistoryLive } from '../../dashboard/session-history-live-bridge.js';
 
 // larkGet lives in a dependency-free module so setup/owner-identity.ts (shared
 // by every onboarding / allowedUsers write path) can use the same no-body GET
@@ -415,6 +416,134 @@ function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, u
   return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
 
+// First request body + delivery binding observed per wire idempotency UUID.
+// On an idempotent UUID replay the provider may return only the original
+// message id (no body); the current attempt's body can differ and was never
+// sent, so recover the body of the original delivery. The key is scoped by
+// app + operation + UUID because a UUID string is only idempotent within one
+// app/API namespace; the stored binding pins the original destination so a
+// UUID reused across chats/threads/sessions cannot splice the original body
+// into a different binding. Bounded to avoid unbounded growth.
+interface OutboundBodyMemoEntry {
+  body: string;
+  chatId?: string;
+  rootMessageId?: string;
+  sessionId?: string;
+  msgType: string;
+}
+const outboundBodyByWireUuid = new Map<string, OutboundBodyMemoEntry>();
+const OUTBOUND_BODY_MEMO_MAX = 2048;
+
+function outboundMemoKey(larkAppId: string, operation: 'send' | 'reply', wireUuid: string): string {
+  return `${larkAppId}\u0000${operation}\u0000${wireUuid}`;
+}
+
+/** Test-isolation hook: clear the wire-UUID body/binding memo. */
+export function resetOutboundBodyMemoForTest(): void {
+  outboundBodyByWireUuid.clear();
+}
+
+function sameOutboundBinding(
+  entry: OutboundBodyMemoEntry,
+  current: { chatId?: string; rootMessageId?: string; sessionId?: string; msgType: string },
+): boolean {
+  // Every locator must match EXACTLY, including present-vs-missing. A memo field
+  // that was absent on the original delivery but present on the retry is a
+  // different binding (e.g. a non-thread reply retried inside a thread with a
+  // new root) and must not inherit the original body.
+  return entry.msgType === current.msgType
+    && entry.chatId === current.chatId
+    && entry.rootMessageId === current.rootMessageId
+    && entry.sessionId === current.sessionId;
+}
+
+function observeOutboundHistoryMessage(
+  larkAppId: string,
+  chatId: string | undefined,
+  messageId: string,
+  body: string,
+  msgType: string,
+  data: any,
+  hookContext?: Record<string, unknown>,
+  rootMessageId?: string,
+  wireUuid?: string,
+  operation: 'send' | 'reply' = 'send',
+): void {
+  try {
+    const bot = getBot(larkAppId);
+    const sessionId = typeof hookContext?.sessionId === 'string' ? hookContext.sessionId : undefined;
+    const currentBinding = { chatId, rootMessageId, sessionId, msgType };
+    const providerContent = typeof data?.body?.content === 'string' && data.body.content.length > 0
+      ? data.body.content
+      : typeof data?.content === 'string' && data.content.length > 0
+        ? data.content
+        : undefined;
+
+    const memoKey = wireUuid ? outboundMemoKey(larkAppId, operation, wireUuid) : undefined;
+    const memoEntry = memoKey ? outboundBodyByWireUuid.get(memoKey) : undefined;
+
+    if (memoEntry) {
+      // A repeat sighting of the same app/op/UUID must still land on the exact
+      // original binding. A reused UUID aimed at another chat/thread/session is
+      // a cross-binding write attempt: suppress the observation rather than
+      // attribute the original (possibly secret) body to the new destination.
+      if (!sameOutboundBinding(memoEntry, currentBinding)) return;
+    }
+
+    let deliveredContent: string;
+    if (providerContent !== undefined) {
+      // The provider echo is the authoritative actually-delivered body (it may
+      // differ from the request body after local preparation/normalization).
+      deliveredContent = providerContent;
+    } else if (memoEntry) {
+      // No echoed body on an idempotent replay: recover the delivered body.
+      deliveredContent = memoEntry.body;
+    } else {
+      // First send for this app/op/UUID with no echo: the request body is the
+      // best available record of what was sent.
+      deliveredContent = body;
+    }
+
+    if (memoKey) {
+      if (!memoEntry) {
+        // Remember the DELIVERED body (not the raw request body) so a later
+        // no-content replay recovers what the provider actually stored.
+        outboundBodyByWireUuid.set(memoKey, { body: deliveredContent, ...currentBinding });
+      } else if (providerContent !== undefined && memoEntry.body !== providerContent) {
+        // A later receipt carries the authoritative body: refresh the memo and
+        // move the entry to the newest LRU position.
+        outboundBodyByWireUuid.delete(memoKey);
+        outboundBodyByWireUuid.set(memoKey, { ...memoEntry, body: providerContent });
+      }
+      while (outboundBodyByWireUuid.size > OUTBOUND_BODY_MEMO_MAX) {
+        const oldest = outboundBodyByWireUuid.keys().next().value;
+        if (oldest === undefined) break;
+        outboundBodyByWireUuid.delete(oldest);
+      }
+    }
+    observeSessionHistoryLive({
+      kind: 'message',
+      source: 'outbound',
+      larkAppId,
+      ...(chatId ? { chatId } : {}),
+      ...(rootMessageId ? { rootMessageId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      message: {
+        ...data,
+        message_id: messageId,
+        ...(chatId ? { chat_id: chatId } : {}),
+        msg_type: msgType,
+        body: { content: deliveredContent },
+        sender: data?.sender ?? {
+          id: bot?.botOpenId ?? larkAppId,
+          sender_type: 'app',
+          ...(bot?.botName ? { sender_name: bot.botName } : {}),
+        },
+      },
+    });
+  } catch { /* cache observation is strictly non-fatal */ }
+}
+
 export async function sendMessage(
   larkAppId: string,
   chatId: string,
@@ -468,6 +597,11 @@ export async function sendMessage(
     threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
     threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
     if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
+    observeOutboundHistoryMessage(
+      larkAppId, chatId, messageId, body, msgType, res.data, hookContext,
+      typeof res.data?.root_id === 'string' ? res.data.root_id : undefined,
+      wireUuid,
+    );
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -631,6 +765,20 @@ export async function replyMessage(
         ...(typeof hookContext?.chatId === 'string' ? { chatId: hookContext.chatId } : {}),
       });
     }
+    observeOutboundHistoryMessage(
+      larkAppId,
+      typeof hookContext?.chatId === 'string' ? hookContext.chatId : res.data?.chat_id,
+      replyId,
+      body,
+      msgType,
+      { ...res.data, parent_id: effectiveTargetId },
+      hookContext,
+      typeof res.data?.root_id === 'string' && res.data.root_id
+        ? res.data.root_id
+        : replyInThread ? messageId : undefined,
+      wireUuid,
+      'reply',
+    );
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -1867,6 +2015,13 @@ export async function deleteMessage(
     if (code === LARK_CODE_MESSAGE_RECALL_EXPIRED) return 'expired';
     return !!options?.acceptWithdrawn && (code === LARK_CODE_MESSAGE_WITHDRAWN || code === LARK_CODE_MESSAGE_DELETED);
   };
+  // A provider-confirmed already-withdrawn/deleted outcome is still a recall for
+  // cache warming: the local snapshot must be marked deleted even though the
+  // delete call itself did not succeed with code 0. Recall-expired must not emit.
+  const emitRecallTombstone = () => {
+    deleteCardSnapshot(messageId);
+    observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId });
+  };
   const outcome = await executeWithLarkGate(larkAppId, 'deleteMessage', async () => {
     const c = getBotClient(larkAppId);
     try {
@@ -1874,13 +2029,17 @@ export async function deleteMessage(
       const res: any = await c.im.v1.message.delete({ path: { message_id: messageId } });
       if (res && typeof res.code === 'number' && res.code !== 0) {
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
-        return outcomeFor(res.code);
+        const accepted = outcomeFor(res.code);
+        if (accepted === true) emitRecallTombstone();
+        return accepted;
       }
-      deleteCardSnapshot(messageId);
+      emitRecallTombstone();
       return true;
     } catch (err) {
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
-      return outcomeFor(getLarkErrorCode(err));
+      const accepted = outcomeFor(getLarkErrorCode(err));
+      if (accepted === true) emitRecallTombstone();
+      return accepted;
     }
   });
   if (outcome !== 'expired') return outcome;
@@ -3843,9 +4002,13 @@ export async function listSessionMessagesPage(
     if (res.code !== 0) {
       throw larkApiError(containerType === 'thread' ? 'list thread messages' : 'list chat messages', res);
     }
-    const pageItems = (res.data?.items ?? []).map((item: unknown) =>
-      protection.redactMessage(item, containerType === 'chat' ? containerId : undefined),
-    );
+    const pageItems = (res.data?.items ?? []).map((item: unknown) => {
+      const redacted = protection.redactMessage(item, containerType === 'chat' ? containerId : undefined);
+      // Mark the masked projection so the structured/cache merge treats it as a
+      // security replacement and does not retain a pre-redaction card.
+      if (redacted !== item) (redacted as { __protectedRedacted?: boolean }).__protectedRedacted = true;
+      return redacted;
+    });
     if (filterByRootId) {
       for (const item of pageItems) {
         if (item.message_id === filterByRootId || item.root_id === filterByRootId) {

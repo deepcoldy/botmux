@@ -45,6 +45,9 @@ export function mergeHydratedCards(
   const next = current.map((existing) => {
     const id = existing.messageId;
     if (!id) return existing;
+    // Security boundary: a protected row must never accept a hydrated raw card,
+    // even if a stale deferred id / older server snapshot requested one.
+    if (existing.protectedRedacted === true) return existing;
     const incoming = hydrated[id];
     if (!incoming?.card) return existing;
     const forceReplace = replaceIds?.has(id) === true;

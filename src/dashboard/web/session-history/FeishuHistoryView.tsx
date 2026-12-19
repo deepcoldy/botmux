@@ -395,6 +395,8 @@ export interface FeishuHistoryViewProps {
   loadMoreFailed?: boolean;
   onLoadMore?: () => void;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  /** Prevents a hidden/zero-height first paint from auto-loading an older page. */
+  initialPinCompleteRef?: React.RefObject<boolean>;
   userBridge?: UserBridgeInfo | null;
   onReply?: (target: UserBridgeReplyTarget) => void;
   onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
@@ -453,6 +455,7 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
     const check = () => {
       frame = null;
       if (body.scrollTop > 160 || !props.hasMore || props.loadingMore
+        || props.initialPinCompleteRef?.current === false
         || props.loadMoreFailed || autoLoadFailedRef.current || autoLoadPendingRef.current) return;
       requestLoadMore();
     };
@@ -465,7 +468,7 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
       body.removeEventListener('scroll', onScroll);
       if (frame !== null) window.cancelAnimationFrame(frame);
     };
-  }, [props.hasMore, props.loadingMore, props.loadMoreFailed, props.onLoadMore, props.scrollContainerRef, requestLoadMore]);
+  }, [props.hasMore, props.loadingMore, props.loadMoreFailed, props.initialPinCompleteRef, props.onLoadMore, props.scrollContainerRef, requestLoadMore]);
 
   const handleManualLoadMore = useCallback(() => {
     autoLoadFailedRef.current = false;

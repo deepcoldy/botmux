@@ -28,8 +28,147 @@ const CARD_HYDRATION_MAX_IDS = 80;
 const CARD_HYDRATION_MAX_ATTEMPTS = 3;
 const CARD_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 
+function historyActivityAt(row: any): number | undefined {
+  const value = Number(row?.lastMessageAt);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function historyRevisionAt(row: any): number | undefined {
+  const value = row?.historyRevision;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function stripConfirmedLiveTail(message: HistoryMessageItem): HistoryMessageItem {
+  if (message.liveTail === undefined) return message;
+  const { liveTail: _liveTail, ...confirmed } = message;
+  return confirmed;
+}
+
+function sortHistoryByCreateTime(messages: HistoryMessageItem[]): HistoryMessageItem[] {
+  // Stable ascending order: identity decides membership, createTime decides
+  // display order. Missing timestamps sort last; Array.prototype.sort is stable.
+  return [...messages].sort((a, b) => {
+    const at = typeof a.createTime === 'number' && Number.isFinite(a.createTime) ? a.createTime : Number.POSITIVE_INFINITY;
+    const bt = typeof b.createTime === 'number' && Number.isFinite(b.createTime) ? b.createTime : Number.POSITIVE_INFINITY;
+    return at - bt;
+  });
+}
+
+function dedupeHistoryById(messages: HistoryMessageItem[]): HistoryMessageItem[] {
+  const seen = new Set<string>();
+  const result: HistoryMessageItem[] = [];
+  for (const message of messages) {
+    if (message.messageId) {
+      if (seen.has(message.messageId)) continue;
+      seen.add(message.messageId);
+    }
+    result.push(message);
+  }
+  return result;
+}
+
 /**
- * Shared by the sessions modal and Super-Agent conversation pane. A monotonic
+ * A redacted projection must never keep any pre-redaction structure: an old
+ * card, nested paragraph image/file parts, quote/merge-forward references or
+ * file/image keys. Collapse to a single text part carrying the server-provided
+ * mask. This is the browser-side fail-closed boundary for a sticky protected row.
+ */
+function sanitizeProtectedMessage(message: HistoryMessageItem): HistoryMessageItem {
+  if (message.protectedRedacted !== true) return message;
+  const mask = typeof message.content === 'string' && message.content.length > 0 ? message.content : '';
+  return {
+    ...message,
+    content: mask,
+    card: undefined,
+    // Merge-forward children and reactions carry their own content/operator
+    // identity and must not survive the collapse.
+    children: undefined,
+    reactions: [],
+    parentId: undefined,
+    rootId: undefined,
+    threadId: undefined,
+    mentions: [],
+    parts: mask ? [{ type: 'text', text: mask }] : [],
+  };
+}
+
+export function preserveConcurrentHistoryUpdates(
+  latest: readonly HistoryMessageItem[],
+  previous: readonly HistoryMessageItem[],
+): HistoryMessageItem[] {
+  const previousById = new Map(previous.map(message => [message.messageId, message]));
+  // Every entry here is confirmed by the fresh remote page, so the liveTail
+  // marker must not survive (a later window could otherwise resurrect it).
+  const reconciled = latest.map(remote => {
+    const current = remote.messageId ? previousById.get(remote.messageId) : undefined;
+    let merged: HistoryMessageItem;
+    if (!current) {
+      merged = remote;
+    } else if (current.protectedRedacted === true) {
+      // Sticky security boundary: once a row is known protected, never adopt a
+      // newer-looking unflagged remote projection (a re-fetch/version race can
+      // otherwise resurrect the secret body). Keep only non-content display
+      // fields from the fresh remote and recursively re-sanitize the collapse.
+      merged = sanitizeProtectedMessage({
+        ...current,
+        updateTime: remote.updateTime ?? current.updateTime,
+        createTime: remote.createTime ?? current.createTime,
+        senderName: remote.senderName ?? current.senderName,
+        deleted: current.deleted || remote.deleted,
+      });
+    } else if (remote.protectedRedacted === true) {
+      // Security replacement wins over version preference; do not spread the
+      // older live card/parts back in.
+      merged = { ...remote, senderName: remote.senderName ?? current.senderName };
+    } else {
+      const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
+      const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
+      const currentIsNewer = currentVersion !== undefined && remoteVersion !== undefined && currentVersion > remoteVersion;
+      const remoteIsNewer = currentVersion !== undefined && remoteVersion !== undefined && remoteVersion > currentVersion;
+      // Mirror the daemon: an exact full card must not be rolled back to a
+      // simplified projection when the remote is not strictly newer (same version
+      // or equal timestamp).
+      const exactCardWouldDowngrade = Boolean(
+        current.card && current.card.schema !== 'simplified'
+        && (!remote.card || remote.card.schema === 'simplified')
+        && !remoteIsNewer,
+      );
+      if (currentIsNewer
+        || (current.deleted && !remote.deleted)
+        || (!remoteIsNewer && current.updated && !remote.updated)
+        || exactCardWouldDowngrade) {
+        merged = { ...remote, ...current };
+      } else {
+        merged = remote;
+      }
+    }
+    return sanitizeProtectedMessage(stripConfirmedLiveTail(merged));
+  });
+  const latestIds = new Set(latest.map(message => message.messageId).filter(Boolean));
+  // Window floor: a tail older than the authoritative page's oldest item is an
+  // ancient edit/replay and belongs to older pages, not the latest window.
+  const remoteTimes = latest
+    .map(message => message.createTime)
+    .filter((time): time is number => typeof time === 'number' && Number.isFinite(time));
+  const minRemoteTime = remoteTimes.length > 0 ? Math.min(...remoteTimes) : undefined;
+  // Retain exactly the live write-through tails the in-flight remote page omitted.
+  // Identity/marker based, not createTime: a delayed live event can carry an
+  // older timestamp than the remote page's newest item (but not below its floor).
+  // Older pagination pages are not tagged liveTail, so they are not re-added here.
+  const concurrentTail = previous
+    .filter(message => (
+      !(message as HistoryMessageItem & { _optimistic?: boolean })._optimistic
+      && message.liveTail === true
+      && message.messageId && !latestIds.has(message.messageId)
+      && (minRemoteTime === undefined
+        || typeof message.createTime !== 'number'
+        || message.createTime >= minRemoteTime)
+    ))
+    .map(sanitizeProtectedMessage);
+  return sortHistoryByCreateTime([...reconciled, ...concurrentTail]);
+}
+
+/**
  * generation guards every read/hydration path; cached entries are shown first
  * and revalidated without replacing the visible list with a loading spinner.
  */
@@ -38,7 +177,11 @@ export function useSessionHistoryState() {
   const historyStateRef = useRef<HistoryState | null>(null);
   historyStateRef.current = historyState;
   const requestGenRef = useRef(0);
+  const openGenerationCounterRef = useRef(0);
+  const activeOpenGenerationRef = useRef(0);
   const activeSessionRef = useRef<string | null>(null);
+  const activeActivityAtRef = useRef<number | undefined>(undefined);
+  const activeHistoryRevisionRef = useRef<number | undefined>(undefined);
   const latestCommittedRef = useRef(0);
   const paginationOperationRef = useRef(0);
   const loadedOlderRef = useRef(false);
@@ -172,17 +315,23 @@ export function useSessionHistoryState() {
     options: { deferredIds?: readonly string[] } = {},
   ): void => {
     // Server-reported cold ids: fetch even if a partial Format A card exists,
-    // and allow the response to replace it (CAS-gated in the merge).
+    // and allow the response to replace it (CAS-gated in the merge). Never ask
+    // for a protected row's raw card: its hydration must stay collapsed.
+    const protectedIds = new Set(
+      messages.filter(message => message.protectedRedacted === true).map(message => message.messageId),
+    );
     for (const rawId of options.deferredIds ?? []) {
       const id = String(rawId ?? '');
       if (!CARD_ID_RE.test(id)) continue;
+      if (protectedIds.has(id)) continue;
       if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
       cardPendingIdsRef.current.add(id);
       cardReplaceVersionsRef.current.set(id, ++cardReplaceVersionCounterRef.current);
     }
     for (const message of messages) {
       const id = message.messageId;
-      if (!id || !CARD_ID_RE.test(id) || message.msgType !== 'interactive' || message.deleted || message.card) continue;
+      if (!id || !CARD_ID_RE.test(id) || message.protectedRedacted === true
+        || message.msgType !== 'interactive' || message.deleted || message.card) continue;
       if (cardPendingIdsRef.current.has(id)) continue;
       if ((cardAttemptsRef.current.get(id) ?? 0) >= CARD_HYDRATION_MAX_ATTEMPTS) continue;
       // Add even when in flight: flush excludes in-flight ids from the current
@@ -211,7 +360,8 @@ export function useSessionHistoryState() {
     // batch worth hydrating first.
     const visible = messages.slice(-REACTIONS_PER_VISIBLE_BATCH);
     const ids = [...new Set(visible
-      .filter(message => !message.deleted && message.reactions === undefined
+      .filter(message => !message.deleted && message.protectedRedacted !== true
+        && message.reactions === undefined
         && typeof message.messageId === 'string' && message.messageId.startsWith('om_'))
       .map(message => message.messageId!))];
     if (ids.length === 0) return;
@@ -234,7 +384,10 @@ export function useSessionHistoryState() {
             return {
               ...prev,
               messages: prev.messages.map(message => (
-                message.messageId && Array.isArray(byId[message.messageId])
+                // Never attach hydrated reactions to a protected row (an in-flight
+                // reaction batch may predate the redaction marker).
+                message.messageId && message.protectedRedacted !== true
+                  && Array.isArray(byId[message.messageId])
                   ? { ...message, reactions: byId[message.messageId] }
                   : message
               )),
@@ -279,6 +432,9 @@ export function useSessionHistoryState() {
           const preservedOlder = loadedOlderRef.current && typeof earliestLatestTime === 'number'
             ? prev.messages.filter(message => {
               if ((message as { _optimistic?: boolean })._optimistic) return false;
+              // liveTail messages are owned by preserveConcurrentHistoryUpdates;
+              // keeping them here too would duplicate the same id at the boundary.
+              if (message.liveTail === true) return false;
               if (typeof message.createTime !== 'number' || message.createTime > earliestLatestTime) return false;
               if (message.messageId) {
                 if (latestIds.has(message.messageId) || seenOlderIds.has(message.messageId)) return false;
@@ -287,8 +443,13 @@ export function useSessionHistoryState() {
               return true;
             })
             : [];
-          const mergedLatest = mergeOptimisticHistoryMessages(latest, prev.messages);
-          const messages = preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest;
+          const mergedLatest = mergeOptimisticHistoryMessages(
+            preserveConcurrentHistoryUpdates(latest, prev.messages),
+            prev.messages,
+          );
+          const messages = dedupeHistoryById(
+            preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest,
+          );
           // Reconcile rather than union forever: older ids survive only with their
           // preserved messages; latest ids are owned by this fresh page. A latest
           // card that is now fully resolved therefore leaves the deferred set.
@@ -307,6 +468,9 @@ export function useSessionHistoryState() {
             error: undefined,
             staleHint: undefined,
             ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
+            activityAt: activeActivityAtRef.current,
+            historyRevision: activeHistoryRevisionRef.current,
+            needsRevalidate: false,
             scope: body.scope === 'chat' ? 'chat' : body.scope === 'thread' ? 'thread' : prev.scope,
             deferredCardCount: deferredCardIds.length,
             deferredCardIds,
@@ -334,24 +498,33 @@ export function useSessionHistoryState() {
 
   const openSession = useCallback((sessionId: string, row?: any): void => {
     const seq = ++requestGenRef.current;
+    const openGeneration = ++openGenerationCounterRef.current;
+    activeOpenGenerationRef.current = openGeneration;
     cancelCardHydration();
     cardAttemptsRef.current.clear();
     abortReactionHydration();
     activeSessionRef.current = sessionId;
+    activeActivityAtRef.current = historyActivityAt(row);
+    activeHistoryRevisionRef.current = historyRevisionAt(row);
     loadedOlderRef.current = false;
     sessionHistoryRequests.activate(sessionId);
 
     const cached = sessionHistoryLruCache.get(sessionId);
     if (cached) {
       loadedOlderRef.current = cached.loadedOlder;
-      setHistoryState({ ...cached.state, loading: false, loadingMore: false });
+      setHistoryState({ ...cached.state, openGeneration, loading: false, loadingMore: false });
       // Re-hydrate unresolved/deferred cards across every restored segment.
       scheduleCardHydration(sessionId, cached.state.messages, { deferredIds: cached.state.deferredCardIds });
+      // Always silently revalidate an LRU page. The daemon historyRevision is
+      // process-local and is not pushed onto already-composed browser rows on
+      // every bump (edits/recalls/card frames), so comparing a stale row
+      // revision could skip the refresh and keep pre-edit/pre-recall content.
+      // The instant cache paint stays; this restores the pre-optimization SWR.
       void revalidate(sessionId);
       return;
     }
 
-    setHistoryState({ sessionId, loading: true, messages: [] });
+    setHistoryState({ sessionId, openGeneration, loading: true, messages: [] });
     void (async () => {
       try {
         const { response, body } = await sessionHistoryRequests.initial(sessionId);
@@ -389,7 +562,12 @@ export function useSessionHistoryState() {
           } : prev);
           return;
         }
-        const pageState = historyStateFromPage(sessionId, body);
+        const pageState: HistoryState = {
+          ...historyStateFromPage(sessionId, body),
+          openGeneration: activeOpenGenerationRef.current,
+          activityAt: activeActivityAtRef.current,
+          historyRevision: activeHistoryRevisionRef.current,
+        };
         latestCommittedRef.current += 1;
         const deferredIds: string[] = Array.isArray(body.deferredCardIds) ? body.deferredCardIds : [];
         setHistoryState(prev => prev && prev.sessionId === sessionId ? {
@@ -428,6 +606,8 @@ export function useSessionHistoryState() {
   const closeHistoryModal = useCallback((): void => {
     const sessionId = activeSessionRef.current;
     activeSessionRef.current = null;
+    activeActivityAtRef.current = undefined;
+    activeHistoryRevisionRef.current = undefined;
     requestGenRef.current += 1;
     loadedOlderRef.current = false;
     cancelCardHydration();
@@ -532,8 +712,15 @@ export function useSessionHistoryState() {
     });
   }, []);
 
-  const preloadHistory = useCallback((row: any): void => {
-    if (sessionSupports(row, 'history')) sessionHistoryRequests.preload(String(row.sessionId));
+  const preloadHistory = useCallback((row: any, options: { cache?: 'only' | 'prefer' } = {}): void => {
+    if (!sessionSupports(row, 'history')) return;
+    const activityAt = historyActivityAt(row);
+    const historyRevision = historyRevisionAt(row);
+    sessionHistoryRequests.preload(String(row.sessionId), {
+      ...options,
+      ...(activityAt !== undefined ? { activityAt } : {}),
+      ...(historyRevision !== undefined ? { historyRevision } : {}),
+    });
   }, []);
 
   const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {

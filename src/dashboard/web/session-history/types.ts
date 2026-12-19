@@ -200,6 +200,10 @@ export interface HistoryMessageItem {
   reactions?: HistoryReaction[];
   card?: HistoryCardData;
   children?: HistoryMessageItem[];
+  /** Live write-through tail not yet confirmed by a remote page. */
+  liveTail?: boolean;
+  /** Content was masked by the protected-result boundary; never retain old card. */
+  protectedRedacted?: boolean;
 }
 
 export interface HistoryState {
@@ -216,6 +220,14 @@ export interface HistoryState {
   scope?: 'chat' | 'thread';
   hasMore?: boolean;
   pageToken?: string;
+  /** Changes on every explicit open, including same-session close/reopen in one batch. */
+  openGeneration?: number;
+  /** Daemon live-history revision; unlike lastMessageAt it covers edits/recalls/cards. */
+  historyRevision?: number;
+  /** Last Dashboard activity token against which this page was remotely read. */
+  activityAt?: number;
+  /** Daemon-only or otherwise cursor-less pages need one silent live revalidation. */
+  needsRevalidate?: boolean;
   error?: string;
   staleHint?: { running: string; disk: string };
 }
