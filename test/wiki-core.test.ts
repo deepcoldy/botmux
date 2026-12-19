@@ -921,6 +921,18 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     );
   });
 
+  it('bare reference targets match markdown-it on backslash-space and paren depth (#5748)', () => {
+    const md = new MarkdownIt();
+    const nested = (n: number) => `${'('.repeat(n)}foo${')'.repeat(n)}.md`;
+    for (const target of ['foo\\ bar.md', 'foo\\bar.md', nested(32), nested(33)]) {
+      const src = `[x]: ${target}\n\n[x]\n`;
+      const env: { references?: Record<string, unknown> } = {};
+      md.parse(src, env);
+      const expected = Object.keys(env.references ?? {}).length > 0;
+      expect(extractReferenceDefinitionLinks(src).length > 0, target).toBe(expected);
+    }
+  });
+
   it('normalizes reference labels with markdown-it-compatible Unicode folding (#5526)', () => {
     // markdown-it's normalizeReference folds via toLowerCase().toUpperCase();
     // toLowerCase() alone leaves theta variants that CommonMark treats as equal.
