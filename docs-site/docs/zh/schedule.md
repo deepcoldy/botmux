@@ -191,11 +191,14 @@ CLI：
 
 ```bash
 botmux schedule list
+botmux schedule list --json             # 供脚本读取状态、时间与计数
 botmux schedule pause <id>
 botmux schedule resume <id>
 botmux schedule run <id>
 botmux schedule remove <id>
 ```
+
+`botmux schedule list --json`（也支持 `ls`）输出 `schemaVersion: 1`、`status`、`timezone` 和 `tasks`，可配合 `--chat-id` 过滤。每项包含任务 ID、Bot 应用 ID（供跨 Bot 关联）、启用/静默状态、计划类型、UTC 时间、最后状态、重复次数、执行账本及 until-done 状态；缺失时间或计数为 `null`。`runStats.dispatched` 只证明运行已派发，不证明执行完成或结果已送达。输出不含任务名称、prompt、执行身份、模型配置、目标路由、目录或错误正文。空列表返回 `tasks: []`；列表读取失败时返回 `status: "error"` 和受限错误码，退出码为 1，不伪装成空列表。该选项沿用普通列表的读取范围和权限，仅适用于宿主 CLI。
 
 群里的 `/schedule list` 会显示每个任务的执行身份（`runAs`），没有可用身份的任务会提示「按身份鉴权的工具会 fail-closed」，见[执行身份](#执行身份与权限)。
 
