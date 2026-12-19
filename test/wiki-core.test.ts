@@ -893,6 +893,51 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     }
   });
 
+  it('Gate 3 retains empty angle-bracket destinations as empty targets instead of dropping them (#5526)', () => {
+    // markdown-it accepts `[label]: <>` as a definition with an empty href, so
+    // the linter must keep the definition and let Gate 3 classify the empty target.
+    expect(extractReferenceDefinitionLinks('[empty]: <>\n')).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+    // The label may span lines; the definition still starts at its first line.
+    expect(extractReferenceDefinitionLinks('[empty\nlabel]: <>\n')).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+    // A title on the same line must not change the empty-target routing.
+    expect(extractReferenceDefinitionLinks('[empty]: <> "Title"\n')).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+
+    const root = join(createTempDir(), 'wiki-empty-angle-target');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    const content = `${readFileSync(focusPath, 'utf8')}\n[empty]: <>\n`;
+    writeFileSync(focusPath, content, 'utf8');
+    const defLine = content.split('\n').findIndex((line) => line === '[empty]: <>') + 1;
+    const report = lintCompiledWiki(root);
+    expect(report.ok).toBe(false);
+    expect(report.errors).toContain(
+      `Gate 3: topics/current-focus.md:${defLine}: invalid or absolute link target ""`,
+    );
+  });
+
+  it('normalizes reference labels with markdown-it-compatible Unicode folding (#5526)', () => {
+    // markdown-it's normalizeReference folds via toLowerCase().toUpperCase();
+    // toLowerCase() alone leaves theta variants that CommonMark treats as equal.
+    const definition = '[ϴ label]: topics/current-focus.md\n';
+    const parser = new MarkdownIt();
+    for (const useLabel of ['ϑ label', 'Θ label', 'θ label']) {
+      const markdown = `${definition}\n[${useLabel}]\n`;
+      const env = {} as { references?: Record<string, { href: string }> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(1);
+      expect(parser.render(markdown)).toContain('href="topics/current-focus.md"');
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([
+        { rawTarget: 'topics/current-focus.md', line: 3, isImage: false },
+      ]);
+    }
+  });
+
   it('Gate 2 resolves container references while Gate 3 ignores container code examples', () => {
     const root = join(createTempDir(), 'wiki-container-valid');
     initCompiledWiki(root, { template: 'personal' });
