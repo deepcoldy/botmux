@@ -415,6 +415,15 @@ export class ProtectedResultStore {
         && (object.kind !== 'resource' || scoped || record.status !== 'delivered'));
   }
   hasProtection(): boolean { return this.indices().some(index => Object.keys(index.deliveries).length > 0); }
+
+  /**
+   * Whether any unresolved (pending/unknown) delivery currently raises the
+   * chat-wide temporary fence for the given chat. Used by history reconciliation
+   * to refuse clearing a fence mask from a page that may pre-date the fence.
+   */
+  hasActiveChatFence(chatId?: string): boolean {
+    return this.indices().some(index => Object.values(index.deliveries).some(record => this.pendingFence(record, chatId)));
+  }
   sessionHasProtection(appId: string, sessionId: string): boolean {
     return this.indices().some(index => Object.values(index.deliveries).some(record =>
       record.context.appId === appId && record.context.sessionId === sessionId && record.status !== 'aborted'));

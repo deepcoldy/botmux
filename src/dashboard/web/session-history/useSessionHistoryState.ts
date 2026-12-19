@@ -98,6 +98,18 @@ export function sanitizeProtectedMessages(messages: readonly HistoryMessageItem[
   return messages.map(sanitizeProtectedMessage);
 }
 
+/**
+ * An unflagged remote projection may clear a temporary fence mask only when it
+ * is not an older page emitted before the fence. Missing versions impose no
+ * ordering constraint. Mirrors the daemon cache fence-clear authority.
+ */
+function fenceClearIsVersionAuthoritative(current: HistoryMessageItem, remote: HistoryMessageItem): boolean {
+  const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
+  const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
+  if (currentVersion === undefined || remoteVersion === undefined) return true;
+  return remoteVersion >= currentVersion;
+}
+
 export function preserveConcurrentHistoryUpdates(
   latest: readonly HistoryMessageItem[],
   previous: readonly HistoryMessageItem[],
@@ -111,10 +123,12 @@ export function preserveConcurrentHistoryUpdates(
     if (!current) {
       merged = remote;
     } else if (current.protectionFence === true && current.protectedRedacted !== true
-      && remote.protectedRedacted !== true && remote.protectionFence !== true) {
+      && remote.protectedRedacted !== true && remote.protectionFence !== true
+      && fenceClearIsVersionAuthoritative(current, remote)) {
       // The stored row is only a temporary chat-wide pending-fence placeholder
       // and the fresh authoritative page is unflagged (fence cleared): restore
-      // the real projection instead of freezing the mask.
+      // the real projection instead of freezing the mask. An older page emitted
+      // before the fence must not clear an active/newer fence mask.
       merged = remote;
     } else if (remote.protectedRedacted === true) {
       // A fresh authoritative protected projection wins over the local mask.

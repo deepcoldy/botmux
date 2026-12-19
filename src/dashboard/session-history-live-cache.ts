@@ -205,6 +205,21 @@ export class SessionHistoryLiveWriter {
             // not keep the pre-protection projection. Fail closed when the
             // redactor threw (no raw projection available): drop the card only.
             if (maskedProjection) {
+              if (redaction.fenceOnly) {
+                // Temporary chat-wide fence: mask but stay clearable after abort.
+                // Never downgrade an already-durable protection marker.
+                const alreadyDurable = current.protectedRedacted === true;
+                return {
+                  ...current,
+                  content: maskedProjection.content,
+                  parts: maskedProjection.parts,
+                  msgType: maskedProjection.msgType,
+                  card: undefined,
+                  protectionFence: alreadyDurable ? current.protectionFence : true,
+                  protectedRedacted: alreadyDurable ? true : undefined,
+                  senderName: current.senderName ?? maskedProjection.senderName,
+                };
+              }
               return {
                 ...current,
                 content: maskedProjection.content,
@@ -212,6 +227,7 @@ export class SessionHistoryLiveWriter {
                 msgType: maskedProjection.msgType,
                 card: undefined,
                 protectedRedacted: true,
+                protectionFence: undefined,
                 senderName: current.senderName ?? maskedProjection.senderName,
               };
             }
@@ -230,9 +246,12 @@ export class SessionHistoryLiveWriter {
         // A protection-determined frame that missed hot memory must still fold a
         // raw row that was evicted to disk (and the unflushed snapshot); otherwise
         // a fresh cache read restores DISK_RAW_SECRET. collapseToProtected covers
-        // memory/unflushed/disk and is a rare security-only disk path.
+        // memory/unflushed/disk and is a rare security-only disk path. A fence-only
+        // frame folds to a transient fence projection so abort can restore the card.
         if (!patched && redaction) {
-          await this.cache.collapseToProtected(session, appId, observation.messageId);
+          await this.cache.collapseToProtected(session, appId, observation.messageId, {
+            transientFence: redaction.fenceOnly === true,
+          });
         }
         // The revision invalidates the browser LRU even when the daemon snapshot
         // was cold and this frame patched nothing.
@@ -294,7 +313,7 @@ export class SessionHistoryLiveWriter {
     messageId: string,
     chatId: string | undefined,
     card: unknown,
-  ): { raw?: any } | undefined {
+  ): { raw?: any; fenceOnly?: boolean } | undefined {
     if (!this.redactMessage) return undefined;
     try {
       const probe = this.redactMessage({
@@ -305,7 +324,9 @@ export class SessionHistoryLiveWriter {
       }, chatId);
       // The boundary returns the same interactive raw when allowed and a fresh
       // text placeholder when masked.
-      if (probe && probe.msg_type === 'text') return { raw: probe };
+      if (probe && probe.msg_type === 'text') {
+        return { raw: probe, fenceOnly: (probe as { __protectionFence?: boolean }).__protectionFence === true };
+      }
       return undefined;
     } catch {
       // An unreadable protection index must fail closed: drop the card rather

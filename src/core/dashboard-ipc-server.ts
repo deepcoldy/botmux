@@ -11379,6 +11379,10 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
     sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
     return sessionHistoryProtection.protectedMessageIds(messageIds, chatId);
   },
+  chatFenceActive: chatId => {
+    sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
+    return sessionHistoryProtection.hasActiveChatFence(chatId);
+  },
 };
 
 ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, params) => {

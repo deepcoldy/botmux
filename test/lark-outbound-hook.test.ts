@@ -320,6 +320,22 @@ describe('Lark outbound hook provider replay suppression', () => {
     sessionHistoryCardCache.clear();
   });
 
+  it('records the provider-returned chatId on a reply card snapshot when hookContext is absent', async () => {
+    sessionHistoryCardCache.clear();
+    const uuid = `reply-chatid-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const card = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'REPLY_CARD' }] } });
+    mocks.reply.mockResolvedValueOnce({
+      code: 0,
+      data: { message_id: 'om_reply_chat', chat_id: 'oc_B', body: { content: card } },
+    });
+    // No hookContext (7th arg) so the only chat binding is the provider receipt.
+    await replyMessage('app', 'om_root', card, 'interactive', false, uuid, undefined);
+    const entry = getCardSnapshotEntry('om_reply_chat');
+    expect(entry).toBeTruthy();
+    expect(entry?.chatId).toBe('oc_B');
+    sessionHistoryCardCache.clear();
+  });
+
   it('uses the echoed body when a warm UUID returns a different message id', async () => {
     const observations: SessionHistoryLiveObservation[] = [];
     setSessionHistoryLiveObserver(observation => observations.push(observation));

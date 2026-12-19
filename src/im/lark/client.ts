@@ -942,7 +942,9 @@ export async function replyMessage(
     if (msgType === 'interactive' && replyVerdict.accept && replyVerdict.writeCard) {
       recordCardSnapshot(replyId, replyVerdict.content, {
         larkAppId,
-        ...(typeof hookContext?.chatId === 'string' ? { chatId: hookContext.chatId } : {}),
+        // Use the resolved chat (hookContext or provider receipt); without a
+        // hookContext the provider-returned chat_id is the only binding.
+        ...(typeof replyChatId === 'string' && replyChatId ? { chatId: replyChatId } : {}),
       });
     }
     observeOutboundHistoryMessage(

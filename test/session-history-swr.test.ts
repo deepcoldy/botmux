@@ -1054,10 +1054,8 @@ describe('preserveConcurrentHistoryUpdates protected stickiness', () => {
   });
 
   it('clears a temporary chat-wide fence mask when an unflagged post-fence remote arrives', () => {
-    // The fence placeholder may carry the message's (possibly newer) version; the
-    // authoritative post-fence page must still replace it rather than freeze it.
     const current: HistoryMessageItem = {
-      messageId: 'om_fence', msgType: 'text', content: MASK, createTime: 100, updateTime: 5000,
+      messageId: 'om_fence', msgType: 'text', content: MASK, createTime: 100, updateTime: 1000,
       protectionFence: true,
       parts: [{ type: 'text', text: MASK }],
     };
@@ -1069,6 +1067,21 @@ describe('preserveConcurrentHistoryUpdates protected stickiness', () => {
     expect(merged.content).toBe('ORDINARY_RESTORED_BODY');
     expect(merged.protectionFence).toBeUndefined();
     expect(merged.protectedRedacted).not.toBe(true);
+  });
+
+  it('does not let an older pre-fence remote page clear a newer active fence mask', () => {
+    const current: HistoryMessageItem = {
+      messageId: 'om_fence_old', msgType: 'text', content: MASK, createTime: 100, updateTime: 5000,
+      protectionFence: true,
+      parts: [{ type: 'text', text: MASK }],
+    };
+    const staleRemote: HistoryMessageItem = {
+      messageId: 'om_fence_old', msgType: 'text', content: 'PRE_FENCE_RAW_SECRET', createTime: 100, updateTime: 1000,
+      parts: [{ type: 'text', text: 'PRE_FENCE_RAW_SECRET' }],
+    };
+    const [merged] = preserveConcurrentHistoryUpdates([staleRemote], [current]);
+    expect(merged.content).toBe(MASK);
+    expect(JSON.stringify(merged)).not.toContain('PRE_FENCE_RAW_SECRET');
   });
 
   it('keeps a durable protected row sticky even if it also carries a fence marker', () => {

@@ -327,6 +327,104 @@ describe('daemon live session-history write-through', () => {
     expect(row.protectedRedacted).not.toBe(true);
   });
 
+  it('keeps a temporary fence CardKit frame non-durable on a hot row and restores the card after abort', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-fence-card-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-fence-card',
+      turnId: 'om_fc_turn', ownerUnionId: 'on_owner', chatId: 'oc_fence_card',
+    };
+    protection.begin(ctx, 'receipt_fc', 'e'.repeat(64));
+    protection.update(ctx, 'receipt_fc', { resource: 'file_fc_resource' });
+
+    const current = session('s-fence-card', 'om_root_fc', 'oc_fence_card');
+    const { cache, writer } = harness([current]);
+    const fenceWriter = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    // Seed a hot ordinary card.
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_fc_card', msgType: 'interactive', content: 'card', createTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'ORDINARY_CARD' }] },
+      }],
+    });
+    // CardKit frame arrives under the active chat-wide fence.
+    await fenceWriter.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: 'oc_fence_card', messageId: 'om_fc_card',
+      card: { schema: '2.0', elements: [] },
+    });
+    let row = (await messages(cache, current)).find(m => m.messageId === 'om_fc_card')!;
+    expect(row.protectionFence).toBe(true);
+    expect(row.protectedRedacted).not.toBe(true);
+    expect(row.card).toBeUndefined();
+
+    // Abort the fence; an authoritative unmarked card page restores it.
+    protection.update(ctx, 'receipt_fc', { status: 'aborted' });
+    await cache.storeRemote(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_fc_card', msgType: 'interactive', content: 'card', createTime: 1000, updateTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'ORDINARY_CARD' }] },
+      }],
+    }, { fenceActive: false });
+    row = (await messages(cache, current)).find(m => m.messageId === 'om_fc_card')!;
+    expect(row.protectionRedacted).not.toBe(true);
+    expect(row.protectionFence).toBeUndefined();
+    expect(JSON.stringify(row.card)).toContain('ORDINARY_CARD');
+  });
+
+  it('folds a cold disk-only fence card frame transiently and restores it after abort', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-fence-card-cold-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'test-plugin', sessionId: 's-fence-card-cold',
+      turnId: 'om_fcc_turn', ownerUnionId: 'on_owner', chatId: 'oc_fence_card_cold',
+    };
+    protection.begin(ctx, 'receipt_fcc', 'f'.repeat(64));
+    protection.update(ctx, 'receipt_fcc', { resource: 'file_fcc_resource' });
+
+    const current = session('s-fence-card-cold', 'om_root_fcc', 'oc_fence_card_cold');
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-fcc-cache-'));
+    directories.push(directory);
+    const cache = new DaemonSessionHistoryCache({
+      directory, writeDebounceMs: 0, memoryMaxBytes: 1, diskMaxBytes: 64 * 1024 * 1024,
+    });
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_fcc_card', msgType: 'interactive', content: 'card', createTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'COLD_ORDINARY_CARD' }] },
+      }],
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    const fenceWriter = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    await fenceWriter.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: 'oc_fence_card_cold', messageId: 'om_fcc_card',
+      card: { schema: '2.0', elements: [] },
+    });
+    const folded = (await messages(cache, current)).find(m => m.messageId === 'om_fcc_card')!;
+    expect(folded.protectionFence).toBe(true);
+    expect(folded.protectedRedacted).not.toBe(true);
+
+    protection.update(ctx, 'receipt_fcc', { status: 'aborted' });
+    await cache.storeRemote(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_fcc_card', msgType: 'interactive', content: 'card', createTime: 1000, updateTime: 1000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'COLD_ORDINARY_CARD' }] },
+      }],
+    }, { fenceActive: false });
+    const restored = (await messages(cache, current)).find(m => m.messageId === 'om_fcc_card')!;
+    expect(restored.protectionRedacted).not.toBe(true);
+    expect(restored.protectionFence).toBeUndefined();
+    expect(JSON.stringify(restored.card)).toContain('COLD_ORDINARY_CARD');
+  });
+
   it('preserves a redactor-approved card title through the cache instead of the generic mask', async () => {
     const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-live-title-'));
     directories.push(protectRoot);

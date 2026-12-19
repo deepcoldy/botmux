@@ -1792,6 +1792,13 @@ export interface SessionHistoryRouteDeps {
    */
   protectedMessageIds?: (messageIds: readonly string[], chatId?: string) =>
     ReadonlySet<string> | string[] | Promise<ReadonlySet<string> | string[]>;
+  /**
+   * Whether a chat-wide pending/unknown protection fence is currently active.
+   * Used when projecting a fresh page into the cache so a pre-fence stale page
+   * cannot clear a fence mask while the fence is still up. A thrown error is
+   * fail-closed (treat the fence as active).
+   */
+  chatFenceActive?: (chatId?: string) => boolean | Promise<boolean>;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -1994,10 +2001,34 @@ export async function handleSessionHistoryGet(
             signal,
           }).catch(() => null);
           let accepted = false;
+          // Protected-result boundary for first-paint card resolution, mirroring
+          // /history/cards: a resolved full card may carry secret content that the
+          // list-path redaction never saw. Apply the redactor BEFORE writing the
+          // resolved snapshot or handing the card to buildStructured; fail closed
+          // (withhold + defer) when the redactor throws or masks the card.
+          let cardWithheld = false;
+          if (resolved?.structuredContent && !isUpgradeFallbackCardContent(resolved.structuredContent)) {
+            if (deps.redactCardMessage) {
+              try {
+                const cardProbe = deps.redactCardMessage({
+                  message_id: mid,
+                  ...(session.chatId ? { chat_id: session.chatId } : {}),
+                  msg_type: 'interactive',
+                  body: { content: resolved.structuredContent },
+                }, session.chatId);
+                if (cardProbe && typeof cardProbe === 'object'
+                  && (cardProbe as { msg_type?: string }).msg_type === 'text') {
+                  cardWithheld = true;
+                }
+              } catch {
+                cardWithheld = true;
+              }
+            }
+          }
           // Do not positively cache the upgrade placeholder (including its JSON
           // B-face): pinning it would suppress later real resolution. Only a
           // write that wins revision + version CAS may be used as a resolved card.
-          if (resolved?.structuredContent && !isUpgradeFallbackCardContent(resolved.structuredContent)) {
+          if (resolved?.structuredContent && !isUpgradeFallbackCardContent(resolved.structuredContent) && !cardWithheld) {
             accepted = recordResolvedCardSnapshot(mid, resolved.structuredContent, {
               larkAppId: appId,
               chatId: session.chatId,
@@ -2011,6 +2042,10 @@ export async function handleSessionHistoryGet(
           if (accepted && resolved) {
             fullyResolvedCardIds.add(mid);
             resolvedCards.set(mid, resolved);
+          } else if (cardWithheld) {
+            // Never attach the redacted/secret resolved card; fall back to the
+            // already list-redacted raw projection and defer for /cards.
+            resolvedCards.set(mid, null);
           } else {
             // Preserve useful resolver A-side text, but never adopt a degraded or
             // CAS-losing B-side card. The id remains deferred for /cards retry.
@@ -2038,12 +2073,16 @@ export async function handleSessionHistoryGet(
     // are identity-bearing content and the fresh page response bypasses the
     // browser SWR sanitizer. Exclude them up front and strip any reactions when
     // attaching below (defense in depth for a reaction map that may contain an
-    // id fetched before the protection marker was known).
-    const protectedMessageIds = new Set(
-      structured.filter(m => m.protectedRedacted === true).map(m => m.messageId),
+    // id fetched before the protection marker was known). A temporary chat-wide
+    // pending fence withholds operators just like durable protection while active;
+    // the marker is cleared on a later post-fence authoritative page.
+    const reactionWithheldIds = new Set(
+      structured
+        .filter(m => m.protectedRedacted === true || m.protectionFence === true)
+        .map(m => m.messageId),
     );
     const reactionIds = structured
-      .filter(m => !m.deleted && m.protectedRedacted !== true)
+      .filter(m => !m.deleted && m.protectedRedacted !== true && m.protectionFence !== true)
       .map(m => m.messageId);
 
     const [enriched, reactionMap] = await Promise.all([
@@ -2064,13 +2103,13 @@ export async function handleSessionHistoryGet(
     ]);
 
     const messages = reactionMap
-      ? enriched.map(m => protectedMessageIds.has(m.messageId)
+      ? enriched.map(m => reactionWithheldIds.has(m.messageId)
         ? { ...m, reactions: [] }
         : {
           ...m,
           reactions: reactionMap.get(m.messageId) ?? [],
         })
-      : enriched.map(m => (protectedMessageIds.has(m.messageId) ? { ...m, reactions: [] } : m));
+      : enriched.map(m => (reactionWithheldIds.has(m.messageId) ? { ...m, reactions: [] } : m));
 
     const responseBody = {
       ok: true,
@@ -2084,11 +2123,22 @@ export async function handleSessionHistoryGet(
     sendJson(res, 200, responseBody);
     if (!pageToken && (preferCache || forceRefresh)) {
       // Projection and disk I/O happen after the response. The bounded memory
-      // copy is immediately visible to the next cache-preferred open.
-      try {
-        void historyCache.storeRemote(session, appId, responseBody, { cardFenceBaseline })
-          .catch(() => { /* cache projection must never change the history response */ });
-      } catch { /* cache projection must never change the history response */ }
+      // copy is immediately visible to the next cache-preferred open. Resolve the
+      // current fence state at merge time so a pre-fence stale page cannot clear
+      // an active fence mask; a predicate failure is fail-closed (fence active).
+      void (async () => {
+        let fenceActive: boolean | undefined;
+        if (deps.chatFenceActive) {
+          try {
+            fenceActive = Boolean(await deps.chatFenceActive(session.chatId));
+          } catch {
+            fenceActive = true;
+          }
+        }
+        try {
+          await historyCache.storeRemote(session, appId, responseBody, { cardFenceBaseline, fenceActive });
+        } catch { /* cache projection must never change the history response */ }
+      })();
     }
   } catch (err: unknown) {
     if (err instanceof InvalidSessionHistoryCursorError) {

@@ -222,7 +222,7 @@ function keepPreviousLiveMessage(
  * subtree. Only identity, sender presentation and timestamps survive. The flag
  * is sticky across merges and writes.
  */
-function toProtectedProjection(message: StructuredHistoryMessage): StructuredHistoryMessage {
+function toProtectedProjection(message: StructuredHistoryMessage, transientFence = false): StructuredHistoryMessage {
   // A cardTitleOnly redaction is an explicitly approved safe text projection
   // whose content carries the stable title prefix. Preserve that title; every
   // other protected row collapses to the generic placeholder. A dirty flagged
@@ -231,7 +231,7 @@ function toProtectedProjection(message: StructuredHistoryMessage): StructuredHis
     && message.content.startsWith(PROTECTED_TITLE_PREFIX)
     ? message.content
     : PROTECTED_RESULT_PLACEHOLDER;
-  return {
+  const projection: StructuredHistoryMessage = {
     messageId: message.messageId,
     senderId: message.senderId ?? '',
     senderType: message.senderType ?? '',
@@ -243,7 +243,6 @@ function toProtectedProjection(message: StructuredHistoryMessage): StructuredHis
     ...(typeof message.createTime === 'number' ? { createTime: message.createTime } : {}),
     ...(typeof message.updateTime === 'number' ? { updateTime: message.updateTime } : {}),
     ...(message.deleted ? { deleted: true } : {}),
-    protectedRedacted: true,
     // liveTail is a non-content ordering/floor marker; dropping it lets a stale
     // older remote page delete the whole protected placeholder as an out-of-window
     // tail. Keep it so reconcileRemotePage's floor retains the protected row.
@@ -251,6 +250,14 @@ function toProtectedProjection(message: StructuredHistoryMessage): StructuredHis
     ...(typeof message.cardFence === 'number' ? { cardFence: message.cardFence } : {}),
     parts: [{ type: 'text', text: safeText }],
   };
+  if (transientFence) {
+    // Temporary chat-wide pending fence: mask now but stay clearable by an
+    // authoritative post-abort page instead of becoming durable sticky protection.
+    projection.protectionFence = true;
+  } else {
+    projection.protectedRedacted = true;
+  }
+  return projection;
 }
 
 /** Sticky protection: any merge involving a protected message stays collapsed. */
@@ -267,10 +274,24 @@ function isFenceOnly(message: StructuredHistoryMessage | undefined): boolean {
   return message?.protectionFence === true && message?.protectedRedacted !== true;
 }
 
+/**
+ * An unflagged projection may replace a transient fence mask only when it is not
+ * an older page that was emitted before the fence began. Missing versions impose
+ * no ordering constraint (the live/authoritative caller owns freshness).
+ */
+function incomingClearsFence(previous: StructuredHistoryMessage, incoming: StructuredHistoryMessage): boolean {
+  const prevVersion = typeof previous.updateTime === 'number' ? previous.updateTime : undefined;
+  const incomingVersion = typeof incoming.updateTime === 'number' ? incoming.updateTime : undefined;
+  if (prevVersion === undefined || incomingVersion === undefined) return true;
+  return incomingVersion >= prevVersion;
+}
+
 function mergeLiveMessageLists(
   existing: readonly StructuredHistoryMessage[],
   incoming: readonly StructuredHistoryMessage[],
   cardFenceBaseline?: ReadonlyMap<string, number>,
+  /** True when a chat-wide pending fence is known to be active at merge time. */
+  fenceActive = false,
 ): StructuredHistoryMessage[] {
   const merged = new Map<string, { message: StructuredHistoryMessage; order: number }>();
   const senderPresentation = new Map<string, Pick<StructuredHistoryMessage, 'senderName' | 'senderAvatar' | 'avatarUrl'>>();
@@ -306,7 +327,8 @@ function mergeLiveMessageLists(
     // authority. Once the fence clears (delivery aborted/resolved), an
     // authoritative unflagged projection replaces it. The list path re-redacts
     // while the fence is active, so an unflagged incoming reliably means cleared.
-    if (previousFenceOnly && !incomingDurableProtected && !incomingFenceOnly && previous) {
+    if (previousFenceOnly && !incomingDurableProtected && !incomingFenceOnly && previous
+      && !fenceActive && incomingClearsFence(previous, message)) {
       // Raw authoritative projection wins; drop the transient fence marker so
       // the cleared row is ordinary again (spread would otherwise retain it).
       const cleared = mergeMessagePresentation(previous, message);
@@ -407,6 +429,7 @@ function reconcileRemoteMessageWithMemory(
   current: StructuredHistoryMessage,
   remote: StructuredHistoryMessage,
   cardFenceBaseline?: ReadonlyMap<string, number>,
+  fenceActive = false,
 ): StructuredHistoryMessage {
   const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
   const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
@@ -423,9 +446,9 @@ function reconcileRemoteMessageWithMemory(
   // A response already in flight when an edit/recall arrives is a stale snapshot,
   // not authority to roll it back. Equal/newer remote versions still enrich.
   if (currentIsNewer || recallIsNewer || editMissingRemotely || exactCardWouldDowngrade) {
-    return mergeLiveMessageLists([remote], [current], cardFenceBaseline)[0]!;
+    return mergeLiveMessageLists([remote], [current], cardFenceBaseline, fenceActive)[0]!;
   }
-  return mergeLiveMessageLists([current], [remote], cardFenceBaseline)[0]!;
+  return mergeLiveMessageLists([current], [remote], cardFenceBaseline, fenceActive)[0]!;
 }
 
 function stripLiveTail(message: StructuredHistoryMessage): StructuredHistoryMessage {
@@ -438,6 +461,7 @@ function reconcileRemotePage(
   current: readonly StructuredHistoryMessage[],
   remote: readonly StructuredHistoryMessage[],
   cardFenceBaseline?: ReadonlyMap<string, number>,
+  fenceActive = false,
 ): StructuredHistoryMessage[] {
   const currentById = new Map(current.map(message => [message.messageId, message]));
   const reconciled = remote.map(remoteMessage => {
@@ -445,7 +469,7 @@ function reconcileRemotePage(
     // A remote page that contains this id confirms it; it is no longer an
     // unconfirmed live tail, even when the local version wins on content.
     return stripLiveTail(existing
-      ? reconcileRemoteMessageWithMemory(existing, remoteMessage, cardFenceBaseline)
+      ? reconcileRemoteMessageWithMemory(existing, remoteMessage, cardFenceBaseline, fenceActive)
       : remoteMessage);
   });
   const remoteIds = new Set(reconciled.map(message => message?.messageId).filter(Boolean));
@@ -673,7 +697,7 @@ export class DaemonSessionHistoryCache {
     deferredCardCount?: unknown;
     deferredCardIds?: unknown;
     messages?: unknown;
-  }, options: { cardFenceBaseline?: ReadonlyMap<string, number> } = {}): Promise<boolean> {
+  }, options: { cardFenceBaseline?: ReadonlyMap<string, number>; fenceActive?: boolean } = {}): Promise<boolean> {
     const run = async (): Promise<boolean> => {
       if (!Array.isArray(body.messages)) return false;
       for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -689,6 +713,7 @@ export class DaemonSessionHistoryCache {
           previous,
           body.messages as StructuredHistoryMessage[],
           options.cardFenceBaseline,
+          options.fenceActive === true,
         );
         const visibleIds = new Set(messages.map(message => message.messageId));
         const deferredCardIds = [...new Set([
@@ -858,7 +883,9 @@ export class DaemonSessionHistoryCache {
     session: SessionHistorySessionRecord,
     larkAppId: string,
     messageId: string,
+    options: { transientFence?: boolean } = {},
   ): Promise<boolean> {
+    const wantFence = options.transientFence === true;
     const run = async (): Promise<boolean> => {
       for (let attempt = 0; attempt < 4; attempt += 1) {
         const versionRecord = this.writeVersionFor(session.sessionId);
@@ -872,12 +899,16 @@ export class DaemonSessionHistoryCache {
         if (index < 0) return false;
         const target = messages[index]!;
         if (target.protectedRedacted === true) {
-          // Already folded in the snapshot; still make sure any pending
-          // protected projection is durable before reporting success.
+          // Already durably folded; durable protection is stronger than a fence.
+          // Still make sure any pending projection is durable before success.
+          return this.flushSessionNow(session.sessionId);
+        }
+        if (wantFence && target.protectionFence === true) {
+          // Already a transient fence mask; persist it durably for the window.
           return this.flushSessionNow(session.sessionId);
         }
         const nextMessages = [...messages];
-        nextMessages[index] = toProtectedProjection(target);
+        nextMessages[index] = toProtectedProjection(target, wantFence);
         const stored = this.store(session, larkAppId, { ...current, messages: nextMessages });
         if (!stored) return false;
         // The fold is a security boundary: resolve only once the protected

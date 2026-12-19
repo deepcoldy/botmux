@@ -933,6 +933,127 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(openRow.reactions).toBeTruthy();
   });
 
+  it('withholds reaction operators for fence-only rows on a fresh page while the fence is active', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-fence-rx',
+      chatId: 'oc_frx',
+      rootMessageId: 'om_root_frx',
+      scope: 'thread',
+      larkAppId: 'cli_frx',
+    };
+    const listSpy = vi.fn(async () => ({
+      messages: [
+        {
+          message_id: 'om_fence_rx',
+          msg_type: 'text',
+          create_time: '1732950000000',
+          root_id: 'om_root_frx',
+          sender: { id: 'ou_u', sender_type: 'user' },
+          body: { content: JSON.stringify({ text: '[受保护的查询结果：仅可查询脱敏投递状态]' }) },
+          __protectionFence: true,
+        },
+        {
+          message_id: 'om_open_frx',
+          msg_type: 'text',
+          create_time: '1732950010000',
+          root_id: 'om_root_frx',
+          sender: { id: 'ou_u', sender_type: 'user' },
+          body: { content: JSON.stringify({ text: 'open' }) },
+        },
+      ],
+      hasMore: false,
+    }));
+    const reactionSpy = vi.fn(async (_appId: string, mid: string) => [
+      { emojiType: 'THUMBSUP', operatorId: `OPERATOR_SECRET_${mid}`, operatorType: 'user' },
+    ]);
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-fence-rx' ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => undefined,
+      errorText: e => String(e),
+      listSessionMessagesPage: listSpy as any,
+      listMessageReactions: reactionSpy as any,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+    };
+    const r = makeMockRes();
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-fence-rx/history?includeReactions=1'),
+      r.res,
+      'sess-fence-rx',
+      deps,
+    );
+    expect(r.status).toBe(200);
+    const data = r.json();
+    expect(reactionSpy).not.toHaveBeenCalledWith('cli_frx', 'om_fence_rx', expect.anything());
+    expect(reactionSpy).toHaveBeenCalledWith('cli_frx', 'om_open_frx', expect.anything());
+    expect(JSON.stringify(data)).not.toContain('OPERATOR_SECRET_om_fence_rx');
+    const fenceRow = data.messages.find((m: any) => m.messageId === 'om_fence_rx');
+    expect(fenceRow.reactions).toEqual([]);
+    expect(fenceRow.protectionFence).toBe(true);
+  });
+
+  it('redacts first-paint resolved cards before writing a snapshot or response', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-first-redact', chatId: 'oc_fr', scope: 'thread',
+      rootMessageId: 'om_root_fr', larkAppId: 'cli_fr',
+    };
+    const rawSimplified = JSON.stringify({ elements: [[{ tag: 'text', text: '请升级至最新版本客户端' }]] });
+    const listSpy = vi.fn(async () => ({
+      messages: [{
+        message_id: 'om_first_secret',
+        msg_type: 'interactive',
+        create_time: '1732950000000',
+        root_id: 'om_root_fr',
+        sender: { id: 'cli_fr', sender_type: 'app' },
+        body: { content: rawSimplified },
+      }],
+      hasMore: false,
+    }));
+    const resolveSpy = vi.fn(async () => ({
+      text: 'resolved secret card',
+      structuredContent: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'FIRST_PAINT_SECRET' }] } }),
+    }));
+    const redactCardMessage = vi.fn((raw: { message_id: string; body: { content: string } }) => {
+      if (raw.message_id === 'om_first_secret') return { msg_type: 'text', body: { content: 'masked-first-paint' } };
+      return raw;
+    });
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: id => (id === 'sess-first-redact' ? session : undefined),
+      resolveAppId: s => s.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => undefined,
+      errorText: e => String(e),
+      listSessionMessagesPage: listSpy as any,
+      resolveMergedCardContent: resolveSpy as any,
+      redactCardMessage,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      historyCache: { read: vi.fn(async () => undefined), storeRemote: vi.fn(async () => true) } as any,
+    };
+    try {
+      const r = makeMockRes();
+      await handleSessionHistoryGet(
+        makeMockReq('/api/sessions/sess-first-redact/history?cache=prefer'),
+        r.res, 'sess-first-redact', deps,
+      );
+      expect(r.status).toBe(200);
+      // The resolver ran and the redactor was applied to its full card.
+      expect(resolveSpy).toHaveBeenCalled();
+      expect(redactCardMessage).toHaveBeenCalled();
+      expect(JSON.stringify(r.json())).not.toContain('FIRST_PAINT_SECRET');
+      // No resolved-card snapshot may be positively cached for the withheld card.
+      expect(getCardSnapshotEntry('om_first_secret')).toBeUndefined();
+      const row = r.json().messages.find((m: any) => m.messageId === 'om_first_secret');
+      expect(JSON.stringify(row)).not.toContain('FIRST_PAINT_SECRET');
+    } finally {
+      deleteCardSnapshot('om_first_secret');
+    }
+  });
+
   it('filters protected ids via the default global cache when deps omit historyCache (production shape)', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-prod-rx-default',

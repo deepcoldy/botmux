@@ -708,6 +708,43 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(row?.protectedRedacted).toBe(true);
   });
 
+  it('does not let a pre-fence older page clear an active fence mask', async () => {
+    const directory = tempDirectory();
+    const current = session('s-fence-stale');
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    // Raw v100 cached before the fence.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ messageId: 'om_fs', msgType: 'text', content: 'PRE_FENCE_RAW_SECRET', createTime: 100, updateTime: 100 }],
+    });
+    // Fence mask at v200.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ messageId: 'om_fs', msgType: 'text', content: '[mask]', createTime: 100, updateTime: 200, protectionFence: true }],
+    });
+    // Replay the stale pre-fence v100 page (the route would pass fenceActive
+    // too; the version guard alone must already reject the older page).
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ messageId: 'om_fs', msgType: 'text', content: 'PRE_FENCE_RAW_SECRET', createTime: 100, updateTime: 100 }],
+    }, { fenceActive: true });
+    let row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[]).find(m => m.messageId === 'om_fs')!;
+    expect(row.content).not.toContain('PRE_FENCE_RAW_SECRET');
+    expect(row.protectionFence).toBe(true);
+
+    // An equal-version page is still blocked while the fence is active.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ messageId: 'om_fs', msgType: 'text', content: 'PRE_FENCE_RAW_SECRET', createTime: 100, updateTime: 200 }],
+    }, { fenceActive: true });
+    row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[]).find(m => m.messageId === 'om_fs')!;
+    expect(row.content).not.toContain('PRE_FENCE_RAW_SECRET');
+
+    // Once the fence is inactive, an equal/newer authoritative page clears it.
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ messageId: 'om_fs', msgType: 'text', content: 'POST_FENCE_PUBLIC', createTime: 100, updateTime: 200 }],
+    }, { fenceActive: false });
+    row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[]).find(m => m.messageId === 'om_fs')!;
+    expect(row.content).toContain('POST_FENCE_PUBLIC');
+    expect(row.protectionFence).toBeUndefined();
+  });
+
   it('preserves a full card for an equal-version remote simplified projection (positive control)', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
