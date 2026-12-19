@@ -124,7 +124,7 @@ async function capture(page: Page, name: string, options: { fullPage?: boolean; 
 }
 
 const scopeTab = (page: Page, label: '飞书' | '企业微信') => page.locator('.cz-scope-tabs [role=tab]', {hasText: label});
-const row = (page: Page, key: string) => page.locator('.cz-frag', {has: page.locator('.cz-frag-key', {hasText: key})});
+const row = (page: Page, key: string) => page.locator(`[data-fragment-key="${key}"]`);
 const mutationCalls = (calls: ApiCall[]) => calls.filter(call => call.method !== 'GET' && !call.path.startsWith('/api/customization/preview'));
 const previewCalls = (calls: ApiCall[], scope?: 'wecom') => calls.filter(call => call.path.startsWith('/api/customization/preview') && (scope ? urlScope(call.path) === scope : !urlScope(call.path)));
 const urlScope = (path: string) => new URL(`http://x${path}`).searchParams.get('scope') ?? undefined;
@@ -135,7 +135,7 @@ async function confirmDiscardIfPresent(page: Page): Promise<void> {
   if (await button.count()) await button.click();
 }
 async function revealRow(page: Page, key: string): Promise<void> {
-  if (await row(page, key).count()) return;
+  if (await row(page, key).locator('.cz-frag-text').isVisible().catch(() => false)) return;
   const drawer = page.locator('.cz-inactive-toggle');
   if (await drawer.count()) await drawer.click();
   const target = row(page, key);
@@ -143,7 +143,15 @@ async function revealRow(page: Page, key: string): Promise<void> {
   const jump = target.locator('button', {hasText: '切到此场景预览'});
   if (await jump.count()) {
     await jump.click();
-    await row(page, key).waitFor();
+    await expect.poll(async () => {
+      try {
+        const current = row(page, key);
+        return await current.getAttribute('data-scenario-active') === 'true'
+          && await current.locator('.cz-frag-text').isVisible();
+      } catch {
+        return false;
+      }
+    }).toBe(true);
   }
 }
 function contrastRatio(color: string, background: string): { ratio: number; alpha: number } {
@@ -544,7 +552,7 @@ describe('customization scenario workbench in a real browser', () => {
     }
   });
 
-  it('keeps selected tabs and primary actions readable in both themes and shows Per-Turn terminology', async () => {
+  it('keeps selected tabs and primary actions readable in both themes and renders the active follow-up fragment', async () => {
     const {page, errors} = await openPage(1440, {lark: 1, wecom: 0});
     try {
       await row(page, 'ai.routing.intro').locator('.cz-frag-text').click();
@@ -557,8 +565,9 @@ describe('customization scenario workbench in a real browser', () => {
         }
       }
       await page.locator('.cz-stage-tab', {hasText: '每条新消息'}).click();
-      await page.getByText('Per-Turn 系统提醒（默认内联版）', {exact: true}).waitFor();
-      expect(await page.getByText('续轮提醒', {exact: false}).count()).toBe(0);
+      const reminder = page.locator('[data-fragment-key="ai.followup.reminder_hook"]');
+      await reminder.waitFor();
+      await expect.poll(() => reminder.getAttribute('data-scenario-active')).toBe('true');
       expect(errors).toEqual([]);
     } finally {
       await page.close();

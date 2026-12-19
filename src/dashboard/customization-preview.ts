@@ -12,6 +12,12 @@ import {
 import type { CliId } from '../adapters/cli/types.js';
 import { lookupCliDisplayName } from '../adapters/cli/display-names.js';
 import { buildBotmuxSystemPromptText } from '../adapters/cli/shared-hints.js';
+import { buildMojoPromptPreamble } from '../adapters/backend/mojo-prompt.js';
+import {
+  builtinSkillBlockForInjectsSessionContext,
+  nativeGatewayAskHintBlock,
+} from '../skills/injection-mode.js';
+import { escapeXmlAttr, escapeXmlTagLikeTokens, escapeXmlText } from '../utils/xml.js';
 import {
   buildFollowUpBlocks,
   buildHookEnvelope,
@@ -75,6 +81,7 @@ export interface CustomizationPreviewChannel {
 export interface CustomizationPreviewResult {
   stage: PromptStage;
   locale: Locale;
+  scope: CustomizationScope;
   scenario: CustomizationPreviewScenario;
   hookMode: boolean;
   pathSummary: string;
@@ -176,7 +183,7 @@ function channel(
 /** Which generated block a curated fragment renders into. This is attribution
  * only; block text and branch selection still come from session-manager. */
 const FRAGMENT_BLOCK_SOURCES: Readonly<Record<string, readonly string[]>> = {
-  routing_system: ['routing'],
+  routing_system: ['routing', 'skill'],
   routing_shell: ['routing'],
   identity: ['identity'],
   available_bots: ['availableBots'],
@@ -189,19 +196,35 @@ const FRAGMENT_BLOCK_SOURCES: Readonly<Record<string, readonly string[]>> = {
   group_task: ['groupJoin'],
   whiteboard_block: ['whiteboard'],
   whiteboard_hints: ['routing'],
-  followup: ['reminder', 'formatting'],
+  followup: ['reminder', 'formatting', 'attentionPolicy'],
   xpi_replay: ['userMessage'],
 };
 
-function makeBlockKeyResolver(catalog: readonly PromptFragmentSpec[], stage: PromptStage, recorded: readonly string[]) {
+interface RecordedPromptKey {
+  key: string;
+  text: string;
+}
+
+function renderedTextVariants(text: string): string[] {
+  return unique([
+    text, text.trim(), escapeXmlTagLikeTokens(text), escapeXmlText(text), escapeXmlAttr(text),
+  ]).filter(Boolean);
+}
+
+function makeBlockKeyResolver(catalog: readonly PromptFragmentSpec[], stage: PromptStage, recorded: readonly RecordedPromptKey[]) {
   const byKey = new Map(catalog.map(spec => [spec.key, spec]));
-  const known = unique(recorded).filter(key => {
+  const textByKey = new Map<string, string[]>();
+  for (const entry of recorded) {
+    textByKey.set(entry.key, unique([...(textByKey.get(entry.key) ?? []), ...renderedTextVariants(entry.text)]));
+  }
+  const known = [...textByKey.keys()].filter(key => {
     const spec = byKey.get(key);
     return spec && inStage(spec, stage);
   });
-  return (blockKey: string): string[] => known.filter(key => {
+  return (blockKey: string, blockText: string): string[] => known.filter(key => {
     const spec = byKey.get(key)!;
-    return FRAGMENT_BLOCK_SOURCES[spec.block]?.includes(blockKey) === true;
+    if (FRAGMENT_BLOCK_SOURCES[spec.block]?.includes(blockKey) !== true) return false;
+    return (textByKey.get(key) ?? []).some(text => blockText.includes(text));
   });
 }
 
@@ -242,7 +265,11 @@ function inactiveReason(
     if (key === 'wecom.task.attachments' && !scenario.attachments) return '本轮没有附件';
     if (key === 'wecom.task.forwarded_chat') return '本轮没有转发的群聊记录';
   }
-  if (scenario.promptInjection === 'none') return '零注入模式：框架提示词全部抑制';
+  if (scenario.promptInjection === 'none') {
+    if (stage === 'send') return '零注入不抑制 send 终端反馈；当前回执分支未命中';
+    if (scope === 'wecom') return '零注入仅抑制专用 core 通用提示；该网关或核心片段当前未生效';
+    return '零注入模式：核心会话框架提示词已抑制';
+  }
   if (stage === 'send') {
     if (scenario.replyDelivery === 'transcript') return '自动转发 transcript 的普通 send 回执不追加提示';
     if (key === 'ai.send.after_success_unified') {
@@ -250,6 +277,10 @@ function inactiveReason(
     }
     const ownKind = key.endsWith('_hint') ? 'final' : key.endsWith('_auxiliary') ? 'auxiliary' : 'progress';
     return `当前预览的是 ${scenario.sendKind} 回执，此为 ${ownKind} 分支`;
+  }
+  if (scenario.cliId === 'mojo'
+    && ['routing_system', 'routing_shell', 'identity', 'whiteboard_hints', 'credentials'].includes(spec.block)) {
+    return 'Mojo 使用 MojoBackend.decorate 的 operator / skill / 格式提示，不注入通用 routing、identity 或凭证系统提示';
   }
   if (spec.block === 'routing_system' && !injectsSessionContext && !key.startsWith('ai.credentials.')) {
     return '当前 CLI 走 Shell 首轮内联路径，不注入系统提示版';
@@ -306,11 +337,13 @@ function inactiveReason(
   }
   if (key === 'ai.followup.reminder_no_transport') return '当前是有传输的普通会话，不是 no-transport 程序会话';
   if (key === 'ai.followup.reminder_native_gateway') return '当前不是原生通道网关的 no-transport 会话';
-  if (scenario.replyDelivery === 'transcript' && spec.block === 'followup' && key !== 'ai.followup.feishu_safe_emphasis') {
+  if (scenario.replyDelivery === 'transcript' && spec.block === 'followup'
+    && key !== 'ai.followup.feishu_safe_emphasis' && key !== 'ai.followup.attention_unsupported') {
     return '自动转发 transcript 模式不注入 Per-Turn 发送提醒';
   }
   if (key === 'ai.followup.reminder_hook' && !hookMode) return '当前为 PTY 内联模式，未走 Hook 离带注入';
-  if (spec.block === 'followup' && hookMode && key !== 'ai.followup.feishu_safe_emphasis') return '当前走 Hook，其他Per-Turn 系统提醒措辞不注入';
+  if (spec.block === 'followup' && hookMode && key !== 'ai.followup.feishu_safe_emphasis'
+    && key !== 'ai.followup.attention_unsupported') return '当前走 Hook，其他Per-Turn 系统提醒措辞不注入';
   const forced = (conditionKey: string): boolean | undefined => state.enabled ? state.conditionalLines?.[conditionKey] : undefined;
   if (key === 'ai.routing.no_visible_output_ok' || key === 'ai.shell.no_visible_output_ok') {
     const condition = forced('ai.routing.no_visible_output_ok');
@@ -338,10 +371,17 @@ function inactiveReason(
 
 function previewPathSummary(stage: PromptStage, scenario: CustomizationPreviewScenario, injects: boolean, hook: boolean, scope: CustomizationScope): string {
   const cliLabel = scenario.cliId === 'claude-code' ? 'Claude Code' : scenario.cliId === 'traex' ? 'TraeX' : lookupCliDisplayName(scenario.cliId) ?? scenario.cliId;
-  if (scenario.promptInjection === 'none') return '零注入模式：框架提示词全部抑制；仅用户原文与必要附件元数据进入 PTY。';
+  if (scenario.promptInjection === 'none') {
+    if (stage === 'send') return '零注入仅抑制核心会话提示；botmux send 成功后的终端反馈仍按回复模式展示。';
+    if (scope === 'wecom') return '零注入仅抑制专用 core 的通用会话提示；企业微信网关的 <botmux_task> 可信说明仍保留。';
+    return '零注入模式：核心会话框架提示词已抑制；仅用户原文与必要附件元数据进入 PTY。';
+  }
   if (stage === 'send') return scenario.replyDelivery === 'transcript'
     ? '发送之后：transcript 普通 send 只保留事实回执，不追加框架提示。'
     : '发送之后：botmux send 的后续指令经终端回显交给模型。';
+  if (scenario.cliId === 'mojo') {
+    return `Mojo · ${stage === 'new' ? '会话开始' : '每条新消息'}：MojoBackend.decorate 每轮前置 operator / skill / 格式提示，用户原文与本轮上下文随后进入同一请求。`;
+  }
   const prefix = scope === 'wecom' ? '企业微信网关指令 + 专用 core' : cliLabel;
   if (stage === 'new' && injects) {
     return `${prefix} · 会话开始：系统规则走系统提示参数（Claude Code 为 --append-system-prompt）${hook ? '，本轮上下文走 UserPromptSubmit Hook（终端不可见）' : ''}，用户原文走 PTY${hook ? '' : '内联信封'}。`;
@@ -387,6 +427,28 @@ function renderWecomGateway(
   return { text, keys };
 }
 
+function previewBuiltinSkillBlock(input: {
+  scope: CustomizationScope;
+  cliId: CliId;
+  locale: Locale;
+  whiteboard: boolean;
+}): string | undefined {
+  const { scope, cliId, locale, whiteboard } = input;
+  if (cliId === 'claude-code') return undefined;
+  // A native gateway core offers no built-in skills. Every system-prompt CLI
+  // except Claude (which takes questions through its hook) receives the same
+  // ask-hint fallback as the live adapters/helper.
+  if (scope === 'wecom') return nativeGatewayAskHintBlock(locale);
+  if (cliId === 'pi' || cliId === 'oh-my-pi') return undefined;
+  if (!['mojo', 'codebuddy', 'qodercli', 'genius', 'grok'].includes(cliId)) return undefined;
+  return builtinSkillBlockForInjectsSessionContext(undefined, locale, {
+    asksViaHook: false,
+    whiteboardEnabled: whiteboard,
+    hasRoutingBlock: cliId !== 'mojo',
+    launch: { cliId, backendType: cliId === 'mojo' ? 'mojo' : 'pty' },
+  });
+}
+
 export function buildCustomizationPreview(input: {
   stage: PromptStage;
   locale: Locale;
@@ -401,8 +463,8 @@ export function buildCustomizationPreview(input: {
   const adapter = createCliAdapterSync(scenario.cliId);
   const injects = adapter.injectsSessionContext === true;
   const hookMode = scenario.promptInjection !== 'none'
-    && adapter.supportsInvisiblePromptHook === true
-    && (scenario.envelopeMode === 'hook' || (scenario.envelopeMode === 'auto' && scenario.cliId === 'claude-code'));
+    && scenario.envelopeMode !== 'inline'
+    && adapter.supportsInvisiblePromptHook === true;
   const channels: CustomizationPreviewChannel[] = [];
 
   if (stage === 'send') {
@@ -434,25 +496,39 @@ export function buildCustomizationPreview(input: {
       crossPrincipalInterruption: scenario.crossPrincipalInterruption,
     };
     const systemKeys: string[] = [];
-    const systemText = stage === 'new' && injects && scenario.promptInjection === 'default'
-      ? runWithPromptPreview({ state, skillBodies, onKey: key => systemKeys.push(key) }, () => buildBotmuxSystemPromptText({
-        locale,
-        botName: scope === 'wecom' ? undefined : 'Preview Bot',
-        botOpenId: scope === 'wecom' ? undefined : 'ou_preview_bot',
-        noTransport: scope === 'wecom',
-        attentionSendSupported: scenario.attentionSend,
-        triggerUserAuth: preview.triggerUserAuth,
-        larkToolAppId: preview.larkToolAppId,
-        replyDelivery: scenario.replyDelivery,
-        solo: scenario.chatMode !== 'group-multi-bot',
-        cliId: scenario.cliId,
-        featureOverrides,
-      }))
+    const mojoPreamble = scenario.cliId === 'mojo' && scenario.promptInjection === 'default';
+    const sharedSystemPrompt = stage === 'new' && injects && scenario.cliId !== 'mojo'
+      && scenario.promptInjection === 'default';
+    const systemText = mojoPreamble || sharedSystemPrompt
+      ? runWithPromptPreview({ state, skillBodies, onKey: key => systemKeys.push(key) }, () => {
+        const builtinSkillBlock = previewBuiltinSkillBlock({
+          scope, cliId: scenario.cliId, locale, whiteboard: scenario.whiteboard,
+        });
+        if (mojoPreamble) return buildMojoPromptPreamble({ builtinSkillBlock });
+        return buildBotmuxSystemPromptText({
+          locale,
+          botName: scope === 'wecom' ? undefined : 'Preview Bot',
+          botOpenId: scope === 'wecom' ? undefined : 'ou_preview_bot',
+          noTransport: scope === 'wecom',
+          attentionSendSupported: scenario.attentionSend,
+          triggerUserAuth: preview.triggerUserAuth,
+          larkToolAppId: preview.larkToolAppId,
+          replyDelivery: scenario.replyDelivery,
+          solo: scenario.chatMode !== 'group-multi-bot',
+          cliId: scenario.cliId,
+          featureOverrides,
+          builtinSkillBlock,
+        });
+      })
       : '';
-    const system = channel('system-prompt', injects && scenario.cliId === 'claude-code'
-      ? '--append-system-prompt · 系统规则'
-      : 'CLI 系统提示参数 · 系统规则', 'system-prompt', systemText,
-    unique(systemKeys).filter(k => byKey.has(k) && inStage(byKey.get(k)!, stage)));
+    const system = channel(
+      mojoPreamble ? 'mojo-preamble' : 'system-prompt',
+      mojoPreamble ? 'MojoBackend.decorate · 每轮前置提示'
+        : injects && scenario.cliId === 'claude-code' ? '--append-system-prompt · 系统规则'
+          : 'CLI 系统提示参数 · 系统规则',
+      'system-prompt', systemText,
+      unique(systemKeys).filter(k => byKey.has(k) && inStage(byKey.get(k)!, stage)),
+    );
     if (system) channels.push(system);
 
     if (scope === 'wecom') {
@@ -462,7 +538,7 @@ export function buildCustomizationPreview(input: {
       if (gatewayChannel) channels.push(gatewayChannel);
     }
 
-    const blockKeys: string[] = [];
+    const blockKeys: RecordedPromptKey[] = [];
     const attachments = scenario.attachments && scope !== 'wecom' ? [SAMPLE_ATTACHMENT] : undefined;
     const mentions: LarkMention[] | undefined = undefined;
     const availableBots = scenario.chatMode === 'group-multi-bot' && scope !== 'wecom' ? SAMPLE_BOTS : undefined;
@@ -477,7 +553,7 @@ export function buildCustomizationPreview(input: {
       turnId: 'preview_turn',
       sessionBackendType: 'pty' as const,
     };
-    const blocks = runWithPromptPreview({ state, skillBodies, onKey: key => blockKeys.push(key) }, () => stage === 'new'
+    const blocks = runWithPromptPreview({ state, skillBodies, onKey: (key, renderedText) => blockKeys.push({ key, text: renderedText }) }, () => stage === 'new'
       ? buildNewTopicBlocks(
         text, SAMPLE_SESSION_ID, scenario.cliId, undefined, attachments, mentions, availableBots,
         undefined, scope === 'wecom' ? undefined : { name: 'Preview Bot', openId: 'ou_preview_bot' },
@@ -498,10 +574,10 @@ export function buildCustomizationPreview(input: {
       const ptyBlocks = hookMode ? typed.filter(block => !NEW_TOPIC_ENVELOPE_KEYS.has(block.key)) : typed;
       const hookText = hookMode ? buildHookEnvelope(typed, NEW_TOPIC_ENVELOPE_KEYS) : '';
       const hook = channel('opening-hook', 'UserPromptSubmit Hook · additionalContext（终端不可见）', 'hook-additional-context', hookText,
-        hookBlocks.flatMap(block => resolveBlockKeys(block.key)));
+        hookBlocks.flatMap(block => resolveBlockKeys(block.key, block.text)));
       if (hook) channels.push(hook);
       const pty = channel('opening-pty', hookMode ? 'PTY · 用户原文与稳定上下文' : 'PTY · 首轮完整内联输入', 'pty-inline',
-        ptyBlocks.map(block => block.text).join('\n\n'), ptyBlocks.flatMap(block => resolveBlockKeys(block.key)));
+        ptyBlocks.map(block => block.text).join('\n\n'), ptyBlocks.flatMap(block => resolveBlockKeys(block.key, block.text)));
       if (pty) channels.push(pty);
     } else {
       const typed = blocks as Array<{ key: FollowUpBlockKey; text: string }>;
@@ -509,10 +585,10 @@ export function buildCustomizationPreview(input: {
       const ptyBlocks = hookMode ? typed.filter(block => !FOLLOW_UP_ENVELOPE_KEYS.has(block.key)) : typed;
       const hookText = hookMode ? buildHookEnvelope(typed, FOLLOW_UP_ENVELOPE_KEYS) : '';
       const hook = channel('followup-hook', 'UserPromptSubmit Hook · additionalContext（终端不可见）', 'hook-additional-context', hookText,
-        hookBlocks.flatMap(block => resolveBlockKeys(block.key)));
+        hookBlocks.flatMap(block => resolveBlockKeys(block.key, block.text)));
       if (hook) channels.push(hook);
       const pty = channel('followup-pty', hookMode ? 'PTY · 用户原文与稳定上下文' : 'PTY · 本轮完整内联输入', 'pty-inline',
-        ptyBlocks.map(block => block.text).join('\n\n'), ptyBlocks.flatMap(block => resolveBlockKeys(block.key)));
+        ptyBlocks.map(block => block.text).join('\n\n'), ptyBlocks.flatMap(block => resolveBlockKeys(block.key, block.text)));
       if (pty) channels.push(pty);
     }
   }
@@ -525,7 +601,7 @@ export function buildCustomizationPreview(input: {
     inactiveReasons[spec.key] = inactiveReason(spec, scenario, stage, scope, state, injects, hookMode);
   }
   return {
-    stage, locale, scenario, hookMode,
+    stage, locale, scope, scenario, hookMode,
     pathSummary: previewPathSummary(stage, scenario, injects, hookMode, scope),
     activeKeys, inactiveReasons, channels,
   };

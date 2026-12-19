@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -9,6 +9,11 @@ import { invalidateCustomizationCache, readCustomizationState } from '../src/ser
 import { runWithPromptPreview, setPromptOverrideResolver, t } from '../src/i18n/index.js';
 import { PROMPT_FRAGMENTS } from '../src/skills/prompt-fragments.js';
 import { wecomCustomizationFragments } from '../src/im/wecom/contract/prompt-fragments.js';
+import {
+  CODEX_INVISIBLE_PROMPT_HOOK_MIN_VERSION,
+  invalidateCodexInvisiblePromptHookVersionCache,
+} from '../src/adapters/cli/codex.js';
+import { builtinSkillBlockForInjectsSessionContext } from '../src/skills/injection-mode.js';
 
 let tmp: string;
 let previousDataDir: string | undefined;
@@ -24,6 +29,7 @@ afterEach(() => {
   if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
   else process.env.SESSION_DATA_DIR = previousDataDir;
   invalidateCustomizationCache();
+  invalidateCodexInvisiblePromptHookVersionCache();
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -86,7 +92,7 @@ describe('customization preview API: real Feishu prompt channels', () => {
   });
 
   it('uses the production Shell opening path for Codex instead of inventing a system-prompt channel', async () => {
-    const result = await preview({ cliId: 'codex' });
+    const result = await preview({ cliId: 'codex', envelopeMode: 'inline' });
     expect(result.status).toBe(200);
     expect(kinds(result.body)).toEqual(['pty-inline']);
     expect(result.body.activeKeys).toContain('ai.shell.intro');
@@ -137,6 +143,50 @@ describe('customization preview API: real Feishu prompt channels', () => {
     expect(result.body.channels[0].text).toContain('<whiteboard');
   });
 
+  it('uses the Mojo production preamble instead of inventing shared routing and identity prompts', async () => {
+    const result = await preview({ cliId: 'mojo' });
+    expect(result.status).toBe(200);
+    const preamble = result.body.channels.find((channel: any) => channel.id === 'mojo-preamble');
+    expect(preamble).toBeDefined();
+    expect(preamble.text).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+    const skillBlock = builtinSkillBlockForInjectsSessionContext(undefined, 'zh', {
+      asksViaHook: false,
+      hasRoutingBlock: false,
+      launch: { cliId: 'mojo', backendType: 'mojo' },
+    });
+    if (skillBlock) expect(preamble.text).toContain(skillBlock);
+    expect(result.body.channels.map((channel: any) => channel.text).join('\n')).not.toContain('<botmux_routing>');
+    expect(result.body.channels.map((channel: any) => channel.text).join('\n')).not.toContain('<identity>');
+    expect(result.body.activeKeys).toContain('ai.followup.feishu_safe_emphasis');
+    expect(result.body.activeKeys).not.toContain('ai.routing.intro');
+    expect(result.body.activeKeys).not.toContain('ai.identity.routing_intro');
+
+    const followup = await preview({ cliId: 'mojo' }, { stage: 'followup' });
+    expect(followup.body.channels.find((channel: any) => channel.id === 'mojo-preamble')?.text)
+      .toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+  });
+
+  it('uses the real Codex capability probe for automatic Hook preview', async () => {
+    const bin = join(tmp, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const executable = join(bin, 'codex');
+    writeFileSync(executable, `#!/bin/sh\nprintf 'codex-cli ${CODEX_INVISIBLE_PROMPT_HOOK_MIN_VERSION}\\n'\n`);
+    chmodSync(executable, 0o755);
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${bin}:${previousPath ?? ''}`;
+    invalidateCodexInvisiblePromptHookVersionCache();
+    try {
+      const result = await preview({ cliId: 'codex' }, { stage: 'followup' });
+      expect(result.status).toBe(200);
+      expect(result.body.hookMode).toBe(true);
+      expect(result.body.channels.map((channel: any) => channel.id)).toEqual(['followup-hook', 'followup-pty']);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      invalidateCodexInvisiblePromptHookVersionCache();
+    }
+  });
+
   it('shows zero injection as user input only, with every framework fragment explained', async () => {
     const result = await preview({ promptInjection: 'none', replyDelivery: 'transcript', attachments: true });
     expect(result.status).toBe(200);
@@ -146,7 +196,22 @@ describe('customization preview API: real Feishu prompt channels', () => {
     expect(result.body.channels[0].text).toContain('example.png');
     expect(result.body.channels[0].text).not.toContain('<botmux_routing>');
     expect(result.body.inactiveReasons['ai.routing.intro']).toContain('零注入模式');
-    expect(result.body.pathSummary).toContain('框架提示词全部抑制');
+  });
+
+  it('attributes the attention reminder only to channels that actually render it', async () => {
+    const key = 'ai.followup.attention_unsupported';
+    const renderedText = t(key, undefined, 'zh');
+    for (const scenario of [{ attentionSend: false }, { attentionSend: false, replyDelivery: 'transcript' }] as const) {
+      const result = await preview(scenario, { stage: 'followup' });
+      const containing = result.body.channels.filter((channel: any) => channel.text.includes(renderedText));
+      expect(containing).toHaveLength(1);
+      expect(containing[0].fragmentKeys).toContain(key);
+      for (const channel of result.body.channels) {
+        if (!channel.text.includes(renderedText)) expect(channel.fragmentKeys).not.toContain(key);
+      }
+      expect(result.body.activeKeys).toContain(key);
+      expect(result.body.inactiveReasons[key]).toBeUndefined();
+    }
   });
 
   it('uses the real post-send selector for final/progress/transcript terminal feedback', async () => {
@@ -161,6 +226,20 @@ describe('customization preview API: real Feishu prompt channels', () => {
     expect(transcript.body.channels).toEqual([]);
     expect(transcript.body.inactiveReasons['ai.send.after_success_hint']).toContain('transcript');
   });
+  it('does not claim that send feedback or the WeCom gateway is suppressed by zero injection', async () => {
+    const send = await preview({ promptInjection: 'none' }, { stage: 'send' });
+    expect(send.body.activeKeys).toContain('ai.send.after_success_hint');
+    expect(send.body.channels.find((channel: any) => channel.id === 'send-feedback')?.text).toBeTruthy();
+    expect(send.body.pathSummary).not.toContain('全部抑制');
+
+    const scoped = await call({
+      stage: 'new', locale: 'zh', scenario: { ...BASE_SCENARIO, promptInjection: 'none' },
+    }, 'wecom');
+    expect(scoped.status).toBe(200);
+    expect(scoped.body.channels.find((channel: any) => channel.id === 'wecom-task')?.text).toBeTruthy();
+    expect(scoped.body.pathSummary).not.toContain('全部抑制');
+  });
+
   it('never lets rendered draft text disappear from activeKeys or channel attribution', async () => {
     const marker = (key: string) => `MARK[${key}]END`;
     const draftOverrides = Object.fromEntries(PROMPT_FRAGMENTS.map(spec => [spec.key,
@@ -179,9 +258,12 @@ describe('customization preview API: real Feishu prompt channels', () => {
           const containing = result.body.channels.filter((channel: any) => channel.text.includes(marker(spec.key)));
           if (containing.length) {
             expect(result.body.activeKeys, `${stage}:${spec.key}`).toContain(spec.key);
-            expect(containing.some((channel: any) => channel.fragmentKeys.includes(spec.key)), `${stage}:${spec.key}`).toBe(true);
           } else {
             expect(result.body.activeKeys, `${stage}:${spec.key}`).not.toContain(spec.key);
+          }
+          for (const previewChannel of result.body.channels) {
+            expect(previewChannel.fragmentKeys.includes(spec.key), `${stage}:${spec.key}:${previewChannel.id}`)
+              .toBe(previewChannel.text.includes(marker(spec.key)));
           }
           if (result.body.activeKeys.includes(spec.key)) expect(result.body.inactiveReasons[spec.key]).toBeUndefined();
         }
@@ -268,6 +350,34 @@ describe('customization preview API: WeCom scope', () => {
     expect(scoped.body.inactiveReasons['wecom.task.channel_private']).toContain('不是');
     expect(readCustomizationState('wecom').promptOverrides).toBeUndefined();
     expect(existsSync(join(tmp, 'customizations-wecom'))).toBe(false);
+  });
+
+  it('keeps no-transport openings on the send envelope for every requested delivery mode', async () => {
+    const opening = async (replyDelivery: 'send' | 'transcript') => {
+      const result = await call({
+        stage: 'new', locale: 'zh',
+        scenario: { ...BASE_SCENARIO, cliId: 'codex', chatMode: 'dm-solo', replyDelivery, envelopeMode: 'inline' },
+      }, 'wecom');
+      expect(result.status).toBe(200);
+      return result.body.channels.find((channel: any) => channel.id === 'opening-pty')?.text;
+    };
+    const send = await opening('send');
+    const transcript = await opening('transcript');
+    expect(send).toContain('<user_message>');
+    expect(transcript).toBe(send);
+  });
+
+  it('includes the editable native ask hint for system-prompt CLIs', async () => {
+    const result = await call({
+      stage: 'new', locale: 'zh', scenario: { ...BASE_SCENARIO, cliId: 'pi' },
+    }, 'wecom');
+    expect(result.status).toBe(200);
+    const key = 'ai.native_gateway.ask_hint';
+    const system = result.body.channels.find((channel: any) => channel.id === 'system-prompt');
+    expect(system?.text).toContain(t(key, undefined, 'zh'));
+    expect(system?.fragmentKeys).toContain(key);
+    expect(result.body.activeKeys).toContain(key);
+    expect(result.body.inactiveReasons[key]).toBeUndefined();
   });
 
   it('requires the WeCom host admin and its control CSRF even though preview is read-only', async () => {

@@ -31,6 +31,12 @@ export const DEFAULT_CUSTOMIZATION_SCENARIO: CustomizationScenario = {
   promptInjection: 'default', envelopeMode: 'auto', sendKind: 'final', unifiedReply: false,
 };
 
+export function zeroInjectionPreviewNotice(stage: PromptStage, scope: 'feishu' | 'wecom'): string {
+  if (stage === 'send') return '零注入仅抑制核心会话提示；send 成功后的终端反馈仍按实际回复模式保留。';
+  if (scope === 'wecom') return '零注入仅抑制专用 core 的通用会话提示；企业微信网关的可信任务说明仍保留。';
+  return '零注入模式：核心会话框架提示词已抑制，仅保留用户原文与必要附件元数据。';
+}
+
 export interface CustomizationBotOption {
   larkAppId: string;
   botName: string;
@@ -197,7 +203,7 @@ export function CustomizationScenarioSelector(props: {
         <div className="cz-feature-selects">
           <label>Prompt 注入
             <select value={value.promptInjection} onChange={e => update('promptInjection', e.target.value as 'default' | 'none')}>
-              <option value="default">默认注入</option><option value="none">零注入（框架全抑制）</option>
+              <option value="default">默认注入</option><option value="none">零注入（抑制核心会话提示）</option>
             </select>
           </label>
           {props.stage === 'send' ? <>
@@ -211,7 +217,7 @@ export function CustomizationScenarioSelector(props: {
         </div>
       </details>
       <div className="cz-path-summary"><b>真实注入路径</b><span>{props.pathSummary ?? '正在按生产拼装器计算…'}</span>{props.loading ? <i>更新中…</i> : null}</div>
-      {value.promptInjection === 'none' ? <div className="cz-zero-banner">零注入模式：框架提示词全部抑制</div> : null}
+      {value.promptInjection === 'none' ? <div className="cz-zero-banner">{zeroInjectionPreviewNotice(props.stage, props.scope)}</div> : null}
       <div className="cz-scenario-note">{value.envelopeMode === 'inline'
         ? '正在模拟 Hook 不可用时的 PTY 内联降级；取消勾选即恢复按 CLI 能力自动展示。'
         : 'Hook / PTY 内联按 CLI 能力自动展示；真实会话仍按 Hook 安装、后端与沙盒条件安全降级。'}</div>

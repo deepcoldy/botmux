@@ -121,11 +121,12 @@ export function t(key: string, params?: Record<string, string | number>, locale?
   let tpl: string | undefined;
   const preview = currentPromptPreview();
   if (preview) {
-    preview.onKey?.(key);
     tpl = preview.state.enabled ? preview.state.promptOverrides?.[loc]?.[key] : undefined;
   } else if (promptOverrideResolver) {
     try { tpl = promptOverrideResolver(key, loc); } catch { tpl = undefined; }
   }
   if (tpl === undefined) tpl = dictionaries[loc]?.[key] ?? dictionaries.zh[key] ?? key;
-  return params ? interpolate(tpl, params) : tpl;
+  const rendered = params ? interpolate(tpl, params) : tpl;
+  preview?.onKey?.(key, rendered);
+  return rendered;
 }

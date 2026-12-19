@@ -18,8 +18,9 @@ export interface PromptPreviewContext {
   state: PromptPreviewState;
   /** Override bodies are read before entering the scope, from the same store. */
   skillBodies?: Readonly<Record<string, string | undefined>>;
-  /** Records real text lookups so the preview can report actual render order. */
-  onKey?: (key: string) => void;
+  /** Records real text lookups so the preview can report actual render order
+   * and attribute each fragment only to the block/channel containing its text. */
+  onKey?: (key: string, renderedText: string) => void;
 }
 
 const storage = new AsyncLocalStorage<PromptPreviewContext>();
@@ -39,7 +40,9 @@ export function currentPromptPreview(): PromptPreviewContext | undefined {
 export function promptPreviewText(key: string, locale: Locale, factory: string): string | undefined {
   const frame = storage.getStore();
   if (!frame) return undefined;
-  frame.onKey?.(key);
-  if (!frame.state.enabled) return factory;
-  return frame.state.promptOverrides?.[locale]?.[key] ?? factory;
+  const text = !frame.state.enabled
+    ? factory
+    : frame.state.promptOverrides?.[locale]?.[key] ?? factory;
+  frame.onKey?.(key, text);
+  return text;
 }

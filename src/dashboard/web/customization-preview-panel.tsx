@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { copyText } from './clipboard.js';
-import type { CustomizationScenario } from './customization-scenario.js';
+import { zeroInjectionPreviewNotice, type CustomizationScenario } from './customization-scenario.js';
 
 export type PreviewChannelKind = 'system-prompt' | 'hook-additional-context' | 'pty-inline' | 'terminal-echo';
 export interface PreviewChannel {
@@ -15,6 +15,7 @@ export interface PreviewChannel {
 export interface CustomizationPreviewPayload {
   stage: 'new' | 'followup' | 'send';
   locale: string;
+  scope?: 'feishu' | 'wecom';
   scenario: CustomizationScenario;
   hookMode: boolean;
   pathSummary: string;
@@ -69,7 +70,7 @@ export function CustomizationPreviewPanel(props: {
       {props.error ? <div className="cz-preview-error">预览更新失败：{props.error}（保留上一次结果）</div> : null}
       {preview ? <>
         <div className="cz-preview-total">{preview.channels.length} 个通道 · {totalChars} 字符 · 约 {totalTokens} tokens</div>
-        {preview.scenario.promptInjection === 'none' ? <div className="cz-preview-zero">零注入模式：框架提示词全部抑制</div> : null}
+        {preview.scenario.promptInjection === 'none' ? <div className="cz-preview-zero">{zeroInjectionPreviewNotice(preview.stage, preview.scope ?? 'feishu')}</div> : null}
         {preview.channels.length === 0 ? <div className="cz-preview-empty">当前场景没有附加框架提示词。</div> : null}
         {preview.channels.map(item => {
           const isOpen = expanded[item.id] ?? item.text.length <= 5000;
