@@ -62,9 +62,20 @@ function useGitShim(env: Record<string, string>): void {
     '#!/bin/sh',
     'if [ "$1" = fetch ]; then',
     '  if [ -n "$WT_TEST_FETCH_LOG" ]; then echo "$3" >> "$WT_TEST_FETCH_LOG"; fi',
+    '  if [ -n "$WT_TEST_FETCH_HOLD_READY" ] && [ ! -e "$WT_TEST_FETCH_HOLD_READY" ]; then',
+    '    touch "$WT_TEST_FETCH_HOLD_READY"',
+    '    i=0; while [ ! -e "$WT_TEST_FETCH_HOLD_GO" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
+    '  fi',
     '  if [ -n "$WT_TEST_BRANCH_ON_FETCH" ] && [ "$3" = "$WT_TEST_BRANCH_ON_FETCH" ]; then',
     `    "${real}" branch "$3" "$WT_TEST_BRANCH_AT"`,
     '  fi',
+    'fi',
+    // Records that a creation has passed its requestedAt timestamp (the
+    // timestamp is taken immediately before this call). The burst test waits
+    // for every queued creation to reach this point before releasing the held
+    // fetch, instead of relying on a fixed sleep.
+    'if [ "$1" = rev-parse ] && [ "$2" = --git-common-dir ] && [ -n "$WT_TEST_COMMON_DIR_LOG" ]; then',
+    '  echo cd >> "$WT_TEST_COMMON_DIR_LOG"',
     'fi',
     // Move a just-created branch before the old implementation can read its
     // OID back. The fixed implementation resolved the start OID beforehand.
@@ -268,15 +279,35 @@ describe('createRepoWorktree concurrency', () => {
   it('lets a burst of queued creations share one base fetch, while a later creation fetches again', async () => {
     const { repo } = makeUpstreamAndClone();
     const fetchLog = join(tempRoot, 'fetches.log');
-    useGitShim({ WT_TEST_FETCH_LOG: fetchLog });
+    const commonDirLog = join(tempRoot, 'common-dir.log');
+    const holdReady = join(tempRoot, 'fetch-hold.ready');
+    const holdGo = join(tempRoot, 'fetch-hold.go');
+    useGitShim({
+      WT_TEST_FETCH_LOG: fetchLog,
+      WT_TEST_COMMON_DIR_LOG: commonDirLog,
+      WT_TEST_FETCH_HOLD_READY: holdReady,
+      WT_TEST_FETCH_HOLD_GO: holdGo,
+    });
     const fetches = () => (existsSync(fetchLog) ? readFileSync(fetchLog, 'utf-8').trim().split('\n') : []);
+    const commonDirCalls = () => (existsSync(commonDirLog)
+      ? readFileSync(commonDirLog, 'utf-8').trim().split('\n').filter(Boolean).length
+      : 0);
 
-    await Promise.all(Array.from({ length: 6 }, () => createRepoWorktree(repo, { slug: 'burst' })));
-    // The first holder's fetch started before the others asked; the second
-    // started after all of them, so it serves every remaining one.
+    const first = createRepoWorktree(repo, { slug: 'burst' });
+    await vi.waitFor(() => expect(existsSync(holdReady)).toBe(true), { timeout: 5_000, interval: 10 });
+    const rest = Array.from({ length: 5 }, () => createRepoWorktree(repo, { slug: 'burst' }));
+    // Every creation records requestedAt immediately before its
+    // `rev-parse --git-common-dir` call. Wait for all six (the holder plus the
+    // five queued ones) before releasing the first fetch; a fixed delay cannot
+    // prove the queued requests reached that timestamp under load.
+    await vi.waitFor(() => expect(commonDirCalls()).toBeGreaterThanOrEqual(6), { timeout: 5_000, interval: 5 });
+    writeFileSync(holdGo, '');
+    await Promise.all([first, ...rest]);
+    // The first fetch started before any of the others asked, so the second
+    // lock holder fetches once; its start timestamp then postdates every
+    // remaining request's requestedAt, so they all skip it. Exactly two.
     const burst = fetches().length;
-    expect(burst).toBeGreaterThanOrEqual(1);
-    expect(burst).toBeLessThanOrEqual(2);
+    expect(burst).toBe(2);
 
     await createRepoWorktree(repo, { slug: 'later' });
     expect(fetches()).toHaveLength(burst + 1);

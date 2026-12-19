@@ -88,9 +88,21 @@ export function checkpointCodexAdoptTurns(
     // a shrunk-file restore. A passed successor deliberately advances both.
     // A legacy prior without a cursor must not acquire a late one after its
     // native input was already consumed.
-    const cursor = turn.passedBySuccessor
+    const pinnedCursor = turn.passedBySuccessor
       ? currentCursor ?? prior?.antigravityCursor
       : prior ? prior.antigravityCursor : currentCursor;
+    // Released-orphan identities are monotonic provenance, not offset/replay
+    // evidence: a release may be learned after this turn's first checkpoint
+    // (summary-DB reconciliation runs on later quiet ticks). Refresh only the
+    // identity field from the authoritative current driver set so every entry
+    // in a checkpoint carries the same bounded list and the strict cursor
+    // consensus at restore stays identical.
+    const releasedIds = currentCursor?.releasedOrphanTaskIds?.length
+      ? currentCursor.releasedOrphanTaskIds
+      : pinnedCursor?.releasedOrphanTaskIds;
+    const cursor = pinnedCursor && releasedIds?.length
+      ? { ...pinnedCursor, releasedOrphanTaskIds: [...new Set(releasedIds)].slice(-256) }
+      : pinnedCursor;
     return [{ turnId: turn.turnId, markTimeMs: turn.markTimeMs,
       ...(cursor ? { antigravityCursor: { ...cursor } } : {}),
       ...(nativeUserProof ? { nativeUserProof } : {}),

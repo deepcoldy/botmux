@@ -54,7 +54,7 @@ export function createBytedcliFailurePolicy(botAppId: string, botsPath = require
       nextAuth = { ...entry.triggerUserAuth, bytedcliOperationPolicy: target };
       entry.triggerUserAuth = nextAuth;
       return { write: true, result: undefined };
-    }, { path: botsPath, beforeCommit: check, onCommitted: () => {
+    }, { path: botsPath, beforeRenameSync: check, onCommitted: () => {
       try { getBot(botAppId).config.triggerUserAuth = nextAuth as never; } catch { /* Host CLI tests may not load the Bot registry. */ }
     } });
     if (!result.ok) throw new Error(result.reason);

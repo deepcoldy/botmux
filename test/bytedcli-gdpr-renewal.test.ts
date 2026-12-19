@@ -1,12 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createBytedcliGdprLeaseResolver } from '../src/core/bytedcli-gdpr-lease.js';
+import { createBytedcliGdprLeaseResolver, deriveBytedcliGdprDoasPaths, discoverBytedcliGdprDoas } from '../src/core/bytedcli-gdpr-lease.js';
 import { withFileLock } from '../src/utils/file-lock.js';
+import { redactChildEnv } from '../src/utils/child-env.js';
 import { BytedcliBrokerError, type BytedcliChildInvocation } from '../src/core/bytedcli-broker-process.js';
 const roots: string[] = [];
-afterEach(() => { vi.useRealTimers(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
 const token = (seconds: number) => 'e30.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64url') + '.fixture';
 function fixture(run?: (input: BytedcliChildInvocation) => Promise<any>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'gdpr-renewal-'))); roots.push(root);
@@ -70,6 +71,14 @@ it('executes the bounded host child with fixed arguments and reads only its prot
   const lease = await createBytedcliGdprLeaseResolver(f.file, { doas })('gdpr', 'machine', f.request);
   expect(lease.jwt).toBe(f.fresh); expect(readFileSync(f.file, 'utf8')).toBe(f.fresh);
 });
+it('reports executor_unavailable when the gated DoAs interpreter cannot exec', async () => {
+  const f = fixture(), executable = join(f.root, 'bad-doas');
+  writeFileSync(executable, '#!/nonexistent/interpreter\n', { mode: 0o700 }); chmodSync(executable, 0o700);
+  const doas = { ...f.options.doas, executable };
+  await expect(createBytedcliGdprLeaseResolver(f.file, { doas })('gdpr', 'machine', f.request))
+    .rejects.toMatchObject({ code: 'executor_unavailable' });
+  expect(readFileSync(f.file, 'utf8')).toBe(f.old);
+});
 it.each(['actor', 'public', 'changed-runtime'])('refuses %s before any refresh', async mode => {
   const f = fixture(); if (mode === 'public') chmodSync(f.file, 0o644);
   if (mode === 'changed-runtime') f.options.doas.stillCurrent = () => false;
@@ -109,4 +118,68 @@ it.each(['cancelled', 'timeout', 'revoked', 'replaced', 'stale-output'])('does n
   await expect(f.resolve()('gdpr', 'machine', request)).rejects.toMatchObject({ code: mode === 'cancelled' ? 'cancelled'
     : mode === 'timeout' ? 'timeout' : mode === 'revoked' ? 'authorization_revoked' : 'region_auth_required' });
   expect(readFileSync(f.file, 'utf8')).toBe(mode === 'replaced' ? 'operator-change' : f.old);
+});
+
+it('vetoes commit when the operator replaces the cache in the fsync-to-rename window', async () => {
+  const f = fixture();
+  // Emulate the real atomic writer ordering: the operator's replacement lands
+  // during the temp fsync; preRename runs after fsync; only if it returns does
+  // the rename commit the new token.
+  const write = ((file: string, data: string, opts: { preRename?: (p: string) => void }) => {
+    writeFileSync(f.file, 'operator-change');
+    opts.preRename?.(file);
+    writeFileSync(file, data);
+  }) as any;
+  const resolve = () => createBytedcliGdprLeaseResolver(f.file, { ...f.options, write });
+  await expect(resolve()('gdpr', 'machine', f.request)).rejects.toMatchObject({ code: 'region_auth_required' });
+  expect(readFileSync(f.file, 'utf8')).toBe('operator-change');
+  expect(f.calls).toHaveLength(1);
+});
+it('vetoes commit when the operator creates the cache while it was absent in the window', async () => {
+  const f = fixture(); rmSync(f.file);
+  const write = ((file: string, data: string, opts: { preRename?: (p: string) => void }) => {
+    writeFileSync(f.file, 'operator-created');
+    opts.preRename?.(file);
+    writeFileSync(file, data);
+  }) as any;
+  const resolve = () => createBytedcliGdprLeaseResolver(f.file, { ...f.options, write });
+  await expect(resolve()('gdpr', 'machine', f.request)).rejects.toMatchObject({ code: 'region_auth_required' });
+  expect(readFileSync(f.file, 'utf8')).toBe('operator-created');
+});
+it('discovers DoAs with the exact frozen paths instead of re-resolving a retargeted alias', () => {
+  const f = fixture(), root = realpathSync(f.root), actualA = join(root, 'actual-a'), actualB = join(root, 'actual-b');
+  mkdirSync(actualA, { mode: 0o700 }); mkdirSync(actualB, { mode: 0o700 });
+  const alias = join(root, 'tmp-alias'); symlinkSync(actualA, alias);
+  vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR', alias);
+  const executable = join(root, 'doas'); writeFileSync(executable, '#!/bin/sh\n', { mode: 0o700 });
+  vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_BIN', executable);
+  const paths = deriveBytedcliGdprDoasPaths(f.file);
+  unlinkSync(alias); symlinkSync(actualB, alias);
+  const doas = discoverBytedcliGdprDoas(root, paths, {});
+  expect(doas).toMatchObject({ temporaryDirectory: actualA, cacheDirectory: paths.cacheDirectory,
+    identityDirectory: paths.identityDirectory, executable });
+});
+it('canonicalizes symlinked TMPDIR and identity before renewing (the macOS /tmp shape)', async () => {
+  const f = fixture(), root = realpathSync(f.root);
+  const actual = join(root, 'actual-tmp'); mkdirSync(actual, { mode: 0o700 });
+  const alias = join(root, 'tmp-alias'); symlinkSync(actual, alias);
+  vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR', alias);
+  vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR', join(alias, 'identity'));
+  const paths = deriveBytedcliGdprDoasPaths(f.file);
+  expect(paths).toEqual({ temporaryDirectory: actual,
+    cacheDirectory: join(actual, `doas-${process.getuid?.() ?? 'unknown'}`), identityDirectory: join(actual, 'identity') });
+  const lease = await createBytedcliGdprLeaseResolver(f.file, { ...f.options,
+    doas: { ...f.options.doas, ...paths } })('gdpr', 'machine', f.request);
+  expect(lease.jwt).toBe(f.fresh);
+  expect(f.calls).toHaveLength(1);
+  expect(f.calls[0]!.env.TMPDIR).toBe(actual);
+  expect(f.calls[0]!.argv[f.calls[0]!.argv.indexOf('--identity-dir') + 1]).toBe(join(actual, 'identity'));
+});
+it('redacts host-only DoAs path variables from CLI child environments', () => {
+  expect(redactChildEnv({
+    BOTMUX_BYTEDCLI_GDPR_DOAS_BIN: '/host/doas',
+    BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR: '/host/tmp',
+    BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR: '/host/identity',
+    KEEP: 'yes',
+  })).toEqual({ KEEP: 'yes' });
 });

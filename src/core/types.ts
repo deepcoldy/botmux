@@ -1039,6 +1039,8 @@ export interface DaemonSession {
   preparingInteractiveTurn?: {
     turnId: string;
     caller: import('../types.js').TrustedCaller;
+    /** Canonical bot-owner proof completed for this exact preparation. */
+    identityRebound?: true;
     userPrompt?: string;
   };
   /** Exact scheduled turns accepted by this worker generation. */
@@ -1616,6 +1618,11 @@ export interface DaemonSession {
    *  worker re-reports proven, and that must still count as a real flip even
    *  though no prior report exists. */
   lastPublishedIdentityModel?: import('./lark-tool-binding.js').IdentityStorageModel;
+  /** Monotonic ownership token for {@link lastPublishedIdentityModel}. Bumped
+   *  on every publication-baseline write so a stale preparation that settles
+   *  after a newer turn published cannot clear the newer baseline. In-memory
+   *  like the model field; a restart starts a fresh token. */
+  lastPublishedIdentityToken?: number;
   /** Last replay outcome of the identity-decision flip handler. A successful
    *  replay moves the publication baseline (so identical reports stop
    *  flipping); recording `ok:false` lets a later report of the OTHER model

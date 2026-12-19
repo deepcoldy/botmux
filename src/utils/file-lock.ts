@@ -39,7 +39,6 @@ import {
   writeSync,
 } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   isLinuxZombie,
@@ -61,6 +60,26 @@ const MIN_STALE_AGE_MS = 100;
 // conservative grace period so crash recovery cannot deadlock forever.
 const MIN_INVALID_HOLDER_STALE_AGE_MS = 1_000;
 const STALE_CLAIM_PREFIX = '.botmux-stale-claim-';
+
+/** Interruptible retry sleep built on the GLOBAL timer. Fake-timer harnesses
+ * (Vitest and the Bun shim) patch the global `setTimeout` but not
+ * `node:timers/promises`'s timer, so using `timers/promises.delay` here makes
+ * fake-timer lock tests hang until their wall-clock timeout. Abort clears the
+ * timer and rejects with the signal reason so a cancelled waiter leaves promptly. */
+function sleepForLockRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new Error('aborted')); return; }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason ?? new Error('aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 export function isFileLockArtifactName(name: string, target: string): boolean {
   return name === `${target}.lock` || name.startsWith(STALE_CLAIM_PREFIX);
 }
@@ -976,7 +995,7 @@ export async function withFileLock<T>(
     if (Date.now() - start > maxWaitMs) {
       throw new FileLockTimeoutError(lockPath, holder?.pid, lockAgeMs);
     }
-    await delay(RETRY_BASE_MS + Math.random() * RETRY_BASE_MS, undefined, { signal: opts.signal });
+    await sleepForLockRetry(RETRY_BASE_MS + Math.random() * RETRY_BASE_MS, opts.signal);
   }
 }
 

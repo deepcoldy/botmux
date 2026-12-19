@@ -3,11 +3,24 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, s
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { parse as parseToml } from 'smol-toml';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
+import { CONSTRAINED_CODEX_CONFIG } from '../src/services/constrained-invocation/codex-profile.js';
 import { ANALYZER_TIMEOUT_MS, analyzerFor, currentBotCliUnavailableReason, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
 
 const deps = vi.hoisted(() => ({ spawn: vi.fn(), security: vi.fn(), locate: vi.fn(), supports: vi.fn(), setuid: false, managedSettings: [] as string[] }));
+const rpc = vi.hoisted(() => ({
+  initialize: vi.fn(), request: vi.fn(), generateStructuredTurn: vi.fn(), forceClose: vi.fn(),
+}));
+vi.mock('../src/services/codex-app-threads.js', () => ({
+  CodexAppServerProbe: class {
+    initialize = rpc.initialize;
+    request = rpc.request;
+    generateStructuredTurn = rpc.generateStructuredTurn;
+    forceClose = rpc.forceClose;
+  },
+}));
 vi.mock('node:child_process', async importOriginal => {
   const original = await importOriginal<typeof import('node:child_process')>();
   return { ...original, spawn: deps.spawn,
@@ -19,6 +32,7 @@ vi.mock('../src/services/cli-credential-source.js', async importOriginal => ({
   CLAUDE_MANAGED_SETTINGS_PATHS: deps.managedSettings,
 }));
 vi.mock('../src/core/system-bwrap.js', () => ({
+  classifyBwrapNamespaceFailure: () => undefined,
   systemBwrapPath: () => '/test/bwrap', bwrapSupportsDisableUserns: deps.supports,
   bwrapUsernsSeal: () => ({
     setuid: deps.setuid,
@@ -58,6 +72,26 @@ function childReturning(value: string) {
     queueMicrotask(() => child.emit('close', 0));
   });
   return { child, chunks, credentials, filter: () => Buffer.concat(filterChunks) };
+}
+
+function writeTraeProtocol(args: string[], missingRequest?: string, missingField?: string) {
+  const command = args.indexOf('generate-json-schema');
+  expect(args.slice(command - 1)).toEqual([
+    'app-server', 'generate-json-schema', '--experimental', '--out', '/work/protocol',
+  ]);
+  // Materialize the native export through /work's host bind.
+  const workBind = args.findIndex((value, index) => value === '/work' && args[index - 2] === '--bind');
+  expect(workBind).toBeGreaterThan(1);
+  const protocol = join(args[workBind - 1]!, 'protocol', 'v2');
+  mkdirSync(protocol, { recursive: true });
+  for (const [name, fields] of [
+    ['ThreadStartParams', ['ephemeral', 'environments', 'runtimeWorkspaceRoots', 'selectedCapabilityRoots']],
+    ['TurnStartParams', ['environments', 'runtimeWorkspaceRoots']],
+  ] as const) {
+    const properties = Object.fromEntries(fields.filter(key => name !== missingRequest || key !== missingField)
+      .map(key => [key, {}]));
+    writeFileSync(join(protocol, `${name}.json`), JSON.stringify({ properties }));
+  }
 }
 
 /** Assert the direct bwrap launch contract: no intermediate shell, filter on fd 3,
@@ -112,6 +146,10 @@ beforeEach(() => {
   deps.spawn.mockReset();
   deps.supports.mockReset().mockReturnValue(true);
   deps.setuid = false;
+  rpc.initialize.mockReset().mockResolvedValue(undefined);
+  rpc.request.mockReset();
+  rpc.generateStructuredTurn.mockReset().mockResolvedValue(answer);
+  rpc.forceClose.mockReset();
 });
 
 afterEach(() => {
@@ -151,7 +189,6 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
 
   it.each([
     [{ cliId: 'opencode' }, 'isolated_cli_adapter'],
-    [{ cliId: 'antigravity' }, 'isolated_cli_adapter'],
     [{ wrapperCli: '/test/wrapper' }, 'isolated_cli_native_required'],
     [{ credentialsSourceDir: '/test/separate' }, 'isolated_cli_custom_login'],
     [{ cliLaunchMode: 'forge-traex' }, 'isolated_cli_launch_config'],
@@ -244,24 +281,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
   ])('requires experimental TRAE isolation fields before model startup (missing %s.%s)', async (request, field) => {
     const probe = childReturning('');
     deps.spawn.mockImplementationOnce((_bin: string, args: string[]) => {
-      const command = args.indexOf('generate-json-schema');
-      expect(args.slice(command - 1)).toEqual([
-        'app-server', 'generate-json-schema', '--experimental', '--out', '/work/protocol',
-      ]);
-      // Materialize the files the native exporter would write through /work's bind.
-      const workBind = args.findIndex((value, index) => value === '/work' && args[index - 2] === '--bind');
-      expect(workBind).toBeGreaterThan(1);
-      const work = args[workBind - 1]!;
-      const protocol = join(work, 'protocol', 'v2');
-      mkdirSync(protocol, { recursive: true });
-      for (const [name, fields] of [
-        ['ThreadStartParams', ['ephemeral', 'environments', 'runtimeWorkspaceRoots', 'selectedCapabilityRoots']],
-        ['TurnStartParams', ['environments', 'runtimeWorkspaceRoots']],
-      ] as const) {
-        const properties = Object.fromEntries(fields.filter(key => name !== request || key !== field)
-          .map(key => [key, {}]));
-        writeFileSync(join(protocol, `${name}.json`), JSON.stringify({ properties }));
-      }
+      writeTraeProtocol(args, request ?? undefined, field ?? undefined);
       return probe.child;
     }).mockImplementationOnce(() => { throw new Error('fixture-model-catalog-startup'); });
     const result = analyzerFor(settings, fixture('traex'), reviewDataDir).analyze('Review', 'fixture evidence', signal);
@@ -270,6 +290,82 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(deps.spawn).toHaveBeenCalledTimes(request === null ? 2 : 1);
     expectBwrapLaunch(deps.spawn.mock.calls[0]!, true);
     expect(probe.chunks).toEqual([]);
+  });
+
+  function prepareAppServerReview(cliId: 'traex' | 'codex', started: unknown = {
+    thread: { id: 'review-thread', ephemeral: true }, model: 'fixture-model',
+    instructionSources: [], runtimeWorkspaceRoots: [],
+  }) {
+    if (cliId === 'traex') {
+      deps.spawn.mockImplementationOnce((_bin: string, args: string[]) => {
+        writeTraeProtocol(args);
+        return childReturning('').child;
+      });
+    }
+    deps.spawn.mockReturnValueOnce(childReturning(JSON.stringify({ models: [{
+      slug: 'fixture-model', apply_patch_tool_type: 'freeform', experimental_supported_tools: ['shell'],
+    }] })).child);
+    rpc.request.mockImplementation(async (method: string) => {
+      if (method === 'configRequirements/read') return { requirements: null };
+      if (method === 'config/read') return { config: { mcp_servers: { configured: { command: '/fixture/mcp' } } } };
+      if (method === 'thread/start') return started;
+      throw new Error(`Unexpected review RPC: ${method}`);
+    });
+    return fixture(cliId, { env: cliId === 'traex' ? { TRAE_HOME: profile } : { CODEX_HOME: profile }, sandbox: 'off' });
+  }
+
+  it.each(['traex', 'codex'] as const)('starts a guarded %s review with its native thread config', async cliId => {
+    const bot = prepareAppServerReview(cliId);
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', 'fixture evidence', signal))
+      .resolves.toBe(answer);
+
+    expect(rpc.initialize).toHaveBeenCalledTimes(1);
+    const starts = rpc.request.mock.calls.filter(([method]) => method === 'thread/start');
+    expect(starts).toHaveLength(1);
+    const params = starts[0]![1];
+    expect(params).toMatchObject({
+      ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only', model: 'fixture-model',
+      runtimeWorkspaceRoots: [], selectedCapabilityRoots: [], environments: [], dynamicTools: null,
+      baseInstructions: 'Review only', developerInstructions: '',
+    });
+    const { cli_auth_credentials_store: _authStore, ...expectedConfig } = parseToml(CONSTRAINED_CODEX_CONFIG);
+    if (cliId === 'traex') {
+      delete expectedConfig.agents;
+      expect(params.config).not.toHaveProperty('agents');
+    } else {
+      expect(params.config.agents).toEqual({ enabled: false });
+    }
+    expect(params.config).toEqual({ ...expectedConfig,
+      mcp_servers: { configured: { enabled: false } }, model_catalog_json: expect.any(String),
+    });
+    expect(params.config.features).toMatchObject({ multi_agent: false, multi_agent_v2: false, shell_tool: false });
+    expect(params.config.tools).toEqual({ update_plan: { enabled: false }, experimental_request_user_input: { enabled: false } });
+    // The final boolean enables the RPC client's runtime no-tools guard.
+    expect(rpc.generateStructuredTurn).toHaveBeenCalledExactlyOnceWith('review-thread',
+      [{ type: 'text', text: 'fixture evidence', text_elements: [] }], undefined, undefined, true, expect.any(Number));
+    expect(rpc.forceClose).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['missing thread id', { thread: { ephemeral: true } }],
+    ['non-string thread id', { thread: { id: 7, ephemeral: true } }],
+    ['persistent thread', { thread: { id: 'review-thread', ephemeral: false } }],
+    ['missing ephemeral confirmation', { thread: { id: 'review-thread' } }],
+    ['wrong model', { model: 'unexpected-model' }],
+    ['missing instruction sources', { instructionSources: undefined }],
+    ['inherited instructions', { instructionSources: [{ path: '/fixture/AGENTS.md' }] }],
+    ['missing runtime roots', { runtimeWorkspaceRoots: undefined }],
+    ['active runtime root', { runtimeWorkspaceRoots: ['/fixture/project'] }],
+  ])('rejects a TRAE runtime with %s before sending evidence', async (_name, overrides) => {
+    const bot = prepareAppServerReview('traex', {
+      thread: { id: 'review-thread', ephemeral: true }, model: 'fixture-model',
+      instructionSources: [], runtimeWorkspaceRoots: [], ...overrides,
+    });
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_no_tool_mode_unverified');
+    expect(rpc.request.mock.calls.filter(([method]) => method === 'thread/start')).toHaveLength(1);
+    expect(rpc.generateStructuredTurn).not.toHaveBeenCalled();
+    expect(rpc.forceClose).toHaveBeenCalledTimes(1);
   });
 
   it('reports the unsupported platform before checking the executable', () => {
@@ -388,13 +484,110 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
-  it('refuses a Claude profile with an API key helper before sending anything', async () => {
-    writeFileSync(join(profile, 'settings.json'), '{"apiKeyHelper":"/fixture/helper"}');
+  it('resolves a Claude helper once on the host only after inspection, before sandboxing evidence', async () => {
+    const helper = 'printf fixture-key';
+    writeFileSync(join(profile, 'settings.json'), JSON.stringify({ apiKeyHelper: helper }));
+    rmSync(join(profile, '.credentials.json'));
     const bot = fixture('claude-code');
-    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_custom_login');
-    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal))
-      .rejects.toThrow('isolated_cli_custom_login');
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
     expect(deps.spawn).not.toHaveBeenCalled();
+    const probe = childReturning(claudeHelp);
+    const key = childReturning('fixture-key\n');
+    const run = childReturning(claudeAnswer);
+    deps.spawn.mockImplementationOnce((_bin, argv) => {
+      const copy = argv[argv.indexOf(profile) - 1];
+      expect(readFileSync(join(copy, 'settings.json'), 'utf8')).not.toContain(helper);
+      return probe.child;
+    }).mockReturnValueOnce(key.child).mockImplementationOnce((_bin, argv) => {
+      const copy = argv[argv.indexOf(profile) - 1];
+      const settings = JSON.parse(readFileSync(join(copy, 'settings.json'), 'utf8'));
+      expect(settings.env.ANTHROPIC_API_KEY).toBe('fixture-key');
+      expect(settings).not.toHaveProperty('apiKeyHelper');
+      return run.child;
+    });
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal)).resolves.toBe(answer);
+    expect(deps.spawn).toHaveBeenCalledTimes(3);
+    expect(deps.spawn.mock.calls[1].slice(0, 2)).toEqual(['/bin/sh', ['-c', helper]]);
+    expect(key.chunks).toEqual([]);
+    expect(run.chunks.join('')).toBe('evidence');
+  });
+
+  it('rechecks the profile after a slow helper before sending any evidence', async () => {
+    const path = join(profile, 'settings.json');
+    writeFileSync(path, '{"apiKeyHelper":"printf old"}');
+    const helper = childReturning('old');
+    helper.child.stdin.on('finish', () => writeFileSync(path, '{"apiKeyHelper":"printf new"}'));
+    deps.spawn.mockReturnValueOnce(childReturning(claudeHelp).child).mockReturnValueOnce(helper.child);
+    await expect(analyzerFor(settings, fixture('claude-code'), reviewDataDir).analyze('Review', 'evidence', signal))
+      .rejects.toThrow('authority_changed');
+    expect(deps.spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['', 'secret\nsecond', 'secret\0', 'x'.repeat(65537), 'failure'])(
+    'fails closed on invalid helper output %# without reporting secrets', async output => {
+      writeFileSync(join(profile, 'settings.json'), JSON.stringify({ apiKeyHelper: '/fixture/helper' }));
+      const key = childReturning(output);
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      deps.spawn.mockReturnValueOnce(childReturning(claudeHelp).child).mockImplementationOnce(() => {
+        key.child.stdin.prependListener('finish', () => {
+          key.child.stderr.write('bwrap: Unknown option --secret\n');
+          if (output === 'failure') key.child.emit('close', 1);
+        });
+        return key.child;
+      });
+      try {
+        await expect(analyzerFor(settings, fixture('claude-code'), reviewDataDir).analyze('Review', 'input', signal))
+          .rejects.toThrow(/^isolated_cli_login_required$/);
+        expect(log).not.toHaveBeenCalled();
+        expect(deps.spawn).toHaveBeenCalledTimes(2);
+      } finally { log.mockRestore(); }
+    });
+
+  it.each(['settings.json', 'settings.local.json', 'managed-settings.json'])('never executes helpers from %s outside the profile', file => {
+    mkdirSync(join(root, '.claude'));
+    const path = join(root, '.claude', file);
+    writeFileSync(path, '{"apiKeyHelper":"printf forbidden"}');
+    if (file === 'managed-settings.json') deps.managedSettings.push(path);
+    expect(currentBotCliUnavailableReason(fixture('claude-code', { workingDir: root }), reviewDataDir))
+      .toBe('isolated_cli_custom_login');
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('isolates agy, streams one long turn and rejects even a denied tool event (unified=%s)', async unified => {
+    const bot = fixture('antigravity');
+    const gemini = join(root, '.gemini');
+    const dir = join(gemini, 'antigravity-cli');
+    mkdirSync(dir, { recursive: true });
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_login_required');
+    const token = 'antigravity-oauth-token' + (unified ? '-unified' : '');
+    if (unified) writeFileSync(join(dir, token + '-session'), '');
+    writeFileSync(join(dir, token), JSON.stringify({ token: { access_token: 'fixture' } }));
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    const help = '--input-format --no-server --disable-slash-commands --print --output-format --print-timeout --model';
+    const ok = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: answer } });
+    const input = '长'.repeat(50000) + '\n{"event":"user"}';
+    for (const tool of [false, true]) {
+      const probe = childReturning('');
+      probe.child.stderr.write(help);
+      const run = childReturning((tool ? '{"event":"step_update","step_update":{"step_type":"tool"}}\n' : '') + ok);
+      deps.spawn.mockReturnValueOnce(probe.child).mockImplementationOnce((_bin, argv) => {
+        const copy = argv[argv.indexOf(gemini) - 1];
+        const cfg = (name: string) => JSON.parse(readFileSync(join(copy, 'config', name), 'utf8'));
+        expect(cfg('mcp_config.json')).toEqual({ mcpServers: {} });
+        const rule = cfg('hooks.json').botmux.PreToolUse[0];
+        expect(rule.matcher).toBe('*');
+        expect(rule.hooks[0].command).toContain('"decision":"deny"');
+        expect(argv).toContain(join(gemini, 'config', 'hooks.json'));
+        expect(argv).not.toContain(input);
+        expect(argv).toContain('fixture-model');
+        return run.child;
+      });
+      const result = analyzerFor(settings, bot, reviewDataDir).analyze('Review', input, signal);
+      if (tool) await expect(result).rejects.toThrow('analyzer_tool_call');
+      else await expect(result).resolves.toBe(answer);
+      expect(JSON.parse(run.chunks.join('')).message.content).toBe('Review\n\n' + input);
+      expect(run.filter().length).toBeGreaterThan(0);
+    }
   });
 
   it.each(['NODE_EXTRA_CA_CERTS', 'NODE_OPTIONS', 'CLI_EXTRA_ARGS'])(

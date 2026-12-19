@@ -801,6 +801,10 @@ export class PluginMcpGateway {
       // two fields above: a plugin that maps the caller onto real access needs
       // it, an unrelated HTTP-transport server does not.
       ...(caller?.senderType ? { senderType: caller.senderType } : {}),
+      ...(caller?.senderType === 'bot' && caller.observedByListener && !caller.source
+        && /^bmx-recovery-[a-z0-9]+$/.test(identity?.turnId ?? '')
+        && /^om_[A-Za-z0-9_-]+$/.test(caller.listenerSourceMessageId ?? '')
+        ? { listenerSourceMessageId: caller.listenerSourceMessageId } : {}),
       // Project the public continuation fields even for persisted callers from
       // older workers; verified email belongs only to protected grants.
       ...(caller?.taskContinuation ? { taskContinuation: {
@@ -1269,7 +1273,7 @@ export class PluginMcpGateway {
           assertResultIsolation();
           return toolPolicy!.project
             ? toolPolicy!.project(result, request.params.arguments)
-            : projectProtectedStatus(result, toolPolicy!.projection!, request.params.arguments);
+            : projectProtectedStatus(result, toolPolicy!.projection!, request.params.arguments, downstreamParams.arguments);
         }
         if (toolMode === 'metadata' && !mandatoryIsolation && deliveryValue !== undefined) {
           // Metadata alone is not a delivery grant. Legacy array membership is

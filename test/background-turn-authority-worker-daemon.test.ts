@@ -2773,6 +2773,35 @@ describe('protected result handoff across foreground turns', () => {
     });
   });
 
+  it('lets a union-preserving listener continuation reach the real protected-delivery IPC gate', async () => {
+    const h = await createEndToEndHarness();
+    const turnId = 'bmx-recovery-listener-union';
+    const caller = { ...USER_A, requestUserOpenId: 'ou_sourcebot', requestUserUnionId: 'on_sourcebot',
+      senderType: 'bot' as const, observedByListener: true as const };
+    await h.startManagedTurn(turnId, caller);
+    const identity = { ...h.authority.identity(),
+      sessionOrigin: h.scope.origin(turnId, h.authority.identity().dispatchAttempt) };
+    const pending = new Map();
+    class BoundArtifactStore extends PluginResultArtifactStore { constructor() { super({ dataDir: h.root }); } }
+    Object.assign(h.env, {
+      PluginResultArtifactStore: BoundArtifactStore, resolveTrustedResultDeliveryLinkRefs,
+      pendingPluginResultDeliveries: pending, awaitTrustedResultDeliveryAck, sendTrustedDeliveryIpcWithBackpressure,
+      consumeTrustedResultDeliverySources, trustedResultTerminalObservation,
+      notifyExplicitRepliesObserved: () => {}, recordScheduledProtectedHandoffUnknown,
+    });
+    h.env.sessionEventMetadata = loadWorkerFunction('sessionEventMetadata', h.env);
+    h.env.observeScheduledProtectedHandoffUnknown = loadWorkerFunction('observeScheduledProtectedHandoffUnknown', h.env);
+    h.env.process.connected = true;
+    h.env.process.send = () => { throw new Error('reached_listener_protected_ipc'); };
+    const deliver = loadWorkerFunction<any>('deliverPluginResultThroughHost', h.env);
+    await expect(deliver({ pluginId: 'data-mcp', identity, assertCurrent: () => {},
+      delivery: { schemaVersion: 1, deliveryId: 'delivery_listener_union', readPolicy: 'receipt-only', markdown: 'result' },
+    })).rejects.toThrow('reached_listener_protected_ipc');
+    await expect(deliver({ pluginId: 'data-mcp', identity: { ...identity, caller: { ...caller, requestUserUnionId: undefined } },
+      assertCurrent: () => {}, delivery: { schemaVersion: 1, deliveryId: 'delivery_listener_no_union', readPolicy: 'receipt-only' },
+    })).rejects.toThrow('plugin_result_delivery_missing_identity');
+  });
+
   it.each(['none', 'cancel', 'close', 'generation', 'deadline', 'missingContext'] as const)('checks the original call after upload intervention: %s', async mode => {
     const h = await createEndToEndHarness();
     const caller = { ...USER_A, requestUserUnionId: 'on_fixture_a' };

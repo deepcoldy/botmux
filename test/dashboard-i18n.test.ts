@@ -65,6 +65,23 @@ describe('dashboard i18n helpers', () => {
     }
   });
 
+  // 源码结构护栏(K4)：useMemoryText 在运行时添加 namespace，通用 tr() 字面量扫描
+  // 无法看到完整 key；从真实 t() 调用提取 suffix，验证动态 namespace 不失覆盖。
+  it('defines every botMemory helper key in both locales', () => {
+    const source = readFileSync(fileURLToPath(new URL('../src/dashboard/web/bot-memory-panel.tsx', import.meta.url)), 'utf8');
+    const suffixes = new Set<string>();
+    for (const match of source.matchAll(/\bt\(\s*['"]([^'"]+)['"]/g)) suffixes.add(match[1]);
+    expect(suffixes.size).toBeGreaterThan(0);
+
+    const zh = createDashboardTranslator('zh');
+    const en = createDashboardTranslator('en');
+    for (const suffix of [...suffixes].sort()) {
+      const key = `botMemory.${suffix}`;
+      expect(zh(key), `missing zh botMemory translation: ${key}`).not.toBe(key);
+      expect(en(key), `missing en botMemory translation: ${key}`).not.toBe(key);
+    }
+  });
+
   it('renders English v3 workflow labels with interpolation', () => {
     const t = createDashboardTranslator('en');
     expect(t('nav.workflows')).toBe('Workflows');

@@ -2,7 +2,7 @@ import type { BotConfig } from '../../bot-registry.js';
 import type { CotEntry } from '../../types.js';
 import { t } from '../../i18n/index.js';
 import { subjectFromArgsString } from '../../services/cot-subject.js';
-import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from '../../services/bridge-fallback-gate.js';
+import { stripTrailingMemoryCitation, stripTrailingMemoryCitationAndSentinel } from '../../services/bridge-fallback-gate.js';
 import { resolveReplyFooterPolicy } from '../../services/reply-footer.js';
 import {
   collapseThinkingActivity, replyCardAskSnapshotMatches, replyCardIsTerminal,
@@ -73,8 +73,8 @@ export function publicReplyCardActivity(entries: readonly CotEntry[], showThinki
     }
     if (entry.kind === 'text') {
       const cleaned = stripSentinels
-        ? stripTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(entry.text))
-        : stripTrailingOaiMemoryCitation(entry.text);
+        ? stripTrailingMemoryCitationAndSentinel(entry.text)
+        : stripTrailingMemoryCitation(entry.text);
       return cleaned.trim().length > 0 ? [{ kind: 'thinking', id: `thinking:${index}`, text: cleaned }] : [];
     }
     return entry.kind === 'tool_call' ? [{ kind: 'tool', id: entry.id }] : [];

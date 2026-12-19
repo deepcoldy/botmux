@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ChildProcess } from 'node:child_process';
-import { createBytedcliGdprLeaseResolver, discoverBytedcliGdprDoas, type BytedcliGdprDoas } from '../src/core/bytedcli-gdpr-lease.js';
+import { createBytedcliGdprLeaseResolver, deriveBytedcliGdprDoasPaths, discoverBytedcliGdprDoas, type BytedcliGdprDoas } from '../src/core/bytedcli-gdpr-lease.js';
 import { BytedcliBrokerError, type BytedcliChildInvocation } from '../src/core/bytedcli-broker-process.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -241,7 +241,7 @@ it('refuses a DoAs executable replaced while acquisition is running', async () =
   writeFileSync(executable, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
   vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_BIN', executable);
   vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR', f.root);
-  const doas = discoverBytedcliGdprDoas(f.root, f.file, {}); expect(doas).toBeDefined();
+  const doas = discoverBytedcliGdprDoas(f.root, deriveBytedcliGdprDoasPaths(f.file), {}); expect(doas).toBeDefined();
   const run = async (input: BytedcliChildInvocation) => { f.calls.push(input); entered.resolve(); await release.promise; f.output(input); return f.result; };
   const pending = createBytedcliGdprLeaseResolver(f.file, { doas, run })('gdpr', 'machine', f.request);
   const rejected = expect(pending).rejects.toMatchObject({ code: 'region_auth_required' }); await entered.promise;
@@ -257,7 +257,7 @@ it('periodic renewal retains the frozen DoAs identity and temporary directory af
   vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_BIN', executable);
   vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR', f.root);
   vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR', identity);
-  const doas = discoverBytedcliGdprDoas(f.root, f.file, {}); expect(doas).toBeDefined(); let next = f.fresh;
+  const doas = discoverBytedcliGdprDoas(f.root, deriveBytedcliGdprDoasPaths(f.file), {}); expect(doas).toBeDefined(); let next = f.fresh;
   const run = async (input: BytedcliChildInvocation) => {
     f.calls.push(input); if (f.calls.length === 1) { entered.resolve(); await release.promise; }
     f.output(input, next); return f.result;

@@ -3,7 +3,7 @@ import { withManagedDirectoriesAsync } from './managed-directory-retention.js';
  * 共享的 bots.json 读改写原语：跨进程文件锁 + 原子 rename。
  * oncall-store 与 grant-store 共用，保证对同一 bots.json 的并发写不丢更新。
  */
-import { promises as fsp } from 'node:fs';
+import { promises as fsp, renameSync } from 'node:fs';
 import { getBot, getLoadedConfigPath } from '../bot-registry.js';
 import { notifyAwaySummaryFocusRevoked } from './away-summary-focus-revocation.js';
 import { canonicalSandboxWire, normalizeReplyCardRecapConfig, replyCardRecapTransitionMayRevoke } from './reply-card-recap-policy.js';
@@ -53,6 +53,7 @@ export async function writeRawConfigAtomic(
   raw: any[],
   onAfterRename?: () => void | Promise<void>,
   onBeforeRename?: () => void | Promise<void>,
+  onBeforeRenameSync?: () => void,
 ): Promise<void> {
   assertDurableConfigMutationAllowed('bots');
   let previous: any[] = [];
@@ -71,7 +72,15 @@ export async function writeRawConfigAtomic(
       // A caller holding a logical generation can still abandon the commit after
       // the tmp write but before it becomes the visible bots.json generation.
       await onBeforeRename?.();
-      await fsp.rename(tmp, path);
+      if (onBeforeRenameSync) {
+        // The final logical guard and rename share one synchronous block.
+        // An async rename would leave another event-loop turn for a stale
+        // generation or audit correction to arrive before the actual commit.
+        onBeforeRenameSync();
+        renameSync(tmp, path);
+      } else {
+        await fsp.rename(tmp, path);
+      }
     } catch (error) {
       await fsp.unlink(tmp).catch(() => {});
       throw error;
@@ -126,6 +135,7 @@ export function requireConfigPath(): string {
  * reservation release 与文件锁释放，供需要与磁盘代际严格有序的内存快照发布使用；
  * rename 失败的写入不会触发。
  * `options.beforeCommit` 在 tmp 写完、rename 前执行，供逻辑代际守卫中止过期写入。
+ * `options.beforeRenameSync` 与 rename 在同一同步段执行，供依赖提交瞬间证据的调用方使用。
  */
 export async function rmwBotEntry<T>(
   larkAppId: string,
@@ -134,6 +144,7 @@ export async function rmwBotEntry<T>(
     path?: string;
     onCommitted?: () => void | Promise<void>;
     beforeCommit?: () => void | Promise<void>;
+    beforeRenameSync?: () => void;
   } = {},
 ): Promise<{ ok: true; result: T } | { ok: false; reason: string }> {
   const path = options.path ?? requireConfigPath();
@@ -171,7 +182,7 @@ export async function rmwBotEntry<T>(
           // post-rename effects inside the managed-directory reservation.
           publishReplyCardRecapCommit(previousRaw, raw, larkAppId);
           await options.onCommitted?.();
-        }, options.beforeCommit);
+        }, options.beforeCommit, options.beforeRenameSync);
         return { ok: true as const };
       };
       if (out && typeof out === 'object' && 'write' in (out as any)) {

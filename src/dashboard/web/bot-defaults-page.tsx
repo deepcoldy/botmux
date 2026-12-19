@@ -1,6 +1,6 @@
 import { useOncallWrite } from './oncall-request.js';
 import { TraceViewer, TraceSettings } from './oncall-traces.js';
-import { OncallWorkbench, OncallSheet, type OncallReviewPanel } from './oncall-workbench.js';
+import { OncallWorkbench, OncallSheet, type OncallReviewPanel, type OncallWorkbenchPage } from './oncall-workbench.js';
 import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
@@ -82,6 +82,7 @@ import {
 } from './feedback-policy-editor.js';
 import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
+import { BotMemoryPanel } from './bot-memory-panel.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
@@ -1270,6 +1271,13 @@ export function BotDefaultsPage() {
   // `#/bot-defaults?tab=<分类>&section=<区块>&field=<配置项>`（⌘K 全局搜索）：落在该分类 / 区块 /
   // 配置项并定位过去；显式指定的分类优先于「启动被拦的 Bot 自动切到高级」那条首次自动选择逻辑。
   // 消费一次后清掉参数。
+  const memoryDirty = useRef(false);
+  const memoryTabConfirmationPending = useRef(false);
+  const [memoryDraftRevision, setMemoryDraftRevision] = useState(0);
+  const confirmMemoryDiscard = () => confirm({
+    title: tr('botMemory.discard'), message: tr('botMemory.discardHint'), danger: true,
+    confirmLabel: tr('botMemory.discard'), cancelLabel: tr('botMemory.cancel'),
+  });
   const deepLinkRef = useRef<BotDefaultsDeepLink | null>(readBotDefaultsDeepLink());
   const [activeTab, setActiveTab] = useState<BotDefaultsTab>(() => deepLinkRef.current?.tab ?? 'common');
   const [filterQuery, setFilterQuery] = useState('');
@@ -1300,12 +1308,27 @@ export function BotDefaultsPage() {
     const bot = currentQuery.bot ?? selectedAppId;
     replaceCurrentHash(withBotDefaultsQuery(currentHash, { tab, bot: bot ?? undefined }));
   };
-  const handleTabChange = (tab: BotDefaultsTab) => {
+  const leaveMemoryTab = (tab: BotDefaultsTab, proceed: () => void) => {
+    if (activeTab !== 'memory' || tab === 'memory' || !memoryDirty.current) {
+      proceed();
+      return;
+    }
+    if (memoryTabConfirmationPending.current) return;
+    memoryTabConfirmationPending.current = true;
+    return confirmMemoryDiscard().then(discard => {
+      if (!discard || !mountedRef.current) return;
+      memoryDirty.current = false;
+      setMemoryDraftRevision(revision => revision + 1);
+      proceed();
+    }).finally(() => { memoryTabConfirmationPending.current = false; });
+  };
+  const handleTabChange = (tab: BotDefaultsTab) => leaveMemoryTab(tab, () => {
     setSummaryTarget(null);
     setActiveTab(tab);
     persistTabToHash(tab);
-  };
+  });
   const handleOncallBack = () => {
+    setSummaryTarget(null);
     clearFilter();
     // 点击时再读一次当前条目 token：跨页导航会真实 remount 本组件，而恢复 Oncall 的那次
     // hashchange 可能发生在新页面监听挂载之前，导致 ref 停在初始 false；token 仍随条目恢复。
@@ -1322,10 +1345,12 @@ export function BotDefaultsPage() {
   const locateSummary = (id: string, field: string | null = null) => {
     const section = findBotDefaultsSection(id);
     if (!section) return;
-    clearFilter();
-    setActiveTab(section.tab);
-    persistTabToHash(section.tab);
-    setSummaryTarget({ tab: section.tab, section, field });
+    return leaveMemoryTab(section.tab, () => {
+      clearFilter();
+      setActiveTab(section.tab);
+      persistTabToHash(section.tab);
+      setSummaryTarget({ tab: section.tab, section, field });
+    });
   };
 
   useEffect(() => {
@@ -1803,6 +1828,7 @@ export function BotDefaultsPage() {
   }
 
   const reload = async () => {
+    if (memoryDirty.current && !await confirmMemoryDiscard()) return;
     setWecomConfigGeneration(value=>value+1);
     setRefreshing(true);
     wecom.onRefresh();
@@ -1893,7 +1919,7 @@ export function BotDefaultsPage() {
   } else if (choosingWecom) {
     // 带 provider=wecom 打开：定下选哪个企业微信机器人之前先等着，不先显示飞书机器人。
     detail = <LoadingState label={tr('common.loading')} />;
-  } else if (loading) {
+  } else if (loading && !(selectedBot && (activeTab === 'memory' || memoryDirty.current))) {
     // 只等飞书名单：企业微信名单慢或失败都不挡飞书机器人首屏。
     detail = <LoadingState label={tr('common.loading')} />;
   } else if (loadError) {
@@ -1911,6 +1937,8 @@ export function BotDefaultsPage() {
       <BotDefaultsCard
         key={`${selectedBot.larkAppId}:${profileRoleVersion}`}
         bot={selectedBot}
+        memoryDirty={memoryDirty}
+        memoryDraftRevision={memoryDraftRevision}
         bots={bots}
         cliState={cliState}
         patchBot={patchBot}
@@ -1922,7 +1950,12 @@ export function BotDefaultsPage() {
           : retainedVisibilitySaves.get(selectedBot.larkAppId) ?? visibilitySaves.get(selectedBot.larkAppId)}
         refreshBot={() => { void refresh(); }}
         oncallTarget={summaryTarget ?? deepLinkRef.current}
-        selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setSelectedAppId(id); }}
+        selectOncallBot={(id, oncallPage) => {
+          const section = oncallPage === 'traces' ? findBotDefaultsSection('oncall-traces') : null;
+          setSummaryTarget(section ? { tab: 'oncall', section, field: null } : null);
+          clearFilter();
+          setSelectedAppId(id);
+        }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
         onTabChange={handleTabChange}
@@ -1959,7 +1992,10 @@ export function BotDefaultsPage() {
             options={botChoices}
             searchable searchPlaceholder={tr('botDefaults.search')}
             searchEmptyLabel={tr('botDefaults.empty')}
-            onChange={value => botChoices.find(choice => choice.value === value)?.select()}
+            onChange={async value => {
+              if (value !== selectedChoice?.value && memoryDirty.current && !await confirmMemoryDiscard()) return;
+              botChoices.find(choice => choice.value === value)?.select();
+            }}
           />
         </div>
         <div className="page-heading-actions">
@@ -2253,8 +2289,10 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsO
 }
 
 export function BotDefaultsCard(props: {
+  memoryDirty?: { current: boolean };
+  memoryDraftRevision?: number;
   oncallTarget?: BotDefaultsDeepLink | null;
-  selectOncallBot?(appId: string): void;
+  selectOncallBot?(appId: string, oncallPage?: OncallWorkbenchPage): void;
   bot: BotDefaultsRow;
   bots: BotDefaultsRow[];
   cliState: CliOptionsState;
@@ -2287,6 +2325,7 @@ export function BotDefaultsCard(props: {
   const caps = botProfileCapabilities('lark');
   const sectionProps = botProfileSectionProps(caps);
   const supportsOncall = !bot.apiOnly && bot.brand !== 'lark';
+  const supportsCompiledWiki = Boolean(caps.advancedOther && (!caps.supportedSections || caps.supportedSections.includes('compiled-wiki')));
   const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
   const [oncallStatus, setOncallStatus] = useState<OncallSummaryState>();
   const [feedbackSaving, setFeedbackSaving] = useState(false);
@@ -2376,7 +2415,7 @@ export function BotDefaultsCard(props: {
             summary={<BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
             tabs={<>
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
-              {activeTab !== 'oncall' && filterBar}
+              {activeTab !== 'oncall' && activeTab !== 'memory' && filterBar}
             </>}>
       {showProfileBanners && bot.startupBlocked ? <StartupBlockedNotice block={bot.startupBlocked} /> : null}
       {showProfileBanners && props.linkedAgent ? (
@@ -2398,12 +2437,21 @@ export function BotDefaultsCard(props: {
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
               <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
                 onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
-                onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined} />
+                onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined}
+                onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined} />
             </section>:null}
             {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
           </BdTabGrid>
         </LazyTabPanel>
         </>:null}
+        <LazyTabPanel id="memory" active={activeTab === 'memory'}>
+          <section className="bd-tile bm-mem-root" id={botDefaultsSectionDomId('bot-memory')}>
+            <h3 className="bm-mem-sr">{tr('botMemory.title')}</h3>
+            <BotMemoryPanel dirtyRef={props.memoryDirty} key={`${bot.larkAppId}:${props.memoryDraftRevision ?? 0}`} bot={bot} active={activeTab === 'memory'}
+              patchBot={patchBot} refreshBot={props.refreshBot} />
+          </section>
+        </LazyTabPanel>
+
         {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}
           role="region" ariaLabel={tr('oncallBoard.title')}>
           <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
@@ -2416,7 +2464,8 @@ export function BotDefaultsCard(props: {
               }}
               target={props.oncallTarget} active={activeTab === 'oncall'} refreshBot={props.refreshBot}
               filtering={!!props.filterQuery.trim() || props.modifiedOnly} onClear={props.onClearFilter}
-              onAdjustDirectory={() => props.onLocate('working-dir')}>
+              onAdjustDirectory={() => props.onLocate('working-dir')}
+              onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined}>
               {page => <BdTabGrid layout="oncall" className="bd-oncall-workspace-grid" filter={filterForTab('oncall')}>
                 <section className="bd-tile oncall-v2-automation" hidden={page !== 'automation'} id={botDefaultsSectionDomId('oncall-owner-group-follow')}>
                   <OwnerGroupFollowControls bot={bot} patchBot={patchBot} flat />
@@ -8301,6 +8350,7 @@ export function WorkingDirSection(props: {
   lock?: AgentLockInfo | null;
   onOpenOncall?(): void;
   onOpenTraces?(): void;
+  onOpenMemory?(): void;
 }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
@@ -8396,6 +8446,7 @@ export function WorkingDirSection(props: {
         supportsAutoWorktree={props.capabilities?.worktree}
         mode={mode}
         workingDir={workingDir}
+        botName={bot.botName || bot.larkAppId}
         oncallTraceDir={props.onOpenOncall ? undefined : oncallTraceDir}
         oncallTraceBytedcli={props.onOpenOncall ? undefined : oncallTraceBytedcli}
         autoWorktree={autoWorktree}
@@ -8424,6 +8475,10 @@ export function WorkingDirSection(props: {
         <button type="button" className="btn-sm" data-action="open-traces" onClick={props.onOpenTraces}>{tr('ocTrace.settings')}</button>
       </div>}
       </AgentManagedLock>
+      {mode !== 'oncall' && props.onOpenMemory && <div className="oncall-wd-link">
+        <div><strong>{tr('botDefaults.compiledWikiEntry')}</strong><p>{tr('botDefaults.compiledWikiEntryHelp')}</p></div>
+        <button type="button" className="btn-sm" data-action="open-memory" onClick={props.onOpenMemory}>{tr('botDefaults.compiledWikiEntryAction')}</button>
+      </div>}
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
         <OwnerGroupFollowControls bot={bot} patchBot={props.patchBot} />
         <AutoStartControls bot={bot} putCardPref={props.putCardPref} />
@@ -8444,6 +8499,7 @@ export function WorkingDirModeFields(props: {
   supportsAutoWorktree?:boolean;
   mode: WorkingDirMode;
   workingDir: string;
+  botName?: string;
   /** Bot-only field. Agent workspace profiles do not manage trace roots. */
   oncallTraceDir?: string;
   /** Bot-only forensic capture of bytedcli invocations under the trace root. */
@@ -8511,7 +8567,7 @@ export function WorkingDirModeFields(props: {
           </label>
           <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir"
             disabled={disabled || !workingDir.trim()}
-            onClick={() => props.onChange({ oncallTraceDir: suggestOncallTraceDir(workingDir) })}>
+            onClick={() => props.onChange({ oncallTraceDir: suggestOncallTraceDir(workingDir, props.botName) })}>
             {tr('botDefaults.oncallTraceDirSuggest')}
           </button>
           <small>{tr('botDefaults.oncallTraceDirHelp')}</small>

@@ -283,7 +283,8 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const data = props.usage;
   const [enabled, setEnabled] = useState(!!settings.traceDir?.trim());
   const suggestedWorkingDir = settings.workingDir || bot.defaultWorkingDir || '';
-  const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(suggestedWorkingDir));
+  const suggestedBotName = bot.botName || bot.larkAppId;
+  const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(suggestedWorkingDir, suggestedBotName));
   // Only a fresh recording defaults to group_regex. A dormant Oncall directory alone must not expand capture.
   const initialRef = useRef({
     scope: (settings.traceScopeInvalid === true
@@ -387,7 +388,7 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
           <input type="text" value={dir} data-input="oncallTraceDir" disabled={busy} onChange={e => setDir(e.target.value)} />
         </label>
         <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir" disabled={busy}
-          onClick={() => setDir(suggestOncallTraceDir(suggestedWorkingDir))}>{tr('botDefaults.oncallTraceDirSuggest')}</button>
+          onClick={() => setDir(suggestOncallTraceDir(suggestedWorkingDir, suggestedBotName))}>{tr('botDefaults.oncallTraceDirSuggest')}</button>
       </div>
       <div className="oc-storage">
         <span>{tr('ocTrace.scope')}</span>
