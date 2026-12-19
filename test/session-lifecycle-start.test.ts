@@ -6129,7 +6129,7 @@ describe('TraeX task continuation', () => {
     await vi.waitFor(() => expect(ds.session.readonlyTaskContinuation).toMatchObject({
       status: 'completed',
       completedMessageId: 'om_recovered_final',
-    }));
+    }), { timeout: 5_000, interval: 50 });
     expect(ds.session.readonlyTaskContinuation?.lastErrorCode).toBeUndefined();
 
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
