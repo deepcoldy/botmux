@@ -474,6 +474,7 @@ export interface CardUsageSnapshot {
   /** bots.json `streamingCardCommandButtons` this session can run (a Claude
    *  Code session botmux launched). Rides the snapshot like the toggles above
    *  so every live-card call site gets it. Index = position in the bot config. */
+  executionDetails?: { token: string; count: number };
   commandButtons?: { label: string; digest: string }[];
   /** Latest `/advisor` result in this conversation (bots.json `claudeAdvisorButton`
    *  on): advisor on with its display name, or the CLI's own words when it

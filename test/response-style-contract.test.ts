@@ -69,6 +69,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   sweepDeadPidMarkers: vi.fn(),
   getActiveSessionsRegistry: vi.fn(() => undefined),
   getCurrentCliVersion: vi.fn(() => '1.0.0'),
+  findActiveBySessionId: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/adapters/hook-installer.js', () => ({

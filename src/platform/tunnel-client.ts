@@ -655,11 +655,11 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
 
     // 每波并行拨 DATA_DIAL_PARALLEL 条，谁先 open 谁胜出；一波全黑洞/失败才进下一波（有界）。
     const dialWave = (): void => {
-      if (won) return;
+      if (won || stopped) return;
       wave++;
       let pending = DATA_DIAL_PARALLEL;
       const onFail = (): void => {
-        if (won) return;
+        if (won || stopped) return;
         if (--pending > 0) return; // 本波还有在拨的，等它们
         // 本波全军覆没：预算内进下一波，否则放弃。
         if (wave < DATA_DIAL_MAX_WAVES && Date.now() - startedAt < DATA_DIAL_OVERALL_DEADLINE_MS) {
@@ -687,7 +687,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           done = true;
           clearTimeout(timer);
           inflight.delete(data);
-          if (won) { try { data.terminate(); } catch { /* ignore */ } return; } // 已有胜者 → 弃掉
+          if (won || stopped) { try { data.terminate(); } catch { /* ignore */ } return; } // 已有胜者或隧道已停止 → 弃掉
           bridge(data);
         });
         data.on('unexpected-response', (_req, res) => {

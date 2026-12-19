@@ -232,6 +232,7 @@ vi.mock('../src/services/oncall-store.js', () => ({
   bindOncall: vi.fn(),
   unbindOncall: vi.fn(),
   getOncallStatus: vi.fn(),
+  registerOncallTraceSettingsCoordinator: vi.fn(),
 }));
 vi.mock('../src/services/bot-config-store.js', () => ({
   CONFIG_FIELDS: [],
