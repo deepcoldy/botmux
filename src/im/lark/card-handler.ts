@@ -190,6 +190,7 @@ import { runWorktreeCleanupJob, scrubWorktreeCleanupError } from '../../core/wor
 import { isRemoteBackendSession, resolvePairedSpawnBackendType } from '../../core/persistent-backend.js';
 import { sessionConfiguredRuntimeDisplayName } from '../../core/cli-runtime-display.js';
 import { worktreeSlugFromContextAI } from '../../services/worktree-slug-ai.js';
+import { openCodexAppDetails } from './cot-message.js';
 import { t, localeForBot, isLocale, type Locale } from '../../i18n/index.js';
 import { agentManagedNoteSuffix } from '../../services/agent-managed-config-note.js';
 import { SCHEDULE_IDENTITY_ACTION_PREFIX } from './schedule-identity-claim-card.js';
@@ -6618,6 +6619,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       logger.info(`[${tag(ds)}] compact_session: /compact passthrough sent`);
       return { toast: { type: 'success', content: t('card.action.compact_sent', { cliName: sessionCliDisplayName(ds) }, locDs) } };
+    }
+
+    if (actionType === 'open_execution_details') {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      const rejected = () => ({ toast: { type: 'warning' as const, content: t('card.action.details_unavailable', undefined, loc) } });
+      if (!ds || !operatorOpenId || ds.larkAppId !== larkAppId || ds.session.status !== 'active'
+        || isSessionTransferring(ds) || isStreamingCardParkedOrPending(ds)
+        || rootId !== sessionAnchorId(ds) || value.session_id !== ds.session.sessionId
+        || !cardMessageId || cardMessageId !== ds.streamCardId || !ds.streamCardNonce || value.card_nonce !== ds.streamCardNonce
+        || (data.context?.open_chat_id && data.context.open_chat_id !== ds.chatId)
+        || typeof value.detail_token !== 'string') return rejected();
+      const result = openCodexAppDetails(ds, value.detail_token);
+      if (result === 'unavailable') return rejected();
+      return { toast: { type: 'info' as const, content: t(result === 'opening'
+        ? 'card.action.details_opening' : 'card.action.details_existing', undefined, loc) } };
     }
 
     // bots.json streamingCardCommandButtons: type one configured slash command

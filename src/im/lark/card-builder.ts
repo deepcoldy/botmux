@@ -1625,6 +1625,13 @@ export function buildStreamingCard(
   const primaryActions: any[] = [];
   const hidden = new Set(hiddenButtons);
 
+  if (effectiveCliId === 'codex-app' && !adoptMode && cardNonce && usage?.executionDetails) {
+    const { token, count } = usage.executionDetails;
+    const label = count ? t('card.btn.execution_tools', { count }, locale) : t('card.btn.execution_details', undefined, locale);
+    primaryActions.push(callbackButton(label, 'default', {
+      action: 'open_execution_details', ...actionBase, detail_token: token,
+    }));
+  }
   if (terminalUrl && !hidden.has('terminal')) {
     primaryActions.push(urlButton(t('card.btn.open_terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
   }
@@ -1789,7 +1796,7 @@ export function buildStreamingCard(
     // Restore the pre-#3101 order without rebuilding callbacks: capability,
     // visibility, nonce and durable desired-state guards remain identical.
     const order = [
-      'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
+      'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
       'stop_turn', 'takeover', 'disconnect', 'restart', 'close',

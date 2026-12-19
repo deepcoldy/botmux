@@ -314,6 +314,7 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['wf_approve', NO_META],
   ['wf_reject', NO_META],
   ['wf_cancel', NO_META],
+  ['open_execution_details', NO_META],
   ['stop_turn', NO_META],
   ['compact_session', NO_META],
   // bots.json 配置的命令按钮：往会话 CLI 里敲一条固定斜杠命令，与压缩同级，过 canOperate。
