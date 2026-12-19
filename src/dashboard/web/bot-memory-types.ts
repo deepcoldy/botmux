@@ -38,6 +38,8 @@ export interface BotMemoryCompilerStatus {
   unavailableReason?: string;
   /** 后台整理作业实时状态 */
   status: 'idle' | 'running';
+  /** 每次整理结算后递增 */
+  runSeq?: number;
   /** status === 'running' 时的开始时间 ISO-8601 */
   startedAt: string | null;
   /** 最近一次整理失败的稳定错误码（成功整理后清空为 null） */
@@ -194,6 +196,17 @@ const errors = new Set([
   'control_csrf_invalid',
   'invalid_path',
   'not_found',
+  'page_not_found',
+  'note_too_long',
+  'lock_timeout',
+  'git_commit_failed',
+  'git_staged_conflict',
+  'rollback_dirty_worktree',
+  'wiki_dir_conflict',
+  'git_unavailable',
+  'invalid_trace_scope',
+  'slug_exhausted',
+  'index_capacity_exceeded',
   'too_large',
   'unknown',
 ]);

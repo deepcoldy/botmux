@@ -46,6 +46,7 @@ const idleCompiler: BotMemoryCompilerStatus = {
   mode: 'bot-cli',
   available: true,
   status: 'idle',
+  runSeq: 0,
   startedAt: null,
   lastError: null,
   lastErrorAt: null,
@@ -103,6 +104,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   const [lint, setLint] = useState<LintBotMemoryResult>();
   const [busy, setBusy] = useState('');
   const [actionError, setActionError] = useState('');
+  const observedRun = useRef<Pick<BotMemoryCompilerStatus, 'runSeq' | 'startedAt'>>(null);
   const overviewSeqRef = useRef(0);
   const selectSeqRef = useRef(0);
   const controller = useRef(new AbortController());
@@ -189,26 +191,37 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       if (seq === selectSeqRef.current) setPageError(message(e));
     }
   }
-  function announce(status: BotMemoryCompilerStatus) {
+  function announce(status: BotMemoryCompilerStatus, baseline: NonNullable<typeof observedRun.current>) {
     if (status.lastError) {
       toast(tr(memoryErrorKey(status.lastError)), { kind: 'error' });
       return;
     }
     const result = status.lastResult;
-    let summary = t('done');
-    if (result) {
-      summary = !result.changed && (result.processedTraces > 0 || result.skippedTraces > 0)
-        ? t('checked')
-        : t('compiled', { n: result.processedInbox, m: result.processedTraces, pages: result.touchedPages.length });
-    }
+    if (!result) return;
+    const isNewResult = status.runSeq !== undefined
+      ? baseline.runSeq !== undefined && status.runSeq > baseline.runSeq
+      : baseline.startedAt !== null && Date.parse(result.compiledAt) >= Date.parse(baseline.startedAt);
+    if (!isNewResult) return;
+    const summary = !result.changed && (result.processedTraces > 0 || result.skippedTraces > 0)
+      ? t('checked')
+      : t('compiled', { n: result.processedInbox, m: result.processedTraces, pages: result.touchedPages.length });
     toast(summary, { kind: 'success' });
   }
   function apply(data: BotMemoryOverview, preferred = '', preservePage = false) {
     if (!Array.isArray(data.entries) || !data.stats || !data.autoCompile) throw new Error();
     setOverview(data);
     setError('');
-    if (data.compiler?.status !== 'running') setLint(undefined);
-    if (active && running && data.compiler?.status === 'idle') announce(data.compiler);
+    const status = data.compiler;
+    const baseline = observedRun.current;
+    if (status?.status === 'running') {
+      if (!baseline || baseline.startedAt !== status.startedAt) {
+        observedRun.current = { runSeq: status.runSeq, startedAt: status.startedAt };
+      }
+    } else {
+      observedRun.current = null;
+      setLint(undefined);
+      if (active && baseline && status?.status === 'idle') announce(status, baseline);
+    }
     if (preservePage) return;
     const entries = data.entries;
     const next =
@@ -250,6 +263,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
     }
     return () => {
       tab.current.abort();
+      observedRun.current = null;
       overviewSeqRef.current++;
       selectSeqRef.current++;
     };
@@ -334,7 +348,8 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
     });
   }
   async function disable() {
-    if (await ask(overview?.needsRepair ? 'unbind' : 'disable', 'disableHint')) await configure('disable', {});
+    if (await ask(disableLabel, useSharedMemory ? 'useSharedMemoryHint' : 'disableHint'))
+      await configure('disable', {});
   }
   function save(d: Draft, original?: BotMemoryPageDetail) {
     if (!valid(d)) return;
@@ -348,7 +363,10 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
             } satisfies AddBotMemoryNoteRequest)
           : await request<BotMemoryPageDetail>('/page', 'PUT', {
               ...d,
-              ...(original ? { path: original.path, expectedEtag: original.etag, summary: original.summary } : {}),
+              ...(original ? { path: original.path, expectedEtag: original.etag } : {}),
+              ...(original && d.body === original.body && d.title === original.title
+                ? { summary: original.summary }
+                : {}),
             } satisfies SaveBotMemoryPageRequest);
       setAdding(undefined);
       setEdit(undefined);
@@ -397,6 +415,8 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       </div>
     );
   const o = overview;
+  const useSharedMemory = o.source === 'bot' && !!o.inheritedGlobalRoot;
+  const disableLabel = useSharedMemory ? 'useSharedMemory' : o.needsRepair ? 'unbind' : 'disable';
   const blocked = !!busy || !!edit;
   const reason = t(reasonKey(compiler.unavailableReason));
   const notice = !compiler.available && (
@@ -405,7 +425,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   function compile() {
     return run('compile', async () => {
       const result = await request<CompileBotMemoryResponse>('/compile', 'POST', {}, tab.current.signal);
-      setOverview(result.overview);
+      apply(result.overview, path, true);
       if (!result.started) toast(t('unchanged'), { kind: 'success' });
     });
   }
@@ -461,7 +481,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
           </button>
           {repair && o.source === 'bot' && (
             <button disabled={blocked || running} onClick={disable}>
-              {t('unbind')}
+              {t(disableLabel)}
             </button>
           )}
         </div>
@@ -551,6 +571,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
           blocked={blocked}
           save={(body) => configure('settings', body)}
           disable={disable}
+          disableLabel={disableLabel}
           history={() => run('history', async () => setHistory(await request<BotMemoryHistoryResult>('/history')))}
           check={() => run('lint', async () => setLint(await request<LintBotMemoryResult>('/lint', 'POST', {})))}
           lint={lint}
@@ -803,6 +824,7 @@ function Settings({
   blocked,
   save,
   disable,
+  disableLabel,
   history,
   check,
   lint,
@@ -811,6 +833,7 @@ function Settings({
   blocked: boolean;
   save(body: UpdateBotMemorySettingsRequest): void;
   disable(): void;
+  disableLabel: string;
   history(): void;
   check(): void;
   lint?: LintBotMemoryResult;
@@ -923,7 +946,7 @@ function Settings({
         <button onClick={check}>{t('lint')}</button>
         {o.source === 'bot' ? (
           <button className="bm-mem-danger" disabled={o.compiler?.status === 'running'} onClick={disable}>
-            {t('disable')}
+            {t(disableLabel)}
           </button>
         ) : (
           t('global')
