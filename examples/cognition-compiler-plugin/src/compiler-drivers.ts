@@ -88,6 +88,7 @@ const MAX_CORRECTIONS_PER_PAGE = 10;
 const DEFAULT_LLM_TIMEOUT_MS = 60_000;
 const DEFAULT_LLM_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const HASH_FALLBACK_SLUG_RE = /^(?:topic|pref|item|entity|dec|pat|src|u)-[0-9a-f]{8,}$/i;
+const MIXED_TITLE_HASH_LOOP_TOKEN_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{8}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 export function slugPrefixForPageType(type: WikiPageType): string {
@@ -243,6 +244,12 @@ function legacyAsciiSlug(raw: string, maxLen = 40): string {
 
 function normalizePageTitleKey(value: string): string {
   return value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function normalizePageTitleTypographyKey(value: string): string {
+  // Treat only spacing and colons as insignificant. Other punctuation can carry meaning
+  // (for example C++ vs C#, or version numbers), so it remains part of the identity key.
+  return normalizePageTitleKey(value).replace(/[\s:：]+/g, '');
 }
 
 function normalizeInboxPathEntry(raw: string): string {
@@ -1184,10 +1191,32 @@ export class HeuristicCompilerDriver implements CompilerDriver {
     const consumedInboxPaths: string[] = [];
     const processedTraceKeys: string[] = [];
     const existingByPath = new Map(input.relevantPages.map((p) => [p.path, p]));
+    const existingPathByCanonicalTitleSlug = new Map<string, string | null>();
+    for (const existing of existingByPath.values()) {
+      if (!VALID_PAGE_TYPES.has(existing.type)) continue;
+      const existingType = existing.type as WikiPageType;
+      if (!existing.path.startsWith(`${WIKI_PAGE_DIRS[existingType]}/`)) continue;
+      // Persisted loops historically normalize every target with item-, even for non-entity pages.
+      const titleSlugs = new Set([
+        toSlug(existing.title, 40, slugPrefixForPageType(existingType)),
+        toSlug(existing.title, 40, 'item-'),
+      ]);
+      for (const titleSlug of titleSlugs) {
+        const key = `${existingType}:${titleSlug}`;
+        const previous = existingPathByCanonicalTitleSlug.get(key);
+        if (previous === undefined) {
+          existingPathByCanonicalTitleSlug.set(key, existing.path);
+        } else if (previous !== existing.path) {
+          // Never pick arbitrarily when duplicate title identities have already split.
+          existingPathByCanonicalTitleSlug.set(key, null);
+        }
+      }
+    }
 
     const buildBucketPath = (type: WikiPageType, slugBase: string, title?: string): string => {
       const dir = WIKI_PAGE_DIRS[type];
-      const canonical = `${dir}/${toSlug(slugBase, 40, slugPrefixForPageType(type))}.md`;
+      const canonicalSlug = toSlug(slugBase, 40, slugPrefixForPageType(type));
+      const canonical = `${dir}/${canonicalSlug}.md`;
       if (existingByPath.has(canonical)) {
         return canonical;
       }
@@ -1200,16 +1229,31 @@ export class HeuristicCompilerDriver implements CompilerDriver {
             const existingTitleKey = normalizePageTitleKey(existing.title);
             const slugTitleKey = normalizePageTitleKey(slugBase);
             const explicitTitleKey = title ? normalizePageTitleKey(title) : '';
+            const existingTypographyKey = normalizePageTitleTypographyKey(existing.title);
+            const slugTypographyKey = normalizePageTitleTypographyKey(slugBase);
+            const explicitTypographyKey = title ? normalizePageTitleTypographyKey(title) : '';
             if (
               (slugTitleKey.length > 0 && existingTitleKey === slugTitleKey)
               || (explicitTitleKey.length > 0 && existingTitleKey === explicitTitleKey)
+              || (slugTypographyKey.length > 0 && existingTypographyKey === slugTypographyKey)
+              || (explicitTypographyKey.length > 0 && existingTypographyKey === explicitTypographyKey)
             ) {
               return legacyPath;
             }
           }
         }
       }
-      return canonical;
+      // Reverse lookup is safe only for hash-bearing canonical identities: both a raw mixed title
+      // and its persisted loop token must resolve to the same alias. Lossy pure-ASCII raw titles
+      // such as C#, Order/API, or Build#deadbeef can collide with another entity and are excluded;
+      // an exact canonical token remains eligible for persisted-loop migration.
+      const hasHashIdentity = MIXED_TITLE_HASH_LOOP_TOKEN_RE.test(canonicalSlug)
+        || isHashFallbackSlug(canonicalSlug);
+      const isExactCanonicalToken = slugBase === canonicalSlug;
+      const hasNonAsciiWordIdentity = /[\p{L}\p{N}]/u.test(slugBase.replace(/[\x00-\x7f]+/g, ''));
+      if (!hasHashIdentity || (!isExactCanonicalToken && !hasNonAsciiWordIdentity)) return canonical;
+      const titleAlias = existingPathByCanonicalTitleSlug.get(`${type}:${canonicalSlug}`);
+      return titleAlias ?? canonical;
     };
 
     const upsertBucket = (
@@ -1269,6 +1313,9 @@ export class HeuristicCompilerDriver implements CompilerDriver {
 
       const bucketTitle = pageType === 'entity' ? entity : noteTitle;
       const relPath = buildBucketPath(pageType, entity, bucketTitle);
+      // Once an alias is reused, future loops must use the persisted page title rather than
+      // this note's typography so the next hash token resolves back to the same page.
+      const loopEntityTitle = existingByPath.get(relPath)?.title ?? entity;
       const existingBucket = updatesByPath.get(relPath);
       if (bodyLines.length > 0 && !existingBucket && updatesByPath.size >= MAX_WIKI_UPDATES) {
         truncatedOrFiltered = true;
@@ -1308,7 +1355,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
         openLoops.push({
           kind: 'question',
           title: cleanLine(`待核实低置信度记录：${noteTitle}`, 160),
-          entities: [toSlug(entity, 40, 'item-')],
+          entities: [toSlug(loopEntityTitle, 40, 'item-')],
           hypothesis: bodyLines[0] || noteTitle,
           evidenceRefs: [`inbox:${note.filename}`],
         });
@@ -1317,7 +1364,7 @@ export class HeuristicCompilerDriver implements CompilerDriver {
         openLoops.push({
           kind: 'contradiction',
           title: cleanLine(`已收到人工纠正，需确认上下游页一致：${noteTitle}`, 160),
-          entities: [toSlug(entity, 40, 'item-')],
+          entities: [toSlug(loopEntityTitle, 40, 'item-')],
           hypothesis: bodyLines[0] || 'Human correction received via inbox',
           evidenceRefs: [`inbox:${note.filename}`],
         });
