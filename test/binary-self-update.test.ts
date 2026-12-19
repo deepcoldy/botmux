@@ -1258,6 +1258,7 @@ describe('replaceStandaloneBinary — atomic swap of a live executable', () => {
   // /bin/sleep (e.g. Ubuntu 26.04) exits at once, and (a) below would then
   // accept the write for the wrong reason.
   const sleepBin = standaloneSleep();
+  if (!sleepBin.path && process.env.CI) throw new Error(`binary-self-update OS FACT case must not be skipped in CI: ${sleepBin.reason}`);
   if (!sleepBin.path) console.warn(`[binary-self-update] OS FACT case will SKIP: ${sleepBin.reason}`);
   it.skipIf(!sleepBin.path)('OS FACT: in-place write on a running executable is ETXTBSY; rename is not', () => {
     const dir = tmp();

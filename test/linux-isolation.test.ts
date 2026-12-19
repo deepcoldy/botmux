@@ -46,6 +46,10 @@ if (nestedBwrap && !canNestBwrap) {
   const why = nestedBwrap.error?.message ?? (nestedBwrap.stderr.trim() || `exit ${nestedBwrap.status ?? nestedBwrap.signal}`);
   console.warn(`[linux-isolation] nested-namespace cases will SKIP — this host cannot run bwrap inside bwrap: ${why}`);
 }
+// CI must deliver nested bwrap (scripts/ci-enable-bwrap.sh): fail loudly instead of skipping.
+if (process.env.CI && nestedBwrap && !canNestBwrap) {
+  throw new Error('nested bwrap cases must not be skipped in CI: scripts/ci-enable-bwrap.sh no longer delivers nested namespaces');
+}
 const itNested = it.skipIf(!canNestBwrap);
 // 阳性对照：不启用兼容过滤时，同一套 bwrap 与 --cap-drop ALL 下允许创建嵌套 userns。
 // AppArmor 等宿主策略本身拒绝嵌套 userns 时跳过因果断言，避免假绿。

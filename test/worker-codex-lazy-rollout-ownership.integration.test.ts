@@ -48,6 +48,7 @@ const CASE_SLACK_MS = 15_000;
 // The startup probe is a sleep renamed to `codex`; uutils' multicall /bin/sleep
 // (e.g. Ubuntu 26.04) refuses to run under that name.
 const sleepBin = standaloneSleep();
+if (!sleepBin.path && process.env.CI && process.platform === 'linux') throw new Error(`codex-lazy-rollout startup-probe case must not be skipped in CI: ${sleepBin.reason}`);
 if (!sleepBin.path) console.warn(`[codex-lazy-rollout] startup-probe case will SKIP: ${sleepBin.reason}`);
 
 const cleanups: Array<() => Promise<void> | void> = [];

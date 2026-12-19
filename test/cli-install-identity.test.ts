@@ -38,6 +38,7 @@ const EXEC_SETTLE_MS = 2_000;
 // The live-process cases need a sleep that still runs once renamed to `traex`
 // (not the case for uutils' multicall /bin/sleep, e.g. Ubuntu 26.04).
 const sleepBin = standaloneSleep();
+if (!sleepBin.path && process.env.CI) throw new Error(`cli-install-identity live-process cases must not be skipped in CI: ${sleepBin.reason}`);
 if (!sleepBin.path) console.warn(`[cli-install-identity] live-process cases will SKIP: ${sleepBin.reason}`);
 const itLive = it.skipIf(!sleepBin.path);
 
