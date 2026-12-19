@@ -388,6 +388,16 @@ export class CodexMidTurnReplyCollector {
   }
 }
 
+/** Bridge-minted turns that have no Lark IM capacity/accepted-input contract
+ *  and must never be settled via `turn_input_superseded`. `local-*` covers
+ *  `local-headless-*`; Codex's own synth turn is `codex-local-*`. */
+export function isLocalOrScheduledBridgeTurnId(turnId: string | undefined): boolean {
+  if (!turnId) return false;
+  return turnId.startsWith('local-')
+    || turnId.startsWith('codex-local-')
+    || turnId.startsWith('scheduled-');
+}
+
 export class CodexBridgeQueue {
   private seen = new Set<string>();
   private seenNativeUserMessages = new Map<string, true>();
@@ -749,7 +759,7 @@ export class CodexBridgeQueue {
     if (!turns?.length) return;
     for (const entry of turns) {
       if (!entry.turnId || entry.dispatchAttempt !== undefined) continue;
-      if (entry.turnId.startsWith('local-') || entry.turnId.startsWith('scheduled-')) continue;
+      if (isLocalOrScheduledBridgeTurnId(entry.turnId)) continue;
       this.droppedUnattachedTurns.push({ turnId: entry.turnId, dispatchAttempt: entry.dispatchAttempt });
     }
   }
@@ -759,7 +769,7 @@ export class CodexBridgeQueue {
   ): void {
     this.recordDroppedSupersededTurns(turn.supersededTurns);
     if (turn.isLocal || !turn.turnId || turn.dispatchAttempt !== undefined) return;
-    if (turn.turnId.startsWith('local-') || turn.turnId.startsWith('scheduled-')) return;
+    if (isLocalOrScheduledBridgeTurnId(turn.turnId)) return;
     this.droppedUnattachedTurns.push({ turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt });
   }
 
@@ -1164,6 +1174,11 @@ export class CodexBridgeQueue {
     );
     if (index < 0) return null;
     const [dropped] = this.queue.splice(index, 1);
+    // The missing-final watchdog and other allowStarted removals delete an owner
+    // that may still carry folded predecessors. Record only those nested members
+    // (not the owner: its own expiry/terminal path owns its settlement) so they
+    // are emitted as turn_input_superseded instead of leaking inFlight.
+    this.recordDroppedSupersededTurns(dropped?.supersededTurns);
     if (dropped && !dropped.started && dropped.finalText === undefined) {
       // A cancelled or expired input can still reach the transcript. Retain
       // its whole-input digests as short-lived conflict evidence only.

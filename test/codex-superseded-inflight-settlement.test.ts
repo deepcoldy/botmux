@@ -252,6 +252,7 @@ describe('Codex superseded/HOL-dropped turn settlement', () => {
         { turnId: 'om_turn_1' },
         { turnId: 'om_durable', dispatchAttempt: 1 },
         { turnId: 'local-123' },
+        { turnId: 'codex-local-789' },
         { turnId: 'scheduled-456' },
       ],
       markTimeMs: 2_000,
@@ -295,6 +296,60 @@ describe('Codex superseded/HOL-dropped turn settlement', () => {
     expect(superseded).toEqual([
       { type: 'turn_input_superseded', turnId: 'om_orphan_hol', reason: 'bridge_head_of_line_dropped' },
       { type: 'turn_input_superseded', turnId: 'om_turn_1', reason: 'bridge_head_of_line_dropped' },
+    ]);
+  });
+
+  it('settles nested superseded members when the missing-final watchdog drops the started owner', () => {
+    const queue = new CodexBridgeQueue(() => 5_000);
+    queue.mark('om_owner', 'merged owner prompt', 1_000);
+    const owner = queue.peek().find(turn => turn.turnId === 'om_owner')!;
+    owner.started = true;
+    owner.supersededTurns = [
+      { turnId: 'om_member_a' },
+      { turnId: 'om_member_durable', dispatchAttempt: 1 },
+      { turnId: 'local-123' },
+      { turnId: 'codex-local-uuid' },
+      { turnId: 'scheduled-456' },
+    ];
+
+    // The missing-final watchdog retires the started head via allowStarted=true.
+    const dropped = queue.dropPendingTurn('om_owner', undefined, true);
+    expect(dropped?.turnId).toBe('om_owner');
+
+    const sent: any[] = [];
+    const scope: Record<string, any> = {
+      sessionId: 'sid',
+      universalOutputHandoff: false,
+      bridgeGateInputForTurn: (_sid: unknown, _turn: unknown, gate: unknown) => gate,
+      codexBridgeQueue: queue,
+      checkpointCodexAdoptRecovery: vi.fn(),
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      recoverTraexQuotaTurn: () => false,
+      armPostTerminalInputFence: vi.fn(),
+      lastInitConfig: { cliId: 'codex', adoptMode: false, apiOnly: false },
+      isExistingAppServerSharedBridge: () => false,
+      readSendMarkers: () => [],
+      zeroPromptTerminalSync: () => false,
+      structuredBridgeIs: () => false,
+      structuredFallbackKind: () => 'none',
+      replyDeliveryMode: () => 'explicit',
+      bridgeTurnOutcome: () => 'completed',
+      notifyExplicitRepliesObserved: vi.fn(),
+      attributableExplicitReplyMarkersForTurnWindow: () => [],
+      attributableBridgeReplyMarkers: () => [],
+      usageLimitTracker: { noteTurnCompleted: vi.fn() },
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(),
+      emitTurnTerminal: vi.fn(),
+      send: (msg: any) => sent.push(msg),
+      log: vi.fn(),
+    };
+
+    loadWorkerFunction('emitReadyCodexTurns', scope)();
+
+    expect(sent.filter(m => m.type === 'turn_input_superseded')).toEqual([
+      { type: 'turn_input_superseded', turnId: 'om_member_a', reason: 'bridge_head_of_line_dropped' },
     ]);
   });
 });

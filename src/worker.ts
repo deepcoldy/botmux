@@ -29932,7 +29932,11 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // Keep durable attempts on their own turn_terminal / expiry lifecycle,
     // matching Claude's emitReadyTurns HOL-drop guard.
     if (member.dispatchAttempt !== undefined) return;
-    if (member.turnId.startsWith('local-') || member.turnId.startsWith('scheduled-')) return;
+    // Keep in sync with isLocalOrScheduledBridgeTurnId in codex-bridge-queue.ts;
+    // the function harness slices this closure and cannot see module imports.
+    if (member.turnId.startsWith('local-')
+      || member.turnId.startsWith('codex-local-')
+      || member.turnId.startsWith('scheduled-')) return;
     if (emittedSupersededTurnIds.has(member.turnId)) return;
     emittedSupersededTurnIds.add(member.turnId);
     if (typeof send !== 'function') return;
