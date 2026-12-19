@@ -244,15 +244,17 @@ export class HostedConnection implements LarkConnection {
     contiguous: boolean,
   ): number | undefined {
     const t = snapshot.dataOutageSince;
-    if (contiguous) {
-      // Every edge was observed: an explicit data T is precise; a control-only
-      // edge leaves the primary undefined so the dispatcher prefers the real-frame
-      // /checkpoint boundary (the connected anchor rides along as last resort).
+    if (contiguous && t !== undefined) {
+      // Every edge was observed and the snapshot carries a precise data-outage
+      // start: trust it to avoid over-widening a quiet bot's window.
       return t;
     }
-    // Ambiguous gap: a late real-time delivery may have advanced lastInboundAt
-    // after the hidden disconnect, so use the earliest reliable evidence: the
-    // revealed data T and the last confirmed-connected anchor.
+    // Control-only disconnect (no data T), or an ambiguous gap: the health
+    // snapshot IPC and hosted delivery IPC are independent with no happens-before,
+    // so even a contiguous reconnecting snapshot can be applied after a late
+    // delivery advanced the mutable lastInboundAt. Prefer the earliest reliable
+    // evidence — the revealed data T and the last confirmed-connected anchor —
+    // over a possibly shifted lastInboundAt (conservative wider scan).
     const evidence = [t, this.connectedSince].filter((x): x is number => typeof x === 'number');
     return evidence.length ? Math.min(...evidence) : undefined;
   }

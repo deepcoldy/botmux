@@ -70,10 +70,9 @@ describe('HostedConnection tunnel health', () => {
 
     bot.setNow(2_000);
     expect(updateHostedLarkTunnelState(bot.appId, snapshot({ revision: 2, state: 'reconnecting' }))).toBe('applied');
-    // Contiguous control disconnect has no data T: primary is undefined so the
-    // dispatcher prefers the real frame/checkpoint boundary; the connected anchor
-    // (1000) is the last-resort fallback for a never-inbound idle bot.
-    expect(bot.lifecycle.onReconnecting).toHaveBeenCalledExactlyOnceWith(undefined, 1_000);
+    // Control-only edge has no precise data T; the health/delivery IPCs are not
+    // ordered, so the ordering-immune connected anchor (1000) is the boundary.
+    expect(bot.lifecycle.onReconnecting).toHaveBeenCalledExactlyOnceWith(1_000, 1_000);
     expect(getLarkConnectionHealth(bot.appId)).toMatchObject({ state: 'reconnecting', since: 2_000 });
     expect(bot.connection.getConnectionStatus().state).toBe('reconnecting');
 

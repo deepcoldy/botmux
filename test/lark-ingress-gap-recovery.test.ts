@@ -470,6 +470,44 @@ describe('单机长断线补收', () => {
     expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
   });
 
+  it('contiguous control reconnect applied after a late delivery still anchors before the missed message', async () => {
+    // Kimi P2 #5: revision-contiguous does not order the health IPC against the
+    // delivery IPC. The reconnecting snapshot can be applied after a late frame
+    // advanced lastInboundAt; the control-only boundary must use the anchor.
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_reorder_control';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    vi.setSystemTime(T0);
+    start(bot);
+    await drain();
+    vi.setSystemTime(T0);
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_reorder_control', chatId, at: asked, mentions: [bot.openId] })]);
+
+    // A late delivery at T0+9min lands BEFORE the delayed rev2 reconnect snapshot
+    // is applied, advancing the mutable lastInboundAt.
+    vi.setSystemTime(T0 + 9 * MIN);
+    const eventBytes = hostedTestEvent('om_reorder_late');
+    const envelope = hostedTestEnvelope(eventBytes, { appId: bot.appId });
+    await deliverHostedLarkEnvelope(bot.appId, parseHostedLarkEnvelope(marshalHostedTestEnvelope(envelope, eventBytes)));
+    await drain();
+    expect(getLarkConnectionHealth(bot.appId)?.lastInboundAt).toBe(T0 + 9 * MIN);
+
+    // rev2 is revision-contiguous (no gap) but is applied now, after the delivery.
+    vi.setSystemTime(T0 + 10 * MIN);
+    hostedTunnel(bot, { revision: 2, state: 'reconnecting' });
+    vi.setSystemTime(T0 + 15 * MIN);
+    hostedTunnel(bot, { revision: 3 });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_reorder_control']);
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
+  });
+
   it('brand-new idle hosted bot plans a scan from the connected anchor on its first long outage', async () => {
     // No checkpoint and no inbound frame ever: only the connected anchor can bound
     // the outage that fully happens after the daemon came online.
