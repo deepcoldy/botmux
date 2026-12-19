@@ -290,10 +290,46 @@ describe('launch-time gate', () => {
     })).toBe(true);
     expect(log).toHaveBeenCalledOnce();
     const line = String(log.mock.calls[0][0]);
+    expect(line).toContain('could not be confirmed');
     expect(line).toContain('unconfirmed catalog');
+    expect(line).not.toContain('is not supported');
     expect(line).not.toContain('static table');
     expect(send).toHaveBeenCalledOnce();
-    expect(send.mock.calls[0][0].message).toContain('尚未确认');
+    // Build the expectation from the real notice helper so the assertion guards
+    // WHICH notice branch is selected without pinning its Chinese wording.
+    const expectedDrop = { effort: 'ultra' as const, supported: [] as const, catalog: false, unconfirmed: true as const };
+    expect(send.mock.calls[0][0].message)
+      .toBe(codexReasoningEffortDroppedNotice('gpt-5.6-terra', expectedDrop));
+  });
+
+  it('phrases an unconfirmed direct-launch drop as could-not-confirm, not unsupported', async () => {
+    // First worker log site (codexLaunchReasoningEffort): a custom wrapper whose
+    // required catalogue cannot attest the model is an unconfirmed verdict.
+    const log = vi.fn();
+    const send = vi.fn();
+    const gate = loadWorkerFunction<(cfg: any, cliBin: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>>(
+      'codexLaunchReasoningEffort',
+      {
+        resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice,
+        loadCodexServiceTierCatalog: vi.fn(async () => []),
+        isRemoteBackendType,
+        selectionKeyForBot: vi.fn(() => 'codex'),
+        isTtadkWrapper: vi.fn(() => false),
+        detectTtadkCodexCapabilities: vi.fn(async () => null),
+        log, send, currentBotmuxTurnId: 'turn',
+      },
+    );
+    const cfg = {
+      cliId: 'codex', wrapperCli: 'unregistered-custom-wrapper',
+      model: 'gpt-5.6-terra', reasoningEffort: 'ultra', backendType: 'tmux',
+    };
+    await expect(gate(cfg, '/fixture/codex', {})).resolves.toBeUndefined();
+    expect(log).toHaveBeenCalledOnce();
+    const line = String(log.mock.calls[0][0]);
+    expect(line).toContain('could not be confirmed');
+    expect(line).toContain('unconfirmed catalog');
+    expect(line).not.toContain('is not supported');
+    expect(line).not.toContain('static table');
   });
 
   it('drops ultra for gpt-5.5 at the launch gate even though the keep-rule is permissive', async () => {
