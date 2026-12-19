@@ -3615,6 +3615,11 @@ export interface AntigravityTailScan {
   stepIndices?: number[];
   /** Transcript byte size captured at scan time (frontier re-check). */
   size?: number;
+  /** Device/inode captured at scan time, to detect same-size file replacement. */
+  dev?: number;
+  ino?: number;
+  /** Every currently-pending background task is placed at a safe integer step. */
+  pendingTasksStepAligned?: boolean;
 }
 
 function sortedStepIndices(records: any[]): number[] {
@@ -3624,6 +3629,24 @@ function sortedStepIndices(records: any[]): number[] {
     if (step !== undefined) set.add(step);
   }
   return [...set].sort((a, b) => a - b);
+}
+
+/** A stepless pending background task cannot be placed inside the verified
+ *  step frontier, so the step-boundary DB release must not cover it. */
+function pendingTasksStepAligned(state: AntigravityTranscriptState): boolean {
+  const runs = new Map((state.taskRuns ?? []).map(run => [run.taskId, run]));
+  const ids = state.pendingTaskIds ?? [];
+  for (const id of ids) {
+    const step = runs.get(id)?.runningStep;
+    if (typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0) return false;
+  }
+  const unidentifiedPending = state.hasPendingAnonymousTask === true
+    || (state.hasPendingTask === true && ids.length === 0);
+  if (unidentifiedPending) {
+    const step = state.pendingTaskRunningStep;
+    if (typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0) return false;
+  }
+  return true;
 }
 
 function scanTranscriptTailForPendingTasks(
@@ -3692,6 +3715,9 @@ function scanTranscriptTailForPendingTasks(
             hasUnparseableTail,
             stepIndices: sortedStepIndices(parsed),
             size: stats.size,
+            dev: stats.dev,
+            ino: stats.ino,
+            pendingTasksStepAligned: pendingTasksStepAligned(state),
           };
         }
         if (chunkSize >= stats.size) return { bounded: false, pending: false };
@@ -3717,6 +3743,9 @@ function scanTranscriptTailForPendingTasks(
         hasUnparseableTail: lastHasUnparseableTail,
         stepIndices: sortedStepIndices(lastParsed),
         size: stats.size,
+        dev: stats.dev,
+        ino: stats.ino,
+        pendingTasksStepAligned: pendingTasksStepAligned(state),
       };
     } finally {
       closeSync(fd);
@@ -3735,20 +3764,31 @@ function scanTranscriptTailForPendingTasks(
 function currentTurnStepsComplete(scan: AntigravityTailScan): boolean {
   const userStep = scan.currentUserInputStep;
   const maxStep = scan.maxStepIndex;
-  if (typeof userStep !== 'number' || !Number.isInteger(userStep) || userStep < 0) return false;
-  if (typeof maxStep !== 'number' || !Number.isInteger(maxStep) || maxStep < userStep) return false;
+  // Require SAFE integers: a value such as 2^53 is an integer but makes
+  // `step + 1` saturate, which would hang a range walk.
+  if (typeof userStep !== 'number' || !Number.isSafeInteger(userStep) || userStep < 0) return false;
+  if (typeof maxStep !== 'number' || !Number.isSafeInteger(maxStep) || maxStep < userStep) return false;
+  // Count distinct observed steps inside the range instead of walking every
+  // integer in it (a corrupt/huge range must never drive a long loop). The
+  // range contains exactly `maxStep - userStep + 1` integer slots, so equality
+  // with the observed in-range count proves every slot is present.
   const present = new Set(scan.stepIndices ?? []);
-  for (let step = userStep; step <= maxStep; step += 1) {
-    if (!present.has(step)) return false;
+  let inRange = 0;
+  for (const step of present) {
+    if (step >= userStep && step <= maxStep) inRange += 1;
   }
+  if (inRange !== maxStep - userStep + 1) return false;
+  // A stepless pending task cannot be placed in this contiguous frontier.
+  if (scan.pendingTasksStepAligned === false) return false;
   return true;
 }
 
 /** Strict positive confirmation that a tail-detected orphan RUNNING is safe to
- *  release: no half-written tail line, complete current-turn step coverage,
- *  the sibling summary DB reports fully idle at the exact boundary AND turn
- *  identity, and the transcript frontier is unchanged across the DB read.
- *  Exported as a seam so the frontier re-check can be asserted directly. */
+ *  release: no half-written tail line, complete current-turn step coverage with
+ *  every pending marker aligned, the sibling summary DB reports fully idle at
+ *  the exact boundary AND turn identity, and the transcript frontier (size +
+ *  device/inode) is unchanged across the DB read. Exported as a seam so the
+ *  frontier re-check can be asserted directly. */
 export function confirmAntigravityOrphanScan(
   transcriptPath: string,
   scan: AntigravityTailScan,
@@ -3762,12 +3802,19 @@ export function confirmAntigravityOrphanScan(
   })) {
     return false;
   }
-  // TOCTOU guard: an append landing during the synchronous DB read changes the
-  // frontier the DB proof was computed against. JSONL is append-only, so a
-  // byte-size change invalidates the confirmation; the next tick re-evaluates.
-  const after = statSync(transcriptPath, { throwIfNoEntry: false, bigint: true });
-  if (!after) return false;
-  if (scan.size !== undefined && Number(after.size) !== scan.size) return false;
+  // TOCTOU guard: an append or atomic replacement landing during the
+  // synchronous DB read changes the frontier the DB proof was computed against.
+  // Compare size AND device/inode so a same-size replacement (rename over the
+  // path) is also rejected. Any stat failure (e.g. ELOOP on a self-referential
+  // symlink) fails closed instead of escaping into the worker's fatal handler.
+  let after: import('node:fs').Stats;
+  try {
+    after = statSync(transcriptPath);
+  } catch {
+    return false;
+  }
+  if (scan.size !== undefined && after.size !== scan.size) return false;
+  if (scan.dev !== undefined && (after.dev !== scan.dev || after.ino !== scan.ino)) return false;
   return true;
 }
 
@@ -3786,7 +3833,7 @@ function decideBoundedScan(transcriptPath: string, scan: AntigravityTailScan): A
   return { decided: true, pending: !confirmed, confirmed };
 }
 
-function evaluateAntigravityTranscriptOrphan(transcriptPath: string): AntigravityOrphanEvaluation {
+function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): AntigravityOrphanEvaluation {
   if (!transcriptPath || !existsSync(transcriptPath)) {
     return { decided: true, pending: false, confirmed: false };
   }
@@ -3807,6 +3854,17 @@ function evaluateAntigravityTranscriptOrphan(transcriptPath: string): Antigravit
   const exhaustive = scanTranscriptTailForPendingTasks(transcriptPath, Number.MAX_SAFE_INTEGER);
   if (exhaustive.bounded) return decideBoundedScan(transcriptPath, exhaustive);
   return { decided: false, pending: true, confirmed: false };
+}
+
+/** Fail-closed wrapper: any unexpected verification error (e.g. a filesystem
+ *  anomaly such as ELOOP) must keep the wait held, never escape into the worker
+ *  ready path and trigger its fatal exit handler. */
+function evaluateAntigravityTranscriptOrphan(transcriptPath: string): AntigravityOrphanEvaluation {
+  try {
+    return evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath);
+  } catch {
+    return { decided: false, pending: true, confirmed: false };
+  }
 }
 
 /**

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
@@ -646,4 +646,183 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     const freshSize = statSync(transcriptPath).size;
     expect(confirmAntigravityOrphanScan(transcriptPath, { ...scan, size: freshSize })).toBe(true);
   });
+
+  it('does not release a mixed indexed/stepless pending RUNNING (unalignable marker)', () => {
+    const { appDataDir, transcriptPath } = makeFixture();
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE' }),
+      line({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-2` }),
+      line({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'wait' }),
+      // Stepless RUNNING appended after the highest indexed step.
+      line({ type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${CONV_ID}/task-9` }),
+    ].join(''));
+    createSummaryDb(appDataDir, {
+      stepCount: 4,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: -1,
+    });
+    const drained = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+  });
+
+  it('rejects non-safe-integer step frontiers without iterating (no saturation hang)', () => {
+    // Near 2^53 the float `step + 1` saturates; the gate must reject immediately.
+    const scan = {
+      bounded: true,
+      pending: true,
+      maxStepIndex: 2 ** 53,
+      currentUserInputStep: 2 ** 53 - 2,
+      stepIndices: [2 ** 53 - 2, 2 ** 53 - 1, 2 ** 53],
+    };
+    expect(confirmAntigravityOrphanScan('/nonexistent/antigravity.jsonl', scan)).toBe(false);
+    expect(confirmAntigravityOrphanScan('/nonexistent/antigravity.jsonl', {
+      ...scan,
+      maxStepIndex: Number.MAX_SAFE_INTEGER,
+      currentUserInputStep: Number.MAX_SAFE_INTEGER - 1,
+      stepIndices: [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER],
+    })).toBe(false);
+  });
+
+  it('rejects a same-size different-inode replacement via the frontier check', () => {
+    const { appDataDir, transcriptPath } = makeFixture();
+    writeOrphanedRunningTurn(transcriptPath);
+    createSummaryDb(appDataDir, {
+      stepCount: 1564,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: 1560,
+    });
+    const st = statSync(transcriptPath);
+    const base = {
+      bounded: true,
+      pending: true,
+      maxStepIndex: 1563,
+      currentUserInputStep: 1560,
+      stepIndices: [1560, 1561, 1562, 1563],
+      size: st.size,
+      dev: st.dev,
+      ino: st.ino,
+    };
+    expect(confirmAntigravityOrphanScan(transcriptPath, base)).toBe(true);
+    // Same byte size but a replaced inode must invalidate the confirmation.
+    expect(confirmAntigravityOrphanScan(transcriptPath, { ...base, ino: st.ino + 1 })).toBe(false);
+  });
+
+  it('fails closed when the frontier stat throws (self-referential symlink ELOOP)', () => {
+    const { appDataDir, transcriptPath } = makeFixture();
+    writeFileSync(transcriptPath, 'placeholder');
+    rmSync(transcriptPath, { force: true });
+    symlinkSync(transcriptPath, transcriptPath);
+    createSummaryDb(appDataDir, {
+      stepCount: 4,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: -1,
+    });
+    expect(() => statSync(transcriptPath)).toThrow(); // premise: ELOOP
+    expect(confirmAntigravityOrphanScan(transcriptPath, {
+      bounded: true,
+      pending: true,
+      maxStepIndex: 3,
+      currentUserInputStep: 0,
+      stepIndices: [0, 1, 2, 3],
+      size: 1,
+    })).toBe(false);
+  });
+
+  it('establishes the footer latch on the pending-first tick and still blocks occluded frames', () => {
+    const { appDataDir, transcriptPath } = makeFixture('transcript_full.jsonl');
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE' }),
+      line({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-2` }),
+      line({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'working' }),
+    ].join(''));
+    createSummaryDb(appDataDir, {
+      stepCount: 4,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastUserInputStepIndex: -1,
+    });
+    const orphan = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+    const ownerTurn = { turnId: 't1', started: true, finalText: undefined as string | undefined };
+    const codexBridgeIngest = vi.fn();
+    const activeScreen = '› \n────────\n? for shortcuts · 1 task(s)';
+    const occludedScreen = 'prose line\n? for shortcuts';
+    const cleanScreen = '› \n────────\n? for shortcuts';
+    const scope: Record<string, any> = {
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      antigravityPendingRebind: false,
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      antigravityInterruptedFallbackWatchdog: { observe: () => false },
+      antigravityQuietFooterTaskHolds: new Map(),
+      structuredBridgeDriverState: {
+        ...orphan.state,
+        provisionalFinal: { kind: 'assistant_final', uuid: 'u-pf', text: 'waiting text', timestampMs: 1 },
+      },
+      hasAntigravityPendingTasks,
+      antigravityBackgroundReplyPreview: { hasUnacknowledgedText: () => false },
+      codexBridgeRolloutPath: transcriptPath,
+      codexBridgePendingTail: '',
+      codexBridgeOffset: 100,
+      codexBridgeQueue: { peek: () => [ownerTurn] },
+      codexBridgeIngest,
+      backend: {},
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      cliAdapter: { busyPattern: /esc to cancel/i, readyPattern: /\? for shortcuts/i },
+      captureAntigravityFooterScreen: () => scope.screen,
+      captureBackendScreen: () => scope.screen,
+      busyProbeRegion,
+      stripAnsiScreenText: (s: string) => s,
+      isAntigravityInterruptedScreen,
+      parseAntigravityFooterEvidence,
+      parseAntigravityFooterCounts,
+      parseAntigravityFooterBackgroundTasks,
+      parseAntigravityFooterSubagents,
+      antigravityFooterSubagents: 0,
+      antigravityHeldForFooterSubagents: false,
+      antigravityQuietCandidateKey: 'u-pf',
+      antigravityQuietCandidateCompleteOffset: 100,
+      antigravityQuietCandidateFirstSeenAtMs: Date.now() - 1000,
+      idleDetector: undefined,
+      shouldDeferAntigravityQuietFinalForProgramStatus: () => false,
+      shouldFireIdleAfterAntigravityQuietFlush: () => false,
+      publishAntigravityBackgroundReply: vi.fn(),
+      STALE_PROGRAM_STATUS_QUIET_MS: 1000,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+      emitReadyCodexTurns: vi.fn(),
+      log: vi.fn(),
+      screen: activeScreen,
+    };
+    scope.reconcileAntigravityBridgePendingWithSummaryDb = loadWorkerFunction<() => boolean>(
+      'reconcileAntigravityBridgePendingWithSummaryDb',
+      scope,
+    );
+    scope.tick = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
+
+    // First tick: active footer AND transcript pending simultaneously -> latch created.
+    scope.tick();
+    expect(scope.antigravityQuietFooterTaskHolds.size).toBe(1);
+    expect(codexBridgeIngest).not.toHaveBeenCalled();
+
+    // Two occluded frames with no fresh zero must not release or flush.
+    scope.screen = occludedScreen;
+    scope.tick();
+    expect(scope.antigravityQuietFooterTaskHolds.size).toBe(1);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(true);
+    scope.tick();
+    expect(codexBridgeIngest).not.toHaveBeenCalled();
+
+    // Fresh authoritative zero clears the latch; one quiet grace tick defers flush.
+    scope.screen = cleanScreen;
+    scope.tick();
+    expect(scope.antigravityQuietFooterTaskHolds.size).toBe(0);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(false);
+    expect(codexBridgeIngest).not.toHaveBeenCalled();
+    scope.tick();
+    expect(codexBridgeIngest).toHaveBeenCalledTimes(1);
+  }, 30_000);
 });
