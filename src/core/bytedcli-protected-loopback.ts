@@ -14,6 +14,8 @@ import { PROTECTED_LOOPBACK_ATTESTATION_HEADER, verifyProtectedLoopbackProxyAtte
 import type { ProtectedLoopbackService } from './protected-http-egress-host.js';
 import type { DaemonSession } from './types.js';
 
+const SESSION_MEMBERSHIP_SERVICES = new Set(['current-actor', 'current-execution-identity']);
+
 export function bytedcliLoopbackServices(port: number): ProtectedLoopbackService[] {
   const routes: Array<[string, string, number]> = [
     ['bytedcli-exec', BYTEDCLI_EXEC_ROUTE, 180_000],
@@ -28,7 +30,7 @@ export function bytedcliLoopbackServices(port: number): ProtectedLoopbackService
   return routes.map(([id, path, timeout]) => ({
     id, path, upstreamTimeoutMs: timeout,
     method: 'POST', listenPort: port, upstreamPort: port,
-    forwardHeaders: ['content-type'], attestProcessPeer: true,
+    forwardHeaders: ['content-type', ...(SESSION_MEMBERSHIP_SERVICES.has(id) ? ['x-botmux-lark-session'] : [])], attestProcessPeer: true,
     ...(id === 'bytedcli-exec' ? { responseLimitBytes: 4 * Math.ceil(BYTEDCLI_EXEC_LIMITS.outputBytes / 3) + 4096 } : {}),
   }));
 }
@@ -71,11 +73,21 @@ export async function resolveProtectedExecutionPeer(
   const worker = ds.worker;
   const turnId = ds.managedTurnOrigin?.turnId, dispatchAttempt = ds.managedTurnOrigin?.dispatchAttempt;
   const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+  const sessionAccessKey = req.headers['x-botmux-lark-session'];
+  // The relay signs every declared forwarded header. These two identity routes
+  // may carry the session membership key added by the native client; bind it
+  // into the proof so replacement/removal cannot authenticate the old request.
+  if (SESSION_MEMBERSHIP_SERVICES.has(serviceId) && sessionAccessKey !== undefined && typeof sessionAccessKey !== 'string') {
+    options?.onRefusal?.('invalid_session_access_header');
+    return { ok: false, reason: 'peer_unresolved' };
+  }
   const expected = {
     sessionId, serviceId, workerGeneration: key.workerGeneration,
     ...(turnId ? { turnId } : {}),
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
-    method: req.method ?? '', path, headers: { 'content-type': contentType }, body: rawBody,
+    method: req.method ?? '', path, headers: { 'content-type': contentType,
+      ...(SESSION_MEMBERSHIP_SERVICES.has(serviceId) && typeof sessionAccessKey === 'string'
+        ? { 'x-botmux-lark-session': sessionAccessKey } : {}) }, body: rawBody,
   };
   const peer = verifyProtectedLoopbackProxyAttestation(key.secret, token, expected);
   const current = () => findSession(sessionId) === ds && ds.worker === worker && !worker.killed
