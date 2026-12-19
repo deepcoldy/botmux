@@ -893,6 +893,176 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     }
   });
 
+  it('Gate 3 retains empty angle-bracket destinations as empty targets instead of dropping them (#5526)', () => {
+    // markdown-it accepts `[label]: <>` as a definition with an empty href, so
+    // the linter must keep the definition and let Gate 3 classify the empty target.
+    expect(extractReferenceDefinitionLinks('[empty]: <>\n')).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+    // The label may span lines; the definition still starts at its first line.
+    expect(extractReferenceDefinitionLinks('[empty\nlabel]: <>\n')).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+    // A title on the same line must not change the empty-target routing.
+    expect(extractReferenceDefinitionLinks('[empty]: <> "Title"\n')).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+
+    const root = join(createTempDir(), 'wiki-empty-angle-target');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    const content = `${readFileSync(focusPath, 'utf8')}\n[empty]: <>\n`;
+    writeFileSync(focusPath, content, 'utf8');
+    const defLine = content.split('\n').findIndex((line) => line === '[empty]: <>') + 1;
+    const report = lintCompiledWiki(root);
+    expect(report.ok).toBe(false);
+    expect(report.errors).toContain(
+      `Gate 3: topics/current-focus.md:${defLine}: invalid or absolute link target ""`,
+    );
+  });
+
+  it('normalizes reference labels with markdown-it-compatible Unicode folding (#5526)', () => {
+    // markdown-it's normalizeReference folds via toLowerCase().toUpperCase();
+    // toLowerCase() alone leaves theta variants that CommonMark treats as equal.
+    const definition = '[ϴ label]: topics/current-focus.md\n';
+    const parser = new MarkdownIt();
+    for (const useLabel of ['ϑ label', 'Θ label', 'θ label']) {
+      const markdown = `${definition}\n[${useLabel}]\n`;
+      const env = {} as { references?: Record<string, { href: string }> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(1);
+      expect(parser.render(markdown)).toContain('href="topics/current-focus.md"');
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([
+        { rawTarget: 'topics/current-focus.md', line: 3, isImage: false },
+      ]);
+    }
+  });
+
+  it('rejects an empty next-line title with trailing garbage but keeps non-empty-title rollback (#5526 review)', () => {
+    // markdown-it treats an empty parsed title as falsy and does not roll back
+    // the trailing-garbage recovery, so `""x` / `()x` invalidate the definition.
+    const parser = new MarkdownIt();
+    for (const garbageTitle of ['""x', '"" x', "''x", '()x']) {
+      const markdown = `[x]: <>\n${garbageTitle}\n\n[x]\n`;
+      const env = {} as { references?: Record<string, unknown> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(0);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+    // Same shared-title defect class for a non-empty angle target.
+    expect(extractReferenceDefinitionLinks('[x]: <foo>\n""x\n')).toEqual([]);
+
+    // Positive contrast: a NON-empty title with trailing garbage is rolled back
+    // by markdown-it into a title-less definition; do not reject these.
+    for (const rolledBackTitle of ['"a"x', "'a'x", '(a)x']) {
+      const markdown = `[x]: <>\n${rolledBackTitle}\n\n[x]\n`;
+      const env = {} as { references?: Record<string, { href: string }> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(1);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([
+        { rawTarget: '', line: 4, isImage: false },
+      ]);
+    }
+
+    // End-to-end: the rejected construct stays prose and raises no Gate 3 error.
+    const root = join(createTempDir(), 'wiki-empty-title-garbage');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    writeFileSync(
+      focusPath,
+      `${readFileSync(focusPath, 'utf8')}\n[x]: <>\n""x\n\n[x]\n`,
+      'utf8',
+    );
+    const report = lintCompiledWiki(root);
+    expect(
+      report.errors.some(
+        (e) => e.includes('current-focus.md') && e.includes('invalid or absolute link target ""'),
+      ),
+    ).toBe(false);
+  });
+
+  it('does not treat NBSP (U+00A0) as boundary whitespace around empty targets/titles (#5526 review)', () => {
+    // markdown-it's isSpace accepts only U+0020/U+0009, so a trailing NBSP is
+    // garbage and rejects the definition; JS trim()/\\s would wrongly swallow it.
+    const parser = new MarkdownIt();
+    const nbspCases = [
+      '[x]: <>\u00a0\n\n[x]\n',
+      '[x]: <>\n""\u00a0\n\n[x]\n',
+      "[x]: <>\n''\u00a0\n\n[x]\n",
+      '[x]: <>\n()\u00a0\n\n[x]\n',
+    ];
+    for (const markdown of nbspCases) {
+      const env = {} as { references?: Record<string, unknown> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(0);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+
+    // ASCII space/tab are the legitimate boundary whitespace and stay accepted.
+    for (const whitespace of [' ', '\t']) {
+      const afterTarget = `[x]: <>${whitespace}\n\n[x]\n`;
+      expect(extractReferenceDefinitionLinks(afterTarget)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+      const afterEmptyTitle = `[x]: <>\n""${whitespace}\n\n[x]\n`;
+      expect(extractReferenceDefinitionLinks(afterEmptyTitle)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+    }
+
+    // A NBSP-only continuation line is content, not a blank title line (matches
+    // markdown-it isEmpty, which only skips spaces/tabs). The NBSP must sit on
+    // its own continuation line so this actually exercises the blank-line guard.
+    const nbspContinuation = '[x]: <> "a\n\u00a0\n"\n\n[x]\n';
+    expect(parser.render(nbspContinuation)).toContain('href=""');
+    expect(extractReferenceDefinitionLinks(nbspContinuation)).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+
+    // Multi-line destination: a line holding only NBSP/ideographic space is not
+    // a blank line to markdown-it; it becomes the (empty-normalized) destination.
+    for (const unicodeWs of ['\u00a0', '\u3000']) {
+      const multilineDest = `[x]:\n${unicodeWs}\n<foo.md>\n\n[x]\n`;
+      const env = {} as { references?: Record<string, { href: string }> };
+      parser.parse(multilineDest, env);
+      expect(env.references?.X?.href).toBe('');
+      expect(extractReferenceDefinitionLinks(multilineDest)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+    }
+    // An ASCII space/tab-only immediate next line is still blank to both
+    // markdown-it and the linter, so the definition is dropped (no skipping to
+    // the line after it).
+    for (const asciiWs of [' ', '\t']) {
+      const multilineDest = `[x]:\n${asciiWs}\n<foo.md>\n\n[x]\n`;
+      const env = {} as { references?: Record<string, unknown> };
+      parser.parse(multilineDest, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(0);
+      expect(extractReferenceDefinitionLinks(multilineDest)).toEqual([]);
+    }
+
+    // End-to-end: the NBSP garbage construct is prose and raises no Gate 3 error.
+    const root = join(createTempDir(), 'wiki-nbsp-boundary');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    writeFileSync(
+      focusPath,
+      `${readFileSync(focusPath, 'utf8')}\n[x]: <>\u00a0\n\n[x]\n`,
+      'utf8',
+    );
+    const report = lintCompiledWiki(root);
+    expect(
+      report.errors.some(
+        (e) => e.includes('current-focus.md') && e.includes('invalid or absolute link target ""'),
+      ),
+    ).toBe(false);
+  });
+
   it('Gate 2 resolves container references while Gate 3 ignores container code examples', () => {
     const root = join(createTempDir(), 'wiki-container-valid');
     initCompiledWiki(root, { template: 'personal' });

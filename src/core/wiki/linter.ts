@@ -215,7 +215,19 @@ export function parseWikiFrontmatter(rawContent: string): ParsedFrontmatterResul
 }
 
 function normalizeMarkdownLinkLabel(raw: string): string {
-  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase().toUpperCase();
+}
+
+/**
+ * Trim only CommonMark inline whitespace (space U+0020 / tab U+0009).
+ * markdown-it's reference/destination/title boundary skip uses `isSpace`, which
+ * matches just those two code points; JS `trim()`/`\s` also strip U+00A0 (NBSP)
+ * and other Unicode whitespace, so using them here would accept definitions
+ * markdown-it rejects (e.g. `<>` followed by NBSP, or `""` followed by NBSP).
+ * Line endings are already normalized to `\n` and handled by line splitting.
+ */
+function trimInlineSpaceTab(value: string): string {
+  return value.replace(/^[ \t]+|[ \t]+$/g, '');
 }
 
 function isUnescapedBangBefore(text: string, bracketIdx: number): boolean {
@@ -331,23 +343,38 @@ function inlineCodeStartByPosition(text: string): Int32Array {
  * Matches a CommonMark link title (`"..."`, `'...'`, or `(...)`) starting with
  * `firstLineTrimmed` on `startLineIdx`, allowing non-blank continuation lines
  * and requiring only optional horizontal whitespace after the closing delimiter.
- * Returns the 0-based closing line index, or `null` if invalid/unclosed.
+ *
+ * Result kinds:
+ * - `closed`: a title closed cleanly; `endLineIdx` is its 0-based closing line.
+ * - `empty-title-garbage`: the closing delimiter is the first char after the
+ *   opener (empty title) but non-whitespace follows on the same line, e.g. `""x`
+ *   or `()x`. markdown-it parses an empty title as falsy and does not roll back,
+ *   so trailing garbage invalidates the whole reference definition.
+ * - `none`: unclosed, nested paren, blank continuation, or a non-empty title
+ *   followed by garbage (markdown-it rolls that back to a title-less definition).
  */
+type MultiLineTitleMatch =
+  | { readonly kind: 'closed'; readonly endLineIdx: number }
+  | { readonly kind: 'empty-title-garbage' }
+  | { readonly kind: 'none' };
+
 function matchMultiLineTitle(
   lines: readonly string[],
   startLineIdx: number,
   firstLineTrimmed: string,
-): number | null {
-  if (firstLineTrimmed.length === 0) return null;
+): MultiLineTitleMatch {
+  if (firstLineTrimmed.length === 0) return { kind: 'none' };
   const open = firstLineTrimmed[0];
-  if (open !== '"' && open !== "'" && open !== '(') return null;
+  if (open !== '"' && open !== "'" && open !== '(') return { kind: 'none' };
   const close = open === '(' ? ')' : open;
 
   for (let lineIdx = startLineIdx; lineIdx < lines.length; lineIdx += 1) {
     const segment = lineIdx === startLineIdx ? firstLineTrimmed.slice(1) : (lines[lineIdx] ?? '');
-    // CommonMark link titles cannot contain blank lines.
-    if (lineIdx > startLineIdx && segment.trim().length === 0) {
-      return null;
+    // CommonMark link titles cannot contain blank lines. A line holding only
+    // Unicode whitespace such as NBSP is NOT blank to markdown-it (its isEmpty
+    // only skips spaces/tabs via tShift), so use the ASCII inline trim here.
+    if (lineIdx > startLineIdx && trimInlineSpaceTab(segment).length === 0) {
+      return { kind: 'none' };
     }
     let pos = 0;
     while (pos < segment.length) {
@@ -357,15 +384,24 @@ function matchMultiLineTitle(
         continue;
       }
       if (open === '(' && ch === '(') {
-        return null;
+        return { kind: 'none' };
       }
       if (ch === close) {
-        return segment.slice(pos + 1).trim().length === 0 ? lineIdx : null;
+        const remainder = segment.slice(pos + 1);
+        // Only space/tab count as harmless trailing whitespace; NBSP and other
+        // Unicode whitespace are garbage to markdown-it here.
+        if (trimInlineSpaceTab(remainder).length === 0) {
+          return { kind: 'closed', endLineIdx: lineIdx };
+        }
+        if (lineIdx === startLineIdx && pos === 0) {
+          return { kind: 'empty-title-garbage' };
+        }
+        return { kind: 'none' };
       }
       pos += 1;
     }
   }
-  return null;
+  return { kind: 'none' };
 }
 
 function parseReferenceDefinitionHeader(
@@ -427,10 +463,10 @@ function parseReferenceDestination(rawText: string): ParsedReferenceDestination 
       return { kind: 'invalid' };
     }
     target = trimmed.slice(1, pos).trim();
-    if (target.length === 0) {
-      return { kind: 'invalid' };
-    }
     after = trimmed.slice(pos + 1);
+    if (target.length === 0) {
+      return { kind: 'target', rawTarget: '', trailingAfterTarget: after };
+    }
   } else {
     let pos = 0;
     let parenDepth = 0;
@@ -528,8 +564,10 @@ function parseReferenceDefinitionParagraph(
       if (nextDestination >= 0 && isContinuingCode(nextIdx, nextDestination)) continue;
       // CommonMark multi-line definition: destination must be on the
       // immediately following non-blank line and must not itself be another
-      // `[other]: ...` definition.
-      if (nextLine.trim().length === 0 || parseReferenceDefinitionHeader(nextLine) !== null) {
+      // `[other]: ...` definition. A line holding only Unicode whitespace such
+      // as NBSP is non-blank to markdown-it (its empty-line test is space/tab
+      // based), so use the ASCII inline trim here too.
+      if (trimInlineSpaceTab(nextLine).length === 0 || parseReferenceDefinitionHeader(nextLine) !== null) {
         continue;
       }
       dest = parseReferenceDestination(nextLine);
@@ -540,28 +578,37 @@ function parseReferenceDefinitionParagraph(
     }
 
     let consumedTo = destIdx;
-    const trailingTrimmed = dest.trailingAfterTarget.trim();
+    const trailingTrimmed = trimInlineSpaceTab(dest.trailingAfterTarget);
     if (trailingTrimmed.length > 0) {
       // Title started on the same line as the destination (single-line or multi-line).
       // CommonMark requires separating whitespace before a same-line title, but
       // markdown-it@14.3.0 accepts a spaceless opening delimiter right after an
       // angle-bracket destination when the closing delimiter lands on a later
-      // line (`titleEndIdx > destIdx`). Single-line spaceless titles (e.g.
+      // line (`endLineIdx > destIdx`). Single-line spaceless titles (e.g.
       // `<foo>"a"`, `<foo>""`, `<>""x`) and titles with trailing junk remain rejected.
       const hasSpaceBeforeTitle =
         dest.trailingAfterTarget[0] === ' ' || dest.trailingAfterTarget[0] === '\t';
-      const titleEndIdx = matchMultiLineTitle(lines, destIdx, trailingTrimmed);
-      if (titleEndIdx === null || (!hasSpaceBeforeTitle && titleEndIdx === destIdx)) {
+      const titleMatch = matchMultiLineTitle(lines, destIdx, trailingTrimmed);
+      if (
+        titleMatch.kind !== 'closed'
+        || (!hasSpaceBeforeTitle && titleMatch.endLineIdx === destIdx)
+      ) {
         continue;
       }
-      consumedTo = titleEndIdx;
+      consumedTo = titleMatch.endLineIdx;
     } else if (destIdx + 1 < lines.length) {
       // Optional standalone title (single-line or multi-line) starting on the next line.
-      const maybeTitleLine = (lines[destIdx + 1] ?? '').trim();
+      const maybeTitleLine = trimInlineSpaceTab(lines[destIdx + 1] ?? '');
       if (maybeTitleLine.length > 0) {
-        const titleEndIdx = matchMultiLineTitle(lines, destIdx + 1, maybeTitleLine);
-        if (titleEndIdx !== null) {
-          consumedTo = titleEndIdx;
+        const titleMatch = matchMultiLineTitle(lines, destIdx + 1, maybeTitleLine);
+        if (titleMatch.kind === 'closed') {
+          consumedTo = titleMatch.endLineIdx;
+        } else if (titleMatch.kind === 'empty-title-garbage') {
+          // Empty title with trailing garbage (`""x`, `()x`) invalidates the
+          // definition under markdown-it; drop it instead of accepting a
+          // title-less target. Non-empty-title garbage (`"a"x`) is `none` and
+          // falls through to a title-less definition with the line left as prose.
+          continue;
         }
       }
     }

@@ -1043,7 +1043,7 @@ describe('OnlyLoops ACP transport', () => {
     ].join('\n');
     child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput(steerText, undefined, 't-img-2', undefined, undefined, 0, [png2], steerText.split('\n').slice(1, 5).join('\n'))}\n`);
 
-    await waitFor(() => readyCount >= 2);
+    await waitFor(() => readyCount >= 2 && records.some(r => r.kind === 'final'));
     child.stdin.end();
     await new Promise<void>(r => child.once('close', () => r()));
 

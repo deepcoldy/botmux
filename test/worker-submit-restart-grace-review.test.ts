@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, makeFingerprint } from '../src/services/bridge-turn-queue.js';
+import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, makeFingerprint, normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
+import { sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
 import { appendBridgeTurnJournalEntry, BridgeRestoreGate, clearBridgeTurnJournal, planBridgeTurnRecovery, readBridgeTurnJournal, removeBridgeTurnJournalEntry, selectRestorableBridgeTurns, writeBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
 import { drainTranscript, splitTranscriptEventsByCutoff, type TranscriptEvent } from '../src/services/claude-transcript.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -25,14 +26,15 @@ function pending(at = origin, attempt?: number) {
   return q;
 }
 
-function persisted(events: TranscriptEvent[], options: { attempt?: number; markAt?: number } = {}) {
+function persisted(events: TranscriptEvent[], options: { attempt?: number; markAt?: number; text?: string } = {}) {
+  const inputText = options.text ?? text;
   const root = mkdtempSync(join(tmpdir(), 'restart-grace-review-'));
   roots.push(root);
   const journal = join(root, 'turns.json');
   const transcript = join(root, 'native.jsonl');
   writeFileSync(transcript, events.map(event => JSON.stringify(event) + '\n').join(''));
   appendBridgeTurnJournalEntry(journal, { turnId: 'pending', markTimeMs: options.markAt ?? origin,
-    fingerprint: makeFingerprint(text), contentNormalized: text, dispatchAttempt: options.attempt,
+    fingerprint: makeFingerprint(inputText), contentNormalized: normaliseForFingerprint(inputText), dispatchAttempt: options.attempt,
     jsonlPath: transcript, offsetAtMark: 0 });
   function restore(options: { gate?: BridgeRestoreGate; cliStarted?: number } = {}) {
     const q = new BridgeTurnQueue();
@@ -51,6 +53,28 @@ function persisted(events: TranscriptEvent[], options: { attempt?: number; markA
 }
 
 describe('independent restart grace review', () => {
+  it('rebuilds the sanitized exact variant from a persisted raw journal mark', () => {
+    const raw = '查卡片\u2061\u2062正文\u2064' + '\u2063'.repeat(13);
+    const recorded = raw.replace(/[\u2060-\u2064]/g, '');
+    expect(sanitizeClaudeInput(raw)).toBe(recorded);
+    const wrapped = `<pasted_content id="paste-restart">\n${recorded}\n</pasted_content id="paste-restart">`;
+    const h = persisted([
+      user('restart-cleaned-user', wrapped, 1_000),
+      answer('restart-cleaned-answer', 2_000, 'restart-cleaned-user'),
+      duration('restart-cleaned-duration', 3_000),
+    ], { text: raw });
+
+    const { q, restored } = h.restore();
+    expect(restored).toBe(true);
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    expect(ready.map(turn => turn.turnId)).toEqual(['pending']);
+    expect(ready[0]).toMatchObject({
+      restoredFromJournal: true, exactContentMatch: true,
+      assistantUuids: ['restart-cleaned-answer'],
+    });
+    expect(ready[0]?.isLocal).not.toBe(true);
+  });
+
   it('keeps the latest native boundary when older markers arrive after a newer one', () => {
     const q = pending();
     vi.setSystemTime(origin + 400_000);
