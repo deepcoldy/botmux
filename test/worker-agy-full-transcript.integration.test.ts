@@ -90,6 +90,12 @@ async function startWorker(opts: {
   seedHistory?: boolean;
   fullLogExists?: boolean;
   holdReady?: boolean;
+  // Write transcript_full.jsonl before transcript.jsonl for every turn. The
+  // bridge prefers the full log, so this removes the compact-only bind window
+  // that otherwise lets a truncated compact final win under scheduler load
+  // (see #5063). The compact-first ordering stays covered by the dedicated
+  // compact-bind test, which deliberately delays the full log.
+  fullFirst?: boolean;
 }) {
   const sessionId = `agy-full-${randomUUID()}`;
   const root = mkdtempSync(join(tmpdir(), 'botmux-agy-full-'));
@@ -200,11 +206,22 @@ function submit(n, payload) {
     content: '<USER_REQUEST>\\n' + payload + '\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nsynthetic\\n</ADDITIONAL_METADATA>',
   }) + '\\n';
   setTimeout(() => {
-    fs.appendFileSync(compact, user + fs.readFileSync(prep + '/turn' + n + '.compact.jsonl', 'utf8'));
-    setTimeout(() => {
-      fs.appendFileSync(full, user + fs.readFileSync(prep + '/turn' + n + '.full.jsonl', 'utf8'));
-      if (!${opts.holdReady === true}) setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), 300);
-    }, n === 1 ? fullDelayMs : 3);
+    const compactRecord = user + fs.readFileSync(prep + '/turn' + n + '.compact.jsonl', 'utf8');
+    const fullRecord = user + fs.readFileSync(prep + '/turn' + n + '.full.jsonl', 'utf8');
+    const writeFullFirst = ${opts.fullFirst === true};
+    if (writeFullFirst) {
+      fs.appendFileSync(full, fullRecord);
+      setTimeout(() => {
+        fs.appendFileSync(compact, compactRecord);
+        if (!${opts.holdReady === true}) setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), 300);
+      }, n === 1 ? fullDelayMs : 3);
+    } else {
+      fs.appendFileSync(compact, compactRecord);
+      setTimeout(() => {
+        fs.appendFileSync(full, fullRecord);
+        if (!${opts.holdReady === true}) setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), 300);
+      }, n === 1 ? fullDelayMs : 3);
+    }
   }, 300);
 }
 setInterval(() => { void convFd; }, 1_000);
@@ -314,7 +331,9 @@ describe('worker harvests Antigravity replies from transcript_full.jsonl', () =>
     { seedHistory: false, rotate: false },
     { seedHistory: true, rotate: true },
   ])('posts the adopted pane replies once (existing transcript: $seedHistory, switch: $rotate)', async ({ seedHistory, rotate }) => {
-    const worker = await startWorker({ fullDelayMs: 3, adopt: true, seedHistory });
+    // Full-first writes make the bridge bind the untruncated log deterministically
+    // for both turns; the compact-first race is covered by the delayed-full test.
+    const worker = await startWorker({ fullDelayMs: 3, adopt: true, seedHistory, fullFirst: true });
     await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.output, 15_000);
     expect(worker.finals()).toHaveLength(0);
     const content = 'First message from Lark';
