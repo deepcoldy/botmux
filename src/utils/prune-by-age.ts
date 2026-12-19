@@ -26,7 +26,9 @@ export interface PruneByAgeOptions {
 
 export function pruneFilesByAge(options: PruneByAgeOptions): number {
   const { dir, maxAgeMs, suffix, now = () => Date.now() } = options;
-  const retainMin = Math.max(0, options.retainMin ?? 1);
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) return 0;
+  const rawRetain = options.retainMin ?? 1;
+  const retainMin = Number.isFinite(rawRetain) ? Math.max(0, Math.floor(rawRetain)) : 1;
   let names: string[];
   try {
     names = readdirSync(dir, { withFileTypes: true })
@@ -37,13 +39,16 @@ export function pruneFilesByAge(options: PruneByAgeOptions): number {
   }
   if (names.length <= retainMin) return 0;
 
+  const currentNow = now();
+  if (!Number.isFinite(currentNow)) return 0;
+
   const aged = names
     .map(name => ({ name, mtime: statSafe(join(dir, name)) }))
     .filter((x): x is { name: string; mtime: number } => x.mtime !== undefined)
     .sort((a, b) => b.mtime - a.mtime); // 新→旧
 
   let removed = 0;
-  const cutoff = now() - maxAgeMs;
+  const cutoff = currentNow - maxAgeMs;
   // 前 retainMin 个无论多旧都保留；其余超过年龄的删除。
   for (let i = retainMin; i < aged.length; i += 1) {
     if (aged[i].mtime >= cutoff) continue;

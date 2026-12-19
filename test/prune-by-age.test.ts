@@ -64,4 +64,27 @@ describe('pruneFilesByAge', () => {
     expect(existsSync(join(dir, 'older.json'))).toBe(false);
     expect(existsSync(join(dir, 'newer.json'))).toBe(true);
   });
+
+  it('does not delete files when maxAgeMs is NaN, negative, or non-finite', () => {
+    touch('a.json', 1_000);
+    touch('b.json', 500);
+    for (const badMaxAge of [Number.NaN, -1_000, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY]) {
+      expect(pruneFilesByAge({ dir, maxAgeMs: badMaxAge, retainMin: 0 })).toBe(0);
+    }
+    expect(existsSync(join(dir, 'a.json'))).toBe(true);
+    expect(existsSync(join(dir, 'b.json'))).toBe(true);
+  });
+
+  it('normalizes fractional and non-finite retainMin instead of crashing', () => {
+    touch('old1.json', 100_000);
+    touch('old2.json', 90_000);
+    touch('new.json', 80_000);
+    expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: 1.5 })).toBe(2);
+    expect(existsSync(join(dir, 'new.json'))).toBe(true);
+
+    touch('stale.json', 100_000);
+    expect(pruneFilesByAge({ dir, maxAgeMs: 1_000, retainMin: Number.NaN })).toBe(1);
+    expect(existsSync(join(dir, 'new.json'))).toBe(true);
+    expect(existsSync(join(dir, 'stale.json'))).toBe(false);
+  });
 });
