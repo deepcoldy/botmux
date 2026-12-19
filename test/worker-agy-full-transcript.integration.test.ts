@@ -19,6 +19,9 @@ const cliPidFiles = new Set<string>();
 const roots = new Set<string>();
 const tmuxRoots = new Set<string>();
 
+// Payload marker that makes the fake CLI answer with the short boundary turn.
+const BOUNDARY_MARKER = 'BOUNDARY_HANDSHAKE_MARKER';
+
 function processAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
@@ -90,6 +93,19 @@ async function startWorker(opts: {
   seedHistory?: boolean;
   fullLogExists?: boolean;
   holdReady?: boolean;
+  // Write transcript_full.jsonl before transcript.jsonl for every turn. The
+  // bridge prefers the full log at bind time, so this makes full-reply
+  // delivery deterministic. The real agy order is compact-first; that order is
+  // covered by the delayed-full compact-bind test and the adopted degradation
+  // tests below.
+  fullFirst?: boolean;
+  // For this turn number, write only the compact record (plus the ready
+  // screen) and hold the full record until the fake CLI receives the
+  // `/release-full` pane command. This is an explicit handshake: the test
+  // observes the compact-derived degraded terminal before releasing the full
+  // log, so compact-first binding is guaranteed instead of relying on a fixed
+  // delay that a stalled worker can defeat.
+  gateFullForTurn?: number;
 }) {
   const sessionId = `agy-full-${randomUUID()}`;
   const root = mkdtempSync(join(tmpdir(), 'botmux-agy-full-'));
@@ -119,12 +135,29 @@ async function startWorker(opts: {
     created_at: '2026-10-24T14:10:00Z', content: second, model: 'gemini-4-carbon-low',
   };
   const secondCompact = { ...secondFull, content: cutLikeCompactLog(second), truncated_fields: ['content'] };
+  // Boundary-turn replies stay short (never truncated) but differ between the
+  // two logs. The full-only `BOUNDARY-ONLY` sentinel proves the boundary final
+  // was harvested from the rebound full path; a bind that never moved off
+  // compact can only serve `BOUNDARY-COMPACT-ONLY`, which does not contain the
+  // `BOUNDARY-ONLY` substring.
+  const boundaryFullRecord = {
+    step_index: 28, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: '2026-10-24T14:11:00Z',
+    content: 'BOUNDARY-ONLY 握手释放 full 之后的下一轮边界回复。',
+    model: 'gemini-4-carbon-low',
+  };
+  const boundaryCompactRecord = {
+    ...boundaryFullRecord,
+    content: 'BOUNDARY-COMPACT-ONLY 这条短回复只能来自 compact。',
+  };
   const prep = join(root, 'prep');
   mkdirSync(prep);
   writeFileSync(join(prep, 'turn1.compact.jsonl'), jsonl(logs.compactRecords.slice(1)));
   writeFileSync(join(prep, 'turn1.full.jsonl'), jsonl(logs.fullRecords.slice(1)));
   writeFileSync(join(prep, 'turn2.compact.jsonl'), jsonl([secondCompact]));
   writeFileSync(join(prep, 'turn2.full.jsonl'), jsonl([secondFull]));
+  writeFileSync(join(prep, 'turn-boundary.compact.jsonl'), jsonl([boundaryCompactRecord]));
+  writeFileSync(join(prep, 'turn-boundary.full.jsonl'), jsonl([boundaryFullRecord]));
 
   const ready = '? for shortcuts';
   const fakeCli = join(root, 'fake-cli');
@@ -169,6 +202,10 @@ process.stdin.setRawMode?.(true);
 setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), 150);
 let buf = '';
 let turn = 0;
+let pendingFullWrite = null;
+const emitReady = () => {
+  if (!${opts.holdReady === true}) setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), 300);
+};
 process.stdin.on('data', chunk => {
   buf += chunk.toString();
   let at;
@@ -187,6 +224,12 @@ process.stdin.on('data', chunk => {
       fs.writeFileSync(${JSON.stringify(switchReceipt)}, '');
     } else if (payload === '/fixture-ready') {
       process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n');
+    } else if (payload === '/release-full') {
+      if (pendingFullWrite) {
+        fs.appendFileSync(pendingFullWrite.path, pendingFullWrite.content);
+        pendingFullWrite = null;
+        emitReady();
+      }
     } else if (payload.trim()) submit(++turn, payload);
   }
 });
@@ -200,11 +243,32 @@ function submit(n, payload) {
     content: '<USER_REQUEST>\\n' + payload + '\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nsynthetic\\n</ADDITIONAL_METADATA>',
   }) + '\\n';
   setTimeout(() => {
-    fs.appendFileSync(compact, user + fs.readFileSync(prep + '/turn' + n + '.compact.jsonl', 'utf8'));
-    setTimeout(() => {
-      fs.appendFileSync(full, user + fs.readFileSync(prep + '/turn' + n + '.full.jsonl', 'utf8'));
-      if (!${opts.holdReady === true}) setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), 300);
-    }, n === 1 ? fullDelayMs : 3);
+    const turnKey = payload.includes(${JSON.stringify(BOUNDARY_MARKER)}) ? 'turn-boundary' : 'turn' + n;
+    const compactRecord = user + fs.readFileSync(prep + '/' + turnKey + '.compact.jsonl', 'utf8');
+    const fullRecord = user + fs.readFileSync(prep + '/' + turnKey + '.full.jsonl', 'utf8');
+    const writeFullFirst = ${opts.fullFirst === true};
+    const gateFull = ${opts.gateFullForTurn ?? 0} === n;
+    if (gateFull && !writeFullFirst) {
+      // Handshake degradation: compact is on disk and the ready screen is
+      // restored so the quiet gate can release the compact-derived terminal.
+      // The full record stays pending until the /release-full pane command is
+      // received, so the bridge cannot bind full before compact in this window.
+      fs.appendFileSync(compact, compactRecord);
+      emitReady();
+      pendingFullWrite = { path: full, content: fullRecord };
+    } else if (writeFullFirst) {
+      fs.appendFileSync(full, fullRecord);
+      setTimeout(() => {
+        fs.appendFileSync(compact, compactRecord);
+        emitReady();
+      }, n === 1 ? fullDelayMs : 3);
+    } else {
+      fs.appendFileSync(compact, compactRecord);
+      setTimeout(() => {
+        fs.appendFileSync(full, fullRecord);
+        emitReady();
+      }, n === 1 ? fullDelayMs : 3);
+    }
   }, 300);
 }
 setInterval(() => { void convFd; }, 1_000);
@@ -313,8 +377,12 @@ describe('worker harvests Antigravity replies from transcript_full.jsonl', () =>
     { seedHistory: true, rotate: false },
     { seedHistory: false, rotate: false },
     { seedHistory: true, rotate: true },
-  ])('posts the adopted pane replies once (existing transcript: $seedHistory, switch: $rotate)', async ({ seedHistory, rotate }) => {
-    const worker = await startWorker({ fullDelayMs: 3, adopt: true, seedHistory });
+  ])('delivers complete adopted replies once when the full log is bound first (existing transcript: $seedHistory, switch: $rotate)', async ({ seedHistory, rotate }) => {
+    // Deterministic full-delivery contract: the fixture writes the FULL record
+    // first, so the bridge binds the untruncated log instead of racing the
+    // compact->full gap. The real compact-first order is pinned separately by
+    // the adopted degradation test below.
+    const worker = await startWorker({ fullDelayMs: 3, adopt: true, seedHistory, fullFirst: true });
     await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.output, 15_000);
     expect(worker.finals()).toHaveLength(0);
     const content = 'First message from Lark';
@@ -327,7 +395,11 @@ describe('worker harvests Antigravity replies from transcript_full.jsonl', () =>
     worker.child.send({
       type: 'message', content: 'Second message from Lark', turnId: 'om_adopted_followup',
     } satisfies DaemonToWorker);
-    await waitFor(() => worker.finals().length > 1, worker.output, 20_000);
+    await waitFor(
+      () => worker.finals().slice(1).some(f => f.content.includes('SECOND-MIDDLE-ONLY')),
+      worker.output,
+      25_000,
+    );
     expect(worker.finals().slice(1)).toEqual([expect.objectContaining({
       turnId: 'om_adopted_followup', content: expect.stringContaining('SECOND-MIDDLE-ONLY'), replyModel: 'gemini-4-carbon-low',
     })]);
@@ -339,6 +411,96 @@ describe('worker harvests Antigravity replies from transcript_full.jsonl', () =>
     );
     expect(worker.adoptCliPid && processAlive(worker.adoptCliPid)).toBe(true);
   }, 45_000);
+
+  // Real agy writes compact first and the full record a few ms later. Under
+  // scheduler congestion the compact-only bind can win and the compact
+  // truncated candidate is released as a terminal; that final is terminal for
+  // the turn (the later full log never produces a corrective final). These
+  // tests pin that degradation contract with an explicit handshake: the full
+  // record is held in the fake CLI until the test has observed the
+  // compact-derived degraded final, so compact-first binding is structurally
+  // guaranteed (a fixed delay could be defeated by a stopped worker that
+  // resumes after the full write). After releasing full, wait for the
+  // compact->full upgrade log — an observable post-full read/boundary — before
+  // asserting exactly-once. Both compact-first entry points are covered:
+  // no-history first adopt, and a fresh directory after /new. A production
+  // wait/upgrade that promotes the compact candidate to full text (tracked in
+  // #5677) will make these pins fail and should replace them with upgrade
+  // assertions.
+  it.skipIf(!hasTmux).each([
+    { entry: 'first-adopt-no-history', seedHistory: false, gateTurn: 1, turnId: 'om_adopted', model: 'gemini-4-carbon-high', sentinel: 'middle' },
+    { entry: 'after-new-rotation', seedHistory: true, gateTurn: 2, turnId: 'om_adopted_followup', model: 'gemini-4-carbon-low', sentinel: 'second' },
+  ])('handshakes compact-first degradation and exactly-once for $entry', async (mode) => {
+    const worker = await startWorker({
+      fullDelayMs: 3, adopt: true, seedHistory: mode.seedHistory, gateFullForTurn: mode.gateTurn,
+    });
+    await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.output, 15_000);
+    expect(worker.finals()).toHaveLength(0);
+
+    if (mode.entry === 'first-adopt-no-history') {
+      worker.child.send({ type: 'message', content: 'First message from Lark', turnId: 'om_adopted' } satisfies DaemonToWorker);
+    } else {
+      // The /new entry first completes a normal full turn on the seeded
+      // conversation, then rotates to a fresh directory for the gated turn.
+      worker.child.send({ type: 'message', content: 'First message from Lark', turnId: 'om_adopted' } satisfies DaemonToWorker);
+      await waitFor(() => worker.finals().length > 0, worker.output, 20_000);
+      expect(worker.finals()[0]).toEqual(expect.objectContaining({
+        turnId: 'om_adopted', content: expect.stringContaining(worker.logs.middleSentinel),
+      }));
+      await worker.switchConversation();
+      worker.child.send({
+        type: 'message', content: 'Second message from Lark', turnId: 'om_adopted_followup',
+      } satisfies DaemonToWorker);
+    }
+
+    const degradedIndex = mode.gateTurn - 1;
+    await waitFor(() => worker.finals().length > degradedIndex, worker.output, 40_000);
+    const degraded = worker.finals()[degradedIndex]!;
+    const absentSentinel = mode.sentinel === 'second'
+      ? 'SECOND-MIDDLE-ONLY'
+      : worker.logs.middleSentinel;
+    expect(degraded.turnId).toBe(mode.turnId);
+    expect(degraded.replyModel).toBe(mode.model);
+    expect(degraded.content).toContain(ANTIGRAVITY_TRUNCATED_REPLY_NOTICE);
+    expect(degraded.content).not.toContain(absentSentinel);
+
+    // Compact bind + degraded terminal are now observed; release the held full
+    // record. Wait for a NEW compact->full upgrade log emitted after the
+    // release: it is produced by a bridge tick that has stat-mapped and read the
+    // full sibling, so it is an observable post-full boundary (not a wall-clock
+    // settle). Counting occurrences before/after avoids matching an earlier
+    // move from a previous turn.
+    const moveMarker = 'Antigravity bridge moved to the full transcript';
+    const movesBeforeRelease = worker.output.join('').split(moveMarker).length - 1;
+    worker.typeInPane('/release-full');
+    await waitFor(
+      () => worker.output.join('').split(moveMarker).length - 1 > movesBeforeRelease,
+      worker.output,
+      20_000,
+    );
+    // The upgrade log is emitted just before the rebind and the post-rebind
+    // ingest in the same tick, so it is not itself a post-ingest boundary.
+    // Drive a real NEXT turn and wait for its FULL-only sentinel
+    // `BOUNDARY-ONLY` (the compact boundary reply carries a distinct
+    // `BOUNDARY-COMPACT-ONLY`). That final can only be produced after the
+    // rebound full path has ingested the released full record and advanced past
+    // the degraded turn; a log-only/no-rebind upgrade would keep serving the
+    // compact sentinel and time out. This is a deterministic next-turn
+    // boundary, not a wall-clock settle or a deduped ready IPC.
+    worker.child.send({
+      type: 'message', content: `${BOUNDARY_MARKER} 下一轮边界`, turnId: 'om_boundary',
+    } satisfies DaemonToWorker);
+    await waitFor(
+      () => worker.finals().some(f => f.turnId === 'om_boundary' && f.content.includes('BOUNDARY-ONLY')),
+      worker.output,
+      30_000,
+    );
+
+    // The post-full ingest boundary has been observed; the degraded turn stays
+    // the only final for its turn and no extra final is appended for it.
+    expect(worker.finals().filter(f => f.turnId === mode.turnId)).toHaveLength(1);
+    expect(worker.finals()).toHaveLength(degradedIndex + 2);
+  }, 120_000);
 
   it.skipIf(!hasTmux)('keeps a local terminal turn out of the active Lark thinking bubble', async () => {
     const worker = await startWorker({ fullDelayMs: 3, adopt: true, holdReady: true });

@@ -324,6 +324,35 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
     expect(recorded).toHaveLength(0);
   });
 
+  it('rejects dot-segment and encoded query/fragment bypass shapes at parse time without forwarding', async () => {
+    const { frontPort, csrfToken, recorded } = await startFixture();
+
+    // These are the parser-differential shapes the canonicalizer fails closed on.
+    // The shared strict parser now rejects the encoded delimiters/dot segments too,
+    // so they are refused before auth and never reach the plugin loopback service.
+    for (const blockedPath of [
+      '/api/plugins/demo/service/./cb/cards',
+      '/api/plugins/demo/service/%2e/cb/cards',
+      '/api/plugins/demo/service/cb/cards%3Fx=1',
+      '/api/plugins/demo/service/cb/cards%23frag',
+    ]) {
+      const res = await sendHttp(frontPort, {
+        method: 'POST',
+        path: blockedPath,
+        headers: {
+          origin: `http://127.0.0.1:${frontPort}`,
+          'sec-fetch-site': 'same-origin',
+          [CONTROL_CSRF_HEADER]: csrfToken,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      });
+      expect(res.status, blockedPath).toBe(400);
+      expect(JSON.parse(res.body.toString('utf8')), blockedPath).toEqual({ ok: false, error: 'invalid_service_path' });
+    }
+    expect(recorded).toHaveLength(0);
+  });
+
   it('enforces CSRF + origin on POST/PUT/PATCH/DELETE, same-site/Referer checks on GET, individual nav headers, and Allow on 405', async () => {
     const { frontPort, csrfToken, csrfTokens, recorded } = await startFixture();
 
