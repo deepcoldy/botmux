@@ -125,6 +125,12 @@ export class SessionHistoryLiveWriter {
   private readonly now: () => number;
   private readonly redactMessage?: (raw: any, chatId?: string) => any;
   private pending: PendingMessage[] = [];
+  /**
+   * Rootless inbound seeds that a chat-scope session already claimed. They are
+   * retained only so a topic/thread session bound later can recover the seed
+   * question; thread-scope flush consumes them, chat-scope does not.
+   */
+  private seedPending: PendingMessage[] = [];
   private readonly recalls = new Map<string, RecallTombstone>();
 
   constructor(options: SessionHistoryLiveWriterOptions) {
@@ -138,6 +144,12 @@ export class SessionHistoryLiveWriter {
     if (observation.kind === 'message') {
       const message = historyApiMessageFromLiveEvent(observation.message);
       if (!message) return;
+      // A rootless inbound message can be the seed of a topic whose thread
+      // session binds later. Keep a bounded seed copy even when a chat-scope
+      // session already claimed it, so the future thread cache has the question.
+      if (observation.source === 'inbound' && this.isPotentialThreadSeed(message)) {
+        this.rememberSeedPending(observation, message);
+      }
       const sessions = this.listSessions().filter(session => (
         sameApp(session, observation.larkAppId)
         && messageBelongsToSession(session, message, observation)
@@ -148,6 +160,7 @@ export class SessionHistoryLiveWriter {
       }
       for (const session of sessions) {
         await this.flushPending(session);
+        await this.flushSeedPending(session);
         await this.append(session, observation, message);
       }
       return;
@@ -255,8 +268,11 @@ export class SessionHistoryLiveWriter {
     const projected = protectedRedacted
       ? { ...projectedBase, protectedRedacted: true as const }
       : projectedBase;
-    const deferredCardIds = safeMessage.msg_type === 'interactive' && !projected.deleted
-      && (!projected.card || (!snapshot && projected.card.schema === 'simplified'))
+    // Defer whenever the final projection is missing or simplified. A stale
+    // snapshot object may exist but was not used (newer update_time), so its
+    // presence must not suppress hydration.
+    const cardNeedsHydration = !projected.card || projected.card.schema === 'simplified';
+    const deferredCardIds = safeMessage.msg_type === 'interactive' && !projected.deleted && cardNeedsHydration
       ? [safeMessage.message_id]
       : [];
     bumpSessionHistoryRevision(session.sessionId);
@@ -267,9 +283,29 @@ export class SessionHistoryLiveWriter {
     });
   }
 
+  private isPotentialThreadSeed(message: any): boolean {
+    return !textValue(message?.root_id) && !textValue(message?.thread_id);
+  }
+
   private rememberPending(
     observation: Extract<SessionHistoryLiveObservation, { kind: 'message' }>,
     message: any,
+  ): void {
+    this.storePending(this.pending, observation, message, () => { this.trimPending(); });
+  }
+
+  private rememberSeedPending(
+    observation: Extract<SessionHistoryLiveObservation, { kind: 'message' }>,
+    message: any,
+  ): void {
+    this.storePending(this.seedPending, observation, message, () => { this.trimSeedPending(); });
+  }
+
+  private storePending(
+    list: PendingMessage[],
+    observation: Extract<SessionHistoryLiveObservation, { kind: 'message' }>,
+    message: any,
+    trim: () => void,
   ): void {
     let bytes = 0;
     try {
@@ -280,12 +316,13 @@ export class SessionHistoryLiveWriter {
     if (bytes > PENDING_MAX_MESSAGE_BYTES) return;
     const rootId = messageRootId(message, observation) ?? message.message_id;
     const normalizedObservation = { ...observation, rootMessageId: rootId };
-    this.pending = this.pending.filter(item => (
-      item.observation.larkAppId !== observation.larkAppId
-      || item.message.message_id !== message.message_id
+    const index = list.findIndex(item => (
+      item.observation.larkAppId === observation.larkAppId
+      && item.message.message_id === message.message_id
     ));
-    this.pending.push({ observation: normalizedObservation, message, observedAt: this.now(), bytes });
-    this.trimPending();
+    if (index >= 0) list.splice(index, 1);
+    list.push({ observation: normalizedObservation, message, observedAt: this.now(), bytes });
+    trim();
   }
 
   private rememberRecall(
@@ -321,29 +358,54 @@ export class SessionHistoryLiveWriter {
     }
   }
 
-  private trimPending(): void {
-    this.trimRecalls();
+  private trimList(list: PendingMessage[]): void {
     const cutoff = this.now() - PENDING_TTL_MS;
-    this.pending = this.pending.filter(item => item.observedAt >= cutoff);
-    let total = this.pending.reduce((sum, item) => sum + item.bytes, 0);
-    while (this.pending.length > PENDING_MAX_MESSAGES || total > PENDING_MAX_TOTAL_BYTES) {
-      const removed = this.pending.shift();
+    const fresh = list.filter(item => item.observedAt >= cutoff);
+    let total = fresh.reduce((sum, item) => sum + item.bytes, 0);
+    while (fresh.length > PENDING_MAX_MESSAGES || total > PENDING_MAX_TOTAL_BYTES) {
+      const removed = fresh.shift();
       if (!removed) break;
       total -= removed.bytes;
+    }
+    list.length = 0;
+    list.push(...fresh);
+  }
+
+  private trimPending(): void {
+    this.trimRecalls();
+    this.trimList(this.pending);
+  }
+
+  private trimSeedPending(): void {
+    this.trimList(this.seedPending);
+  }
+
+  private async flushList(session: LiveHistorySession, list: PendingMessage[]): Promise<void> {
+    const matching = list.filter(item => (
+      item.observation.larkAppId === session.larkAppId
+      && messageBelongsToSession(session, item.message, item.observation)
+    ));
+    if (matching.length === 0) return;
+    for (const item of matching) {
+      const index = list.indexOf(item);
+      if (index >= 0) list.splice(index, 1);
+    }
+    matching.sort((a, b) => Number(a.message.create_time ?? 0) - Number(b.message.create_time ?? 0));
+    for (const item of matching) {
+      await this.append(session, item.observation, item.message);
     }
   }
 
   private async flushPending(session: LiveHistorySession): Promise<void> {
     this.trimPending();
-    const matching = this.pending.filter(item => (
-      item.observation.larkAppId === session.larkAppId
-      && messageBelongsToSession(session, item.message, item.observation)
-    ));
-    if (matching.length === 0) return;
-    this.pending = this.pending.filter(item => !matching.includes(item));
-    matching.sort((a, b) => Number(a.message.create_time ?? 0) - Number(b.message.create_time ?? 0));
-    for (const item of matching) {
-      await this.append(session, item.observation, item.message);
-    }
+    await this.flushList(session, this.pending);
+  }
+
+  private async flushSeedPending(session: LiveHistorySession): Promise<void> {
+    // Chat-scope sessions already received rootless seeds directly; only a
+    // thread session needs the retained seed question.
+    if (session.scope === 'chat') return;
+    this.trimSeedPending();
+    await this.flushList(session, this.seedPending);
   }
 }

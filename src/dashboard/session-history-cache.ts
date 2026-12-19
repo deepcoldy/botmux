@@ -16,7 +16,17 @@ export const DAEMON_HISTORY_TTL_MS = 24 * 60 * 60 * 1000;
 const DAEMON_HISTORY_MAX_SESSIONS = 64;
 const DAEMON_HISTORY_MESSAGE_MAX_BYTES = 32 * 1024;
 const DAEMON_HISTORY_WRITE_DEBOUNCE_MS = 400;
+// Unflushed tracking is a best-effort durability mirror. When disk writes keep
+// failing it must not grow without bound; cap entries/bytes/age independently.
+const UNFLUSHED_MAX_ENTRIES = DAEMON_HISTORY_MAX_SESSIONS;
+const UNFLUSHED_MAX_BYTES = DAEMON_HISTORY_MEMORY_MAX_BYTES;
+const UNFLUSHED_MAX_AGE_MS = 5 * 60 * 1000;
 const CACHE_FILE_RE = /^[a-f0-9]{64}\.json$/;
+
+interface UnflushedEntry {
+  json: string;
+  at: number;
+}
 
 interface CacheBinding {
   sessionId: string;
@@ -319,7 +329,7 @@ export class DaemonSessionHistoryCache {
    * still read the unflushed tail instead of losing it when the debounce timer
    * is cancelled by the next store.
    */
-  private readonly unflushed = new Map<string, string>();
+  private readonly unflushed = new Map<string, UnflushedEntry>();
   private memoryBytes = 0;
   private diskBytes = 0;
   private indexPromise: Promise<void> | undefined;
@@ -356,16 +366,16 @@ export class DaemonSessionHistoryCache {
       this.promoteDisk(session.sessionId);
       return this.toResponse(memory);
     }
-    const pendingJson = this.unflushed.get(session.sessionId);
-    if (pendingJson) {
+    const pending = this.unflushed.get(session.sessionId);
+    if (pending) {
       try {
-        const pending: unknown = JSON.parse(pendingJson);
-        if (validSnapshot(pending) && bindingMatches(pending.binding, binding)
-          && !this.isExpired(pending.savedAt)) {
+        const pendingSnapshot: unknown = JSON.parse(pending.json);
+        if (validSnapshot(pendingSnapshot) && bindingMatches(pendingSnapshot.binding, binding)
+          && !this.isExpired(pendingSnapshot.savedAt)) {
           // Promote the not-yet-durable tail back into memory so subsequent
           // merges build on it instead of re-reading a stale/empty disk page.
-          this.remember(pending, pendingJson);
-          return this.toResponse(pending);
+          this.remember(pendingSnapshot, pending.json);
+          return this.toResponse(pendingSnapshot);
         }
       } catch { /* fall through to disk */ }
     }
@@ -446,7 +456,7 @@ export class DaemonSessionHistoryCache {
 
     this.writeVersionFor(session.sessionId).value += 1;
     this.remember(snapshot, json);
-    this.unflushed.set(session.sessionId, json);
+    this.rememberUnflushed(session.sessionId, json);
     const previousTimer = this.timers.get(session.sessionId);
     if (previousTimer) {
       clearTimeout(previousTimer);
@@ -456,7 +466,7 @@ export class DaemonSessionHistoryCache {
       this.timers.delete(session.sessionId);
       const persist = () => this.persist(snapshot!, json).then(() => {
         // Only clear when no newer store has replaced this snapshot.
-        if (this.unflushed.get(session.sessionId) === json) {
+        if (this.unflushed.get(session.sessionId)?.json === json) {
           this.unflushed.delete(session.sessionId);
         }
       });
@@ -752,19 +762,40 @@ export class DaemonSessionHistoryCache {
     }
   }
 
+  private rememberUnflushed(sessionId: string, json: string): void {
+    const now = this.now();
+    // Expire stale mirrors first (disk has been failing / timer never drained).
+    for (const [id, entry] of this.unflushed) {
+      if (now - entry.at > UNFLUSHED_MAX_AGE_MS) this.unflushed.delete(id);
+    }
+    this.unflushed.set(sessionId, { json, at: now });
+    let bytes = 0;
+    for (const entry of this.unflushed.values()) bytes += Buffer.byteLength(entry.json, 'utf8');
+    // Evict oldest insertion order until both budgets hold. These mirrors are
+    // best-effort; the hot memory copy may still survive, and disk is failing.
+    while (this.unflushed.size > UNFLUSHED_MAX_ENTRIES || bytes > UNFLUSHED_MAX_BYTES) {
+      const oldest = this.unflushed.keys().next().value;
+      if (oldest === undefined) break;
+      const entry = this.unflushed.get(oldest);
+      if (entry) bytes -= Buffer.byteLength(entry.json, 'utf8');
+      this.unflushed.delete(oldest);
+    }
+  }
+
   private flushUnflushed(sessionId: string): void {
-    const json = this.unflushed.get(sessionId);
-    if (!json) return;
+    const entry = this.unflushed.get(sessionId);
+    if (!entry) return;
     let snapshot: DaemonHistorySnapshot;
     try {
-      const parsed: unknown = JSON.parse(json);
+      const parsed: unknown = JSON.parse(entry.json);
       if (!validSnapshot(parsed)) return;
       snapshot = parsed;
     } catch {
       return;
     }
+    const json = entry.json;
     const persist = () => this.persist(snapshot, json).then(() => {
-      if (this.unflushed.get(sessionId) === json) this.unflushed.delete(sessionId);
+      if (this.unflushed.get(sessionId)?.json === json) this.unflushed.delete(sessionId);
     });
     this.writeChain = this.writeChain.then(persist, persist).catch(() => { /* best-effort disk */ });
   }

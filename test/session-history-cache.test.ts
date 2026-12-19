@@ -367,6 +367,22 @@ describe('daemon session-history memory and persistent cache', () => {
     }, { timeout: 10_000 });
   });
 
+  it('bounds unflushed tracking when persistence keeps failing', async () => {
+    const parent = tempDirectory();
+    // A regular file at the directory path makes mkdir/write fail for every store.
+    const brokenDirectory = join(parent, 'not-a-directory');
+    writeFileSync(brokenDirectory, 'blocker');
+    const cache = new DaemonSessionHistoryCache({ directory: brokenDirectory, writeDebounceMs: 10 });
+    for (let i = 0; i < 100; i += 1) {
+      cache.store(session(`broken_${i}`), 'cli_history', {
+        messages: [{ ...text(`om_broken_${i}`), content: 'x'.repeat(40) }],
+      });
+    }
+    await new Promise(resolve => setTimeout(resolve, 700));
+    const unflushed = (cache as unknown as { unflushed: Map<string, unknown> }).unflushed;
+    expect(unflushed.size).toBeLessThanOrEqual(64);
+  }, 20_000);
+
   it('holds real disk usage at 16 MiB and daemon memory at 8 MiB under sustained writes', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });

@@ -38,37 +38,73 @@ function historyRevisionAt(row: any): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
+function stripConfirmedLiveTail(message: HistoryMessageItem): HistoryMessageItem {
+  if (message.liveTail === undefined) return message;
+  const { liveTail: _liveTail, ...confirmed } = message;
+  return confirmed;
+}
+
+function sortHistoryByCreateTime(messages: HistoryMessageItem[]): HistoryMessageItem[] {
+  // Stable ascending order: identity decides membership, createTime decides
+  // display order. Missing timestamps sort last; Array.prototype.sort is stable.
+  return [...messages].sort((a, b) => {
+    const at = typeof a.createTime === 'number' && Number.isFinite(a.createTime) ? a.createTime : Number.POSITIVE_INFINITY;
+    const bt = typeof b.createTime === 'number' && Number.isFinite(b.createTime) ? b.createTime : Number.POSITIVE_INFINITY;
+    return at - bt;
+  });
+}
+
+function dedupeHistoryById(messages: HistoryMessageItem[]): HistoryMessageItem[] {
+  const seen = new Set<string>();
+  const result: HistoryMessageItem[] = [];
+  for (const message of messages) {
+    if (message.messageId) {
+      if (seen.has(message.messageId)) continue;
+      seen.add(message.messageId);
+    }
+    result.push(message);
+  }
+  return result;
+}
+
 function preserveConcurrentHistoryUpdates(
   latest: readonly HistoryMessageItem[],
   previous: readonly HistoryMessageItem[],
 ): HistoryMessageItem[] {
   const previousById = new Map(previous.map(message => [message.messageId, message]));
+  // Every entry here is confirmed by the fresh remote page, so the liveTail
+  // marker must not survive (a later window could otherwise resurrect it).
   const reconciled = latest.map(remote => {
     const current = remote.messageId ? previousById.get(remote.messageId) : undefined;
-    if (!current) return remote;
-    const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
-    const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
-    const currentIsNewer = currentVersion !== undefined && remoteVersion !== undefined && currentVersion > remoteVersion;
-    const remoteIsNewer = currentVersion !== undefined && remoteVersion !== undefined && remoteVersion > currentVersion;
-    if (currentIsNewer
-      || (current.deleted && !remote.deleted)
-      || (!remoteIsNewer && current.updated && !remote.updated)) {
-      return { ...remote, ...current };
+    let merged: HistoryMessageItem;
+    if (!current) {
+      merged = remote;
+    } else {
+      const currentVersion = typeof current.updateTime === 'number' ? current.updateTime : undefined;
+      const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
+      const currentIsNewer = currentVersion !== undefined && remoteVersion !== undefined && currentVersion > remoteVersion;
+      const remoteIsNewer = currentVersion !== undefined && remoteVersion !== undefined && remoteVersion > currentVersion;
+      if (currentIsNewer
+        || (current.deleted && !remote.deleted)
+        || (!remoteIsNewer && current.updated && !remote.updated)) {
+        merged = { ...remote, ...current };
+      } else {
+        merged = remote;
+      }
     }
-    return remote;
+    return stripConfirmedLiveTail(merged);
   });
   const latestIds = new Set(latest.map(message => message.messageId).filter(Boolean));
   // Retain exactly the live write-through tails the in-flight remote page omitted.
   // Identity/marker based, not createTime: a delayed live event can carry an
   // older timestamp than the remote page's newest item. Older pagination pages
-  // are not tagged liveTail, so they are not re-added here (the caller keeps
-  // them separately to avoid duplication).
+  // are not tagged liveTail, so they are not re-added here.
   const concurrentTail = previous.filter(message => (
     !(message as HistoryMessageItem & { _optimistic?: boolean })._optimistic
     && message.liveTail === true
     && message.messageId && !latestIds.has(message.messageId)
   ));
-  return [...reconciled, ...concurrentTail];
+  return sortHistoryByCreateTime([...reconciled, ...concurrentTail]);
 }
 
 /**
@@ -325,6 +361,9 @@ export function useSessionHistoryState() {
           const preservedOlder = loadedOlderRef.current && typeof earliestLatestTime === 'number'
             ? prev.messages.filter(message => {
               if ((message as { _optimistic?: boolean })._optimistic) return false;
+              // liveTail messages are owned by preserveConcurrentHistoryUpdates;
+              // keeping them here too would duplicate the same id at the boundary.
+              if (message.liveTail === true) return false;
               if (typeof message.createTime !== 'number' || message.createTime > earliestLatestTime) return false;
               if (message.messageId) {
                 if (latestIds.has(message.messageId) || seenOlderIds.has(message.messageId)) return false;
@@ -337,7 +376,9 @@ export function useSessionHistoryState() {
             preserveConcurrentHistoryUpdates(latest, prev.messages),
             prev.messages,
           );
-          const messages = preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest;
+          const messages = dedupeHistoryById(
+            preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest,
+          );
           // Reconcile rather than union forever: older ids survive only with their
           // preserved messages; latest ids are owned by this fresh page. A latest
           // card that is now fully resolved therefore leaves the deferred set.

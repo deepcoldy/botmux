@@ -162,9 +162,65 @@ describe('session history SWR controller', () => {
 
     await act(async () => api.openHistoryById('s-delayed'));
     await flush();
+    // Identity decides retention; createTime still decides order, so the older
+    // delayed question sorts before the newer remote answer.
     expect(api.historyState?.messages.map(message => message.messageId)).toEqual([
-      'm_base', 'm_remote_new', 'm_delayed',
+      'm_base', 'm_delayed', 'm_remote_new',
     ]);
+  });
+
+  it('does not duplicate a liveTail that also qualifies as preservedOlder', async () => {
+    sessionHistoryLruCache.put('s-dup', {
+      sessionId: 's-dup', loading: false, hasMore: true, pageToken: 'tok',
+      messages: [
+        { messageId: 'm_oldpage', msgType: 'text', content: 'old-page', createTime: 1 },
+        { messageId: 'm_live', msgType: 'text', content: 'live-boundary', createTime: 1000, liveTail: true },
+      ],
+    } as any, true);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
+      { messageId: 'm_remote_a', msgType: 'text', content: 'remote-a', createTime: 1000 },
+    ]))));
+
+    await act(async () => api.openHistoryById('s-dup'));
+    await flush();
+    const ids = api.historyState?.messages.map(message => message.messageId) ?? [];
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain('m_live');
+  });
+
+  it('strips liveTail once a remote page confirms the id, so a later window cannot resurrect it', async () => {
+    sessionHistoryLruCache.put('s-confirm', {
+      sessionId: 's-confirm', loading: false, hasMore: false,
+      messages: [{
+        messageId: 'm_a', msgType: 'text', content: 'newer-local', createTime: 1000,
+        updated: true, updateTime: 5000, liveTail: true,
+      }],
+    } as any, false);
+    let page = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/history/reactions')) {
+        return new Response(JSON.stringify({ ok: true, reactionsByMessageId: {} }), { status: 200 });
+      }
+      if (url.includes('/history/cards')) {
+        return new Response(JSON.stringify({ ok: true, cardsByMessageId: {} }), { status: 200 });
+      }
+      const pages = [
+        [{ messageId: 'm_a', msgType: 'text', content: 'older-remote', createTime: 1000, updated: true, updateTime: 3000 }],
+        [{ messageId: 'm_b', msgType: 'text', content: 'b', createTime: 2000 }],
+      ];
+      const messages = pages[Math.min(page, pages.length - 1)];
+      page += 1;
+      return response(messages);
+    }));
+
+    await act(async () => api.openHistoryById('s-confirm'));
+    await flush();
+    expect(api.historyState?.messages[0]?.content).toBe('newer-local');
+    await act(async () => api.refreshHistoryModal('s-confirm'));
+    await flush();
+    const ids = api.historyState?.messages.map(message => message.messageId) ?? [];
+    expect(ids).not.toContain('m_a');
   });
 
   it('shows a cache hit immediately, revalidates in the background, and drops a late prior-session response', async () => {

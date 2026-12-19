@@ -273,4 +273,43 @@ describe('daemon live session-history write-through', () => {
     });
     expect((await messages(cache, current))[0]?.content).toContain('edited');
   });
+
+  it('keeps a rootless group seed for a thread session bound after the chat session claimed it', async () => {
+    const chat = { ...session('s-chat', 'om_chat_root', 'oc_shared'), scope: 'chat' as const, chatType: 'group' as const };
+    const thread = { ...session('s-thread', 'om_new_root', 'oc_shared') };
+    const sessions: SessionHistorySessionRecord[] = [chat];
+    const { cache, writer } = harness(sessions);
+    // Top-level inbound seed with no root/thread metadata matches the chat scope.
+    await writer.observe(inbound('om_new_root', '', 'oc_shared', 'question seed', 1000));
+    // The new topic's thread session appears later; its answer arrives first in the warm cache.
+    sessions.push(thread);
+    await writer.observe(outbound(thread, 'om_thread_answer', 'answer', 2000));
+    const threadMessages = await messages(cache, thread);
+    expect(threadMessages.map(message => message.messageId)).toEqual(['om_new_root', 'om_thread_answer']);
+    // The chat view still has the seed exactly once.
+    const chatMessages = await messages(cache, chat);
+    expect(chatMessages.filter(message => message.messageId === 'om_new_root')).toHaveLength(1);
+  });
+
+  it('registers deferred card hydration when a stale snapshot yields a simplified card', async () => {
+    const current = session('s-stale-snapshot-card');
+    const { cache, writer } = harness([current]);
+    recordCardSnapshot('om_stale_card', JSON.stringify({
+      schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'full snapshot' }] },
+    }), { larkAppId: 'cli_live', chatId: current.chatId });
+    const entry = sessionHistoryCardCache.getEntry('om_stale_card')!;
+    // External edit with a newer update_time makes the snapshot stale; the
+    // Format A readback normalizes to a simplified projection.
+    const newerUpdate = String(entry.updatedAt + 60_000 + 10_000);
+    await writer.observe({
+      kind: 'message', source: 'inbound', larkAppId: 'cli_live',
+      message: {
+        message_id: 'om_stale_card', chat_id: current.chatId, root_id: current.rootMessageId,
+        msg_type: 'interactive', create_time: '1000', update_time: newerUpdate,
+        body: { content: JSON.stringify({ title: 'Updated', elements: [[{ tag: 'text', text: 'Approved' }]] }) },
+      },
+    });
+    const cached = await cache.read(current, 'cli_live');
+    expect((cached as { deferredCardIds?: string[] }).deferredCardIds).toContain('om_stale_card');
+  });
 });
