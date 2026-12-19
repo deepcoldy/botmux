@@ -1864,6 +1864,43 @@ describe('validateCompiledWikiHostRoot', () => {
       expect(safeResult.canonicalRoot).toBe(join(realpathSync(fakeHome), 'sibling', 'future'));
     }
   });
+
+  it('keeps backslash inside a filename on POSIX instead of splitting it as a separator', () => {
+    // On POSIX '\\' is a legal filename character; only '/' separates path
+    // segments. Splitting on '\\' would drop a symlink whose name contains '\\'
+    // and bypass the deny check. This scenario is POSIX-only (on Windows '\\'
+    // is a separator and cannot appear in a link name).
+    if (process.platform === 'win32') return;
+    const outer = createTempDir('wiki-validate-backslash-name-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws'), { recursive: true });
+
+    // 1) Raw root: the symlink's OWN basename contains a literal backslash and
+    //    points at a missing path under ~/.aws.
+    const linkWithBackslashName = `${outer}/alias\\child`;
+    symlinkSync(join(fakeHome, '.aws', 'future'), linkWithBackslashName);
+    expect(validateCompiledWikiHostRoot(linkWithBackslashName, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+    // Physical landing proof: once the target exists, realpath follows the link
+    // into ~/.aws; the lexical split outer/alias/child is a different path.
+    mkdirSync(join(fakeHome, '.aws', 'future'), { recursive: true });
+    expect(realpathSync(linkWithBackslashName)).toBe(
+      join(realpathSync(fakeHome), '.aws', 'future'),
+    );
+
+    // 2) Link payload form: a backslash-named symlink is referenced as one
+    //    component from a second link's target string.
+    const backslashNamedLink = `${outer}/lnk\\0`;
+    symlinkSync(join(fakeHome, '.aws'), backslashNamedLink);
+    const secondary = join(outer, 'secondary');
+    symlinkSync('lnk\\0/future', secondary);
+    expect(validateCompiledWikiHostRoot(secondary, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+  });
 });
 
 describe('renderWikiL1Index', () => {

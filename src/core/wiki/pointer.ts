@@ -67,6 +67,13 @@ function isSameOrSubpath(candidateAbs: string, parentAbs: string): boolean {
 const MAX_SYMLINK_DEPTH = 40;
 
 /**
+ * Segment separator regex for the running platform. On POSIX `\` is a valid
+ * filename character (e.g. a symlink whose basename is `alias\child`), so only
+ * `/` separates segments; on Windows both `/` and `\` do.
+ */
+const PATH_SEGMENT_SPLIT_RE = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+
+/**
  * Splits a path into its filesystem root and raw segments without collapsing
  * `..`. Keeping `..` raw is essential: it must be applied only after the
  * preceding segment has been followed as a symlink (kernel physical order).
@@ -75,7 +82,7 @@ function splitPhysicalPath(path: string): { root: string; segments: string[] } {
   const root = parse(path).root;
   let rest = path;
   if (root !== '' && rest.startsWith(root)) rest = rest.slice(root.length);
-  return { root, segments: rest.split(/[\\/]+/).filter((segment) => segment.length > 0) };
+  return { root, segments: rest.split(PATH_SEGMENT_SPLIT_RE).filter((segment) => segment.length > 0) };
 }
 
 /**
