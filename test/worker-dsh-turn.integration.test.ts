@@ -281,7 +281,8 @@ describe('dsh worker final_output integration', () => {
       // wait for that edge instead of a fixed settle delay, then give the write
       // a moment to reach the fake server's log.
       await waitFor(child, logs, () => messages.filter(m => m.type === 'prompt_ready').length >= 2);
-      await new Promise(resolvePromise => setTimeout(resolvePromise, 800));
+      await waitFor(child, logs, () => prompts() >= 1, 5_000);
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 250));
 
       expect(prompts()).toBe(1);
     } finally {
