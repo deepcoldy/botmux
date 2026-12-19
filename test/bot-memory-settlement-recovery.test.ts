@@ -3,34 +3,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const faultState = vi.hoisted(() => ({
-  failStateRenameWithEio: false,
-}));
-
-vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>();
-  return {
-    ...actual,
-    renameSync: (oldPath: Parameters<typeof actual.renameSync>[0], newPath: Parameters<typeof actual.renameSync>[1]) => {
-      if (
-        faultState.failStateRenameWithEio
-        && typeof newPath === 'string'
-        && /bot-memory-state-[a-f0-9]+\.json$/.test(newPath)
-      ) {
-        const err = Object.assign(new Error('EIO: simulated state rename failure'), { code: 'EIO' });
-        throw err;
-      }
-      return actual.renameSync(oldPath, newPath);
-    },
-  };
-});
-
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import {
   __botMemoryCompilerBridge,
+  __testOnly_setBotMemoryStateWriter,
   addBotMemoryNote,
   approveBotMemoryProposal,
   compileBotMemory,
@@ -40,6 +18,9 @@ import {
   rejectBotMemoryProposal,
   type BotMemoryOptions,
 } from '../src/services/bot-memory.js';
+import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
+
+const faultState = { failStateRenameWithEio: false };
 
 describe('bot-memory proposal/state two-file settlement recovery (EIO fault injection)', () => {
   const APP_ID = 'cli_mem_eio_recovery';
@@ -59,6 +40,12 @@ describe('bot-memory proposal/state two-file settlement recovery (EIO fault inje
 
   beforeEach(() => {
     faultState.failStateRenameWithEio = false;
+    __testOnly_setBotMemoryStateWriter((path, data, options) => {
+      if (faultState.failStateRenameWithEio && /bot-memory-state-[a-f0-9]+\.json$/.test(path)) {
+        throw Object.assign(new Error('EIO: simulated state rename failure'), { code: 'EIO' });
+      }
+      atomicWriteFileSync(path, data, options);
+    });
     sandbox = mkdtempSync(join(tmpdir(), 'bot-memory-eio-'));
     homeDir = join(sandbox, 'home');
     dataDir = join(sandbox, 'data');
@@ -89,6 +76,7 @@ describe('bot-memory proposal/state two-file settlement recovery (EIO fault inje
 
   afterEach(() => {
     faultState.failStateRenameWithEio = false;
+    __testOnly_setBotMemoryStateWriter();
     if (prevBotsConfigEnv === undefined) {
       delete process.env.BOTS_CONFIG;
     } else {

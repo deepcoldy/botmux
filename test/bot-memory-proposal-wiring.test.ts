@@ -1,49 +1,36 @@
 import { createServer, type Server } from 'node:http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BOT_MEMORY_APP_HEADER, BotMemoryError, type BotMemoryProposal } from '../src/services/bot-memory.js';
+import * as botMemory from '../src/services/bot-memory.js';
+import type { BotMemoryProposal } from '../src/services/bot-memory.js';
+import * as botRegistry from '../src/bot-registry.js';
+import * as larkClient from '../src/im/lark/client.js';
 import { BOT_MEMORY_PROPOSAL_ACTION } from '../src/im/lark/bot-memory-card.js';
 import { handleBotMemoryProxy } from '../src/dashboard/bot-memory-proxy.js';
 import { ControlCsrfTokens } from '../src/dashboard/control-csrf.js';
 import type { DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
 
 const mockGetStrictOwnerOpenId = vi.fn<() => string | undefined>(() => 'ou_owner');
-const mockGetBotMemoryProposal = vi.fn<() => BotMemoryProposal | null>();
-const mockApproveBotMemoryProposal = vi.fn<() => Promise<unknown>>();
-const mockRejectBotMemoryProposal = vi.fn<() => Promise<unknown>>();
-const mockUpdateMessage = vi.fn<() => Promise<void>>(async () => {});
+const mockGetBotMemoryProposal = vi.fn<(...args: any[]) => BotMemoryProposal | null>();
+const mockApproveBotMemoryProposal = vi.fn<(...args: any[]) => Promise<unknown>>();
+const mockRejectBotMemoryProposal = vi.fn<(...args: any[]) => Promise<unknown>>();
+const mockUpdateMessage = vi.fn<(...args: any[]) => Promise<void>>(async () => {});
 
-vi.mock('../src/bot-registry.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/bot-registry.js')>();
-  return {
-    ...actual,
-    getStrictOwnerOpenId: (...args: Parameters<typeof actual.getStrictOwnerOpenId>) =>
-      mockGetStrictOwnerOpenId(...(args as [])),
-    getBot: () => ({ config: { larkAppId: 'cli_bot', displayName: 'TestBot' }, botName: 'TestBot' }),
-  };
-});
+vi.spyOn(botRegistry, 'getStrictOwnerOpenId').mockImplementation(() => mockGetStrictOwnerOpenId());
+vi.spyOn(botRegistry, 'getBot').mockImplementation(() => ({
+  config: { larkAppId: 'cli_bot', displayName: 'TestBot' },
+  botName: 'TestBot',
+} as never));
+vi.spyOn(botMemory, 'getBotMemoryProposal').mockImplementation((...args) => mockGetBotMemoryProposal(...args));
+vi.spyOn(botMemory, 'approveBotMemoryProposal').mockImplementation((...args) =>
+  mockApproveBotMemoryProposal(...args) as never,
+);
+vi.spyOn(botMemory, 'rejectBotMemoryProposal').mockImplementation((...args) =>
+  mockRejectBotMemoryProposal(...args) as never,
+);
+vi.spyOn(larkClient, 'updateMessage').mockImplementation((...args) => mockUpdateMessage(...args) as never);
 
-vi.mock('../src/services/bot-memory.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/services/bot-memory.js')>();
-  return {
-    ...actual,
-    getBotMemoryProposal: (...args: Parameters<typeof actual.getBotMemoryProposal>) =>
-      mockGetBotMemoryProposal(...(args as [])),
-    approveBotMemoryProposal: (...args: Parameters<typeof actual.approveBotMemoryProposal>) =>
-      mockApproveBotMemoryProposal(...(args as [])),
-    rejectBotMemoryProposal: (...args: Parameters<typeof actual.rejectBotMemoryProposal>) =>
-      mockRejectBotMemoryProposal(...(args as [])),
-  };
-});
-
-vi.mock('../src/im/lark/client.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/im/lark/client.js')>();
-  return {
-    ...actual,
-    updateMessage: (...args: Parameters<typeof actual.updateMessage>) =>
-      mockUpdateMessage(...(args as [])),
-  };
-});
-
+const { BOT_MEMORY_APP_HEADER, BotMemoryError } = botMemory;
+// Evaluate the handler only after its service dependencies have been instrumented.
 const { handleCardAction } = await import('../src/im/lark/card-handler.js');
 
 class TestBodyTooLargeError extends Error {}

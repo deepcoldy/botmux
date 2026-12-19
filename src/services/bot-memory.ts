@@ -1468,6 +1468,14 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
   return state;
 }
 
+type BotMemoryStateWriter = typeof atomicWriteFileSync;
+let botMemoryStateWriter: BotMemoryStateWriter = atomicWriteFileSync;
+
+/** Test-only fault seam for the final state.json write; proposal/journal writes stay real. */
+export function __testOnly_setBotMemoryStateWriter(writer?: BotMemoryStateWriter): void {
+  botMemoryStateWriter = writer ?? atomicWriteFileSync;
+}
+
 function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBotMemoryState): void {
   ensureStateDir(stateDir);
   const path = stateFilePath(stateDir, appId);
@@ -1564,7 +1572,7 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
     } catch { /* best effort */ }
   }
 
-  atomicWriteFileSync(path, serialized, {
+  botMemoryStateWriter(path, serialized, {
     mode: 0o600,
     followTargetSymlink: false,
   });
