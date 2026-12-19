@@ -88,6 +88,7 @@ import {
   persistentBackendTargetForSession,
   probePersistentBackendTarget,
   probePersistentBackendTargets,
+  createHerdrAgentProbeBatch,
   persistentBackendTargetKey,
   killOwnedPersistentBackendTarget,
   type PersistentBackendType,
@@ -5355,15 +5356,20 @@ async function restoreActiveSessionsBeforeCapacityReady(
   const probeSnapshots = probePersistentBackendTargets(restoreCandidates
     .map(item => item.backendTarget)
     .filter(target => !(target.backendType === 'herdr' && target.agentName)));
+  // Agent-scoped Herdr rows list each host once instead of spawning one
+  // `agent list` per row; the snapshot is dropped whenever the loop may have
+  // let I/O callbacks or timers run (see the mismatch close below).
+  const herdrAgentProbes = createHerdrAgentProbeBatch();
   for (const { ds, backendType, backendTarget, backendName } of restoreCandidates) {
     // An earlier candidate's mismatch close can await document cleanup, so
     // revalidate exact ownership and worker state for every row before any
     // destructive action. A message can wake a later candidate during that
     // await, while its persistent backing is still being created.
     if (!stillOwnsRestoreRegistration(ds) || ds.worker) continue;
-    // Keep agent-scoped Herdr probes at their existing per-row lifecycle point.
+    // Agent-scoped Herdr rows read a host snapshot taken after the loop last
+    // let I/O callbacks or timers run, i.e. still at this row's decision point.
     const probe = backendTarget.backendType === 'herdr' && backendTarget.agentName
-      ? probePersistentBackendTarget(backendTarget)
+      ? herdrAgentProbes.probe(backendTarget)
       : probeSnapshots.get(persistentBackendTargetKey(backendTarget)) ?? 'unknown';
     if (probe === 'missing') {
       const tag = ds.session.sessionId.substring(0, 8);
@@ -5450,8 +5456,17 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // would silently resurrect the old frozen CLI.
     try {
       const mismatchClose = await closeActiveSessionIfCliMismatch(ds);
-      if (mismatchClose !== 'not_mismatched') continue;
+      // 'not_mismatched' is only returned before that helper's first await:
+      // the await then only drains already-queued microtasks, and no I/O
+      // callback or timer (a message, a worker fork) ran. Any other outcome
+      // may have awaited teardown and document cleanup, so later rows must
+      // list their Herdr host again.
+      if (mismatchClose !== 'not_mismatched') {
+        herdrAgentProbes.invalidate();
+        continue;
+      }
     } catch (err) {
+      herdrAgentProbes.invalidate();
       logger.error(
         `[${ds.session.sessionId.substring(0, 8)}] CLI mismatch close failed during reattach; keeping active row: `
         + `${err instanceof Error ? err.message : String(err)}`,
