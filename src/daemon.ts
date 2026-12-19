@@ -41588,7 +41588,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         try { cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous), terminal.turnId); }
         catch (error) { logger.error(`[restart] Could not retire task checkpoint: ${error instanceof Error ? error.message : String(error)}`); }
       }
-      const originalFailedCaller = failedTurnCaller(ds, terminal.turnId);
+      const originalFailedCaller = failedTurnCaller(ds, terminal.turnId, context);
       const originalFailedSilent = isSilentScheduledTurn(ds, terminal.turnId);
       // Queue ACKs do not prove consumption. Only a matching completed native
       // turn confirms that this exact frozen input reached this conversation.
@@ -41674,7 +41674,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // turn-completion enqueue above). Exact input ownership skips type-ahead
       // scenarios where a newer turn already owns the captured prompt.
       try {
-        if (!internalParentDeliveryPending) recordFailedTurnTerminal(ds, terminal, { workerGeneration: context.workerGeneration,
+        if (!internalParentDeliveryPending) recordFailedTurnTerminal(ds, terminal, { ...context,
           caller: originalFailedCaller, silent: originalFailedSilent });
       } catch (err) {
         logger.error(`[retry] failed to record lastFailedTurn for ${terminal.turnId.slice(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);
