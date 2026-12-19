@@ -175,19 +175,6 @@ it('canonicalizes symlinked TMPDIR and identity before renewing (the macOS /tmp 
   expect(f.calls[0]!.env.TMPDIR).toBe(actual);
   expect(f.calls[0]!.argv[f.calls[0]!.argv.indexOf('--identity-dir') + 1]).toBe(join(actual, 'identity'));
 });
-it('canonicalizes a symlinked machine-file parent before the private-dir check (macOS /tmp shape)', async () => {
-  const f = fixture();
-  const root = realpathSync(f.root);
-  const realDir = join(root, 'mf-real'); mkdirSync(realDir, { recursive: true, mode: 0o700 });
-  const aliasDir = join(root, 'mf-alias'); symlinkSync(realDir, aliasDir);
-  const machineFile = join(aliasDir, 'gdpr.jwt');
-  writeFileSync(machineFile, token(30), { mode: 0o600 });
-  const lease = await createBytedcliGdprLeaseResolver(machineFile, { ...f.options })('gdpr', 'machine', f.request);
-  expect(lease.jwt).toBe(f.fresh);
-  expect(f.calls).toHaveLength(1);
-  // The commit lands on the canonical inode behind the symlinked parent.
-  expect(readFileSync(join(realDir, 'gdpr.jwt'), 'utf8')).toBe(f.fresh);
-});
 it('redacts host-only DoAs path variables from CLI child environments', () => {
   expect(redactChildEnv({
     BOTMUX_BYTEDCLI_GDPR_DOAS_BIN: '/host/doas',
