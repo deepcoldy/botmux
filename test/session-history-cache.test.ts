@@ -440,6 +440,20 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(ids).not.toContain('om_ancient');
   });
 
+  it('keeps a liveTail message without createTime when reconciling the page floor', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-no-time');
+    await cache.mergeMessages(current, 'cli_history', {
+      messages: [{ messageId: 'om_no_time', msgType: 'text', content: 'live without time' }],
+    });
+    await cache.storeRemote(current, 'cli_history', {
+      messages: [{ messageId: 'om_remote', msgType: 'text', content: 'remote', createTime: 100 }],
+    });
+    const ids = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[]).map(m => m.messageId);
+    expect(ids).toContain('om_no_time');
+  });
+
   it('preserves liveTail when an oversized message is reduced to a summary', async () => {
     const directory = tempDirectory();
     const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });

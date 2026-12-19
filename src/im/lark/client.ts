@@ -416,6 +416,13 @@ function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, u
   return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
 
+// First request body observed per wire idempotency UUID. On an idempotent UUID
+// replay the provider may return only the original message id (no body); the
+// current attempt's body can differ and was never sent, so recover the body of
+// the original delivery. Bounded to avoid unbounded growth.
+const outboundBodyByWireUuid = new Map<string, string>();
+const OUTBOUND_BODY_MEMO_MAX = 2048;
+
 function observeOutboundHistoryMessage(
   larkAppId: string,
   chatId: string | undefined,
@@ -425,18 +432,32 @@ function observeOutboundHistoryMessage(
   data: any,
   hookContext?: Record<string, unknown>,
   rootMessageId?: string,
+  wireUuid?: string,
 ): void {
   try {
     const bot = getBot(larkAppId);
-    // On an idempotent UUID replay the provider returns the ORIGINAL message
-    // (which may differ from this attempt's request body). Warm the cache with
-    // what was actually delivered, falling back to the request body only when
-    // the response carries no content.
-    const deliveredContent = typeof data?.body?.content === 'string' && data.body.content.length > 0
+    const providerContent = typeof data?.body?.content === 'string' && data.body.content.length > 0
       ? data.body.content
       : typeof data?.content === 'string' && data.content.length > 0
         ? data.content
-        : body;
+        : undefined;
+    let deliveredContent: string;
+    if (providerContent !== undefined) {
+      deliveredContent = providerContent;
+    } else {
+      // No echoed body: recover the original body for this wire UUID (idempotent
+      // replay), otherwise this is the first send and the request body is authoritative.
+      const prior = wireUuid ? outboundBodyByWireUuid.get(wireUuid) : undefined;
+      deliveredContent = prior ?? body;
+    }
+    if (wireUuid && !outboundBodyByWireUuid.has(wireUuid)) {
+      outboundBodyByWireUuid.set(wireUuid, body);
+      while (outboundBodyByWireUuid.size > OUTBOUND_BODY_MEMO_MAX) {
+        const oldest = outboundBodyByWireUuid.keys().next().value;
+        if (oldest === undefined) break;
+        outboundBodyByWireUuid.delete(oldest);
+      }
+    }
     observeSessionHistoryLive({
       kind: 'message',
       source: 'outbound',
@@ -516,6 +537,7 @@ export async function sendMessage(
     observeOutboundHistoryMessage(
       larkAppId, chatId, messageId, body, msgType, res.data, hookContext,
       typeof res.data?.root_id === 'string' ? res.data.root_id : undefined,
+      wireUuid,
     );
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
@@ -691,6 +713,7 @@ export async function replyMessage(
       typeof res.data?.root_id === 'string' && res.data.root_id
         ? res.data.root_id
         : replyInThread ? messageId : undefined,
+      wireUuid,
     );
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
@@ -1928,6 +1951,13 @@ export async function deleteMessage(
     if (code === LARK_CODE_MESSAGE_RECALL_EXPIRED) return 'expired';
     return !!options?.acceptWithdrawn && (code === LARK_CODE_MESSAGE_WITHDRAWN || code === LARK_CODE_MESSAGE_DELETED);
   };
+  // A provider-confirmed already-withdrawn/deleted outcome is still a recall for
+  // cache warming: the local snapshot must be marked deleted even though the
+  // delete call itself did not succeed with code 0. Recall-expired must not emit.
+  const emitRecallTombstone = () => {
+    deleteCardSnapshot(messageId);
+    observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId });
+  };
   const outcome = await executeWithLarkGate(larkAppId, 'deleteMessage', async () => {
     const c = getBotClient(larkAppId);
     try {
@@ -1935,14 +1965,17 @@ export async function deleteMessage(
       const res: any = await c.im.v1.message.delete({ path: { message_id: messageId } });
       if (res && typeof res.code === 'number' && res.code !== 0) {
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
-        return outcomeFor(res.code);
+        const accepted = outcomeFor(res.code);
+        if (accepted === true) emitRecallTombstone();
+        return accepted;
       }
-      deleteCardSnapshot(messageId);
-      observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId });
+      emitRecallTombstone();
       return true;
     } catch (err) {
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
-      return outcomeFor(getLarkErrorCode(err));
+      const accepted = outcomeFor(getLarkErrorCode(err));
+      if (accepted === true) emitRecallTombstone();
+      return accepted;
     }
   });
   if (outcome !== 'expired') return outcome;

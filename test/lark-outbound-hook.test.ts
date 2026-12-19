@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   reply: vi.fn(),
   forward: vi.fn(),
+  delete: vi.fn(),
   request: vi.fn(),
   emitHookEvent: vi.fn(),
   sharing: false,
@@ -23,7 +24,7 @@ vi.mock('../src/services/group-context-store.js', async importOriginal => ({
 
 vi.mock('../src/bot-registry.js', () => ({
   getBotClient: () => ({
-    im: { v1: { message: { create: mocks.create, reply: mocks.reply, forward: mocks.forward } } },
+    im: { v1: { message: { create: mocks.create, reply: mocks.reply, forward: mocks.forward, delete: mocks.delete } } },
     request: mocks.request,
   }),
   getAllBots: () => [],
@@ -36,7 +37,7 @@ vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: mocks.emitHookEvent,
 }));
 
-import { forwardMessage, replyMessage, sendMessage, sendUserMessage, urgentMessage } from '../src/im/lark/client.js';
+import { deleteMessage, forwardMessage, replyMessage, sendMessage, sendUserMessage, urgentMessage } from '../src/im/lark/client.js';
 import {
   setSessionHistoryLiveObserver,
   type SessionHistoryLiveObservation,
@@ -54,6 +55,7 @@ describe('Lark outbound hook provider replay suppression', () => {
     setSessionHistoryLiveObserver(undefined);
     mocks.create.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_send' } });
     mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_reply' } });
+    mocks.delete.mockReset().mockResolvedValue({ code: 0 });
     mocks.request.mockReset().mockResolvedValue({ code: 0 });
     mocks.emitHookEvent.mockReset();
     mocks.sharing = false;
@@ -95,6 +97,33 @@ describe('Lark outbound hook provider replay suppression', () => {
     expect(observations).toHaveLength(1);
     const observed = observations[0] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
     expect(observed.message.body.content).toBe(originalContent);
+  });
+
+  it('recovers the original body on an idempotent replay whose provider receipt omits content', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const original = JSON.stringify({ text: 'original sent' });
+    const replayUuid = `replay-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    // First send: provider echoes the original body.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_replay', body: { content: original } } });
+    await sendMessage('app', 'oc_chat', 'original sent', 'text', replayUuid);
+    // Replay with a changed request body; provider returns only the original id, no content.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_replay' } });
+    await sendMessage('app', 'oc_chat', 'changed request not sent', 'text', replayUuid);
+    expect(observations).toHaveLength(2);
+    const replayObs = observations[1] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
+    expect(replayObs.message.body.content).toBe(original);
+  });
+
+  it('emits a recall tombstone when an already-withdrawn delete is accepted', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    mocks.delete.mockResolvedValueOnce({ code: 230011, msg: 'message already recalled' });
+    const accepted = await deleteMessage('app', 'om_already', { acceptWithdrawn: true });
+    expect(accepted).toBe(true);
+    expect(observations).toEqual([
+      expect.objectContaining({ kind: 'recall', larkAppId: 'app', messageId: 'om_already' }),
+    ]);
   });
 
   it('records published content without relying on self-message echo only when opted in', async () => {

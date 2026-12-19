@@ -2,6 +2,7 @@ import {
   buildStructuredHistoryMessage,
   normalizeCardData,
   type SessionHistorySessionRecord,
+  type StructuredHistoryMessage,
 } from './session-history-structured.js';
 import { getCardSnapshotEntry } from './session-history-card-cache.js';
 import type { DaemonSessionHistoryCache } from './session-history-cache.js';
@@ -94,10 +95,17 @@ function messageBelongsToSession(
   if (chatId && session.chatId !== chatId) return false;
   if (!chatId && observation.sessionId !== session.sessionId) return false;
   if (observation.sessionId && session.sessionId !== observation.sessionId) return false;
-  const rootId = textValue(message?.root_id)
-    ?? (session.scope !== 'chat' ? observation.rootMessageId : undefined);
+  // Prefer the raw root_id; fall back to the explicit root the transport/caller
+  // supplied (e.g. replyMessage when the provider omitted root_id). A root that
+  // equals the message's own id is the synthetic seed root assigned while
+  // buffering, not a transport root; chat scope must still treat that as top-level.
+  const rawRoot = textValue(message?.root_id);
+  const observationRoot = textValue(observation.rootMessageId);
+  const messageIdForRoot = textValue(message?.message_id);
+  const rootId = rawRoot
+    ?? (observationRoot && observationRoot !== messageIdForRoot ? observationRoot : undefined);
   const threadId = textValue(message?.thread_id);
-  const messageId = textValue(message?.message_id);
+  const messageId = messageIdForRoot;
   if (session.scope !== 'chat') {
     return Boolean(
       // The thread root item may carry only its own message_id and no root_id
@@ -178,15 +186,38 @@ export class SessionHistoryLiveWriter {
       // never fan out into disk reads or a remote detail request per frame.
       // Resolve the protection decision once per frame; indices() reads are
       // small and the outcome is identical across sessions sharing the chat.
-      const cardProtected = this.cardObservationProtected(
+      const redaction = this.redactCardFrame(
         observation.messageId, observation.chatId, observation.card,
       );
+      let maskedProjection: StructuredHistoryMessage | undefined;
+      if (redaction) {
+        maskedProjection = redaction.raw
+          ? buildStructuredHistoryMessage(redaction.raw)
+          : undefined;
+      }
       for (const session of this.listSessions()) {
         if (!sameApp(session, observation.larkAppId)) continue;
         if (observation.chatId && session.chatId !== observation.chatId) continue;
         const appId = observation.larkAppId ?? session.larkAppId ?? '';
         this.cache.patchCachedMessage(session, appId, observation.messageId, current => {
-          if (current.protectedRedacted || cardProtected) return current;
+          if (redaction) {
+            // A protected card frame must replace the existing raw card/content,
+            // not keep the pre-protection projection. Fail closed when the
+            // redactor threw (no raw projection available): drop the card only.
+            if (maskedProjection) {
+              return {
+                ...current,
+                content: maskedProjection.content,
+                parts: maskedProjection.parts,
+                msgType: maskedProjection.msgType,
+                card: undefined,
+                protectedRedacted: true,
+                senderName: current.senderName ?? maskedProjection.senderName,
+              };
+            }
+            return { ...current, card: undefined, protectedRedacted: true };
+          }
+          if (current.protectedRedacted) return current;
           const card = normalizeCardData(observation.card, 'cache', current.content);
           if (!card) return current;
           return {
@@ -243,8 +274,17 @@ export class SessionHistoryLiveWriter {
     }
   }
 
-  private cardObservationProtected(messageId: string, chatId: string | undefined, card: unknown): boolean {
-    if (!this.redactMessage) return false;
+  /**
+   * Probe whether a card frame is protected. Returns undefined when no redactor
+   * is configured or the card is allowed; otherwise returns a masking descriptor
+   * carrying the redacted raw projection (or fail-closed when the store throws).
+   */
+  private redactCardFrame(
+    messageId: string,
+    chatId: string | undefined,
+    card: unknown,
+  ): { raw?: any } | undefined {
+    if (!this.redactMessage) return undefined;
     try {
       const probe = this.redactMessage({
         message_id: messageId,
@@ -254,10 +294,12 @@ export class SessionHistoryLiveWriter {
       }, chatId);
       // The boundary returns the same interactive raw when allowed and a fresh
       // text placeholder when masked.
-      return Boolean(probe) && probe.msg_type === 'text';
+      if (probe && probe.msg_type === 'text') return { raw: probe };
+      return undefined;
     } catch {
-      // An unreadable protection index must fail closed for the cache write.
-      return true;
+      // An unreadable protection index must fail closed: drop the card rather
+      // than cache potentially secret content.
+      return { raw: undefined };
     }
   }
 

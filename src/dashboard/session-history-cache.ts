@@ -21,6 +21,7 @@ const DAEMON_HISTORY_WRITE_DEBOUNCE_MS = 400;
 const UNFLUSHED_MAX_ENTRIES = DAEMON_HISTORY_MAX_SESSIONS;
 const UNFLUSHED_MAX_BYTES = DAEMON_HISTORY_MEMORY_MAX_BYTES;
 const UNFLUSHED_MAX_AGE_MS = 5 * 60 * 1000;
+const CARD_FRAME_VERSION_MAX = 4096;
 const CACHE_FILE_RE = /^[a-f0-9]{64}\.json$/;
 
 interface UnflushedEntry {
@@ -209,15 +210,17 @@ function keepPreviousLiveMessage(
 }
 
 /**
- * Security boundary: a protected-redacted projection must never retain the
- * pre-redaction card/parts from an older merge. The flag is sticky once set.
+ * Security boundary: a protected-redacted message must never retain the
+ * pre-redaction card or any resource-bearing parts (image/file/audio/media).
+ * The masked projection carries only text notice parts. The flag is sticky.
  */
 function sanitizeProtectedMessage(message: StructuredHistoryMessage): StructuredHistoryMessage {
   if (message.protectedRedacted !== true) return message;
+  const safePartTypes = new Set(['paragraph', 'markdown', 'text', 'system']);
   return {
     ...message,
     card: undefined,
-    parts: (message.parts ?? []).filter(part => part.type !== 'card'),
+    parts: (message.parts ?? []).filter(part => safePartTypes.has(part.type)),
   };
 }
 
@@ -251,18 +254,36 @@ function mergeLiveMessageLists(
     const previous = merged.get(message.messageId)?.message;
     // Serialization orders writes; version comparison additionally prevents a
     // delayed older edit from rolling back an already-observed newer one.
-    // A redaction is a security boundary and always wins over version preference.
     let nextMessage: StructuredHistoryMessage;
     if (previous && message.protectedRedacted === true) {
-      nextMessage = mergeMessagePresentation(message, previous);
+      // Security boundary: the redacted projection is an AUTHORITATIVE replacement
+      // of every content-bearing field (content/parts/card/resources). Do not spread
+      // the old message over it, or old secret text/image/file parts survive. Only
+      // carry forward non-content sender presentation.
+      nextMessage = sanitizeProtectedMessage({
+        ...message,
+        senderName: message.senderName ?? previous.senderName,
+        senderAvatar: message.senderAvatar ?? previous.senderAvatar,
+        avatarUrl: message.avatarUrl ?? previous.avatarUrl,
+      });
+    } else if (previous?.protectedRedacted === true) {
+      // Protection is permanent for this object: a later un-flagged observation
+      // (card frame/edit replay) must not resurrect the secret content/card. Keep
+      // the masked content/parts and only refresh sender presentation.
+      nextMessage = sanitizeProtectedMessage({
+        ...previous,
+        senderName: message.senderName ?? previous.senderName,
+        senderAvatar: message.senderAvatar ?? previous.senderAvatar,
+        avatarUrl: message.avatarUrl ?? previous.avatarUrl,
+      });
     } else if (previous) {
       nextMessage = keepPreviousLiveMessage(previous, message)
         ? mergeMessagePresentation(message, previous)
         : mergeMessagePresentation(previous, message);
+      if (nextMessage.protectedRedacted === true) nextMessage = sanitizeProtectedMessage(nextMessage);
     } else {
       nextMessage = message;
     }
-    nextMessage = sanitizeProtectedMessage(nextMessage);
     merged.set(message.messageId, {
       message: nextMessage,
       order: merged.get(message.messageId)?.order ?? order++,
@@ -326,8 +347,11 @@ function reconcileRemotePage(
   const minRemoteTime = remoteTimes.length > 0 ? Math.min(...remoteTimes) : undefined;
   const liveTail = current.filter(message => !remoteIds.has(message.messageId)
     && message.liveTail === true
+    // Only exclude a tail whose known timestamp is strictly below the floor; a
+    // live message without createTime must not be treated as ancient.
     && (minRemoteTime === undefined
-      || (typeof message.createTime === 'number' && message.createTime >= minRemoteTime)));
+      || typeof message.createTime !== 'number'
+      || message.createTime >= minRemoteTime));
   return mergeLiveMessageLists(reconciled, liveTail);
 }
 
@@ -625,10 +649,16 @@ export class DaemonSessionHistoryCache {
     messages[index] = updated;
     const stored = this.store(session, larkAppId, { ...current, messages });
     // A synchronous card frame is the newest card state; invalidate any stale
-    // async invalidation parked on the mutation chain.
+    // async invalidation parked on the mutation chain. Bound the map so a long
+    // high-cardinality session churn cannot grow it without limit.
     if (stored && updated.card) {
       const key = this.cardVersionKey(session.sessionId, messageId);
       this.cardFrameVersion.set(key, (this.cardFrameVersion.get(key) ?? 0) + 1);
+      while (this.cardFrameVersion.size > CARD_FRAME_VERSION_MAX) {
+        const oldest = this.cardFrameVersion.keys().next().value;
+        if (oldest === undefined) break;
+        this.cardFrameVersion.delete(oldest);
+      }
     }
     return stored;
   }
@@ -688,17 +718,21 @@ export class DaemonSessionHistoryCache {
           current = await this.read(session, larkAppId);
         } else {
           // Metadata-less invalidation for a legacy session missing larkAppId:
-          // the memory map is keyed by sessionId and message ids are globally
-          // unique, so locate the snapshot and recover its real app binding.
+          // the memory map is keyed by sessionId, so recover the snapshot and
+          // its real app binding. CRITICAL: verify the caller's current binding
+          // (chat/root/scope) matches the stored snapshot before writing back;
+          // a session that migrated to another chat must not cross-write.
           const entry = this.memory.get(session.sessionId);
           if (entry) {
             try {
               const parsed = JSON.parse(entry.json) as DaemonHistorySnapshot;
-              if (validSnapshot(parsed)) {
+              const recoveredApp = parsed.binding.larkAppId || '';
+              if (validSnapshot(parsed)
+                && bindingMatches(parsed.binding, bindingFor(session, recoveredApp))) {
                 current = this.toResponse(parsed);
-                effectiveApp = parsed.binding.larkAppId || '';
+                effectiveApp = recoveredApp;
               }
-            } catch { /* fall through */ }
+            } catch { /* fail closed: leave current undefined */ }
           }
         }
         if (this.writeVersions.get(session.sessionId) !== versionRecord

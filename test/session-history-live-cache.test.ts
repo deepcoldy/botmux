@@ -8,10 +8,7 @@ import {
   SessionHistoryLiveWriter,
   type SessionHistoryLiveWriterOptions,
 } from '../src/dashboard/session-history-live-cache.js';
-import type {
-  SessionHistorySessionRecord,
-  StructuredHistoryMessage,
-} from '../src/dashboard/session-history-structured.js';
+import { buildStructuredHistoryMessage, type SessionHistorySessionRecord, type StructuredHistoryMessage } from '../src/dashboard/session-history-structured.js';
 import { getSessionHistoryRevision, setSessionHistoryLiveObserver } from '../src/dashboard/session-history-live-bridge.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 
@@ -436,5 +433,105 @@ describe('daemon live session-history write-through', () => {
     const cardMessage = (cached?.messages as StructuredHistoryMessage[]).find(m => m.messageId === 'om_card_inv');
     expect(cardMessage?.card).toBeUndefined();
     expect((cached as { deferredCardIds?: string[] }).deferredCardIds).toContain('om_card_inv');
+  });
+
+  it('R6-SEC1A re-redaction replaces old content and resource parts, not just card', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-r6-protect-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'p', sessionId: 's', turnId: 'om_t',
+      ownerUnionId: 'on_o', chatId: 'oc_shared',
+    };
+    protection.begin(ctx, 'r', 'c'.repeat(64));
+    protection.update(ctx, 'r', { message: { messageId: 'om_sec_parts', kind: 'primary' } });
+    protection.update(ctx, 'r', { status: 'delivered' });
+    const current = session('s-sec-parts', 'om_root_sec', 'oc_shared');
+    const { cache } = harness([current]);
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_sec_parts', msgType: 'post', content: 'OLD_SECRET_TEXT', createTime: 1,
+        updated: true, updateTime: 9000,
+        parts: [
+          { type: 'paragraph', children: [{ type: 'text', text: 'OLD_SECRET_TEXT' }] },
+          { type: 'image', imageKey: 'img_secret' },
+          { type: 'file', fileKey: 'file_secret' },
+        ] as any,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'CARD_SECRET' }] } as any,
+      }],
+    });
+    const redacted = buildStructuredHistoryMessage(
+      protection.redactMessage({
+        message_id: 'om_sec_parts', chat_id: 'oc_shared', msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'OLD_SECRET_TEXT' }) },
+      }, 'oc_shared'),
+    );
+    (redacted as StructuredHistoryMessage & { protectedRedacted?: boolean }).protectedRedacted = true;
+    await cache.mergeMessages(current, 'cli_live', { messages: [redacted] });
+    const serialized = JSON.stringify(await messages(cache, current));
+    expect(serialized).not.toContain('OLD_SECRET_TEXT');
+    expect(serialized).not.toContain('img_secret');
+    expect(serialized).not.toContain('file_secret');
+    expect(serialized).not.toContain('CARD_SECRET');
+  });
+
+  it('R6-SEC1B a protected card frame replaces the cached raw card', async () => {
+    const protectRoot = mkdtempSync(join(tmpdir(), 'botmux-r6-card-'));
+    directories.push(protectRoot);
+    const protection = new ProtectedResultStore(protectRoot);
+    const ctx: ProtectedResultContext = {
+      appId: 'cli_live', pluginId: 'p', sessionId: 's', turnId: 'om_t',
+      ownerUnionId: 'on_o', chatId: 'oc_shared',
+    };
+    protection.begin(ctx, 'r', 'd'.repeat(64));
+    protection.update(ctx, 'r', { message: { messageId: 'om_card_secret', kind: 'primary' } });
+    protection.update(ctx, 'r', { status: 'delivered' });
+    const current = session('s-card-secret', 'om_root_card', 'oc_shared');
+    const { cache } = harness([current]);
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{
+        messageId: 'om_card_secret', msgType: 'interactive', content: 'card secret', createTime: 1,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'CARD_SECRET' }] } as any,
+      }],
+    });
+    const writer = new SessionHistoryLiveWriter({
+      cache, listSessions: () => [current],
+      redactMessage: (raw, chatId) => protection.redactMessage(raw, chatId),
+    });
+    await writer.observe({
+      kind: 'card', larkAppId: 'cli_live', chatId: 'oc_shared', messageId: 'om_card_secret',
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'CARD_SECRET' }] },
+    });
+    const serialized = JSON.stringify(await messages(cache, current));
+    expect(serialized).not.toContain('CARD_SECRET');
+    expect(serialized).toContain(PROTECTED_RESULT_PLACEHOLDER);
+  });
+
+  it('R6-SEC2 metadata-less invalidate fallback rejects a migrated cross-chat binding', async () => {
+    const current = session('s-cross', 'om_root_A', 'oc_A');
+    const { cache } = harness([current]);
+    await cache.mergeMessages(current, 'cli_live', {
+      messages: [{ messageId: 'om_A_private', msgType: 'text', content: 'chat A private', createTime: 1 }],
+    });
+    // Same sessionId, no app, but caller now claims chat B/root B.
+    const migrated = { ...session('s-cross', 'om_root_B', 'oc_B'), larkAppId: undefined };
+    const accepted = await cache.invalidateCard(migrated, '', 'om_A_private');
+    expect(accepted).toBe(false);
+    const a = await messages(cache, current);
+    expect(a.map(m => m.messageId)).toContain('om_A_private');
+  });
+
+  it('R6-P2-3 chat-scope does not adopt an explicit foreign thread root reply', async () => {
+    const chatA = { ...session('s-chat-rooted', 'om_root_A', 'oc_g'), scope: 'chat' as const, chatType: 'group' as const };
+    const { cache, writer } = harness([chatA]);
+    await writer.observe({
+      kind: 'message', source: 'outbound', larkAppId: 'cli_live', chatId: 'oc_g', rootMessageId: 'om_root_B',
+      message: {
+        message_id: 'om_reply_B', chat_id: 'oc_g', msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'b' }) }, create_time: '2000',
+      },
+    });
+    const ids = (await messages(cache, chatA)).map(m => m.messageId);
+    expect(ids).not.toContain('om_reply_B');
   });
 });

@@ -223,6 +223,26 @@ describe('session history SWR controller', () => {
     expect(ids).not.toContain('m_a');
   });
 
+  it('keeps an exact full card when the remote returns a same-version simplified card', async () => {
+    sessionHistoryLruCache.put('s-card-version', {
+      sessionId: 's-card-version', loading: false, hasMore: false, needsRevalidate: true,
+      messages: [{
+        messageId: 'm_card', msgType: 'interactive', content: 'full', createTime: 1000, updateTime: 5000,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'exact' }] },
+      }],
+    } as any, false);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response([
+      {
+        messageId: 'm_card', msgType: 'interactive', content: 'simplified', createTime: 1000, updateTime: 5000,
+        card: { schema: 'simplified' },
+      },
+    ]))));
+    await act(async () => api.openHistoryById('s-card-version'));
+    await flush();
+    const card = api.historyState?.messages.find(m => m.messageId === 'm_card')?.card;
+    expect(card?.schema).toBe('2.0');
+  });
+
   it('shows a cache hit immediately, revalidates in the background, and drops a late prior-session response', async () => {
     sessionHistoryLruCache.put('s-a', cachedState('s-a', 'old-a'), false);
     sessionHistoryLruCache.put('s-b', cachedState('s-b', 'old-b'), false);

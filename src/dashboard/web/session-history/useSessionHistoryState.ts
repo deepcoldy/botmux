@@ -98,9 +98,18 @@ function preserveConcurrentHistoryUpdates(
       const remoteVersion = typeof remote.updateTime === 'number' ? remote.updateTime : undefined;
       const currentIsNewer = currentVersion !== undefined && remoteVersion !== undefined && currentVersion > remoteVersion;
       const remoteIsNewer = currentVersion !== undefined && remoteVersion !== undefined && remoteVersion > currentVersion;
+      // Mirror the daemon: an exact full card must not be rolled back to a
+      // simplified projection when the remote is not strictly newer (same version
+      // or equal timestamp).
+      const exactCardWouldDowngrade = Boolean(
+        current.card && current.card.schema !== 'simplified'
+        && (!remote.card || remote.card.schema === 'simplified')
+        && !remoteIsNewer,
+      );
       if (currentIsNewer
         || (current.deleted && !remote.deleted)
-        || (!remoteIsNewer && current.updated && !remote.updated)) {
+        || (!remoteIsNewer && current.updated && !remote.updated)
+        || exactCardWouldDowngrade) {
         merged = { ...remote, ...current };
       } else {
         merged = remote;
@@ -125,7 +134,8 @@ function preserveConcurrentHistoryUpdates(
       && message.liveTail === true
       && message.messageId && !latestIds.has(message.messageId)
       && (minRemoteTime === undefined
-        || (typeof message.createTime === 'number' && message.createTime >= minRemoteTime))
+        || typeof message.createTime !== 'number'
+        || message.createTime >= minRemoteTime)
     ))
     .map(sanitizeProtectedMessage);
   return sortHistoryByCreateTime([...reconciled, ...concurrentTail]);
