@@ -982,4 +982,111 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     expect(hasAntigravityTranscriptPendingTasks(fullPath)).toBe(true);
     expect(hasAntigravityTranscriptPendingTasks(compactPath)).toBe(true);
   }, 60_000);
+
+  it('preserves taskRuns provenance when clearing the orphan wait', () => {
+    const state: AntigravityTranscriptState = {
+      hasPendingTask: true,
+      pendingTaskIds: ['cid/task-A'],
+      taskRuns: [{ taskId: 'cid/task-A', runningStep: 2 }],
+    };
+    const cleared = clearOrphanedAntigravityPendingTasks(state);
+    expect(hasAntigravityPendingTasks(cleared)).toBe(false);
+    // Late notifications for the old identified task must still resolve to its run.
+    expect(cleared.taskRuns).toEqual([{ taskId: 'cid/task-A', runningStep: 2 }]);
+  });
+
+  it('keeps the bridge wait when a footer-task hold latch is present (hasLive path)', () => {
+    const { appDataDir, transcriptPath } = makeFixture('transcript_full.jsonl');
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-1` }),
+    ].join(''));
+    createSummaryDb(appDataDir, {
+      stepCount: 2, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: -1,
+    });
+    const drained = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+    const owner = { turnId: 't1', started: true, finalText: undefined as string | undefined };
+    const holds = new Map();
+    const scope: Record<string, any> = {
+      codexBridgeRolloutPath: transcriptPath,
+      codexBridgePendingTail: '',
+      antigravityPendingRebind: false,
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      structuredBridgeDriverState: drained.state,
+      hasAntigravityPendingTasks,
+      codexBridgeQueue: { peek: () => [owner] },
+      antigravityQuietFooterTaskHolds: holds,
+      log: vi.fn(),
+    };
+    scope.reconcile = loadWorkerFunction<() => boolean>(
+      'reconcileAntigravityBridgePendingWithSummaryDb', scope,
+    );
+    // No latch -> corroborated release.
+    expect(scope.reconcile()).toBe(true);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(false);
+    // Re-arm the same pending frontier but with an active footer hold -> veto.
+    scope.structuredBridgeDriverState = drained.state;
+    holds.set(owner, { settledUuid: undefined });
+    expect(scope.reconcile()).toBe(false);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(true);
+  }, 30_000);
+
+  it('holds on reverse compact/full skew where compact is ahead of full', () => {
+    const { appDataDir, transcriptPath: compactPath } = makeFixture('transcript.jsonl');
+    const fullPath = compactPath.replace('transcript.jsonl', 'transcript_full.jsonl');
+    const behind = [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE' }),
+      line({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-2` }),
+      line({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'w3' }),
+    ].join('');
+    writeFileSync(fullPath, behind);
+    // Compact is ahead: a newer step-4 task only in compact.
+    writeFileSync(compactPath, behind + line({
+      step_index: 4, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-4`,
+    }));
+    createSummaryDb(appDataDir, {
+      stepCount: 4, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: -1,
+    });
+    expect(hasAntigravityTranscriptPendingTasks(compactPath)).toBe(true);
+
+    // The bridge helper must not clear a state whose identity is ahead of the
+    // corroborated disk frontier.
+    const scope: Record<string, any> = {
+      codexBridgeRolloutPath: compactPath,
+      codexBridgePendingTail: '',
+      antigravityPendingRebind: false,
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      structuredBridgeDriverState: {
+        ...drainAntigravityTranscript(compactPath, 0, {}, {}).state,
+        transcriptMaxStepIndex: 4,
+      },
+      hasAntigravityPendingTasks,
+      codexBridgeQueue: { peek: () => [] },
+      antigravityQuietFooterTaskHolds: new Map(),
+      log: vi.fn(),
+    };
+    scope.reconcile = loadWorkerFunction<() => boolean>(
+      'reconcileAntigravityBridgePendingWithSummaryDb', scope,
+    );
+    expect(scope.reconcile()).toBe(false);
+    expect(hasAntigravityPendingTasks(scope.structuredBridgeDriverState)).toBe(true);
+  }, 30_000);
+
+  it('treats a non-regular full sibling (EISDIR) as inconclusive and holds', () => {
+    const { appDataDir, transcriptPath: compactPath } = makeFixture('transcript.jsonl');
+    writeFileSync(compactPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'GENERIC', status: 'RUNNING', content: `task id: ${CONV_ID}/task-1` }),
+    ].join(''));
+    mkdirSync(compactPath.replace('transcript.jsonl', 'transcript_full.jsonl'), { recursive: true });
+    createSummaryDb(appDataDir, {
+      stepCount: 2, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: -1,
+    });
+    expect(hasAntigravityTranscriptPendingTasks(compactPath)).toBe(true);
+    // A direct call on the directory-named full path must also be inconclusive
+    // (the scan read failure must not be swallowed as "no pending").
+    const fullDir = compactPath.replace('transcript.jsonl', 'transcript_full.jsonl');
+    expect(hasAntigravityTranscriptPendingTasks(fullDir)).toBe(true);
+  });
 });

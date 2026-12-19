@@ -777,7 +777,7 @@ import {
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
   clearOrphanedAntigravityPendingTasks,
-  confirmAntigravityOrphanRelease,
+  evaluateAntigravityOrphanReleaseEvidence,
   countAntigravityUserInputMatches,
   hashAntigravitySubmittedText,
   isSameAntigravityConversation,
@@ -24704,8 +24704,31 @@ function reconcileAntigravityBridgePendingWithSummaryDb(): boolean {
   if (antigravityPendingRebind) return false;
   const state = antigravityBridgeState();
   if (!hasAntigravityPendingTasks(state)) return false;
-  if (typeof confirmAntigravityOrphanRelease !== 'function') return false;
-  if (!confirmAntigravityOrphanRelease(codexBridgeRolloutPath)) return false;
+  // Footer-task hold latch (the quiet-tick "wait for a fresh zero footer"
+  // contract) vetoes release even when hasLive reaches this helper on an
+  // occluded/unparseable frame.
+  try {
+    const queue = typeof codexBridgeQueue !== 'undefined' ? codexBridgeQueue : undefined;
+    const holds = typeof antigravityQuietFooterTaskHolds !== 'undefined'
+      ? antigravityQuietFooterTaskHolds : undefined;
+    const owner = queue?.peek?.().find?.((turn: any) => turn?.started && turn.finalText === undefined
+      && (!state.sourceTurnId || state.sourceTurnId === turn.sourceTurnId));
+    if (owner && typeof holds?.has === 'function' && holds.has(owner)) return false;
+  } catch {
+    return false;
+  }
+  if (typeof evaluateAntigravityOrphanReleaseEvidence !== 'function') return false;
+  const evidence = evaluateAntigravityOrphanReleaseEvidence(codexBridgeRolloutPath);
+  if (!evidence.confirmed) return false;
+  // The corroborated disk frontier must be the SAME one the bridge captured.
+  // A compact/full reverse skew (bridge ahead of the confirmed log) must not
+  // clear the newer in-memory pending identity.
+  if (evidence.maxStepIndex !== state.transcriptMaxStepIndex) return false;
+  if (evidence.currentUserInputStep !== state.currentUserInputStep) return false;
+  const diskPendingIds = new Set(evidence.pendingTaskIds ?? []);
+  for (const id of state.pendingTaskIds ?? []) {
+    if (!diskPendingIds.has(id)) return false;
+  }
   structuredBridgeDriverState = clearOrphanedAntigravityPendingTasks(state);
   log(`Antigravity summary DB confirmed fully idle at step_count=${(state.transcriptMaxStepIndex ?? -1) + 1} — released orphaned transcript pending wait`);
   return true;

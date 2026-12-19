@@ -1178,7 +1178,10 @@ export function clearOrphanedAntigravityPendingTasks(
   delete next.hasPendingTaskResult;
   delete next.pendingTaskResultIds;
   delete next.pendingSubagentIds;
-  delete next.taskRuns;
+  // Preserve `taskRuns` provenance: a late "still running"/result notification
+  // for an identified old task must still resolve against its run rather than be
+  // mis-paired onto a newer anonymous task. The predicate does not count
+  // non-recovered runs, so retaining them does not keep the wait alive.
   delete next.unmatchedDoneSteps;
   delete next.pendingTimerHints;
   delete next.pendingWakeupSignals;
@@ -3628,6 +3631,9 @@ export interface AntigravityTailScan {
   tailHash?: string;
   tailOffset?: number;
   tailLength?: number;
+  /** Pending non-daemon task ids folded from the decisive window, used to
+   *  match the bridge's captured identity before clearing in-memory state. */
+  pendingTaskIds?: string[];
 }
 
 function sortedStepIndices(records: any[]): number[] {
@@ -3759,6 +3765,7 @@ function scanTranscriptTailForPendingTasks(
             tailHash: pending ? sha256Hex(buf.subarray(0, bytesRead)) : undefined,
             tailOffset,
             tailLength: bytesRead,
+            pendingTaskIds: state.pendingTaskIds,
           };
         }
         if (chunkSize >= stats.size) return { bounded: false, pending: false };
@@ -3790,12 +3797,16 @@ function scanTranscriptTailForPendingTasks(
           state,
           steplessCreatedSubagentIds(lastParsed),
         ),
+        pendingTaskIds: state.pendingTaskIds,
       };
     } finally {
       closeSync(fd);
     }
   } catch {
-    return { bounded: true, pending: false };
+    // A read/open failure (e.g. EISDIR on a path that is a directory) is
+    // INCONCLUSIVE, not proof of "no pending task". Report unbounded+pending so
+    // evaluation fails closed instead of releasing on an unreadable log.
+    return { bounded: false, pending: true };
   }
 }
 
@@ -3881,19 +3892,28 @@ export function confirmAntigravityOrphanScan(
   return true;
 }
 
-interface AntigravityOrphanEvaluation {
+export interface AntigravityOrphanEvaluation {
   /** false only when no bounded turn scan could be obtained (caller fails closed). */
   decided: boolean;
   /** Whether the orphan wait must still hold authority. */
   pending: boolean;
   /** Positive strict release confirmation (used to clear bridge state). */
   confirmed: boolean;
+  /** Decisive disk frontier identity, for matching a captured bridge state. */
+  maxStepIndex?: number;
+  currentUserInputStep?: number;
+  pendingTaskIds?: string[];
 }
 
 function decideBoundedScan(transcriptPath: string, scan: AntigravityTailScan): AntigravityOrphanEvaluation {
-  if (!scan.pending) return { decided: true, pending: false, confirmed: false };
+  const identity = {
+    maxStepIndex: scan.maxStepIndex,
+    currentUserInputStep: scan.currentUserInputStep,
+    pendingTaskIds: scan.pendingTaskIds,
+  };
+  if (!scan.pending) return { decided: true, pending: false, confirmed: false, ...identity };
   const confirmed = confirmAntigravityOrphanScan(transcriptPath, scan);
-  return { decided: true, pending: !confirmed, confirmed };
+  return { decided: true, pending: !confirmed, confirmed, ...identity };
 }
 
 function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): AntigravityOrphanEvaluation {
@@ -3906,8 +3926,35 @@ function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): Anti
   // it instead of releasing from the stale compact view.
   if (basename(transcriptPath) === COMPACT_TRANSCRIPT_NAME) {
     const fullPath = antigravityFullSiblingPath(transcriptPath);
-    if (fullPath && existsSync(fullPath) && statSync(fullPath).size > 0) {
-      return evaluateAntigravityTranscriptOrphanUnsafe(fullPath);
+    if (fullPath && existsSync(fullPath)) {
+      // A non-regular sibling (e.g. a directory named transcript_full.jsonl,
+      // EISDIR) is an anomalous/inconclusive view: hold rather than delegate to
+      // a scan whose read error could be mistaken for "no pending task".
+      let fullStat: import('node:fs').Stats;
+      try {
+        fullStat = statSync(fullPath);
+      } catch {
+        return { decided: false, pending: true, confirmed: false };
+      }
+      if (!fullStat.isFile()) return { decided: false, pending: true, confirmed: false };
+      if (fullStat.size > 0) {
+        const fullEval = evaluateAntigravityTranscriptOrphanUnsafe(fullPath);
+        // Reverse skew: the compact view is AHEAD of full (a newer task only
+        // landed in compact). The two logs disagree on the frontier, so this is
+        // inconclusive rather than a release through the behind full log.
+        const compactProbe = scanTranscriptTailForPendingTasks(
+          transcriptPath,
+          PENDING_SCAN_COMPACT_MAX_CHUNK,
+        );
+        if (
+          compactProbe.maxStepIndex !== undefined
+          && fullEval.maxStepIndex !== undefined
+          && compactProbe.maxStepIndex > fullEval.maxStepIndex
+        ) {
+          return { decided: false, pending: true, confirmed: false };
+        }
+        return fullEval;
+      }
     }
   }
   const fullLimit = antigravityCompactSiblingPath(transcriptPath)
@@ -3957,8 +4004,24 @@ export function hasAntigravityTranscriptPendingTasks(transcriptPath: string): bo
 /** Positive strict confirmation that the on-disk transcript orphan is safe to
  *  release, for the structured-bridge path to clear its in-memory wait. */
 export function confirmAntigravityOrphanRelease(transcriptPath: string): boolean {
+  return evaluateAntigravityOrphanReleaseEvidence(transcriptPath).confirmed;
+}
+
+/** Full evidence of the release evaluation, including the decisive disk
+ *  frontier identity, so the bridge can match it against its captured state
+ *  before clearing (guards against compact/full reverse skew). */
+export function evaluateAntigravityOrphanReleaseEvidence(
+  transcriptPath: string,
+): AntigravityOrphanEvaluation {
   const evaluation = evaluateAntigravityTranscriptOrphan(transcriptPath);
-  return evaluation.decided && evaluation.confirmed;
+  return {
+    decided: evaluation.decided,
+    pending: evaluation.pending,
+    confirmed: evaluation.decided && evaluation.confirmed,
+    maxStepIndex: evaluation.maxStepIndex,
+    currentUserInputStep: evaluation.currentUserInputStep,
+    pendingTaskIds: evaluation.pendingTaskIds,
+  };
 }
 
 export interface AntigravityCompletedTurnCandidate {
