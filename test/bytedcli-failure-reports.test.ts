@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BytedcliFailureReports, bytedcliReportAuditRoots, withBytedcliReportEvidenceCommitSync } from '../src/services/bytedcli-failure-reports.js';
+import { BytedcliFailureReports, bytedcliReportAuditRoots, readBytedcliReportScenario, withBytedcliReportEvidenceCommitSync } from '../src/services/bytedcli-failure-reports.js';
 import { createBytedcliFailurePolicy } from '../src/services/bytedcli-failure-policy.js';
+import { sessionStoreSqliteDir } from '../src/services/session-store.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import type { BytedcliInvocationView } from '../src/core/bytedcli-invocation-audit.js';
 import { appendBytedcliInvocation, bytedcliInvocationRoot, queryBytedcliInvocations } from '../src/core/bytedcli-invocation-audit.js';
 import { BytedcliBrokerAudit } from '../src/core/bytedcli-broker-audit.js';
@@ -176,5 +178,33 @@ describe('query-backed command registration',()=>{
     await f.reports.register(query,before.policyRevision,[before.items[0].id],before.revision);const current=f.policy.read();
     expect(current.botPolicy?.customCommands?.[0].parameters).toEqual(policy!.customCommands![0].parameters);
     withBytedcliRegistrySync(current.registry,()=>expect(resolveBytedcliCustomCommandRule(['--json','--site','cn','libra','experiment','report','--flight-id','456'],current.globalPolicy,current.botPolicy).identity).toBe('machine'));
+  });
+  it('tolerates a corrupt turn payload so one bad event degrades only its scenario',()=>{
+    const root=mkdtempSync(join(tmpdir(),'fr-corrupt-'));roots.push(root);
+    const dataDir=join(root,'data');mkdirSync(dataDir,{recursive:true,mode:0o700});
+    const sessionId='session-corrupt',turnId='turn-corrupt';
+    const sdir=sessionStoreSqliteDir(bot,dataDir);mkdirSync(sdir,{recursive:true,mode:0o700});
+    const sdb=openDatabaseSyncOrThrow(join(sdir,'sessions.db'));
+    sdb.exec('CREATE TABLE sessions (session_id TEXT PRIMARY KEY, status TEXT NOT NULL, row TEXT NOT NULL)');
+    sdb.prepare('INSERT INTO sessions (session_id,status,row) VALUES (?,?,?)')
+      .run(sessionId,'active',JSON.stringify({sessionId,larkAppId:bot,title:'损坏事件会话',chatId:'oc_x',scope:'thread'}));
+    sdb.close();
+    const tdir=join(dataDir,'session-turns');mkdirSync(tdir,{recursive:true,mode:0o700});
+    const tdb=openDatabaseSyncOrThrow(join(tdir,'turns.sqlite'));
+    tdb.exec('CREATE TABLE events (seq INTEGER PRIMARY KEY, session_id TEXT, turn_id TEXT, event_key TEXT, payload TEXT)');
+    tdb.prepare('INSERT INTO events (seq,session_id,turn_id,event_key,payload) VALUES (?,?,?,?,?)')
+      .run(1,sessionId,turnId,'input:bad','{not-json');
+    tdb.prepare('INSERT INTO events (seq,session_id,turn_id,event_key,payload) VALUES (?,?,?,?,?)')
+      .run(2,sessionId,turnId,'input:ok',JSON.stringify({inbound:{text:'正常输入',via:'lark',messageId:'om_1'}}));
+    tdb.close();
+    const row={sessionId,turnId} as BytedcliInvocationView;
+    const scenario=readBytedcliReportScenario(dataDir,bot,row);
+    expect(scenario.text).toContain('正常输入');
+    // A store that cannot be read degrades to the placeholder instead of throwing (no 503).
+    const brokenDir=join(root,'broken');mkdirSync(join(brokenDir,'session-turns'),{recursive:true,mode:0o700});
+    const bdb=openDatabaseSyncOrThrow(join(brokenDir,'session-turns','turns.sqlite'));
+    bdb.exec('CREATE TABLE other (x INTEGER)');bdb.close();
+    const fallback=readBytedcliReportScenario(brokenDir,bot,row);
+    expect(fallback.text).toContain('信息不足');
   });
 });

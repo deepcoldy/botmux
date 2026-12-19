@@ -9,8 +9,9 @@ export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery, r
   const [storedReport, setReport] = useState<BytedcliFailureReport>();
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
-  const signature = JSON.stringify([bot.trim(), reportQuery, refresh]), current = useRef(signature), operation = useRef(0);
+  const signature = JSON.stringify([bot.trim(), reportQuery, refresh]), current = useRef(signature), queryGen = useRef(0);
   const loadedFor = useRef('');
+  const latestQuery = useRef(reportQuery); latestQuery.current = reportQuery;
   const report = loadedFor.current === signature && storedReport?.botAppId === bot.trim() ? storedReport : undefined;
   current.current = signature;
   const endpoint = `/api/bytedcli-failure-reports`;
@@ -26,40 +27,48 @@ export function BytedcliFailureReportsPanel({ bot, locale, query: reportQuery, r
     return `${text('请求失败，请核对筛选条件和日期范围。', 'Request failed. Check filters and date ranges.')} ${code}`;
   };
   useEffect(() => {
-    const token = ++operation.current, target = signature, controller = new AbortController();
+    const gen = ++queryGen.current, target = signature, controller = new AbortController();
     setReport(undefined); setError(''); setNotice(''); setSelected([]);
     if (!bot.trim() || !reportQuery) { setBusy(false); return () => controller.abort(); }
     setBusy(true);
     const timer = window.setTimeout(() => {
       void request<BytedcliFailureReport>('query', reportQuery, controller.signal).then(result => {
-        if (!controller.signal.aborted && operation.current === token && current.current === target) { loadedFor.current = target; setReport(result); }
+        if (!controller.signal.aborted && queryGen.current === gen && current.current === target) { loadedFor.current = target; setReport(result); }
       }).catch(error => {
-        if (!controller.signal.aborted && operation.current === token && current.current === target) setError(errorText(error));
+        if (!controller.signal.aborted && queryGen.current === gen && current.current === target) setError(errorText(error));
       }).finally(() => {
-        if (!controller.signal.aborted && operation.current === token && current.current === target) setBusy(false);
+        if (!controller.signal.aborted && queryGen.current === gen && current.current === target) setBusy(false);
       });
     }, 250);
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [signature]);
   const register = async (ids: string[]) => {
     if (!report || !ids.length) return;
-    const token = ++operation.current, target = signature, snapshot = report;
+    const snapshot = report;
     setBusy(true); setError(''); setNotice('');
     try {
       const result = await request<{ registered: number }>('register', { query: snapshot.query, expectedRevision: snapshot.policyRevision, expectedReportRevision:snapshot.revision, selected: ids });
-      if (operation.current !== token || current.current !== target) return;
+      // The write committed. The pre-write report is stale even if a filter/refresh
+      // changed while the request was in flight: always show the outcome and drop
+      // the old actionable items before reloading the current view.
       setNotice(text(`已将 ${result.registered} 条命令注册到该机器人的机器身份。`, `${result.registered} commands registered for this Bot's machine identity.`));
       setSelected([]);
-      // A failed refresh never retries the registration write.
+      setReport(undefined);
+      loadedFor.current = '';
+      const gen = ++queryGen.current;
       try {
-        const refreshed = await request<BytedcliFailureReport>('query', snapshot.query);
-        if (operation.current === token && current.current === target) { loadedFor.current = target; setReport(refreshed); }
-      } catch (error) { if (operation.current === token && current.current === target) setError(errorText(error)); }
-    } catch (error) {
-      if (operation.current === token && current.current === target) {
-        setError(errorText(error)); setSelected([]); setReport(undefined);
+        const refreshed = await request<BytedcliFailureReport>('query', latestQuery.current ?? snapshot.query);
+        if (queryGen.current === gen) { loadedFor.current = current.current; setReport(refreshed); }
+      } catch (error) {
+        // The registration is durable; a failed refresh must not resurrect the
+        // pre-write actionable report. Keep the success notice and require refresh.
+        if (queryGen.current === gen) setError(errorText(error));
       }
-    } finally { if (operation.current === token && current.current === target) setBusy(false); }
+    } catch (error) {
+      setError(errorText(error)); setSelected([]);
+    } finally {
+      setBusy(false);
+    }
   };
   const eligible = report?.items.filter(item => !!item.change) ?? [];
   const identityLabel = (identity: string) => ({machine:text('机器身份','Machine'),actor:text('用户身份','User'),none:text('未使用身份','No identity')}[identity] ?? identity);

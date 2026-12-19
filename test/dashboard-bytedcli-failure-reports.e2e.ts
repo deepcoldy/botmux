@@ -90,6 +90,12 @@ it('queries filtered periods and registers one or several commands on desktop an
       expect(await undeclared.locator('.bytedcli-registration-reason').getByRole('link').getAttribute('href')).toBe('#/bytedcli-config');
       expect(queries.at(-1)).toMatchObject({timezone:'Pacific/Honolulu',filters:{},ranges:[{start:'2026-12-19',end:'2026-12-19'}]});
       await expect.poll(()=>page.locator('tbody tr').count()).toBe(6);
+      if(process.env.BOTMUX_TEST_WRITE_SCREENSHOTS==='1'){
+        const auditDir=join(process.cwd(),'docs/assets/bytedcli-audit');mkdirSync(auditDir,{recursive:true});
+        await page.screenshot({path:join(auditDir,`bytedcli-audit-${width}.png`),fullPage:true});
+        const botField=page.getByLabel('机器人 App ID',{exact:true}).locator('xpath=ancestor::label[1]');
+        await botField.screenshot({path:join(auditDir,`bytedcli-audit-bot-picker-${width}.png`)});
+      }
       await page.clock.install({time:new Date(now)});await page.clock.pauseAt(new Date(now+1000));
       const typedQueries=queries.length,sessionPicker=page.getByLabel('会话 ID',{exact:true});
       await sessionPicker.fill('session');await sessionPicker.fill('session-');await sessionPicker.fill('session-A');
@@ -167,3 +173,93 @@ it('queries filtered periods and registers one or several commands on desktop an
     }
   }finally{await browser.close();vi.unstubAllEnvs();rmSync(root,{recursive:true,force:true});}
 },90_000);
+
+function raceReport(actionable:boolean){
+  return {botAppId:'cli_demo',
+    query:{ranges:[{start:'2026-12-19',end:'2026-12-19'}],timezone:'UTC',filters:{}},
+    policyRevision:'pol-rev',revision:'r'.repeat(64),generatedAt:Date.parse('2026-12-19T12:00:00Z'),
+    failures:1,unknown:0,successes:0,
+    items:[{id:'a'.repeat(64),path:['codebase','mr','create'],operationId:'codebase.mr.create',effect:'write',
+      category:'personal_auth',identity:'actor',count:1,sessions:1,result:'failure',
+      ...(actionable?{change:{operationId:'codebase.mr.create'}}:{change:undefined,blockedReason:'already_machine'}),
+      invocations:[{id:'i1',requestId:'r1',sessionId:'s1',turnId:'t1',at:'2026-12-19T10:00:00Z',
+        command:['codebase','mr','create'],scenario:'需求',identity:'actor',mode:'mixed',errorCode:'permission_denied'}]}]};
+}
+async function mountPanelRaceHarness(handleApi:(route:import('playwright').Route)=>Promise<void>|void){
+  const root=mkdtempSync(join(tmpdir(),'panel-race-'));
+  const bundle=await build({stdin:{resolveDir:process.cwd(),loader:'tsx',contents:`
+import { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { BytedcliFailureReportsPanel } from './src/dashboard/web/bytedcli-failure-reports-panel.tsx';
+const q={ranges:[{start:'2026-12-19',end:'2026-12-19'}],timezone:'UTC',filters:{}};
+function H(){const [refresh,setRefresh]=useState(0);return (<><button id="race-refresh" onClick={()=>setRefresh(r=>r+1)}>刷新</button><BytedcliFailureReportsPanel bot="cli_demo" locale="zh" query={q} refresh={refresh}/></>);}
+createRoot(document.getElementById('root')!).render(<H/>);`},
+    bundle:true,write:false,platform:'browser',format:'esm',jsx:'automatic',loader:{'.css':'empty'},
+    define:{'process.env.NODE_ENV':'"production"'}});
+  const css=readFileSync('src/dashboard/web/design-tokens.css','utf8')+readFileSync('src/dashboard/web/bytedcli-audit.css','utf8');
+  const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+  const context=await browser.newContext();const page=await context.newPage();
+  const errors:string[]=[];page.on('pageerror',error=>errors.push(error.message));
+  await context.route('http://panel-race.test/**',async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<html><head><meta charset="UTF-8"><meta name="botmux-csrf" content="fixture-csrf"><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script type="module" src="/entry.js"></script></body></html>'});
+    if(url.pathname==='/entry.js')return route.fulfill({contentType:'application/javascript',body:bundle.outputFiles[0].text});
+    if(url.pathname==='/style.css')return route.fulfill({contentType:'text/css',body:css});
+    if(url.pathname.startsWith('/api/bytedcli-failure-reports/'))return handleApi(route);
+    return route.fulfill({status:404});
+  });
+  await page.goto('http://panel-race.test/');
+  return {root,browser,page,errors};
+}
+const jsonRace=(route:import('playwright').Route,status:number,body:unknown)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(body)});
+
+it('P2-race: register after a racing refresh still shows success and never leaves the stale report actionable',async()=>{
+  let queryCount=0;let releaseRegister:()=>void=()=>{};
+  const registerGate=new Promise<void>(resolve=>{releaseRegister=resolve;});
+  let registerArrived:()=>void=()=>{};const registerSeen=new Promise<void>(resolve=>{registerArrived=resolve;});
+  const env=await mountPanelRaceHarness(async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname.endsWith('/register')){registerArrived();await registerGate;return jsonRace(route,200,{registered:1});}
+    if(url.pathname.endsWith('/query')){queryCount+=1;return jsonRace(route,200,raceReport(queryCount<3));}
+    return route.fulfill({status:404});
+  });
+  try{
+    const {page}=env;
+    await page.getByText('命令聚合统计',{exact:true}).click();
+    const registerButton=page.getByRole('button',{name:'注册到机器身份',exact:true});
+    await registerButton.waitFor();
+    await registerButton.click();
+    await registerSeen;
+    await page.locator('#race-refresh').click();
+    await expect.poll(()=>queryCount).toBeGreaterThanOrEqual(2);
+    await expect.poll(()=>page.getByRole('button',{name:'注册到机器身份',exact:true}).count()).toBeGreaterThan(0);
+    releaseRegister();
+    await page.getByText(/已将 1 条命令注册/).waitFor();
+    await page.getByText('已配置机器身份',{exact:true}).waitFor();
+    await expect.poll(()=>page.getByRole('button',{name:'注册到机器身份',exact:true}).count()).toBe(0);
+    expect(env.errors).toEqual([]);
+  }finally{await env.browser.close();rmSync(env.root,{recursive:true,force:true});}
+},30_000);
+
+it('P2-race: successful register with a failed follow-up query keeps the notice but drops stale actions',async()=>{
+  let queryCount=0;
+  const env=await mountPanelRaceHarness(async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname.endsWith('/register'))return jsonRace(route,200,{registered:1});
+    if(url.pathname.endsWith('/query')){queryCount+=1;if(queryCount>=2)return jsonRace(route,503,{error:'bytedcli_report_unavailable'});return jsonRace(route,200,raceReport(true));}
+    return route.fulfill({status:404});
+  });
+  try{
+    const {page}=env;
+    await page.getByText('命令聚合统计',{exact:true}).click();
+    const registerButton=page.getByRole('button',{name:'注册到机器身份',exact:true});
+    await registerButton.waitFor();
+    await registerButton.click();
+    await page.getByText(/已将 1 条命令注册/).waitFor();
+    await page.getByRole('alert').waitFor();
+    await expect.poll(()=>page.locator('[data-report-item]').count()).toBe(0);
+    await expect.poll(()=>page.getByRole('button',{name:'注册到机器身份',exact:true}).count()).toBe(0);
+    await page.getByText(/已将 1 条命令注册/).waitFor();
+    expect(env.errors).toEqual([]);
+  }finally{await env.browser.close();rmSync(env.root,{recursive:true,force:true});}
+},30_000);

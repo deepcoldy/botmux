@@ -80,19 +80,29 @@ export function withBytedcliReportEvidenceCommitSync(dataDir: string, brokerRoot
   });
 }
 
+/** Best-effort human context for one invocation. Any store/parse failure must
+ * degrade this single scenario instead of failing the whole report (HTTP 503). */
+export function readBytedcliReportScenario(dataDir: string, botAppId: string,
+  row: BytedcliInvocationView): { text: string; source?: string } {
+  const unavailable = { text: '场景信息不足：历史会话不可读取' };
+  try {
+    const session = readSessionRowFromDisk(row.sessionId, botAppId, dataDir);
+    if (!session || session.larkAppId !== botAppId) return unavailable;
+    const turn = row.turnId ? readSessionTurn(dataDir, row.sessionId, row.turnId) : undefined;
+    if (turn?.inbound.length) return { text: turn.inbound.map(i => i.text).join(' / '),
+      source: turn.inbound.map(i => `${i.via} 消息 ${i.messageId}`).join(' / ') };
+    return { text: `会话标题（非轮次摘要）：${session.title}`, source: `会话 ${session.scope ?? 'thread'} · ${session.chatId}` };
+  } catch {
+    return unavailable;
+  }
+}
+
 export function createBytedcliFailureReports(botAppId: string, dataDir: string): BytedcliFailureReports {
   const policy = createBytedcliFailurePolicy(botAppId);
   return new BytedcliFailureReports(botAppId, {
     policy: policy.read, apply: policy.apply,
     commitEvidenceSync: (items, commit) => withBytedcliReportEvidenceCommitSync(dataDir, policy.brokerAuditRoot, items, commit),
     scan: () => queryBytedcliInvocations(bytedcliReportAuditRoots(dataDir, policy.brokerAuditRoot), { botAppId, limit: null }),
-    scenario: row => {
-      const session = readSessionRowFromDisk(row.sessionId, botAppId, dataDir);
-      if (!session || session.larkAppId !== botAppId) return { text: '场景信息不足：历史会话不可读取' };
-      const turn = row.turnId ? readSessionTurn(dataDir, row.sessionId, row.turnId) : undefined;
-      if (turn?.inbound.length) return { text: turn.inbound.map(i => i.text).join(' / '),
-        source: turn.inbound.map(i => `${i.via} 消息 ${i.messageId}`).join(' / ') };
-      return { text: `会话标题（非轮次摘要）：${session.title}`, source: `会话 ${session.scope ?? 'thread'} · ${session.chatId}` };
-    },
+    scenario: row => readBytedcliReportScenario(dataDir, botAppId, row),
   });
 }
