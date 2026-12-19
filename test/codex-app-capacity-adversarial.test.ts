@@ -22,6 +22,16 @@ function deferred() { let resolve!: () => void; const promise = new Promise<void
 afterEach(() => { for (const s of sessions.splice(0)) recovery.disposeOrdinaryTurnRecovery(s); vi.useRealTimers(); });
 
 describe('capacity recovery adversarial interleavings', () => {
+  it('distinguishes an empty admission code set from missing legacy cache', () => {
+    const h = host();
+    h.ds.codexRecoveryOwnedCodes = new Set<string>();
+    expect(h.scope.codexSessionOwnedErrorCodes(h.ds)).toEqual([]);
+    h.ds.codexRecoveryOwnedCodes = undefined;
+    h.botCfg.codexCapacityRecovery = false;
+    h.botCfg.codexTransientRecovery = false;
+    expect(h.scope.codexSessionOwnedErrorCodes(h.ds)).toEqual([CODEX_CAPACITY_ERROR_CODE]);
+  });
+
   it('links the exact continuation lineage before accepting the input', async () => {
     vi.useFakeTimers(); const h = host();
     const previous = { resultId: 'a'.repeat(64), recoveryLogicalTurnId: 'om_original', recoveryAttempt: 0,

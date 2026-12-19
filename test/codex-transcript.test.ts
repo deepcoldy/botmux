@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { CompactCodexProgress } from '../src/services/codex-app-progress.js';
 import { CodexBridgeQueue, CodexMidTurnReplyCollector, STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { shouldSuppressStructuredFallback, structuredFallbackKind, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
-import { codexRolloutFailureCode, CODEX_AUTH_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE, CODEX_TASK_FAILED_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, codexTaskFailureCode, drainCodexRollout, codexSessionIdFromRolloutPath, findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, codexHistorySidIsOwned, isCodexRateLimitEvent, isExactCodexOutputLimitError, splitCodexEventsByCutoff, extractLastCodexTurn, scanCodexThreadSettings, readLatestCodexRuntime, codexCotEntriesFromResponseItem, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
+import { codexRolloutFailureCode, CODEX_AUTH_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE, CODEX_TASK_FAILED_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, codexTaskFailureCode, drainCodexRollout, codexSessionIdFromRolloutPath, findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, codexHistorySidIsOwned, isCodexRateLimitEvent, isExactCodexOutputLimitError, splitCodexEventsByCutoff, extractLastCodexTurn, scanCodexThreadSettings, readLatestCodexRuntime, codexCotEntriesFromResponseItem, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
 
 import { codexEventsWithStableIds } from '../src/services/codex-rollout-replay.js';
 
@@ -700,6 +700,12 @@ it('classifies structured native server failures without retrying free text or r
   expect(codexRolloutFailureCode({ ...error, message: 'Unauthorized' })).toBe(CODEX_AUTH_ERROR_CODE);
   expect(codexRolloutFailureCode({ ...error, message: '429 Too Many Requests' })).toBe(CODEX_RATE_LIMIT_ERROR_CODE);
   expect(codexRolloutFailureCode({ ...error, message: 'invalid_request' })).toBe(CODEX_INVALID_REQUEST_ERROR_CODE);
+});
+
+it.each(['model_not_found', 'model_not_available', 'model_unavailable'])('keeps %s ahead of structured internal_server_error promotion', code => {
+  expect(codexRolloutFailureCode({
+    code, codex_error_info: 'internal_server_error', message: 'High demand, please try later.',
+  })).toBe(CODEX_MODEL_UNAVAILABLE_ERROR_CODE);
 });
 
 describe('codexTaskFailureCode (shared Codex-family failure classifier)', () => {

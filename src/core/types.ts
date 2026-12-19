@@ -1039,6 +1039,8 @@ export interface DaemonSession {
   preparingInteractiveTurn?: {
     turnId: string;
     caller: import('../types.js').TrustedCaller;
+    /** Canonical bot-owner proof completed for this exact preparation. */
+    identityRebound?: true;
     userPrompt?: string;
   };
   /** Exact scheduled turns accepted by this worker generation. */
