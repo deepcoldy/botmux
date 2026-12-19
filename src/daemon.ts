@@ -5956,12 +5956,19 @@ async function restoreTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     if (ds.scheduledControlActors?.size === 0) ds.scheduledControlActors = undefined;
   }
   // A person-actor turn is never prepared before dispatch (its write fence needs the
-  // live turn), so an earlier publication in the session does not cover it.
-  if ((ds.lastPublishedIdentityModel !== undefined && !isPersonActorTurnId(turnId)) || !triggerUserAuthEnabledFor(ds)
+  // live turn), so an earlier publication in the session does not cover it. A bot
+  // turn's bound owner arrives with the worker origin, after the dispatch-time
+  // publication, so that origin prepares the turn again as well.
+  const origin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
+    ? ds.managedTurnOrigin : undefined;
+  const botOwnerAttested = hasConfiguredBotOwnerAttestation(origin?.trustedCaller);
+  if ((ds.lastPublishedIdentityModel !== undefined && !isPersonActorTurnId(turnId)
+    && !botOwnerAttested) || !triggerUserAuthEnabledFor(ds)
     // runAs has no pre-dispatch publication on either model, so its live origin
-    // must also prepare file-backed identity. Every other turn keeps the old
-    // proven-only restore rule; owner-actor behavior is unchanged here.
-    || (!isRunAsTurnId(turnId) && identityStorageModelForDaemonSession(ds) !== 'proven')
+    // must also prepare file-backed identity. Other turns without a bot-owner
+    // attestation keep the old proven-only restore rule; owner-actor behavior
+    // is unchanged here.
+    || (!isRunAsTurnId(turnId) && !botOwnerAttested && identityStorageModelForDaemonSession(ds) !== 'proven')
     // Owner and runAs turns are synthetic but carry a daemon-resolved human sender. Other
     // external triggers stay excluded; publication rechecks the turn's policy.
     || !(parseScheduledTurnId(turnId) || isHumanInboundTurnId(turnId) || isPersonActorTurnId(turnId))
@@ -6425,8 +6432,14 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   // be minutes old); the union id is fetched here because the write fence is synchronous.
   const runAsUnionId = isRunAsTurnId(turnId) && turnSenderOpenId
     ? await resolveUnionIdFromOpenId(ds.larkAppId, turnSenderOpenId) : null;
+  const supersededByNewerTurn = () => Boolean(
+    (ds.currentTurnId && ds.currentTurnId !== turnId)
+    || (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId));
   const validateBeforeWrite = personActor || botActorOwnerForTurn ? (): boolean => {
     if (botActorOwnerForTurn && botActorOwnerWriteOrigin) {
+      // The managed origin can still name this turn while a newer inbound turn
+      // is preparing. Never let its late single-snapshot write replace that turn.
+      if (supersededByNewerTurn()) return false;
       let currentBotConfig;
       try { currentBotConfig = getBot(ds.larkAppId).config; } catch { return false; }
       if (getLarkToolDelegation(config.session.dataDir, ds.session.sessionId, turnId)) return false;
@@ -6482,14 +6495,6 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   if (delegatedIdentity?.taskAuthorized && storageModel !== 'proven') {
     delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
   }
-  noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
-    if (ds.workerGeneration !== principalWorkerGeneration) return false;
-    if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
-    if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
-    const origin = ds.managedTurnOrigin;
-    // A notification turn without a caller does not erase the latest human principal.
-    return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
-  });
   const fallbackSenderOpenId = turnSenderOpenId === undefined && !delegatedIdentity && !delegationBlocked
     && !preparingListener?.caller.botOwner
     ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) : undefined;
@@ -6519,23 +6524,40 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     storageModel,
     privateChat: ds.chatType === 'p2p',
     ...(publicationValidation ? { validateBeforeWrite: publicationValidation } : {}),
+    afterPublication: (_outcomes, revoked) => {
+      if (validateBeforeWrite && !validateBeforeWrite()) {
+        // Clear this invocation's baseline so a later live origin may retry, but
+        // never erase a newer turn's baseline when this completion was stale:
+        // either a newer turn marker exists or it bumped the ownership token.
+        if ((ownerPersonalAllowedAtStart || botActorOwnerForTurn)
+          && !supersededByNewerTurn()
+          && ds.lastPublishedIdentityToken === publicationToken) {
+          ds.lastPublishedIdentityModel = undefined;
+        }
+        if (botActorOwnerWriteOrigin?.preparing) throw new Error('listener_recovery_preparation_superseded');
+        return;
+      }
+      if (listenerPreparationValidation && !listenerPreparationValidation()) {
+        if (ds.lastPublishedIdentityToken === publicationToken) ds.lastPublishedIdentityModel = undefined;
+        throw new Error('listener_recovery_preparation_superseded');
+      }
+      if (revoked) return;
+      // Persist the fallback only after every publication fence succeeded. The
+      // core rolls back this call's snapshots/pins if this write throws, while
+      // stillCurrent prevents an older completion from replacing a newer turn.
+      noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
+        if (ds.workerGeneration !== principalWorkerGeneration) return false;
+        if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
+        if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
+        const origin = ds.managedTurnOrigin;
+        // A notification turn without a caller does not erase the latest human principal.
+        return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
+      });
+    },
   });
-  if (validateBeforeWrite && !validateBeforeWrite()) {
-    // The write fence already removed any partial publication. Clear its
-    // baseline too so a later live origin may retry instead of reusing absence.
-    // Only clear when this invocation still owns the baseline: a newer turn
-    // may have published in the meantime and bumped the ownership token.
-    if ((ownerPersonalAllowedAtStart || botActorOwnerForTurn)
-      && ds.lastPublishedIdentityToken === publicationToken) {
-      ds.lastPublishedIdentityModel = undefined;
-    }
-    if (botActorOwnerWriteOrigin?.preparing) throw new Error('listener_recovery_preparation_superseded');
-    return;
-  }
-  if (listenerPreparationValidation && !listenerPreparationValidation()) {
-    if (ds.lastPublishedIdentityToken === publicationToken) ds.lastPublishedIdentityModel = undefined;
-    throw new Error('listener_recovery_preparation_superseded');
-  }
+  // Post-publication fence rechecks, baseline ownership and durable-principal
+  // persistence run inside `afterPublication` above (the core invokes it after
+  // the write fence / successful write and rolls back on a persistence throw).
   // An external or workflow turn is unattended too: credentials in force end its lapse.
   if (turnSenderOpenId && !delegatedIdentity && isUnattendedIdentityTurnId(turnId)) {
     clearRestoredLapses({ appId: ds.larkAppId, openId: turnSenderOpenId, outcomes,
