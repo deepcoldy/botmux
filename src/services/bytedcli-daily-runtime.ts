@@ -4,7 +4,7 @@ import type { BytedcliInvocationView } from '../core/bytedcli-invocation-audit.j
 import type { BytedcliOperationPolicy } from '../core/bytedcli-operation-policy-config.js';
 import { resolveBytedcliOperationRule } from '../core/bytedcli-operation-policy-config.js';
 import { withBytedcliRegistrySync } from '../core/bytedcli-registry-context.js';
-import { buildBytedcliDailyCard, dailyReportPages, dailyReportPageItems, parseDailySelections } from '../im/lark/bytedcli-daily-card.js';
+import { buildBytedcliDailyCard, buildBytedcliDailyOverviewCard, dailyReportNotificationCount, dailyReportPages, dailyReportPageItems, parseDailySelections } from '../im/lark/bytedcli-daily-card.js';
 import { BytedcliDailyStore, type DailyApproval } from './bytedcli-daily-store.js';
 import { dailyTargetPolicy } from './bytedcli-daily-policy.js';
 import { latestReportCronSlot, reportCronWallTime, reportRangeContains, resolveReportRanges, type BytedcliReportRange } from '../core/bytedcli-report-period.js';
@@ -22,8 +22,8 @@ export interface BytedcliDailyRuntimeDeps {
   send: (ownerOpenId: string, report: BytedcliDailyReport, page: number, uuid: string, guard: () => void) => Promise<string>;
 }
 export interface DailyCardSubmission {
-  action: 'apply' | 'ignore' | 'detail' | 'summary'; reportId: string; revision: string; nonce: string;
-  page: number; messageId: string; operatorOpenId: string; formValue?: unknown; item?: string; offset?: number;
+  action: 'apply' | 'ignore' | 'detail' | 'summary' | 'page' | 'overview'; reportId: string; revision: string; nonce: string;
+  page: number; messageId: string; operatorOpenId: string; formValue?: unknown; item?: string; offset?: number; targetPage?: number;
 }
 const errorCode = (error: unknown) => error instanceof Error && /^[a-z][a-z0-9_]{0,80}$/.test(error.message) ? error.message : 'daily_operation_failed';
 export class BytedcliDailyRuntime {
@@ -128,6 +128,11 @@ export class BytedcliDailyRuntime {
   async tick(): Promise<void> {
     if (this.inFlight) return;
     await this.leased(async guard => {
+      // Recovery settles existing write evidence even when the administrator
+      // paused reporting or changed its owner/settings after the attempt.
+      for (const report of this.store.unsettledReports(this.bot)) for (const delivery of this.store.deliveries(report)) if (delivery.state === 'sending') {
+        guard(); this.store.delivery(report, { ...delivery, state: 'unknown', error: 'delivery_outcome_unknown' });
+      }
       for (const approval of this.store.approvals(this.bot)) if (approval.state === 'applying') await this.finishApproval(approval, guard);
       const { settings, revision } = this.store.settings(this.bot);
       if (!settings.enabled) return;
@@ -156,6 +161,7 @@ export class BytedcliDailyRuntime {
           const legacy = previous && !previous.ranges && periods.length === 1 && periods[0].start === periods[0].end;
           const source = periods.length === 1 && periods[0].start === periods[0].end ? this.store.rows(this.bot, periods[0].end) : this.store.rangeRows(this.bot, periods);
           const built = buildBytedcliDailyReport({ botAppId: this.bot, date: periods.at(-1)!.end, ...(!legacy ? { ranges: periods } : {}),
+            ...(previous && !resend && previous.deliveryMode !== 'single-card' ? { deliveryMode: 'legacy-paged' as const } : {}),
             ...(plannedAt !== undefined ? { scheduledAt: plannedAt } : {}), settings, settingsRevision: revision, snapshot,
             rows: source, now: this.now(), scenario: row => scenes.get(row.invocationId ?? '') ?? this.deps.scenario(row) });
           for (const item of built.items) if (this.store.dismissed(this.bot, item.id, this.now())) { item.change = undefined; item.blockedReason = 'ignored'; }
@@ -176,13 +182,42 @@ export class BytedcliDailyRuntime {
     });
   }
   private async deliverReport(report: BytedcliDailyReport, guard: () => void): Promise<void> {
-    const deliveries = this.store.deliveries(report);
-    if (deliveries.length === dailyReportPages(report) && deliveries.every(d => d.state === 'sent' || d.state === 'unknown')) return;
+    let deliveries = this.store.deliveries(report);
+    if (report.deliveryMode !== 'single-card') {
+      // An old attempted message remains its original approval anchor. Never
+      // continue the remaining legacy pages or replay uncertain delivery.
+      if (deliveries.some(delivery => delivery.state !== 'pending' || delivery.messageId)) {
+        for (const delivery of deliveries) if (delivery.state === 'sending') {
+          this.reportGuard(report, guard, false);
+          this.store.delivery(report, { ...delivery, state: 'unknown', error: 'delivery_outcome_unknown' });
+        }
+        return;
+      }
+      this.reportGuard(report, guard);
+      const check = () => {
+        guard(); const current = this.store.settings(this.bot);
+        if (!current.settings.enabled || current.revision !== report.settingsRevision || current.settings.ownerUnionId !== report.ownerUnionId) throw new Error('daily_card_expired');
+        this.checkOwner(report.ownerUnionId);
+        if (this.deps.policy().revision !== report.configRevision) throw new Error('config_changed');
+      };
+      report = this.store.adoptSingleCardReport(report, check);
+      if (report.deliveryMode !== 'single-card') return;
+      deliveries = this.store.deliveries(report);
+    }
+    // Settle an attempted write before checking permission for another one.
+    // A changed command policy cannot make an unresolved send safe to replay.
+    if (deliveries.some(delivery => delivery.state === 'sending')) {
+      for (const delivery of deliveries) if (delivery.state === 'sending') {
+        guard(); this.store.delivery(report, { ...delivery, state: 'unknown', error: 'delivery_outcome_unknown' });
+      }
+      deliveries = this.store.deliveries(report);
+    }
+    if (deliveries.length === dailyReportNotificationCount(report) && deliveries.every(d => d.state === 'sent' || d.state === 'unknown')) return;
     this.reportGuard(report, guard);
     const owner = await this.deps.resolveOwner(report.ownerUnionId);
     this.reportGuard(report, guard);
     if (!owner || owner.unionId !== report.ownerUnionId || !owner.openId.startsWith('ou_')) throw new Error('daily_owner_unverified');
-    for (let page = 0; page < dailyReportPages(report); page++) {
+    for (let page = 0; page < dailyReportNotificationCount(report); page++) {
         const prior = deliveries.find(d => d.page === page);
         if (prior?.state === 'sent' || prior?.state === 'unknown') continue;
         if (prior?.state === 'sending') { this.store.delivery(report, { page, state: 'unknown', error: 'delivery_outcome_unknown' }); continue; }
@@ -203,12 +238,18 @@ export class BytedcliDailyRuntime {
       if (!report || report.botAppId !== this.bot || report.nonce !== input.nonce || report.revision !== input.revision
         || !Number.isInteger(input.page) || input.page < 0 || input.page >= dailyReportPages(report)) throw new Error('daily_card_expired');
       this.reportGuard(report, guard, false);
-      const delivery = this.store.deliveries(report).find(d => d.page === input.page);
+      const delivery = this.store.deliveries(report).find(d => d.page === (report.deliveryMode === 'single-card' ? 0 : input.page));
       if (delivery?.state !== 'sent' || !input.messageId || delivery.messageId !== input.messageId) throw new Error('daily_card_expired');
       const owner = await this.deps.resolveOwner(report.ownerUnionId);
       this.reportGuard(report, guard, false);
       if (!owner || owner.unionId !== report.ownerUnionId || owner.openId !== input.operatorOpenId) throw new Error('daily_owner_required');
       const approvals = () => this.store.approvals(this.bot).filter(a => a.reportId === report.id);
+      if (input.action === 'page' || input.action === 'overview') {
+        if (report.deliveryMode !== 'single-card') throw new Error('daily_card_expired');
+        if (input.action === 'overview') return { card: buildBytedcliDailyOverviewCard(report, approvals()) };
+        if (!Number.isInteger(input.targetPage) || input.targetPage! < 0 || input.targetPage! >= dailyReportPages(report)) throw new Error('invalid_daily_candidate');
+        return { card: buildBytedcliDailyCard(report, input.targetPage!, approvals()) };
+      }
       if (input.action === 'detail' || input.action === 'summary') {
         if (input.action === 'detail' && (!dailyReportPageItems(report, input.page).some(i => i.id === input.item)
           || !Number.isInteger(input.offset ?? 0) || (input.offset ?? 0) < 0 || (input.offset ?? 0) >= report.items.find(i => i.id === input.item)!.count)) throw new Error('invalid_daily_candidate');

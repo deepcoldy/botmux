@@ -6,7 +6,7 @@ import { BytedcliReportPeriodEditor } from './bytedcli-report-period-editor.js';
 import { reportCron, reportPeriodLabel, type BytedcliReportPeriod, type BytedcliReportRange } from '../../core/bytedcli-report-period.js';
 import type { BytedcliReportAdmin } from '../../services/bytedcli-report-admins.js';
 
-interface DailySummary extends Omit<BytedcliDailyReport, 'items'> { commands: number; pages: number; deliveries: DailyDelivery[] }
+interface DailySummary extends Omit<BytedcliDailyReport, 'items'> { commands: number; pages: number; notifications: number; deliveries: DailyDelivery[] }
 interface DailySnapshot { settings: BytedcliDailySettings; revision: string; suggestedOwner?: string; reports: DailySummary[]; admins: BytedcliReportAdmin[]; adminsComplete: boolean }
 interface DailyDetail { report: BytedcliDailyReport; deliveries: DailyDelivery[]; approvals: DailyApproval[] }
 interface Generation { bot: string; revision: string; ranges: BytedcliReportRange[]; previousNonce?: string }
@@ -55,7 +55,7 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
           && JSON.stringify(report.ranges ?? [{ start: report.date, end: report.date }]) === JSON.stringify(generation.ranges));
         if (report?.deliveries.some(delivery => delivery.state === 'unknown')) return finish(true,
           text('报告已生成，部分投递结果待核对，请查看下方投递状态。', 'Report generated. Some deliveries need verification; check the delivery status below.'));
-        if (report && report.deliveries.length === report.pages && report.deliveries.every(delivery => delivery.state === 'sent')) return finish(false,
+        if (report && report.deliveries.length === (report.notifications ?? report.pages) && report.deliveries.every(delivery => delivery.state === 'sent')) return finish(false,
           text('报告已生成并投递给审批 owner。', 'Report generated and delivered to the approval owner.'));
         setGenerationFeedback({ failed: false, message: report
           ? text('报告已生成，正在投递给审批 owner…', 'Report generated. Delivering to the approval owner…')
@@ -116,7 +116,7 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
   return <details className="bytedcli-daily-panel">
     <summary>{text('定时失败报告与 owner 审批', 'Scheduled failure reports and owner approval')}</summary>
     {!bot.trim() ? <p>{text('选择上方机器人后，可配置该 Bot 的日报和身份审批范围。', 'Select a Bot above to configure daily reports and approval scope.')}</p> : <>
-      <p>{text('向指定 owner 私信失败命令和使用场景；勾选只修改本 Bot 的机器身份规则。', 'DM failed commands and scenarios to the owner. Approval changes this Bot’s machine identity rules.')}</p>
+      <p>{text('向指定 owner 私信一张报告汇总卡片；在同一消息内翻页查看失败命令、使用场景并审批。勾选只修改本 Bot 的机器身份规则。', 'DM one report summary card to the owner. Browse commands and scenarios and approve within that message. Approval changes this Bot’s machine identity rules.')}</p>
       <button type="button" disabled={busy} onClick={() => setRefresh(v => v + 1)}>{text('刷新报告', 'Refresh reports')}</button>
       {settings && snapshot ? <form onSubmit={event => { event.preventDefault(); void save(); }}>
         <div className="bytedcli-daily-fields">
@@ -151,7 +151,9 @@ export function BytedcliDailyPanel({ bot, locale }: { bot: string; locale: strin
           {generationFeedback ? <p className="bytedcli-generation-feedback" role={generationFeedback.failed ? 'alert' : 'status'}>{generationFeedback.message}</p> : null}</div>
         <div className="bytedcli-audit-table-wrap"><table><thead><tr><th>{text('统计期间', 'Period')}</th><th>{text('失败 / 结果未知', 'Failed / unknown')}</th><th>{text('投递状态', 'Delivery')}</th><th>{text('操作', 'Actions')}</th></tr></thead><tbody>
           {snapshot.reports.map(report => <tr key={report.id}><td>{reportPeriodLabel(ranges(report))}<small>{report.commands} {text('个命令组', 'command groups')}</small></td><td>{report.failures} / {report.unknown}</td>
-            <td>{report.deliveries.length ? report.deliveries.map(d => <small key={d.page}>{d.page + 1}: {d.state === 'sent' ? text('已发送', 'Sent') : d.state === 'unknown' || d.state === 'sending' ? text('投递结果待核对', 'Delivery needs verification') : text('待发送', 'Pending')}{d.error ? ` · ${d.error}` : ''}</small>) : text('待发送', 'Pending')}</td>
+            <td>{report.deliveries.length ? report.deliveries.map(d => <small key={d.page}>{d.page + 1}: {d.state === 'sent' ? text('已发送', 'Sent') : d.state === 'unknown' || d.state === 'sending' ? text('投递结果待核对', 'Delivery needs verification') : text('待发送', 'Pending')}{d.error ? ` · ${d.error}` : ''}</small>) : text('待发送', 'Pending')}
+              {!report.deliveryMode && report.deliveries.length < report.pages && report.deliveries.some(d => d.state !== 'pending' || d.messageId)
+                ? <small>{text('旧版分页已停止补发，可重新生成汇总卡片。', 'Legacy page delivery stopped. Regenerate a summary card if needed.')}</small> : null}</td>
             <td><button type="button" disabled={busy} onClick={() => void loadDetail(report.id)}>{text('查看明细', 'Details')}</button></td></tr>)}</tbody></table></div>
         {detail ? <section className="bytedcli-daily-detail"><h2>{reportPeriodLabel(ranges(detail.report))} {text('报告明细', 'Report details')}</h2>
           <button type="button" onClick={exportDetail}>{text('导出完整报告 JSON', 'Export full report JSON')}</button>

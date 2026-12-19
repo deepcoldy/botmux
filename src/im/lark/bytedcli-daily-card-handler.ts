@@ -6,12 +6,13 @@ export async function handleBytedcliDailyCardAction(data: CardActionData, runtim
   const refused = (content: string) => ({ toast: { type: 'warning', content } });
   if (!runtime || !value || !data.operator?.open_id) return refused('报告未启用，或卡片已失效');
   const action = value.action?.slice('bytedcli_daily_'.length);
-  if (!['apply', 'ignore', 'detail', 'summary'].includes(action ?? '')) return refused('无法识别日报操作');
+  if (!['apply', 'ignore', 'detail', 'summary', 'page', 'overview'].includes(action ?? '')) return refused('无法识别报告操作');
   try {
     const result = await runtime.submit({ action: action as DailyCardSubmission['action'], reportId: value.report,
       revision: value.revision, nonce: value.nonce, page: Number(value.page),
       messageId: data.context?.open_message_id ?? data.open_message_id ?? data.message_id ?? '', operatorOpenId: data.operator.open_id,
-      formValue: data.action?.form_value, item: value.item, offset: value.offset === undefined ? undefined : Number(value.offset) });
+      formValue: data.action?.form_value, item: value.item, offset: value.offset === undefined ? undefined : Number(value.offset),
+      targetPage: typeof value.target === 'string' && /^(?:0|[1-9]\d{0,6})$/.test(value.target) ? Number(value.target) : undefined });
     const state = result.approval?.state;
     return { card: { type: 'raw', data: result.card }, ...(state ? { toast: {
       type: state === 'applied' || state === 'ignored' ? 'success' : 'warning',

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { bytedcliInvocationRoot, queryBytedcliInvocations } from '../core/bytedcli-invocation-audit.js';
 import { resolveVerifiedUserIdentityByUnionId } from '../im/lark/identity-cache.js';
 import { sendUserMessageReceipt } from '../im/lark/client.js';
-import { buildBytedcliDailyCard } from '../im/lark/bytedcli-daily-card.js';
+import { buildBytedcliDailyCard, buildBytedcliDailyOverviewCard } from '../im/lark/bytedcli-daily-card.js';
 import { BytedcliDailyStore } from './bytedcli-daily-store.js';
 import { BytedcliDailyRuntime } from './bytedcli-daily-runtime.js';
 import { createBytedcliDailyPolicy } from './bytedcli-daily-policy.js';
@@ -35,7 +35,8 @@ export function createBytedcliDailyHost(botAppId: string, dataDir: string) {
     resolveOwner: unionId => resolveVerifiedUserIdentityByUnionId(botAppId, unionId),
     ownerStatus: unionId => reportOwnerStatus(dataDir, botAppId, unionId),
     send: async (ownerOpenId, report, page, uuid, guard) => (await sendUserMessageReceipt(botAppId, ownerOpenId,
-      JSON.stringify(buildBytedcliDailyCard(report, page, store.approvals(botAppId).filter(a => a.reportId === report.id))), 'interactive', uuid,
+      JSON.stringify(report.deliveryMode === 'single-card' ? buildBytedcliDailyOverviewCard(report, store.approvals(botAppId).filter(a => a.reportId === report.id))
+        : buildBytedcliDailyCard(report, page, store.approvals(botAppId).filter(a => a.reportId === report.id))), 'interactive', uuid,
       { timeoutMs: 15_000 }, { beforeWrite: guard })).messageId,
   });
   return { botAppId, runtime, close: () => store.close() };

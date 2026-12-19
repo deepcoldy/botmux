@@ -97,6 +97,7 @@ export interface BytedcliDailyReport {
   items: DailyReportItem[];
   ranges?: BytedcliReportRange[];
   scheduledAt?: number;
+  deliveryMode?: 'single-card';
 }
 export function dailyReportRanges(report: Pick<BytedcliDailyReport, 'date' | 'ranges'>): BytedcliReportRange[] {
   return report.ranges ?? [{ start: report.date, end: report.date }];
@@ -159,7 +160,7 @@ export function dailyCommandCandidate(row: BytedcliInvocationView, botAppId: str
 export function buildBytedcliDailyReport(input: {
   botAppId: string; date: string; settings: BytedcliDailySettings; settingsRevision: string;
   snapshot: DailyPolicySnapshot; rows: readonly BytedcliInvocationView[]; now: number;
-  ranges?: BytedcliReportRange[]; scheduledAt?: number;
+  ranges?: BytedcliReportRange[]; scheduledAt?: number; deliveryMode?: 'legacy-paged';
   scenario: (row: BytedcliInvocationView) => { text: string; source?: string };
 }): Omit<BytedcliDailyReport, 'nonce' | 'revision'> {
   const ranges = normalizeReportRanges(input.ranges ?? [{ start: input.date, end: input.date }]);
@@ -189,5 +190,6 @@ export function buildBytedcliDailyReport(input: {
     date: ranges.at(-1)!.end, ...(input.ranges ? { ranges } : {}), ...(input.scheduledAt !== undefined ? { scheduledAt: input.scheduledAt } : {}),
     timezone: input.settings.timezone, ownerUnionId: input.settings.ownerUnionId,
     settingsRevision: input.settingsRevision, configRevision: input.snapshot.revision, generatedAt: input.now,
-    failures, unknown, successes, items: [...groups.values()].sort((a, b) => b.count - a.count || a.id.localeCompare(b.id)) };
+    failures, unknown, successes, items: [...groups.values()].sort((a, b) => b.count - a.count || a.id.localeCompare(b.id)),
+    ...(input.deliveryMode !== 'legacy-paged' ? { deliveryMode: 'single-card' as const } : {}) };
 }

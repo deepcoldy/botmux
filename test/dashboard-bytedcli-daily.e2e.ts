@@ -100,7 +100,8 @@ it('configures daily approval, preserves a conflicted draft and reads full repor
       const queuedText = await generation.getByRole('status').textContent();
       const request = store.requestedReport('cli_fixture')!, current = store.settings('cli_fixture');
       const generated = store.saveReport({ ...raw, id: dailyReportId('cli_fixture', request.ranges, current.settings.timezone),
-        ranges: request.ranges, settingsRevision: current.revision, ownerUnionId: current.settings.ownerUnionId, generatedAt: Date.now() }, true);
+        ranges: request.ranges, settingsRevision: current.revision, ownerUnionId: current.settings.ownerUnionId, generatedAt: Date.now(),
+        items: Array.from({ length: 13 }, (_, i) => ({ ...raw.items[0], id: `fixture-command-${i}`, path: ['fixture', `command-${i}`] })) }, true);
       store.delivery(generated, { page: 0, state: 'sent', messageId: 'om_generated' });
       await expect.poll(() => generation.getAttribute('aria-busy')).toBe('false');
       expect(await generation.getByRole('status').textContent()).not.toBe(queuedText);

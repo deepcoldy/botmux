@@ -12,14 +12,31 @@ const reasons: Record<string, string> = { mixed_mode_required: '当前调用模�
   declaration_required: '请先在命令配置中补充完整路径、参数和效果声明', effect_not_authorized: '管理员未开放此效果的审批', control_command: '此命令不支持 owner 登记',
   host_restriction: '宿主明确限制，需管理员处理', operation_disabled: '命令已禁用', declaration_identity_conflict: '已有交叠路径身份限制，需在命令配置中核对', ignored: '已忽略，暂不提醒' };
 export function dailyReportPages(report: BytedcliDailyReport): number { return Math.max(1, Math.ceil(report.items.length / PAGE_SIZE)); }
+export function dailyReportNotificationCount(report: BytedcliDailyReport): number { return report.deliveryMode === 'single-card' ? 1 : dailyReportPages(report); }
 export function dailyReportPageItems(report: BytedcliDailyReport, page: number): DailyReportItem[] { return report.items.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE); }
 function value(report: BytedcliDailyReport, page: number, action: string, extra: Record<string, string> = {}) {
   return { action: BYTEDCLI_DAILY_ACTION_PREFIX + action, report: report.id, revision: report.revision, nonce: report.nonce, page: String(page), ...extra };
 }
 function button(report: BytedcliDailyReport, page: number, action: string, text: string, extra: Record<string, string> = {}, submit = false) {
-  const suffix = extra.item ? `_${report.items.findIndex(item => item.id === extra.item)}` : '';
+  const suffix = extra.item ? `_${report.items.findIndex(item => item.id === extra.item)}` : extra.target ? `_${extra.target}` : '';
   return { tag: 'button', name: `daily_${action}${suffix}`, text: plain(text), type: action === 'apply' ? 'primary_filled' : 'default',
     ...(submit ? { form_action_type: 'submit' } : {}), behaviors: [{ type: 'callback', value: value(report, page, action, extra) }] };
+}
+function card(elements: Record<string, unknown>[]) {
+  return { schema: '2.0', config: { wide_screen_mode: true }, header: { title: plain('bytedcli 失败报告与身份审批'), template: 'blue' }, body: { elements } };
+}
+export function buildBytedcliDailyOverviewCard(report: BytedcliDailyReport, approvals: readonly DailyApproval[] = []) {
+  const itemIds = new Set(report.items.map(item => item.id));
+  const processed = new Set(approvals.filter(approval => approval.state === 'applied' || approval.state === 'ignored').flatMap(approval => approval.selected).filter(id => itemIds.has(id)));
+  const elements: Record<string, unknown>[] = [md(`${escaped(reportPeriodLabel(dailyReportRanges(report)), 800)} · ${escaped(report.timezone)}\n`
+    + `失败 **${report.failures}** 次，结果未知 **${report.unknown}** 次，成功 ${report.successes} 次。\n`
+    + `**${report.items.length} 个命令组** · 已处理 ${processed.size} 组\nBot：${escaped(report.botAppId)}`)];
+  if (report.items.length) {
+    elements.push(md('**失败较多的命令**\n' + report.items.slice(0, PAGE_SIZE).map(item => `${escaped(item.path.join(' ') || item.invocations[0]?.command.join(' ') || '未识别命令', 180)} · ${item.count} 次`).join('\n')));
+    elements.push(md('点击下方按钮查看全部命令、使用场景和审批选项；可在本消息内翻页。历史调用不会自动重跑。'),
+      button(report, 0, 'page', '查看命令并审批', { target: '0' }));
+  } else elements.push(md('统计期间没有确定失败的调用。结果未知需要核对上游状态。'));
+  return card(elements);
 }
 export function buildBytedcliDailyCard(report: BytedcliDailyReport, page: number, approvals: readonly DailyApproval[] = [], detail?: { item: string; offset: number }) {
   const selected = new Map(approvals.filter(a => a.state === 'applied' || a.state === 'ignored').flatMap(a => a.selected.map(id => [id, a.state] as const)));
@@ -48,7 +65,15 @@ export function buildBytedcliDailyCard(report: BytedcliDailyReport, page: number
       button(report, page, 'apply', '登记勾选项到机器身份', {}, true), button(report, page, 'ignore', '忽略勾选项 7 天', {}, true)] });
     else elements.push(md('统计期间没有确定失败的调用。结果未知需要核对上游状态。'));
   }
-  return { schema: '2.0', config: { wide_screen_mode: true }, header: { title: plain('bytedcli 失败报告与身份审批'), template: 'blue' }, body: { elements } };
+  if (report.deliveryMode === 'single-card') {
+    if (!detail) {
+      elements.push(md('仅提交当前页的勾选项；翻页会清空未提交的选择。'));
+      if (page > 0) elements.push(button(report, page, 'page', '上一页', { target: String(page - 1) }));
+      if (page + 1 < dailyReportPages(report)) elements.push(button(report, page, 'page', '下一页', { target: String(page + 1) }));
+    }
+    elements.push(button(report, page, 'overview', '返回报告汇总'));
+  }
+  return card(elements);
 }
 /** Reject unknown fields and malformed checkbox shapes instead of treating them as approval. */
 export function parseDailySelections(raw: unknown, items: readonly DailyReportItem[]): string[] {

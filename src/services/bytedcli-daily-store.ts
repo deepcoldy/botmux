@@ -121,6 +121,11 @@ export class BytedcliDailyStore {
     return this.db.prepare("SELECT body FROM reports WHERE bot=? AND json_extract(body,'$.settingsRevision')=? AND json_extract(body,'$.generatedAt')>=? ORDER BY json_extract(body,'$.generatedAt') DESC")
       .all(bot, revision, since).map(row => JSON.parse((row as { body: string }).body));
   }
+  unsettledReports(bot: string): BytedcliDailyReport[] {
+    return this.db.prepare("SELECT DISTINCT reports.body FROM reports JOIN deliveries ON deliveries.report=reports.id WHERE reports.bot=? AND deliveries.state='sending'")
+      .all(bot).map(row => JSON.parse((row as { body: string }).body) as BytedcliDailyReport)
+      .filter(report => this.deliveries(report).some(delivery => delivery.state === 'sending'));
+  }
   schedule(bot: string, revision: string): DailyScheduledSlot | undefined {
     return (this.db.prepare('SELECT at,wall FROM report_schedule WHERE bot=? AND revision=?').get(bot, revision) as DailyScheduledSlot | null | undefined) ?? undefined;
   }
@@ -158,6 +163,20 @@ export class BytedcliDailyStore {
   deliveries(report: BytedcliDailyReport): DailyDelivery[] {
     return this.db.prepare('SELECT page,state,message AS messageId,error FROM deliveries WHERE report=? AND revision=? ORDER BY page')
       .all(report.id, dailyDigest([report.revision, report.nonce])) as DailyDelivery[];
+  }
+  adoptSingleCardReport(report: BytedcliDailyReport, guard: () => void): BytedcliDailyReport {
+    return this.transaction(() => {
+      guard();
+      const current = this.report(report.id);
+      if (!current || current.botAppId !== report.botAppId || current.nonce !== report.nonce || current.revision !== report.revision) throw new Error('daily_card_expired');
+      if (current.deliveryMode === 'single-card' || this.deliveries(current).some(delivery => delivery.state !== 'pending' || delivery.messageId)) return current;
+      const { nonce: _nonce, revision: _revision, ...raw } = current;
+      const nextRaw = { ...raw, deliveryMode: 'single-card' as const };
+      const next = { ...nextRaw, revision: dailyDigest({ ...nextRaw, generatedAt: 0 }), nonce: randomUUID() };
+      this.db.prepare('UPDATE reports SET body=? WHERE id=?').run(JSON.stringify(next), next.id);
+      this.db.prepare('DELETE FROM deliveries WHERE report=?').run(next.id);
+      guard(); return next;
+    });
   }
   delivery(report: BytedcliDailyReport, delivery: DailyDelivery): void {
     this.transaction(() => {
