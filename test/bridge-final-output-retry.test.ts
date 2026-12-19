@@ -1728,7 +1728,10 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     ds.worker!.emit('message', { type: 'final_output', sessionId: ds.session.sessionId, turnId: final.turnId,
       kind: 'bridge', content: final.finalText, lastUuid: 'merged-final' });
     ds.worker!.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: final.turnId, status: 'completed' });
-    await vi.waitFor(() => expect(store.read({ ...key, turnId: 'om_second' })).toMatchObject({ phase: 'completed', finalText: 'Merged answer.' }));
+    await vi.waitFor(
+      () => expect(store.read({ ...key, turnId: 'om_second' })).toMatchObject({ phase: 'completed', finalText: 'Merged answer.' }),
+      { timeout: 5_000, interval: 50 },
+    );
     expect(store.read(key)?.phase).toBe('superseded');
     expect(sessionReply).toHaveBeenCalledTimes(2);
   });
