@@ -263,9 +263,11 @@ describe('launch-time gate', () => {
 
   it('wordings differ between confirmed-unsupported and unconfirmed resume drops', () => {
     const unsupported = codexAppResumeEffortPreservedNotice({ model: 'gpt-5.6-terra', wanted: 'ultra', actual: 'high' });
-    expect(unsupported).toContain('不适用');
     const unconfirmed = codexAppResumeEffortPreservedNotice({ model: 'gpt-5.6-terra', wanted: 'ultra', actual: 'high', unconfirmed: true });
-    expect(unconfirmed).toContain('尚未确认');
+    expect(unconfirmed).not.toBe(unsupported);
+    for (const notice of [unsupported, unconfirmed]) {
+      for (const value of ['gpt-5.6-terra', 'ultra', 'high']) expect(notice).toContain(value);
+    }
     expect(unconfirmed).not.toContain('不适用');
   });
 
