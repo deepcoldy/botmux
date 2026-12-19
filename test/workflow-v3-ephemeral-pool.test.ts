@@ -236,6 +236,68 @@ describe('v3 ephemeral pool broken IPC during teardown (#5515)', () => {
   );
 });
 
+describe('v3 ephemeral pool contract replies survive a broken IPC channel (#5515)', () => {
+  // The #5515 recurrence that motivated the helper escaped through the
+  // runtime_contract_reserved / runtime_contract_assigned replies emitted from
+  // the message listener, not sendClose. These drive the REAL pool through its
+  // init → binding exchange and inject EPIPE at each reply site.
+  const runBindingPool = (worker: ScriptedWorker) => {
+    const ac = new AbortController();
+    const running = createEphemeralPool({
+      factory: { spawn: () => worker }, workerPath: '/tmp/worker.js', quiesceMs: 1,
+      cancelGraceMs: 10_000, resolveLarkAppSecret: () => 'secret',
+    }).runNode({ ...request(), cancelSignal: ac.signal });
+    return { ac, running };
+  };
+
+  it.each([
+    ['reserved', 'sync-throw'],
+    ['reserved', 'async-epipe'],
+    ['assigned', 'sync-throw'],
+    ['assigned', 'async-epipe'],
+  ] as const)(
+    '%s contract reply %s EPIPE is contained, carries an error sink, and settles via outer close',
+    async (target, mode) => {
+      const worker = new ScriptedWorker({ contractReplyFailure: { target, mode } });
+      const unhandledRejections: unknown[] = [];
+      const onUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
+      process.on('unhandledRejection', onUnhandledRejection);
+      const { ac, running } = runBindingPool(worker);
+      try {
+        // The binding exchange (and thus both replies) happens inside init.
+        await Promise.race([
+          worker.waitForInit(),
+          new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('init/binding did not settle')), 3000)),
+        ]);
+        const wantedType = target === 'reserved' ? 'runtime_contract_reserved' : 'runtime_contract_assigned';
+        const reply = worker.contractReplies.find(r => r.type === wantedType);
+        expect(reply, `${wantedType} reply must actually be sent`).toBeDefined();
+        // Every contract reply must attach the Node error sink: without it a
+        // late EPIPE becomes an unhandled rejection (the #5515 CI failure).
+        expect(worker.contractReplies.length).toBeGreaterThanOrEqual(2);
+        expect(worker.contractReplies).toEqual(expect.arrayContaining([
+          { type: 'runtime_contract_reserved', callback: true },
+          { type: 'runtime_contract_assigned', callback: true },
+        ]));
+        // Drain the microtask-delivered async EPIPE.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(unhandledRejections).toEqual([]);
+        // The contained failure must not have settled/rejected the run early.
+        await new Promise((resolve) => setImmediate(resolve));
+        ac.abort('test-cancel');
+        await waitFor(() => worker.kills.includes('SIGINT'));
+        worker.emitExit(130);
+        await expect(running).resolves.toMatchObject({ status: 'cancelled' });
+        expect(unhandledRejections).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandledRejection);
+        worker.emitExit(130);
+        await running.catch(() => { /* assertion above owns the result */ });
+      }
+    },
+  );
+});
+
 describe('v3WorkerBackendType', () => {
   it('follows a tmux daemon and keeps PTY for every other backend, never a remote one', () => {
     expect(v3WorkerBackendType('tmux')).toBe('tmux');
@@ -2510,17 +2572,27 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   closeRequests = 0;
   /** Number of close sends that carried a Node-style error callback. */
   closeCallbacks = 0;
+  /** When set, the contract reply IPC fails like a worker that exited mid-write. */
+  private readonly contractReplyFailure?: { target: 'reserved' | 'assigned' | 'both'; mode: 'sync-throw' | 'async-epipe' };
+  /** Every runtime_contract_* reply sent by the pool, with whether it had an error sink. */
+  contractReplies: Array<{ type: string; callback: boolean }> = [];
   init: any;
   contractScope?: WorkerSessionEventScope;
   readyEmitted = false;
   private initResolve?: () => void;
   private initPromise = new Promise<void>((resolve) => { this.initResolve = resolve; });
 
-  constructor(opts: { autoReadyAfterInit?: boolean; initialRuntimeIdentity?: RuntimeIdentity; closeSendFailure?: 'sync-throw' | 'async-epipe' } = {}) {
+  constructor(opts: {
+    autoReadyAfterInit?: boolean;
+    initialRuntimeIdentity?: RuntimeIdentity;
+    closeSendFailure?: 'sync-throw' | 'async-epipe';
+    contractReplyFailure?: { target: 'reserved' | 'assigned' | 'both'; mode: 'sync-throw' | 'async-epipe' };
+  } = {}) {
     super();
     this.autoReadyAfterInit = opts.autoReadyAfterInit ?? false;
     this.initialRuntimeIdentity = opts.initialRuntimeIdentity ?? { backend: 'tmux', physicalId: 'fake-worker', proof: 'opaque' };
     this.closeSendFailure = opts.closeSendFailure;
+    this.contractReplyFailure = opts.contractReplyFailure;
   }
 
   send(msg: unknown, callback?: (error?: Error | null) => void): void {
@@ -2534,6 +2606,19 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
         const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE', errno: -32, syscall: 'write' });
         // Node delivers late IPC write failures through the send callback.
         queueMicrotask(() => callback?.(epipe));
+      }
+    }
+    const replyType = (msg as any)?.type;
+    if (replyType === 'runtime_contract_reserved' || replyType === 'runtime_contract_assigned') {
+      const kind = replyType === 'runtime_contract_reserved' ? 'reserved' : 'assigned';
+      this.contractReplies.push({ type: replyType, callback: typeof callback === 'function' });
+      const fail = this.contractReplyFailure;
+      if (fail && (fail.target === 'both' || fail.target === kind)) {
+        const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE', errno: -32, syscall: 'write' });
+        if (fail.mode === 'sync-throw') throw epipe;
+        // With an error sink Node routes the failure to the callback; without one
+        // the same late write failure becomes an unhandled rejection.
+        queueMicrotask(() => (typeof callback === 'function' ? callback(epipe) : Promise.reject(epipe)));
       }
     }
     if ((msg as any)?.type === 'init' && !this.init) {
