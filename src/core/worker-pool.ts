@@ -2278,7 +2278,7 @@ export interface WorkerPoolCallbacks {
   onTurnTerminal?: (
     ds: DaemonSession,
     terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }>,
-    context: { workerGeneration: number; deliveryStatus?: 'failed' | 'pending' },
+    context: { workerGeneration: number; deliveryStatus?: 'failed' | 'pending'; scheduledCaller?: TrustedCaller },
   ) => void | Promise<void>;
   /** The live worker generation proved that this exact input entered the
    * native conversation. Fenced to the current generation before delivery;
@@ -41000,6 +41000,11 @@ function setupWorkerHandlers(
           );
         }
         if (ownsTerminalLifecycle()) cliNotices.finish(msg.turnId, msg.dispatchAttempt);
+        // Carry only the daemon-verified identity into failure bookkeeping.
+        // Retire all live tool/control authority before any asynchronous delivery.
+        const scheduledCaller = msg.status === 'failed' || msg.status === 'ambiguous'
+          ? ds.scheduledTurnCallers?.get(msg.turnId) : undefined;
+        const terminalContext = { workerGeneration, ...(scheduledCaller ? { scheduledCaller } : {}) };
         forgetScheduledTurnCaller(ds, msg.turnId);
         // Mark the turn terminal for identity-decision replay gating (bounded;
         // the generation gate above makes stale-worker terminals harmless).
@@ -41120,7 +41125,7 @@ function setupWorkerHandlers(
           // original IM delivery is pending in InternalParentWaitStore, so do
           // not manufacture a final, failure card, recovery turn or recap.
           callbacks?.onCodexCapacitySettle?.(ds, 'internal_parent_wait', msg.turnId);
-          await cb.onTurnTerminal?.(ds, msg, { workerGeneration, deliveryStatus: 'pending' });
+          await cb.onTurnTerminal?.(ds, msg, { ...terminalContext, deliveryStatus: 'pending' });
           await retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true },
             (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite }), ownsTerminalLifecycle);
           ds.cotForced = undefined;
@@ -41370,7 +41375,7 @@ function setupWorkerHandlers(
         try {
           const deliveryStatus = deferredDelivery ? 'pending' as const
             : recovery && emptyRequiredReply && !answered() ? 'failed' as const : undefined;
-          await cb.onTurnTerminal?.(ds, msg, { workerGeneration, ...(deliveryStatus ? { deliveryStatus } : {}) });
+          await cb.onTurnTerminal?.(ds, msg, { ...terminalContext, ...(deliveryStatus ? { deliveryStatus } : {}) });
         } catch (err: any) {
           terminalPersisted = false;
           // The durable receipt remains non-terminal and can be reconciled;

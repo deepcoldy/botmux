@@ -9,7 +9,7 @@ import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { dispatchDeferredTopicSend } from '../src/cli/deferred-topic-send.js';
 import { prepareScheduledRecoveryRun, recordScheduledSessionRun } from '../src/core/scheduled-send.js';
 import { advanceDeferredScheduleReplay } from '../src/core/deferred-schedule-replay.js';
-import { scheduledAuthorityAdmissionKey } from '../src/core/scheduled-turn-provenance.js';
+import { scheduledAuthorityAdmissionKey, trustedCallerForScheduledTask } from '../src/core/scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../src/services/schedule-authority-store.js';
 import type { ScheduledTask } from '../src/types.js';
 import * as scheduler from '../src/core/scheduler.js';
@@ -110,11 +110,11 @@ describe('controlled failed-turn recovery', () => {
       return { ...request, turnId, failedAt: ds.session.lastFailedTurn.failedAt };
     }
 
-    function recordDeferredCapacityFailure() {
+    function recordDeferredCapacityFailure(owner?: Pick<ScheduledTask, 'ownerOpenId' | 'ownerUnionId'>) {
       const originalTurnId = 'schedule:direct01:11111111-1234-1234-1234-123456789abc';
       const routingAnchor = 'schedule-task:direct01';
       const task: ScheduledTask = {
-        id: 'direct01', name: 'silent check', schedule: 'every 30m', prompt: 'check',
+        ...owner, id: 'direct01', name: 'silent check', schedule: 'every 30m', prompt: 'check',
         workingDir: '/repo', larkAppId: 'cli_app', chatId: 'oc_chat', executionPosition: 'task',
         enabled: true, createdAt: '2026-10-15T00:00:00.000Z', lastRunId: 'run-original',
       };
@@ -135,8 +135,9 @@ describe('controlled failed-turn recovery', () => {
       ds.lastUserPrompt = 'silent scheduled task';
       ds.lastCliInput = 'exact silent scheduled input';
       ds.session.workerGeneration = 1;
+      const scheduledCaller = trustedCallerForScheduledTask(task, ds.larkAppId);
       recordFailedTurnTerminal(ds, { turnId: originalTurnId, status: 'failed', errorCode: 'codex_rate_limited' },
-        { workerGeneration: 1, caller: undefined, silent: true });
+        { workerGeneration: 1, scheduledCaller, caller: failedTurnCaller(ds, originalTurnId, { scheduledCaller }), silent: true });
       return {
         authority, originalTurnId,
         retry: { ...request, turnId: originalTurnId, failedAt: ds.session.lastFailedTurn.failedAt },
@@ -156,6 +157,36 @@ describe('controlled failed-turn recovery', () => {
         afterPrepare?.();
       });
     }
+
+    it.each(['unchanged', 'permission revoked', 'owner changed', 'next occurrence'] as const)(
+      'rechecks the original scheduled actor before a capacity retry (%s)', async scenario => {
+        const { authority, originalTurnId, retry } = recordDeferredCapacityFailure({
+          ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator',
+        });
+        const original = trustedCallerForScheduledTask(authority.task, ds.larkAppId)!;
+        expect(ds.session.lastFailedTurn.trustedCaller).toEqual(original);
+        prepareDeferredReplay(authority, () => {
+          if (scenario === 'permission revoked') vi.mocked(permissions.canTalk).mockReturnValue(false);
+          if (scenario === 'owner changed') authority.task.ownerUnionId = 'on_other';
+          if (scenario === 'next occurrence') authority.task.lastRunId = 'run-next';
+        });
+        const result = await recoverFailedTurn('old', retry);
+        expect(permissions.canTalk).toHaveBeenCalledWith('cli_app', 'oc_chat', 'ou_creator', undefined, 'on_creator', 'group');
+        if (scenario === 'unchanged') {
+          expect(result).toMatchObject({ ok: true, state: 'accepted', originalTurnId });
+          expect(await recoverFailedTurn('old', retry)).toEqual(result);
+          expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);
+          expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds, expect.objectContaining({ content: 'exact silent scheduled input' }),
+            expect.stringMatching(/^schedule:direct01:/), expect.objectContaining({ trustedCaller: original, atMostOnce: true }));
+          expect(ds.session.scheduledRun).toMatchObject({ runId: 'run-original', recoveryOfTurnId: originalTurnId });
+        } else {
+          expect(result).toMatchObject({ ok: true, state: scenario === 'permission revoked' ? 'cancelled' : 'dispatch_unknown' });
+          expect(ds.session.deferredScheduleRun.turnId).toBe(originalTurnId);
+          expect(ds.deferredScheduleUnconfirmedTurnId).toBe(originalTurnId);
+          expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+          expect(pool.forkWorker).not.toHaveBeenCalled();
+        }
+      });
 
     it.each(['om_bot_input', 'trg_connector_input', 'task-local-input'])(
       'replays the exact input without deriving a person from %s', async turnId => {
