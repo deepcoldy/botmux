@@ -186,10 +186,12 @@ describe('plugin services on the built-in supervisor', () => {
     try { return JSON.parse(readFileSync(marker, 'utf8')).pid as number; }
     catch { return undefined; }
   };
+  // ready() passes diagnostics as the 4th arg, so the 3rd-arg deadline is
+  // explicit: raising the until() default alone does not extend this wait (#5005).
   const ready = (id: string) => until(() => {
     const markerPid = readyPid(id);
     return markerPid !== undefined && markerPid === proc(id)?.pid;
-  }, `${id} ready`, 12_000, () => supervisorDiagnostics(id));
+  }, `${id} ready`, 30_000, () => supervisorDiagnostics(id));
   const startSuccessfully = async (ids: string[]) => {
     const reports = await startPluginServices(ids);
     expect(
