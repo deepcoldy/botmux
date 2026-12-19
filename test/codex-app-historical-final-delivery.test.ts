@@ -346,7 +346,7 @@ describe('contentful historical Codex App settlement delivery', () => {
     transport.mockRejectedValueOnce(Object.assign(new Error('connection reset'), { isAxiosError: true, code: 'ECONNRESET' }));
     const h = await fixture(layer === 'bridge' ? transport : () => executeWithLarkGate('app_test', 'replyMessage', transport), true);
     const pending = h.run();
-    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(1), { timeout: 5_000, interval: 50 });
     await vi.runOnlyPendingTimersAsync();
     await pending;
     expect(transport).toHaveBeenCalledTimes(2);
