@@ -176,6 +176,18 @@ export function buildBotMemoryProposalCard(
     })),
   ];
 
+  if (proposal.changes.length === 0 && proposal.processedInboxPaths.length > 0) {
+    const visibleInbox = proposal.processedInboxPaths
+      .slice(0, MAX_VISIBLE_CHANGES)
+      .map(p => inlineCode(p))
+      .join('、');
+    const extraInbox = proposal.processedInboxPaths.length - Math.min(proposal.processedInboxPaths.length, MAX_VISIBLE_CHANGES);
+    const inboxLine = english
+      ? `**Inbox notes to archive (no formal page edits):** ${proposal.processedInboxPaths.slice(0, MAX_VISIBLE_CHANGES).map(p => inlineCode(p)).join(', ')}${extraInbox > 0 ? ` (+${extraInbox} more)` : ''}`
+      : `**待归档便签（无正式页面改动）：** ${visibleInbox}${extraInbox > 0 ? ` 等共 ${proposal.processedInboxPaths.length} 条` : ''}`;
+    elements.push({ tag: 'markdown', content: inboxLine });
+  }
+
   if (hiddenCount > 0) {
     elements.push({
       tag: 'div',

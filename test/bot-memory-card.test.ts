@@ -326,4 +326,21 @@ describe('buildBotMemoryProposalCard', () => {
       expect(allButtons(pendingCard).find(b => b.url)?.url).toBe(url);
     }
   });
+
+  it('lists inbox notes to archive when a proposal has no formal page changes', () => {
+    const card = parseCard(buildBotMemoryProposalCard(
+      makeProposal({
+        status: 'pending',
+        changes: [],
+        processedInboxPaths: ['inbox/dup-note.md'],
+      }),
+      { botName: 'OpsBot', english: false },
+    ));
+    const md = card.elements
+      .filter(e => e.tag === 'markdown')
+      .map(e => e.content ?? '')
+      .join('\n');
+    expect(md).toContain('inbox/dup-note.md');
+    expect(allButtons(card)).toHaveLength(2);
+  });
 });

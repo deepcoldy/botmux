@@ -2052,9 +2052,10 @@ async function runSingleCompileBatch(
         throw new BotMemoryError(409, 'proposal_pending');
       }
 
-      // Manual approval mode: when operations exist, validate content + Gate 4 secret leaks
-      // in an ephemeral staging dir, persist a single pending proposal, and skip all wiki/inbox writes.
-      if (approvalMode === 'manual' && plan.operations.length > 0) {
+      // Manual approval mode: when any wiki or inbox mutation exists, validate content + Gate 4
+      // secret leaks in an ephemeral staging dir, persist a single pending proposal, and skip all
+      // wiki/inbox writes until explicitly approved.
+      if (approvalMode === 'manual' && hasWikiMutations) {
         const plannedCreatePaths = new Map<number, string>();
         const allocatedInBatch = new Set<string>();
         const plannedValidRelPaths = new Set<string>(snapshot.editablePages.keys());
@@ -2222,7 +2223,9 @@ async function runSingleCompileBatch(
           }
           store.pending = proposal;
           bridge.writeBotMemoryProposalStore(resolved.stateDir, appId, store);
-          fresh.lastScheduledTriggerAt = compiledAt;
+          if (runMeta.trigger === 'scheduled') {
+            fresh.lastScheduledTriggerAt = compiledAt;
+          }
           fresh.lastError = null;
           fresh.lastErrorAt = null;
           fresh.runSeq = (fresh.runSeq ?? 0) + 1;
@@ -2750,7 +2753,9 @@ async function runSingleCompileBatch(
           fresh.processedTraces.push(...consumedTraceKeys);
           fresh.skippedTraces.push(...skippedTraceKeys);
           fresh.lastCompiledAt = compiledAt;
-          fresh.lastScheduledTriggerAt = compiledAt;
+          if (runMeta.trigger === 'scheduled') {
+            fresh.lastScheduledTriggerAt = compiledAt;
+          }
           fresh.lastError = null;
           fresh.lastErrorAt = null;
           fresh.lastResult = nextSummary;

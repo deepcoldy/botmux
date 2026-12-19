@@ -727,6 +727,7 @@ interface PersistedBotMemoryState {
   latestRunGeneration: number;
   activeRunId: string | null;
   lastRunId: string | null;
+  lastSettledProposalId: string | null;
   pendingSettlement: StoredPendingSettlement | null;
   lastLint: {
     status: 'unknown' | 'pass' | 'fail';
@@ -735,10 +736,23 @@ interface PersistedBotMemoryState {
   };
 }
 
+interface BotMemoryProposalPendingSettlement {
+  proposalId: string;
+  kind: 'applied' | 'rejected';
+  processedInbox: string[];
+  skippedInbox: string[];
+  processedTraces: string[];
+  skippedTraces: string[];
+  compiledAt?: string;
+  summary?: BotMemoryCompileSummary;
+  lintWarnings?: number;
+}
+
 interface PersistedBotMemoryProposalStore {
   version: 1;
   pending: BotMemoryProposal | null;
   lastResolved: BotMemoryProposal | null;
+  pendingSettlement?: BotMemoryProposalPendingSettlement | null;
 }
 
 interface ResolvedOptions {
@@ -1048,6 +1062,7 @@ function defaultState(): PersistedBotMemoryState {
     latestRunGeneration: 0,
     activeRunId: null,
     lastRunId: null,
+    lastSettledProposalId: null,
     pendingSettlement: null,
     lastLint: { status: 'unknown', warnings: 0, errors: 0 },
   };
@@ -1318,7 +1333,11 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     const code = (err as NodeJS.ErrnoException)?.code;
     // R3-P2-05 & R4: ONLY ENOENT falls back to defaultState(). ENOTDIR or any other
     // read/permission/symlink error MUST fail closed so state is never clobbered.
-    if (code === 'ENOENT') return defaultState();
+    if (code === 'ENOENT') {
+      const state = defaultState();
+      reconcileProposalSettlementInMemory(stateDir, appId, state);
+      return state;
+    }
     logger.warn(`[bot-memory] state file unreadable (${code ?? 'unknown'}); failing closed`);
     throw new BotMemoryError(500, 'state_file_unreadable');
   }
@@ -1372,6 +1391,10 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
   const traceScanCursor = parseTraceScanCursor(parsed.traceScanCursor);
   const activeRunId = typeof parsed.activeRunId === 'string' && parsed.activeRunId.length > 0 ? parsed.activeRunId : null;
   const lastRunId = typeof parsed.lastRunId === 'string' && parsed.lastRunId.length > 0 ? parsed.lastRunId : null;
+  const lastSettledProposalId =
+    typeof parsed.lastSettledProposalId === 'string' && parsed.lastSettledProposalId.length > 0
+      ? parsed.lastSettledProposalId
+      : null;
   const pendingSettlement = parsePendingSettlement(parsed.pendingSettlement);
   const lastCompiledAt = typeof parsed.lastCompiledAt === 'string' ? parsed.lastCompiledAt : null;
   const lastScheduledTriggerAt = typeof parsed.lastScheduledTriggerAt === 'string' ? parsed.lastScheduledTriggerAt : null;
@@ -1410,7 +1433,7 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     && parsed.latestRunGeneration >= 0
       ? parsed.latestRunGeneration
       : runSeq;
-  return {
+  const state: PersistedBotMemoryState = {
     version: 1,
     autoCompile: normalizedAutoCompile,
     autoCompileUserDisabled: parsed.autoCompileUserDisabled === true,
@@ -1429,6 +1452,7 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     latestRunGeneration,
     activeRunId,
     lastRunId,
+    lastSettledProposalId,
     pendingSettlement,
     lastLint: {
       status: lintStatus,
@@ -1440,6 +1464,8 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
         : 0,
     },
   };
+  reconcileProposalSettlementInMemory(stateDir, appId, state);
+  return state;
 }
 
 function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBotMemoryState): void {
@@ -1469,6 +1495,7 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
         : (Number.isSafeInteger(state.runSeq) && state.runSeq >= 0 ? state.runSeq : 0),
     activeRunId: state.activeRunId ?? null,
     lastRunId: state.lastRunId ?? null,
+    lastSettledProposalId: state.lastSettledProposalId ?? null,
     pendingSettlement: state.pendingSettlement ?? null,
     lastLint: state.lastLint,
   };
@@ -1561,12 +1588,146 @@ async function updateBotMemoryStateLocked(
     const current = readBotMemoryState(stateDir, appId);
     const next = mutator(current) ?? current;
     writeBotMemoryState(stateDir, appId, next);
+    if (next.lastSettledProposalId) {
+      clearReconciledProposalSettlementBestEffort(stateDir, appId, next.lastSettledProposalId);
+    }
     return next;
   });
 }
 
 function defaultProposalStore(): PersistedBotMemoryProposalStore {
-  return { version: 1, pending: null, lastResolved: null };
+  return { version: 1, pending: null, lastResolved: null, pendingSettlement: null };
+}
+
+function parseProposalPendingSettlement(raw: unknown): BotMemoryProposalPendingSettlement | null {
+  if (!isPlainObject(raw)) return null;
+  if (
+    typeof raw.proposalId !== 'string' || !raw.proposalId
+    || (raw.kind !== 'applied' && raw.kind !== 'rejected')
+    || !Array.isArray(raw.processedInbox)
+    || !Array.isArray(raw.skippedInbox)
+    || !Array.isArray(raw.processedTraces)
+    || !Array.isArray(raw.skippedTraces)
+  ) {
+    return null;
+  }
+  const rawSummary = isPlainObject(raw.summary) ? raw.summary : undefined;
+  const summary: BotMemoryCompileSummary | undefined =
+    rawSummary
+    && typeof rawSummary.compiledAt === 'string'
+    && typeof rawSummary.changed === 'boolean'
+    && typeof rawSummary.processedInbox === 'number'
+    && typeof rawSummary.processedTraces === 'number'
+    && typeof rawSummary.skippedTraces === 'number'
+    && Array.isArray(rawSummary.touchedPages)
+    && rawSummary.touchedPages.every((p): p is string => typeof p === 'string')
+      ? {
+          compiledAt: rawSummary.compiledAt,
+          changed: rawSummary.changed,
+          processedInbox: Math.max(0, Math.floor(rawSummary.processedInbox)),
+          processedTraces: Math.max(0, Math.floor(rawSummary.processedTraces)),
+          skippedTraces: Math.max(0, Math.floor(rawSummary.skippedTraces)),
+          touchedPages: rawSummary.touchedPages.slice(0, 100),
+        }
+      : undefined;
+  return {
+    proposalId: raw.proposalId,
+    kind: raw.kind,
+    processedInbox: raw.processedInbox.filter((v): v is string => typeof v === 'string'),
+    skippedInbox: raw.skippedInbox.filter((v): v is string => typeof v === 'string'),
+    processedTraces: raw.processedTraces.filter((v): v is string => typeof v === 'string'),
+    skippedTraces: raw.skippedTraces.filter((v): v is string => typeof v === 'string'),
+    ...(typeof raw.compiledAt === 'string' ? { compiledAt: raw.compiledAt } : {}),
+    ...(summary ? { summary } : {}),
+    ...(typeof raw.lintWarnings === 'number' && Number.isFinite(raw.lintWarnings) && raw.lintWarnings >= 0
+      ? { lintWarnings: Math.floor(raw.lintWarnings) }
+      : {}),
+  };
+}
+
+function applyProposalSettlementToState(
+  state: PersistedBotMemoryState,
+  settlement: BotMemoryProposalPendingSettlement,
+): boolean {
+  if (state.lastSettledProposalId === settlement.proposalId) {
+    return false;
+  }
+  if (settlement.processedInbox.length > 0) {
+    state.processedInbox = [...new Set([...state.processedInbox, ...settlement.processedInbox])];
+  }
+  if (settlement.skippedInbox.length > 0) {
+    state.skippedInbox = [...new Set([...state.skippedInbox, ...settlement.skippedInbox])];
+  }
+  if (settlement.processedTraces.length > 0) {
+    state.processedTraces = [...new Set([...state.processedTraces, ...settlement.processedTraces])];
+  }
+  if (settlement.skippedTraces.length > 0) {
+    state.skippedTraces = [...new Set([...state.skippedTraces, ...settlement.skippedTraces])];
+  }
+  if (settlement.kind === 'applied') {
+    if (settlement.compiledAt) {
+      state.lastCompiledAt = settlement.compiledAt;
+    }
+    state.lastError = null;
+    state.lastErrorAt = null;
+    if (settlement.summary) {
+      state.lastResult = settlement.summary;
+    }
+    if (typeof settlement.lintWarnings === 'number') {
+      state.lastLint = { status: 'pass', warnings: settlement.lintWarnings, errors: 0 };
+    }
+  }
+  state.lastSettledProposalId = settlement.proposalId;
+  return true;
+}
+
+function reconcileProposalSettlementInMemory(
+  stateDir: string,
+  appId: string,
+  state: PersistedBotMemoryState,
+): void {
+  let store: PersistedBotMemoryProposalStore;
+  try {
+    store = readBotMemoryProposalStore(stateDir, appId);
+  } catch {
+    return;
+  }
+  if (!store.pendingSettlement) return;
+  applyProposalSettlementToState(state, store.pendingSettlement);
+}
+
+function clearReconciledProposalSettlementBestEffort(
+  stateDir: string,
+  appId: string,
+  settledProposalId: string,
+): void {
+  try {
+    const store = readBotMemoryProposalStore(stateDir, appId);
+    if (store.pendingSettlement?.proposalId !== settledProposalId) return;
+    store.pendingSettlement = null;
+    writeBotMemoryProposalStore(stateDir, appId, store);
+  } catch {
+    // Best-effort cleanup: state.lastSettledProposalId already guarantees idempotency.
+  }
+}
+
+async function reconcilePendingProposalSettlementIfNeeded(
+  stateDir: string,
+  appId: string,
+  lockWaitMs: number | undefined,
+): Promise<void> {
+  let store: PersistedBotMemoryProposalStore;
+  try {
+    store = readBotMemoryProposalStore(stateDir, appId);
+  } catch {
+    return;
+  }
+  if (!store.pendingSettlement) return;
+  try {
+    await updateBotMemoryStateLocked(stateDir, appId, lockWaitMs, () => undefined);
+  } catch {
+    // Best effort: readBotMemoryState continues reconciling in memory until disk recovers.
+  }
 }
 
 function parseProposalRecord(raw: unknown): BotMemoryProposal | null {
@@ -1696,10 +1857,14 @@ function readBotMemoryProposalStore(stateDir: string, appId: string): PersistedB
     throw new BotMemoryError(500, 'state_file_unreadable');
   }
   const lastResolved = parsed.lastResolved == null ? null : parseProposalRecord(parsed.lastResolved);
+  const pendingSettlement = parsed.pendingSettlement == null
+    ? null
+    : parseProposalPendingSettlement(parsed.pendingSettlement);
   return {
     version: 1,
     pending: pending && pending.status === 'pending' ? pending : null,
     lastResolved,
+    pendingSettlement,
   };
 }
 
@@ -1714,6 +1879,7 @@ function writeBotMemoryProposalStore(
     version: 1,
     pending: store.pending ?? null,
     lastResolved: store.lastResolved ?? null,
+    ...(store.pendingSettlement ? { pendingSettlement: store.pendingSettlement } : {}),
   }, null, 2) + '\n';
   if (Buffer.byteLength(serialized, 'utf8') > MAX_PROPOSAL_STORE_BYTES) {
     throw new BotMemoryError(500, 'state_write_failed');
@@ -1838,7 +2004,7 @@ export async function approveBotMemoryProposal(
     conflictPaths: string[],
     resolvedAt: string,
   ): Promise<{ proposal: BotMemoryProposal; updated: boolean; latestStatus?: BotMemoryProposalStatus }> => {
-    const conflictProposal: BotMemoryProposal = {
+    let persistedConflict: BotMemoryProposal = {
       ...proposal,
       status: 'conflict',
       resolvedAt,
@@ -1850,15 +2016,24 @@ export async function approveBotMemoryProposal(
     await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, () => {
       const store = readBotMemoryProposalStore(resolved.stateDir, appId);
       if (store.pending?.id === proposal.id) {
+        persistedConflict = {
+          ...proposal,
+          ...(store.pending.cardMessageId ? { cardMessageId: store.pending.cardMessageId } : {}),
+          ...(store.pending.ownerOpenId ? { ownerOpenId: store.pending.ownerOpenId } : {}),
+          status: 'conflict',
+          resolvedAt,
+          resolvedBy,
+          conflictPaths,
+        };
         store.pending = null;
-        store.lastResolved = conflictProposal;
+        store.lastResolved = persistedConflict;
         writeBotMemoryProposalStore(resolved.stateDir, appId, store);
         updated = true;
       } else {
         latestStatus = store.lastResolved?.id === proposal.id ? store.lastResolved.status : undefined;
       }
     });
-    return { proposal: conflictProposal, updated, latestStatus };
+    return { proposal: persistedConflict, updated, latestStatus };
   };
 
   try {
@@ -2119,13 +2294,6 @@ export async function approveBotMemoryProposal(
         throw err;
       }
 
-      const appliedProposal: BotMemoryProposal = {
-        ...proposal,
-        status: 'applied',
-        resolvedAt,
-        resolvedBy,
-        commitSha,
-      };
       const summary: BotMemoryCompileSummary = {
         compiledAt: resolvedAt,
         changed: touchedPages.length > 0 || newlyProcessedInbox.length > 0,
@@ -2134,25 +2302,46 @@ export async function approveBotMemoryProposal(
         skippedTraces: skippedTraceKeys.length,
         touchedPages,
       };
+      const settlement: BotMemoryProposalPendingSettlement = {
+        proposalId: proposal.id,
+        kind: 'applied',
+        processedInbox: newlyProcessedInbox,
+        skippedInbox: [],
+        processedTraces: consumedTraceKeys,
+        skippedTraces: skippedTraceKeys,
+        compiledAt: resolvedAt,
+        summary,
+        lintWarnings,
+      };
+      let persistedApplied: BotMemoryProposal = {
+        ...proposal,
+        status: 'applied',
+        resolvedAt,
+        resolvedBy,
+        commitSha,
+      };
 
       await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
-        fresh.processedInbox.push(...newlyProcessedInbox);
-        fresh.processedTraces.push(...consumedTraceKeys);
-        fresh.skippedTraces.push(...skippedTraceKeys);
-        fresh.lastCompiledAt = resolvedAt;
-        fresh.lastError = null;
-        fresh.lastErrorAt = null;
-        fresh.lastResult = summary;
-        fresh.lastLint = { status: 'pass', warnings: lintWarnings, errors: 0 };
         const freshStore = readBotMemoryProposalStore(resolved.stateDir, appId);
         if (freshStore.pending?.id === proposal.id) {
+          persistedApplied = {
+            ...proposal,
+            ...(freshStore.pending.cardMessageId ? { cardMessageId: freshStore.pending.cardMessageId } : {}),
+            ...(freshStore.pending.ownerOpenId ? { ownerOpenId: freshStore.pending.ownerOpenId } : {}),
+            status: 'applied',
+            resolvedAt,
+            resolvedBy,
+            commitSha,
+          };
           freshStore.pending = null;
-          freshStore.lastResolved = appliedProposal;
+          freshStore.lastResolved = persistedApplied;
+          freshStore.pendingSettlement = settlement;
           writeBotMemoryProposalStore(resolved.stateDir, appId, freshStore);
         }
+        applyProposalSettlementToState(fresh, settlement);
       });
 
-      resolvedProposal = appliedProposal;
+      resolvedProposal = persistedApplied;
     });
   } catch (err) {
     // If wiki became disabled/invalid after proposal creation, mark pending proposal as conflict.
@@ -2224,12 +2413,15 @@ export async function rejectBotMemoryProposal(
       ...(proposal.processedTraceKeys ?? proposal.processedTraceSessionIds),
       ...(proposal.skippedTraceKeys ?? proposal.skippedTraceSessionIds),
     ];
-    if (traceKeysToSkip.length > 0) {
-      fresh.skippedTraces.push(...traceKeysToSkip);
-    }
-    if (proposal.processedInboxKeys && proposal.processedInboxKeys.length > 0) {
-      fresh.skippedInbox.push(...proposal.processedInboxKeys);
-    }
+    const inboxKeysToSkip = proposal.processedInboxKeys ? [...proposal.processedInboxKeys] : [];
+    const settlement: BotMemoryProposalPendingSettlement = {
+      proposalId: proposal.id,
+      kind: 'rejected',
+      processedInbox: [],
+      skippedInbox: inboxKeysToSkip,
+      processedTraces: [],
+      skippedTraces: traceKeysToSkip,
+    };
 
     rejectedProposal = {
       ...proposal,
@@ -2239,7 +2431,9 @@ export async function rejectBotMemoryProposal(
     };
     store.pending = null;
     store.lastResolved = rejectedProposal;
+    store.pendingSettlement = settlement;
     writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+    applyProposalSettlementToState(fresh, settlement);
   });
 
   // approve holds this wiki lock across page/inbox/Git mutations and its final state CAS.
@@ -7063,6 +7257,7 @@ export async function getBotMemoryOverview(
 ): Promise<BotMemoryOverview> {
   const resolved = resolveOptions(opts);
   const bot = getRegisteredBotOrThrow(appId);
+  await reconcilePendingProposalSettlementIfNeeded(resolved.stateDir, appId, resolved.lockWaitMs);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     assertBotCurrent(appId, bot, resolved);
     const globalStatus = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });

@@ -70,11 +70,13 @@ import {
   setBotMemoryProposalCardRef,
   startBotMemoryScheduler,
   toMemorySlug,
+  triggerBotMemoryCompile,
   updateBotMemorySettings,
   __testOnly_resetBotMemoryProposalHooks,
   type BotMemoryAnalyzerFactory,
   type BotMemoryAutoCompileConfig,
   type BotMemoryOptions,
+  type ResolveBotMemoryProposalResult,
 } from '../src/services/bot-memory.js';
 import { readGlobalCompiledWikiStatus } from '../src/services/compiled-wiki-config-store.js';
 
@@ -3900,5 +3902,216 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
       { status: 'applied', cardMessageId: undefined },
       { status: 'applied', cardMessageId: 'om_late_card_99' },
     ]);
+  });
+
+  it('preserves cardMessageId arriving via setBotMemoryProposalCardRef during approve Git commit', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '审批中到达卡片', body: '验证不丢 cardMessageId。' }, makeOpts());
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'topic',
+              title: 'Card Arrives During Approve',
+              body: '审批期间到达的卡片引用必须保留。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            }],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal = compiled.overview.pendingProposal!;
+    expect(proposal.cardMessageId).toBeUndefined();
+
+    const resolvedEvents: Array<{ status: string; cardMessageId?: string; ownerOpenId?: string }> = [];
+    registerBotMemoryProposalHooks({
+      onResolved: async (_appId, prop) => {
+        resolvedEvents.push({
+          status: prop.status,
+          cardMessageId: prop.cardMessageId,
+          ownerOpenId: prop.ownerOpenId,
+        });
+      },
+    });
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-card-during-approve');
+    mkdirSync(fakeBin, { recursive: true });
+    const startedFlag = join(sandbox, 'card-during-approve-started');
+    const releaseFlag = join(sandbox, 'card-during-approve-release');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(fakeGitScript, [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "commit" ]; then',
+      `    touch "${startedFlag}"`,
+      `    while [ ! -f "${releaseFlag}" ]; do sleep 0.02; done`,
+      '    break',
+      '  fi',
+      'done',
+      `exec "${realGit}" "$@"`,
+      '',
+    ].join('\n'));
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    let approvePromise!: Promise<ResolveBotMemoryProposalResult>;
+    try {
+      approvePromise = approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'dashboard' }));
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(startedFlag) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(existsSync(startedFlag)).toBe(true);
+
+      setBotMemoryProposalCardRef(
+        APP_ID,
+        proposal.id,
+        { cardMessageId: 'om_arrived_during_approve', ownerOpenId: 'ou_during_approve' },
+        makeOpts(),
+      );
+      writeFileSync(releaseFlag, 'go');
+      const approved = await approvePromise;
+
+      expect(approved.proposal.status).toBe('applied');
+      expect(approved.proposal.cardMessageId).toBe('om_arrived_during_approve');
+      expect(approved.proposal.ownerOpenId).toBe('ou_during_approve');
+      const saved = getBotMemoryProposal(APP_ID, proposal.id, makeOpts());
+      expect(saved?.cardMessageId).toBe('om_arrived_during_approve');
+      expect(saved?.ownerOpenId).toBe('ou_during_approve');
+      expect(resolvedEvents).toEqual([
+        {
+          status: 'applied',
+          cardMessageId: 'om_arrived_during_approve',
+          ownerOpenId: 'ou_during_approve',
+        },
+      ]);
+    } finally {
+      if (!existsSync(releaseFlag)) writeFileSync(releaseFlag, 'go');
+      vi.stubEnv('PATH', prevPath);
+      await Promise.allSettled([approvePromise].filter(Boolean));
+    }
+  });
+
+  it('manual compile does not advance lastScheduledTriggerAt watermark (interval scheduler still fires on schedule)', async () => {
+    let fakeNowMs = Date.parse('2026-12-20T09:00:00.000Z');
+    const now = () => new Date(fakeNowMs);
+    await enableBotMemory(APP_ID, {}, makeOpts({ now }));
+    await updateBotMemorySettings(
+      APP_ID,
+      {
+        autoCompile: {
+          enabled: true,
+          scheduleMode: 'interval',
+          intervalMinutes: 60,
+          approvalMode: 'auto',
+        },
+      },
+      makeOpts({ now }),
+    );
+
+    let analyzerCalls = 0;
+    let nextNotePath = '';
+    const analyzerFactory = () => ({
+      async analyze() {
+        analyzerCalls += 1;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: `Topic ${analyzerCalls}`,
+            body: `内容 ${analyzerCalls}`,
+            sources: [`inbox:${nextNotePath.replace(/^inbox\/|\.md$/g, '')}`],
+          }],
+          consumedInbox: [nextNotePath],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    // 09:00 scheduled compile runs and sets lastScheduledTriggerAt = 09:00.
+    const note1 = await addBotMemoryNote(APP_ID, { title: '09:00 便签', body: '定时运行。' }, makeOpts({ now }));
+    nextNotePath = note1.path;
+    await triggerBotMemoryCompile(APP_ID, makeOpts({ now, analyzerFactory }), { wait: true, trigger: 'scheduled' });
+    expect(analyzerCalls).toBe(1);
+    expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).lastScheduledTriggerAt)
+      .toBe('2026-12-20T09:00:00.000Z');
+
+    // 09:50 manual compile (auto mode) MUST NOT advance lastScheduledTriggerAt.
+    fakeNowMs = Date.parse('2026-12-20T09:50:00.000Z');
+    const note2 = await addBotMemoryNote(APP_ID, { title: '09:50 手动便签', body: '手动整理。' }, makeOpts({ now }));
+    nextNotePath = note2.path;
+    await compileBotMemory(APP_ID, makeOpts({ now, analyzerFactory }));
+    expect(analyzerCalls).toBe(2);
+    expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).lastScheduledTriggerAt)
+      .toBe('2026-12-20T09:00:00.000Z');
+
+    // 09:55 new note arrives; 10:00 scheduler tick MUST be due and run immediately.
+    fakeNowMs = Date.parse('2026-12-20T09:55:00.000Z');
+    const note3 = await addBotMemoryNote(APP_ID, { title: '09:55 新便签', body: '10:00 定时应立刻触发。' }, makeOpts({ now }));
+    nextNotePath = note3.path;
+    fakeNowMs = Date.parse('2026-12-20T10:00:00.000Z');
+    const stateBeforeTick = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(
+      isBotMemoryScheduleDue(
+        stateBeforeTick.autoCompile,
+        stateBeforeTick.lastScheduledTriggerAt ?? stateBeforeTick.lastCompiledAt,
+        fakeNowMs,
+      ),
+    ).toBe(true);
+
+    // Also verify manual proposal creation does not advance lastScheduledTriggerAt.
+    await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: true, scheduleMode: 'interval', intervalMinutes: 60, approvalMode: 'manual' } },
+      makeOpts({ now }),
+    );
+    fakeNowMs = Date.parse('2026-12-20T10:15:00.000Z');
+    await compileBotMemory(APP_ID, makeOpts({ now, analyzerFactory }));
+    expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).lastScheduledTriggerAt)
+      .toBe('2026-12-20T09:00:00.000Z');
+  });
+
+  it('manual approvalMode holds empty-operations inbox archival in a pending proposal until approved', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    const note = await addBotMemoryNote(APP_ID, { title: '无需改页的便签', body: '已重复，只需归档。' }, makeOpts());
+
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+
+    const proposal = compiled.overview.pendingProposal;
+    expect(proposal).not.toBeNull();
+    expect(proposal!.status).toBe('pending');
+    expect(proposal!.changes).toEqual([]);
+    expect(proposal!.processedInboxPaths).toEqual([note.path]);
+    // Inbox note MUST NOT be archived before human approval.
+    expect(existsSync(join(wikiRoot, note.path))).toBe(true);
+    expect(existsSync(join(wikiRoot, 'inbox', 'archive'))).toBe(false);
+
+    // After approval, inbox note is archived and recorded in processedInbox.
+    const approved = await approveBotMemoryProposal(APP_ID, proposal!.id, makeOpts({ resolvedBy: 'dashboard' }));
+    expect(approved.proposal.status).toBe('applied');
+    expect(existsSync(join(wikiRoot, note.path))).toBe(false);
+    expect(readdirSync(join(wikiRoot, 'inbox', 'archive')).some((name) => name.endsWith('.md'))).toBe(true);
+    expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).processedInbox)
+      .toContain(proposal!.processedInboxKeys![0]);
   });
 });
