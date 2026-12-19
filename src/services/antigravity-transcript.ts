@@ -1360,11 +1360,38 @@ function hasRunResult(
   return run.resultStep !== undefined && !isSiblingResult(run, batches);
 }
 
+function unresolvedRecoveredTaskIds(state: AntigravityTranscriptState): string[] {
+  return (state.taskRuns ?? [])
+    .filter(run => run.recovered && run.taskId
+      && TASK_NOTIFICATION_ID_RE.test(run.taskId)
+      && run.runningStep !== undefined
+      && !batchForRunningStep(state.toolCallBatches, run.runningStep))
+    .map(run => run.taskId as string)
+    .sort();
+}
+
 function hasUnresolvedRecoveredTask(state: AntigravityTranscriptState): boolean {
-  return state.taskRuns?.some(run => run.recovered && run.taskId
-    && TASK_NOTIFICATION_ID_RE.test(run.taskId)
-    && run.runningStep !== undefined
-    && !batchForRunningStep(state.toolCallBatches, run.runningStep)) === true;
+  return unresolvedRecoveredTaskIds(state).length > 0;
+}
+
+/** Canonical, order-independent identity of EVERY turn-blocking pending marker:
+ *  identified command tasks, subagents, the anonymous-task flag, and unresolved
+ *  recovered command IDs. Compact/full consensus and bridge-state matching must
+ *  compare this whole identity — comparing only active `pendingTaskIds` misses
+ *  subagent / anonymous / recovered divergences. */
+export function pendingMarkerIdentity(state: AntigravityTranscriptState | undefined): string {
+  if (!state) return '{}';
+  const taskIds = [...(state.pendingTaskIds ?? [])].sort();
+  const subagentIds = [...(state.pendingSubagentIds ?? [])].sort();
+  const recoveredIds = unresolvedRecoveredTaskIds(state);
+  const anonymous = state.hasPendingAnonymousTask === true
+    || (state.hasPendingTask === true && (state.pendingTaskIds?.length ?? 0) === 0);
+  return JSON.stringify({
+    t: taskIds,
+    s: subagentIds,
+    a: anonymous ? 1 : 0,
+    r: recoveredIds,
+  });
 }
 
 function cloneTimerCondition(condition: AntigravityTimerCondition): AntigravityTimerCondition {
@@ -3665,6 +3692,8 @@ export interface AntigravityTailScan {
   /** Pending non-daemon task ids folded from the decisive window, used to
    *  match the bridge's captured identity before clearing in-memory state. */
   pendingTaskIds?: string[];
+  /** Canonical full pending-marker identity (tasks/subagents/anonymous/recovered). */
+  pendingIdentity?: string;
 }
 
 function sortedStepIndices(records: any[]): number[] {
@@ -3797,6 +3826,7 @@ function scanTranscriptTailForPendingTasks(
             tailOffset,
             tailLength: bytesRead,
             pendingTaskIds: state.pendingTaskIds,
+            pendingIdentity: pendingMarkerIdentity(state),
           };
         }
         if (chunkSize >= stats.size) return { bounded: false, pending: false };
@@ -3829,6 +3859,7 @@ function scanTranscriptTailForPendingTasks(
           steplessCreatedSubagentIds(lastParsed),
         ),
         pendingTaskIds: state.pendingTaskIds,
+        pendingIdentity: pendingMarkerIdentity(state),
       };
     } finally {
       closeSync(fd);
@@ -3950,6 +3981,8 @@ export interface AntigravityOrphanEvaluation {
   maxStepIndex?: number;
   currentUserInputStep?: number;
   pendingTaskIds?: string[];
+  /** Canonical full pending-marker identity. */
+  pendingIdentity?: string;
 }
 
 function decideBoundedScan(transcriptPath: string, scan: AntigravityTailScan): AntigravityOrphanEvaluation {
@@ -3957,6 +3990,7 @@ function decideBoundedScan(transcriptPath: string, scan: AntigravityTailScan): A
     maxStepIndex: scan.maxStepIndex,
     currentUserInputStep: scan.currentUserInputStep,
     pendingTaskIds: scan.pendingTaskIds,
+    pendingIdentity: scan.pendingIdentity,
   };
   if (!scan.pending) return { decided: true, pending: false, confirmed: false, ...identity };
   const confirmed = confirmAntigravityOrphanScan(transcriptPath, scan);
@@ -3987,14 +4021,6 @@ function evaluateSingleLogOrphan(transcriptPath: string): AntigravityOrphanEvalu
 
 const INCONCLUSIVE_ORPHAN: AntigravityOrphanEvaluation = { decided: false, pending: true, confirmed: false };
 
-function samePendingIdSet(a?: string[], b?: string[]): boolean {
-  const left = a ?? [];
-  const right = b ?? [];
-  if (left.length !== right.length) return false;
-  const set = new Set(right);
-  return left.every(id => set.has(id));
-}
-
 /** Compact and full are two views of one conversation written within ms of
  *  each other, so either can transiently lead. A release is only safe when BOTH
  *  views reach the same corroborated frontier; any disagreement (one sees
@@ -4005,18 +4031,28 @@ function reconcileCompactFullConsensus(
   fullEval: AntigravityOrphanEvaluation,
 ): AntigravityOrphanEvaluation {
   if (!compactEval.decided || !fullEval.decided) return INCONCLUSIVE_ORPHAN;
-  if (!compactEval.pending && !fullEval.pending) {
+  // Tri-state per view: 'released' (pending marker corroborated by DB),
+  // 'pending' (a blocking marker exists but was not released), 'clear' (no
+  // blocking marker). `pending:false` alone conflates released with clear, so
+  // classify via `confirmed` first.
+  const statusOf = (e: AntigravityOrphanEvaluation): 'released' | 'pending' | 'clear' =>
+    e.confirmed ? 'released' : (e.pending ? 'pending' : 'clear');
+  const compactStatus = statusOf(compactEval);
+  const fullStatus = statusOf(fullEval);
+  if (compactStatus === 'clear' && fullStatus === 'clear') {
     return { decided: true, pending: false, confirmed: false };
   }
   if (
-    compactEval.confirmed
-    && fullEval.confirmed
+    compactStatus === 'released'
+    && fullStatus === 'released'
     && compactEval.maxStepIndex === fullEval.maxStepIndex
     && compactEval.currentUserInputStep === fullEval.currentUserInputStep
-    && samePendingIdSet(compactEval.pendingTaskIds, fullEval.pendingTaskIds)
+    && compactEval.pendingIdentity === fullEval.pendingIdentity
   ) {
     return compactEval;
   }
+  // Any mixed status (released/clear, released/pending) or identity mismatch is
+  // a write skew and stays held for the next tick.
   return INCONCLUSIVE_ORPHAN;
 }
 
@@ -4093,6 +4129,7 @@ export function evaluateAntigravityOrphanReleaseEvidence(
     maxStepIndex: evaluation.maxStepIndex,
     currentUserInputStep: evaluation.currentUserInputStep,
     pendingTaskIds: evaluation.pendingTaskIds,
+    pendingIdentity: evaluation.pendingIdentity,
   };
 }
 

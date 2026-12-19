@@ -19,6 +19,7 @@ import {
   hasAntigravityPendingTasks,
   hasAntigravityTranscriptPendingTasks,
   isAntigravityConversationFullyIdleInSummaryDb,
+  pendingMarkerIdentity,
   resolveAntigravitySummaryDbLocation,
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
@@ -1157,6 +1158,55 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     // maxStep is equal (1) on both, so a maxStep-only skew check would wrongly
     // release; pending identity differs and consensus must hold.
     expect(hasAntigravityTranscriptPendingTasks(compactPath)).toBe(true);
+  });
+
+  it('holds when compact waits on subagent-A but full waits on subagent-B (marker identity divergence)', () => {
+    const { appDataDir, transcriptPath: compactPath } = makeFixture('transcript.jsonl');
+    const fullPath = compactPath.replace('transcript.jsonl', 'transcript_full.jsonl');
+    const subRecord = (id: string) => line({
+      step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE',
+      content: `Created the following subagent: {"conversationId":"${id}"}`,
+    });
+    const head = [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE' }),
+    ].join('');
+    writeFileSync(compactPath, head + subRecord('sub-A'));
+    writeFileSync(fullPath, head + subRecord('sub-B'));
+    createSummaryDb(appDataDir, {
+      stepCount: 3, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: -1,
+    });
+    // Same maxStep/userStep and no command ids, but different pending subagent
+    // identity: the COMPACT entry must not release through consensus. (The full
+    // log evaluated alone is a coherent single view and may confirm.)
+    expect(hasAntigravityTranscriptPendingTasks(compactPath)).toBe(true);
+  });
+
+  it('canonical pending identity covers tasks, subagents, anonymous, and recovered ids', () => {
+    expect(pendingMarkerIdentity({})).toBe(pendingMarkerIdentity({}));
+
+    const taskA = pendingMarkerIdentity({ pendingTaskIds: ['t-a', 't-b'] });
+    const taskAordered = pendingMarkerIdentity({ pendingTaskIds: ['t-b', 't-a'] });
+    expect(taskA).toBe(taskAordered); // order-independent
+
+    const subOnly = pendingMarkerIdentity({ pendingSubagentIds: ['s-1'] });
+    // The anonymous flag and the keyless hasPendingTask shape are the same marker.
+    const anon = pendingMarkerIdentity({ hasPendingTask: true });
+    const anonFlag = pendingMarkerIdentity({ hasPendingAnonymousTask: true });
+    expect(anon).toBe(anonFlag);
+
+    const recoveredId = `${CONV_ID}/task-r`;
+    const recovered = pendingMarkerIdentity({
+      taskRuns: [{ taskId: recoveredId, runningStep: 4, recovered: true }],
+    });
+    const empty = pendingMarkerIdentity({});
+
+    // Each blocking category yields a distinct identity from empty and others.
+    expect(taskA).not.toBe(empty);
+    expect(subOnly).not.toBe(empty);
+    expect(anon).not.toBe(empty);
+    expect(recovered).not.toBe(empty);
+    expect(new Set([taskA, subOnly, anon, recovered, empty]).size).toBe(5);
   });
 
   it('treats a non-regular full sibling (EISDIR) as inconclusive and holds', () => {

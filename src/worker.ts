@@ -778,6 +778,7 @@ import {
   clearAntigravityTranscriptTurnState,
   clearOrphanedAntigravityPendingTasks,
   evaluateAntigravityOrphanReleaseEvidence,
+  pendingMarkerIdentity,
   countAntigravityUserInputMatches,
   hashAntigravitySubmittedText,
   isSameAntigravityConversation,
@@ -24722,13 +24723,12 @@ function reconcileAntigravityBridgePendingWithSummaryDb(): boolean {
   if (!evidence.confirmed) return false;
   // The corroborated disk frontier must be the SAME one the bridge captured.
   // A compact/full reverse skew (bridge ahead of the confirmed log) must not
-  // clear the newer in-memory pending identity.
+  // clear the newer in-memory pending identity. Compare the canonical full
+  // pending-marker identity (tasks + subagents + anonymous + recovered), not
+  // only active pendingTaskIds.
   if (evidence.maxStepIndex !== state.transcriptMaxStepIndex) return false;
   if (evidence.currentUserInputStep !== state.currentUserInputStep) return false;
-  const diskPendingIds = new Set(evidence.pendingTaskIds ?? []);
-  for (const id of state.pendingTaskIds ?? []) {
-    if (!diskPendingIds.has(id)) return false;
-  }
+  if (pendingMarkerIdentity(state) !== evidence.pendingIdentity) return false;
   structuredBridgeDriverState = clearOrphanedAntigravityPendingTasks(state);
   log(`Antigravity summary DB confirmed fully idle at step_count=${(state.transcriptMaxStepIndex ?? -1) + 1} — released orphaned transcript pending wait`);
   return true;
