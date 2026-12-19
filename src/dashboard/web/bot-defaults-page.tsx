@@ -239,6 +239,7 @@ import { AGENT_SECTIONS, parseStartupCommands, type AgentStartupConfig } from '.
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import {
   botDefaultsConfigHash,
+  canonicalTab,
   currentEntryIsOncallOwn,
   parseBotDefaultsHash,
   pushCurrentHash,
@@ -1444,7 +1445,7 @@ export function BotDefaultsPage() {
     // 该监听与壳层的 hashchange 处理器并存；壳层对 bot-defaults 只做原地同步、不重挂页面。
     const syncTabFromHash = () => {
       const tab = parseBotDefaultsTab(hashQueryParam('tab'));
-      setActiveTab(tab ?? 'common');
+      setActiveTab(canonicalTab(tab));
     };
     const selectHash = () => {
       // 所有权绑定到具体历史条目，而不是易失的布尔：本次本页 push 的 Oncall 给当前条目打
