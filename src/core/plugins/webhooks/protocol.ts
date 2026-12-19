@@ -25,8 +25,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 /**
  * Validate a strict HTTP path string for webhook declarations or incoming
  * subpaths. Enforces visible ASCII (preventing ERR_UNESCAPED_CHARACTERS and
- * control/whitespace injection), rejects `//`, `\`, `?`, `#`, malformed percent
+ * control/whitespace injection), rejects `//`, `\`, raw `?`, `#`, malformed percent
  * encoding, encoded `/` or `\`, and any raw or decoded `.` / `..` segment.
+ * Percent-encoded `?` / `#` (`%3F` / `%23`) are rejected too: after decoding they
+ * are parser-differential delimiter forms, and `canonicalizePluginCallbackPath`
+ * fails closed on them, so accepting them here would let a declared route be
+ * silently blocked at runtime.
  */
 export function validateStrictPluginHttpPath(
   raw: unknown,
@@ -79,6 +83,8 @@ export function validateStrictPluginHttpPath(
       || decoded === '..'
       || decoded.includes('/')
       || decoded.includes('\\')
+      || decoded.includes('?')
+      || decoded.includes('#')
       || CONTROL_CHAR_RE.test(decoded)
     ) {
       throw new Error(options.errorCode);

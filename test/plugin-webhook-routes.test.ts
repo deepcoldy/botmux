@@ -409,6 +409,28 @@ describe('plugin webhook route gateway (POST /webhook/plugin/:pluginId/*)', () =
     expect(recorded).toHaveLength(0);
   });
 
+  it('rejects dot-segment and encoded query/fragment bypass shapes at raw parse time without forwarding', async () => {
+    const { frontPort, recorded } = await startFixture({
+      plugins: {
+        demo: makePluginRecord('demo', { schemaVersion: 1, routes: [{ path: '/events' }] }),
+      },
+    });
+
+    // The strict raw-path parser now agrees with canonicalize on these
+    // parser-differential forms: refuse with 400 before route matching/proxying.
+    for (const path of [
+      '/webhook/plugin/demo/./events',
+      '/webhook/plugin/demo/%2e/events',
+      '/webhook/plugin/demo/events%3Fx=1',
+      '/webhook/plugin/demo/events%23frag',
+    ]) {
+      const res = await sendHttp(frontPort, { method: 'POST', path, body: '{}' });
+      expect(res.status, path).toBe(400);
+      expect(JSON.parse(res.body.toString('utf8')), path).toEqual({ ok: false, error: 'invalid_webhook_path' });
+    }
+    expect(recorded).toHaveLength(0);
+  });
+
   it('rejects non-POST methods with 405 and Allow: POST, and rejects smuggled HTTP framing over TCP', async () => {
     const { frontPort, recorded } = await startFixture({
       plugins: { demo: makePluginRecord('demo', { schemaVersion: 1, routes: [{ path: '/events' }] }) },
