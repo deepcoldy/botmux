@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { PtyHandle } from '../src/adapters/cli/types.js';
+import type { PtyHandle, TerminalInputState } from '../src/adapters/cli/types.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { codexTerminalSessionIsBound } from '../src/services/codex-terminal-session.js';
 import { CodexBridgeQueue, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
@@ -18,6 +18,7 @@ vi.mock('../src/services/codex-transcript.js', async importOriginal => ({
 const SID = '019dd80d-d922-7a11-8339-0208d8c5b4ee';
 const FOREIGN_SID = '019dd80d-d922-7a11-8339-0208d8c5b4ec';
 const INPUT = '<session_id>botmux-owned-session</session_id>\n<user_message>继续检查</user_message>';
+const LONG_INPUT = INPUT + '\n' + '中文😀\n'.repeat(400);
 let home: string;
 let previousHome: string | undefined;
 let previousScale: string | undefined;
@@ -31,11 +32,29 @@ function pane(onEnter: (text: string) => void) {
   return {
     cliPid: 1234,
     write(data: string) { if (data === '\r') onEnter(text); else text = data.replace(/^\x1b\[200~/, '').replace(/\x1b\[201~$/, ''); },
-    submitBracketedPaste(data: string) { text = data; onEnter(text); },
+    submitBracketedPaste(data: string) { text = data; onEnter(text); return true; },
     pasteText(data: string) { text = data; },
     sendSpecialKeys() { onEnter(text); },
     text: () => text,
   } satisfies PtyHandle & { text(): string };
+}
+
+function parkedPane(onEnter: (text: string) => void = () => {}, footer = '  gpt-5.6-sol · /tmp/work · Ready') {
+  const target = pane(onEnter);
+  const enter = vi.fn<() => boolean>(() => true);
+  return Object.assign(target, {
+    captureInputState: () => {
+      const text = target.text();
+      const body = text ? `[Pasted Content ${Array.from(text).length} chars]` : 'Ask Codex to do anything';
+      return { viewport: `› ${body}\n${text ? footer : '  gpt-5.6-sol · /tmp/work · Ready'}\n`,
+        cursor: { x: text ? 2 + body.length : 2, y: 0 } };
+    },
+    enter,
+    prepareUnattendedDraftSubmit(isEmpty: (state: TerminalInputState) => boolean) {
+      if (!isEmpty(this.captureInputState())) return undefined;
+      return (confirmDraft: typeof isEmpty) => confirmDraft(this.captureInputState()) && enter();
+    },
+  });
 }
 
 beforeEach(() => {
@@ -118,6 +137,83 @@ describe('owned Codex input when rollout fds are unavailable', () => {
     history(SID, target.text());
     expect(await result?.recheck?.()).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
     expect(codexTerminalSessionIsBound(target, SID)).toBe(true);
+  });
+
+  it.each(['embedded', 'local footer-bound'] as const)('submits a parked first paste with one extra Enter: %s', async kind => {
+    const target = parkedPane();
+    if (kind === 'local footer-bound') {
+      owned.mockReturnValue(new Set());
+      const capture = target.captureInputState;
+      target.captureInputState = () => {
+        const state = capture();
+        return { ...state, viewport: state.viewport.replace('Ready', SID) };
+      };
+    }
+    target.enter.mockImplementation(() => {
+      history(SID, target.text());
+      return true;
+    });
+    const result = await createCodexAdapter().writeInput(target, LONG_INPUT,
+      { correlateTranscript: true, canRecoverParkedDraft: () => true });
+
+    expect(result).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    expect(target.enter).toHaveBeenCalledTimes(1);
+    expect(readFileSync(join(home, 'history.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line).text))
+      .toEqual([target.text()]);
+  });
+
+  it('uses a receipt arriving during the draft capture without pressing Enter', async () => {
+    const target = parkedPane();
+    const capture = target.captureInputState;
+    target.captureInputState = () => {
+      if (target.text()) history(SID, target.text());
+      return capture();
+    };
+    expect(await createCodexAdapter().writeInput(target, LONG_INPUT,
+      { correlateTranscript: true, canRecoverParkedDraft: () => true }))
+      .toMatchObject({ submitted: true, cliSessionId: SID });
+    expect(target.enter).not.toHaveBeenCalled();
+  });
+
+  it.each(['manual-input', 'process-change', 'ambiguous-paste', 'busy', 'menu', 'changed-draft', 'remote-viewer'] as const)(
+    'keeps checking receipts without auto-submitting after %s',
+    async condition => {
+      let userTookControl = false;
+      const footer = condition === 'busy' ? '  Working (esc to interrupt)'
+        : condition === 'menu' ? '  Enter submit | Esc back' : undefined;
+      const target = parkedPane(() => {
+        if (condition === 'manual-input') userTookControl = true;
+        if (condition === 'process-change') target.cliPid++;
+      }, footer);
+      if (condition === 'remote-viewer') Object.assign(target, { expectedCodexSessionId: SID });
+      if (condition === 'changed-draft') {
+        const capture = target.captureInputState;
+        target.captureInputState = () => {
+          const state = capture();
+          return { ...state, viewport: state.viewport.replace(/\[Pasted Content \d+ chars\]/, '[Pasted Content 1100 chars]') };
+        };
+      }
+      if (condition === 'ambiguous-paste') {
+        const paste = target.submitBracketedPaste;
+        target.submitBracketedPaste = text => { paste(text); return false; };
+      }
+      const result = await createCodexAdapter().writeInput(target, LONG_INPUT,
+        { correlateTranscript: true, canRecoverParkedDraft: () => !userTookControl });
+      expect(result?.submitted).toBe(false);
+      expect(await result?.recheck?.()).toBe(false);
+      expect(target.enter).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not press Enter again if the recovery key itself has an ambiguous result', async () => {
+    const target = parkedPane();
+    target.enter.mockImplementation(() => { throw new Error('write may have landed'); });
+    const result = await createCodexAdapter().writeInput(target, LONG_INPUT,
+      { correlateTranscript: true, canRecoverParkedDraft: () => true });
+    expect(result?.submitted).toBe(false);
+    expect(await result?.recheck?.()).toBe(false);
+    expect(await result?.recheck?.()).toBe(false);
+    expect(target.enter).toHaveBeenCalledTimes(1);
   });
 
   it('does not bind a delayed receipt to a replacement process', async () => {
