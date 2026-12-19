@@ -690,7 +690,10 @@ if (mode === 'timeout') {
 
     // Two attempts prove the first failure entered the retry path (the old
     // `err && !out` guard resolved the stdout on the first attempt and never retried).
-    expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2);
+    await vi.waitFor(
+      () => expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2),
+      { timeout: 2_000, interval: 25 },
+    );
   });
 
   it('rejects partial stdout produced before a timeout instead of using the fragment as a title', async () => {
@@ -716,7 +719,10 @@ if (mode === 'timeout') {
       retryDelayMs: 20,
     })).rejects.toThrow();
 
-    expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2);
+    await vi.waitFor(
+      () => expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2),
+      { timeout: 2_000, interval: 25 },
+    );
   });
 
   it('refuses one-shot titles and matcher routing for codex/codex-app bots bound to an existing app-server endpoint', async () => {
