@@ -1,0 +1,946 @@
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import type { BotDefaultsRow } from './bot-defaults.js';
+import type { PatchBot } from './bot-defaults-page.js';
+import { providerBotKey } from './providers/registry.js';
+import { WIKI_L1_HARD_MAX_BYTES, WIKI_L1_HARD_MAX_LINES } from '../../core/wiki/types.js';
+import { setLeaveGuard } from './leave-guard.js';
+import { useT } from './react-hooks.js';
+import { ui } from './ui.js';
+import { controlCsrfHeaders } from './control-csrf.js';
+import { DashboardRequestError, requestJson } from './dashboard-api.js';
+import { ModalDialog } from './modal-dialog.js';
+import { confirm } from './confirm-modal.js';
+import { toast } from './toast.js';
+import { previewMarkdownHtml } from './preview-markdown.js';
+import {
+  memoryErrorKey,
+  type BotMemoryCategory,
+  type BotMemoryOverview,
+  type BotMemoryPageDetail,
+  type BotMemoryEntrySummary,
+  type BotMemoryHistoryResult,
+  type CompileBotMemoryResponse,
+  type BotMemoryCompilerStatus,
+  type LintBotMemoryResult,
+  type UpdateBotMemorySettingsRequest,
+  type EnableBotMemoryRequest,
+  type AddBotMemoryNoteRequest,
+  type SaveBotMemoryPageRequest,
+} from './bot-memory-types.js';
+
+type Props = {
+  bot: BotDefaultsRow;
+  active: boolean;
+  patchBot: PatchBot;
+  refreshBot?(): void;
+  dirtyRef?: { current: boolean };
+};
+type ConfigResult = BotMemoryOverview & Pick<BotDefaultsRow, 'compiledWiki'>;
+type Draft = { title: string; body: string; category: BotMemoryCategory };
+const categories: BotMemoryCategory[] = ['topic', 'preference', 'decision', 'entity', 'pattern'];
+const groups = ['inbox', 'preference', 'topic', 'decision', 'entity', 'pattern'] as const;
+const group = (e: BotMemoryEntrySummary) => (e.kind === 'page' ? (e.category ?? 'topic') : e.kind);
+const blank: Draft = { title: '', body: '', category: 'topic' };
+const valid = (d: Draft) => !!d.title.trim() && !!d.body.trim();
+const idleCompiler: BotMemoryCompilerStatus = {
+  mode: 'bot-cli',
+  available: true,
+  status: 'idle',
+  startedAt: null,
+  lastError: null,
+  lastErrorAt: null,
+  lastResult: null,
+};
+function reasonKey(reason?: string) {
+  switch (reason) {
+    case 'isolated_cli_adapter':
+    case 'isolated_cli_platform':
+      return 'unsupported';
+    case 'isolated_cli_login_required':
+    case 'isolated_cli_isolated_login_required':
+      return 'login';
+    case 'analyzer_network_policy_unsupported':
+      return 'network';
+    default:
+      return 'error.compiler_unavailable';
+  }
+}
+function intervalLabel(n: number, t: ReturnType<typeof useMemoryText>) {
+  return n === 60 ? t('hour') : n % 60 ? t('minutes', { n }) : t('hours', { n: n / 60 });
+}
+function useMemoryText() {
+  const tr = useT();
+  return (key: string, args?: Record<string, string | number>) => tr('botMemory.' + key, args);
+}
+
+export function BotMemoryPanel(props: Props) {
+  const t = useMemoryText();
+  return props.bot.apiOnly ? (
+    <div className="bm-mem-empty">{t('api')}</div>
+  ) : (
+    <Notebook key={props.bot.larkAppId} {...props} />
+  );
+}
+
+function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
+  const tr = useT(),
+    t = useMemoryText();
+  const [overview, setOverview] = useState<BotMemoryOverview>();
+  const compiler = overview?.compiler ?? idleCompiler;
+  const running = compiler.status === 'running';
+  const [error, setError] = useState('');
+  const [pageError, setPageError] = useState('');
+  const [page, setPage] = useState<BotMemoryPageDetail>();
+  const [path, setPath] = useState('');
+  const [edit, setEdit] = useState<Draft>();
+  const [adding, setAdding] = useState<Draft>();
+  const [later, setLater] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
+  const [includePrivate, setPrivate] = useState(false);
+  const [query, setQuery] = useState('');
+  const [system, setSystem] = useState(false);
+  const [history, setHistory] = useState<BotMemoryHistoryResult>();
+  const [lint, setLint] = useState<LintBotMemoryResult>();
+  const [busy, setBusy] = useState('');
+  const [actionError, setActionError] = useState('');
+  const overviewSeqRef = useRef(0);
+  const selectSeqRef = useRef(0);
+  const controller = useRef(new AbortController());
+  const tab = useRef(new AbortController());
+  const renewed = useRef('');
+  const locked = useRef(false);
+  const base = '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/memory';
+  const dirty =
+    edit &&
+    page &&
+    (edit.body !== page.body || edit.title !== page.title || edit.category !== (page.category ?? 'topic'));
+  function message(e: unknown) {
+    if (e instanceof DashboardRequestError && e.body?.error === 'compiler_unavailable')
+      return t(reasonKey(e.body.reason));
+    return tr(
+      memoryErrorKey(
+        e instanceof DashboardRequestError ? (e.status === 413 ? 'too_large' : e.body?.error) : undefined,
+      ),
+    );
+  }
+  async function request<T extends { ok: true }>(
+    route: string,
+    method = 'GET',
+    payload?: unknown,
+    signal = controller.current.signal,
+  ): Promise<T> {
+    const send = () =>
+      requestJson<T>(base + route, {
+        method,
+        signal,
+        headers:
+          method === 'GET'
+            ? undefined
+            : renewed.current
+              ? { 'x-botmux-csrf': renewed.current }
+              : controlCsrfHeaders(),
+        body: payload === undefined ? undefined : JSON.stringify(payload),
+      });
+    // As in useOncallWrite, only a pre-dispatch CSRF rejection can be retried.
+    const result = await send().catch((e) => {
+      const token = e instanceof DashboardRequestError ? e.body?.renewedCsrf : undefined;
+      if (
+        signal.aborted ||
+        method === 'GET' ||
+        e.status !== 403 ||
+        e.body?.error !== 'control_csrf_invalid' ||
+        typeof token !== 'string' ||
+        !/^[A-Za-z0-9_-]{1,512}$/.test(token)
+      )
+        throw e;
+      renewed.current = token;
+      return send();
+    });
+    signal.throwIfAborted();
+    if (result?.ok !== true) throw new Error();
+    return result;
+  }
+  function ask(title: string, description: string, name = '') {
+    return confirm({
+      title: t(title),
+      message: t(description, { name }),
+      danger: true,
+      confirmLabel: t(title),
+      cancelLabel: t('cancel'),
+      signal: controller.current.signal,
+    });
+  }
+  async function leave() {
+    if (dirty && !(await ask('discard', 'discardHint'))) return false;
+    setEdit(undefined);
+    setActionError('');
+    return true;
+  }
+  async function select(next: string) {
+    const seq = ++selectSeqRef.current;
+    setPath(next);
+    setPage(undefined);
+    setPageError('');
+    if (!next) return;
+    try {
+      const data = await request<BotMemoryPageDetail>('/page?path=' + encodeURIComponent(next));
+      if (seq === selectSeqRef.current) setPage(data);
+    } catch (e) {
+      if (seq === selectSeqRef.current) setPageError(message(e));
+    }
+  }
+  function announce(status: BotMemoryCompilerStatus) {
+    if (status.lastError) {
+      toast(tr(memoryErrorKey(status.lastError)), { kind: 'error' });
+      return;
+    }
+    const result = status.lastResult;
+    let summary = t('done');
+    if (result) {
+      summary = !result.changed && (result.processedTraces > 0 || result.skippedTraces > 0)
+        ? t('checked')
+        : t('compiled', { n: result.processedInbox, m: result.processedTraces, pages: result.touchedPages.length });
+    }
+    toast(summary, { kind: 'success' });
+  }
+  function apply(data: BotMemoryOverview, preferred = '', preservePage = false) {
+    if (!Array.isArray(data.entries) || !data.stats || !data.autoCompile) throw new Error();
+    setOverview(data);
+    setError('');
+    if (data.compiler?.status !== 'running') setLint(undefined);
+    if (active && running && data.compiler?.status === 'idle') announce(data.compiler);
+    if (preservePage) return;
+    const entries = data.entries;
+    const next =
+      entries.find((e) => e.path === preferred) ??
+      groups.map((g) => entries.find((e) => group(e) === g)).find(Boolean) ??
+      entries.find((e) => e.path === 'index.md');
+    void select(data.enabled ? (next?.path ?? '') : '');
+    if (!data.enabled) {
+      setAdvanced(false);
+      setQuery('');
+      setSystem(false);
+      setPrivate(false);
+    }
+  }
+  async function load(preferred = '') {
+    setError('');
+    const { signal } = controller.current;
+    const seq = ++overviewSeqRef.current;
+    try {
+      const data = await request<BotMemoryOverview>('');
+      if (seq === overviewSeqRef.current) apply(data, preferred);
+    } catch (e) {
+      if (!signal.aborted && seq === overviewSeqRef.current) setError(message(e));
+    }
+  }
+  useEffect(() => {
+    controller.current = new AbortController();
+    return () => {
+      controller.current.abort();
+      selectSeqRef.current++;
+    };
+  }, []);
+  useEffect(() => {
+    if (!active) return;
+    tab.current = new AbortController();
+    if (!edit && !adding && (!locked.current || busy === 'compile')) {
+      setOverview(undefined);
+      void load(path);
+    }
+    return () => {
+      tab.current.abort();
+      overviewSeqRef.current++;
+      selectSeqRef.current++;
+    };
+  }, [active]);
+  // Read the selection and draft at response time, even if the user switched pages mid-request.
+  const receivePoll = useEffectEvent((data: BotMemoryOverview) => {
+    if (active && running && !locked.current)
+      apply(data, path, !!edit || data.compiler?.status === 'running');
+  });
+  useEffect(() => {
+    if (!active || !running || busy) return;
+    const poll = new AbortController();
+    const { signal } = poll;
+    let timer: ReturnType<typeof setTimeout>;
+    async function tick() {
+      try {
+        const data = await request<BotMemoryOverview>('', 'GET', undefined, signal);
+        if (!signal.aborted) receivePoll(data);
+      } catch {
+        // A transient read failure says nothing about the background job. Retry on the next tick.
+      }
+      if (!signal.aborted) timer = setTimeout(tick, 2500);
+    }
+    timer = setTimeout(tick, 2500);
+    return () => {
+      clearTimeout(timer);
+      poll.abort();
+    };
+  }, [active, running, busy, base]);
+  useEffect(() => {
+    if (!dirty) return;
+    return setLeaveGuard(() => ({
+      title: t('discard'),
+      message: t('discardHint'),
+      confirmLabel: t('discard'),
+    }));
+  }, [dirty]);
+  useEffect(() => {
+    if (!dirtyRef) return;
+    dirtyRef.current = !!dirty;
+    return () => {
+      dirtyRef.current = false;
+    };
+  }, [dirty, dirtyRef]);
+  useEffect(() => {
+    if (!dirty || typeof window === 'undefined') return;
+    function warn(e: BeforeUnloadEvent) {
+      e.preventDefault();
+      e.returnValue = true;
+    }
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+  async function run(key: string, work: () => Promise<void>) {
+    if (locked.current || controller.current.signal.aborted) return;
+    const signal = key === 'compile' ? tab.current.signal : controller.current.signal;
+    locked.current = true;
+    setBusy(key);
+    setActionError('');
+    try {
+      await work();
+    } catch (e) {
+      if (!signal.aborted) {
+        setActionError(message(e));
+        toast(message(e), { kind: 'error' });
+      }
+    } finally {
+      locked.current = false;
+      setBusy('');
+    }
+  }
+  async function configure(
+    action: 'enable' | 'disable' | 'settings',
+    body: UpdateBotMemorySettingsRequest | EnableBotMemoryRequest,
+  ) {
+    await run(action, async () => {
+      const data = await request<ConfigResult>('/' + action, action === 'settings' ? 'PUT' : 'POST', body);
+      if (data.compiledWiki !== undefined) patchBot(providerBotKey(bot), { compiledWiki: data.compiledWiki });
+      apply(data, path);
+      if (action === 'settings') toast(t('saved'), { kind: 'success' });
+      if (action !== 'settings') refreshBot?.();
+    });
+  }
+  async function disable() {
+    if (await ask(overview?.needsRepair ? 'unbind' : 'disable', 'disableHint')) await configure('disable', {});
+  }
+  function save(d: Draft, original?: BotMemoryPageDetail) {
+    if (!valid(d)) return;
+    void run('save', async () => {
+      const result =
+        !original && later
+          ? await request<{ ok: true; path: string; entry: BotMemoryEntrySummary }>('/notes', 'POST', {
+              title: d.title,
+              body: d.body,
+              kind: d.category,
+            } satisfies AddBotMemoryNoteRequest)
+          : await request<BotMemoryPageDetail>('/page', 'PUT', {
+              ...d,
+              ...(original ? { path: original.path, expectedEtag: original.etag, summary: original.summary } : {}),
+            } satisfies SaveBotMemoryPageRequest);
+      setAdding(undefined);
+      setEdit(undefined);
+      setQuery('');
+      await load(result.path);
+      toast(t('saved'), { kind: 'success' });
+    });
+  }
+  useEffect(() => {
+    if (!active || !edit || !page || typeof window === 'undefined') return;
+    const shortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        save(edit, page);
+      }
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  });
+  function relative(date: string) {
+    const minutes = Math.floor((Date.now() - Date.parse(date)) / 60000);
+    if (!Number.isFinite(minutes) || minutes < 1) return t('now');
+    const unit = minutes < 60 ? 'minute' : minutes < 1440 ? 'hour' : 'day';
+    return new Intl.RelativeTimeFormat(ui.locale).format(
+      -Math.floor(minutes / (unit === 'day' ? 1440 : unit === 'hour' ? 60 : 1)),
+      unit,
+    );
+  }
+  const problem = actionError && (
+    <div className="bm-mem-error" role="alert">
+      {actionError}
+    </div>
+  );
+  if (error)
+    return (
+      <div className="bm-mem-empty" role="alert">
+        {error}
+        <button onClick={() => void load(path)}>{t('retry')}</button>
+      </div>
+    );
+  if (!overview)
+    return (
+      <div className="bm-mem-empty" role="status">
+        <span className="bm-mem-spinner" />
+        {t('loading')}
+      </div>
+    );
+  const o = overview;
+  const blocked = !!busy || !!edit;
+  const reason = t(reasonKey(compiler.unavailableReason));
+  const notice = !compiler.available && (
+    <div className="bm-mem-notice" role="status">{reason}{t(o.enabled ? 'manual' : 'manualIntro')}</div>
+  );
+  function compile() {
+    return run('compile', async () => {
+      const result = await request<CompileBotMemoryResponse>('/compile', 'POST', {}, tab.current.signal);
+      setOverview(result.overview);
+      if (!result.started) toast(t('unchanged'), { kind: 'success' });
+    });
+  }
+  if (!o.enabled || o.needsRepair) {
+    const repair = o.needsRepair;
+    const offer = o.traceSupported && !o.traceEnabled && !o.hasSavedTracePolicy;
+    return (
+      <div className="bm-mem-onboarding">
+        <div className="bm-mem-book" data-repair={repair}>
+          <svg
+            width="25"
+            height="25"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14" />
+          </svg>
+        </div>
+        <h2>{repair ? t('repair') : t('start', { name: bot.botName || bot.larkAppId })}</h2>
+        {(repair || compiler.available) && <p>{t(repair ? 'repairHint' : 'intro')}</p>}
+        {notice}
+        {o.traceSupported &&
+          (offer ? (
+            <label>
+              <input
+                type="checkbox"
+                checked={includePrivate}
+                disabled={blocked}
+                onChange={(e) => setPrivate(e.target.checked)}
+              />
+              {t('private')}
+            </label>
+          ) : (
+            <span>{t('preserve')}</span>
+          ))}
+        {o.globalConfigUnreadable && (
+          <div role="alert" className="bm-mem-error">
+            {t('error.global_config_unreadable')}
+          </div>
+        )}
+        {problem}
+        <div className="bm-mem-row">
+          <button
+            className="bm-mem-primary"
+            disabled={blocked || o.globalConfigUnreadable}
+            onClick={() => void configure('enable', offer ? { includePrivate } : {})}
+          >
+            {t(busy === 'enable' ? 'enabling' : repair ? 'rebuild' : 'enable')}
+          </button>
+          {repair && o.source === 'bot' && (
+            <button disabled={blocked || running} onClick={disable}>
+              {t('unbind')}
+            </button>
+          )}
+        </div>
+        <small>{t(repair && o.source === 'global' ? 'global' : 'hint')}</small>
+      </div>
+    );
+  }
+  const pending = o.stats.inboxCount + o.stats.pendingTraceCount;
+  const search = query.trim().toLowerCase();
+  const matches = o.entries.filter((e) =>
+    [e.title, e.summary, e.path === 'index.md' ? t('index') : ''].some((s) => s.toLowerCase().includes(search)),
+  );
+  const visible = matches.filter((e) => e.kind !== 'meta');
+  const index = matches.find((e) => e.path === 'index.md');
+  const files = matches.filter((e) => e.kind === 'meta' && e.path !== 'index.md');
+  const item = (e: BotMemoryEntrySummary) => (
+    <button
+      key={e.path}
+      className="bm-mem-item"
+      aria-current={e.path === path}
+      disabled={!!busy && busy !== 'compile'}
+      onClick={async () => {
+        if (await leave()) void select(e.path);
+      }}
+    >
+      <span>{e.path === 'index.md' ? t('index') : e.title}</span>
+      {e.kind !== 'meta' && <small>{e.summary || relative(e.updatedAt)}</small>}
+    </button>
+  );
+  return (
+    <>
+      <header className="bm-mem-header">
+        <div className="bm-mem-row">
+          <span className="bm-mem-enabled">{t('enabled')}</span>
+          {o.autoCompile.enabled && compiler.available && (
+            <span className="bm-mem-badge">{t('schedule', { interval: intervalLabel(o.autoCompile.intervalMinutes, t) })}</span>
+          )}
+          {running && (
+            <span className="bm-mem-running" role="status">
+              <span className="bm-mem-spinner" aria-hidden="true" />{t('running')}
+            </span>
+          )}
+          {o.source === 'global' && <span className="bm-mem-badge">{t('shared')}</span>}
+          <span>{t('count', { n: o.stats.pageCount })} ·</span>
+          <span className={pending ? 'bm-mem-highlight' : ''}>{t('pending', { n: pending })}</span>
+          <span className="bm-mem-last">
+            {t('last', { time: o.stats.lastCompiledAt ? relative(o.stats.lastCompiledAt) : t('never') })}
+          </span>
+        </div>
+        <div className="bm-mem-row">
+          <button
+            className="bm-mem-primary"
+            disabled={blocked}
+            onClick={() => {
+              setLater(false);
+              setAdding(blank);
+              setActionError('');
+            }}
+          >
+            {t('add')}
+          </button>
+          <button
+            disabled={blocked || running || !compiler.available}
+            title={!compiler.available ? reason : undefined}
+            onClick={compile}
+          >
+            {t(running || busy === 'compile' ? 'compiling' : 'compile')}
+            {pending > 0 && <span className="bm-mem-count">{pending}</span>}
+          </button>
+          <button aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
+            {t('advanced')}
+          </button>
+        </div>
+      </header>
+      {notice}
+      {compiler.available && !running && compiler.lastError && (
+        <div className="bm-mem-notice" role="alert">
+          <span>{tr(memoryErrorKey(compiler.lastError))}</span>
+          <button disabled={blocked} onClick={compile}>{t('retry')}</button>
+        </div>
+      )}
+      {!adding && !history && problem}
+      {advanced && (
+        <Settings
+          key={JSON.stringify([o.root, o.maxIndexLines, o.maxIndexBytes, o.autoCompile])}
+          o={o}
+          blocked={blocked}
+          save={(body) => configure('settings', body)}
+          disable={disable}
+          history={() => run('history', async () => setHistory(await request<BotMemoryHistoryResult>('/history')))}
+          check={() => run('lint', async () => setLint(await request<LintBotMemoryResult>('/lint', 'POST', {})))}
+          lint={lint}
+        />
+      )}
+      <div className="bm-mem-workspace">
+        <aside className="bm-mem-sidebar">
+          <div className="bm-mem-search">
+            <input
+              aria-label={t('search')}
+              placeholder={t('search')}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {query && (
+              <button aria-label={t('clear')} onClick={() => setQuery('')}>
+                ×
+              </button>
+            )}
+          </div>
+          <div className="bm-mem-list">
+            {!visible.length && <p>{t(search ? 'noMatch' : 'empty')}</p>}
+            {groups.map((g) => {
+              const rows = visible.filter((e) => group(e) === g);
+              return rows.length ? (
+                <div key={g}>
+                  <h3>{t(g)}</h3>
+                  {rows.map(item)}
+                </div>
+              ) : null;
+            })}
+            <div className="bm-mem-meta">
+              {index && item(index)}
+              {files.length > 0 && (
+                <button className="bm-mem-link" onClick={() => setSystem(!system)}>
+                  {t(system ? 'hide' : 'show')}
+                </button>
+              )}
+              {system && files.map(item)}
+            </div>
+          </div>
+        </aside>
+        <div className="bm-mem-editor-pane">
+          {pageError ? (
+            <div className="bm-mem-empty" role="alert">
+              {pageError}
+              <button onClick={() => select(path)}>{t('retry')}</button>
+            </div>
+          ) : !page ? (
+            <div className="bm-mem-empty">{t(path ? 'loading' : 'select')}</div>
+          ) : edit ? (
+            <fieldset disabled={!!busy} className="bm-mem-edit">
+              <div className="bm-mem-row">
+                <input
+                  required
+                  aria-label={t('name')}
+                  value={edit.title}
+                  onChange={(e) => setEdit({ ...edit, title: e.target.value })}
+                />
+                <select
+                  aria-label={t('category')}
+                  value={edit.category}
+                  onChange={(e) => setEdit({ ...edit, category: e.target.value as BotMemoryCategory })}
+                >
+                  {categories.map((c) => (
+                    <option key={c} value={c}>
+                      {t(c)}
+                    </option>
+                  ))}
+                </select>
+                <button onClick={() => void leave()}>{t('cancel')}</button>
+                <button disabled={!valid(edit)} className="bm-mem-primary" onClick={() => save(edit, page)}>
+                  {t('save')}
+                </button>
+              </div>
+              <textarea
+                aria-label={t('body')}
+                value={edit.body}
+                onChange={(e) => setEdit({ ...edit, body: e.target.value })}
+              />
+            </fieldset>
+          ) : (
+            <>
+              <div className="bm-mem-heading">
+                <div>
+                  <h2>{page.path === 'index.md' ? t('index') : page.title}</h2>
+                  <div className="bm-mem-row">
+                    <span className="bm-mem-badge">{t(group(page))}</span>
+                    {t('updated', { time: relative(page.updatedAt), n: page.lineCount })}
+                  </div>
+                </div>
+                <div className="bm-mem-row">
+                  {page.editable && (
+                    <button
+                      disabled={blocked}
+                      onClick={() => {
+                        setActionError('');
+                        setEdit({ title: page.title, body: page.body, category: page.category ?? 'topic' });
+                      }}
+                    >
+                      {t('edit')}
+                    </button>
+                  )}
+                  {page.deletable && (
+                    <button
+                      disabled={blocked}
+                      className="bm-mem-danger"
+                      onClick={async () => {
+                        if (await ask('delete', 'deleteHint', page.title))
+                          void run('delete', async () => {
+                            await request(
+                              '/page?path=' +
+                                encodeURIComponent(page.path) +
+                                '&etag=' +
+                                encodeURIComponent(page.etag),
+                              'DELETE',
+                            );
+                            await load();
+                          });
+                      }}
+                    >
+                      {t('delete')}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <article
+                className="bm-mem-body"
+                key={page.path}
+                dangerouslySetInnerHTML={{ __html: previewMarkdownHtml(page.body) }}
+              />
+            </>
+          )}
+        </div>
+      </div>
+      {adding && (
+        <ModalDialog
+          className="bm-mem-dialog"
+          open={active}
+          aria-label={t('new')}
+          onRequestClose={() => {
+            if (!busy) setAdding(undefined);
+          }}
+        >
+          <fieldset className="bm-mem-stack" disabled={!!busy}>
+            <h2>{t('new')}</h2>
+            <label>
+              {t('name')}
+              <input
+                autoFocus
+                required
+                value={adding.title}
+                placeholder={t('example')}
+                onChange={(e) => setAdding({ ...adding, title: e.target.value })}
+              />
+            </label>
+            <label>
+              {t('body')}
+              <textarea
+                rows={6}
+                required
+                placeholder={t('placeholder')}
+                value={adding.body}
+                onChange={(e) => setAdding({ ...adding, body: e.target.value })}
+              />
+            </label>
+            <div role="group" aria-label={t('category')} className="bm-mem-row">
+              {categories.map((c) => (
+                <button
+                  key={c}
+                  aria-pressed={adding.category === c}
+                  onClick={() => setAdding({ ...adding, category: c })}
+                >
+                  {t(c)}
+                </button>
+              ))}
+            </div>
+            <label>
+              <input type="checkbox" checked={later} onChange={(e) => setLater(e.target.checked)} />
+              {t('later')}
+            </label>
+            {problem}
+            <footer className="bm-mem-row">
+              <button
+                onClick={() => {
+                  setActionError('');
+                  setAdding(undefined);
+                }}
+              >
+                {t('cancel')}
+              </button>
+              <button className="bm-mem-primary" disabled={!valid(adding)} onClick={() => save(adding)}>
+                {t('saveNew')}
+              </button>
+            </footer>
+          </fieldset>
+        </ModalDialog>
+      )}
+      {history && (
+        <ModalDialog
+          className="bm-mem-dialog"
+          open={active}
+          aria-label={t('history')}
+          onRequestClose={() => {
+            if (!busy) setHistory(undefined);
+          }}
+        >
+          <div className="bm-mem-stack">
+            <h2>{t('history')}</h2>
+            {problem}
+            {!history.commits.length && t('emptyHistory')}
+            {history.commits.slice(0, 30).map((c) => (
+              <div className="bm-mem-version" key={c.sha}>
+                <div>
+                  <small>{new Date(c.date).toLocaleString(ui.locale)}</small>
+                  <div>{c.message}</div>
+                </div>
+                <button
+                  disabled={blocked || running}
+                  onClick={async () => {
+                    if (await ask('restore', 'restoreHint'))
+                      void run('rollback', async () => {
+                        const result = await request<{
+                          ok: true;
+                          overview: BotMemoryOverview;
+                          restoredSha: string;
+                          newCommitSha: string;
+                        }>('/rollback', 'POST', { sha: c.sha });
+                        setHistory(undefined);
+                        apply(result.overview, path);
+                      });
+                  }}
+                >
+                  {t('restore')}
+                </button>
+              </div>
+            ))}
+            <button disabled={blocked} onClick={() => setHistory(undefined)}>
+              {t('close')}
+            </button>
+          </div>
+        </ModalDialog>
+      )}
+    </>
+  );
+}
+
+function Settings({
+  o,
+  blocked,
+  save,
+  disable,
+  history,
+  check,
+  lint,
+}: {
+  o: BotMemoryOverview;
+  blocked: boolean;
+  save(body: UpdateBotMemorySettingsRequest): void;
+  disable(): void;
+  history(): void;
+  check(): void;
+  lint?: LintBotMemoryResult;
+}) {
+  const t = useMemoryText();
+  const [auto, setAuto] = useState(o.autoCompile);
+  const [root, setRoot] = useState(o.root ?? '');
+  const [lines, setLines] = useState(String(o.maxIndexLines ?? ''));
+  const [bytes, setBytes] = useState(String(o.maxIndexBytes ?? ''));
+  const intervals = [...new Set([30, 60, 360, 1440, auto.intervalMinutes])].sort((a, b) => a - b);
+  return (
+    <fieldset className="bm-mem-advanced" disabled={blocked}>
+      <div className="bm-mem-row">
+        <label>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={auto.enabled}
+            onChange={(e) => setAuto({ ...auto, enabled: e.target.checked })}
+          />
+          {t('auto')}
+        </label>
+        {o.compiler?.available === false && <small>{t('unsupported')}</small>}
+        <select
+          aria-label={t('auto')}
+          value={auto.intervalMinutes}
+          onChange={(e) => setAuto({ ...auto, intervalMinutes: Number(e.target.value) })}
+        >
+          {intervals.map((n) => (
+            <option key={n} value={n}>
+              {intervalLabel(n, t)}
+            </option>
+          ))}
+        </select>
+        <button onClick={() => save({ autoCompile: auto })}>{t('save')}</button>
+      </div>
+      {o.traceSupported && (
+        <label>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={o.traceIncludePrivate}
+            onChange={(e) => save({ traceIncludePrivate: e.target.checked })}
+          />
+          {t('private')}
+        </label>
+      )}
+      <div>
+        <div className="bm-mem-row">
+          <code>{o.root}</code>
+          <button
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(o.root ?? '');
+                toast(t('copied'));
+              } catch {
+                toast(t('copyError'), { kind: 'error' });
+              }
+            }}
+          >
+            {t('copy')}
+          </button>
+        </div>
+        <details>
+          <summary>{t('custom')}</summary>
+          <form
+            className="bm-mem-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (root.trim())
+                save({
+                  compiledWiki: {
+                    root: root.trim(),
+                    maxIndexLines: lines ? Number(lines) : undefined,
+                    maxIndexBytes: bytes ? Number(bytes) : undefined,
+                  },
+                });
+            }}
+          >
+            <label>
+              {t('root')}
+              <input required value={root} onChange={(e) => setRoot(e.target.value)} />
+            </label>
+            <label>
+              {t('lines')}
+              <input
+                type="number"
+                min={1}
+                max={WIKI_L1_HARD_MAX_LINES}
+                value={lines}
+                onChange={(e) => setLines(e.target.value)}
+              />
+            </label>
+            <label>
+              {t('bytes')}
+              <input
+                type="number"
+                min={1024}
+                max={WIKI_L1_HARD_MAX_BYTES}
+                value={bytes}
+                onChange={(e) => setBytes(e.target.value)}
+              />
+            </label>
+            <button type="submit">{t('save')}</button>
+          </form>
+        </details>
+      </div>
+      <div className="bm-mem-row">
+        <button onClick={history}>{t('history')}</button>
+        <button onClick={check}>{t('lint')}</button>
+        {o.source === 'bot' ? (
+          <button className="bm-mem-danger" disabled={o.compiler?.status === 'running'} onClick={disable}>
+            {t('disable')}
+          </button>
+        ) : (
+          t('global')
+        )}
+      </div>
+      {lint && (
+        <div role="status">
+          {lint.passed
+            ? t('pass', { n: lint.warnings.length })
+            : t('fail', { n: lint.errors.length, m: lint.warnings.length })}
+          {[...lint.errors, ...lint.warnings].map((issue, i) => (
+            <div key={i}>
+              {issue.file} {issue.message}
+            </div>
+          ))}
+        </div>
+      )}
+    </fieldset>
+  );
+}
