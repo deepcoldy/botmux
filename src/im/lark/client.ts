@@ -416,16 +416,18 @@ function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, u
   return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
 
-// First request body + delivery binding observed per wire idempotency UUID.
-// On an idempotent UUID replay the provider may return only the original
+// First request body + delivery identity/binding observed per wire idempotency
+// UUID. On an idempotent UUID replay the provider may return only the original
 // message id (no body); the current attempt's body can differ and was never
-// sent, so recover the body of the original delivery. The key is scoped by
+// sent, so recover the body of the original delivery ONLY when the returned
+// message id and the exact binding match. The key is scoped by
 // app + operation + UUID because a UUID string is only idempotent within one
-// app/API namespace; the stored binding pins the original destination so a
-// UUID reused across chats/threads/sessions cannot splice the original body
-// into a different binding. Bounded to avoid unbounded growth.
+// app/API namespace. Entries expire at the provider idempotency window and are
+// bounded to avoid unbounded growth.
 interface OutboundBodyMemoEntry {
   body: string;
+  messageId?: string;
+  at: number;
   chatId?: string;
   rootMessageId?: string;
   sessionId?: string;
@@ -433,6 +435,9 @@ interface OutboundBodyMemoEntry {
 }
 const outboundBodyByWireUuid = new Map<string, OutboundBodyMemoEntry>();
 const OUTBOUND_BODY_MEMO_MAX = 2048;
+// Feishu's uuid idempotency window is one hour; older memo entries cannot be
+// trusted to describe a replay of the same delivery.
+const OUTBOUND_BODY_MEMO_TTL_MS = 60 * 60 * 1000;
 
 function outboundMemoKey(larkAppId: string, operation: 'send' | 'reply', wireUuid: string): string {
   return `${larkAppId}\u0000${operation}\u0000${wireUuid}`;
@@ -443,10 +448,45 @@ export function resetOutboundBodyMemoForTest(): void {
   outboundBodyByWireUuid.clear();
 }
 
-function sameOutboundBinding(
-  entry: OutboundBodyMemoEntry,
-  current: { chatId?: string; rootMessageId?: string; sessionId?: string; msgType: string },
-): boolean {
+interface WireBinding {
+  chatId?: string;
+  rootMessageId?: string;
+  sessionId?: string;
+  msgType: string;
+}
+
+interface WireReceipt {
+  messageId?: string;
+  chatId?: string;
+  rootId?: string;
+  content?: string;
+}
+
+interface WireDeliveryInput {
+  larkAppId: string;
+  operation: 'send' | 'reply';
+  wireUuid: string;
+  /** Whether the caller supplied a stable UUID (vs a fresh random one). */
+  explicitUuid: boolean;
+  requestBody: string;
+  binding: WireBinding;
+  receipt: WireReceipt;
+  now?: number;
+}
+
+interface WireVerdict {
+  /** Whether the history observation / card snapshot write is safe. */
+  accept: boolean;
+  /** Whether an interactive card snapshot may be written with verdict.content. */
+  writeCard: boolean;
+  /** Authoritative content to record (provider echo, memo body, or request). */
+  content: string;
+  messageId: string;
+}
+
+const WIRE_REJECT: WireVerdict = { accept: false, writeCard: false, content: '', messageId: '' };
+
+function sameOutboundBinding(entry: OutboundBodyMemoEntry, current: WireBinding): boolean {
   // Every locator must match EXACTLY, including present-vs-missing. A memo field
   // that was absent on the original delivery but present on the retry is a
   // different binding (e.g. a non-thread reply retried inside a thread with a
@@ -455,6 +495,113 @@ function sameOutboundBinding(
     && entry.chatId === current.chatId
     && entry.rootMessageId === current.rootMessageId
     && entry.sessionId === current.sessionId;
+}
+
+function evictOutboundMemoIfNeeded(key: string): void {
+  while (outboundBodyByWireUuid.size > OUTBOUND_BODY_MEMO_MAX) {
+    const oldest = outboundBodyByWireUuid.keys().next().value;
+    if (oldest === undefined) break;
+    outboundBodyByWireUuid.delete(oldest);
+  }
+  // Recency touch for an existing key.
+  const entry = outboundBodyByWireUuid.get(key);
+  if (entry) {
+    outboundBodyByWireUuid.delete(key);
+    outboundBodyByWireUuid.set(key, entry);
+  }
+}
+
+/**
+ * Decide whether a provider receipt for a wire-UUID call is a safe new
+ * delivery, a confirmed same-delivery replay, or an ambiguous/cross-binding
+ * replay that must not write foreign content or overwrite card snapshots.
+ * This is the single gate used before both card-snapshot recording and the
+ * history observation.
+ */
+function resolveWireDelivery(input: WireDeliveryInput): WireVerdict {
+  const now = input.now ?? Date.now();
+  const key = outboundMemoKey(input.larkAppId, input.operation, input.wireUuid);
+  let entry = outboundBodyByWireUuid.get(key);
+  if (entry && now - entry.at > OUTBOUND_BODY_MEMO_TTL_MS) {
+    outboundBodyByWireUuid.delete(key);
+    entry = undefined;
+  }
+
+  const { binding, receipt } = input;
+  const messageId = receipt.messageId ?? '';
+
+  // Authoritative receipt locators hard-conflict with the request target.
+  if (receipt.chatId && binding.chatId && receipt.chatId !== binding.chatId) {
+    return { ...WIRE_REJECT, messageId };
+  }
+  if (receipt.rootId && binding.rootMessageId && receipt.rootId !== binding.rootMessageId) {
+    return { ...WIRE_REJECT, messageId };
+  }
+
+  const upsert = (body: string, id: string): WireVerdict => {
+    outboundBodyByWireUuid.set(key, { body, messageId: id || undefined, at: now, ...binding });
+    evictOutboundMemoIfNeeded(key);
+    return { accept: true, writeCard: true, content: body, messageId: id };
+  };
+
+  if (entry) {
+    if (!sameOutboundBinding(entry, binding)) {
+      return { ...WIRE_REJECT, messageId };
+    }
+    // Same UUID but a different returned message id: never reuse the old body.
+    if (entry.messageId && messageId && entry.messageId !== messageId) {
+      const content = receipt.content ?? input.requestBody;
+      return upsert(content, messageId);
+    }
+    // Confirmed same-delivery replay. Provider echo is authoritative when given;
+    // otherwise recover the original body. Do not overwrite a card snapshot with
+    // the retry request body unless the provider echoed the card content.
+    const content = receipt.content ?? entry.body;
+    if (receipt.content !== undefined && receipt.content !== entry.body) {
+      outboundBodyByWireUuid.set(key, { ...entry, body: receipt.content, at: now });
+      evictOutboundMemoIfNeeded(key);
+    }
+    return {
+      accept: true,
+      writeCard: receipt.content !== undefined,
+      content,
+      messageId,
+    };
+  }
+
+  // Cold memo (restart / LRU eviction). A verbatim echo of the body we
+  // transmitted is our own content and is safe regardless of receipt locators.
+  const verbatimEcho = receipt.content !== undefined && receipt.content === input.requestBody;
+  // Every receipt-carriable locator the request specifies must be confirmed;
+  // chat-only confirmation is insufficient when a root is required.
+  const chatConfirmed = binding.chatId === undefined
+    || (receipt.chatId !== undefined && receipt.chatId === binding.chatId);
+  const rootConfirmed = binding.rootMessageId === undefined
+    || (receipt.rootId !== undefined && receipt.rootId === binding.rootMessageId);
+  const receiptConfirmsBinding = chatConfirmed && rootConfirmed;
+  // sessionId is internal and cannot be proven by a chat/root receipt; a
+  // non-verbatim foreign echo still needs the memo (absent here).
+  const sessionProven = binding.sessionId === undefined || verbatimEcho;
+
+  if (receipt.content !== undefined) {
+    if (verbatimEcho || (receiptConfirmsBinding && sessionProven)) {
+      return upsert(receipt.content, messageId);
+    }
+    // Foreign provider echo whose binding is not fully confirmed: ambiguous
+    // cross-binding replay -> fail closed.
+    return { ...WIRE_REJECT, messageId };
+  }
+
+  // No provider content. A freshly generated random UUID cannot be a replay;
+  // the request body is the genuine delivery. A caller-stable UUID with a cold
+  // memo and an unconfirmed receipt is ambiguous -> fail closed.
+  if (!input.explicitUuid) {
+    return upsert(input.requestBody, messageId);
+  }
+  if (receiptConfirmsBinding && sessionProven) {
+    return upsert(input.requestBody, messageId);
+  }
+  return { ...WIRE_REJECT, messageId };
 }
 
 function observeOutboundHistoryMessage(
@@ -468,87 +615,36 @@ function observeOutboundHistoryMessage(
   rootMessageId?: string,
   wireUuid?: string,
   operation: 'send' | 'reply' = 'send',
+  explicitUuid = false,
+  verdict?: WireVerdict,
 ): void {
   try {
     const bot = getBot(larkAppId);
     const sessionId = typeof hookContext?.sessionId === 'string' ? hookContext.sessionId : undefined;
-    const currentBinding = { chatId, rootMessageId, sessionId, msgType };
+    const binding: WireBinding = { chatId, rootMessageId, sessionId, msgType };
     const providerContent = typeof data?.body?.content === 'string' && data.body.content.length > 0
       ? data.body.content
       : typeof data?.content === 'string' && data.content.length > 0
         ? data.content
         : undefined;
 
-    const memoKey = wireUuid ? outboundMemoKey(larkAppId, operation, wireUuid) : undefined;
-    const memoEntry = memoKey ? outboundBodyByWireUuid.get(memoKey) : undefined;
+    const resolved = verdict
+      ?? resolveWireDelivery({
+        larkAppId,
+        operation,
+        wireUuid: wireUuid ?? '',
+        explicitUuid,
+        requestBody: body,
+        binding,
+        receipt: {
+          messageId,
+          chatId: typeof data?.chat_id === 'string' ? data.chat_id : undefined,
+          rootId: typeof data?.root_id === 'string' ? data.root_id : undefined,
+          content: providerContent,
+        },
+      });
+    if (!resolved.accept) return;
 
-    // The provider receipt's OWN binding (read from raw `data`; the observed
-    // message below overrides chat_id with the request target, so capture it
-    // first). An idempotent UUID replay returns the ORIGINAL message, whose
-    // chat/root may differ from the retry target.
-    const receiptChatId = typeof data?.chat_id === 'string' && data.chat_id ? data.chat_id : undefined;
-    const receiptRootId = typeof data?.root_id === 'string' && data.root_id ? data.root_id : undefined;
-    if (receiptChatId && chatId && receiptChatId !== chatId) {
-      // Receipt confirms the returned message lives in another chat: a
-      // cross-binding UUID replay. Never attribute it to the retry target.
-      return;
-    }
-    if (receiptRootId && rootMessageId && receiptRootId !== rootMessageId) {
-      return;
-    }
-
-    if (memoEntry) {
-      // A repeat sighting of the same app/op/UUID must still land on the exact
-      // original binding. A reused UUID aimed at another chat/thread/session is
-      // a cross-binding write attempt: suppress the observation rather than
-      // attribute the original (possibly secret) body to the new destination.
-      if (!sameOutboundBinding(memoEntry, currentBinding)) return;
-    }
-
-    let deliveredContent: string;
-    if (providerContent !== undefined) {
-      if (!memoEntry) {
-        // Cold memo (process restart / LRU eviction): the original binding is no
-        // longer recorded. Trust the provider echo only when the receipt confirms
-        // this binding, or when it is a verbatim echo of the body we transmitted
-        // (our own new message). Otherwise the echo is an ambiguous replay of an
-        // older request into a different binding -> suppress fail closed.
-        const receiptConfirmsBinding = Boolean(
-          (receiptChatId && chatId && receiptChatId === chatId)
-          || (receiptRootId && rootMessageId && receiptRootId === rootMessageId),
-        );
-        if (!receiptConfirmsBinding && providerContent !== body) return;
-      }
-      // The provider echo is the authoritative actually-delivered body (it may
-      // differ from the request body after local preparation/normalization).
-      deliveredContent = providerContent;
-    } else if (memoEntry) {
-      // No echoed body on an idempotent replay: recover the delivered body.
-      deliveredContent = memoEntry.body;
-    } else {
-      // First send for this app/op/UUID with no echo: the request body is the
-      // best available record of what was sent. It is our own outbound text, so
-      // attributing it to the current binding cannot leak another chat's secret.
-      deliveredContent = body;
-    }
-
-    if (memoKey) {
-      if (!memoEntry) {
-        // Remember the DELIVERED body (not the raw request body) so a later
-        // no-content replay recovers what the provider actually stored.
-        outboundBodyByWireUuid.set(memoKey, { body: deliveredContent, ...currentBinding });
-      } else if (providerContent !== undefined && memoEntry.body !== providerContent) {
-        // A later receipt carries the authoritative body: refresh the memo and
-        // move the entry to the newest LRU position.
-        outboundBodyByWireUuid.delete(memoKey);
-        outboundBodyByWireUuid.set(memoKey, { ...memoEntry, body: providerContent });
-      }
-      while (outboundBodyByWireUuid.size > OUTBOUND_BODY_MEMO_MAX) {
-        const oldest = outboundBodyByWireUuid.keys().next().value;
-        if (oldest === undefined) break;
-        outboundBodyByWireUuid.delete(oldest);
-      }
-    }
     observeSessionHistoryLive({
       kind: 'message',
       source: 'outbound',
@@ -561,7 +657,7 @@ function observeOutboundHistoryMessage(
         message_id: messageId,
         ...(chatId ? { chat_id: chatId } : {}),
         msg_type: msgType,
-        body: { content: deliveredContent },
+        body: { content: resolved.content },
         sender: data?.sender ?? {
           id: bot?.botOpenId ?? larkAppId,
           sender_type: 'app',
@@ -585,6 +681,7 @@ export async function sendMessage(
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
+  const explicitUuid = Boolean(uuid && uuid.trim());
   return executeWithLarkGate(larkAppId, 'sendMessage', async () => {
     // A retry gets a new cache after the gate wait, never a previous attempt's
     // available result. Destination and source checks may share this lookup.
@@ -624,11 +721,34 @@ export async function sendMessage(
     if (!messageId) throw new Error('No message_id in response');
     threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
     threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
-    if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
+    const sendRootId = typeof res.data?.root_id === 'string' ? res.data.root_id : undefined;
+    const sendSessionId = typeof hookContext?.sessionId === 'string' ? hookContext.sessionId : undefined;
+    const sendProviderContent = typeof res.data?.body?.content === 'string' && res.data.body.content.length > 0
+      ? res.data.body.content
+      : typeof res.data?.content === 'string' && res.data.content.length > 0 ? res.data.content : undefined;
+    const verdict = resolveWireDelivery({
+      larkAppId,
+      operation: 'send',
+      wireUuid,
+      explicitUuid,
+      requestBody: body,
+      binding: { chatId, rootMessageId: sendRootId, sessionId: sendSessionId, msgType },
+      receipt: {
+        messageId,
+        chatId: typeof res.data?.chat_id === 'string' ? res.data.chat_id : undefined,
+        rootId: sendRootId,
+        content: sendProviderContent,
+      },
+    });
+    // Only write the interactive card snapshot when the delivery is safe and the
+    // resolved content is authoritative; an ambiguous replay must not overwrite
+    // the original message's snapshot with the unsent retry card.
+    if (msgType === 'interactive' && verdict.accept && verdict.writeCard) {
+      recordCardSnapshot(messageId, verdict.content, { larkAppId, chatId });
+    }
     observeOutboundHistoryMessage(
       larkAppId, chatId, messageId, body, msgType, res.data, hookContext,
-      typeof res.data?.root_id === 'string' ? res.data.root_id : undefined,
-      wireUuid,
+      sendRootId, wireUuid, 'send', explicitUuid, verdict,
     );
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
@@ -666,6 +786,7 @@ export async function replyMessage(
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
+  const explicitUuid = Boolean(uuid && uuid.trim());
   let callbackFailure: { error: unknown } | undefined;
   const onReplyRejected = (error: unknown): void => {
     try { options?.onReplyRejected?.(error); }
@@ -787,25 +908,47 @@ export async function replyMessage(
       const threadRoot = typeof res.data?.root_id === 'string' && res.data.root_id ? res.data.root_id : messageId;
       rememberVisibleThreadMessage(larkAppId, threadRoot, replyId);
     }
-    if (msgType === 'interactive') {
-      recordCardSnapshot(replyId, body, {
+    const replyChatId = typeof hookContext?.chatId === 'string' ? hookContext.chatId : res.data?.chat_id;
+    const replyRootId = typeof res.data?.root_id === 'string' && res.data.root_id
+      ? res.data.root_id
+      : replyInThread ? messageId : undefined;
+    const replySessionId = typeof hookContext?.sessionId === 'string' ? hookContext.sessionId : undefined;
+    const replyProviderContent = typeof res.data?.body?.content === 'string' && res.data.body.content.length > 0
+      ? res.data.body.content
+      : typeof res.data?.content === 'string' && res.data.content.length > 0 ? res.data.content : undefined;
+    const replyVerdict = resolveWireDelivery({
+      larkAppId,
+      operation: 'reply',
+      wireUuid,
+      explicitUuid,
+      requestBody: body,
+      binding: { chatId: replyChatId, rootMessageId: replyRootId, sessionId: replySessionId, msgType },
+      receipt: {
+        messageId: replyId,
+        chatId: typeof res.data?.chat_id === 'string' ? res.data.chat_id : undefined,
+        rootId: typeof res.data?.root_id === 'string' ? res.data.root_id : undefined,
+        content: replyProviderContent,
+      },
+    });
+    if (msgType === 'interactive' && replyVerdict.accept && replyVerdict.writeCard) {
+      recordCardSnapshot(replyId, replyVerdict.content, {
         larkAppId,
         ...(typeof hookContext?.chatId === 'string' ? { chatId: hookContext.chatId } : {}),
       });
     }
     observeOutboundHistoryMessage(
       larkAppId,
-      typeof hookContext?.chatId === 'string' ? hookContext.chatId : res.data?.chat_id,
+      replyChatId,
       replyId,
       body,
       msgType,
       { ...res.data, parent_id: effectiveTargetId },
       hookContext,
-      typeof res.data?.root_id === 'string' && res.data.root_id
-        ? res.data.root_id
-        : replyInThread ? messageId : undefined,
+      replyRootId,
       wireUuid,
       'reply',
+      explicitUuid,
+      replyVerdict,
     );
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,

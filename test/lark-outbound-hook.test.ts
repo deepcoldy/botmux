@@ -42,6 +42,7 @@ import {
   setSessionHistoryLiveObserver,
   type SessionHistoryLiveObservation,
 } from '../src/dashboard/session-history-live-bridge.js';
+import { getCardSnapshotEntry, sessionHistoryCardCache } from '../src/dashboard/session-history-card-cache.js';
 
 describe('Lark outbound hook provider replay suppression', () => {
   it.each(['create', 'reply'] as const)('preserves the provider rejection code from %s for report recovery', async method => {
@@ -78,7 +79,7 @@ describe('Lark outbound hook provider replay suppression', () => {
   it('publishes acknowledged outbound content and session binding to the warm-cache bridge', async () => {
     const observations: SessionHistoryLiveObservation[] = [];
     setSessionHistoryLiveObserver(observation => { observations.push(observation); });
-    await sendMessage('app', 'oc_chat', 'answer', 'text', 'stable-uuid', { sessionId: 'sid' });
+    await sendMessage('app', 'oc_chat', 'answer', 'text', undefined, { sessionId: 'sid' });
     expect(observations).toHaveLength(1);
     expect(observations[0]).toMatchObject({
       kind: 'message', source: 'outbound', larkAppId: 'app', chatId: 'oc_chat', sessionId: 'sid',
@@ -150,11 +151,11 @@ describe('Lark outbound hook provider replay suppression', () => {
     const observations: SessionHistoryLiveObservation[] = [];
     setSessionHistoryLiveObserver(observation => observations.push(observation));
     const uuid = `cross-app-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    // App A first send: provider omits body, request body is the authoritative secret.
-    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_appA' } });
+    // App A first send: provider omits body but confirms the shared chat binding.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_appA', chat_id: 'oc_shared' } });
     await sendMessage('appA', 'oc_shared', 'BOT_A_SECRET_5623', 'text', uuid);
     // App B reuses the identical UUID string; it must recover its OWN body, not A's.
-    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_appB' } });
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_appB', chat_id: 'oc_shared' } });
     await sendMessage('appB', 'oc_shared', 'BOT_B_BODY_5623', 'text', uuid);
 
     expect(observations).toHaveLength(2);
@@ -171,10 +172,10 @@ describe('Lark outbound hook provider replay suppression', () => {
     const observations: SessionHistoryLiveObservation[] = [];
     setSessionHistoryLiveObserver(observation => observations.push(observation));
     const uuid = `cross-op-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_send_op' } });
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_send_op', chat_id: 'oc_chat' } });
     await sendMessage('app', 'oc_chat', 'SEND_BODY_5623', 'text', uuid);
     // Same UUID on the reply API is a distinct operation namespace.
-    mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_reply_op', root_id: 'om_root' } });
+    mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_reply_op', chat_id: 'oc_chat', root_id: 'om_root' } });
     await replyMessage('app', 'om_root', 'REPLY_BODY_5623', 'text', false, uuid, { chatId: 'oc_chat' });
     expect(observations).toHaveLength(2);
     const replyObs = observations[1] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
@@ -186,8 +187,8 @@ describe('Lark outbound hook provider replay suppression', () => {
     const observations: SessionHistoryLiveObservation[] = [];
     setSessionHistoryLiveObserver(observation => observations.push(observation));
     const uuid = `reply-root-asym-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    // First delivery: non-thread reply, no root_id in the receipt.
-    mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_reply_asym' } });
+    // First delivery: non-thread reply, no root_id in the receipt, chat confirmed.
+    mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_reply_asym', chat_id: 'oc_chat' } });
     await replyMessage('app', 'om_target', 'non-thread body', 'text', false, uuid, { chatId: 'oc_chat' });
     // Retry: now in a thread and the receipt carries a new root B.
     mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_reply_asym', root_id: 'om_root_B' } });
@@ -248,6 +249,70 @@ describe('Lark outbound hook provider replay suppression', () => {
       data: { message_id: 'om_cold_b', chat_id: 'oc_A', body: { content: JSON.stringify({ text: 'A_SECRET' }) } },
     });
     await sendMessage('app', 'oc_B', 'B request', 'text', uuid);
+    expect(observations).toHaveLength(0);
+  });
+
+  it('rejects a cold reply echo when only chat matches but the required root is unconfirmed', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `cold-root-only-chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    resetOutboundBodyMemoForTest();
+    const rootSecret = JSON.stringify({ text: 'ROOT_A_SECRET_5623' });
+    // Receipt confirms the chat but omits root_id while the retry targets root B.
+    mocks.reply.mockResolvedValueOnce({
+      code: 0,
+      data: { message_id: 'om_root_a', chat_id: 'oc_chat', body: { content: rootSecret } },
+    });
+    await replyMessage('app', 'om_root_B', 'retry B body', 'text', true, uuid, { chatId: 'oc_chat' });
+    expect(observations).toHaveLength(0);
+  });
+
+  it('does not overwrite an original interactive card snapshot with an unsent retry card', async () => {
+    sessionHistoryCardCache.clear();
+    const uuid = `card-replay-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const cardA = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'ORIGINAL_CARD_A' }] } });
+    const cardB = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'UNSENT_CARD_B' }] } });
+    // Original delivery: provider echoes A and confirms the chat.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_card_replay', chat_id: 'oc_chat', body: { content: cardA } } });
+    await sendMessage('app', 'oc_chat', cardA, 'interactive', uuid);
+    // Replay with a different (never-sent) card B; provider still returns A.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_card_replay', chat_id: 'oc_chat', body: { content: cardA } } });
+    await sendMessage('app', 'oc_chat', cardB, 'interactive', uuid);
+    let snapshot = JSON.stringify(getCardSnapshotEntry('om_card_replay')?.card ?? {});
+    expect(snapshot).toContain('ORIGINAL_CARD_A');
+    expect(snapshot).not.toContain('UNSENT_CARD_B');
+
+    // Replay whose receipt omits the body must not rewrite the snapshot with B.
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_card_replay', chat_id: 'oc_chat' } });
+    await sendMessage('app', 'oc_chat', cardB, 'interactive', uuid);
+    snapshot = JSON.stringify(getCardSnapshotEntry('om_card_replay')?.card ?? {});
+    expect(snapshot).toContain('ORIGINAL_CARD_A');
+    expect(snapshot).not.toContain('UNSENT_CARD_B');
+    sessionHistoryCardCache.clear();
+  });
+
+  it('does not reuse an old memo body when the returned message id changes', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `msgid-change-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_old', chat_id: 'oc_chat' } });
+    await sendMessage('app', 'oc_chat', 'old body', 'text', uuid);
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_new', chat_id: 'oc_chat' } });
+    await sendMessage('app', 'oc_chat', 'new body', 'text', uuid);
+    expect(observations).toHaveLength(2);
+    const second = observations[1] as Extract<SessionHistoryLiveObservation, { kind: 'message' }>;
+    expect(second.message.message_id).toBe('om_new');
+    expect(second.message.body.content).toContain('new body');
+    expect(second.message.body.content).not.toContain('old body');
+  });
+
+  it('fails closed on a cold stable-UUID receipt that returns only the original id', async () => {
+    const observations: SessionHistoryLiveObservation[] = [];
+    setSessionHistoryLiveObserver(observation => observations.push(observation));
+    const uuid = `cold-idonly-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    resetOutboundBodyMemoForTest();
+    mocks.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_original' } });
+    await sendMessage('app', 'oc_chat', 'changed not sent', 'text', uuid);
     expect(observations).toHaveLength(0);
   });
 
