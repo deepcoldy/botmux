@@ -17,7 +17,7 @@ export interface BytedcliGdprDoasPaths {
  * macOS /tmp is a symlink to /private/tmp; the private-directory validator
  * deliberately rejects symlink components, so host paths must be canonicalized
  * before validation and before being passed to DoAs. */
-function canonicalizeBytedcliGdprDirectory(path: string): string {
+export function canonicalizeBytedcliGdprDirectory(path: string): string {
   if (!isAbsolute(path) || resolve(path) !== path) throw new Error('invalid GDPR identity directory');
   const suffix: string[] = [];
   let ancestor = path;
@@ -114,7 +114,11 @@ export function createBytedcliGdprLeaseResolver(machineFile?: string, options: {
       if (!credential || !fresh(credential.expiresAt)) {
         const doas = options.doas;
         if (!doas || !doas.stillCurrent()) throw new BytedcliBrokerError('region_auth_required');
-        ensureBytedcliPrivateDirectory(dirname(machineFile));
+        // Canonicalize the machine-file parent too: on macOS /tmp is a symlink to
+        // /private/tmp and the strict private-dir validator rejects symlink
+        // components. File/lock IO keeps using the operator path (the leaf is
+        // O_NOFOLLOW/pinned and atomic replace is parent-canonicalized).
+        ensureBytedcliPrivateDirectory(canonicalizeBytedcliGdprDirectory(dirname(machineFile)));
         ensureBytedcliPrivateDirectory(doas.identityDirectory);
         ensureBytedcliPrivateDirectory(doas.cacheDirectory);
         // Each caller owns cancellation. A cancelled refresher releases the
@@ -149,7 +153,7 @@ export function createBytedcliGdprLeaseResolver(machineFile?: string, options: {
             if (!fresh(next.expiresAt)) throw new BytedcliBrokerError('region_auth_required');
             // Respect operator changes made while acquisition was in flight.
             if (current ? !current.snapshot.stillCurrent() : exists(machineFile)) throw new BytedcliBrokerError('region_auth_required');
-            ensureBytedcliPrivateDirectory(dirname(machineFile));
+            ensureBytedcliPrivateDirectory(canonicalizeBytedcliGdprDirectory(dirname(machineFile)));
             if (request.signal.aborted) throw new BytedcliBrokerError('cancelled');
             // The pre-rename re-check runs after the temp file's durable fsync,
             // closing the window where an operator replacement during fsync would
