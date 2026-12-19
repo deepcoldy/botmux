@@ -37,6 +37,7 @@ type Props = {
 };
 type ConfigResult = BotMemoryOverview & Pick<BotDefaultsRow, 'compiledWiki'>;
 type Draft = { title: string; body: string; category: BotMemoryCategory };
+type ObservedRun = Pick<BotMemoryCompilerStatus, 'runId' | 'runSeq'>;
 const categories: BotMemoryCategory[] = ['topic', 'preference', 'decision', 'entity', 'pattern'];
 const groups = ['inbox', 'preference', 'topic', 'decision', 'entity', 'pattern'] as const;
 const group = (e: BotMemoryEntrySummary) => (e.kind === 'page' ? (e.category ?? 'topic') : e.kind);
@@ -52,6 +53,15 @@ const idleCompiler: BotMemoryCompilerStatus = {
   lastErrorAt: null,
   lastResult: null,
 };
+function isCompilerRunning(status?: BotMemoryCompilerStatus) {
+  return status?.running ?? (status?.status === undefined ? undefined : status.status === 'running');
+}
+function hasSettled(status: BotMemoryCompilerStatus | undefined, run: ObservedRun): status is BotMemoryCompilerStatus {
+  return !!status && isCompilerRunning(status) === false && (
+    (!!run.runId && status.runId === run.runId) ||
+    (run.runSeq !== undefined && status.runSeq !== undefined && status.runSeq > run.runSeq)
+  );
+}
 function reasonKey(reason?: string) {
   switch (reason) {
     case 'isolated_cli_adapter':
@@ -88,7 +98,9 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
     t = useMemoryText();
   const [overview, setOverview] = useState<BotMemoryOverview>();
   const compiler = overview?.compiler ?? idleCompiler;
-  const running = compiler.status === 'running';
+  const [observedRun, setObservedRun] = useState<ObservedRun>();
+  const running = !!observedRun || isCompilerRunning(compiler) === true;
+  const compilerError = compiler.lastErrorCode ?? compiler.lastError;
   const [error, setError] = useState('');
   const [pageError, setPageError] = useState('');
   const [page, setPage] = useState<BotMemoryPageDetail>();
@@ -104,7 +116,6 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   const [lint, setLint] = useState<LintBotMemoryResult>();
   const [busy, setBusy] = useState('');
   const [actionError, setActionError] = useState('');
-  const observedRun = useRef<Pick<BotMemoryCompilerStatus, 'runSeq' | 'startedAt'>>(null);
   const overviewSeqRef = useRef(0);
   const selectSeqRef = useRef(0);
   const controller = useRef(new AbortController());
@@ -113,17 +124,13 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   const locked = useRef(false);
   const base = '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/memory';
   const dirty =
-    edit &&
-    page &&
-    (edit.body !== page.body || edit.title !== page.title || edit.category !== (page.category ?? 'topic'));
+    !!(adding?.title.trim() || adding?.body.trim()) ||
+    (!!edit && !!page &&
+      (edit.body !== page.body || edit.title !== page.title || edit.category !== (page.category ?? 'topic')));
   function message(e: unknown) {
     if (e instanceof DashboardRequestError && e.body?.error === 'compiler_unavailable')
       return t(reasonKey(e.body.reason));
-    return tr(
-      memoryErrorKey(
-        e instanceof DashboardRequestError ? (e.status === 413 ? 'too_large' : e.body?.error) : undefined,
-      ),
-    );
+    return tr(e instanceof DashboardRequestError ? memoryErrorKey(e.body?.error, e.status) : memoryErrorKey(undefined));
   }
   async function request<T extends { ok: true }>(
     route: string,
@@ -175,8 +182,12 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   async function leave() {
     if (dirty && !(await ask('discard', 'discardHint'))) return false;
     setEdit(undefined);
+    setAdding(undefined);
     setActionError('');
     return true;
+  }
+  function closeDraft() {
+    if (!busy) return leave();
   }
   async function select(next: string) {
     const seq = ++selectSeqRef.current;
@@ -191,37 +202,34 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       if (seq === selectSeqRef.current) setPageError(message(e));
     }
   }
-  function announce(status: BotMemoryCompilerStatus, baseline: NonNullable<typeof observedRun.current>) {
-    if (status.lastError) {
-      toast(tr(memoryErrorKey(status.lastError)), { kind: 'error' });
+  function announce(status: BotMemoryCompilerStatus) {
+    const code = status.lastErrorCode ?? status.lastError;
+    if (code) {
+      toast(tr(memoryErrorKey(code)), { kind: 'error' });
       return;
     }
     const result = status.lastResult;
     if (!result) return;
-    const isNewResult = status.runSeq !== undefined
-      ? baseline.runSeq !== undefined && status.runSeq > baseline.runSeq
-      : baseline.startedAt !== null && Date.parse(result.compiledAt) >= Date.parse(baseline.startedAt);
-    if (!isNewResult) return;
     const summary = !result.changed && (result.processedTraces > 0 || result.skippedTraces > 0)
       ? t('checked')
       : t('compiled', { n: result.processedInbox, m: result.processedTraces, pages: result.touchedPages.length });
     toast(summary, { kind: 'success' });
   }
-  function apply(data: BotMemoryOverview, preferred = '', preservePage = false) {
+  function apply(data: BotMemoryOverview, preferred = '', preservePage = false, run = observedRun) {
     if (!Array.isArray(data.entries) || !data.stats || !data.autoCompile) throw new Error();
     setOverview(data);
     setError('');
     const status = data.compiler;
-    const baseline = observedRun.current;
-    if (status?.status === 'running') {
-      if (!baseline || baseline.startedAt !== status.startedAt) {
-        observedRun.current = { runSeq: status.runSeq, startedAt: status.startedAt };
-      }
-    } else {
-      observedRun.current = null;
+    if (status && isCompilerRunning(status)) {
+      run = { runSeq: run?.runSeq ?? status.runSeq, runId: run?.runId ?? status.runId };
+    } else if (run && hasSettled(status, run)) {
+      run = undefined;
       setLint(undefined);
-      if (active && baseline && status?.status === 'idle') announce(status, baseline);
+      if (active) announce(status);
+    } else if (!run) {
+      setLint(undefined);
     }
+    setObservedRun(run);
     if (preservePage) return;
     const entries = data.entries;
     const next =
@@ -255,7 +263,10 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
     };
   }, []);
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setObservedRun(undefined);
+      return;
+    }
     tab.current = new AbortController();
     if (!edit && !adding && (!locked.current || busy === 'compile')) {
       setOverview(undefined);
@@ -263,15 +274,15 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
     }
     return () => {
       tab.current.abort();
-      observedRun.current = null;
       overviewSeqRef.current++;
       selectSeqRef.current++;
     };
   }, [active]);
   // Read the selection and draft at response time, even if the user switched pages mid-request.
   const receivePoll = useEffectEvent((data: BotMemoryOverview) => {
-    if (active && running && !locked.current)
-      apply(data, path, !!edit || data.compiler?.status === 'running');
+    if (!active || !running || locked.current) return;
+    const waiting = observedRun ? !hasSettled(data.compiler, observedRun) : isCompilerRunning(data.compiler) !== false;
+    apply(data, path, !!edit || !!adding || waiting);
   });
   useEffect(() => {
     if (!active || !running || busy) return;
@@ -303,7 +314,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   }, [dirty]);
   useEffect(() => {
     if (!dirtyRef) return;
-    dirtyRef.current = !!dirty;
+    dirtyRef.current = dirty;
     return () => {
       dirtyRef.current = false;
     };
@@ -424,9 +435,18 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   );
   function compile() {
     return run('compile', async () => {
+      const baseline = overview?.compiler?.runSeq;
       const result = await request<CompileBotMemoryResponse>('/compile', 'POST', {}, tab.current.signal);
-      apply(result.overview, path, true);
-      if (!result.started) toast(t('unchanged'), { kind: 'success' });
+      const status = result.overview.compiler;
+      if (result.started) {
+        apply(result.overview, path, true, {
+          runSeq: baseline,
+          runId: isCompilerRunning(status) || status?.runId !== compiler.runId ? status?.runId : undefined,
+        });
+      } else {
+        apply(result.overview, path, true);
+        if (isCompilerRunning(status) !== true) toast(t('unchanged'), { kind: 'success' });
+      }
     });
   }
   if (!o.enabled || o.needsRepair) {
@@ -557,9 +577,9 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
         </div>
       </header>
       {notice}
-      {compiler.available && !running && compiler.lastError && (
+      {compiler.available && !running && compilerError && (
         <div className="bm-mem-notice" role="alert">
-          <span>{tr(memoryErrorKey(compiler.lastError))}</span>
+          <span>{tr(memoryErrorKey(compilerError))}</span>
           <button disabled={blocked} onClick={compile}>{t('retry')}</button>
         </div>
       )}
@@ -712,9 +732,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
           className="bm-mem-dialog"
           open={active}
           aria-label={t('new')}
-          onRequestClose={() => {
-            if (!busy) setAdding(undefined);
-          }}
+          onRequestClose={closeDraft}
         >
           <fieldset className="bm-mem-stack" disabled={!!busy}>
             <h2>{t('new')}</h2>
@@ -755,12 +773,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
             </label>
             {problem}
             <footer className="bm-mem-row">
-              <button
-                onClick={() => {
-                  setActionError('');
-                  setAdding(undefined);
-                }}
-              >
+              <button onClick={closeDraft}>
                 {t('cancel')}
               </button>
               <button className="bm-mem-primary" disabled={!valid(adding)} onClick={() => save(adding)}>
