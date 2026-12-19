@@ -734,9 +734,15 @@ async function runNodeWithLogs(
       }, 250 + deps.cancelGraceMs);
     }
     function sendClose(): void {
+      if (!worker.connected) return;
       const operation = controller?.beginControl('close').operation;
       if (operation) controller!.controlStarted(operation.operationId);
-      worker.send({ type: 'close', ...(controller ? { sessionCommand: { version: 2, runtime: controller.currentRuntime(), operationId: operation?.operationId } } : {}) });
+      try {
+        worker.send(
+          { type: 'close', ...(controller ? { sessionCommand: { version: 2, runtime: controller.currentRuntime(), operationId: operation?.operationId } } : {}) },
+          () => { /* ignore EPIPE if worker exited before close IPC flushed */ },
+        );
+      } catch { /* worker IPC channel already closed */ }
     }
 
     /** `detail` is the human-readable root cause kept for a failure that
