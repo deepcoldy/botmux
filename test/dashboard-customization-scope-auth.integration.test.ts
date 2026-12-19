@@ -123,19 +123,24 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
     const coManager = { cookie, 'x-botmux-role': 'owner', 'x-botmux-actor': 'on_isolated_manager', 'x-botmux-scopes': 'dashboard:manage' };
     const wecomStore = join(data, 'customizations-wecom', 'state.json');
     const prompt = (value: string) => ({ locale: 'zh', key: 'wecom.task.channel_group', value });
+    const preview = { stage: 'new', locale: 'zh', scenario: { cliId: 'claude-code' } };
     const denied = { ok: false, error: 'wecom_host_admin_required' };
 
     // A platform co-manager passes the general gate (the Feishu scope reads and writes) …
     expect((await send(base, 'GET', '/api/customization', coManager)).status).toBe(200);
+    expect((await send(base, 'POST', '/api/customization/preview', { ...coManager, origin: base }, preview)).status).toBe(200);
     expect((await send(base, 'PUT', '/api/customization/prompt', { ...coManager, origin: base }, { locale: 'zh', key: 'ai.routing.intro', value: 'CO' })).status).toBe(200);
     // … but is not told the WeCom scope exists, and cannot write it even with its own CSRF token.
     const coCsrf = await csrfFor(base, coManager);
     expect(await send(base, 'GET', '/api/customization?scope=wecom', coManager)).toEqual({ status: 403, body: denied });
     expect(await send(base, 'GET', '/api/customization/export?scope=wecom', coManager)).toEqual({ status: 403, body: denied });
+    expect(await send(base, 'POST', '/api/customization/preview?scope=wecom', { ...coManager, origin: base, 'x-botmux-csrf': coCsrf }, preview))
+      .toEqual({ status: 403, body: denied });
     expect(await send(base, 'PUT', '/api/customization/prompt?scope=wecom', { ...coManager, origin: base, 'x-botmux-csrf': coCsrf }, prompt('FROM_CO_MANAGER')))
       .toEqual({ status: 403, body: denied });
     // An anonymous visitor (public read-only Dashboard) stays at the gate for both scopes.
     expect((await send(base, 'GET', '/api/customization', {})).status).toBe(401);
+    expect((await send(base, 'POST', '/api/customization/preview', {}, preview)).status).toBe(401);
     const anonymous = await send(base, 'GET', '/api/customization?scope=wecom', {});
     expect(anonymous.status).toBe(401);
     expect(JSON.stringify(anonymous.body)).not.toContain('wecom.task');
@@ -147,8 +152,16 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
       .toEqual({ status: 403, body: { ok: false, error: 'control_csrf_invalid' } });
     expect(await send(base, 'PUT', '/api/customization/prompt?scope=wecom', hostAdmin, prompt('NO_ORIGIN')))
       .toEqual({ status: 403, body: { ok: false, error: 'control_origin_forbidden' } });
+    expect(await send(base, 'POST', '/api/customization/preview?scope=wecom', { ...hostAdmin, origin: base }, preview))
+      .toEqual({ status: 403, body: { ok: false, error: 'control_csrf_invalid' } });
     expect(existsSync(wecomStore)).toBe(false);
     const csrf = await csrfFor(base, hostAdmin);
+    const readOnly = await send(base, 'POST', '/api/customization/preview?scope=wecom', { ...hostAdmin, origin: base, 'x-botmux-csrf': csrf }, {
+      ...preview, draftOverrides: { 'wecom.task.channel_group': 'DRAFT_ONLY' },
+    });
+    expect(readOnly.status).toBe(200);
+    expect(JSON.stringify(readOnly.body)).toContain('DRAFT_ONLY');
+    expect(existsSync(wecomStore)).toBe(false);
     const written = await send(base, 'PUT', '/api/customization/prompt?scope=wecom', { ...hostAdmin, origin: base, 'x-botmux-csrf': csrf }, prompt('FROM_HOST_ADMIN'));
     expect(written.status).toBe(200);
     expect(JSON.parse(readFileSync(wecomStore, 'utf8')).promptOverrides).toEqual({ zh: { 'wecom.task.channel_group': 'FROM_HOST_ADMIN' } });

@@ -11,6 +11,7 @@
  * lines became editable.
  */
 import { customizationEnabled, readCustomizationState } from '../../../services/customization-store.js';
+import { promptPreviewText } from '../../../i18n/prompt-preview-context.js';
 import {
   WECOM_GATEWAY_LINE_FACTORY,
   WECOM_GATEWAY_LINE_LOCALE,
@@ -19,6 +20,8 @@ import {
 
 /** The effective text of a gateway line. */
 export function wecomPromptLine(key: WecomGatewayLineKey): string {
+  const preview = promptPreviewText(key, WECOM_GATEWAY_LINE_LOCALE, WECOM_GATEWAY_LINE_FACTORY[key]);
+  if (preview !== undefined) return preview;
   let template: string | undefined;
   try {
     if (customizationEnabled('wecom')) {

@@ -64,6 +64,7 @@ describe('customization API scope', () => {
         ['PUT', '/api/customization/prompt', { locale: 'zh', key: 'ai.routing.hidden_context_defense', value: 'x' }],
         ['PUT', '/api/customization/enabled', { enabled: false }],
         ['POST', '/api/customization/reset-all', undefined],
+        ['POST', '/api/customization/preview', { stage: 'new', locale: 'zh', scenario: { cliId: 'claude-code' } }],
       ] as const) {
         const r = await call(method, `${path}${query}`, body);
         expect(r.handled).toBe(true);
@@ -197,6 +198,7 @@ describe('customization API: the WeCom scope is the host admin\'s', () => {
     ['POST', '/api/customization/reset-all'],
     ['POST', '/api/customization/rollback', { id: 'snap_x' }],
     ['POST', '/api/customization/import', { json: '{}' }],
+    ['POST', '/api/customization/preview', { stage: 'new', locale: 'zh', scenario: { cliId: 'claude-code' } }],
   ];
 
   it('answers 403 wecom_host_admin_required on every route, reads included, to anyone else', async () => {

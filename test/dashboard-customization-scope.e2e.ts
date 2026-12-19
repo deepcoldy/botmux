@@ -54,6 +54,7 @@ type ApiResult = {status: number; headers: Record<string, string>; body: string}
 
 /** Hand one browser request to the real customization API, in process, as the host admin. */
 async function realApi(method: string, url: URL, body: string | undefined, csrf?: string): Promise<ApiResult> {
+  if (method === 'GET' && url.pathname === '/api/bots') return {status: 200, headers: {'content-type': 'application/json'}, body: '{"bots":[]}'};
   const out: ApiResult = {status: 0, headers: {}, body: ''};
   const res = {
     writeHead(status: number, headers?: Record<string, string>) { out.status = status; out.headers = headers ?? {}; return res; },
@@ -102,6 +103,7 @@ async function openPage(width: number, roster: {lark?: number; wecom?: number}, 
   page.setDefaultTimeout(8000);
   await page.goto(`${origin}/#/customization`);
   await page.locator('.cz-stage-tab').first().waitFor();
+  await page.locator('.cz-preview-total').waitFor({state: 'attached'});
   await page.mouse.move(0, 0);
   return {page, calls, errors};
 }
@@ -119,14 +121,35 @@ async function capture(page: Page, name: string): Promise<void> {
 
 const scopeTab = (page: Page, label: '飞书' | '企业微信') => page.locator('.cz-scope-tabs [role=tab]', {hasText: label});
 const row = (page: Page, key: string) => page.locator('.cz-frag', {has: page.locator('.cz-frag-key', {hasText: key})});
+const mutationCalls = (calls: ApiCall[]) => calls.filter(call => call.method !== 'GET' && !call.path.startsWith('/api/customization/preview'));
+const previewCalls = (calls: ApiCall[], scope?: 'wecom') => calls.filter(call => call.path.startsWith('/api/customization/preview') && (scope ? urlScope(call.path) === scope : !urlScope(call.path)));
+const urlScope = (path: string) => new URL(`http://x${path}`).searchParams.get('scope') ?? undefined;
 const DEFENSE = 'ai.routing.hidden_context_defense'; // listed by both scopes
 const publishRoster = (page: Page, count: number) => page.evaluate(n => (window as unknown as {__publishRoster: (p: string, c: number) => void}).__publishRoster('wecom', n), count);
+async function confirmDiscardIfPresent(page: Page): Promise<void> {
+  const button = page.locator('.confirm-modal-dialog[open] .btn-danger');
+  if (await button.count()) await button.click();
+}
+async function revealRow(page: Page, key: string): Promise<void> {
+  if (await row(page, key).count()) return;
+  const drawer = page.locator('.cz-inactive-toggle');
+  if (await drawer.count()) await drawer.click();
+  const target = row(page, key);
+  await target.waitFor();
+  const jump = target.locator('button', {hasText: '切到此场景预览'});
+  if (await jump.count()) {
+    await jump.click();
+    await row(page, key).waitFor();
+  }
+}
 async function toWecom(page: Page): Promise<void> {
   await scopeTab(page, '企业微信').click();
+  await confirmDiscardIfPresent(page);
   await page.locator('.cz-scope-note').waitFor();
 }
 async function toFeishu(page: Page): Promise<void> {
   await scopeTab(page, '飞书').click();
+  await confirmDiscardIfPresent(page);
   await page.locator('.cz-stage-tab', {hasText: '内置 Skill'}).waitFor();
 }
 
@@ -172,6 +195,8 @@ describe('customization page with a WeCom connection', () => {
     for (const label of stages) {
       if (label.includes('内置 Skill')) continue;
       await page.locator('.cz-stage-tab', {hasText: label.replace(/\d+$/, '')}).first().click();
+      const drawer = page.locator('.cz-inactive-toggle');
+      if (await drawer.count()) await drawer.click();
       for (const key of await page.locator('.cz-frag-key').allTextContents()) keys.add(key);
     }
     return [...keys];
@@ -183,17 +208,18 @@ describe('customization page with a WeCom connection', () => {
       const tabs = page.locator('.cz-scope-tabs [role=tab]');
       expect(await tabs.allTextContents()).toEqual(['飞书', '企业微信']);
       expect(await page.locator('.cz-scope-tab-on').textContent()).toBe('飞书');
-      expect(calls.map(call => `${call.method} ${call.path}`)).toEqual(['GET /api/customization']);
+      expect(calls.filter(call => call.method === 'GET' && call.path === '/api/customization')).toHaveLength(1);
+      expect(previewCalls(calls)).toHaveLength(1);
       expect(await page.locator('.cz-stage-tab', {hasText: '内置 Skill'}).count()).toBe(1);
 
       await toWecom(page);
-      expect(calls.at(-1)).toEqual({method: 'GET', path: '/api/customization?scope=wecom'});
+      expect(calls.filter(call => call.method === 'GET' && call.path === '/api/customization?scope=wecom')).toHaveLength(1);
       expect(await page.locator('.cz-scope-note').textContent()).toContain('Bot 配置');
       expect(await page.locator('.cz-stage-tab', {hasText: '内置 Skill'}).count()).toBe(0);
       expect((await listedKeys(page)).sort()).toEqual((await wecomKeys()).sort());
 
       await toFeishu(page);
-      expect(calls.at(-1)).toEqual({method: 'GET', path: '/api/customization'});
+      expect(calls.filter(call => call.method === 'GET' && call.path === '/api/customization')).toHaveLength(2);
       expect(await page.locator('.cz-scope-note').count()).toBe(0);
       expect(errors).toEqual([]);
     } finally {
@@ -225,6 +251,7 @@ describe('customization page with a WeCom connection', () => {
       await toWecom(page);
       // Even with the EN locale open, a Chinese-only gateway line edits its zh text.
       await page.locator('.cz-tab', {hasText: 'EN'}).click();
+      await revealRow(page, 'wecom.task.channel_private');
       const line = row(page, 'wecom.task.channel_private');
       expect(await line.locator('.cz-chip', {hasText: '仅 ZH'}).count()).toBe(1);
       await line.locator('.cz-frag-text').click();
@@ -248,7 +275,7 @@ describe('customization page with a WeCom connection', () => {
     try {
       await toWecom(page);
       expect(await page.locator('a', {hasText: '导出 bundle'}).getAttribute('href')).toBe('/api/customization/export?scope=wecom');
-      const writes = () => calls.filter(call => call.method !== 'GET');
+      const writes = () => mutationCalls(calls);
 
       await page.locator('.cz-master-switch').click();
       await page.locator('.cz-dim-off').waitFor();
@@ -280,6 +307,8 @@ describe('customization page with a WeCom connection', () => {
         `POST /api/customization/reset-all?scope=wecom ${CSRF}`,
         `POST /api/customization/rollback?scope=wecom ${CSRF}`,
       ]);
+      expect(previewCalls(calls, 'wecom').length).toBeGreaterThan(0);
+      expect(previewCalls(calls, 'wecom').every(call => call.csrf === CSRF)).toBe(true);
       expect(stateOf('customizations')).toBeNull();
       expect(errors).toEqual([]);
     } finally {
@@ -299,7 +328,7 @@ describe('customization page with a WeCom connection', () => {
       await row(page, DEFENSE).locator('textarea').fill('TYPED_ON_FEISHU_TAB');
       await toWecom(page);
       expect(await row(page, DEFENSE).locator('textarea').count()).toBe(0);
-      expect(calls.filter(call => call.method !== 'GET')).toEqual([]);
+      expect(mutationCalls(calls)).toEqual([]);
     } finally {
       await page.close();
     }
@@ -332,7 +361,7 @@ describe('customization page with a WeCom connection', () => {
       await publishRoster(page, 0);
       await dialog.waitFor({state: 'detached'}).catch(() => {});
       expect(await page.locator('.confirm-modal-dialog[open]').count()).toBe(0);
-      expect(calls.filter(call => call.method !== 'GET')).toEqual([]);
+      expect(mutationCalls(calls)).toEqual([]);
     } finally {
       await page.close();
     }
@@ -369,6 +398,7 @@ describe('customization page with a WeCom connection', () => {
       await toFeishu(page);
       slowWecomReads = true;
       await toWecom(page); // the cached WeCom set shows at once; its reload is in flight
+      await revealRow(page, 'wecom.task.channel_private');
       const line = row(page, 'wecom.task.channel_private');
       await line.locator('.cz-frag-text').click();
       await line.locator('textarea').fill('SAVED_DURING_RELOAD');
@@ -421,6 +451,7 @@ describe('customization page with a WeCom connection', () => {
     });
     try {
       await toWecom(page);
+      await revealRow(page, 'wecom.task.channel_private');
       const line = row(page, 'wecom.task.channel_private');
       await line.locator('.cz-frag-text').click();
       await line.locator('textarea').fill('IN_FLIGHT_SAVE');
@@ -430,7 +461,58 @@ describe('customization page with a WeCom connection', () => {
       expect(await page.locator('.cz-frag-key', {hasText: 'wecom.task'}).count()).toBe(0);
       expect(await page.locator('.cz-chip-mod').count()).toBe(0);
       await toWecom(page);
+      await revealRow(page, 'wecom.task.channel_private');
       await expect.poll(() => row(page, 'wecom.task.channel_private').locator('.cz-chip-mod').count()).toBe(1);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+describe('customization scenario workbench in a real browser', () => {
+  beforeEach(() => {
+    rmSync(join(dataDir(), 'customizations'), {recursive: true, force: true});
+    invalidateCustomizationCache();
+  });
+
+  it('uses real three-channel output, switches transcript and previews an unsaved draft without a store write', async () => {
+    const {page, errors} = await openPage(1440, {lark: 1, wecom: 0});
+    try {
+      await page.locator('[data-channel-kind=system-prompt]').waitFor();
+      expect(await page.locator('[data-channel-kind=hook-additional-context]').count()).toBe(1);
+      expect(await page.locator('[data-channel-kind=pty-inline]').count()).toBe(1);
+      expect(await row(page, 'ai.routing.intro').getAttribute('data-scenario-active')).toBe('true');
+      expect(await row(page, 'ai.routing.intro_transcript').count()).toBe(0);
+      await capture(page, 'workbench-claude-send-light-1440');
+
+      await page.locator('.cz-inactive-toggle').click();
+      await row(page, 'ai.routing.intro_transcript').locator('button', {hasText: '切到此场景预览'}).click();
+      await row(page, 'ai.routing.intro_transcript').waitFor();
+      await expect.poll(() => row(page, 'ai.routing.intro_transcript').getAttribute('data-scenario-active')).toBe('true');
+      await row(page, 'ai.routing.intro_transcript').locator('.cz-frag-text').click();
+      await row(page, 'ai.routing.intro_transcript').locator('textarea').fill('E2E_UNSAVED_TRANSCRIPT_DRAFT');
+      await page.locator('.cz-channel-text', {hasText: 'E2E_UNSAVED_TRANSCRIPT_DRAFT'}).waitFor();
+      await page.locator('.cz-draft-badge', {hasText: '含未保存草稿预览'}).waitFor();
+      expect(stateOf('customizations')).toBeNull();
+      await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+      await capture(page, 'workbench-claude-transcript-draft-dark-1440');
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps the narrow-screen preview tab free of horizontal overflow', async () => {
+    const {page, errors} = await openPage(375, {lark: 1, wecom: 0});
+    try {
+      expect(await page.locator('.cz-preview').isVisible()).toBe(false);
+      await page.locator('.cz-mobile-workbench-tabs [role=tab]', {hasText: '最终效果'}).click();
+      expect(await page.locator('.cz-preview').isVisible()).toBe(true);
+      await page.locator('[data-channel-kind=system-prompt]').waitFor();
+      await capture(page, 'workbench-preview-light-375');
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      expect(overflow).toBeLessThanOrEqual(1);
+      expect(errors).toEqual([]);
     } finally {
       await page.close();
     }
