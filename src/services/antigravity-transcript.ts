@@ -522,11 +522,12 @@ export interface AntigravityTranscriptState {
    *  finish the work; send_message does not re-arm this wait because it does
    *  not promise a reply. An array keeps carried worker state serializable. */
   pendingSubagentIds?: string[];
-  /** Turn-scoped IDs of ordinary background tasks forcibly released by the
+  /** IDs of ordinary background tasks/subagents forcibly released by the
    *  summary-DB idle reconciliation. They are excluded from the pending
-   *  predicate and their late still-running/terminal notifications are
-   *  isolated in SYSTEM_MESSAGE routing so they cannot be mis-paired onto a
-   *  newer anonymous task. Dropped on the next explicit USER_INPUT. */
+   *  predicate and their late still-running/terminal callbacks are isolated in
+   *  SYSTEM_MESSAGE routing so they cannot be mis-paired onto a newer task.
+   *  Carried across explicit USER_INPUT as well (deduped) so a stale callback
+   *  from an older turn cannot settle the next turn's new wait. */
   releasedOrphanTaskIds?: string[];
   /** Daemon task IDs intentionally excluded from turn-blocking waits. Their
    *  completion/scheduled notifications must not settle an anonymous command. */
@@ -1183,6 +1184,7 @@ export function clearOrphanedAntigravityPendingTasks(
   // notifications instead of mis-pairing them onto a newer anonymous task.
   const released = new Set<string>(state.releasedOrphanTaskIds ?? []);
   for (const id of state.pendingTaskIds ?? []) released.add(id);
+  for (const id of state.pendingSubagentIds ?? []) released.add(id);
   for (const run of state.taskRuns ?? []) {
     if (run.taskId) released.add(run.taskId);
   }
@@ -1374,24 +1376,60 @@ function hasUnresolvedRecoveredTask(state: AntigravityTranscriptState): boolean 
   return unresolvedRecoveredTaskIds(state).length > 0;
 }
 
+/** Structured canonical pending-marker components. */
+export interface PendingMarkerComponents {
+  taskIds: string[];
+  subagentIds: string[];
+  anonymous: boolean;
+  recoveredIds: string[];
+}
+
+export function pendingMarkerComponents(
+  state: AntigravityTranscriptState | undefined,
+): PendingMarkerComponents {
+  return {
+    taskIds: [...(state?.pendingTaskIds ?? [])].sort(),
+    subagentIds: [...(state?.pendingSubagentIds ?? [])].sort(),
+    anonymous: state?.hasPendingAnonymousTask === true
+      || (state?.hasPendingTask === true && (state?.pendingTaskIds?.length ?? 0) === 0),
+    recoveredIds: unresolvedRecoveredTaskIds(state ?? {}),
+  };
+}
+
 /** Canonical, order-independent identity of EVERY turn-blocking pending marker:
  *  identified command tasks, subagents, the anonymous-task flag, and unresolved
  *  recovered command IDs. Compact/full consensus and bridge-state matching must
  *  compare this whole identity — comparing only active `pendingTaskIds` misses
  *  subagent / anonymous / recovered divergences. */
 export function pendingMarkerIdentity(state: AntigravityTranscriptState | undefined): string {
-  if (!state) return '{}';
-  const taskIds = [...(state.pendingTaskIds ?? [])].sort();
-  const subagentIds = [...(state.pendingSubagentIds ?? [])].sort();
-  const recoveredIds = unresolvedRecoveredTaskIds(state);
-  const anonymous = state.hasPendingAnonymousTask === true
-    || (state.hasPendingTask === true && (state.pendingTaskIds?.length ?? 0) === 0);
-  return JSON.stringify({
-    t: taskIds,
-    s: subagentIds,
-    a: anonymous ? 1 : 0,
-    r: recoveredIds,
-  });
+  return JSON.stringify(pendingMarkerComponents(state));
+}
+
+/** Component-level subset coverage (see pendingMarkersCoveredBy). */
+export function pendingMarkersCovered(
+  bridge: PendingMarkerComponents,
+  disk: PendingMarkerComponents,
+): boolean {
+  const diskTasks = new Set(disk.taskIds);
+  const diskSubs = new Set(disk.subagentIds);
+  const diskRecovered = new Set(disk.recoveredIds);
+  if (!bridge.taskIds.every(id => diskTasks.has(id))) return false;
+  if (!bridge.subagentIds.every(id => diskSubs.has(id))) return false;
+  if (!bridge.recoveredIds.every(id => diskRecovered.has(id))) return false;
+  if (bridge.anonymous && !disk.anonymous) return false;
+  return true;
+}
+
+/** Whether every marker the bridge currently holds is corroborated by the disk
+ *  view. The disk view may additionally contain older markers the bridge already
+ *  released (their stale RUNNING records remain in the append-only transcript),
+ *  so this is a subset/coverage check rather than exact identity equality. A
+ *  bridge marker absent from disk is a forward skew and fails. */
+export function pendingMarkersCoveredBy(
+  bridge: AntigravityTranscriptState | undefined,
+  disk: AntigravityTranscriptState | undefined,
+): boolean {
+  return pendingMarkersCovered(pendingMarkerComponents(bridge), pendingMarkerComponents(disk));
 }
 
 function cloneTimerCondition(condition: AntigravityTimerCondition): AntigravityTimerCondition {
@@ -2473,8 +2511,13 @@ function foldRecord(
     const text = unwrapAntigravityUserInput(raw);
     // Turn-scoped waits reset at an explicit input, but daemon identity must
     // survive so a late notification from an older turn cannot settle a new
-    // anonymous ordinary wait.
+    // anonymous ordinary wait. Released-orphan IDs likewise survive the new
+    // input so a stale notification for a forcibly-released task is still
+    // isolated and cannot clear the next turn's newer anonymous task.
     const carriedDaemonIds = ignoredDaemonTaskState(state);
+    const carriedReleasedIds = state.releasedOrphanTaskIds?.length
+      ? { releasedOrphanTaskIds: [...new Set(state.releasedOrphanTaskIds)] }
+      : {};
     if (text) {
       const nextEventTurn = adoptMode ? { sourceTurnId: uuid } : {};
       const nextState = {
@@ -2486,7 +2529,7 @@ function foldRecord(
         ...(step !== undefined ? { logicalStep: step } : {}),
         ...(adoptMode ? { inputTextAliases: [] } : {}),
       });
-      return { ...nextState, ...carriedDaemonIds };
+      return { ...nextState, ...carriedDaemonIds, ...carriedReleasedIds };
     }
     return carriedDaemonIds;
   }
@@ -3699,6 +3742,8 @@ export interface AntigravityTailScan {
   pendingTaskIds?: string[];
   /** Canonical full pending-marker identity (tasks/subagents/anonymous/recovered). */
   pendingIdentity?: string;
+  /** Structured pending markers for subset coverage matching. */
+  pendingMarkers?: PendingMarkerComponents;
 }
 
 function sortedStepIndices(records: any[]): number[] {
@@ -3832,6 +3877,7 @@ function scanTranscriptTailForPendingTasks(
             tailLength: bytesRead,
             pendingTaskIds: state.pendingTaskIds,
             pendingIdentity: pendingMarkerIdentity(state),
+            pendingMarkers: pendingMarkerComponents(state),
           };
         }
         if (chunkSize >= stats.size) return { bounded: false, pending: false };
@@ -3865,6 +3911,7 @@ function scanTranscriptTailForPendingTasks(
         ),
         pendingTaskIds: state.pendingTaskIds,
         pendingIdentity: pendingMarkerIdentity(state),
+        pendingMarkers: pendingMarkerComponents(state),
       };
     } finally {
       closeSync(fd);
@@ -3918,6 +3965,12 @@ export function confirmAntigravityOrphanScan(
   if (!scan.pending) return false;
   if (scan.hasUnparseableTail) return false;
   if (!currentTurnStepsComplete(scan)) return false;
+  // Anonymous waits carry no stable task/subagent id, so a late unidentified
+  // completion cannot be attributed to the old anonymous orphan vs a newer one.
+  // Never auto-release that class: keep the pre-feature fail-closed behavior
+  // rather than risk clearing a newer anonymous task. Identified tasks and
+  // subagents are still released via their durable released-ID provenance.
+  if (scan.pendingMarkers?.anonymous) return false;
   if (!isAntigravityConversationFullyIdleInSummaryDb(transcriptPath, {
     maxStepIndex: scan.maxStepIndex,
     currentUserInputStep: scan.currentUserInputStep,
@@ -3988,6 +4041,8 @@ export interface AntigravityOrphanEvaluation {
   pendingTaskIds?: string[];
   /** Canonical full pending-marker identity. */
   pendingIdentity?: string;
+  /** Structured pending markers for bridge subset coverage. */
+  pendingMarkers?: PendingMarkerComponents;
 }
 
 function decideBoundedScan(transcriptPath: string, scan: AntigravityTailScan): AntigravityOrphanEvaluation {
@@ -3996,6 +4051,7 @@ function decideBoundedScan(transcriptPath: string, scan: AntigravityTailScan): A
     currentUserInputStep: scan.currentUserInputStep,
     pendingTaskIds: scan.pendingTaskIds,
     pendingIdentity: scan.pendingIdentity,
+    pendingMarkers: scan.pendingMarkers,
   };
   if (!scan.pending) return { decided: true, pending: false, confirmed: false, ...identity };
   const confirmed = confirmAntigravityOrphanScan(transcriptPath, scan);
@@ -4085,7 +4141,24 @@ function evaluateAntigravityTranscriptOrphanUnsafe(transcriptPath: string): Anti
     if (siblingStat.size > 0) {
       const primaryEval = evaluateSingleLogOrphan(transcriptPath);
       const siblingEval = evaluateSingleLogOrphan(siblingPath);
-      return reconcileCompactFullConsensus(primaryEval, siblingEval);
+      const consensus = reconcileCompactFullConsensus(primaryEval, siblingEval);
+      if (consensus.confirmed) {
+        // Re-verify both frontiers after the evaluations close the cross-view
+        // write-skew window: a task appended to one log while the other was
+        // being confirmed would otherwise leave the stale release valid.
+        const rePrimary = evaluateSingleLogOrphan(transcriptPath);
+        const reSibling = evaluateSingleLogOrphan(siblingPath);
+        const reConsensus = reconcileCompactFullConsensus(rePrimary, reSibling);
+        if (
+          !reConsensus.confirmed
+          || reConsensus.maxStepIndex !== consensus.maxStepIndex
+          || reConsensus.pendingIdentity !== consensus.pendingIdentity
+        ) {
+          return INCONCLUSIVE_ORPHAN;
+        }
+        return reConsensus;
+      }
+      return consensus;
     }
   }
   return evaluateSingleLogOrphan(transcriptPath);
@@ -4138,6 +4211,7 @@ export function evaluateAntigravityOrphanReleaseEvidence(
     currentUserInputStep: evaluation.currentUserInputStep,
     pendingTaskIds: evaluation.pendingTaskIds,
     pendingIdentity: evaluation.pendingIdentity,
+    pendingMarkers: evaluation.pendingMarkers,
   };
 }
 

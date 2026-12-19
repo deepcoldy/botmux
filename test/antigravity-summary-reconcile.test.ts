@@ -19,7 +19,9 @@ import {
   hasAntigravityPendingTasks,
   hasAntigravityTranscriptPendingTasks,
   isAntigravityConversationFullyIdleInSummaryDb,
+  pendingMarkerComponents,
   pendingMarkerIdentity,
+  pendingMarkersCovered,
   resolveAntigravitySummaryDbLocation,
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
@@ -1304,5 +1306,76 @@ describe('Antigravity summary DB reconciliation for orphaned RUNNING tasks', () 
     // (the scan read failure must not be swallowed as "no pending").
     const fullDir = compactPath.replace('transcript.jsonl', 'transcript_full.jsonl');
     expect(hasAntigravityTranscriptPendingTasks(fullDir)).toBe(true);
+  });
+
+  it('carries released IDs across a new USER_INPUT so an old callback cannot clear the new turn', () => {
+    const { transcriptPath } = makeFixture('transcript_full.jsonl');
+    const taskA = `${CONV_ID}/task-A`;
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: `task id: ${taskA}\n` }),
+    ].join(''));
+    let offset = 0;
+    let drained = drainAntigravityTranscript(transcriptPath, offset, {}, {});
+    offset = drained.newOffset;
+    let state = clearOrphanedAntigravityPendingTasks(drained.state);
+
+    appendFileSync(transcriptPath, line({ step_index: 10, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'next' }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(state.releasedOrphanTaskIds).toContain(taskA);
+
+    appendFileSync(transcriptPath, line({
+      step_index: 11, type: 'GENERIC', status: 'RUNNING',
+      content: 'Tool is running as a background task\nTask Description: anon-B\n',
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    offset = drained.newOffset;
+    state = drained.state;
+    expect(state.hasPendingAnonymousTask).toBe(true);
+
+    appendFileSync(transcriptPath, line({
+      step_index: 12, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+      content: `[Message] sender=${taskA} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskA}" finished code 0`,
+    }));
+    drained = drainAntigravityTranscript(transcriptPath, offset, state, {});
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    expect(drained.state.hasPendingAnonymousTask).toBe(true);
+  });
+
+  it('includes released subagent ids in provenance and refuses anonymous-only DB release', () => {
+    const cleared = clearOrphanedAntigravityPendingTasks({
+      hasPendingTask: true,
+      pendingSubagentIds: ['sub-A'],
+      pendingTaskIds: [],
+    } as AntigravityTranscriptState);
+    expect(cleared.releasedOrphanTaskIds).toContain('sub-A');
+
+    // An anonymous-only pending marker is not DB-released (no stable identity).
+    const { appDataDir, transcriptPath } = makeFixture();
+    // A STEP-INDEXED anonymous RUNNING has no stable id. Alignment alone would
+    // accept it (runningStep is set); the anonymous gate must refuse release.
+    writeFileSync(transcriptPath, [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      line({ step_index: 1, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task\nTask Description: anon\n' }),
+    ].join(''));
+    createSummaryDb(appDataDir, {
+      stepCount: 2, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: 0, lastUserInputStepIndex: -1,
+    });
+    expect(hasAntigravityTranscriptPendingTasks(transcriptPath)).toBe(true);
+  });
+
+  it('covers bridge markers by disk subset, allowing older released markers on disk', () => {
+    const C = CONV_ID;
+    const disk: AntigravityTranscriptState = { pendingTaskIds: [`${C}/task-A`, `${C}/task-B`] };
+    const bridgeSecond: AntigravityTranscriptState = { pendingTaskIds: [`${C}/task-B`] };
+    expect(pendingMarkersCovered(
+      pendingMarkerComponents(bridgeSecond), pendingMarkerComponents(disk),
+    )).toBe(true);
+    const bridgeAhead: AntigravityTranscriptState = { pendingTaskIds: [`${C}/task-C`] };
+    expect(pendingMarkersCovered(
+      pendingMarkerComponents(bridgeAhead), pendingMarkerComponents(disk),
+    )).toBe(false);
   });
 });

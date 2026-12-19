@@ -73,7 +73,9 @@ import {
   clearOrphanedAntigravityPendingTasks,
   confirmAntigravityOrphanRelease,
   evaluateAntigravityOrphanReleaseEvidence,
+  pendingMarkerComponents,
   pendingMarkerIdentity,
+  pendingMarkersCovered,
   drainAntigravityTranscript,
   findCompletedAntigravityTurnIdsPaired,
   isAntigravityConversationFullyIdleInSummaryDb,
@@ -924,6 +926,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'confirmAntigravityOrphanRelease') return confirmAntigravityOrphanRelease;
     if (key === 'evaluateAntigravityOrphanReleaseEvidence') return evaluateAntigravityOrphanReleaseEvidence;
     if (key === 'pendingMarkerIdentity') return pendingMarkerIdentity;
+    if (key === 'pendingMarkerComponents') return pendingMarkerComponents;
+    if (key === 'pendingMarkersCovered') return pendingMarkersCovered;
     if (key === 'isAntigravityConversationFullyIdleInSummaryDb') return isAntigravityConversationFullyIdleInSummaryDb;
     if (key === 'inspectAntigravityConversationIdByPid') return inspectAntigravityConversationIdByPid;
     if (key === 'findAttestedAntigravityConversationId') return findAttestedAntigravityConversationId;

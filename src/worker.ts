@@ -778,7 +778,8 @@ import {
   clearAntigravityTranscriptTurnState,
   clearOrphanedAntigravityPendingTasks,
   evaluateAntigravityOrphanReleaseEvidence,
-  pendingMarkerIdentity,
+  pendingMarkerComponents,
+  pendingMarkersCovered,
   countAntigravityUserInputMatches,
   hashAntigravitySubmittedText,
   isSameAntigravityConversation,
@@ -24769,14 +24770,21 @@ function reconcileAntigravityBridgePendingWithSummaryDb(): boolean {
   if (typeof evaluateAntigravityOrphanReleaseEvidence !== 'function') return false;
   const evidence = evaluateAntigravityOrphanReleaseEvidence(codexBridgeRolloutPath);
   if (!evidence.confirmed) return false;
-  // The corroborated disk frontier must be the SAME one the bridge captured.
-  // A compact/full reverse skew (bridge ahead of the confirmed log) must not
-  // clear the newer in-memory pending identity. Compare the canonical full
-  // pending-marker identity (tasks + subagents + anonymous + recovered), not
-  // only active pendingTaskIds.
-  if (evidence.maxStepIndex !== state.transcriptMaxStepIndex) return false;
-  if (evidence.currentUserInputStep !== state.currentUserInputStep) return false;
-  if (pendingMarkerIdentity(state) !== evidence.pendingIdentity) return false;
+  // The corroborated disk frontier must cover the SAME markers the bridge
+  // currently holds. Use subset coverage rather than exact identity equality:
+  // the append-only disk log still contains older markers the bridge already
+  // released (e.g. a first orphan A before a second orphan B). A bridge marker
+  // absent from disk is a forward skew and must refuse.
+  if (evidence.maxStepIndex !== undefined
+    && state.transcriptMaxStepIndex !== undefined
+    && evidence.maxStepIndex < state.transcriptMaxStepIndex) return false;
+  if (evidence.currentUserInputStep !== undefined
+    && state.currentUserInputStep !== undefined
+    && evidence.currentUserInputStep !== state.currentUserInputStep) return false;
+  if (evidence.pendingMarkers
+    && !pendingMarkersCovered(pendingMarkerComponents(state), evidence.pendingMarkers)) {
+    return false;
+  }
   structuredBridgeDriverState = clearOrphanedAntigravityPendingTasks(state);
   log(`Antigravity summary DB confirmed fully idle at step_count=${(state.transcriptMaxStepIndex ?? -1) + 1} — released orphaned transcript pending wait`);
   return true;
@@ -25142,6 +25150,20 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
   const baseline = antigravityFooterTurnBaseline;
   const active = activeTurnAuthority.snapshot();
   const transcriptPath = resolvedTranscriptPath ?? baseline?.transcriptPath;
+  // Direct-send / baseline disk path must honor the same per-turn footer latch
+  // as the bridge reconcile path: a positive footer observation set the hold
+  // (via the shared maintainer), and an occluded frame must not release it.
+  try {
+    const queue = typeof codexBridgeQueue !== 'undefined' ? codexBridgeQueue : undefined;
+    const holds = typeof antigravityQuietFooterTaskHolds !== 'undefined'
+      ? antigravityQuietFooterTaskHolds : undefined;
+    const srcId = typeof structuredBridgeDriverState !== 'undefined'
+      ? (structuredBridgeDriverState as AntigravityTranscriptState | undefined)?.sourceTurnId
+      : undefined;
+    const holdOwner = queue?.peek?.().find?.((turn: any) => turn?.started && turn.finalText === undefined
+      && (!srcId || srcId === turn.sourceTurnId));
+    if (holdOwner && typeof holds?.has === 'function' && holds.has(holdOwner)) return true;
+  } catch { /* latch lookup is best-effort; disk scan remains authoritative */ }
   if (baseline && active?.started === true
     && baseline.cliSpawnGeneration === cliSpawnGeneration
     && baseline.turnId === active.turnId
