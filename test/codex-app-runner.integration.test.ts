@@ -709,7 +709,7 @@ function startRunner(
  * failures in full runs while the same tests pass 42/42 in isolation. A real
  * hang still fails the suite fast enough at this budget.
  */
-const WAIT_FOR_TIMEOUT_MS = 30_000;
+const WAIT_FOR_TIMEOUT_MS = 60_000;
 
 function waitFor(
   harness: Harness,
