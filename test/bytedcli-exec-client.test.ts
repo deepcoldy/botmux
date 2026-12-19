@@ -21,7 +21,8 @@ describe('sandbox broker client',()=>{
       operationId:'custom.read',operationEffect:'read',effectiveIdentity:{kind:'none'},outcome:'rejected',
       stdoutBase64:'',stderrBase64:'',exitCode:77,errorCode:'gdpr_login_required'}));
     let stderr='';expect(await runBytedcliExecClient({sessionId:'s',port,argv:['custom','read'],stdout:()=>{},stderr:b=>stderr+=b})).toBe(77);
-    expect(stderr).toContain('gdpr_login_required');expect(stderr).toContain('DoAs identity directory');
+    // 只钉结构化错误码与退出码；管理员提示文案不做逐字断言（不泄密由 gdpr-renewal 覆盖）。
+    expect(stderr).toContain('gdpr_login_required');
   });
   it.each([true,false])('accepts host-owned configured API classification with optional declaration proof: %s',async proof=>{
     const argv=['skill-api','selfdo.auth.me','--request','{"view":"draft"}'];

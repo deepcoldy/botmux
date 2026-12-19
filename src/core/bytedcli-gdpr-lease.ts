@@ -7,30 +7,44 @@ import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLock, FileLockTimeoutError } from '../utils/file-lock.js';
 
-export interface BytedcliGdprDoas {
-  readonly executable: string; readonly identityDirectory: string; readonly home: string;
-  readonly temporaryDirectory: string; readonly cacheDirectory: string;
+export interface BytedcliGdprDoasPaths {
+  readonly temporaryDirectory: string;
+  readonly cacheDirectory: string;
+  readonly identityDirectory: string;
+}
+
+/** Derive the host DoAs login-cache locations from operator config. This is
+ * independent of whether the DoAs executable can be discovered/trusted: even
+ * with no usable binary, an explicitly configured cache/identity directory may
+ * already hold a login and must be hidden from sessions. */
+export function deriveBytedcliGdprDoasPaths(machineFile: string): BytedcliGdprDoasPaths {
+  const temporaryDirectory = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR || dirname(machineFile);
+  // DoAs GDPR login state is rooted in TMPDIR/doas-<uid>, independently of
+  // --identity-dir (which also serves ZTI). Freeze and protect both locations.
+  const cacheDirectory = join(temporaryDirectory, `doas-${process.getuid?.() ?? 'unknown'}`);
+  const identityDirectory = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR || cacheDirectory;
+  if ([temporaryDirectory, identityDirectory].some(path => !isAbsolute(path) || resolve(path) !== path)) throw new Error('invalid GDPR identity directory');
+  return Object.freeze({ temporaryDirectory, cacheDirectory, identityDirectory });
+}
+
+export interface BytedcliGdprDoas extends BytedcliGdprDoasPaths {
+  readonly executable: string; readonly home: string;
   readonly networkEnv: Readonly<NodeJS.ProcessEnv>; readonly stillCurrent: () => boolean;
 }
 /** Discover fixed host locations or an explicit operator selection. Never use
  * session PATH, install code, or take login options from the request. */
 export function discoverBytedcliGdprDoas(home: string, machineFile: string | undefined, networkEnv: Readonly<NodeJS.ProcessEnv>): BytedcliGdprDoas | undefined {
   if (!machineFile) return undefined;
+  const paths = deriveBytedcliGdprDoasPaths(machineFile);
   const configured = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_BIN;
   const candidates = configured ? [configured] : [join(home, '.local', 'bin', 'doas'), '/usr/local/bin/doas', '/usr/bin/doas'];
-  // DoAs GDPR login state is rooted in TMPDIR/doas-<uid>, independently of
-  // --identity-dir (which also serves ZTI). Freeze and protect both locations.
-  const temporaryDirectory = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR || dirname(machineFile);
-  const cacheDirectory = join(temporaryDirectory, `doas-${process.getuid?.() ?? 'unknown'}`);
-  const identityDirectory = process.env.BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR || cacheDirectory;
-  if ([temporaryDirectory, identityDirectory].some(path => !isAbsolute(path) || resolve(path) !== path)) throw new Error('invalid GDPR identity directory');
   for (const candidate of candidates) {
     try {
       if (!isAbsolute(candidate) || resolve(candidate) !== candidate) continue;
       const executable = realpathSync(candidate), stat = lstatSync(executable);
       if (!stat.isFile() || !(stat.mode & 0o111)) continue;
       const snapshot = snapshotBytedcliTrustedFiles([candidate, executable]);
-      return Object.freeze({ executable, identityDirectory, temporaryDirectory, cacheDirectory, home, networkEnv, stillCurrent: snapshot.stillCurrent });
+      return Object.freeze({ ...paths, executable, home, networkEnv, stillCurrent: snapshot.stillCurrent });
     } catch { /* unavailable host code cannot become refresh authority */ }
   }
   return undefined;
@@ -66,7 +80,7 @@ function exists(file: string) {
   }
 }
 /** JWT claims bound freshness, never prove a ByteCloud subject or an actor. */
-export function createBytedcliGdprLeaseResolver(machineFile?: string, options: { readonly doas?: BytedcliGdprDoas; readonly run?: BytedcliChildRunner } = {}): NonNullable<BytedcliLeaseResolver['realm']> {
+export function createBytedcliGdprLeaseResolver(machineFile?: string, options: { readonly doas?: BytedcliGdprDoas; readonly run?: BytedcliChildRunner; readonly write?: typeof atomicWriteFileSync } = {}): NonNullable<BytedcliLeaseResolver['realm']> {
   if (machineFile && (!isAbsolute(machineFile) || resolve(machineFile) !== machineFile)) throw new BytedcliBrokerError('invalid_request');
   return async (realm, kind, request): Promise<BytedcliCredentialLease> => {
     if (kind !== 'machine') throw new BytedcliBrokerError('actor_identity_unverified');
@@ -111,7 +125,18 @@ export function createBytedcliGdprLeaseResolver(machineFile?: string, options: {
             if (current ? !current.snapshot.stillCurrent() : exists(machineFile)) throw new BytedcliBrokerError('region_auth_required');
             ensureBytedcliPrivateDirectory(dirname(machineFile));
             if (request.signal.aborted) throw new BytedcliBrokerError('cancelled');
-            atomicWriteFileSync(machineFile, next.jwt, { mode: 0o600, durable: true, followTargetSymlink: false });
+            // The pre-rename re-check runs after the temp file's durable fsync,
+            // closing the window where an operator replacement during fsync would
+            // otherwise be clobbered. The atomic writer invokes this synchronously
+            // immediately before rename, so a caught change vetoes the commit.
+            (options.write ?? atomicWriteFileSync)(machineFile, next.jwt, { mode: 0o600, durable: true, followTargetSymlink: false,
+              preRename: () => {
+                if (current) {
+                  if (!current.snapshot.stillCurrent()) throw new BytedcliBrokerError('region_auth_required');
+                } else if (exists(machineFile)) {
+                  throw new BytedcliBrokerError('region_auth_required');
+                }
+              } });
             return readCredential(machineFile);
           } finally { rmSync(temporary, { recursive: true, force: true }); }
         }, { maxWaitMs: 35_000, signal: request.signal });

@@ -1,4 +1,4 @@
-import { discoverBytedcliGdprDoas } from './bytedcli-gdpr-lease.js';
+import { discoverBytedcliGdprDoas, deriveBytedcliGdprDoasPaths } from './bytedcli-gdpr-lease.js';
 import { discoverSkillMcpRuntime } from './bytedcli-skill-mcp.js';
 import { readGlobalConfig, parseBytedcliBrokerConfig, type BytedcliBrokerConfig } from '../global-config.js';
 import { existsSync, realpathSync } from 'node:fs';
@@ -64,8 +64,12 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   const auditRoot=join(privateRoot,'audit');
   const gdprMachineFile = process.env.BOTMUX_BYTEDCLI_GDPR_MACHINE_FILE || undefined;
   if (gdprMachineFile && !isAbsolute(gdprMachineFile)) throw new Error('invalid GDPR machine file');
+  // Derive the cache/identity locations before executable discovery so a
+  // pre-existing custom login cache stays hidden even when DoAs is absent or
+  // fails the integrity snapshot.
+  const gdprDoasPaths = gdprMachineFile ? deriveBytedcliGdprDoasPaths(gdprMachineFile) : undefined;
   const gdprDoas = discoverBytedcliGdprDoas(machineHome, gdprMachineFile, networkEnv);
-  const credentialRoots=[pluginsHome(),pluginRegistryPath(),...(gdprMachineFile ? [gdprMachineFile, dirname(gdprMachineFile)] : []),...(gdprDoas ? [gdprDoas.identityDirectory, gdprDoas.cacheDirectory] : []),join(machineHome,'.local','share','bytedcli'),join(machineHome,'.botmux','data','bytedcli-home'),
+  const credentialRoots=[pluginsHome(),pluginRegistryPath(),...(gdprMachineFile ? [gdprMachineFile, dirname(gdprMachineFile)] : []),...(gdprDoasPaths ? [gdprDoasPaths.identityDirectory, gdprDoasPaths.cacheDirectory] : []),join(machineHome,'.local','share','bytedcli'),join(machineHome,'.botmux','data','bytedcli-home'),
     join(machineHome,'.botmux','data','cli-auth-epoch'),join(machineHome,'.botmux','host-authority'),
     join(machineHome,'.botmux','device-auth'),join(machineHome,'.botmux','platform.json'),join(machineHome,'.git-credentials'),join(machineHome,'.gitconfig'),join(machineHome,'.netrc'),join(machineHome,'.ssh'),
     join(machineHome,'.botmux','data','meego-home'),join(machineHome,'.meegle'),

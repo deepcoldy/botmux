@@ -34,7 +34,7 @@ it('uses the configured family only for the exact direct host while retaining ot
     [{hostname:'other.example.test',proxy:'http://dedicated.test:8118'}],direct);
   direct[0]!.family = 4 as any;
   try {
-    for (const host of ['service.example.test','SERVICE.EXAMPLE.TEST','service.example.test.evil.test','other.example.test']) {
+    for (const host of ['service.example.test','SERVICE.EXAMPLE.TEST','service.example.test.evil.test','evil.service.example.test','other.example.test']) {
       const result = await runner({descriptor:{url:`https://${host}/read`,method:'GET',headers:{},realm:'bytecloud'} as any,
         lease:{jwt:'fixture-token',realm:'bytecloud'} as any,signal:AbortSignal.timeout(5000),outputLimitBytes:4096,reserveOutput:()=>true,onDispatch(){}});
       expect(result.exitCode).toBe(0);
@@ -42,6 +42,7 @@ it('uses the configured family only for the exact direct host while retaining ot
     expect(calls).toEqual([
       {host:'service.example.test',proxy:'',family:6},{host:'service.example.test',proxy:'',family:6},
       {host:'service.example.test.evil.test',proxy:'http://ordinary.test:8118',family:undefined},
+      {host:'evil.service.example.test',proxy:'http://ordinary.test:8118',family:undefined},
       {host:'other.example.test',proxy:'http://dedicated.test:8118',family:undefined},
     ]);
   } finally { server.closeAllConnections(); await new Promise<void>(yes=>server.close(()=>yes())); }

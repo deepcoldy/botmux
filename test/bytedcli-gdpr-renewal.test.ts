@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBytedcliGdprLeaseResolver } from '../src/core/bytedcli-gdpr-lease.js';
 import { withFileLock } from '../src/utils/file-lock.js';
+import { redactChildEnv } from '../src/utils/child-env.js';
 import { BytedcliBrokerError, type BytedcliChildInvocation } from '../src/core/bytedcli-broker-process.js';
 const roots: string[] = [];
 afterEach(() => { vi.useRealTimers(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
@@ -109,4 +110,39 @@ it.each(['cancelled', 'timeout', 'revoked', 'replaced', 'stale-output'])('does n
   await expect(f.resolve()('gdpr', 'machine', request)).rejects.toMatchObject({ code: mode === 'cancelled' ? 'cancelled'
     : mode === 'timeout' ? 'timeout' : mode === 'revoked' ? 'authorization_revoked' : 'region_auth_required' });
   expect(readFileSync(f.file, 'utf8')).toBe(mode === 'replaced' ? 'operator-change' : f.old);
+});
+
+it('vetoes commit when the operator replaces the cache in the fsync-to-rename window', async () => {
+  const f = fixture();
+  // Emulate the real atomic writer ordering: the operator's replacement lands
+  // during the temp fsync; preRename runs after fsync; only if it returns does
+  // the rename commit the new token.
+  const write = ((file: string, data: string, opts: { preRename?: (p: string) => void }) => {
+    writeFileSync(f.file, 'operator-change');
+    opts.preRename?.(file);
+    writeFileSync(file, data);
+  }) as any;
+  const resolve = () => createBytedcliGdprLeaseResolver(f.file, { ...f.options, write });
+  await expect(resolve()('gdpr', 'machine', f.request)).rejects.toMatchObject({ code: 'region_auth_required' });
+  expect(readFileSync(f.file, 'utf8')).toBe('operator-change');
+  expect(f.calls).toHaveLength(1);
+});
+it('vetoes commit when the operator creates the cache while it was absent in the window', async () => {
+  const f = fixture(); rmSync(f.file);
+  const write = ((file: string, data: string, opts: { preRename?: (p: string) => void }) => {
+    writeFileSync(f.file, 'operator-created');
+    opts.preRename?.(file);
+    writeFileSync(file, data);
+  }) as any;
+  const resolve = () => createBytedcliGdprLeaseResolver(f.file, { ...f.options, write });
+  await expect(resolve()('gdpr', 'machine', f.request)).rejects.toMatchObject({ code: 'region_auth_required' });
+  expect(readFileSync(f.file, 'utf8')).toBe('operator-created');
+});
+it('redacts host-only DoAs path variables from CLI child environments', () => {
+  expect(redactChildEnv({
+    BOTMUX_BYTEDCLI_GDPR_DOAS_BIN: '/host/doas',
+    BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR: '/host/tmp',
+    BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR: '/host/identity',
+    KEEP: 'yes',
+  })).toEqual({ KEEP: 'yes' });
 });
