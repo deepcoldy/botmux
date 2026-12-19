@@ -162,17 +162,19 @@ describe('hosted Lark tunnel capability and key lifecycle', () => {
     control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'wave-stream' }));
     const instances = (WebSocket as unknown as { instances: Array<FakeSocket & { url: string }> }).instances;
     const dataDialCount = () => instances.filter((w) => w.url.includes('/tunnel/data')).length;
-    expect(dataDialCount()).toBe(3);
+    // 不写死并行度常量：以实际拨出的首波数量为基线，后续只断言「不新增波次」。
+    const initialDataDialCount = dataDialCount();
+    expect(initialDataDialCount).toBeGreaterThan(0);
 
-    // 本波 3 条全部失败：onFail 计数归零后安排 150ms 后的下一波（最多 2 波）。
+    // 本波全部失败：onFail 计数归零后安排退避后的下一波（最多 2 波）。
     for (const d of instances.filter((w) => w.url.includes('/tunnel/data'))) d.emit('error');
-    expect(dataDialCount()).toBe(3);
+    expect(dataDialCount()).toBe(initialDataDialCount);
 
     handle.stop();
-    // 越过下一波的退避窗口（常量 150ms），留足余量但不触碰 3s 拨号超时/30s 心跳。
+    // 越过下一波退避窗口即可；取 1s 余量，仍小于 3s 拨号超时与 30s 心跳，不会触发无关定时器。
     vi.advanceTimersByTime(1_000);
 
     // stop 之后退避定时器即使触发，也不得再发起新一波拨号。
-    expect(dataDialCount()).toBe(3);
+    expect(dataDialCount()).toBe(initialDataDialCount);
   });
 });
