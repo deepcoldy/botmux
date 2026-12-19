@@ -24,7 +24,7 @@ const snapshot = {
   blocks: [
     { id: 'routing_system', label: '系统提示路径 · 路由规则', hint: 'HINT-ROUTING' },
     { id: 'attachments', label: '<attachments> 附件查看提示', hint: 'HINT-ATTACH' },
-    { id: 'followup', label: '<botmux_reminder> 续轮提醒' },
+    { id: 'followup', label: '<botmux_reminder> Per-Turn 系统提醒' },
     { id: 'send_feedback', label: 'send 成功后的终端回显' },
   ],
   fragments: [
@@ -39,7 +39,7 @@ const snapshot = {
       key: 'ai.attach.hint', block: 'attachments', stage: 'new', stages: ['followup'],
       label: '附件查看提示', kind: 'editable', gateLabel: 'GATE-ATTACH', ...zh('FACTORY-ATTACH'),
     },
-    { key: 'ai.followup.reminder', block: 'followup', stage: 'followup', label: '续轮提醒（默认）', kind: 'editable', ...zh('FACTORY-REMINDER') },
+    { key: 'ai.followup.reminder', block: 'followup', stage: 'followup', label: 'Per-Turn 系统提醒（默认内联版）', kind: 'editable', ...zh('FACTORY-REMINDER') },
     { key: 'ai.send.after_success_hint', block: 'send_feedback', stage: 'send', label: 'send 成功回执', kind: 'editable', ...zh('FACTORY-SEND') },
   ],
   skills: [
@@ -181,6 +181,19 @@ describe('customization page scenario workbench', () => {
     expect(renderer.root.findAll(node => node.props['data-zero-prompt'] !== undefined)).toHaveLength(0);
   });
 
+  it('uses Bot-first dimensions without mixed presets or an internal envelope dropdown', async () => {
+    await mount();
+    expect(text()).toContain('按 Bot / 运行场景预览');
+    expect(text()).toContain('按本机 Bot 查看');
+    expect(text()).toContain('更多场景条件（可选）');
+    expect(text()).toContain('模拟 Hook 降级为 PTY 内联');
+    expect(text()).not.toContain('信封通道');
+    expect(renderer.root.findAll(node => node.props['data-scenario-preset'] !== undefined)).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'aria-label': '信封通道' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'aria-label': '目标 CLI' })).toBeTruthy();
+    expect(renderer.root.findByProps({ 'aria-label': '聊天场景' })).toBeTruthy();
+  });
+
   it('opens on stage tabs + skills, but only expands fragments active in the current scenario', async () => {
     await mount();
     const rendered = text();
@@ -253,7 +266,7 @@ describe('customization page scenario workbench', () => {
 
   it('applies only the selected real Bot fields to the scenario', async () => {
     await mount();
-    const picker = renderer.root.findByProps({ 'aria-label': '套用本机 Bot 配置' });
+    const picker = renderer.root.findByProps({ 'aria-label': '按本机 Bot 查看' });
     await act(async () => { picker.props.onChange({ target: { value: 'cli_real' } }); });
     await settlePreview();
     expect(previewRequests.at(-1)!.scenario).toMatchObject({

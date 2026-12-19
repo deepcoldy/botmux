@@ -40,7 +40,7 @@ export const PROMPT_STAGES: ReadonlyArray<{ id: PromptStage; label: string; blur
   {
     id: 'followup',
     label: '每条新消息',
-    blurb: '会话中每条后续消息都会注入的信封块：续轮提醒、附件/提及、白板、记忆等。',
+    blurb: '会话中每条后续消息附加的 Per-Turn 上下文（系统提醒、附件/提及、白板、记忆等）。',
   },
   {
     id: 'send',
@@ -143,8 +143,8 @@ export const BLOCK_META: Record<string, { label: string; hint?: string }> = {
     hint: '白板开启时随首轮路由提示注入；Shell/系统提示 × send/transcript 各一条',
   },
   followup: {
-    label: '<botmux_reminder> 续轮提醒',
-    hint: '每条后续消息一条，按运行模式四选一',
+    label: '<botmux_reminder> Per-Turn 系统提醒',
+    hint: '每轮新消息注入 1 条，按投递通道与模式择一',
   },
   xpi_replay: {
     label: 'XPI 建议采纳后的重放提示',
@@ -430,32 +430,32 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
 
   // ───────────────────── stage: 每条新消息 (followup) ──────────────────────
 
-  { key: 'ai.followup.reminder', block: 'followup', stage: 'followup', label: '续轮提醒（默认）', kind: 'editable' },
+  { key: 'ai.followup.reminder', block: 'followup', stage: 'followup', label: 'Per-Turn 系统提醒（默认内联版）', kind: 'editable' },
   { key: 'ai.followup.feishu_safe_emphasis', block: 'followup', stage: 'new', stages: ['followup'], label: '飞书安全强调格式', kind: 'editable' },
   {
     key: 'ai.followup.reminder_hook', block: 'followup', stage: 'followup', kind: 'editable',
-    label: '续轮提醒（Claude Code hook 离带注入版）',
+    label: 'Per-Turn 系统提醒（Claude Code Hook 注入版）',
     gateLabel: '仅 hook 模式：reminder 经 system-reminder 离带注入，使用描述式措辞',
   },
   {
     key: 'ai.followup.reminder_no_resend', block: 'followup', stage: 'followup',
-    label: '续轮提醒（防重发版）',
+    label: 'Per-Turn 系统提醒（防重发版）',
     kind: 'conditional', gate: 'dashboard.noVisibleOutputHint',
     gateLabel: '实验开关「无可见输出防重发」开启时代替默认版；也可用右侧下拉强制开/关',
   },
   {
     key: 'ai.followup.reminder_no_transport', block: 'followup', stage: 'followup', kind: 'editable',
-    label: '续轮提醒（no-transport 程序会话）',
+    label: 'Per-Turn 系统提醒（无传输会话版）',
     gateLabel: '仅无传输会话（HTTP 虚拟会话 / apiOnly bot）',
   },
   {
     key: 'ai.followup.attention_unsupported', block: 'followup', stage: 'followup', kind: 'editable',
-    label: '续轮提醒（当前通道禁止 attention）',
+    label: 'Per-Turn 系统提醒（禁用 --attention 版）',
     gateLabel: '仅当前 turn 不支持 attention-send 时注入，覆盖更早的常驻举手指引；no-transport 使用上面的专用 reminder',
   },
   {
     key: 'ai.followup.reminder_native_gateway', block: 'followup', stage: 'followup', kind: 'editable',
-    label: '续轮提醒（原生通道网关会话）',
+    label: 'Per-Turn 系统提醒（原生网关版）',
     gateLabel: '仅原生 IM 通道网关的专用 core：代替 no-transport 程序会话那条',
     channel: 'native-gateway',
   },

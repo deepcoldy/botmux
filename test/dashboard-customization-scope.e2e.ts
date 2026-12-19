@@ -111,12 +111,16 @@ async function openPage(width: number, roster: {lark?: number; wecom?: number}, 
 /** Root DOM with the page's own <style> block dropped (it is static text). */
 const rootHtml = (page: Page) => page.evaluate(() => document.getElementById('root')!.innerHTML);
 
-async function capture(page: Page, name: string): Promise<void> {
+async function capture(page: Page, name: string, options: { fullPage?: boolean; scrollMainToTop?: boolean } = {}): Promise<void> {
   if (!CAPTURE_DIR) return;
   mkdirSync(CAPTURE_DIR, {recursive: true});
+  if (options.scrollMainToTop) await page.evaluate(() => document.querySelector('main')?.scrollTo({top: 0}));
   await page.waitForTimeout(350);
   writeFileSync(join(CAPTURE_DIR, `${name}.html`), await rootHtml(page));
-  await page.screenshot({path: join(CAPTURE_DIR, `${name}.png`), fullPage: true});
+  // Dashboard's real scroll container is main, not the document. Full-page is
+  // useful for legacy comparisons; PR workbench images use the actual viewport
+  // so a sticky preview cannot create thousands of pixels of artificial blank.
+  await page.screenshot({path: join(CAPTURE_DIR, `${name}.png`), fullPage: options.fullPage ?? true});
 }
 
 const scopeTab = (page: Page, label: '飞书' | '企业微信') => page.locator('.cz-scope-tabs [role=tab]', {hasText: label});
@@ -141,6 +145,28 @@ async function revealRow(page: Page, key: string): Promise<void> {
     await jump.click();
     await row(page, key).waitFor();
   }
+}
+function contrastRatio(color: string, background: string): { ratio: number; alpha: number } {
+  const channels = (value: string) => (value.match(/[\d.]+/g) ?? []).map(Number);
+  const fg = channels(color);
+  const bg = channels(background);
+  const luminance = (rgb: number[]) => {
+    const [r, g, b] = rgb.slice(0, 3).map(value => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const light = luminance(fg);
+  const dark = luminance(bg);
+  return {ratio: (Math.max(light, dark) + 0.05) / (Math.min(light, dark) + 0.05), alpha: bg[3] ?? 1};
+}
+async function controlContrast(page: Page, selector: string): Promise<{ ratio: number; alpha: number }> {
+  const colors = await page.locator(selector).evaluate(element => {
+    const style = getComputedStyle(element);
+    return {color: style.color, background: style.backgroundColor};
+  });
+  return contrastRatio(colors.color, colors.background);
 }
 async function toWecom(page: Page): Promise<void> {
   await scopeTab(page, '企业微信').click();
@@ -483,7 +509,7 @@ describe('customization scenario workbench in a real browser', () => {
       expect(await page.locator('[data-channel-kind=pty-inline]').count()).toBe(1);
       expect(await row(page, 'ai.routing.intro').getAttribute('data-scenario-active')).toBe('true');
       expect(await row(page, 'ai.routing.intro_transcript').count()).toBe(0);
-      await capture(page, 'workbench-claude-send-light-1440');
+      await capture(page, 'workbench-claude-send-light-1440', {fullPage: false, scrollMainToTop: true});
 
       await page.locator('.cz-inactive-toggle').click();
       await row(page, 'ai.routing.intro_transcript').locator('button', {hasText: '切到此场景预览'}).click();
@@ -495,7 +521,7 @@ describe('customization scenario workbench in a real browser', () => {
       await page.locator('.cz-draft-badge', {hasText: '含未保存草稿预览'}).waitFor();
       expect(stateOf('customizations')).toBeNull();
       await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
-      await capture(page, 'workbench-claude-transcript-draft-dark-1440');
+      await capture(page, 'workbench-claude-transcript-draft-dark-1440', {fullPage: false});
       expect(errors).toEqual([]);
     } finally {
       await page.close();
@@ -509,9 +535,72 @@ describe('customization scenario workbench in a real browser', () => {
       await page.locator('.cz-mobile-workbench-tabs [role=tab]', {hasText: '最终效果'}).click();
       expect(await page.locator('.cz-preview').isVisible()).toBe(true);
       await page.locator('[data-channel-kind=system-prompt]').waitFor();
-      await capture(page, 'workbench-preview-light-375');
+      await capture(page, 'workbench-preview-light-375', {fullPage: false});
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       expect(overflow).toBeLessThanOrEqual(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps selected tabs and primary actions readable in both themes and shows Per-Turn terminology', async () => {
+    const {page, errors} = await openPage(1440, {lark: 1, wecom: 0});
+    try {
+      await row(page, 'ai.routing.intro').locator('.cz-frag-text').click();
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        for (const selector of ['.cz-stage-tab-on', '.cz-edit-actions .cz-btn-primary']) {
+          const contrast = await controlContrast(page, selector);
+          expect(contrast.alpha, `${theme}:${selector}`).toBeGreaterThan(0.95);
+          expect(contrast.ratio, `${theme}:${selector}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      await page.locator('.cz-stage-tab', {hasText: '每条新消息'}).click();
+      await page.getByText('Per-Turn 系统提醒（默认内联版）', {exact: true}).waitFor();
+      expect(await page.getByText('续轮提醒', {exact: false}).count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps the sticky preview usable at the real main scroll container bottom without document whitespace', async () => {
+    const {page, errors} = await openPage(1440, {lark: 1, wecom: 0});
+    try {
+      const initial = await page.evaluate(() => {
+        const main = document.querySelector('main')!;
+        const preview = document.querySelector('.cz-preview')!;
+        return {
+          viewport: innerHeight, documentHeight: document.documentElement.scrollHeight,
+          mainClient: main.clientHeight, mainScroll: main.scrollHeight,
+          previewClient: preview.clientHeight, previewScroll: preview.scrollHeight,
+          position: getComputedStyle(preview).position,
+        };
+      });
+      expect(initial.mainClient).toBe(initial.viewport);
+      expect(initial.documentHeight).toBe(initial.viewport);
+      expect(initial.mainScroll).toBeGreaterThan(initial.mainClient);
+      expect(initial.position).toBe('sticky');
+      expect(initial.previewScroll).toBeGreaterThan(initial.previewClient);
+
+      await page.evaluate(() => {
+        const main = document.querySelector('main')!;
+        main.scrollTop = main.scrollHeight;
+      });
+      await page.waitForTimeout(100);
+      const rect = await page.locator('.cz-preview').evaluate(element => {
+        const box = element.getBoundingClientRect();
+        return {top: box.top, bottom: box.bottom, viewport: innerHeight};
+      });
+      expect(rect.top).toBeGreaterThanOrEqual(0);
+      expect(rect.bottom).toBeLessThanOrEqual(rect.viewport + 1);
+      const previewScrollTop = await page.locator('.cz-preview').evaluate(element => {
+        element.scrollTop = element.scrollHeight;
+        return element.scrollTop;
+      });
+      expect(previewScrollTop).toBeGreaterThan(0);
+      await capture(page, 'workbench-scrolled-light-1440', {fullPage: false});
       expect(errors).toEqual([]);
     } finally {
       await page.close();

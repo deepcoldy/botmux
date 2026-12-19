@@ -31,14 +31,6 @@ export const DEFAULT_CUSTOMIZATION_SCENARIO: CustomizationScenario = {
   promptInjection: 'default', envelopeMode: 'auto', sendKind: 'final', unifiedReply: false,
 };
 
-const PRESETS: Array<{ id: string; label: string; value: Partial<CustomizationScenario> }> = [
-  { id: 'cc-send', label: 'Claude Code · 群聊标准 send', value: { cliId: 'claude-code', replyDelivery: 'send', chatMode: 'group-multi-bot', envelopeMode: 'auto' } },
-  { id: 'cc-transcript', label: 'Claude Code · 自动转发 transcript', value: { cliId: 'claude-code', replyDelivery: 'transcript', chatMode: 'group-multi-bot', envelopeMode: 'auto' } },
-  { id: 'codex-shell', label: 'Codex · Shell 内联', value: { cliId: 'codex', replyDelivery: 'send', chatMode: 'group-multi-bot', envelopeMode: 'inline' } },
-  { id: 'solo', label: '单聊 Solo', value: { cliId: 'claude-code', replyDelivery: 'transcript', chatMode: 'dm-solo', envelopeMode: 'auto' } },
-  { id: 'trigger-auth', label: '按触发人鉴权', value: { cliId: 'claude-code', replyDelivery: 'send', chatMode: 'group-multi-bot', triggerUserAuth: true, larkTool: false } },
-];
-
 export interface CustomizationBotOption {
   larkAppId: string;
   botName: string;
@@ -90,7 +82,7 @@ export function scenarioPatchForFragment(key: string, block: string): Partial<Cu
   if (key.endsWith('_shell')) add({ cliId: 'codex', envelopeMode: 'inline' });
   if (key.includes('_transcript') || key === 'wecom.task.delivery_auto') add({ replyDelivery: 'transcript' });
   if (['ai.routing.intro', 'ai.shell.intro', 'ai.shell.when_to_send', 'ai.whiteboard.block_tail_send', 'ai.whiteboard.hint_send_shell', 'ai.whiteboard.hint_send_system', 'wecom.task.delivery_self_send'].includes(key)) add({ replyDelivery: 'send' });
-  if (key === 'ai.followup.reminder_hook') add({ cliId: 'claude-code', envelopeMode: 'hook', replyDelivery: 'send' });
+  if (key === 'ai.followup.reminder_hook') add({ cliId: 'claude-code', envelopeMode: 'auto', replyDelivery: 'send' });
   if (key === 'ai.followup.reminder') add({ envelopeMode: 'inline', replyDelivery: 'send', noVisibleOutputHint: false });
   if (key === 'ai.followup.attention_unsupported') add({ attentionSend: false, replyDelivery: 'send' });
   if (key.includes('human_blocker')) add({ attentionSend: true });
@@ -117,6 +109,12 @@ export function scenarioPatchForFragment(key: string, block: string): Partial<Cu
   // These Shell transcript branches exist only without a native skill channel.
   if (key === 'ai.shell.send_without_skill_transcript' || key === 'ai.routing.human_blocker_transcript_finish') add({ cliId: 'hermes', envelopeMode: 'inline' });
   return Object.keys(patch).length ? patch : null;
+}
+
+function scenarioCliLabel(id: string, label: string): string {
+  if (id === 'claude-code') return 'Claude Code';
+  if (id === 'traex') return 'TraeX';
+  return label;
 }
 
 const FEATURE_LABELS: Array<{ key: keyof Pick<CustomizationScenario,
@@ -147,53 +145,49 @@ export function CustomizationScenarioSelector(props: {
 }) {
   const { value } = props;
   const update = <K extends keyof CustomizationScenario>(key: K, next: CustomizationScenario[K]) => props.onChange({ ...value, [key]: next });
-  const featureCount = FEATURE_LABELS.filter(feature => value[feature.key]).length;
+  const optionalCount = FEATURE_LABELS.filter(feature => value[feature.key]).length + (value.envelopeMode === 'inline' ? 1 : 0);
   return (
     <div className="cz-scenario" data-testid="customization-scenario">
-      <div className="cz-scenario-title"><b>场景选择器</b><span>只改变预览，不写 Bot 配置</span></div>
-      <div className="cz-presets" aria-label="预设场景">
-        {PRESETS.map(preset => <button key={preset.id} type="button" className="cz-preset" data-scenario-preset={preset.id}
-          onClick={() => props.onChange({ ...DEFAULT_CUSTOMIZATION_SCENARIO, ...preset.value })}>{preset.label}</button>)}
-      </div>
+      <div className="cz-scenario-title"><b>按 Bot / 运行场景预览</b><span>选择某个本机 Bot，或组合 CLI 与聊天场景，仅用于筛选当前会注入的提示词并实时预览最终效果（不改动任何 Bot 配置）。</span></div>
+      {props.scope === 'feishu' ? <div className="cz-bot-primary">
+        <div><b>按本机 Bot 查看</b><span>自动代入它的真实 CLI、回复模式、鉴权等配置</span></div>
+        <select aria-label="按本机 Bot 查看" value={props.selectedBot} onChange={e => {
+          const bot = props.bots.find(item => item.larkAppId === e.target.value);
+          if (bot) props.onBot(bot);
+        }}>
+          <option value="">选择本机 Bot…</option>
+          {props.bots.map(bot => <option key={bot.larkAppId} value={bot.larkAppId}>{bot.displayName || bot.botName || bot.larkAppId} · {bot.cliId ?? 'unknown'}</option>)}
+        </select>
+      </div> : null}
       <div className="cz-scenario-grid">
-        <label>CLI
-          <select aria-label="CLI" value={value.cliId} onChange={e => update('cliId', e.target.value)}>
+        <label>目标 CLI
+          <select aria-label="目标 CLI" value={value.cliId} onChange={e => update('cliId', e.target.value)}>
             {!CLI_OPTIONS.some(option => option.id === value.cliId) ? <option value={value.cliId}>{value.cliId}</option> : null}
-            {CLI_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label} · {option.id}</option>)}
+            {CLI_OPTIONS.map(option => <option key={option.id} value={option.id}>{scenarioCliLabel(option.id, option.label)} · {option.id}</option>)}
           </select>
         </label>
         <label>回复模式
           <select aria-label="回复模式" value={value.replyDelivery} onChange={e => update('replyDelivery', e.target.value as 'send' | 'transcript')}>
-            <option value="send">标准 send</option><option value="transcript">自动转发 transcript</option>
+            <option value="send">标准 botmux send</option><option value="transcript">自动转发最终回复</option>
           </select>
         </label>
-        <label>聊天形态
-          <select aria-label="聊天形态" value={value.chatMode} onChange={e => update('chatMode', e.target.value as PreviewChatMode)}>
-            <option value="group-multi-bot">群聊 · 多 Bot</option><option value="group-solo">群聊 · 单 Bot Solo</option><option value="dm-solo">单聊 · Solo</option>
+        <label>聊天场景
+          <select aria-label="聊天场景" value={value.chatMode} onChange={e => update('chatMode', e.target.value as PreviewChatMode)}>
+            <option value="group-multi-bot">群聊 · 多 Bot</option><option value="group-solo">群聊 · 单 Bot</option><option value="dm-solo">私聊</option>
           </select>
         </label>
-        <label>信封通道
-          <select aria-label="信封通道" value={value.envelopeMode} onChange={e => update('envelopeMode', e.target.value as CustomizationScenario['envelopeMode'])}>
-            <option value="auto">自动（展示适配器能力）</option><option value="hook">UserPromptSubmit Hook</option><option value="inline">PTY 内联</option>
-          </select>
-        </label>
-        {props.scope === 'feishu' ? <label>本机 Bot
-          <select aria-label="套用本机 Bot 配置" value={props.selectedBot} onChange={e => {
-            const bot = props.bots.find(item => item.larkAppId === e.target.value);
-            if (bot) props.onBot(bot);
-          }}>
-            <option value="">套用本机 Bot 配置…</option>
-            {props.bots.map(bot => <option key={bot.larkAppId} value={bot.larkAppId}>{bot.displayName || bot.botName || bot.larkAppId} · {bot.cliId ?? 'unknown'}</option>)}
-          </select>
-        </label> : null}
       </div>
       <details className="cz-feature-details">
-        <summary>可选特性开关{featureCount ? `（已开 ${featureCount}）` : ''}</summary>
+        <summary>更多场景条件（可选）{optionalCount ? ` · 已选 ${optionalCount}` : ''}</summary>
         <div className="cz-feature-grid">
           {FEATURE_LABELS.map(feature => <label key={feature.key} className="cz-feature-check">
             <input type="checkbox" checked={value[feature.key]} onChange={e => update(feature.key, e.target.checked)} />
             <span>{feature.label}</span>
           </label>)}
+          <label className="cz-feature-check">
+            <input type="checkbox" checked={value.envelopeMode === 'inline'} onChange={e => update('envelopeMode', e.target.checked ? 'inline' : 'auto')} />
+            <span>模拟 Hook 降级为 PTY 内联</span>
+          </label>
         </div>
         <div className="cz-feature-selects">
           <label>Prompt 注入
@@ -213,7 +207,9 @@ export function CustomizationScenarioSelector(props: {
       </details>
       <div className="cz-path-summary"><b>真实注入路径</b><span>{props.pathSummary ?? '正在按生产拼装器计算…'}</span>{props.loading ? <i>更新中…</i> : null}</div>
       {value.promptInjection === 'none' ? <div className="cz-zero-banner">零注入模式：框架提示词全部抑制</div> : null}
-      {value.envelopeMode === 'auto' ? <div className="cz-scenario-note">通用场景按本地 PTY 且 Hook 可用展示；真实会话仍按 Hook 安装、后端与沙盒条件 fail-closed 回退 inline。</div> : null}
+      <div className="cz-scenario-note">{value.envelopeMode === 'inline'
+        ? '正在模拟 Hook 不可用时的 PTY 内联降级；取消勾选即恢复按 CLI 能力自动展示。'
+        : 'Hook / PTY 内联按 CLI 能力自动展示；真实会话仍按 Hook 安装、后端与沙盒条件安全降级。'}</div>
     </div>
   );
 }

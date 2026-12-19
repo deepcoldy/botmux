@@ -10,6 +10,7 @@ import {
   createCliAdapterSync,
 } from '../adapters/cli/registry.js';
 import type { CliId } from '../adapters/cli/types.js';
+import { lookupCliDisplayName } from '../adapters/cli/display-names.js';
 import { buildBotmuxSystemPromptText } from '../adapters/cli/shared-hints.js';
 import {
   buildFollowUpBlocks,
@@ -306,10 +307,10 @@ function inactiveReason(
   if (key === 'ai.followup.reminder_no_transport') return '当前是有传输的普通会话，不是 no-transport 程序会话';
   if (key === 'ai.followup.reminder_native_gateway') return '当前不是原生通道网关的 no-transport 会话';
   if (scenario.replyDelivery === 'transcript' && spec.block === 'followup' && key !== 'ai.followup.feishu_safe_emphasis') {
-    return '自动转发 transcript 模式不注入续轮发送提醒';
+    return '自动转发 transcript 模式不注入 Per-Turn 发送提醒';
   }
   if (key === 'ai.followup.reminder_hook' && !hookMode) return '当前为 PTY 内联模式，未走 Hook 离带注入';
-  if (spec.block === 'followup' && hookMode && key !== 'ai.followup.feishu_safe_emphasis') return '当前走 Hook，其他续轮提醒措辞不注入';
+  if (spec.block === 'followup' && hookMode && key !== 'ai.followup.feishu_safe_emphasis') return '当前走 Hook，其他Per-Turn 系统提醒措辞不注入';
   const forced = (conditionKey: string): boolean | undefined => state.enabled ? state.conditionalLines?.[conditionKey] : undefined;
   if (key === 'ai.routing.no_visible_output_ok' || key === 'ai.shell.no_visible_output_ok') {
     const condition = forced('ai.routing.no_visible_output_ok');
@@ -326,21 +327,22 @@ function inactiveReason(
   if (key === 'ai.followup.reminder_no_resend') {
     const condition = forced('ai.followup.reminder_no_resend');
     if (condition === false) return '条件行已强制隐藏';
-    if (!(condition ?? scenario.noVisibleOutputHint)) return '「无可见输出」防重发开关未开启，使用默认续轮提醒';
+    if (!(condition ?? scenario.noVisibleOutputHint)) return '「无可见输出」防重发开关未开启，使用默认Per-Turn 系统提醒';
   }
   if (key === 'ai.followup.reminder') {
     const condition = forced('ai.followup.reminder_no_resend');
-    if (condition ?? scenario.noVisibleOutputHint) return '防重发提示开启，默认续轮提醒由防重发版替代';
+    if (condition ?? scenario.noVisibleOutputHint) return '防重发提示开启，默认Per-Turn 系统提醒由防重发版替代';
   }
   return spec.gateLabel ?? '当前场景条件未命中';
 }
 
 function previewPathSummary(stage: PromptStage, scenario: CustomizationPreviewScenario, injects: boolean, hook: boolean, scope: CustomizationScope): string {
+  const cliLabel = scenario.cliId === 'claude-code' ? 'Claude Code' : scenario.cliId === 'traex' ? 'TraeX' : lookupCliDisplayName(scenario.cliId) ?? scenario.cliId;
   if (scenario.promptInjection === 'none') return '零注入模式：框架提示词全部抑制；仅用户原文与必要附件元数据进入 PTY。';
   if (stage === 'send') return scenario.replyDelivery === 'transcript'
     ? '发送之后：transcript 普通 send 只保留事实回执，不追加框架提示。'
     : '发送之后：botmux send 的后续指令经终端回显交给模型。';
-  const prefix = scope === 'wecom' ? '企业微信网关指令 + 专用 core' : scenario.cliId;
+  const prefix = scope === 'wecom' ? '企业微信网关指令 + 专用 core' : cliLabel;
   if (stage === 'new' && injects) {
     return `${prefix} · 会话开始：系统规则走系统提示参数（Claude Code 为 --append-system-prompt）${hook ? '，本轮上下文走 UserPromptSubmit Hook（终端不可见）' : ''}，用户原文走 PTY${hook ? '' : '内联信封'}。`;
   }

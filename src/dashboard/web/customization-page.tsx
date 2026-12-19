@@ -69,7 +69,7 @@ interface CustomizationSnapshotPayload {
 
 const FALLBACK_STAGES: StageMeta[] = [
   { id: 'new', label: '会话开始', blurb: '新会话首轮注入的系统提示 / 开场 prompt，每个会话只发一次。两套路径（系统提示 / Shell）覆盖全部 CLI。' },
-  { id: 'followup', label: '每条新消息', blurb: '会话中每条后续消息都会注入的信封块：续轮提醒、附件/提及、白板、记忆等。' },
+  { id: 'followup', label: '每条新消息', blurb: '会话中每条后续消息附加的 Per-Turn 上下文（系统提醒、附件/提及、白板、记忆等）。' },
   { id: 'send', label: '发送之后', blurb: '模型执行 botmux send 之后，在终端回显里读到的反馈文案。' },
 ];
 
@@ -1158,7 +1158,7 @@ const SCOPE_CSS = `
 `;
 
 const PAGE_CSS = `
-.cz-page{max-width:1560px;padding:20px 22px 80px;}
+.cz-page{max-width:1560px;padding:20px 22px 0;}
 .cz-head h1{font-size:22px;margin:0 0 4px;font-weight:680;}
 .cz-head p{margin:0;color:var(--muted);font-size:13.5px;max-width:72ch;}
 .cz-error{color:var(--danger);padding:20px;}
@@ -1174,7 +1174,7 @@ const PAGE_CSS = `
 .cz-tabs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:12px;}
 .cz-stage-tab{border:1px solid var(--border-soft);background:var(--surface);color:var(--muted);border-radius:12px;padding:9px 18px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:8px;min-height:0;transition:all .15s;}
 .cz-stage-tab:hover{border-color:var(--accent);color:var(--accent-strong);}
-.cz-stage-tab-on{background:var(--accent-fill);border-color:var(--accent);color:var(--on-accent);box-shadow:var(--shadow);}
+.cz-stage-tab-on{background:var(--accent-fill,var(--accent));border-color:var(--accent);color:var(--on-accent);box-shadow:var(--shadow);}
 .cz-stage-tab-on:hover{color:var(--on-accent);}
 .cz-tab-badge{background:var(--warning-soft);color:var(--warning);border-radius:999px;font-size:11px;font-weight:700;min-width:18px;height:18px;line-height:18px;text-align:center;padding:0 5px;}
 .cz-stage-tab-on .cz-tab-badge{background:rgba(0,0,0,.18);color:inherit;}
@@ -1189,7 +1189,7 @@ const PAGE_CSS = `
 .cz-search:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);}
 .cz-toolbar-spacer{flex:1;}
 .cz-btn{border:none;border-radius:10px;height:32px;padding:0 13px;font-size:12.5px;font-weight:600;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:6px;text-decoration:none;}
-.cz-btn-primary{background:var(--accent-fill);color:var(--on-accent);}
+.cz-btn-primary{background:var(--accent-fill,var(--accent));color:var(--on-accent);}
 .cz-btn-ghost{background:var(--surface);border:1px solid var(--border);color:var(--fg);}
 .cz-btn-ghost:hover{border-color:var(--accent);color:var(--accent-strong);}
 .cz-btn-danger{background:var(--danger-soft);color:var(--danger);}
@@ -1293,10 +1293,9 @@ const PAGE_CSS = `
 
 /* scenario workbench */
 .cz-scenario{border:1px solid var(--border-soft);border-radius:var(--radius);background:linear-gradient(135deg,var(--accent-soft),var(--surface) 42%);padding:14px 16px;margin:0 0 12px;box-shadow:var(--shadow);}
-.cz-scenario-title{display:flex;align-items:baseline;gap:10px;margin-bottom:10px;}.cz-scenario-title b{font-size:14px;}.cz-scenario-title span{font-size:11.5px;color:var(--muted);}
-.cz-presets{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;}
-.cz-preset{border:1px solid var(--border-soft);background:var(--surface);color:var(--muted);border-radius:999px;padding:5px 10px;font:inherit;font-size:11.5px;font-weight:600;cursor:pointer;min-height:0;}
-.cz-preset:hover{border-color:var(--accent);color:var(--accent-strong);background:var(--accent-soft);}
+.cz-scenario-title{display:flex;align-items:flex-start;gap:10px;margin-bottom:10px;}.cz-scenario-title b{font-size:14px;flex:none;}.cz-scenario-title span{font-size:11.5px;color:var(--muted);line-height:1.55;}
+.cz-bot-primary{display:flex;align-items:center;gap:16px;padding:12px 14px;margin:0 0 12px;border:1px solid var(--accent);border-radius:12px;background:var(--surface);box-shadow:0 0 0 3px var(--accent-soft);}
+.cz-bot-primary>div{flex:1;min-width:0;}.cz-bot-primary b{display:block;font-size:13px;color:var(--accent-strong);}.cz-bot-primary span{display:block;color:var(--muted);font-size:11px;margin-top:2px;}.cz-bot-primary select{flex:0 1 360px;min-width:220px;border-color:var(--accent);font-weight:600;}
 .cz-scenario-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:9px;}
 .cz-scenario-grid>label,.cz-feature-selects>label{display:flex;flex-direction:column;gap:4px;color:var(--faint);font-size:10.5px;min-width:0;}
 .cz-scenario select{border:1px solid var(--border);background:var(--surface);color:var(--fg);border-radius:8px;padding:6px 8px;font:inherit;font-size:12px;min-width:0;width:100%;min-height:31px;}
@@ -1327,7 +1326,10 @@ const PAGE_CSS = `
   .cz-workbench{display:block;}.cz-preview{position:static;max-height:none;}.cz-mobile-workbench-tabs{display:flex;gap:4px;margin:0 0 10px;background:var(--surface-muted);padding:3px;border-radius:10px;}.cz-mobile-workbench-tabs button{flex:1;border:0;border-radius:8px;background:none;color:var(--muted);font:inherit;font-size:12px;font-weight:600;padding:7px;min-height:0;}.cz-mobile-workbench-tabs button[aria-selected=true]{background:var(--surface);color:var(--fg);box-shadow:var(--shadow);}.cz-narrow-hidden{display:none!important;}
 }
 @media (max-width:640px){
-  .cz-page{padding:16px 14px 60px;}
+  .cz-page{padding:16px 14px 0;}
+  .cz-scenario-title{flex-direction:column;gap:4px;}
+  .cz-bot-primary{flex-direction:column;align-items:stretch;gap:9px;}
+  .cz-bot-primary select{flex:auto;min-width:0;width:100%;}
   .cz-stage-tab{padding:8px 12px;font-size:13px;}
   .cz-search{flex:1 1 100%;order:3;}
   .cz-toolbar-spacer{display:none;}
