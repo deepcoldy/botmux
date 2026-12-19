@@ -391,10 +391,11 @@ function realPoolRunNode(request: RunNodeRequest): Promise<RunNodeResult> {
         exit: new Promise((resolve, reject) => { worker.once('error', reject); worker.once('close', (code, signal) => { row.end = { code, signal }; resolve(row.end); }); }) };
       nativeChildren.push(row); timeline.push(`physical-spawn:${request.attemptId}:${worker.pid}`);
       worker.stdout!.on('data', b => row.stdout += String(b)); worker.stderr!.on('data', b => row.stderr += String(b));
-      return { send(message) { row.sent.push(structuredClone(message)); worker.send(message as any); },
+      return { send(message, callback?) { row.sent.push(structuredClone(message)); worker.send(message as any, callback as any); },
         on(event: any, callback: any) { worker.on(event, callback); },
         kill(signal) { if (worker.exitCode === null && worker.signalCode === null) worker.kill(signal); },
-        get pid() { return worker.pid; }, get stdout() { return worker.stdout; }, get stderr() { return worker.stderr; } } as WorkerHandle;
+        get pid() { return worker.pid; }, get stdout() { return worker.stdout; }, get stderr() { return worker.stderr; },
+        get connected() { return worker.connected; } } as WorkerHandle;
     } },
   });
   return pool.runNode(request);
