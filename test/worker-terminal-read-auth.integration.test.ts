@@ -693,7 +693,10 @@ setInterval(() => {}, 1_000);
     const thirdExit = new Promise<void>(resolvePromise => third.child.once('exit', () => resolvePromise()));
     third.child.send({ type: 'close' } satisfies DaemonToWorker);
     await thirdExit;
-  }, 45_000);
+    // 本用例顺序启动 3 个 worker，各自的 waitForReady 都有独立的 30s 预算；
+    // 最坏情况下 3×30s=90s 就绪等待，再加三轮 HTTP/WS 断言与关闭尾段，
+    // 故外层取 120s（90s + 30s 余量），仍低于 bun 全局 180s 单用例上限。
+  }, 120_000);
 
   // #2279：daemon 重启后、下一次 fork 之前重建的卡片，worker 的 ready token 已不在
   // daemon 内存里。链接改由 daemon 按落盘 epoch 派生 card 读能力——这里拿它去连一个
