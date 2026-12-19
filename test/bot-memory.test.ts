@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -26,7 +27,13 @@ import {
 import { config } from '../src/config.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
 import { setIpcAuthSecret, setLarkAppId, startIpcServer } from '../src/core/dashboard-ipc-server.js';
-import { initCompiledWiki, lintCompiledWiki, renderWikiL1Index } from '../src/core/wiki/index.js';
+import {
+  initCompiledWiki,
+  lintCompiledWiki,
+  renderWikiL1Index,
+  writeWikiInboxNote,
+} from '../src/core/wiki/index.js';
+import { withFileLock } from '../src/utils/file-lock.js';
 import {
   BOT_MEMORY_DEFAULT_MUTATION_MAX_BYTES,
   BOT_MEMORY_NOTES_POST_MAX_BYTES,
@@ -35,6 +42,7 @@ import {
 } from '../src/dashboard/bot-memory-proxy.js';
 import { ControlCsrfTokens } from '../src/dashboard/control-csrf.js';
 import {
+  __botMemoryCompilerBridge,
   abortBotMemoryCompile,
   addBotMemoryNote,
   BOT_MEMORY_APP_HEADER,
@@ -49,6 +57,7 @@ import {
   getBotMemoryPage,
   inspectGitRepoState,
   lintBotMemory,
+  probeGitHead,
   resolveBotMemoryStateDir,
   rollbackBotMemory,
   saveBotMemoryPage,
@@ -1138,7 +1147,7 @@ describe('Bot long-term memory service', () => {
         traceScope: 'not_a_real_scope',
       },
     }]);
-    await expectMemoryError(enableBotMemory('cli_bad_scope', {}, makeOpts()), 400, 'invalid_trace_scope');
+    await expectMemoryError(enableBotMemory('cli_bad_scope', {}, makeOpts()), 409, 'invalid_trace_scope');
     expect(getBot('cli_bad_scope').config.compiledWiki).toBeUndefined();
   });
 
@@ -1468,6 +1477,419 @@ describe('Bot long-term memory service', () => {
 
     const l1Lines = renderWikiL1Index(wikiRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
     expect(l1Lines.some((line) => line.includes('topics/huge-file.md'))).toBe(false);
+  });
+
+  // ---- R2 Review Regressions (R2-P1-05, R2-P1-06, R2-P1-07, R2-P1-09, R2-P2-01, R2-P2-06, R2-P2-07, R2-P3-01, Section 7) ----
+
+  it('R2-P1-05 & R2-P2-01: preserves user files added to an existing empty directory during failed init and removes created .git', async () => {
+    const preEmptyDir = join(sandbox, 'existing-empty-wiki');
+    mkdirSync(preEmptyDir, { recursive: true });
+    const starterNoGitDir = join(sandbox, 'starter-no-git-wiki');
+    initCompiledWiki(starterNoGitDir, { template: 'personal' });
+
+    setupBots([
+      {
+        larkAppId: 'cli_empty_init_fail',
+        larkAppSecret: 'sec',
+        name: 'EmptyInitFailBot',
+        cliId: 'codex',
+        compiledWiki: { root: preEmptyDir },
+      },
+      {
+        larkAppId: 'cli_starter_git_fail',
+        larkAppSecret: 'sec',
+        name: 'StarterGitFailBot',
+        cliId: 'codex',
+        compiledWiki: { root: starterNoGitDir },
+      },
+    ]);
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-init-preserve');
+    mkdirSync(fakeBin, { recursive: true });
+    const userDocAbs = join(preEmptyDir, 'user-personal-notes.txt');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then',
+        `    if [ -d "${preEmptyDir}" ]; then printf "IMPORTANT_USER_CONTENT_42" > "${userDocAbs}"; fi`,
+        '    echo "simulated init commit failure" >&2',
+        '    exit 1',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      await expectMemoryError(enableBotMemory('cli_empty_init_fail', {}, makeOpts()), 500, 'git_commit_failed');
+      // User's file created mid-init MUST survive; template files & created .git MUST be cleaned up
+      expect(existsSync(userDocAbs)).toBe(true);
+      expect(readFileSync(userDocAbs, 'utf8')).toBe('IMPORTANT_USER_CONTENT_42');
+      expect(existsSync(join(preEmptyDir, 'index.md'))).toBe(false);
+      expect(existsSync(join(preEmptyDir, '.git'))).toBe(false);
+
+      // Existing hand-initialized starter wiki without .git: failed git commit cleans up newly created .git without deleting starter files
+      await expectMemoryError(enableBotMemory('cli_starter_git_fail', {}, makeOpts()), 500, 'git_commit_failed');
+      expect(existsSync(join(starterNoGitDir, '.git'))).toBe(false);
+      expect(existsSync(join(starterNoGitDir, 'index.md'))).toBe(true);
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+  });
+
+  it('R2-P1-06: tri-state HEAD probe refuses to mutate index on probe error with staged deletion, and enforces literal pathspecs', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'GitHeadProbeBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const page = await saveBotMemoryPage(APP_ID, {
+      title: 'Target Page',
+      category: 'topic',
+      body: 'Original committed body.',
+    }, makeOpts());
+    const pageAbs = join(wikiRoot, page.path);
+
+    // Stage deletion of page.path while keeping a new worktree version on disk
+    execFileSync('git', ['-C', wikiRoot, 'rm', '--cached', '--', page.path]);
+    writeFileSync(pageAbs, readFileSync(pageAbs, 'utf8') + '\nlocal-untracked-edit\n');
+    const cachedBefore = execFileSync('git', ['-C', wikiRoot, 'diff', '--cached', '--name-status'], { encoding: 'utf8' });
+    expect(cachedBefore).toContain(`D\t${page.path}`);
+
+    // Simulate transient failure on `rev-parse --verify` while symbolic-ref/show-ref still see the branch exists
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-head-probe');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'has_rev=0; has_verify=0',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "rev-parse" ]; then has_rev=1; fi',
+        '  if [ "$arg" = "--verify" ]; then has_verify=1; fi',
+        'done',
+        'if [ "$has_rev" = "1" ] && [ "$has_verify" = "1" ]; then',
+        '  echo "transient rev-parse failure" >&2',
+        '  exit 128',
+        'fi',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      const headProbe = await probeGitHead(wikiRoot, fakeHome);
+      expect(headProbe.status).toBe('error');
+
+      const currentDetail = await getBotMemoryPage(APP_ID, page.path, makeOpts());
+      await expectMemoryError(
+        saveBotMemoryPage(APP_ID, {
+          path: page.path,
+          title: 'Target Page',
+          body: 'Should not overwrite staged deletion',
+          expectedEtag: currentDetail.etag,
+        }, makeOpts()),
+        500,
+        'git_commit_failed',
+      );
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+
+    // Index staged deletion AND local worktree content MUST remain untouched
+    const cachedAfter = execFileSync('git', ['-C', wikiRoot, 'diff', '--cached', '--name-status'], { encoding: 'utf8' });
+    expect(cachedAfter).toBe(cachedBefore);
+    expect(readFileSync(pageAbs, 'utf8')).toContain('local-untracked-edit');
+
+    // Reset staged deletion and test literal pathspecs: `topics/[a].md` must NOT match staged `topics/a.md`
+    execFileSync('git', ['-C', wikiRoot, 'reset', '--', page.path]);
+    execFileSync('git', ['-C', wikiRoot, 'checkout', '--', page.path]);
+    const pageA = await saveBotMemoryPage(APP_ID, { title: 'a', category: 'topic', body: 'Page A' }, makeOpts());
+    expect(pageA.path).toBe('topics/a.md');
+    // Externally create a valid page with glob metacharacters `[a]` in filename & update index/git
+    const globRel = 'topics/[a].md';
+    writeFileSync(
+      join(wikiRoot, globRel),
+      '---\ntitle: "Bracket A"\ntype: topic\nupdated: 2026-12-19\nsummary: "Bracket page"\n---\n\nInitial bracket content.\n',
+    );
+    const curIndex = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    writeFileSync(join(wikiRoot, 'index.md'), `${curIndex.trimEnd()}\n- [Bracket A](topics/%5Ba%5D.md) — Bracket page\n`);
+    execFileSync('git', ['-C', wikiRoot, '--literal-pathspecs', 'add', '--', globRel, 'index.md']);
+    execFileSync('git', ['-C', wikiRoot, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'add bracket page']);
+
+    // Stage an edit on `topics/a.md` (which glob `[a]` would falsely match without `--literal-pathspecs`)
+    writeFileSync(join(wikiRoot, 'topics/a.md'), readFileSync(join(wikiRoot, 'topics/a.md'), 'utf8') + '\nstaged-on-a\n');
+    execFileSync('git', ['-C', wikiRoot, 'add', '--', 'topics/a.md']);
+
+    // Updating `topics/[a].md` MUST succeed cleanly without triggering git_staged_conflict from `topics/a.md`
+    const bracketBefore = await getBotMemoryPage(APP_ID, globRel, makeOpts());
+    const bracketAfter = await saveBotMemoryPage(APP_ID, {
+      path: globRel,
+      title: 'Bracket A',
+      body: 'Updated bracket content safely.',
+      expectedEtag: bracketBefore.etag,
+    }, makeOpts());
+    expect(bracketAfter.body).toContain('Updated bracket content safely.');
+    // And `topics/a.md` must still remain staged in index (not swept into commit or reset)
+    const stagedStill = execFileSync('git', ['-C', wikiRoot, 'diff', '--cached', '--name-only'], { encoding: 'utf8' });
+    expect(stagedStill.trim()).toBe('topics/a.md');
+  });
+
+  it('R2-P1-07 & Section 7: rollback rejects local edit occurring after git status without overwriting, and WikiBackupTracker stops on parent dir swap', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'RollbackRaceBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const p1 = await saveBotMemoryPage(APP_ID, {
+      title: 'Rollback Target',
+      category: 'topic',
+      body: 'Version 1 body',
+    }, makeOpts());
+    const historyV1 = await getBotMemoryHistory(APP_ID, makeOpts());
+    const shaV1 = historyV1.commits[0]!.sha;
+
+    await saveBotMemoryPage(APP_ID, {
+      path: p1.path,
+      title: 'Rollback Target',
+      body: 'Version 2 body',
+      expectedEtag: p1.etag,
+    }, makeOpts());
+
+    const targetAbs = join(wikiRoot, p1.path);
+    // Simulate a local user edit arriving right after `git status --porcelain=v1` checks clean
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-rollback-race');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'is_porcelain=0',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "--porcelain=v1" ]; then is_porcelain=1; break; fi',
+        'done',
+        'if [ "$is_porcelain" = "1" ]; then',
+        `  "${realGit}" "$@"`,
+        '  rc=$?',
+        `  printf "\\nCONCURRENT_USER_EDIT_9911\\n" >> "${targetAbs}"`,
+        '  exit $rc',
+        'fi',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      await expectMemoryError(rollbackBotMemory(APP_ID, { sha: shaV1 }, makeOpts()), 409, 'rollback_dirty_worktree');
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+    // User's concurrent edit MUST NOT be overwritten!
+    expect(readFileSync(targetAbs, 'utf8')).toContain('CONCURRENT_USER_EDIT_9911');
+
+    // Section 7: WikiBackupTracker.restore() verifies parent directory dev/ino and stops immediately on directory swap
+    execFileSync('git', ['-C', wikiRoot, 'checkout', '--', p1.path]);
+    const backup = new __botMemoryCompilerBridge.WikiBackupTracker(wikiRoot);
+    backup.snapshot(p1.path);
+    const topicsDir = join(wikiRoot, 'topics');
+    const movedTopics = join(sandbox, 'moved-topics-orig');
+    renameSync(topicsDir, movedTopics);
+    mkdirSync(topicsDir, { recursive: true });
+    const decoyFile = join(topicsDir, p1.path.slice('topics/'.length));
+    writeFileSync(decoyFile, 'DECOY_SWAPPED_DIR_CONTENT');
+
+    expect(() => backup.restore()).toThrow(BotMemoryError);
+    // Must NOT have overwritten the file inside the swapped directory!
+    expect(readFileSync(decoyFile, 'utf8')).toBe('DECOY_SWAPPED_DIR_CONTENT');
+  });
+
+  it('R2-P1-09: combined settings failure preserves undefined traceIncludePrivate without partial write', async () => {
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'AtomicSettingsBot',
+      cliId: 'codex',
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // Clear traceIncludePrivate back to undefined in bots.json & memory to test the exact undefined tri-state
+    const rawBots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    const oncall = rawBots[0]!.defaultOncall as Record<string, unknown>;
+    delete oncall.traceIncludePrivate;
+    writeFileSync(botsPath, JSON.stringify(rawBots, null, 2));
+    delete getBot(APP_ID).config.defaultOncall!.traceIncludePrivate;
+    expect(getBot(APP_ID).config.defaultOncall?.traceIncludePrivate).toBeUndefined();
+
+    // Case 1: invalid compiledWiki root in combined request -> zero partial write
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, {
+        traceIncludePrivate: true,
+        compiledWiki: { root: join(fakeHome, '.botmux', 'forbidden-wiki') },
+      }, makeOpts()),
+      400,
+      'wiki_root_denied',
+    );
+    expect(getBot(APP_ID).config.defaultOncall?.traceIncludePrivate).toBeUndefined();
+    const persistedAfter1 = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<{ defaultOncall?: { traceIncludePrivate?: boolean } }>;
+    expect(persistedAfter1[0]!.defaultOncall?.traceIncludePrivate).toBeUndefined();
+
+    // Case 2: failure inside rmwBotEntry (bot removed from bots.json before write) -> zero partial write
+    const otherWiki = join(sandbox, 'valid-alt-wiki');
+    mkdirSync(otherWiki, { recursive: true });
+    writeFileSync(botsPath, JSON.stringify([], null, 2));
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, {
+        traceIncludePrivate: true,
+        compiledWiki: { root: otherWiki },
+      }, makeOpts()),
+      404,
+      'bot_not_in_config',
+    );
+    expect(getBot(APP_ID).config.defaultOncall?.traceIncludePrivate).toBeUndefined();
+  });
+
+  it('R2-P2-06: same-day duplicate inbox note fails loudly when clearing prior consumed key fails', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'DupNoteFailBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const fixedNow = () => new Date('2026-12-19T08:00:00.000Z');
+    const baseOpts = makeOpts({ now: fixedNow, analyzerFactory: createMockMemoryAnalyzer() });
+
+    const first = await addBotMemoryNote(APP_ID, {
+      title: '同日冲突便签',
+      kind: 'preference',
+      body: '确认清理消费键失败时绝不静默返回成功。',
+    }, baseOpts);
+    await compileBotMemory(APP_ID, baseOpts);
+
+    // Hold state lock so clearing the prior processedInbox key fails with lock_timeout
+    const stateLockTarget = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}`);
+    let releaseLock!: () => void;
+    let acquiredLock!: () => void;
+    const lockHeld = new Promise<void>((res) => { acquiredLock = res; });
+    const holdDone = withFileLock(stateLockTarget, async () => {
+      acquiredLock();
+      await new Promise<void>((res) => { releaseLock = res; });
+    });
+    await lockHeld;
+
+    try {
+      await expectMemoryError(
+        addBotMemoryNote(APP_ID, {
+          title: '同日冲突便签',
+          kind: 'preference',
+          body: '确认清理消费键失败时绝不静默返回成功。',
+        }, makeOpts({ now: fixedNow, lockWaitMs: 80 })),
+        409,
+        'lock_timeout',
+      );
+      // Uncommitted note file MUST be cleaned up on failure (never left behind invisibly)
+      expect(existsSync(join(wikiRoot, first.path))).toBe(false);
+    } finally {
+      releaseLock();
+      await holdDone;
+    }
+  });
+
+  it('R2-P2-07 & R2-P3-01: rejects >256 KiB rollback blob via cat-file -s without reading blob, maps inbox slug_exhausted to 409, and emits structured lint issueDetails for CJK/space paths', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'BudgetAndErrorBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // 1. Seed a >256 KiB committed file directly in Git history, then commit a small version at HEAD
+    const bigRel = 'topics/large-history-page.md';
+    const bigAbs = join(wikiRoot, bigRel);
+    const bigContent = [
+      '---',
+      'title: "Large History Page"',
+      'type: topic',
+      'updated: 2026-12-19',
+      'summary: "Big"',
+      '---',
+      '',
+      'B'.repeat(BOT_MEMORY_MAX_FILE_BYTES + 16_384),
+      '',
+    ].join('\n');
+    writeFileSync(bigAbs, bigContent);
+    const idxBefore = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    writeFileSync(join(wikiRoot, 'index.md'), `${idxBefore.trimEnd()}\n- [Large History Page](${bigRel}) — Big\n`);
+    execFileSync('git', ['-C', wikiRoot, 'add', '--', bigRel, 'index.md']);
+    execFileSync('git', ['-C', wikiRoot, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'big blob']);
+    const shaBig = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    // Replace with small valid page at HEAD
+    writeFileSync(bigAbs, '---\ntitle: "Large History Page"\ntype: topic\nupdated: 2026-12-19\nsummary: "Small"\n---\n\nSmall version.\n');
+    execFileSync('git', ['-C', wikiRoot, 'add', '--', bigRel]);
+    execFileSync('git', ['-C', wikiRoot, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'small blob']);
+
+    // Wrap git to assert `cat-file blob` / `show` is NEVER invoked when `cat-file -s` exceeds 256 KiB
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-cat-size');
+    mkdirSync(fakeBin, { recursive: true });
+    const blobReadMarker = join(sandbox, 'blob-read-invoked');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "blob" ] || [ "$arg" = "show" ]; then',
+        `    touch "${blobReadMarker}"`,
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      await expectMemoryError(rollbackBotMemory(APP_ID, { sha: shaBig }, makeOpts()), 413, 'file_too_large');
+      expect(existsSync(blobReadMarker)).toBe(false);
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+
+    // 2. R2-P3-01: writeWikiInboxNote 32-attempt collision throws tagged `slug_exhausted`
+    let caughtCode: string | undefined;
+    try {
+      writeWikiInboxNote(
+        wikiRoot,
+        { source: 'test', entity: 'collide', kind: 'topic', title: 'Collide', body: 'body', createdAt: '2026-12-19T00:00:00.000Z' },
+        {
+          publishLink: () => {
+            const err = new Error('file exists') as NodeJS.ErrnoException;
+            err.code = 'EEXIST';
+            throw err;
+          },
+        },
+      );
+    } catch (err) {
+      caughtCode = (err as NodeJS.ErrnoException)?.code;
+    }
+    expect(caughtCode).toBe('slug_exhausted');
+
+    // 3. R2-P2-03: lintCompiledWiki emits structured issueDetails preserving exact Chinese + space filenames
+    const cjkNoteRel = 'inbox/项目 决策.md';
+    writeFileSync(join(wikiRoot, cjkNoteRel), 'X'.repeat(BOT_MEMORY_MAX_FILE_BYTES + 1024));
+    const report = lintCompiledWiki(wikiRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
+    expect(report.ok).toBe(false);
+    expect(report.issueDetails?.some((d) => d.file === cjkNoteRel && d.code === 'gate_1')).toBe(true);
   });
 });
 

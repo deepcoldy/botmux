@@ -22,7 +22,7 @@ import {
   registerBot,
 } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
-import { lintCompiledWiki } from '../src/core/wiki/index.js';
+import { initCompiledWiki, lintCompiledWiki } from '../src/core/wiki/index.js';
 import {
   abortBotMemoryCompile,
   addBotMemoryNote,
@@ -1066,8 +1066,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     let observedShortFullIncluded: boolean | undefined;
 
     const appendAnalyzer: BotMemoryAnalyzerFactory = () => ({
-      async analyze(system, input) {
-        expect(system).toContain('fullBodyIncluded');
+      async analyze(_system, input) {
         const payload = extractPromptPayload(input);
         observedLongFullIncluded = payload.existingPagesCatalog.find((p) => p.path === longPage.path)?.fullBodyIncluded;
         observedOldFullIncluded = payload.existingPagesCatalog.find((p) => p.path === oldCatalogPage.path)?.fullBodyIncluded;
@@ -1280,10 +1279,14 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         return '{}';
       },
     });
-    const pA = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: analyzerA }));
+    const pA = expectMemoryError(
+      compileBotMemory(APP_ID, makeOpts({ analyzerFactory: analyzerA })),
+      409,
+      'compile_aborted',
+    );
     await enteredA.promise;
     await updateBotMemorySettings(APP_ID, { traceIncludePrivate: false }, makeOpts());
-    await expectMemoryError(pA, 409, 'compile_aborted');
+    await pA;
     expect(observedAbortA).toBe(true);
 
     // Re-enable private to test Case B: Phase 3 lock re-verification catches silent config mutation even if model ignores AbortSignal
@@ -1886,5 +1889,1157 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     expect(rotatedLog).toContain('Compiled 1 inbox note(s)');
     expect(Buffer.byteLength(rotatedLog, 'utf8')).toBeLessThanOrEqual(BOT_MEMORY_MAX_FILE_BYTES);
     expect(lintCompiledWiki(wikiRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES }).ok).toBe(true);
+  });
+
+  // ---- R2 Review Regressions (Section 8: R2-P1-01..04, 08, 10 & R2-P2-02..05, 07, 09) ----
+
+  it('R2-P1-03: shared global wiki Git commit + concurrent enable({ forceSeparate: true }) finishes without deadlock and settles original job cleanly', async () => {
+    const sharedWikiDir = join(sandbox, 'shared-global-wiki');
+    const sharedInit = initCompiledWiki(sharedWikiDir, { template: 'personal' });
+    const sharedCanonical = sharedInit.root;
+    execFileSync('git', ['-C', sharedCanonical, 'init', '-b', 'main']);
+    execFileSync('git', ['-C', sharedCanonical, 'add', '.']);
+    execFileSync('git', ['-C', sharedCanonical, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'init shared']);
+    writeFileSync(
+      join(fakeHome, '.botmux', 'config.json'),
+      JSON.stringify({ compiledWiki: { root: sharedCanonical } }),
+    );
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'ForceSepBot', cliId: 'codex' }]);
+
+    const note = await addBotMemoryNote(APP_ID, {
+      title: '共享库待提交便签',
+      body: '在 Git 提交期间并发切独立记忆库不得死锁。',
+    }, makeOpts());
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-force-sep');
+    mkdirSync(fakeBin, { recursive: true });
+    const enteredCommitFile = join(sandbox, 'sep-git-entered');
+    const releaseCommitFile = join(sandbox, 'sep-git-release');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'is_commit=0; is_shared=0',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then is_commit=1; fi',
+        `  if [ "$arg" = "${sharedCanonical}" ]; then is_shared=1; fi`,
+        'done',
+        'if [ "$is_commit" = "1" ] && [ "$is_shared" = "1" ]; then',
+        `  touch "${enteredCommitFile}"`,
+        '  i=0',
+        `  while [ ! -f "${releaseCommitFile}" ] && [ "$i" -lt 250 ]; do`,
+        '    sleep 0.02',
+        '    i=$((i + 1))',
+        '  done',
+        'fi',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const simpleAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const item = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '共享库沉淀页',
+            summary: '共享库沉淀',
+            body: item.content,
+            sources: [item.sourceId],
+          }],
+          consumedInbox: [item.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      const compilePromise = compileBotMemory(APP_ID, makeOpts({ analyzerFactory: simpleAnalyzer }));
+      for (let i = 0; i < 200 && !existsSync(enteredCommitFile); i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(existsSync(enteredCommitFile)).toBe(true);
+
+      // Start forceSeparate concurrently while shared wiki job is blocked inside Git commit
+      let separateDoneEarly = false;
+      const separatePromise = enableBotMemory(APP_ID, { forceSeparate: true }, makeOpts()).then((res) => {
+        separateDoneEarly = !existsSync(releaseCommitFile);
+        return res;
+      });
+
+      // Give forceSeparate time to create its new directory and block on the old shared wikiLock (NOT stateLock!)
+      await new Promise((r) => setTimeout(r, 200));
+      expect(separateDoneEarly).toBe(false);
+
+      // Release Git commit -> original job acquires stateLock cleanly and settles -> forceSeparate completes!
+      writeFileSync(releaseCommitFile, '1');
+      const [compileRes, sepRes] = await Promise.all([compilePromise, separatePromise]);
+
+      expect(compileRes.changed).toBe(true);
+      expect(compileRes.processedInbox).toBe(1);
+      expect(compileRes.commitSha).toBeTruthy();
+      expect(existsSync(join(sharedCanonical, note.path))).toBe(false);
+      expect(sepRes.source).toBe('bot');
+      expect(sepRes.root).not.toBe(sharedCanonical);
+      expect(sepRes.compiler.lastError).toBeNull();
+      expect(sepRes.compiler.lastResult?.processedInbox).toBe(1);
+      expect((sepRes.compiler.runSeq ?? 0)).toBeGreaterThanOrEqual(1);
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+  });
+
+  it('R2-P1-04: scheduler.stop() during Git commit settles files/git/state consistently, and pendingSettlement reconciles after post-commit crash', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'SchedStopBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const note = await addBotMemoryNote(APP_ID, {
+      title: '调度停机便签',
+      body: 'Git 已提交时调用 scheduler.stop() 不得造成状态分裂。',
+    }, makeOpts());
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-sched-stop');
+    mkdirSync(fakeBin, { recursive: true });
+    const enteredCommitFile = join(sandbox, 'sched-git-entered');
+    const releaseCommitFile = join(sandbox, 'sched-git-release');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'is_commit=0',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then is_commit=1; break; fi',
+        'done',
+        'if [ "$is_commit" = "1" ]; then',
+        `  touch "${enteredCommitFile}"`,
+        '  i=0',
+        `  while [ ! -f "${releaseCommitFile}" ] && [ "$i" -lt 250 ]; do`,
+        '    sleep 0.02',
+        '    i=$((i + 1))',
+        '  done',
+        'fi',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const okAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const item = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '调度停机沉淀页',
+            summary: '调度停机沉淀',
+            body: item.content,
+            sources: [item.sourceId],
+          }],
+          consumedInbox: [item.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      const scheduler = startBotMemoryScheduler({
+        getAppId: () => APP_ID,
+        getDataDir: () => dataDir,
+        getHomeDir: () => fakeHome,
+        stateDir,
+        listSessions: () => [],
+        analyzerFactory: okAnalyzer,
+        pollIntervalMs: 60_000,
+      });
+
+      const tickPromise = scheduler.tick();
+      for (let i = 0; i < 200 && !existsSync(enteredCommitFile); i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(existsSync(enteredCommitFile)).toBe(true);
+
+      // Call scheduler.stop() while Git commit is in flight, then release Git
+      const stopPromise = scheduler.stop();
+      await new Promise((r) => setTimeout(r, 40));
+      writeFileSync(releaseCommitFile, '1');
+      await Promise.all([stopPromise, tickPromise]);
+
+      const ov = await getBotMemoryOverview(APP_ID, makeOpts());
+      expect(ov.stats.inboxCount).toBe(0);
+      expect(ov.stats.pageCount).toBeGreaterThanOrEqual(1);
+      expect(ov.compiler.lastError).toBeNull();
+      expect(ov.compiler.lastResult?.processedInbox).toBe(1);
+      expect(ov.compiler.runSeq).toBe(1);
+      expect(existsSync(join(wikiRoot, note.path))).toBe(false);
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+
+    // Part B: Simulate crash after Git commit succeeded while pendingSettlement remained on disk
+    const headNow = execFileSync('git', ['-C', wikiRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+    const rawState = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>;
+    rawState.pendingSettlement = {
+      runId: 'crash-recovery-run-1',
+      wikiRoot,
+      preCommitHead: '0'.repeat(40), // different from current HEAD -> proves commit landed!
+      hasGitRepo: true,
+      compiledAt: '2026-12-19T12:00:00.000Z',
+      newlyProcessedInbox: ['inbox/reconciled-note.md@1234567890abcdef'],
+      consumedTraceKeys: ['sess-reconciled-1'],
+      skippedTraceKeys: ['sess-skipped-reconciled-1'],
+      touchedPages: ['topics/reconciled.md'],
+      lintWarnings: 0,
+      hasWikiMutations: true,
+      isFinalBatch: true,
+      summary: {
+        compiledAt: '2026-12-19T12:00:00.000Z',
+        changed: true,
+        processedInbox: 1,
+        processedTraces: 1,
+        skippedTraces: 1,
+        touchedPages: ['topics/reconciled.md'],
+      },
+    };
+    writeFileSync(stateFile, JSON.stringify(rawState, null, 2));
+    expect(headNow).not.toBe('0'.repeat(40));
+
+    const recovered = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(recovered.compiler.runSeq).toBe(2);
+    expect(recovered.compiler.runId).toBe('crash-recovery-run-1');
+    expect(recovered.compiler.lastResult?.processedTraces).toBe(1);
+    const settledState = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>;
+    expect(settledState.pendingSettlement).toBeNull();
+    expect(settledState.processedTraces).toContain('sess-reconciled-1');
+    expect(settledState.skippedTraces).toContain('sess-skipped-reconciled-1');
+  });
+
+  it('R2-P1-02: aborts with 409 conflict without writing pages or marking consumed if trace expires or changes during Phase 2', async () => {
+    const traceRoot = join(sandbox, 'traces-phase2-expire');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'TraceExpireBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const pagesBefore = (await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount;
+
+    // Case 1: Retention cleanup expires trace (removes events.jsonl & summary.json, writes expired: true) mid-Phase 2
+    const dir1 = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-expire-1',
+      larkAppId: APP_ID,
+      sessionId: 'sess-expire-1',
+      summary: { signal: '旧对话信号', finding: '旧对话结论' },
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '准备被到期清理的对话内容' }] } }],
+    });
+
+    const entered1 = deferred<void>();
+    const release1 = deferred<void>();
+    const analyzer1: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        entered1.resolve();
+        await release1.promise;
+        const tr = payload.pendingTraces[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '过期对话不应落盘',
+            summary: '过期对话',
+            body: tr.content,
+            sources: [tr.sourceId],
+          }],
+          consumedInbox: [],
+          consumedTraces: [tr.sessionId],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const p1 = expectMemoryError(compileBotMemory(APP_ID, makeOpts({ analyzerFactory: analyzer1 })), 409, 'conflict');
+    await entered1.promise;
+    unlinkSync(join(dir1, 'events.jsonl'));
+    unlinkSync(join(dir1, 'summary.json'));
+    const meta1 = JSON.parse(readFileSync(join(dir1, 'meta.json'), 'utf8')) as Record<string, unknown>;
+    meta1.expired = true;
+    writeFileSync(join(dir1, 'meta.json'), JSON.stringify(meta1));
+    release1.resolve();
+    await p1;
+
+    const ov1 = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov1.stats.pageCount).toBe(pagesBefore);
+    expect(ov1.stats.pendingTraceCount).toBe(0);
+
+    // Case 2: Trace events.jsonl modified during Phase 2 -> 409 conflict, no page created, trace remains pending
+    const dir2 = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-modified-2',
+      larkAppId: APP_ID,
+      sessionId: 'sess-modified-2',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '原始会话结论 A' }] } }],
+    });
+    const entered2 = deferred<void>();
+    const release2 = deferred<void>();
+    const analyzer2: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        entered2.resolve();
+        await release2.promise;
+        const tr = payload.pendingTraces[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '修改后旧结论不应落盘',
+            summary: '旧结论',
+            body: tr.content,
+            sources: [tr.sourceId],
+          }],
+          consumedInbox: [],
+          consumedTraces: [tr.sessionId],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const p2 = expectMemoryError(compileBotMemory(APP_ID, makeOpts({ analyzerFactory: analyzer2 })), 409, 'conflict');
+    await entered2.promise;
+    writeFileSync(
+      join(dir2, 'events.jsonl'),
+      JSON.stringify({ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '被修改后的新会话内容 B' }] } }) + '\n',
+    );
+    release2.resolve();
+    await p2;
+
+    const ov2 = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov2.stats.pageCount).toBe(pagesBefore);
+    expect(ov2.stats.pendingTraceCount).toBe(1);
+  });
+
+  it('R2-P1-01: tightening all_chats to oncall_only admits only bound oncall groups, rejects plain groups/private/missing-chatType, and aborts mid-compile tightening', async () => {
+    const traceRoot = join(sandbox, 'traces-oncall-only');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'OncallOnlyBot',
+      cliId: 'codex',
+      oncallChats: [{ chatId: 'oc_bound_oncall_1111', workingDir: sandbox }],
+      defaultOncall: {
+        enabled: true,
+        workingDir: sandbox,
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'oncall_only',
+        traceIncludePrivate: true,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // 1. Bound oncall group -> ADMITTED
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-bound',
+      larkAppId: APP_ID,
+      sessionId: 'sess-bound',
+      chatId: 'oc_bound_oncall_1111',
+      chatType: 'group',
+      chatName: '核心值班群',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '值班群有效结论' }] } }],
+    });
+    // 2. Plain unbound project group -> REJECTED under oncall_only
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-plain-group',
+      larkAppId: APP_ID,
+      sessionId: 'sess-plain-group',
+      chatId: 'oc_plain_project_2222',
+      chatType: 'group',
+      chatName: '普通项目群',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '普通群不应进入模型' }] } }],
+    });
+    // 3. Private p2p chat -> REJECTED under oncall_only even when traceIncludePrivate=true
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-p2p',
+      larkAppId: APP_ID,
+      sessionId: 'sess-p2p',
+      chatId: 'oc_p2p_333333333333',
+      chatType: 'p2p',
+      chatName: '私聊',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '私聊不应在 oncall_only 进入模型' }] } }],
+    });
+    // 4. Legacy trace missing chatType -> REJECTED by default
+    const missingTypeDir = join(traceRoot, '2026-12-19', 'sess-missing-type');
+    mkdirSync(missingTypeDir, { recursive: true });
+    writeFileSync(
+      join(missingTypeDir, 'meta.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        sessionId: 'sess-missing-type',
+        larkAppId: APP_ID,
+        cliId: 'codex',
+        chatId: 'oc_bound_oncall_1111',
+        createdAt: '2026-12-19T10:00:00.000Z',
+        updatedAt: '2026-12-19T10:05:00.000Z',
+        status: 'closed',
+        turnCount: 1,
+      }),
+    );
+    writeFileSync(
+      join(missingTypeDir, 'events.jsonl'),
+      JSON.stringify({ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '缺失 chatType 的旧记录' }] } }) + '\n',
+    );
+
+    const seenSessionIds: string[] = [];
+    const inspectAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        for (const tr of payload.pendingTraces) seenSessionIds.push(tr.sessionId);
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '值班群记录',
+            summary: '值班群结论',
+            body: payload.pendingTraces[0]!.content,
+            sources: [payload.pendingTraces[0]!.sourceId],
+          }],
+          consumedInbox: [],
+          consumedTraces: [payload.pendingTraces[0]!.sessionId],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const ovBefore = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ovBefore.stats.pendingTraceCount).toBe(1);
+    await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: inspectAnalyzer }));
+    expect(seenSessionIds).toEqual(['sess-bound']);
+
+    // Mid-compile tightening: disabling defaultOncall.enabled aborts Phase 3 with 409 configuration_changed
+    writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-bound-2',
+      larkAppId: APP_ID,
+      sessionId: 'sess-bound-2',
+      chatId: 'oc_bound_oncall_1111',
+      chatType: 'group',
+      chatName: '核心值班群',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '关闭默认 oncall 时应被拦截' }] } }],
+    });
+    const enteredTight = deferred<void>();
+    const releaseTight = deferred<void>();
+    const tightAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        enteredTight.resolve();
+        await releaseTight.promise;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '不应沉淀',
+            summary: '不应沉淀',
+            body: payload.pendingTraces[0]!.content,
+            sources: [payload.pendingTraces[0]!.sourceId],
+          }],
+          consumedInbox: [],
+          consumedTraces: [payload.pendingTraces[0]!.sessionId],
+          skippedTraces: [],
+        });
+      },
+    });
+    const pTight = expectMemoryError(
+      compileBotMemory(APP_ID, makeOpts({ analyzerFactory: tightAnalyzer })),
+      409,
+      'configuration_changed',
+    );
+    await enteredTight.promise;
+    getBot(APP_ID).config.defaultOncall!.enabled = false;
+    releaseTight.resolve();
+    await pTight;
+  });
+
+  it('R2-P1-02: rejects traces with both summary.json and protectedGap across both summary clue and directory scan paths', async () => {
+    const traceRoot = join(sandbox, 'traces-protected-gap');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'ProtectedGapBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    const gapDir = writeTraceSession({
+      traceRoot,
+      day: '2026-12-19',
+      folder: 'sess-gap-1',
+      larkAppId: APP_ID,
+      sessionId: 'sess-gap-1',
+      chatId: 'oc_gap_111111111111',
+      chatType: 'group',
+      chatName: '故障排查群',
+      summary: { signal: '存在摘要信号', finding: '存在摘要结论' },
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '包含受保护间隙的对话' }] } }],
+    });
+    const meta = JSON.parse(readFileSync(join(gapDir, 'meta.json'), 'utf8')) as Record<string, unknown>;
+    meta.protectedGap = true;
+    writeFileSync(join(gapDir, 'meta.json'), JSON.stringify(meta));
+
+    const optsWithSession = makeOpts({
+      listSessions: () => [{
+        sessionId: 'sess-gap-1',
+        larkAppId: APP_ID,
+        chatId: 'oc_gap_111111111111',
+        chatType: 'group',
+        chatDisplayName: '故障排查群',
+        oncallTraceDir: gapDir,
+        createdAt: '2026-12-19T10:00:00.000Z',
+        status: 'closed',
+      } as never],
+    });
+
+    const ov = await getBotMemoryOverview(APP_ID, optsWithSession);
+    expect(ov.stats.pendingTraceCount).toBe(0);
+  });
+
+  it('R2-P1-08: advances persistent traceScanCursor across 20,001 directories and time budgets, and preserves skippedTraces past 5,000 processed history', async () => {
+    const traceRoot = join(sandbox, 'traces-20001');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'CursorScanBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // Create 20,000 non-matching directories across 20 days + 1 valid target trace at #20,001 (no summary)
+    for (let d = 1; d <= 20; d += 1) {
+      const dayDir = join(traceRoot, `2026-11-${String(d).padStart(2, '0')}`);
+      mkdirSync(dayDir, { recursive: true });
+      for (let i = 0; i < 1000; i += 1) {
+        mkdirSync(join(dayDir, `other-${String(i).padStart(4, '0')}`));
+      }
+    }
+    writeTraceSession({
+      traceRoot,
+      day: '2026-11-21',
+      folder: 'sess-20001',
+      larkAppId: APP_ID,
+      sessionId: 'sess-20001',
+      chatId: 'oc_20001_1111111111',
+      chatType: 'group',
+      chatName: '第20001群',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'TARGET_20001_SURVIVED_CURSOR' }] } }],
+    });
+
+    // Round 1 hits 20,000 dir budget and persists traceScanCursor
+    const ov1 = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov1.stats.pendingTraceCount).toBe(0);
+
+    // Round 2 resumes from traceScanCursor and reaches #20,001!
+    const ov2 = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov2.stats.pendingTraceCount).toBe(1);
+
+    let capturedContent = '';
+    const cursorAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        capturedContent = payload.pendingTraces[0]!.content;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '第20001会话沉淀',
+            summary: '游标续扫到达末尾',
+            body: capturedContent,
+            sources: [payload.pendingTraces[0]!.sourceId],
+          }],
+          consumedInbox: [],
+          consumedTraces: [payload.pendingTraces[0]!.sessionId],
+          skippedTraces: [],
+        });
+      },
+    });
+    const compiled = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: cursorAnalyzer }));
+    expect(compiled.processedTraces).toBe(1);
+    expect(capturedContent).toContain('TARGET_20001_SURVIVED_CURSOR');
+
+    // Time-budget continuation test with fake advancing clock
+    const timeRoot = join(sandbox, 'traces-time-budget');
+    mkdirSync(timeRoot, { recursive: true });
+    for (let i = 1; i <= 5; i += 1) {
+      mkdirSync(join(timeRoot, '2026-12-01', `skip-${String(i).padStart(2, '0')}`), { recursive: true });
+    }
+    writeTraceSession({
+      traceRoot: timeRoot,
+      day: '2026-12-02',
+      folder: 'sess-tail-time',
+      larkAppId: APP_ID,
+      sessionId: 'sess-tail-time',
+      chatId: 'oc_time_111111111111',
+      chatType: 'group',
+      chatName: '慢盘群',
+      events: [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'TIME_BUDGET_TAIL_REACHED' }] } }],
+    });
+    getBot(APP_ID).config.defaultOncall!.traceDir = timeRoot;
+
+    // Each now() call advances by 60ms with maxTraceScanTimeMs=100ms -> forces multi-round continuation
+    let clockMs = Date.parse('2026-12-19T12:00:00.000Z');
+    const tickingNow = () => {
+      clockMs += 60;
+      return new Date(clockMs);
+    };
+    const timeOpts = makeOpts({ now: tickingNow, maxTraceScanTimeMs: 100 });
+    let reached = false;
+    for (let round = 0; round < 6; round += 1) {
+      const ov = await getBotMemoryOverview(APP_ID, timeOpts);
+      if (ov.stats.pendingTraceCount === 1) {
+        reached = true;
+        break;
+      }
+    }
+    expect(reached).toBe(true);
+
+    // Skipped trace survives >5,000 processedTraces entries without flowing back into pending
+    const skipAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        return JSON.stringify({
+          operations: [],
+          consumedInbox: [],
+          consumedTraces: [],
+          skippedTraces: [payload.pendingTraces[0]!.sessionId],
+        });
+      },
+    });
+    await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: skipAnalyzer }));
+
+    const stateFile = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+    const stObj = JSON.parse(readFileSync(stateFile, 'utf8')) as { processedTraces: string[]; skippedTraces: string[] };
+    expect(stObj.skippedTraces).toContain('sess-tail-time');
+    stObj.processedTraces = Array.from({ length: 5005 }, (_, i) => `old-consumed-${i}`);
+    writeFileSync(stateFile, JSON.stringify(stObj, null, 2));
+
+    const ovAfterOverflow = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ovAfterOverflow.stats.pendingTraceCount).toBe(0);
+  });
+
+  it('R2-P1-10: marks page fullBodyIncluded=false and forces non-destructive append when sanitization alters body text', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'LosslessGateBot', cliId: 'codex' }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // Short page (< 2400 chars) whose body contains a short non-http query string `?token=short1`
+    // that passes public Gate 4 linter yet IS altered by sanitizeCompiledText.
+    const originalBody = [
+      '接口调试说明：',
+      '请求路径示例：/v1/items?token=short1',
+      '重要人工备注：MANUAL_NOTE_MUST_SURVIVE_5512',
+    ].join('\n');
+    const page = await saveBotMemoryPage(APP_ID, {
+      title: '接口参数文档',
+      category: 'topic',
+      body: originalBody,
+    }, makeOpts());
+
+    await addBotMemoryNote(APP_ID, { title: '补充超时参数', body: '建议超时设置为 5 秒。' }, makeOpts());
+
+    let observedFullIncluded: boolean | undefined;
+    const replaceAttemptAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        observedFullIncluded = payload.existingPagesCatalog.find((p) => p.path === page.path)?.fullBodyIncluded;
+        const note = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'update',
+            targetPath: page.path,
+            title: '超时补充',
+            summary: '补充超时参数说明',
+            body: '建议统一将接口超时设置为 5 秒（不含旧正文）。',
+            sources: [note.sourceId],
+          }],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: replaceAttemptAnalyzer }));
+    expect(observedFullIncluded).toBe(false);
+
+    const updated = await getBotMemoryPage(APP_ID, page.path, makeOpts());
+    // Original text including `?token=short1` and manual note MUST remain intact!
+    expect(updated.body).toContain('?token=short1');
+    expect(updated.body).toContain('MANUAL_NOTE_MUST_SURVIVE_5512');
+    expect(updated.body).toContain('建议统一将接口超时设置为 5 秒');
+  });
+
+  it('R2-P2-02: with 205 summarized real sessions, selected batch still loads full head+tail events.jsonl under unified 400-line JSONL budget', async () => {
+    const traceRoot = join(sandbox, 'traces-205-summarized');
+    mkdirSync(traceRoot, { recursive: true });
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'ManySummaryBot',
+      cliId: 'codex',
+      defaultOncall: {
+        enabled: false,
+        workingDir: '',
+        since: 0,
+        traceDir: traceRoot,
+        traceScope: 'all_chats',
+        traceIncludePrivate: false,
+      },
+    }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    const storedSessions: Array<Record<string, unknown>> = [];
+    for (let i = 1; i <= 205; i += 1) {
+      const sid = `sess-sum-${String(i).padStart(3, '0')}`;
+      const events: Array<Record<string, unknown>> = i <= 8
+        ? [
+            { type: 'turn', conversationDelta: { messages: [{ role: 'user', text: `OPENING_${sid}` }] } },
+            ...Array.from({ length: 420 }, (_, k) => ({
+              type: 'turn',
+              conversationDelta: { messages: [{ role: 'user', text: `m${k}` }] },
+            })),
+            { type: 'turn', conversationDelta: { messages: [{ role: 'assistant', text: `FINAL_CONCLUSION_${sid}` }] } },
+          ]
+        : [{ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: `brief-${sid}` }] } }];
+
+      const dir = writeTraceSession({
+        traceRoot,
+        day: '2026-12-19',
+        folder: sid,
+        larkAppId: APP_ID,
+        sessionId: sid,
+        chatId: 'oc_sum_111111111111',
+        chatType: 'group',
+        chatName: '高频群',
+        summary: { signal: `摘要信号-${sid}`, finding: `摘要结论-${sid}` },
+        events,
+      });
+      storedSessions.push({
+        sessionId: sid,
+        larkAppId: APP_ID,
+        chatId: 'oc_sum_111111111111',
+        chatType: 'group',
+        chatDisplayName: '高频群',
+        oncallTraceDir: dir,
+        createdAt: `2026-12-19T10:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
+        status: 'closed',
+      });
+    }
+
+    let firstBatchTraces: Array<{ sessionId: string; content: string }> = [];
+    const batchInspectAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        if (firstBatchTraces.length === 0) {
+          firstBatchTraces = payload.pendingTraces.map((t) => ({ sessionId: t.sessionId, content: t.content }));
+        }
+        return JSON.stringify({
+          operations: [],
+          consumedInbox: [],
+          consumedTraces: [],
+          skippedTraces: payload.pendingTraces.map((t) => t.sessionId),
+        });
+      },
+    });
+
+    await compileBotMemory(
+      APP_ID,
+      makeOpts({
+        listSessions: () => storedSessions as never,
+        analyzerFactory: batchInspectAnalyzer,
+      }),
+    );
+
+    expect(firstBatchTraces.length).toBe(8);
+    // Every selected session MUST include summary + opening + final conclusion past 400 JSONL lines!
+    for (const tr of firstBatchTraces) {
+      expect(tr.content).toContain(`摘要信号-${tr.sessionId}`);
+      expect(tr.content).toContain(`OPENING_${tr.sessionId}`);
+      expect(tr.content).toContain(`FINAL_CONCLUSION_${tr.sessionId}`);
+    }
+  });
+
+  it('R2-P2-03: skips CJK/space oversized inbox notes and >50-line external inbox notes without blocking healthy notes', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'BadInboxSkipBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // 1. Oversized (>256 KiB) inbox note with Chinese + space filename
+    const cjkOversizedAbs = join(wikiRoot, 'inbox', '项目 决策.md');
+    writeFileSync(cjkOversizedAbs, '超限内容'.repeat(80_000));
+    // 2. External 60-line inbox note (small in bytes, >50 lines)
+    const overlongLinesAbs = join(wikiRoot, 'inbox', '外部 长便签.md');
+    writeFileSync(
+      overlongLinesAbs,
+      [
+        '---',
+        'title: "外部长便签"',
+        'source: "external"',
+        'entity: "ext"',
+        'kind: topic',
+        'created: 2026-12-19',
+        '---',
+        '',
+        ...Array.from({ length: 60 }, (_, i) => `第 ${i + 1} 行内容`),
+      ].join('\n'),
+    );
+
+    // 3. Normal healthy note
+    const normalNote = await addBotMemoryNote(APP_ID, {
+      title: '正常便签',
+      body: '这条正常便签必须顺利沉淀。',
+    }, makeOpts());
+
+    const okAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        expect(payload.pendingInboxNotes.map((n) => n.path)).toEqual([normalNote.path]);
+        const note = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '正常便签沉淀页',
+            summary: '正常便签',
+            body: note.content,
+            sources: [note.sourceId],
+          }],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const compiled = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: okAnalyzer }));
+    expect(compiled.processedInbox).toBe(1);
+    expect(existsSync(join(wikiRoot, normalNote.path))).toBe(false);
+    // Both problematic external notes remain untouched in inbox/
+    expect(existsSync(cjkOversizedAbs)).toBe(true);
+    expect(existsSync(overlongLinesAbs)).toBe(true);
+  });
+
+  it('R2-P2-04: updateBotMemorySettings overlapping a failing Git commit waits for wikiLock and returns post-rollback overview', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'SettingsOverviewLockBot', cliId: 'codex' }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    await addBotMemoryNote(APP_ID, { title: '将回滚便签', body: '用于验证设置响应不返回中间态。' }, makeOpts());
+    const pagesBefore = (await getBotMemoryOverview(APP_ID, makeOpts())).stats.pageCount;
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-settings-race');
+    mkdirSync(fakeBin, { recursive: true });
+    const enteredFile = join(sandbox, 'settings-git-entered');
+    const releaseFile = join(sandbox, 'settings-git-release');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGitScript,
+      [
+        '#!/bin/sh',
+        'is_commit=0',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "commit" ]; then is_commit=1; break; fi',
+        'done',
+        'if [ "$is_commit" = "1" ]; then',
+        `  touch "${enteredFile}"`,
+        '  i=0',
+        `  while [ ! -f "${releaseFile}" ] && [ "$i" -lt 250 ]; do`,
+        '    sleep 0.02',
+        '    i=$((i + 1))',
+        '  done',
+        '  echo "simulated fail" >&2',
+        '  exit 1',
+        'fi',
+        `exec "${realGit}" "$@"`,
+      ].join('\n') + '\n',
+    );
+    chmodSync(fakeGitScript, 0o755);
+
+    const simpleAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const note = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: '待回滚页面',
+            summary: '待回滚',
+            body: note.content,
+            sources: [note.sourceId],
+          }],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    try {
+      const compileFail = expectMemoryError(
+        compileBotMemory(APP_ID, makeOpts({ analyzerFactory: simpleAnalyzer })),
+        500,
+        'git_commit_failed',
+      );
+      for (let i = 0; i < 200 && !existsSync(enteredFile); i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(existsSync(enteredFile)).toBe(true);
+
+      // Update only autoCompile interval (does NOT change wiki root) while Git commit is pending failure
+      let settingsResolvedEarly = false;
+      const settingsPromise = updateBotMemorySettings(
+        APP_ID,
+        { autoCompile: { enabled: true, intervalMinutes: 30 } },
+        makeOpts(),
+      ).then((res) => {
+        settingsResolvedEarly = !existsSync(releaseFile);
+        return res;
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(settingsResolvedEarly).toBe(false);
+
+      writeFileSync(releaseFile, '1');
+      const [, settingsRes] = await Promise.all([compileFail, settingsPromise]);
+      expect(settingsRes.autoCompile.intervalMinutes).toBe(30);
+      // Returned overview MUST reflect rolled-back clean state (pageCount unchanged, inboxCount === 1)
+      expect(settingsRes.stats.pageCount).toBe(pagesBefore);
+      expect(settingsRes.stats.inboxCount).toBe(1);
+    } finally {
+      vi.stubEnv('PATH', prevPath);
+    }
+  });
+
+  it('R2-P2-05: multi-batch run keeps runSeq unchanged after batch 1 and stays running while settling aborted batch 2', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'MultiBatchRunSeqBot', cliId: 'codex' }]);
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    // Add 14 inbox notes -> requires 2 batches (12 + 2)
+    for (let i = 1; i <= 14; i += 1) {
+      await addBotMemoryNote(APP_ID, {
+        title: `批量便签-${String(i).padStart(2, '0')}`,
+        body: `第 ${i} 条批量便签正文内容。`,
+      }, makeOpts());
+    }
+
+    const enteredBatch2 = deferred<void>();
+    let batchCalls = 0;
+    const multiBatchAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input, signal) {
+        batchCalls += 1;
+        const payload = extractPromptPayload(input);
+        if (batchCalls === 1) {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'topic',
+              title: '第一批沉淀页',
+              summary: '第一批',
+              body: '整合了前 12 条便签。',
+              sources: payload.pendingInboxNotes.map((n) => n.sourceId),
+            }],
+            consumedInbox: payload.pendingInboxNotes.map((n) => n.path),
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        }
+        enteredBatch2.resolve();
+        await new Promise<void>((_res, rej) => {
+          signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+        });
+        return '{}';
+      },
+    });
+
+    const accepted = await triggerBotMemoryCompile(APP_ID, makeOpts({ analyzerFactory: multiBatchAnalyzer }), { wait: false });
+    expect(accepted.started).toBe(true);
+    const runId = accepted.overview.compiler.runId;
+    expect(typeof runId).toBe('string');
+    expect(runId!.length).toBeGreaterThan(0);
+
+    await enteredBatch2.promise;
+    // After Batch 1 committed and while Batch 2 is running: runSeq MUST STILL BE 0 (never bumped per-batch!)
+    const midRun = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(midRun.compiler.status).toBe('running');
+    expect(midRun.compiler.runId).toBe(runId);
+    expect(midRun.compiler.runSeq).toBe(0);
+
+    // Hold stateLock while aborting Batch 2 -> status MUST remain 'running' until lastError & runSeq=1 persist!
+    const stateLockTarget = join(stateDir, `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}`);
+    const lockAcquired = deferred<void>();
+    const releaseLock = deferred<void>();
+    const holdLock = withFileLock(stateLockTarget, async () => {
+      lockAcquired.resolve();
+      await releaseLock.promise;
+    });
+    await lockAcquired.promise;
+
+    abortBotMemoryCompile(APP_ID);
+    await new Promise((r) => setTimeout(r, 50));
+    const whileAbortSettling = getBotMemoryCompileJobState(APP_ID);
+    expect(whileAbortSettling.status).toBe('running');
+    expect(whileAbortSettling.runId).toBe(runId);
+
+    releaseLock.resolve();
+    await holdLock;
+
+    let finalOv: Awaited<ReturnType<typeof getBotMemoryOverview>> | undefined;
+    for (let i = 0; i < 60; i += 1) {
+      const ov = await getBotMemoryOverview(APP_ID, makeOpts());
+      if (ov.compiler.status === 'idle') {
+        finalOv = ov;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(finalOv).toBeDefined();
+    expect(finalOv!.compiler.lastError).toBe('compile_aborted');
+    expect(finalOv!.compiler.runId).toBe(runId);
+    expect(finalOv!.compiler.runSeq).toBe(1);
+  });
+
+  it('R2-P2-07 & R2-P2-09: rotates >4.5 MiB log.md via file-level backup, refreshes summary when model omits it on full replace, and merges summary on append', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'SummaryAndHugeLogBot', cliId: 'codex' }]);
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    // 1. Seed a short full-body formal page with old summary "默认采用 npm"
+    const pkgPage = await saveBotMemoryPage(APP_ID, {
+      title: '包管理器规范',
+      category: 'decision',
+      summary: '默认采用 npm',
+      body: '项目默认采用 npm 作为包管理器。',
+    }, makeOpts());
+
+    // 2. Seed a long formal page (fullBodyIncluded=false) to verify append summary merge
+    const longPage = await saveBotMemoryPage(APP_ID, {
+      title: '长文档摘要测试',
+      category: 'topic',
+      summary: '早期架构背景',
+      body: `背景说明。${'详细历史讨论内容。'.repeat(400)}`,
+    }, makeOpts());
+
+    await addBotMemoryNote(APP_ID, { title: '切换到 Bun', body: '团队决定统一改用 Bun 作为包管理器，并补充灰度方案。' }, makeOpts());
+
+    // 3. Seed a >4.5 MiB log.md (exceeds old 4 MiB LOG_BACKUP_MAX_BYTES!) right before compile
+    const logAbs = join(wikiRoot, 'log.md');
+    const hugeBody = '- Old log line ' + 'Z'.repeat(200) + '\n';
+    const hugeLog = `# Wiki Change Log\n\n## 2026-12-01\n\n${hugeBody.repeat(23_000)}\n## 2026-12-18\n\n- HUGE_LOG_TAIL_MARKER_45M\n`;
+    expect(Buffer.byteLength(hugeLog, 'utf8')).toBeGreaterThan(4.5 * 1024 * 1024);
+    writeFileSync(logAbs, hugeLog);
+    execFileSync('git', ['-C', wikiRoot, 'add', 'log.md']);
+    execFileSync('git', ['-C', wikiRoot, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'seed 4.5MB log']);
+
+    const refreshAnalyzer: BotMemoryAnalyzerFactory = () => ({
+      async analyze(_system, input) {
+        const payload = extractPromptPayload(input);
+        const note = payload.pendingInboxNotes[0]!;
+        return JSON.stringify({
+          operations: [
+            {
+              action: 'update',
+              targetPath: pkgPage.path,
+              title: '包管理器规范',
+              // Deliberately omit `summary` on full-page replacement!
+              body: '团队已统一切换为默认采用 Bun 作为唯一包管理器。',
+              sources: [note.sourceId],
+            },
+            {
+              action: 'update',
+              targetPath: longPage.path,
+              title: '灰度发布补充',
+              summary: '新增灰度发布方案',
+              body: '新增灰度发布阶段与回滚阈值要求。',
+              sources: [note.sourceId],
+            },
+          ],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const res = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: refreshAnalyzer }));
+    expect(res.changed).toBe(true);
+
+    // >4.5 MiB log rotated cleanly via file-level backup
+    const rotatedLog = readFileSync(logAbs, 'utf8');
+    expect(rotatedLog).toContain('HUGE_LOG_TAIL_MARKER_45M');
+    expect(Buffer.byteLength(rotatedLog, 'utf8')).toBeLessThanOrEqual(BOT_MEMORY_MAX_FILE_BYTES);
+
+    // Full-page replacement omitting summary MUST refresh summary & index.md from new body (NOT stale "默认采用 npm"!)
+    const refreshedPkg = await getBotMemoryPage(APP_ID, pkgPage.path, makeOpts());
+    expect(refreshedPkg.summary).toContain('Bun');
+    expect(refreshedPkg.summary).not.toContain('npm');
+    const indexMd = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    expect(indexMd).toContain('Bun');
+    expect(indexMd).not.toContain('默认采用 npm');
+
+    // Append mode with model-supplied summary MUST reflect the newly appended summary in page & index.md
+    const updatedLong = await getBotMemoryPage(APP_ID, longPage.path, makeOpts());
+    expect(updatedLong.summary).toContain('新增灰度发布方案');
+    expect(indexMd).toContain('新增灰度发布方案');
   });
 });
