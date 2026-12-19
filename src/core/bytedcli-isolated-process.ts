@@ -68,6 +68,10 @@ export function isolateBytedcliInvocation(invocation: BytedcliChildInvocation, c
     // executable is needed inside the request namespace.
     bind(cli.dbRuntime.executable);
   }
+  if (cli.officialPackRuntime) {
+    if (!cli.officialPackRuntime.stillCurrent()) fail('official-pack-runtime-stale');
+    bind(cli.officialPackRuntime.executable);
+  }
   if (cli.pythonRuntime) {
     if (!cli.pythonRuntime.stillCurrent()) fail('python-runtime-stale');
     for (const path of cli.pythonRuntime.protectedPaths) bind(path, 'system-code');

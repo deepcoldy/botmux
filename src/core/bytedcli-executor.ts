@@ -2,6 +2,7 @@ import { matchSkillApi } from './bytedcli-skill-api.js';
 import { withBytedcliRegistry } from './bytedcli-registry-host-context.js';
 import type { BytedcliHostApiRunner } from './bytedcli-skill-api-transport.js';
 import type { BytedcliTrustedPythonRuntime } from './bytedcli-python-runtime.js';
+import { selectBytedcliOfficialPackRuntime, type BytedcliTrustedOfficialPackRuntime } from './bytedcli-official-pack.js';
 import type { GitPushHostRunner, GitPushHostResult } from './git-push-host.js';
 import { constants, closeSync, mkdtempSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -48,6 +49,7 @@ export interface BytedcliExecutorDependencies {
   readonly networkEnv?: Readonly<NodeJS.ProcessEnv>; readonly run?: BytedcliChildRunner;
   readonly dbRuntime?: BytedcliTrustedDbRuntime;
   readonly pythonRuntime?: BytedcliTrustedPythonRuntime;
+  readonly officialPackRuntime?: BytedcliTrustedOfficialPackRuntime;
   readonly hostApi?: BytedcliHostApiRunner;
   /** Crash barrier for the private root. Tests inject a no-op to keep the
    *  broker state-machine assertions free of filesystem durability cost. */
@@ -464,6 +466,8 @@ export class BytedcliExecutor {
       if (request.operation.requiredRuntime === 'db-cli' && (!dbRuntime || !dbRuntime.stillCurrent())) throw new BytedcliBrokerError('executor_unavailable');
       const pythonRuntime = request.operation.requiredRuntime === 'python3' ? this.deps.pythonRuntime : undefined;
       if (request.operation.requiredRuntime === 'python3' && (!pythonRuntime || !pythonRuntime.stillCurrent())) throw new BytedcliBrokerError('executor_unavailable');
+      const officialPackRuntime = request.operation.execution === 'isolated-native' || request.operation.execution === 'audited-native'
+        ? selectBytedcliOfficialPackRuntime(request.operation.argv, this.deps.officialPackRuntime) : undefined;
       const api = request.operation.execution === 'host-api' ? matchSkillApi(request.operation.argv, request.operation.stagedInputs.length ? {files:request.operation.stagedInputs.filter(i=>i.id!=='stdin').map(i=>({id:i.id,dataBase64:i.dataBase64})), ...(request.operation.stagedInputs.find(i=>i.id==='stdin') ? {stdinBase64:request.operation.stagedInputs.find(i=>i.id==='stdin')!.dataBase64} : {})} : undefined)?.descriptor : undefined;
       const git = request.operation.execution === 'host-git';
       if (git && !this.deps.hostGit) throw new BytedcliBrokerError('executor_unavailable');
@@ -485,8 +489,9 @@ export class BytedcliExecutor {
       enterStage('cli_discovery');
       const trustedCli = api ? undefined : await bounded(this.deps.trustedCli(controller.signal));
       if (trustedCli) assertBytedcliAuditedRelease(trustedCli.version);
-      const cli = dbRuntime || pythonRuntime ? Object.freeze({ ...trustedCli, dbRuntime, pythonRuntime,
-        stillCurrent: () => trustedCli!.stillCurrent() && (!dbRuntime || dbRuntime.stillCurrent()) && (!pythonRuntime || pythonRuntime.stillCurrent()) }) : trustedCli;
+      const cli = dbRuntime || pythonRuntime || officialPackRuntime ? Object.freeze({ ...trustedCli, dbRuntime, pythonRuntime, officialPackRuntime,
+        stillCurrent: () => trustedCli!.stillCurrent() && (!dbRuntime || dbRuntime.stillCurrent()) && (!pythonRuntime || pythonRuntime.stillCurrent())
+          && (!officialPackRuntime || officialPackRuntime.stillCurrent()) }) : trustedCli;
       enterStage('staging');
       ensureBytedcliPrivateDirectory(this.deps.privateRoot, this.deps.sync); root = mkdtempSync(join(this.deps.privateRoot, 'request-'));
       const home = join(root, 'home'); const cwd = join(root, 'cwd'); mkdirSync(home, { mode: 0o700 }); mkdirSync(cwd, { mode: 0o700 });
@@ -529,6 +534,7 @@ export class BytedcliExecutor {
       } else {
         const invocation = { executable: cli!.executable!, argv: [...(cli!.prefixArgs ?? []), ...argv], cwd,
           env: { ...bytedcliMinimalEnv(home, cwd, cli!.path!, this.deps.networkEnv), ...(dbRuntime ? { DB_CLI_BINARY: dbRuntime.executable } : {}),
+            ...(officialPackRuntime ? { BYTECLOUD_OFFICIAL_PACK_PATH: officialPackRuntime.executable } : {}),
             ...(pythonRuntime ? { BYTEDCLI_MINDAI_PYTHON: pythonRuntime.executable, PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1' } : {}) }, signal: controller.signal,
           timeoutMs: Math.max(1, request.operation.timeoutMs - (Date.now() - started)), outputLimitBytes: request.operation.outputLimitBytes,
           onDispatch, reserveOutput };
