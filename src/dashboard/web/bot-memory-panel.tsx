@@ -77,6 +77,7 @@ function reasonKey(reason?: string) {
   }
 }
 function intervalLabel(n: number, t: ReturnType<typeof useMemoryText>) {
+  if (n === 1440) return t('daily');
   return n === 60 ? t('hour') : n % 60 ? t('minutes', { n }) : t('hours', { n: n / 60 });
 }
 function useMemoryText() {
@@ -856,7 +857,7 @@ function Settings({
   const [root, setRoot] = useState(o.root ?? '');
   const [lines, setLines] = useState(String(o.maxIndexLines ?? ''));
   const [bytes, setBytes] = useState(String(o.maxIndexBytes ?? ''));
-  const intervals = [...new Set([30, 60, 360, 1440, auto.intervalMinutes])].sort((a, b) => a - b);
+  const intervals = [...new Set([15, 30, 60, 180, 360, 720, 1440, o.autoCompile.intervalMinutes])].sort((a, b) => a - b);
   return (
     <fieldset className="bm-mem-advanced" disabled={blocked}>
       <div className="bm-mem-row">
@@ -870,17 +871,19 @@ function Settings({
           {t('auto')}
         </label>
         {o.compiler?.available === false && <small>{t('unsupported')}</small>}
-        <select
-          aria-label={t('auto')}
-          value={auto.intervalMinutes}
-          onChange={(e) => setAuto({ ...auto, intervalMinutes: Number(e.target.value) })}
-        >
-          {intervals.map((n) => (
-            <option key={n} value={n}>
-              {intervalLabel(n, t)}
-            </option>
-          ))}
-        </select>
+        <span className="bm-mem-interval">
+          <select
+            aria-label={t('auto')}
+            value={auto.intervalMinutes}
+            onChange={(e) => setAuto({ ...auto, intervalMinutes: Number(e.target.value) })}
+          >
+            {intervals.map((n) => (
+              <option key={n} value={n}>
+                {intervalLabel(n, t)}
+              </option>
+            ))}
+          </select>
+        </span>
         <button onClick={() => save({ autoCompile: auto })}>{t('save')}</button>
       </div>
       {o.traceSupported && (
