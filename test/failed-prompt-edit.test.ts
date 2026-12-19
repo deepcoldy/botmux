@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { editFailedPrompt } from '../src/services/failed-prompt-edit.js';
-import { appendFailedPromptActions, buildFailedPromptEditCard } from '../src/im/lark/failed-prompt-card.js';
+import { appendFailedPromptActions, buildFailedPromptEditCard, FAILED_PROMPT_CARD_MAX_CHARS, MAX_FAILED_PROMPT_CHARS, truncateFailedPromptForCard } from '../src/im/lark/failed-prompt-card.js';
 import type { FailedTurnRecord } from '../src/types.js';
 const record: FailedTurnRecord = { turnId: 'failed', userPrompt: 'Original prompt',
   cliInput: '<sender>frozen identity</sender>\n<user_message>Original prompt</user_message>\n<attachments hint="original"><image n="1" path="/fixture/photo.png" /><file n="1" path="/fixture/notes.txt" /></attachments>',
@@ -55,5 +55,74 @@ describe('failed prompt cards', () => {
     for (const over of [{ turnId: 'other' }, { localOwnedSession: false }, { cliId: 'codex' }]) {
       expect(appendFailedPromptActions(base, { record, cliId: 'traex', localOwnedSession: true, turnId: 'failed', rootId: 'root', sessionId: 'session', ...over })).toBe(base);
     }
+  });
+});
+describe('failed prompt edit card Feishu input limit', () => {
+  const ids = { rootId: 'root', sessionId: 'session' };
+  const renderCard = (userPrompt: string, locale?: 'en' | 'zh') =>
+    JSON.parse(buildFailedPromptEditCard({ ...record, userPrompt }, ids, locale));
+  const inputOf = (card: any) => card.body.elements.find((e: any) => e.tag === 'form').elements
+    .find((e: any) => e.name === 'failed_prompt');
+  const markdownsOf = (card: any): string[] =>
+    card.body.elements.filter((e: any) => e.tag === 'markdown').map((e: any) => e.content);
+
+  it('keeps the persistence cap above the platform card cap instead of collapsing them', () => {
+    // 飞书 input 硬上限 1000 是平台协议值；持久化/原样重试上限必须更大，
+    // 二者不能被合并成同一个常量（card-handler 提交校验仍用持久化上限）。
+    expect(FAILED_PROMPT_CARD_MAX_CHARS).toBe(1_000);
+    expect(MAX_FAILED_PROMPT_CHARS).toBeGreaterThan(FAILED_PROMPT_CARD_MAX_CHARS);
+  });
+
+  it('sets max_length to an integer within the Feishu 1..1000 range', () => {
+    for (const locale of ['en', 'zh'] as const) {
+      const input = inputOf(renderCard('Original prompt', locale));
+      expect(Number.isInteger(input.max_length)).toBe(true);
+      expect(input.max_length).toBeGreaterThanOrEqual(1);
+      expect(input.max_length).toBeLessThanOrEqual(1_000);
+    }
+  });
+
+  it('leaves a prompt at or below 1000 code points untouched and shows no truncation notice', () => {
+    for (const prompt of ['Original prompt', 'a'.repeat(1_000), '😀'.repeat(500) + 'a'.repeat(500)]) {
+      const card = renderCard(prompt, 'en');
+      expect(inputOf(card).default_value).toBe(prompt);
+      expect(markdownsOf(card).some(c => /1000|truncat/i.test(c))).toBe(false);
+    }
+  });
+
+  it('truncates an over-long prompt by code points without splitting a surrogate pair', () => {
+    // 第 1000 个 code point 恰好是 emoji：按 UTF-16 码元 slice(0,1000) 会留下
+    // 一个孤立高代理项；正确实现必须保留完整 emoji。
+    const prompt = 'a'.repeat(999) + '😀' + 'b'.repeat(100); // 1100 code points / 1101 UTF-16 units
+    const card = renderCard(prompt, 'en');
+    const value = inputOf(card).default_value as string;
+    expect(Array.from(value)).toHaveLength(1_000);
+    expect(value).toBe('a'.repeat(999) + '😀');
+    // 不允许任何孤立代理项。
+    expect(value).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+  });
+
+  it('counts emoji as one code point when truncating', () => {
+    const card = renderCard('😀'.repeat(1_001), 'en');
+    const value = inputOf(card).default_value as string;
+    expect(Array.from(value)).toHaveLength(1_000);
+    expect(value).toBe('😀'.repeat(1_000));
+  });
+
+  it('shows the truncation notice in both locales with the code-point total and cap', () => {
+    const prompt = 'a'.repeat(999) + '😀' + 'b'.repeat(100);
+    const enMarkdowns = markdownsOf(renderCard(prompt, 'en'));
+    expect(enMarkdowns.some(c => /1100 characters/.test(c) && /first 1000 characters/i.test(c))).toBe(true);
+    const zhMarkdowns = markdownsOf(renderCard(prompt, 'zh'));
+    expect(zhMarkdowns.some(c => c.includes('1100') && c.includes('截断') && c.includes('前 1000 个字符'))).toBe(true);
+  });
+
+  it('exposes a pure code-point truncation seam with boundary semantics', () => {
+    expect(truncateFailedPromptForCard('a'.repeat(1_000))).toMatchObject({ truncated: false, totalCodePoints: 1_000 });
+    const over = truncateFailedPromptForCard('a'.repeat(1_001));
+    expect(over.truncated).toBe(true);
+    expect(Array.from(over.value)).toHaveLength(1_000);
+    const emoji = truncateFailedPromptForCard('😀'.repeat(1_001));
+    expect(emoji.value).toBe('😀'.repeat(1_000));
   });
 });
