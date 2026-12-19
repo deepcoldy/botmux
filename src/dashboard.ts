@@ -487,6 +487,11 @@ import {
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
+import {
+  HostedTunnelStateReporter,
+  hostedTunnelStateTargets,
+} from './platform/hosted-tunnel-state-reporter.js';
+import { HOSTED_LARK_TUNNEL_STATE_IPC_PATH } from './im/lark/hosted/tunnel-state.js';
 import { platformTunnelIdentityForPeer } from './platform/tunnel-peers.js';
 import { onPlatformClientDefaultsChange } from './platform/client-defaults.js';
 import { dashboardScheduleWriteHeaders } from './core/dashboard-schedule-creator.js';
@@ -10647,6 +10652,17 @@ void (async () => {
 })();
 
 // 中心化平台隧道：按规范化 platformUrl 并行维护，主平台只影响默认链接与全局默认值。
+const hostedTunnelStateReporter = new HostedTunnelStateReporter({
+  targets: snapshot => hostedTunnelStateTargets(snapshot, loadBotConfigs(), registry.list()),
+  post: async (daemon, snapshot) => {
+    await fetchDaemonIpc(daemon.ipcPort, HOSTED_LARK_TUNNEL_STATE_IPC_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(snapshot),
+      signal: AbortSignal.timeout(10_000),
+    });
+  },
+});
 const platformTunnels = new PlatformTunnelSupervisor({
   readBindings: readPlatformBindings,
   removeBinding: (platformUrl, expected) => removePlatformBinding(platformUrl, expected),
@@ -10693,6 +10709,7 @@ const platformTunnels = new PlatformTunnelSupervisor({
         else secondaryTeamSyncRev = payload.rev;
       },
       onUnbound: hooks.onUnbound,
+      onConnectionStateChange: snapshot => hostedTunnelStateReporter.update(snapshot),
       applyClientDefaults: primary,
       log: (msg, extra) => logger.info(`[platform-tunnel] ${binding.platformUrl} ${msg}${extra ? ' ' + JSON.stringify(extra) : ''}`),
     });
@@ -10718,6 +10735,10 @@ function startPlatformTunnelIfBound(): void {
     platformTunnels.reconcile();
   } catch (e) {
     logger.warn(`[platform-tunnel] 对账失败: ${(e as Error).message}`);
+  } finally {
+    // Replaying latest snapshots covers daemon startup and a lost IPC transition;
+    // HostedConnection de-duplicates identical revisions, so healthy bots stay idle.
+    hostedTunnelStateReporter.replay();
   }
 }
 

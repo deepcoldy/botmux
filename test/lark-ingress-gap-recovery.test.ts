@@ -89,8 +89,10 @@ import {
   __resetEventClaimsForTest,
   type EventHandlers,
 } from '../src/im/lark/event-dispatcher.js';
-import { classifyIngressGapMessages, readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
+import { classifyIngressGapMessages, readIngressGapCheckpoint, writeIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
 import { registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
+import { updateHostedLarkTunnelState } from '../src/im/lark/transport/hosted-connection.js';
+import type { HostedTunnelStateSnapshot } from '../src/im/lark/hosted/tunnel-state.js';
 import { _resetCacheForTest as resetSeen, claimMessageOnce, hasClaimedMessage, markListenerPreflightPending } from '../src/services/seen-message-store.js';
 import { _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
@@ -110,12 +112,14 @@ interface Bot {
   appId: string;
   openId: string;
   link: { lastInboundAt: number | null };
+  hostedPlatformUrl?: string;
   turns: Array<{ kind: 'new' | 'reply'; data: any; ctx: any }>;
   handlers: EventHandlers;
 }
 
 function newBot(options: {
   allowedUsers?: string[];
+  hostedPlatformUrl?: string;
   handle?: (data: any) => Promise<void>;
   extraHandlers?: Partial<EventHandlers>;
 } = {}): Bot {
@@ -127,6 +131,10 @@ function newBot(options: {
     larkAppSecret: 'secret',
     cliId: 'claude-code',
     allowedUsers: options.allowedUsers ?? [USER],
+    ...(options.hostedPlatformUrl ? { larkTransport: {
+      mode: 'hosted', platformUrl: options.hostedPlatformUrl,
+      credentialRef: '/tmp/hosted-ingress-gap-test-credential.json',
+    } } : {}),
   } as any);
   bot.botOpenId = openId;
   const link = { lastInboundAt: null as number | null };
@@ -143,6 +151,7 @@ function newBot(options: {
     appId,
     openId,
     link,
+    ...(options.hostedPlatformUrl ? { hostedPlatformUrl: options.hostedPlatformUrl } : {}),
     turns,
     handlers: {
       handleCardAction: vi.fn(async () => ({})),
@@ -263,6 +272,19 @@ async function reconnect(bot: Bot, at: number): Promise<void> {
   await drain();
 }
 
+function hostedTunnel(bot: Bot, input: Partial<HostedTunnelStateSnapshot>) {
+  if (!bot.hostedPlatformUrl) throw new Error('not a hosted test bot');
+  return updateHostedLarkTunnelState(bot.appId, {
+    v: 1,
+    platformUrl: bot.hostedPlatformUrl,
+    tunnelId: 'hosted-ingress-test',
+    revision: 1,
+    state: 'connected',
+    dataState: 'connected',
+    ...input,
+  });
+}
+
 /** 模拟进程重启：内存缓存清空，盘上状态保留。 */
 function restartProcess(): void {
   resetSeen();
@@ -295,6 +317,78 @@ afterEach(() => {
 });
 
 describe('单机长断线补收', () => {
+  it('托管控制隧道重连驱动原入口补扫，首次在线快照不额外全量扫描', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_control_gap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    start(bot);
+    await drain();
+    expect(net.historyCalls).toEqual([]);
+
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+    expect(net.historyCalls).toEqual([]);
+    vi.setSystemTime(T0 + 30_000);
+    hostedTunnel(bot, { revision: 2, state: 'reconnecting' });
+
+    const asked = T0 + 3 * HOUR;
+    net.history.set(chatId, [row({ id: 'om_hosted_control_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(asked + 10_000);
+    hostedTunnel(bot, { revision: 3 });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_control_gap']);
+    expect(bot.turns[0]!.ctx.ingressGapDelivery).toEqual({ createdAt: asked });
+    expect(net.historyCalls.at(-1)).toMatchObject({ app: bot.appId, chatId });
+  });
+
+  it('托管首个快照离线时，首次 registered 仍补回启动窗口消息', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_startup_gap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    start(bot);
+    await drain();
+    hostedTunnel(bot, { revision: 1, state: 'reconnecting' });
+
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_startup_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 5 * MIN + 10_000);
+    hostedTunnel(bot, { revision: 2 });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_startup_gap']);
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
+  });
+
+  it('托管数据面持续断流按首次失败时刻补扫，不回溯到最后一条旧消息', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_data_gap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    start(bot);
+    await drain();
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+
+    const outageSince = T0 + 30_000;
+    vi.setSystemTime(outageSince);
+    hostedTunnel(bot, {
+      revision: 2,
+      dataState: 'reconnecting',
+      dataOutageSince: outageSince,
+    });
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_data_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 6 * MIN);
+    hostedTunnel(bot, { revision: 3, dataOutageSince: outageSince });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_data_gap']);
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(outageSince - 2 * MIN);
+  });
+
   it('断线 7 小时后重连：窗口内真人 @ 经原入口处理一次，实时重推和同窗口第二遍都不重复', async () => {
     const bot = newBot();
     const chatId = 'oc_gap_main';
@@ -654,6 +748,34 @@ describe('单机长断线补收', () => {
     expect(turnIds(bot)).toEqual(['om_gap_busy', 'om_gap_queued']);
     await reconnect(bot, T0 + 7 * HOUR + 2_000);
     expect(turnIds(bot)).toEqual(['om_gap_busy', 'om_gap_queued']);
+  });
+
+  it('托管 primary 首个快照离线时保持恢复门禁，首次在线后补扫启动窗口', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_primary_startup_gap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const enqueuePrimaryRecovery = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const runtime = createLarkEventDispatcherRuntime(bot.appId, 'secret', bot.handlers, 'feishu', undefined, {
+      enqueuePrimary, enqueuePrimaryRecovery, primaryRecoverySettleMs: 0,
+    });
+    cleanups.push(() => runtime.close());
+    const leadership = new AbortController();
+    const recovery = runtime.connectPrimary({ signal: leadership.signal });
+    hostedTunnel(bot, { revision: 1, state: 'reconnecting' });
+    await drain(2);
+
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_primary_startup_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 5 * MIN + 10_000);
+    hostedTunnel(bot, { revision: 2 });
+    await recovery.ready;
+    await drain();
+
+    expect(enqueuePrimaryRecovery).toHaveBeenCalledWith(expect.objectContaining({
+      eventId: `im.message.receive_v1:${bot.appId}:om_hosted_primary_startup_gap`,
+    }));
+    leadership.abort();
   });
 
   it('primary 模式不启用单机补收：不写断点、不扫历史', async () => {

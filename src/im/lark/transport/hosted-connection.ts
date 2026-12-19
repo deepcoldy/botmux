@@ -17,6 +17,10 @@ import {
   type HostedLarkEnvelope,
   type ParsedHostedLarkEnvelope,
 } from '../hosted/hosted-delivery.js';
+import {
+  hostedTunnelSnapshotConnected,
+  type HostedTunnelStateSnapshot,
+} from '../hosted/tunnel-state.js';
 
 const HOSTED_CARD_MACHINE_BUDGET_MS = 2_200;
 const HOSTED_CARD_OUTER_BUDGET_MS = 2_250;
@@ -53,6 +57,8 @@ export function hostedIngressTurnSourceRef(): string | undefined {
 
 export interface HostedConnectionOptions {
   appId: string;
+  /** Exact hosted platform origin; snapshots for siblings are ignored. */
+  platformUrl: string;
   eventDispatcher: EventDispatcher;
   credentialProvider?: HostedCredentialProvider;
   generationProvider?: HostedGenerationProvider;
@@ -61,7 +67,8 @@ export interface HostedConnectionOptions {
   openApiBaseUrl?: string;
   lifecycle?: {
     onReady?: () => void;
-    onReconnecting?: () => void;
+    /** Optional only for hosted data-path outages; direct WS callers pass no argument. */
+    onReconnecting?: (outageSince?: number) => void;
     onReconnected?: () => void;
     onRestarting?: () => void;
   };
@@ -94,6 +101,11 @@ function innerEventAppId(event: Record<string, unknown>): unknown {
 
 export class HostedConnection implements LarkConnection {
   private closed = false;
+  private readonly platformUrl: string;
+  private tunnelSnapshot?: HostedTunnelStateSnapshot;
+  private everConnected = false;
+  private readyNotified = false;
+  private transportInterrupted = false;
   private activeDomain: string;
   private readonly startedAt: number;
   private lastInboundAt: number | null = null;
@@ -109,15 +121,13 @@ export class HostedConnection implements LarkConnection {
   constructor(private readonly options: HostedConnectionOptions) {
     this.now = options.now ?? Date.now;
     this.startedAt = this.now();
+    this.platformUrl = normalizeOpenApiBaseUrl(options.platformUrl);
     this.activeDomain = sdkDomain(options.brand ?? 'feishu', options.openApiBaseUrl);
-    this.health = { state: 'connected', since: this.startedAt, attempts: 1, lastInboundAt: null };
+    this.health = { state: 'connecting', since: this.startedAt, attempts: 0, lastInboundAt: null };
     this.unregisterHealth = registerLarkConnectionHealth(options.appId, () => ({ ...this.health }));
     hostedConnections.set(options.appId, this);
-    // The local ingress listener is ready synchronously. Platform registration
-    // controls whether deliveries arrive; no local Feishu socket is constructed.
-    queueMicrotask(() => {
-      if (!this.closed) options.lifecycle?.onReady?.();
-    });
+    // No synthetic ready edge: readiness must follow a real Dashboard snapshot.
+    // Otherwise startup recovery can finish while the hosted platform is offline.
   }
 
   getActiveDomain(): string {
@@ -134,11 +144,110 @@ export class HostedConnection implements LarkConnection {
   }
 
   getConnectionStatus(): WSConnectionStatus {
+    const state = this.closed
+      ? 'idle'
+      : this.health.state === 'connected'
+        ? 'connected'
+        : this.health.state === 'connecting'
+          ? 'connecting'
+          : this.health.state === 'failed'
+            ? 'failed'
+            : 'reconnecting';
     return {
-      state: this.closed ? 'idle' : 'connected',
-      reconnectAttempts: 0,
+      state,
+      reconnectAttempts: this.health.attempts,
       lastConnectTime: this.startedAt,
     };
+  }
+
+  applyTunnelState(snapshot: HostedTunnelStateSnapshot): 'applied' | 'stale' | 'wrong_platform' {
+    if (this.closed) return 'stale';
+    if (snapshot.platformUrl !== this.platformUrl) return 'wrong_platform';
+    const previous = this.tunnelSnapshot;
+    if (previous?.tunnelId === snapshot.tunnelId && snapshot.revision <= previous.revision) return 'stale';
+    const missedTransition = !!previous && (previous.tunnelId !== snapshot.tunnelId
+      || snapshot.revision > previous.revision + 1);
+    const wasConnected = previous ? hostedTunnelSnapshotConnected(previous) : false;
+    const connected = hostedTunnelSnapshotConnected(snapshot);
+    this.tunnelSnapshot = snapshot;
+
+    if (!previous) {
+      // A daemon can start long after the current tunnel. An initial online
+      // snapshot drives only the ordinary startup onReady pass. An initial
+      // offline snapshot must instead arm a startup outage so the first real
+      // registered/connected edge cannot silently skip that recovery window.
+      this.everConnected = connected;
+      this.transportInterrupted = false;
+      this.updateTunnelHealth(snapshot);
+      if (connected) this.notifyTunnelConnected();
+      else {
+        this.transportInterrupted = true;
+        this.options.lifecycle?.onReconnecting?.(snapshot.dataOutageSince ?? this.startedAt);
+      }
+      return 'applied';
+    }
+
+    if (!connected) {
+      if (wasConnected) this.markTunnelInterrupted(snapshot.dataOutageSince);
+      else this.updateTunnelHealth(snapshot);
+      return 'applied';
+    }
+
+    if ((this.everConnected || this.transportInterrupted) && (!wasConnected || missedTransition)) {
+      // If the disconnect POST was lost but a later connected replay arrived,
+      // reconstruct the edge before recovery. Otherwise ingress-gap sees only a
+      // no-op connected callback and has no outage window to scan.
+      if (!this.transportInterrupted) this.markTunnelInterrupted(snapshot.dataOutageSince);
+      this.notifyTunnelConnected();
+      return 'applied';
+    }
+
+    this.everConnected = true;
+    this.transportInterrupted = false;
+    this.updateTunnelHealth(snapshot);
+    return 'applied';
+  }
+
+  private notifyTunnelConnected(): void {
+    if (this.closed) return;
+    this.everConnected = true;
+    this.transportInterrupted = false;
+    if (this.tunnelSnapshot) this.updateTunnelHealth(this.tunnelSnapshot);
+    if (!this.readyNotified) {
+      this.readyNotified = true;
+      this.options.lifecycle?.onReady?.();
+    } else {
+      this.options.lifecycle?.onReconnected?.();
+    }
+  }
+
+  private markTunnelInterrupted(outageSince?: number): void {
+    if (this.transportInterrupted) return;
+    this.transportInterrupted = true;
+    this.health.attempts += 1;
+    this.updateTunnelHealth({ state: 'reconnecting', dataState: 'reconnecting', dataOutageSince: outageSince });
+    this.options.lifecycle?.onReconnecting?.(outageSince);
+  }
+
+  private updateTunnelHealth(
+    snapshot: Pick<HostedTunnelStateSnapshot, 'state' | 'dataState' | 'dataOutageSince'>,
+  ): void {
+    const connected = hostedTunnelSnapshotConnected(snapshot);
+    const state: LarkConnectionHealth['state'] = connected
+      ? 'connected'
+      : snapshot.state === 'disconnected'
+        ? 'disconnected'
+        : snapshot.state === 'connecting' && !this.everConnected && !this.transportInterrupted
+          ? 'connecting'
+          : 'reconnecting';
+    if (this.health.state !== state) {
+      this.health.state = state;
+      this.health.since = this.now();
+    }
+    if (connected) {
+      this.everConnected = true;
+      this.health.attempts = Math.max(1, this.health.attempts);
+    }
   }
 
   close(_options?: { force?: boolean }): void {
@@ -288,6 +397,15 @@ export class HostedConnection implements LarkConnection {
 }
 
 const hostedConnections = new Map<string, HostedConnection>();
+
+/** Daemon IPC entry: versioned Dashboard health for this exact hosted origin. */
+export function updateHostedLarkTunnelState(
+  appId: string,
+  snapshot: HostedTunnelStateSnapshot,
+): 'applied' | 'stale' | 'wrong_platform' | 'not_found' {
+  const connection = hostedConnections.get(appId);
+  return connection ? connection.applyTunnelState(snapshot) : 'not_found';
+}
 
 /** Daemon IPC entry: the Dashboard has already verified the signed HTTP bytes. */
 export function deliverHostedLarkEnvelope(
