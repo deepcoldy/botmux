@@ -24,6 +24,13 @@ export interface HostedTunnelStateSnapshot {
   state: HostedTunnelControlState;
   dataState: HostedTunnelDataState;
   dataOutageSince?: number;
+  /**
+   * Dashboard-recorded start of the current control-plane disconnect episode.
+   * Ordering-immune across the health/delivery IPC channels: even a delayed or
+   * reordered reconnecting snapshot carries the real disconnect time, letting
+   * the daemon suppress sub-threshold blips and bound long outages precisely.
+   */
+  controlOutageSince?: number;
 }
 
 const CONTROL_STATES = new Set<HostedTunnelControlState>([
@@ -57,6 +64,9 @@ export function parseHostedTunnelStateSnapshot(value: unknown): HostedTunnelStat
   if (input.dataOutageSince !== undefined
       && (typeof input.dataOutageSince !== 'number'
         || !Number.isSafeInteger(input.dataOutageSince) || input.dataOutageSince < 0)) return undefined;
+  if (input.controlOutageSince !== undefined
+      && (typeof input.controlOutageSince !== 'number'
+        || !Number.isSafeInteger(input.controlOutageSince) || input.controlOutageSince < 0)) return undefined;
   if (input.dataState === 'reconnecting' && input.dataOutageSince === undefined) return undefined;
   return {
     v: 1,
@@ -66,5 +76,6 @@ export function parseHostedTunnelStateSnapshot(value: unknown): HostedTunnelStat
     state: input.state as HostedTunnelControlState,
     dataState: input.dataState,
     ...(input.dataOutageSince !== undefined ? { dataOutageSince: input.dataOutageSince as number } : {}),
+    ...(input.controlOutageSince !== undefined ? { controlOutageSince: input.controlOutageSince as number } : {}),
   };
 }

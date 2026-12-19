@@ -133,6 +133,36 @@ describe('platform tunnel health snapshots', () => {
     expect(bot.states).toHaveLength(count);
   });
 
+  it('records controlOutageSince at disconnect and carries it on the recovery snapshot', async () => {
+    const bot = setup();
+    const first = controlSocket();
+    first.readyState = FakeWebSocket.OPEN;
+    first.emit('open');
+    first.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1' }));
+
+    first.emit('close', 1006);
+    // Reconnecting snapshot carries the Dashboard-recorded disconnect instant.
+    expect(bot.states.at(-1)).toMatchObject({
+      state: 'reconnecting', revision: 3, controlOutageSince: T0,
+    });
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = FakeWebSocket.instances.filter(socket => socket.url.includes('/tunnel/control'))[3]!;
+    second.readyState = FakeWebSocket.OPEN;
+    second.emit('open');
+    second.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1' }));
+    // The recovery snapshot still bounds the just-closed control episode.
+    expect(bot.states.at(-1)).toMatchObject({
+      state: 'connected', revision: 4, controlOutageSince: T0,
+    });
+
+    // A later unrelated snapshot (stop -> disconnected) must not resurrect the
+    // old control timestamp now that the episode closed.
+    bot.handle.stop();
+    expect(bot.states.at(-1)).toMatchObject({ state: 'disconnected', revision: 5 });
+    expect(bot.states.at(-1)?.controlOutageSince).toBeUndefined();
+  });
+
   it('reports remote unbound once and never reconnects afterwards', () => {
     const onUnbound = vi.fn();
     const bot = setup({ onUnbound });

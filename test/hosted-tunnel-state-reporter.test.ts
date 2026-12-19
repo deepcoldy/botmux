@@ -32,6 +32,10 @@ describe('hosted tunnel state wire parser', () => {
       dataState: 'reconnecting',
       dataOutageSince: 123,
     }))).toMatchObject({ dataState: 'reconnecting', dataOutageSince: 123 });
+    expect(parseHostedTunnelStateSnapshot(snapshot({
+      state: 'reconnecting',
+      controlOutageSince: 123,
+    }))).toMatchObject({ state: 'reconnecting', controlOutageSince: 123 });
     for (const invalid of [
       null,
       {},
@@ -41,6 +45,8 @@ describe('hosted tunnel state wire parser', () => {
       snapshot({ tunnelId: 'bad id' }),
       snapshot({ dataState: 'reconnecting' }),
       snapshot({ dataOutageSince: -1 }),
+      snapshot({ controlOutageSince: -1 }),
+      snapshot({ controlOutageSince: 1.5 }),
     ]) expect(parseHostedTunnelStateSnapshot(invalid)).toBeUndefined();
   });
 });

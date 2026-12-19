@@ -212,6 +212,11 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   const platformUrl = new URL(opts.binding.platformUrl).origin;
   let revision = 0;
   let controlState: HostedTunnelControlState = 'connecting';
+  // Dashboard-recorded start of the current control-plane disconnect episode.
+  // Emitted on reconnecting and on the recovery snapshot so a delayed/lost health
+  // IPC still gives the daemon an ordering-immune precise boundary.
+  let controlFailureSince: number | undefined;
+  let recoveredControlOutageSince: number | undefined;
   let dataFailureSince: number | undefined;
   let dataFailureCount = 0;
   let dataFailureReported = false;
@@ -219,6 +224,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
 
   const emitSnapshot = (): void => {
     if (stopped) return;
+    const controlSince = controlFailureSince ?? recoveredControlOutageSince;
     const snapshot: HostedTunnelStateSnapshot = {
       v: 1,
       platformUrl,
@@ -229,15 +235,26 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       ...((dataFailureReported ? dataFailureSince : recoveredDataOutageSince) !== undefined
         ? { dataOutageSince: (dataFailureReported ? dataFailureSince : recoveredDataOutageSince)! }
         : {}),
+      ...(controlSince !== undefined ? { controlOutageSince: controlSince } : {}),
     };
-    // Only the recovery snapshot carries the just-closed data outage. A later
+    // Only the recovery snapshot carries the just-closed outage. A later
     // unrelated control transition must not reinterpret that old window.
     recoveredDataOutageSince = undefined;
+    recoveredControlOutageSince = undefined;
     try { opts.onConnectionStateChange?.(snapshot); } catch { /* observer must not break the tunnel */ }
   };
   const setControlState = (next: HostedTunnelControlState): void => {
     if (stopped || controlState === next) return;
     controlState = next;
+    if (next === 'reconnecting') {
+      // Record the real disconnect instant once per episode (set synchronously
+      // from the close/error event that triggered the reconnect).
+      controlFailureSince ??= Date.now();
+    } else if (next === 'connected') {
+      // Carry the closed control outage on this recovery snapshot, then clear.
+      recoveredControlOutageSince = controlFailureSince;
+      controlFailureSince = undefined;
+    }
     emitSnapshot();
   };
   const noteDataFailure = (): void => {

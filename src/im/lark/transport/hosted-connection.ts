@@ -192,7 +192,7 @@ export class HostedConnection implements LarkConnection {
       this.transportInterrupted = false;
       this.updateTunnelHealth(snapshot);
       if (connected) this.notifyTunnelConnected();
-      else this.beginInterrupt(snapshot.dataOutageSince ?? this.startedAt);
+      else this.beginInterrupt(this.snapshotBoundary(snapshot) ?? this.startedAt);
       return 'applied';
     }
 
@@ -202,9 +202,9 @@ export class HostedConnection implements LarkConnection {
         this.markTunnelInterrupted(this.resolveInterruptBoundary(snapshot, contiguous));
       } else {
         // Offline -> offline: keep health current, but a later snapshot may reveal
-        // an earlier data outage start; merge that earlier evidence (min).
+        // an earlier control/data outage start; merge that earlier evidence (min).
         this.updateTunnelHealth(snapshot);
-        this.forwardBoundary(snapshot.dataOutageSince);
+        this.forwardBoundary(this.snapshotBoundary(snapshot));
       }
       return 'applied';
     }
@@ -217,7 +217,7 @@ export class HostedConnection implements LarkConnection {
         this.markTunnelInterrupted(this.resolveInterruptBoundary(snapshot, contiguous));
       } else {
         // Already interrupting: a recovery snapshot may carry earlier evidence.
-        this.forwardBoundary(snapshot.dataOutageSince);
+        this.forwardBoundary(this.snapshotBoundary(snapshot));
       }
       this.notifyTunnelConnected();
       return 'applied';
@@ -227,6 +227,13 @@ export class HostedConnection implements LarkConnection {
     this.transportInterrupted = false;
     this.updateTunnelHealth(snapshot);
     return 'applied';
+  }
+
+  /** Earliest authoritative outage timestamp carried by a snapshot. */
+  private snapshotBoundary(snapshot: HostedTunnelStateSnapshot): number | undefined {
+    const authoritative = [snapshot.controlOutageSince, snapshot.dataOutageSince]
+      .filter((x): x is number => typeof x === 'number');
+    return authoritative.length ? Math.min(...authoritative) : undefined;
   }
 
   /**
@@ -243,19 +250,19 @@ export class HostedConnection implements LarkConnection {
     snapshot: HostedTunnelStateSnapshot,
     contiguous: boolean,
   ): number | undefined {
-    const t = snapshot.dataOutageSince;
-    if (contiguous && t !== undefined) {
-      // Every edge was observed and the snapshot carries a precise data-outage
-      // start: trust it to avoid over-widening a quiet bot's window.
-      return t;
+    const { controlOutageSince: controlT, dataOutageSince: dataT } = snapshot;
+    // The Dashboard-recorded control disconnect time is fixed in the payload and
+    // therefore immune to health/delivery IPC reordering. It is precise enough to
+    // suppress sub-2-minute blips even after a long connected episode; merge an
+    // overlapping earlier data outage start.
+    if (controlT !== undefined) {
+      return dataT !== undefined ? Math.min(controlT, dataT) : controlT;
     }
-    // Control-only disconnect (no data T), or an ambiguous gap: the health
-    // snapshot IPC and hosted delivery IPC are independent with no happens-before,
-    // so even a contiguous reconnecting snapshot can be applied after a late
-    // delivery advanced the mutable lastInboundAt. Prefer the earliest reliable
-    // evidence — the revealed data T and the last confirmed-connected anchor —
-    // over a possibly shifted lastInboundAt (conservative wider scan).
-    const evidence = [t, this.connectedSince].filter((x): x is number => typeof x === 'number');
+    // Older Dashboard without controlOutageSince: a contiguous pure-data edge keeps
+    // its precise data T. Control-only edges and ambiguous gaps stay conservative
+    // with the ordering-immune connected anchor, merging a revealed earlier data T.
+    if (contiguous && dataT !== undefined) return dataT;
+    const evidence = [dataT, this.connectedSince].filter((x): x is number => typeof x === 'number');
     return evidence.length ? Math.min(...evidence) : undefined;
   }
 

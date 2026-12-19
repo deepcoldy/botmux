@@ -147,6 +147,21 @@ describe('HostedConnection tunnel health', () => {
     expect(bot.lifecycle.onReconnecting).toHaveBeenCalledExactlyOnceWith(1_500, 1_000);
   });
 
+  it('uses the Dashboard controlOutageSince for a precise short-blip boundary over an old anchor', async () => {
+    const bot = setup();
+    await Promise.resolve();
+    // Long connected episode anchored at 1000.
+    updateHostedLarkTunnelState(bot.appId, snapshot());
+    bot.setNow(9_000);
+    // A 1-second control blip at 9000 carries the authoritative disconnect time.
+    expect(updateHostedLarkTunnelState(bot.appId, snapshot({
+      revision: 2,
+      state: 'reconnecting',
+      controlOutageSince: 9_000,
+    }))).toBe('applied');
+    expect(bot.lifecycle.onReconnecting).toHaveBeenCalledExactlyOnceWith(9_000, 1_000);
+  });
+
   it('merges an earlier dataOutageSince revealed by a later offline snapshot', async () => {
     const bot = setup();
     await Promise.resolve();

@@ -508,6 +508,31 @@ describe('单机长断线补收', () => {
     expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
   });
 
+  it('suppresses a one-second control blip after a long connected episode via controlOutageSince', async () => {
+    // Kimi P2 #6: the episode anchor must not become the outage window. The
+    // Dashboard-provided controlOutageSince bounds the blip to ~1s so the 2-minute
+    // threshold suppresses any history scan despite a multi-hour connected episode.
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_short_blip';
+    net.chats.set(bot.appId, [{ chatId }]);
+    vi.setSystemTime(T0);
+    start(bot);
+    await drain();
+    vi.setSystemTime(T0);
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+
+    const blip = T0 + 3 * HOUR;
+    vi.setSystemTime(blip);
+    hostedTunnel(bot, { revision: 2, state: 'reconnecting', controlOutageSince: blip });
+    vi.setSystemTime(blip + 1_000);
+    hostedTunnel(bot, { revision: 3, controlOutageSince: blip });
+    await drain();
+
+    expect(turnIds(bot)).toEqual([]);
+    expect(net.historyCalls).toEqual([]);
+  });
+
   it('brand-new idle hosted bot plans a scan from the connected anchor on its first long outage', async () => {
     // No checkpoint and no inbound frame ever: only the connected anchor can bound
     // the outage that fully happens after the daemon came online.
