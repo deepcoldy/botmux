@@ -163,23 +163,38 @@ function toolResult(item: Record<string, unknown>): CotEntry | undefined {
   };
 }
 
-function completedReasoningText(item: Record<string, unknown>): string {
-  // Strip leading whitespace on each block before capping so neither a
-  // whitespace-only block nor an over-long leading whitespace prefix can cap
-  // into "…" and hide real text or the `item.text` fallback. Internal and
-  // trailing whitespace stay raw until emission to match `state.full`.
+function reasoningSummaryBlocks(item: Record<string, unknown>): string[] {
   const rawBlocks: unknown[] = Array.isArray(item.summary) ? item.summary : [];
-  const blocks = rawBlocks
+  return rawBlocks
     .map(block => typeof block === 'string'
       ? block
       : block && typeof block === 'object'
         ? (block as Record<string, unknown>).text
         : '')
-    .map(text => (typeof text === 'string' ? text.trimStart() : ''))
+    .filter((text): text is string => typeof text === 'string');
+}
+
+function completedReasoningText(item: Record<string, unknown>): string {
+  // Strip leading whitespace on each block before capping so neither a
+  // whitespace-only block nor an over-long leading whitespace prefix can cap
+  // into "…" and hide real text or the `item.text` fallback. Internal and
+  // trailing whitespace stay raw until emission to match `state.full`.
+  const blocks = reasoningSummaryBlocks(item)
+    .map(text => text.trimStart())
     .filter(text => text.length > 0)
     .map(text => boundedRaw(text, THINKING_MAX_CHARS));
   const summary = blocks.join('\n\n');
   return boundedAuthoritative(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+}
+
+// Raw block join preserves every block's text. The stream only trims the single
+// global leading run (later blocks' leading spaces are internal separators it
+// keeps), so this is normalized to that same global-trim coordinate for the
+// `startsWith` alignment in completeStream; the per-block-trimmed
+// completedReasoningText stays the cap-safe output candidate.
+function rawReasoningText(item: Record<string, unknown>): string {
+  const summary = reasoningSummaryBlocks(item).filter(text => text.length > 0).join('\n\n');
+  return summary || (typeof item.text === 'string' ? item.text : '');
 }
 
 interface TextStreamState {
@@ -244,15 +259,35 @@ export class CodexAppCotCollector {
     return state;
   }
 
-  private completeStream(key: string, kind: 'thinking' | 'text', authoritativeText = ''): CotEntry[] {
+  private completeStream(
+    key: string,
+    kind: 'thinking' | 'text',
+    authoritativeText = '',
+    rawAuthoritative?: string,
+  ): CotEntry[] {
     const state = this.streams.get(key) ?? { full: '', emitted: 0 };
-    // Both stream accumulation and authoritative text share leading-trimmed
-    // coordinates so `startsWith` and `emitted` stay aligned; `.trim()` below
-    // is the only output-side normalization.
+    // Cap-safe, per-block-trimmed candidate for output and for a stream that
+    // only differs by edge normalization.
     const normalized = boundedAuthoritative(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
-    if (normalized && normalized.startsWith(state.full)) {
-      state.full = normalized;
-    } else if (!state.full) {
+    // The delta stream trims only the single global leading run (later blocks'
+    // leading spaces are internal separators it preserves), so the matching
+    // authoritative candidate must share that global-trim-only coordinate.
+    const aligned = rawAuthoritative !== undefined
+      ? boundedAuthoritative(rawAuthoritative, THINKING_MAX_CHARS, THINKING_MAX_BYTES)
+      : normalized;
+    if (state.full) {
+      // Prefer the stream-coordinate candidate; fall back to the per-block
+      // trimmed candidate. If neither aligns, keep the streamed prefix rather
+      // than drop its separators or completion-only tail.
+      if (aligned && aligned.startsWith(state.full)) {
+        state.full = aligned;
+      } else if (normalized && normalized.startsWith(state.full)) {
+        state.full = normalized;
+      }
+    } else {
+      // No stream: the cap-safe trimmed candidate is the whole answer; the raw
+      // candidate must not be used here because a whitespace-only raw block can
+      // cap into a visible "…".
       state.full = normalized;
     }
     this.streams.delete(key);
@@ -299,7 +334,12 @@ export class CodexAppCotCollector {
 
     if (record.type === 'reasoning') {
       const id = itemId(record);
-      return this.completeStream(`reasoning:${id}`, 'thinking', completedReasoningText(record));
+      return this.completeStream(
+        `reasoning:${id}`,
+        'thinking',
+        completedReasoningText(record),
+        rawReasoningText(record),
+      );
     }
     if (record.type === 'agentMessage') {
       const id = itemId(record);

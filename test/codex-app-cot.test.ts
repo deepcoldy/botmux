@@ -272,6 +272,52 @@ describe('CodexAppCotCollector', () => {
     }
   });
 
+  it('keeps a completion-only tail across multi-block whitespace coordinates', () => {
+    // Real Codex 0.177 shape: summary blocks carry `summaryIndex`, deltas are
+    // forwarded raw, and `summaryPartAdded` marks a new block. The stream trims
+    // only the global leading run and preserves later blocks' leading spaces as
+    // internal separators; the authoritative alignment candidate must share that
+    // coordinate, otherwise a completion-only tail is silently dropped.
+    const collect = (
+      first: { delta: string; block: string },
+      second: { delta: string; block: string },
+    ) => {
+      const collector = new CodexAppCotCollector();
+      const id = 'r';
+      const entries = [
+        ...collector.observe('item/reasoning/summaryTextDelta', { itemId: id, summaryIndex: 0, delta: first.delta }),
+        ...collector.observe('item/reasoning/summaryPartAdded', { itemId: id, summaryIndex: 1 }),
+        ...collector.observe('item/reasoning/summaryTextDelta', { itemId: id, summaryIndex: 1, delta: second.delta }),
+        ...collector.observe('item/completed', {
+          item: { id, type: 'reasoning', summary: [first.block, second.block] },
+        }),
+      ];
+      return entries
+        .map(entry => (entry.kind === 'thinking' || entry.kind === 'text' ? entry.text : ''))
+        .join(' ');
+    };
+
+    // Review repro: the later block has two ordinary leading spaces and the
+    // tail exists only in item/completed.
+    expect(collect(
+      { delta: 'First.', block: 'First.' },
+      { delta: '\n\n  Second.', block: '  Second. Completion-only tail.' },
+    )).toBe('First. Second. Completion-only tail.');
+
+    // The first block also carries leading whitespace: the stream removes only
+    // the global run, so alignment must not re-trim every block.
+    expect(collect(
+      { delta: '  First.', block: '  First.' },
+      { delta: '\n\n  Second.', block: '  Second. Completion-only tail.' },
+    )).toBe('First. Second. Completion-only tail.');
+
+    // Tab indentation on the later block.
+    expect(collect(
+      { delta: 'First.', block: 'First.' },
+      { delta: '\n\n\tSecond.', block: '\tSecond. Completion-only tail.' },
+    )).toBe('First. Second. Completion-only tail.');
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
