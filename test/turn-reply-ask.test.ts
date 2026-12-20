@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { config } from '../src/config.js';
@@ -57,6 +57,12 @@ beforeEach(async () => {
   _resetForTest(); vi.clearAllMocks();
   dir = mkdtempSync(join(tmpdir(), 'botmux-inline-ask-'));
   config.session.dataDir = dir;
+  // These cases assert the history-mode publication observation wiring; the
+  // progress mode intentionally short-circuits before that observation.
+  writeFileSync(join(dir, 'group-context-settings.json'), JSON.stringify({
+    schemaVersion: 1,
+    configs: { oc_chat: { enabled: true, mode: 'history', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
+  }));
   store = new TurnReplyCardStore(dir);
   vi.mocked(replyMessage).mockImplementation(async (_app, _root, content) => { body = content; return 'om_reply'; });
   vi.mocked(sendMessage).mockImplementation(async (_app, _chat, content) => { body = content; return 'om_standalone'; });

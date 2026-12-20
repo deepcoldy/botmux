@@ -30,6 +30,9 @@ export async function readQuotedMessages(
     resolveMergedCard: ResolveMergedCardFn;
     downloadResources: (appId: string, messageId: string, resources: MessageResource[]) => Promise<{ attachments: LarkAttachment[]; needLogin?: boolean }>;
     decorate: (message: QuotedReadMessage) => Promise<unknown>;
+    /** Authoritative per-message policy check against the message's REAL chat.
+     *  Session selection alone cannot bound a global message id to its origin. */
+    isChatBlocked?: (chatId: string | undefined) => boolean | Promise<boolean>;
   },
 ) {
   return withMessageReadContext(async () => {
@@ -40,6 +43,12 @@ export async function readQuotedMessages(
         if (!rawMessage) throw new Error(`未找到消息 ${messageId}`);
         if (options.currentChatId !== undefined && rawMessage.chat_id !== options.currentChatId) {
           throw Object.assign(new Error('botmux quoted refused: message is outside the current session chat'), { exitCode: 2 });
+        }
+        if (deps.isChatBlocked && await deps.isChatBlocked(rawMessage.chat_id)) {
+          // Refuse on the message's true origin chat, not the --session-id
+          // target: a progress-mode group's raw text/attachments must never be
+          // returned to an unverified client via a non-blocked sibling session.
+          throw Object.assign(new Error('Context Sharing: 该消息所在群为进度模式，无法读取原文或下载附件。请用户补充必要信息。'), { exitCode: 1 });
         }
         const message: QuotedReadMessage = await renderQuotedMessage(
           appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format,

@@ -47,4 +47,22 @@ describe('quoted read execution', () => {
     expect(d.downloadResources).not.toHaveBeenCalled();
     expect(d.decorate).not.toHaveBeenCalled();
   });
+  it('enforces the progress policy on the message real chat, not the selected session', async () => {
+    const d = deps();
+    d.getMessageDetail.mockResolvedValue({ items: [{ message_id: 'om_progress', msg_type: 'text', create_time: '1700000000000', chat_id: 'oc_progress', sender: { id: 'ou_sender', sender_type: 'user' }, body: { content: '{"text":"PRIVATE_PROGRESS"}' } }] });
+    const isChatBlocked = vi.fn(async (chatId?: string) => chatId === 'oc_progress');
+    // The caller selected a non-blocked sibling session; the message still lives
+    // in the progress group and must be refused before render/download.
+    await expect(readQuotedMessages('app', { messageIds: ['om_progress'], batch: false, raw: true, download: true }, { ...d, isChatBlocked })).rejects.toMatchObject({ exitCode: 1 });
+    expect(isChatBlocked).toHaveBeenCalledWith('oc_progress');
+    expect(d.downloadResources).not.toHaveBeenCalled();
+    expect(d.decorate).not.toHaveBeenCalled();
+  });
+  it('records a blocked real-chat message as a batch error without returning content', async () => {
+    const d = deps();
+    d.getMessageDetail.mockResolvedValue({ items: [{ message_id: 'om_progress', msg_type: 'text', create_time: '1700000000000', chat_id: 'oc_progress', sender: { id: 'ou_sender', sender_type: 'user' }, body: { content: '{"text":"PRIVATE_PROGRESS"}' } }] });
+    const result = await readQuotedMessages('app', { messageIds: ['om_progress'], batch: true, raw: true, download: false }, { ...d, isChatBlocked: () => true });
+    expect(result.messages).toHaveLength(0);
+    expect(result.errors).toHaveLength(1);
+  });
 });

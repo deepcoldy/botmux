@@ -23,6 +23,7 @@ export interface ProgressSnapshot {
 
 interface ProgressRow {
   generation: string;
+  gen_seq: number;
   confirmed_id: string | null;
   confirmed_time: number | null;
   counted_id: string | null;
@@ -42,10 +43,17 @@ function withProgress<Result>(dataDir: string, operation: (db: DatabaseSyncLike)
     db.exec(`PRAGMA busy_timeout = 1500;
       CREATE TABLE IF NOT EXISTS progress (
         app TEXT NOT NULL, chat TEXT NOT NULL, scope TEXT NOT NULL, generation TEXT NOT NULL,
+        gen_seq INTEGER NOT NULL DEFAULT 0,
         confirmed_id TEXT, confirmed_time INTEGER, counted_id TEXT, counted_time INTEGER,
         total INTEGER, earliest INTEGER, verified INTEGER NOT NULL,
         PRIMARY KEY (app, chat, scope)
       ) WITHOUT ROWID`);
+    // Defensive upgrade for any dev database created by an earlier build of this
+    // unreleased feature before the monotonic generation fence existed.
+    const columns = db.prepare('PRAGMA table_info(progress)').all() as Array<{ name: string }>;
+    if (!columns.some(column => column.name === 'gen_seq')) {
+      db.exec('ALTER TABLE progress ADD COLUMN gen_seq INTEGER NOT NULL DEFAULT 0');
+    }
     return operation(db);
   } finally { db.close(); }
 }
@@ -55,17 +63,31 @@ export function readGroupProgress(dataDir: string, key: ProgressKey): ProgressRo
     .get(key.appId, key.chatId, key.scope) as ProgressRow | undefined);
 }
 
-export function saveGroupCount(dataDir: string, key: ProgressKey, generation: string, base: ProgressCursor | null,
-  upper: ProgressCursor, count?: { total: number; earliest: number | null }): boolean {
+export function saveGroupCount(dataDir: string, key: ProgressKey, generation: string, genSeq: number,
+  base: ProgressCursor | null, upper: ProgressCursor, count?: { total: number; earliest: number | null }): boolean {
   return withProgress(dataDir, db => {
     const params = [key.appId, key.chatId, key.scope];
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare(`INSERT INTO progress (app, chat, scope, generation, verified) VALUES (?, ?, ?, ?, 0)
-        ON CONFLICT(app,chat,scope) DO UPDATE SET generation=excluded.generation, confirmed_id=NULL,
-        confirmed_time=NULL, counted_id=NULL, counted_time=NULL, total=NULL, earliest=NULL, verified=0
-        WHERE generation<>excluded.generation`).run(...params, generation);
+      const before = db.prepare('SELECT gen_seq FROM progress WHERE app=? AND chat=? AND scope=?')
+        .get(...params) as { gen_seq: number } | undefined;
+      // Atomic stale-generation fence: a write carrying an older monotonic
+      // generation (a scan that was in flight across a toggle) must never reset
+      // a newer baseline. Returns false without touching the row.
+      if (before && Number.isInteger(before.gen_seq) && genSeq < before.gen_seq) {
+        db.exec('COMMIT');
+        return false;
+      }
+      db.prepare(`INSERT INTO progress (app, chat, scope, generation, gen_seq, verified) VALUES (?, ?, ?, ?, ?, 0)
+        ON CONFLICT(app,chat,scope) DO UPDATE SET generation=excluded.generation, gen_seq=excluded.gen_seq,
+        confirmed_id=NULL, confirmed_time=NULL, counted_id=NULL, counted_time=NULL, total=NULL, earliest=NULL, verified=0
+        WHERE excluded.gen_seq > progress.gen_seq`)
+        .run(...params, generation, genSeq);
       const row = db.prepare('SELECT * FROM progress WHERE app=? AND chat=? AND scope=?').get(...params) as ProgressRow;
+      if (genSeq < (row.gen_seq ?? 0)) {
+        db.exec('COMMIT');
+        return false;
+      }
       const matches = row.confirmed_id === (base?.id ?? null) && row.confirmed_time === (base?.time ?? null);
       if (matches && (row.counted_time === null || row.counted_time <= upper.time)) {
         if (count) {

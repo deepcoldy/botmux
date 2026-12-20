@@ -553,7 +553,7 @@ export function resetTransientGroupContextForTest(dataDir: string): void {
 function withStore<T>(dataDir: string, key: { appId: string; chatId: string }, create: boolean,
   operation: (db: DatabaseSyncLike, now: number) => T): T | undefined {
   const settings = getGroupContextSettings(key.appId, key.chatId, dataDir);
-  if (settings.enabled && settings.mode !== 'history') {
+  if (settings.enabled && settings.mode === 'progress') {
     let store = transientStores.get(dataDir);
     if (!store) {
       if (!create) return undefined;
@@ -634,7 +634,7 @@ function selectPrepared(
 export function writePreparedGroupContext(input: PreparedGroupContext, dataDir: string = config.session.dataDir): PreparedGroupContext {
   const prepared = normalizePrepared(input);
   const settings = getGroupContextSettings(input.appId, input.chatId, dataDir);
-  if (!!input.progress !== (settings.enabled && settings.mode !== 'history') ||
+  if (!!input.progress !== (settings.enabled && settings.mode === 'progress') ||
       (input.progress && input.progress.generation !== (settings.progressGeneration ?? ''))) throw new Error('Group progress mode changed');
   return withStore(dataDir, prepared, true, (db, now) => {
     const existing = selectPrepared(db, prepared.appId, prepared.chatId, prepared.turnId, prepared.epoch ?? '');

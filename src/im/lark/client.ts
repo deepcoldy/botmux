@@ -350,7 +350,7 @@ async function recordPublishedGroupContext(larkAppId: string, data: any, body: s
     ?? (groupContextAuthorOrigin?.appId === larkAppId ? groupContextAuthorOrigin.chatId : undefined);
   if (typeof groupId !== 'string') return;
   const sharing = getGroupContextSettings(larkAppId, groupId);
-  if (!sharing.enabled || sharing.mode !== 'history') return;
+  if (!sharing.enabled || sharing.mode === 'progress') return;
   try {
     // Lazy import avoids a parser/client initialization cycle and costs nothing
     // in the default-off path. Only successfully published group content enters.

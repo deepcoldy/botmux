@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getGroupContextSettings, groupContextBlocksHistory, setGroupContextSettings } from '../src/services/group-context-settings-store.js';
@@ -7,7 +7,7 @@ import { ingestGroupContextEvent, ingestGroupContextRecall, setGroupContextSetti
 import { observePublishedGroupMessage, prepareGroupContextForTurn } from '../src/services/group-context-runtime.js';
 import { commitGroupContextDispatchIntoPayload, groupContextEpoch, groupContextForPrompt } from '../src/services/group-context-prompt.js';
 import { confirmNativeGroupContextInput, confirmNativeGroupContextTurn } from '../src/services/group-context-native.js';
-import { readGroupProgress } from '../src/services/group-context-progress.js';
+import { readGroupProgress, saveGroupCount, confirmGroupProgress } from '../src/services/group-context-progress.js';
 import { resetTransientGroupContextForTest, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
@@ -58,7 +58,7 @@ beforeEach(async () => {
   network.list.mockReset();
   network.thread.mockReset().mockResolvedValue('omt_one');
   network.download.mockReset();
-  await setGroupContextSettings(room.chatId, { enabled: true });
+  await setGroupContextSettings(room.chatId, { enabled: true, mode: 'progress' });
   setGroupContextSettingsResolver(getGroupContextSettings);
 });
 
@@ -290,5 +290,82 @@ describe('progress-only group context', () => {
     for (const entry of readdirSync(dataDir, { recursive: true, withFileTypes: true })) {
       if (entry.isFile()) expect(readFileSync(join(entry.parentPath, entry.name)).includes(probe)).toBe(false);
     }
+  });
+
+  it('counts a credential-bearing login callback as metadata without storing its body', async () => {
+    await establish();
+    const secretUrl = 'http://127.0.0.1:18960/auth/callback?code=topsecretcode';
+    const secret = message(1, { body: { content: JSON.stringify({ text: secretUrl }) } });
+    network.list.mockResolvedValueOnce([message(0), secret, message(2)]);
+    const turn = await prepare(2);
+    expect(turn.context.incomplete).toBe(false);
+    expect(turn.context.body).toContain('1');
+    expect(turn.context.body).not.toContain('topsecretcode');
+    expect(readGroupProgress(dataDir, key)).toMatchObject({ total: 1, verified: 1, confirmed_id: 'om_0' });
+    turn.dispatch();
+    turn.confirm();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
+    for (const entry of readdirSync(dataDir, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile()) expect(readFileSync(join(entry.parentPath, entry.name)).includes('topsecretcode')).toBe(false);
+    }
+  });
+
+  it('skips a pure legacy process status card instead of wedging verification', async () => {
+    await establish();
+    const workingCard = {
+      ...message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive' }),
+      body: { content: JSON.stringify({ config: {}, header: {}, elements: [
+        { tag: 'markdown', content: '💭 **处理中 · 12.0s**' },
+      ] }) },
+    };
+    network.list.mockResolvedValueOnce([message(0), workingCard, message(2)]);
+    network.detail.mockResolvedValueOnce({ items: [{ ...workingCard }] });
+    const turn = await prepare(2);
+    expect(turn.context.incomplete).toBe(false);
+    expect(turn.context.body).toContain('0');
+    turn.dispatch();
+    turn.confirm();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
+  });
+
+  it('rejects a stale lower-generation save without resetting the newer baseline', () => {
+    const k = { ...room, scope: 'main' };
+    expect(saveGroupCount(dataDir, k, 'G0', 0, null, { id: 'om_base', time: start }, { total: 1, earliest: start })).toBe(true);
+    confirmGroupProgress(dataDir, { appId: room.appId, chatId: room.chatId, turnId: 'om_base' },
+      { scope: 'main', generation: 'G0', advance: true, base: null, time: start });
+    // A generation change resets the cursor; G1's first write has base=null.
+    expect(saveGroupCount(dataDir, k, 'G1', 1, null, { id: 'om_new', time: start + 10 }, { total: 2, earliest: start + 1 })).toBe(true);
+    expect(readGroupProgress(dataDir, k)).toMatchObject({ generation: 'G1', gen_seq: 1, counted_id: 'om_new', total: 2, verified: 1 });
+    confirmGroupProgress(dataDir, { appId: room.appId, chatId: room.chatId, turnId: 'om_new' },
+      { scope: 'main', generation: 'G1', advance: true, base: null, time: start + 10 });
+    const afterNew = readGroupProgress(dataDir, k);
+    expect(afterNew).toMatchObject({ generation: 'G1', gen_seq: 1, confirmed_id: 'om_new' });
+    // A late in-flight G0 write (older monotonic seq) must be a no-op.
+    expect(saveGroupCount(dataDir, k, 'G0', 0, { id: 'om_base', time: start }, { id: 'om_late', time: start + 9 }, { total: 99, earliest: start })).toBe(false);
+    const afterStale = readGroupProgress(dataDir, k);
+    expect(afterStale).toMatchObject({ generation: 'G1', gen_seq: 1, confirmed_id: 'om_new', counted_id: 'om_new' });
+    expect(afterStale?.total).toBe(0);
+  });
+
+  it('strips background attachment paths rendered as adopt-bridge prose', () => {
+    const bridgePath = '/tmp/om_old/context-0123456789abcdefabcd.pdf';
+    const payload: any = {
+      content: `question\n[附件]\n- private.pdf (${bridgePath})\n`,
+      localImages: [], attachments: [], codexAppInput: { localImages: [] },
+    };
+    const binding = { ...room, turnId: 'om_old', sessionId: 'session', epoch: 'epoch' };
+    commitGroupContextDispatchIntoPayload(payload, binding, dataDir);
+    expect(payload.content).not.toContain(bridgePath);
+    expect(payload.content).not.toContain('private.pdf');
+    expect(payload.content).toContain('question');
+  });
+
+  it('treats a released legacy config without an explicit mode as history, not progress', () => {
+    writeFileSync(join(dataDir, 'group-context-settings.json'), JSON.stringify({
+      schemaVersion: 1,
+      configs: { oc_legacy: { enabled: true, maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
+    }));
+    expect(getGroupContextSettings('cli_x', 'oc_legacy', dataDir).mode).toBeUndefined();
+    expect(groupContextBlocksHistory('cli_x', 'oc_legacy', dataDir)).toBe(false);
   });
 });

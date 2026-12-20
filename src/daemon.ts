@@ -31921,7 +31921,7 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
       renderedPrompt: ctx.commandTrigger ? renderCommandTriggerPrompt(ctx.commandTrigger) : undefined,
     });
     if (query === undefined) return;
-    const useHistory = getGroupContextSettings(ctx.larkAppId, ctx.chatId).mode === 'history';
+    const useHistory = getGroupContextSettings(ctx.larkAppId, ctx.chatId).mode !== 'progress';
     if (useHistory) void ensureGroupContextRecallHealth(ctx.larkAppId, () => ensureMessageRecalledEventSubscribed(ctx.larkAppId));
     const ds = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId));
     if (ds && sessionPromptInjection(ds) === 'none') return;
@@ -43109,7 +43109,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // do not acquire an extra platform subscription as a side effect.
       if (sessionStore.listSessions().some(session => session.larkAppId === cfg.larkAppId
           && session.chatType !== 'p2p' && getGroupContextSettings(cfg.larkAppId, session.chatId).enabled
-          && getGroupContextSettings(cfg.larkAppId, session.chatId).mode === 'history')) {
+          && getGroupContextSettings(cfg.larkAppId, session.chatId).mode !== 'progress')) {
         void ensureGroupContextRecallHealth(cfg.larkAppId, () => ensureMessageRecalledEventSubscribed(cfg.larkAppId));
       }
     }

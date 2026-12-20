@@ -19,6 +19,9 @@ export interface GroupContextSettings {
   enabled: boolean;
   mode?: 'progress' | 'history';
   progressGeneration?: string;
+  /** Monotonic fence for progress generations; lets the progress store reject
+   *  a stale in-flight write from an older generation after a toggle. */
+  progressGenerationSeq?: number;
   maxContextChars: number;
   retentionDays: number;
   maxMessages: number;
@@ -30,6 +33,21 @@ const DEFAULT_GROUP_CONTEXT_SETTINGS: GroupContextSettings = {
   retentionDays: 30,
   maxMessages: 10_000,
 };
+
+/**
+ * Progress (count-only, no cached bodies) is opt-in via an explicit
+ * `mode: 'progress'`. Records written before the mode field existed carry no
+ * `mode` and always ran the body-cache ("history") path; treating missing mode
+ * as history keeps every already-enabled group on its released behavior
+ * (zero-breakchange). Only an explicit `mode: 'progress'` selects the new mode.
+ */
+export function isGroupContextProgressMode(settings: Pick<GroupContextSettings, 'mode'> | undefined | null): boolean {
+  return settings?.mode === 'progress';
+}
+
+export function isGroupContextHistoryMode(settings: Pick<GroupContextSettings, 'mode'> | undefined | null): boolean {
+  return !isGroupContextProgressMode(settings);
+}
 
 export interface GroupContextSettingsRegistry {
   schemaVersion: 1;
@@ -85,6 +103,10 @@ function validateSettings(value: unknown, label: string): asserts value is Group
   if (!isRecord(value)) throw new Error(`${label} must be an object`);
   if (value.mode !== undefined && value.mode !== 'progress' && value.mode !== 'history') throw new Error(`${label}.mode is invalid`);
   if (value.progressGeneration !== undefined && typeof value.progressGeneration !== 'string') throw new Error(`${label}.progressGeneration is invalid`);
+  if (value.progressGenerationSeq !== undefined
+      && (typeof value.progressGenerationSeq !== 'number' || !Number.isInteger(value.progressGenerationSeq) || value.progressGenerationSeq < 0)) {
+    throw new Error(`${label}.progressGenerationSeq is invalid`);
+  }
   if (typeof value.enabled !== 'boolean') throw new Error(`${label}.enabled must be a boolean`);
   if (!isIntegerInRange(value.maxContextChars, 1_000, 100_000)) {
     throw new Error(`${label}.maxContextChars must be an integer between 1000 and 100000`);
@@ -167,7 +189,7 @@ export function groupContextBlocksHistory(appId: string, chatId: string, dataDir
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
     const settings = registry.configs[chatId];
-    return !!settings?.enabled && settings.mode !== 'history';
+    return !!settings?.enabled && isGroupContextProgressMode(settings);
   } catch { return true; }
 }
 
@@ -209,8 +231,13 @@ export async function setGroupContextSettings(
         const registry = readRegistry(path);
         const previous = registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS;
         result = { ...previous, ...patch };
-        if (previous.enabled && (!result.enabled || (previous.mode === 'history') !== (result.mode === 'history'))) {
+        // Mint a new progress generation when the group is turned off or the
+        // effective mode changes (legacy missing-mode reads as history).
+        const previousProgress = isGroupContextProgressMode(previous);
+        const resultProgress = isGroupContextProgressMode(result);
+        if (previous.enabled && (!result.enabled || previousProgress !== resultProgress)) {
           result.progressGeneration = randomUUID();
+          result.progressGenerationSeq = (Number.isInteger(previous.progressGenerationSeq) ? previous.progressGenerationSeq as number : 0) + 1;
         }
         registry.configs[chatId] = result;
         writeRegistry(path, registry);

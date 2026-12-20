@@ -53,7 +53,7 @@ export async function patchPublishedGroupCard(
   // PATCH acknowledgement is still returned.
   const receipt = await updateMessage(appId, messageId, content, { returnAcknowledgement: true, ...(beforeWrite ? { beforeWrite } : {}) });
   const sharing = getGroupContextSettings(appId, chatId);
-  if (!sharing.enabled || sharing.mode !== 'history') return;
+  if (!sharing.enabled || sharing.mode === 'progress') return;
   // A patch cannot move a message. Some callers only know the session routing
   // anchor (which may be a chat id), so retain the acknowledged destination.
   let previous: ReturnType<typeof getGroupContextMessage>;
