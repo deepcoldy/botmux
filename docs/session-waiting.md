@@ -27,7 +27,8 @@ TRAE 模型容量排队的卡片展示仍受 `dashboard.modelQueueNotify` 开关
 `ds.typeAheadDeliveryByTurnId`（实际写入完成且未明确失败后，worker 才上报的 `type_ahead_delivered` 回执）。
 每次物理写入另有 opaque `writeId`：queue 与 delivered 必须匹配当前 token；同一 turnId 的重试、attemptless 重写或 replacement worker replay 产生新 token，
 其 pre-write 观察会立即使旧回执失效，不能继承此前的 delivered。只有队列观察而没有当前 token 的完成回执时一律保持 Pending；
-回执携带当次实际写入通道，不从会话冻结的 RPC 偏好推断。
+回执携带当次实际写入通道，不从会话冻结的 RPC 偏好推断。带 `dispatchAttempt` 的 durable attempt 还在 queued、delivered、drop 和 queue snapshot 中携带精确 attempt 身份；
+无法匹配当前 attempt 的旧事件会被忽略，不能改写新 attempt 的 writeId、sidecar 或卡片状态。
 整个投影不改变调度、写入、重试或持久化。
 
 `waiting.dispatch` 为 `{ state, cliId? }`，`state` 取值：
@@ -55,7 +56,19 @@ Steer / Queued 的 CLI 分组以仓库内适配器的真实能力定义为准（
 `type_ahead_queued` / `type_ahead_delivered` / `type_ahead_turn_dropped` / `type_ahead_queue_snapshot` 边沿会触发一次仅展示用的
 waiting 扇出（Dashboard 补丁 + 卡片重绘），让 Pending → Steer/Queued 的切换不必等待 12 秒定时刷新；
 drop、promote 与 reconcile 会同步清理对应回执；新物理写入的 token、队列项离开后的重新注册及无 token 的旧协议观察也会使旧回执失效，
-迟到回执不能复活已终止或新一代写入的投影。该扇出失败只记调试日志，不影响消息处理。
+迟到回执不能复活已终止或新一代写入的投影。无法确认 turn→target 归属的 promoted 不修改任何卡片目标。该扇出失败只记调试日志，不影响消息处理。
+
+## 飞书补充消息明细
+
+Codex App、Codex CLI、TraeX 在任务运行时收到普通追加消息，会在原进展卡展示最近一条投递状态。更早的记录折叠显示，每个投递目标保留最近五条。序号用于辨认消息，排队总数仍取自会话队列快照。群卡只显示时间、序号和状态。私聊可额外显示最多 20 个字符的消息预览，预览取自飞书文本，与发给 Agent 的输入分开。
+
+![私聊收起和群聊展开时的投递区域示意](assets/message-delivery-preview.png)
+
+实际写入完成后，支持插入的通道显示「已写入 CLI，等待本轮确认」，串行通道显示「已排队，将独立执行」。Codex App 的 `/queue` 仍然独立执行。只有与本次投递精确配对的原生插入确认才显示「本轮已接纳」。批量插入会逐条关联展示结果，非末条只更新卡片，不额外发送聊天确认。明确拒绝后显示「未插入本轮，已排队」，由原队列继续处理。结果不明时请勿重复发送。接纳仅说明运行端已收到消息，无法保证先前执行的操作已停止。
+
+接收端会自动重试的 durable attempt 保持非终态，并等待新 attempt 的结果；只有已确定不再自动重放的同一 attempt 退休时才显示发送失败。
+
+仅在收到对应未提交消息的 `queued_removed` 回执时显示取消成功。卡片不提供手动插入或取消操作。视图只存在于当前 worker 代次的内存中，按会话和投递目标隔离。显示状态不影响重试、恢复、投递和原有的等待判定。
 
 ## 时间和失效
 

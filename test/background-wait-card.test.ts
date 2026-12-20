@@ -682,6 +682,63 @@ describe('activity-triggered refresh boundaries', () => {
     });
   });
 
+  it('keeps the private preview separate from the worker prompt', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('codex', 'off');
+      ds.chatType = 'p2p';
+      ds.streamCardReplyTargetKey = 'plain:oc_bg';
+      ds.session.turnReplyContexts = { om_preview: {
+        target: { mode: 'plain', chatId: 'oc_bg' }, requesterIsBot: false, requesterOpenId: 'ou_a',
+      } };
+      (worker as any).send.mockReturnValue(true);
+      const preview = 'send only this to the card';
+      expect(sendWorkerInput(ds, { content: 'internal prompt' }, 'om_preview', { deliveryPreview: preview })).toBe(true);
+      expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ preview: preview.slice(0, 20) }] });
+      expect(JSON.stringify((worker as any).send.mock.calls)).not.toContain(preview);
+    });
+  });
+
+  it.each(['codex-app', 'codex', 'traex'] as const)('repaints the original %s card from a real follow-up admission', async cli => {
+    await withActivityClock(async () => {
+      await beginActivity(cli, 'off');
+      (worker as any).send.mockReturnValue(true);
+      ds.streamCardReplyTargetKey = 'plain:oc_bg';
+      ds.session.turnReplyContexts = { om_next: {
+        target: { mode: 'plain', chatId: 'oc_bg' }, requesterIsBot: false, requesterOpenId: 'ou_a',
+      } };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1, mode: 'waiting-exact-turn', turnId: 'om_next' };
+      const message = { content: 'hidden instructions', displayText: 'private text' };
+      expect(sendWorkerInput(ds, message, 'om_next', { codexAppSteerable: true })).toBe(true);
+      const check = async (key: string) => {
+        await vi.waitFor(() => {
+          const call = mocks.patch.mock.calls.at(-1)?.[0];
+          expect(call?.path.message_id).toBe('om_card');
+          const body = call.data.content;
+          expect(body).not.toContain('hidden instructions');
+          expect(body).not.toContain('private text');
+          const lines = JSON.parse(body).elements.filter((e: any) => e.element_id === 'botmux_delivery');
+          expect(lines).toHaveLength(1);
+          expect(lines[0].content).toContain(t(key, undefined, 'zh'));
+          expect(patchedWaitingContent()).toBeUndefined();
+        });
+      };
+      await check('card.delivery.pending');
+      const receive = worker.listeners('message')[0];
+      await receive({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'w1' });
+      await receive({ type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'w1', delivery: { channel: 'adapter-write' } });
+      await check(cli === 'traex' ? 'card.delivery.queued' : 'card.delivery.written');
+      if (cli === 'codex-app') {
+        const dispatchId = ds.session.codexAppDispatchLedger?.find(e => e.turnId === 'om_next')?.dispatchId;
+        expect(dispatchId).toBeTruthy();
+        const event = { type: 'steer_progress', turnId: 'om_next', dispatchId, appTurnId: 'native' };
+        await receive({ ...event, phase: 'attempt' });
+        await check('card.delivery.steering');
+        await receive({ ...event, phase: 'fallback' });
+        await check('card.delivery.fallback');
+      }
+    });
+  });
+
   it('renders the Queued state for a CLI without a native steer channel on the delivery edge', async () => {
     await withActivityClock(async () => {
       registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'doubao', replyCardMode: 'legacy' });

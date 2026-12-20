@@ -37,7 +37,7 @@ function effectiveTraceScope(settings?: Settings): TraceScope {
   return settings?.traceGroupNameRegexEnabled === true ? 'group_regex' : 'oncall_only';
 }
 
-function recordingConfigured(settings?: Settings): boolean {
+export function recordingConfigured(settings?: Settings): boolean {
   if (!settings?.traceDir?.trim()) return false;
   if (settings.enabled === true) return true;
   const scope = effectiveTraceScope(settings);

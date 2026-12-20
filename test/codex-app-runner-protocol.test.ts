@@ -113,6 +113,16 @@ describe('Codex App lifecycle event normalization', () => {
     });
   });
 
+  it('accepts a display-only batch acceptance but rejects the flag elsewhere', () => {
+    const event = {
+      kind: 'steer_accepted', atMs: 123, appTurnId: 'app-turn-1', replyTurnId: 'om_earlier', deliveryOnly: true as const,
+    };
+    expect(normalizeCodexAppLifecycleEvent(event)).toEqual(event);
+    expect(normalizeCodexAppLifecycleEvent({ ...event, deliveryOnly: false })).toBeUndefined();
+    expect(normalizeCodexAppLifecycleEvent({ ...event, kind: 'steer_attempt' })).toBeUndefined();
+    expect(normalizeCodexAppLifecycleEvent({ ...event, kind: 'unknown_outcome', operation: 'turn/steer', category: 'rpc' })).toBeUndefined();
+  });
+
   it.each([
     null,
     { kind: 'steer_accepted', atMs: 'now', appTurnId: 'app-turn-1' },
