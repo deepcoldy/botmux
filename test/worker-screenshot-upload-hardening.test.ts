@@ -620,6 +620,9 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       const inflightInputs = { onWrite: () => {} }, stuckDetector = undefined;
       const usageLimitTracker = { beginTurn: () => 1 }, currentUsageLimitSnapshot = () => undefined;
       const claudeBridgeActive = false, codexBridgeActive = false;
+      // This capture/promotion harness only drives om_ turns, never a scheduled
+      // run; prepareNormalWrite's post-drain boundary re-check is therefore inert.
+      const isScheduledWrite = false;
       const lastInitConfig = { cliId: 'dsh-tui' }, cliAdapter = { reliableTurnTerminal: false };
       // setCaptureIdentity gates runner-final reset via this predicate (PR #5578);
       // this queue/promotion harness uses dsh-tui and never resets a final receiver.
