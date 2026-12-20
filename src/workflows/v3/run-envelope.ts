@@ -91,7 +91,7 @@ const baseShape = {
   runId: runIdSchema,
   createdAt: timestampSchema,
   chatBinding: chatBindingSchema.optional(),
-  creatorBirthRef: z.object({ receiverBot: nonEmptyString, birthId: z.string().min(1).max(1024), nonce: z.string().uuid() }).strict().optional(),
+  creatorBirthRef: z.object({ receiverBot: nonEmptyString, birthId: z.string().min(1).max(1024), nonce: z.uuid() }).strict().optional(),
 };
 
 /**

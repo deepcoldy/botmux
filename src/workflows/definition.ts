@@ -79,7 +79,7 @@ export const BoundJsonValueSchema: z.ZodType<unknown> = z.lazy(() =>
     z.null(),
     OutputRefSpecSchema,
     z.array(BoundJsonValueSchema),
-    z.record(BoundJsonValueSchema).refine(
+    z.record(z.string(), BoundJsonValueSchema).refine(
       (obj) => !Object.prototype.hasOwnProperty.call(obj, '$ref'),
       { message: '`$ref` must appear in an exact `{ "$ref": <string> }` object — no extra keys allowed' },
     ),
@@ -99,7 +99,7 @@ export type HumanGate = z.infer<typeof HumanGateSchema>;
 
 // JSON Schema is opaque to us — workflow author owns validation rules,
 // runtime just feeds the schema to Ajv when validating output.
-export const OutputSchemaSchema = z.record(z.unknown());
+export const OutputSchemaSchema = z.record(z.string(), z.unknown());
 
 const NodeBaseShape = {
   description: z.string().optional(),
@@ -230,18 +230,36 @@ export type WorkflowNode = z.infer<typeof WorkflowNodeSchema>;
  */
 export const NODE_ID_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const RESERVED_NODE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+const RESERVED_NODE_ID_MESSAGE = 'nodeId must not be a reserved prototype key (__proto__, constructor, prototype)';
 const NodeIdSchema = z.string().regex(
   NODE_ID_PATTERN,
   'nodeId must match [A-Za-z0-9_.-]+ (no path separators or whitespace)',
 ).refine(
   id => !RESERVED_NODE_IDS.has(id),
-  'nodeId must not be a reserved prototype key (__proto__, constructor, prototype)',
+  RESERVED_NODE_ID_MESSAGE,
 );
+
+// Zod 4's record parser drops `__proto__` keys before the key schema runs
+// (prototype-pollution hardening), which would turn an explicit rejection into
+// a silent drop. Re-check the raw node map first so reserved ids are rejected
+// fail-closed with the same contract as Zod 3.
+const NodesSchema = z
+  .any()
+  .superRefine((raw, ctx) => {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const key of Object.keys(raw as Record<string, unknown>)) {
+        if (RESERVED_NODE_IDS.has(key)) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: RESERVED_NODE_ID_MESSAGE });
+        }
+      }
+    }
+  })
+  .pipe(z.record(NodeIdSchema, WorkflowNodeSchema));
 
 export const WorkflowDefinitionSchema = z.object({
   workflowId: z.string().min(1),
   version: z.number().int().positive(),
-  params: z.record(ParamDefSchema).optional(),
+  params: z.record(z.string(), ParamDefSchema).optional(),
   defaults: z
     .object({
       retryPolicy: RetryPolicySchema.optional(),
@@ -260,7 +278,7 @@ export const WorkflowDefinitionSchema = z.object({
       maxConcurrency: z.number().int().positive().optional(),
     })
     .optional(),
-  nodes: z.record(NodeIdSchema, WorkflowNodeSchema),
+  nodes: NodesSchema,
 });
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
 

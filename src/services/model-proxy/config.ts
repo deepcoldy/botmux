@@ -10,7 +10,7 @@ const route = z.object({ bot: identifier, model: z.string().min(1).max(200),
 }).strict();
 export const proxyConfigSchema = z.object({
   host: z.literal('127.0.0.1').default('127.0.0.1'), port: z.number().int().min(0).max(65535).default(8788),
-  models: z.record(route).refine(m => Object.keys(m).length > 0 && Object.keys(m).every(k => k.length > 0 && k.length <= 200)),
+  models: z.record(z.string(), route).refine(m => Object.keys(m).length > 0 && Object.keys(m).every(k => k.length > 0 && k.length <= 200)),
   clients: z.array(z.object({ id: identifier, tokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]*$/), models: z.array(z.string()).min(1) }).strict()).min(1).max(100),
 }).strict();
 export type ProxyConfig = z.infer<typeof proxyConfigSchema>;

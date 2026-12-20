@@ -31,7 +31,7 @@ const REGISTRY = '--registry=https://registry.npmjs.org/';
 const packageName = z.string().max(214).regex(/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/);
 const pluginId = z.string().regex(/^[a-z][a-z0-9._-]{0,63}$/);
 const version = z.string().regex(/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?$/i);
-const httpsUrl = z.string().url().refine(value => new URL(value).protocol === 'https:');
+const httpsUrl = z.url().refine(value => new URL(value).protocol === 'https:');
 const githubRepo = z.string().regex(GITHUB_REPO_RE).refine(value => {
   const repo = value.split('/')[1];
   return repo !== '.' && repo !== '..';
