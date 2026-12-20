@@ -24165,6 +24165,12 @@ const FORK_CAPABLE_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
   'claude-code', 'seed', 'relay', 'codex', 'codex-app', 'traex', 'grok', 'antigravity', 'qodercli', 'onlyloops',
 ]);
 
+/** Scratch sandbox blocks fork for these CLIs (reasons: see isForkCapableSession). */
+function isForkRefusedByScratch(ds: DaemonSession, cliId: string): boolean {
+  return (cliId === 'antigravity' || cliId === 'qodercli' || cliId === 'onlyloops')
+    && sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged) === 'scratch';
+}
+
 /** True when this session can be byte-level forked via a CLI-native primitive.
  *  Refuses a plain `codex` session that is
  *  running in Hybrid RPC mode (its live thread lives in the app-server, not a
@@ -24183,8 +24189,7 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
   // per-session COW upper; the fork child gets a fresh overlay keyed by its own
   // session id and cannot see those writes, so the fork would fail and the
   // child would fall back to a blank session. Refuse at the gate like agy.
-  if ((cliId === 'antigravity' || cliId === 'qodercli' || cliId === 'onlyloops')
-    && sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged) === 'scratch') return false;
+  if (isForkRefusedByScratch(ds, cliId)) return false;
   // Shared Codex threads fork on their server, never through terminal CODEX_HOME.
   if (ds.session.existingAppServerEndpoint) {
     // The real Codex App /adopt exit (startCodexAppThreadSession) clears both
@@ -24214,6 +24219,16 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
     return false;
   }
   return true;
+}
+
+/** Why a session cannot be forked, or undefined when it can. Scratch refusals
+ *  get their own code so the reply does not claim the CLI is unsupported. */
+export function forkCapabilityError(ds: DaemonSession): 'fork_unsupported_backend' | 'fork_scratch_unsupported' | undefined {
+  if (isForkCapableSession(ds)) return undefined;
+  const cliId = sessionCliId(ds, getBot(ds.larkAppId).config);
+  if (FORK_CAPABLE_CLI_IDS.has(cliId) && !(cliId === 'antigravity' && isRemoteBackendSession(ds))
+    && isForkRefusedByScratch(ds, cliId)) return 'fork_scratch_unsupported';
+  return 'fork_unsupported_backend';
 }
 
 type ForkSessionOptions = {
@@ -24365,7 +24380,8 @@ async function forkFromSource(
   }
 
   // ── Capability gate: only byte-level-forkable backends (§ design doc §4) ──
-  if (!isForkCapableSession(ds)) return { ok: false, error: 'fork_unsupported_backend' };
+  const gateError = forkCapabilityError(ds);
+  if (gateError) return { ok: false, error: gateError };
 
   // ── Front guards (mirror transferSession; a fork needs a clean, complete
   //    source node exactly as a relay does) ──
