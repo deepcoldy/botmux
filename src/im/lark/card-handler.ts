@@ -131,6 +131,7 @@ import { CLEANUP_SESSION_WORKTREE_ACTION, handleSessionWorktreeCleanupAction } f
 import { recordCreatedWorktree } from '../../services/botmux-worktree-store.js';
 import { ttadkConfigModelChoices } from '../../setup/cli-selection.js';
 import { logger } from '../../utils/logger.js';
+import { handleBytedcliDailyCardAction } from './bytedcli-daily-card-handler.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from '../../core/restart-status-card.js';
 import * as sessionStore from '../../services/session-store.js';
 import { applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled } from '../../core/idle-auto-compact.js';
@@ -2046,6 +2047,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
   if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
     return deps.externalAuthorizationCardAction(data, larkAppId);
+  }
+  if (value?.action?.startsWith('bytedcli_daily_')) {
+    return handleBytedcliDailyCardAction(data);
   }
 
   // Check ALLOWED_USERS for sensitive actions.
