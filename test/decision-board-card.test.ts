@@ -946,23 +946,200 @@ describe('跨轮重入待拍板沉底重发', () => {
     expect(cardText(res.card)).toContain('已发起新一轮拍板，见下方');
     expect(service.store().listBatches(APP)).toHaveLength(0);
   });
+
+  it('发送窗口竞态：新卡未落库时，点旧卡（即使同选项指纹）被跨轮拦截；抢先点新卡被放行且不被误收起', async () => {
+    const seq = await addDecide();
+    const round1Card = sent[0]!.card;
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let releaseSend!: () => void;
+    let inFlightCard: any;
+    service.close();
+    const base = makeService();
+    const deps = (base as any).deps;
+    base.close();
+    service = new DecisionBoardService({ ...deps, cards: { ...deps.cards, sendCard: async (chatId: string, card: string, uuid: string) => {
+      inFlightCard = JSON.parse(card);
+      await new Promise<void>(resolve => { releaseSend = resolve; });
+      const messageId = `om_card_${sent.length + 1}`;
+      sent.push({ chatId, card: inFlightCard, messageId, uuid });
+      return messageId;
+    } } });
+
+    // 第二轮保持完全相同的选项与问题（askKey 相同），但新卡尚在 sendCard 飞行中、未写 putCard
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await new Promise(r => setTimeout(r, 0));
+    expect(inFlightCard).toBeDefined();
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+
+    // Half A：点第一轮旧卡 om_card_1，必须按轮次拒绝并收起，绝不能写入第二轮
+    const oldClick = click(round1Card, { key: 'A', messageId: 'om_card_1' });
+    expect(oldClick.toast!.type).toBe('warning');
+    expect(oldClick.toast!.content).toContain('过期');
+    expect(callbackButtons(oldClick.card)).toHaveLength(0);
+    expect(cardText(oldClick.card)).toContain('已发起新一轮拍板，见下方');
+    expect(service.store().listBatches(APP)).toHaveLength(0);
+
+    // Half B：用户在新卡 om_card_2 刚到达客户端、putCard 尚未落库时抢先点击新卡，必须放行
+    const newClick = click(inFlightCard, { key: 'A', messageId: 'om_card_2' });
+    expect(newClick.toast!.type).toBe('success');
+    expect(newClick.deliver).toBeDefined();
+    expect(cardText(newClick.card)).toContain('正在交给管家');
+    expect(service.store().listBatches(APP)).toHaveLength(1);
+
+    // 放行 sendCard 与 deliver，确认新卡落库、旧卡收起、且最终状态刷新到新卡
+    releaseSend();
+    await newClick.deliver!();
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(updated.some(u => u.messageId === 'om_card_1' && cardText(u.card).includes('已发起新一轮拍板，见下方'))).toBe(true);
+    expect(updated.some(u => u.messageId === 'om_card_2' && cardText(u.card).includes('已交给管家'))).toBe(true);
+  });
+
+  it('阻塞 PATCH 期间连续切换状态（active → decide → active → decide）：排队同步只重发一张新卡', async () => {
+    const seq = await addDecide();
+    let releasePatch!: () => void;
+    let blockedOnce = false;
+    updateImpl = async messageId => {
+      if (!blockedOnce && messageId === 'om_card_1') {
+        blockedOnce = true;
+        await new Promise<void>(resolve => { releasePatch = resolve; });
+      }
+    };
+
+    // 触发 active 的原地 PATCH 并阻塞
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await new Promise(r => setTimeout(r, 0));
+    expect(blockedOnce).toBe(true);
+
+    // 在 PATCH 阻塞期间连续切换多轮，最终停在第三轮 decide
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide', question: '第二轮' } }, { sessionId: 's' });
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide', question: '第三轮' } }, { sessionId: 's' });
+
+    releasePatch();
+    await service.cardsIdle();
+
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(cardText(sent[1]!.card)).toContain('第三轮');
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(updated.filter(u => u.messageId === 'om_card_1').at(-1)!.card.header?.template).toBe('grey');
+  });
+
+  it('同毫秒跨轮切换后重启对账：依靠单调轮次标识补发新卡，不依赖时间戳递增', async () => {
+    const seq = await addDecide();
+    const cardBefore = service.store().getCard(APP, seq)!;
+    // 与 cardBefore.createdAt 处于完全同一毫秒完成 decide → active → decide，且未发新卡即重启
+    service.store().updateItem(APP, seq, { state: 'active' }, 's', cardBefore.createdAt);
+    service.store().updateItem(APP, seq, { state: 'decide', question: '同毫秒第二轮' }, 's', cardBefore.createdAt);
+    expect(service.store().getItem(APP, seq)!.stateAt).toBe(cardBefore.createdAt);
+    service.close();
+
+    service = makeService();
+    await service.reconcileCards();
+    await service.reconcileCards();
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(cardText(sent[1]!.card)).toContain('同毫秒第二轮');
+    expect(updated.at(-1)!.messageId).toBe('om_card_1');
+    expect(cardText(updated.at(-1)!.card)).toContain('已发起新一轮拍板，见下方');
+  });
+
+  it('换群：仅改管家群配置不主动发卡；改选项触发换群发卡失败后，重启 reconcile 沿用同一 uuid 补发并收起旧卡', async () => {
+    const attempts: string[] = [];
+    let failSend = false;
+    service.close();
+    const base = makeService();
+    const deps = (base as any).deps;
+    base.close();
+    const makeTracked = () => new DecisionBoardService({ ...deps, cards: { ...deps.cards, sendCard: async (chatId: string, card: string, uuid: string) => {
+      attempts.push(uuid);
+      if (failSend) throw new Error('network timeout');
+      return deps.cards.sendCard(chatId, card, uuid);
+    } } });
+    service = makeTracked();
+
+    const seq = await addDecide();
+    steward = { enabled: true, chatId: 'oc_new' };
+
+    // 仅改管家群后只改进展或执行启动对账，不主动往新群发卡
+    await service.cli({ action: 'set', ref: String(seq), fields: { progress: '仅改配置后的进展' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    await service.reconcileCards();
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, seq)?.chatId).toBe('oc_steward');
+
+    // 同轮内改选项触发换群发卡，但首次发送失败
+    failSend = true;
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=合', 'B=不合', 'C=拆'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(service.store().getCard(APP, seq)?.pendingChatId).toBe('oc_new');
+
+    // 进程重启后 reconcileCards（create: false）应补发到 oc_new，沿用同一 uuid，并收起旧群卡片
+    service.cards!.stop();
+    service.close();
+    failSend = false;
+    service = makeTracked();
+    await service.reconcileCards();
+    expect(sent.map(s => [s.chatId, s.messageId])).toEqual([['oc_steward', 'om_card_1'], ['oc_new', 'om_card_2']]);
+    expect(attempts).toHaveLength(3);
+    expect(attempts[2]).toBe(attempts[1]);
+    expect(service.store().getCard(APP, seq)?.pendingChatId).toBeUndefined();
+    const oldCard = updated.filter(u => u.messageId === 'om_card_1').at(-1)!.card;
+    expect(cardText(oldCard)).toContain('管家群换了');
+    expect(cardText(oldCard)).not.toContain('已发起新一轮拍板，见下方');
+  });
+
+  it('旧卡点击收起文案按原因区分：换群提示已移至新群，同轮失效替换给通用过期提示，不误导「见下方」', async () => {
+    const seq = await addDecide();
+    const round1Card = sent[0]!.card;
+
+    // 1. 同轮因卡片失效（isCardGone）替换出 om_card_2 后，点旧卡 om_card_1
+    updateImpl = async messageId => { if (messageId === 'om_card_1') throw new GoneError('gone'); };
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=合', 'B=再等'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    const goneClick = click(round1Card, { key: 'A', messageId: 'om_card_1' });
+    expect(goneClick.toast!.type).toBe('warning');
+    expect(callbackButtons(goneClick.card)).toHaveLength(0);
+    expect(linkButtons(goneClick.card)).toHaveLength(0);
+    expect(cardText(goneClick.card)).toContain('这张卡片已过期');
+    expect(cardText(goneClick.card)).not.toContain('已发起新一轮拍板，见下方');
+
+    // 2. 换群到 oc_new 后，点旧群 om_card_2
+    updateImpl = async () => {};
+    const oldGroupCard = sent[1]!.card;
+    steward = { enabled: true, chatId: 'oc_new' };
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=合', 'B=再等等'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    const movedClick = click(oldGroupCard, { key: 'A', messageId: 'om_card_2' });
+    expect(movedClick.toast!.type).toBe('warning');
+    expect(callbackButtons(movedClick.card)).toHaveLength(0);
+    expect(cardText(movedClick.card)).toContain('管家群换了');
+    expect(cardText(movedClick.card)).not.toContain('已发起新一轮拍板，见下方');
+  });
 });
 
 describe('存储迁移', () => {
   it('没有卡片列的旧库：打开时补列，旧数据照常读写', () => {
     const store = DecisionBoardStore.open(dir);
     store.addItem(APP, { title: '旧事项', question: 'q', options: [{ key: 'A', label: 'a' }] });
+    store.putCard(APP, { seq: 1, chatId: 'oc_x', messageId: 'om_0', hash: 'h0' });
     store.close();
     const db = openDatabaseSyncOrThrow(join(dir, 'decision-board.sqlite'));
-    db.exec('ALTER TABLE board_batches DROP COLUMN source; ALTER TABLE board_decisions DROP COLUMN superseded_by; DROP TABLE board_cards;');
+    db.exec('ALTER TABLE board_batches DROP COLUMN source; ALTER TABLE board_decisions DROP COLUMN superseded_by; ALTER TABLE board_cards DROP COLUMN round; ALTER TABLE board_cards DROP COLUMN pending_chat_id;');
     db.close();
     const reopened = DecisionBoardStore.open(dir);
     const draft = reopened.putDraft(APP, 1, 'owner', { choice: 'A', baseRev: 1 })!;
     const res = reopened.submit(APP, { author: 'owner', nonce: 'n', items: [{ seq: 1, draftUpdatedAt: draft.updatedAt }] });
     expect(res.batch.source).toBeUndefined();
     expect(reopened.pendingDecisions(APP)).toHaveLength(1);
-    reopened.putCard(APP, { seq: 1, chatId: 'oc_x', messageId: 'om_1', hash: 'h' });
-    expect(reopened.getCard(APP, 1)?.messageId).toBe('om_1');
+    expect(reopened.getCard(APP, 1)?.messageId).toBe('om_0');
+    expect(reopened.getCard(APP, 1)?.round).toBeUndefined();
+    reopened.putCard(APP, { seq: 1, chatId: 'oc_x', messageId: 'om_1', hash: 'h', round: 'e:1', pendingChatId: 'oc_y' });
+    expect(reopened.getCard(APP, 1)).toMatchObject({ messageId: 'om_1', round: 'e:1', pendingChatId: 'oc_y' });
     reopened.close();
   });
 });

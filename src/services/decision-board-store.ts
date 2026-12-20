@@ -197,13 +197,17 @@ export interface SubmitInput {
   items: Array<{ seq: number; draftUpdatedAt: number }>;
 }
 
-/** 管家群里一项的拍板卡片：一项只留一张，后续原地更新。 */
+/** 管家会话里一项的拍板卡片：同轮原地更新，跨轮重入待拍板时沉底重发。 */
 export interface BoardCardRecord {
   seq: number;
   chatId: string;
   messageId: string;
   /** 上次发出 / 更新的卡片内容指纹：没变就不 PATCH。 */
   hash: string;
+  /** 这张卡发给哪一轮拍板（stateRound）；空 = 旧构建落库的记录。 */
+  round?: string;
+  /** 换会话补发尚未确认完成时的目标会话 id；发成或不再需要时清空。 */
+  pendingChatId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -415,6 +419,8 @@ function migrateCardColumns(db: DatabaseSyncLike): void {
   addMissing('board_batches', 'source', 'TEXT');
   addMissing('board_decisions', 'superseded_by', 'INTEGER');
   addMissing('board_decisions', 'ask_key', 'TEXT');
+  addMissing('board_cards', 'round', 'TEXT');
+  addMissing('board_cards', 'pending_chat_id', 'TEXT');
 }
 
 /**
@@ -711,6 +717,8 @@ export class DecisionBoardStore {
           chat_id TEXT NOT NULL,
           message_id TEXT NOT NULL,
           hash TEXT NOT NULL,
+          round TEXT,
+          pending_chat_id TEXT,
           created_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL,
           PRIMARY KEY (app_id, seq)
@@ -2093,10 +2101,27 @@ export class DecisionBoardStore {
 
   // ─── 拍板卡片 ───────────────────────────────────────────────────────────
 
+  /**
+   * 事项当前状态轮次的严格单调标识：取最近一次 create/state 事件的自增 id，
+   * 同一毫秒内多次状态切换也会分配不同轮次；老库无事件时退回 stateAt。
+   */
+  stateRound(appId: string, seq: number, item?: Pick<BoardItem, 'stateAt'>): string {
+    const row = this.stmt(`SELECT id FROM board_events WHERE app_id = ? AND seq = ? AND kind IN ('create', 'state') ORDER BY id DESC LIMIT 1`)
+      .get(appId, seq) as { id: number } | undefined;
+    if (row) return `e:${row.id}`;
+    const stateAt = item?.stateAt ?? this.getItem(appId, seq)?.stateAt ?? 0;
+    return `at:${stateAt}`;
+  }
+
   getCard(appId: string, seq: number): BoardCardRecord | undefined {
     const r = this.stmt('SELECT * FROM board_cards WHERE app_id = ? AND seq = ?').get(appId, seq) as
-      { seq: number; chat_id: string; message_id: string; hash: string; created_at: number; updated_at: number } | undefined;
-    return r ? { seq: r.seq, chatId: r.chat_id, messageId: r.message_id, hash: r.hash, createdAt: r.created_at, updatedAt: r.updated_at } : undefined;
+      { seq: number; chat_id: string; message_id: string; hash: string; round?: string | null; pending_chat_id?: string | null; created_at: number; updated_at: number } | undefined;
+    return r ? {
+      seq: r.seq, chatId: r.chat_id, messageId: r.message_id, hash: r.hash,
+      ...(r.round ? { round: r.round } : {}),
+      ...(r.pending_chat_id ? { pendingChatId: r.pending_chat_id } : {}),
+      createdAt: r.created_at, updatedAt: r.updated_at,
+    } : undefined;
   }
 
   /** 全部卡片记录（启动时对一遍：补发没发出去的、刷新内容过期的）。 */
@@ -2106,12 +2131,19 @@ export class DecisionBoardStore {
   }
 
   /** 卡片记录。messageId 为空串 = 要发、还没确认发出（发卡前先落这一行，发失败或进程死了之后据此重发）。 */
-  putCard(appId: string, rec: { seq: number; chatId: string; messageId: string; hash: string }, now = Date.now()): void {
-    this.stmt(`INSERT INTO board_cards (app_id, seq, chat_id, message_id, hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+  putCard(
+    appId: string,
+    rec: { seq: number; chatId: string; messageId: string; hash: string; round?: string; pendingChatId?: string },
+    now = Date.now(),
+  ): void {
+    this.stmt(`INSERT INTO board_cards (app_id, seq, chat_id, message_id, hash, round, pending_chat_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(app_id, seq) DO UPDATE SET
         created_at = CASE WHEN board_cards.message_id = excluded.message_id THEN board_cards.created_at ELSE excluded.created_at END,
-        chat_id = excluded.chat_id, message_id = excluded.message_id, hash = excluded.hash, updated_at = excluded.updated_at`)
-      .run(appId, rec.seq, rec.chatId, rec.messageId, rec.hash, now, now);
+        round = CASE WHEN board_cards.message_id = excluded.message_id THEN COALESCE(board_cards.round, excluded.round) ELSE excluded.round END,
+        chat_id = excluded.chat_id, message_id = excluded.message_id, hash = excluded.hash,
+        pending_chat_id = excluded.pending_chat_id, updated_at = excluded.updated_at`)
+      .run(appId, rec.seq, rec.chatId, rec.messageId, rec.hash, rec.round ?? null, rec.pendingChatId ?? null, now, now);
   }
 
   deleteCard(appId: string, seq: number): void {

@@ -376,9 +376,9 @@ export class DecisionBoardService {
   }
 
   /** 卡片同步不挡看板写入：失败只记日志（DecisionCards 内部已兜住）。 */
-  private syncCard(seq: number, create = false, reenter = false): void {
+  private syncCard(seq: number, create = false): void {
     this.markThreadPositionsDirty(seq);
-    if (this.cards) void this.cards.sync(seq, { create, ...(reenter ? { reenter: true } : {}) });
+    if (this.cards) void this.cards.sync(seq, { create });
     if (this.taskBoardCard) void this.taskBoardCard.refresh();
   }
 
@@ -800,7 +800,7 @@ export class DecisionBoardService {
         this.requireSteward();
         const before = existingSeq !== undefined ? store.getItem(app, existingSeq) : undefined;
         const { item, created } = store.addItem(app, { ...patch, title }, ctx.sessionId, undefined, this.deps.locale());
-        this.syncCard(item.seq, askChanged(before, item), reenteredDecide(before, item));
+        this.syncCard(item.seq, askChanged(before, item));
         return { created, item: this.itemOut(item.seq) };
       }
       case 'set': {
@@ -816,7 +816,7 @@ export class DecisionBoardService {
         }
         const before = store.getItem(app, seq);
         const after = store.updateItem(app, seq, patch, ctx.sessionId, undefined, this.deps.locale());
-        this.syncCard(seq, askChanged(before, after), reenteredDecide(before, after));
+        this.syncCard(seq, askChanged(before, after));
         return { item: this.itemOut(seq) };
       }
       case 'history':
@@ -1447,10 +1447,16 @@ export class DecisionBoardService {
     };
     // 关了开关：不写入，把这张卡收成只有链接的版本。
     if (!cards.enabled()) return refreshed(T.disabled);
-    // 点的是被顶替的旧卡（卡片失效后另发过、或管家群换过）：不写入，也不把它换回能点的卡片，
-    // 免得一项有两张能点的卡。
-    if (click.messageId && !cards.isCurrentCard(seq, click.messageId)) {
-      const r = cards.render(seq, 'replaced');
+    // 点的是被顶替的旧卡（跨轮重发、卡片失效后另发过、或管家会话换过）：不写入，也不把它换回能点的卡片，
+    // 免得一项有两张能点的卡；同时允许新一轮 / 新会话刚发出、尚未落库 putCard 的新卡正常提交。
+    const buttonRound = typeof v.round === 'string' && v.round ? v.round : undefined;
+    const buttonChat = typeof v.chat === 'string' && v.chat ? v.chat : undefined;
+    const cardState = cards.cardStatus(seq, click.messageId, {
+      ...(buttonRound ? { round: buttonRound } : {}),
+      ...(buttonChat ? { chatId: buttonChat } : {}),
+    });
+    if (cardState !== 'current') {
+      const r = cards.render(seq, cardState);
       return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}) };
     }
     // Close is separate from the form. Ignore all key/note fields and never return a delivery callback.
@@ -1488,14 +1494,19 @@ export class DecisionBoardService {
         seq, ...(choice ? { choice } : {}), text,
         submitter: click.operatorUnionId && /^[A-Za-z0-9_-]{1,128}$/.test(click.operatorUnionId) ? `u:${click.operatorUnionId}` : 'owner',
         nonce: `card:${seq}:${randomUUID()}`,
-        // 校验与写入在同一把写锁里：两次检查之间管家刚好改了选项或关掉事项，也不会按旧卡片写进去。
+        // 校验与写入在同一把写锁里：两次检查之间管家刚好改了选项、换了轮次或关掉事项，也不会按旧卡片写进去。
         verify: current => {
           if (current.state !== 'decide') throw new BoardError('item_not_deciding');
+          if (buttonRound && store.stateRound(this.appId, seq, current) !== buttonRound) throw new BoardError('card_superseded');
           if (decisionAskKey(current) !== v.ask) throw new BoardError('card_stale');
         },
       });
     } catch (error) {
       if (error instanceof BoardError && error.code === 'item_not_deciding') return refreshed(T.notDeciding);
+      if (error instanceof BoardError && error.code === 'card_superseded') {
+        const r = cards.render(seq, 'superseded');
+        return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}) };
+      }
       if (error instanceof BoardError && (error.code === 'card_stale' || error.code === 'unknown_choice')) return refreshed(T.stale);
       throw error;
     }
@@ -1817,11 +1828,6 @@ function askChanged(before: BoardItem | undefined, after: BoardItem): boolean {
   if (after.state !== 'decide') return false;
   if (!before || before.state !== 'decide') return true;
   return decisionAskKey(before) !== decisionAskKey(after);
-}
-
-/** 事项从非待拍板重新进入待拍板（新一轮拍板）：已有旧卡时应沉底重发。 */
-function reenteredDecide(before: BoardItem | undefined, after: BoardItem): boolean {
-  return before !== undefined && before.state !== 'decide' && after.state === 'decide';
 }
 
 /** 统一把服务层错误映射成 IPC 响应。 */
