@@ -9016,6 +9016,7 @@ async function submitQueuedMessage(
   // and carried across runner recovery; user-written text cannot enable it.
   if (!sendWorkerInput(ds, input, message.messageId, {
     notifyRejection: false,
+    ...(ds.chatType === 'p2p' && senderIsBot === false ? { deliveryPreview: text.slice(0, 80) } : {}),
     trustedCaller,
   })) { rollbackReplyContext(); return false; }
   ds.session.lastCallerOpenId = message.senderId;
@@ -37687,6 +37688,9 @@ async function handleThreadReplyAdmittedInner(
       }
       accepted = sendWorkerInput(ds, cliInput, parsed.messageId,
         {
+          ...(ds.chatType === 'p2p' && parsed.senderType === 'user' && parsed.msgType === 'text'
+            && !substituteTrigger && !ctx.messageListener && !ctx.crossChatThreadFollowUp
+            ? { deliveryPreview: parsed.content.slice(0, 80) } : {}),
           ...(ctx.durablePrimaryDispatch
             ? {
                 dispatchAttempt: ctx.durablePrimaryDispatch.attempt,

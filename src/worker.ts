@@ -3094,7 +3094,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // Side-question results also belong to the worker, without a main-session execution.
   if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
     || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
-    || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'queued_activation_submitted'
+    || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'steer_progress' || msg.type === 'queued_activation_submitted'
     || msg.type === 'turn_input_superseded') {
     delete context.scope.execution;
     delete context.scope.runtime;
@@ -9405,8 +9405,11 @@ const ordinaryImTurnDedupe = new InputTurnDeduper(256);
 /** Correlation ids that this worker actually wrote into the owned Codex App
  * runner. Runner lifecycle/final markers may route only to ids in this bounded
  * local set; model/user display bytes cannot add entries. */
-const submittedCodexAppReplyTurnIds = new Set<string>();
-const pendingCodexAppSteerAckIds = new Map<string, string>();
+const submittedCodexAppReplyTurnIds = new Map<string, number>();
+const pendingCodexAppSteerAckIds = new Map<string, {
+  appTurnId: string; handle: number; dispatchId?: string; dispatchAttempt?: number;
+  announced?: boolean; result?: 'accepted' | 'fallback' | 'unknown'; deliveryOnly?: boolean;
+}>();
 const acknowledgedCodexAppSteers = new Set<string>();
 const CODEX_APP_CORRELATION_LIMIT = 256;
 function rememberBounded(set: Set<string>, value: string): void {
@@ -9418,7 +9421,7 @@ function rememberBounded(set: Set<string>, value: string): void {
     set.delete(oldest);
   }
 }
-function rememberBoundedMap(map: Map<string, string>, key: string, value: string): void {
+function rememberBoundedMap<T>(map: Map<string, T>, key: string, value: T): void {
   map.delete(key);
   map.set(key, value);
   while (map.size > CODEX_APP_CORRELATION_LIMIT) {
@@ -9429,6 +9432,32 @@ function rememberBoundedMap(map: Map<string, string>, key: string, value: string
 }
 function shortCorrelationId(value: string | undefined): string {
   return value?.slice(0, 12) ?? '-';
+}
+
+// A signed marker may beat the last input chunk's write continuation. Neither
+// the marker alone nor a previous attempt's submission proves this exact write.
+function flushSteerReceipt(turnId: string): void {
+  const pending = pendingCodexAppSteerAckIds.get(turnId);
+  if (!pending || submittedCodexAppReplyTurnIds.get(turnId) !== pending.handle) return;
+  const { appTurnId, dispatchId, dispatchAttempt, result } = pending;
+  const identity = { turnId, appTurnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) };
+  if (dispatchId && !pending.announced) {
+    pending.announced = true;
+    send({ type: 'steer_progress', ...identity, dispatchId, phase: 'attempt' });
+  }
+  if (!result) return;
+  pendingCodexAppSteerAckIds.delete(turnId);
+  rememberBounded(acknowledgedCodexAppSteers, `${appTurnId}\0${turnId}`);
+  if (result === 'accepted') {
+    if (pending.deliveryOnly) {
+      // Non-head batch members update the card without another chat acknowledgement.
+      if (dispatchId) send({ type: 'steer_progress', ...identity, dispatchId, phase: 'accepted' });
+    } else {
+      send({ type: 'steer_accepted', ...identity, ...(dispatchId ? { dispatchId } : {}) });
+    }
+  } else if (dispatchId) {
+    send({ type: 'steer_progress', ...identity, dispatchId, phase: result });
+  }
 }
 /** Literal commands that arrived while native /rename owned the TUI or while
  * an owned CLI restart was fenced. Normal raw_input commands are still
@@ -11014,7 +11043,8 @@ function retireSkippedQueuedPrefix(skippedCount: number): void {
     }
     const hasLiveSibling = surviving.some(q => q.turnId === record.turnId);
     if (!hasLiveSibling && typeof send === 'function') {
-      send({ type: 'type_ahead_turn_dropped', turnId: record.turnId });
+      send({ type: 'type_ahead_turn_dropped', turnId: record.turnId,
+        ...(record.dispatchAttempt !== undefined ? { dispatchAttempt: record.dispatchAttempt } : {}) });
     }
     if (!hasLiveSibling && typeof markTurnRetired === 'function') {
       markTurnRetired(record.turnId);
@@ -13581,12 +13611,14 @@ function bindCliPidMarker(markerPath: string, pid: number): void {
     log(`Restored executing turn ${currentBotmuxTurnId.slice(0, 12)} from the CLI PID marker`);
     // On success its tail rewrites the marker with the fresh capability.
     if (publishSandboxRelayCapability()) {
-      send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId) });
+      send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId),
+        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
       return;
     }
   }
   writeCliPidMarker();
-  send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId) });
+  send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId),
+        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
 }
 
 function syncQueuedTurnsFromMarkerDisk(): boolean {
@@ -30078,7 +30110,8 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       // in-memory list so the first prune cannot permanently strand the daemon.
       // Reconcile/drop only retire candidates and never unlink sidecars, making
       // a later restored marker or retry safe to publish with its envelope intact.
-      send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds });
+      send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds,
+        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
     }
   }
 }
@@ -37381,22 +37414,31 @@ async function handleTrustedCodexAppMarker(
       );
       return false;
     }
-    if (!event.replyTurnId || !submittedCodexAppReplyTurnIds.has(event.replyTurnId)) return true;
+    const turnId = event.replyTurnId;
+    if (!turnId || !event.appTurnId) return true;
+    const appTurnId = event.appTurnId;
+    const steerKey = `${appTurnId}\0${turnId}`;
+    if (acknowledgedCodexAppSteers.has(steerKey)) return true;
+    const reservation = codexAppTurnDispatchQueue.findByTurnId(turnId);
+    if (!reservation || reservation.recovered) return true;
+    const pending = pendingCodexAppSteerAckIds.get(turnId);
     if (event.kind === 'steer_attempt') {
-      rememberBoundedMap(pendingCodexAppSteerAckIds, event.replyTurnId, event.appTurnId);
-      return true;
+      if (pending?.handle === reservation.handle) return true;
+      rememberBoundedMap(pendingCodexAppSteerAckIds, turnId, {
+        appTurnId, handle: reservation.handle, dispatchAttempt: reservation.dispatchAttempt,
+        dispatchId: reservation.codexAppSteerable ? reservation.dispatchId : undefined,
+      });
+    } else {
+      if (!pending || pending.result || pending.appTurnId !== appTurnId || pending.handle !== reservation.handle) return true;
+      if (event.kind === 'steer_accepted') {
+        pending.result = 'accepted';
+        pending.deliveryOnly = event.deliveryOnly === true;
+      }
+      else if (event.kind === 'steer_rejected_fallback') pending.result = 'fallback';
+      else if (event.kind === 'unknown_outcome' && event.operation === 'turn/steer') pending.result = 'unknown';
+      else return true;
     }
-    const steerKey = `${event.appTurnId}\0${event.replyTurnId}`;
-    if (event.kind !== 'steer_accepted'
-      || pendingCodexAppSteerAckIds.get(event.replyTurnId) !== event.appTurnId
-      || acknowledgedCodexAppSteers.has(steerKey)) return true;
-    pendingCodexAppSteerAckIds.delete(event.replyTurnId);
-    rememberBounded(acknowledgedCodexAppSteers, steerKey);
-    send({
-      type: 'steer_accepted',
-      appTurnId: event.appTurnId,
-      turnId: event.replyTurnId,
-    });
+    flushSteerReceipt(turnId);
     return true;
   }
 
@@ -44446,7 +44488,8 @@ async function flushPending(): Promise<void> {
         if (isTypeAhead && item.turnId && !reuseCodexRpcPreparation) {
           typeAheadWriteId = randomBytes(8).toString('hex');
           log(`Queuing type-ahead turn attribution: active=${currentBotmuxTurnId?.slice(0, 12)}, queued=${item.turnId.slice(0, 12)}`);
-          send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId });
+          send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId,
+            ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}) });
           const queuedTurn = {
             turnId: item.turnId,
             dispatchAttempt: item.dispatchAttempt,
@@ -45231,7 +45274,8 @@ async function flushPending(): Promise<void> {
               : writeBackend.submitTurn
                 ? { channel: 'runner', steer: item.activeTurnSteer === true }
                 : { channel: 'adapter-write' };
-          send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery });
+          send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery,
+            ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}) });
         }
         // Record frozen-escalation evidence only at the actual backend write
         // boundary. Adapter results (including recheck) cannot prove that any
@@ -45659,10 +45703,9 @@ async function flushPending(): Promise<void> {
           if (typeof traexNativeViewportRefresh !== 'undefined') traexNativeViewportRefresh.stop();
         }
       }
-      if (isCodexAppCliId(lastInitConfig?.cliId)
-        && item.turnId
-        && result?.submitted !== false) {
-        rememberBounded(submittedCodexAppReplyTurnIds, item.turnId);
+      if (codexAppDispatchReservation && item.turnId && result?.submitted !== false) {
+        rememberBoundedMap(submittedCodexAppReplyTurnIds, item.turnId, codexAppDispatchReservation.handle);
+        flushSteerReceipt(item.turnId);
       }
       if (result?.submitted === true
         && deferTurnInputCommitUntilSubmission(
@@ -63108,7 +63151,8 @@ function dropQueuedTurnRecord(
   // retire it. A late terminal for attempt N must not kill active attempt N+1.
   const hasLiveSibling = queuedTypeAheadTurns.some(queued => queued.turnId === turnId)
     || (currentBotmuxTurnId === turnId && currentBotmuxDispatchAttempt !== dispatchAttempt);
-  if (!hasLiveSibling && typeof send === 'function') send({ type: 'type_ahead_turn_dropped', turnId });
+  if (!hasLiveSibling && typeof send === 'function') send({ type: 'type_ahead_turn_dropped', turnId,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) });
   if (opts.tombstone !== false && !hasLiveSibling && typeof markTurnRetired === 'function') markTurnRetired(turnId);
   return true;
 }
@@ -63574,12 +63618,18 @@ function workerIpcPayload(msg: WorkerToDaemon): WorkerToDaemon {
 type CliInputBacklog = Omit<Extract<WorkerToDaemon, { type: 'cli_input_backlog' }>, 'type'>;
 
 function cliInputBacklogKey(backlog: CliInputBacklog): string {
-  return `${backlog.pending}:${backlog.writingTurnId ?? ''}`;
+  return `${backlog.pending}:${backlog.writingTurnId ?? ''}:${backlog.writingDispatchAttempt ?? ''}`;
 }
 
 function cliInputBacklog(): CliInputBacklog {
   const writing = cliSubmissionInFlight?.item;
-  const writingTurnId = writing?.turnId && writing.dispatchAttempt === undefined ? writing.turnId : undefined;
+  // Replayable durable attempts are owned by the receiver's next-attempt loop,
+  // not by this ordinary non-replay retirement notice. A noReplay attempt has no
+  // such successor: expose its exact attempt so the card can settle this attempt
+  // without ever failing a replayable one by accident.
+  const writingTurnId = writing?.turnId
+    && (writing.dispatchAttempt === undefined || writing.noReplay === true) ? writing.turnId : undefined;
+  const writingDispatchAttempt = writingTurnId ? writing?.dispatchAttempt : undefined;
   return {
     pending: pendingMessages.length > 0
       || pendingRawInputs.length > 0
@@ -63588,6 +63638,7 @@ function cliInputBacklog(): CliInputBacklog {
       || submitFailureChains.size() > 0
       || (typeof queuedActivationReceipts?.size === 'function' && queuedActivationReceipts.size() > 0),
     ...(writingTurnId ? { writingTurnId } : {}),
+    ...(writingDispatchAttempt !== undefined ? { writingDispatchAttempt } : {}),
   };
 }
 

@@ -1,4 +1,5 @@
 import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
+import type { DeliveryCardRow } from '../../core/message-delivery.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
@@ -1153,9 +1154,11 @@ export type IdleCardLabel = 'silent' | 'completed' | 'failed';
  *  worker 既有规则决定），卡头一律显示「⏳ 主回合已结束 · 后台子任务运行中（N）」。 */
 export interface BackgroundWaitCardLabel {
   backgroundTasks: number;
+  deliveries?: readonly DeliveryCardRow[];
 }
 
 export interface ActivityCardLabel {
+  deliveries?: readonly DeliveryCardRow[];
   waiting?: SessionWaiting;
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
@@ -1211,10 +1214,12 @@ export type StreamCardLabel =
   | RecoveryWaitCardLabel
   | StartupStageCardLabel
   | WorkingElapsedCardLabel
+  | { deliveries: readonly DeliveryCardRow[] }
   | WaitingCardLabel;
 
 /** #4053 等待原因标签（无执行活动时）；可与 Remote Runner TODO / idle 替代标签共存。 */
 export interface WaitingCardLabel {
+  deliveries?: readonly DeliveryCardRow[];
   waiting: SessionWaiting;
   todos?: RemoteRunnerTurnTodos;
   idleLabel?: IdleCardLabel;
@@ -1400,6 +1405,27 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
  *  footnote, one step below the 12px usage line. */
 const MODEL_FALLBACK_NOTICE_TEXT_SIZE = 'x-small';
 
+function pushDeliveryRows(elements: any[], rows: readonly DeliveryCardRow[], locale?: Locale): void {
+  const latest = rows.at(-1);
+  if (!latest) return;
+  const line = (row: DeliveryCardRow) => {
+    const text = row.preview && plainTitle(row.preview);
+    const preview = text ? ` · ${escapeMd(text)}` : '';
+    return { tag: 'markdown', text_size: 'notation_small_v2',
+      content: `#${row.ordinal} · ${formatClockTime(row.receivedAtMs, locale)}${preview} · ${t(`card.delivery.${row.state}`, undefined, locale)}` };
+  };
+  elements.push({ ...line(latest), element_id: 'botmux_delivery' });
+  if (rows.length > 1) elements.push({
+    tag: 'collapsible_panel', element_id: 'botmux_delivery_history', expanded: false,
+    header: {
+      title: { tag: 'plain_text', content: t('card.delivery.earlier', undefined, locale) },
+      icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
+      icon_position: 'right', icon_expanded_angle: -180,
+    },
+    elements: rows.slice(0, -1).reverse().map(line),
+  });
+}
+
 function pushStreamBody(
   elements: any[],
   opts: { hideRuntime?: boolean; cliId?: CliId; status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
@@ -1514,6 +1540,10 @@ function pushStreamBody(
     if (planElements.length > 0) {
       elements.push(...planElements);
     }
+  }
+  if (status === 'working' && (cliId === 'codex-app' || cliId === 'codex' || cliId === 'traex')
+    && activity && typeof activity === 'object' && 'deliveries' in activity && activity.deliveries) {
+    pushDeliveryRows(elements, activity.deliveries, locale);
   }
   // Native Context / Token usage line (grey, small) when this bot displays usage
   // on the streaming card. Missing metrics are omitted independently by

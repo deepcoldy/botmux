@@ -126,6 +126,9 @@ import { botLocale, t as tr } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { sessionWaiting } from '../src/core/session-waiting.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { beginDelivery, deliveryRows } from '../src/core/message-delivery.js';
+import { clearWorkerCliInputBacklog, recordWorkerCliInputBacklog } from '../src/core/cli-input-backlog.js';
+import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 
 const now = Date.UTC(2026, 10, 7, 12, 30, 0);
 const WAKE_TURN = 'om_wake_message_0001';
@@ -179,6 +182,62 @@ async function flush(): Promise<void> { await new Promise(resolve => setTimeout(
 function retiredBeforeCliAcceptNotices(sessionReply: ReturnType<typeof vi.fn>, turnId: string): unknown[][] {
   const expected = tr('worker.input_retired_before_cli_accept', { turnId: turnId.substring(0, 16) }, botLocale({}));
   return sessionReply.mock.calls.filter(call => call[1] === expected);
+}
+
+function admitDurableDelivery(ds: DaemonSession, dispatchAttempt = 2): void {
+  ds.session.cliId = 'codex-app';
+  ds.session.workerGeneration = ds.workerGeneration = 1;
+  ds.lastScreenStatus = 'working';
+  const target = `thread:${ds.session.rootMessageId}`;
+  ds.streamCardReplyTargetKey = target;
+  beginDelivery(ds, { type: 'message', turnId: WAKE_TURN, content: 'durable follow-up', dispatchAttempt,
+    codexAppDispatchId: `dispatch-${dispatchAttempt}`, codexAppSteerable: true, atMostOnce: true }, target);
+}
+
+function retireDurableAttempt(ds: DaemonSession, worker: any, committedAttempt?: number) {
+  admitDurableDelivery(ds, 2);
+  recordWorkerCliInputBacklog(worker, { pending: true, writingTurnId: WAKE_TURN, writingDispatchAttempt: 2 });
+  const scope: Record<string, any> = {
+    clearWorkerCliInputBacklog,
+    clearWorkerQueueState: () => {},
+    workerCommittedTurnIds: new WeakMap(),
+    reportOrdinaryTurnUndelivered: vi.fn(),
+    logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
+    tag: () => 'durable-retirement-test',
+  };
+  if (committedAttempt !== undefined) {
+    const record = loadWorkerPoolFunction<Function>('recordWorkerCommittedTurn', scope);
+    record(worker, WAKE_TURN, committedAttempt);
+  }
+  const settle = loadWorkerPoolFunction<Function>('settleWorkerCliInputBacklog', scope);
+  settle(ds, worker, { notify: true, ownedByDeliveryTracker: new Set() });
+  return scope.reportOrdinaryTurnUndelivered as ReturnType<typeof vi.fn>;
+}
+
+/** Drive the real failOrdinaryImDelivery projection for an ordinary (non-durable)
+ * turn and return the user-facing notice stub. The failure key decides whether
+ * the card shows a definite failure or an ambiguous "unconfirmed" outcome. */
+function failOrdinaryDeliveryCard(ds: DaemonSession, worker: any, messageKey: string) {
+  ds.session.cliId = 'codex-app';
+  ds.session.workerGeneration = ds.workerGeneration = 1;
+  ds.lastScreenStatus = 'working';
+  const target = `thread:${ds.session.rootMessageId}`;
+  ds.streamCardReplyTargetKey = target;
+  beginDelivery(ds, { type: 'message', turnId: WAKE_TURN, content: 'ordinary follow-up' }, target);
+  const record = {
+    key: 'ordinary-delivery-key', ds, turnId: WAKE_TURN, workerGeneration: 1, attempt: 1, worker,
+    timer: undefined, message: { type: 'message', turnId: WAKE_TURN },
+  };
+  const scope: Record<string, any> = {
+    pendingOrdinaryImDeliveries: new Map([[record.key, record]]),
+    clearOrdinaryImDelivery: vi.fn(),
+    reportOrdinaryTurnUndelivered: vi.fn(),
+    logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
+    tag: () => 'ordinary-failure-test',
+  };
+  const fail = loadWorkerPoolFunction<Function>('failOrdinaryImDelivery', scope);
+  fail(record, 'worker_rejected:busy', messageKey);
+  return scope.reportOrdinaryTurnUndelivered as ReturnType<typeof vi.fn>;
 }
 
 describe('a session whose CLI has not taken its message yet', () => {
@@ -371,5 +430,38 @@ describe('a session whose CLI has not taken its message yet', () => {
     worker.emit('exit', 1, null);
 
     expect(retiredBeforeCliAcceptNotices(sessionReply, WAKE_TURN)).toEqual([]);
+  });
+
+  it('settles the exact noReplay durable attempt on retirement without a duplicate notice', () => {
+    const { worker, woken } = overCapWithOnlyTheWokenSessionIdle();
+    const report = retireDurableAttempt(woken, worker);
+    expect(deliveryRows(woken)?.[0]?.state).toBe('failed');
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('ignores an older attempt commit when settling a newer durable attempt', () => {
+    const { worker, woken } = overCapWithOnlyTheWokenSessionIdle();
+    retireDurableAttempt(woken, worker, 1);
+    expect(deliveryRows(woken)?.[0]?.state).toBe('failed');
+  });
+
+  it('keeps the exact durable attempt nonterminal when its commit was observed', () => {
+    const { worker, woken } = overCapWithOnlyTheWokenSessionIdle();
+    const report = retireDurableAttempt(woken, worker, 2);
+    expect(deliveryRows(woken)?.[0]?.state).toBe('pending');
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['worker.input_rejected_before_admission', 'failed'],
+    ['worker.input_retired_before_cli_accept', 'failed'],
+    ['worker.input_delivery_failed', 'unknown'],
+    ['worker.input_retired_unconfirmed', 'unknown'],
+  ] as const)('projects ordinary failure key %s as %s on the delivery card', (messageKey, expected) => {
+    const { worker, woken } = overCapWithOnlyTheWokenSessionIdle();
+    const report = failOrdinaryDeliveryCard(woken, worker, messageKey);
+    expect(deliveryRows(woken)?.[0]?.state).toBe(expected);
+    // The same key still drives the user-facing chat notice.
+    expect(report).toHaveBeenCalledWith(woken, WAKE_TURN, expect.any(String), messageKey);
   });
 });

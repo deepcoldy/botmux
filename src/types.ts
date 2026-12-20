@@ -3414,12 +3414,15 @@ export type WorkerToDaemonBase =
   /** Snapshot of input this worker holds that its CLI has not taken yet.
    * `pending`: anything still queued, being written, or submitted with its
    * receipt unresolved — destroying the CLI now would lose it. `writingTurnId`:
-   * the ordinary turn being written to the CLI right now; no exit path hands
-   * it to a successor worker. Sent before any other message whenever it
-   * changed, so it never trails the commit ACK or the screen status it
-   * qualifies. The daemon also projects `pending` as inputPending/waiting;
-   * it does not overload the parked-session `queued` flag or invent `working`. */
-  | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string }
+   * the non-replayable turn being written to the CLI right now; no exit path hands
+   * it to a successor worker. Replayable durable attempts stay out of this field
+   * because their receiver owns the next attempt. `writingDispatchAttempt` keeps
+   * a terminal no-replay attempt distinct from a later retry of the same turn.
+   * Sent before any other message whenever it changed, so it never trails the
+   * commit ACK or the screen status it qualifies. The daemon also projects
+   * `pending` as inputPending/waiting; it does not overload the parked-session
+   * `queued` flag or invent `working`. */
+  | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string; writingDispatchAttempt?: number }
   /** Per-session worker queue telemetry: count of queued entries (not raw
    *  coalesced message count) and earliest entry `enqueuedAt` (epoch ms, or
    *  null when empty / untimestamped). */
@@ -3444,20 +3447,24 @@ export type WorkerToDaemonBase =
    * turn (type-ahead). Its UserPromptSubmit hook fires while the running turn
    * is still the managed origin, so the daemon accepts this turn's prompt
    * context sidecar at claim time as well. Delivery-aware workers include one
-   * opaque `writeId` per physical preparation; legacy observations omit it. */
-  | { type: 'type_ahead_queued'; turnId: string; writeId?: string }
+   * opaque `writeId` per physical preparation; legacy observations omit it.
+   * `dispatchAttempt` ties the physical write to one exact durable attempt so a
+   * late receipt from a retired attempt cannot attach to a newer attempt's row. */
+  | { type: 'type_ahead_queued'; turnId: string; writeId?: string; dispatchAttempt?: number }
   /** The type-ahead write completed without an explicit submission failure and
    * the worker/backend/RPC generation is still current. Adapter success may be
    * void or `{ submitted: true }`; RPC is sent only after its ACK. `writeId`
    * matches this physical write's queue observation, so retries and replacement
-   * workers cannot inherit an older turn's delivery evidence. The receipt also
-   * records the actual write channel, never the spawn-time RPC preference. */
-  | { type: 'type_ahead_delivered'; turnId: string; writeId: string; delivery: TypeAheadDeliveryReceipt }
+   * workers cannot inherit an older turn's delivery evidence. `dispatchAttempt`
+   * is the exact attempt the write belonged to (undefined for attemptless
+   * ordinary turns). The receipt also records the actual write channel, never
+   * the spawn-time RPC preference. */
+  | { type: 'type_ahead_delivered'; turnId: string; writeId: string; delivery: TypeAheadDeliveryReceipt; dispatchAttempt?: number }
   /** A queued turn was dropped, folded or terminated before its hook claimed. */
-  | { type: 'type_ahead_turn_dropped'; turnId: string }
+  | { type: 'type_ahead_turn_dropped'; turnId: string; dispatchAttempt?: number }
   /** Complete live queue after binding a local CLI PID marker; includes records
    * restored by a replacement worker and reconciles daemon-side stale entries. */
-  | { type: 'type_ahead_queue_snapshot'; turnIds: string[] }
+  | { type: 'type_ahead_queue_snapshot'; turnIds: string[]; dispatchAttempts?: Record<string, number | null> }
   /** Provenance-only signal for a Web Terminal / sandbox hook direct-submit.
    *  Sent unconditionally when the submit hook fires, even when the worker has
    *  no prompt_ready (the exact stuck-after-terminal case this card fix
@@ -3977,7 +3984,8 @@ export type WorkerToDaemonBase =
   /** A normal success acknowledgement for one app-server accepted steer.
    * `appTurnId` is diagnostic/protocol identity; `turnId` is the immutable
    * botmux/Lark reply route. This must never enter the attention path. */
-  | { type: 'steer_accepted'; appTurnId: string; turnId: string }
+  | { type: 'steer_accepted'; appTurnId: string; turnId: string; dispatchId?: string; dispatchAttempt?: number }
+  | { type: 'steer_progress'; phase: 'attempt' | 'accepted' | 'fallback' | 'unknown'; appTurnId: string; turnId: string; dispatchId: string; dispatchAttempt?: number }
   /** Claude Code `/btw` side answer, read from its overlay (never in the
    *  transcript). `turnId` is the `/btw` passthrough's turn. */
   | {
