@@ -2246,8 +2246,14 @@ export interface WorkerPoolCallbacks {
   getSessionWorkingDir: (ds?: DaemonSession) => string;
   /** forkWorker refused a start because the session's working directory is
    *  gone; tell the chat and offer recovery. Fired just before the
-   *  {@link MissingWorkingDirError} is thrown, so callers need not reply. */
-  onMissingWorkingDir?: (ds: DaemonSession, path: string, ctx: { turnId?: string }) => void;
+   *  {@link MissingWorkingDirError} is thrown, so callers need not reply.
+   *  A returned promise is carried on that error: only resolving true confirms
+   *  delivery; every other outcome leaves durable seeds retryable. */
+  onMissingWorkingDir?: (
+    ds: DaemonSession,
+    path: string,
+    ctx: { turnId?: string },
+  ) => void | Promise<boolean | void>;
   getActiveCount: () => number;
   /** Prepare trigger-user CLI identity before a delayed raw-input turn. */
   prepareRawInputTurn?: (ds: DaemonSession, turnId: string) => void | Promise<void>;
@@ -29799,6 +29805,12 @@ function forkWorkerPrepared(
   }
 
   const cb = requireCallbacks();
+  const missingWorkingDirRefusal = (path: string, turnId: string | undefined): MissingWorkingDirError => {
+    const error = new MissingWorkingDirError(path);
+    const publication = cb.onMissingWorkingDir?.(ds, path, { turnId });
+    if (publication) error.recoveryPublication = publication;
+    return error;
+  };
   const bot = preparedBot ?? getBot(ds.larkAppId);
   const botCfg = internalTaskWorkerBotConfig(ds, bot.config);
   const launchChoice = resolveSessionLaunchModelChoice(ds, botCfg);
@@ -30137,8 +30149,7 @@ function forkWorkerPrepared(
     if (!opening.cwd) {
       const cwd = cb.getSessionWorkingDir(ds) || homedir();
       if (!existsSync(cwd)) {
-        cb.onMissingWorkingDir?.(ds, cwd, { turnId: openingTurnId });
-        throw new MissingWorkingDirError(cwd);
+        throw missingWorkingDirRefusal(cwd, openingTurnId);
       }
       opening.cwd = cwd;
       opening.title = ds.session.nativeSessionTitle || ds.session.title;
@@ -30375,8 +30386,7 @@ function forkWorkerPrepared(
   const workingDirMissing = !!rawCwd && !existsSync(rawCwd);
   if (workingDirMissing && !opts.reattachLiveBackend) {
     logger.warn(`[${t}] workingDir "${rawCwd}" does not exist — refusing to start the CLI elsewhere`);
-    cb.onMissingWorkingDir?.(ds, rawCwd, { turnId: initAttributionTurnId });
-    throw new MissingWorkingDirError(rawCwd);
+    throw missingWorkingDirRefusal(rawCwd, initAttributionTurnId);
   }
   // A fork() whose cwd no longer exists emits an unhandled 'error' (spawn
   // ENOENT) that crashes the WHOLE daemon (→ pm2 crash-loop), so the worker

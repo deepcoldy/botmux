@@ -1,5 +1,6 @@
 import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from '../adapters/tmates/selection.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
+import { BoundedMap } from '../utils/bounded-map.js';
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
@@ -5625,6 +5626,77 @@ const TERMINAL_REATTACH_TIMEOUT_MS = 10_000;
 const TERMINAL_COLD_WAKE_TIMEOUT_MS = 40_000;
 
 /**
+ * Passive terminal access (an open browser tab reconnecting / the workbench
+ * polling) hits this entry every few seconds. For a session whose working
+ * directory was deleted — a merged PR worktree cleaned up while the session was
+ * never /close'd — every such poll used to re-run the fork refusal, which fires
+ * `onMissingWorkingDir` and posts the recovery card; after each daemon restart
+ * clears the in-memory card dedupe state, the first passive poll re-posted a
+ * fresh card into the chat, and the warn log repeated every poll.
+ *
+ * The missing directory is a permanent condition until the user rebuilds it or
+ * moves the session, so passive wake must skip the fork entirely and serve
+ * unavailable. Active paths — a human message in the topic, `/restart`, a
+ * recovery-card button — fork through their own entries and keep the full
+ * recovery-card / rebuild experience; this gate only guards passive terminal
+ * wake and only when no live worker can serve the terminal.
+ */
+const TERMINAL_MISSING_DIR_LOG_INTERVAL_MS = 60_000;
+const terminalMissingDirLogState = new BoundedMap<string, { lastAt: number; suppressed: number }>(4096);
+
+function terminalMissingDirLogKey(ds: DaemonSession, dir: string): string {
+  return `${ds.session.sessionId}:${dir}`;
+}
+
+/** Throttled warn for the passive missing-dir skip; returns nothing. */
+function noteTerminalMissingWorkingDir(ds: DaemonSession, dir: string): void {
+  const key = terminalMissingDirLogKey(ds, dir);
+  const now = Date.now();
+  const prior = terminalMissingDirLogState.get(key);
+  if (prior && now - prior.lastAt < TERMINAL_MISSING_DIR_LOG_INTERVAL_MS) {
+    prior.suppressed += 1;
+    return;
+  }
+  const suppressed = prior?.suppressed ?? 0;
+  terminalMissingDirLogState.set(key, { lastAt: now, suppressed: 0 });
+  logger.warn(
+    `[${ds.session.sessionId.substring(0, 8)}] terminal wake skipped: working directory `
+    + `"${dir}" does not exist — serving unavailable without forking or posting a recovery card`
+    + (suppressed > 0 ? ` (${suppressed} repeated passive access(es) throttled)` : ''),
+  );
+}
+
+/** Test seam: drop per-session throttle state between cases. */
+export function __resetTerminalMissingDirThrottleForTest(): void {
+  terminalMissingDirLogState.clear();
+}
+
+/**
+ * Decision seam for the passive terminal missing-dir gate: returns the missing
+ * directory when this wake must be skipped (no live worker and the session's
+ * working directory is gone), otherwise `undefined`. A live (or not-yet-killed)
+ * worker is never gated — it is either already serving its port or booting, and
+ * its own fork-time directory check already ran. Exported so the predicate is
+ * testable on both runners without mocking the worker pool.
+ */
+export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undefined {
+  // Mirror the production live-worker predicate used by the fork path
+  // (`!killed && connected !== false`); a disconnected worker is not serving.
+  if (ds.worker && !ds.worker.killed && ds.worker.connected !== false) return undefined;
+  let dir: string | undefined;
+  try {
+    dir = getSessionWorkingDir(ds);
+  } catch {
+    // Resolution failure (e.g. bot deregistered mid-shutdown) is ignorance, not
+    // a missing directory: fail open to the pre-gate wake path, which has its
+    // own guards and error collapse. Never turn a passive poll into a new error.
+    return undefined;
+  }
+  if (dir && !existsSync(dir)) return dir;
+  return undefined;
+}
+
+/**
  * Resolve a session's live web-terminal worker port, WAKING the worker on demand
  * if needed.
  *
@@ -5662,6 +5734,20 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
 
   const backendType = getSessionPersistentBackendType(ds);
   if (!backendType) return undefined;
+
+  // Passive terminal wake must not re-run the permanent missing-directory fork
+  // refusal: it fires the recovery-card hook (re-posted after every restart once
+  // the in-memory dedupe state is gone) and repeats the warn log every poll.
+  // With no live worker there is nothing serveable anyway; return unavailable
+  // fast, before even probing the backing pane. A live-but-booting worker is
+  // left alone to report its port. Active message/restart/card paths never enter
+  // through this gate.
+  const missingWorkingDir = terminalWakeMissingWorkingDir(ds);
+  if (missingWorkingDir) {
+    noteTerminalMissingWorkingDir(ds, missingWorkingDir);
+    return undefined;
+  }
+
   const backendTarget = persistentBackendTargetForSession(ds)!;
   const paneProbe = probePersistentBackendTarget(backendTarget);
   // 'unknown' is ignorance, not absence — the probe itself failed. Bail (a 502

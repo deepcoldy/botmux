@@ -467,6 +467,33 @@ describe('new topics on the existing shared server', () => {
     return ds;
   }
 
+  it('carries recovery publication on a shared-opening missing-directory refusal', () => {
+    const ds = setup();
+    const gone = join(REPO, 'deleted-shared-opening');
+    const publication = Promise.resolve(true);
+    const onMissingWorkingDir = vi.fn(() => publication);
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => gone,
+      onMissingWorkingDir,
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+
+    let refusal: unknown;
+    try {
+      forkWorker(ds, 'first task', 'om_shared_missing');
+    } catch (error) {
+      refusal = error;
+    }
+
+    expect(refusal).toBeInstanceOf(MissingWorkingDirError);
+    expect((refusal as MissingWorkingDirError).recoveryPublication).toBe(publication);
+    expect(onMissingWorkingDir).toHaveBeenCalledWith(ds, gone, { turnId: 'om_shared_missing' });
+    expect(sharedOpenMock).not.toHaveBeenCalled();
+    expect(forkMock).not.toHaveBeenCalled();
+  });
+
   it.each(['app_test', 'app_other'])('resolves a reused Agent execution profile before thread creation for %s', async appId => {
     const ds = setup();
     ds.larkAppId = appId;
@@ -12933,7 +12960,8 @@ describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', 
 
   it('refuses to start the CLI when the resolved dir is missing instead of falling back to $HOME', () => {
     const gone = join(tmp, 'gone');
-    const onMissingWorkingDir = vi.fn();
+    const publication = Promise.resolve(true);
+    const onMissingWorkingDir = vi.fn(() => publication);
     initWorkerPool({
       sessionReply: vi.fn(async () => 'om_reply'),
       getSessionWorkingDir: () => gone,
@@ -12946,8 +12974,15 @@ describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', 
     ds.workingDir = gone;
     forkMock.mockClear();
 
-    expect(() => forkWorker(ds, 'hi', { turnId: 'om_turn_missing' })).toThrow(MissingWorkingDirError);
+    let refusal: unknown;
+    try {
+      forkWorker(ds, 'hi', { turnId: 'om_turn_missing' });
+    } catch (error) {
+      refusal = error;
+    }
 
+    expect(refusal).toBeInstanceOf(MissingWorkingDirError);
+    expect((refusal as MissingWorkingDirError).recoveryPublication).toBe(publication);
     expect(forkMock).not.toHaveBeenCalled();
     expect(onMissingWorkingDir).toHaveBeenCalledWith(ds, gone, { turnId: 'om_turn_missing' });
     expect(ds.workingDir).toBe(gone);           // not rewritten to $HOME for the next attempt
