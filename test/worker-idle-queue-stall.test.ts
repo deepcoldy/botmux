@@ -2239,9 +2239,9 @@ describe('queued schedule run at the closed visible turn (background work only)'
   // waiting for that edge; two dispatched-subtask reports (callerless trigger
   // turns) queued behind it, and a human question behind those could not be
   // promoted past them. Nothing was written for 42 hours.
-  const turnId = 'schedule:d0c1c68c:80b049ed-bb54-4051-bc53-960ed6917f1a';
+  const turnId = 'schedule:5c4ed01e:2f6b2d4a-7a51-4c35-9d55-0f3c2b8f1e6a';
   const scheduled = () => ({ turnId, content: 'check the approval', queueAfterActiveTurn: true as const,
-    scheduledRun: { taskId: 'd0c1c68c', runId: 'run-4', turnId, trigger: 'scheduler' as const } });
+    scheduledRun: { taskId: '5c4ed01e', runId: 'run-4', turnId, trigger: 'scheduler' as const } });
   const report = (n: number) => ({ turnId: `trg_report-${n}`, content: `<botmux_task trusted="true">report ${n}</botmux_task>` });
   const human = () => ({ turnId: 'om_human', content: 'what are you waiting for',
     trustedCaller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const } });
@@ -2424,12 +2424,79 @@ describe('queued schedule run at the closed visible turn (background work only)'
     } finally { vi.useRealTimers(); }
   });
 
-  it('re-drives a schedule head when the background hold it waited behind is released', () => {
+  function trackedBoundary() {
+    const { h, written } = closedVisibleTurn();
+    const tracker = new BackgroundTaskTracker();
+    tracker.launch('bash-ppe-wait', 'shell', { atMs: Date.now() });
+    tracker.noteMainTurn(false);
+    h.backgroundTaskTracker = tracker;
+    h.backgroundWaitTasks = tracker.backgroundWait();
+    h.promptReadinessRevision = 0;
+    h.beginCliWriteCycle = vi.fn(() => {
+      h.isPromptReady = false;
+      tracker.noteMainTurn(true, { workerWrite: true });
+      h.backgroundWaitTasks = 0;
+    });
+    return { h, written, tracker };
+  }
+
+  it('retries a retained schedule even if a sidechain line arrived during admission', async () => {
+    vi.useFakeTimers();
+    try {
+      const { h, written, tracker } = trackedBoundary();
+      h.requestScheduledInputAdmission = vi.fn()
+        .mockImplementationOnce(async () => {
+          tracker.observe({ type: 'assistant', isSidechain: true, message: { role: 'assistant', content: [{ type: 'text', text: 'sub' }] } } as any);
+          return 'retain';
+        })
+        .mockResolvedValue('allow');
+      h.pendingMessages = [scheduled(), report(1)];
+      await h.flushPending();
+      expect(written).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(written).toEqual(['check the approval', '<botmux_task trusted="true">report 1</botmux_task>']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('retries the schedule after a hold that has no retry of its own (readiness changed during admission)', async () => {
+    vi.useFakeTimers();
+    try {
+      const { h, written } = trackedBoundary();
+      h.requestScheduledInputAdmission = vi.fn()
+        .mockImplementationOnce(async () => { h.promptReadinessRevision++; return 'allow'; })
+        .mockResolvedValue('allow');
+      h.pendingMessages = [scheduled()];
+      await h.flushPending();
+      expect(written).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(written).toEqual(['check the approval']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('retains the schedule when the CLI opens a wake-up turn during admission', async () => {
+    const { h, written, tracker } = trackedBoundary();
+    h.requestScheduledInputAdmission = vi.fn(async () => {
+      tracker.observe({ type: 'user', uuid: 'w1', message: { role: 'user', content: 'continue with the next step' } } as any);
+      return 'allow';
+    });
+    h.pendingMessages = [scheduled()];
+    await h.flushPending();
+    expect(tracker.hasOpenMainTurn()).toBe(true);
+    expect(written).toEqual([]);
+    expect(h.pendingMessages.map((m: any) => m.turnId)).toEqual([turnId]);
+  });
+
+  it.each([
+    ['hold_ttl_exceeded', true], ['wake_pending_timeout', true], ['wake_turn_completed', true],
+    ['superseded_by_local_turn', false], ['superseded_by_interrupt', false], ['superseded_by_clear', false],
+    ['foreign_task_notification', false], ['cli_reset', false],
+  ])('on a hold released by %s, re-drives a schedule head waiting behind it: %s', async (reason, redrives) => {
     const h = harness('claude-code');
     h.parseScheduledTurnId = parseScheduledTurnId;
     h.pendingMessages = [scheduled()];
     h.backend = {};
     h.cliRestartInProgress = false;
+    h.closeRequested = false;
     h.backgroundWaitTasks = 1;
     h.flushPending = vi.fn();
     h.backgroundAuthorityHold = { nextDeadlineMs: () => undefined };
@@ -2443,10 +2510,9 @@ describe('queued schedule run at the closed visible turn (background work only)'
     });
     h.redriveVisibleTurnInputAtBoundary = loadWorkerFunction('redriveVisibleTurnInputAtBoundary', h);
     const apply = loadWorkerFunction<(tr: any) => void>('applyBackgroundAuthorityTransition', h);
-    apply({ action: 'revoke', turn: { turnId: 'old-attribution' }, reason: 'hold_ttl_exceeded' });
-    return Promise.resolve().then(() => {
-      expect(h.flushPending).toHaveBeenCalledOnce();
-    });
+    apply({ action: 'revoke', turn: { turnId: 'old-attribution' }, reason });
+    await Promise.resolve();
+    expect(h.flushPending).toHaveBeenCalledTimes(redrives ? 1 : 0);
   });
 
   it('re-drives the queue at the visible turn boundary for a schedule head', async () => {
@@ -2467,7 +2533,7 @@ describe('queued schedule run at the closed visible turn (background work only)'
 });
 
 describe('a schedule run arriving at the closed visible turn', () => {
-  const turnId = 'schedule:d0c1c68c:80b049ed-bb54-4051-bc53-960ed6917f1a';
+  const turnId = 'schedule:5c4ed01e:2f6b2d4a-7a51-4c35-9d55-0f3c2b8f1e6a';
   function arrival(visibleTurnClosed: boolean) {
     const pendingMessages: any[] = [];
     const log = vi.fn();
@@ -2501,7 +2567,7 @@ describe('a schedule run arriving at the closed visible turn', () => {
     };
     const sendToPty = loadWorkerFunction<(content: string, turnId?: string, opts?: any) => boolean>('sendToPty', scope);
     expect(sendToPty('check the approval', turnId, {
-      scheduledRun: { taskId: 'd0c1c68c', runId: 'run-4', turnId, trigger: 'scheduler' },
+      scheduledRun: { taskId: '5c4ed01e', runId: 'run-4', turnId, trigger: 'scheduler' },
     })).toBe(true);
     return scope;
   }
@@ -2520,10 +2586,10 @@ describe('a schedule run arriving at the closed visible turn', () => {
 });
 
 describe('isQueuedScheduleRun', () => {
-  const turnId = 'schedule:d0c1c68c:80b049ed-bb54-4051-bc53-960ed6917f1a';
+  const turnId = 'schedule:5c4ed01e:2f6b2d4a-7a51-4c35-9d55-0f3c2b8f1e6a';
   const base = { turnId, content: 'x', queueAfterActiveTurn: true as const };
   it.each([
-    ['an automatic run', { ...base, scheduledRun: { taskId: 'd0c1c68c', runId: 'r', turnId, trigger: 'scheduler' as const } }],
+    ['an automatic run', { ...base, scheduledRun: { taskId: '5c4ed01e', runId: 'r', turnId, trigger: 'scheduler' as const } }],
     ['a run under the schedule creator', { ...base, trustedCaller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const, source: 'schedule_creator' as const } }],
     ['a legacy ownerless run', base],
   ])('accepts %s', (_name, item) => {

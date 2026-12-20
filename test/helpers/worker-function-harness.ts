@@ -33,7 +33,7 @@ import { paneReplyDeliveryFromProcessTree } from '../../src/services/pane-reply-
 import { codexAppResumeAppliesPinnedEffort } from '../../src/services/codex-reasoning-effort.js';
 import { createUsageLimitTracker } from '../../src/utils/usage-limit-tracker.js';
 import { REPLY_DELIVERY_ENV } from '../../src/services/send-completion-hint.js';
-import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, isHeldBotInput, visibleTurnInputAllowsTypeAhead, waitsForVisibleTurnOnly, promoteInteractiveInputPastQuotaSchedules, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
+import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, isHeldBotInput, isQueuedScheduleRun, visibleTurnInputAllowsTypeAhead, waitsForVisibleTurnOnly, promoteInteractiveInputPastQuotaSchedules, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
 import { revalidateRestoredTaskContinuation } from '../../src/core/task-continuation-caller.js';
@@ -199,6 +199,7 @@ import {
   LegacyAgentAckPairer,
   applyClaudeTranscriptEventToAuthorityHold,
   isDeferrableAuthorityReleaseReason,
+  isVisibleTurnBoundaryRelease,
 } from '../../src/core/background-turn-authority.js';
 import { backgroundTaskSettledIds, eventTimeMs, isClaudeTurnDurationEvent } from '../../src/services/claude-transcript.js';
 import { BusyReadyDeferralTracker, BusyReadyLogThrottle } from '../../src/utils/busy-ready-deferral.js';
@@ -401,6 +402,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'isHeldBotInput') return isHeldBotInput;
   if (key === 'visibleTurnInputAllowsTypeAhead') return visibleTurnInputAllowsTypeAhead;
   if (key === 'waitsForVisibleTurnOnly') return waitsForVisibleTurnOnly;
+  if (key === 'isQueuedScheduleRun') return isQueuedScheduleRun;
   if (key === 'coalesceAutomaticScheduledInputs') return coalesceAutomaticScheduledInputs;
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'isCriticalInterruptKey') return isCriticalInterruptKey;
@@ -581,6 +583,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'legacyAgentAckPairer') return INERT_LEGACY_AGENT_ACK_PAIRER;
   if (key === 'backgroundHoldTimer') return (scope.backgroundHoldTimer ??= null);
   if (key === 'isDeferrableAuthorityReleaseReason') return isDeferrableAuthorityReleaseReason;
+  if (key === 'isVisibleTurnBoundaryRelease') return isVisibleTurnBoundaryRelease;
   if (key === 'applyClaudeTranscriptEventToAuthorityHold') return applyClaudeTranscriptEventToAuthorityHold;
   if (key === 'BackgroundTurnAuthorityHold') return BackgroundTurnAuthorityHold;
   if (key === 'LegacyAgentAckPairer') return LegacyAgentAckPairer;

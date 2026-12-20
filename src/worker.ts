@@ -113,6 +113,7 @@ import {
   LegacyAgentAckPairer,
   applyClaudeTranscriptEventToAuthorityHold,
   isDeferrableAuthorityReleaseReason,
+  isVisibleTurnBoundaryRelease,
   type BackgroundAuthorityTransition,
 } from './core/background-turn-authority.js';
 /**
@@ -388,6 +389,7 @@ import {
   promoteInteractiveInputPastQuotaSchedules,
   visibleTurnInputAllowsTypeAhead,
   isHeldBotInput,
+  isQueuedScheduleRun,
   waitsForVisibleTurnOnly,
   pendingInputAllowsTypeAhead,
   resolveInitialPromptDelivery,
@@ -16244,9 +16246,13 @@ function applyBackgroundAuthorityTransition(tr: BackgroundAuthorityTransition): 
   }
   writeCliPidMarker();
   if (released) scheduleConsumedQueuedTurnAdvance();
-  // A queued schedule run waited behind this hold without superseding it; the
-  // visible turn it left behind is that run's boundary now.
-  if (released && typeof redriveVisibleTurnInputAtBoundary === 'function') redriveVisibleTurnInputAtBoundary();
+  // A queued schedule run waited behind this hold without superseding it.
+  // When the hold just runs out with nothing new starting, the visible turn
+  // it leaves behind is that run's boundary. A supersede, interrupt, reset or
+  // foreign notification is not: a new turn is starting, which must not take
+  // the schedule in as type-ahead.
+  if (released && isVisibleTurnBoundaryRelease(tr.reason)
+    && typeof redriveVisibleTurnInputAtBoundary === 'function') redriveVisibleTurnInputAtBoundary();
   if (!released
     && tr.reason !== 'superseded_by_message'
     && tr.reason !== 'superseded_by_raw_input'
@@ -43655,6 +43661,12 @@ async function flushPending(): Promise<void> {
     && typeof backgroundTaskTracker !== 'undefined' && typeof backgroundTaskTracker.mainTurnSnapshot === 'function'
     ? { tracker: backgroundTaskTracker.mainTurnSnapshot(), backgroundWaitTasks }
     : undefined;
+  // The admission awaits between that boundary and the schedule's write leave
+  // room for the CLI to open a turn of its own (a background task's wake-up);
+  // a main-turn record since the snapshot retains the schedule instead.
+  const visibleTurnBoundaryStillClosed = (): boolean => !visibleTurnBoundaryBeforeWrite
+    || itemsWrittenInThisFlush > 0
+    || backgroundTaskTracker.mainTurnSnapshot().seq === visibleTurnBoundaryBeforeWrite.tracker.seq;
   if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady
     && !traexAdmissionWriteCyclePending) {
     // No queue item has been dequeued yet. A viewport/admission refusal here is
@@ -44322,7 +44334,8 @@ async function flushPending(): Promise<void> {
       let lateScheduledHold: 'reject' | 'retain' | undefined;
       const recordScheduledHold = (decision: 'reject' | 'retain') => { lateScheduledHold = decision; };
       const scheduledWriteIsCurrent = () => writeContinuationIsCurrent()
-        && cliInterruptGeneration === writeInterruptGeneration && !webTerminalInputWireDirty();
+        && cliInterruptGeneration === writeInterruptGeneration && !webTerminalInputWireDirty()
+        && visibleTurnBoundaryStillClosed();
       let normalWritePrepared = false;
       // Opaque identity allocated by each established type-ahead preparation.
       // It separates physical writes of the same turnId across retries and
@@ -46199,6 +46212,13 @@ async function flushPending(): Promise<void> {
     if (visibleTurnBoundaryBeforeWrite && itemsWrittenInThisFlush === 0
       && backgroundTaskTracker.restoreMainTurn(visibleTurnBoundaryBeforeWrite.tracker)) {
       backgroundWaitTasks = visibleTurnBoundaryBeforeWrite.backgroundWaitTasks;
+      // Some holds on the way (a readiness revision or web input during the
+      // admission await) break without a retry of their own, and no edge
+      // follows at this boundary: retry a schedule head on the backed-off timer.
+      const head = pendingMessages[0];
+      if (head && isQueuedScheduleRun(head) && scheduledAdmissionRetry?.item !== head) {
+        scheduleScheduledAdmissionRetry(head);
+      }
     }
     if ((retriggerTraexNativeViewportRefresh || (traexFirstInputAdmissionPending && hasPendingInputForFlush()))
       && typeof scheduleTraexNativeViewportRefreshIfNeeded === 'function'

@@ -1371,8 +1371,9 @@ export class BackgroundTaskTracker {
   /** Dispatch tool_use ids awaiting their launch-ack (async not yet confirmed). */
   private readonly awaitingAck = new Set<string>();
   private promptSeq = 0;
-  /** Bumped by every transcript record, main-turn note from a CLI's own
-   *  records, and reset — anything newer than a main-turn snapshot. */
+  /** Bumped by every record that sets the main-turn state (a sidechain line,
+   *  an api-request blob or a tool result does not), a main-turn note from a
+   *  CLI's own records, and reset: anything newer than a main-turn snapshot. */
   private stateSeq = 0;
   /** Launches stamped earlier than this belong to a CLI process that is gone. */
   private liveSinceMs = 0;
@@ -1388,15 +1389,16 @@ export class BackgroundTaskTracker {
   private mainTurnAuthoritativelyClosed = false;
 
   observe(ev: TranscriptEvent): void {
-    this.stateSeq++;
     if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
     if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
+      this.stateSeq++;
       this.mainTurnOpen = false;
       this.toolResponseId = undefined;
       this.mainTurnAuthoritativelyClosed = true;
       return;
     }
     const isPrompt = isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev);
+    let mainTurnRecord = true;
     if (isPrompt || isScheduledTurnStartEvent(ev) || isMainThreadApiRequestEvent(ev)) {
       this.toolResponseId = undefined;
       // A genuine new prompt / scheduled fire starts a fresh segment; an
@@ -1433,7 +1435,11 @@ export class BackgroundTaskTracker {
       // nudge reopens from, and clears a stale authoritative flag after an
       // older duration in a multi-turn / tail-truncated scan.
       if (isClaudeTurnTerminalEvent(ev)) this.mainTurnAuthoritativelyClosed = false;
+    } else {
+      mainTurnRecord = false;
     }
+    // A record outside the main turn leaves an earlier snapshot current.
+    if (mainTurnRecord) this.stateSeq++;
     if (isPrompt) {
       this.promptSeq++;
       return;
