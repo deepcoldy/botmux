@@ -267,6 +267,38 @@ describe('follow-up delivery evidence', () => {
     expect(state(ds)).toBe('acceptedInTurn');
   });
 
+  it.each(['failed', 'unknown'] as const)(
+    'does not project a stale %s outcome from an older attempt onto the current row', outcome => {
+      const ds = session();
+      begin(ds, 'om_a', false, 1);
+      observeDelivery(ds, { type: outcome, turnId: 'om_a', dispatchAttempt: 1 });
+      // A newer attempt for the same turn replaces the row.
+      begin(ds, 'om_a', false, 2);
+      expect(state(ds)).toBe('pending');
+      // The old attempt's late terminal event must not retire the new attempt.
+      expect(observeDelivery(ds, { type: outcome, turnId: 'om_a', dispatchAttempt: 1 })).toBe(false);
+      expect(state(ds)).toBe('pending');
+      // The current attempt's own outcome still projects.
+      expect(observeDelivery(ds, { type: 'failed', turnId: 'om_a', dispatchAttempt: 2 })).toBe(true);
+      expect(state(ds)).toBe('failed');
+    },
+  );
+
+  it('rejects a stale steer receipt from an older attempt even when native identity matches', () => {
+    const ds = session();
+    begin(ds, 'om_a', false, 1);
+    observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt', dispatchAttempt: 1 });
+    expect(state(ds)).toBe('steering');
+    begin(ds, 'om_a', false, 2);
+    observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt', dispatchAttempt: 2 });
+    expect(state(ds)).toBe('steering');
+    // Same appTurnId/dispatchId, only dispatchAttempt differs: the old receipt is stale.
+    expect(observeDelivery(ds, { ...native, type: 'steer_accepted', dispatchAttempt: 1 })).toBe(false);
+    expect(state(ds)).toBe('steering');
+    expect(observeDelivery(ds, { ...native, type: 'steer_accepted', dispatchAttempt: 2 })).toBe(true);
+    expect(state(ds)).toBe('acceptedInTurn');
+  });
+
   it('accepts a display-only batch result once and ignores its replay', () => {
     const ds = session();
     begin(ds);

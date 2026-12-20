@@ -214,6 +214,32 @@ function retireDurableAttempt(ds: DaemonSession, worker: any, committedAttempt?:
   return scope.reportOrdinaryTurnUndelivered as ReturnType<typeof vi.fn>;
 }
 
+/** Drive the real failOrdinaryImDelivery projection for an ordinary (non-durable)
+ * turn and return the user-facing notice stub. The failure key decides whether
+ * the card shows a definite failure or an ambiguous "unconfirmed" outcome. */
+function failOrdinaryDeliveryCard(ds: DaemonSession, worker: any, messageKey: string) {
+  ds.session.cliId = 'codex-app';
+  ds.session.workerGeneration = ds.workerGeneration = 1;
+  ds.lastScreenStatus = 'working';
+  const target = `thread:${ds.session.rootMessageId}`;
+  ds.streamCardReplyTargetKey = target;
+  beginDelivery(ds, { type: 'message', turnId: WAKE_TURN, content: 'ordinary follow-up' }, target);
+  const record = {
+    key: 'ordinary-delivery-key', ds, turnId: WAKE_TURN, workerGeneration: 1, attempt: 1, worker,
+    timer: undefined, message: { type: 'message', turnId: WAKE_TURN },
+  };
+  const scope: Record<string, any> = {
+    pendingOrdinaryImDeliveries: new Map([[record.key, record]]),
+    clearOrdinaryImDelivery: vi.fn(),
+    reportOrdinaryTurnUndelivered: vi.fn(),
+    logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
+    tag: () => 'ordinary-failure-test',
+  };
+  const fail = loadWorkerPoolFunction<Function>('failOrdinaryImDelivery', scope);
+  fail(record, 'worker_rejected:busy', messageKey);
+  return scope.reportOrdinaryTurnUndelivered as ReturnType<typeof vi.fn>;
+}
+
 describe('a session whose CLI has not taken its message yet', () => {
   let sessionReply: ReturnType<typeof vi.fn>;
   beforeEach(() => {
@@ -424,5 +450,18 @@ describe('a session whose CLI has not taken its message yet', () => {
     const report = retireDurableAttempt(woken, worker, 2);
     expect(deliveryRows(woken)?.[0]?.state).toBe('pending');
     expect(report).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['worker.input_rejected_before_admission', 'failed'],
+    ['worker.input_retired_before_cli_accept', 'failed'],
+    ['worker.input_delivery_failed', 'unknown'],
+    ['worker.input_retired_unconfirmed', 'unknown'],
+  ] as const)('projects ordinary failure key %s as %s on the delivery card', (messageKey, expected) => {
+    const { worker, woken } = overCapWithOnlyTheWokenSessionIdle();
+    const report = failOrdinaryDeliveryCard(woken, worker, messageKey);
+    expect(deliveryRows(woken)?.[0]?.state).toBe(expected);
+    // The same key still drives the user-facing chat notice.
+    expect(report).toHaveBeenCalledWith(woken, WAKE_TURN, expect.any(String), messageKey);
   });
 });
