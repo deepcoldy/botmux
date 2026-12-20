@@ -1961,6 +1961,9 @@ export function SettingsBody(props: {
 function focusSettingsTarget(sectionId: string, fieldTitle: string | null): void {
   const section = document.getElementById(sectionId);
   if (!section) return;
+  // 显式深链/命令面板已给出目标 intent：多列瀑布下几何判定无法唯一确定高亮列，
+  // 必须让导航锁定该区块，避免同屏其他列在长收敛后抢走高亮。
+  window.dispatchEvent(new CustomEvent(SETTINGS_NAV_INTENT_EVENT, { detail: sectionId }));
   let target: HTMLElement = section;
   if (fieldTitle) {
     const title = [...section.querySelectorAll<HTMLElement>('.ui-field-title-text')]
@@ -2001,6 +2004,25 @@ export function pickActiveSettingsSection(
   return activeId ?? entries[0].id;
 }
 
+/**
+ * 依据真实滚动口几何计算设置导航的最大高度（px）。上界取「滚动到顶时导航的
+ * 自然视口顶边」（navRect.top + scroller.scrollTop，与当前滚动位置无关），
+ * 因此首屏（导航上方还有 .page-heading）与 sticky 收敛后，导航框都不会超出
+ * main 的可视底边。bottomReserve 为滚动容器下内边距加呼吸位。
+ */
+export function settingsNavMaxHeightPx(args: {
+  mainBottom: number;
+  navTopAtScrollZero: number;
+  bottomReserve: number;
+  minHeight?: number;
+}): number {
+  const minHeight = args.minHeight ?? 180;
+  return Math.max(minHeight, Math.round(args.mainBottom - args.navTopAtScrollZero - args.bottomReserve));
+}
+
+/** 深链/命令面板请求高亮某区块的窗口事件名：与导航点击复用同一 intent/锁定入口。 */
+export const SETTINGS_NAV_INTENT_EVENT = 'botmux:settings-nav-intent';
+
 /** 导航按 SETTINGS_SECTIONS 生成：它的顺序就是页面区块的顺序，导航与区块一一对应。 */
 export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.Element {
   const tr = props.tr;
@@ -2027,9 +2049,16 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
     const anchorGap = 96;
     let frame = 0;
     let settleTimer: number | null = null;
-    // 点击后的平滑滚动进行中为 true：此期间滚动回调不做几何改判，避免动画
-    // 途中的中间坐标把点击项覆盖成别的列区块。
-    let animating = false;
+    // 仅在「点击触发的平滑滚动」窗口内为 true：此期间滚动回调不做几何改判，
+    // 避免动画途中的中间坐标把点击项覆盖成别的列区块。首次收敛后即放开，之后
+    // 用户手动滚动恢复实时几何（点击锁定仍按区块是否在滚动口内生效）。
+    let suppressing = false;
+    const desktopMQ = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 981px)')
+      : null;
+    const scrollerPadBottom = scroller
+      ? Number.parseFloat(window.getComputedStyle(scroller).paddingBottom) || 0
+      : 0;
 
     const clearSettle = () => {
       if (settleTimer !== null) {
@@ -2056,6 +2085,22 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
       frame = 0;
       const mainRect = scroller ? scroller.getBoundingClientRect() : null;
       const anchorY = mainRect ? mainRect.top + anchorGap : anchorGap;
+      // P2 几何：按真实滚动口 + 导航在滚动到顶时的自然顶边约束高度，避免生产页
+      // .page-heading 把导航下推之后，限高框在首屏超出 main 可视底边被裁。
+      if (scroller && mainRect) {
+        if (desktopMQ?.matches) {
+          const navTopAtScrollZero = nav.getBoundingClientRect().top + scroller.scrollTop;
+          const maxH = settingsNavMaxHeightPx({
+            mainBottom: mainRect.bottom,
+            navTopAtScrollZero,
+            bottomReserve: scrollerPadBottom + 8,
+          });
+          const nextMax = `${maxH}px`;
+          if (nav.style.maxHeight !== nextMax) nav.style.maxHeight = nextMax;
+        } else if (nav.style.maxHeight) {
+          nav.style.maxHeight = '';
+        }
+      }
       const atBottom = scroller
         ? scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4
         : window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4;
@@ -2069,8 +2114,8 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
 
       const pinId = clickPinRef.current;
       if (pinId) {
-        if (animating) {
-          // 平滑滚动途中：无条件保留点击项。
+        if (suppressing) {
+          // 点击平滑滚动途中：无条件保留点击项。
           next = pinId;
         } else {
           const pinEl = document.getElementById(pinId);
@@ -2095,33 +2140,39 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
     const schedule = () => {
       if (!frame) frame = window.requestAnimationFrame(update);
     };
-    // 滚动停止 160ms 后结束「动画中」状态并做一次对账，让点击锁定按最终
-    // 位置生效；每次滚动事件都重置计时，长平滑滚动不会提前解锁。
+    // 滚动停止 160ms 后结束点击抑制窗口并做一次对账；抑制期间每次滚动事件都
+    // 重置计时，长平滑滚动不会提前解锁。收敛后的手动滚动不再进入抑制。
     const armSettle = () => {
-      animating = true;
       clearSettle();
       settleTimer = window.setTimeout(() => {
         settleTimer = null;
-        animating = false;
+        suppressing = false;
         schedule();
       }, 160);
     };
     const onScroll = () => {
       schedule();
-      armSettle();
+      if (suppressing) armSettle();
     };
     const armClick = (id: string) => {
       clickPinRef.current = id;
-      animating = true;
+      suppressing = true;
       setActiveId(id);
       armSettle();
     };
     armClickRef.current = armClick;
+    const onIntent = (event: Event) => {
+      const id = (event as CustomEvent<unknown>).detail;
+      if (typeof id === 'string') armClick(id);
+    };
+    const onMQChange = () => schedule();
 
     update();
+    window.addEventListener(SETTINGS_NAV_INTENT_EVENT, onIntent);
     if (scroller) scroller.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('resize', schedule);
+    desktopMQ?.addEventListener?.('change', onMQChange);
     const content = nav.parentElement?.querySelector('.settings-content') ?? null;
     const resizeObserver = typeof ResizeObserver !== 'undefined' && content
       ? new ResizeObserver(schedule)
@@ -2132,9 +2183,11 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
       if (frame) window.cancelAnimationFrame(frame);
       clearSettle();
       armClickRef.current = () => {};
+      window.removeEventListener(SETTINGS_NAV_INTENT_EVENT, onIntent);
       scroller?.removeEventListener('scroll', onScroll);
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', schedule);
+      desktopMQ?.removeEventListener?.('change', onMQChange);
       resizeObserver?.disconnect();
     };
   }, []);

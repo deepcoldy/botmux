@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pickActiveSettingsSection } from '../src/dashboard/web/settings-page.js';
+import { pickActiveSettingsSection, settingsNavMaxHeightPx } from '../src/dashboard/web/settings-page.js';
 
 // 设置导航滚动联动的纯判定：几何采集（getBoundingClientRect / scrollTop）在
 // E2E 里覆盖，这里钉死判定语义——锚点线穿越、滚到底强制末项、空列表。
@@ -53,5 +53,20 @@ describe('pickActiveSettingsSection', () => {
       { id: 'settings-repo-picker', top: 120 },
     ];
     expect(pickActiveSettingsSection(entries, 164, false)).toBe('settings-repo-picker');
+  });
+});
+
+describe('settingsNavMaxHeightPx', () => {
+  it('按 main 底边与导航自然顶边留出底部储备计算高度', () => {
+    // 900 视口、main 底边 900、导航滚动到顶时顶边 132、下内边距 24 + 呼吸 8。
+    expect(settingsNavMaxHeightPx({ mainBottom: 900, navTopAtScrollZero: 132, bottomReserve: 32 })).toBe(736);
+  });
+  it('短视口下不小于最小可用高度', () => {
+    expect(settingsNavMaxHeightPx({ mainBottom: 576, navTopAtScrollZero: 560, bottomReserve: 32, minHeight: 180 })).toBe(180);
+  });
+  it('导航顶边越靠下（page-heading 占位）高度越小，保证首屏不被裁', () => {
+    const withHeading = settingsNavMaxHeightPx({ mainBottom: 876, navTopAtScrollZero: 150, bottomReserve: 32 });
+    const noHeading = settingsNavMaxHeightPx({ mainBottom: 876, navTopAtScrollZero: 92, bottomReserve: 32 });
+    expect(withHeading).toBeLessThan(noHeading);
   });
 });

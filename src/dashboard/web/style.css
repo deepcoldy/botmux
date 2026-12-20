@@ -18552,8 +18552,11 @@ form.dashboard-toolbar > input[type="text"]:focus {
    顶部静态横条、main 起点下移，继续用桌面公式会让导航底边超出滚动口。 */
 @media (min-width: 981px) {
   .settings-nav {
-    max-height: calc(100vh - var(--topbar-height, 52px) - 88px);
-    max-height: calc(100dvh - var(--topbar-height, 52px) - 88px);
+    /* 兜底预算：比纯外壳估算再多留一段给生产页 .page-heading（首屏导航在其下方）。
+       运行时 SettingsNav 会按真实 main 滚动口与导航自然顶边用
+       settingsNavMaxHeightPx 写入更精确的 inline max-height，以此为准。 */
+    max-height: calc(100vh - var(--topbar-height, 52px) - 112px);
+    max-height: calc(100dvh - var(--topbar-height, 52px) - 112px);
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: thin;
