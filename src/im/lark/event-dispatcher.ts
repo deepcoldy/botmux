@@ -121,6 +121,7 @@ import {
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
+  matchPersonalSubstitutePrefix,
   resolveEffectiveSubstituteMode,
   type EffectiveSubstituteMode,
 } from '../../core/personal-substitute-runtime.js';
@@ -9447,6 +9448,18 @@ export function createLarkEventDispatcherRuntime(
       // substitute target (the overwhelming majority on the hot path).
       const substituteCfg = resolveEffectiveSubstituteMode(larkAppId);
       const substituteMention = chatType === 'group' ? resolveSubstituteMention(substituteCfg, message) : undefined;
+      // A mentionless explicit prefix is an addressed personal-substitute request,
+      // including when per-chat/chat-mode gates prevent trigger resolution below.
+      // Ordinary prefix-free chat must retain its normal Bot route.
+      const personalMentionlessPrefixCandidate = chatType === 'group'
+        && substituteCfg?.personalSubstitute?.requireMention === false
+        && substituteCfg.personalSubstitute.enableGroup !== false
+        && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
+        && !substituteMention
+        && !!matchPersonalSubstitutePrefix(
+          stripLeadingMentions((extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? []).trim(),
+          substituteCfg.personalSubstitute.triggerPrefixes,
+        );
       const configuredIntentPlugin = getBot(larkAppId).config.substituteIntentPlugin;
       const intentPlugin = substituteMention && configuredIntentPlugin;
       const auditSubstituteRoute = (reason: SubstituteRouteReason, ignored = false) => {
@@ -9548,7 +9561,7 @@ export function createLarkEventDispatcherRuntime(
       // @this-Bot requests retain their ordinary route.
       if (substituteCfg?.personalSubstitute && !substituteTrigger && !explicitlyMentionedThisBot
           && sender?.sender_type === 'user'
-          && ((chatType === 'group' && !!substituteMention) || personalDmCandidate)) {
+          && ((chatType === 'group' && (!!substituteMention || personalMentionlessPrefixCandidate)) || personalDmCandidate)) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);
         return;
       }
