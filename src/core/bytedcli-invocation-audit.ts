@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { BytedcliAuditRecord } from './bytedcli-broker-audit.js';
 import { parseBytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
-import { bytedcliAuditCommitLockRoot, withBytedcliAuditCommitLockSync, withBytedcliAuditLocksSync } from './bytedcli-audit-lock.js';
+import { bytedcliAuditCommitLockRoot, bytedcliAuditDataDirFromRoot, withBytedcliAuditCommitLockSync, withBytedcliAuditLocksSync } from './bytedcli-audit-lock.js';
 
 export function bytedcliInvocationRoot(dataDir: string, sessionId: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId) || sessionId === '.' || sessionId === '..') throw new Error('invalid_audit_session');
@@ -145,8 +145,12 @@ function ensureInvocationDirectory(path: string, syncParent = false, sync: typeo
 /** Session-local observation, distinct from the broker's host-authority journal. */
 export function appendBytedcliInvocation(root: string, record: BytedcliInvocationRecord, io: BytedcliInvocationIo = nodeInvocationIo,
   commitDataDir: string | undefined = process.env.SESSION_DATA_DIR, requireExistingCommitRoot = false): void {
-  if (!commitDataDir) throw new Error('unsafe_audit_data_root');
-  const canonicalCommitDataDir = realpathSync(commitDataDir);
+  // The governed wrapper may run under a stripped env without SESSION_DATA_DIR;
+  // recover the dataDir from the fixed `<dataDir>/bytedcli-audit/<session>` layout
+  // so the global commit lock stays addressable and the wrapper keeps working.
+  const effectiveDataDir = commitDataDir ?? bytedcliAuditDataDirFromRoot(root);
+  if (!effectiveDataDir) throw new Error('unsafe_audit_data_root');
+  const canonicalCommitDataDir = realpathSync(effectiveDataDir);
   if (requireExistingCommitRoot && !existingBytedcliAuditRoot(bytedcliAuditCommitLockRoot(canonicalCommitDataDir)))
     throw new Error('unsafe_audit_commit_root');
   if (!validInvocation(record)) throw new Error('unsafe_audit_record');

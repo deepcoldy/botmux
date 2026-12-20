@@ -1,5 +1,5 @@
 import { constants, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { withFileLockSync } from '../utils/file-lock.js';
 
 /** Reject symlinks in every path component. Preexisting authority roots must
@@ -34,6 +34,19 @@ export function bytedcliAuditCommitLockRoot(dataDir: string): string {
 }
 export function bytedcliAuditCommitLockTarget(dataDir: string): string {
   return join(bytedcliAuditCommitLockRoot(dataDir), 'commit');
+}
+
+/**
+ * Recover the dataDir from a session audit root laid out as
+ * `<dataDir>/bytedcli-audit/<sessionId>`. The governed wrapper may run with a
+ * stripped environment that does not carry SESSION_DATA_DIR, so the global
+ * commit lock must remain addressable from the root alone. Returns undefined
+ * for roots outside that layout (e.g. the host broker authority root).
+ */
+export function bytedcliAuditDataDirFromRoot(root: string): string | undefined {
+  const auditDir = dirname(root);
+  if (basename(auditDir) !== 'bytedcli-audit') return undefined;
+  return dirname(auditDir);
 }
 
 /** All current and future writers share this outer lock, including new roots. */

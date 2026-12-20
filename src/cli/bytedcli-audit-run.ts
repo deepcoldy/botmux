@@ -3,11 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:os';
 import { appendBytedcliInvocation, type BytedcliInvocationIo, type BytedcliInvocationRecord } from '../core/bytedcli-invocation-audit.js';
 import { bytedcliAuditCommand } from '../core/bytedcli-audit-command.js';
+import { bytedcliAuditDataDirFromRoot } from '../core/bytedcli-audit-lock.js';
 
 /** Observe a generated identity wrapper without taking over its identity decisions. */
 export async function runBytedcliAuditRunner(args: readonly string[], io?: BytedcliInvocationIo): Promise<number> {
   const [root, sessionId, botAppId, mode, executable, ...argv] = args;
-  const dataDir = process.env.SESSION_DATA_DIR;
+  // A governed wrapper may run with a stripped environment lacking SESSION_DATA_DIR
+  // (the wrapper contract is exercised with PATH/HOME only); recover the dataDir
+  // from the fixed `<dataDir>/bytedcli-audit/<session>` root layout.
+  const dataDir = process.env.SESSION_DATA_DIR || (root ? bytedcliAuditDataDirFromRoot(root) : undefined);
   if (!root || !sessionId || !executable || !dataDir || !['user', 'native'].includes(mode ?? '')) return 77;
   const started = Date.now();
   const base: BytedcliInvocationRecord = {
