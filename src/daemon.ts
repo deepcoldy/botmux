@@ -462,7 +462,7 @@ import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsage
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
-import { getGroupContextSettings } from './services/group-context-settings-store.js';
+import { getGroupContextSettings, groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn, captureNativeGroupContextInput } from './services/group-context-runtime.js';
 import { groupContextConversationForTurn } from './services/group-context-location.js';
@@ -31921,15 +31921,16 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
       renderedPrompt: ctx.commandTrigger ? renderCommandTriggerPrompt(ctx.commandTrigger) : undefined,
     });
     if (query === undefined) return;
-    void ensureGroupContextRecallHealth(ctx.larkAppId, () => ensureMessageRecalledEventSubscribed(ctx.larkAppId));
+    const useHistory = getGroupContextSettings(ctx.larkAppId, ctx.chatId).mode === 'history';
+    if (useHistory) void ensureGroupContextRecallHealth(ctx.larkAppId, () => ensureMessageRecalledEventSubscribed(ctx.larkAppId));
     const ds = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId));
     if (ds && sessionPromptInjection(ds) === 'none') return;
     const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? getBot(ctx.larkAppId).config.cliId;
-    const nativeInputSeqs = captureNativeGroupContextInput(ctx.larkAppId, data);
+    const nativeInputSeqs = useHistory ? captureNativeGroupContextInput(ctx.larkAppId, data) : [];
     await prepareGroupContextForTurn({
       appId: ctx.larkAppId, chatId: ctx.chatId, turnId: ctx.messageId, query,
       nativeInputSeqs,
-      createTime: Number(parsed.createTime) || Date.now(),
+      createTime: Number(data.message.create_time) || (useHistory ? Date.now() : 0),
       ...groupContextConversationForTurn(data.message, ctx),
       ...(ds ? {
         sessionId: ds.session.sessionId,
@@ -33149,7 +33150,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // text; `content` may instead be the generated workflow prompt on legacy
   // paths. Keep those two lanes separate below. A coalesced forward already
   // carries its own context, so do not prepend a quote hint for the follow-up.
-  const codexAppQuoteContext = tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
+  const progressOnly = groupContextBlocksHistory(larkAppId, chatId);
+  const codexAppQuoteContext = progressOnly || tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId));
   const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
@@ -33166,7 +33168,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 下载所有历史附件+长话题只取最旧 50 条且把 50 当精确总数的问题）。gate 已证明
   // 这是话题回复，无需再发网络探测。coalesced forward 已自带上下文不注入。仅首轮
   // — 后续 handleThreadReply 回合 CLI 已在首轮拿到该 hint，不重复注入。
-  const topicThreadContext = (!tmatesOpening && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
+  const topicThreadContext = (!progressOnly && !tmatesOpening && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
     ? buildTopicThreadContext(localeForBot(larkAppId))
     : '';
   // 话题 hint 同样前置到 codex-app 结构化 sidecar lane（与 quote hint 一致双 lane
@@ -35763,7 +35765,7 @@ async function handleThreadReplyAdmittedInner(
   const suppressForwardSeedQuoteHint = !!ctx.forwardSeedData
     && (!parsed.parentId
       || parsed.parentId === ctx.forwardSeedData.message?.message_id);
-  const quoteHint = zeroInjection || suppressForwardSeedQuoteHint ? '' : buildQuoteHint(
+  const quoteHint = zeroInjection || suppressForwardSeedQuoteHint || groupContextBlocksHistory(larkAppId, ctx.chatId) ? '' : buildQuoteHint(
     parsed,
     crossChatOrigin ? 'thread' : scope,
     crossChatOrigin?.followedRootMessageId ?? anchor,
@@ -43106,7 +43108,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // Reconcile existing enabled rooms at startup; default-off deployments
       // do not acquire an extra platform subscription as a side effect.
       if (sessionStore.listSessions().some(session => session.larkAppId === cfg.larkAppId
-          && session.chatType !== 'p2p' && getGroupContextSettings(cfg.larkAppId, session.chatId).enabled)) {
+          && session.chatType !== 'p2p' && getGroupContextSettings(cfg.larkAppId, session.chatId).enabled
+          && getGroupContextSettings(cfg.larkAppId, session.chatId).mode === 'history')) {
         void ensureGroupContextRecallHealth(cfg.larkAppId, () => ensureMessageRecalledEventSubscribed(cfg.larkAppId));
       }
     }

@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname, join } from 'node:path';
 import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
-import { listChatMessagesUntil, listThreadMessagesWithContext, listMessagesByThreadId, downloadMessageResource } from '../im/lark/client.js';
+import { getMessageThreadId, listChatMessagesUntil, listThreadMessagesWithContext, listMessagesByThreadId, downloadMessageResource } from '../im/lark/client.js';
+import { getBotOpenId } from '../bot-registry.js';
+import { readGroupProgress, saveGroupCount, type ProgressCursor } from './group-context-progress.js';
 import { parseApiMessage, createImgNumberer, extractResources, cardContentHasUpgradeFallback, resolveMergedCardContent, structuredMentionRefs, rawPlaceholderText, postMentionRefs } from '../im/lark/message-parser.js';
 import { GROUP_CONTEXT_CARD_CONTENT_VERSION } from '../im/lark/group-context-card.js';
 import { projectObservedGroupContextCard } from './group-context-card-source.js';
@@ -10,7 +12,7 @@ import { normalizeImageAttachment } from '../core/attachment-image-format.js';
 import { getGroupContextSettings } from './group-context-settings-store.js';
 import { getGroupContextHead, getGroupContextMessage, listGroupContextMessages, upsertGroupContextMessage, pruneGroupContext, type GroupContextMessageRecord } from './group-context-store.js';
 import { readPreparedGroupContext, writePreparedGroupContext, getDeliveredGroupContextSeqs, recordNativeGroupContextDelivery, type GroupContextDeliveryBinding } from './group-context-delivery-store.js';
-import { createGroupContextPreparer, type GroupContextTurnRequest } from './group-context.js';
+import { bounded, createGroupContextPreparer, type GroupContextTurnRequest } from './group-context.js';
 import type { GroupContextRenderMessage } from './group-context-render.js';
 import type { LarkAttachment } from '../types.js';
 import { logger } from '../utils/logger.js';
@@ -44,7 +46,7 @@ export interface GroupContextPublicationContext {
 }
 
 interface HistoryObservationContext extends GroupContextPublicationContext {
-  source: 'chat-history' | 'thread-history' | 'thread-fallback' | 'publication';
+  source: 'chat-history' | 'thread-history' | 'thread-fallback' | 'publication' | 'count';
 }
 
 function renderRecord(record: GroupContextMessageRecord): GroupContextRenderMessage {
@@ -79,7 +81,7 @@ function normalizeHistoryMessage(appId: string, chatId: string, message: any, hi
   const rawText = !projection && !deleted && typeof message.body?.content === 'string' ? rawPlaceholderText(message.msg_type ?? 'text', message.body.content) : undefined;
   const platformUpdateTime = Number(message.update_time);
   const updateTime = Number.isFinite(platformUpdateTime) && platformUpdateTime > 0 ? platformUpdateTime : undefined;
-  const cardObservedAt = updateTime === undefined && projection?.kind === 'conversation' && projection.turnReply
+  const cardObservedAt = context.source !== 'count' && updateTime === undefined && projection?.kind === 'conversation' && projection.turnReply
     ? groupContextCardObservationTime(getGroupContextMessage(appId, chatId, message.message_id), parsed.content, resources)
     : undefined;
   const threadId = message.thread_id || context.threadId || undefined;
@@ -107,6 +109,8 @@ function normalizeHistoryMessage(appId: string, chatId: string, message: any, hi
 }
 
 function ingestHistory(record: GroupContextRenderMessage, appId: string): boolean {
+  const settings = getGroupContextSettings(appId, record.chatId);
+  if (!settings.enabled || settings.mode !== 'history') return false;
   if ((record as ObservedMessage).needsCardProjection) return false;
   if (!record.deleted && record.cardContentVersion === GROUP_CONTEXT_CARD_CONTENT_VERSION
       && (!record.text.trim() || record.text.trim() === '[卡片]') && !record.resourceRefs?.length) return true;
@@ -120,7 +124,6 @@ function ingestHistory(record: GroupContextRenderMessage, appId: string): boolea
   if (previous && incoming.historyStartedAt && previous.observedAt > incoming.historyStartedAt
       && (previous.text !== incoming.text || JSON.stringify(previous.resourceRefs) !== JSON.stringify(incoming.resourceRefs ?? []))
       && !incoming.deleted) return false;
-  const settings = getGroupContextSettings(appId, record.chatId);
   upsertGroupContextMessage(appId, {
     messageId: record.messageId, chatId: record.chatId, rootId: record.rootId, threadId: record.threadId,
     parentId: record.parentId,
@@ -273,6 +276,7 @@ async function backfill(request: GroupContextTurnRequest, signal: AbortSignal) {
 
 function readLocal(appId: string, chatId: string) {
   const settings = getGroupContextSettings(appId, chatId);
+  if (!settings.enabled || settings.mode !== 'history') throw new Error('Group history mode changed');
   // Ingest prunes in batches. Settle retention now so a burst cannot make an
   // oldest-first bounded scan drop the newest messages beyond the row cap.
   pruneGroupContext(appId, chatId, { maxAgeMs: settings.retentionDays * 86_400_000, maxRows: settings.maxMessages });
@@ -313,7 +317,8 @@ async function resolveAttachments(request: GroupContextTurnRequest, records: Gro
     for (const record of selected) {
       const refs = record.resourceRefs ?? [];
       for (const resource of (videoPass ? refs.filter(ref => ref.type === 'video') : refs).slice(0, 5 - attachments.length)) {
-        if (signal.aborted) return { attachments, incomplete: true };
+        const settings = getGroupContextSettings(request.appId, request.chatId);
+        if (signal.aborted || !settings.enabled || settings.mode !== 'history') return { attachments, incomplete: true };
         if (!resource.key || !['image', 'file', 'video'].includes(resource.type) || (resource.type === 'video') !== videoPass) continue;
         try {
           // Never turn an API-supplied filename into a filesystem traversal.
@@ -342,10 +347,14 @@ async function resolveAttachments(request: GroupContextTurnRequest, records: Gro
   return { attachments, incomplete };
 }
 
-export const prepareGroupContextForTurn = createGroupContextPreparer({
+const prepareHistory = createGroupContextPreparer({
   settings: getGroupContextSettings,
   readPrepared: (appId, chatId, turnId, epoch) => readPreparedGroupContext(appId, chatId, turnId, undefined, epoch),
-  writePrepared: writePreparedGroupContext,
+  writePrepared: input => {
+    const settings = getGroupContextSettings(input.appId, input.chatId);
+    if (!settings.enabled || settings.mode !== 'history') throw new Error('Group history mode changed');
+    return writePreparedGroupContext(input);
+  },
   backfill,
   ingest: ingestHistory,
   readLocal,
@@ -353,6 +362,95 @@ export const prepareGroupContextForTurn = createGroupContextPreparer({
   resolveAttachments,
   timeoutMs: 3_000,
 });
+
+async function countSince(request: GroupContextTurnRequest, threadId: string | undefined, base: ProgressCursor,
+  signal: AbortSignal) {
+  const { appId, chatId, turnId, createTime } = request;
+  const messages = await listChatMessagesUntil(appId, chatId, {
+    threadId, signal, requireCompletePages: true, startTimeMs: base.time, endTimeMs: createTime + 1,
+    stopAfter: (item, seen) => item.message_id === base.id || seen >= 100_000,
+  });
+  const lower = messages.findIndex(item => item.message_id === base.id && Number(item.create_time) === base.time);
+  const upper = messages.findIndex(item => item.message_id === turnId && Number(item.create_time) === createTime);
+  if (lower < 0 || upper <= lower || createTime < base.time) throw new Error('Unverified interval');
+  for (const boundary of [messages[lower], messages[upper]]) {
+    if ((boundary.chat_id && boundary.chat_id !== chatId) || (boundary.thread_id && boundary.thread_id !== threadId)
+      || boundary.deleted || boundary.is_recalled) throw new Error('Unverified boundary');
+  }
+  const self = getBotOpenId(appId);
+  const seen = new Set<string>();
+  let earliest: number | null = null;
+  let total = 0;
+  for (const item of messages.slice(lower + 1, upper)) {
+    signal.throwIfAborted();
+    if ((item.chat_id && item.chat_id !== chatId) || (item.thread_id && item.thread_id !== threadId)) continue;
+    const time = Number(item.create_time);
+    if (!item.message_id || !Number.isSafeInteger(time) || time < base.time || time > createTime) throw new Error('Invalid interval');
+    if (seen.has(item.message_id) || item.message_id === turnId || item.message_id === base.id) continue;
+    seen.add(item.message_id);
+    if (item.deleted || item.is_recalled || item.sender?.id === appId || (self && item.sender?.id === self)) continue;
+    let record = normalizeHistoryMessage(appId, chatId, item, 0, { source: 'count' });
+    if (!record || isGroupContextNoise(record)) continue;
+    if (record.needsCardProjection || isUnavailableGroupContextCard(record) ||
+        (record.msgType === 'interactive' && cardContentHasUpgradeFallback(record.text))) {
+      const detail = await resolveMergedCardContent(appId, item.message_id, createImgNumberer(), { signal });
+      if (!detail) throw new Error('Unresolved card');
+      record = normalizeHistoryMessage(appId, chatId, { ...item, body: { content: detail.structuredContent } }, 0, { source: 'count' });
+      if (!record || isGroupContextNoise(record)) continue;
+      if (record.needsCardProjection || isUnavailableGroupContextCard(record) || cardContentHasUpgradeFallback(record.text)) {
+        throw new Error('Unverified card');
+      }
+    }
+    total++;
+    earliest = earliest === null ? time : Math.min(earliest, time);
+  }
+  return { total, earliest };
+}
+
+export async function prepareGroupContextForTurn(request: GroupContextTurnRequest) {
+  const { appId, chatId, turnId, createTime, epoch } = request;
+  const settings = getGroupContextSettings(appId, chatId);
+  if (!settings.enabled) return undefined;
+  if (settings.mode === 'history') {
+    try { return await prepareHistory(request); }
+    catch (error) {
+      const current = getGroupContextSettings(appId, chatId);
+      if (!current.enabled || current.mode !== 'history') return undefined;
+      throw error;
+    }
+  }
+  const dataDir = config.session.dataDir;
+  const existing = readPreparedGroupContext(appId, chatId, turnId, dataDir, epoch);
+  if (existing) return existing;
+  const topic = !!request.threadId || (request.rootId !== turnId && (request.scope === 'thread' || !!request.rootId));
+  const threadId = request.threadId ?? (topic && request.rootId
+    ? await bounded(signal => getMessageThreadId(appId, request.rootId!, { signal }), 1500).catch(() => null) : undefined);
+  if ((topic && !threadId) || request.scope === 'all' || !Number.isSafeInteger(createTime) || createTime <= 0) return undefined;
+  const scope = threadId ? `thread:${threadId}` : 'main';
+  const key = { appId, chatId, scope };
+  const generation = settings.progressGeneration ?? '';
+  const stored = readGroupProgress(dataDir, key);
+  const previous = stored?.generation === generation ? stored : undefined;
+  const base = previous?.confirmed_id && previous.confirmed_time
+    ? { id: previous.confirmed_id, time: previous.confirmed_time } : null;
+  const count = base ? await bounded(signal => countSince(request, threadId ?? undefined, base, signal), 3000)
+    .catch(() => undefined) : undefined;
+  const current = getGroupContextSettings(appId, chatId);
+  if (!current.enabled || current.mode === 'history' || current.progressGeneration !== settings.progressGeneration) return undefined;
+  const winner = readPreparedGroupContext(appId, chatId, turnId, dataDir, epoch);
+  if (winner) return winner;
+  const saved = saveGroupCount(dataDir, key, generation, base, { id: turnId, time: createTime }, count);
+  const verified = saved && count;
+  const earliest = verified && count.earliest !== null
+    ? `，最早 ${new Date(count.earliest).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}` : '';
+  const cached = saved && previous?.total ? `（上次统计 ${previous.total} 条）` : '';
+  const description = verified ? `新增 ${count.total} 条${earliest}` : `新增条数未核实${cached}`;
+  return writePreparedGroupContext({ appId, chatId, turnId, createdAt: Date.now(), epoch,
+    body: `<shared_group_context>${topic ? '本话题' : '本群顶层'}自上次提示后${description}。未提供历史原文；请勿调用 history/quoted，缺少关键信息时请用户补充。</shared_group_context>`,
+    includedSeqs: [], throughSeq: 0, incomplete: !verified,
+    progress: { scope, base, time: createTime, generation, advance: saved && (!base || !!count) },
+  }, dataDir);
+}
 
 /** Capture the version actually present in the admitted input, never a later
  * version fetched after backfill or at completion. A mismatch repeats safely. */
@@ -384,7 +482,9 @@ export function captureNativeGroupContextInput(appId: string, data: any): number
 export function observePublishedGroupMessage(appId: string, message: any, authorOrigin?: GroupContextDeliveryBinding,
   context: GroupContextPublicationContext = {}): void {
   const chatId = message?.chat_id;
-  if (typeof chatId !== 'string' || !getGroupContextSettings(appId, chatId).enabled) return;
+  if (typeof chatId !== 'string') return;
+  const settings = getGroupContextSettings(appId, chatId);
+  if (!settings.enabled || settings.mode !== 'history') return;
   try {
     const normalized = normalizeHistoryMessage(appId, chatId, {
       ...message,

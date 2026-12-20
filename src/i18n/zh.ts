@@ -1432,6 +1432,8 @@ export const messages: Record<string, string> = {
   'cmd.context_sharing.no_owner': '⚠️ 本机器人未配置 allowedUsers（无 owner），不能修改群上下文共享设置。请先在 Dashboard 或部署机器上配置管理员。',
   'cmd.context_sharing.not_admin': '⛔ 仅真人 owner / allowedUsers 可查看或修改群上下文共享设置；普通对话授权和机器人身份不适用。',
   'cmd.context_sharing.usage': '用法：/context-sharing on | off | status',
+  'cmd.context_sharing.progress_on': '群上下文共享：已开启（仅进度）。每个机器人按群顶层和话题分别记录进度，唤醒时只提示新增条数和最早时间，不缓存聊天正文。未验证客户端不落盘时，history 和 quoted 不提供原文或附件。旧缓存不会自动删除。',
+  'cmd.context_sharing.progress_off': '群上下文共享：已关闭。开启后只记录进度，唤醒时提示新增条数和最早时间。',
   'cmd.context_sharing.unexpected_arguments': '/context-sharing 不接受额外参数：{value}\n用法：/context-sharing on | off | status',
   'cmd.context_sharing.invalid_chat': '⚠️ /context-sharing 只能用于真实飞书群聊，API 虚拟会话不支持。',
   'cmd.context_sharing.chat_lookup_failed': '⚠️ 暂时无法确认群聊类型，未修改设置。请稍后重试。',

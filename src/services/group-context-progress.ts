@@ -1,0 +1,97 @@
+import { chmodSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
+
+interface ProgressKey {
+  appId: string;
+  chatId: string;
+  scope: string;
+}
+
+export interface ProgressCursor {
+  id: string;
+  time: number;
+}
+
+export interface ProgressSnapshot {
+  generation: string;
+  advance: boolean;
+  scope: string;
+  base: ProgressCursor | null;
+  time: number;
+}
+
+interface ProgressRow {
+  generation: string;
+  confirmed_id: string | null;
+  confirmed_time: number | null;
+  counted_id: string | null;
+  counted_time: number | null;
+  total: number | null;
+  earliest: number | null;
+  verified: number;
+}
+
+function withProgress<Result>(dataDir: string, operation: (db: DatabaseSyncLike) => Result): Result {
+  const directory = join(dataDir, 'group-context-progress');
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const path = join(directory, 'progress.db');
+  const db = openDatabaseSyncOrThrow(path);
+  try {
+    chmodSync(path, 0o600);
+    db.exec(`PRAGMA busy_timeout = 1500;
+      CREATE TABLE IF NOT EXISTS progress (
+        app TEXT NOT NULL, chat TEXT NOT NULL, scope TEXT NOT NULL, generation TEXT NOT NULL,
+        confirmed_id TEXT, confirmed_time INTEGER, counted_id TEXT, counted_time INTEGER,
+        total INTEGER, earliest INTEGER, verified INTEGER NOT NULL,
+        PRIMARY KEY (app, chat, scope)
+      ) WITHOUT ROWID`);
+    return operation(db);
+  } finally { db.close(); }
+}
+
+export function readGroupProgress(dataDir: string, key: ProgressKey): ProgressRow | undefined {
+  return withProgress(dataDir, db => db.prepare('SELECT * FROM progress WHERE app=? AND chat=? AND scope=?')
+    .get(key.appId, key.chatId, key.scope) as ProgressRow | undefined);
+}
+
+export function saveGroupCount(dataDir: string, key: ProgressKey, generation: string, base: ProgressCursor | null,
+  upper: ProgressCursor, count?: { total: number; earliest: number | null }): boolean {
+  return withProgress(dataDir, db => {
+    const params = [key.appId, key.chatId, key.scope];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(`INSERT INTO progress (app, chat, scope, generation, verified) VALUES (?, ?, ?, ?, 0)
+        ON CONFLICT(app,chat,scope) DO UPDATE SET generation=excluded.generation, confirmed_id=NULL,
+        confirmed_time=NULL, counted_id=NULL, counted_time=NULL, total=NULL, earliest=NULL, verified=0
+        WHERE generation<>excluded.generation`).run(...params, generation);
+      const row = db.prepare('SELECT * FROM progress WHERE app=? AND chat=? AND scope=?').get(...params) as ProgressRow;
+      const matches = row.confirmed_id === (base?.id ?? null) && row.confirmed_time === (base?.time ?? null);
+      if (matches && (row.counted_time === null || row.counted_time <= upper.time)) {
+        if (count) {
+          db.prepare(`UPDATE progress SET counted_id=?, counted_time=?, total=?, earliest=?, verified=1
+            WHERE app=? AND chat=? AND scope=?`).run(upper.id, upper.time, count.total, count.earliest, ...params);
+        } else {
+          db.prepare('UPDATE progress SET verified=0 WHERE app=? AND chat=? AND scope=?').run(...params);
+        }
+      }
+      db.exec('COMMIT');
+      return matches;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  });
+}
+
+export function confirmGroupProgress(dataDir: string, input: { appId: string; chatId: string; turnId: string }, snapshot: ProgressSnapshot): void {
+  if (!snapshot.advance) return;
+  withProgress(dataDir, db => {
+    db.prepare(`UPDATE progress SET confirmed_id=?, confirmed_time=?, counted_id=?, counted_time=?,
+      total=0, earliest=NULL, verified=1 WHERE app=? AND chat=? AND scope=?
+      AND generation=? AND ((confirmed_id IS ? AND confirmed_time IS ?)
+        OR (confirmed_time >= ? AND confirmed_time < ?))`)
+      .run(input.turnId, snapshot.time, input.turnId, snapshot.time, input.appId, input.chatId, snapshot.scope,
+        snapshot.generation, snapshot.base?.id ?? null, snapshot.base?.time ?? null, snapshot.base?.time ?? null, snapshot.time);
+  });
+}

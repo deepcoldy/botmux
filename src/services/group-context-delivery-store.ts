@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { config } from '../config.js';
 import type { LarkAttachment } from '../types.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
+import { confirmGroupProgress, type ProgressSnapshot } from './group-context-progress.js';
+import { getGroupContextSettings } from './group-context-settings-store.js';
 
 const RETENTION_MS = 30 * 86_400_000;
 const MAX_BUNDLES = 1_000;
@@ -13,6 +15,7 @@ const MAX_INCLUDED_SEQS = 10_000;
  * coverage means provided to a completed turn, never read or understood. */
 
 export interface PreparedGroupContext {
+  progress?: ProgressSnapshot;
   appId: string;
   chatId: string;
   turnId: string;
@@ -276,7 +279,7 @@ export function planGroupContextDispatch(
 ): { dispatch: PreparedGroupContextDispatch; recorded: boolean } | undefined {
   try {
     validateBinding(input);
-    return withStore(dataDir, false, (db, now) => {
+    return withStore(dataDir, input, false, (db, now) => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row) return undefined;
       const prepared = decodeRow(row);
@@ -306,7 +309,7 @@ export function recordGroupContextDispatch(
 ): PreparedGroupContextDispatch | undefined {
   try {
     validateBinding(input);
-    return withStore(dataDir, false, (db, now) => {
+    return withStore(dataDir, input, false, (db, now) => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row) return undefined;
       const prepared = decodeRow(row);
@@ -421,6 +424,7 @@ function normalizePrepared(value: unknown): PreparedGroupContext {
     }));
   }
   const prepared: PreparedGroupContext = {
+    ...(input.progress ? { progress: input.progress } : {}),
     appId: input.appId, chatId: input.chatId, turnId: input.turnId,
     createdAt: input.createdAt, body: input.body,
     includedSeqs,
@@ -539,11 +543,44 @@ function seedConfirmedSources(db: DatabaseSyncLike): void {
   }
 }
 
-/** SQLite serializes first-write/bind/confirm across processes. Handles are closed
- * after every operation so persisted state is authoritative after a restart.
- * Expired input and coverage are removed on every access. A 1,000-bundle cap,
- * 512 KB payload cap and bounded identities also cap retained storage. */
-function withStore<T>(dataDir: string, create: boolean, operation: (db: DatabaseSyncLike, now: number) => T): T | undefined {
+const transientStores = new Map<string, { db: DatabaseSyncLike; generations: Map<string, string> }>();
+
+export function resetTransientGroupContextForTest(dataDir: string): void {
+  transientStores.get(dataDir)?.db.close();
+  transientStores.delete(dataDir);
+}
+
+function withStore<T>(dataDir: string, key: { appId: string; chatId: string }, create: boolean,
+  operation: (db: DatabaseSyncLike, now: number) => T): T | undefined {
+  const settings = getGroupContextSettings(key.appId, key.chatId, dataDir);
+  if (settings.enabled && settings.mode !== 'history') {
+    let store = transientStores.get(dataDir);
+    if (!store) {
+      if (!create) return undefined;
+      const db = openDatabaseSyncOrThrow(':memory:');
+      db.exec('PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;');
+      ensureSchema(db);
+      store = { db, generations: new Map() };
+      transientStores.set(dataDir, store);
+    }
+    const transient = store.db;
+    const generation = settings.progressGeneration ?? '';
+    if (store.generations.get(key.chatId) !== generation) {
+      transient.prepare('DELETE FROM prepared_contexts WHERE chat_id=?').run(key.chatId);
+      store.generations.set(key.chatId, generation);
+    }
+    transient.exec('BEGIN IMMEDIATE');
+    try {
+      const now = Date.now();
+      transient.prepare('DELETE FROM prepared_contexts WHERE expires_at <= ?').run(now);
+      const result = operation(transient, now);
+      transient.exec('COMMIT');
+      return result;
+    } catch (error) {
+      transient.exec('ROLLBACK');
+      throw error;
+    }
+  }
   const dir = join(dataDir, 'group-context-delivery');
   const path = join(dir, 'store.db');
   if (!create && !existsSync(path)) return undefined;
@@ -596,7 +633,10 @@ function selectPrepared(
  * Throws on invalid data or persistence failure; callers can omit context safely. */
 export function writePreparedGroupContext(input: PreparedGroupContext, dataDir: string = config.session.dataDir): PreparedGroupContext {
   const prepared = normalizePrepared(input);
-  return withStore(dataDir, true, (db, now) => {
+  const settings = getGroupContextSettings(input.appId, input.chatId, dataDir);
+  if (!!input.progress !== (settings.enabled && settings.mode !== 'history') ||
+      (input.progress && input.progress.generation !== (settings.progressGeneration ?? ''))) throw new Error('Group progress mode changed');
+  return withStore(dataDir, prepared, true, (db, now) => {
     const existing = selectPrepared(db, prepared.appId, prepared.chatId, prepared.turnId, prepared.epoch ?? '');
     if (existing) return decodeRow(existing);
     const createdAt = Math.min(prepared.createdAt, now);
@@ -621,7 +661,7 @@ export function writePreparedGroupContext(input: PreparedGroupContext, dataDir: 
 export function hasPreparedGroupContext(appId: string, chatId: string, turnId: string, dataDir: string = config.session.dataDir): boolean {
   try {
     validateIdentity(appId, chatId, turnId);
-    return withStore(dataDir, false, db => {
+    return withStore(dataDir, { appId, chatId }, false, db => {
       const row = db.prepare('SELECT 1 AS present FROM prepared_contexts WHERE app_id = ? AND chat_id = ? AND turn_id = ? LIMIT 1')
         .get(appId, chatId, turnId) as { present: number } | undefined;
       return !!row;
@@ -635,7 +675,7 @@ export function readPreparedGroupContext(appId: string, chatId: string, turnId: 
   try {
     validateIdentity(appId, chatId, turnId);
     if (expectedEpoch !== undefined) validateIdentity(expectedEpoch);
-    return withStore(dataDir, false, db => {
+    return withStore(dataDir, { appId, chatId }, false, db => {
       const row = selectPrepared(db, appId, chatId, turnId, expectedEpoch);
       return row ? decodeRow(row) : undefined;
     });
@@ -648,7 +688,7 @@ export function readPreparedGroupContext(appId: string, chatId: string, turnId: 
  * Binding never covers sources. A conflicting retry cannot change the consumer. */
 export function bindGroupContextDelivery(input: GroupContextDeliveryBinding, dataDir: string = config.session.dataDir): void {
   validateBinding(input);
-  const bound = withStore(dataDir, false, db => {
+  const bound = withStore(dataDir, input, false, db => {
     const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
     if (!row) throw new Error('Prepared group context is missing');
     const prepared = decodeRow(row);
@@ -672,7 +712,7 @@ export function readGroupContextDeliveryBinding(appId: string, chatId: string, t
   try {
     validateIdentity(appId, chatId, turnId);
     if (expectedEpoch !== undefined) validateIdentity(expectedEpoch);
-    return withStore(dataDir, false, db => {
+    return withStore(dataDir, { appId, chatId }, false, db => {
       const row = selectPrepared(db, appId, chatId, turnId, expectedEpoch);
       if (!row) return undefined;
       decodeRow(row);
@@ -691,7 +731,7 @@ export function readGroupContextDeliveryBinding(appId: string, chatId: string, t
 export function confirmGroupContextDelivery(input: GroupContextDeliveryBinding, dataDir: string = config.session.dataDir): boolean {
   try {
     validateBinding(input);
-    return withStore(dataDir, false, (db, now) => {
+    return withStore(dataDir, input, false, (db, now) => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row) return false;
       decodeRow(row);
@@ -701,6 +741,7 @@ export function confirmGroupContextDelivery(input: GroupContextDeliveryBinding, 
           WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ? AND session_id = ? AND epoch = ?`)
           .run(now, input.appId, input.chatId, input.turnId, row.snapshot_epoch, input.sessionId, input.epoch);
         const prepared = decodeRow(row);
+        if (prepared.progress && prepared.dispatch?.body === prepared.body) confirmGroupProgress(dataDir, input, prepared.progress);
         // Repeated coverage of an already consumed input is idempotent.
         recordConfirmedSources(db, row, [...deliveredSeqs(row, prepared), ...(prepared.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)]);
       }
@@ -725,7 +766,7 @@ export function confirmGroupContextNativeInput(
     validateBinding(input);
     if (!validInteger(input.workerGeneration, 1)) return false;
     const normalizedProof = normalizeProof(proof);
-    return withStore(dataDir, false, (db, now) => {
+    return withStore(dataDir, input, false, (db, now) => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row) return false;
       decodeRow(row);
@@ -738,6 +779,7 @@ export function confirmGroupContextNativeInput(
             input.sessionId, input.epoch, input.workerGeneration);
         if (Number(result.changes) !== 1) return false;
         const prepared = decodeRow(row);
+        if (prepared.progress && prepared.dispatch?.body === prepared.body) confirmGroupProgress(dataDir, input, prepared.progress);
         recordConfirmedSources(db, row, [...deliveredSeqs(row, prepared), ...(prepared.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)]);
       }
       return true;
@@ -754,7 +796,7 @@ export function readGroupContextDeliveryReceipt(
   try {
     validateIdentity(appId, chatId, turnId);
     if (expectedEpoch !== undefined) validateIdentity(expectedEpoch);
-    return withStore(dataDir, false, db => {
+    return withStore(dataDir, { appId, chatId }, false, db => {
       const row = selectPrepared(db, appId, chatId, turnId, expectedEpoch);
       if (!row) return undefined;
       decodeRow(row);
@@ -779,7 +821,7 @@ export function bindGroupContextWorkerGeneration(
   try {
     validateBinding(input);
     if (!validInteger(workerGeneration, 1)) return undefined;
-    return withStore(dataDir, false, db => {
+    return withStore(dataDir, input, false, db => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row || !bindingMatches(row, input)) return undefined;
       decodeRow(row);
@@ -816,7 +858,7 @@ export function promoteGroupContextDeliveryEpoch(
     if (!source || source[0] !== input.sessionId || source[2] !== `fresh:${input.turnId}`) return undefined;
     if (input.workerGeneration !== workerGeneration && !(input.workerGeneration === 0 && workerGeneration === 1)) return undefined;
     const epoch = JSON.stringify([source[0], source[1], nativeSessionId]);
-    return withStore(dataDir, false, db => {
+    return withStore(dataDir, input, false, db => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row || !bindingMatches(row, input) || rowCovers(row)) return undefined;
       decodeRow(row);
@@ -841,7 +883,7 @@ export function recordNativeGroupContextDelivery(
   try {
     validateBinding(input);
     const normalized = normalizeNativeSeqs(seqs);
-    return withStore(dataDir, false, db => {
+    return withStore(dataDir, input, false, db => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch, true);
       if (!row) return false;
       decodeRow(row);
@@ -871,7 +913,7 @@ export function recordNativeGroupContextDelivery(
 export function getDeliveredGroupContextSeqs(appId: string, chatId: string, sessionId: string, epoch: string, dataDir: string = config.session.dataDir): number[] {
   try {
     validateIdentity(appId, chatId, sessionId, epoch);
-    return withStore(dataDir, false, db => {
+    return withStore(dataDir, { appId, chatId }, false, db => {
       const rows = db.prepare(`SELECT * FROM prepared_contexts
         WHERE app_id = ? AND chat_id = ? AND session_id = ? AND epoch = ? AND (confirmed_at IS NOT NULL OR native_consumed_at IS NOT NULL)`)
         .all(appId, chatId, sessionId, epoch) as StoredContext[];

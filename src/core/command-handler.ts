@@ -8043,6 +8043,10 @@ export async function handleCommand(
           break;
         }
 
+        if (result.settings.mode !== 'history') {
+          await sessionReply(rootId, t(result.settings.enabled ? 'cmd.context_sharing.progress_on' : 'cmd.context_sharing.progress_off', undefined, loc));
+          break;
+        }
         if (result.kind === 'status') {
           const recallNote = t(`cmd.context_sharing.recall.${result.recall.state}`, undefined, loc)
             + (result.recall.stale ? `\n${t('cmd.context_sharing.recall.stale', undefined, loc)}` : '');

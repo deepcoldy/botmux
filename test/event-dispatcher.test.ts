@@ -2235,7 +2235,7 @@ describe('Lark event dispatcher — durable primary processor', () => {
   });
 
   it('persists recalled-message events before applying the local tombstone', async () => {
-    setGroupContextSettingsResolver(() => ({ enabled: true, maxContextChars: 4000 }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const, maxContextChars: 4000 }));
     try {
       const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
       const persistPrimaryGroupContextRecall = vi.fn(async () => undefined);
@@ -18879,7 +18879,7 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     gcDataDir = pathJoin(osTmpdir(), `botmux-gc-dispatch-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     await realMkdir(pathJoin(gcDataDir, 'group-context'), { recursive: true });
     vi.stubEnv('SESSION_DATA_DIR', gcDataDir);
-    setGroupContextSettingsResolver(() => ({ enabled: true, maxContextChars: 4000 }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const, maxContextChars: 4000 }));
     mockGetChatModeStrict.mockReset().mockResolvedValue('group');
     mockGetCachedChatMode.mockReset().mockReturnValue(undefined);
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
@@ -18901,7 +18901,7 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     const chatId = 'oc_group_context_acceptance';
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always' });
     mockReadFileSync.mockImplementation((path: unknown) => String(path).endsWith('group-context-settings.json')
-      ? JSON.stringify({ schemaVersion: 1, configs: { [chatId]: { enabled: true, maxContextChars: 8000, retentionDays: 30, maxMessages: 10000 } } })
+      ? JSON.stringify({ schemaVersion: 1, configs: { [chatId]: { enabled: true, mode: 'history', maxContextChars: 8000, retentionDays: 30, maxMessages: 10000 } } })
       : '[]');
     await realMkdir(pathJoin(gcDataDir, 'group-context-delivery'), { recursive: true });
     const now = Date.now();

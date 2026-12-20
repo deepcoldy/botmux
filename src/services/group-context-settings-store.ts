@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { config } from '../config.js';
@@ -16,6 +17,8 @@ const GROUP_CHAT_ID_PATTERN = /^oc_[a-zA-Z0-9_-]+$/;
 
 export interface GroupContextSettings {
   enabled: boolean;
+  mode?: 'progress' | 'history';
+  progressGeneration?: string;
   maxContextChars: number;
   retentionDays: number;
   maxMessages: number;
@@ -80,6 +83,8 @@ function isIntegerInRange(value: unknown, minimum: number, maximum: number): val
 
 function validateSettings(value: unknown, label: string): asserts value is GroupContextSettings {
   if (!isRecord(value)) throw new Error(`${label} must be an object`);
+  if (value.mode !== undefined && value.mode !== 'progress' && value.mode !== 'history') throw new Error(`${label}.mode is invalid`);
+  if (value.progressGeneration !== undefined && typeof value.progressGeneration !== 'string') throw new Error(`${label}.progressGeneration is invalid`);
   if (typeof value.enabled !== 'boolean') throw new Error(`${label}.enabled must be a boolean`);
   if (!isIntegerInRange(value.maxContextChars, 1_000, 100_000)) {
     throw new Error(`${label}.maxContextChars must be an integer between 1000 and 100000`);
@@ -156,9 +161,20 @@ export function getGroupContextSettings(
   }
 }
 
+export function groupContextBlocksHistory(appId: string, chatId: string, dataDir: string = config.session.dataDir): boolean {
+  if (!GROUP_CHAT_ID_PATTERN.test(chatId)) return false;
+  try {
+    const path = groupContextSettingsStorePath(dataDir);
+    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    const settings = registry.configs[chatId];
+    return !!settings?.enabled && settings.mode !== 'history';
+  } catch { return true; }
+}
+
 function validatePatch(patch: Partial<GroupContextSettings>): void {
   if (!isRecord(patch)) throw new Error('group context settings patch must be an object');
-  const supported = new Set(['enabled', 'maxContextChars', 'retentionDays', 'maxMessages']);
+  const supported = new Set(['enabled', 'mode', 'maxContextChars', 'retentionDays', 'maxMessages']);
+  if (Object.hasOwn(patch, 'mode') && patch.mode !== 'progress' && patch.mode !== 'history') throw new Error('invalid group context mode');
   for (const key of Object.keys(patch)) {
     if (!supported.has(key)) throw new Error(`unsupported group context setting: ${key}`);
   }
@@ -191,10 +207,11 @@ export async function setGroupContextSettings(
       let result!: GroupContextSettings;
       await withFileLock(path, async () => {
         const registry = readRegistry(path);
-        result = {
-          ...(registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS),
-          ...patch,
-        };
+        const previous = registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS;
+        result = { ...previous, ...patch };
+        if (previous.enabled && (!result.enabled || (previous.mode === 'history') !== (result.mode === 'history'))) {
+          result.progressGeneration = randomUUID();
+        }
         registry.configs[chatId] = result;
         writeRegistry(path, registry);
         if (registrySnapshot?.path === path) registrySnapshot.publish?.(registry);

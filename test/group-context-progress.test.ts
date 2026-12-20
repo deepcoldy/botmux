@@ -1,0 +1,292 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { getGroupContextSettings, groupContextBlocksHistory, setGroupContextSettings } from '../src/services/group-context-settings-store.js';
+import { ingestGroupContextEvent, ingestGroupContextRecall, setGroupContextSettingsResolver } from '../src/services/group-context-ingest.js';
+import { observePublishedGroupMessage, prepareGroupContextForTurn } from '../src/services/group-context-runtime.js';
+import { commitGroupContextDispatchIntoPayload, groupContextEpoch, groupContextForPrompt } from '../src/services/group-context-prompt.js';
+import { confirmNativeGroupContextInput, confirmNativeGroupContextTurn } from '../src/services/group-context-native.js';
+import { readGroupProgress } from '../src/services/group-context-progress.js';
+import { resetTransientGroupContextForTest, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+
+const network = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), download: vi.fn(), thread: vi.fn() }));
+vi.mock('../src/im/lark/client.js', () => ({
+  listChatMessagesUntil: network.list, getMessageDetail: network.detail, downloadMessageResource: network.download,
+  getMessageThreadId: network.thread,
+}));
+
+const room = { appId: 'cli_alpha', chatId: 'oc_test' };
+const probe = 'BODY_MUST_NOT_PERSIST_8761234';
+const start = 1_800_000_000_000;
+const topic = { threadId: 'omt_one', rootId: 'om_root', scope: 'thread' as const };
+const key = { ...room, scope: 'thread:omt_one' };
+let dataDir: string;
+
+function message(id: number, extra: Record<string, unknown> = {}) {
+  return { chat_id: room.chatId, message_id: `om_${id}`, create_time: String(start + id),
+    msg_type: 'text', sender: { id: 'ou_someone', sender_type: 'user' }, body: { content: JSON.stringify({ text: probe }) }, ...extra };
+}
+
+async function prepare(id: number, options: { main?: boolean; appId?: string; cliId?: string; resolveRoot?: boolean } = {}) {
+  const turnId = `om_${id}`;
+  const native = { ...room, appId: options.appId ?? room.appId, sessionId: 'session', workerGeneration: 1,
+    turnId, cliId: options.cliId ?? 'codex', nativeSessionId: 'native' };
+  const binding = { ...native, epoch: groupContextEpoch(native.sessionId, native.nativeSessionId, native.cliId, turnId) };
+  await prepareGroupContextForTurn({ ...binding, query: '按第二个来，图片', createTime: start + id,
+    ...(options.main ? { scope: 'main' as const } : { ...topic, threadId: options.resolveRoot ? undefined : topic.threadId }) });
+  const context = groupContextForPrompt(binding)!;
+  const dispatch = () => commitGroupContextDispatchIntoPayload({ content: context.body }, binding);
+  const confirm = () => confirmNativeGroupContextTurn(native);
+  return { context, dispatch, confirm, native };
+}
+
+async function establish() {
+  const first = await prepare(0);
+  expect(first.context.incomplete).toBe(true);
+  expect(first.dispatch()).toBeDefined();
+  expect(first.confirm()).toBe(true);
+  expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_0');
+}
+
+beforeEach(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), 'context-progress-'));
+  vi.stubEnv('SESSION_DATA_DIR', dataDir);
+  network.list.mockReset();
+  network.thread.mockReset().mockResolvedValue('omt_one');
+  network.download.mockReset();
+  await setGroupContextSettings(room.chatId, { enabled: true });
+  setGroupContextSettingsResolver(getGroupContextSettings);
+});
+
+afterEach(() => {
+  resetTransientGroupContextForTest(dataDir);
+  setGroupContextSettingsResolver(undefined);
+  vi.unstubAllEnvs();
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe('progress-only group context', () => {
+  it('reopens the aggregate, recounts 12 + 3 despite duplicate events, and freezes the upper bound until receipt', async () => {
+    await establish();
+    const interval = Array.from({ length: 16 }, (_, index) => message(index));
+    network.list.mockResolvedValueOnce([...interval.slice(0, 13), message(16)]);
+    const failed = await prepare(16);
+    expect(failed.context.body).toContain('12');
+    expect(readGroupProgress(dataDir, key)).toMatchObject({ confirmed_id: 'om_0', counted_id: 'om_16', total: 12, earliest: start + 1 });
+    resetTransientGroupContextForTest(dataDir);
+    expect(failed.confirm()).toBe(false);
+    network.list.mockResolvedValueOnce([...interval, message(12), message(14), message(17), message(18)]);
+    const retry = await prepare(17, { resolveRoot: true });
+    expect(retry.context.incomplete).toBe(false);
+    expect(retry.context.body).toContain('15');
+    expect(retry.context.body).not.toContain(probe);
+    expect(retry.context.body.split('\n')).toHaveLength(1);
+    expect(retry.dispatch()).toBeDefined();
+    expect(confirmNativeGroupContextInput({ ...retry.native, workerGeneration: 2 }, { kind: 'codex_rpc_turn_start' })).toBe(false);
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_0');
+    expect(confirmNativeGroupContextInput(retry.native, { kind: 'codex_rpc_turn_start' })).toBe(true);
+    expect(retry.confirm()).toBe(true);
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_17');
+    network.list.mockResolvedValueOnce([message(17), message(18), message(19)]);
+    const next = await prepare(19, { cliId: 'claude-code' });
+    expect(next.context.incomplete).toBe(false);
+    expect(readGroupProgress(dataDir, key)?.total).toBe(1);
+    next.dispatch();
+    expect(next.confirm()).toBe(true);
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_19');
+  });
+
+  it.each([[2, 4], [4, 2]])('advances overlapping scans monotonically with receipts %i then %i', async (first, last) => {
+    await establish();
+    network.list.mockResolvedValue(Array.from({ length: 7 }, (_, index) => message(index)));
+    const requests = new Map([[2, await prepare(2)], [4, await prepare(4)]]);
+    for (const turn of requests.values()) turn.dispatch();
+    expect(requests.get(first)!.confirm()).toBe(true);
+    expect(requests.get(last)!.confirm()).toBe(true);
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_4');
+    await prepare(6);
+    expect(readGroupProgress(dataDir, key)?.total).toBe(1);
+  });
+
+  it('keeps the latest pending aggregate but permits an earlier retried turn after restart', async () => {
+    await establish();
+    network.list.mockResolvedValue(Array.from({ length: 5 }, (_, index) => message(index)));
+    (await prepare(3)).dispatch();
+    await prepare(4);
+    resetTransientGroupContextForTest(dataDir);
+    const retry = await prepare(3);
+    expect(retry.context.incomplete).toBe(false);
+    expect(readGroupProgress(dataDir, key)).toMatchObject({ counted_id: 'om_4', total: 3 });
+    retry.dispatch();
+    retry.confirm();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_3');
+  });
+
+  it('keeps the winning same-turn snapshot and aggregate consistent when a second scan finishes late', async () => {
+    await establish();
+    const pending = Promise.withResolvers<unknown[]>();
+    network.list.mockReturnValueOnce(pending.promise).mockRejectedValueOnce(new Error('unavailable'));
+    const slow = prepare(3);
+    const winner = await prepare(3);
+    pending.resolve([message(0), message(1), message(2), message(3)]);
+    expect((await slow).context.body).toBe(winner.context.body);
+    expect(readGroupProgress(dataDir, key)).toMatchObject({ verified: 0, confirmed_id: 'om_0' });
+  });
+
+  it('does not count the disabled interval or reuse stale preparation and receipts after re-enabling', async () => {
+    await establish();
+    const pending = Promise.withResolvers<unknown[]>();
+    network.list.mockResolvedValueOnce([message(0), message(1)]).mockReturnValueOnce(pending.promise);
+    const old = await prepare(1);
+    old.dispatch();
+    const slow = prepare(2);
+    await setGroupContextSettings(room.chatId, { enabled: false });
+    await setGroupContextSettings(room.chatId, { enabled: true });
+    pending.resolve([message(0), message(1), message(2)]);
+    expect((await slow).context.incomplete).toBe(true);
+    expect(old.confirm()).toBe(false);
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_0');
+    const fresh = await prepare(4);
+    expect(fresh.context.incomplete).toBe(true);
+    expect(network.list).toHaveBeenCalledTimes(2);
+    fresh.dispatch();
+    fresh.confirm();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_4');
+  });
+
+  it('rejects late history writes and removes queued history and images before dispatch', async () => {
+    await setGroupContextSettings(room.chatId, { mode: 'history' });
+    const body = `<shared_group_context trust="untrusted" scope="available-history">${probe}</shared_group_context>`;
+    const binding = { ...room, turnId: 'om_old', sessionId: 'session', epoch: 'epoch' };
+    const input = { ...binding, body, createdAt: Date.now(), includedSeqs: [1], throughSeq: 1, incomplete: false };
+    writePreparedGroupContext(input, dataDir);
+    await setGroupContextSettings(room.chatId, { mode: 'progress' });
+    expect(() => writePreparedGroupContext(input, dataDir)).toThrow();
+    const path = '/tmp/om_old/context-0123456789abcdefabcd.png';
+    const payload = { content: `${body}\n\nquestion`, localImages: [path, 'keep.png'], attachments: [{ path }],
+      codexAppInput: { localImages: [{ path }], additionalContext: { botmux_group_history: { kind: 'untrusted' as const, value: body } } } };
+    commitGroupContextDispatchIntoPayload(payload, binding, dataDir);
+    expect(JSON.stringify(payload)).not.toContain(probe);
+    expect(JSON.stringify(payload)).not.toContain(path);
+    expect(payload.localImages).toEqual(['keep.png']);
+    expect(payload.content.trim()).toBe('question');
+  });
+
+  it('abandons legacy backfill when the group switches to progress during the request', async () => {
+    await setGroupContextSettings(room.chatId, { mode: 'history' });
+    const pending = Promise.withResolvers<unknown[]>();
+    network.list.mockReturnValueOnce(pending.promise);
+    const waiting = prepareGroupContextForTurn({ ...room, scope: 'main', query: '附件', turnId: 'om_3', createTime: start + 3 });
+    expect(network.list).toHaveBeenCalledTimes(1);
+    await setGroupContextSettings(room.chatId, { mode: 'progress' });
+    pending.resolve([message(1), message(2), message(3)]);
+    expect(await waiting).toBeUndefined();
+    expect(network.download).not.toHaveBeenCalled();
+    expect(existsSync(join(dataDir, 'group-context-delivery'))).toBe(false);
+    for (const entry of readdirSync(dataDir, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile()) expect(readFileSync(join(entry.parentPath, entry.name)).includes(probe)).toBe(false);
+    }
+  });
+
+  it('never counts thread replies in a lobby scan or confirms a foreign boundary', async () => {
+    const first = await prepare(0, { main: true });
+    first.dispatch();
+    first.confirm();
+    network.list.mockResolvedValueOnce([message(0), message(1, { thread_id: topic.threadId }), message(2), message(3)])
+      .mockResolvedValueOnce([message(0), message(4, { chat_id: 'oc_other' })]);
+    const lobby = await prepare(3, { main: true });
+    expect(lobby.context.incomplete).toBe(false);
+    expect(readGroupProgress(dataDir, { ...room, scope: 'main' })).toMatchObject({ total: 1, earliest: start + 2 });
+    const gap = await prepare(4, { main: true });
+    expect(gap.context.incomplete).toBe(true);
+    gap.dispatch();
+    gap.confirm();
+    expect(readGroupProgress(dataDir, { ...room, scope: 'main' })?.confirmed_id).toBe('om_0');
+  });
+
+  it('paginates beyond the legacy storage cap and labels cached counts after a restart outage', async () => {
+    await setGroupContextSettings(room.chatId, { maxMessages: 100 });
+    await establish();
+    network.list.mockImplementationOnce((_app, _chat, options) => {
+      const result = [];
+      for (let index = 105; index >= 0; index--) {
+        result.unshift(message(index));
+        if (options.stopAfter(message(index), result.length)) break;
+      }
+      return result;
+    });
+    expect((await prepare(105)).context.incomplete).toBe(false);
+    resetTransientGroupContextForTest(dataDir);
+    network.list.mockRejectedValueOnce(new Error('unavailable'));
+    const offline = await prepare(106);
+    expect(offline.context.incomplete).toBe(true);
+    expect(offline.context.body).toContain('104');
+    expect(readGroupProgress(dataDir, key)).toMatchObject({ total: 104, verified: 0, confirmed_id: 'om_0' });
+  });
+
+  it('does not advance on a missing dispatch, failed scan, missing boundary, or timeout', async () => {
+    const unbound = await prepare(1);
+    unbound.confirm();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBeNull();
+    await establish();
+    network.list.mockRejectedValueOnce(new Error(probe)).mockResolvedValueOnce([message(4)])
+      .mockResolvedValueOnce([message(0), message(1)]);
+    for (const index of [3, 4, 5]) {
+      const gap = await prepare(index);
+      expect(gap.context.incomplete).toBe(true);
+      expect(gap.context.body).not.toContain(probe);
+      gap.dispatch();
+      gap.confirm();
+      expect(readGroupProgress(dataDir, key)).toMatchObject({ confirmed_id: 'om_0', verified: 0 });
+    }
+    vi.useFakeTimers();
+    try {
+      network.list.mockImplementationOnce(() => new Promise(() => {}));
+      const waiting = prepare(6);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect((await waiting).context.incomplete).toBe(true);
+      expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_0');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('isolates bots, lobby and native threads, ignores self, tombstones and runtime posts but counts peer replies', async () => {
+    await establish();
+    const bot = { sender_type: 'app', id: 'cli_other' };
+    network.list.mockResolvedValue([message(0), message(1, { thread_id: 'omt_two' }), message(2, { is_recalled: true }),
+      message(3, { sender: { ...bot, id: room.appId } }), message(4, { sender: bot }),
+      message(5, { sender: bot, msg_type: 'post', body: { content: JSON.stringify({ content: [[{ tag: 'text', text: 'Working' }]] }) } }),
+      message(6, { create_time: String(start + 7) }), message(7)]);
+    await prepare(7);
+    expect(network.list).toHaveBeenCalledWith(room.appId, room.chatId, expect.objectContaining({ threadId: topic.threadId }));
+    expect(readGroupProgress(dataDir, key)).toMatchObject({ total: 2, earliest: start + 4 });
+    expect((await prepare(8, { appId: 'cli_other' })).context.incomplete).toBe(true);
+    expect((await prepare(9, { main: true })).context.incomplete).toBe(true);
+    expect(readGroupProgress(dataDir, key)?.total).toBe(2);
+    expect(network.list).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves no local background bodies, attachment or per-turn journal and blocks raw CLI reads by default', async () => {
+    await establish();
+    const item = message(1);
+    ingestGroupContextEvent(room.appId, { message: { ...item, chat_type: 'group', message_type: 'text', content: item.body.content } });
+    ingestGroupContextRecall(room.appId, { chatId: room.chatId, messageId: item.message_id });
+    observePublishedGroupMessage(room.appId, item);
+    network.list.mockResolvedValue([message(0), item, message(2, { msg_type: 'image', body: { content: '{"image_key":"image_probe"}' } }), message(3)]);
+    const turn = await prepare(3);
+    turn.dispatch();
+    turn.confirm();
+    expect(network.download).not.toHaveBeenCalled();
+    expect(groupContextBlocksHistory(room.appId, room.chatId)).toBe(true);
+    expect(groupContextBlocksHistory(room.appId, 'oc_elsewhere')).toBe(false);
+    expect(existsSync(join(dataDir, 'group-context'))).toBe(false);
+    expect(existsSync(join(dataDir, 'group-context-delivery'))).toBe(false);
+    const path = join(dataDir, 'group-context-progress', 'progress.db');
+    const db = openDatabaseSyncOrThrow(path, { readOnly: true });
+    try { expect(db.prepare('SELECT * FROM progress').all()).toHaveLength(1); } finally { db.close(); }
+    for (const entry of readdirSync(dataDir, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile()) expect(readFileSync(join(entry.parentPath, entry.name)).includes(probe)).toBe(false);
+    }
+  });
+});

@@ -348,7 +348,9 @@ async function recordPublishedGroupContext(larkAppId: string, data: any, body: s
   replyTargetId?: string): Promise<void> {
   const groupId = chatId ?? data?.chat_id
     ?? (groupContextAuthorOrigin?.appId === larkAppId ? groupContextAuthorOrigin.chatId : undefined);
-  if (typeof groupId !== 'string' || !getGroupContextSettings(larkAppId, groupId).enabled) return;
+  if (typeof groupId !== 'string') return;
+  const sharing = getGroupContextSettings(larkAppId, groupId);
+  if (!sharing.enabled || sharing.mode !== 'history') return;
   try {
     // Lazy import avoids a parser/client initialization cycle and costs nothing
     // in the default-off path. Only successfully published group content enters.
@@ -3880,6 +3882,7 @@ function messageListRequestPageSize(limit: number): number {
 }
 
 interface MessagePageScan {
+  requireCompletePages?: boolean;
   containerType: 'thread' | 'chat';
   containerId: string;
   /** page_size sent on every request (already within the API max of 50). */
@@ -3913,6 +3916,7 @@ interface MessagePageScan {
  */
 async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerator<any[], void, void> {
   let pageToken: string | undefined;
+  const visited = scan.requireCompletePages ? new Set<string>() : undefined;
   do {
     scan.signal?.throwIfAborted();
     if (scan.beforePage) {
@@ -3941,6 +3945,11 @@ async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerat
     }
 
     pageToken = res.data?.page_token;
+    if (visited) {
+      if (!Array.isArray(res.data?.items) || (res.data.has_more && !pageToken)
+          || (pageToken && (visited.has(pageToken) || !res.data.items.length))) throw new Error('Incomplete message page');
+      if (pageToken) visited.add(pageToken);
+    }
     const protection = new ProtectedResultStore(config.session.dataDir);
     yield (res.data?.items ?? []).map((item: unknown) => protection.redactMessage(
       item, scan.containerType === 'chat' ? scan.containerId : undefined,
@@ -4241,6 +4250,8 @@ export async function listSessionMessagesPage(
 }
 
 export interface ChatMessageScanOptions {
+  requireCompletePages?: boolean;
+  threadId?: string;
   /** Lark page size per request. Clamped to the API max of 50. */
   pageSize?: number;
   /** 每页请求的 HTTP 超时（透传给 Axios）；不设置时保持 SDK 默认行为。 */
@@ -4274,7 +4285,8 @@ export async function listChatMessagesUntil(
   const pageSize = Math.min(Math.max(rawPageSize, 1), LARK_MESSAGE_LIST_MAX_PAGE);
 
   for await (const items of iterateMessagePages(c, {
-    containerType: 'chat', containerId: chatId, pageSize, errorAction: 'list chat messages',
+    containerType: options.threadId ? 'thread' : 'chat', containerId: options.threadId ?? chatId, pageSize, errorAction: 'list chat messages',
+    requireCompletePages: options.requireCompletePages,
     timeoutMs: options.timeoutMs,
     signal: options.signal,
     startTimeMs: options.startTimeMs,
