@@ -30466,6 +30466,14 @@ function forkWorkerPrepared(
             rows => change(rows.get(ds.session.sessionId)!),
             { sharedThreadOpeningWrite: true },
           ).result,
+          // Checkpoint 2 carries the already-known remote conversationId, so its
+          // commit uses a blocking writer (with the opening function's bounded
+          // retry) to avoid losing the receipt to a fast nonblocking busy failure.
+          checkpointMutate: change => sessionStore.mutateOwnedSessionsAtomically(
+            [ds.session.sessionId],
+            rows => change(rows.get(ds.session.sessionId)!),
+            { sharedThreadOpeningWrite: true },
+          ).result,
         },
       );
       if (

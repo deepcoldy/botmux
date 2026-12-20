@@ -598,9 +598,19 @@ describe('openAntigravitySharedConversation three-checkpoint durability', () => 
         return { conversationId: '44444444-5555-6666-7777-888888888888' };
       },
     };
-    await expect(openAntigravitySharedConversation(mutate, remote, undefined, {
-      maxCheckpointAttempts: 2, clearRetryDelayMs: 1,
-    })).rejects.toThrow(/database is locked/);
+    let cp2Error: unknown;
+    try {
+      await openAntigravitySharedConversation(mutate, remote, undefined, {
+        maxCheckpointAttempts: 2, clearRetryDelayMs: 1,
+      });
+      throw new Error('expected CP2 failure');
+    } catch (err) {
+      cp2Error = err;
+    }
+    expect(String((cp2Error as Error)?.message)).toMatch(/database is locked/);
+    // The terminal error must carry the known remote id for reconciliation.
+    expect(String((cp2Error as Error)?.message)).toContain('conversationId=44444444-5555-6666-7777-888888888888');
+    expect((cp2Error as { conversationId?: string })?.conversationId).toBe('44444444-5555-6666-7777-888888888888');
     expect(createCalls).toBe(1);
     expect(session.antigravitySharedOpening?.phase).toBe('creating');
     expect(session.antigravitySharedOpening?.conversationId).toBeUndefined();

@@ -22,6 +22,10 @@ export interface OpenAntigravitySharedConversationOptions {
   /** Maximum attempts for the idempotent Checkpoint-2 write (conversationId is
    *  already known) on transient busy/locked contention (defaults to 5). */
   maxCheckpointAttempts?: number;
+  /** Optional blocking writer for Checkpoint 2 (the post-RPC idempotent commit).
+   *  Production supplies a blocking write so lock contention waits instead of
+   *  failing fast and stranding the known receipt. Defaults to `mutate`. */
+  checkpointMutate?: <T>(change: (session: Session) => T) => T;
 }
 
 function isTransientStoreBusyError(err: unknown): boolean {
@@ -249,33 +253,46 @@ export async function openAntigravitySharedConversation(
     // would strand phase:'creating' with the id only in memory.
     const maxCheckpointAttempts = Math.max(1, Math.trunc(options?.maxCheckpointAttempts ?? 5));
     const checkpointRetryDelayMs = Math.max(0, Math.trunc(options?.clearRetryDelayMs ?? 25));
-    await runIdempotentCheckpointWrite(() => mutate(session => {
-      const current = session.antigravitySharedOpening;
-      // Deliberately no `status === 'active'` check here: if the topic was closed
-      // during the RPC, persisting `created` + the known id lets reactivation
-      // resume Checkpoint 3 without a second CreateConversation. Checkpoint 3
-      // enforces active status for the actual bind.
-      if (
-        !current
-        || current.serverFile !== opening.binding.serverFile
-        || current.home !== opening.binding.home
-        || current.cwd !== opening.cwd
-        || current.title !== opening.title
-        || current.phase !== 'creating'
-      ) {
-        throw new Error('Antigravity shared opening changed');
-      }
-      current.conversationId = receivedId;
-      current.phase = 'created';
-      // Keep the creation snapshot across failed launches until the thin client
-      // confirms its first prompt_ready attach.
-      if (opening.model || opening.reasoningEffort) {
-        current.pendingDefaults = {
-          ...(opening.model ? { model: opening.model } : {}),
-          ...(opening.reasoningEffort ? { reasoningEffort: opening.reasoningEffort } : {}),
-        };
-      }
-    }), { maxAttempts: maxCheckpointAttempts, baseDelayMs: checkpointRetryDelayMs });
+    const checkpointMutate = options?.checkpointMutate ?? mutate;
+    try {
+      await runIdempotentCheckpointWrite(() => checkpointMutate(session => {
+        const current = session.antigravitySharedOpening;
+        // Deliberately no `status === 'active'` check here: if the topic was closed
+        // during the RPC, persisting `created` + the known id lets reactivation
+        // resume Checkpoint 3 without a second CreateConversation. Checkpoint 3
+        // enforces active status for the actual bind.
+        if (
+          !current
+          || current.serverFile !== opening.binding.serverFile
+          || current.home !== opening.binding.home
+          || current.cwd !== opening.cwd
+          || current.title !== opening.title
+          || current.phase !== 'creating'
+        ) {
+          throw new Error('Antigravity shared opening changed');
+        }
+        current.conversationId = receivedId;
+        current.phase = 'created';
+        // Keep the creation snapshot across failed launches until the thin client
+        // confirms its first prompt_ready attach.
+        if (opening.model || opening.reasoningEffort) {
+          current.pendingDefaults = {
+            ...(opening.model ? { model: opening.model } : {}),
+            ...(opening.reasoningEffort ? { reasoningEffort: opening.reasoningEffort } : {}),
+          };
+        }
+      }), { maxAttempts: maxCheckpointAttempts, baseDelayMs: checkpointRetryDelayMs });
+    } catch (cp2Err) {
+      // The remote conversation exists and its id is known. Surface it so the
+      // orphan can be reconciled by id instead of an unsearchable title guess.
+      const detail = cp2Err instanceof Error ? cp2Err.message : String(cp2Err);
+      const reconciled = `Antigravity CreateConversation succeeded (conversationId=${receivedId}) but Checkpoint 2 durable commit failed; reconcile this conversation id before retrying: ${detail}`;
+      logger.error(`[antigravity-shared-opening] ${reconciled}`);
+      const wrapped = new Error(reconciled) as Error & { cause?: unknown; conversationId?: string };
+      wrapped.cause = cp2Err;
+      wrapped.conversationId = receivedId;
+      throw wrapped;
+    }
   }
 
   const verified = await remote.getConversation(conversationId);
