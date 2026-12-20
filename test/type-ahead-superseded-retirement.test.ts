@@ -729,4 +729,42 @@ describe('authoritative type-ahead queue retirement', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
   });
+
+  it('fences a late attemptless event on the card-off path where only the high-water guards', async () => {
+    // The card-on reverse test is also defended by the numeric display row's
+    // fallback. With the streaming card disabled, beginDelivery never creates a
+    // row, so the numeric high-water guard is the sole defense against a late
+    // attemptless event after an attemptless -> numeric re-admission.
+    const reverseCardOffApp = 'app_reverse_attempt_cardoff';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: reverseCardOffApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+      disableStreamingCard: true,
+    }]))[0]!);
+
+    const turnId = 'om_attemptless_to_numeric_cardoff';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = reverseCardOffApp;
+    ds.session.larkAppId = reverseCardOffApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    expect(streamingCardDisabled(ds, turnId)).toBe(true);
+
+    // Both admissions skip beginDelivery (card off); only the admission
+    // high-water tracks the identity sequence.
+    expect(sendWorkerInput(ds, { content: 'plain redelivery' }, turnId)).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'durable retry' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+
+    // A late attemptless write must not replace the numeric-2 token.
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'stale-attemptless' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+  });
 });
