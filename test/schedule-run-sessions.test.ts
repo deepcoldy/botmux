@@ -80,9 +80,15 @@ describe('schedule execution session locations', () => {
   });
 
   it('projects location fields without hiding valid rows behind malformed optional metadata', () => {
-    expect(projectScheduleRunSessions([null, { sessionId: 123 }, {
-      sessionId: 's1', chatId: 'oc_one', scope: 'chat', href: 'javascript:alert(1)', prompt: 'secret',
-    }])).toEqual([{ sessionId: 's1', chatId: 'oc_one', scope: 'chat' }]);
+    expect(projectScheduleRunSessions([
+      null,
+      { sessionId: 123 },
+      // Each identity/location guard must reject a bad field even when the rest is valid.
+      { sessionId: 7, chatId: 'oc_x', scope: 'chat' },
+      { sessionId: 's-bad-chat', chatId: 9, scope: 'chat' },
+      { sessionId: 's-bad-scope', chatId: 'oc_y', scope: 'weird' },
+      { sessionId: 's1', chatId: 'oc_one', scope: 'chat', href: 'javascript:alert(1)', prompt: 'secret', },
+    ])).toEqual([{ sessionId: 's1', chatId: 'oc_one', scope: 'chat' }]);
     expect(projectScheduleRunSessions(undefined)).toBeUndefined();
   });
 });
