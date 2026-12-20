@@ -15,6 +15,8 @@ import { join } from 'node:path';
 import {
   initWorkerPool,
   noteTurnDispatchAttempt,
+  sendWorkerInput,
+  streamingCardDisabled,
   __testOnly_setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import { init as initSessionStore } from '../src/services/session-store.js';
@@ -575,5 +577,54 @@ describe('authoritative type-ahead queue retirement', () => {
     expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).toBe(true);
     expect(ds.typeAheadWriteIdByTurnId?.has(turnId)).toBe(true);
     expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
+  });
+
+  it('accepts a newer attempt sidecar after card-off admission even when the prior row aged out', async () => {
+    // P2 follow-up: the attempt high-water must be recorded on the authoritative
+    // admission path, not only inside display-gated beginDelivery. With the card
+    // disabled, a real sendWorkerInput admits attempt 2 but skips beginDelivery;
+    // the handler must still accept its valid type_ahead_queued sidecar write.
+    const cardOffApp = 'app_cardoff_attempt';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: cardOffApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+      disableStreamingCard: true,
+    }]))[0]!);
+
+    const turnId = 'om_cardoff_new_attempt';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = cardOffApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    expect(streamingCardDisabled(ds, turnId)).toBe(true);
+
+    // Attempt 1 was displayed, then its row aged out of the five-row window.
+    beginDelivery(ds, {
+      type: 'message', turnId, content: 'one', dispatchAttempt: 1,
+    }, 'plain:oc_chat');
+    for (let i = 0; i < 6; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_cardoff_filler_${i}`, content: 'f' }, 'plain:oc_chat');
+    }
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).not.toContain(1);
+
+    // Real admission of attempt 2 with the card off: beginDelivery is skipped.
+    const admitted = sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 });
+    expect(admitted).toBe(true);
+
+    // The worker's legitimate queued observation for attempt 2 must be accepted
+    // by the real daemon handler into the turn-keyed sidecar.
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId, writeId: 'w2',
+      delivery: { channel: 'adapter-write' }, dispatchAttempt: 2,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadDeliveryByTurnId?.get(turnId)).toEqual({ channel: 'adapter-write' });
   });
 });

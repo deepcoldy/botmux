@@ -80,7 +80,7 @@ import {
   promoteTypeAheadPromptTurn,
   reconcileTypeAheadPromptTurns,
 } from './type-ahead-prompt-queue.js';
-import { beginDelivery, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, observeDelivery, pendingCancellation } from './message-delivery.js';
+import { beginDelivery, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation } from './message-delivery.js';
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
@@ -26916,6 +26916,14 @@ function sendWorkerInputUnmetered(
   }
   if (typeof noteAdmittedTurnSilentScheduleState === 'function') {
     noteAdmittedTurnSilentScheduleState(ds, turnId);
+  }
+  // Record the admitted attempt at the authoritative admission path, decoupled
+  // from card display eligibility. The type-ahead sidecar attempt fence runs
+  // even when beginDelivery is skipped (card disabled / silent / ...), so the
+  // high-water must be current for a freshly admitted attempt or the handler
+  // would reject its valid queued/delivered events.
+  if (effectiveTurnId?.startsWith('om_') && messageDeliveryCliSupported(effectiveCliId)) {
+    noteDeliveryAdmissionAttempt(ds, effectiveTurnId, opts.dispatchAttempt ?? message.dispatchAttempt);
   }
   if (!transferGate && !opts.foreignBotSender && replyContext.requesterIsBot !== true
     && !replyContext.crossChatOrigin && effectiveTurnId?.startsWith('om_')

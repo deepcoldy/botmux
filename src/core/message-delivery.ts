@@ -276,6 +276,30 @@ export function latestDeliveryMatches(ds: DaemonSession, turnId: string): boolea
   return currentLane(ds)?.rows.at(-1)?.turnId === turnId;
 }
 
+/** Record the admitted dispatch attempt at the authoritative admission path,
+ *  independent of card-display eligibility. The sidecar attempt fence runs even
+ *  when beginDelivery is skipped (card disabled / silent / etc.), so the
+ *  high-water must not be fed only by the display projection. Creates the
+ *  generation-scoped metadata view when no display row exists yet. */
+export function noteDeliveryAdmissionAttempt(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  attempt: number | undefined,
+): void {
+  if (!turnId?.startsWith('om_') || attempt === undefined) return;
+  const generation = ds.workerGeneration;
+  if (generation === undefined || generation !== ds.session.workerGeneration) return;
+  let view = current(ds);
+  if (!view) {
+    view = {
+      generation, chatId: ds.chatId, sessionId: ds.session.sessionId,
+      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(),
+    };
+    recent.set(ds, view);
+  }
+  rememberTurnAttempt(view, turnId, attempt);
+}
+
 /** Whether a physical-write observation belongs to the attempt currently tracked
  *  for this turn. Turns the display cache does not track (or whose row aged out)
  *  report true so the pre-existing type-ahead sidecar/waiting path is untouched. */
