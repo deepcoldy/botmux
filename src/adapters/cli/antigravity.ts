@@ -612,7 +612,9 @@ export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
     const row = rows[i]!;
     if (pendingSlotAboveStrip) {
       pendingSlotAboveStrip = false;
-      if (isAntigravityDividerRow(row) || row === '' || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row)) continue;
+      // Only an intact rule or its blank raw collapse is the slot divider. A
+      // bare ctx row is ambiguous with a ctx draft and must block the match.
+      if (isAntigravityDividerRow(row) || row === '') continue;
       // No rule slot there; evaluate this row normally below.
     }
     if (/^●\s+\S/.test(row)) {
@@ -667,7 +669,12 @@ function skipAntigravityStatusStripBefore(rows: readonly string[], cursor: numbe
   ) {
     stripStart--;
   }
-  if (stripStart === 0 || !isAntigravityComposerSeparatorRow(rows[stripStart - 1]!)) return undefined;
+  // The upper boundary must be a real rule: an intact box divider, or the blank
+  // its collapse leaves in rawSnapshot. A bare `ctx …` row is NOT accepted
+  // here — in raw it is indistinguishable from a ctx-shaped draft sitting
+  // directly above a `●` draft, and consuming it as a slot would release the
+  // write fence over a non-empty composer.
+  if (stripStart === 0 || !isAntigravityTopRuleRow(rows[stripStart - 1]!)) return undefined;
   const stripRows = rows.slice(stripStart, stripEnd);
   if (stripRows.length === 0 || !/^●\s+\S/.test(stripRows[0]!)) return undefined;
   if (stripRows.some(row => /^[>⎿]/.test(row))) return undefined;

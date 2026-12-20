@@ -227,7 +227,11 @@ describe('Antigravity idle-composer viewport classifier', () => {
       '',
     ].join('\n');
     expect(isAntigravityInterruptedScreen(interruptedWithCtxAndStrip)).toBe(true);
-    expect(isAntigravityInterruptedScreen(interruptedWithCtxAndStrip.replace(/─+/g, ''))).toBe(true);
+    // rawSnapshot collapses the ctx divider to a bare `ctx 42%` row directly above
+    // the `●` strip. That text is identical to a ctx draft followed by a `●`
+    // draft bullet, so the release decision stays fail-closed in the lossy raw
+    // form; the preserved (box-intact) layout above is the authoritative path.
+    expect(isAntigravityInterruptedScreen(interruptedWithCtxAndStrip.replace(/─+/g, ''))).toBe(false);
 
     const quotaWithCtx = QUOTA_ERROR_SCREEN.replace(
       '\n>\n────────────────────────\n',
@@ -311,8 +315,12 @@ describe('Antigravity idle-composer viewport classifier', () => {
 
       const emptyStrip = [topRule, '>', bottomRule, '● npm run dev', plainBottom, readyFooter, ''].join('\n');
       expect(isAntigravityEmptyComposerScreen(emptyStrip)).toBe(true);
-      expect(isAntigravityEmptyComposerScreen(toRawSnapshot(emptyStrip))).toBe(true);
-      expect(isAntigravityIdleComposerScreen(toRawSnapshot(emptyStrip))).toBe(true);
+      // Raw: a PLAIN slot-2 rule collapses to a blank (safe). A CTX slot-2
+      // collapses to a bare ctx directly above the `●` strip, which collides
+      // with a ctx draft + `●` draft and stays fail-closed.
+      const slot2IsCtx = bottomRule === ctxBottom;
+      expect(isAntigravityEmptyComposerScreen(toRawSnapshot(emptyStrip))).toBe(!slot2IsCtx);
+      expect(isAntigravityIdleComposerScreen(toRawSnapshot(emptyStrip))).toBe(!slot2IsCtx);
     }
   });
 
@@ -409,7 +417,10 @@ describe('Antigravity idle-composer viewport classifier', () => {
 
     // With a background status strip there are TWO rule slots: the strip↔footer
     // rule and the composer/survey↔strip rule (the ctx indicator lives in the
-    // latter). Both preserved and raw must recognize the live widget.
+    // latter). Preserved always recognizes the live widget. In rawSnapshot a
+    // PLAIN slot-2 collapses to a blank (safe), while a CTX slot-2 survives as
+    // a bare ctx directly above the `●` strip and is ambiguous with a ctx draft
+    // + `●` draft, so it stays fail-closed.
     const stripRow = '● npm run dev';
     for (const slot2 of [bottomRule, ctxBottom]) {
       for (const withComposer of [false, true]) {
@@ -418,7 +429,7 @@ describe('Antigravity idle-composer viewport classifier', () => {
         rows.push(slot2, stripRow, bottomRule, footer, '');
         const liveStrip = rows.join('\n');
         expect(isAntigravityProactiveFeedbackScreen(liveStrip)).toBe(true);
-        expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(liveStrip))).toBe(true);
+        expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(liveStrip))).toBe(slot2 !== ctxBottom);
       }
     }
     // Quoted survey + a ctx DRAFT above the strip must still be rejected even
