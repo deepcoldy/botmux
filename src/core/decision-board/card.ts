@@ -1,6 +1,7 @@
 /**
- * 决策看板的飞书拍板卡片：事项进入待拍板（或改了选项）时，往管家群发一张能直接点选项的卡片；
- * 一项只留一张，之后的变化（选项改了、owner 选了、批次送达 / 失败、事项关闭）都原地更新。
+ * 决策看板的飞书拍板卡片：事项进入待拍板（或改了选项）时，往管家会话发一张能直接点选项的卡片；
+ * 同轮待拍板内的变化（选项改了、owner 选了、批次送达 / 失败、事项离开待拍板或关闭）都原地更新；
+ * 事项从非待拍板再次进入待拍板（新一轮拍板）时，在底部重发新卡并把旧卡原地收起。
  *
  *   - 卡片内容只由看板数据推导（{@link buildDecisionCard} 是纯函数），记录里只存消息 id 和内容指纹；
  *   - 点选项 = 一次只含这一项的批次，和网页提交走同一条投递路径（见 service.cardClick）；
@@ -120,7 +121,7 @@ const TEXT = {
     optionsChanged: '（之后选项改过）',
     disabled: '这个管家已关闭「飞书卡片拍板」，去看板上处理。',
     moved: '管家群换了，这一项的拍板卡片在新的管家群里。',
-    replaced: '这张卡片已过期，这一项的最新卡片在管家群里。',
+    replaced: '已发起新一轮拍板，见下方',
   },
   en: {
     decide: 'Decision needed',
@@ -151,7 +152,7 @@ const TEXT = {
     optionsChanged: ' (options changed since)',
     disabled: 'Decision cards are off for this steward; use the board.',
     moved: 'The steward chat changed; this item\'s decision card is in the new steward chat.',
-    replaced: 'This card is outdated; the latest card for this item is in the steward chat.',
+    replaced: 'A new decision round has been posted below',
   },
 } as const;
 
@@ -247,6 +248,13 @@ function shell(title: string, template: string, elements: unknown[]): Record<str
   };
 }
 
+/** 已被新一轮卡片顶替的旧卡：紧凑无按钮折叠提示，不把新一轮的现状或状态写回旧卡。 */
+function replacedCard(input: DecisionCardInput): Record<string, unknown> {
+  const L = TEXT[input.locale === 'en' ? 'en' : 'zh'];
+  const { item } = input;
+  return shell(`#${item.seq} ${clip(oneLine(item.title), 80)}`, 'grey', [{ tag: 'markdown', content: L.replaced }]);
+}
+
 /** 只有现状和链接的卡片：降级与「不再待拍板」都用它。 */
 function linkOnlyCard(input: DecisionCardInput, template: string, notice: string): Record<string, unknown> {
   const L = TEXT[input.locale === 'en' ? 'en' : 'zh'];
@@ -328,6 +336,7 @@ function openCard(input: DecisionCardInput): Record<string, unknown> {
 /** 由看板数据渲染一项的拍板卡片（纯函数）。 */
 export function buildDecisionCard(input: DecisionCardInput): Record<string, unknown> {
   const L = TEXT[input.locale === 'en' ? 'en' : 'zh'];
+  if (input.retired === 'replaced') return replacedCard(input);
   if (input.retired) return linkOnlyCard(input, 'grey', L[input.retired]);
   const mode = cardMode(input.item);
   const stateLabel = BOARD_STATE_LABELS[input.locale === 'en' ? 'en' : 'zh'][input.item.state];
@@ -601,9 +610,15 @@ export interface DecisionCardDeps {
 /** 发卡 / 更新失败（且卡片没失效）后的重试间隔；用完就等下次写入或 daemon 重启时的对账。 */
 const RETRY_DELAYS_MS = [30_000, 120_000, 600_000];
 
+export interface DecisionCardSyncOptions {
+  create: boolean;
+  /** 事项从非待拍板重新进入待拍板（新一轮拍板）：已有旧卡时沉底重发新卡并收起旧卡。 */
+  reenter?: boolean;
+}
+
 export class DecisionCards {
   private readonly chains = new Map<number, Promise<void>>();
-  private readonly retries = new Map<number, { attempt: number; timer: ReturnType<typeof setTimeout> }>();
+  private readonly retries = new Map<number, { attempt: number; timer: ReturnType<typeof setTimeout>; reenter: boolean }>();
 
   constructor(private readonly deps: DecisionCardDeps) {}
 
@@ -683,35 +698,42 @@ export class DecisionCards {
     this.retries.clear();
   }
 
-  private scheduleRetry(seq: number): void {
+  private scheduleRetry(seq: number, reenter = false): void {
     const delays = this.deps.retryDelays ?? RETRY_DELAYS_MS;
     const prev = this.retries.get(seq);
     const attempt = prev ? prev.attempt + 1 : 0;
+    const nextReenter = reenter || prev?.reenter === true;
     if (prev) clearTimeout(prev.timer);
     if (attempt >= delays.length) { this.retries.delete(seq); return; }
-    const timer = setTimeout(() => { void this.sync(seq, { create: false }, attempt); }, delays[attempt]);
+    const timer = setTimeout(() => { void this.sync(seq, { create: false, ...(nextReenter ? { reenter: true } : {}) }, attempt); }, delays[attempt]);
     (timer as { unref?: () => void }).unref?.();
-    this.retries.set(seq, { attempt, timer });
+    this.retries.set(seq, { attempt, timer, reenter: nextReenter });
   }
 
   /**
    * 把这一项的卡片对齐到当前数据。同一项串行执行（连续 set 不会发出两张卡）。
    *   - 还没有卡：只在 create=true（刚进入待拍板 / 改了选项）且事项在待拍板时发新卡；
-   *   - 已有卡：内容变了就原地更新；卡已失效（撤回 / 过期）且仍在待拍板时另发一张顶替。
+   *   - 已有卡：从非待拍板重入待拍板（新一轮）时沉底重发新卡并原地收起旧卡；同轮内变化原地更新；
+   *     卡已失效（撤回 / 过期）且仍在待拍板时另发一张顶替。
    * 发卡失败只记日志：看板写入不因为卡片失败而失败。
    */
-  sync(seq: number, opts: { create: boolean }, retryAttempt?: number): Promise<void> {
+  sync(seq: number, opts: DecisionCardSyncOptions, retryAttempt?: number): Promise<void> {
     if (seq === 0) return Promise.resolve();
     const prev = this.chains.get(seq) ?? Promise.resolve();
     const run = prev.then(async () => {
-      // 新的一次同步接管：之前排着的重试作废（重试本身进来时保留计数）。
+      // 新的一次同步接管：之前排着的重试作废（重试本身进来时保留计数），并继承尚未完成的 reenter 标记。
       const pending = this.retries.get(seq);
+      const effectiveOpts: DecisionCardSyncOptions = pending?.reenter && !opts.reenter
+        ? { ...opts, reenter: true }
+        : opts;
       if (pending && pending.attempt !== retryAttempt) { clearTimeout(pending.timer); this.retries.delete(seq); }
-      await this.syncOnce(seq, opts);
-      if (this.retries.get(seq)?.attempt === retryAttempt) this.retries.delete(seq);
-    }).catch(error => {
-      this.deps.log('warn', `[decision-board] card sync for #${seq} failed: ${error instanceof Error ? error.message : String(error)}`);
-      this.scheduleRetry(seq);
+      try {
+        await this.syncOnce(seq, effectiveOpts);
+        if (this.retries.get(seq)?.attempt === retryAttempt) this.retries.delete(seq);
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] card sync for #${seq} failed: ${error instanceof Error ? error.message : String(error)}`);
+        this.scheduleRetry(seq, effectiveOpts.reenter === true);
+      }
     });
     this.chains.set(seq, run);
     void run.finally(() => { if (this.chains.get(seq) === run) this.chains.delete(seq); });
@@ -723,7 +745,7 @@ export class DecisionCards {
     while (this.chains.size) await Promise.all([...this.chains.values()]);
   }
 
-  private async syncOnce(seq: number, opts: { create: boolean }): Promise<void> {
+  private async syncOnce(seq: number, opts: DecisionCardSyncOptions): Promise<void> {
     const steward = this.deps.steward();
     const store = this.deps.store();
     const app = this.deps.appId();
@@ -746,14 +768,19 @@ export class DecisionCards {
       // owner 暂时认不出来（启动时还没解析完、或解析瞬断）只是先不发，占位留着等下次同步；
       // 不在待拍板了才丢掉占位。
       if (item.state !== 'decide') store.deleteCard(app, seq);
-      else if (this.deps.hasOwner()) await this.post(seq, steward.chatId, rec);
+      else if (this.deps.hasOwner()) await this.post(seq, steward.chatId, { placeholder: rec });
       return;
     }
     // 管家群换过：重新进入待拍板时在新群发，旧群那张收成「已移到新群」。
     if (rec.chatId !== steward.chatId) {
       if (!wantsNew) return;
-      await this.patch(rec, this.render(seq, 'moved')).catch(() => undefined);
-      await this.post(seq, steward.chatId);
+      await this.post(seq, steward.chatId, { previous: rec, retirePrevious: 'moved' });
+      return;
+    }
+    // 非 decide → decide 新一轮拍板：沉底重发新卡并原地收起旧卡，避免新拍板埋在历史消息里。
+    // 同时以 stateAt > rec.createdAt 作为持久态判据，重启对账或失败重试时仍可幂等补发。
+    if (item.state === 'decide' && (opts.reenter === true || item.stateAt > rec.createdAt)) {
+      if (this.deps.hasOwner()) await this.post(seq, steward.chatId, { previous: rec, retirePrevious: 'replaced' });
       return;
     }
     const rendered = this.render(seq);
@@ -775,23 +802,45 @@ export class DecisionCards {
   }
 
   /**
-   * 发新卡：先落一行占位（messageId 为空）再发，发成功再写上消息 id。进程死在中间或发送失败时，
-   * 占位留着，下次同步 / 启动对账补发；补发沿用同一个飞书去重键，上次其实已经发出去时不会出第二张。
+   * 发新卡：
+   *   - 首次发卡：先落一行占位（messageId 为空）再发，发成功再写上消息 id；失败或进程中断后补发沿用同一个去重键。
+   *   - 替换旧卡（跨轮重入 / 换会话）：保留旧记录不写空占位，用旧 messageId 派生幂等去重键；
+   *     发成功先落新 messageId，再 best-effort 原地收起旧卡（与 TaskBoardCard.post 同口径）。
    */
-  private async post(seq: number, chatId: string, placeholder?: BoardCardRecord): Promise<void> {
+  private async post(
+    seq: number,
+    chatId: string,
+    opts?: { placeholder?: BoardCardRecord; previous?: BoardCardRecord; retirePrevious?: 'moved' | 'replaced' },
+  ): Promise<void> {
     const store = this.deps.store();
     const app = this.deps.appId();
-    const rendered = this.render(seq);
-    if (!rendered) return;
-    let slot = placeholder;
-    if (!slot || slot.chatId !== chatId) {
-      store.putCard(app, { seq, chatId, messageId: '', hash: '' });
-      slot = store.getCard(app, seq)!;
+    const item = store.getItem(app, seq);
+    const rendered = item ? this.render(seq) : undefined;
+    if (!item || !rendered) return;
+    const previous = opts?.previous;
+    let uuid: string;
+    if (previous?.messageId) {
+      uuid = createHash('sha256').update(`${app}:${seq}:${chatId}:replace:${previous.messageId}`).digest('hex').slice(0, 40);
+    } else {
+      let slot = opts?.placeholder;
+      if (!slot || slot.chatId !== chatId) {
+        store.putCard(app, { seq, chatId, messageId: '', hash: '' });
+        slot = store.getCard(app, seq)!;
+      }
+      uuid = createHash('sha256').update(`${app}:${seq}:${chatId}:${slot.createdAt}`).digest('hex').slice(0, 40);
     }
-    const uuid = createHash('sha256').update(`${app}:${seq}:${chatId}:${slot.createdAt}`).digest('hex').slice(0, 40);
     const messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
-    store.putCard(app, { seq, chatId, messageId, hash: rendered.hash });
+    store.putCard(app, { seq, chatId, messageId, hash: rendered.hash }, Math.max(Date.now(), item.stateAt));
     this.deps.log('info', `[decision-board] posted decision card for #${seq} in ${chatId} (${messageId})`);
+    if (previous?.messageId && previous.messageId !== messageId && opts?.retirePrevious) {
+      const retired = this.render(seq, opts.retirePrevious);
+      if (retired) {
+        try { await this.deps.updateCard(previous.messageId, JSON.stringify(retired.card)); }
+        catch (error) {
+          this.deps.log('warn', `[decision-board] cannot retire old decision card for #${seq} (${previous.messageId}): ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
   }
 }
 

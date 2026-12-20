@@ -752,10 +752,10 @@ describe('半途失败与恢复', () => {
 });
 
 describe('开关与管家群变化', () => {
-  it('关掉开关后：已发的卡收成只有链接，点了不写入；打开后下次变化恢复成能点的卡', async () => {
+  it('关掉开关后：已发的卡收成只有链接，点了不写入；打开后同轮内变化原地恢复成能点的卡', async () => {
     const seq = await addDecide();
     steward = { enabled: true, chatId: 'oc_steward', decisionCards: false };
-    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'closed' } }, { sessionId: 's' });
+    await service.cli({ action: 'set', ref: String(seq), fields: { progress: '关开关期间' } }, { sessionId: 's' });
     await service.cardsIdle();
     expect(callbackButtons(currentCard())).toHaveLength(0);
     const res = click(sent[0]!.card, { key: 'A' });
@@ -763,7 +763,7 @@ describe('开关与管家群变化', () => {
     expect(callbackButtons(res.card)).toHaveLength(0);
     expect(service.store().listBatches(APP)).toHaveLength(0);
     steward = { enabled: true, chatId: 'oc_steward' };
-    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await service.cli({ action: 'set', ref: String(seq), fields: { progress: '开开关恢复' } }, { sessionId: 's' });
     await service.cardsIdle();
     expect(pickButtons(currentCard())).toHaveLength(2);
     expect(sent).toHaveLength(1);
@@ -796,6 +796,154 @@ describe('开关与管家群变化', () => {
     const res = click(sent[1]!.card, { key: 'A', messageId: 'om_card_1' });
     expect(res.toast!.content).toContain('过期');
     expect(callbackButtons(res.card)).toHaveLength(0);
+    expect(service.store().listBatches(APP)).toHaveLength(0);
+  });
+});
+
+describe('跨轮重入待拍板沉底重发', () => {
+  it('decide → active → decide：先写新卡记录再收起旧卡，旧卡不泄露新一轮现状且无按钮，同轮后续修改仍原地更新', async () => {
+    const currentAtUpdate: Array<string | undefined> = [];
+    updateImpl = async () => { currentAtUpdate.push(service.store().getCard(APP, 1)?.messageId); };
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent).toHaveLength(1);
+
+    await service.cli({
+      action: 'set',
+      ref: String(seq),
+      fields: { state: 'decide', summary: '第二轮专属现状', question: '第二轮怎么定？' },
+      options: ['A=继续推进', 'B=暂缓'],
+    }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(updated.at(-1)!.messageId).toBe('om_card_1');
+    // 严格先落新 messageId，再 PATCH 收起旧卡
+    expect(currentAtUpdate.at(-1)).toBe('om_card_2');
+    const retired = updated.at(-1)!.card;
+    expect(retired.header?.template).toBe('grey');
+    expect(cardText(retired)).toContain('已发起新一轮拍板，见下方');
+    expect(cardText(retired)).not.toContain('第二轮专属现状');
+    expect(callbackButtons(retired)).toHaveLength(0);
+    expect(linkButtons(retired)).toHaveLength(0);
+
+    // 同处于第二轮 decide 内改选项，仍原地更新新卡不重复发
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=继续推进', 'B=暂缓', 'C=拆分'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent).toHaveLength(2);
+    expect(updated.at(-1)!.messageId).toBe('om_card_2');
+    expect(pickButtons(updated.at(-1)!.card)).toHaveLength(3);
+  });
+
+  it('同 key add 跨轮重入待拍板同样触发沉底重发，英文文案不绑定群聊措辞', async () => {
+    service.close();
+    service = makeService('en');
+    const first = await service.cli({
+      action: 'add', title: 'PR #2', fields: { key: 'pr:demo/repo#2', summary: 'Round 1', question: 'Ship?' },
+      options: ['A=Yes', 'B=No'], noChat: 'test',
+    }, { sessionId: 's' }) as { item: { seq: number } };
+    await service.cardsIdle();
+    await service.cli({ action: 'set', ref: String(first.item.seq), fields: { state: 'waiting' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    await service.cli({
+      action: 'add', title: 'PR #2', fields: { key: 'pr:demo/repo#2', state: 'decide', summary: 'Round 2 secret', question: 'Ship v2?' },
+      options: ['A=Ship', 'B=Hold'],
+    }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    const retired = updated.at(-1)!.card;
+    expect(cardText(retired)).toContain('A new decision round has been posted below');
+    expect(cardText(retired)).not.toContain('Round 2 secret');
+    expect(callbackButtons(retired)).toHaveLength(0);
+    expect(linkButtons(retired)).toHaveLength(0);
+  });
+
+  it('重发失败：保留旧卡记录不写空占位，重试与后续同步沿用同一幂等 uuid 并在成功后收起旧卡', async () => {
+    const attempts: string[] = [];
+    let failSend = false;
+    service.close();
+    const base = makeService();
+    const deps = (base as any).deps;
+    base.close();
+    service = new DecisionBoardService({ ...deps, cards: { ...deps.cards, sendCard: async (chatId: string, card: string, uuid: string) => {
+      attempts.push(uuid);
+      if (failSend) throw new Error('network timeout');
+      return deps.cards.sendCard(chatId, card, uuid);
+    } } });
+    (service.cards as any).deps.retryDelays = [10, 10];
+
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    const updatesBeforeReenter = updated.length;
+
+    failSend = true;
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide', question: '第二轮？' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    // 失败时旧卡记录保留且未提前收起
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(updated).toHaveLength(updatesBeforeReenter);
+
+    // 恢复网络后，一次无关进展更新应继承 reenter 并沿用同一个 uuid 补发
+    failSend = false;
+    await service.cli({ action: 'set', ref: String(seq), fields: { progress: '补充进展' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(attempts).toHaveLength(3);
+    expect(attempts[2]).toBe(attempts[1]);
+    expect(updated.at(-1)!.messageId).toBe('om_card_1');
+    expect(cardText(updated.at(-1)!.card)).toContain('已发起新一轮拍板，见下方');
+    service.cards!.stop();
+  });
+
+  it('进程重启对账：按持久化 stateAt > createdAt 补发新一轮卡片，重复对账不重发', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    const cardBefore = service.store().getCard(APP, seq)!;
+
+    // 模拟重入待拍板时发卡失败后进程重启（时间推进使 stateAt > rec.createdAt）
+    sendImpl = async () => { throw new Error('crash before send'); };
+    service.store().updateItem(APP, seq, { state: 'decide', question: '重启后补发' }, 's', cardBefore.createdAt + 1_000);
+    service.cards!.stop();
+    service.close();
+
+    sendImpl = async () => {};
+    service = makeService();
+    await service.reconcileCards();
+    await service.reconcileCards();
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(updated.at(-1)!.messageId).toBe('om_card_1');
+    expect(cardText(updated.at(-1)!.card)).toContain('已发起新一轮拍板，见下方');
+  });
+
+  it('收起旧卡失败不影响新卡落库；误点旧卡（即使同选项指纹）仍被 messageId 拦截并返回无按钮折叠卡', async () => {
+    const seq = await addDecide();
+    const round1Card = sent[0]!.card;
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    // 模拟旧卡超 14 天无法 PATCH
+    updateImpl = async messageId => { if (messageId === 'om_card_1') throw new GoneError('expired'); };
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+
+    // 即使第二轮与第一轮选项指纹完全相同，点旧卡 om_card_1 仍被拒写
+    const res = click(round1Card, { key: 'A', messageId: 'om_card_1' });
+    expect(res.toast!.type).toBe('warning');
+    expect(res.toast!.content).toContain('过期');
+    expect(res.toast!.content).not.toContain('管家群');
+    expect(callbackButtons(res.card)).toHaveLength(0);
+    expect(linkButtons(res.card)).toHaveLength(0);
+    expect(cardText(res.card)).toContain('已发起新一轮拍板，见下方');
     expect(service.store().listBatches(APP)).toHaveLength(0);
   });
 });

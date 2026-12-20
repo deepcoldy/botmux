@@ -205,7 +205,7 @@ const CARD_TOASTS = {
     notDeciding: '这一项已经不在待拍板了，卡片已刷新',
     stale: '选项刚改过，卡片已刷新，请按最新选项再点',
     noteRequired: '先在说明框里写点什么',
-    replaced: '这张卡片已过期，请用管家群里这一项最新的卡片，或去看板上处理',
+    replaced: '这张卡片已过期，请使用最新卡片，或去看板上处理',
     duplicate: '这个决定已经交给管家了',
     accepted: (label: string) => `已选 ${label}，正在交给管家`,
     acceptedNote: '已提交说明，正在交给管家',
@@ -218,7 +218,7 @@ const CARD_TOASTS = {
     notDeciding: 'This item no longer awaits a decision; card refreshed',
     stale: 'The options just changed; card refreshed, please pick again',
     noteRequired: 'Write something in the note box first',
-    replaced: 'This card is outdated; use the latest card for this item in the steward chat, or the board',
+    replaced: 'This card is outdated; use the latest card for this item, or the board',
     duplicate: 'This decision was already sent to the steward',
     accepted: (label: string) => `Picked ${label}; sending to the steward`,
     acceptedNote: 'Note submitted; sending to the steward',
@@ -376,9 +376,9 @@ export class DecisionBoardService {
   }
 
   /** 卡片同步不挡看板写入：失败只记日志（DecisionCards 内部已兜住）。 */
-  private syncCard(seq: number, create = false): void {
+  private syncCard(seq: number, create = false, reenter = false): void {
     this.markThreadPositionsDirty(seq);
-    if (this.cards) void this.cards.sync(seq, { create });
+    if (this.cards) void this.cards.sync(seq, { create, ...(reenter ? { reenter: true } : {}) });
     if (this.taskBoardCard) void this.taskBoardCard.refresh();
   }
 
@@ -800,7 +800,7 @@ export class DecisionBoardService {
         this.requireSteward();
         const before = existingSeq !== undefined ? store.getItem(app, existingSeq) : undefined;
         const { item, created } = store.addItem(app, { ...patch, title }, ctx.sessionId, undefined, this.deps.locale());
-        this.syncCard(item.seq, askChanged(before, item));
+        this.syncCard(item.seq, askChanged(before, item), reenteredDecide(before, item));
         return { created, item: this.itemOut(item.seq) };
       }
       case 'set': {
@@ -816,7 +816,7 @@ export class DecisionBoardService {
         }
         const before = store.getItem(app, seq);
         const after = store.updateItem(app, seq, patch, ctx.sessionId, undefined, this.deps.locale());
-        this.syncCard(seq, askChanged(before, after));
+        this.syncCard(seq, askChanged(before, after), reenteredDecide(before, after));
         return { item: this.itemOut(seq) };
       }
       case 'history':
@@ -1817,6 +1817,11 @@ function askChanged(before: BoardItem | undefined, after: BoardItem): boolean {
   if (after.state !== 'decide') return false;
   if (!before || before.state !== 'decide') return true;
   return decisionAskKey(before) !== decisionAskKey(after);
+}
+
+/** 事项从非待拍板重新进入待拍板（新一轮拍板）：已有旧卡时应沉底重发。 */
+function reenteredDecide(before: BoardItem | undefined, after: BoardItem): boolean {
+  return before !== undefined && before.state !== 'decide' && after.state === 'decide';
 }
 
 /** 统一把服务层错误映射成 IPC 响应。 */
