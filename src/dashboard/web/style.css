@@ -43825,4 +43825,38 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   .page.bot-defaults-page .oc-board .oc-trace-settings .oc-storage .bd-field-menu {
     min-width: 0;
   }
+  /* 高特异性桌面 .oc-find 规则会压过旧的窄屏 icon-only 紧凑值，导致 390px
+     下「搜索配置」文字重新出现；在同容器查询内以同等特异性恢复。 */
+  .page.bot-defaults-page .oc-board .oc-crumb .oc-find {
+    gap: 0;
+    padding: 6px;
+    font-size: 0;
+    min-width: 28px;
+    justify-content: center;
+  }
+}
+
+/* ≤650px：指标卡恢复旧的紧凑纵向 padding（桌面 .oc-card.oc-metrics 的
+   `padding:16px 0` 与按钮 `6px 22px` 特异性更高，会压过这里的旧规则）。 */
+@container oncall (max-width: 650px) {
+  .page.bot-defaults-page .oc-board .oc-card.oc-metrics {
+    padding-block: 0;
+  }
+  .page.bot-defaults-page .oc-board .oc-metrics button {
+    padding: 12px;
+  }
+}
+
+/* Trace 阅读标题：通用 .oc-card h3 的 14.5px 会压过专用 .oc-subject h3 的
+   21px，这里按更高特异性恢复阅读字号与行距。 */
+.page.bot-defaults-page .oc-board .oc-reading .oc-subject h3 {
+  font-size: 21px;
+  line-height: 1.4;
+  letter-spacing: -0.025em;
+}
+
+/* 禁用开关：新增的 label.toggle-row { cursor: pointer } 特异性高于旧的
+   :has(input:disabled) not-allowed 规则，需用更高特异性收回。 */
+.page.bot-defaults-page .oc-board label.toggle-row:has(input:disabled) {
+  cursor: not-allowed;
 }
