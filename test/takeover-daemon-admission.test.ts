@@ -32,6 +32,18 @@ for (const name of ['handleNewTopicAdmitted', 'handleThreadReplyAdmitted']) {
       expect(JSON.stringify([input, ctx])).toBe(before);
     });
 
+    it('never falls through to ordinary handling when the ingress store read fails (P2-1)', async () => {
+      const effects: string[] = [];
+      const handle = entry(name, {
+        tryTakeoverIngress: () => { throw new Error('file is not a database'); },
+        runProtectedHumanInboundRead: () => { effects.push('protected-read'); return Promise.resolve(); },
+        [`${name}Inner`]: () => { effects.push('ordinary'); return Promise.resolve(); },
+      });
+      await expect(handle({ message: {} }, { larkAppId: 'cli_test', anchor: 'a', messageId: 'm' }))
+        .rejects.toThrow('file is not a database');
+      expect(effects).toEqual([]);
+    });
+
     it.each(['chat', 'thread', 'p2p'])('is byte-equivalent to the frozen master wrapper while off (%s)', async scopeName => {
       const data = { message: { content: '{"text":"/queue keep $RAW unchanged\\n"}' } };
       const ctx = { scope: scopeName, larkAppId: 'cli_test', anchor: 'original',

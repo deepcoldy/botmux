@@ -53,6 +53,26 @@ Dispatcher 只在内存旁表记录已有 durable inbox 的收件时间，不改
 已提交普通 turn 和已授权 synthetic continuation 不重新解释为新进件。
 恢复执行和逐条受理属于后续协议；本功能没有恢复执行按钮或隐式队列 drain。
 
+## 损坏库的显式恢复
+
+`queue.sqlite` 是「某条消息是否已挂起」的唯一权威。正常崩溃不会损坏它（`synchronous=FULL` + `journal_mode=DELETE` + 事务提交）；只有外部写坏、错误属主/权限、磁盘故障或库路径被换成目录/符号链接才会让它不可读。此时 `has()` 无法区分「新消息」与「已挂起消息」，**不能**把读取异常当成「无记录」放行到普通入口——否则关闭开关后重投会把已挂起旧请求释放甚至重复执行。因此 ingress 对不可读库保持 fail-closed：抛错、发可见失败提示、durable claim 重试，普通提交次数为零。
+
+恢复是**显式人工动作**，不是自动 quarantine（移走库会让墓碑失效，等于放弃「这些消息仍挂起」的权威）：
+
+1. 先停掉该 app 的 daemon（避免恢复期间继续写旧 inode）。
+2. 定位库：`<session dataDir>/takeover/<sha256(appId)>/queue.sqlite`。
+3. 把不可读的库与可能的 sidecar **改名保留**（不要删除）：
+   ```sh
+   d=<dataDir>/takeover/<sha256(appId)>
+   ts=$(date +%s)
+   for f in queue.sqlite queue.sqlite-journal queue.sqlite-wal queue.sqlite-shm; do
+     [ -e "$d/$f" ] && mv "$d/$f" "$d/$f.quarantine-$ts"
+   done
+   ```
+4. 重启 daemon；`open(create)` 会重建空库，新消息恢复普通/挂起路径。
+
+quarantine 之后旧墓碑不再权威：其中已挂起的消息不会自动补跑，需按后续「恢复/逐条受理」协议或人工核对 quarantine 文件处理。更强的「独立于 queue.sqlite 的可信幂等记录」是试点启用前的加固项，不在本波。
+
 ## 时间与验证边界
 
 E1 的 5 秒从 durable inbox 的接收时间到外部发送适配器调用发起；不是飞书可见时间承诺。
