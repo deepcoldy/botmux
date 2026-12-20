@@ -21448,7 +21448,9 @@ function completeWorkerOrdinaryImDelivery(worker: ChildProcess, turnId: string, 
         || actual.turnId !== expected.turnId || actual.turnId !== turnId
         || actual.dispatchAttempt !== expected.dispatchAttempt) continue;
     }
-    recordWorkerCommittedTurn(worker, turnId, context?.scope.execution?.dispatchAttempt);
+    const dispatchAttempt = context?.scope.execution?.dispatchAttempt;
+    if (dispatchAttempt === undefined) recordWorkerCommittedTurn(worker, turnId);
+    else recordWorkerCommittedTurn(worker, turnId, dispatchAttempt);
     clearOrdinaryImDelivery(record);
   }
 }
@@ -34376,7 +34378,8 @@ function setupWorkerHandlers(
       // nothing about execution and must keep the visible-failure timers
       // running. Stale workers gain no other authority.
       if (msg.type === 'turn_input_committed') {
-        recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
+        if (msg.dispatchAttempt === undefined) recordWorkerCommittedTurn(worker, msg.turnId);
+          else recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
         completeWorkerOrdinaryImDelivery(worker, msg.turnId);
       }
       logger.debug(`[${t}] Ignored stale worker message: ${msg.type}`);
@@ -35262,7 +35265,8 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored turn_input_committed from stale worker generation`);
           break;
         }
-        recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
+        if (msg.dispatchAttempt === undefined) recordWorkerCommittedTurn(worker, msg.turnId);
+          else recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
         // Queue ownership is not native submission and not completion. Keep the
         // turn protected until its terminal/rejection, even though the
         // transport delivery record settles right below.
@@ -43827,7 +43831,8 @@ function setupWorkerHandlers(
           && Number.isSafeInteger(metadata.sequence) && metadata.sequence >= 1
           && metadata.eventId === `${contractWorker.workerId}:${metadata.sequence}`
           && sameExecution(sessionController.store.execution(sessionController.ref, execution.executionId)?.ref, execution)) {
-          recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
+          if (msg.dispatchAttempt === undefined) recordWorkerCommittedTurn(worker, msg.turnId);
+          else recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
         }
         completeWorkerOrdinaryImDelivery(worker, msg.turnId, metadata);
       }
