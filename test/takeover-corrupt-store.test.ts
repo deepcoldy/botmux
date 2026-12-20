@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, renameSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -54,5 +54,53 @@ describe('takeover unreadable queue store (P2-1)', () => {
     // Absent DB + disabled gate => undefined means the ordinary entry proceeds.
     expect(ingress.tryHandle(data, ctx)).toBeUndefined();
     ingress.close();
+  });
+
+  it('post-quarantine: re-arm with enabled:true re-holds redelivery, and off after known stays held', () => {
+    const root = mkdtempSync(join(tmpdir(), 'takeover-q-safe-'));
+    roots.push(root);
+    const appRoot = join(root, 'takeover', 'abc');
+    // 1) Original admission while enabled.
+    const first = makeIngress(root);
+    first.store.enqueue({
+      appId: 'cli_corrupt', sessionKey: JSON.stringify(['chat', 'om_root']), messageId: 'om_held', chatId: 'oc_chat', senderId: 'ou_sender',
+      replyInThread: false, receivedAtMs: 1_800_000_000_000, rawEventJson: '{}', attachments: [],
+    });
+    first.close();
+    // 2) Explicit quarantine moves the DB aside (unique dir, symlink-safe shape).
+    const q = join(appRoot, 'quarantine.xxxx');
+    renameSync(join(appRoot, 'queue.sqlite'), q);
+    expect(existsSync(join(appRoot, 'queue.sqlite'))).toBe(false);
+    // 3) Restart with enabled:true: the redelivered old claim is re-held.
+    writeFileSync(join(root, 'takeover.json'), JSON.stringify({ version: 1, enabled: true }));
+    const rearmed = makeIngress(root);
+    const held = rearmed.tryHandle(data, ctx);
+    expect(held).toBeInstanceOf(Promise);
+    expect(rearmed.store.has({ appId: 'cli_corrupt', sessionKey: JSON.stringify(['chat', 'om_root']), messageId: 'om_held' })).toBe(true);
+    rearmed.close();
+    // 4) Only after the fresh DB knows the item, disabling still keeps redelivery held.
+    writeFileSync(join(root, 'takeover.json'), JSON.stringify({ version: 1, enabled: false }));
+    const offAfterKnown = makeIngress(root);
+    const stillHeld = offAfterKnown.tryHandle(data, ctx);
+    expect(stillHeld).toBeInstanceOf(Promise);
+    offAfterKnown.close();
+  });
+
+  it('post-quarantine unsafe control: quarantine + enabled:false restart passes through (the documented hole)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'takeover-q-unsafe-'));
+    roots.push(root);
+    const appRoot = join(root, 'takeover', 'abc');
+    const first = makeIngress(root);
+    first.store.enqueue({
+      appId: 'cli_corrupt', sessionKey: JSON.stringify(['chat', 'om_root']), messageId: 'om_held', chatId: 'oc_chat', senderId: 'ou_sender',
+      replyInThread: false, receivedAtMs: 1_800_000_000_000, rawEventJson: '{}', attachments: [],
+    });
+    first.close();
+    renameSync(join(appRoot, 'queue.sqlite'), join(appRoot, 'queue.sqlite.quarantine'));
+    writeFileSync(join(root, 'takeover.json'), JSON.stringify({ version: 1, enabled: false }));
+    const restarted = makeIngress(root);
+    // The absent DB + off gate returns undefined => the real entry would run Inner.
+    expect(restarted.tryHandle(data, ctx)).toBeUndefined();
+    restarted.close();
   });
 });

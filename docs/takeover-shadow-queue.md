@@ -57,21 +57,30 @@ Dispatcher 只在内存旁表记录已有 durable inbox 的收件时间，不改
 
 `queue.sqlite` 是「某条消息是否已挂起」的唯一权威。正常崩溃不会损坏它（`synchronous=FULL` + `journal_mode=DELETE` + 事务提交）；只有外部写坏、错误属主/权限、磁盘故障或库路径被换成目录/符号链接才会让它不可读。此时 `has()` 无法区分「新消息」与「已挂起消息」，**不能**把读取异常当成「无记录」放行到普通入口——否则关闭开关后重投会把已挂起旧请求释放甚至重复执行。因此 ingress 对不可读库保持 fail-closed：抛错、发可见失败提示、durable claim 重试，普通提交次数为零。
 
-恢复是**显式人工动作**，不是自动 quarantine（移走库会让墓碑失效，等于放弃「这些消息仍挂起」的权威）：
+移走损坏库会让墓碑失效（等价于放弃「这些消息仍挂起」的权威），所以恢复是**显式人工动作**，且只做「隔离并重新挂起」，不提供「隔离后安全回到普通路径」的自助步骤。关键前提：隔离后必须以 `enabled:true` 重启，让仍在 durable 重试窗口内的旧 claim 重新入新库；若以 `enabled:false` 重启，无库时 `open(false)` 不会建库，旧重投 `has()=false` 会直接进入普通 Inner（已用真实 SQLite + 两条入口复现 ordinary=1）。
 
-1. 先停掉该 app 的 daemon（避免恢复期间继续写旧 inode）。
-2. 定位库：`<session dataDir>/takeover/<sha256(appId)>/queue.sqlite`。
-3. 把不可读的库与可能的 sidecar **改名保留**（不要删除）：
-   ```sh
-   d=<dataDir>/takeover/<sha256(appId)>
-   ts=$(date +%s)
-   for f in queue.sqlite queue.sqlite-journal queue.sqlite-wal queue.sqlite-shm; do
-     [ -e "$d/$f" ] && mv "$d/$f" "$d/$f.quarantine-$ts"
-   done
-   ```
-4. 重启 daemon；`open(create)` 会重建空库，新消息恢复普通/挂起路径。
+安全隔离步骤（`set -euo pipefail`，唯一目录、fail-fast、覆盖 dangling symlink）。先停掉该 app 的 daemon（避免它持有旧 inode 继续写），再执行：
 
-quarantine 之后旧墓碑不再权威：其中已挂起的消息不会自动补跑，需按后续「恢复/逐条受理」协议或人工核对 quarantine 文件处理。更强的「独立于 queue.sqlite 的可信幂等记录」是试点启用前的加固项，不在本波。
+```sh
+set -euo pipefail
+d=<session dataDir>/takeover/<sha256(appId)>
+q=$(mktemp -d "$d/quarantine.XXXXXXXX")   # 0700 唯一目录，不依赖秒级时间戳
+for f in queue.sqlite queue.sqlite-journal queue.sqlite-wal queue.sqlite-shm; do
+  p="$d/$f"
+  if [ -e "$p" ] || [ -L "$p" ]; then     # -e 漏掉 dangling symlink，需并查 -L
+    mv -- "$p" "$q/$f"                     # -- 防文件名以 - 开头
+  fi
+done
+echo "quarantined to $q"                    # 保留目录供人工核对，不要删除
+```
+
+随后：
+
+1. 确认 `<dataDir>/takeover.json` 为 `{"version":1,"enabled":true,...}`（若原本是 false，先改为 true），再启动 daemon。
+2. 保持开启，直到所有「隔离前已存在」的 durable claim 都已重新入队（在新 `queue.sqlite` 中可见对应行、daemon 主消费者对这些事件不再 retry）或被明确终结（重试耗尽会走失败通知并 complete claim）。durable coordination 可能由外部 provider 支撑，没有本仓内统一的一行结清查询；这一步必须人工核对，不能只凭「重启成功」。
+3. 在上述结清得到确认前，**不得把开关切回 false**。即使结清，飞书 provider/历史回放若以新 event 重投旧消息，仍可能在无墓碑时进入普通路径。
+
+因此，在「独立于 queue.sqlite 的可信幂等记录 / 可核对的 claim 结清协议」落地前，**损坏库后的「回到普通处理」是试点启用前的恢复阻断项**：本波只保证 fail-closed 不释放旧件，以及上面的「隔离 + 保持开启重新挂起」止血；不要把 quarantine 当作关闭开关恢复普通流量的手段。独立幂等账本是试点启用前的加固 follow-up，不在本波。
 
 ## 时间与验证边界
 
