@@ -272,6 +272,33 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
     expect(body).toContain('[reason=not_authorized]');
   });
 
+  it('platform-bound refusals lead with the auto-continuing card while local refusals keep /login', async () => {
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_bob_platform',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'authorization required' }),
+    });
+    try {
+      const platformConfig = botConfig({ enabled: true, capabilities: ['lark-user'], credentialSource: 'platform' });
+      const person = 'ou_bob_platform';
+      await publish(platformConfig, person, 'turn-platform-card', false);
+      const platformBody = identityBody('lark-cli', 'turn-platform-card');
+      expect(platformBody).toContain('[reason=platform_not_authorized]');
+      expect(platformBody).toContain('一键前往平台授权');
+      expect(platformBody).toContain('授权后自动继续');
+      expect(platformBody.indexOf('一键前往平台授权')).toBeLessThan(platformBody.indexOf('/login'));
+
+      // Default source is auto: remove the binding to exercise the genuinely
+      // local deployment rather than another platform-bound refusal.
+      __setPlatformCredentialDepsForTest(null);
+      await publish(botConfig(), BOB, 'turn-local-login', false);
+      const localBody = identityBody('lark-cli', 'turn-local-login');
+      expect(localBody).toContain('/login');
+      expect(localBody).not.toContain('一键前往平台授权');
+      expect(localBody).not.toContain('授权后自动继续');
+    } finally { __setPlatformCredentialDepsForTest(null); }
+  });
+
   // A group member opening someone else's device link authorizes as
   // THEMSELVES; the agent relays whatever the refusal carries into the chat.
   it('in a group: denies without any link and never starts a device login', async () => {
