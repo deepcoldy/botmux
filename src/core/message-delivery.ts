@@ -18,6 +18,10 @@ interface DeliveryRow extends DeliveryCardRow {
   turnId: string;
   dispatchAttempt?: number;
   dispatchId?: string;
+  /** Daemon-local admission sequence of the physical send whose token currently
+   *  owns this projection row. Lets rollback remove only the rejected send's row
+   *  and preserve a same-attempt retransmission row. */
+  admissionSeq?: number;
   serial: boolean;
   writeId?: string;
   appTurnId?: string;
@@ -129,31 +133,38 @@ function rememberTurnTarget(view: DeliveryView, turnId: string, target: string):
   }
 }
 
-function rememberTurnAttempt(view: DeliveryView, turnId: string, attempt: number | undefined): void {
+function rememberTurnAttempt(view: DeliveryView, turnId: string, attempt: number | undefined): number | undefined {
   const identity: AttemptHighWater = attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt;
   let history = view.turnAttempts.get(turnId);
   if (!history) {
     history = [];
     view.turnAttempts.set(turnId, history);
   }
-  const top = history[history.length - 1]?.identity;
-  // Never regress to an older numeric identity after a newer numeric one was
-  // admitted (an out-of-order note from a stale callback). A same-attempt
-  // retransmission is NOT older, so it is recorded as a distinct token below.
-  if (attempt !== undefined && typeof top === 'number' && attempt < top) return;
+  // Reject a stale numeric re-entry against the HIGHEST numeric identity still
+  // retained for the turn, not just the stack top: an attemptless redelivery may
+  // sit on top of a newer numeric, and an old numeric note must not downgrade
+  // the fence past that attemptless identity. Strict "<" keeps a same-attempt
+  // retransmission (equal) as a distinct token below.
+  let maxNumeric = Number.NEGATIVE_INFINITY;
+  for (const token of history) {
+    if (typeof token.identity === 'number' && token.identity > maxNumeric) maxNumeric = token.identity;
+  }
+  if (attempt !== undefined && attempt < maxNumeric) return undefined;
   // Refresh LRU position (delete + re-set) and append a distinct sequence token
   // for this physical admission. Identical identities are intentionally not
   // collapsed: a retransmission is a separate send that one rejection must not
   // invalidate.
   view.turnAttempts.delete(turnId);
-  history.push({ seq: ++deliveryAdmissionSeq, identity });
+  const seq = ++deliveryAdmissionSeq;
+  history.push({ seq, identity });
   while (history.length > DELIVERY_TURN_ATTEMPT_HISTORY_LIMIT) history.shift();
   view.turnAttempts.set(turnId, history);
   while (view.turnAttempts.size > DELIVERY_TURN_ATTEMPT_LIMIT) {
     const oldestTurn = view.turnAttempts.keys().next().value;
-    if (typeof oldestTurn !== 'string') return;
+    if (typeof oldestTurn !== 'string') return seq;
     view.turnAttempts.delete(oldestTurn);
   }
+  return seq;
 }
 
 export function beginDelivery(ds: DaemonSession, message: Message, target: string, displayText?: string): boolean {
@@ -333,7 +344,15 @@ export function noteDeliveryAdmissionAttempt(
     };
     recent.set(ds, view);
   }
-  rememberTurnAttempt(view, turnId, attempt);
+  const seq = rememberTurnAttempt(view, turnId, attempt);
+  // Pair the new admission token with the current projection row for this same
+  // identity so rollback can target the exact physical send's row. The newest
+  // send owns the surviving row (a retransmission replaces/reuses the turn's
+  // single row), so overwrite any prior seq on it.
+  if (seq !== undefined) {
+    const located = locate(view, turnId);
+    if (located && located.row.dispatchAttempt === attempt) located.row.admissionSeq = seq;
+  }
 }
 
 /** Roll back optimistic admission state when the worker definitively rejects an
@@ -357,6 +376,7 @@ export function rollbackDeliveryAdmissionAttempt(
   if (!view) return;
   const identity: AttemptHighWater = attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt;
   const history = view.turnAttempts.get(turnId);
+  let removedSeq: number | undefined;
   if (history && history.length > 0) {
     // FIFO by daemon-local admission sequence: invalidate the oldest still-recorded
     // admission of this identity (the first physical send's rejection before its
@@ -369,11 +389,27 @@ export function rollbackDeliveryAdmissionAttempt(
         idx = i;
       }
     });
-    if (idx >= 0) history.splice(idx, 1);
+    if (idx >= 0) {
+      removedSeq = history[idx]!.seq;
+      history.splice(idx, 1);
+    }
     if (history.length === 0) view.turnAttempts.delete(turnId);
   }
+  // A same-identity retransmission token may still be live after this rejection.
+  const sameIdentitySurvives = !!history?.some(token => token.identity === identity);
   for (const lane of view.lanes.values()) {
-    const kept = lane.rows.filter(row => !(row.turnId === turnId && row.dispatchAttempt === attempt));
+    const kept = lane.rows.filter(row => {
+      if (row.turnId !== turnId || row.dispatchAttempt !== attempt) return true;
+      // Seq-tagged row: drop only the row owned by the exact rejected send. A
+      // surviving same-attempt retransmission row carries a newer seq and stays.
+      if (removedSeq !== undefined && row.admissionSeq !== undefined) {
+        return row.admissionSeq !== removedSeq;
+      }
+      // Untagged row / no token correlation: preserve it while a sibling token of
+      // the same identity survives (retransmission); only remove when the identity
+      // is fully rolled back, matching the legacy identity-based cleanup.
+      return sameIdentitySurvives;
+    });
     if (kept.length !== lane.rows.length) lane.rows = kept;
   }
 }

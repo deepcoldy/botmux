@@ -1290,4 +1290,108 @@ describe('authoritative type-ahead queue retirement', () => {
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2-retransmission');
     expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
   });
+
+  it('does not let a stale numeric re-entry downgrade the fence after an attemptless top', async () => {
+    // numeric-2 -> attemptless -> a stale numeric-1 admission note. The old
+    // numeric must be rejected against the highest numeric identity retained in
+    // the history even though the stack top is the attemptless sentinel. The
+    // legitimate attemptless queued event must still be accepted.
+    const reentryApp = 'app_stale_numeric_after_attemptless';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: reentryApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_stale_numeric_after_attemptless';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = reentryApp;
+    ds.session.larkAppId = reentryApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'redeliver' }, turnId)).toBe(true);
+    // A late/stale numeric-1 re-entry must not become the current identity.
+    expect(sendWorkerInput(ds, { content: 'one-stale' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, 1)).toBe(false);
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'wAttemptless' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('wAttemptless');
+  });
+
+  it('removes only the rejected physical send row, keeping the same-attempt retransmission row', async () => {
+    // Two physical sends share dispatchAttempt=2. The first is rejected before
+    // admission. Rollback must target the rejected send's row via admission seq
+    // and must not blanket-delete the surviving retransmission row.
+    const rowSeqApp = 'app_row_seq_retransmit';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: rowSeqApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_row_seq_retransmit';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = rowSeqApp;
+    ds.session.larkAppId = rowSeqApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'two-first' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'two-retransmit' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // Exactly one current display row for the turn (retransmission projection).
+    expect(deliveryRows(ds)?.length ?? 0).toBeGreaterThanOrEqual(1);
+
+    worker.emit('message', {
+      type: 'turn_input_rejected', turnId, dispatchAttempt: 2,
+      reason: 'busy', rejectedBeforeAdmission: true,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The retransmission row survives the first send's rejection.
+    expect(deliveryRows(ds)?.length ?? 0).toBeGreaterThanOrEqual(1);
+  });
+
+  it('removes the sole projection row when its only send is rejected', async () => {
+    // Complement to the retransmission case: with a single attempt-2 admission,
+    // its row carries the removed token seq and rollback drops that row.
+    const soleRowApp = 'app_row_seq_sole_reject';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: soleRowApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_row_seq_sole_reject';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = soleRowApp;
+    ds.session.larkAppId = soleRowApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(deliveryRows(ds)?.length ?? 0).toBeGreaterThanOrEqual(1);
+
+    worker.emit('message', {
+      type: 'turn_input_rejected', turnId, dispatchAttempt: 2,
+      reason: 'busy', rejectedBeforeAdmission: true,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(deliveryRows(ds)?.length ?? 0).toBe(0);
+  });
 });
