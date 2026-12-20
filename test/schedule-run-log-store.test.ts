@@ -61,6 +61,20 @@ function entry(
 }
 
 describe('schedule-run-log-store', () => {
+  it('persists actual session locations through failure corrections and recovery without changing history', () => {
+    const sessions = [{ sessionId: 'actual-session', chatId: 'oc_one', scope: 'thread' as const,
+      rootMessageId: 'om_actual', larkThreadId: 'omt_actual' }];
+    appendScheduleRunLog({ ...entry('located'), sessions: sessions.map(location => ({ ...location, prompt: 'secret' })) }, APP_ID, dataDir);
+    appendScheduleRunLog(entry('legacy'), APP_ID, dataDir);
+    expect(markScheduleRunLogFailed(TASK_ID, 'located', { errorCode: 'schedule_send_rejected', error: 'send refused' }, APP_ID, dataDir)).toBe(true);
+    appendMissingScheduleRunLogs(TASK_ID, [entry('located', { sessions: [] })], APP_ID, dataDir);
+    const logs = queryScheduleRunLogs(TASK_ID, {}, APP_ID, dataDir).logs;
+    expect(logs.map(log => log.id)).toEqual(['legacy', 'located']);
+    expect(logs[0].sessions).toBeUndefined();
+    expect(logs[1]).toMatchObject({ outcome: 'error', sessions });
+    expect(logs[1].sessions?.[0]).not.toHaveProperty('prompt');
+  });
+
   it('recovers one task atomically without replacing existing receipts or changing ordinary appends', () => {
     appendScheduleRunLog(entry('first'), APP_ID, dataDir);
     expect(() => appendMissingScheduleRunLogs(TASK_ID, [

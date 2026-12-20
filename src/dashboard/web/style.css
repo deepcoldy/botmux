@@ -29473,6 +29473,46 @@ button.schedule-run-log-row:focus-visible {
   line-height: 1.45;
 }
 
+.schedule-run-log-sessions {
+  margin-top: 12px;
+}
+
+.schedule-run-log-sessions h3 {
+  margin: 0 0 7px;
+  font-size: 12px;
+}
+
+.schedule-run-log-sessions ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.schedule-run-log-sessions li {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.schedule-run-log-sessions li > span,
+.schedule-run-log-sessions li > code,
+.schedule-run-log-sessions p {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.schedule-run-log-session-jump {
+  justify-self: start;
+}
+
 .schedule-run-log-targets {
   margin-top: 12px;
 }
