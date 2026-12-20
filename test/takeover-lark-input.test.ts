@@ -24,8 +24,24 @@ describe('takeover original capture', () => {
     expect(takeoverLarkInput(event(text), routing, 100).text).toBe(text);
   });
 
+  it('accepts dispatcher-marked cross-chat follow-up routing without rewriting the arrival payload', () => {
+    const data = event('follow up'); data.message.chat_id = 'oc_arrival';
+    const request = takeoverLarkInput(data, { ...routing, chatId: 'oc_source',
+      crossChatThreadFollowUp: { sourceChatId: 'oc_source', followedChatId: 'oc_arrival',
+        followedRootMessageId: 'om_dispatch', sourceSessionId: 'sess_source', scope: 'thread', anchor: 'om_root' },
+    }, 100);
+    expect(request.chatId).toBe('oc_source');
+    expect(request.messageId).toBe('om_request');
+    expect(request.senderId).toBe('ou_submitter');
+    expect((request.original as any).message.chat_id).toBe('oc_arrival');
+  });
+
   it('rejects a different message/chat binding before any storage', () => {
     expect(() => takeoverLarkInput(event('code'), { ...routing, chatId: 'oc_other' }, 100)).toThrow('identity');
     expect(() => takeoverLarkInput(event('code'), { ...routing, messageId: 'om_other' }, 100)).toThrow('identity');
+    expect(() => takeoverLarkInput(event('code'), { ...routing, chatId: 'oc_other',
+      crossChatThreadFollowUp: { sourceChatId: 'oc_source', followedChatId: 'oc_arrival',
+        followedRootMessageId: 'om_dispatch', sourceSessionId: 'sess_source', scope: 'thread', anchor: 'om_root' },
+    }, 100)).toThrow('identity');
   });
 });

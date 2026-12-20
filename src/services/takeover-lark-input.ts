@@ -1,4 +1,5 @@
 import { parseEventMessage, stripLeadingMentions, type MessageResource } from '../im/lark/message-parser.js';
+import type { CrossChatFollowedThreadMatch } from './cross-chat-thread-binding.js';
 import type { TakeoverInput } from './takeover-admission.js';
 import type { TakeoverResource } from './takeover-attachments.js';
 
@@ -9,13 +10,17 @@ export interface TakeoverRouting {
   anchor: string;
   runtimeRoutingAnchor?: string;
   scope: string;
+  crossChatThreadFollowUp?: CrossChatFollowedThreadMatch;
   forwardSeedData?: any;
 }
 
 /** Capture the event, not a model-authored summary or current Session prompt.
  * Never serialize RoutingContext: it contains live capabilities and callbacks. */
 export function takeoverLarkInput(data: any, ctx: TakeoverRouting, receivedAtMs: number): TakeoverInput {
-  if (data?.message?.message_id !== ctx.messageId || data?.message?.chat_id !== ctx.chatId
+  const crossChat = ctx.crossChatThreadFollowUp;
+  const chatMatches = data?.message?.chat_id === ctx.chatId
+    || (crossChat?.sourceChatId === ctx.chatId && crossChat.followedChatId === data?.message?.chat_id);
+  if (data?.message?.message_id !== ctx.messageId || !chatMatches
     || typeof data?.sender?.sender_id?.open_id !== 'string') throw new Error('Invalid takeover ingress identity');
   const { resources } = parseEventMessage(data);
   const seed = ctx.forwardSeedData ? parseEventMessage(ctx.forwardSeedData) : undefined;
