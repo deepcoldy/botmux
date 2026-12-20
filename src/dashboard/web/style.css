@@ -42648,10 +42648,12 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   width: 260px;
   max-width: 100%;
 }
-.page.bot-defaults-page :is(input.bd-dir-search, .bd-dir-search > input) {
+/* Match the 7-:not global input rule (0,7,1) so directory search padding wins without overlapping the icon. */
+.page.bot-defaults-page :is(input.bd-dir-search, .bd-dir-search > input):not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file]):not([type=submit]):not([type=button]) {
   box-sizing: border-box;
   height: 34px;
   min-height: 34px;
+  padding-block: 0;
   padding-inline: 10px;
   background: var(--p-field);
   border: 1px solid transparent;
@@ -42662,14 +42664,16 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
 .page.bot-defaults-page .bd-dir-search > svg {
   position: absolute;
   inset-inline-start: 10px;
-  top: 9px;
+  top: 50%;
+  transform: translateY(-50%);
   z-index: 1;
   color: var(--p-ink-3);
   pointer-events: none;
 }
-.page.bot-defaults-page .bd-dir-search > input {
+.page.bot-defaults-page .bd-dir-search > input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file]):not([type=submit]):not([type=button]) {
   width: 100%;
-  padding-inline-start: 32px;
+  padding-inline-start: 34px;
+  padding-inline-end: 10px;
 }
 .page.bot-defaults-page :is(input.bd-dir-search, .bd-dir-search > input):focus {
   background: var(--p-surface);

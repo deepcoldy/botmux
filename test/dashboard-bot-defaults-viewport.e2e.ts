@@ -650,4 +650,58 @@ describe('Bot configuration viewport', () => {
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
+
+  it('keeps search input text clear of leading magnifying glass icons on both bot directory and settings filter', async () => {
+    const {page, errors} = await openPage(1440, 900, 'lark', false);
+    try {
+      // 1) Bot config settings filter (#bot-defaults-filter)
+      await page.locator('.bd-filter-search #bot-defaults-filter').waitFor({state: 'visible'});
+      const filterMetrics = await page.evaluate(() => {
+        const box = document.querySelector<HTMLElement>('.bd-filter-search')!.getBoundingClientRect();
+        const svg = document.querySelector<SVGElement>('.bd-filter-search svg')!.getBoundingClientRect();
+        const input = document.querySelector<HTMLInputElement>('#bot-defaults-filter')!;
+        const inputRect = input.getBoundingClientRect();
+        const paddingLeft = Number.parseFloat(getComputedStyle(input).paddingLeft);
+        return {
+          svgLeftInset: svg.left - box.left,
+          gap: (inputRect.left + paddingLeft) - svg.right,
+          inputRightGap: box.right - inputRect.right,
+        };
+      });
+      expect(filterMetrics.svgLeftInset).toBeGreaterThanOrEqual(6);
+      expect(filterMetrics.gap).toBeGreaterThanOrEqual(4);
+      expect(filterMetrics.inputRightGap).toBeGreaterThanOrEqual(6);
+
+      // 2) All-bots directory search (.bd-dir-search > input)
+      await page.goto(`${origin}/#/bot-defaults`);
+      await page.locator('.bd-dir-search > input[data-input="botListSearch"]').waitFor({state: 'visible'});
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        const dirMetrics = await page.evaluate(() => {
+          const svg = document.querySelector<SVGElement>('.bd-dir-search > svg')!.getBoundingClientRect();
+          const input = document.querySelector<HTMLInputElement>('.bd-dir-search > input[data-input="botListSearch"]')!;
+          const inputRect = input.getBoundingClientRect();
+          const style = getComputedStyle(input);
+          const paddingLeft = Number.parseFloat(style.paddingLeft);
+          const paddingRight = Number.parseFloat(style.paddingRight);
+          const svgRightOffset = svg.right - inputRect.left;
+          const svgCenterY = (svg.top + svg.bottom) / 2;
+          const inputCenterY = (inputRect.top + inputRect.bottom) / 2;
+          return {
+            svgWidth: svg.width,
+            svgRightOffset,
+            paddingLeft,
+            paddingRight,
+            textGap: paddingLeft - svgRightOffset,
+            verticalOffset: Math.abs(svgCenterY - inputCenterY),
+          };
+        });
+        expect(dirMetrics.svgWidth).toBeGreaterThanOrEqual(14);
+        expect(dirMetrics.paddingLeft).toBeGreaterThanOrEqual(dirMetrics.svgRightOffset + 6);
+        expect(dirMetrics.paddingRight).toBeGreaterThanOrEqual(8);
+        expect(dirMetrics.verticalOffset).toBeLessThanOrEqual(1.5);
+      }
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
 });
