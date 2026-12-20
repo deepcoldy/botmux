@@ -20794,6 +20794,12 @@ type OrdinaryImDelivery = {
   attempt: number;
   received: boolean;
   transportConfirmed: boolean;
+  /** The attempt high-water for this exact record has been recorded at its first
+   *  physical IPC handoff. Retries retransmit the same identity and must not
+   *  re-assert it after a newer attempt (e.g. numeric-2) was admitted meanwhile.
+   *  Deliberately not keyed on `attempt === 1`: a synchronous throw on the first
+   *  send leaves this false so the next normal retry records it. */
+  watermarkRecorded?: boolean;
   /** At most one daemon ownership handoff may run for a logical delivery.
    * Duplicate worker reject events join this promise instead of creating a
    * second durable record. */
@@ -21268,9 +21274,13 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
         + `turn=${record.turnId.substring(0, 16)} generation=${record.workerGeneration} attempt=${attempt}`,
       );
     });
-    // Physical tracked IPC handoff reached; record the identity only now so a
-    // pre-send reject/abort cannot leave a phantom high-water.
-    noteDispatchedDeliveryAttempt(record.ds, record.message);
+    // Physical tracked IPC handoff reached; record the identity only on the
+    // record's first successful enqueue. Callback/timeout retries are the same
+    // admission and must not overwrite a newer attempt admitted in the meantime.
+    if (!record.watermarkRecorded) {
+      noteDispatchedDeliveryAttempt(record.ds, record.message);
+      record.watermarkRecorded = true;
+    }
     if (record.ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(record.ds, record.turnId,
         record.message.type === 'init' ? record.message.prompt : record.message.content, record.message.dispatchAttempt);

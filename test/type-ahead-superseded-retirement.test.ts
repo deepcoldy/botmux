@@ -854,4 +854,49 @@ describe('authoritative type-ahead queue retirement', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1');
   });
+
+  it('does not let a tracked retry re-assert an old attemptless watermark after numeric-2', async () => {
+    // The first attemptless tracked delivery fails its IPC callback and retries
+    // synchronously. That retry is the same admission retransmitted; it must not
+    // rewrite the high-water to attemptless after a numeric-2 was dispatched in
+    // between. Only the record's first normal physical handoff records.
+    const retryApp = 'app_retry_hw';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: retryApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_tracked_retry_hw';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = retryApp;
+    ds.session.larkAppId = retryApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    let ipcSends = 0;
+    const callbacks: Array<((err?: Error) => void) | undefined> = [];
+    worker.send = (_message: unknown, callback?: (err?: Error) => void) => {
+      ipcSends += 1;
+      callbacks.push(callback);
+      return true;
+    };
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId)).toBe(true);
+    expect(ipcSends).toBe(1);
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(ipcSends).toBe(2);
+
+    // Fail the original tracked IPC callback; the retry re-sends (IPC 3).
+    expect(typeof callbacks[0]).toBe('function');
+    callbacks[0]?.(new Error('injected transport failure'));
+    expect(ipcSends).toBe(3);
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+  });
 });
