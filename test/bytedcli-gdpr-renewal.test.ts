@@ -10,7 +10,7 @@ const roots: string[] = [];
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
 const token = (seconds: number) => 'e30.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64url') + '.fixture';
 function fixture(run?: (input: BytedcliChildInvocation) => Promise<any>) {
-  const root = mkdtempSync(join(tmpdir(), 'gdpr-renewal-')); roots.push(root);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'gdpr-renewal-'))); roots.push(root);
   const file = join(root, 'gdpr.jwt'), old = token(30), fresh = token(3600);
   writeFileSync(file, old, { mode: 0o600 });
   const calls: BytedcliChildInvocation[] = [];

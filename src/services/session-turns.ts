@@ -654,6 +654,23 @@ export function parseSessionTurnsPage(query: URLSearchParams): { since: number; 
   return { since: cursor, limit: size };
 }
 
+/** Exact historical input lookup; callers must enforce their own Bot/session visibility. */
+export function readSessionTurn(dataDir: string, sessionId: string, turnId: string): { inbound: SessionTurnInbound[] } | undefined {
+  if (!existsSync(databasePath(dataDir))) return undefined;
+  return accessTurns(dataDir, false, db => {
+    const rows = db.prepare(`SELECT payload FROM events WHERE session_id=? AND turn_id=? AND event_key LIKE 'input:%' ORDER BY seq`)
+      .all(sessionId, turnId) as { payload: string }[];
+    const inbound = rows.flatMap(row => {
+      // A single corrupt event must not hide the healthy inputs of the same
+      // turn or fail the whole report; mirrors the audit reader's tolerance.
+      let event: TurnEvent;
+      try { event = JSON.parse(row.payload) as TurnEvent; } catch { return []; }
+      return 'inbound' in event ? [event.inbound] : [];
+    });
+    return inbound.length ? { inbound } : undefined;
+  });
+}
+
 export function readSessionTurns(dataDir: string, sessionId: string, since: number, limit: number) {
   const turns: SessionTurn[] = [];
   if (limit > 0 && existsSync(databasePath(dataDir))) accessTurns(dataDir, false, db => {

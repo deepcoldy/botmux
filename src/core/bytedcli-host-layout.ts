@@ -10,6 +10,7 @@ import { bytedcliHostNetworkEnvironment } from './bytedcli-host-network.js';
 import { parseBytedcliHostApiProxyRoutes, parseBytedcliHostApiDirectRoutes } from './bytedcli-host-api-proxy.js';
 import { BYTEDCLI_TRUSTED_HELPER_DIRECTORIES, discoverBytedcliDbRuntime } from './bytedcli-broker-process.js';
 import { discoverBytedcliPythonRuntime } from './bytedcli-python-runtime.js';
+import { discoverBytedcliOfficialPackRuntime } from './bytedcli-official-pack.js';
 import { discoverGitPushRuntime } from './git-push-host.js';
 import { pluginsHome, pluginRegistryPath } from './plugins/paths.js';
 /** Frozen once at host assembly. Daemon PATH only discovers the CLI/runtime;
@@ -30,6 +31,10 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
     `db-cli-${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`);
   const dbRuntime = discoverBytedcliDbRuntime(dbBinary, join(privateRoot, 'db-code'));
   const pythonRuntime = discoverBytedcliPythonRuntime();
+  const officialPackBinary = process.env.BYTECLOUD_OFFICIAL_PACK_PATH ?? join(machineHome, '.local', 'share', 'bytedcli', 'dependency',
+    'bytecloud-official-pack', 'node_modules', '@bytedance-dev', 'bytecloud-official-pack', 'npm-bin',
+    `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`, 'bytecloud-official-pack');
+  const officialPackRuntime = discoverBytedcliOfficialPackRuntime(officialPackBinary);
   const gitRuntime = discoverGitPushRuntime();
   // Explicit host selection is exclusive. A missing/changed dedicated install
   // cannot silently fall back to a different global CLI or dependency tree.
@@ -81,7 +86,7 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
     ...['BYTEDCLI_CONFIG_DIR','BYTEDCLI_HOME','BOTS_CONFIG','SSH_AUTH_SOCK','GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM'].flatMap(key=>process.env[key]&&isAbsolute(process.env[key]!)?[process.env[key]!]:[]),
     ...['AIME_WORKSPACE_PATH','AILY_WORKSPACE_PATH','AILY_WORKSPACE_DIR'].flatMap(key=>process.env[key]&&isAbsolute(process.env[key]!)?[process.env[key]!]:[]),
     ...(settings.protectedRoots??[])];
-  const executableReadOnlyRoots=[...(gdprDoas ? [gdprDoas.executable] : []),...(pythonRuntime?.protectedPaths ?? []),...(mcpRuntime?.protectedPaths ?? []),...installationRoots,...runtimeTrees.flatMap(tree=>tree.protectedPaths),...certificates.protectedPaths,...(dbRuntime?.protectedPaths ?? (isAbsolute(dbBinary) ? [dbBinary] : [])),
+  const executableReadOnlyRoots=[...(gdprDoas ? [gdprDoas.executable] : []),...(pythonRuntime?.protectedPaths ?? []),...(officialPackRuntime?.protectedPaths ?? (isAbsolute(officialPackBinary) ? [officialPackBinary] : [])),...(mcpRuntime?.protectedPaths ?? []),...installationRoots,...runtimeTrees.flatMap(tree=>tree.protectedPaths),...certificates.protectedPaths,...(dbRuntime?.protectedPaths ?? (isAbsolute(dbBinary) ? [dbBinary] : [])),
     ...directories.flatMap(dir=>{try{const canonical=realpathSync(dir);return BYTEDCLI_TRUSTED_HELPER_DIRECTORIES.includes(canonical)?[canonical]:[];}catch{return [];}}),
     ...directories.filter(dir=>existsSync(join(dir,'bytedcli'))),...directories.map(dir=>join(dir,'bytedcli')).filter(existsSync),
     runtimeExecutable,dirname(runtimeExecutable)];
@@ -98,7 +103,7 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   const credentialRootAliases=canonicalAliases(credentialRoots);
   const executableRootAliases=canonicalAliases(executableReadOnlyRoots).filter(path=>existsSync(path));
   const aliases=canonicalAliases([...credentialRootAliases,...executableRootAliases]);
-  return Object.freeze({machineHome,path,gdprMachineFile,gdprDoas,candidates:Object.freeze(candidates),runtimeExecutable,dbRuntime,pythonRuntime,mcpRuntime,gitRuntime,
+  return Object.freeze({machineHome,path,gdprMachineFile,gdprDoas,candidates:Object.freeze(candidates),runtimeExecutable,dbRuntime,pythonRuntime,officialPackRuntime,mcpRuntime,gitRuntime,
     installationRoots:Object.freeze(installationRoots),privateRoot,auditRoot,machineProfile:parseBytedcliMachineProfile(settings.machineProfile),credentialRoots:credentialRootAliases,
     executableReadOnlyRoots:executableRootAliases,protectedRoots:aliases,networkEnv:Object.freeze(networkEnv),apiProxyRoutes,apiDirectRoutes,
     unavailableReason,

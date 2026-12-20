@@ -7,6 +7,7 @@ import type { BytedcliExecErrorCode, BytedcliUpstreamDiagnostics } from '../cli/
 import { snapshotBytedcliDbCodeCopy, snapshotBytedcliRuntimeTrees, snapshotBytedcliTrustedFiles } from './bytedcli-runtime-integrity.js';
 import { BYTEDCLI_HOST_NETWORK_KEYS } from './bytedcli-host-network.js';
 import type { BytedcliTrustedPythonRuntime } from './bytedcli-python-runtime.js';
+import type { BytedcliTrustedOfficialPackRuntime } from './bytedcli-official-pack.js';
 
 export class BytedcliBrokerError extends Error {
   constructor(readonly code: BytedcliExecErrorCode, readonly upstream?: BytedcliUpstreamDiagnostics) { super(code); this.name = 'BytedcliBrokerError'; }
@@ -17,6 +18,7 @@ export interface BytedcliTrustedCli {
   readonly protectedPaths?: readonly string[];
   readonly dbRuntime?: BytedcliTrustedDbRuntime;
   readonly pythonRuntime?: BytedcliTrustedPythonRuntime;
+  readonly officialPackRuntime?: BytedcliTrustedOfficialPackRuntime;
 }
 
 /** Reuse only a completed, still-valid discovery. In-flight probes keep their
@@ -78,6 +80,7 @@ export function bytedcliMinimalEnv(home: string, cwd: string, path: string, netw
     // sentinel blocks its fallback installer; reviewed RDS replaces it only
     // with a frozen preinstalled binary after preflight.
     DB_CLI_BINARY: '/dev/null', BYTEDCLI_DB_NO_AUTO_UPDATE: '1',
+    BYTECLOUD_OFFICIAL_PACK_PATH: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
     GIT_CEILING_DIRECTORIES: cwd, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '4',
     GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',

@@ -71,6 +71,7 @@ export function discoverBytedcliGdprDoas(home: string, paths: BytedcliGdprDoasPa
   return undefined;
 }
 function readCredential(file: string) {
+  assertCredentialDirectory(file);
   const before = lstatSync(file);
   if (!before.isFile() || before.nlink !== 1 || before.mode & 0o077 || before.size > 16 * 1024
     || process.getuid && before.uid !== process.getuid()) throw new Error('unsafe');
@@ -82,11 +83,21 @@ function readCredential(file: string) {
     if (opened.dev !== before.dev || opened.ino !== before.ino) throw new Error('changed');
     jwt = readFileSync(fd, 'utf8').trim();
   } finally { closeSync(fd); }
+  assertCredentialDirectory(file);
   if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(jwt) || !snapshot.stillCurrent()) throw new Error('unsafe');
   const claims = JSON.parse(Buffer.from(jwt.split('.')[1]!, 'base64url').toString());
   const expiration = claims.exp ?? claims.expireTime;
   if (!Number.isSafeInteger(expiration) || !Number.isSafeInteger(expiration * 1000)) throw new Error('invalid expiry');
   return { jwt, expiresAt: expiration * 1000, snapshot };
+}
+/** Fresh-cache reads enforce the same directory boundary as renewal. */
+function assertCredentialDirectory(file: string): void {
+  const parent = dirname(file), stat = lstatSync(parent);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0
+    || process.getuid && stat.uid !== process.getuid()) throw new Error('unsafe');
+  for (let path = dirname(parent); dirname(path) !== path; path = dirname(path)) {
+    if (lstatSync(path).isSymbolicLink()) throw new Error('unsafe');
+  }
 }
 const fresh = (expiresAt: number) => expiresAt > Date.now() + 60_000;
 async function check(request: BytedcliLeaseRequest) {
@@ -170,6 +181,7 @@ export function createBytedcliGdprLeaseResolver(machineFile?: string, options: {
       const { jwt, expiresAt, snapshot } = credential;
       const stillCurrent = async (signal = request.signal) => {
         if (signal.aborted) return 'cancelled' as const;
+        try { assertCredentialDirectory(machineFile); } catch { return 'region_auth_required' as const; }
         const code = await request.recheck(); if (code) return code;
         if (signal.aborted) return 'cancelled' as const;
         if (!snapshot.stillCurrent() || !fresh(expiresAt)) return 'region_auth_required' as const;

@@ -54348,9 +54348,9 @@ async function spawnCliBody(
       const profileDir = join(dataDir, 'read-isolation');
       mkdirSync(profileDir, { recursive: true });
       const profilePath = join(profileDir, `${cfg.sessionId}.sb`);
-      const { existingBytedcliInvocationRoot } = await import('./core/bytedcli-invocation-audit.js');
-      const auditRoot = existingBytedcliInvocationRoot(dataDir, cfg.sessionId);
-      if (auditRoot) policy.rules.push({ path: auditRoot, access: 'readWrite', source: 'internal' });
+      const { existingBytedcliAuditSandboxRoots } = await import('./core/bytedcli-invocation-audit.js');
+      for (const root of existingBytedcliAuditSandboxRoots(dataDir, cfg.sessionId))
+        policy.rules.push({ path: root, access: 'readWrite', source: 'internal' });
       writeFileSync(profilePath, compileToSeatbelt(policy), { mode: 0o600 });
       seatbeltProfilePath = profilePath;
       if (outbox) {
