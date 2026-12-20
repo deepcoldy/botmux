@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   isPersonalSubstituteChatPaused,
   notePersonalSubstituteOwnerSpoke,
+  notePersonalSubstituteOwnerSpokeAliases,
   personalSubstituteOwnerSpokeAt,
   setPersonalSubstituteChatPaused,
   notePersonalSubstituteOwnerMessage,
@@ -42,6 +43,35 @@ describe('personal substitute per-chat state store', () => {
     expect(personalSubstituteOwnerSpokeAt('cli_a', 'oc_1')).toBe(NOW - 2 * 60 * 60_000);
     notePersonalSubstituteOwnerSpoke('cli_a', 'oc_1', NOW + 60_000, NOW);
     expect(personalSubstituteOwnerSpokeAt('cli_a', 'oc_1')).toBe(NOW);
+  });
+
+  it('updates every owner-presence alias in one mutation', () => {
+    notePersonalSubstituteOwnerSpokeAliases('cli_a', ['oc_1', '70001', 'oc_1'], NOW, NOW);
+    expect(personalSubstituteOwnerSpokeAt('cli_a', 'oc_1')).toBe(NOW);
+    expect(personalSubstituteOwnerSpokeAt('cli_a', '70001')).toBe(NOW);
+  });
+
+  it('does not expose the first alias when a later alias encounters a write fault', () => {
+    const path = join(dir, 'personal-substitute-state.json');
+    notePersonalSubstituteOwnerSpoke('cli_seed', 'oc_seed', NOW, NOW);
+    // Controlled interleaving without module mocks: an atomic implementation
+    // consumes this iterable before its only write. A per-alias loop performs
+    // the first write before iteration resumes and therefore leaves half state.
+    const faultAliases = {
+      filter(predicate: (value: string) => boolean) {
+        return [...faultAliases].filter(predicate);
+      },
+      *[Symbol.iterator]() {
+        yield 'oc_first';
+        rmSync(path, { force: true });
+        mkdirSync(path);
+        yield '70002';
+      },
+    } as unknown as readonly string[];
+    expect(() => notePersonalSubstituteOwnerSpokeAliases('cli_fault', faultAliases, NOW, NOW)).toThrow();
+    rmSync(path, { recursive: true });
+    expect(personalSubstituteOwnerSpokeAt('cli_fault', 'oc_first')).toBeUndefined();
+    expect(personalSubstituteOwnerSpokeAt('cli_fault', '70002')).toBeUndefined();
   });
 
   it('persists provider message IDs as signature-independent echo evidence', () => {

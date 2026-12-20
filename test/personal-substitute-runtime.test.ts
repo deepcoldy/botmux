@@ -192,6 +192,14 @@ describe('personal substitute trigger gate', () => {
     expect(gate({ mode: mode({ chatScope: 'allowlist', chats: ['oc_other'] }) }).reason).toBe('chat_not_allowed');
     expect(gate({ mode: mode({ chatScope: 'allowlist', chats: ['oc_group'] }) }).reason).toBe('ok');
     expect(gate({ mode: mode({ chatScope: 'blocklist', excludedChats: ['oc_group'] }) }).reason).toBe('chat_blocked');
+    expect(gate({
+      chatId: '70001', chatIds: ['70001', 'oc_group'],
+      mode: mode({ chatScope: 'allowlist', chats: ['oc_group'] }),
+    }).reason).toBe('ok');
+    expect(gate({
+      chatId: '70001', chatIds: ['70001', 'oc_group'],
+      mode: mode({ chatScope: 'blocklist', excludedChats: ['oc_group'] }),
+    }).reason).toBe('chat_blocked');
     expect(gate({ mode: mode({ keywords: ['urgent'] }), keywordText: 'not relevant' }).reason).toBe('keyword_miss');
     expect(gate({ mode: mode({ keywords: ['urgent'] }), keywordText: 'URGENT: answer' }).reason).toBe('ok');
   });

@@ -198,6 +198,8 @@ export interface PersonalSubstituteGateInput {
   mode: EffectivePersonalSubstituteMode;
   chatType: 'group' | 'p2p';
   chatId: string;
+  /** Authenticated open/provider/preferred aliases for the same bridge chat. */
+  chatIds?: readonly string[];
   sender: PersonalSubstituteSenderIdentity;
   /** Routing text after leading Lark mentions have been removed. */
   text: string;
@@ -252,10 +254,13 @@ export function evaluatePersonalSubstituteGate(
   if (input.chatType === 'group' ? config.enableGroup === false : config.enableDm === false) {
     return denied('scene_disabled');
   }
-  if (config.excludedChats?.includes(input.chatId)) return denied('chat_blocked');
-  if (config.chatScope === 'allowlist' && !config.chats?.includes(input.chatId)) return denied('chat_not_allowed');
+  const chatIds = [...new Set([input.chatId, ...(input.chatIds ?? [])])];
+  const matchesChat = (configured: readonly string[] | undefined) =>
+    configured?.some(chatId => chatIds.includes(chatId)) === true;
+  if (matchesChat(config.excludedChats)) return denied('chat_blocked');
+  if (config.chatScope === 'allowlist' && !matchesChat(config.chats)) return denied('chat_not_allowed');
   if (input.chatType === 'group' && config.chatScope === 'blocklist'
-      && config.excludedChats?.includes(input.chatId)) return denied('chat_blocked');
+      && matchesChat(config.excludedChats)) return denied('chat_blocked');
 
   const senderOpenId = sender.openId;
   if (sender.senderType !== undefined && sender.senderType !== 'user') return denied('sender_ignored');

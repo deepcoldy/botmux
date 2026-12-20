@@ -126,7 +126,10 @@ import {
   resolveEffectiveSubstituteMode,
   type EffectiveSubstituteMode,
 } from '../../core/personal-substitute-runtime.js';
-import { personalSubstituteMessageDedup } from '../../core/personal-substitute-inbound.js';
+import {
+  personalSubstituteMessageDedup,
+  type PersonalSubstituteMessageDedupClaim,
+} from '../../core/personal-substitute-inbound.js';
 import {
   isPersonalSubstituteChatPaused,
   notePersonalSubstituteOwnerSpoke,
@@ -4543,6 +4546,11 @@ export interface RoutingContext {
   readPrimarySession?: (sessionKey: string) => Promise<Session | undefined>;
 }
 
+// Claims stay in memory just like the dedup ledger itself. A WeakMap avoids
+// serializing functions into forward-followup journals while retaining the lease
+// across delayed payloads and shallow payload copies that reuse the same ctx.
+const personalSubstituteDispatchClaims = new WeakMap<RoutingContext, PersonalSubstituteMessageDedupClaim>();
+
 type ForwardFollowupKind = 'topic-seed' | 'chat-forward';
 
 interface PendingForwardTopicPayload {
@@ -5838,6 +5846,27 @@ function resolveListenerPrecheckCwd(precheckCfg: MessageListenerPrecheckConfig):
 }
 
 async function dispatchHumanMessageViaHandlers(
+  larkAppId: string,
+  handlers: EventHandlers,
+  payload: PendingForwardTopicPayload,
+  capMs?: number,
+  listenerBackfill?: { signal?: AbortSignal },
+  deps?: DispatchHumanMessageDeps,
+): Promise<void> {
+  const claim = personalSubstituteDispatchClaims.get(payload.ctx);
+  try {
+    await dispatchHumanMessageViaHandlersInner(larkAppId, handlers, payload, capMs, listenerBackfill, deps);
+    claim?.complete();
+  } catch (error) {
+    if (payload.ctx.ingressAdmission?.admitted === true) claim?.complete();
+    else claim?.release();
+    throw error;
+  } finally {
+    personalSubstituteDispatchClaims.delete(payload.ctx);
+  }
+}
+
+async function dispatchHumanMessageViaHandlersInner(
   larkAppId: string,
   handlers: EventHandlers,
   payload: PendingForwardTopicPayload,
@@ -8440,6 +8469,9 @@ export function createLarkEventDispatcherRuntime(
     let pairedForwardSeedDispatched = false;
     let stalePendingSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
     let stalePendingSeedDispatched = false;
+    let personalDedupClaim: PersonalSubstituteMessageDedupClaim | undefined;
+    let personalDedupClaimHandedOff = false;
+    let processMessageFailed = false;
     try {
       data = normalizeInboundTextEvent(redactProtectedLarkEvent(data, config.session.dataDir));
       let message = data.message;
@@ -9557,7 +9589,7 @@ export function createLarkEventDispatcherRuntime(
         : undefined;
       if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence) {
         const evidence = substituteTrigger.personalEvidence;
-        const claimed = personalSubstituteMessageDedup(larkAppId).claim({
+        const claim = personalSubstituteMessageDedup(larkAppId).claimWithLease({
           larkAppId,
           source: 'bot-ws',
           chatId,
@@ -9567,10 +9599,11 @@ export function createLarkEventDispatcherRuntime(
           eventId: typeof data?.header?.event_id === 'string' ? data.header.event_id : undefined,
           messageIds: [message.message_id],
         });
-        if (!claimed) {
+        if (!claim.claimed) {
           logger.info(`[personal-substitute:${larkAppId}] duplicate bridge/WS message kept silent msg=${messageId}`);
           return;
         }
+        personalDedupClaim = claim;
       }
       // Slash-command exemption predates the keyword gate: the "@目标" inside
       // `/solve @someone …` is a command argument rather than a substitute
@@ -10658,6 +10691,10 @@ export function createLarkEventDispatcherRuntime(
         ...(autoTopicSeed ? { autoTopicSeed: true } : {}),
         ...(shouldDelayChatForwardSeed ? { forwardKind: 'chat-forward' as const } : {}),
       } satisfies PendingForwardTopicPayload;
+      if (personalDedupClaim) {
+        personalSubstituteDispatchClaims.set(ctx, personalDedupClaim);
+        personalDedupClaimHandedOff = true;
+      }
 
       // Preserve strict FIFO ordering on chat-scope anchors: if the same sender
       // has an earlier unlinked chat-forward seed held on this anchor and sends a
@@ -10798,9 +10835,12 @@ export function createLarkEventDispatcherRuntime(
       void dispatchHumanMessage(payload)
         .catch(err => logger.error(`Error handling message event: ${err}`));
     } catch (err) {
+      processMessageFailed = true;
       logger.error(`Error handling message event: ${err}`);
       if (primary) throw err;
     } finally {
+      if (processMessageFailed) personalDedupClaim?.release();
+      else if (!personalDedupClaimHandedOff) personalDedupClaim?.complete();
       // Taking a paired/stale candidate clears its only in-memory timer. Any
       // return or throw before the canonical dispatch was enqueued must flush
       // the original unpaired payload here, not just the catch/blocked paths.

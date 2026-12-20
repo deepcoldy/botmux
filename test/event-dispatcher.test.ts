@@ -330,6 +330,7 @@ vi.mock('../src/services/personal-substitute-state-store.js', () => ({
   personalSubstituteOwnerSpokeAt: () => personalRuntimeFixture.ownerSpokeAt,
   isPersonalSubstituteOwnerMessage: () => personalRuntimeFixture.echo,
   notePersonalSubstituteOwnerSpoke: personalRuntimeFixture.noteOwner,
+  notePersonalSubstituteOwnerSpokeAliases: personalRuntimeFixture.noteOwner,
   setPersonalSubstituteChatPaused: vi.fn(),
 }));
 
@@ -432,7 +433,10 @@ import { InputCaptureTerminalRejection } from '../src/core/plugins/input-capture
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { _resetMentionDropCountsForTest } from '../src/im/lark/mention-drop-telemetry.js';
 import { resolve } from 'node:path';
-import { __testOnly_resetPersonalSubstituteMessageDedup } from '../src/core/personal-substitute-inbound.js';
+import {
+  personalSubstituteMessageDedup,
+  __testOnly_resetPersonalSubstituteMessageDedup,
+} from '../src/core/personal-substitute-inbound.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 const MY_APP_ID = 'app-bot-a';
@@ -9528,6 +9532,62 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         ownerPolicy: { personal: true, ownerSendSignature: '— personal' },
       }),
     }));
+  });
+
+  it('personalSubstitute: WS pending claim blocks bridge until a pre-admission failure releases it', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    let rejectWs!: (error: Error) => void;
+    handlers.handleNewTopic.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+      rejectWs = reject;
+    }));
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_ws_pending',
+      content: JSON.stringify({ text: '@_sub /ai answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await vi.waitFor(() => expect(handlers.handleNewTopic).toHaveBeenCalledOnce());
+    const bridgeInput = {
+      larkAppId: MY_APP_ID, source: 'user-bridge' as const, chatId: event.message.chat_id,
+      senderId: USER_OPEN_ID, text: '/ai answer', createdAtMs: Date.now(),
+      messageIds: [event.message.message_id],
+    };
+    const pending = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease(bridgeInput);
+    expect(pending).toMatchObject({ claimed: false, duplicatePending: true });
+    rejectWs(new Error('before durable admission'));
+    await flushEventWork();
+    const retry = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease(bridgeInput);
+    expect(retry).toMatchObject({ claimed: true, duplicatePending: false });
+    retry.complete();
+  });
+
+  it('personalSubstitute: post-admission WS failure settles rather than releases the bridge claim', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    handlers.handleNewTopic.mockImplementationOnce(async (_data, ctx) => {
+      ctx.ingressAdmission = { admitted: true };
+      throw new Error('post-admission reply failed');
+    });
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_ws_admitted',
+      content: JSON.stringify({ text: '@_sub /ai answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    const duplicate = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease({
+      larkAppId: MY_APP_ID, source: 'user-bridge', chatId: event.message.chat_id,
+      senderId: USER_OPEN_ID, text: '/ai answer', createdAtMs: Date.now(),
+      messageIds: [event.message.message_id],
+    });
+    expect(duplicate).toMatchObject({ claimed: false, duplicatePending: false });
   });
 
   it('personalSubstitute: manual pause wins over an explicit prefix in an owned relaxed chat', async () => {

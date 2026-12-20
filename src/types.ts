@@ -2133,6 +2133,8 @@ export interface PersonalSubstituteTurnEvidence {
     openMessageId?: string;
     providerChatId: string;
     openChatId?: string;
+    /** Preferred routing alias, retained when openChatId is absent. */
+    chatId?: string;
   };
 }
 

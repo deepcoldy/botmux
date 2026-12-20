@@ -3,7 +3,7 @@ import { logger } from '../utils/logger.js';
 import {
   isPersonalSubstituteChatPaused,
   isPersonalSubstituteOwnerMessage,
-  notePersonalSubstituteOwnerSpoke,
+  notePersonalSubstituteOwnerSpokeAliases,
   personalSubstituteOwnerSpokeAt,
   setPersonalSubstituteChatPaused,
 } from '../services/personal-substitute-state-store.js';
@@ -14,6 +14,7 @@ import {
   personalSubstituteTargetMatchesSender,
   personalSubstituteTrustAdmission,
   type EffectivePersonalSubstituteMode,
+  type EffectiveSubstituteMode,
   type PersonalSubstituteGateResult,
 } from './personal-substitute-runtime.js';
 import type { PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
@@ -26,13 +27,14 @@ import type {
   ImUserBridgeInboundMessage,
   ImUserBridgeInboundPollResponse,
 } from './plugins/im-user-bridge/protocol.js';
+import type { RoutingContext } from '../im/lark/event-dispatcher.js';
 
 const DEDUP_TTL_MS = 10 * 60_000;
 const DEDUP_FALLBACK_BUCKET_MS = 60_000;
 const DEDUP_MAX_ENTRIES = 8_192;
 
 type DedupSource = 'bot-ws' | 'user-bridge';
-type DedupEntry = { expiresAt: number; sources: number; eventId?: string };
+type DedupEntry = { expiresAt: number; sources: number; eventId?: string; owner?: symbol };
 type DedupInput = {
   larkAppId: string;
   source: DedupSource;
@@ -44,16 +46,64 @@ type DedupInput = {
   messageIds?: readonly (string | undefined)[];
 };
 
+export interface PersonalSubstituteMessageDedupClaim {
+  claimed: boolean;
+  /** A different transport is still deciding whether this event is admitted. */
+  duplicatePending: boolean;
+  /** Settle every normal route outcome, including a policy denial. */
+  complete(): void;
+  /** Idempotently release only entries still owned by this exact claim. */
+  release(): void;
+}
+
 /** Synchronous check-and-mark ledger shared by Bot WS and personal-bridge ingress.
  * Message ids dedupe retries on either path. The fallback fingerprint is
  * source-aware so a person can intentionally send the same text twice on one
  * path, while the two transports still collapse their copy of one event. */
 export class PersonalSubstituteMessageDedupLedger {
   private readonly entries = new Map<string, DedupEntry>();
+  private readonly pendingOwners = new Set<symbol>();
 
   constructor(private readonly maxEntries = DEDUP_MAX_ENTRIES) {}
 
   claim(input: DedupInput, now = Date.now()): boolean {
+    const claim = this.claimWithLease(input, now);
+    claim.complete();
+    return claim.claimed;
+  }
+
+  /** A failed pre-admission delivery may release its own claim without deleting
+   * a newer claim that reused the same fallback bucket. Rejected cross-source
+   * duplicates do not take ownership: their aliases remain part of the original
+   * delivery's lease and are released together with it. */
+  claimWithLease(input: DedupInput, now = Date.now()): PersonalSubstituteMessageDedupClaim {
+    const owner = Symbol('personal-substitute-message-claim');
+    const outcome = this.claimOwned(input, now, owner);
+    let active = outcome.claimed;
+    if (active) this.pendingOwners.add(owner);
+    return {
+      claimed: outcome.claimed,
+      duplicatePending: outcome.duplicatePending,
+      complete: () => {
+        if (!active) return;
+        active = false;
+        this.pendingOwners.delete(owner);
+      },
+      release: () => {
+        if (!active) return;
+        active = false;
+        this.pendingOwners.delete(owner);
+        for (const [key, entry] of this.entries) {
+          if (entry.owner === owner) this.entries.delete(key);
+        }
+      },
+    };
+  }
+
+  private claimOwned(input: DedupInput, now: number, owner: symbol): {
+    claimed: boolean;
+    duplicatePending: boolean;
+  } {
     this.prune(now);
     const ids = [
       ...[...new Set(input.messageIds?.filter((id): id is string => !!id) ?? [])]
@@ -67,7 +117,12 @@ export class PersonalSubstituteMessageDedupLedger {
     const sourceBit = input.source === 'bot-ws' ? 1 : 2;
     for (const key of ids) {
       const existing = this.entries.get(key);
-      if (existing && existing.expiresAt > now) return false;
+      if (existing && existing.expiresAt > now) {
+        return {
+          claimed: false,
+          duplicatePending: existing.owner !== undefined && this.pendingOwners.has(existing.owner),
+        };
+      }
     }
     const previousFallback = this.entries.get(fallback);
     const distinctProviderEvent = !!(input.eventId && previousFallback?.eventId
@@ -77,17 +132,21 @@ export class PersonalSubstituteMessageDedupLedger {
       previousFallback.sources |= sourceBit;
       previousFallback.expiresAt = now + DEDUP_TTL_MS;
       previousFallback.eventId ??= input.eventId;
-      for (const id of ids) this.set(id, { expiresAt: now + DEDUP_TTL_MS, sources: 3 });
-      return false;
+      for (const id of ids) this.set(id, { expiresAt: now + DEDUP_TTL_MS, sources: 3, owner: previousFallback.owner });
+      return {
+        claimed: false,
+        duplicatePending: previousFallback.owner !== undefined && this.pendingOwners.has(previousFallback.owner),
+      };
     }
     const expiresAt = now + DEDUP_TTL_MS;
-    for (const id of ids) this.set(id, { expiresAt, sources: 3 });
+    for (const id of ids) this.set(id, { expiresAt, sources: 3, owner });
     this.set(fallback, {
       expiresAt,
       sources: previousFallback?.sources ? previousFallback.sources | sourceBit : sourceBit,
       ...(previousFallback?.eventId ?? input.eventId ? { eventId: previousFallback?.eventId ?? input.eventId } : {}),
+      owner,
     });
-    return true;
+    return { claimed: true, duplicatePending: false };
   }
 
   private set(key: string, value: DedupEntry): void {
@@ -153,7 +212,7 @@ export interface PersonalSubstituteInboundAdmissionDeps {
 }
 
 export type PersonalSubstituteInboundAdmission =
-  | { ok: false; reason: 'duplicate' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed'; gate?: PersonalSubstituteGateResult }
+  | { ok: false; reason: 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed'; gate?: PersonalSubstituteGateResult }
   | { ok: false; reason: PersonalSubstituteGateResult['reason']; gate: PersonalSubstituteGateResult }
   | {
       ok: true;
@@ -164,6 +223,10 @@ export type PersonalSubstituteInboundAdmission =
       chatId: string;
       replyTarget: { mode: 'plain' | 'quote' | 'thread'; rootMessageId?: string };
       senderName?: string;
+      /** Roll back only a delivery that failed before durable admission. */
+      releaseClaim(): void;
+      /** Settle every normal or post-admission outcome. */
+      completeClaim(): void;
     };
 
 function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], larkAppId: string): boolean {
@@ -188,7 +251,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
   const senderId = message.sender.openId ?? message.sender.userId ?? message.sender.unionId
     ?? (message.sender.isSelf ? 'self' : message.sender.name ?? 'unknown');
   const stripped = stripLeadingMentionNames(message.text, message.mentions);
-  const claimed = (deps.dedup ?? personalSubstituteMessageDedup(larkAppId)).claim({
+  const claim = (deps.dedup ?? personalSubstituteMessageDedup(larkAppId)).claimWithLease({
     larkAppId,
     source: 'user-bridge',
     chatId: message.openChatId ?? message.providerChatId,
@@ -198,74 +261,90 @@ export function admitPersonalSubstituteInboundMessage(input: {
     eventId: message.eventId,
     messageIds,
   }, now);
-  if (!claimed) return { ok: false, reason: 'duplicate' };
+  if (!claim.claimed) {
+    return { ok: false, reason: claim.duplicatePending ? 'duplicate_pending' : 'duplicate' };
+  }
+  let handedOff = false;
 
-  const ownerSender = isPersonalSubstituteOwnerSender(mode, message.sender);
-  const knownOwnerEcho = deps.isKnownOwnerEcho
-    ? deps.isKnownOwnerEcho(chatIds, messageIds)
-    : defaultEcho(chatIds, messageIds, larkAppId);
-  const targetMentioned = message.mentions.some(mention => mention.isSelf === true
-    || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, mention)));
-  const gate = evaluatePersonalSubstituteGate({
-    mode,
-    chatType: message.chatType,
-    chatId: message.openChatId ?? message.providerChatId,
-    sender: message.sender,
-    text: stripped,
-    keywordText: stripped,
-    targetMentioned,
-    manualPaused: deps.isPaused?.(chatIds) ?? chatIds.some(chatId => isPersonalSubstituteChatPaused(larkAppId, chatId)),
-    ownerSpokeAt: deps.ownerSpokeAt?.(chatIds)
-      ?? chatIds.map(chatId => personalSubstituteOwnerSpokeAt(larkAppId, chatId)).find(value => value !== undefined),
-    now,
-    knownOwnerEcho,
-    hasAttachments: message.hasAttachments,
-  });
-  if (ownerSender && gate.reason !== 'signed_owner_message') {
-    if (deps.noteOwnerSpoke) deps.noteOwnerSpoke(chatIds, message.createdAtMs);
-    else for (const chatId of chatIds) notePersonalSubstituteOwnerSpoke(larkAppId, chatId, message.createdAtMs, now);
-  }
-  if (gate.reason === 'signed_owner_message') return { ok: false, reason: gate.reason, gate };
+  try {
+    const ownerSender = isPersonalSubstituteOwnerSender(mode, message.sender);
+    const knownOwnerEcho = deps.isKnownOwnerEcho
+      ? deps.isKnownOwnerEcho(chatIds, messageIds)
+      : defaultEcho(chatIds, messageIds, larkAppId);
+    const targetMentioned = message.mentions.some(mention => mention.isSelf === true
+      || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, mention)));
+    const gate = evaluatePersonalSubstituteGate({
+      mode,
+      chatType: message.chatType,
+      chatId: message.openChatId ?? message.providerChatId,
+      chatIds,
+      sender: message.sender,
+      text: stripped,
+      keywordText: stripped,
+      targetMentioned,
+      manualPaused: deps.isPaused?.(chatIds) ?? chatIds.some(chatId => isPersonalSubstituteChatPaused(larkAppId, chatId)),
+      ownerSpokeAt: deps.ownerSpokeAt?.(chatIds)
+        ?? chatIds.map(chatId => personalSubstituteOwnerSpokeAt(larkAppId, chatId)).find(value => value !== undefined),
+      now,
+      knownOwnerEcho,
+      hasAttachments: message.hasAttachments,
+    });
+    if (ownerSender && gate.reason !== 'signed_owner_message') {
+      if (deps.noteOwnerSpoke) deps.noteOwnerSpoke(chatIds, message.createdAtMs);
+      else notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, message.createdAtMs, now);
+    }
+    if (gate.reason === 'signed_owner_message') return { ok: false, reason: gate.reason, gate };
 
-  const normalizedCommand = stripped.trim().toLowerCase();
-  if (ownerSender && mode.personalSubstitute.pauseCommand && normalizedCommand === mode.personalSubstitute.pauseCommand) {
-    if (deps.setPaused) deps.setPaused(chatIds, true);
-    else for (const chatId of chatIds) setPersonalSubstituteChatPaused(larkAppId, chatId, true);
-    return { ok: false, reason: 'paused', gate };
-  }
-  if (ownerSender && mode.personalSubstitute.resumeCommand && normalizedCommand === mode.personalSubstitute.resumeCommand) {
-    if (deps.setPaused) deps.setPaused(chatIds, false);
-    else for (const chatId of chatIds) setPersonalSubstituteChatPaused(larkAppId, chatId, false);
-    return { ok: false, reason: 'resumed', gate };
-  }
-  if (!gate.ok) return { ok: false, reason: gate.reason, gate };
-  if (message.chatMode === 'topic' && mode.personalSubstitute.topicGroups === false) {
-    return { ok: false, reason: 'topic_disabled', gate };
-  }
-  const trust = personalSubstituteTrustAdmission(mode.personalSubstitute, { external: message.isExternal });
-  if (!trust.allow) return { ok: false, reason: 'external_blocked', gate };
+    const normalizedCommand = stripped.trim().toLowerCase();
+    if (ownerSender && mode.personalSubstitute.pauseCommand && normalizedCommand === mode.personalSubstitute.pauseCommand) {
+      if (deps.setPaused) deps.setPaused(chatIds, true);
+      else for (const chatId of chatIds) setPersonalSubstituteChatPaused(larkAppId, chatId, true);
+      return { ok: false, reason: 'paused', gate };
+    }
+    if (ownerSender && mode.personalSubstitute.resumeCommand && normalizedCommand === mode.personalSubstitute.resumeCommand) {
+      if (deps.setPaused) deps.setPaused(chatIds, false);
+      else for (const chatId of chatIds) setPersonalSubstituteChatPaused(larkAppId, chatId, false);
+      return { ok: false, reason: 'resumed', gate };
+    }
+    if (!gate.ok) return { ok: false, reason: gate.reason, gate };
+    if (message.chatMode === 'topic' && mode.personalSubstitute.topicGroups === false) {
+      return { ok: false, reason: 'topic_disabled', gate };
+    }
+    const trust = personalSubstituteTrustAdmission(mode.personalSubstitute, { external: message.isExternal });
+    if (!trust.allow) return { ok: false, reason: 'external_blocked', gate };
 
-  const replyMessageId = message.openMessageId ?? message.providerMessageId;
-  const replyTarget = message.chatMode === 'topic'
-    ? {
-        mode: 'thread' as const,
-        rootMessageId: message.rootMessageId ?? message.parentMessageId ?? replyMessageId,
-      }
-    : message.chatType === 'p2p' && mode.personalSubstitute.replyMode === 'thread'
-      ? { mode: 'plain' as const }
-      : mode.personalSubstitute.replyMode === 'thread'
-        ? { mode: 'thread' as const, rootMessageId: replyMessageId }
-        : { mode: 'quote' as const, rootMessageId: replyMessageId };
-  return {
-    ok: true,
-    gate,
-    promptText: gate.promptText!,
-    ...(gate.customPrompt ? { customPrompt: gate.customPrompt } : {}),
-    readOnly: trust.readOnly,
-    chatId: message.openChatId ?? message.providerChatId,
-    replyTarget,
-    ...(message.sender.name ? { senderName: message.sender.name } : {}),
-  };
+    const replyMessageId = message.openMessageId ?? message.providerMessageId;
+    const replyTarget = message.chatMode === 'topic'
+      ? {
+          mode: 'thread' as const,
+          rootMessageId: message.rootMessageId ?? message.parentMessageId ?? replyMessageId,
+        }
+      : message.chatType === 'p2p' && mode.personalSubstitute.replyMode === 'thread'
+        ? { mode: 'plain' as const }
+        : mode.personalSubstitute.replyMode === 'thread'
+          ? { mode: 'thread' as const, rootMessageId: replyMessageId }
+          : { mode: 'quote' as const, rootMessageId: replyMessageId };
+    handedOff = true;
+    return {
+      ok: true,
+      gate,
+      promptText: gate.promptText!,
+      ...(gate.customPrompt ? { customPrompt: gate.customPrompt } : {}),
+      readOnly: trust.readOnly,
+      chatId: message.openChatId ?? message.providerChatId,
+      replyTarget,
+      ...(message.sender.name ? { senderName: message.sender.name } : {}),
+      releaseClaim: claim.release,
+      completeClaim: claim.complete,
+    };
+  } catch (error) {
+    // The poller will request this cursor again. Do not let a partially evaluated
+    // admission poison that retry before the caller receives the lease.
+    claim.release();
+    throw error;
+  } finally {
+    if (!handedOff) claim.complete();
+  }
 }
 
 export function personalSubstituteInboundLarkEvent(message: ImUserBridgeInboundMessage): any {
@@ -302,6 +381,120 @@ export function personalSubstituteInboundLarkEvent(message: ImUserBridgeInboundM
       })),
     },
     __personalSubstituteInbound: true,
+  };
+}
+
+export interface PersonalSubstituteInboundDeliveryOptions {
+  larkAppId: string;
+  resolveMode(): EffectiveSubstituteMode | undefined;
+  ownsSession(anchor: string): boolean;
+  handleThreadReply(data: any, ctx: RoutingContext): Promise<void>;
+  handleNewTopic(data: any, ctx: RoutingContext): Promise<void>;
+  admissionDeps?: PersonalSubstituteInboundAdmissionDeps;
+  log?: Pick<typeof logger, 'info'>;
+}
+
+/** Route one authenticated bridge message through the ordinary daemon ingress.
+ * The claim is rolled back only when the route throws before its shared ingress
+ * box records durable admission; post-admission UX failures must not requeue it. */
+export function createPersonalSubstituteInboundDelivery(
+  options: PersonalSubstituteInboundDeliveryOptions,
+): (message: ImUserBridgeInboundMessage) => Promise<void> {
+  const log = options.log ?? logger;
+  return async (message) => {
+    const mode = options.resolveMode();
+    if (!mode?.personalSubstitute) return;
+    const admission = admitPersonalSubstituteInboundMessage({
+      larkAppId: options.larkAppId,
+      message,
+      mode,
+      deps: options.admissionDeps,
+    });
+    if (!admission.ok) {
+      if (admission.reason === 'duplicate_pending') {
+        throw new Error('personal substitute message is still being admitted by Bot WS');
+      }
+      if (admission.reason === 'paused' || admission.reason === 'resumed') {
+        log.info(`[personal-substitute:${options.larkAppId}] ${admission.reason} chat=${message.openChatId ?? message.providerChatId}`);
+      }
+      return;
+    }
+
+    let ctx: RoutingContext | undefined;
+    try {
+      const target = mode.targets.find(item => !item.appId && (item.openId || item.userId || item.unionId));
+      if (!target) return;
+      const messageId = message.openMessageId ?? message.providerMessageId;
+      const chatId = admission.chatId;
+      const gateText = stripLeadingMentionNames(message.text, message.mentions);
+      const data = personalSubstituteInboundLarkEvent(message);
+      const topic = message.chatMode === 'topic';
+      const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
+      const anchor = topic ? admission.replyTarget.rootMessageId ?? messageId : chatId;
+      const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
+        target: {
+          ...(target.name ? { name: target.name } : {}),
+          ...(target.openId ? { openId: target.openId } : {}),
+          ...(target.userId ? { userId: target.userId } : {}),
+          ...(target.unionId ? { unionId: target.unionId } : {}),
+        },
+        disclosure: mode.disclosure ?? 'prefix',
+        promptText: admission.promptText,
+        ...(admission.customPrompt ? { customPrompt: admission.customPrompt } : {}),
+        personalSubstitute: true,
+        personalEvidence: {
+          chatType: message.chatType,
+          targetMentioned: message.mentions.some(mention => mention.isSelf === true
+            || mode.targets.some(candidate => !candidate.appId && (
+              (candidate.openId && candidate.openId === mention.openId)
+              || (candidate.userId && candidate.userId === mention.userId)
+              || (candidate.unionId && candidate.unionId === mention.unionId)
+            ))),
+          messageId,
+          sender: message.sender,
+          gateText,
+          keywordText: gateText,
+          ...(message.hasAttachments ? { hasAttachments: true } : {}),
+          bridge: {
+            external: message.isExternal,
+            chatMode: message.chatMode,
+            ...(message.chatName ? { chatName: message.chatName } : {}),
+            providerMessageId: message.providerMessageId,
+            ...(message.openMessageId ? { openMessageId: message.openMessageId } : {}),
+            providerChatId: message.providerChatId,
+            ...(message.openChatId ? { openChatId: message.openChatId } : {}),
+            chatId: message.chatId,
+          },
+        },
+        ownerPolicy: {
+          personal: true,
+          ...(mode.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
+        },
+      };
+      ctx = {
+        chatId,
+        messageId,
+        chatType: message.chatType,
+        scope,
+        anchor,
+        larkAppId: options.larkAppId,
+        substituteTrigger,
+        personalBridgeInbound: true,
+        ingressAdmission: { admitted: false },
+        ...(!topic && message.chatType === 'group' ? { regularGroupTopLevel: true } : {}),
+        ...(!topic && admission.replyTarget.mode !== 'plain' && admission.replyTarget.rootMessageId
+          ? { replyRootId: admission.replyTarget.rootMessageId } : {}),
+      };
+      const ownsSession = options.ownsSession(anchor);
+      if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) return;
+      if (ownsSession) await options.handleThreadReply(data, ctx);
+      else await options.handleNewTopic(data, ctx);
+    } catch (error) {
+      if (ctx?.ingressAdmission?.admitted !== true) admission.releaseClaim();
+      throw error;
+    } finally {
+      admission.completeClaim();
+    }
   };
 }
 

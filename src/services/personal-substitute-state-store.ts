@@ -115,10 +115,11 @@ function readStore(): Store {
     return value;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return lastValid.get(path) ?? structuredClone(EMPTY);
+      const cached = lastValid.get(path);
+      return cached ? structuredClone(cached) : structuredClone(EMPTY);
     }
     const cached = lastValid.get(path);
-    if (cached) return cached;
+    if (cached) return structuredClone(cached);
     // A cold process cannot prove that an existing malformed/unreadable store
     // was unpaused. Fail the personal route instead of manufacturing EMPTY.
     throw new Error('personal_substitute_state_unavailable', { cause: error });
@@ -163,11 +164,25 @@ export function notePersonalSubstituteOwnerSpoke(
   eventAt: number,
   now = Date.now(),
 ): void {
+  notePersonalSubstituteOwnerSpokeAliases(larkAppId, [chatId], eventAt, now);
+}
+
+/** Freeze every alias before one store mutation. A retry must never observe the
+ * current event's timestamp on only a subset of its authenticated chat aliases. */
+export function notePersonalSubstituteOwnerSpokeAliases(
+  larkAppId: string,
+  chatIds: readonly string[],
+  eventAt: number,
+  now = Date.now(),
+): void {
   const at = Math.max(0, Math.min(now, Number.isSafeInteger(eventAt) ? eventAt : now));
+  const chats = [...new Set(chatIds.filter(Boolean))];
+  if (chats.length === 0) return;
   mutate(store => {
     const byBot = store.ownerSpokeAt[larkAppId] ?? {};
-    if ((byBot[chatId] ?? -1) >= at) return;
-    byBot[chatId] = at;
+    for (const chatId of chats) {
+      if ((byBot[chatId] ?? -1) < at) byBot[chatId] = at;
+    }
     const entries = Object.entries(byBot)
       .filter(([, timestamp]) => now - timestamp <= PRESENCE_RETENTION_MS)
       .sort((a, b) => b[1] - a[1])

@@ -1414,10 +1414,8 @@ import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-se
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { evaluatePersonalSubstituteGate, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
 import {
-  admitPersonalSubstituteInboundMessage,
+  createPersonalSubstituteInboundDelivery,
   PersonalSubstituteInboundPoller,
-  personalSubstituteInboundLarkEvent,
-  stripLeadingMentionNames,
 } from './core/personal-substitute-inbound.js';
 import {
   isPersonalSubstituteChatPaused,
@@ -5342,7 +5340,7 @@ async function prepareSubstituteModeAdmission(
     if (personalSource && mode?.personalSubstitute && trigger.personalEvidence) {
       const evidence = trigger.personalEvidence;
       const evidenceChatIds = evidence.bridge
-        ? [...new Set([evidence.bridge.openChatId, evidence.bridge.providerChatId, chatId].filter((id): id is string => !!id))]
+        ? [...new Set([evidence.bridge.openChatId, evidence.bridge.providerChatId, evidence.bridge.chatId, chatId].filter((id): id is string => !!id))]
         : [chatId];
       const evidenceMessageIds = evidence.bridge
         ? [...new Set([evidence.bridge.openMessageId, evidence.bridge.providerMessageId, evidence.messageId].filter((id): id is string => !!id))]
@@ -5354,6 +5352,7 @@ async function prepareSubstituteModeAdmission(
         mode,
         chatType: evidence.chatType,
         chatId,
+        chatIds: evidenceChatIds,
         sender: evidence.sender,
         text: evidence.gateText,
         targetMentioned: evidence.targetMentioned,
@@ -43793,86 +43792,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       larkAppId: cfg.larkAppId,
       readConfig: () => readGlobalConfig().personalSubstitute,
       enabledPluginIds: () => resolveEffectivePluginIds(getBot(cfg.larkAppId).config, readGlobalConfig()),
-      deliver: async (message) => {
-        const mode = resolveEffectiveSubstituteMode(cfg.larkAppId);
-        if (!mode?.personalSubstitute) return;
-        const admission = admitPersonalSubstituteInboundMessage({
-          larkAppId: cfg.larkAppId,
-          message,
-          mode,
-        });
-        if (!admission.ok) {
-          if (admission.reason === 'paused' || admission.reason === 'resumed') {
-            logger.info(`[personal-substitute:${cfg.larkAppId}] ${admission.reason} chat=${message.openChatId ?? message.providerChatId}`);
-          }
-          return;
-        }
-        const target = mode.targets.find(item => !item.appId && (item.openId || item.userId || item.unionId));
-        if (!target) return;
-        const messageId = message.openMessageId ?? message.providerMessageId;
-        const chatId = admission.chatId;
-        const gateText = stripLeadingMentionNames(message.text, message.mentions);
-        const data = personalSubstituteInboundLarkEvent(message);
-        const topic = message.chatMode === 'topic';
-        const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
-        const anchor = topic ? admission.replyTarget.rootMessageId ?? messageId : chatId;
-        const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
-          target: {
-            ...(target.name ? { name: target.name } : {}),
-            ...(target.openId ? { openId: target.openId } : {}),
-            ...(target.userId ? { userId: target.userId } : {}),
-            ...(target.unionId ? { unionId: target.unionId } : {}),
-          },
-          disclosure: mode.disclosure ?? 'prefix',
-          promptText: admission.promptText,
-          ...(admission.customPrompt ? { customPrompt: admission.customPrompt } : {}),
-          personalSubstitute: true,
-          personalEvidence: {
-            chatType: message.chatType,
-            targetMentioned: message.mentions.some(mention => mention.isSelf === true
-              || mode.targets.some(candidate => !candidate.appId && (
-                (candidate.openId && candidate.openId === mention.openId)
-                || (candidate.userId && candidate.userId === mention.userId)
-                || (candidate.unionId && candidate.unionId === mention.unionId)
-              ))),
-            messageId,
-            sender: message.sender,
-            gateText,
-            keywordText: gateText,
-            ...(message.hasAttachments ? { hasAttachments: true } : {}),
-            bridge: {
-              external: message.isExternal,
-              chatMode: message.chatMode,
-              ...(message.chatName ? { chatName: message.chatName } : {}),
-              providerMessageId: message.providerMessageId,
-              ...(message.openMessageId ? { openMessageId: message.openMessageId } : {}),
-              providerChatId: message.providerChatId,
-              ...(message.openChatId ? { openChatId: message.openChatId } : {}),
-            },
-          },
-          ownerPolicy: {
-            personal: true,
-            ...(mode.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
-          },
-        };
-        const ctx: RoutingContext = {
-          chatId,
-          messageId,
-          chatType: message.chatType,
-          scope,
-          anchor,
-          larkAppId: cfg.larkAppId,
-          substituteTrigger,
-          personalBridgeInbound: true,
-          ...(!topic && message.chatType === 'group' ? { regularGroupTopLevel: true } : {}),
-          ...(!topic && admission.replyTarget.mode !== 'plain' && admission.replyTarget.rootMessageId
-            ? { replyRootId: admission.replyTarget.rootMessageId } : {}),
-        };
-        const ownsSession = activeSessions.has(sessionKey(anchor, cfg.larkAppId));
-        if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) return;
-        if (ownsSession) await botEventHandlers.handleThreadReply(data, ctx);
-        else await botEventHandlers.handleNewTopic(data, ctx);
-      },
+      deliver: createPersonalSubstituteInboundDelivery({
+        larkAppId: cfg.larkAppId,
+        resolveMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
+        ownsSession: anchor => activeSessions.has(sessionKey(anchor, cfg.larkAppId)),
+        handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
+        handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),
+      }),
     });
     stopInternalTaskConsumers.push(() => { void personalSubstituteInboundPoller.stop(); });
     startEventDispatchers.push(() => personalSubstituteInboundPoller.start());

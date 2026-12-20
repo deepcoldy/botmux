@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   admitPersonalSubstituteInboundMessage,
+  createPersonalSubstituteInboundDelivery,
   PersonalSubstituteInboundPoller,
   PersonalSubstituteMessageDedupLedger,
   personalSubstituteInboundLarkEvent,
@@ -82,6 +83,20 @@ describe('personal bridge admission without a Bot in chat', () => {
       .toMatchObject({ ok: false, reason: 'prefix_required' });
   });
 
+  it('matches chat scopes against every authenticated alias when openChatId is absent', () => {
+    const aliased = message({ openChatId: undefined });
+    expect(admit(aliased, { chatScope: 'blocklist', excludedChats: ['oc_group'] }))
+      .toMatchObject({ ok: false, reason: 'chat_blocked' });
+    expect(admit(aliased, { chatScope: 'blocklist', excludedChats: ['70001'] }))
+      .toMatchObject({ ok: false, reason: 'chat_blocked' });
+    expect(admit(aliased, { chatScope: 'allowlist', chats: ['oc_group'] }))
+      .toMatchObject({ ok: true });
+    expect(admit(aliased, { chatScope: 'allowlist', chats: ['70001'] }))
+      .toMatchObject({ ok: true });
+    expect(admit(aliased, { chatScope: 'allowlist', chats: ['oc_other'] }))
+      .toMatchObject({ ok: false, reason: 'chat_not_allowed' });
+  });
+
   it('routes topic replies to the original root and never needs a Bot chat lookup', () => {
     const topic = message({
       chatMode: 'topic', rootMessageId: '90000', parentMessageId: '80001', threadId: 'topic-1',
@@ -100,6 +115,7 @@ describe('personal bridge admission without a Bot in chat', () => {
       deps: { dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false, isPaused: () => false },
     });
     expect(first.ok).toBe(true);
+    if (first.ok) first.completeClaim();
     expect(ledger.claim({
       larkAppId: 'cli_target', source: 'bot-ws', chatId: 'oc_group', senderId: 'ou_colleague',
       text: '/botmux hi', createdAtMs: NOW, messageIds: ['om_trigger'],
@@ -123,6 +139,22 @@ describe('personal bridge admission without a Bot in chat', () => {
       larkAppId: 'cli_target', source: 'bot-ws', chatId: 'oc_group', senderId: 'colleague-user',
       text: '/botmux hi', createdAtMs: NOW, messageIds: ['om_new_intentional'],
     }, NOW)).toBe(true);
+  });
+
+  it('does not let a stale lease delete a newer claim of the same fallback', () => {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    const base = {
+      larkAppId: 'cli_target', chatId: 'oc_group', senderId: 'colleague-user',
+      text: '/ai hi', createdAtMs: NOW,
+    };
+    const stale = ledger.claimWithLease({
+      ...base, source: 'user-bridge', eventId: 'event-original', messageIds: ['om_original'],
+    }, NOW);
+    expect(stale.claimed).toBe(true);
+    // Deliberate same-source text starts a new claim and takes fallback ownership.
+    expect(ledger.claim({ ...base, source: 'user-bridge' }, NOW)).toBe(true);
+    stale.release();
+    expect(ledger.claim({ ...base, source: 'bot-ws' }, NOW)).toBe(false);
   });
 
   it('uses eventId across disjoint aliases and never merges distinct same-text provider events', () => {
@@ -170,6 +202,55 @@ describe('personal bridge admission without a Bot in chat', () => {
     }), {}, { noteOwnerSpoke });
     expect(result).toMatchObject({ ok: true, promptText: 'owner request' });
     expect(noteOwnerSpoke).toHaveBeenCalledWith(['oc_group', '70001'], NOW);
+  });
+  it('releases the claim when admission state evaluation throws before returning', async () => {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    let noteCalls = 0;
+    let handlerCalls = 0;
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(), ownsSession: () => false,
+      handleThreadReply: vi.fn(async () => {}),
+      handleNewTopic: async (_data, ctx) => {
+        handlerCalls += 1;
+        ctx.ingressAdmission!.admitted = true;
+      },
+      admissionDeps: {
+        dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined,
+        noteOwnerSpoke: () => {
+          noteCalls += 1;
+          if (noteCalls === 1) throw new Error('state unavailable');
+        },
+      },
+    });
+    const ownerMessage = message({
+      sender: { openId: 'ou_owner', senderType: 'user', isSelf: true }, text: '/botmux retry',
+    });
+    await expect(delivery(ownerMessage)).rejects.toThrow('state unavailable');
+    await expect(delivery(ownerMessage)).resolves.toBeUndefined();
+    expect(noteCalls).toBe(2);
+    expect(handlerCalls).toBe(1);
+  });
+
+  it('keeps the claim after durable admission so a later failure cannot requeue the turn', async () => {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    let handlerCalls = 0;
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(), ownsSession: () => false,
+      handleThreadReply: vi.fn(async () => {}),
+      handleNewTopic: async (_data, ctx) => {
+        handlerCalls += 1;
+        ctx.ingressAdmission!.admitted = true;
+        throw new Error('post-admission reply failed');
+      },
+      admissionDeps: {
+        dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined,
+      },
+    });
+    await expect(delivery(message())).rejects.toThrow('post-admission reply failed');
+    await expect(delivery(message())).resolves.toBeUndefined();
+    expect(handlerCalls).toBe(1);
   });
 });
 
@@ -263,6 +344,119 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     await vi.waitFor(() => { expect(calls).toEqual(['now', 'now']); });
     expect(delivered).toEqual(['/botmux first']);
     await poller.stop();
+  });
+
+  it('releases a pre-admission failure so the same cursor reaches the handler again', async () => {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    const cursors: string[] = [];
+    let handlerCalls = 0;
+    const observedBridges: any[] = [];
+    const inbound = message({ eventId: 'retry', providerMessageId: '81003', openChatId: undefined });
+    const gateway = {
+      probeStatus: vi.fn(async () => ({
+        platform: 'lark', available: true,
+        bridges: [{ pluginId: 'generic', ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] }],
+      })),
+      pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
+        cursors.push(request.since);
+        if (cursors.length <= 2) {
+          return {
+            ok: true, status: 200, pluginId: 'generic',
+            result: {
+              ok: true, platform: 'lark', cursor: 'cursor-1', self: { userId: 'owner-user' },
+              messages: [inbound],
+            },
+          };
+        }
+        return new Promise<any>(resolve => opts.signal.addEventListener('abort', () => {
+          resolve({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout', message: 'aborted' });
+        }, { once: true }));
+      }),
+    } as unknown as ImUserBridgeGateway;
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(), ownsSession: () => false,
+      handleThreadReply: vi.fn(async () => {}),
+      handleNewTopic: async (_data, ctx) => {
+        handlerCalls += 1;
+        observedBridges.push(ctx.substituteTrigger?.personalEvidence?.bridge);
+        if (handlerCalls === 1) throw new Error('before durable admission');
+        ctx.ingressAdmission!.admitted = true;
+      },
+      admissionDeps: {
+        dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined,
+      },
+    });
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target', readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target' }),
+      enabledPluginIds: () => ['generic'], gateway, deliver,
+      reconcileIntervalMs: 60_000, sleep: async () => true,
+    });
+    poller.start();
+    await vi.waitFor(() => { expect(cursors).toHaveLength(3); });
+    await poller.stop();
+    expect(cursors).toEqual(['now', 'now', 'cursor-1']);
+    expect(handlerCalls).toBe(2);
+    expect(observedBridges[1]).toMatchObject({ providerChatId: '70001', chatId: 'oc_group' });
+    expect(observedBridges[1].openChatId).toBeUndefined();
+  });
+
+  it('retries a pending Bot WS claim without committing the bridge cursor', async () => {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    const inbound = message({ eventId: 'retry-pending', providerMessageId: '81004' });
+    const wsClaim = ledger.claimWithLease({
+      larkAppId: 'cli_target', source: 'bot-ws', chatId: 'oc_group', senderId: 'colleague-user',
+      text: '/botmux hi', createdAtMs: NOW, eventId: inbound.eventId,
+      messageIds: [inbound.openMessageId, inbound.providerMessageId],
+    }, NOW);
+    const cursors: string[] = [];
+    let handlerCalls = 0;
+    const gateway = {
+      probeStatus: vi.fn(async () => ({
+        platform: 'lark', available: true,
+        bridges: [{ pluginId: 'generic', ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] }],
+      })),
+      pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
+        cursors.push(request.since);
+        if (cursors.length <= 2) {
+          return {
+            ok: true, status: 200, pluginId: 'generic',
+            result: {
+              ok: true, platform: 'lark', cursor: 'cursor-1', self: { userId: 'owner-user' },
+              messages: [inbound],
+            },
+          };
+        }
+        return new Promise<any>(resolve => opts.signal.addEventListener('abort', () => {
+          resolve({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout', message: 'aborted' });
+        }, { once: true }));
+      }),
+    } as unknown as ImUserBridgeGateway;
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(), ownsSession: () => false,
+      handleThreadReply: vi.fn(async () => {}),
+      handleNewTopic: async (_data, ctx) => {
+        handlerCalls += 1;
+        ctx.ingressAdmission!.admitted = true;
+      },
+      admissionDeps: {
+        dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined,
+      },
+    });
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target', readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target' }),
+      enabledPluginIds: () => ['generic'], gateway, deliver, reconcileIntervalMs: 60_000,
+      sleep: async () => {
+        wsClaim.release();
+        return true;
+      },
+    });
+    poller.start();
+    await vi.waitFor(() => { expect(cursors).toHaveLength(3); });
+    await poller.stop();
+    expect(cursors).toEqual(['now', 'now', 'cursor-1']);
+    expect(handlerCalls).toBe(1);
   });
 
   it('backs off delivery failures exponentially instead of resetting on each successful poll', async () => {
