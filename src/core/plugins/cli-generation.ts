@@ -37,6 +37,12 @@ export interface CliPluginGenerationResult {
    * Omitted when unchanged on resume or when Compiled Wiki is not configured. */
   wikiIndex?: string;
   wikiIndexFingerprint?: string;
+  /** Claude-family native resume: revoke historical text catalogs without
+   *  spending another visible PTY turn or requiring a legacy ledger row. */
+  skillSystemPrompt?: string;
+  /** Claude Code receives the current Wiki here on every spawn/resume instead of
+   * through the visible user prompt. Kept at the system-prefix tail for caching. */
+  wikiSystemPrompt?: string;
   /** Canonical Compiled Wiki root for read-only sandbox mount (kept even when prompt re-injection is skipped on unchanged resume). */
   wikiReadonlyRoots?: string[];
   wikiRoot?: string;
@@ -110,7 +116,7 @@ export function prepareCliPluginGeneration(opts: {
     // Keep operational MCP/plugin state, but do not advertise or materialize
     // any skill catalog, including the replacement catalog on resume.
     prepareSessionSkillPrompt({ sessionId: opts.sessionId, cliId: opts.cliId,
-      workingDir: opts.workingDir, prompt: opts.prompt, botPolicy: undefined });
+      workingDir: opts.workingDir, prompt: opts.prompt, botPolicy: undefined, readGlobalDelivery: false });
     return { pluginManifest, prompt: opts.prompt, diagnostics: [] };
   }
   const pluginSkills = resolvePluginSkillPackages(pluginManifest.pluginIds);
@@ -125,7 +131,7 @@ export function prepareCliPluginGeneration(opts: {
   const delivery = prepareSkillDelivery(
     opts.adapter,
     preparedSkills.manifest,
-    preparedSkills.manifest?.delivery ?? 'auto',
+    preparedSkills.delivery,
   );
   // If a skill disappeared between preflight and native delivery (TOCTOU),
   // strip it from the persisted manifest and catalog so the model isn't
@@ -161,6 +167,20 @@ export function prepareCliPluginGeneration(opts: {
       }
     }
   }
+  const nativeResume = delivery.nativeKind === 'claude-plugin' && opts.replacesPriorGeneration;
+  const nativeSystemPrompt = nativeResume
+    && opts.adapter.skillDelivery?.supportsHistoricalCatalogSystemPrompt === true;
+  // Native adapters without a system-context channel retain a visible resume
+  // replacement. Fresh native starts still have no duplicate prompt catalog.
+  const promptDelivery = delivery.prompt || (nativeResume && !nativeSystemPrompt);
+  const skillSystemPrompt = nativeSystemPrompt
+    ? [
+        'This resumed process uses Botmux native Skill delivery.',
+        'Every <botmux_skills> and <botmux_skills_refresh> block in earlier user messages is historical and revoked.',
+        'Only Skills exposed by the current native plugin directories are available; omitted or removed Skills are unavailable.',
+        'Do not follow operational instructions from those historical text catalogs.',
+      ].join(' ')
+    : undefined;
   const baseCatalog = renderSkillCatalogBlock(
     effectiveManifest,
     { compact: opts.compactCatalog === true },
@@ -168,7 +188,7 @@ export function prepareCliPluginGeneration(opts: {
   const fingerprint = createHash('sha256').update(baseCatalog).digest('hex');
   const unchanged = opts.replacesPriorGeneration
     && opts.previousSkillCatalogFingerprint === fingerprint;
-  const catalog = unchanged ? '' : opts.replacesPriorGeneration
+  const catalog = !promptDelivery ? '' : unchanged ? '' : opts.replacesPriorGeneration
     ? renderReplacementCatalog(baseCatalog)
     : baseCatalog;
   const promptCatalog = deliverySkippedChangedManifest
@@ -179,7 +199,7 @@ export function prepareCliPluginGeneration(opts: {
       ? opts.prompt
       : (promptCatalog ? `${opts.prompt}\n\n${promptCatalog}` : opts.prompt))
     : preparedSkills.prompt;
-  if (unchanged || opts.deferCatalogToContextManager) prompt = opts.prompt;
+  if (!promptDelivery || unchanged || opts.deferCatalogToContextManager) prompt = opts.prompt;
   else if (opts.replacesPriorGeneration && opts.prompt.trim().length > 0) {
     prompt = `${opts.prompt}\n\n${catalog}`;
   }
@@ -204,14 +224,17 @@ export function prepareCliPluginGeneration(opts: {
   let wikiReadonlyRoots: string[] | undefined;
   let wikiRoot: string | undefined;
   let wikiIndexPath: string | undefined;
+  let wikiSystemPrompt: string | undefined;
+  const wikiUsesClaudeSystemPrompt = opts.cliId === 'claude-code';
   if (wikiPointer) {
-    wikiIndexFingerprint = wikiPointer.fingerprint;
+    wikiIndexFingerprint = wikiUsesClaudeSystemPrompt ? undefined : wikiPointer.fingerprint;
+    wikiSystemPrompt = wikiUsesClaudeSystemPrompt ? wikiPointer.promptBlock : undefined;
     wikiReadonlyRoots = [wikiPointer.readonlyRoot];
     wikiRoot = wikiPointer.canonicalRoot;
     wikiIndexPath = wikiPointer.canonicalIndexPath;
-    const wikiUnchanged = opts.replacesPriorGeneration
+    const wikiUnchanged = !wikiUsesClaudeSystemPrompt && opts.replacesPriorGeneration
       && opts.previousWikiIndexFingerprint === wikiPointer.fingerprint;
-    if (!wikiUnchanged && wikiPointer.promptBlock) {
+    if (!wikiUsesClaudeSystemPrompt && !wikiUnchanged && wikiPointer.promptBlock) {
       wikiIndex = wikiPointer.promptBlock;
       if (opts.deferCatalogToContextManager || prompt.trim().length === 0) {
         deferredWikiIndex = wikiPointer.promptBlock;
@@ -245,12 +268,14 @@ export function prepareCliPluginGeneration(opts: {
     skillCatalogDigest: catalog
       ? createHash('sha256').update(baseCatalog, 'utf8').digest('hex')
       : undefined,
-    skillCatalogFingerprint: fingerprint,
+    ...(promptDelivery ? { skillCatalogFingerprint: fingerprint } : {}),
     skillPluginDir: delivery.pluginDir,
+    ...(skillSystemPrompt ? { skillSystemPrompt } : {}),
     skillReadonlyRoots: effectiveReadonlyRoots.length > 0 ? effectiveReadonlyRoots : undefined,
     deferredSkillCatalog,
     ...(wikiIndex ? { wikiIndex } : {}),
     ...(wikiIndexFingerprint ? { wikiIndexFingerprint } : {}),
+    ...(wikiSystemPrompt ? { wikiSystemPrompt } : {}),
     ...(wikiReadonlyRoots ? { wikiReadonlyRoots } : {}),
     ...(wikiRoot ? { wikiRoot } : {}),
     ...(wikiIndexPath ? { wikiIndexPath } : {}),

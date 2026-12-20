@@ -9,6 +9,7 @@ import { readPluginRegistry } from '../src/services/plugin-registry-store.js';
 import { pluginMaterializedPath, pluginRegistryPath } from '../src/core/plugins/paths.js';
 import {
   assertWebhookRoutesAvoidReservedEndpoints,
+  canonicalizePluginCallbackPath,
   collectReservedPluginCallbackEndpoints,
   detectPluginProxyRawTargetKind,
   isLegacyPluginConnectorWebhookTarget,
@@ -20,6 +21,7 @@ import {
   PLUGIN_WEBHOOK_HARD_MAX_BODY_BYTES,
   upstreamPathMatchesReservedEndpoint,
   validateRawHttpFraming,
+  validateStrictPluginHttpPath,
 } from '../src/core/plugins/webhooks/protocol.js';
 
 function createPluginPackage(root: string, opts: {
@@ -191,6 +193,123 @@ describe('plugin webhooks contribution scanning, matching, and raw URL protocol 
       parsePluginWebhooksContribution({ schemaVersion: 1, routes: [{ path: '/events' }] }),
       reserved,
     )).not.toThrow();
+  });
+
+  it('fails closed on dot segments and query or fragment delimiters in callback path canonicalization', () => {
+    const reserved = collectReservedPluginCallbackEndpoints({
+      commands: { endpoint: '/custom/cmd' },
+      cardActions: { endpoint: '/custom/card' },
+    });
+
+    for (const bypassPath of [
+      '/./botmux/inputs/v1',
+      '/%2e/botmux/inputs/v1',
+      '/botmux/./inputs/v1',
+      '/custom/./cmd',
+      '/botmux?x=1',
+      '/botmux#frag',
+      '/custom/cmd?foo=bar',
+      '/custom/cmd%3Ffoo=bar',
+      '/custom/cmd%23frag',
+    ]) {
+      expect(canonicalizePluginCallbackPath(bypassPath), bypassPath).toBeNull();
+      expect(
+        reserved.some(ep => upstreamPathMatchesReservedEndpoint(bypassPath, ep)),
+        `Expected ${bypassPath} to fail closed against reserved endpoints`,
+      ).toBe(true);
+    }
+
+    // Tampered reserved endpoint containing a dot segment or query delimiter also fails closed
+    expect(upstreamPathMatchesReservedEndpoint('/webhooks/events', '/./custom/cmd')).toBe(true);
+    expect(upstreamPathMatchesReservedEndpoint('/webhooks/events', '/custom/cmd?x=1')).toBe(true);
+  });
+
+  it('rejects encoded query/fragment delimiters at declaration validation so accepted routes are not runtime-blocked', () => {
+    // P2-1: the strict validator used to accept %3F/%23 while the canonicalizer
+    // decoded them into `?`/`#` and failed closed at runtime, so a declared route
+    // was silently turned into a 404. Declaration and runtime must agree.
+    for (const bad of ['/events%3Fmode=1', '/events%3fmode=1', '/hooks%23internal', '/a%23b']) {
+      expect(
+        () => validateStrictPluginHttpPath(bad, { allowRoot: false, allowTrailingSlash: false, errorCode: 'invalid_path' }),
+        bad,
+      ).toThrow('invalid_path');
+    }
+    // Ordinary paths and other percent-encoded data stay accepted.
+    for (const ok of ['/events', '/hooks/repo-1', '/events%20x', '/a%25b', '/v1.2']) {
+      expect(
+        validateStrictPluginHttpPath(ok, { allowRoot: false, allowTrailingSlash: false, errorCode: 'invalid_path' }),
+        ok,
+      ).toBe(ok);
+    }
+    expect(() => parsePluginWebhooksContribution({
+      schemaVersion: 1,
+      routes: [{ path: '/events%3Fmode=1' }],
+    })).toThrow('invalid_plugin_webhook_route_path');
+    expect(() => parsePluginWebhooksContribution({
+      schemaVersion: 1,
+      routes: [{ path: '/events', endpoint: '/hooks%23internal' }],
+    })).toThrow('invalid_plugin_webhook_route_endpoint');
+  });
+
+  it('rejects dot segments and encoded query/fragment delimiters in cardActions and commands endpoints at scan time', () => {
+    // P2-2: a single dot segment or encoded delimiter in a reserved callback
+    // endpoint used to be accepted by the scanner but canonicalized to null, which
+    // made the matcher treat every unrelated path as overlapping (whole-list
+    // fail-closed). Reject these at declaration for both endpoint producers.
+    const badEndpoints = [
+      '/custom/./cmd',
+      '/custom/%2e/cmd',
+      '/custom/%2E/cmd',
+      '/custom/cmd%3Ffoo=bar',
+      '/custom/cmd%23frag',
+    ];
+    let suffix = 0;
+    for (const endpoint of badEndpoints) {
+      suffix += 1;
+      const cardId = `p5698-card-${suffix}`;
+      const cardDir = join(home, cardId);
+      createPluginPackage(cardDir, {
+        id: cardId,
+        cardActionsJson: { schemaVersion: 1, actions: ['example.go'], endpoint },
+      });
+      expect(
+        () => scanPluginContributions(join(cardDir, 'dist'), {
+          schemaVersion: 1,
+          id: cardId,
+          service: { mode: 'manual' },
+        }),
+        `cardActions ${endpoint}`,
+      ).toThrow(/plugin_card_actions_endpoint_escapes_root|invalid_plugin_card_actions_endpoint/);
+
+      const cmdId = `p5698-cmd-${suffix}`;
+      const cmdDir = join(home, cmdId);
+      createPluginPackage(cmdDir, {
+        id: cmdId,
+        commandsJson: { schemaVersion: 1, endpoint, commands: [{ name: '/ping' }] },
+      });
+      expect(
+        () => scanPluginContributions(join(cmdDir, 'dist'), {
+          schemaVersion: 1,
+          id: cmdId,
+          service: { mode: 'manual' },
+        }),
+        `commands ${endpoint}`,
+      ).toThrow('invalid_plugin_commands_endpoint');
+    }
+
+    // A normal endpoint still scans cleanly for both producers.
+    for (const [id, json] of [
+      ['p5698-ok-card', { schemaVersion: 1, actions: ['example.go'], endpoint: '/cb/card' }],
+      ['p5698-ok-cmd', { schemaVersion: 1, endpoint: '/cb/cmd', commands: [{ name: '/ping' }] }],
+    ] as const) {
+      const dir = join(home, id);
+      createPluginPackage(dir, { id, ...(id.includes('card') ? { cardActionsJson: json } : { commandsJson: json }) });
+      expect(() => scanPluginContributions(join(dir, 'dist'), {
+        schemaVersion: 1,
+        id,
+        service: { mode: 'manual' },
+      })).not.toThrow();
+    }
   });
 
   it.each([

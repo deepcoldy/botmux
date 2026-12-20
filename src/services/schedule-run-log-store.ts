@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { config } from '../config.js';
 import type { ScheduledTask } from '../types.js';
+import { projectScheduleRunSessions } from './schedule-run-sessions.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 
@@ -40,6 +41,23 @@ export interface ScheduleRunTargetResult {
   error?: string;
 }
 
+/** Actual execution sessions, independent of result-delivery recipients. */
+export interface ScheduleRunSession {
+  sessionId: string;
+  chatId: string;
+  scope: 'thread' | 'chat';
+  rootMessageId?: string;
+  larkThreadId?: string;
+  brand?: 'feishu' | 'lark';
+  /**
+   * Display-only evidence that a chat-scope session's exact root is a
+   * materialized deferred topic (its reply-thread alias / binding). Internal
+   * routing scope stays 'chat'; this only corrects the log's landing label.
+   * Derived from host session evidence, never from client input.
+   */
+  topicBound?: boolean;
+}
+
 export interface ScheduleRunLogEntry {
   id: string;
   taskId: string;
@@ -56,6 +74,8 @@ export interface ScheduleRunLogEntry {
   error?: string;
   /** Per-chat dispatch results for multi-chat tasks. Absent on legacy records. */
   targetResults?: ScheduleRunTargetResult[];
+  /** Frozen execution locations. Absent on records written before this field. */
+  sessions?: ScheduleRunSession[];
   /** `trigger: 'message'` only: the Lark message id that fired this run. */
   triggerMessageId?: string;
   /** Preserve dispatch facts while late delivery observations correct the row. */
@@ -223,6 +243,7 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
   const targetResults = projectTargetResults(raw.targetResults);
+  const sessions = projectScheduleRunSessions(raw.sessions);
   const baseline = raw.deliveryFailureBaseline as ScheduleRunLogEntry['deliveryFailureBaseline'];
   const baselineTargets = baseline ? projectTargetResults(baseline.targetResults) : undefined;
   if (
@@ -263,6 +284,7 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
       ? { error: truncateUtf8(raw.error, MAX_SCHEDULE_RUN_LOG_ERROR_BYTES) }
       : {}),
     ...(targetResults !== undefined ? { targetResults } : {}),
+    ...(sessions ? { sessions } : {}),
     ...(typeof raw.triggerMessageId === 'string' ? { triggerMessageId: raw.triggerMessageId } : {}),
     ...(baseline ? { deliveryFailureBaseline: { outcome: baseline.outcome,
       ...(baseline.errorCode !== undefined ? { errorCode: baseline.errorCode } : {}),

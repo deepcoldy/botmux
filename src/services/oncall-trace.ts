@@ -18,7 +18,7 @@ import {
 } from '../utils/trace-group-regex.js';
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../utils/atomic-write.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
-import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
+import { FileLockTimeoutError, withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import { buildSafeInsightConversation } from './insight/report.js';
@@ -430,13 +430,53 @@ function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skil
   } finally { closeSync(fd); }
 }
 
-function traceLockTarget(bot: BotConfig, session: TraceSession): string {
+export function resolveOncallTraceLockTarget(
+  larkAppId: string,
+  sessionId: string,
+  dataDir = config.session.dataDir,
+): string {
   // Keep host-owned coordination files outside the artifact directory that
   // the sandbox grants to the CLI.
-  const dir = oncallTraceLockDirectory(config.session.dataDir);
+  const dir = oncallTraceLockDirectory(dataDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const key = sha256(Buffer.from(JSON.stringify([bot.larkAppId, session.sessionId])));
+  const key = sha256(Buffer.from(JSON.stringify([larkAppId, sessionId])));
   return join(dir, key);
+}
+
+function traceLockTarget(bot: BotConfig, session: TraceSession): string {
+  return resolveOncallTraceLockTarget(bot.larkAppId, session.sessionId, config.session.dataDir);
+}
+
+/**
+ * Acquires the cross-process + in-process trace file locks for one or more targets
+ * in deterministic lexicographical order, serializing async consumers (such as
+ * Bot Memory Phase 3 commit) with trace recording and retention expiry cleanup.
+ */
+export async function withOncallTraceLocks<T>(
+  targets: readonly string[],
+  operation: () => Promise<T>,
+  opts?: { maxWaitMs?: number },
+): Promise<T> {
+  const sorted = [...new Set(targets)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const waitMs = opts?.maxWaitMs ?? traceLockWaitMs();
+  const acquire = async (idx: number): Promise<T> => {
+    if (idx >= sorted.length) return operation();
+    const target = sorted[idx]!;
+    const previous = pendingTraceWrites.get(target);
+    let releaseQueue!: () => void;
+    const queueTail = new Promise<void>((resolve) => { releaseQueue = resolve; });
+    pendingTraceWrites.set(target, queueTail);
+    try {
+      await previous?.catch(() => {});
+      return await withFileLock(target, () => acquire(idx + 1), { maxWaitMs: waitMs });
+    } finally {
+      releaseQueue();
+      if (pendingTraceWrites.get(target) === queueTail) {
+        pendingTraceWrites.delete(target);
+      }
+    }
+  };
+  return acquire(0);
 }
 
 // A cross-process trace critical section performs transcript/skill reads plus

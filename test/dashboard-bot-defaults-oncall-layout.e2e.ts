@@ -47,7 +47,7 @@ async function openOncallPage(width = 1440, height = 900, botsOverride?: unknown
   });
   page.setDefaultTimeout(10_000);
   await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-  await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+  await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
   // 正向对照：已关联 Agent 的 Bot 在配置页确实渲染横幅。
   await page.locator('[data-agent-linked="agent-1"]').waitFor({ state: 'visible' });
   return { page, errors };
@@ -90,7 +90,7 @@ describe('Oncall workspace profile banners', () => {
 
       // 经面包屑返回配置页，横幅恢复显示。
       await page.locator('.oc-crumb > button.oc-link').first().click();
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       await expect.poll(() => page.locator('[data-agent-linked="agent-1"]').isVisible()).toBe(true);
       expect(errors).toEqual([]);
     } finally {

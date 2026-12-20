@@ -213,13 +213,16 @@ describe('user authorization Card 2.0', () => {
   });
 
   it('renders a required callback input and submit action in loopback mode', () => {
-    const body = JSON.stringify(buildUserAuthorizationCard({
+    const card = buildUserAuthorizationCard({
       appId: APP, botName: 'Test bot', openId: USER, authorization: authorization(STATE, true), locale: 'zh',
-    }));
-    expect(body).toContain('"tag":"form"');
-    expect(body).toContain('"name":"oauth_callback_url"');
-    expect(body).toContain('"required":true');
-    expect(body).toContain(USER_OAUTH_SUBMIT_ACTION);
+    });
+    const { elements } = card.body as { elements: { tag: string; elements?: Record<string, unknown>[] }[] };
+    const form = elements.find(el => el.tag === 'form');
+    const input = form?.elements?.find(el => el.name === 'oauth_callback_url');
+    expect(input).toMatchObject({ tag: 'input', required: true });
+    // Feishu rejects the entire card with 230099 / 11310 above this limit.
+    expect(input?.max_length).toBeLessThanOrEqual(1000);
+    expect(JSON.stringify(form)).toContain(USER_OAUTH_SUBMIT_ACTION);
   });
 
   it('delivers a group request only by interactive DM plus a link-free public hint', async () => {

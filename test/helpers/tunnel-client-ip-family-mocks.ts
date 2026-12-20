@@ -1,8 +1,18 @@
 import { vi } from 'vitest';
 
 const fakeStream = () => {
-  const stream = {
-    on: vi.fn(),
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  const stream: Record<string, unknown> = {
+    on: vi.fn((event: string, fn: (...args: unknown[]) => void) => {
+      const arr = listeners.get(event) ?? [];
+      arr.push(fn);
+      listeners.set(event, arr);
+      return stream;
+    }),
+    emit(event: string, ...args: unknown[]) {
+      for (const fn of [...(listeners.get(event) ?? [])]) fn(...args);
+      return true;
+    },
     pipe: vi.fn(),
     destroy: vi.fn(),
     setNoDelay: vi.fn(),
@@ -13,10 +23,19 @@ const fakeStream = () => {
     pause: vi.fn(),
     resume: vi.fn(),
   };
-  stream.on.mockReturnValue(stream);
-  stream.pipe.mockReturnValue(stream);
-  stream.setNoDelay.mockReturnValue(stream);
-  return stream;
+  stream.pipe = stream.pipe as ReturnType<typeof vi.fn>;
+  (stream.pipe as ReturnType<typeof vi.fn>).mockReturnValue(stream);
+  (stream.setNoDelay as ReturnType<typeof vi.fn>).mockReturnValue(stream);
+  return stream as unknown as {
+    on: ReturnType<typeof vi.fn>;
+    emit: (event: string, ...args: unknown[]) => boolean;
+    pipe: ReturnType<typeof vi.fn>;
+    destroy: ReturnType<typeof vi.fn>;
+    setNoDelay: ReturnType<typeof vi.fn>;
+    write: ReturnType<typeof vi.fn>;
+    pause: ReturnType<typeof vi.fn>;
+    resume: ReturnType<typeof vi.fn>;
+  };
 };
 
 export class FakeWebSocket {

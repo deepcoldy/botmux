@@ -212,6 +212,7 @@ import {
 } from '../../services/bot-loop-breaker.js';
 import { resolveBotLoopBreaker } from '../../core/bot-loop-breaker-config.js';
 import { readGlobalConfig } from '../../global-config.js';
+import { observeSessionHistoryLive } from '../../dashboard/session-history-live-bridge.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
   try {
@@ -5365,7 +5366,7 @@ function startIngressGapTracker(input: {
   sessionsReady: Promise<void>;
   listKnownP2pChats?: () => string[];
   isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
-}): { connected(): void; disconnected(): void; close(): void } {
+}): { connected(): void; disconnected(outageSince?: number, connectedAnchor?: number): void; close(): void } {
   const { larkAppId } = input;
   const read = readIngressGapCheckpoint(larkAppId);
   if (read.kind === 'corrupt') {
@@ -5517,7 +5518,7 @@ function startIngressGapTracker(input: {
     })();
   };
 
-  const disconnected = (): void => {
+  const disconnected = (outageSince?: number, connectedAnchor?: number): void => {
     if (closed) return;
     run?.abort(new Error('ingress gap backfill interrupted by disconnect'));
     run = undefined;
@@ -5525,7 +5526,16 @@ function startIngressGapTracker(input: {
     retryTimer = undefined;
     pendingWindow = undefined;
     doneChats.clear();
-    const lastFrame = getLarkConnectionHealth(larkAppId)?.lastInboundAt ?? checkpoint.healthyAt;
+    // A hosted data-plane outage starts when sustained dial failures began,
+    // not at the last application message (which may be many hours earlier).
+    // Control/direct transports retain the last-real-frame boundary. When no
+    // frame/checkpoint boundary exists (a brand-new idle bot whose first long
+    // outage never saw inbound), fall back to the last confirmed-connected anchor
+    // supplied by the hosted connection so a scan window is still planned.
+    const lastFrame = outageSince
+      ?? getLarkConnectionHealth(larkAppId)?.lastInboundAt
+      ?? checkpoint.healthyAt
+      ?? connectedAnchor;
     if (lastFrame !== undefined && lastFrame !== null && (outageFrom === undefined || lastFrame < outageFrom)) {
       outageFrom = lastFrame;
     }
@@ -10717,6 +10727,14 @@ export function createLarkEventDispatcherRuntime(
         logger.warn(`[message-updated:${larkAppId}] 回读无消息内容，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
         return;
       }
+      observeSessionHistoryLive({
+        kind: 'message',
+        source: 'inbound',
+        larkAppId,
+        message: current,
+        ...(typeof current.chat_id === 'string' ? { chatId: current.chat_id } : {}),
+        ...(typeof current.root_id === 'string' ? { rootMessageId: current.root_id } : {}),
+      });
 
       // REST 形态 → receive_v1 同构形态（polled message-listener 走的是同一个归一化）。
       const data = larkReceiveEventFromHistoryMessage(current, current.chat_id ?? eventMessage?.chat_id);
@@ -11296,6 +11314,7 @@ export function createLarkEventDispatcherRuntime(
       let data = privateReceiptSettled
         ? rawData
         : normalizeInboundTextEvent(redactProtectedLarkEvent(rawData, config.session.dataDir));
+      observeSessionHistoryLive({ kind: 'message', source: 'inbound', larkAppId, message: data });
       // The SDK acknowledges when this callback returns. Capture before the
       // ordinary ACK-safe async scheduler, or a crash could lose accepted input.
       // Durable primary is the exception: its callback must first persist the
@@ -11423,6 +11442,15 @@ export function createLarkEventDispatcherRuntime(
       const chatId = ev?.chat_id ?? ev?.message?.chat_id;
       const messageId = ev?.message_id ?? ev?.message?.message_id;
       const recallTime = ev?.recall_time;
+      if (typeof messageId === 'string' && messageId) {
+        observeSessionHistoryLive({
+          kind: 'recall',
+          larkAppId,
+          messageId,
+          ...(typeof chatId === 'string' && chatId ? { chatId } : {}),
+          recallTime,
+        });
+      }
       if (runtimeOptions.enqueuePrimary) {
         if (typeof chatId !== 'string' || !chatId || typeof messageId !== 'string' || !messageId) return;
         const eventKey = `im.message.recalled_v1:${larkAppId}:${eventIdForKey(data) ?? messageId}`;
@@ -11750,9 +11778,9 @@ export function createLarkEventDispatcherRuntime(
     settlePrimaryTransportReady();
     ingressGap?.connected();
   };
-  const transportDisconnected = (): void => {
+  const transportDisconnected = (outageSince?: number, connectedAnchor?: number): void => {
     restartPrimaryTransportRecovery();
-    ingressGap?.disconnected();
+    ingressGap?.disconnected(outageSince, connectedAnchor);
   };
 
   const connect = (): LarkConnection => {
@@ -11779,6 +11807,7 @@ export function createLarkEventDispatcherRuntime(
     if (hostedTransport) {
       wsClient = startHostedLarkConnection({
         appId: larkAppId,
+        platformUrl: hostedTransport.platformUrl,
         eventDispatcher,
         credentialProvider: hostedTransport.credentialRef
           ? createHostedFileCredentialProvider(hostedTransport.credentialRef)

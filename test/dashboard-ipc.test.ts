@@ -9253,6 +9253,49 @@ describe('GET /api/schedules/:id/logs', () => {
         durationMs: 40,
         additionalPrompt: true,
       });
+      // A legacy row can be linked only by a host-recorded exact occurrence,
+      // even when task routing or the session's most recent run has changed.
+      const actual = {
+        sessionId: 'actual-run-session', larkAppId: appId, chatId: 'oc_actual_execution',
+        scope: 'thread', rootMessageId: 'om_actual_execution', larkThreadId: 'omt_actual_execution',
+        scheduledRun: { taskId: task.id, runId: 'newer-run', turnId: 'schedule:newer' },
+        scheduledRuns: { 'schedule:actual': { taskId: task.id, runId: 'run-log-2', turnId: 'schedule:actual' } },
+      } as Session;
+      const sessionSpy = vi.spyOn(sessionStore, 'listSessions').mockReturnValue([
+        actual,
+        { ...actual, sessionId: 'different-bot', larkAppId: 'cli_foreign' },
+        { ...actual, sessionId: 'same-chat-newer-run', scheduledRuns: undefined },
+      ]);
+      try {
+        const locatedResponse = await fetch(`${base}${routePath}`, {
+          headers: trustedHostHeaders('GET', routePath, handle.port),
+        });
+        expect(locatedResponse.status).toBe(200);
+        const located = await locatedResponse.json();
+        expect(located.logs[0].sessions).toEqual([{
+          sessionId: 'actual-run-session', chatId: 'oc_actual_execution', scope: 'thread',
+          rootMessageId: 'om_actual_execution', larkThreadId: 'omt_actual_execution', brand: 'feishu',
+        }]);
+        expect(located.logs[1]).not.toHaveProperty('sessions');
+      } finally {
+        sessionSpy.mockRestore();
+      }
+      // Location enrichment is auxiliary: a failing session-store read must
+      // never turn a healthy run-log query into a 500.
+      const throwingSpy = vi.spyOn(sessionStore, 'listSessions').mockImplementation(() => {
+        throw new Error('session store unavailable');
+      });
+      try {
+        const degraded = await fetch(`${base}${routePath}`, {
+          headers: trustedHostHeaders('GET', routePath, handle.port),
+        });
+        expect(degraded.status).toBe(200);
+        const degradedBody = await degraded.json();
+        expect(degradedBody.logs).toHaveLength(2);
+        expect(degradedBody.logs.map((entry: any) => entry.id)).toEqual(['run-log-2', 'run-log-1']);
+      } finally {
+        throwingSpy.mockRestore();
+      }
       expect(JSON.stringify(body)).not.toContain('secret prompt');
       expect(JSON.stringify(body)).not.toContain('echo 1');
       expect(JSON.stringify(body)).not.toContain('/tmp/private');
@@ -9281,6 +9324,58 @@ describe('GET /api/schedules/:id/logs', () => {
           error: 'Scheduled task precondition failed with exit code 35',
         }],
       });
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      setLarkAppId('');
+      setIpcAuthSecret(null);
+      config.session.dataDir = previousDataDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks a chat-scope session as topic-bound only via the exact-root deferred alias', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-schedule-run-topic-'));
+    const previousDataDir = config.session.dataDir;
+    const appId = 'cli_ipc_test_bot001';
+    try {
+      config.session.dataDir = join(dir, 'data');
+      mkdirSync(config.session.dataDir, { recursive: true });
+      setLarkAppId(appId);
+      setIpcAuthSecret(TEST_IPC_SECRET);
+      const task = scheduleStore.createTask({
+        id: 'schedule_run_topic_bound',
+        name: '静默话题',
+        schedule: '0 0 * * *',
+        parsed: { kind: 'cron', expr: '0 0 * * *', display: '每天 00:00' },
+        prompt: 'p', workingDir: '/tmp/wd', chatId: 'oc_topic', larkAppId: appId,
+        owner: { kind: 'ownerless' },
+      });
+      appendScheduleRunLog({
+        id: 'run-topic', taskId: task.id, trigger: 'scheduler', outcome: 'model_dispatched',
+        precondition: 'passed', startedAt: '2026-08-31T01:00:00.000Z',
+        finishedAt: '2026-08-31T01:00:00.040Z', durationMs: 40, additionalPrompt: false,
+      }, appId);
+      const topicSession = {
+        sessionId: 'topic-chat-session', larkAppId: appId, chatId: 'oc_topic', scope: 'chat',
+        rootMessageId: 'om_topic_root',
+        deferredScheduleRun: { taskId: task.id, turnId: 'schedule:t', routingAnchor: 'schedule:t', createdAt: '2026-08-31T01:00:00Z' },
+        replyThreadAliases: { om_topic_root: { createdAt: '2026-08-31T01:00:00Z', lastUsedAt: '2026-08-31T01:01:00Z' } },
+        scheduledRun: { taskId: task.id, runId: 'run-topic', turnId: 'schedule:t' },
+      } as Session;
+      const spy = vi.spyOn(sessionStore, 'listSessions').mockReturnValue([topicSession]);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const routePath = `/api/schedules/${task.id}/logs`;
+      const response = await fetch(`http://127.0.0.1:${handle.port}${routePath}`, {
+        headers: trustedHostHeaders('GET', routePath, handle.port),
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.logs[0].sessions).toEqual([{
+        sessionId: 'topic-chat-session', chatId: 'oc_topic', scope: 'chat',
+        rootMessageId: 'om_topic_root', topicBound: true, brand: 'feishu',
+      }]);
+      spy.mockRestore();
     } finally {
       if (handle) await handle.close();
       handle = null;

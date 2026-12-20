@@ -38,6 +38,7 @@ import { isRemoteBackendSession } from './persistent-backend.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
 import { isSupersededByNewerInputFailure } from '../services/turn-failure-notice.js';
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, replyCardPresentation } from '../im/lark/turn-reply-card.js';
+import { supportsTaskSummary } from '../services/task-progress-activity.js';
 import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
   normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
@@ -402,6 +403,9 @@ export async function updateTurnReplyCard(
       const cfg = getBot(ds.larkAppId).config;
       const presentation = replyCardPresentation(cfg, ds.chatId);
       const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId;
+      const planSinceMs = codexPlanStart(ds, cli, key);
+      const execution = typeof planSinceMs === 'number' && !ds.session.headless && !ds.adoptedFrom && !ds.session.adoptedFrom
+        ? ds.replyExecutionStarts?.get(JSON.stringify([turnId, key.dispatchAttempt ?? null])) : undefined;
       const taskProgress = readRenderableSessionTaskProgress({
         larkAppId: ds.larkAppId,
         sessionId: ds.session.sessionId,
@@ -410,7 +414,7 @@ export async function updateTurnReplyCard(
         cwd: ds.workingDir ?? ds.session.workingDir,
         fresh: event.kind === 'final' || event.kind === 'terminal',
         turnReceivedAtMs: ds.turnReceivedAtMs?.get(turnId),
-        planSinceMs: codexPlanStart(ds, cli, key),
+        planSinceMs,
       });
       const locale = localeForBot(ds.larkAppId);
       const raw = buildTurnReplyCard(record, {
@@ -420,7 +424,8 @@ export async function updateTurnReplyCard(
         showProcess: options.forceVisible || ds.cotForced || presentation.showProcess,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
         canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true,
-        codexSummary: cli === 'codex' && isBotTaskProgressEnabled(ds.larkAppId)
+        toolActivity: execution?.completed ? undefined : execution?.toolActivity,
+        codexSummary: supportsTaskSummary(cli) && isBotTaskProgressEnabled(ds.larkAppId)
           && !ds.session.hiddenThinkingTurns?.includes(turnId),
         ...(taskProgress ? { taskProgress } : {}),
       });

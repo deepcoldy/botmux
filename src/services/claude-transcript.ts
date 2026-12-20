@@ -2859,7 +2859,7 @@ export function stringifyUserContent(content: unknown): string {
  * hook composer-prefix safety checks, and submit-failure composer matching so
  * every side normalises the exact same character class.
  */
-export const CLAUDE_STRIPPED_INVISIBLE_RE = /[\u200B-\u200D\u2060\uFEFF\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+export const CLAUDE_STRIPPED_INVISIBLE_RE = /[\u200B-\u200D\u2060-\u2064\uFEFF\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
 export function normaliseForFingerprint(s: string): string {
   return s.replace(/\s+/g, ' ').trim();

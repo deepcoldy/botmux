@@ -776,6 +776,10 @@ import {
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
+  clearOrphanedAntigravityPendingTasks,
+  evaluateAntigravityOrphanReleaseEvidence,
+  pendingMarkerComponents,
+  pendingMarkersCovered,
   countAntigravityUserInputMatches,
   hashAntigravitySubmittedText,
   isSameAntigravityConversation,
@@ -819,6 +823,7 @@ import type {
   CodexAppTurnInput,
   CotEntry,
   DaemonToWorker,
+  DeliveredPromptCatalog,
   WorkerToDaemon,
   DisplayMode,
   FailedTurnRewindDirective,
@@ -828,9 +833,11 @@ import type {
   VcMeetingImTurnOrigin,
 } from './types.js';
 import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexAppSideQuestionResult } from './services/codex-app-side-question.js';
+import { classifyToolActivity, supportsTaskSummary } from './services/task-progress-activity.js';
 import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
 import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
+import { dshTestReadyFlushBarrierContent } from './services/dsh-test-barrier.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
 import { normalizeQoderCotMarker } from './services/qoder-cot.js';
 import { OnlyLoopsRename } from './core/onlyloops-rename.js';
@@ -2271,8 +2278,14 @@ async function codexLaunchReasoningEffort(
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';
-    log(`Codex reasoning effort ${decision.dropped.effort} is not supported by model=${model}`
-      + ` per the ${decision.dropped.catalog ? 'live catalog' : 'static table'}`
+    // An unconfirmed drop means the catalogue could not attest the model, not
+    // that it affirmatively rejects the level; do not phrase it as unsupported.
+    const verdict = decision.dropped.unconfirmed
+      ? `could not be confirmed for model=${model}`
+      : `is not supported by model=${model}`;
+    const source = decision.dropped.unconfirmed ? 'unconfirmed catalog' : decision.dropped.catalog ? 'live catalog' : 'static table';
+    log(`Codex reasoning effort ${decision.dropped.effort} ${verdict}`
+      + ` per the ${source}`
       + ` (supported: ${decision.dropped.supported.join('/') || 'none'}); launching without it`);
     opts.onDrop?.(decision.dropped);
     // The saved setting is kept, so say why this launch does not honour it.
@@ -2609,6 +2622,9 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const firstTurnPendingFingerprint = pendingInitialSkillCatalogFingerprint;
       const firstTurnWikiIndex = cfg.cliId === 'traex' ? cfg.deferredWikiIndex : undefined;
       const firstTurnPendingWikiFingerprint = cfg.pendingWikiIndexFingerprint;
+      let firstTurnPromptCatalogDelivered = false;
+      let firstTurnSkillCatalogDelivered = false;
+      let firstTurnWikiIndexDelivered = false;
       const initialTraexContext = cfg.cliId === 'traex'
         ? prepareFreshTraexFirstTurn(cfg.prompt, threadId, cfg.traexNativeContextReceipt, firstTurnWikiIndex)
         : undefined;
@@ -2653,6 +2669,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         // The frame left with the catalog inside it; never attach it again.
         if (deferredPluginSkillCatalogFingerprint !== undefined) {
           deliveredPluginSkillCatalogFingerprint = deferredPluginSkillCatalogFingerprint;
+          firstTurnPromptCatalogDelivered = true;
+          firstTurnSkillCatalogDelivered = true;
         }
         deferredPluginSkillCatalog = null;
         deferredPluginSkillCatalogDigest = undefined;
@@ -2661,10 +2679,14 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         && pendingInitialSkillCatalogFingerprint === firstTurnPendingFingerprint) {
         deliveredPluginSkillCatalogFingerprint = firstTurnPendingFingerprint;
         pendingInitialSkillCatalogFingerprint = undefined;
+        firstTurnPromptCatalogDelivered = true;
+        firstTurnSkillCatalogDelivered = true;
       }
       if (firstTurnWikiIndex && deferredWikiIndex === firstTurnWikiIndex) {
         if (deferredWikiIndexFingerprint !== undefined) {
           deliveredWikiIndexFingerprint = deferredWikiIndexFingerprint;
+          firstTurnPromptCatalogDelivered = true;
+          firstTurnWikiIndexDelivered = true;
         }
         deferredWikiIndex = null;
         deferredWikiIndexFingerprint = undefined;
@@ -2673,7 +2695,18 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         && pendingInitialWikiIndexFingerprint === firstTurnPendingWikiFingerprint) {
         deliveredWikiIndexFingerprint = firstTurnPendingWikiFingerprint;
         pendingInitialWikiIndexFingerprint = undefined;
+        firstTurnPromptCatalogDelivered = true;
+        firstTurnWikiIndexDelivered = true;
         delete cfg.pendingWikiIndexFingerprint;
+      }
+      // Durable delivery needs an accepted turn (or equivalent positive native
+      // proof). Ambiguous means dispatched without ACK/rollout evidence: retain
+      // the in-memory anti-replay state above, but never persist that fingerprint.
+      if (first.outcome === 'accepted' && firstTurnPromptCatalogDelivered && typeof noteDeliveredPromptCatalogDelivery === 'function') {
+        noteDeliveredPromptCatalogDelivery(
+          { cliId: cfg.cliId, cliSessionId: threadId },
+          { skill: firstTurnSkillCatalogDelivered, wiki: firstTurnWikiIndexDelivered },
+        );
       }
       if (first.outcome === 'accepted') {
         // Acknowledged (or rollout-evidenced) first turn on the fresh thread.
@@ -3061,7 +3094,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // Side-question results also belong to the worker, without a main-session execution.
   if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
     || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
-    || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'queued_activation_submitted'
+    || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'steer_progress' || msg.type === 'queued_activation_submitted'
     || msg.type === 'turn_input_superseded') {
     delete context.scope.execution;
     delete context.scope.runtime;
@@ -3715,7 +3748,87 @@ let pluginSkillCatalogWriteSequence = 0;
 let deliveredPluginSkillCatalogWriteSequence = 0;
 const pluginSkillCatalogWriteSequences = new WeakMap<object, number>();
 
+/** Native identity is part of delivery authority. A callback that crosses a
+ * /clear/fork/fresh-fallback boundary belongs to the old epoch, even when the
+ * CLI process/backend generation itself is still current. */
+interface PromptCatalogWriteIdentity {
+  epoch: number;
+  cliId?: string;
+  cliSessionId?: string;
+}
+let promptCatalogNativeIdentityEpoch = 0;
+const promptCatalogWriteIdentities = new WeakMap<object, PromptCatalogWriteIdentity>();
+const preRefreshPluginPrompts = new WeakMap<Extract<DaemonToWorker, { type: 'init' }>, {
+  prompt: string;
+  promptCodexAppInput?: CodexAppTurnInput;
+}>();
+
+/** Generic durable delivery ledger. Unlike the legacy in-memory fingerprints,
+ * every value here is explicitly bound to one native conversation. */
+let deliveredPromptCatalog: DeliveredPromptCatalog | undefined;
+let deliveredPromptCatalogDirty = false;
+
+function publishDeliveredPromptCatalog(): void {
+  const catalog = deliveredPromptCatalog;
+  if (!deliveredPromptCatalogDirty || !catalog) return;
+  const cfg = lastInitConfig;
+  if (cfg?.cliId !== catalog.cliId || cfg.cliSessionId !== catalog.cliSessionId) return;
+  if (typeof nativeSessionForkPending === 'function' && nativeSessionForkPending()) return;
+  send({
+    type: 'delivered_prompt_catalog',
+    cliId: catalog.cliId,
+    cliSessionId: catalog.cliSessionId,
+    ...(catalog.skillCatalogFingerprint
+      ? { skillCatalogFingerprint: catalog.skillCatalogFingerprint } : {}),
+    ...(catalog.wikiIndexFingerprint ? { wikiIndexFingerprint: catalog.wikiIndexFingerprint } : {}),
+  });
+  deliveredPromptCatalogDirty = false;
+}
+
+function noteDeliveredPromptCatalogDelivery(
+  identity: { cliId?: string; cliSessionId?: string } | undefined,
+  fields: { skill: boolean; wiki: boolean },
+): void {
+  if (!identity?.cliId || !identity.cliSessionId) return;
+  const previous = deliveredPromptCatalog?.cliId === identity.cliId
+    && deliveredPromptCatalog.cliSessionId === identity.cliSessionId
+    ? deliveredPromptCatalog : undefined;
+  const next: DeliveredPromptCatalog = {
+    cliId: identity.cliId as CliId,
+    cliSessionId: identity.cliSessionId,
+    ...(previous?.skillCatalogFingerprint
+      ? { skillCatalogFingerprint: previous.skillCatalogFingerprint } : {}),
+    ...(previous?.wikiIndexFingerprint
+      ? { wikiIndexFingerprint: previous.wikiIndexFingerprint } : {}),
+  };
+  if (fields.skill) next.skillCatalogFingerprint = deliveredPluginSkillCatalogFingerprint;
+  if (fields.wiki) next.wikiIndexFingerprint = deliveredWikiIndexFingerprint;
+  if (!next.skillCatalogFingerprint && !next.wikiIndexFingerprint) return;
+  deliveredPromptCatalog = next;
+  deliveredPromptCatalogDirty = true;
+  publishDeliveredPromptCatalog();
+}
+
+/** Rebind only on an adapter result/proof for this exact write. Merely learning
+ * a first native id later must never adopt an older, unbound confirmation. */
+function bindPromptCatalogWriteIdentity(item: object, cliSessionId: string): void {
+  if (typeof promptCatalogWriteIdentities === 'undefined' || !promptCatalogWriteIdentities.has(item)) return;
+  promptCatalogWriteIdentities.set(item, {
+    epoch: promptCatalogNativeIdentityEpoch,
+    cliId: lastInitConfig?.cliId,
+    cliSessionId,
+  });
+}
+
 function notePluginSkillCatalogWrite(item: PendingCliInput): void {
+  if (typeof promptCatalogWriteIdentities !== 'undefined'
+    && (item.skillCatalogFingerprint || pendingItemWikiIndexFingerprints?.has(item))) {
+    promptCatalogWriteIdentities.set(item, {
+      epoch: promptCatalogNativeIdentityEpoch,
+      cliId: lastInitConfig?.cliId,
+      cliSessionId: lastInitConfig?.cliSessionId ?? inputDeliveryObservedCliSessionId,
+    });
+  }
   if (item.skillCatalogFingerprint) {
     pluginSkillCatalogWriteSequences.set(item, ++pluginSkillCatalogWriteSequence);
   }
@@ -3733,6 +3846,11 @@ function promoteDeliveredPluginSkillCatalog(
   isCurrent: () => boolean,
 ): void {
   if (!isCurrent()) return;
+  const catalogIdentity = typeof promptCatalogWriteIdentities !== 'undefined'
+    ? promptCatalogWriteIdentities.get(item) : undefined;
+  if (typeof promptCatalogWriteIdentities !== 'undefined'
+    && (!catalogIdentity || catalogIdentity.epoch !== promptCatalogNativeIdentityEpoch
+      || catalogIdentity.cliId !== lastInitConfig?.cliId)) return;
   let promoted = false;
   const wikiFingerprint = pendingItemWikiIndexFingerprints?.get(item);
   if (wikiFingerprint) {
@@ -3761,6 +3879,12 @@ function promoteDeliveredPluginSkillCatalog(
         promoted = true;
       }
     }
+  }
+  if (promoted && typeof noteDeliveredPromptCatalogDelivery === 'function') {
+    noteDeliveredPromptCatalogDelivery(catalogIdentity, {
+      skill: !!fingerprint,
+      wiki: !!wikiFingerprint,
+    });
   }
   if (promoted
     && typeof traexAutoModelRuntimeEligible === 'function'
@@ -4227,6 +4351,12 @@ function refreshCliPluginGeneration(
    *  instead of the cfg-env-resolved host dir. */
   isolatedDataHome?: string,
 ): void {
+  if (typeof preRefreshPluginPrompts !== 'undefined') {
+    preRefreshPluginPrompts.set(cfg, {
+      prompt: cfg.prompt,
+      promptCodexAppInput: cfg.promptCodexAppInput,
+    });
+  }
   if (cfg.substituteReadOnly) {
     const reason = substituteReadOnlySupportReason(cfg);
     if (reason || cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.codexRpcInput) {
@@ -4243,6 +4373,25 @@ function refreshCliPluginGeneration(
   const sameAutoSession = cfg.cliId === 'traex' && cfg.resume === true
     && !!cfg.cliSessionId && cfg.cliSessionId === lastInitConfig?.cliSessionId
     && traexAutoModelRuntimeEligible();
+  const persistedResumeCatalog = cfg.resume === true && !!cfg.cliSessionId
+    && cfg.deliveredPromptCatalog?.cliId === cfg.cliId
+    && cfg.deliveredPromptCatalog.cliSessionId === cfg.cliSessionId
+    ? cfg.deliveredPromptCatalog : undefined;
+  if (persistedResumeCatalog
+    && (deliveredPromptCatalog?.cliId !== persistedResumeCatalog.cliId
+      || deliveredPromptCatalog.cliSessionId !== persistedResumeCatalog.cliSessionId)) {
+    deliveredPromptCatalog = { ...persistedResumeCatalog };
+  }
+  const preserveWorkerCatalog = preserveUnchangedCatalog || sameAutoSession;
+  // A live worker may have confirmed a newer catalog than its original init.
+  // Otherwise only an exact persisted CLI + native-session match may suppress
+  // a cold --resume refresh; missing or stale identity always re-injects.
+  const previousSkillCatalogFingerprint = preserveWorkerCatalog
+    ? deliveredPluginSkillCatalogFingerprint ?? persistedResumeCatalog?.skillCatalogFingerprint
+    : persistedResumeCatalog?.skillCatalogFingerprint;
+  const previousWikiIndexFingerprint = preserveWorkerCatalog
+    ? deliveredWikiIndexFingerprint ?? persistedResumeCatalog?.wikiIndexFingerprint
+    : persistedResumeCatalog?.wikiIndexFingerprint;
 
   const effectiveSkillsDir = isolatedDataHome
     ? join(isolatedDataHome, 'skills')
@@ -4296,10 +4445,8 @@ function refreshCliPluginGeneration(
       && codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() }),
     deferCatalogToContextManager: cfg.cliId === 'traex'
       && codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() }),
-    previousSkillCatalogFingerprint: preserveUnchangedCatalog || sameAutoSession
-      ? deliveredPluginSkillCatalogFingerprint : undefined,
-    previousWikiIndexFingerprint: preserveUnchangedCatalog || sameAutoSession
-      ? deliveredWikiIndexFingerprint : undefined,
+    previousSkillCatalogFingerprint,
+    previousWikiIndexFingerprint,
     wikiExtraDenyRoots: cfg.wikiEffectiveDenyRoots,
     locale: cfg.locale,
   });
@@ -4336,10 +4483,12 @@ function refreshCliPluginGeneration(
     );
   }
   cfg.skillPluginDir = generation.skillPluginDir;
+  cfg.skillSystemPrompt = generation.skillSystemPrompt;
   cfg.skillReadonlyRoots = generation.skillReadonlyRoots;
   cfg.wikiReadonlyRoots = generation.wikiReadonlyRoots;
   cfg.wikiRoot = generation.wikiRoot;
   cfg.wikiIndexPath = generation.wikiIndexPath;
+  cfg.wikiSystemPrompt = generation.wikiSystemPrompt;
   cfg.deferredWikiIndex = generation.deferredWikiIndex;
   deferredPluginSkillCatalog = generation.deferredSkillCatalog ?? null;
   deferredPluginSkillCatalogDigest = generation.skillCatalogDigest;
@@ -4369,6 +4518,41 @@ function refreshCliPluginGeneration(
     deliveredWikiIndexFingerprint = generation.wikiIndexFingerprint;
   }
   log(`Plugin generation refreshed: ${generation.pluginManifest.pluginIds.join(', ') || '(none)'}`);
+}
+
+/** Resume suppression is invalid once the adapter proves that no transcript can
+ * be resumed. Rebuild from the pristine input captured before the first
+ * generation; reusing the already-rendered cfg.prompt could duplicate a changed
+ * Wiki/catalog block. The outer launch keeps its existing effectiveResume flag. */
+function refreshCliPluginGenerationAfterFreshFallback(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+  adapter: CliAdapter,
+  isolatedDataHome?: string,
+): void {
+  // The old native target is abandoned for this launch. Do not let a fresh
+  // opening write inherit that identity merely because the daemon has not yet
+  // observed the replacement id. Its next exact native result may rebind the
+  // write; until then a durable report stays unbound and fails safe to re-inject.
+  promptCatalogNativeIdentityEpoch++;
+  cfg.cliSessionId = undefined;
+  if (lastInitConfig?.sessionId === cfg.sessionId) lastInitConfig.cliSessionId = undefined;
+  deliveredPromptCatalog = undefined;
+  deliveredPromptCatalogDirty = false;
+  deliveredPluginSkillCatalogFingerprint = undefined;
+  deliveredWikiIndexFingerprint = undefined;
+  const pristine = typeof preRefreshPluginPrompts !== 'undefined'
+    ? preRefreshPluginPrompts.get(cfg) : undefined;
+  if (pristine) {
+    cfg.prompt = pristine.prompt;
+    cfg.promptCodexAppInput = pristine.promptCodexAppInput;
+  }
+  const requestedResume = cfg.resume;
+  cfg.resume = false;
+  try {
+    refreshCliPluginGeneration(cfg, adapter, false, isolatedDataHome);
+  } finally {
+    cfg.resume = requestedResume;
+  }
 }
 
 function pluginCardActionCapabilitiesEnv(
@@ -9221,8 +9405,11 @@ const ordinaryImTurnDedupe = new InputTurnDeduper(256);
 /** Correlation ids that this worker actually wrote into the owned Codex App
  * runner. Runner lifecycle/final markers may route only to ids in this bounded
  * local set; model/user display bytes cannot add entries. */
-const submittedCodexAppReplyTurnIds = new Set<string>();
-const pendingCodexAppSteerAckIds = new Map<string, string>();
+const submittedCodexAppReplyTurnIds = new Map<string, number>();
+const pendingCodexAppSteerAckIds = new Map<string, {
+  appTurnId: string; handle: number; dispatchId?: string; dispatchAttempt?: number;
+  announced?: boolean; result?: 'accepted' | 'fallback' | 'unknown'; deliveryOnly?: boolean;
+}>();
 const acknowledgedCodexAppSteers = new Set<string>();
 const CODEX_APP_CORRELATION_LIMIT = 256;
 function rememberBounded(set: Set<string>, value: string): void {
@@ -9234,7 +9421,7 @@ function rememberBounded(set: Set<string>, value: string): void {
     set.delete(oldest);
   }
 }
-function rememberBoundedMap(map: Map<string, string>, key: string, value: string): void {
+function rememberBoundedMap<T>(map: Map<string, T>, key: string, value: T): void {
   map.delete(key);
   map.set(key, value);
   while (map.size > CODEX_APP_CORRELATION_LIMIT) {
@@ -9245,6 +9432,32 @@ function rememberBoundedMap(map: Map<string, string>, key: string, value: string
 }
 function shortCorrelationId(value: string | undefined): string {
   return value?.slice(0, 12) ?? '-';
+}
+
+// A signed marker may beat the last input chunk's write continuation. Neither
+// the marker alone nor a previous attempt's submission proves this exact write.
+function flushSteerReceipt(turnId: string): void {
+  const pending = pendingCodexAppSteerAckIds.get(turnId);
+  if (!pending || submittedCodexAppReplyTurnIds.get(turnId) !== pending.handle) return;
+  const { appTurnId, dispatchId, dispatchAttempt, result } = pending;
+  const identity = { turnId, appTurnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) };
+  if (dispatchId && !pending.announced) {
+    pending.announced = true;
+    send({ type: 'steer_progress', ...identity, dispatchId, phase: 'attempt' });
+  }
+  if (!result) return;
+  pendingCodexAppSteerAckIds.delete(turnId);
+  rememberBounded(acknowledgedCodexAppSteers, `${appTurnId}\0${turnId}`);
+  if (result === 'accepted') {
+    if (pending.deliveryOnly) {
+      // Non-head batch members update the card without another chat acknowledgement.
+      if (dispatchId) send({ type: 'steer_progress', ...identity, dispatchId, phase: 'accepted' });
+    } else {
+      send({ type: 'steer_accepted', ...identity, ...(dispatchId ? { dispatchId } : {}) });
+    }
+  } else if (dispatchId) {
+    send({ type: 'steer_progress', ...identity, dispatchId, phase: result });
+  }
 }
 /** Literal commands that arrived while native /rename owned the TUI or while
  * an owned CLI restart was fenced. Normal raw_input commands are still
@@ -10830,7 +11043,8 @@ function retireSkippedQueuedPrefix(skippedCount: number): void {
     }
     const hasLiveSibling = surviving.some(q => q.turnId === record.turnId);
     if (!hasLiveSibling && typeof send === 'function') {
-      send({ type: 'type_ahead_turn_dropped', turnId: record.turnId });
+      send({ type: 'type_ahead_turn_dropped', turnId: record.turnId,
+        ...(record.dispatchAttempt !== undefined ? { dispatchAttempt: record.dispatchAttempt } : {}) });
     }
     if (!hasLiveSibling && typeof markTurnRetired === 'function') {
       markTurnRetired(record.turnId);
@@ -13382,6 +13596,7 @@ function bindCliPidMarker(markerPath: string, pid: number): void {
   }
   const turnBefore = currentBotmuxTurnId;
   const attemptBefore = currentBotmuxDispatchAttempt;
+  const previousTypeAheadTurns = queuedTypeAheadTurns.slice();
   restoreQueuedTurnsFromMarkerDisk(markerPath);
   if (lastInitConfig?.cliId === 'doubao' && previousLiveTurn && backend
     && 'isReattach' in backend && backend.isReattach === true
@@ -13397,12 +13612,14 @@ function bindCliPidMarker(markerPath: string, pid: number): void {
     log(`Restored executing turn ${currentBotmuxTurnId.slice(0, 12)} from the CLI PID marker`);
     // On success its tail rewrites the marker with the fresh capability.
     if (publishSandboxRelayCapability()) {
-      send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId) });
+      send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId),
+        dispatchAttempts: typeAheadSnapshotAttempts(previousTypeAheadTurns) });
       return;
     }
   }
   writeCliPidMarker();
-  send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId) });
+  send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId),
+        dispatchAttempts: typeAheadSnapshotAttempts(previousTypeAheadTurns) });
 }
 
 function syncQueuedTurnsFromMarkerDisk(): boolean {
@@ -17981,7 +18198,10 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     || lastInitConfig?.cliId === 'codex'
     || (lastInitConfig?.cliId === 'onlyloops' && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
     const last = wellFormed[wellFormed.length - 1];
+    const toolActivity = last.kind === 'tool_call' && supportsTaskSummary(lastInitConfig?.cliId)
+      ? classifyToolActivity(last) : undefined;
     send({ type: 'turn_progress', turnId: turn.turnId,
+      ...(toolActivity ? { toolActivity } : {}),
       ...(turn.dispatchAttempt === undefined ? {} : { dispatchAttempt: turn.dispatchAttempt }),
       stage: last.kind === 'tool_call' ? 'tool_started'
       : last.kind === 'tool_result' ? 'tool_returned' : 'model_output' });
@@ -18726,6 +18946,13 @@ function publishAntigravityBackgroundReply(
 }
 
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
+  if (ev.publicCommentary && structuredBridgeIs('traex')) {
+    if (!turn.isLocal && !lastInitConfig?.adoptMode && ev.timestampMs >= WORKER_STARTED_AT_MS
+      && ev.sourceTurnId && ev.sourceTurnId === turn.sourceTurnId) {
+      send({ type: 'codex_commentary', turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, text: ev.publicCommentary });
+    }
+    return;
+  }
   if (structuredBridgeIs('antigravity')
     && (ev.antigravityBackgroundProgress || ev.antigravityProgress) && ev.assistantMessage) {
     // Ordinary tool-call narration and speculative quiet-tick background
@@ -19350,6 +19577,8 @@ function checkpointStructuredBridgeRecovery(strict = false): void {
         ? { transcriptCursorComplete: driverState.transcriptCursorComplete } : {}),
       ...(driverState.transcriptGeneration !== undefined
         ? { transcriptGeneration: driverState.transcriptGeneration } : {}),
+      ...(driverState.releasedOrphanTaskIds?.length
+        ? { releasedOrphanTaskIds: [...driverState.releasedOrphanTaskIds] } : {}),
     }
     : undefined;
   try {
@@ -19483,6 +19712,8 @@ function checkpointAntigravityScheduledRecovery(): void {
           transcriptTail: state.transcriptTail,
           transcriptCursorComplete: true as const,
           ...(state.transcriptGeneration !== undefined ? { transcriptGeneration: state.transcriptGeneration } : {}),
+          ...(state.releasedOrphanTaskIds?.length
+            ? { releasedOrphanTaskIds: [...state.releasedOrphanTaskIds] } : {}),
         }
       : undefined;
     if (!cursor || !isSameAntigravityConversation(cursor.transcriptPath, codexBridgeRolloutPath)) return;
@@ -20653,13 +20884,23 @@ function tryRestoreInterruptedBridgeTurns(backgroundTasksCursor?: JsonlCursor): 
     const expiryAnchorMs = entry.markTimeMs > restoreNowMs + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS
       ? restoreNowMs
       : undefined;
+    const restoredSanitized = entry.contentNormalized === undefined ? undefined
+      : normaliseForFingerprint(sanitizeClaudeInput(entry.contentNormalized));
+    const restoredExactContents = restoredSanitized && restoredSanitized !== entry.contentNormalized
+      ? [restoredSanitized]
+      : undefined;
     bridgeQueue.mark(
       entry.turnId,
       entry.fingerprint,
       entry.markTimeMs,
       entry.contentNormalized,
       entry.dispatchAttempt,
-      { restoredFromJournal: true, linkRefMode: entry.linkRefMode, ...(expiryAnchorMs !== undefined ? { expiryAnchorMs } : {}) },
+      { restoredFromJournal: true, linkRefMode: entry.linkRefMode,
+        // The journal intentionally stores the logical raw identity. Rebuild the
+        // exact transcript spelling on restore instead of adding a second durable
+        // source that could drift from contentNormalized.
+        ...(restoredExactContents ? { extraExactContents: restoredExactContents } : {}),
+        ...(expiryAnchorMs !== undefined ? { expiryAnchorMs } : {}) },
     );
   }
   bridgeOffset = drained.newOffset;
@@ -24689,6 +24930,122 @@ function antigravityBridgeState(): AntigravityTranscriptState {
   return (structuredBridgeDriverState as AntigravityTranscriptState | undefined) ?? {};
 }
 
+/** Resolve the queue turn that currently owns the Antigravity bridge wait, so
+ *  the quiet-tick footer hold WeakMap and hasLive passive observations key the
+ *  same per-turn latch. */
+function resolveAntigravityFooterHoldOwner(
+  state: AntigravityTranscriptState = antigravityBridgeState(),
+): CodexPendingTurn | undefined {
+  try {
+    return codexBridgeQueue?.peek?.().find((turn: any) => turn?.started && turn.finalText === undefined
+      && (!state?.sourceTurnId || state.sourceTurnId === turn.sourceTurnId));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Maintain the shared per-turn footer-task latch from a parsed viewport:
+ *  positive task/subagent/inconclusive evidence SETS it (so a later occluded
+ *  frame cannot let reconciliation release); an authoritative parseable zero
+ *  CLEARS it; unparseable/occluded frames leave it untouched. */
+function maintainAntigravityFooterHoldFromEvidence(args: {
+  activeTurnStarted: boolean;
+  footerTotalDefined: boolean;
+  effectiveTasksOnly: number | undefined;
+  parsedSubagents: number | undefined;
+  prevSubagents: number;
+  inconclusiveSubagents: number;
+  effectiveInconclusiveTasks: number;
+  taskEvidenceForActiveTurn: boolean;
+}): void {
+  if (!args.activeTurnStarted) return;
+  const owner = resolveAntigravityFooterHoldOwner();
+  const authorityKey = owner ? undefined : antigravityAuthorityTurnKey();
+  if (!owner && !authorityKey) return;
+  const subagentWork = (args.parsedSubagents ?? args.prevSubagents) > 0
+    || args.inconclusiveSubagents > 0;
+  const taskWork = args.taskEvidenceForActiveTurn && (args.effectiveTasksOnly ?? 0) > 0;
+  const inconclusiveWork = args.effectiveInconclusiveTasks > 0;
+  const settledUuid = antigravityBridgeState()?.backgroundWorkSettledUuid;
+  if (taskWork || subagentWork || inconclusiveWork) {
+    if (owner) antigravityQuietFooterTaskHolds.set(owner, { settledUuid });
+    else {
+      const key = authorityKey!;
+      if (antigravityAuthorityFooterHolds.size >= 256) {
+        const oldest = antigravityAuthorityFooterHolds.keys().next().value;
+        if (oldest !== undefined) antigravityAuthorityFooterHolds.delete(oldest);
+      }
+      antigravityAuthorityFooterHolds.set(key, { settledUuid });
+    }
+    return;
+  }
+  if (args.footerTotalDefined && (args.parsedSubagents ?? 0) === 0) {
+    if (owner) antigravityQuietFooterTaskHolds.delete(owner);
+    else antigravityAuthorityFooterHolds.delete(authorityKey!);
+  }
+}
+
+/** Reconcile an orphaned `RUNNING` background wait in the Antigravity bridge
+ *  state against the on-disk transcript + `conversation_summaries.db`. Returns
+ *  `true` only when the strict disk verification (complete current-turn step
+ *  coverage, exact step/turn boundary, `CASCADE_RUN_STATUS_IDLE` with
+ *  `not_fully_idle=0`, unchanged frontier) positively confirms the orphan and
+ *  clears the orphaned wait in-place. */
+function reconcileAntigravityBridgePendingWithSummaryDb(): boolean {
+  if (!codexBridgeRolloutPath || codexBridgePendingTail) return false;
+  // A pending rebind is swapping the transcript binding: never clear the old
+  // binding's wait from this helper; the rebind/re-attach path owns it.
+  if (antigravityPendingRebind) return false;
+  const state = antigravityBridgeState();
+  if (!hasAntigravityPendingTasks(state)) return false;
+  // Footer-task hold latch (the quiet-tick "wait for a fresh zero footer"
+  // contract, also established by passive hasLive observations) vetoes release
+  // even when hasLive reaches this helper on an occluded/unparseable frame.
+  // Resolve the owner inline (not via a worker-local helper) so the function
+  // harness can evaluate this extracted function with an injected queue.
+  try {
+    const queue = typeof codexBridgeQueue !== 'undefined' ? codexBridgeQueue : undefined;
+    const holds = typeof antigravityQuietFooterTaskHolds !== 'undefined'
+      ? antigravityQuietFooterTaskHolds : undefined;
+    const owner = queue?.peek?.().find?.((turn: any) => turn?.started && turn.finalText === undefined
+      && (!state.sourceTurnId || state.sourceTurnId === turn.sourceTurnId));
+    if (owner && typeof holds?.has === 'function' && holds.has(owner)) return false;
+    // Queue-less direct-send: match the stable authority-keyed latch.
+    const authHolds = typeof antigravityAuthorityFooterHolds !== 'undefined'
+      ? antigravityAuthorityFooterHolds : undefined;
+    const snap = typeof activeTurnAuthority !== 'undefined'
+      ? activeTurnAuthority?.snapshot?.() : undefined;
+    const gen = typeof cliSpawnGeneration !== 'undefined' ? cliSpawnGeneration : undefined;
+    if (authHolds && snap?.started && snap.turnId) {
+      const key = `${gen ?? ''}:${snap.turnId}:${snap.dispatchAttempt ?? ''}`;
+      if (authHolds.has(key)) return false;
+    }
+  } catch {
+    return false;
+  }
+  if (typeof evaluateAntigravityOrphanReleaseEvidence !== 'function') return false;
+  const evidence = evaluateAntigravityOrphanReleaseEvidence(codexBridgeRolloutPath);
+  if (!evidence.confirmed) return false;
+  // The corroborated disk frontier must cover the SAME markers the bridge
+  // currently holds. Use subset coverage rather than exact identity equality:
+  // the append-only disk log still contains older markers the bridge already
+  // released (e.g. a first orphan A before a second orphan B). A bridge marker
+  // absent from disk is a forward skew and must refuse.
+  if (evidence.maxStepIndex !== undefined
+    && state.transcriptMaxStepIndex !== undefined
+    && evidence.maxStepIndex < state.transcriptMaxStepIndex) return false;
+  if (evidence.currentUserInputStep !== undefined
+    && state.currentUserInputStep !== undefined
+    && evidence.currentUserInputStep !== state.currentUserInputStep) return false;
+  if (evidence.pendingMarkers
+    && !pendingMarkersCovered(pendingMarkerComponents(state), evidence.pendingMarkers)) {
+    return false;
+  }
+  structuredBridgeDriverState = clearOrphanedAntigravityPendingTasks(state);
+  log(`Antigravity summary DB confirmed fully idle at step_count=${(state.transcriptMaxStepIndex ?? -1) + 1} — released orphaned transcript pending wait`);
+  return true;
+}
+
 /** Resolve and admit one atomically observed native identity. Only weaker
  * process/fd discovery is fenced by a cold-resume target; an authoritative
  * native stream record may describe a later `/new`. UUIDs are canonicalized to
@@ -24976,6 +25333,29 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
     // native footer evidence. Never rewrite display totals or task baselines
     // from this hint; it is a temporary fail-closed hold only.
     const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+    // Establish/refresh the shared per-turn footer latch from this passive
+    // observation BEFORE any early return, so a later occluded frame cannot let
+    // reconciliation release. The harness extracts hasLive in isolation, so the
+    // worker-local helper is optional there.
+    if (typeof maintainAntigravityFooterHoldFromEvidence === 'function') {
+      const effectiveInconclusiveTasksForLatch = inconclusiveFooterCounts
+        ? (typeof accountedAntigravityFooterDaemons === 'function'
+          ? Math.max(0, inconclusiveFooterCounts.tasks
+            - accountedAntigravityFooterDaemons(inconclusiveFooterCounts.tasks, { observe: false }))
+          : inconclusiveFooterCounts.tasks)
+        : 0;
+      maintainAntigravityFooterHoldFromEvidence({
+        activeTurnStarted,
+        footerTotalDefined: footerTotal !== undefined,
+        effectiveTasksOnly: effectiveFooterTasksOnly,
+        parsedSubagents,
+        prevSubagents,
+        inconclusiveSubagents: inconclusiveFooterCounts?.subagents ?? 0,
+        effectiveInconclusiveTasks: effectiveInconclusiveTasksForLatch,
+        taskEvidenceForActiveTurn: typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function'
+          || antigravityFooterTaskEvidenceForActiveTurn(),
+      });
+    }
     if (activeTurnStarted && inconclusiveFooterCounts) {
       if (inconclusiveFooterCounts.subagents > 0) {
         antigravityFooterSubagents = Math.max(prevSubagents, inconclusiveFooterCounts.subagents);
@@ -25007,11 +25387,15 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
       if (!bridgeIngested) {
         try { codexBridgeIngest({ signalIdle: false }); } catch (err: any) { log(`Codex bridge ingest error: ${err.message}`); }
       }
-      if (hasAntigravityPendingTasks(antigravityBridgeState())) return true;
+      if (hasAntigravityPendingTasks(antigravityBridgeState())
+        && (typeof reconcileAntigravityBridgePendingWithSummaryDb !== 'function'
+          || !reconcileAntigravityBridgePendingWithSummaryDb())) return true;
       if (typeof emitReadyCodexTurns === 'function') emitReadyCodexTurns();
     } else {
       codexBridgeDrainAndMaybeEmit({ signalIdle: false });
-      if (hasAntigravityPendingTasks(antigravityBridgeState())) return true;
+      if (hasAntigravityPendingTasks(antigravityBridgeState())
+        && (typeof reconcileAntigravityBridgePendingWithSummaryDb !== 'function'
+          || !reconcileAntigravityBridgePendingWithSummaryDb())) return true;
     }
     // When the bridge is attached and baselined, its drained state is
     // authoritative (including adopt/retired turn boundaries). Only fall back
@@ -25022,6 +25406,29 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
   const baseline = antigravityFooterTurnBaseline;
   const active = activeTurnAuthority.snapshot();
   const transcriptPath = resolvedTranscriptPath ?? baseline?.transcriptPath;
+  // Direct-send / baseline disk path must honor the same per-turn footer latch
+  // as the bridge reconcile path: a positive footer observation set the hold
+  // (via the shared maintainer), and an occluded frame must not release it.
+  try {
+    const queue = typeof codexBridgeQueue !== 'undefined' ? codexBridgeQueue : undefined;
+    const holds = typeof antigravityQuietFooterTaskHolds !== 'undefined'
+      ? antigravityQuietFooterTaskHolds : undefined;
+    const srcId = typeof structuredBridgeDriverState !== 'undefined'
+      ? (structuredBridgeDriverState as AntigravityTranscriptState | undefined)?.sourceTurnId
+      : undefined;
+    const holdOwner = queue?.peek?.().find?.((turn: any) => turn?.started && turn.finalText === undefined
+      && (!srcId || srcId === turn.sourceTurnId));
+    if (holdOwner && typeof holds?.has === 'function' && holds.has(holdOwner)) return true;
+    const authHolds = typeof antigravityAuthorityFooterHolds !== 'undefined'
+      ? antigravityAuthorityFooterHolds : undefined;
+    const snap = typeof activeTurnAuthority !== 'undefined'
+      ? activeTurnAuthority?.snapshot?.() : undefined;
+    const gen = typeof cliSpawnGeneration !== 'undefined' ? cliSpawnGeneration : undefined;
+    if (authHolds && snap?.started && snap.turnId) {
+      const key = `${gen ?? ''}:${snap.turnId}:${snap.dispatchAttempt ?? ''}`;
+      if (authHolds.has(key)) return true;
+    }
+  } catch { /* latch lookup is best-effort; disk scan remains authoritative */ }
   if (baseline && active?.started === true
     && baseline.cliSpawnGeneration === cliSpawnGeneration
     && baseline.turnId === active.turnId
@@ -26089,6 +26496,11 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           ? { transcriptCursorComplete: earliestCursor.transcriptCursorComplete } : {}),
         ...(earliestCursor.transcriptGeneration !== undefined
           ? { transcriptGeneration: earliestCursor.transcriptGeneration } : {}),
+        // Released-orphan provenance is identity evidence, not replay state:
+        // restore it so a late stale task notification stays isolated after a
+        // worker restart while the CLI itself is still alive.
+        ...(earliestCursor.releasedOrphanTaskIds?.length
+          ? { releasedOrphanTaskIds: [...earliestCursor.releasedOrphanTaskIds] } : {}),
         // Only the scheduled frontier carries reconciled daemon liveness. The
         // ordinary cursor remains byte/replay evidence, never liveness proof.
         ...(scheduledFrontierEntry?.scheduledFrontier?.activeDaemonTaskIds?.length
@@ -28442,6 +28854,20 @@ const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview(
 );
 let antigravityQuietHeldCandidateKey: string | undefined;
 const antigravityQuietFooterTaskHolds = new WeakMap<CodexPendingTurn, { settledUuid?: string }>();
+// Direct-send workers have no queue turn object (`codexBridgeMarkPendingTurn`
+// returns undefined outside bridge fallback). Key the same per-turn latch by the
+// stable active-turn identity (cliSpawnGeneration:turnId:dispatchAttempt).
+const antigravityAuthorityFooterHolds = new Map<string, { settledUuid?: string }>();
+
+function antigravityAuthorityTurnKey(): string | undefined {
+  try {
+    const snap = activeTurnAuthority?.snapshot?.();
+    if (snap?.started && snap.turnId) {
+      return `${cliSpawnGeneration ?? ''}:${snap.turnId}:${snap.dispatchAttempt ?? ''}`;
+    }
+  } catch { /* authority unavailable */ }
+  return undefined;
+}
 
 /**
  * Confirm an Antigravity held (provisional) terminal only after one complete
@@ -28669,11 +29095,24 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   const transcriptWorkPending = hasAntigravityPendingTasks(state);
   if (owner) {
     const held = antigravityQuietFooterTaskHolds.get(owner);
-    // transcript 已接管任务状态时，完成回调本身足以结束等待，不遗留屏幕侧锁存。
-    if (transcriptWorkPending || !footerTasksBelongToTurn || footerTaskCount === 0
-      || (held && held.settledUuid !== state.backgroundWorkSettledUuid)) antigravityQuietFooterTaskHolds.delete(owner);
-    if (!transcriptWorkPending && footerTasksBelongToTurn
-      && (footerTaskCount ?? effectiveInconclusiveTasks) > 0) {
+    // A parsed zero task/subagent footer is the authoritative fresh-zero
+    // evidence that clears the latch. An occluded/inconclusive frame (counts
+    // unavailable) is not zero evidence: while the transcript still carries
+    // the orphan wait that the summary-DB reconcile may release this tick,
+    // keep the prior footer latch so reconciliation cannot bypass it.
+    const authoritativeFreshZeroFooter = footerTasksBelongToTurn
+      && footerTaskCount === 0
+      && !blockedByFooterWorkEvidence;
+    const holdSettledForDifferentState = !!held
+      && held.settledUuid !== state.backgroundWorkSettledUuid;
+    if (!footerTasksBelongToTurn || authoritativeFreshZeroFooter || holdSettledForDifferentState) {
+      antigravityQuietFooterTaskHolds.delete(owner);
+    }
+    // Establish/refresh the latch on any positive current footer task evidence,
+    // including the pending-first case (transcript already pending on the first
+    // tick). Otherwise a later occluded frame could let summary reconciliation
+    // clear the transcript wait with no fresh zero count ever observed.
+    if (footerTasksBelongToTurn && (footerTaskCount ?? effectiveInconclusiveTasks) > 0) {
       antigravityQuietFooterTaskHolds.set(owner, { settledUuid: state.backgroundWorkSettledUuid });
     }
   }
@@ -28717,7 +29156,14 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   }
   const programStatusBlocked = !!idleDetector?.programStatusBlock();
   const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
-  const backgroundWorkHolds = transcriptWorkPending || blockedByFooterWorkEvidence || heldForFooterTasks
+  const reconciledOrphanedPending = transcriptWorkPending
+    && !blockedByFooterWorkEvidence
+    && !heldForFooterTasks
+    && !((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn)
+    && typeof reconcileAntigravityBridgePendingWithSummaryDb === 'function'
+    && reconcileAntigravityBridgePendingWithSummaryDb();
+  const backgroundWorkHolds = (transcriptWorkPending && !reconciledOrphanedPending)
+    || blockedByFooterWorkEvidence || heldForFooterTasks
     || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn);
   const awaitingPreviewReceipt = !!owner && antigravityBackgroundReplyPreview.hasUnacknowledgedText(
     owner, candidate.text, lastInitConfig?.adoptMode === true,
@@ -29612,6 +30058,16 @@ function prepareCodexPreStartDiagnostic(
   };
 }
 
+function typeAheadSnapshotAttempts(
+  previous: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }>,
+): Record<string, number | null> {
+  // Include removed turns so an empty survivor list can still retire the exact
+  // attempted row. Current survivors overwrite any older attempt of the same turn.
+  const attempts = Object.fromEntries(previous.map(turn => [turn.turnId, turn.dispatchAttempt ?? null]));
+  for (const turn of queuedTypeAheadTurns) attempts[turn.turnId] = turn.dispatchAttempt ?? null;
+  return attempts;
+}
+
 /** Retired structured inputs must also leave the process-tree send queue.
  * Otherwise a later `botmux send` can promote an already-ended steer and
  * measure its old execution window, including idle time between turns. */
@@ -29627,7 +30083,8 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       && !queuedTypeAheadTurns.some(queued => queued.turnId === turn.turnId
         && queued.dispatchAttempt !== turn.dispatchAttempt)) markTurnRetired(turn.turnId);
   }
-  const previousTypeAheadTurnIds = queuedTypeAheadTurns.map(turn => turn.turnId);
+  const previousTypeAheadTurns = queuedTypeAheadTurns.slice();
+  const previousTypeAheadTurnIds = previousTypeAheadTurns.map(turn => turn.turnId);
   queuedTypeAheadTurns = queuedTypeAheadTurns.filter(turn => !retired(turn.turnId, turn.dispatchAttempt));
   try {
     if (retired(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
@@ -29665,7 +30122,8 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       // in-memory list so the first prune cannot permanently strand the daemon.
       // Reconcile/drop only retire candidates and never unlink sidecars, making
       // a later restored marker or retry safe to publish with its envelope intact.
-      send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds });
+      send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds,
+        dispatchAttempts: typeAheadSnapshotAttempts(previousTypeAheadTurns) });
     }
   }
 }
@@ -36684,8 +37142,14 @@ async function handleTrustedCodexAppMarker(
       ...(payload.unconfirmed === true ? { unconfirmed: true as const } : {}),
     };
     const model = payload.model.trim() || '(CLI default)';
-    log(`Codex App fresh fallback reasoning effort ${dropped.effort} is not supported by model=${model}`
-      + ` per the ${dropped.catalog ? 'live catalog' : 'static table'}`
+    // Same precision rule as the direct launch gate: unconfirmed is "could not
+    // be confirmed", never an affirmative unsupported verdict.
+    const verdict = dropped.unconfirmed
+      ? `could not be confirmed for model=${model}`
+      : `is not supported by model=${model}`;
+    const source = dropped.unconfirmed ? 'unconfirmed catalog' : dropped.catalog ? 'live catalog' : 'static table';
+    log(`Codex App fresh fallback reasoning effort ${dropped.effort} ${verdict}`
+      + ` per the ${source}`
       + ` (supported: ${dropped.supported.join('/') || 'none'}); launching without it`);
     // This marker is emitted only AFTER a missing-thread resume has committed
     // to a real fresh thread/start. A successful resume never produces it.
@@ -36962,22 +37426,31 @@ async function handleTrustedCodexAppMarker(
       );
       return false;
     }
-    if (!event.replyTurnId || !submittedCodexAppReplyTurnIds.has(event.replyTurnId)) return true;
+    const turnId = event.replyTurnId;
+    if (!turnId || !event.appTurnId) return true;
+    const appTurnId = event.appTurnId;
+    const steerKey = `${appTurnId}\0${turnId}`;
+    if (acknowledgedCodexAppSteers.has(steerKey)) return true;
+    const reservation = codexAppTurnDispatchQueue.findByTurnId(turnId);
+    if (!reservation || reservation.recovered) return true;
+    const pending = pendingCodexAppSteerAckIds.get(turnId);
     if (event.kind === 'steer_attempt') {
-      rememberBoundedMap(pendingCodexAppSteerAckIds, event.replyTurnId, event.appTurnId);
-      return true;
+      if (pending?.handle === reservation.handle) return true;
+      rememberBoundedMap(pendingCodexAppSteerAckIds, turnId, {
+        appTurnId, handle: reservation.handle, dispatchAttempt: reservation.dispatchAttempt,
+        dispatchId: reservation.codexAppSteerable ? reservation.dispatchId : undefined,
+      });
+    } else {
+      if (!pending || pending.result || pending.appTurnId !== appTurnId || pending.handle !== reservation.handle) return true;
+      if (event.kind === 'steer_accepted') {
+        pending.result = 'accepted';
+        pending.deliveryOnly = event.deliveryOnly === true;
+      }
+      else if (event.kind === 'steer_rejected_fallback') pending.result = 'fallback';
+      else if (event.kind === 'unknown_outcome' && event.operation === 'turn/steer') pending.result = 'unknown';
+      else return true;
     }
-    const steerKey = `${event.appTurnId}\0${event.replyTurnId}`;
-    if (event.kind !== 'steer_accepted'
-      || pendingCodexAppSteerAckIds.get(event.replyTurnId) !== event.appTurnId
-      || acknowledgedCodexAppSteers.has(steerKey)) return true;
-    pendingCodexAppSteerAckIds.delete(event.replyTurnId);
-    rememberBounded(acknowledgedCodexAppSteers, steerKey);
-    send({
-      type: 'steer_accepted',
-      appTurnId: event.appTurnId,
-      turnId: event.replyTurnId,
-    });
+    flushSteerReceipt(turnId);
     return true;
   }
 
@@ -40453,7 +40926,35 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (shouldFlushInjectionsFirst(pendingInjections)) {
     void flushPendingInjections();
   } else {
-    flushPending();
+    // Test-only deterministic checkpoint for the dsh no-replay integration test.
+    // Chain after this ready edge's flush settles, then write a generation/episode
+    // scoped checkpoint frame through the SAME worker->runner channel as input;
+    // the runner serializes it after the prompt ACK operation and the fake server
+    // logs the ordered nonce. Gated to test runs + dsh, so production is unchanged.
+    // Harness-safe env read: worker-function-harness evaluates this function in a
+    // with(scope) sandbox whose `process` stub may lack `env`; short-circuit on the
+    // dsh cliId first and optional-chain so a non-dsh/harness call never throws.
+    const barrierEnabled = lastInitConfig?.cliId === 'dsh'
+      && process?.env?.BOTMUX_TEST_READY_FLUSH_BARRIER === '1';
+    const barrierGeneration = cliSpawnGeneration;
+    const barrierEpisode = activeRestartEpisode ?? 0;
+    const barrierTarget = backend;
+    const barrierAdapter = cliAdapter;
+    const readyFlushSettled = flushPending();
+    if (barrierEnabled) {
+      void Promise.resolve(readyFlushSettled).then(async () => {
+        // A guard can settle without writing (restart fence, flush re-entry, or an
+        // earlier admission hold). Never checkpoint that no-op ahead of a later
+        // replay: the eventual real flush installs the checkpoint instead.
+        if (!barrierTarget || !barrierAdapter || barrierTarget !== backend
+          || barrierGeneration !== cliSpawnGeneration || isFlushing
+          || cliRestartInProgress || hasPendingInputForFlush()) return;
+        await barrierAdapter.writeInput(
+          barrierTarget,
+          dshTestReadyFlushBarrierContent(barrierGeneration, barrierEpisode),
+        );
+      });
+    }
     if (pendingInjections.length > 0) void flushPendingInjections();
   }
 }
@@ -40467,7 +40968,21 @@ function persistCliSessionId(cliSessionId: string, owner = {
   if (nativeSessionForkPending()) return;
   if (lastInitConfig?.cliId === 'antigravity') cliSessionId = cliSessionId.toLowerCase();
   const previousCliSessionId = inputDeliveryObservedCliSessionId;
+  const previousPromptCatalogCliSessionId = lastInitConfig?.cliSessionId ?? previousCliSessionId;
+  if (previousPromptCatalogCliSessionId !== cliSessionId) promptCatalogNativeIdentityEpoch++;
   inputDeliveryObservedCliSessionId = cliSessionId;
+  if (previousPromptCatalogCliSessionId && previousPromptCatalogCliSessionId !== cliSessionId) {
+    // Old-epoch confirmations can no longer mutate this conversation. Preserve
+    // only a ledger explicitly written for the new id by an exact RPC result.
+    deliveredPluginSkillCatalogFingerprint = undefined;
+    deliveredWikiIndexFingerprint = undefined;
+    if (deliveredPromptCatalog
+      && (deliveredPromptCatalog.cliId !== lastInitConfig?.cliId
+        || deliveredPromptCatalog.cliSessionId !== cliSessionId)) {
+      deliveredPromptCatalog = undefined;
+      deliveredPromptCatalogDirty = false;
+    }
+  }
   if (lastInitConfig?.cliId === 'antigravity' && previousCliSessionId && previousCliSessionId !== cliSessionId) {
     antigravityFooterBackgroundTasks = 0;
     antigravityRawFooterTasks = 0;
@@ -40498,7 +41013,12 @@ function persistCliSessionId(cliSessionId: string, owner = {
     dispatchAttempt: owner.dispatchAttempt,
     send,
   });
-  if (published) log(`Published CLI session id for daemon persistence: ${cliSessionId}`);
+  if (published) {
+    log(`Published CLI session id for daemon persistence: ${cliSessionId}`);
+    // A catalog confirmed before the first native id was observed stays dirty;
+    // publish it only after the daemon receives that exact id on this channel.
+    if (typeof publishDeliveredPromptCatalog === 'function') publishDeliveredPromptCatalog();
+  }
   if (lastInitConfig?.cliId === 'antigravity') {
     ensureAntigravityCotReader(cliSessionId);
   }
@@ -41178,7 +41698,12 @@ function scheduleSubmitFailureNotify(
         // catalog ledger. Accept positive ownership or the already-observed id.
         const receiptOwnsCurrentSession = settlement.ownershipProven === true
           || (!!cliSessionId && cliSessionId === observedCliSessionIdBeforeReceipt);
-        if (receiptOwnsCurrentSession) confirmDeferredSkillCatalogDelivery();
+        if (receiptOwnsCurrentSession) {
+          if (turnIdentity && cliSessionId && typeof bindPromptCatalogWriteIdentity === 'function') {
+            bindPromptCatalogWriteIdentity(turnIdentity, cliSessionId);
+          }
+          confirmDeferredSkillCatalogDelivery();
+        }
         // A late exact history match is the same owned-log evidence as an
         // immediate one; other CLIs' rechecks stay on the terminal fallback.
         const deferredProofKind = settlement.ownershipProven === true || settlement.proveConsumed
@@ -41931,6 +42456,11 @@ function observeQueuedActivationReceipt(
             // this same authoritative proof, not the previous init snapshot.
             // Bare adapter-recheck success remains warning evidence only: its
             // shared-history match may belong to a sibling pane.
+            // Rebind only because this exact authoritative proof names the id;
+            // an unrelated later identity observation never grants this binding.
+            if (cliSessionId && typeof bindPromptCatalogWriteIdentity === 'function') {
+              bindPromptCatalogWriteIdentity(item, cliSessionId);
+            }
             promoteDeliveredPluginSkillCatalog(item, receiptIsCurrent);
           }
           opts?.onSettledExtra?.(proof);
@@ -43970,7 +44500,8 @@ async function flushPending(): Promise<void> {
         if (isTypeAhead && item.turnId && !reuseCodexRpcPreparation) {
           typeAheadWriteId = randomBytes(8).toString('hex');
           log(`Queuing type-ahead turn attribution: active=${currentBotmuxTurnId?.slice(0, 12)}, queued=${item.turnId.slice(0, 12)}`);
-          send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId });
+          send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId,
+            ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}) });
           const queuedTurn = {
             turnId: item.turnId,
             dispatchAttempt: item.dispatchAttempt,
@@ -44755,7 +45286,8 @@ async function flushPending(): Promise<void> {
               : writeBackend.submitTurn
                 ? { channel: 'runner', steer: item.activeTurnSteer === true }
                 : { channel: 'adapter-write' };
-          send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery });
+          send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery,
+            ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}) });
         }
         // Record frozen-escalation evidence only at the actual backend write
         // boundary. Adapter results (including recheck) cannot prove that any
@@ -45183,10 +45715,9 @@ async function flushPending(): Promise<void> {
           if (typeof traexNativeViewportRefresh !== 'undefined') traexNativeViewportRefresh.stop();
         }
       }
-      if (isCodexAppCliId(lastInitConfig?.cliId)
-        && item.turnId
-        && result?.submitted !== false) {
-        rememberBounded(submittedCodexAppReplyTurnIds, item.turnId);
+      if (codexAppDispatchReservation && item.turnId && result?.submitted !== false) {
+        rememberBoundedMap(submittedCodexAppReplyTurnIds, item.turnId, codexAppDispatchReservation.handle);
+        flushSteerReceipt(item.turnId);
       }
       if (result?.submitted === true
         && deferTurnInputCommitUntilSubmission(
@@ -45212,6 +45743,7 @@ async function flushPending(): Promise<void> {
       // (Claude's pid file, Codex's history). Done independently of submit
       // outcome — the rotation is real even when the current Enter didn't
       // land, and we want next-resume to use the right id.
+      const observedCliSessionIdBeforeReceipt = inputDeliveryObservedCliSessionId;
       if (result?.cliSessionId) {
         if (lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput) {
           const preserveLiveTurn = shouldPreserveAntigravitySubmittedTurn(bridgeTurnId);
@@ -45228,7 +45760,15 @@ async function flushPending(): Promise<void> {
           turnId: item.turnId, bridgeTurnId, dispatchAttempt: item.dispatchAttempt,
         });
       }
-      if ((item.skillCatalogFingerprint || pendingItemWikiIndexFingerprints?.has(item)) && result?.submitted !== false) {
+      const unownedSharedHistory = writeAdapter?.sharedHistorySubmitEvidence === true
+        && !writeRpcEngine && result?.submitted === true
+        && result.ownershipProven !== true
+        && (!result.cliSessionId || result.cliSessionId !== observedCliSessionIdBeforeReceipt);
+      if ((item.skillCatalogFingerprint || pendingItemWikiIndexFingerprints?.has(item))
+        && result?.submitted !== false && !unownedSharedHistory) {
+        if (result?.cliSessionId && typeof bindPromptCatalogWriteIdentity === 'function') {
+          bindPromptCatalogWriteIdentity(item, result.cliSessionId);
+        }
         promoteDeliveredPluginSkillCatalog(item, writeContinuationIsCurrent);
       }
       // Exact owned history match: the model's own log holds this input.
@@ -51101,6 +51641,12 @@ async function spawnCliBody(
     effectiveResume = false;
     effectiveCliSessionId = undefined;
     effectiveAdapterSessionId = cfg.sessionId;
+    refreshCliPluginGenerationAfterFreshFallback(cfg, cliAdapter, isolatedAtomcodeHome);
+    // The first generation may have suppressed an unchanged catalog. Fallback
+    // rebuilt it from pristine input, so publish the NEW pending fingerprints to
+    // the init queue instead of returning the stale pre-fallback snapshots.
+    lastSpawnInitialSkillCatalogFingerprint = pendingInitialSkillCatalogFingerprint;
+    lastSpawnInitialWikiIndexFingerprint = pendingInitialWikiIndexFingerprint;
     if (cfg.forkSession) {
       cfg.forkSession = false;
       if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
@@ -51924,6 +52470,8 @@ async function spawnCliBody(
     bypassHookTrust: config.bypassCodexHookTrust,
     hideRateLimitModelNudge: config.hideCodexRateLimitModelNudge,
     skillPluginDir: cfg.skillPluginDir,
+    skillSystemPrompt: cfg.skillSystemPrompt,
+    wikiSystemPrompt: cfg.wikiSystemPrompt,
     sandboxSessionDir,
     // Per-bot CODEX_HOME can be enabled without the OS sandbox. Only the latter
     // needs Codex's read-isolation shell-env behavior.
@@ -53855,9 +54403,9 @@ async function spawnCliBody(
       const profileDir = join(dataDir, 'read-isolation');
       mkdirSync(profileDir, { recursive: true });
       const profilePath = join(profileDir, `${cfg.sessionId}.sb`);
-      const { existingBytedcliInvocationRoot } = await import('./core/bytedcli-invocation-audit.js');
-      const auditRoot = existingBytedcliInvocationRoot(dataDir, cfg.sessionId);
-      if (auditRoot) policy.rules.push({ path: auditRoot, access: 'readWrite', source: 'internal' });
+      const { existingBytedcliAuditSandboxRoots } = await import('./core/bytedcli-invocation-audit.js');
+      for (const root of existingBytedcliAuditSandboxRoots(dataDir, cfg.sessionId))
+        policy.rules.push({ path: root, access: 'readWrite', source: 'internal' });
       writeFileSync(profilePath, compileToSeatbelt(policy), { mode: 0o600 });
       seatbeltProfilePath = profilePath;
       if (outbox) {
@@ -62615,7 +63163,8 @@ function dropQueuedTurnRecord(
   // retire it. A late terminal for attempt N must not kill active attempt N+1.
   const hasLiveSibling = queuedTypeAheadTurns.some(queued => queued.turnId === turnId)
     || (currentBotmuxTurnId === turnId && currentBotmuxDispatchAttempt !== dispatchAttempt);
-  if (!hasLiveSibling && typeof send === 'function') send({ type: 'type_ahead_turn_dropped', turnId });
+  if (!hasLiveSibling && typeof send === 'function') send({ type: 'type_ahead_turn_dropped', turnId,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) });
   if (opts.tombstone !== false && !hasLiveSibling && typeof markTurnRetired === 'function') markTurnRetired(turnId);
   return true;
 }
@@ -63081,12 +63630,18 @@ function workerIpcPayload(msg: WorkerToDaemon): WorkerToDaemon {
 type CliInputBacklog = Omit<Extract<WorkerToDaemon, { type: 'cli_input_backlog' }>, 'type'>;
 
 function cliInputBacklogKey(backlog: CliInputBacklog): string {
-  return `${backlog.pending}:${backlog.writingTurnId ?? ''}`;
+  return `${backlog.pending}:${backlog.writingTurnId ?? ''}:${backlog.writingDispatchAttempt ?? ''}`;
 }
 
 function cliInputBacklog(): CliInputBacklog {
   const writing = cliSubmissionInFlight?.item;
-  const writingTurnId = writing?.turnId && writing.dispatchAttempt === undefined ? writing.turnId : undefined;
+  // Replayable durable attempts are owned by the receiver's next-attempt loop,
+  // not by this ordinary non-replay retirement notice. A noReplay attempt has no
+  // such successor: expose its exact attempt so the card can settle this attempt
+  // without ever failing a replayable one by accident.
+  const writingTurnId = writing?.turnId
+    && (writing.dispatchAttempt === undefined || writing.noReplay === true) ? writing.turnId : undefined;
+  const writingDispatchAttempt = writingTurnId ? writing?.dispatchAttempt : undefined;
   return {
     pending: pendingMessages.length > 0
       || pendingRawInputs.length > 0
@@ -63095,6 +63650,7 @@ function cliInputBacklog(): CliInputBacklog {
       || submitFailureChains.size() > 0
       || (typeof queuedActivationReceipts?.size === 'function' && queuedActivationReceipts.size() > 0),
     ...(writingTurnId ? { writingTurnId } : {}),
+    ...(writingDispatchAttempt !== undefined ? { writingDispatchAttempt } : {}),
   };
 }
 
@@ -65318,6 +65874,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // tmux panes gone seconds after a cold start), the restart re-delivers
           // it instead of coming up empty, and the turn's end retires it. RPC
           // engines own an accepted turn themselves (same exclusion as flushPending).
+          let argvInput: PendingCliInput | undefined;
           if (!codexRpcEngine && cliAdapter?.passesInitialPromptViaArgs === true) {
             if (effectiveInitialSkillCatalogFingerprint) {
               deliveredPluginSkillCatalogFingerprint = effectiveInitialSkillCatalogFingerprint;
@@ -65325,8 +65882,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             if (effectiveInitialWikiIndexFingerprint) {
               deliveredWikiIndexFingerprint = effectiveInitialWikiIndexFingerprint;
             }
-            const argvInput: PendingCliInput = {
+            // spawn() returning only proves that argv was handed to the process,
+            // not that the CLI consumed its opening turn. Keep the process-local
+            // fingerprints for anti-replay, but leave the durable ledger untouched
+            // until an adapter supplies exact native submission evidence.
+            argvInput = {
               content: effectiveInitialPrompt,
+              ...(effectiveInitialSkillCatalogFingerprint
+                ? { skillCatalogFingerprint: effectiveInitialSkillCatalogFingerprint } : {}),
               ...(msg.turnId ? { turnId: msg.turnId } : {}),
               ...(msg.replyTurnId ? { replyTurnId: msg.replyTurnId } : {}),
               ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
@@ -65337,6 +65900,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               ...(msg.turnCallerOpenId ? { turnCallerOpenId: msg.turnCallerOpenId } : {}),
               ...(msg.atMostOnce ? { noReplay: true } : {}),
             };
+            if (effectiveInitialWikiIndexFingerprint) {
+              pendingItemWikiIndexFingerprints.set(argvInput, effectiveInitialWikiIndexFingerprint);
+            }
+            notePluginSkillCatalogWrite(argvInput);
             inflightInputs.onWrite(argvInput);
           }
           if (lastSpawnArgvDurableInitialPrompt) {
@@ -65357,6 +65924,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               };
             }
             const argvGeneration = cliSpawnGeneration;
+            const argvNativeIdentityEpoch = promptCatalogNativeIdentityEpoch;
             const argvBackend = backend;
             const argvEvidenceTurnId = msg.turnId ?? argvBridgeTurnId;
             const argvWriteStartedAtMs = argvEvidenceStartedAtMs;
@@ -65373,12 +65941,17 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
                 cliInterruptGeneration,
               );
             }
-            const argvIsCurrent = (): boolean => (
+            const argvTransportIsCurrent = (): boolean => (
               cliSpawnGeneration === argvGeneration
               && argvBackend !== null
               && backend === argvBackend
               && !cliRestartInProgress
             );
+            // Validate the write-time native epoch BEFORE the first persist.
+            // Otherwise a delayed proof for A can undo an intervening /clear to B.
+            // The proof's own first-ID transition is handled after this fence.
+            const argvIsCurrent = (): boolean => argvTransportIsCurrent()
+              && promptCatalogNativeIdentityEpoch === argvNativeIdentityEpoch;
             let argvChainKey: SubmitFailureChainKey | undefined;
             const needsArgvDurableCompletionWatcher = !!submission
               && submission.baseline !== null
@@ -65390,8 +65963,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               if (!argvIsCurrent()) return;
               if (cliSessionId) {
                 persistCliSessionId(cliSessionId);
+                if (argvInput && typeof bindPromptCatalogWriteIdentity === 'function') {
+                  bindPromptCatalogWriteIdentity(argvInput, cliSessionId);
+                }
                 if (msg.cliId === 'opencode' && codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId);
               }
+              // Only this exact accepted/deferred proof may promote the argv
+              // opening. Spawn-only, ambiguous and replaced-generation outcomes
+              // never reach this durable delivery boundary.
+              if (argvInput) promoteDeliveredPluginSkillCatalog(argvInput, argvTransportIsCurrent);
               if (msg.turnId && workerSessionEventScope?.canSubmit(msg.turnId, msg.dispatchAttempt, msg.sessionCommand?.execution)) {
                 const scopeBinding = workerSessionEventScope.currentBinding();
                 if (scopeBinding) {
@@ -65480,7 +66060,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               try {
                 const result = await confirm(submission.baseline, submission.content);
                 if (argvIsCurrent()) {
-                  if (result.cliSessionId) persistCliSessionId(result.cliSessionId);
                   if (result.submitted) {
                     finalizeArgvSubmission(result.cliSessionId);
                   } else {

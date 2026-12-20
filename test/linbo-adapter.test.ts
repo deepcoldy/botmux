@@ -780,7 +780,11 @@ process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 't-ctx', state:
     const h = spawnRunner(dir, []);
     await waitFor(() => h.stdout.includes('Linbo CLI runner ready.'), 'ready', () => h.stdout + h.stderr);
     sendFrame(h.child, { type: 'message', content: opening, replyTurnId: 'bt-ctx' });
-    await waitFor(() => existsSync(logPath), 'invocation', () => h.stdout + h.stderr);
+    await waitFor(
+      () => existsSync(logPath) && readJsonLines(logPath).length > 0,
+      'invocation',
+      () => h.stdout + h.stderr,
+    );
     const calls = readJsonLines(logPath) as Array<{ stdin: string }>;
     expect(calls[0]!.stdin).toContain('<session_id>ctx-sess-1</session_id>');
   });

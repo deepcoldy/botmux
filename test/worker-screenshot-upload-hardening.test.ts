@@ -655,7 +655,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       retired: [], started: [],
     });
     expect(send.mock.calls.map(call => call[0])).toEqual([
-      { type: 'type_ahead_queued', turnId: 'om_queued', writeId: expect.any(String) },
+      { type: 'type_ahead_queued', turnId: 'om_queued', writeId: expect.any(String), dispatchAttempt: 7 },
       { type: 'turn_input_committed', turnId: 'om_queued' },
     ]);
 

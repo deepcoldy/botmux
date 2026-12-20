@@ -432,6 +432,8 @@ export interface CodexBridgeEvent {
    *  Never a turn boundary and never part of the thinking timeline; it lets
    *  the worker see what the model said right after a same-turn steer. */
   assistantMessage?: string;
+  /** Explicit public commentary only. Never a candidate for reply delivery. */
+  publicCommentary?: string;
   /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
   antigravityBackgroundProgress?: true;
   /** Antigravity planner text accompanying tool calls; progress, never a terminal. */

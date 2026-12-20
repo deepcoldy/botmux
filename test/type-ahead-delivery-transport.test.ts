@@ -84,7 +84,7 @@ describe('type-ahead transport fencing', () => {
     releaseAck();
     await flushing;
     expect(receipts(h.scope)).toEqual([{
-      type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'runner', steer: false },
+      type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'runner', steer: false }, dispatchAttempt: 1,
     }]);
   });
 

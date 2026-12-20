@@ -24,6 +24,7 @@ import { sessionAnchorId } from '../../src/core/types.js';
 import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
+import { deliveryAttemptCurrent, observeDelivery } from '../../src/core/message-delivery.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 // Compiled wrapper factories are cached by their generated clause code (see
@@ -79,6 +80,8 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sessionWaiting' in scope)) scope.sessionWaiting = () => undefined;
   if (!('publishWaitingStateChange' in scope)) scope.publishWaitingStateChange = () => {};
   if (!('publishWaitingPatch' in scope)) scope.publishWaitingPatch = () => {};
+  if (!('observeDelivery' in scope)) scope.observeDelivery = observeDelivery;
+  if (!('deliveryAttemptCurrent' in scope)) scope.deliveryAttemptCurrent = deliveryAttemptCurrent;
   // A completed turn_terminal clears the usage limit it was holding through
   // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
   // (#4501). Sliced clauses run outside that closure and these fixtures carry

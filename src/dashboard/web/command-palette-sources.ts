@@ -297,7 +297,7 @@ export function buildBotDefaultsTabItems(): PaletteItem[] {
     kind: 'setting' as const,
     // 带上父页面名：「常用」「会话」「高级」单独做标题会全等命中，抢掉「会话控制」等主页面的首条。
     title: `${botConfig} › ${t(BOT_DEFAULTS_TAB_LABEL_KEYS[tab])}`,
-    keywords: [...bilingualPath({ label: botConfig, labelKey: 'nav.botDefaults' }, BOT_DEFAULTS_TAB_LABEL_KEYS[tab]), ...BOT_DEFAULTS_ALIASES],
+    keywords: [...(tab === 'memory' ? bilingual(BOT_DEFAULTS_TAB_LABEL_KEYS[tab]) : []), ...bilingualPath({ label: botConfig, labelKey: 'nav.botDefaults' }, BOT_DEFAULTS_TAB_LABEL_KEYS[tab]), ...BOT_DEFAULTS_ALIASES],
     // 同分时让「Bot 配置」整页排在分类前面（只搜「机器人配置」时首条应是页面本身）。
     boost: -0.05,
     iconId: 'bot',

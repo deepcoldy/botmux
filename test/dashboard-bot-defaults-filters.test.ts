@@ -273,6 +273,24 @@ describe('BotDefaultsPage summary and filters', () => {
     });
   }
 
+  it('keeps memory active across bots without the general configuration filter', async () => {
+    await mount();
+    const request = vi.mocked(globalThis.fetch);
+    expect(request.mock.calls.some(([url]) => String(url).endsWith('/memory'))).toBe(false);
+    await click({ id: 'bd-tab-memory' });
+    expect(renderer.root.findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(0);
+    expect(tile('bot-memory')).toBeDefined();
+    await act(async () => {
+      await renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!
+        .props.onChange(`lark:${maple.larkAppId}`);
+    });
+    expect(renderer.root.findByProps({ id: 'bd-tab-memory' }).props['aria-selected']).toBe(true);
+    expect(request.mock.calls.map(([url]) => String(url)).filter(url => url.endsWith('/memory')))
+      .toEqual([cedar, maple].map(bot => `/api/bots/${bot.larkAppId}/memory`));
+    await click({ id: 'bd-tab-common' });
+    expect(renderer.root.findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(1);
+  });
+
   it('does not call an enabled but unread oncall schedule paused', async () => {
     const enabled: BotDefaultsRow = {
       ...cedar,
@@ -407,7 +425,7 @@ describe('BotDefaultsPage summary and filters', () => {
     await act(async () => {
       board().findByProps({ className: 'oc-crumb' }).findByProps({ className: 'oc-link' }).props.onClick();
     });
-    expect(renderer.root.findByProps({ id: 'bd-panel-common' }).props.hidden).toBe(false);
+    expect(renderer.root.findByProps({ id: 'bd-panel-overview' }).props.hidden).toBe(false);
     await click({ id: 'bd-tab-oncall' });
     expect(board().props['data-oc-page']).toBe('home');
   });
@@ -451,6 +469,17 @@ describe('BotDefaultsPage summary and filters', () => {
     await act(async () => { for (const frame of frames) frame(0); });
     expect(tabButton.classList.add).toHaveBeenCalledWith('palette-target-flash');
     expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
+  it('starts a settings search in Overview and filters both Model & Directory columns', async () => {
+    vi.stubGlobal('location', { hash: '#/bot-defaults?bot=demo-cedar' });
+    await mount();
+    expect(renderer.root.findByProps({ id: 'bd-tab-overview' }).props['aria-selected']).toBe(true);
+    await input(t('botDefaults.sectionRole'));
+    expect(renderer.root.findByProps({ id: 'bd-tab-common' }).props['aria-selected']).toBe(true);
+    expect(tile('role').props.hidden).toBe(false);
+    expect(tile('working-dir').props.hidden).toBe(true);
+    expect(tile('agent').props.hidden).toBe(true);
   });
 
   it('matches titles and translated field labels, combines filters and clears no results', async () => {

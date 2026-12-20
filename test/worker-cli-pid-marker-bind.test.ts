@@ -131,7 +131,8 @@ describe('bindCliPidMarker: taking the executing turn back on reattach', () => {
       expect.objectContaining({ turnId: 'om_queued_B' }),
     ]);
     expect(sent.filter(message => message.type === 'type_ahead_queue_snapshot')).toEqual([
-      { type: 'type_ahead_queue_snapshot', turnIds: ['om_queued_A', 'om_queued_B'] },
+      { type: 'type_ahead_queue_snapshot', turnIds: ['om_queued_A', 'om_queued_B'],
+        dispatchAttempts: { om_queued_A: null, om_queued_B: null } },
     ]);
   });
 
@@ -146,7 +147,7 @@ describe('bindCliPidMarker: taking the executing turn back on reattach', () => {
     expect(sent.filter(message => message.type === 'type_ahead_turn_dropped')).toEqual([]);
     expect(drop('om_retry', 2)).toBe(true);
     expect(sent.filter(message => message.type === 'type_ahead_turn_dropped')).toEqual([
-      { type: 'type_ahead_turn_dropped', turnId: 'om_retry' },
+      { type: 'type_ahead_turn_dropped', turnId: 'om_retry', dispatchAttempt: 2 },
     ]);
   });
 

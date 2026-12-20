@@ -530,7 +530,9 @@ vi.mock('../src/core/worker-pool.js', () => ({
   deliverEphemeralOrReply: vi.fn(async (_ds: any, _op: any, _content: string, _type: string, reply: () => Promise<unknown>) => { await reply(); }),
   transferSession: vi.fn(async () => ({ ok: true })),
   forkSession: vi.fn(async () => ({ ok: true, childSessionId: 'child-sess-1' })),
+  forkClosedSession: vi.fn(async () => ({ ok: true, childSessionId: 'child-closed-1' })),
   isForkCapableSession: vi.fn(() => true),
+  forkCapabilityError: vi.fn(() => undefined),
   isForkSourceBusy: (ds: DaemonSession) => !!ds.worker && !ds.worker.killed
     && ds.lastScreenStatus !== 'idle' && ds.lastScreenStatus !== 'limited',
   // /relay --create empty-leader path closes the scratch via this; default
@@ -801,6 +803,7 @@ vi.mock('../src/services/oncall-store.js', () => ({
   bindOncall: vi.fn(() => ({ ok: true, created: true })),
   unbindOncall: vi.fn(() => ({ ok: true })),
   getOncallStatus: vi.fn(() => undefined),
+  registerOncallTraceSettingsCoordinator: vi.fn(),
 }));
 
 // /card and /term gate on canOperate (the operator model). Default allow; tests
@@ -885,7 +888,7 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { LarkMessage, Session } from '../src/types.js';
-import { updateOnlyLoopsRuntimeConfig, type WorkerForkAdmission, type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
+import { updateOnlyLoopsRuntimeConfig, type WorkerForkAdmission, type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, forkClosedSession, isForkCapableSession, forkCapabilityError, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
@@ -3380,7 +3383,44 @@ describe('handleCommand', () => {
     }
   });
 
+  it('uses the resume-specific scratch notice with the local-resume workaround for another anchor', async () => {
+    const closed = makeSession({
+      status: 'closed',
+      scope: 'thread',
+      rootMessageId: 'om_other_anchor',
+      cliId: 'antigravity',
+    });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+    vi.mocked(forkClosedSession).mockResolvedValueOnce({ ok: false, error: 'fork_scratch_unsupported' } as any);
+    const deps = makeDeps();
+
+    await handleCommand('/resume', ROOT_ID, makeLarkMessage(`/resume ${closed.sessionId}`), deps, LARK_APP_ID);
+
+    expect(forkClosedSession).toHaveBeenCalledOnce();
+    const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+    expect(texts).toContain(t('cmd.resume.fork_scratch_unsupported', { id: closed.sessionId }, 'zh'));
+    expect(texts.some(text => text.includes('botmux resume'))).toBe(true);
+  });
+
   describe('/fork sub-topic', () => {
+    it('answers the scratch-specific gate refusal instead of the generic CLI-unsupported copy', async () => {
+      vi.mocked(forkCapabilityError).mockReturnValue('fork_scratch_unsupported' as any);
+      onTestFinished(() => vi.mocked(forkCapabilityError).mockReturnValue(undefined));
+      const ds = makeLegacyLarkSession({ scope: 'chat', lastScreenStatus: 'idle', session: makeSession({
+        cliId: 'antigravity', scope: 'chat', rootMessageId: CHAT_ID, ownerOpenId: 'ou_sender', cliSessionId: 'agy-parent',
+      }) });
+      const deps = makeDeps(ds);
+      deps.activeSessions.set(sessionKey(CHAT_ID, LARK_APP_ID), ds);
+      const msg = makeLarkMessage('/fork 继承上下文', { messageId: 'om_fork_scratch', chatId: CHAT_ID, rootId: '' });
+      await handleCommand('/fork', CHAT_ID, msg, deps, LARK_APP_ID);
+      const replies = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      // Exactly the dedicated scratch notice; the generic unsupported-backend
+      // copy (which names Antigravity as supported) must not be rendered.
+      expect(replies).toEqual([t('cmd.fork.scratch_unsupported')]);
+      expect(forkSession).not.toHaveBeenCalled();
+      expect(replyMessage).not.toHaveBeenCalled();
+    });
+
     it.each(['available', 'withdrawn', 'source changed', 'source replaced'] as const)(
       'queues a dedicated-group /fork until idle with original command %s', async condition => {
         vi.mocked(isSessionGroup).mockReturnValue(true);
@@ -3450,6 +3490,17 @@ describe('handleCommand', () => {
       expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
       // The distinct server-busy code must not re-enter the local-idle queue.
       expect(isPendingForkTopic(ds, msg.messageId)).toBe(false);
+    });
+
+    it('maps a scratch refusal returned after the gate to the scratch notice', async () => {
+      const { ds, deps } = await queueDedicatedForkForTest('om_fork_scratch_late');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_scratch_unsupported' } as any);
+      ds.lastScreenStatus = 'idle';
+      await drainQueuedForks(ds);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.scratch_unsupported', undefined, 'zh'));
+      // The raw internal code must never be rendered as the generic failure.
+      expect(texts.some(text => text.includes('fork_scratch_unsupported'))).toBe(false);
     });
 
     async function queueDedicatedForkForTest(messageId = 'om_queued_fixture') {
@@ -4561,6 +4612,28 @@ describe('handleCommand', () => {
         expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
         expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
         expect(isPendingForkTopic(ds, ROOT_ID)).toBe(false);
+      } finally { restoreRetention(); disband.mockRestore(); }
+    });
+
+    it('maps a scratch refusal in the --create path to the scratch notice and cleans the new group', async () => {
+      useBotDefault('chat');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      const restoreRetention = proveGroupRetained(groups);
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_scratch_unsupported' } as any);
+      const ds = makeDaemonSession({
+        scope: 'chat',
+        lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
+      });
+      const deps = makeDeps(ds);
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+        const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+        expect(texts).toContain(t('cmd.fork.scratch_unsupported', undefined, 'zh'));
+        expect(texts.some(text => text.includes('fork_scratch_unsupported'))).toBe(false);
+        // The half-created group is torn down on fork failure.
+        expect(disband).toHaveBeenCalledWith(LARK_APP_ID, NEW_CHAT);
       } finally { restoreRetention(); disband.mockRestore(); }
     });
 

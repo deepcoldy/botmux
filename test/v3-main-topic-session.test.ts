@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { createWorkflowNodeDaemon as createRealWorkflowNodeDaemon, type WorkflowNodeDaemon, type WorkflowNodeDaemonDeps } from '../src/core/workflow-node-daemon.js';
-import { BotRun, cleanupBotRuns, reportDag } from './helpers/v3-external-harness.js';
+import { BotRun, cleanupBotRuns, COMPOSITE_CLEANUP_HOOK_TIMEOUT_MS, reportDag } from './helpers/v3-external-harness.js';
 import { CHAT, MAIN, SECRET, handoffWorld, nonceOf, orchestratorEvent } from './helpers/workflow-handoff-harness.js';
 import { authorizeRun } from './helpers/workflow-identity-world.js';
 import { createWorkflowHandoffBinding, recordWorkflowHandoffBinding } from '../src/core/workflow-handoff-binding.js';
@@ -79,7 +79,9 @@ afterEach(async () => {
     refusalsDelivered = 0;
     await cleanupBotRuns();
   }
-});
+// 前置 refusal 等待最长 10s，再加 22s 清理预算会越过全局 30s hookTimeout，
+// 需显式放宽整个复合 hook，真实 ENOTEMPTY 才能浮出（#3245）。
+}, COMPOSITE_CLEANUP_HOOK_TIMEOUT_MS);
 
 const ROOT = 'om_main_topic';
 const BINDING = { larkAppId: MAIN, chatId: CHAT, chatType: 'group' as const, rootMessageId: ROOT };

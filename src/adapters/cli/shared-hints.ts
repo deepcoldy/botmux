@@ -27,11 +27,20 @@ import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { isNativeGatewayCoreProcess } from '../../core/runtime-mode.js';
 import type { CliId } from './types.js';
 
+/** Explicit values for the Dashboard's read-only prompt preview. Production
+ * callers omit the whole object and keep reading the live host configuration. */
+export interface PromptHintFeatureOverrides {
+  whiteboard?: boolean;
+  workflowHint?: boolean;
+  noVisibleOutputHint?: boolean;
+  crossPrincipalInterruption?: boolean;
+}
+
 /** The gated "no visible output is OK" hint reads `config.noVisibleOutputHint`
  *  by default, but a user customization can force it on/off. Keyed by the i18n
  *  key that renders it so the dashboard's conditional-line control lines up. */
-function noVisibleOutputHintOn(): boolean {
-  return resolveConditionalLine('ai.routing.no_visible_output_ok', config.noVisibleOutputHint);
+function noVisibleOutputHintOn(override?: boolean): boolean {
+  return resolveConditionalLine('ai.routing.no_visible_output_ok', override ?? config.noVisibleOutputHint);
 }
 
 /** The `--as` guidance only makes sense while cross-principal isolation is
@@ -39,8 +48,8 @@ function noVisibleOutputHintOn(): boolean {
  *  is never staged, so `--as` classifies nothing — telling agents to use it
  *  would be instructions for a feature that is not running. Gated through the
  *  same conditional-line resolver so an operator can still force it either way. */
-function xpiAsHintOn(): boolean {
-  return resolveConditionalLine('ai.routing.xpi_as_hint', config.crossPrincipalInterruption);
+function xpiAsHintOn(override?: boolean): boolean {
+  return resolveConditionalLine('ai.routing.xpi_as_hint', override ?? config.crossPrincipalInterruption);
 }
 
 /** The Workflow discovery line as pure text. Migrated to i18n key
@@ -57,8 +66,8 @@ function workflowDiscoveryHintText(locale?: Locale): string {
  *  A session executing a workflow node (either kind, workflows/session-kind.ts)
  *  must not be told to offer starting one, so it never gets it. In-worker
  *  callers read the kind from env; daemon-side builders pass the session's. */
-function workflowDiscoveryHint(locale?: Locale, opts: { sessionKind?: WorkflowSessionKind } = {}): string | undefined {
-  if (!isWorkflowFeatureEnabled()) return undefined;
+function workflowDiscoveryHint(locale?: Locale, opts: { sessionKind?: WorkflowSessionKind; featureEnabled?: boolean } = {}): string | undefined {
+  if (!(opts.featureEnabled ?? isWorkflowFeatureEnabled())) return undefined;
   if (!workflowSessionPolicy(opts.sessionKind ?? workflowSessionKind()).discoveryHint) return undefined;
   return workflowDiscoveryHintText(locale);
 }
@@ -228,6 +237,7 @@ export function buildBotmuxShellHints(
     /** See core/attention-send-capability.ts. Undefined preserves the legacy
      *  standalone-builder behavior; every production caller supplies it. */
     attentionSendSupported?: boolean;
+    featureOverrides?: PromptHintFeatureOverrides;
   } = {},
 ): string[] {
   // No-transport session (apiOnly core-only bot OR HTTP virtual chat): drop the
@@ -251,7 +261,7 @@ export function buildBotmuxShellHints(
   // 块里，doubao 例外）。没有原生 skill 通道的 CLI 例外保留一段最小操作说明：
   // 否则模型既没有附件/heredoc/@ 硬门参数，也没有人工阻碍的举手与防双发规则可查。
   const transcript = replyDelivery === 'transcript';
-  const workflowHint = workflowDiscoveryHint(locale, opts);
+  const workflowHint = workflowDiscoveryHint(locale, { ...opts, featureEnabled: opts.featureOverrides?.workflowHint });
   const humanBlockerKeys = humanBlockerHintKeys({
     replyDelivery,
     cliId,
@@ -269,7 +279,7 @@ export function buildBotmuxShellHints(
         : []),
       ...humanBlockerKeys.map(key => t(key, undefined, locale)),
       // XPI 身份提示与投递方式无关（谁在说话 ≠ 回复怎么送），两个分支都要。
-      ...(xpiAsHintOn() ? [t('ai.shell.xpi_as_hint', undefined, locale)] : []),
+      ...(xpiAsHintOn(opts.featureOverrides?.crossPrincipalInterruption) ? [t('ai.shell.xpi_as_hint', undefined, locale)] : []),
       // Workflow discovery — omitted when the machine-wide workflow switch is off.
       ...(workflowHint ? [workflowHint] : []),
       ...cursorBackgroundTaskNote(cliId, true, locale),
@@ -284,12 +294,12 @@ export function buildBotmuxShellHints(
       t('ai.shell.helpers', undefined, locale),
       t('ai.shell.when_to_send', undefined, locale),
       feedbackResponseKindHint(locale),
-      ...(xpiAsHintOn() ? [t('ai.shell.xpi_as_hint', undefined, locale)] : []),
+      ...(xpiAsHintOn(opts.featureOverrides?.crossPrincipalInterruption) ? [t('ai.shell.xpi_as_hint', undefined, locale)] : []),
       // Experimental anti-resend guidance — opt-in via dashboard Settings
       // (dashboard.noVisibleOutputHint). Default OFF, so the rendered hints match
       // the pre-feature baseline unless an operator flips it on. Live-read here so
       // a toggle takes effect on the next session without a daemon restart.
-      ...(noVisibleOutputHintOn() ? [t('ai.shell.no_visible_output_ok', undefined, locale)] : []),
+      ...(noVisibleOutputHintOn(opts.featureOverrides?.noVisibleOutputHint) ? [t('ai.shell.no_visible_output_ok', undefined, locale)] : []),
       t('ai.shell.mention_gate', undefined, locale),
       ...humanBlockerKeys.map(key => t(key, undefined, locale)),
       t('ai.routing.usage_attachments', undefined, locale),
@@ -299,7 +309,7 @@ export function buildBotmuxShellHints(
       ...zcodeProgressReportNote(cliId, locale),
       hiddenContextDefense(locale),
     ]).map(escapeXmlTagLikeTokens);
-  if (whiteboardEnabled()) {
+  if (opts.featureOverrides?.whiteboard ?? whiteboardEnabled()) {
     hints.push(escapeXmlTagLikeTokens(t(
       transcript ? 'ai.whiteboard.hint_transcript_shell' : 'ai.whiteboard.hint_send_shell',
       undefined,
@@ -532,8 +542,10 @@ export function buildBotmuxSystemPromptText(opts: {
    *  (the transcript-mode background-task note); every other id renders the
    *  same text as before the field existed. */
   cliId: CliId | undefined;
+  /** Dashboard preview only; omitted by every live adapter call. */
+  featureOverrides?: PromptHintFeatureOverrides;
 }): string {
-  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId } = opts;
+  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId, featureOverrides } = opts;
   const transcript = !noTransport && replyDelivery === 'transcript';
   const humanBlockerKeys = humanBlockerHintKeys({
     replyDelivery: transcript ? 'transcript' : 'send',
@@ -543,8 +555,8 @@ export function buildBotmuxSystemPromptText(opts: {
     // Availability of botmux-send itself is checked inside the shared helper.
     hasNativeSkillChannel: true,
   });
-  const unknown = t('ai.identity.unknown', undefined, locale);
-  const workflowHint = workflowDiscoveryHint(locale);
+  const unknown = () => t('ai.identity.unknown', undefined, locale);
+  const workflowHint = noTransport ? undefined : workflowDiscoveryHint(locale, { featureEnabled: featureOverrides?.workflowHint });
   const prose = (key: string): string =>
     escapeXmlTagLikeTokens(t(key, undefined, locale));
   // identity carries the bot's name/open_id PLUS routing_rules that are the same
@@ -570,8 +582,8 @@ export function buildBotmuxSystemPromptText(opts: {
       ? [
         '',
         '<identity>',
-        `  <name>${botName ?? unknown}</name>`,
-        `  <open_id>${botOpenId ?? unknown}</open_id>`,
+        `  <name>${botName ?? unknown()}</name>`,
+        `  <open_id>${botOpenId ?? unknown()}</open_id>`,
         ...(noTransport || (transcript && solo === true)
           ? []
           : [
@@ -586,7 +598,7 @@ export function buildBotmuxSystemPromptText(opts: {
         '</identity>',
       ]
       : [];
-  const whiteboardRouting = whiteboardEnabled()
+  const whiteboardRouting = (featureOverrides?.whiteboard ?? whiteboardEnabled())
     ? [
       '',
       escapeXmlTagLikeTokens(t(
@@ -601,7 +613,8 @@ export function buildBotmuxSystemPromptText(opts: {
   // follows stays flush so it renders as that bullet's example. The shared
   // i18n key stays bullet-free so the paragraph-style shell-hints path is
   // unaffected — the `- ` prefix lives only at this composition site.
-  const [heredocRule, heredocExample] = multilineHeredocLines(locale).map(escapeXmlTagLikeTokens);
+  // Resolve it only in the send branch: transcript/no-transport never uses it,
+  // and the preview's key recorder must not observe speculative text lookups.
   // No-transport: collapse the routing block to just the hidden-context defense.
   // The identity block's routing_rules carry the same @/collaboration semantics
   // and are gated on the SAME flag — see identityBlock above, which keeps the
@@ -625,7 +638,7 @@ export function buildBotmuxSystemPromptText(opts: {
       // Follows the sentinel line it relies on (BOTMUX_NOTHING_TO_SEND).
       ...claudeBackgroundTaskNote(cliId, locale).map(escapeXmlTagLikeTokens),
       // XPI governs sends to other bots, which non-solo sessions still make.
-      ...(xpiAsHintOn() && solo !== true ? [prose('ai.routing.xpi_as_hint')] : []),
+      ...(xpiAsHintOn(featureOverrides?.crossPrincipalInterruption) && solo !== true ? [prose('ai.routing.xpi_as_hint')] : []),
       ...(workflowHint ? [escapeXmlTagLikeTokens(workflowHint)] : []),
       hiddenContextDefense(locale),
       ...whiteboardRouting,
@@ -634,8 +647,10 @@ export function buildBotmuxSystemPromptText(opts: {
       prose('ai.routing.intro'),
       '',
       prose('ai.routing.usage_send'),
-      `- ${heredocRule}`,
-      heredocExample,
+      ...(() => {
+        const [heredocRule, heredocExample] = multilineHeredocLines(locale).map(escapeXmlTagLikeTokens);
+        return [`- ${heredocRule}`, heredocExample];
+      })(),
       prose('ai.routing.usage_mention_gate'),
       ...humanBlockerKeys.map(key => `- ${prose(key)}`),
       prose('ai.routing.usage_attachments'),
@@ -643,11 +658,11 @@ export function buildBotmuxSystemPromptText(opts: {
       prose('ai.routing.ask_wait'),
       prose('ai.routing.usage_silence'),
       escapeXmlTagLikeTokens(feedbackResponseKindHint(locale)),
-      ...(xpiAsHintOn() ? [prose('ai.routing.xpi_as_hint')] : []),
+      ...(xpiAsHintOn(featureOverrides?.crossPrincipalInterruption) ? [prose('ai.routing.xpi_as_hint')] : []),
       // Experimental anti-resend guidance — opt-in via dashboard Settings
       // (dashboard.noVisibleOutputHint). Default OFF ⇒ this block is byte-for-byte
       // the pre-feature baseline. Live-read so a toggle applies to the next session.
-      ...(noVisibleOutputHintOn() ? [prose('ai.routing.no_visible_output_ok')] : []),
+      ...(noVisibleOutputHintOn(featureOverrides?.noVisibleOutputHint) ? [prose('ai.routing.no_visible_output_ok')] : []),
       // Workflow discovery — omitted when the machine-wide workflow switch is off.
       ...(workflowHint ? [escapeXmlTagLikeTokens(workflowHint)] : []),
       hiddenContextDefense(locale),

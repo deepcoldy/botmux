@@ -1,4 +1,4 @@
-import type { BotDefaultsTab } from './bot-defaults.js';
+import { parseBotDefaultsTab, type BotDefaultsTab } from './bot-defaults.js';
 
 /**
  * `#/bot-defaults` 路由的 hash 读写助手。
@@ -112,10 +112,14 @@ export function currentEntryIsOncallOwn(): boolean {
 
 /** 归一化分类：未知 / 空值回落到 common，保证写进 URL 的 tab 一定是登记表里的分类。 */
 export function canonicalTab(tab: BotDefaultsTab | string | null | undefined): BotDefaultsTab {
-  if (tab === 'oncall' || tab === 'sessions' || tab === 'security' || tab === 'cards' || tab === 'advanced' || tab === 'common') {
-    return tab;
-  }
-  return 'common';
+  return parseBotDefaultsTab(tab) ?? 'common';
+}
+
+export function botDefaultsRouteTab(query: BotDefaultsHashQuery): BotDefaultsTab {
+  const lark = !query.provider || query.provider === 'lark' || query.provider === 'feishu';
+  if (lark && query.bot && query.tab === null && query.section === null && query.field === null) return 'overview';
+  if (!lark && query.tab === 'overview') return 'common';
+  return canonicalTab(query.tab);
 }
 
 /**

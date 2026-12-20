@@ -149,6 +149,7 @@ import {
   resolveApiTokensPath,
 } from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
+import { handleBotMemoryProxy } from './dashboard/bot-memory-proxy.js';
 import { handleTriggerUserAuthProxy } from './dashboard/trigger-user-auth-api.js';
 import { handleSchedulePersonalRunAuthorizationProxy } from './dashboard/schedule-personal-run-authorization-api.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
@@ -198,6 +199,7 @@ import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
+import { handleBytedcliFailureReportsApi } from './dashboard/bytedcli-failure-reports-api.js';
 import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
@@ -487,6 +489,11 @@ import {
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
+import {
+  HostedTunnelStateReporter,
+  hostedTunnelStateTargets,
+} from './platform/hosted-tunnel-state-reporter.js';
+import { HOSTED_LARK_TUNNEL_STATE_IPC_PATH } from './im/lark/hosted/tunnel-state.js';
 import { platformTunnelIdentityForPeer } from './platform/tunnel-peers.js';
 import { onPlatformClientDefaultsChange } from './platform/client-defaults.js';
 import { dashboardScheduleWriteHeaders } from './core/dashboard-schedule-creator.js';
@@ -5784,6 +5791,17 @@ const server = createServer(async (req, res) => {
       await handleFeedbackStorageApi(req, res, url, { dataDir: config.session.dataDir, isHostAdmin: true, csrfValid: true });
       return;
     }
+    if (url.pathname === '/api/bytedcli-daily' || url.pathname.startsWith('/api/bytedcli-daily/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      jsonRes(res, hostAdmin ? 410 : 403, {error: hostAdmin ? 'bytedcli_daily_retired' : 'bytedcli_report_admin_required'});
+      return;
+    }
+    if (url.pathname.startsWith('/api/bytedcli-failure-reports/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      if (hostAdmin && !enforceControlCsrf(req, res, requestIdentity!)) return;
+      await handleBytedcliFailureReportsApi(req, res, url, {hostAdmin, csrfValid: hostAdmin, dataDir: config.session.dataDir, readBody: readJsonBody});
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/bytedcli-audit') {
       handleBytedcliAuditApi(res, url, config.session.dataDir, legacyAuthed && requestIdentity?.kind === 'legacy-dashboard');
       return;
@@ -9860,6 +9878,7 @@ const server = createServer(async (req, res) => {
     if (await handleSchedulePersonalRunAuthorizationProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens, !!readPlatformBinding())) return;
     if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens,
       activeToken && parseCookie(req.headers.cookie) === activeToken ? process.env.BOTMUX_ONCALL_PERSONAL_APP_ID : undefined)) return;
+    if (await handleBotMemoryProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
     if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
 
     // GET  /api/bots/:appId/slash-commands — native Lark slash-command catalog.
@@ -10647,6 +10666,32 @@ void (async () => {
 })();
 
 // 中心化平台隧道：按规范化 platformUrl 并行维护，主平台只影响默认链接与全局默认值。
+// 投递失败必须可见：daemon 不再用合成 ready 兜底，快照管道若持续不通（混部/配置漂移），
+// 只靠 30s 重放会让托管 bot 静默停在 connecting；按 app+原因节流告警，不记录 URL/报文。
+const hostedTunnelStateWarnAt = new Map<string, number>();
+const warnHostedTunnelStateDelivery = (appId: string, ipcPort: number, reason: string): void => {
+  const key = `${appId}:${reason}`;
+  const now = Date.now();
+  if (now - (hostedTunnelStateWarnAt.get(key) ?? 0) < 60_000) return;
+  hostedTunnelStateWarnAt.set(key, now);
+  logger.warn(`[hosted-tunnel-state] 健康快照投递失败 app=${appId} port=${ipcPort} reason=${reason}；将随对账重放重试`);
+};
+const hostedTunnelStateReporter = new HostedTunnelStateReporter({
+  targets: snapshot => hostedTunnelStateTargets(snapshot, loadBotConfigs(), registry.list()),
+  post: async (daemon, snapshot) => {
+    try {
+      const response = await fetchDaemonIpc(daemon.ipcPort, HOSTED_LARK_TUNNEL_STATE_IPC_PATH, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(snapshot),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) warnHostedTunnelStateDelivery(daemon.larkAppId, daemon.ipcPort, `http_${response.status}`);
+    } catch {
+      warnHostedTunnelStateDelivery(daemon.larkAppId, daemon.ipcPort, 'network');
+    }
+  },
+});
 const platformTunnels = new PlatformTunnelSupervisor({
   readBindings: readPlatformBindings,
   removeBinding: (platformUrl, expected) => removePlatformBinding(platformUrl, expected),
@@ -10693,6 +10738,7 @@ const platformTunnels = new PlatformTunnelSupervisor({
         else secondaryTeamSyncRev = payload.rev;
       },
       onUnbound: hooks.onUnbound,
+      onConnectionStateChange: snapshot => hostedTunnelStateReporter.update(snapshot),
       applyClientDefaults: primary,
       log: (msg, extra) => logger.info(`[platform-tunnel] ${binding.platformUrl} ${msg}${extra ? ' ' + JSON.stringify(extra) : ''}`),
     });
@@ -10718,6 +10764,10 @@ function startPlatformTunnelIfBound(): void {
     platformTunnels.reconcile();
   } catch (e) {
     logger.warn(`[platform-tunnel] 对账失败: ${(e as Error).message}`);
+  } finally {
+    // Replaying latest snapshots covers daemon startup and a lost IPC transition;
+    // HostedConnection de-duplicates identical revisions, so healthy bots stay idle.
+    hostedTunnelStateReporter.replay();
   }
 }
 

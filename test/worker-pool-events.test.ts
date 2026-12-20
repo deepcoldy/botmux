@@ -29,6 +29,7 @@ vi.mock('../src/im/lark/client.js', () => {
     updateMessage: vi.fn(async () => {}),
     deleteMessage: vi.fn(async () => {}),
     MessageWithdrawnError,
+    MessageUpdateExpiredError: class extends Error {},
   };
 });
 
@@ -44,6 +45,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
+  getBotBrand: () => 'feishu',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex', noProgressNotify: policy, ...progressConfig },
     resolvedAllowedUsers: [],
@@ -51,6 +53,7 @@ vi.mock('../src/bot-registry.js', () => ({
     botName: 'TestBot',
   })),
   getAllBots: vi.fn(() => []),
+  getBotClient: vi.fn(),
 }));
 
 vi.mock('../src/config.js', () => ({
@@ -120,15 +123,27 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 import {
   __testOnly_setSuspendBackingVerifier,
   __testOnly_setupWorkerHandlers,
+  getDaemonStreamingCardUsageSnapshot as detailsSnapshot,
+  setActiveSessionsRegistry,
+  refreshStreamingCardUsage,
+  scheduleCardPatch,
+  postTurnStartingCard,
   initWorkerPool,
+  getDaemonStreamingCardUsageSnapshot,
   notePublicCommentary,
+  streamCardLabel,
 } from '../src/core/worker-pool.js';
+import { beginDelivery } from '../src/core/message-delivery.js';
 import { createWorkflowNodeDaemon, type WorkflowNodeDaemonDeps } from '../src/core/workflow-node-daemon.js';
 import { createWorkflowHandoffBinding, recordWorkflowHandoffBinding, revokeWorkflowHandoff } from '../src/core/workflow-handoff-binding.js';
 import { updateSession } from '../src/services/session-store.js';
 import { TurnReplyCardStore, type TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
-import { updateMessage } from '../src/im/lark/client.js';
-import type { DaemonSession } from '../src/core/types.js';
+import { MessageUpdateExpiredError, MessageWithdrawnError, updateMessage } from '../src/im/lark/client.js';
+import { getBotClient } from '../src/bot-registry.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
+import { trackStartingCardPublication } from '../src/core/starting-card-publication.js';
+import { openCodexAppDetails } from '../src/im/lark/cot-message.js';
+import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import type { WorkflowNodeSessionMarker } from '../src/types.js';
 
 describe('cli_install_changed', () => {
@@ -390,6 +405,101 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.clearAllMocks(); policy.enabled = true; policy.cliEnabled = true; asks.length = 0; });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
+  it('projects a rejected steer on the matching live card without an extra chat reply', async () => {
+    const { ds, worker, reply } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'raw prompt',
+      codexAppDispatchId: 'd', codexAppSteerable: true }, 'thread:om_original', 'run tests');
+    const emit = (event: object) => worker.emit('message', { turnId: 'om_next', ...event });
+    emit({ type: 'type_ahead_queued', writeId: 'w' });
+    emit({ type: 'type_ahead_delivered', writeId: 'w', delivery: { channel: 'adapter-write' } });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written', preview: 'run tests' }] });
+    const steer = { type: 'steer_progress', dispatchId: 'd', appTurnId: 'native' };
+    emit({ ...steer, phase: 'attempt' });
+    emit({ ...steer, phase: 'fallback' });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'fallback' }] });
+    expect(reply).not.toHaveBeenCalled();
+    ds.streamCardReplyTargetKey = 'thread:om_elsewhere';
+    expect(JSON.stringify(streamCardLabel(ds) ?? {})).not.toContain('run tests');
+  });
+
+  it('keeps delivery rows visible with background tasks', () => {
+    const { ds } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original', backgroundTaskCount: 1,
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'raw prompt',
+      codexAppDispatchId: 'd', codexAppSteerable: true }, 'thread:om_original', 'run tests');
+    expect(streamCardLabel(ds)).toMatchObject({ backgroundTasks: 1, deliveries: [{ state: 'pending' }] });
+  });
+
+  it('accepts each display batch member with only the head chat acknowledgement', async () => {
+    const { ds, worker, reply } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    for (const turnId of ['om_B', 'om_C']) beginDelivery(ds, { type: 'message', turnId, content: 'raw prompt',
+      codexAppDispatchId: `dispatch-${turnId}`, codexAppSteerable: true }, 'thread:om_original', turnId);
+    const emit = (turnId: string, event: object) => worker.emit('message', { turnId, ...event });
+    emit('om_B', { type: 'steer_progress', phase: 'attempt', dispatchId: 'dispatch-om_B', appTurnId: 'native' });
+    emit('om_B', { type: 'steer_progress', phase: 'accepted', dispatchId: 'dispatch-om_B', appTurnId: 'native' });
+    emit('om_C', { type: 'steer_progress', phase: 'attempt', dispatchId: 'dispatch-om_C', appTurnId: 'native' });
+    emit('om_C', { type: 'steer_accepted', dispatchId: 'dispatch-om_C', appTurnId: 'native' });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [
+      { state: 'acceptedInTurn', preview: 'om_B' }, { state: 'acceptedInTurn', preview: 'om_C' },
+    ] });
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a stale-attempt physical write before touching the sidecar or card', async () => {
+    const { ds, worker } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'p1', dispatchAttempt: 1,
+      codexAppDispatchId: 'd1', codexAppSteerable: true }, 'thread:om_original');
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'p2', dispatchAttempt: 2,
+      codexAppDispatchId: 'd2', codexAppSteerable: true }, 'thread:om_original');
+    const emit = (event: object) => worker.emit('message', { turnId: 'om_next', ...event });
+    // Attempt 1's delayed physical-write observations arrive after attempt 2 is admitted.
+    emit({ type: 'type_ahead_queued', writeId: 'w1', dispatchAttempt: 1 });
+    emit({ type: 'type_ahead_delivered', writeId: 'w1', delivery: { channel: 'adapter-write' }, dispatchAttempt: 1 });
+    await advance(1);
+    expect((ds as any).typeAheadWriteIdByTurnId?.get('om_next')).toBeUndefined();
+    expect((ds as any).typeAheadDeliveryByTurnId?.get('om_next')).toBeUndefined();
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'pending' }] });
+    // The current attempt's own write still projects.
+    emit({ type: 'type_ahead_queued', writeId: 'w2', dispatchAttempt: 2 });
+    emit({ type: 'type_ahead_delivered', writeId: 'w2', delivery: { channel: 'adapter-write' }, dispatchAttempt: 2 });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written' }] });
+  });
+
+  it('applies a dropped receipt only to the exact attempt', async () => {
+    const { ds, worker } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'p1', dispatchAttempt: 1,
+      codexAppDispatchId: 'd1', codexAppSteerable: true }, 'thread:om_original');
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'p2', dispatchAttempt: 2,
+      codexAppDispatchId: 'd2', codexAppSteerable: true }, 'thread:om_original');
+    const emit = (event: object) => worker.emit('message', { turnId: 'om_next', ...event });
+    emit({ type: 'type_ahead_queued', writeId: 'w2', dispatchAttempt: 2 });
+    emit({ type: 'type_ahead_delivered', writeId: 'w2', delivery: { channel: 'adapter-write' }, dispatchAttempt: 2 });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written' }] });
+
+    emit({ type: 'type_ahead_turn_dropped', dispatchAttempt: 1 });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written' }] });
+    expect((ds as any).typeAheadDeliveryByTurnId?.has('om_next')).toBe(true);
+    emit({ type: 'type_ahead_turn_dropped', dispatchAttempt: 2 });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'unknown' }] });
+    expect((ds as any).typeAheadDeliveryByTurnId?.has('om_next') ?? false).toBe(false);
+  });
+
   it.each(['codex', 'codex-app'])('uses one quiet window and two notifications for %s', async cliId => {
     policy.cliEnabled = cliId === 'codex';
     const h = setup('p2p', cliId);
@@ -408,6 +518,29 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(updateMessage).toHaveBeenCalledTimes(2);
     await advance(915_000);
     expect(h.reply).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['codex-app', 'codex', 'traex'] as const)('keeps %s activity within the active, visible attempt', cli => {
+    const h = setup('p2p', cli, false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, cli);
+    const emit = (stage: string, toolActivity?: string, dispatchAttempt?: number) =>
+      h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage, toolActivity, dispatchAttempt });
+    emit('tool_started', 'ci');
+    expect(snapshot().toolActivity).toBe('ci');
+    emit('tool_started', 'build', 42);
+    expect(snapshot().toolActivity).toBe('ci');
+    h.ds.session.hiddenThinkingTurns = ['om_turn'];
+    expect(snapshot().toolActivity).toBeUndefined();
+    h.ds.session.hiddenThinkingTurns = [];
+    emit('tool_returned', 'ci');
+    expect(snapshot().toolActivity).toBeUndefined();
+    emit('tool_started', 'untrusted text');
+    expect(snapshot().toolActivity).toBeUndefined();
+    if (cli === 'traex') {
+      h.worker.emit('message', { type: 'codex_commentary', turnId: 'om_turn', text: '已确认复现路径' });
+      expect(snapshot().commentary).toEqual(['已确认复现路径']);
+    }
   });
 
   it('never creates a missing execution card on a quiet App screen frame', async () => {
@@ -431,7 +564,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     for (const call of h.reply.mock.calls) {
       const text = JSON.parse(call[1]).body.elements.find((e: any) => e.tag === 'div')?.text;
       expect(text?.tag).toBe('plain_text');
-      expect(text?.content).toMatch(/已确认复现路径[\s\S]*正在跑回归测试/);
+      expect(text?.content).toMatch(/任务总结[\s\S]*▶ 当前 · 跑回归测试[\s\S]*✓ 结果 · 已确认复现路径/);
     }
     h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage: 'model_output' });
     await advance(15_000);
@@ -602,6 +735,225 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(updateMessage).toHaveBeenCalledTimes(1);
     expect(vi.mocked(updateMessage).mock.calls[0][2]).not.toContain('<at');
     expect(h.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes Codex App activity into its current status card without auto-posting the native stream', async () => {
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'nonce', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start();
+    vi.mocked(getBotClient).mockClear();
+    vi.mocked(buildStreamingCard).mockClear();
+    const emit = (n: number) => h.worker.emit('message', {
+      type: 'thinking_update', turnId: 'om_turn', sessionId: h.ds.session.sessionId,
+      entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: 'private' })),
+    });
+    emit(1);
+    const button = detailsSnapshot(h.ds, 'codex-app').executionDetails;
+    expect(button?.count).toBe(1);
+    expect(buildStreamingCard).toHaveBeenCalled();
+    emit(2);
+    expect(detailsSnapshot(h.ds, 'codex-app').executionDetails).toEqual({ token: button!.token, count: 2 });
+    expect(detailsSnapshot(h.ds, 'codex').executionDetails).toBeUndefined();
+    expect(getBotClient).not.toHaveBeenCalled();
+    h.worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'completed' });
+    await advance(1_000);
+    expect(h.ds.lastThinkingUpdate).toBeUndefined();
+    expect(detailsSnapshot(h.ds, 'codex-app').executionDetails?.token).toBe(button!.token);
+    const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_visible' } }));
+    vi.mocked(getBotClient).mockReturnValue({ request } as any);
+    expect(openCodexAppDetails(h.ds, button!.token)).toBe('opening');
+    await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('RUN_FINISHED'));
+  });
+
+  it('does not race an in-flight main card POST with an automatic native bubble', async () => {
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: '__posting__', workerReady: true,
+    });
+    h.start();
+    let posted!: () => void;
+    const pending = trackStartingCardPublication(h.ds, new Promise<void>(resolve => { posted = resolve; }));
+    vi.mocked(getBotClient).mockClear();
+    vi.mocked(buildStreamingCard).mockClear();
+    h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+      entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }] });
+    h.ds.streamCardId = 'om_ready';
+    posted();
+    await pending;
+    await advance(1_000);
+    expect(getBotClient).not.toHaveBeenCalled();
+    expect(buildStreamingCard).toHaveBeenCalled();
+    expect(detailsSnapshot(h.ds, 'codex-app').executionDetails?.count).toBe(1);
+  });
+
+  it.each([
+    ['current', 'generic', true],
+    ['replaced', 'generic', false],
+    ['hidden', 'generic', false],
+    ['preflight', 'generic', false],
+    ['repainted', 'generic', false],
+    ['current', 'withdrawn', true],
+    ['current', 'expired', true],
+    ['repainted', 'expired', true],
+    ['queued', 'withdrawn', true],
+    ['queued-stale', 'expired', false],
+    ['replaced', 'withdrawn', false],
+    ['hidden', 'expired', false],
+    ['preflight', 'withdrawn', false],
+    ['parked', 'expired', false],
+    ['current', 'topic-blocked', false],
+  ] as const)('handles a rejected details PATCH with the card %s (%s)', async (state, failure, expectFallback) => {
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    progressConfig.taskProgressInCard = false;
+    try {
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      let rejectPatch!: () => void;
+      vi.mocked(updateMessage).mockImplementationOnce(async (_app, _id, _card, opts) => {
+        if (state !== 'preflight') opts!.beforeWrite!();
+        const error = failure === 'withdrawn' ? new MessageWithdrawnError('om_card')
+          : failure === 'expired' ? new MessageUpdateExpiredError('om_card')
+          : failure === 'topic-blocked' ? Object.assign(new Error(), { name: 'TopicSendError', code: 'TOPIC_SEND_BLOCKED' })
+          : new Error('PATCH failed');
+        await new Promise<void>((_, reject) => { rejectPatch = () => reject(error); });
+      });
+      // The first button can be queued behind an unrelated in-flight PATCH.
+      if (state === 'queued' || state === 'queued-stale') refreshStreamingCardUsage(h.ds, { stateChange: true });
+      for (const n of [1, 2]) {
+        h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+          entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: '{}' })) });
+      }
+      expect(request).not.toHaveBeenCalled();
+      if (state === 'queued-stale') {
+        let owns = true;
+        expect(scheduleCardPatch(h.ds, h.ds.pendingCardJson!, 'om_turn', { owns: () => owns })).toBe(true);
+        owns = false;
+      }
+      if (state === 'repainted') refreshStreamingCardUsage(h.ds, { stateChange: true });
+      if (state === 'current' && failure === 'generic') {
+        vi.mocked(updateMessage).mockImplementationOnce(async (_app, _id, _card, opts) => {
+          opts!.beforeWrite!();
+          throw new Error('PATCH failed again');
+        });
+        refreshStreamingCardUsage(h.ds, { stateChange: true });
+      }
+      if (state === 'replaced') h.ds.streamCardId = 'om_other';
+      if (state === 'hidden') h.ds.session.hiddenThinkingTurns = ['om_turn'];
+      if (state === 'parked') h.ds.parkedStreamCardNonce = h.ds.streamCardNonce;
+      rejectPatch();
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
+      if (state === 'replaced') expect(h.ds.streamCardId).toBe('om_other');
+      else if (state === 'parked') expect(h.ds.streamCardId).toBe('om_card');
+      else if (failure !== 'generic') expect(h.ds.streamCardId).toBeUndefined();
+      if (!expectFallback) {
+        if (state === 'repainted') expect(updateMessage).toHaveBeenCalledTimes(2);
+        expect(request).not.toHaveBeenCalled();
+        return;
+      }
+      await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('TOOL_CALL_START'));
+      expect(request.mock.calls.filter((args: any[]) => args[0].method === 'POST')).toHaveLength(1);
+    } finally {
+      progressConfig.taskProgressInCard = true;
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it('keeps the terminal correction when the starting POST completes after the turn', async () => {
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardPending: true, streamCardPendingTurnId: 'om_turn', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      let posted!: (id: string) => void;
+      const pending = postTurnStartingCard(h.ds, () => new Promise<string>(resolve => { posted = resolve; }), 'om_turn');
+      h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }] });
+      h.worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'completed' });
+      await advance(500);
+      posted('om_card');
+      await pending;
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
+      await advance(500);
+      expect(updateMessage).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(buildStreamingCard).mock.calls.at(-1)?.[5]).toBe('idle');
+      // Once the button was delivered a later unrelated failure is harmless.
+      vi.mocked(updateMessage).mockImplementationOnce(async (_app, _id, _card, opts) => {
+        opts!.beforeWrite!();
+        throw new Error('later repaint failed');
+      });
+      refreshStreamingCardUsage(h.ds, { stateChange: true });
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
+      expect(updateMessage).toHaveBeenCalledTimes(2);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it('retains the details fallback when a newer repaint replaces the queued button PATCH', async () => {
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      let finish!: () => void;
+      vi.mocked(buildStreamingCard).mockReturnValueOnce('{"type":"initial"}');
+      vi.mocked(updateMessage).mockImplementationOnce(async () => {
+        await new Promise<void>(resolve => { finish = resolve; });
+      }).mockImplementationOnce(async (_app, _id, _card, opts) => {
+        opts!.beforeWrite!();
+        throw new Error('PATCH failed');
+      });
+      refreshStreamingCardUsage(h.ds, { stateChange: true });
+      h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }] });
+      refreshStreamingCardUsage(h.ds, { stateChange: true });
+      expect(request).not.toHaveBeenCalled();
+      finish();
+      await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('TOOL_CALL_START'));
+      expect(updateMessage).toHaveBeenCalledTimes(2);
+      expect(request.mock.calls.filter((args: any[]) => args[0].method === 'POST')).toHaveLength(1);
+    } finally {
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it.each(['running', 'completed', 'slow'] as const)('keeps native delivery when the starting status card fails to post (%s)', async phase => {
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: '__posting__', workerReady: true,
+    });
+    h.start();
+    const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+    vi.mocked(getBotClient).mockReturnValue({ request } as any);
+    let fail!: () => void;
+    trackStartingCardPublication(h.ds, new Promise<void>((_, reject) => { fail = () => reject(new Error('POST failed')); }));
+    for (const n of [1, 2]) {
+      h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: '{}' })) });
+    }
+    const finish = () => h.worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'completed' });
+    if (phase !== 'running') {
+      finish();
+      await vi.waitFor(() => expect(h.ds.lastThinkingUpdate).toBeUndefined());
+      if (phase === 'slow') await advance(16_000);
+      expect(request).not.toHaveBeenCalled();
+    }
+    h.ds.streamCardId = undefined;
+    fail();
+    await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('TOOL_CALL_START'));
+    if (phase === 'running') finish();
+    await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('RUN_FINISHED'));
+    expect(request.mock.calls.filter((args: any[]) => args[0].method === 'POST')).toHaveLength(1);
   });
 
   it.each([
